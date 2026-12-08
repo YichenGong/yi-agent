@@ -1175,124 +1175,131 @@ export function ChatView({
       data-transcript-scroller=""
       className="flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-4 py-3"
     >
-      {/* `structuralVersion` travels as a **prop**, not a `key`. `items` is the
-          same array instance for the whole session, so without a changing input
-          the memoized prefix would never rebuild after an in-place slot replace.
-          A `key` would rebuild it by *remounting* it, which throws away the
-          local state underneath — an expanded reasoning block and an open tool
-          card — on every item event, and re-issues the
-          prefix bubbles' image reads. The prop re-renders in place instead, and
-          each `ChatItem` still memoizes, so unchanged messages stay untouched. */}
-      {/* 转录为空时才谈得上「占位」。有内容一律原样，绝不遮挡用户正在读的东西。
-          桌面端（`!isRemote`）永不渲染：不加任何新视觉元素（设计 §6.1）。 */}
-      {items.length === 0 && isRemote && (syncing || syncError !== null) ? (
-        syncError !== null ? (
-          <TranscriptPlaceholder kind="failed" reason={syncError} onRetry={onRetrySync} />
-        ) : (
-          <TranscriptPlaceholder kind="loading" />
-        )
-      ) : null}
-      {/* 未挂载历史的占位高度：滚动条比例因此真实，滚动仍由浏览器原生完成。
-          **必须 `shrink-0`**：容器是 `flex-col`，flex 子项默认 `flex-shrink: 1`，
-          而 spacer 没有内容、`min-height: auto` 也解析成 0，于是它会被压成 0 高度
-          ——占位完全失效，`scrollHeight` 只剩已挂载部分，滚动条比例失真，滚到
-          未挂载区间就是一片空白（真实浏览器实测：样式 53984px，实际 0px）。 */}
-      {/* 更早历史的入口 / 进度 / 失败重试（stage 2）。放在头部 spacer **之前**：
-          spacer 是未挂载区间的占位高度，这条状态条属于"头部之上还能再拉什么"，
-          必须始终可见，不能被 spacer 推到视口外。
-          `shrink-0` 与 spacer 同理：容器是 flex-col，不写会被压成 0 高。
-          三个标志全假时**一个节点都不渲染**（桌面端零视觉变化）。 */}
-      {(hasOlder || loadingOlder || olderError !== null) && (
-        <div
-          data-load-older-banner=""
-          className="shrink-0 py-1 text-center text-xs"
-        >
-          {loadingOlder ? (
-            <span className="text-fg-subtle">{t("chat.loadOlder")}</span>
-          ) : olderError !== null ? (
-            <span className="inline-flex items-center gap-2 text-[var(--trace-danger)]">
-              <span className="whitespace-pre-wrap break-words">{olderError}</span>
-              {onLoadOlder && (
+      {/* 居中限宽内容列：滚动容器本身铺满整列以保证滚动条贴右且两侧留白可滚，
+          正文/占位/spacer 统一收窄到 max-w-3xl，与空会话首页和底部输入卡对齐。 */}
+      <div
+        data-transcript-content=""
+        className="mx-auto flex w-full max-w-3xl flex-col"
+      >
+        {/* `structuralVersion` travels as a **prop**, not a `key`. `items` is the
+            same array instance for the whole session, so without a changing input
+            the memoized prefix would never rebuild after an in-place slot replace.
+            A `key` would rebuild it by *remounting* it, which throws away the
+            local state underneath — an expanded reasoning block and an open tool
+            card — on every item event, and re-issues the
+            prefix bubbles' image reads. The prop re-renders in place instead, and
+            each `ChatItem` still memoizes, so unchanged messages stay untouched. */}
+        {/* 转录为空时才谈得上「占位」。有内容一律原样，绝不遮挡用户正在读的东西。
+            桌面端（`!isRemote`）永不渲染：不加任何新视觉元素（设计 §6.1）。 */}
+        {items.length === 0 && isRemote && (syncing || syncError !== null) ? (
+          syncError !== null ? (
+            <TranscriptPlaceholder kind="failed" reason={syncError} onRetry={onRetrySync} />
+          ) : (
+            <TranscriptPlaceholder kind="loading" />
+          )
+        ) : null}
+        {/* 未挂载历史的占位高度：滚动条比例因此真实，滚动仍由浏览器原生完成。
+            **必须 `shrink-0`**：容器是 `flex-col`，flex 子项默认 `flex-shrink: 1`，
+            而 spacer 没有内容、`min-height: auto` 也解析成 0，于是它会被压成 0 高度
+            ——占位完全失效，`scrollHeight` 只剩已挂载部分，滚动条比例失真，滚到
+            未挂载区间就是一片空白（真实浏览器实测：样式 53984px，实际 0px）。 */}
+        {/* 更早历史的入口 / 进度 / 失败重试（stage 2）。放在头部 spacer **之前**：
+            spacer 是未挂载区间的占位高度，这条状态条属于"头部之上还能再拉什么"，
+            必须始终可见，不能被 spacer 推到视口外。
+            `shrink-0` 与 spacer 同理：容器是 flex-col，不写会被压成 0 高。
+            三个标志全假时**一个节点都不渲染**（桌面端零视觉变化）。 */}
+        {(hasOlder || loadingOlder || olderError !== null) && (
+          <div
+            data-load-older-banner=""
+            className="shrink-0 py-1 text-center text-xs"
+          >
+            {loadingOlder ? (
+              <span className="text-fg-subtle">{t("chat.loadOlder")}</span>
+            ) : olderError !== null ? (
+              <span className="inline-flex items-center gap-2 text-[var(--trace-danger)]">
+                <span className="whitespace-pre-wrap break-words">{olderError}</span>
+                {onLoadOlder && (
+                  <button
+                    type="button"
+                    onClick={onLoadOlder}
+                    className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
+                  >
+                    {t("chat.retry")}
+                  </button>
+                )}
+              </span>
+            ) : (
+              onLoadOlder && (
                 <button
                   type="button"
                   onClick={onLoadOlder}
                   className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
                 >
-                  {t("chat.retry")}
+                  {t("chat.loadOlderButton")}
                 </button>
-              )}
-            </span>
-          ) : (
-            onLoadOlder && (
-              <button
-                type="button"
-                onClick={onLoadOlder}
-                className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
-              >
-                {t("chat.loadOlderButton")}
-              </button>
-            )
-          )}
-        </div>
-      )}
-      <div
-        ref={spacerTopRef}
-        data-spacer="top"
-        aria-hidden="true"
-        className="shrink-0"
-        style={{ height: spacerTop }}
-      />
-      <HistoryWindow
-        items={items}
-        total={items.length}
-        start={win.start}
-        end={win.end}
-        structuralVersion={structuralVersion}
-        threadId={threadId}
-        call={effectiveCall}
-        onLoadFullItem={onLoadFullItem}
-        query={query}
-        onRetryCompact={onRetryCompact}
-        compactRetryDisabled={compactRetryDisabled}
-      />
-      {tail && (
-        <LiveTail
-          key={tail.id ?? "tail"}
-          item={tail}
-          index={items.length - 1}
+              )
+            )}
+          </div>
+        )}
+        <div
+          ref={spacerTopRef}
+          data-spacer="top"
+          aria-hidden="true"
+          className="shrink-0"
+          style={{ height: spacerTop }}
+        />
+        <HistoryWindow
+          items={items}
+          total={items.length}
+          start={win.start}
+          end={win.end}
+          structuralVersion={structuralVersion}
           threadId={threadId}
           call={effectiveCall}
           onLoadFullItem={onLoadFullItem}
           query={query}
           onRetryCompact={onRetryCompact}
           compactRetryDisabled={compactRetryDisabled}
-          activeReasoningId={activeReasoningId}
         />
-      )}
-      <div
-        ref={spacerBottomRef}
-        data-spacer="bottom"
-        aria-hidden="true"
-        className="shrink-0"
-        style={{ height: spacerBottom }}
-      />
-      {retrying && (
-        <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-[var(--trace-warning)]">
-          {t("chat.retrying", {
-            cause: t(RETRY_CAUSE_KEYS[retrying.cause]),
-            attempt: retrying.attempt,
-            max: retrying.max,
-          })}
-        </div>
-      )}
-      {error && (
+        {tail && (
+          <LiveTail
+            key={tail.id ?? "tail"}
+            item={tail}
+            index={items.length - 1}
+            threadId={threadId}
+            call={effectiveCall}
+            onLoadFullItem={onLoadFullItem}
+            query={query}
+            onRetryCompact={onRetryCompact}
+            compactRetryDisabled={compactRetryDisabled}
+            activeReasoningId={activeReasoningId}
+          />
+        )}
         <div
-          role="alert"
-          className="my-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs leading-relaxed text-[var(--trace-danger)] whitespace-pre-wrap break-words"
-        >
-          {error}
-        </div>
-      )}
+          ref={spacerBottomRef}
+          data-spacer="bottom"
+          aria-hidden="true"
+          className="shrink-0"
+          style={{ height: spacerBottom }}
+        />
+        {retrying && (
+          <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-[var(--trace-warning)]">
+            {t("chat.retrying", {
+              cause: t(RETRY_CAUSE_KEYS[retrying.cause]),
+              attempt: retrying.attempt,
+              max: retrying.max,
+            })}
+          </div>
+        )}
+        {error && (
+          <div
+            role="alert"
+            className="my-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs leading-relaxed text-[var(--trace-danger)] whitespace-pre-wrap break-words"
+          >
+            {error}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
