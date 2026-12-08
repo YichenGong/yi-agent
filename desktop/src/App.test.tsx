@@ -7099,6 +7099,10 @@ describe("App keeps following a reply the CoT block displaced", () => {
       act(() => {
         for (const cb of state.notifHandlers) cb(n);
       });
+    // 空会话首页改造后，空主会话渲染的是居中的 home 布局、没有转录滚动容器；
+    // 先投递第一条用户消息把对话态建立起来，再取滚动容器。这与真实路径一致
+    // （发出首条消息即离开首页）。
+    notify({ method: "item/started", params: { thread_id: "t1", item: { type: "userMessage", id: "user-0", text: "q0" } } });
     const scroller = await waitFor(() => {
       const el = document.querySelector<HTMLElement>("[data-thread-id].overflow-y-auto");
       expect(el).toBeTruthy();
@@ -11629,6 +11633,18 @@ describe("App 环境切换器接线", () => {
       release = resolve;
     });
     await ready();
+    // 空主会话渲染 home 布局、没有转录容器；投递一条消息把对话态建起来，好让
+    // 下面「仍然停在本机：转录区还挂在 t1 上」能按 `data-thread-id` 断言。
+    act(() => {
+      for (const cb of state.notifHandlers)
+        cb({
+          method: "item/completed",
+          params: { thread_id: "t1", item: { type: "agentMessage", id: "env-1", text: "hi" } },
+        });
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-thread-id="t1"]')).not.toBeNull(),
+    );
     fireEvent.click(await screen.findByRole("button", { name: "切换环境" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
@@ -11935,5 +11951,99 @@ describe("multi-select context menu batch actions", () => {
     } finally {
       confirmSpy.mockRestore();
     }
+  });
+});
+
+// 首页改造（Task 5）：通顶壳层、主区顶部拖拽条上的详情开关、空会话居中首页。
+//
+// 三条用例分别钉住三处结构性事实：
+// 1. 空主会话走居中首页（`home-hero` + home 形态输入卡），不渲染转录容器。
+// 2. 会话一旦有正文就回到对话态（hero 卸载、输入卡切回 chat 形态）。
+// 3. 详情面板开关从状态栏搬到主区顶部拖拽条（`[data-main-topbar]`），
+//    开合语义不变。
+describe("App home-page redesign", () => {
+  /** 让默认夹具里的 t1 真的有一条正文：resume 替身不回放任何帧，只能自己投递。 */
+  const deliverOneMessage = async () => {
+    act(() => {
+      for (const cb of state.notifHandlers)
+        cb({
+          method: "item/completed",
+          params: {
+            thread_id: "t1",
+            item: { type: "agentMessage", id: "home-1", text: "hello home" },
+          },
+        });
+    });
+    await waitFor(() => expect(screen.getByText("hello home")).toBeTruthy());
+  };
+
+  it("renders the centered home layout for an empty main session", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    expect(await screen.findByTestId("home-hero")).toBeTruthy();
+    expect(screen.getByText("开始构建你的想法")).toBeTruthy();
+    // 输入卡是 home 形态（同一条卡片的 chat 形态在下面第 2 条用例里断言）。
+    expect(document.querySelector('[data-composer-variant="home"]')).not.toBeNull();
+    expect(document.querySelector('[data-composer-variant="chat"]')).toBeNull();
+  });
+
+  it("returns to the transcript layout once the session has messages", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    expect(await screen.findByTestId("home-hero")).toBeTruthy();
+
+    await deliverOneMessage();
+
+    // 有正文即离开首页：hero 卸载，输入卡回到 chat 形态。
+    await waitFor(() => expect(screen.queryByTestId("home-hero")).toBeNull());
+    expect(document.querySelector('[data-composer-variant="chat"]')).not.toBeNull();
+    expect(document.querySelector('[data-composer-variant="home"]')).toBeNull();
+  });
+
+  it("moves the detail panel toggle into the main top bar and keeps it toggling", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const toggle = await screen.findByLabelText("会话详情面板");
+    const topbar = document.querySelector("[data-main-topbar]");
+    expect(topbar).not.toBeNull();
+    // 开关属于主区顶部拖拽条，不再是状态栏里的一项。
+    expect(topbar!.contains(toggle)).toBe(true);
+    expect(toggle.closest(".app-statusbar")).toBeNull();
+
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute("aria-expanded")).toBe("true"));
+    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(screen.queryByLabelText("会话详情")).toBeNull());
+  });
+
+  // 零条消息时「正在重试」横幅只活在转录分支里，首页分支会把它整个吞掉——
+  // 用户会看到一张干净的首页，而实际上服务端正在重试上一轮。
+  it("keeps the transcript layout while a zero-message session is retrying", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    expect(await screen.findByTestId("home-hero")).toBeTruthy();
+
+    act(() => {
+      for (const cb of state.notifHandlers)
+        cb({
+          method: "turn/retry",
+          params: { thread_id: "t1", attempt: 1, max: 3, cause: "request_timeout" },
+        });
+    });
+
+    await waitFor(() => expect(screen.queryByTestId("home-hero")).toBeNull());
+    expect(document.querySelector('[data-composer-variant="chat"]')).not.toBeNull();
   });
 });

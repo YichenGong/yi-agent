@@ -16,24 +16,31 @@
    * 浅色主题下滚动条仍是深色 UI，与整页观感割裂。
    */
   color-scheme: dark;
-  --surface: #0a0a0a;
-  --panel: #171717;
-  --raised: #262626;
-  --line: #262626;
-  --line-strong: #404040;
-  --fg: #f5f5f5;
-  --fg-muted: #a3a3a3;
+  --surface: #0e1013;
+  --panel: #16191e;
+  /*
+   * 侧栏顶部（品牌名 + 新建按钮区）比列表区再深一档，还原参考稿里
+   * 「顶部略深、列表略浅」的冷灰层次。它也是正文可能落到的背景之一，
+   * 所以同样进 themeContrast 的 BACKGROUNDS 门禁。
+   */
+  --panel-top: #1c2026;
+  --raised: #242933;
+  --line: #262b34;
+  --line-strong: #39414f;
+  --fg: #f3f5f8;
+  --fg-muted: #b2b9c5;
   /*
    * 次级文字必须在小字号下仍然可读。
    *
-   * 这两档此前是 #737373 / #525252，压在 --raised(#262626) 上只有 3.19:1 和
-   * 1.94:1——12px 的副标题、任务元信息、`等待新的执行进展…` 都落在这一档，
-   * 实测低于 WCAG AA 的 4.5:1。深色底上「看起来还行」不代表可读，尤其是
-   * 大字号档位把小字压到 11px 的时候。取值按「最差背景（--raised #262626）
-   * 也要 >=4.5:1」反推：subtle 5.44:1，faint 4.68:1，两档仍保留层级差。
+   * 12px 的副标题、任务元信息、`等待新的执行进展…` 都落在这一档，实测必须
+   * 满足 WCAG AA 的 4.5:1。深色底上「看起来还行」不代表可读，尤其是大字号
+   * 档位把小字压到 11px 的时候。取值按「最差背景（--raised #242933）也要
+   * >=4.5:1」反推：subtle 5.87:1，faint 5.06:1，两档仍保留层级差。
+   * 新增的 --panel-top(#1c2026) 比 raised 更暗，对浅色文字更容易，不构成新的
+   * 最差背景，但仍随 BACKGROUNDS 一起被断言，防将来调深。
    */
-  --fg-subtle: #9b9b9b;
-  --fg-faint: #8f8f8f;
+  --fg-subtle: #9ca5b3;
+  --fg-faint: #8f99a8;
   /*
    * diff 行。
    *
@@ -63,21 +70,29 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --surface: #ffffff;
-  --panel: #f5f5f5;
-  --raised: #e5e5e5;
-  --line: #e5e5e5;
-  --line-strong: #d4d4d4;
-  --fg: #171717;
-  --fg-muted: #525252;
+  --surface: #fefefe;
+  --panel: #eef0f3;
   /*
-   * 同上：白底/panel 上 #737373 只有 4.35:1，压到 #5c5c5c 后 >=6.13:1。
-   * faint 取 #656565 而不是更浅的 #6b6b6b：后者压在 --raised(#e5e5e5) 上只有
-   * 4.23:1，仍不达标。按最差背景反推的边界是 #656565（raised 4.63:1），
-   * 同时比 subtle 浅一档，层级不丢。
+   * 浅色主题同样多一档：侧栏顶部比列表区再深一点（#dfe1e8 vs --panel #eef0f3），
+   * 顶栏因此有独立层次。它比 --panel 更深，是小字最难读的背景之一，故必须
+   * 进 themeContrast 的 BACKGROUNDS 门禁。
    */
-  --fg-subtle: #5c5c5c;
-  --fg-faint: #656565;
+  --panel-top: #dfe1e8;
+  --raised: #e4e6eb;
+  --line: #e2e4e9;
+  --line-strong: #cdd1da;
+  --fg: #121417;
+  --fg-muted: #525760;
+  /*
+   * 同上：最差背景决定了这两档的下界。此前 raised(#e5e5e5) 是最深背景，
+   * 现在 --panel-top(#dfe1e8) 更深，成为新的最差背景。
+   * subtle 取 #5a606a：在 panel-top 上 4.85:1，其余背景更好。
+   * faint 取 #5d636c：brief 给的 #616771 在 panel-top 上只有 4.36:1，
+   * 不达标；同色相压暗一档后 4.64:1，且仍严格浅于 subtle（faint 更浅一档，
+   * 层级不丢）。
+   */
+  --fg-subtle: #5a606a;
+  --fg-faint: #5d636c;
   /* 只有前景换深色阶；底色沿用上方那套半透明叠加。 */
   --diff-add-fg: #047857;
   --diff-del-fg: #b91c1c;
@@ -91,6 +106,7 @@
 @theme inline {
   --color-surface: var(--surface);
   --color-panel: var(--panel);
+  --color-panel-top: var(--panel-top);
   --color-raised: var(--raised);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);

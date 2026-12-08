@@ -64,7 +64,7 @@ const themes = [
 ];
 
 /** 每套主题里所有可能承载正文的底色。 */
-const BACKGROUNDS = ["--surface", "--panel", "--raised"];
+const BACKGROUNDS = ["--surface", "--panel", "--panel-top", "--raised"];
 
 /** 会以文字形式出现在这些小字号位置的 token。 */
 const FOREGROUNDS = ["--fg", "--fg-muted", "--fg-subtle", "--fg-faint"];
@@ -199,8 +199,12 @@ describe("focus ring contrast", () => {
 describe("light code highlighting contrast", () => {
   const highlight = read("lib/highlight-light.css");
 
-  /** 代码块可能落在这些底色上：自身底色最亮，raised 最暗。 */
-  const CODE_BACKGROUNDS = ["--panel", "--raised"];
+  /**
+   * 代码块可能落在这些底色上：自身底色最亮（--panel），raised 与新增的
+   * --panel-top 更暗。--panel-top 是侧栏顶部品牌区，代码块一般不在那里，
+   * 但它是本主题最深的语义底色，一并钉住才不会让「最差一格」漏检。
+   */
+  const CODE_BACKGROUNDS = ["--panel", "--raised", "--panel-top"];
 
   const pairs: Array<[label: string, selector: string]> = [
     ["comment", ".hljs-comment"],

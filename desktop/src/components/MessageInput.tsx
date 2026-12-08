@@ -52,6 +52,7 @@ export function MessageInput({
   onSubmitSide = null,
   conversationKey = "",
   compacting = false,
+  variant = "chat",
 }: {
   turnActive: boolean;
   onSend: (text: string) => Promise<boolean>;
@@ -172,6 +173,16 @@ export function MessageInput({
    * 按钮文案换成「压缩中…」并挡掉点击与 Enter（Enter 也走 `handleSendClick`）。
    */
   compacting?: boolean;
+  /**
+   * 输入框的两种形态。
+   *
+   * - `"chat"`（缺省）：停靠在对话流底部的底栏形态，既有全部调用点逐字节不变。
+   * - `"home"`：空会话首页里的浮起卡片，不画底栏边框与底色，直接融进主画布。
+   *
+   * 两者共用同一套输入、IME、斜杠命令、附件与中断逻辑，差异只在容器内边距、
+   * 圆角与阴影档位。
+   */
+  variant?: "chat" | "home";
 }) {
   const { t } = useI18n();
   const [inflightKeys, setInflightKeys] = useState<readonly string[]>([]);
@@ -463,9 +474,13 @@ export function MessageInput({
   // 输出，而 Promise 仍挂着。把它算进来会让 Stop 在这段时间里点不动（真机上常见
   // 的「点了没反应」）。同理内容为空也不该灰：打断与有没有内容无关。
   const stopDisabled = disabled;
+  const isHome = variant === "home";
 
   return (
-    <div className="relative border-t border-line bg-panel p-3">
+    <div
+      data-composer-variant={variant}
+      className={isHome ? "relative w-full" : "relative bg-surface px-4 pb-3 pt-2"}
+    >
       {showPopup && <SlashPopup commands={options} selected={selected} />}
       {(blockedReason ?? commandBlocked) !== null && (
         // 明确拒绝必须可见：命令没执行、稿也没清，用户唯一能知道原因的途径
@@ -484,8 +499,9 @@ export function MessageInput({
         ref={cardRef}
         data-drop-active={dropActive ? "" : undefined}
         className={
-          "rounded-lg border border-line-strong bg-surface transition-colors focus-within:border-fg-subtle" +
-          (dropActive ? " ring-2 ring-blue-500" : "")
+          `rounded-2xl border border-line-strong bg-surface transition-colors focus-within:border-fg-subtle ${
+            isHome ? "shadow-sm" : "shadow-xs"
+          }` + (dropActive ? " ring-2 ring-blue-500" : "")
         }
         data-testid="composer-card"
       >
@@ -585,7 +601,9 @@ export function MessageInput({
             }
             // 无边框、透明底的文本区：边框与聚焦指示都归卡片（见上）。卡片内是竖排，
             // 故 textarea 直接占满整行；宽度由 `w-full` 决定，不再需要 `flex-1` / `max-md:*`。
-            className="min-w-0 w-full resize-none bg-transparent px-3 pt-2 text-sm text-fg placeholder:text-fg-faint focus:outline-none disabled:opacity-50"
+            className={`min-w-0 w-full resize-none bg-transparent text-sm text-fg placeholder:text-fg-faint focus:outline-none disabled:opacity-50 ${
+              isHome ? "px-4 pt-3.5 pb-1" : "px-3.5 pt-2.5 pb-1"
+            }`}
           />
           {/*
            * 手机端工具栏：**两行**——第一行「附加文件」，第二行 Mode / 模型 / Send，
@@ -604,7 +622,9 @@ export function MessageInput({
            */}
           <div
             data-composer-toolbar
-            className="flex items-center justify-between gap-2 px-3 pb-2 max-md:flex-wrap max-md:justify-start"
+            className={`flex items-center justify-between gap-2 max-md:flex-wrap max-md:justify-start ${
+              isHome ? "px-3.5 pb-3" : "px-3 pb-2.5"
+            }`}
           >
             <button
               type="button"
