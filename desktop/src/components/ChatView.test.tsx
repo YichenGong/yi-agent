@@ -2407,3 +2407,35 @@ describe("ChatView load-older banner (stage 2)", () => {
     }
   });
 });
+
+describe("ChatView centered content column", () => {
+  it("keeps the scroller full-width and centers transcript content inside max-w-3xl", () => {
+    const { container } = render(
+      <ChatView
+        items={[
+          { type: "userMessage", id: "u1", text: "hello" },
+          { type: "agentMessage", id: "a1", text: "world" },
+        ]}
+        threadId="t-center"
+      />,
+    );
+
+    const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]");
+    const content = container.querySelector<HTMLElement>("[data-transcript-content]");
+    expect(scroller).not.toBeNull();
+    expect(content).not.toBeNull();
+    expect(content!.parentElement).toBe(scroller);
+    expect(scroller!.className).toContain("px-4");
+    expect(scroller!.className).not.toContain("max-w-3xl");
+    expect(content!.className).toContain("mx-auto");
+    expect(content!.className).toContain("w-full");
+    expect(content!.className).toContain("max-w-3xl");
+    expect(content!.className).toContain("flex-col");
+
+    // Spacers and message rows live inside the centered column.
+    expect(content!.querySelector('[data-spacer="top"]')).not.toBeNull();
+    expect(content!.querySelector('[data-spacer="bottom"]')).not.toBeNull();
+    expect(content!.querySelector('[data-item-id="u1"]')).not.toBeNull();
+    expect(content!.querySelector('[data-item-id="a1"]')).not.toBeNull();
+  });
+});
