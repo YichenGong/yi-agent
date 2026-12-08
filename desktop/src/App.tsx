@@ -6144,7 +6144,7 @@ export default function App() {
                 {isHomeEmpty ? searchBar : null}
                 <div
                   key="composer"
-                  className={isHomeEmpty ? "w-full max-w-3xl" : undefined}
+                  className={isHomeEmpty ? "w-full max-w-3xl" : "mx-auto w-full max-w-3xl"}
                 >
                   {composerSection}
                 </div>
