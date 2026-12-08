@@ -39,7 +39,7 @@ export function SessionErrorBanner({ message, onDismiss }: SessionErrorBannerPro
       aria-live="assertive"
       // 不再画 `bg-panel` 色带与 `border-t`：输入卡改成浮在 `bg-surface` 上的圆角
       // 卡片后，整条色带会比卡片更宽、更像一条隔断，与两侧的新壳层不搭。
-      className="shrink-0 px-3 pt-2.5"
+      className="shrink-0 px-4 pt-2.5"
     >
       <div className="flex items-start gap-2.5 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs leading-relaxed text-[var(--trace-danger)]">
         <span
