@@ -20,6 +20,12 @@
 
 ## Features
 
+## 推理速度可视化（spec 2026-12-09-inference-speed-visualization）
+
+设计见 [推理速度可视化侧栏设计](../superpowers/specs/2026-12-09-inference-speed-visualization-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-09-inference-speed-visualization.md)。本功能整体由实验开关门控，release 构建零推送、前端零入口。
+
+- [x] 注册 `inference_telemetry` 实验开关 — `src/registry.rs:27` 的 `INFERENCE_TELEMETRY_FLAG`（值为 `"inference_telemetry"`），`REGISTRY` 条目在 `registry.rs:44-50`：`default: false`、`expires_on: "2027-06-30"`、`owner: "yichen"`。默认值与 release 硬闸都不需要额外代码：`store.rs:130-157` 的 `status_at` 对 `build_kind != "dev"` 一律返回 `(false, Source::BuildKind)`，故注册即 fail-closed。判据：`cargo test -p yi-agent-flags --lib the_inference_telemetry_flag_is_registered`、`every_flag_defaults_to_off`、`no_flag_is_past_its_expiry_date`（27 passed）。
+
 - [x] 注册表是唯一真源 — `src/registry.rs` 的 `REGISTRY`；未登记的键读时忽略、写时 `FlagError::UnknownFlag`。判据：`cargo test -p yi-agent-flags`（17 passed）含 `writing_an_unregistered_name_is_refused`、`unknown_keys_in_the_file_are_ignored`
 - [x] 默认全关 — `registry.rs` 的 `every_flag_defaults_to_off` 钉住：`default: true` 的注册项会让测试失败（合并即改用户可见行为是不允许的）。判据：新增一个 `default: true` 的项后 `cargo test -p yi-agent-flags` 失败
 - [x] 过期日强制 — 每项必填 `expires_on: "YYYY-MM-DD"`；`no_flag_is_past_its_expiry_date` 到期即失败，失败信息同时给出「删掉」与「续期」两条出路；`expiry_dates_are_iso_formatted` 钉住格式。判据：把任一 `expires_on` 改成过去日期后 `cargo test -p yi-agent-flags` 失败且信息含 flag 名
