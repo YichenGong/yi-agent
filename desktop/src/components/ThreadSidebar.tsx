@@ -2528,7 +2528,7 @@ export function ThreadSidebar({
             onPointerDown={onNewThreadPointerDown}
             onKeyDown={onNewThreadKeyDown}
             onClick={onNewThreadClick}
-            className="relative w-full overflow-hidden rounded-xl border border-line bg-surface/90 px-3 py-2 text-center text-sm font-medium text-fg shadow-2xs transition-colors hover:bg-surface"
+            className="relative w-full overflow-hidden rounded-xl border border-line-strong/80 bg-raised/70 px-3 py-2 text-center text-sm font-medium text-fg transition-colors hover:bg-raised"
           >
             {ripples.map((r) => (
               <span

@@ -183,7 +183,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "sidebar.driverThreads": "Kanban sessions",
   "sidebar.driverThreadsLabel": "Kanban sessions ({count})",
   "sidebar.leadAvatar": "Change lead avatar",
-  "sidebar.newThreadButton": "+ New thread",
+  "sidebar.newThreadButton": "+ New Thread",
   "sidebar.missing": "(missing)",
   "sidebar.unreadAria": "Unread",
   "sidebar.unreadTitle": "Unread result",

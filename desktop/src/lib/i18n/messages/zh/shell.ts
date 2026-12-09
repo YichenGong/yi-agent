@@ -201,7 +201,7 @@ export const zhShell = {
   "sidebar.driverThreads": "看板会话",
   "sidebar.driverThreadsLabel": "看板会话 ({count})",
   "sidebar.leadAvatar": "更换组长头像",
-  "sidebar.newThreadButton": "+ New thread", // [both-en]
+  "sidebar.newThreadButton": "+ 新建会话",
   "sidebar.missing": "(missing)", // [both-en]
   "sidebar.unreadAria": "Unread", // [both-en]
   "sidebar.unreadTitle": "Unread result", // [both-en]

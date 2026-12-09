@@ -2904,15 +2904,15 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
     const first = aside.firstElementChild as HTMLElement;
     expect(first.textContent).toContain("环境切换器占位");
     expect(aside.textContent!.indexOf("环境切换器占位")).toBeLessThan(
-      aside.textContent!.indexOf("+ New thread"),
+      aside.textContent!.indexOf("+ 新建会话"),
     );
   });
 
   it("renders no switcher container at all when the prop is absent", () => {
     const { container } = renderSidebar();
     const aside = container.querySelector("aside")!;
-    // 顶层第一个子节点仍是「+ New thread」的包裹层：远端开关关着时侧栏结构不变。
-    expect((aside.firstElementChild as HTMLElement).textContent).toContain("+ New thread");
+    // 顶层第一个子节点仍是「+ 新建会话」的包裹层：远端开关关着时侧栏结构不变。
+    expect((aside.firstElementChild as HTMLElement).textContent).toContain("+ 新建会话");
   });
 });
 
