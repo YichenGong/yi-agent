@@ -2434,6 +2434,12 @@ describe("ChatView centered content column", () => {
     // 桌面宽屏下对称预留滚动条槽位，避免经典占宽滚动条把正文列中心线左移半个滚动条宽，
     // 导致下方无滚动条的输入卡片相对正文右移。窄屏 (< md) 不启用，避免双侧槽位挤压。
     expect(scroller!.className).toContain("md:[scrollbar-gutter:stable_both-edges]");
+    // 外层滚动容器保持普通块级容器（不加 flex / flex-col）：macOS WKWebView 对
+    // `display: flex; flex-direction: column` + `scrollbar-gutter: stable both-edges`
+    // 存在布局 bug，会把居中正文列再往左推 17px；竖向 flex 布局已由内层 content 承担。
+    const scrollerClasses = scroller!.className.split(/\s+/);
+    expect(scrollerClasses).not.toContain("flex");
+    expect(scrollerClasses).not.toContain("flex-col");
 
     // Spacers and message rows live inside the centered column.
     expect(content!.querySelector('[data-spacer="top"]')).not.toBeNull();
