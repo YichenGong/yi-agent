@@ -3327,6 +3327,14 @@ mod tests {
     async fn inference_call_and_tool_timings_are_measured_independently() {
         use std::time::Duration;
 
+        /// One completion event, flattened for assertions:
+        /// `(call_seq, input_tokens, output_tokens, ttft_ms, total_ms, aborted)`.
+        ///
+        /// Aliased rather than spelled out at the binding: the raw tuple trips
+        /// `clippy::type_complexity`, and the assertions below read clearer with
+        /// a name than with six `Option<u64>`s in a row.
+        type Completion = (u32, Option<u64>, Option<u64>, Option<u64>, u64, bool);
+
         /// Scripted provider that sleeps briefly before handing back each
         /// stream, so TTFT is a real non-zero measurement without slowing the
         /// test down.
@@ -3447,7 +3455,7 @@ mod tests {
             "the heuristic prefill estimate must be forwarded: {started:?}"
         );
 
-        let completed: Vec<(u32, Option<u64>, Option<u64>, Option<u64>, u64, bool)> = events
+        let completed: Vec<Completion> = events
             .iter()
             .filter_map(|e| match e {
                 AgentEvent::InferenceCallCompleted {
