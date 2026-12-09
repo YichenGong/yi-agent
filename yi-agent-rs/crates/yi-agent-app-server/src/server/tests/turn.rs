@@ -2293,7 +2293,6 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
     // 在并行负载下会把一个只是「排在很多回放帧之后」的响应判成没响应。
     let mut saw_half = false;
     let mut interrupted = false;
-    let mut resumed = false;
     let deadline = tokio::time::Instant::now() + EVENT_WAIT;
     loop {
         let v = h.read_value().await;
@@ -2308,7 +2307,6 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
             interrupted = true;
         }
         if v.get("id") == Some(&serde_json::json!(5)) {
-            resumed = true;
             break;
         }
         assert!(
@@ -2324,7 +2322,6 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
         interrupted,
         "a crashed partial turn must be flagged interrupted"
     );
-    assert!(resumed, "resume must respond");
 
     // 第二个 turn：正常走完。它的 turn-start checkpoint 会覆盖盘上的 partial
     // 文件——若 resume 没有先升格，这一步就是崩溃轮数据的丢失点。
