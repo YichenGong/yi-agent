@@ -92,7 +92,9 @@ function RateReadout({
 }) {
   const { t } = useI18n();
   // 速率不会是负数；万一出现，显示与 aria 必须同源，都按 0 处理。
-  const value = rate == null ? null : Math.max(0, rate);
+  // 非有限值（NaN / Infinity）与 `null` 走同一条 `--` 路径：否则 aria 显示 `--`
+  // 而 `RollingNumber` 会收到 `NaN`，两者自相矛盾。
+  const value = rate == null || !Number.isFinite(rate) ? null : Math.max(0, rate);
   const fractionDigits = value != null && value < 10 ? 1 : 0;
   const scaled = value == null ? null : Math.round(value * 10 ** fractionDigits);
 
@@ -140,7 +142,7 @@ function MetaRow({ snapshot }: { snapshot: ThreadTelemetrySnapshot }) {
             ? String(snapshot.lastOutputTokens)
             : t("inference.empty")}
         </span>
-        {snapshot.lastOutputTokens != null && snapshot.lastEstimated && (
+        {snapshot.lastEstimated && (
           <span
             data-testid="inference-estimated"
             title={t("inference.estimatedHint")}

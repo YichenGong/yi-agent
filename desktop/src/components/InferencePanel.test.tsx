@@ -96,10 +96,13 @@ describe("InferencePanel", () => {
     expect(panel.querySelectorAll("[data-channel]").length).toBe(3);
   });
 
-  it("marks lastEstimated with a ~est label", () => {
-    renderPanel({ ...activeSnapshot, lastEstimated: true });
+  it("marks an unreported token count with ~est and shows -- instead of a fake number", () => {
+    // The store sets `lastEstimated = (outputTokens == null)`, so this is the only
+    // combination it can actually produce: an estimated count has no precise value.
+    renderPanel({ ...activeSnapshot, lastOutputTokens: null, lastEstimated: true });
     const est = screen.getByTestId("inference-estimated");
     expect(est.textContent).toContain("~est");
+    expect(screen.getByTestId("inference-output-tokens").textContent).toBe("--");
   });
 
   it("toggles demo via onToggleDemoMode and renders the peaked demo layout at demoMode", () => {
@@ -158,6 +161,14 @@ describe("InferencePanel", () => {
     const readout = screen.getByTestId("inference-tokps");
     expect(readout.textContent).toContain("--");
     expect(readout.getAttribute("aria-label")).toContain("--");
+    expect(readout.querySelector(".rolling-number")).toBeNull();
+  });
+
+  it("renders -- when the primary rate is non-finite instead of passing NaN into RollingNumber", () => {
+    renderPanel({ ...activeSnapshot, liveTokPerSec: Number.NaN });
+    const readout = screen.getByTestId("inference-tokps");
+    expect(readout.textContent).toContain("--");
+    expect(readout.getAttribute("aria-label")).toBe("-- tok/s");
     expect(readout.querySelector(".rolling-number")).toBeNull();
   });
 
