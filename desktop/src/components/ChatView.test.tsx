@@ -2431,6 +2431,9 @@ describe("ChatView centered content column", () => {
     expect(content!.className).toContain("w-full");
     expect(content!.className).toContain("max-w-3xl");
     expect(content!.className).toContain("flex-col");
+    // 桌面宽屏下对称预留滚动条槽位，避免经典占宽滚动条把正文列中心线左移半个滚动条宽，
+    // 导致下方无滚动条的输入卡片相对正文右移。窄屏 (< md) 不启用，避免双侧槽位挤压。
+    expect(scroller!.className).toContain("md:[scrollbar-gutter:stable_both-edges]");
 
     // Spacers and message rows live inside the centered column.
     expect(content!.querySelector('[data-spacer="top"]')).not.toBeNull();

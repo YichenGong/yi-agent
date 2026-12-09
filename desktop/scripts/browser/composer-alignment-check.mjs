@@ -11,6 +11,14 @@
 // Assertions are exact equalities on the rounded rect edges, not tolerances: the
 // defect is exactly 16px, and a tolerance would swallow it.
 //
+// Second bug this guards against: a classic (layout-taking) vertical scrollbar on the
+// scroller narrows its content box by the scrollbar width, which shifts the centered
+// `max-w-3xl` column left by half that width while the scrollbar-free composer card
+// below stays put -- 7.5px off with a 15px scrollbar. The `wide` case renders too little
+// content to overflow, so it can never see this; `wide-overflow` forces overflow and
+// asserts the edges still match, plus that the scroller really did overflow (otherwise
+// the case would pass without ever engaging the scrollbar).
+//
 // Not part of `just ci` (it needs a local Chrome). Run:
 //   cd desktop && npm run test:browser:composer-alignment
 import assert from "node:assert/strict";
@@ -24,20 +32,33 @@ import { openCdp, startChrome, startVite } from "./shot.mjs";
 const children = [];
 const profile = await mkdtemp(join(tmpdir(), "composer-alignment-"));
 
-// Viewports from the spec: wide desktop (the 768px cap bites) and narrow (the cap
-// never bites, so the gutter alone decides the width).
+// Viewports from the spec: wide desktop without and with a vertical scrollbar (the
+// 768px cap bites in both), and narrow (the cap never bites, so the gutter alone
+// decides the width).
 // `centered: true` means the 768px cap is narrower than the available column, so the
 // content sits centered with slack on both sides. `centered: false` means the cap does
 // not bite and the 16px gutter alone decides the width, which lets us pin the gutter to
 // the exact layer that owns it.
+// `overflow: true` injects a tall spacer into the transcript column so the scroller
+// actually grows a vertical scrollbar; without it the fixture never overflows and the
+// scrollbar-induced offset is invisible.
 const VIEWPORTS = [
-  { name: "wide", width: 1280, height: 800, contentWidth: 768, centered: true },
-  { name: "narrow", width: 420, height: 800, contentWidth: 420 - 32, centered: false },
+  { name: "wide", width: 1280, height: 800, contentWidth: 768, centered: true, overflow: false },
+  {
+    name: "wide-overflow",
+    width: 1280,
+    height: 800,
+    contentWidth: 768,
+    centered: true,
+    overflow: true,
+  },
+  { name: "narrow", width: 420, height: 800, contentWidth: 420 - 32, centered: false, overflow: false },
 ];
 
-// Reads both horizontal edges of the three elements this check cares about in one
-// round trip. `Math.round` because fractional layout positions are not what the
-// assertions are about.
+// Reads both horizontal edges of the three elements this check cares about, plus
+// whether the scroller is actually overflowing vertically, in one round trip.
+// `Math.round` because fractional layout positions are not what the assertions are
+// about; `overflows` is a raw comparison and must not be rounded.
 const MEASURE = `(() => {
   const rect = (selector) => {
     const element = document.querySelector(selector);
@@ -45,11 +66,29 @@ const MEASURE = `(() => {
     const { left, right } = element.getBoundingClientRect();
     return { left: Math.round(left), right: Math.round(right) };
   };
+  const scroller = document.querySelector("[data-transcript-scroller]");
   return {
     scroller: rect("[data-transcript-scroller]"),
     content: rect("[data-transcript-content]"),
     card: rect("[data-testid='composer-card']"),
+    overflows: scroller !== null && scroller.scrollHeight > scroller.clientHeight,
   };
+})()`;
+
+// Adds or removes the overflow probe. Always removing first keeps cases independent
+// of loop order: the `wide` case runs after nothing, but a reordered or re-run case
+// must not inherit the previous case's spacer.
+const setOverflow = (overflow) => `(() => {
+  const content = document.querySelector("[data-transcript-content]");
+  if (!content) return;
+  content.querySelector("[data-overflow-probe]")?.remove();
+  if (${JSON.stringify(overflow)}) {
+    const probe = document.createElement("div");
+    probe.setAttribute("data-overflow-probe", "");
+    probe.style.height = "2000px";
+    probe.style.flexShrink = "0";
+    content.appendChild(probe);
+  }
 })()`;
 
 let cdp;
@@ -79,6 +118,9 @@ try {
       deviceScaleFactor: 1,
       mobile: false,
     });
+    // Probe first, then settle: the spacer changes the scroll height, so the layout
+    // must be allowed to re-run after it is attached.
+    await cdp.evaluate(setOverflow(viewport.overflow));
     // Layout settles on the next frame after the metrics override; one short tick
     // is enough and keeps the run fast.
     await delay(150);
@@ -88,6 +130,17 @@ try {
     assert.ok(content !== null, `${viewport.name}: [data-transcript-content] must exist`);
     assert.ok(card !== null, `${viewport.name}: [data-testid="composer-card"] must exist`);
     assert.ok(scroller !== null, `${viewport.name}: [data-transcript-scroller] must exist`);
+
+    // Non-vacuity gate: the overflow case must really have a scrollbar, otherwise the
+    // edge assertions below would pass without ever exercising the bug.
+    if (viewport.overflow) {
+      assert.equal(
+        measured.overflows,
+        true,
+        `${viewport.name}: scroller must actually overflow vertically`,
+      );
+      console.log(`PASS ${viewport.name} overflows: scrollHeight > clientHeight`);
+    }
 
     // The regression itself: both edges must match exactly.
     assert.equal(
