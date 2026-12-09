@@ -1,0 +1,323 @@
+import { describe, expect, it } from "vitest";
+import { InferenceTelemetryStore } from "./inferenceTelemetry";
+
+function makeStore(clock: { now: number }) {
+  const store = new InferenceTelemetryStore({
+    now: () => clock.now,
+    scheduleFrame: (cb) => cb(),
+    // no-op; notification count observed via subscribe below
+  });
+  return { store, clock };
+}
+
+describe("InferenceTelemetryStore", () => {
+  it("estimates live tok/s over a 500ms sliding window and moves prefill -> decode", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "gpt-test" });
+    expect(store.snapshot("t1").phase).toBe("prefill");
+    expect(store.snapshot("t1").liveTokPerSec).toBeNull();
+    expect(store.snapshot("t1").model).toBe("gpt-test");
+
+    // 100 ASCII chars => 25 heuristic tokens. 25 / 0.5s = 50 tok/s.
+    store.onDelta("t1", "decode", "x".repeat(100));
+    const snap = store.snapshot("t1");
+    expect(snap.phase).toBe("decode");
+    expect(snap.liveTokPerSec).toBeCloseTo(50, 6);
+
+    // Nothing arrived for >500ms => window empty => null.
+    clock.now = 600;
+    expect(store.snapshot("t1").liveTokPerSec).toBeNull();
+  });
+
+  it("locks exact turnAvg and peak from onCallCompleted, unaffected by tool time", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    clock.now = 10;
+    store.onDelta("t1", "text", "y".repeat(40));
+    clock.now = 1100;
+    store.onCallCompleted("t1", {
+      outputTokens: 200,
+      decodeMs: 1000,
+      ttftMs: 250,
+      totalMs: 1500,
+      aborted: false,
+    });
+
+    let snap = store.snapshot("t1");
+    expect(snap.turnAvgTokPerSec).toBeCloseTo(200, 6);
+    expect(snap.peakTokPerSec).toBeCloseTo(200, 6);
+    expect(snap.lastTtftMs).toBe(250);
+    expect(snap.lastOutputTokens).toBe(200);
+    expect(snap.prefillMs).toBe(250);
+    expect(snap.decodeMs).toBe(1000);
+    expect(snap.calls).toHaveLength(1);
+    expect(snap.calls[0].tokPerSec).toBeCloseTo(200, 6);
+
+    // The settlement sample must carry the exact rate, not an un-pruned live one.
+    const settled = snap.samples[snap.samples.length - 1];
+    expect(settled.settled).toBe(true);
+    expect(settled.tokPerSec).toBe(200);
+
+    store.onToolTiming("t1", { durationMs: 5000 });
+    snap = store.snapshot("t1");
+    expect(snap.phase).toBe("tool");
+    expect(snap.toolMs).toBe(5000);
+    expect(snap.turnAvgTokPerSec).toBeCloseTo(200, 6);
+    expect(snap.peakTokPerSec).toBeCloseTo(200, 6);
+  });
+
+  it("marks outputTokens === null as estimated with a null rate", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onCallCompleted("t1", {
+      outputTokens: null,
+      decodeMs: 800,
+      ttftMs: 100,
+      totalMs: 900,
+      aborted: false,
+    });
+
+    const snap = store.snapshot("t1");
+    expect(snap.lastEstimated).toBe(true);
+    expect(snap.calls[0].estimated).toBe(true);
+    expect(snap.calls[0].tokPerSec).toBeNull();
+    expect(snap.peakTokPerSec).toBeNull();
+  });
+
+  it("never divides by zero: decodeMs 0 or outputTokens 0 yields null, not Infinity/NaN", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onCallCompleted("t1", {
+      outputTokens: 100,
+      decodeMs: 0,
+      ttftMs: 10,
+      totalMs: 10,
+      aborted: false,
+    });
+    store.onCallStarted("t1", { model: "m" });
+    store.onCallCompleted("t1", {
+      outputTokens: 0,
+      decodeMs: 500,
+      ttftMs: 10,
+      totalMs: 510,
+      aborted: false,
+    });
+
+    const snap = store.snapshot("t1");
+    for (const call of snap.calls) {
+      expect(call.tokPerSec).toBeNull();
+      expect(Number.isNaN(call.tokPerSec as unknown as number)).toBe(false);
+      expect(call.tokPerSec).not.toBe(Infinity);
+    }
+    for (const sample of snap.samples) {
+      expect(Number.isFinite(sample.tokPerSec)).toBe(true);
+    }
+    expect(snap.peakTokPerSec).toBeNull();
+    expect(snap.turnAvgTokPerSec).toBeNull();
+  });
+
+  it("excludes aborted calls from turnAvg and prefill/decode sums but keeps them in calls", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onCallCompleted("t1", {
+      outputTokens: 200,
+      decodeMs: 1000,
+      ttftMs: 300,
+      totalMs: 1300,
+      aborted: false,
+    });
+    store.onCallStarted("t1", { model: "m" });
+    store.onCallCompleted("t1", {
+      outputTokens: 500,
+      decodeMs: 2000,
+      ttftMs: 700,
+      totalMs: 2700,
+      aborted: true,
+    });
+
+    const snap = store.snapshot("t1");
+    expect(snap.turnAvgTokPerSec).toBeCloseTo(200, 6);
+    expect(snap.prefillMs).toBe(300);
+    expect(snap.decodeMs).toBe(1000);
+    expect(snap.calls).toHaveLength(2);
+    expect(snap.calls[1].aborted).toBe(true);
+    expect(snap.calls[1].tokPerSec).toBeNull();
+  });
+
+  it("enforces bounded buffers: 120 waterfall lines, 16 KiB, 60 samples, 50 calls", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    // 120-line cap (50-char ASCII lines => well under 16 KiB).
+    store.onTurnStarted("lines");
+    for (let i = 0; i < 200; i += 1) {
+      store.onDelta("lines", "decode", "z".repeat(50) + "\\n");
+    }
+    let snap = store.snapshot("lines");
+    expect(snap.waterfall.length).toBeLessThanOrEqual(120);
+    expect(snap.waterfall.length).toBe(120);
+
+    // 16 KiB byte cap with 1000-char lines.
+    store.onTurnStarted("bytes");
+    for (let i = 0; i < 200; i += 1) {
+      store.onDelta("bytes", "decode", "z".repeat(1000) + "\\n");
+    }
+    snap = store.snapshot("bytes");
+    const bytes = snap.waterfall.reduce(
+      (sum, line) => sum + new TextEncoder().encode(line.text).length,
+      0,
+    );
+    expect(snap.waterfall.length).toBeLessThanOrEqual(120);
+    expect(bytes).toBeLessThanOrEqual(16 * 1024);
+
+    // 60-sample cap: advance the clock 500ms per delta.
+    store.onTurnStarted("samples");
+    store.onCallStarted("samples", { model: "m" });
+    for (let i = 0; i < 100; i += 1) {
+      clock.now += 500;
+      store.onDelta("samples", "text", "hello");
+    }
+    snap = store.snapshot("samples");
+    expect(snap.samples.length).toBeLessThanOrEqual(60);
+    expect(snap.samples.length).toBe(60);
+    for (const s of snap.samples) expect(Number.isFinite(s.tokPerSec)).toBe(true);
+
+    // 50-call cap.
+    store.onTurnStarted("calls");
+    for (let i = 0; i < 60; i += 1) {
+      store.onCallStarted("calls", { model: "m" });
+      store.onCallCompleted("calls", {
+        outputTokens: 10,
+        decodeMs: 1000,
+        ttftMs: 10,
+        totalMs: 1010,
+        aborted: false,
+      });
+    }
+    snap = store.snapshot("calls");
+    expect(snap.calls.length).toBeLessThanOrEqual(50);
+    expect(snap.calls.length).toBe(50);
+    expect(snap.calls[snap.calls.length - 1].callSeq).toBe(60);
+  });
+
+  it("clearAll drops every thread and notifies subscribers; unsubscribe stops delivery", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("a");
+    store.onDelta("a", "text", "hello");
+    store.onTurnStarted("b");
+    store.onDelta("b", "text", "world");
+
+    let count = 0;
+    const unsubscribe = store.subscribe(() => {
+      count += 1;
+    });
+
+    store.clearAll();
+    expect(count).toBe(1);
+
+    const snap = store.snapshot("a");
+    expect(snap.phase).toBe("idle");
+    expect(snap.waterfall).toHaveLength(0);
+    expect(snap.samples).toHaveLength(0);
+    expect(snap.model).toBeNull();
+
+    const missing = store.snapshot("never-existed");
+    expect(missing.phase).toBe("idle");
+    expect(missing.waterfall).toHaveLength(0);
+    expect(missing.calls).toHaveLength(0);
+    expect(missing.prefillMs).toBe(0);
+    expect(missing.decodeMs).toBe(0);
+    expect(missing.toolMs).toBe(0);
+    expect(missing.liveTokPerSec).toBeNull();
+    expect(missing.turnAvgTokPerSec).toBeNull();
+    expect(missing.peakTokPerSec).toBeNull();
+
+    unsubscribe();
+    store.clearAll();
+    expect(count).toBe(1);
+  });
+
+  it("joins mid-line decode chunks into one waterfall line", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "decode", "const ");
+    store.onDelta("t1", "decode", "x = 1;");
+
+    const lines = store.snapshot("t1").waterfall;
+    expect(lines).toHaveLength(1);
+    expect(lines[0].channel).toBe("decode");
+    expect(lines[0].text).toBe("const x = 1;");
+  });
+
+  it("closes a waterfall line when a chunk ends with a newline", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "decode", "foo\\n");
+    store.onDelta("t1", "decode", "bar");
+
+    const texts = store.snapshot("t1").waterfall.map((line) => line.text);
+    expect(texts).toEqual(["foo", "bar"]);
+  });
+
+  it("keeps interleaved decode and text channels on their own lines", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "decode", "const ");
+    store.onDelta("t1", "text", "hello ");
+    store.onDelta("t1", "decode", "x = 1;");
+    store.onDelta("t1", "text", "world");
+
+    const lines = store.snapshot("t1").waterfall;
+    expect(lines.map((line) => [line.channel, line.text])).toEqual([
+      ["decode", "const x = 1;"],
+      ["text", "hello world"],
+    ]);
+  });
+
+  it("decodes escape sequences on the decode channel but forwards reasoning verbatim", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "decode", "a\\nb");
+    store.onDelta("t1", "reasoning", "raw\\n");
+
+    const snap = store.snapshot("t1");
+    const texts = snap.waterfall.map((line) => line.text);
+    expect(texts).toContain("a");
+    expect(texts).toContain("b");
+    expect(snap.waterfall.some((line) => line.channel === "reasoning" && line.text === "raw\\n")).toBe(
+      true,
+    );
+    expect(snap.waterfall.some((line) => line.channel === "decode" && line.text.includes("\\n"))).toBe(
+      false,
+    );
+  });
+});

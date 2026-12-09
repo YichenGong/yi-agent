@@ -1,0 +1,218 @@
+/** @vitest-environment jsdom */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { I18nProvider } from "../lib/i18n";
+import { STRIP_BASE, stripY } from "../lib/rollingDigits";
+import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
+import { InferencePanel } from "./InferencePanel";
+
+afterEach(cleanup);
+
+const emptySnapshot: ThreadTelemetrySnapshot = {
+  phase: "idle",
+  model: null,
+  liveTokPerSec: null,
+  turnAvgTokPerSec: null,
+  peakTokPerSec: null,
+  lastTtftMs: null,
+  lastOutputTokens: null,
+  lastEstimated: false,
+  prefillMs: 0,
+  decodeMs: 0,
+  toolMs: 0,
+  samples: [],
+  calls: [],
+  waterfall: [],
+};
+
+const activeSnapshot: ThreadTelemetrySnapshot = {
+  phase: "decode",
+  model: "gpt-4o-mini",
+  liveTokPerSec: 42,
+  turnAvgTokPerSec: 38,
+  peakTokPerSec: 55,
+  lastTtftMs: 320,
+  lastOutputTokens: 512,
+  lastEstimated: false,
+  prefillMs: 320,
+  decodeMs: 4100,
+  toolMs: 900,
+  samples: [
+    { ts: 0, tokPerSec: 12 },
+    { ts: 500, tokPerSec: 30 },
+    { ts: 1000, tokPerSec: 42, settled: true },
+  ],
+  calls: [],
+  waterfall: [
+    { id: 1, channel: "decode", text: "fn main() {" },
+    { id: 2, channel: "reasoning", text: "thinking about it" },
+    { id: 3, channel: "text", text: "final answer" },
+  ],
+};
+
+function renderPanel(
+  snapshot: ThreadTelemetrySnapshot,
+  demoMode = false,
+  onToggleDemoMode: () => void = () => {},
+) {
+  return render(
+    <I18nProvider language="en">
+      <InferencePanel
+        snapshot={snapshot}
+        demoMode={demoMode}
+        onToggleDemoMode={onToggleDemoMode}
+      />
+    </I18nProvider>,
+  );
+}
+
+describe("InferencePanel", () => {
+  it("renders an empty state with -- and a waiting hint without crashing", () => {
+    renderPanel(emptySnapshot);
+    const panel = screen.getByTestId("inference-panel");
+    expect(panel.textContent).toContain("--");
+    expect(panel.textContent).toContain("Waiting for inference events");
+    expect(screen.getByTestId("inference-empty-hint")).toBeTruthy();
+  });
+
+  it("shows model, phase badge, tok/s reading, TTFT, three ms segments, and all waterfall channels", () => {
+    renderPanel(activeSnapshot);
+    const panel = screen.getByTestId("inference-panel");
+    expect(panel.textContent).toContain("gpt-4o-mini");
+    expect(screen.getByTestId("inference-phase").textContent).toContain("Decoding");
+    // RollingNumber is purely visual (aria-hidden strip); the container carries the
+    // real value in aria-label.
+    expect(screen.getByTestId("inference-tokps").getAttribute("aria-label")).toContain("42");
+    expect(panel.textContent).toContain("TTFT");
+    expect(panel.textContent).toContain("320");
+    // Three proportion segments with their ms labels.
+    expect(screen.getByTestId("seg-prefill").textContent).toContain("320");
+    expect(screen.getByTestId("seg-decode").textContent).toContain("4100");
+    expect(screen.getByTestId("seg-tool").textContent).toContain("900");
+    // Waterfall content for all three channels.
+    expect(panel.textContent).toContain("fn main() {");
+    expect(panel.textContent).toContain("thinking about it");
+    expect(panel.textContent).toContain("final answer");
+    expect(panel.querySelectorAll("[data-channel]").length).toBe(3);
+  });
+
+  it("marks an unreported token count with ~est and shows -- instead of a fake number", () => {
+    // The store sets `lastEstimated = (outputTokens == null)`, so this is the only
+    // combination it can actually produce: an estimated count has no precise value.
+    renderPanel({ ...activeSnapshot, lastOutputTokens: null, lastEstimated: true });
+    const est = screen.getByTestId("inference-estimated");
+    expect(est.textContent).toContain("~est");
+    expect(screen.getByTestId("inference-output-tokens").textContent).toBe("--");
+  });
+
+  it("toggles demo via onToggleDemoMode and renders the peaked demo layout at demoMode", () => {
+    const onToggle = vi.fn();
+    const { rerender } = renderPanel(activeSnapshot, false, onToggle);
+    const button = screen.getByRole("button", { name: /demo mode/i });
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(button);
+    expect(onToggle).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <I18nProvider language="en">
+        <InferencePanel
+          snapshot={activeSnapshot}
+          demoMode
+          onToggleDemoMode={onToggle}
+        />
+      </I18nProvider>,
+    );
+    const demoButton = screen.getByRole("button", { name: /exit demo/i });
+    expect(demoButton.getAttribute("aria-pressed")).toBe("true");
+    // Demo shows a Peak tok/s primary readout and a taller chart.
+    expect(screen.getByTestId("inference-peak").getAttribute("aria-label")).toContain("55");
+    const chart = screen.getByTestId("inference-wave");
+    expect(chart.getAttribute("height")).toBe("120");
+    expect(chart.getAttribute("width")).toBeTruthy();
+  });
+
+  // ── fix round 1 ────────────────────────────────────────────────────────────
+
+  /** The visible digits of a `RollingNumber` are its strip transforms. */
+  function stripPositions(scope: HTMLElement): string[] {
+    return Array.from(scope.querySelectorAll<HTMLElement>(".rolling-strip")).map(
+      (el) => el.style.transform,
+    );
+  }
+
+  it("scales a sub-10 rate for RollingNumber instead of showing a tenth of it", () => {
+    renderPanel({ ...activeSnapshot, liveTokPerSec: 5.3 });
+    const readout = screen.getByTestId("inference-tokps");
+    // 5.3 tok/s must be 53 with one fraction digit → digits 5, 3.
+    // The bug passed 5 and rendered 0.5 → digits 0, 5.
+    expect(stripPositions(readout)).toEqual([stripY(STRIP_BASE + 5), stripY(STRIP_BASE + 3)]);
+    expect(readout.textContent).toContain(".");
+    expect(readout.getAttribute("aria-label")).toBe("5.3 tok/s");
+  });
+
+  it("does not render the ~est marker when lastEstimated is false", () => {
+    renderPanel(activeSnapshot);
+    expect(screen.queryByTestId("inference-estimated")).toBeNull();
+    expect(screen.getByTestId("inference-output-tokens").textContent).toBe("512");
+  });
+
+  it("renders -- rather than 0 when the primary rate is null in normal mode", () => {
+    renderPanel({ ...emptySnapshot, model: "gpt-4o-mini", phase: "prefill" });
+    const readout = screen.getByTestId("inference-tokps");
+    expect(readout.textContent).toContain("--");
+    expect(readout.getAttribute("aria-label")).toContain("--");
+    expect(readout.querySelector(".rolling-number")).toBeNull();
+  });
+
+  it("renders -- when the primary rate is non-finite instead of passing NaN into RollingNumber", () => {
+    renderPanel({ ...activeSnapshot, liveTokPerSec: Number.NaN });
+    const readout = screen.getByTestId("inference-tokps");
+    expect(readout.textContent).toContain("--");
+    expect(readout.getAttribute("aria-label")).toBe("-- tok/s");
+    expect(readout.querySelector(".rolling-number")).toBeNull();
+  });
+
+  it("keeps the live rate as the demo readout before the first peak settlement", () => {
+    renderPanel(
+      { ...activeSnapshot, peakTokPerSec: null, liveTokPerSec: 42 },
+      true,
+    );
+    const peak = screen.getByTestId("inference-peak");
+    expect(peak.getAttribute("aria-label")).toBe("42 tok/s");
+    expect(stripPositions(peak)).toEqual([stripY(STRIP_BASE + 4), stripY(STRIP_BASE + 2)]);
+  });
+
+  it("shows the output-token and pure-inference readouts in normal mode", () => {
+    renderPanel(activeSnapshot);
+    const tokens = screen.getByTestId("inference-output-tokens");
+    expect(tokens.textContent).toBe("512");
+    expect(screen.getByTestId("inference-decode-ms").textContent).toBe("4.1s");
+    expect(screen.getByTestId("inference-meta").textContent).toContain("Output tokens");
+    expect(screen.getByTestId("inference-meta").textContent).toContain("Pure inference");
+  });
+
+  it("translates the wave aria label instead of leaking the i18n key", () => {
+    renderPanel(activeSnapshot);
+    expect(screen.getByTestId("inference-wave").getAttribute("aria-label")).toBe(
+      "Throughput waveform",
+    );
+  });
+
+  it("renders equal, finite proportion segments when every total is zero", () => {
+    renderPanel({
+      ...activeSnapshot,
+      prefillMs: 0,
+      decodeMs: 0,
+      toolMs: 0,
+    });
+    const widths = Array.from(
+      screen.getByTestId("inference-panel").querySelectorAll<HTMLElement>("[style]"),
+    )
+      .map((el) => el.getAttribute("style") ?? "")
+      .filter((style) => style.includes("width"));
+    expect(widths.length).toBe(3);
+    expect(widths.every((style) => !style.includes("NaN"))).toBe(true);
+    expect(widths.every((style) => style.includes("33.333%"))).toBe(true);
+    expect(screen.getByTestId("inference-panel").innerHTML).not.toContain("NaN");
+  });
+});
