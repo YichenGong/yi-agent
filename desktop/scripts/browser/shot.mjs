@@ -19,6 +19,7 @@ const repoRoot = resolve(root, "..");
 // verbatim, so the caller writes `probe.select('B')` / `displayProbe.focus(3)`.
 const PAGES = {
   "session-view": "/scripts/browser/session-view.html",
+  "composer-alignment": "/scripts/browser/composer-alignment.html",
   "transcript-window": "/scripts/browser/transcript-window.html",
   "stream-live": "/scripts/browser/stream-live.html",
   "subagent-trace": "/scripts/browser/subagent-trace.html",

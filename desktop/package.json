@@ -18,6 +18,7 @@
     "ios:build": "bash scripts/sync-ios-version.sh && tauri ios build",
     "tauri": "tauri",
     "test:browser:session-completeness": "node scripts/browser/session-completeness-check.mjs",
+    "test:browser:composer-alignment": "node scripts/browser/composer-alignment-check.mjs",
     "shot": "node scripts/browser/shot.mjs",
     "shot:check": "node scripts/browser/shot-check.mjs"
   },
