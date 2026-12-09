@@ -5,6 +5,15 @@
 #   desktop/src-tauri/gen/apple/project.yml        （iOS 工程的生成源）
 #   desktop/src-tauri/gen/apple/desktop_iOS/Info.plist （实际打包用）
 #   desktop/src-tauri/tauri.conf.json              （Tauri 配置）
+#
+# 第四个投影点是远端默认二进制版本：
+#   desktop/src-tauri/src/remote/profile.rs        （DEFAULT_BINARY_VERSION）
+# 它是「用户没填 binary_version 时，远端装哪个 CLI」。落后一个版本不是「旧一点」
+# 那么无害：0.1.19 停在这里时，0.1.20 才发布的 `fs/listDir` 在远端直接
+# method not found，UI 上只表现为「浏览目录失败」。它原本只由一个 Tauri 单元
+# 测试守着，而那个测试不在 Rust workspace 里、`just ci` 跑不到——0.1.21 bump
+# 时正是这样漏掉的（`just ci` 全绿，CI 的 ci-push 在最后一步 desktop-rust-check
+# 才红）。并进本脚本之后，`ios-version-check`（已进 `just ci`）就能拦住它。
 # 三者都停在 Tauri 模板默认的 0.1.0，而 workspace 早已 0.1.13，于是装到手机上
 # 的包自报一个与主线无关的版本。macOS 的 .app 有 package-npm-app.sh 注入版本，
 # iOS 这条链从来没有对应步骤。
@@ -30,6 +39,7 @@ CARGO_TOML="$ROOT/yi-agent-rs/Cargo.toml"
 TAURI_CONF="$DESKTOP/src-tauri/tauri.conf.json"
 PROJECT_YML="$DESKTOP/src-tauri/gen/apple/project.yml"
 INFO_PLIST="$DESKTOP/src-tauri/gen/apple/desktop_iOS/Info.plist"
+REMOTE_PROFILE="$DESKTOP/src-tauri/src/remote/profile.rs"
 
 CHECK=0
 case "${1:-}" in
@@ -53,7 +63,7 @@ VERSION="$(grep '^version' "$CARGO_TOML" 2>/dev/null | head -1 | awk -F'"' '{pri
 printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
   || die "版本 '$VERSION' 不是 X.Y.Z 三段整数，iOS 的 CFBundleShortVersionString 不接受 prerelease"
 
-for f in "$TAURI_CONF" "$PROJECT_YML" "$INFO_PLIST"; do
+for f in "$TAURI_CONF" "$PROJECT_YML" "$INFO_PLIST" "$REMOTE_PROFILE"; do
   [ -f "$f" ] || die "缺文件: $f"
 done
 
@@ -79,6 +89,10 @@ plist_build_version() {
   /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST" 2>/dev/null || true
 }
 
+remote_binary_version() { # DEFAULT_BINARY_VERSION 的字符串字面量
+  sed -n 's/^pub const DEFAULT_BINARY_VERSION: &str = "\([^"]*\)";.*/\1/p' "$REMOTE_PROFILE" | head -1
+}
+
 # --- 3. --check：逐处比对 -------------------------------------------------
 if [ "$CHECK" = 1 ]; then
   drift=0
@@ -95,6 +109,7 @@ if [ "$CHECK" = 1 ]; then
   report "project.yml CFBundleVersion"                 "$(yml_build)"
   report "Info.plist CFBundleShortVersionString"       "$(plist_both)"
   report "Info.plist CFBundleVersion"                  "$(plist_build_version)"
+  report "remote/profile.rs DEFAULT_BINARY_VERSION"    "$(remote_binary_version)"
 
   if [ "$drift" != 0 ]; then
     echo "" >&2
@@ -153,6 +168,10 @@ fi
 # 产物仍是合法 plist 才算数（静止文件被写坏时，报错要在本地出而不是在 Xcode 里）。
 plutil -lint "$INFO_PLIST" >/dev/null || die "Info.plist 被写坏了（plutil -lint 失败）"
 
+# remote/profile.rs：只替换那一行的字面量。
+sed -i.bak -E "s|^(pub const DEFAULT_BINARY_VERSION: &str = \")[^\"]*(\";).*|\1$VERSION\2|" "$REMOTE_PROFILE"
+rm -f "$REMOTE_PROFILE.bak"
+
 # --- 5. 回读校验：写完必须真的是这个值，否则静默失败 ---------------------------------
 fail=0
 [ "$(conf_version)"        = "$VERSION" ] || { echo "ERROR: tauri.conf.json 未写成 $VERSION" >&2; fail=1; }
@@ -160,8 +179,9 @@ fail=0
 [ "$(yml_build)"           = "$VERSION" ] || { echo "ERROR: project.yml CFBundleVersion 未写成 $VERSION" >&2; fail=1; }
 [ "$(plist_both)"          = "$VERSION" ] || { echo "ERROR: Info.plist CFBundleShortVersionString 未写成 $VERSION" >&2; fail=1; }
 [ "$(plist_build_version)" = "$VERSION" ] || { echo "ERROR: Info.plist CFBundleVersion 未写成 $VERSION" >&2; fail=1; }
+[ "$(remote_binary_version)" = "$VERSION" ] || { echo "ERROR: remote/profile.rs DEFAULT_BINARY_VERSION 未写成 $VERSION" >&2; fail=1; }
 if [ "$fail" != 0 ]; then
   die "写入后回读不一致，拒绝以「成功」退出"
 fi
 
-echo "iOS 版本已同步到 ${VERSION}：tauri.conf.json / project.yml / Info.plist"
+echo "iOS 版本已同步到 ${VERSION}：tauri.conf.json / project.yml / Info.plist / remote/profile.rs"
