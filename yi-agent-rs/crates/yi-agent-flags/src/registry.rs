@@ -20,6 +20,9 @@ pub const LEAD_AGENT_FLAG: &str = "lead_agent";
 /// 远程 SSH 执行的总开关。dev-only：stable 构建下恒关（spec §5.3.1）。
 pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 
+/// 推理速度可视化遥测开关。dev-only：release 构建下恒关。
+pub const INFERENCE_TELEMETRY_FLAG: &str = "inference_telemetry";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -31,6 +34,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: REMOTE_SSH_FLAG,
         summary: "远程执行：经 ssh 在远端项目里跑常驻 app-server，手机可见",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: INFERENCE_TELEMETRY_FLAG,
+        summary: "推理速度可视化：服务端精确采集 TTFT/解码耗时并转发流式代码解码，在右侧栏提供实时 tok/s 遥测仪与演示模式",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -91,6 +101,18 @@ mod tests {
     /// `side_conversation` 已于 2026-12-02 从实验功能毕业为默认功能：
     /// 正式版与开发版同等默认常开，不再受 `flags.json` 与 `build_kind == "dev"`
     /// 门控。若有人重新登记，会在「实验功能」页里造出一个无效的死开关。
+    #[test]
+    fn the_inference_telemetry_flag_is_registered() {
+        let def = find(crate::registry::INFERENCE_TELEMETRY_FLAG)
+            .expect("inference_telemetry must be registered");
+        assert!(
+            !def.default,
+            "inference_telemetry must default to off: it is dev-only"
+        );
+        assert!(!def.summary.is_empty());
+        assert!(!def.owner.is_empty());
+    }
+
     #[test]
     fn side_conversation_is_not_a_flag() {
         assert!(

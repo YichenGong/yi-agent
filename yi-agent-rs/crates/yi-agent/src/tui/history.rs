@@ -1288,7 +1288,11 @@ impl HistoryState {
             | AgentEvent::ToolTimeout { .. }
             | AgentEvent::ToolRetry { .. }
             | AgentEvent::EstimatedPrefill(_)
-            | AgentEvent::DecodeDelta(_) => {
+            | AgentEvent::DecodeDelta(_)
+            // 推理遥测是右侧栏的实时仪表数据,不进对话历史。
+            | AgentEvent::InferenceCallStarted { .. }
+            | AgentEvent::InferenceCallCompleted { .. }
+            | AgentEvent::ToolCallTiming { .. } => {
                 // Not tracked in history
             }
             // 块级凭证事件：凭证已随 session 落盘，明文增量也已由

@@ -35,6 +35,67 @@ function RollingToken({
   );
 }
 
+/** 徽章里的速率文本：与 `InferencePanel` 的 `formatRate` 同一口径。 */
+function formatRate(value: number | null): string {
+  if (value == null || !Number.isFinite(value)) return "--";
+  return value < 10 ? value.toFixed(1) : String(Math.round(value));
+}
+
+/**
+ * 状态栏的极简推理速率徽章（实验特性 `inference_telemetry`）。
+ *
+ * `RollingNumber` 的契约是「先放大成整数，再用 `fractionDigits` 定位小数点」，
+ * 所以 `5.3 tok/s` 必须传 `value={53} fractionDigits={1}`；直接传 `5` 会渲染成
+ * `0.5`。这里复制 `InferencePanel` 的 `RateReadout` 缩放逻辑，两处读数因此始终
+ * 是同一个数（同一份快照、同一套换算）。
+ *
+ * 速率为 `null` 时渲染字面量 `--`，而不是让 `RollingNumber` 显示 `0`——后者会
+ * 与 `aria-label` 里的 `--` 自相矛盾。数字带整体 `aria-hidden`，读数只经
+ * `aria-label` 到达读屏器。
+ */
+function InferenceBadge({
+  tokPerSec,
+  active,
+  onClick,
+}: {
+  tokPerSec: number | null;
+  active: boolean;
+  onClick: () => void;
+}) {
+  const { t } = useI18n();
+  const value =
+    tokPerSec == null || !Number.isFinite(tokPerSec) ? null : Math.max(0, tokPerSec);
+  const fractionDigits = value != null && value < 10 ? 1 : 0;
+  const scaled = value == null ? null : Math.round(value * 10 ** fractionDigits);
+
+  return (
+    <button
+      type="button"
+      data-testid="inference-badge"
+      aria-label={`${formatRate(value)} ${t("inference.tokPerSec")}`}
+      onClick={onClick}
+      className="inline-flex cursor-pointer items-center gap-1 rounded px-1 font-mono hover:text-fg"
+    >
+      {/* 活跃脉冲点：一眼区分「正在解码」与「空闲时的结算均速」。 */}
+      {active && (
+        <span
+          data-inference-pulse=""
+          aria-hidden="true"
+          className="inline-block size-1.5 animate-pulse rounded-full bg-emerald-500"
+        />
+      )}
+      <span aria-hidden="true" className="inline-flex items-baseline gap-0.5">
+        {scaled == null ? (
+          <span className="text-fg-subtle">{t("inference.empty")}</span>
+        ) : (
+          <RollingNumber value={scaled} fractionDigits={fractionDigits} />
+        )}
+        <span className="text-fg-subtle">{t("inference.tokPerSec")}</span>
+      </span>
+    </button>
+  );
+}
+
 export function StatusBar({
   cwd,
   status,
@@ -47,6 +108,7 @@ export function StatusBar({
   actions,
   onRepair,
   remoteEnvironment = null,
+  inferenceBadge = null,
 }: {
   cwd: string | null;
   status: string;
@@ -105,6 +167,13 @@ export function StatusBar({
    * 或反过来。缺省 `null` 即不渲染——本地会话的渲染逐像素不变。
    */
   remoteEnvironment?: { label: string; host: string } | null;
+  /**
+   * 实时推理速率徽章（实验特性 `inference_telemetry`）。
+   *
+   * 只有宿主在开关打开且拿到快照时才传入；缺省 / `null` 一律不渲染，正式版与
+   * release 构建的状态栏因此逐像素不变。点击等于「打开详情栏并落到推理 Tab」。
+   */
+  inferenceBadge?: { tokPerSec: number | null; active: boolean; onClick: () => void } | null;
 }) {
   const { t } = useI18n();
   const connected = status === "connected";
@@ -168,6 +237,7 @@ export function StatusBar({
       )}
       {cwd && <span className="truncate font-mono">{cwd}</span>}
       <div className="ml-auto flex items-center gap-3">
+        {inferenceBadge && <InferenceBadge {...inferenceBadge} />}
         {shown && (
           <button
             type="button"

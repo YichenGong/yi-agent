@@ -4524,6 +4524,10 @@ fn route_event(
                 "auto-compact: session compressed"
             );
         }
+        // 推理遥测单独成仪表面板,不改状态栏的既有口径。
+        AgentEvent::InferenceCallStarted { .. }
+        | AgentEvent::InferenceCallCompleted { .. }
+        | AgentEvent::ToolCallTiming { .. } => {}
         _ => {}
     }
 }

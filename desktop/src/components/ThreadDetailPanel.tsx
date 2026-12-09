@@ -28,8 +28,36 @@ import {
 } from "../lib/panelWidth";
 import type { ComponentProps } from "react";
 import { useI18n } from "../lib/i18n";
+import { InferencePanel } from "./InferencePanel";
+import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
 
-type Tab = "subagents" | "diff" | "processes";
+export type Tab = "subagents" | "diff" | "processes" | "inference";
+
+/**
+ * 演示态的临时栏宽（px）。
+ *
+ * 只放大**展示宽度**：它绝不写进 `savePanelWidth`，退出演示模式或切走 Tab 时
+ * 精确还原用户的日常宽度（spec §5.2 / §6）。
+ */
+const DEMO_PANEL_WIDTH = 520;
+
+/** 视口安全上限：临时扩宽也不许把聊天区挤到不可用。 */
+const VIEWPORT_SAFETY_RATIO = 0.6;
+const VIEWPORT_SAFETY_MIN = 320;
+
+/**
+ * 演示宽度再受视口约束：最多占视口宽度的 `VIEWPORT_SAFETY_RATIO`，且下限为
+ * `VIEWPORT_SAFETY_MIN`（否则极窄窗口下栏会缩到不可读）。视口宽度不可知
+ * （SSR / 测试未定义）时原样返回，让桌面默认宽度生效。
+ */
+function viewportSafeWidth(desired: number, viewportWidth: number): number {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return desired;
+  const cap = Math.max(
+    VIEWPORT_SAFETY_MIN,
+    Math.floor(viewportWidth * VIEWPORT_SAFETY_RATIO),
+  );
+  return Math.min(desired, cap);
+}
 
 export function ThreadDetailPanel({
   tab,
@@ -43,6 +71,8 @@ export function ThreadDetailPanel({
   diffProps,
   processProps,
   isMobile,
+  inferenceTelemetryEnabled = false,
+  inferenceProps,
 }: {
   tab: Tab;
   onTabChange: (t: Tab) => void;
@@ -74,6 +104,17 @@ export function ThreadDetailPanel({
   };
   /** 手机端不渲染拖拽手柄（那里宽度由媒体查询定）。 */
   isMobile: boolean;
+  /**
+   * 推理遥测实验开关（`inference_telemetry`）。为假时不渲染「推理速度」Tab，
+   * 侧栏与改动前逐像素一致。
+   */
+  inferenceTelemetryEnabled?: boolean;
+  /** 「推理速度」Tab 的面板 props；缺省时该 Tab 渲染空态而不是崩掉。 */
+  inferenceProps?: {
+    snapshot: ThreadTelemetrySnapshot;
+    demoMode: boolean;
+    onToggleDemoMode: () => void;
+  };
 }) {
   const { t } = useI18n();
   const [width, setWidth] = useState(loadPanelWidth);
@@ -144,6 +185,19 @@ export function ThreadDetailPanel({
   //
   // 后台进程同理：计数与汇总状态都在这里从同一份列表推出，与状态栏入口同一套
   // 判据（`activeProcessCount` / `aggregateProcessStatus`），免得两处各说一套。
+  //
+  // 演示态的临时宽度：只作用于桌面端且仅当停在推理 Tab。它从不写回
+  // `savePanelWidth`——那是用户的日常宽度，退出演示模式/切走 Tab 必须精确还原。
+  // 同时受视口安全上限约束，避免窄窗口下把聊天区挤没。
+  const demoWidth =
+    !isMobile && tab === "inference" && inferenceProps?.demoMode === true
+      ? viewportSafeWidth(
+          Math.max(width, DEMO_PANEL_WIDTH),
+          typeof window !== "undefined" ? window.innerWidth : 0,
+        )
+      : null;
+  const effectiveWidth = demoWidth ?? width;
+
   const activeProcesses = activeProcessCount(processProps.processes);
   const processStatus = aggregateProcessStatus(processProps.processes);
 
@@ -151,7 +205,7 @@ export function ThreadDetailPanel({
     <aside
       aria-label={t("app.aria.detailPanel")}
       className="relative flex min-h-0 shrink-0 flex-col border-l border-line bg-surface"
-      style={isMobile ? undefined : { width }}
+      style={isMobile ? undefined : { width: effectiveWidth }}
     >
       {/* 拖拽手柄：贴左缘，只在桌面端出现（与左侧栏右缘手柄同一形态）。 */}
       {!isMobile && (
@@ -221,6 +275,21 @@ export function ThreadDetailPanel({
           >
             {t("app.detail.tab.diff")}
           </button>
+          {/*
+            推理速度 Tab 只在实验开关打开时出现：release 构建的 `flags/list`
+            根本不会给出这一行，于是这里连按钮都不渲染。
+          */}
+          {inferenceTelemetryEnabled && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "inference"}
+              className={tabClass("inference")}
+              onClick={() => onTabChange("inference")}
+            >
+              {t("app.detail.tab.inference")}
+            </button>
+          )}
         </div>
         <button
           type="button"
@@ -249,6 +318,12 @@ export function ThreadDetailPanel({
               embedded
             />
           )
+        ) : tab === "inference" ? (
+          // `inferenceProps` 缺省只可能出现在「开关开着但宿主还没组好快照」的
+          // 一瞬：渲染空态比让面板去读一个伪造的快照更诚实。
+          inferenceProps ? (
+            <InferencePanel {...inferenceProps} />
+          ) : null
         ) : tab === "diff" ? (
           <GitDiffView {...diffProps} />
         ) : processProps.selectedProcessId &&

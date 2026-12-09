@@ -103,6 +103,9 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 条目、组内第一行归位）测的都是"开关打开时的行为"，缺省成关会让它们
     // 全部变成在测另一条分支。
     leadFlagEnabled: true,
+    // `flags/list` 里 `inference_telemetry` 的值。默认**关**：这是实验特性，
+    // 关着时状态栏徽章与「推理速度」Tab 都不该出现（正式版就是这样）。
+    inferenceFlagEnabled: false,
     // 该宿主是否声明旁支契约（`capabilities.side_conversation_v2`）。默认**关**：
     // 旁支是新增能力，既有用例（都是老宿主）不该因为多了一条通知命名空间而改变行为。
     sideSupported: false,
@@ -440,6 +443,15 @@ vi.mock("./lib/rpc", () => ({
               expires_on: "2027-01-31",
               source: state.leadFlagEnabled ? "file" : "default",
             },
+            // 推理速度遥测：实验开关，默认关。开着时前端才会渲染状态栏
+            // `tok/s` 徽章与右侧栏「推理速度」Tab。
+            {
+              name: "inference_telemetry",
+              summary: "推理速度可视化",
+              enabled: state.inferenceFlagEnabled,
+              expires_on: "2027-06-30",
+              source: state.inferenceFlagEnabled ? "file" : "default",
+            },
           ],
         };
       }
@@ -448,6 +460,7 @@ vi.mock("./lib/rpc", () => ({
         // 否则"设置页拨完开关，界面要跟着变"这条路径根本测不出来。
         const { name, enabled } = params as { name: string; enabled: boolean };
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
+        if (name === "inference_telemetry") state.inferenceFlagEnabled = enabled;
         return { name, enabled };
       }
       if (method === "thread/lead") {
@@ -619,6 +632,7 @@ beforeEach(() => {
   state.leadCwds = [];
   state.leadAttempts = [];
   state.leadFlagEnabled = true;
+  state.inferenceFlagEnabled = false;
   // 旁支的 fixture 同样要逐用例清：摘要/快照是「服务端此刻有什么」的替身，
   // 留着上一条用例的 side-1 会让下一条用例莫名其妙看到一个已存在、状态却过期的
   // 旁支（表现为「Stop 按钮不出现」这类看似 UI bug 的失败）。
@@ -12141,5 +12155,199 @@ describe("App 新建会话自动展开所在工作区", () => {
     expect(document.querySelector('[data-thread-row="t1"]')).not.toBeNull();
     // 并且展开态已落盘，重启后仍然是展开的。
     expect(JSON.parse(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)!)).toEqual(["/w"]);
+  });
+});
+
+/*
+ * 推理速度可视化（实验开关 `inference_telemetry`）的整条链路：握手门控 →
+ * 状态栏徽章 / 右侧栏 Tab → 通知路由进 `InferenceTelemetryStore` → 设置页关掉
+ * 开关后立刻清空并可再次打开。
+ *
+ * 断言只落在真实可见的东西上（徽章、Tab、面板里的读数），不读 store 内部状态：
+ * 用户能看到的与测试能断言的必须是同一件事。
+ */
+describe("App 推理速度可视化开关", () => {
+  /** 打开设置并进入「实验功能」页，返回推理遥测那个开关。 */
+  async function openInferenceFlagToggle() {
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    return (await screen.findByRole("checkbox", {
+      name: "inference_telemetry 开关",
+    })) as HTMLInputElement;
+  }
+
+  const notify = (method: string, params: unknown) => {
+    act(() => {
+      for (const cb of state.notifHandlers) cb({ method, params });
+    });
+  };
+
+  it("开关关闭时不出现 tok/s 徽章与「推理速度」Tab", async () => {
+    state.inferenceFlagEnabled = false;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    // 状态栏没有任何推理读数。
+    expect(screen.queryByTestId("inference-badge")).toBeNull();
+    // 详情栏里也没有那个 Tab。
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    await screen.findByLabelText("会话详情");
+    expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull();
+  });
+
+  it("开关打开后出现徽章，点击打开详情栏并落在「推理速度」Tab", async () => {
+    state.inferenceFlagEnabled = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const badge = await screen.findByTestId("inference-badge");
+    // 还没有任何遥测：徽章如实显示 --，而不是画一个 0。
+    expect(badge.getAttribute("aria-label")).toBe("-- tok/s");
+
+    fireEvent.click(badge);
+    await screen.findByLabelText("会话详情");
+    const tab = screen.getByRole("tab", { name: "推理速度" });
+    expect(tab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("inference-panel")).toBeTruthy();
+  });
+
+  it("开关打开后 thread/inference/* 通知实时更新面板与徽章", async () => {
+    state.inferenceFlagEnabled = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 先让面板停在「推理速度」Tab。
+    fireEvent.click(await screen.findByTestId("inference-badge"));
+    await screen.findByTestId("inference-panel");
+
+    notify("turn/started", { thread_id: "t1", turn_id: "u1" });
+    notify("thread/inference/started", {
+      thread_id: "t1",
+      call_seq: 1,
+      model: "claude-x",
+      prefill_est: 1200,
+    });
+
+    // 调用开始：模型名与 Prefill 阶段立刻反映到面板上。
+    await waitFor(() =>
+      expect(screen.getByTestId("inference-model").textContent).toBe("claude-x"),
+    );
+
+    // 解码流：工具参数 JSON 分片经解码通道进入瀑布。
+    notify("thread/inference/decodeDelta", {
+      thread_id: "t1",
+      call_seq: 1,
+      text: '{"path":"a.ts",\\n"content":"hi"\n}',
+    });
+
+    // 结算：300 tokens / 1.5s = 200 tok/s，面板与状态栏徽章同源。
+    notify("thread/inference/completed", {
+      thread_id: "t1",
+      call_seq: 1,
+      model: "claude-x",
+      input_tokens: 900,
+      output_tokens: 300,
+      ttft_ms: 320,
+      decode_ms: 1500,
+      total_ms: 1820,
+      aborted: false,
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("inference-output-tokens").textContent).toBe("300"),
+    );
+    // 瀑布行已经按通道落进面板。
+    const waterfall = screen.getByTestId("inference-waterfall");
+    await waitFor(() => expect(waterfall.textContent).toContain("a.ts"));
+
+    // 徽章不再停留在 --：结算速率（精确值）已经可用。
+    await waitFor(() =>
+      expect(screen.getByTestId("inference-badge").getAttribute("aria-label")).not.toBe(
+        "-- tok/s",
+      ),
+    );
+  });
+
+  it("忽略别的会话的推理帧（按 thread_id 隔离）", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    state.inferenceFlagEnabled = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    fireEvent.click(await screen.findByTestId("inference-badge"));
+    await screen.findByTestId("inference-panel");
+
+    notify("thread/inference/started", {
+      thread_id: "t2",
+      call_seq: 1,
+      model: "other-model",
+      prefill_est: 10,
+    });
+
+    // 面板看的是当前会话 t1：t2 的帧不该出现在这里。
+    await waitFor(() =>
+      expect(screen.getByTestId("inference-model").textContent).toBe("--"),
+    );
+  });
+
+  it("在设置里关掉开关：清空遥测并自动切回「子 agent」Tab", async () => {
+    state.inferenceFlagEnabled = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 先制造一份遥测并停在「推理速度」Tab。
+    fireEvent.click(await screen.findByTestId("inference-badge"));
+    await screen.findByTestId("inference-panel");
+    notify("thread/inference/started", {
+      thread_id: "t1",
+      call_seq: 1,
+      model: "claude-x",
+      prefill_est: 1200,
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("inference-model").textContent).toBe("claude-x"),
+    );
+
+    // 设置页里关掉。
+    const toggle = await openInferenceFlagToggle();
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(
+        clients[0].requests.some(
+          (r) =>
+            r.method === "flags/set" &&
+            (r.params as { name?: string }).name === "inference_telemetry",
+        ),
+      ).toBe(true),
+    );
+
+    // Tab 消失、当前落在「子 agent」；状态栏徽章同样消失。
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull(),
+    );
+    expect(
+      screen.getByRole("tab", { name: "子 agent" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(screen.queryByTestId("inference-badge")).toBeNull();
+
+    // 重新打开开关：面板必须是干净的（旧遥测已被 clearAll 清掉），
+    // 而不是上一轮留下的 claude-x。
+    fireEvent.click(toggle);
+    fireEvent.click(await screen.findByRole("tab", { name: "推理速度" }));
+    await screen.findByTestId("inference-panel");
+    expect(screen.getByTestId("inference-model").textContent).toBe("--");
+    expect(screen.getByTestId("inference-empty-hint")).toBeTruthy();
   });
 });

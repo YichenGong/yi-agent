@@ -454,6 +454,29 @@ pub enum AgentEvent {
         request_id: u64,
         decision: crate::permission::Decision,
     },
+    /// 单次 LLM provider 流式调用开始（服务端单调时钟起点）。
+    InferenceCallStarted {
+        call_seq: u32,
+        model: String,
+        prefill_est: u32,
+    },
+    /// 单次 LLM provider 流式调用结束（含真实 TTFT 与纯解码耗时，严格不含工具执行时间）。
+    InferenceCallCompleted {
+        call_seq: u32,
+        model: String,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        ttft_ms: Option<u64>,
+        decode_ms: u64,
+        total_ms: u64,
+        aborted: bool,
+    },
+    /// 单次工具实际执行耗时（不含权限审批等待时间）。
+    ToolCallTiming {
+        id: String,
+        name: String,
+        duration_ms: u64,
+    },
 }
 
 /// Why a THINK attempt was retried. Distinguishes the transient failure
@@ -1421,6 +1444,7 @@ async fn think_phase(
     turn: u32,
     payload_leases: &mut Vec<crate::run_budget::BudgetLease>,
     effective_config: &Arc<Mutex<AgentConfig>>,
+    call_seq: &mut u32,
 ) -> ThinkOutcome {
     // 1. THINK
     //
@@ -1619,6 +1643,26 @@ async fn think_phase(
             .as_ref()
             .expect("operation snapshot is built after the first admission");
 
+        // Telemetry: one clock pair per attempt. `call_started_at` brackets the
+        // provider call only — tool execution later in the loop is a separate
+        // clock and must never be folded in here. `first_token_at` is filled by
+        // the accumulator on the first non-empty delta and is how TTFT is
+        // measured without a second pass over the stream.
+        *call_seq = call_seq.saturating_add(1);
+        let this_call = *call_seq;
+        // Telemetry is dev-only information: it must never be able to cancel a
+        // managed run the way a full-queue `try_send` would. The start event is
+        // queued before the clock starts, so queue wait never inflates TTFT.
+        let _ = tx
+            .send(AgentEvent::InferenceCallStarted {
+                call_seq: this_call,
+                model: config.model.clone(),
+                prefill_est: estimate_prefill_tokens(req),
+            })
+            .await;
+        let call_started_at = std::time::Instant::now();
+        let first_token_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+
         let stream = tokio::select! {
             result = provider.call_stream(req.clone()) => match result {
                 Ok(s) => {
@@ -1630,6 +1674,17 @@ async fn think_phase(
                 }
                 Err(e) => {
                     warn!(turn, error = %e, "provider call failed");
+                    emit_inference_completed(
+                        tx,
+                        this_call,
+                        &config.model,
+                        None,
+                        call_started_at,
+                        std::time::Instant::now(),
+                        None,
+                        true,
+                    )
+                    .await;
                     // A retryable outright rejection (429/5xx/network/connection)
                     // is retried with backoff instead of killing the turn: these
                     // are capacity/transport conditions, so resending the same
@@ -1683,6 +1738,17 @@ async fn think_phase(
                 // so keep the run's user prompt and completed round-trips —
                 // same policy as a cancel during THINK.
                 info!(turn, "agent loop cancelled during provider call");
+                emit_inference_completed(
+                    tx,
+                    this_call,
+                    &config.model,
+                    None,
+                    call_started_at,
+                    std::time::Instant::now(),
+                    first_token_taken(&first_token_at),
+                    true,
+                )
+                .await;
                 abort_run(tx, inbox, session).await;
                 return ThinkOutcome::Stopped;
             }
@@ -1690,13 +1756,24 @@ async fn think_phase(
 
         // Check 2: THINK 中 — select! between accumulate and cancel
         let attempt = tokio::select! {
-            result = accumulate_provider_stream(stream, tx, &config.model, config.think_idle_timeout) => match result {
+            result = accumulate_provider_stream(stream, tx, &config.model, config.think_idle_timeout, Arc::clone(&first_token_at)) => match result {
                 Ok(v) => {
                     tracing::info!(turn, stop_reason = ?v.1, content_blocks = v.0.len(), "accumulate returned Ok");
                     v
                 }
                 Err(e) => {
                     warn!(turn, error = %e, "provider stream error");
+                    emit_inference_completed(
+                        tx,
+                        this_call,
+                        &config.model,
+                        None,
+                        call_started_at,
+                        std::time::Instant::now(),
+                        first_token_taken(&first_token_at),
+                        true,
+                    )
+                    .await;
                     if tx.send(AgentEvent::Error(e)).await.is_err() {
                         return ThinkOutcome::Stopped;
                     }
@@ -1705,12 +1782,49 @@ async fn think_phase(
             },
             _ = cancel_token.cancelled() => {
                 info!(turn, "agent loop cancelled during think");
+                emit_inference_completed(
+                    tx,
+                    this_call,
+                    &config.model,
+                    None,
+                    call_started_at,
+                    std::time::Instant::now(),
+                    first_token_taken(&first_token_at),
+                    true,
+                )
+                .await;
                 // Cancel during THINK: no assistant reply exists yet, so this
                 // keeps the run's user prompt and every completed round-trip.
                 abort_run(tx, inbox, session).await;
                 return ThinkOutcome::Stopped;
             }
         };
+
+        // Telemetry: the call is over the moment the stream is drained. A
+        // `Failed` end or a synthesized stall did not complete the request, so
+        // it is reported as aborted; a real stop reason is a clean completion.
+        // Emitted before the retry decision so every attempt is accounted for
+        // exactly once (retry, terminal failure and success all pass here).
+        let clean_completion = matches!(
+            attempt.1,
+            StreamEnd::Stopped(
+                StopReason::EndTurn
+                    | StopReason::MaxTokens
+                    | StopReason::StopSequence
+                    | StopReason::Other(_)
+            )
+        );
+        emit_inference_completed(
+            tx,
+            this_call,
+            &config.model,
+            attempt.2.as_ref(),
+            call_started_at,
+            std::time::Instant::now(),
+            first_token_taken(&first_token_at),
+            !clean_completion,
+        )
+        .await;
 
         // Release the turn lease before sleeping: a retry backoff must not
         // hold provider capacity. The retry takes a fresh lease but keeps the
@@ -2096,6 +2210,10 @@ async fn act_phase(
                     .get(id.as_str())
                     .cloned()
                     .unwrap_or_default();
+                // Telemetry: this clock starts after approval and covers the
+                // tool's own runtime only. A user kill still reports the time
+                // actually spent; approval waiting is deliberately excluded.
+                let tool_started_at = std::time::Instant::now();
                 let result = tokio::select! {
                     r = tool.call_stream(input.clone(), event_tx) => r,
                     _ = call_token.cancelled() => {
@@ -2110,6 +2228,18 @@ async fn act_phase(
                 };
 
                 info!(is_error = result.is_error, "tool call done");
+
+                let _ = tx
+                    .send(AgentEvent::ToolCallTiming {
+                        id: id.clone(),
+                        name: name.clone(),
+                        duration_ms: tool_started_at
+                            .elapsed()
+                            .as_millis()
+                            .try_into()
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await;
 
                 // Retire the token: a kill request arriving after this point
                 // must be reported as "nothing to kill", not silently
@@ -2220,6 +2350,11 @@ async fn run_loop(
     // dropped), and so a second turn cannot reuse the first turn's accounting.
     let mut payload_leases: Vec<crate::run_budget::BudgetLease> = Vec::new();
     let mut turn = 0u32;
+    // Monotonic provider-attempt counter for the whole run. It lives here, not
+    // in `think_phase`, because a tool round-trip re-enters that function: a
+    // per-invocation counter would restart at 1 and two calls in one user turn
+    // would collide on the same `call_seq`.
+    let mut call_seq: u32 = 0;
     // Cursor for incremental request logging: only log messages[last_logged..] each turn.
     let mut last_logged = 0usize;
 
@@ -2421,6 +2556,7 @@ async fn run_loop(
             turn,
             &mut payload_leases,
             &effective_config,
+            &mut call_seq,
         )
         .await
         {
@@ -2744,11 +2880,89 @@ async fn maybe_auto_compact(
         }
     }
 }
+
+/// Record the first non-empty streamed delta of one provider call.
+///
+/// Called for text, reasoning and tool-argument deltas: TTFT means "the model
+/// produced its first token of any kind", not "the first visible answer
+/// character". Only the first hit wins, so re-entering this on every later
+/// delta is a cheap no-op.
+fn mark_first_token(first_token_at: &Arc<Mutex<Option<std::time::Instant>>>, produced: bool) {
+    if !produced {
+        return;
+    }
+    let mut slot = first_token_at
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        *slot = Some(std::time::Instant::now());
+    }
+}
+
+/// Snapshot the first-token clock without holding the lock across an await.
+///
+/// A `MutexGuard` temporary in an argument position outlives the call
+/// expression, which would make the enclosing future non-`Send`. Copying the
+/// `Instant` out first keeps the guard's lifetime to a single statement.
+fn first_token_taken(
+    first_token_at: &Arc<Mutex<Option<std::time::Instant>>>,
+) -> Option<std::time::Instant> {
+    *first_token_at
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Emit `InferenceCallCompleted` from the clocks taken around one attempt.
+///
+/// `decode_ms` and `total_ms` are measured from `started` to `completed_at`,
+/// which callers take immediately after the provider stream resolves. Tool
+/// execution happens later in the loop on its own clock, so it can never be
+/// folded into these numbers by construction.
+#[allow(clippy::too_many_arguments)]
+async fn emit_inference_completed(
+    tx: &EventTx,
+    call_seq: u32,
+    model: &str,
+    usage: Option<&TokenUsage>,
+    started: std::time::Instant,
+    completed_at: std::time::Instant,
+    first_token_at: Option<std::time::Instant>,
+    aborted: bool,
+) {
+    let total_ms = completed_at
+        .duration_since(started)
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    let ttft_ms = first_token_at.map(|at| {
+        at.duration_since(started)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    });
+    // Decode time is everything after the first token; a call that never
+    // produced one has nothing to separate, so it reports zero.
+    let decode_ms = ttft_ms.map_or(0u64, |ttft| total_ms.saturating_sub(ttft));
+    let _ = tx
+        .send(AgentEvent::InferenceCallCompleted {
+            call_seq,
+            model: model.to_string(),
+            input_tokens: usage.map(|u| u64::from(u.input_tokens)),
+            output_tokens: usage.map(|u| u64::from(u.output_tokens)),
+            ttft_ms,
+            decode_ms,
+            total_ms,
+            aborted,
+        })
+        .await;
+}
+
 async fn accumulate_provider_stream(
     stream: BoxStream<'static, ProviderEvent>,
     tx: &EventTx,
     model: &str,
     idle_timeout: Option<std::time::Duration>,
+    first_token_at: Arc<Mutex<Option<std::time::Instant>>>,
 ) -> Result<
     (
         Vec<ContentBlock>,
@@ -2774,6 +2988,7 @@ async fn accumulate_provider_stream(
         stream,
         move |event| match event {
             ProviderEvent::TextDelta(s) => {
+                mark_first_token(&first_token_at, !s.is_empty());
                 let _ = tx.try_send(AgentEvent::AssistantText(s));
             }
             ProviderEvent::Usage(u) => {
@@ -2783,9 +2998,11 @@ async fn accumulate_provider_stream(
                 });
             }
             ProviderEvent::ToolUseDelta { partial_json, .. } => {
+                mark_first_token(&first_token_at, !partial_json.is_empty());
                 let _ = tx.try_send(AgentEvent::DecodeDelta(partial_json));
             }
             ProviderEvent::ReasoningDelta { text, kind } => {
+                mark_first_token(&first_token_at, !text.is_empty());
                 let _ = tx.try_send(AgentEvent::ReasoningDelta { text, kind });
             }
             ProviderEvent::ThinkingBlock { text, token } => {
@@ -3094,6 +3311,211 @@ mod tests {
                         && *token == ThinkingToken::Signature("SIG-1".into())
             )),
             "the thinking block must be forwarded with its token intact, got: {events:?}"
+        );
+    }
+
+    /// Inference-call timing and tool-execution timing are measured on
+    /// separate clocks and must not contaminate each other.
+    ///
+    /// Two provider calls are scripted: the first one asks for a tool, the
+    /// second closes the turn. The tool sleeps 25ms, so if the first call's
+    /// `total_ms` ever included the tool it would jump far past that. The
+    /// assertions pin: per-attempt `call_seq` from 1, a real TTFT from the
+    /// first non-empty delta, per-call output tokens, and exactly one
+    /// standalone tool duration.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inference_call_and_tool_timings_are_measured_independently() {
+        use std::time::Duration;
+
+        /// Scripted provider that sleeps briefly before handing back each
+        /// stream, so TTFT is a real non-zero measurement without slowing the
+        /// test down.
+        struct SlowScriptProvider {
+            scripts: Vec<Vec<ProviderEvent>>,
+            call_index: std::sync::Mutex<usize>,
+        }
+
+        #[async_trait]
+        impl Provider for SlowScriptProvider {
+            async fn call_stream(
+                &self,
+                _req: ProviderRequest,
+            ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+                let script = {
+                    let mut index = self.call_index.lock().unwrap();
+                    let script = self.scripts.get(*index).cloned().unwrap_or_else(|| {
+                        vec![ProviderEvent::Stop {
+                            reason: StopReason::EndTurn,
+                        }]
+                    });
+                    *index += 1;
+                    script
+                };
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(futures::stream::iter(script).boxed())
+            }
+        }
+
+        /// A read-only tool whose 25ms runtime must stay out of the provider
+        /// call timing while showing up in its own `ToolCallTiming`.
+        struct SlowTool;
+
+        #[async_trait]
+        impl Tool for SlowTool {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn description(&self) -> &str {
+                "Sleeps 25ms"
+            }
+            async fn call(&self, _args: serde_json::Value) -> ToolResult {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                ToolResult::text("slow done")
+            }
+            fn metadata(&self) -> ToolMetadata {
+                ToolMetadata {
+                    read_only: true,
+                    ..Default::default()
+                }
+            }
+        }
+
+        let provider = Arc::new(SlowScriptProvider {
+            scripts: vec![
+                vec![
+                    ProviderEvent::TextDelta("draft".into()),
+                    ProviderEvent::ToolUseStart {
+                        id: "t1".into(),
+                        name: "slow".into(),
+                    },
+                    ProviderEvent::ToolUseDelta {
+                        id: "t1".into(),
+                        partial_json: "{}".into(),
+                    },
+                    ProviderEvent::ToolUseEnd { id: "t1".into() },
+                    ProviderEvent::Usage(crate::provider::TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 40,
+                        ..Default::default()
+                    }),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+                vec![
+                    ProviderEvent::TextDelta("done".into()),
+                    ProviderEvent::Usage(crate::provider::TokenUsage {
+                        input_tokens: 160,
+                        output_tokens: 20,
+                        ..Default::default()
+                    }),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+            ],
+            call_index: std::sync::Mutex::new(0),
+        });
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(SlowTool));
+        let mut agent = Agent::new(provider, Arc::new(tools), AgentConfig::default());
+
+        let stream = agent.run("hi".into()).await.unwrap();
+        let events = collect_events(stream);
+
+        let started: Vec<(u32, u32)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::InferenceCallStarted {
+                    call_seq,
+                    prefill_est,
+                    ..
+                } => Some((*call_seq, *prefill_est)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![1, 2],
+            "each provider attempt must be numbered from 1: {events:?}"
+        );
+        assert!(
+            started.iter().all(|(_, prefill)| *prefill > 0),
+            "the heuristic prefill estimate must be forwarded: {started:?}"
+        );
+
+        let completed: Vec<(u32, Option<u64>, Option<u64>, Option<u64>, u64, bool)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::InferenceCallCompleted {
+                    call_seq,
+                    input_tokens,
+                    output_tokens,
+                    ttft_ms,
+                    total_ms,
+                    aborted,
+                    ..
+                } => Some((
+                    *call_seq,
+                    *input_tokens,
+                    *output_tokens,
+                    *ttft_ms,
+                    *total_ms,
+                    *aborted,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed.len(), 2, "one completion per attempt: {events:?}");
+        assert!(
+            completed.iter().all(|(_, _, _, _, _, aborted)| !aborted),
+            "a cleanly completed call must not be marked aborted: {completed:?}"
+        );
+        assert!(
+            completed.iter().all(|(_, _, _, ttft, _, _)| ttft.is_some()),
+            "both calls delivered a delta, so TTFT must be measured: {completed:?}"
+        );
+        assert_eq!(completed[0].1, Some(120));
+        assert_eq!(completed[0].2, Some(40), "first call usage: {completed:?}");
+        assert_eq!(completed[1].1, Some(160));
+        assert_eq!(completed[1].2, Some(20), "second call usage: {completed:?}");
+
+        let tool_timings: Vec<(String, String, u64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolCallTiming {
+                    id,
+                    name,
+                    duration_ms,
+                } => Some((id.clone(), name.clone(), *duration_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_timings.len(),
+            1,
+            "the single tool call must produce exactly one timing: {events:?}"
+        );
+        assert_eq!(tool_timings[0].0, "t1");
+        assert_eq!(tool_timings[0].1, "slow");
+
+        // The tool ran for 25ms. If that time were counted inside the first
+        // provider call, `total_ms` would exceed it; the tool duration itself
+        // must still be a real measurement.
+        assert!(
+            tool_timings[0].2 >= 20,
+            "tool duration must reflect its real 25ms runtime: {tool_timings:?}"
+        );
+        assert!(
+            completed[0].4 < 20,
+            "the first call's total_ms must not include the 25ms tool execution: {completed:?}"
+        );
+        assert!(
+            completed[0].3.unwrap_or(0) <= completed[0].4,
+            "TTFT can never exceed the call total: {completed:?}"
         );
     }
 

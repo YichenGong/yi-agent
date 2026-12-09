@@ -122,7 +122,12 @@ export function useSessionState({
   // 路径驱动——点子 agent 卡片（回到「子 agent」Tab 的轨迹）与模型推送的
   // `ui/gitDiff/focus`（切到 diff）。
   const [panelOpen, setPanelOpen] = useState(false);
-  const [detailTab, setDetailTab] = useState<"subagents" | "diff" | "processes">("subagents");
+  // `truthy` 以外的 Tab 只由开关门控决定是否可达：`"inference"` 在
+  // `inference_telemetry` 关着时连按钮都不渲染，但类型上仍是合法目标（关开关
+  // 的那一刻要先能把它切回去）。
+  const [detailTab, setDetailTab] = useState<
+    "subagents" | "diff" | "processes" | "inference"
+  >("subagents");
 
   /**
    * 每条会话的阅读位置。`null` = 上次离开时贴底；没有键 = 从没记过。

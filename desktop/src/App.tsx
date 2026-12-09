@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { ReactNode } from "react";
 import { isIos, isRemoteClient } from "./lib/platform";
 import { type StorageLike, storedRemoteConfig } from "./lib/remoteConfig";
@@ -27,6 +34,12 @@ import { useSessionState } from "./hooks/useSessionState";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { I18nProvider, t as translate } from "./lib/i18n";
+import {
+  EMPTY_INFERENCE_SNAPSHOT,
+  InferenceTelemetryStore,
+  INFERENCE_TELEMETRY_FLAG,
+  type ThreadTelemetrySnapshot,
+} from "./lib/inferenceTelemetry";
 import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { defaultRedeem } from "./pairing";
@@ -65,6 +78,7 @@ import {
 } from "./components/EnvironmentSwitcher";
 import { RemoteDirPicker } from "./components/RemoteDirPicker";
 import { ThreadDetailPanel } from "./components/ThreadDetailPanel";
+import type { Tab as ThreadDetailTab } from "./components/ThreadDetailPanel";
 import { HomeHero } from "./components/HomeHero";
 import type {
   Item,
@@ -567,6 +581,42 @@ export default function App() {
    */
   const [islandEnabled, setIslandEnabled] = useState<boolean | null>(null);
   /**
+   * 推理速度可视化的实验开关（`flags/list` 里的 `inference_telemetry`）。
+   *
+   * `null` 与 `false` 都按关渲染：这是实验特性，release 构建的 `flags/list`
+   * 根本没有这一行，缺失即关（fail-closed）。开关打开时状态栏出现 `tok/s`
+   * 徽章、右侧栏出现「推理速度」Tab，通知路由开始喂 `InferenceTelemetryStore`。
+   */
+  const [inferenceTelemetryEnabled, setInferenceTelemetryEnabled] = useState<boolean>(
+    false,
+  );
+  /**
+   * 内存遥测态的唯一实例。**不落盘**：它只描述当前进程里最近发生的推理。
+   *
+   * 放 ref 而不是 state：`InferenceTelemetryStore` 自己就是订阅源，组件经
+   * `useSyncExternalStore` 读快照。用 state 持有它会让每次遥测更新都重建
+   * 整个 App 的渲染树，而这恰恰是本特性要避免的。
+   */
+  const telemetryStoreRef = useRef<InferenceTelemetryStore | null>(null);
+  if (telemetryStoreRef.current === null) {
+    telemetryStoreRef.current = new InferenceTelemetryStore();
+  }
+  const telemetryStore = telemetryStoreRef.current;
+  /**
+   * 推理面板的演示态（临时把右栏扩到演示宽度）。
+   *
+   * 进程级 UI 态、**不持久化**：重启即回到日常克制态。也不随会话切换而保留在
+   * 别的 Tab 上——`changeDetailTab` 切走推理 Tab 时会关掉它。
+   */
+  const [inferenceDemoMode, setInferenceDemoMode] = useState(false);
+  /**
+   * 路由闭包读的活门控：路由只建一次，用户运行中拨开关必须立刻生效。
+   */
+  const inferenceTelemetryEnabledRef = useRef(inferenceTelemetryEnabled);
+  useEffect(() => {
+    inferenceTelemetryEnabledRef.current = inferenceTelemetryEnabled;
+  }, [inferenceTelemetryEnabled]);
+  /**
    * 用户是否已拨过灵动岛开关。
    *
    * 拨过之后，在途的 `ui/settings/read`（重启重放的握手）回来时不能再把开关
@@ -972,6 +1022,75 @@ export default function App() {
     cacheLocal,
     pairingVersion: prefs.pairingVersion,
   });
+
+  /**
+   * 当前会话的遥测快照（实验开关 `inference_telemetry`）。
+   *
+   * 订阅与读取都排在 `sess` 之后：它要读「此刻选中哪条会话」。
+   *
+   * `useSyncExternalStore` 的 `getSnapshot` 必须返回**稳定身份**（同一个值多次
+   * 读取时 `Object.is` 相等），否则 React 会无限重渲染。故按「当前会话 + 每次
+   * store 通知的版本号」缓存一份：store 没有新事件时复用上一次对象。
+   *
+   * 开关关着时不订阅、也不读 store——状态栏与面板都不该出现，省掉这份开销。
+   */
+  const telemetryVersionRef = useRef(0);
+  const telemetryCacheRef = useRef<{
+    threadId: string | null;
+    version: number;
+    snapshot: ThreadTelemetrySnapshot | null;
+  }>({ threadId: null, version: -1, snapshot: null });
+  const subscribeTelemetry = useCallback(
+    (listener: () => void) => {
+      telemetryVersionRef.current += 1;
+      const unsub = telemetryStore.subscribe(() => {
+        telemetryVersionRef.current += 1;
+        listener();
+      });
+      // 投递一次：订阅建立之前 store 可能已经收过帧（先连接、后开面板）。
+      listener();
+      return unsub;
+    },
+    [telemetryStore],
+  );
+  const getTelemetrySnapshot = useCallback(
+    (): ThreadTelemetrySnapshot | null => {
+      const threadId = sess.currentId;
+      if (!inferenceTelemetryEnabled || threadId === null) return null;
+      const cache = telemetryCacheRef.current;
+      if (
+        cache.threadId === threadId &&
+        cache.version === telemetryVersionRef.current &&
+        cache.snapshot !== null
+      ) {
+        return cache.snapshot;
+      }
+      const snapshot = telemetryStore.snapshot(threadId);
+      telemetryCacheRef.current = {
+        threadId,
+        version: telemetryVersionRef.current,
+        snapshot,
+      };
+      return snapshot;
+    },
+    [inferenceTelemetryEnabled, sess.currentId, telemetryStore],
+  );
+  const telemetrySnapshot = useSyncExternalStore(
+    subscribeTelemetry,
+    getTelemetrySnapshot,
+    () => null,
+  );
+  /**
+   * `sess.detailTab` 的 ref 影子。
+   *
+   * `flagsCall` 的依赖是空的（它只闭合 ref 与稳定 setter），拿不到最新渲染帧
+   * 里的 `sess.detailTab`。关开关时「是否正停在推理 Tab」必须按**此刻**判定，
+   * 读到建回调那一刻的值会导致该切回去却不切。
+   */
+  const detailTabRef = useRef(sess.detailTab);
+  useEffect(() => {
+    detailTabRef.current = sess.detailTab;
+  }, [sess.detailTab]);
   /** 草稿编辑写回父会话（`useSideSession` 首问失败时要把原问题还回输入框）。 */
   const changeDraftRef = useRef<(text: string, id?: string | null) => void>(() => {});
   /**
@@ -1133,9 +1252,12 @@ export default function App() {
    * `sess.setDetailTab`，两条路的行为就会分叉。
    */
   const changeDetailTab = useCallback(
-    (tab: "subagents" | "diff" | "processes") => {
+    (tab: ThreadDetailTab) => {
       trace.controller.tabChanged(tab === "subagents");
       sess.setDetailTab(tab);
+      // 演示态只属于「推理速度」Tab：切走它就退出演示（连带把临时宽度还原），
+      // 否则用户会在 diff/子 agent 这些日常视图里看到一个被放大的侧栏。
+      if (tab !== "inference") setInferenceDemoMode(false);
       if (tab === "diff" && sess.currentIdRef.current !== null) {
         void diff.loadThreadDiff(sess.currentIdRef.current, diff.diffBase);
       }
@@ -1148,6 +1270,19 @@ export default function App() {
     },
     [trace.controller],
   );
+
+  /**
+   * 状态栏 `tok/s` 徽章的点击动作：打开详情栏并落在「推理速度」Tab。
+   *
+   * 与 `openSubagentTask` 同一形态——先开栏再切 Tab，两步都在同一个回调里，
+   * 否则用户会看到栏先闪一下默认 Tab。走 `changeDetailTab` 而不是直接
+   * `sess.setDetailTab`：Tab 的副作用只能有一处。
+   */
+  const openInferenceTab = useCallback(() => {
+    sess.setPanelOpen(true);
+    changeDetailTab("inference");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [changeDetailTab]);
 
   // 会话级后台进程关注点（列表/详情 id/增量输出 + 详情轮询与列表重拉）整体搬进
   // hook，见 `hooks/useProcessState.ts`。详情 Tab 的开合不在这里：它属会话关注点，
@@ -1417,6 +1552,19 @@ export default function App() {
         const read = (name: string) =>
           rows.find((row) => row.name === name)?.enabled === true;
         setLeadAgentEnabled(read("lead_agent"));
+        // 推理遥测：回灌**权威值**（与握手同口径）。开关关掉时必须立刻收拾
+        // 本地资源——不清空的话，用户「关掉实验功能」后旧读数仍挂在面板上，
+        // 而服务端已经停发新帧，界面看起来像卡死。
+        const nextInference = read(INFERENCE_TELEMETRY_FLAG);
+        setInferenceTelemetryEnabled(nextInference);
+        if (!nextInference) {
+          telemetryStoreRef.current?.clearAll();
+          // 演示态会临时扩宽右栏：开关关掉后连入口都没有了，宽度必须还原。
+          setInferenceDemoMode(false);
+          // 正停在「推理速度」Tab 就切回默认 Tab，否则用户会看着一张
+          // 没有任何入口能回到的空面板。
+          if (detailTabRef.current === "inference") sess.setDetailTab("subagents");
+        }
         // 灵动岛**不再**在这里处理：它已经毕业成 preferences.json 里的普通偏好，
         // 由「特色功能」页走 `ui/settings/write` + `onToggleDynamicIsland`。
         // 看板**也不在这里**处理：它已转正为默认功能，不由 `flags/list` 门控，
@@ -3474,6 +3622,12 @@ export default function App() {
       trace: trace.controller,
       changeDetailTab,
       setListSynced: updateListSynced,
+      // 遥测落点只在开关打开时才真的被喂数据；`enabled` 读 ref，用户运行中
+      // 拨开关立刻生效（路由闭包只建一次，不能捕获建时的布尔值）。
+      inferenceTelemetry: {
+        store: telemetryStore,
+        enabled: () => inferenceTelemetryEnabledRef.current,
+      },
     });
     const handshake = createHandshakeRecovery({
       clientRef,
@@ -3488,6 +3642,7 @@ export default function App() {
       setCurrentError,
       setBuildKind,
       setLeadAgentEnabled,
+      setInferenceTelemetryEnabled,
       setIslandEnabled,
       islandTouchedRef,
       force,
@@ -6201,6 +6356,22 @@ export default function App() {
               fallbackUsage={activeSide !== null ? null : (current?.session.usage ?? null)}
               // 切换会话（含旁支换代）时数字直接跳终值，不从上一个会话滚过来。
               usageId={activeSide !== null ? composerConversationKey : sess.currentId}
+              // 推理速率徽章：实验开关打开、且不在旁支视图里才给（旁支没有
+              // 自己的遥测，拿父会话的读数会指认错对象）。
+              inferenceBadge={
+                inferenceTelemetryEnabled && activeSide === null
+                  ? {
+                      tokPerSec:
+                        telemetrySnapshot?.liveTokPerSec ??
+                        telemetrySnapshot?.turnAvgTokPerSec ??
+                        null,
+                      active:
+                        (telemetrySnapshot?.liveTokPerSec ?? null) !== null &&
+                        telemetrySnapshot?.phase !== "idle",
+                      onClick: openInferenceTab,
+                    }
+                  : null
+              }
             />
           </div>
           {/*
@@ -6215,6 +6386,22 @@ export default function App() {
               tab={sess.detailTab}
               onTabChange={changeDetailTab}
               onClose={() => closeSubagentPanel()}
+              // 实验开关与演示态都在这里一次性交给面板：面板本身不持有开关，
+              // 也不决定何时可用——门控只有一个来源。
+              inferenceTelemetryEnabled={inferenceTelemetryEnabled}
+              inferenceProps={
+                inferenceTelemetryEnabled && activeSide === null
+                  ? {
+                      // 旁支没有自己的遥测：快照是主会话的，旁支视图下同样
+                      // 不给（与状态栏徽章同一判据，两处不能各说一套）。
+                      // `telemetrySnapshot` 在开关刚开、快照还没到时可能为
+                      // null：空快照让面板渲染 `--` 空态，而不是崩溃。
+                      snapshot: telemetrySnapshot ?? EMPTY_INFERENCE_SNAPSHOT,
+                      demoMode: inferenceDemoMode,
+                      onToggleDemoMode: () => setInferenceDemoMode((v) => !v),
+                    }
+                  : undefined
+              }
               railRows={panelRailRows}
               activeCount={panelActiveChildren}
               selectedTaskId={trace.view.selected?.taskId ?? null}

@@ -129,6 +129,33 @@ export const zhShell = {
   "app.detail.tab.subagents": "子 agent",
   "app.detail.tab.processes": "后台进程",
   "app.detail.tab.diff": "Git Diff", // [both-en]
+  "app.detail.tab.inference": "推理速度",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // inference.* —— 推理速度遥测面板（实验特性，默认关闭）
+  // ══════════════════════════════════════════════════════════════════════════
+  "inference.phase.idle": "空闲",
+  "inference.phase.prefill": "预填充",
+  "inference.phase.decode": "解码中",
+  "inference.phase.tool": "工具中",
+  "inference.tokPerSec": "tok/s",
+  "inference.liveTokPerSec": "实时 tok/s",
+  "inference.ttft": "TTFT",
+  "inference.outputTokens": "输出 tokens",
+  "inference.pureInference": "纯推理耗时",
+  "inference.peakTokPerSec": "峰值 tok/s",
+  "inference.estimated": "~est",
+  "inference.estimatedHint": "按启发式估算的 token 数",
+  "inference.prefill": "Prefill",
+  "inference.decode": "Decode",
+  "inference.tool": "Tool",
+  "inference.waterfall": "代码 / Token 瀑布",
+  "inference.demoMode": "演示模式",
+  "inference.exitDemoMode": "退出演示",
+  "inference.empty": "--",
+  "inference.emptyHint": "等待推理事件…",
+  "inference.waveAria": "吞吐波形",
+  "inference.chartAria": "推理速度遥测",
 
   // ══════════════════════════════════════════════════════════════════════════
   // ui.* —— 通用控件（权限模式）

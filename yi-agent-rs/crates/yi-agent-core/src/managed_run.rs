@@ -287,6 +287,13 @@ pub(crate) fn queue_event_bytes(event: &AgentEvent) -> usize {
         | AgentEvent::ToolCall { .. }
         | AgentEvent::ToolResult { .. } => OVERHEAD + HANDLE,
         AgentEvent::Error(error) => OVERHEAD + error.to_string().len(),
+        // Telemetry events carry scalars plus short identifiers (model name,
+        // tool id/name). They are dev-only and never bulk data, so they take
+        // the same fixed charge as every other simple event rather than paying
+        // for a per-field recount.
+        AgentEvent::InferenceCallStarted { .. }
+        | AgentEvent::InferenceCallCompleted { .. }
+        | AgentEvent::ToolCallTiming { .. } => OVERHEAD,
         _ => OVERHEAD,
     }
 }

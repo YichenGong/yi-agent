@@ -283,6 +283,64 @@ describe("StatusBar", () => {
     expect(screen.queryByRole("button", { name: "Token usage details" })).toBeNull();
   });
 
+  /*
+   * 推理速度遥测徽章（实验特性，`inference_telemetry`）。只有宿主传入
+   * `inferenceBadge` 时才渲染：缺省 / null 一律不出，保证正式版与 release
+   * 构建的状态栏逐像素不变。
+   */
+  describe("推理速度徽章", () => {
+    const base = {
+      cwd: "/w",
+      status: "connected",
+      totals: null,
+      fallbackUsage: null,
+    };
+
+    it("omits the tok/s badge when the host passes nothing", () => {
+      render(bar(base));
+      expect(screen.queryByTestId("inference-badge")).toBeNull();
+      expect(screen.queryByText("tok/s")).toBeNull();
+    });
+
+    it("omits the tok/s badge when the host passes null", () => {
+      render(bar({ ...base, inferenceBadge: null }));
+      expect(screen.queryByTestId("inference-badge")).toBeNull();
+      expect(screen.queryByText("tok/s")).toBeNull();
+    });
+
+    it("renders the settled rate and reports the click", () => {
+      const onClick = vi.fn();
+      render(bar({ ...base, inferenceBadge: { tokPerSec: 184, active: false, onClick } }));
+      const badge = screen.getByTestId("inference-badge");
+      // RollingNumber 是纯视觉组件（数字带整体 aria-hidden），读数只能从
+      // aria-label 上断言：184 tok/s。
+      expect(badge.getAttribute("aria-label")).toBe("184 tok/s");
+      expect(badge.querySelectorAll(".rolling-number")).toHaveLength(1);
+      fireEvent.click(badge);
+      expect(onClick).toHaveBeenCalledTimes(1);
+    });
+
+    it("renders a single decimal below ten and -- when there is no rate", () => {
+      const onClick = vi.fn();
+      const { rerender } = render(
+        bar({ ...base, inferenceBadge: { tokPerSec: 5.3, active: true, onClick } }),
+      );
+      // 5.3 → RollingNumber 收 53 + fractionDigits=1（小数点在渲染期定位）。
+      const badge = screen.getByTestId("inference-badge");
+      expect(badge.getAttribute("aria-label")).toBe("5.3 tok/s");
+      expect(badge.querySelectorAll(".rolling-point")).toHaveLength(1);
+      // 活跃态另有一个脉冲点，活跃与否是两种可区分的外观。
+      expect(badge.querySelector("[data-inference-pulse]")).not.toBeNull();
+
+      rerender(bar({ ...base, inferenceBadge: { tokPerSec: null, active: false, onClick } }));
+      const idle = screen.getByTestId("inference-badge");
+      // null 速率显示 --，而不是让 RollingNumber 画一个 0。
+      expect(idle.getAttribute("aria-label")).toBe("-- tok/s");
+      expect(idle.querySelectorAll(".rolling-number")).toHaveLength(0);
+      expect(idle.querySelector("[data-inference-pulse]")).toBeNull();
+    });
+  });
+
   it("renders no SSH badge for a local session", () => {
     const { container } = render(
       bar({ cwd: "/w", status: "connected", totals: null, fallbackUsage: null }),

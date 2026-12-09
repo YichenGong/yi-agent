@@ -6,6 +6,7 @@
 //! `transport::MessageWriter` 完成。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use yi_agent_core::message::{ContentBlock, ImageSource, ThinkingToken};
@@ -117,6 +118,18 @@ pub struct Translator {
     /// 本会话所有 subagent 的累计。与 `committed`/`turn`/`usage` 平行但独立：
     /// 它不来自本 thread 的 provider 流，而是从子任务列表汇总来的。
     subagent: crate::protocol::SubagentTotals,
+    /// 实验开关 `inference_telemetry` 的运行期闸门。
+    ///
+    /// 默认读注册表；测试与将来的热切换用
+    /// [`Translator::with_inference_telemetry_gate`] 替换。它是一个
+    /// `Fn` 而不是 `bool`，因为开关可以在运行期翻转，而 `Translator`
+    /// 每个 thread 只建一次。
+    inference_telemetry_gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// 当前进行中的 provider 调用的序号，由 `InferenceCallStarted` 更新。
+    ///
+    /// `DecodeDelta` 本身不带序号，靠它补上「这段解码属于第几次调用」。
+    /// 为 0 表示本次 turn 还没有开始过调用。
+    active_call_seq: u32,
     /// 本回合的完成时刻，在 [`Translator::finish_turn`] 里**一次性**定下。
     ///
     /// 它同时用于两处：随 `turn/completed` 广播出去，以及稍后落盘成
@@ -142,8 +155,21 @@ impl Translator {
             committed: baseline,
             turn: UsageTotals::default(),
             subagent: crate::protocol::SubagentTotals::default(),
+            inference_telemetry_gate: Arc::new(|| {
+                yi_agent_flags::is_enabled(yi_agent_flags::registry::INFERENCE_TELEMETRY_FLAG)
+            }),
+            active_call_seq: 0,
             completed_at: 0,
         }
+    }
+
+    /// 替换推理遥测闸门（测试注入，或将来做运行期热切换）。
+    pub fn with_inference_telemetry_gate(
+        mut self,
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.inference_telemetry_gate = gate;
+        self
     }
 
     /// 把当前调用快照结算进「本轮已结束调用」。
@@ -255,6 +281,9 @@ impl Translator {
         self.settle_snapshot();
         self.committed.add(&self.turn);
         self.turn = UsageTotals::default();
+        // `Translator` 在每个 thread 内被复用；序号是**回合内**概念，必须归零。
+        // 否则上一轮遗留的序号会把新 turn 的首个 `DecodeDelta` 记到旧调用名下。
+        self.active_call_seq = 0;
         self.turn_id = turn_id;
     }
 
@@ -572,6 +601,64 @@ impl Translator {
                     },
                 });
             }
+            // ---- 推理速度遥测（开关门控）----
+            //
+            // 四条都由 `inference_telemetry` 闸门控制：关闭时直接 no-op，
+            // 与「事件从未产生」等价。`InferenceCallStarted` 即使在关闭时
+            // 也**不**更新 `active_call_seq`——关闭态下没有任何消费者需要它。
+            AgentEvent::InferenceCallStarted {
+                call_seq,
+                model,
+                prefill_est,
+            } => {
+                if (self.inference_telemetry_gate)() {
+                    self.active_call_seq = call_seq;
+                    out.push(Notification::InferenceStarted {
+                        thread_id: self.thread_id.clone(),
+                        call_seq,
+                        model,
+                        prefill_est,
+                    });
+                }
+            }
+            AgentEvent::InferenceCallCompleted {
+                call_seq,
+                model,
+                input_tokens,
+                output_tokens,
+                ttft_ms,
+                decode_ms,
+                total_ms,
+                aborted,
+            } => {
+                if (self.inference_telemetry_gate)() {
+                    out.push(Notification::InferenceCompleted {
+                        thread_id: self.thread_id.clone(),
+                        call_seq,
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        ttft_ms,
+                        decode_ms,
+                        total_ms,
+                        aborted,
+                    });
+                }
+            }
+            AgentEvent::ToolCallTiming {
+                id,
+                name,
+                duration_ms,
+            } => {
+                if (self.inference_telemetry_gate)() {
+                    out.push(Notification::InferenceToolTiming {
+                        thread_id: self.thread_id.clone(),
+                        call_id: id,
+                        name,
+                        duration_ms,
+                    });
+                }
+            }
             // 暂不产生通知的事件。
             //
             // 翻译层有意忽略 `PermissionRequest` / `PermissionResolved`:
@@ -584,7 +671,23 @@ impl Translator {
             // 若当成 agent 正文渲染,同一段命令会在正文里出现一次、又在随后的
             // `toolCall` 卡片里出现一次(且分片到达时会显示成半截 JSON)。TUI
             // (`tui/history.rs` 的 `DecodeDelta => 不跟踪`)与 headless drain 都
-            // 有意忽略它,这里同样忽略。
+            // 有意忽略它。
+            //
+            // 开关打开时它另有去处:遥测仪需要「解码速度」的真实分片,故转发成
+            // 独立的 `thread/inference/decodeDelta`(带当前 `call_seq`),**仍然
+            // 不进 agent 正文/历史**。关闭时与上述完全一致:直接忽略。
+            AgentEvent::DecodeDelta(text) => {
+                // `call_seq` 从 1 起算（design §3.1）；0 表示本 turn 还没有
+                // `InferenceCallStarted`（例如开关在调用中途才打开），此时不产帧，
+                // 免得下游出现无法归因的水位行。
+                if (self.inference_telemetry_gate)() && self.active_call_seq != 0 {
+                    out.push(Notification::InferenceDecodeDelta {
+                        thread_id: self.thread_id.clone(),
+                        call_seq: self.active_call_seq,
+                        text,
+                    });
+                }
+            }
             // App-server has no runtime bring-up of its own, so this event is
             // unreachable from its driver; a non-exhaustive arm would silently
             // swallow a future producer's notice.
@@ -605,7 +708,6 @@ impl Translator {
             | AgentEvent::AutoCompacting { .. }
             | AgentEvent::ManualCompacted { .. }
             | AgentEvent::ManualCompactFailed { .. }
-            | AgentEvent::DecodeDelta(_)
             | AgentEvent::PermissionRequest { .. }
             | AgentEvent::PermissionResolved { .. } => {}
         }
@@ -829,6 +931,150 @@ mod tests {
         assert!(
             out.is_empty(),
             "decode delta must not open an agentMessage, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn inference_telemetry_gate_off_emits_zero_notifications() {
+        let mut t = Translator::new("th1".into(), UsageTotals::default())
+            .with_inference_telemetry_gate(Arc::new(|| false));
+        assert!(
+            t.on_event(AgentEvent::InferenceCallStarted {
+                call_seq: 1,
+                model: "m".into(),
+                prefill_est: 500,
+            })
+            .is_empty()
+        );
+        assert!(
+            t.on_event(AgentEvent::DecodeDelta("{\"a\":1}".into()))
+                .is_empty()
+        );
+        assert!(
+            t.on_event(AgentEvent::InferenceCallCompleted {
+                call_seq: 1,
+                model: "m".into(),
+                input_tokens: Some(500),
+                output_tokens: Some(80),
+                ttft_ms: Some(120),
+                decode_ms: 400,
+                total_ms: 520,
+                aborted: false,
+            })
+            .is_empty()
+        );
+        assert!(
+            t.on_event(AgentEvent::ToolCallTiming {
+                id: "c1".into(),
+                name: "edit".into(),
+                duration_ms: 15,
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn inference_telemetry_gate_on_forwards_all_four_notifications() {
+        let mut t = Translator::new("th1".into(), UsageTotals::default())
+            .with_inference_telemetry_gate(Arc::new(|| true));
+        let n1 = t.on_event(AgentEvent::InferenceCallStarted {
+            call_seq: 1,
+            model: "chip-model".into(),
+            prefill_est: 800,
+        });
+        assert!(matches!(
+            n1.as_slice(),
+            [Notification::InferenceStarted {
+                call_seq: 1,
+                prefill_est: 800,
+                ..
+            }]
+        ));
+
+        let n2 = t.on_event(AgentEvent::DecodeDelta(
+            "{\"new_string\":\"fn a()\"}".into(),
+        ));
+        assert!(matches!(
+            n2.as_slice(),
+            [Notification::InferenceDecodeDelta { call_seq: 1, .. }]
+        ));
+
+        let n3 = t.on_event(AgentEvent::InferenceCallCompleted {
+            call_seq: 1,
+            model: "chip-model".into(),
+            input_tokens: Some(800),
+            output_tokens: Some(100),
+            ttft_ms: Some(90),
+            decode_ms: 500,
+            total_ms: 590,
+            aborted: false,
+        });
+        assert!(matches!(
+            n3.as_slice(),
+            [Notification::InferenceCompleted {
+                decode_ms: 500,
+                output_tokens: Some(100),
+                ..
+            }]
+        ));
+
+        let n4 = t.on_event(AgentEvent::ToolCallTiming {
+            id: "c1".into(),
+            name: "edit".into(),
+            duration_ms: 18,
+        });
+        assert!(matches!(
+            n4.as_slice(),
+            [Notification::InferenceToolTiming {
+                duration_ms: 18,
+                ..
+            }]
+        ));
+    }
+
+    /// 跨 turn 的序号隔离与重试归因。
+    ///
+    /// `Translator` 在一个 thread 内被复用，`active_call_seq` 必须随 `set_turn`
+    /// 归零：否则上一轮遗留的序号会把新 turn 的首个 `DecodeDelta` 记到旧调用
+    /// 名下。同一 turn 内重试（`call_seq` 1 → 2）则各自归属，互不影响。
+    ///
+    /// 另外 `active_call_seq == 0` 时（本 turn 尚未见过 `InferenceCallStarted`，
+    /// 例如开关在某次调用中途才打开）`DecodeDelta` 不产帧：`call_seq` 按 §3.1
+    /// 从 1 起算，0 是无法归因的非法值。
+    #[test]
+    fn decode_delta_call_seq_is_isolated_across_turns_and_zero_is_suppressed() {
+        let mut t = Translator::new("th1".into(), UsageTotals::default())
+            .with_inference_telemetry_gate(Arc::new(|| true));
+
+        t.on_event(AgentEvent::InferenceCallStarted {
+            call_seq: 1,
+            model: "m".into(),
+            prefill_est: 100,
+        });
+        let d1 = t.on_event(AgentEvent::DecodeDelta("{\"a\":1}".into()));
+        assert!(matches!(
+            d1.as_slice(),
+            [Notification::InferenceDecodeDelta { call_seq: 1, .. }]
+        ));
+
+        // 同一 turn 内重试：新调用拿到自己的序号，不沿用上一个。
+        t.on_event(AgentEvent::InferenceCallStarted {
+            call_seq: 2,
+            model: "m".into(),
+            prefill_est: 120,
+        });
+        let d2 = t.on_event(AgentEvent::DecodeDelta("{\"a\":2}".into()));
+        assert!(matches!(
+            d2.as_slice(),
+            [Notification::InferenceDecodeDelta { call_seq: 2, .. }]
+        ));
+
+        // 下一 turn：上一 turn 的序号不得泄漏，且 0 不产帧。
+        t.set_turn("u2".into());
+        let d3 = t.on_event(AgentEvent::DecodeDelta("{\"a\":3}".into()));
+        assert!(
+            d3.is_empty(),
+            "decode delta before this turn's first call must emit nothing, got {d3:?}"
         );
     }
 

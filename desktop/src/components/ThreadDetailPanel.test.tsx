@@ -291,6 +291,160 @@ describe("ThreadDetailPanel", () => {
     });
   });
 
+  /*
+   * 推理速度 Tab（实验特性 `inference_telemetry`）。
+   *
+   * 门控在面板内：`inferenceTelemetryEnabled` 为假时连 Tab 按钮都不该存在，
+   * 这样 release 构建与开关关闭时的侧栏与改动前逐像素一致。
+   */
+  describe("推理 Tab", () => {
+    const snapshot = {
+      phase: "decode" as const,
+      model: "claude-x",
+      liveTokPerSec: 184,
+      turnAvgTokPerSec: 176,
+      peakTokPerSec: 210,
+      lastTtftMs: 320,
+      lastOutputTokens: 512,
+      lastEstimated: false,
+      prefillMs: 320,
+      decodeMs: 2780,
+      toolMs: 900,
+      samples: [],
+      calls: [],
+      waterfall: [],
+    };
+
+    const inferenceProps = {
+      snapshot,
+      demoMode: false,
+      onToggleDemoMode: () => {},
+    };
+
+    const sectionWidth = (container: HTMLElement) =>
+      (container.querySelector('[aria-label="会话详情"]') as HTMLElement).style.width;
+
+    it("hides the inference tab unless the flag is on", () => {
+      render(<ThreadDetailPanel {...baseProps} tab="subagents" />);
+      expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull();
+
+      cleanup();
+      render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="subagents"
+          inferenceTelemetryEnabled={false}
+          inferenceProps={inferenceProps}
+        />,
+      );
+      expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull();
+    });
+
+    it("renders the inference tab and its panel when the flag is on", () => {
+      render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="inference"
+          inferenceTelemetryEnabled
+          inferenceProps={inferenceProps}
+        />,
+      );
+      expect(screen.getByRole("tab", { name: "推理速度" })).toBeTruthy();
+      expect(screen.getByTestId("inference-panel")).toBeTruthy();
+    });
+
+    it("switches to the inference tab on click", () => {
+      const onTabChange = vi.fn();
+      render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="subagents"
+          onTabChange={onTabChange}
+          inferenceTelemetryEnabled
+          inferenceProps={inferenceProps}
+        />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: "推理速度" }));
+      expect(onTabChange).toHaveBeenCalledWith("inference");
+    });
+
+    it("widens temporarily in demo mode without persisting the width", () => {
+      localStorage.removeItem(PANEL_WIDTH_STORAGE_KEY);
+      const { container, rerender } = render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="inference"
+          inferenceTelemetryEnabled
+          inferenceProps={inferenceProps}
+        />,
+      );
+      expect(sectionWidth(container)).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+
+      // 演示态：临时扩到 520px。这是**展示宽度**，不是用户的日常宽度。
+      rerender(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="inference"
+          inferenceTelemetryEnabled
+          inferenceProps={{ ...inferenceProps, demoMode: true }}
+        />,
+      );
+      expect(sectionWidth(container)).toBe("520px");
+      // 关键：临时扩宽绝不写进 localStorage，否则退出后日常宽度就永久变了。
+      expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+
+      // 退出演示模式 → 精确还原。
+      rerender(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="inference"
+          inferenceTelemetryEnabled
+          inferenceProps={{ ...inferenceProps, demoMode: false }}
+        />,
+      );
+      expect(sectionWidth(container)).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+    });
+
+    it("does not widen once the user leaves the inference tab in demo mode", () => {
+      localStorage.removeItem(PANEL_WIDTH_STORAGE_KEY);
+      const { container, rerender } = render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="inference"
+          inferenceTelemetryEnabled
+          inferenceProps={{ ...inferenceProps, demoMode: true }}
+        />,
+      );
+      expect(sectionWidth(container)).toBe("520px");
+
+      // 演示态仍开着，但用户切走了 Tab：临时宽度只属于推理 Tab。
+      rerender(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="diff"
+          inferenceTelemetryEnabled
+          inferenceProps={{ ...inferenceProps, demoMode: true }}
+        />,
+      );
+      expect(sectionWidth(container)).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+      expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+    });
+
+    it("never widens on mobile, regardless of demo mode", () => {
+      // 手机端的宽度由媒体查询定：inline width 会盖掉抽屉的规则。
+      const { container } = render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="inference"
+          isMobile
+          inferenceTelemetryEnabled
+          inferenceProps={{ ...inferenceProps, demoMode: true }}
+        />,
+      );
+      expect(sectionWidth(container)).toBe("");
+    });
+  });
+
   it("closes through the panel header", () => {
     const onClose = vi.fn();
     render(<ThreadDetailPanel {...baseProps} tab="subagents" onClose={onClose} />);

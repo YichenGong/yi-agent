@@ -110,6 +110,33 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.detail.tab.subagents": "Subagents",
   "app.detail.tab.processes": "Background processes",
   "app.detail.tab.diff": "Git Diff",
+  "app.detail.tab.inference": "Inference speed",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // inference.* — inference-speed telemetry panel (experimental, off by default)
+  // ══════════════════════════════════════════════════════════════════════════
+  "inference.phase.idle": "Idle",
+  "inference.phase.prefill": "Prefill",
+  "inference.phase.decode": "Decoding",
+  "inference.phase.tool": "In tool",
+  "inference.tokPerSec": "tok/s",
+  "inference.liveTokPerSec": "live tok/s",
+  "inference.ttft": "TTFT",
+  "inference.outputTokens": "Output tokens",
+  "inference.pureInference": "Pure inference",
+  "inference.peakTokPerSec": "Peak tok/s",
+  "inference.estimated": "~est",
+  "inference.estimatedHint": "Token count estimated heuristically",
+  "inference.prefill": "Prefill",
+  "inference.decode": "Decode",
+  "inference.tool": "Tool",
+  "inference.waterfall": "Code / token waterfall",
+  "inference.demoMode": "Demo mode",
+  "inference.exitDemoMode": "Exit demo",
+  "inference.empty": "--",
+  "inference.emptyHint": "Waiting for inference events…",
+  "inference.waveAria": "Throughput waveform",
+  "inference.chartAria": "Inference speed telemetry",
 
   // ══════════════════════════════════════════════════════════════════════════
   // ui.*
