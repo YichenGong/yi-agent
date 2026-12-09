@@ -94,14 +94,19 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let catalog = yi_agent_runtime::models::load_catalog_from(state.models_path);
-            let Some(entry) = catalog.models.iter().find(|m| m.name == name) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::model_not_found(&name)),
-                )
-                .await?;
+            // 只允许探测主清单 `models.json` 中的用户条目：叠加层 `magpie.models.json`
+            // 是只读的，探测结果无法写回，放行只会白跑网络请求并让前端一直处于探测中。
+            let primary = yi_agent_runtime::models::try_load_catalog_from(state.models_path)
+                .unwrap_or_default();
+            let Some(entry) = primary.models.iter().find(|m| m.name == name) else {
+                let err = if yi_agent_runtime::models::has_overlay_model(state.models_path, &name) {
+                    RpcError::invalid_model(format!(
+                        "model '{name}' is managed externally in magpie.models.json and cannot be probed here"
+                    ))
+                } else {
+                    RpcError::model_not_found(&name)
+                };
+                write_response(state.hub, state.client, err_response(id, err)).await?;
                 return Ok(Flow::Continue);
             };
             // 已在探测中：直接回 false，不打第二轮请求。

@@ -200,10 +200,13 @@ pub fn migrate_model_keys(env_path: &Path, models_path: &Path) -> MigrationOutco
         }
         let mut catalog = existing.clone();
         let name = {
+            let overlay_models = crate::models::load_overlay_models_for(models_path);
             let base = settings.model.trim().to_string();
             let mut candidate = base.clone();
             let mut n = 2u32;
-            while catalog.models.iter().any(|m| m.name == candidate) {
+            while catalog.models.iter().any(|m| m.name == candidate)
+                || overlay_models.iter().any(|m| m.name == candidate)
+            {
                 candidate = format!("{base}-{n}");
                 n += 1;
             }
@@ -233,7 +236,9 @@ pub fn migrate_model_keys(env_path: &Path, models_path: &Path) -> MigrationOutco
             context_length,
             limits: None,
         });
-        catalog.default_model = Some(name.clone());
+        if catalog.default_model.is_none() {
+            catalog.default_model = Some(name.clone());
+        }
         if let Err(error) = crate::models::save_catalog_to(models_path, &catalog) {
             // 清单没落成 → 绝不注释 .env（否则用户的 key 凭空丢失）。
             return MigrationOutcome::CatalogNotWritable {
@@ -1005,6 +1010,41 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+    }
+
+    /// 已先连上 Magpie（`models.json` 仅有 `default_model: "magpie/..."` 且同目录存在
+    /// `magpie.models.json`）时，旧 `.env` 迁移不得撞名，也不得抢走已有的 `default_model`。
+    #[test]
+    fn migrate_preserves_existing_default_model_and_avoids_overlay_name_collision() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let models = dir.path().join("models.json");
+        let overlay = crate::models::magpie_models_path_for(&models).unwrap();
+        std::fs::write(
+            &overlay,
+            r#"{"models":[{"name":"magpie/demo","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"demo","api_key":"k-magpie"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(&models, r#"{"default_model":"magpie/demo"}"#).unwrap();
+        let env = write_env(
+            dir.path(),
+            "YI_AGENT_PROVIDER=openai\nYI_AGENT_MODEL=magpie/demo\nMODEL_API_KEY=sk-user\n",
+        );
+
+        let outcome = migrate_model_keys(&env, &models);
+        assert_eq!(
+            outcome,
+            MigrationOutcome::Migrated {
+                entry: "magpie/demo-2".to_string()
+            }
+        );
+        let primary = crate::models::try_load_catalog_from(&models).unwrap();
+        assert_eq!(primary.models.len(), 1);
+        assert_eq!(primary.models[0].name, "magpie/demo-2");
+        assert_eq!(
+            primary.default_model.as_deref(),
+            Some("magpie/demo"),
+            "existing default_model must not be overwritten by .env migration"
+        );
     }
 
     use crate::settings::{load_from, write_to};

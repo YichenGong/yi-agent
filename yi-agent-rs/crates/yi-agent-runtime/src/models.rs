@@ -412,13 +412,21 @@ pub fn models_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".yi-agent").join("models.json"))
 }
 
-/// 读清单。缺失 / 不可读 / 不可解析 → 空清单（坏文件绝不阻断启动）。
-/// 逐条过滤：字段非法（空显示名、未知 provider、空 url/model）的条目被跳过。
-pub fn load_catalog() -> ModelCatalog {
-    load_catalog_from(&models_path())
+/// 与主清单同目录的 Magpie 叠加模型文件名。
+const MAGPIE_MODELS_FILE: &str = "magpie.models.json";
+
+/// 由主清单路径推导同目录的 Magpie 叠加清单路径（`<dir>/magpie.models.json`）。
+///
+/// 若传入路径本身已经是 `magpie.models.json` 则返回 `None`，避免自叠加。
+pub fn magpie_models_path_for(path: &Path) -> Option<PathBuf> {
+    if path.file_name().and_then(|name| name.to_str()) == Some(MAGPIE_MODELS_FILE) {
+        return None;
+    }
+    Some(path.with_file_name(MAGPIE_MODELS_FILE))
 }
 
-pub fn load_catalog_from(path: &Path) -> ModelCatalog {
+/// 只读取主清单的宽松版本（不含叠加文件）。
+fn load_primary_catalog_lenient(path: &Path) -> ModelCatalog {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -438,7 +446,81 @@ pub fn load_catalog_from(path: &Path) -> ModelCatalog {
     }
 }
 
+/// 读取同目录 `magpie.models.json` 的只读条目列表（严格版，区分不存在与损坏）。
+///
+/// 只取 `models` 数组；忽略其中的 `default_model` / `subagent_model` /
+/// `subagent_role_models`，保证指针归属仍由用户主清单 `models.json` 单一决定。
+/// 文件缺失或合法空对象（例如 Magpie 断开还原后留下的 `{}`）返回 `Ok(vec![])`。
+fn try_load_overlay_models(path: &Path) -> Result<Vec<ModelEntry>, String> {
+    let Some(overlay_path) = magpie_models_path_for(path) else {
+        return Ok(Vec::new());
+    };
+    let text = match std::fs::read_to_string(&overlay_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "could not read {}: {error}",
+                overlay_path.display()
+            ));
+        }
+    };
+    parse_catalog(&text, &overlay_path)
+        .map(|overlay| overlay.models)
+        .map_err(|error| format!("invalid {}: {error}", overlay_path.display()))
+}
+
+/// 读取同目录 `magpie.models.json` 的只读条目列表（宽松版，坏文件告警并忽略）。
+pub fn load_overlay_models_for(path: &Path) -> Vec<ModelEntry> {
+    match try_load_overlay_models(path) {
+        Ok(models) => models,
+        Err(reason) => {
+            tracing::warn!(%reason, "ignoring unreadable magpie.models.json overlay");
+            Vec::new()
+        }
+    }
+}
+
+/// 判断指定条目名是否存在于主清单同目录的叠加模型文件中。
+pub fn has_overlay_model(path: &Path, name: &str) -> bool {
+    load_overlay_models_for(path)
+        .iter()
+        .any(|entry| entry.name == name)
+}
+
+/// 把叠加文件中的模型条目追加到主清单之后，同名条目始终以用户主清单优先。
+fn merge_overlay_models(catalog: &mut ModelCatalog, overlay_models: Vec<ModelEntry>) {
+    for entry in overlay_models {
+        if !catalog
+            .models
+            .iter()
+            .any(|existing| existing.name == entry.name)
+        {
+            catalog.models.push(entry);
+        }
+    }
+}
+
+/// 读清单。缺失 / 不可读 / 不可解析 → 空清单（坏文件绝不阻断启动）。
+/// 逐条过滤：字段非法（空显示名、未知 provider、空 url/model）的条目被跳过。
+///
+/// 若同目录存在 `magpie.models.json`，会将其中的有效模型条目以只读叠加层追加在
+/// 主清单条目之后（同名时主清单优先），但永不把叠加条目写回 `models.json`。
+pub fn load_catalog() -> ModelCatalog {
+    load_catalog_from(&models_path())
+}
+
+pub fn load_catalog_from(path: &Path) -> ModelCatalog {
+    let mut catalog = load_primary_catalog_lenient(path);
+    merge_overlay_models(&mut catalog, load_overlay_models_for(path));
+    catalog
+}
+
 /// 严格读取清单：区分「文件不存在」与「不可读 / 不可解析」。
+///
+/// **只读取主清单 `path` 本身，绝不合并 `magpie.models.json` 叠加层**：
+/// 所有写路径（`update_catalog_inner`、`migrate_model_keys` 等）都依赖这一不变量，
+/// 以防把只读叠加条目误写回用户主清单 `models.json`。
 ///
 /// `Ok(空清单)` 表示「确定没有配置」（文件缺失是明确信号，调用方据此回退 `cfg`）；
 /// `Err(reason)` 表示「有文件但读不出来 / 解析不了」——调用方据此保留上一次可用值，
@@ -480,8 +562,20 @@ fn fingerprint_of(path: &Path) -> Fingerprint {
     }
 }
 
+fn overlay_fingerprint_of(path: &Path) -> Fingerprint {
+    magpie_models_path_for(path)
+        .map(|overlay_path| fingerprint_of(&overlay_path))
+        .unwrap_or(Fingerprint {
+            mtime: None,
+            size: 0,
+        })
+}
+
 struct WatcherState {
-    fingerprint: Fingerprint,
+    primary_fingerprint: Fingerprint,
+    primary_catalog: ModelCatalog,
+    overlay_fingerprint: Fingerprint,
+    overlay_models: Vec<ModelEntry>,
     catalog: Arc<ModelCatalog>,
 }
 
@@ -510,11 +604,20 @@ impl CatalogWatcher {
     /// 首次读取用宽松版：启动期的坏文件不该让 daemon 起不来（与既有
     /// 「坏文件绝不阻断启动」一致）。
     pub fn new(path: PathBuf) -> Arc<Self> {
-        let catalog = Arc::new(load_catalog_from(&path));
+        // 先取指纹再读内容，避免启动期刚读完就发生写入导致漏掉一次更新。
+        let primary_fingerprint = fingerprint_of(&path);
+        let overlay_fingerprint = overlay_fingerprint_of(&path);
+        let primary_catalog = load_primary_catalog_lenient(&path);
+        let overlay_models = load_overlay_models_for(&path);
+        let mut merged = primary_catalog.clone();
+        merge_overlay_models(&mut merged, overlay_models.clone());
         Arc::new(Self {
             state: Mutex::new(WatcherState {
-                fingerprint: fingerprint_of(&path),
-                catalog,
+                primary_fingerprint,
+                primary_catalog,
+                overlay_fingerprint,
+                overlay_models,
+                catalog: Arc::new(merged),
             }),
             path,
             pinned: false,
@@ -523,9 +626,14 @@ impl CatalogWatcher {
 
     /// 固定快照：永不重读。测试与「本就持有清单」的调用方用它。
     pub fn from_catalog(path: PathBuf, catalog: ModelCatalog) -> Arc<Self> {
+        let primary_fingerprint = fingerprint_of(&path);
+        let overlay_fingerprint = overlay_fingerprint_of(&path);
         Arc::new(Self {
             state: Mutex::new(WatcherState {
-                fingerprint: fingerprint_of(&path),
+                primary_fingerprint,
+                primary_catalog: catalog.clone(),
+                overlay_fingerprint,
+                overlay_models: Vec::new(),
                 catalog: Arc::new(catalog),
             }),
             path,
@@ -539,27 +647,57 @@ impl CatalogWatcher {
         if self.pinned {
             return Arc::clone(&self.state.lock().unwrap_or_else(|p| p.into_inner()).catalog);
         }
-        let observed = fingerprint_of(&self.path);
+        let observed_primary = fingerprint_of(&self.path);
+        let observed_overlay = overlay_fingerprint_of(&self.path);
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if observed == state.fingerprint {
+        let primary_changed = observed_primary != state.primary_fingerprint;
+        let overlay_changed = observed_overlay != state.overlay_fingerprint;
+        if !primary_changed && !overlay_changed {
             return Arc::clone(&state.catalog);
         }
-        match try_load_catalog_from(&self.path) {
-            Ok(catalog) => {
-                state.fingerprint = observed;
-                state.catalog = Arc::new(catalog);
-                Arc::clone(&state.catalog)
-            }
-            Err(reason) => {
-                // 保留 last-known-good，且**不推进指纹**：文件改好后下一次调用即生效。
-                tracing::warn!(
-                    path = %self.path.display(),
-                    %reason,
-                    "model catalog is unreadable; keeping the last known good catalog"
-                );
-                Arc::clone(&state.catalog)
+
+        let mut updated = false;
+        if primary_changed {
+            match try_load_catalog_from(&self.path) {
+                Ok(catalog) => {
+                    state.primary_fingerprint = observed_primary;
+                    state.primary_catalog = catalog;
+                    updated = true;
+                }
+                Err(reason) => {
+                    // 保留 last-known-good，且**不推进指纹**：文件改好后下一次调用即生效。
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        %reason,
+                        "model catalog is unreadable; keeping the last known good catalog"
+                    );
+                }
             }
         }
+        if overlay_changed {
+            match try_load_overlay_models(&self.path) {
+                Ok(overlay_models) => {
+                    state.overlay_fingerprint = observed_overlay;
+                    state.overlay_models = overlay_models;
+                    updated = true;
+                }
+                Err(reason) => {
+                    // 叠加文件损坏仅保留上次可用叠加条目，绝不阻断主清单热重载。
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        %reason,
+                        "magpie model overlay is unreadable; keeping the last known good overlay"
+                    );
+                }
+            }
+        }
+
+        if updated {
+            let mut merged = state.primary_catalog.clone();
+            merge_overlay_models(&mut merged, state.overlay_models.clone());
+            state.catalog = Arc::new(merged);
+        }
+        Arc::clone(&state.catalog)
     }
 }
 
@@ -725,9 +863,12 @@ pub fn append_model_with_outcome(
 ) -> Result<AppendModelOutcome, CatalogEditError> {
     let base = entry.name.trim().to_string();
     update_catalog(path, move |catalog| {
+        let overlay_models = load_overlay_models_for(path);
         let mut name = base.clone();
         let mut n = 2u32;
-        while catalog.models.iter().any(|m| m.name == name) {
+        while catalog.models.iter().any(|m| m.name == name)
+            || overlay_models.iter().any(|m| m.name == name)
+        {
             name = format!("{base}-{n}");
             n += 1;
         }
@@ -790,6 +931,7 @@ fn set_reference(
     let outcome = update_catalog_if(path, |catalog| {
         if let Some(name) = &requested
             && !catalog.models.iter().any(|m| &m.name == name)
+            && !has_overlay_model(path, name)
         {
             return None;
         }
@@ -2801,5 +2943,210 @@ mod resolve_tests {
             resolve_subagent_effective(&cfg, &cleared, Some(SubagentRole::Chore));
         assert_eq!(hit_fb.as_deref(), Some("sub"));
         assert_eq!(eff_fb.model, "m-sub");
+    }
+
+    /// 同目录存在 `magpie.models.json` 时，读取清单应合并其中的条目，且：
+    /// 1) 用户主清单 `models.json` 同名条目优先；
+    /// 2) 叠加文件里的指针字段（default/subagent/role）被忽略；
+    /// 3) 即使主清单不存在也能读到叠加条目；
+    /// 4) 严格读取 `try_load_catalog_from` 绝不把叠加条目混入主清单写路径。
+    #[test]
+    fn load_catalog_merges_magpie_overlay_without_polluting_primary_writes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let overlay_path = magpie_models_path_for(&path).unwrap();
+        assert_eq!(overlay_path, dir.path().join("magpie.models.json"));
+        assert!(magpie_models_path_for(&overlay_path).is_none());
+
+        // 主清单尚不存在时，仍能读到叠加条目，且叠加文件里的指针字段不会生效。
+        std::fs::write(
+            &overlay_path,
+            r#"{
+                "models": [
+                    {"name":"magpie/a","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"a","api_key":"k-magpie"},
+                    {"name":"shared","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"overlay-model","api_key":"k-overlay"}
+                ],
+                "default_model": "magpie/a",
+                "subagent_model": "magpie/a",
+                "subagent_role_models": { "explore": "magpie/a" }
+            }"#,
+        )
+        .unwrap();
+        let overlay_only = load_catalog_from(&path);
+        assert_eq!(overlay_only.models.len(), 2);
+        assert!(overlay_only.default_model.is_none());
+        assert!(overlay_only.subagent_model.is_none());
+        assert!(overlay_only.subagent_role_models.is_empty());
+
+        // 写入主清单后：用户同名条目 `shared` 优先，非冲突叠加条目追加在后。
+        let mut user_shared = entry("shared");
+        user_shared.model = "user-model".into();
+        save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![user_shared],
+                default_model: Some("magpie/a".into()),
+                subagent_model: None,
+                subagent_role_models: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let merged = load_catalog_from(&path);
+        let names: Vec<&str> = merged.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["shared", "magpie/a"]);
+        assert_eq!(merged.models[0].model, "user-model");
+        assert_eq!(merged.default_model.as_deref(), Some("magpie/a"));
+
+        // `try_load_catalog_from` 仅读主清单，保证 update/save 永不把叠加条目写回 models.json。
+        let primary_only = try_load_catalog_from(&path).unwrap();
+        let primary_names: Vec<&str> = primary_only
+            .models
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(primary_names, vec!["shared"]);
+
+        // 对叠加条目设置指针应成功，且只改写 models.json 的指针，不把叠加条目复制进 models.json。
+        set_default_model(&path, Some("magpie/a")).unwrap();
+        set_subagent_model(&path, Some("magpie/a")).unwrap();
+        set_subagent_role_model(&path, SubagentRole::Explore, Some("magpie/a")).unwrap();
+
+        let raw_primary = try_load_catalog_from(&path).unwrap();
+        assert_eq!(raw_primary.models.len(), 1);
+        assert_eq!(raw_primary.models[0].name, "shared");
+        assert_eq!(raw_primary.default_model.as_deref(), Some("magpie/a"));
+        assert_eq!(raw_primary.subagent_model.as_deref(), Some("magpie/a"));
+        assert_eq!(
+            raw_primary
+                .subagent_role_models
+                .get(&SubagentRole::Explore)
+                .map(String::as_str),
+            Some("magpie/a")
+        );
+
+        // 追加与叠加层同名的用户条目时应自动避让（加 `-2` 后缀）。
+        let added = append_model(&path, entry("magpie/a"), DefaultPolicy::IfUnset).unwrap();
+        assert_eq!(added, "magpie/a-2");
+    }
+
+    /// 叠加文件被 Magpie 断开后留空 `{}` 或损坏时，不得影响用户主清单。
+    #[test]
+    fn load_catalog_tolerates_empty_or_corrupt_magpie_overlay() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let overlay_path = magpie_models_path_for(&path).unwrap();
+        save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![entry("mine")],
+                default_model: Some("mine".into()),
+                subagent_model: None,
+                subagent_role_models: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        std::fs::write(&overlay_path, "{}").unwrap();
+        let after_empty = load_catalog_from(&path);
+        assert_eq!(after_empty.models.len(), 1);
+        assert_eq!(after_empty.models[0].name, "mine");
+
+        std::fs::write(&overlay_path, "{ broken json").unwrap();
+        let after_corrupt = load_catalog_from(&path);
+        assert_eq!(after_corrupt.models.len(), 1);
+        assert_eq!(after_corrupt.models[0].name, "mine");
+    }
+
+    /// `CatalogWatcher` 必须同时感知 `magpie.models.json` 的新增、变更、损坏保留旧值与断开清空。
+    #[test]
+    fn watcher_tracks_magpie_overlay_changes_and_keeps_last_good_on_corrupt_overlay() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let overlay_path = magpie_models_path_for(&path).unwrap();
+        save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![entry("mine")],
+                default_model: Some("mine".into()),
+                subagent_model: None,
+                subagent_role_models: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let watcher = CatalogWatcher::new(path.clone());
+        let initial = watcher.current();
+        assert_eq!(initial.models.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&initial, &watcher.current()));
+
+        // Magpie 写入叠加文件后，watcher 无需改 models.json 即可热重载出新条目。
+        std::fs::write(
+            &overlay_path,
+            r#"{"models":[{"name":"magpie/a","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"a","api_key":"k"}]}"#,
+        )
+        .unwrap();
+        let connected = watcher.current();
+        let names: Vec<&str> = connected.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["mine", "magpie/a"]);
+
+        // 叠加文件半写损坏：保留上一次可用快照，且不推进指纹。
+        std::fs::write(&overlay_path, "{ half-written").unwrap();
+        let during_corrupt = watcher.current();
+        assert!(std::sync::Arc::ptr_eq(&connected, &during_corrupt));
+
+        // 叠加文件恢复（如目录刷新）：下一次 current() 立即生效。
+        std::fs::write(
+            &overlay_path,
+            r#"{"models":[{"name":"magpie/b","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"b","api_key":"k2"}]}"#,
+        )
+        .unwrap();
+        let updated = watcher.current();
+        let updated_names: Vec<&str> = updated.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(updated_names, vec!["mine", "magpie/b"]);
+
+        // Magpie 断开（DelJSON 后留下 `{}`）：回到仅剩用户主清单。
+        std::fs::write(&overlay_path, "{}").unwrap();
+        let disconnected = watcher.current();
+        let disconnected_names: Vec<&str> = disconnected
+            .models
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(disconnected_names, vec!["mine"]);
+
+        // 叠加文件损坏期间，用户更新主清单 `models.json` 仍必须立刻生效。
+        std::fs::write(
+            &overlay_path,
+            r#"{"models":[{"name":"magpie/c","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"c","api_key":"k3"}]}"#,
+        )
+        .unwrap();
+        let before_corrupt = watcher.current();
+        assert_eq!(before_corrupt.models.len(), 2);
+        std::fs::write(&overlay_path, "{ broken overlay").unwrap();
+        save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![entry("mine"), entry("mine-2")],
+                default_model: Some("mine-2".into()),
+                subagent_model: None,
+                subagent_role_models: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let primary_reloaded = watcher.current();
+        let primary_reloaded_names: Vec<&str> = primary_reloaded
+            .models
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(primary_reloaded_names, vec!["mine", "mine-2", "magpie/c"]);
+        assert_eq!(primary_reloaded.default_model.as_deref(), Some("mine-2"));
+
+        // 叠加文件被直接删除（而非留空 `{}`）也能热重载移除叠加条目。
+        std::fs::remove_file(&overlay_path).unwrap();
+        let removed = watcher.current();
+        let removed_names: Vec<&str> = removed.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(removed_names, vec!["mine", "mine-2"]);
     }
 }
