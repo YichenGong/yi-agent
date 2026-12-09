@@ -737,6 +737,64 @@ pub enum Notification {
         thread_id: Option<String>,
         note: Option<String>,
     },
+    // ---- 推理速度遥测（实验开关 `inference_telemetry` 门控）----
+    //
+    // 四条都**不落盘**：`.jsonl` / SQLite / `.partial.json` / `replay_history`
+    // 均不写入，重连后不重放。它们只是右栏实时仪表的数据流，属于纯展示层。
+    // 服务端只在开关打开时才产出（见 `Translator` 的 gate），release 构建下
+    // 恒关，故线上零推送、前端零入口。
+    /// 单次 provider 调用的开始帧，带服务端量出的 prefill 估算。
+    #[serde(rename = "thread/inference/started")]
+    InferenceStarted {
+        thread_id: String,
+        #[ts(type = "number")]
+        call_seq: u32,
+        model: String,
+        #[ts(type = "number")]
+        prefill_est: u32,
+    },
+    /// 工具调用入参的流式 JSON 分片，**只**由 `DecodeDelta` 转发。
+    ///
+    /// 正文与思考不在此通道重复：它们继续走既有的 `item/delta` 与
+    /// `thread/reasoningDelta`，本帧只补上「这段解码属于第几次调用」。
+    #[serde(rename = "thread/inference/decodeDelta")]
+    InferenceDecodeDelta {
+        thread_id: String,
+        #[ts(type = "number")]
+        call_seq: u32,
+        text: String,
+    },
+    /// 单次 provider 调用的结束帧：真实 TTFT、纯解码耗时与总耗时。
+    #[serde(rename = "thread/inference/completed")]
+    InferenceCompleted {
+        thread_id: String,
+        #[ts(type = "number")]
+        call_seq: u32,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number")]
+        output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number")]
+        ttft_ms: Option<u64>,
+        #[ts(type = "number")]
+        decode_ms: u64,
+        #[ts(type = "number")]
+        total_ms: u64,
+        aborted: bool,
+    },
+    /// 单次工具执行耗时（不含权限审批等待）。
+    #[serde(rename = "thread/inference/toolTiming")]
+    InferenceToolTiming {
+        thread_id: String,
+        call_id: String,
+        name: String,
+        #[ts(type = "number")]
+        duration_ms: u64,
+    },
     #[serde(rename = "error")]
     Error { message: String },
 }
@@ -771,7 +829,11 @@ impl Notification {
             | Notification::TokenUsage { thread_id, .. }
             | Notification::AgentTraceEvent { thread_id, .. }
             | Notification::AgentChildrenUpdated { thread_id, .. }
-            | Notification::ProcessUpdated { thread_id, .. } => Some(thread_id),
+            | Notification::ProcessUpdated { thread_id, .. }
+            | Notification::InferenceStarted { thread_id, .. }
+            | Notification::InferenceDecodeDelta { thread_id, .. }
+            | Notification::InferenceCompleted { thread_id, .. }
+            | Notification::InferenceToolTiming { thread_id, .. } => Some(thread_id),
             // Side notifications are **directed** (`hub.reply` to the owner), so
             // their thread key is never consulted by a broadcast filter. Reporting
             // the parent here keeps the frame categorised as content if it ever
@@ -2297,6 +2359,72 @@ mod tests {
     /// subscription filter applies to it like any other thread frame), keyed by
     /// the thread, with the caller's token echoed verbatim.
     #[test]
+    /// 推理遥测四帧：都带 thread 键、都走内容层按订阅过滤，且线上方法名
+    /// 与字段口径（u64 为 JSON 数字、可选字段缺省即省略）符合约定。
+    #[test]
+    fn inference_notifications_route_to_their_thread_as_content() {
+        let started = Notification::InferenceStarted {
+            thread_id: "t1".to_string(),
+            call_seq: 1,
+            model: "m".to_string(),
+            prefill_est: 500,
+        };
+        let v = serde_json::to_value(NotificationEnvelope::new(&started)).unwrap();
+        assert_eq!(v["method"], serde_json::json!("thread/inference/started"));
+        assert_eq!(v["params"]["call_seq"], serde_json::json!(1));
+        assert_eq!(started.thread_key(), Some("t1"));
+        assert_eq!(started.delivery(), Delivery::Content);
+
+        let decode = Notification::InferenceDecodeDelta {
+            thread_id: "t1".to_string(),
+            call_seq: 2,
+            text: "{}".to_string(),
+        };
+        let v = serde_json::to_value(NotificationEnvelope::new(&decode)).unwrap();
+        assert_eq!(
+            v["method"],
+            serde_json::json!("thread/inference/decodeDelta")
+        );
+        assert_eq!(decode.delivery(), Delivery::Content);
+
+        let completed = Notification::InferenceCompleted {
+            thread_id: "t1".to_string(),
+            call_seq: 2,
+            model: "m".to_string(),
+            input_tokens: Some(800),
+            output_tokens: None,
+            ttft_ms: Some(90),
+            decode_ms: 500,
+            total_ms: 590,
+            aborted: false,
+        };
+        let v = serde_json::to_value(NotificationEnvelope::new(&completed)).unwrap();
+        assert_eq!(v["method"], serde_json::json!("thread/inference/completed"));
+        // u64 在线上必须是 JSON 数字，不是字符串。
+        assert_eq!(v["params"]["total_ms"], serde_json::json!(590));
+        // `None` 的可选字段必须整键省略，而不是序列化成 null。
+        assert!(
+            v["params"].get("output_tokens").is_none(),
+            "absent optional must be omitted: {v:?}"
+        );
+        assert_eq!(completed.delivery(), Delivery::Content);
+
+        let tool = Notification::InferenceToolTiming {
+            thread_id: "t1".to_string(),
+            call_id: "c1".to_string(),
+            name: "edit".to_string(),
+            duration_ms: 18,
+        };
+        let v = serde_json::to_value(NotificationEnvelope::new(&tool)).unwrap();
+        assert_eq!(
+            v["method"],
+            serde_json::json!("thread/inference/toolTiming")
+        );
+        assert_eq!(v["params"]["duration_ms"], serde_json::json!(18));
+        assert_eq!(tool.thread_key(), Some("t1"));
+        assert_eq!(tool.delivery(), Delivery::Content);
+    }
+
     fn history_ready_notification_is_content_scoped_and_correlates() {
         let n = Notification::ThreadHistoryReady {
             thread_id: "t1".to_string(),
