@@ -39,6 +39,10 @@ import {
   publishSidebarWidth,
   saveSidebarWidth,
 } from "../lib/sidebarWidth";
+import {
+  loadExpandedWorkspaces,
+  saveExpandedWorkspaces,
+} from "../lib/workspaceExpansion";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import { useLongPress, type LongPressTarget } from "../lib/useLongPress";
 import { resolveSidebarPressTarget } from "../lib/sidebarPress";
@@ -458,10 +462,12 @@ export function ThreadSidebar({
   // 会让人没法清空它，所以 query 非空也强制可见——这条同时兜住「外部程序化写入
   // query」的路径。
   const searchVisible = isMobile || searchOpen || query !== "";
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  // 已展开的工作区路径集合（正极性）：不在集合中即默认收起。初值来自本机持久化，
+  // 故上次的展开状态跨重启保留；无记录/损坏/存储不可用时为空集，即全部收起。
+  const [expanded, setExpanded] = useState<Set<string>>(() => loadExpandedWorkspaces());
   // 置顶分区自身的折叠状态（与工作区分组的折叠互不影响）。
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
-  // 「看板会话」小节的折叠状态：独立于项目组的 `collapsed`，键为 workspace。
+  // 「看板会话」小节的折叠状态：独立于项目组的 `expanded`，键为 workspace。
   const [boardCollapsed, setBoardCollapsed] = useState<Set<string>>(new Set());
   const toggleBoardCollapse = (ws: string) => {
     setBoardCollapsed((prev) => {
@@ -736,11 +742,41 @@ export function ThreadSidebar({
     setEditingId(null);
   };
 
+  /**
+   * 工作区展开状态的三个写入口。**所有**变更都经过这里，从而保证：
+   * 1. 内存 `expanded` 与 `localStorage` 永远同步（不会出现「界面展开了、重启又收起」）；
+   * 2. 只在集合真的变化时收窄/落盘，`prev` 不变时直接返回原引用，不触发多余渲染。
+   *
+   * `expanded` 是正极性集合：加入 = 展开，删除 = 收起。
+   */
   const toggleCollapse = (ws: string) => {
-    setCollapsed((prev) => {
+    setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(ws)) next.delete(ws);
       else next.add(ws);
+      saveExpandedWorkspaces(next);
+      return next;
+    });
+  };
+
+  /** 只展开（reveal 用）：已在集合中则原样返回，绝不收起用户已展开的其它目录。 */
+  const expandWorkspace = (ws: string) => {
+    setExpanded((prev) => {
+      if (prev.has(ws)) return prev;
+      const next = new Set(prev);
+      next.add(ws);
+      saveExpandedWorkspaces(next);
+      return next;
+    });
+  };
+
+  /** 工作区被显式移除时清掉它的展开记录，避免同名路径重新加入时带着过时状态。 */
+  const forgetWorkspaceExpansion = (ws: string) => {
+    setExpanded((prev) => {
+      if (!prev.has(ws)) return prev;
+      const next = new Set(prev);
+      next.delete(ws);
+      saveExpandedWorkspaces(next);
       return next;
     });
   };
@@ -1133,7 +1169,7 @@ export function ThreadSidebar({
     indentLevel: 0 | 2,
   ) => {
     // 搜索期间强制展开（与目录折叠同一口径）：命中成员被折叠挡住等于搜不到。
-    const expanded = searching || expandedGroups.has(group.id);
+    const boxExpanded = searching || expandedGroups.has(group.id);
     const editing =
       editingGroup?.groupId === group.id && editingGroup.workspace === workspace
         ? editingGroup.field
@@ -1169,11 +1205,11 @@ export function ThreadSidebar({
           <button
             type="button"
             aria-label={
-              expanded
+              boxExpanded
                 ? t("sidebar.group.collapseAria", { name: group.name })
                 : t("sidebar.group.expandAria", { name: group.name })
             }
-            title={expanded ? t("sidebar.collapse") : t("sidebar.expand")}
+            title={boxExpanded ? t("sidebar.collapse") : t("sidebar.expand")}
             onClick={() =>
               setExpandedGroups((prev) => {
                 const next = new Set(prev);
@@ -1184,7 +1220,7 @@ export function ThreadSidebar({
             }
             className="shrink-0 px-0.5 text-fg-subtle hover:text-fg-muted"
           >
-            {expanded ? "▾" : "▸"}
+            {boxExpanded ? "▾" : "▸"}
           </button>
           {editing === "name" ? (
             <input
@@ -1227,7 +1263,7 @@ export function ThreadSidebar({
             {members.length}
           </span>
         </div>
-        {expanded && (
+        {boxExpanded && (
           <div className="border-t border-line-strong/60 px-2 py-1">
             {editing === "description" ? (
               <textarea
@@ -1257,7 +1293,7 @@ export function ThreadSidebar({
             )}
           </div>
         )}
-        {expanded &&
+        {boxExpanded &&
           members.map((t) =>
             renderThread(t, { rowAttr: "group", indentLevel: indentLevel === 2 ? 2 : 1 }),
           )}
@@ -1884,12 +1920,7 @@ export function ThreadSidebar({
     // ② 组框：目录与框本身是两个键，都要展开。与渲染同构——置顶但在框里的
     //    会话在 Pinned 区与框内各出现一次，必须两处都可见。
     for (const { workspace, group } of boxes) {
-      setCollapsed((prev) => {
-        if (!prev.has(workspace)) return prev;
-        const next = new Set(prev);
-        next.delete(workspace);
-        return next;
-      });
+      expandWorkspace(workspace);
       setExpandedGroups((prev) => {
         if (prev.has(group.id)) return prev;
         const next = new Set(prev);
@@ -1902,12 +1933,7 @@ export function ThreadSidebar({
     //    置顶的只在 Pinned 区出现，故不展开该小节。
     if (!inPinned && summary?.driver_ref) {
       if (owner !== null) {
-        setCollapsed((prev) => {
-          if (!prev.has(owner)) return prev;
-          const next = new Set(prev);
-          next.delete(owner);
-          return next;
-        });
+        expandWorkspace(owner);
         setBoardCollapsed((prev) => {
           if (prev.has(owner)) return prev;
           const next = new Set(prev);
@@ -1919,12 +1945,7 @@ export function ThreadSidebar({
 
     // ④ 普通会话（未置顶、非驱动、不在任何组框里）：只展开所在目录。
     if (!inPinned && !summary?.driver_ref && boxes.length === 0 && owner !== null) {
-      setCollapsed((prev) => {
-        if (!prev.has(owner)) return prev;
-        const next = new Set(prev);
-        next.delete(owner);
-        return next;
-      });
+      expandWorkspace(owner);
     }
 
     setPendingScroll({ threadId, nonce: revealRequest.nonce });
@@ -1969,7 +1990,7 @@ export function ThreadSidebar({
       }
     }
     setPendingScroll(null);
-  }, [pendingScroll, collapsed, boardCollapsed, expandedGroups, pinnedCollapsed, query, groups]);
+  }, [pendingScroll, expanded, boardCollapsed, expandedGroups, pinnedCollapsed, query, groups]);
 
   const clearQuery = () => setQuery("");
 
@@ -2127,7 +2148,7 @@ export function ThreadSidebar({
     const isChild = indent === 1 || linkedChildOf.has(g.workspace);
     // 搜索期间忽略折叠（与置顶分区同一口径）：否则命中附属根的会话行会被折叠状态
     // 挡住，搜到了却看不见。
-    const isCollapsed = searching ? false : collapsed.has(g.workspace);
+    const isCollapsed = searching ? false : !expanded.has(g.workspace);
     const menuKind: "group" | "child" = isChild ? "child" : "group";
     const menuOpen = menu?.kind === menuKind && menu.ws === g.workspace;
     return (
@@ -2303,6 +2324,7 @@ export function ThreadSidebar({
                   onClick={() => {
                     closeMenus();
                     onRemoveWorkspace(g.workspace);
+                    forgetWorkspaceExpansion(g.workspace);
                   }}
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                 >
