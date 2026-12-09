@@ -212,6 +212,8 @@ describe("MessageInput", () => {
     const { container } = renderInput();
     const root = container.querySelector<HTMLElement>("[data-composer-variant='chat']");
     expect(root).not.toBeNull();
+    // 水平安全边距由 App 外层 composer 容器统一承担，避免在 max-w-3xl 内部二次缩进。
+    expect(root!.className).not.toMatch(/(^|\s)px-/);
     const card = screen.getByTestId("composer-card");
     expect(card.className).toContain("rounded-2xl");
     expect(card.className).toContain("shadow-xs");

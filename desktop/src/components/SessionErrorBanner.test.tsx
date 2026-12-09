@@ -34,10 +34,11 @@ describe("SessionErrorBanner", () => {
     expect(screen.getByRole("button", { name: "复制" })).toBeTruthy();
   });
 
-  it("uses px-4 horizontal padding to align with MessageInput and ChatView", () => {
+  it("omits horizontal padding so the banner stays flush with the centered composer card", () => {
     render(<SessionErrorBanner message="alignment check" />);
     const banner = screen.getByTestId("session-error-banner");
-    expect(banner.className).toContain("px-4");
-    expect(banner.className).not.toContain("px-3");
+    expect(banner.className).toContain("shrink-0");
+    expect(banner.className).toContain("pt-2.5");
+    expect(banner.className).not.toMatch(/(^|\s)px-/);
   });
 });

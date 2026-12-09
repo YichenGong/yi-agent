@@ -5552,7 +5552,7 @@ export default function App() {
       {composerFeedback !== null && (
         <p
           role="status"
-          className={`flex items-center gap-2 px-4 pt-2 text-xs ${
+          className={`flex items-center gap-2 pt-2 text-xs ${
             composerFeedback.tone === "error"
               ? "text-red-500"
               : composerFeedback.tone === "warn"
@@ -6144,9 +6144,14 @@ export default function App() {
                 {isHomeEmpty ? searchBar : null}
                 <div
                   key="composer"
-                  className={isHomeEmpty ? "w-full max-w-3xl" : "mx-auto w-full max-w-3xl"}
+                  className={isHomeEmpty ? "w-full max-w-3xl" : "w-full px-4"}
                 >
-                  {composerSection}
+                  <div
+                    data-composer-inner=""
+                    className={isHomeEmpty ? "w-full" : "mx-auto w-full max-w-3xl"}
+                  >
+                    {composerSection}
+                  </div>
                 </div>
               </div>
             )}

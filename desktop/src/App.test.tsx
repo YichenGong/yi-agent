@@ -12004,16 +12004,25 @@ describe("App home-page redesign", () => {
     expect(document.querySelector('[data-composer-variant="chat"]')).not.toBeNull();
     expect(document.querySelector('[data-composer-variant="home"]')).toBeNull();
 
-    // chat 形态的输入区外层同样收在 768px 列里，且与首页不同、需要自己居中：
-    // 首页布局自带宽度的居中列，chat 分支是铺满的外壳，所以 `mx-auto` 只能加在这里。
+    // 对话态输入区采用与 ChatView 完全镜像的两层盒模型：
+    // 外层全宽承接 px-4（不限 max-w-3xl），内层 mx-auto w-full max-w-3xl 居中，
+    // 保证输入卡与上方 [data-transcript-content] 同为 768px 且左右边缘齐平。
     const chatComposer = document.querySelector<HTMLElement>('[data-composer-variant="chat"]');
     expect(chatComposer).not.toBeNull();
     expect(document.querySelector('[data-composer-variant="home"]')).toBeNull();
-    const composerWrap = chatComposer!.parentElement;
-    expect(composerWrap).not.toBeNull();
-    expect(composerWrap!.className).toContain("mx-auto");
-    expect(composerWrap!.className).toContain("w-full");
-    expect(composerWrap!.className).toContain("max-w-3xl");
+    const innerWrap = chatComposer!.parentElement;
+    expect(innerWrap).not.toBeNull();
+    expect(innerWrap!.hasAttribute("data-composer-inner")).toBe(true);
+    expect(innerWrap!.className).toContain("mx-auto");
+    expect(innerWrap!.className).toContain("w-full");
+    expect(innerWrap!.className).toContain("max-w-3xl");
+    expect(innerWrap!.className).not.toMatch(/(^|\s)px-/);
+
+    const outerWrap = innerWrap!.parentElement;
+    expect(outerWrap).not.toBeNull();
+    expect(outerWrap!.className).toContain("w-full");
+    expect(outerWrap!.className).toContain("px-4");
+    expect(outerWrap!.className).not.toContain("max-w-3xl");
   });
 
   it("moves the detail panel toggle into the main top bar and keeps it toggling", async () => {
