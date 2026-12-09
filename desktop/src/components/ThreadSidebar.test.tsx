@@ -12,6 +12,10 @@ import {
   MAX_SIDEBAR_WIDTH,
   SIDEBAR_WIDTH_STORAGE_KEY,
 } from "../lib/sidebarWidth";
+import {
+  EXPANDED_WORKSPACES_STORAGE_KEY,
+  saveExpandedWorkspaces,
+} from "../lib/workspaceExpansion";
 
 afterEach(() => {
   cleanup();
@@ -74,8 +78,35 @@ function sidebarProps(overrides: Partial<ComponentProps<typeof ThreadSidebar>> =
   return props;
 }
 
-function renderSidebar(overrides: Partial<ComponentProps<typeof ThreadSidebar>> = {}) {
-  return render(<ThreadSidebar {...sidebarProps(overrides)} />);
+/**
+ * 把 `groups` 里的 workspace 全部预置为展开态。
+ *
+ * 直接 `render(<ThreadSidebar .../>)` 的用例（不经过 `renderSidebar`）需要它来保留
+ * 「挂载后就能看到会话行」的前提；专测冷启动语义的用例则不应调用。
+ */
+function seedAllExpanded(groups: WorkspaceGroup[]) {
+  saveExpandedWorkspaces(new Set(groups.map((g) => g.workspace)));
+}
+
+/**
+ * 渲染侧栏。
+ *
+ * 工作区默认收起后，既有大量「挂载后就能看到会话行」的用例会全部变红。故这里默认
+ * 先把传入 `groups` 的 workspace 预置为展开态（仅在 `localStorage` 里还没有该键时
+ * 写，避免覆盖用例自己准备的数据），让它们继续测各自关心的事。
+ *
+ * 专测冷启动语义的用例传 `{ seedExpanded: false }`：什么都不写，观察真实默认值。
+ */
+function renderSidebar(
+  overrides: Partial<ComponentProps<typeof ThreadSidebar>> = {},
+  options: { seedExpanded?: boolean } = {},
+) {
+  const props = sidebarProps(overrides);
+  const { seedExpanded = true } = options;
+  if (seedExpanded && localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY) === null) {
+    saveExpandedWorkspaces(new Set(props.groups.map((g) => g.workspace)));
+  }
+  return render(<ThreadSidebar {...props} />);
 }
 
 const newThreadTrigger = (container: HTMLElement) =>
@@ -632,6 +663,7 @@ describe("ThreadSidebar status", () => {
 
   it("keeps the running badge mounted across a status flip", () => {
     const props = sidebarProps({ statuses: new Map([["1", "running"]]) });
+    seedAllExpanded(props.groups);
     const { container, rerender } = render(<ThreadSidebar {...props} />);
     const running = container.querySelector('[aria-label="Thread status"]')!;
     expect(running).not.toBeNull();
@@ -680,6 +712,7 @@ describe("ThreadSidebar status", () => {
         ],
         statuses: new Map([["1", "running"]]),
       });
+      seedAllExpanded(props.groups);
       const { container, rerender } = render(<ThreadSidebar {...props} />);
       const badge = container.querySelector('[aria-label="Thread status"]')!;
       expect(badge).not.toBeNull();
@@ -3124,6 +3157,7 @@ describe("多选右键菜单", () => {
 
   it("菜单打开期间目标会话全部消失时自动隐藏菜单，不留空壳", () => {
     const initial = sidebarProps({ groups: mkGroups() });
+    seedAllExpanded(initial.groups);
     const { container, rerender } = render(<ThreadSidebar {...initial} />);
     fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
     fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="a"]')!);
@@ -3225,5 +3259,102 @@ describe("ThreadSidebar Workspaces 区域与图标", () => {
     renderSidebar({ isMobile: true });
     expect(screen.queryByLabelText("搜索开关")).toBeNull();
     expect(screen.queryByLabelText("搜索会话")).not.toBeNull();
+  });
+});
+
+describe("ThreadSidebar workspace collapse default and persistence", () => {
+  it("collapses all workspaces by default when localStorage is empty", () => {
+    const { container } = renderSidebar({}, { seedExpanded: false });
+    expect(container.textContent).toContain("projA");
+    expect(container.textContent).toContain("projB");
+    expect(container.textContent).not.toContain("alpha-thread");
+    expect(container.textContent).not.toContain("beta-thread");
+    expect(container.querySelectorAll('[aria-label="Expand"]').length).toBe(2);
+  });
+
+  it("persists expanded workspaces across remounts", () => {
+    const first = renderSidebar({}, { seedExpanded: false });
+    fireEvent.click(first.container.querySelectorAll('[aria-label="Expand"]')[0]!);
+    expect(first.container.textContent).toContain("alpha-thread");
+    expect(first.container.textContent).not.toContain("beta-thread");
+    expect(JSON.parse(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)!)).toEqual([
+      "/work/projA",
+    ]);
+
+    first.unmount();
+
+    const second = renderSidebar({}, { seedExpanded: false });
+    expect(second.container.textContent).toContain("alpha-thread");
+    expect(second.container.textContent).not.toContain("beta-thread");
+  });
+
+  it("persists collapsing an expanded workspace", () => {
+    localStorage.setItem(EXPANDED_WORKSPACES_STORAGE_KEY, JSON.stringify(["/work/projA"]));
+    const { container } = renderSidebar({}, { seedExpanded: false });
+    expect(container.textContent).toContain("alpha-thread");
+
+    fireEvent.click(container.querySelector('[aria-label="Collapse"]')!);
+    expect(container.textContent).not.toContain("alpha-thread");
+    expect(JSON.parse(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)!)).toEqual([]);
+  });
+
+  it("falls back to all collapsed when stored data is corrupt", () => {
+    localStorage.setItem(EXPANDED_WORKSPACES_STORAGE_KEY, "{bad json");
+    const { container } = renderSidebar({}, { seedExpanded: false });
+    expect(container.textContent).not.toContain("alpha-thread");
+    expect(container.textContent).not.toContain("beta-thread");
+  });
+
+  it("keeps new workspaces collapsed when groups arrive asynchronously after mount", () => {
+    const { container, rerender } = renderSidebar({ groups: [] }, { seedExpanded: false });
+    rerender(<ThreadSidebar {...sidebarProps({ groups })} />);
+    expect(container.textContent).not.toContain("alpha-thread");
+    expect(container.textContent).not.toContain("beta-thread");
+  });
+
+  it("does not overwrite persisted state while searching", () => {
+    const { container } = renderSidebar({}, { seedExpanded: false });
+    const input = openSearchBox();
+    fireEvent.change(input, { target: { value: "alpha" } });
+    expect(container.textContent).toContain("alpha-thread");
+    expect(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)).toBeNull();
+
+    fireEvent.change(input, { target: { value: "" } });
+    expect(container.textContent).not.toContain("alpha-thread");
+  });
+
+  it("auto-expands and persists the target workspace on revealRequest", () => {
+    const { container, rerender } = renderSidebar({}, { seedExpanded: false });
+    expect(container.textContent).not.toContain("beta-thread");
+
+    rerender(
+      <ThreadSidebar
+        {...sidebarProps({ revealRequest: { threadId: "2", nonce: 1 } })}
+      />,
+    );
+    expect(container.textContent).toContain("beta-thread");
+    expect(container.textContent).not.toContain("alpha-thread");
+    expect(JSON.parse(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)!)).toEqual([
+      "/work/projB",
+    ]);
+  });
+
+  it("removes a workspace from persisted expanded set when removed via context menu", () => {
+    localStorage.setItem(
+      EXPANDED_WORKSPACES_STORAGE_KEY,
+      JSON.stringify(["/work/projA", "/work/projB"]),
+    );
+    const onRemoveWorkspace = vi.fn();
+    const { container } = renderSidebar({ onRemoveWorkspace }, { seedExpanded: false });
+    const header = container.querySelector('[data-ws-header="/work/projA"]')!;
+    fireEvent.contextMenu(header);
+    const removeBtn = Array.from(container.querySelectorAll('[role="menuitem"]')).find((el) =>
+      el.textContent?.includes("Remove"),
+    )!;
+    fireEvent.click(removeBtn);
+    expect(onRemoveWorkspace).toHaveBeenCalledWith("/work/projA");
+    expect(JSON.parse(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)!)).toEqual([
+      "/work/projB",
+    ]);
   });
 });

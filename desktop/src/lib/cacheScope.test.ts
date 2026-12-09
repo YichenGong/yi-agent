@@ -3,6 +3,7 @@ import type { StorageLike } from "./remoteConfig";
 import { THREAD_LIST_CACHE_KEY } from "./sessionCache";
 import { SELECTED_THREAD_KEY } from "./selectedThread";
 import { CONTENT_META_INDEX_KEY } from "./contentMetaIndex";
+import { EXPANDED_WORKSPACES_STORAGE_KEY } from "./workspaceExpansion";
 import {
   CACHE_SCOPE_KEY,
   __setClearThreadContent,
@@ -37,10 +38,12 @@ describe("cacheScope", () => {
     s.setItem(THREAD_LIST_CACHE_KEY, "keep-me");
     s.setItem(SELECTED_THREAD_KEY, "t1");
     s.setItem(CONTENT_META_INDEX_KEY, "keep-meta");
+    s.setItem(EXPANDED_WORKSPACES_STORAGE_KEY, JSON.stringify(["/a"]));
     syncCacheScope(s);
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBe("keep-me");
     expect(s.getItem(SELECTED_THREAD_KEY)).toBe("t1");
     expect(s.getItem(CONTENT_META_INDEX_KEY)).toBe("keep-meta");
+    expect(s.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)).toBe(JSON.stringify(["/a"]));
     expect(s.getItem(CACHE_SCOPE_KEY)).toBeNull();
     await ensureCacheScopeClean();
     expect(clears).toBe(0);
@@ -72,6 +75,7 @@ describe("cacheScope", () => {
     s.setItem(THREAD_LIST_CACHE_KEY, "list");
     s.setItem(SELECTED_THREAD_KEY, "t1");
     s.setItem(CONTENT_META_INDEX_KEY, "meta");
+    s.setItem(EXPANDED_WORKSPACES_STORAGE_KEY, JSON.stringify(["/a"]));
 
     bind(s, "wss://relay-b.test/ws");
     syncCacheScope(s);
@@ -79,6 +83,7 @@ describe("cacheScope", () => {
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBeNull();
     expect(s.getItem(SELECTED_THREAD_KEY)).toBeNull();
     expect(s.getItem(CONTENT_META_INDEX_KEY)).toBeNull();
+    expect(s.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)).toBeNull();
     expect(JSON.parse(s.getItem(CACHE_SCOPE_KEY)!)).toBe("wss://relay-b.test/ws");
 
     await ensureCacheScopeClean();
@@ -120,10 +125,12 @@ describe("cacheScope", () => {
     syncCacheScope(s);
     s.setItem(THREAD_LIST_CACHE_KEY, "list");
     s.setItem(CONTENT_META_INDEX_KEY, "meta");
+    s.setItem(EXPANDED_WORKSPACES_STORAGE_KEY, JSON.stringify(["/a"]));
     clears = 0;
     await resetCacheScope(s);
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBe("list");
     expect(s.getItem(CONTENT_META_INDEX_KEY)).toBe("meta");
+    expect(s.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)).toBe(JSON.stringify(["/a"]));
     expect(clears).toBe(0);
   });
 
@@ -134,6 +141,7 @@ describe("cacheScope", () => {
     s.setItem(THREAD_LIST_CACHE_KEY, "list");
     s.setItem(SELECTED_THREAD_KEY, "t1");
     s.setItem(CONTENT_META_INDEX_KEY, "meta");
+    s.setItem(EXPANDED_WORKSPACES_STORAGE_KEY, JSON.stringify(["/a"]));
     bind(s, "wss://relay-b.test/ws");
 
     await resetCacheScope(s);
@@ -141,6 +149,7 @@ describe("cacheScope", () => {
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBeNull();
     expect(s.getItem(SELECTED_THREAD_KEY)).toBeNull();
     expect(s.getItem(CONTENT_META_INDEX_KEY)).toBeNull();
+    expect(s.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)).toBeNull();
     expect(clears).toBe(1);
     expect(JSON.parse(s.getItem(CACHE_SCOPE_KEY)!)).toBe("wss://relay-b.test/ws");
   });
