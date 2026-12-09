@@ -1173,7 +1173,7 @@ export function ChatView({
       // 稳定的「这是转录滚动容器」标记：设计/验收脚本按它取元素（`data-thread-id`
       // 只表达归属，换会话就变，且旁支的合成 id 也不适合当选择器）。
       data-transcript-scroller=""
-      className="flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-4 py-3"
+      className="flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-4 py-3 md:[scrollbar-gutter:stable_both-edges]"
     >
       {/* 居中限宽内容列：滚动容器本身铺满整列以保证滚动条贴右且两侧留白可滚，
           正文/占位/spacer 统一收窄到 max-w-3xl，与空会话首页和底部输入卡对齐。 */}
