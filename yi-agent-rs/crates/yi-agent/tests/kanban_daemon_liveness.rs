@@ -22,6 +22,13 @@ use support::{ChildGuard, StatusStub, StubReply, TestLayout};
 const EMPTY_LOOP_BUDGET: Duration = Duration::from_secs(12);
 /// 标记本身出现的预算：启动期迁移/查询若卡住，要和失联窗口分开报。
 const STARTUP_BUDGET: Duration = Duration::from_secs(5);
+/// 收满 6 次探测的预算。
+///
+/// 子进程按 `--interval-secs 1` 探，600ms 的 IPC 预算之外还要做一轮推进，实测
+/// 单跑稳定落在 11.0~11.1s，而旧预算恰好是 12s——只剩 8% 余量，全量并跑时
+/// （2026-12-10 实测 `just ci` 在 12.028s 到期、日志为空）就会偶发红。
+/// 这是等待窗口，不是被测逻辑的断言：仍然要求收满 6 次探测。
+const PROBE_BURST_BUDGET: Duration = Duration::from_secs(30);
 
 fn instance_home(layout: &TestLayout) -> std::path::PathBuf {
     layout.home.clone()
@@ -66,7 +73,7 @@ fn new_socket_keeps_same_pid_and_old_sockets_are_untouched() {
     let first_pid = child.pid();
 
     assert!(
-        stub.wait_for_requests(6, Instant::now() + Duration::from_secs(12)),
+        stub.wait_for_requests(6, Instant::now() + PROBE_BURST_BUDGET),
         "the new socket must receive at least 6 probes; log:\n{}",
         child.log()
     );
@@ -379,7 +386,7 @@ fn bound_card_state_is_not_changed_by_probing() {
 
     let mut child = ChildGuard::spawn(&layout, Some(&instance_home(&layout)), &[]);
     assert!(
-        stub.wait_for_requests(6, Instant::now() + Duration::from_secs(12)),
+        stub.wait_for_requests(6, Instant::now() + PROBE_BURST_BUDGET),
         "the plugin must probe repeatedly while cards are bound:\n{}",
         child.log()
     );
