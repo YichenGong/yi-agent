@@ -1304,6 +1304,8 @@ async fn compact_does_not_erase_last_item_id() {
     let tid = start_thread(&mut h).await;
 
     // 先跑一轮真实 turn，让日志里真的落进 item（游标由此被写上）。
+    // 这个辅助会等到会话真的回到 Idle：`turn/completed` 只是广播，占位要等主循环
+    // 收 `Finished` 才还回来，不等就发 compact 会在收尾窗口里被 -32012 拒掉。
     run_a_turn_and_wait_for_persist(&mut h, dir.path(), &tid, "hello").await;
 
     let before = list_all(&mut h).await;
@@ -1484,6 +1486,12 @@ async fn resuming_legacy_history_without_a_baseline_falls_back_to_read_only() {
             break;
         }
     }
+
+    // 必须等这一轮把收尾做完再动盘：`turn/completed` 只是广播，落盘与 meta 写回
+    // （`persist_and_finish_turn` 里的 `touch`）都排在它之后。抢在收尾窗口里删
+    // 字段，紧接着的那次 `touch` 会用内存缓存把 `sandbox_baseline` 原样写回，
+    // 于是 resume 读到的是**旧基线**而不是"从未有过基线"——测试就测错了对象。
+    wait_until_turn_released(&mut h, &tid).await;
 
     let store = ThreadStore::new(dir.path());
     let meta_path = store.meta_path(&tid);

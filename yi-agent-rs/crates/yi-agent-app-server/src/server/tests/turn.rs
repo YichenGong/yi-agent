@@ -2289,10 +2289,13 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
     .await;
 
     // resume 必须回放崩溃轮的 items 并标注 interrupted，随后响应。
+    // 用墙钟死线而不是固定帧数：回放的帧数取决于日志里有多少 items，写死 40 帧
+    // 在并行负载下会把一个只是「排在很多回放帧之后」的响应判成没响应。
     let mut saw_half = false;
     let mut interrupted = false;
     let mut resumed = false;
-    for _ in 0..40 {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
         let v = h.read_value().await;
         if replayed_items_of(&v).iter().any(
             |it| matches!(it, crate::protocol::Item::AgentMessage { text, .. } if text == "half"),
@@ -2308,6 +2311,10 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
             resumed = true;
             break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "resume must respond within {EVENT_WAIT:?}"
+        );
     }
     assert!(
         saw_half,
@@ -3407,19 +3414,13 @@ async fn read_items_does_not_interrupt_a_running_turn() {
         }
     }
     // 只读补齐：slow provider 期间会持续推 item/delta，按 id 找响应本身。
+    // 预算用墙钟而非帧数：慢 provider 每 5ms 一段 delta，并行负载下几十帧可能
+    // 全是 delta，旧写法的「12 帧」会把一个正在路上的响应判成没响应。
     h.send(&format!(
         r#"{{"jsonrpc":"2.0","id":4,"method":"thread/readItems","params":{{"threadId":"{tid}"}}}}"#
     ))
     .await;
-    let mut resp = None;
-    for _ in 0..12 {
-        let v = h.read_value().await;
-        if v.get("id") == Some(&serde_json::json!(4)) {
-            resp = Some(v);
-            break;
-        }
-    }
-    let v = resp.expect("thread/readItems must respond");
+    let v = read_response_within_budget(&mut h, 4).await;
     assert!(v.get("error").is_none(), "readItems 不应出错: {v}");
     // SlowProvider 每 5ms 推一段 item/delta、且永不结束。若 readItems 打断了
     // 回合，此后就再不会有任何 delta；反之则必有。故"响应之后还收得到 delta"
@@ -3719,8 +3720,23 @@ async fn a_failed_append_still_records_the_completion() {
         .path()
         .join(".yi-agent/threads")
         .join(format!("{tid}.meta.json"));
-    let meta: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    // `turn/completed` 是广播，完成标记的落盘排在它之后（`persist_and_finish_turn`
+    // 里刻意放在 append 成功/失败之外）。所以这里不能读完一次就断言：广播到达
+    // 的那一刻，meta 里还可能是旧的 `last_completed_at`。等它追上来，不是放宽
+    // 断言——断言仍然是「必须等于广播带来的那个时刻」。
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    let meta: serde_json::Value = loop {
+        let raw = std::fs::read_to_string(&meta_path).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        if meta["last_completed_at"].as_u64().unwrap_or(0) > 0 {
+            break meta;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a failed append must not swallow the completion stamp: {meta}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
         meta["last_completed_at"].as_u64().unwrap_or(0),
         broadcast_at,

@@ -1452,6 +1452,26 @@ async fn read_response(h: &mut Harness, want: u64) -> serde_json::Value {
         .await
 }
 
+/// Read frames until the response whose `id` matches arrives.
+///
+/// 预算是**墙钟**，不是帧数：慢 provider 每 5ms 推一段 `item/delta`，并行负载
+/// 下一次 `spawn_blocking` 的 SQLite 读就可能超过「12 帧」这样的旧预算，于是
+/// 响应明明在路上却被判成「没响应」。帧数从来不是等待时间的可靠代理，死线才
+/// 是。
+async fn read_response_within_budget(h: &mut Harness, id: u64) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
+        let v = h.read_value().await;
+        if v.get("id") == Some(&serde_json::json!(id)) {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no response for id {id} within {EVENT_WAIT:?}"
+        );
+    }
+}
+
 fn replayed_items_of(v: &serde_json::Value) -> Vec<crate::protocol::Item> {
     match v.get("method").and_then(|m| m.as_str()) {
         Some("item/completed") => {
@@ -2401,6 +2421,10 @@ async fn run_a_turn_and_wait_for_persist(
     for _ in 0..60 {
         let v = h.read_value().await;
         if v.get("method").and_then(|m| m.as_str()) == Some("turn/completed") {
+            // 广播不等于收尾完成：完成水位、meta 写回与占位释放都排在它之后。
+            // 凡是用完这个辅助就立刻读 meta / 发下一条 RPC 的测试，都必须在
+            // 这里等到会话真的回到 Idle，否则测的就是收尾窗口里的中间态。
+            wait_until_turn_released(h, tid).await;
             return;
         }
     }
@@ -2448,14 +2472,37 @@ async fn compact_thread(h: &mut Harness, tid: &str) -> serde_json::Value {
         r#"{{"jsonrpc":"2.0","id":9,"method":"thread/compact","params":{{"threadId":"{tid}"}}}}"#
     ))
     .await;
-    for _ in 0..8 {
-        let v = h.read_value().await;
-        // 跳过沿线可能出现的通知(thread/status/updated 等),只等响应。
-        if v.get("id") == Some(&serde_json::json!(9)) {
-            return v;
+    read_response_within_budget(h, 9).await
+}
+
+/// 等这一轮**真正收尾**：会话已回到 `Idle`，占位被主循环还了回来。
+///
+/// `turn/completed` 是**广播**，不是收尾完成。按协议（`protocol.rs` 的
+/// `TurnCompleted::completed_at` 注释），广播发生在 driver 的流消费处，落盘在
+/// 它之后的 `persist_and_finish_turn`，而占位释放还要再等主循环收到
+/// `TurnEvent::Finished` 才执行。三者是三段时间。
+///
+/// 于是「收到 `turn/completed` 就立刻发下一条 RPC」会在收尾窗口里撞上
+/// `-32012 turn already in progress`，这不是产品缺陷，而是测试把广播误当成了
+/// 收尾完成。判据取 `thread/listAll` 里的 `status`：只有主循环把 `Finished`
+/// 处理完、`rollback_turn` 把状态改回 `Idle`，它才会是 `"idle"`。
+///
+/// 刻意**不**用 `turn/interrupt` 的 `alreadyIdle` 做探针：它会往该会话的
+/// interrupt 通道投递一个信号。陈旧信号虽按 `turn_id` 比对后会被忽略，但探针
+/// 本身不该产生任何写入，否则「测试辅助」就成了被测系统的一部分。
+async fn wait_until_turn_released(h: &mut Harness, tid: &str) {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
+        let list = list_all(h).await;
+        if find_listed(&list, tid)["status"] == serde_json::json!("idle") {
+            return;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "thread {tid} never returned to Idle within {EVENT_WAIT:?}: {list}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("thread/compact must respond");
 }
 
 struct GatedByTitleProvider {
