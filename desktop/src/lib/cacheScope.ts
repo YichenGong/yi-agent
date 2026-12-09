@@ -13,6 +13,7 @@ import { storedRemoteConfig, type StorageLike } from "./remoteConfig";
 import { SELECTED_THREAD_KEY } from "./selectedThread";
 import { THREAD_LIST_CACHE_KEY } from "./sessionCache";
 import { CONTENT_META_INDEX_KEY } from "./contentMetaIndex";
+import { EXPANDED_WORKSPACES_STORAGE_KEY } from "./workspaceExpansion";
 
 /** 标记键：值是 JSON 字符串形式的服务端 url。 */
 export const CACHE_SCOPE_KEY = "yi-agent.cacheScope";
@@ -109,8 +110,11 @@ export function syncCacheScope(storage: StorageLike | undefined = defaultStorage
     storage.removeItem(THREAD_LIST_CACHE_KEY);
     storage.removeItem(SELECTED_THREAD_KEY);
     // 元数据镜像属于同一批缓存：留着旧服务端的 hints 会让新服务端收到一批
-    // 它从未见过的 threadId，白跑一轮对账。三个键必须同进同退。
+    // 它从未见过的 threadId，白跑一轮对账。这几个键必须同进同退。
     storage.removeItem(CONTENT_META_INDEX_KEY);
+    // 侧栏工作区展开状态记的是旧电脑上的目录路径，换机后全是陌生路径，
+    // 陪着同一批缓存一起清掉，免得新电脑的侧栏被一串无效展开项撑开。
+    storage.removeItem(EXPANDED_WORKSPACES_STORAGE_KEY);
     storage.setItem(CACHE_SCOPE_KEY, JSON.stringify(current));
   } catch {
     // 私密模式等：清不掉就只能退化。下次启动会重试（scope 键没写成）。
@@ -179,6 +183,7 @@ export async function resetCacheScope(
     storage.removeItem(THREAD_LIST_CACHE_KEY);
     storage.removeItem(SELECTED_THREAD_KEY);
     storage.removeItem(CONTENT_META_INDEX_KEY);
+    storage.removeItem(EXPANDED_WORKSPACES_STORAGE_KEY);
   } catch {
     return;
   }
