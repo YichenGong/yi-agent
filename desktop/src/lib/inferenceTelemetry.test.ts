@@ -2,13 +2,12 @@ import { describe, expect, it } from "vitest";
 import { InferenceTelemetryStore } from "./inferenceTelemetry";
 
 function makeStore(clock: { now: number }) {
-  const notified: number[] = [];
   const store = new InferenceTelemetryStore({
     now: () => clock.now,
     scheduleFrame: (cb) => cb(),
     // no-op; notification count observed via subscribe below
   });
-  return { store, clock, notified };
+  return { store, clock };
 }
 
 describe("InferenceTelemetryStore", () => {
@@ -59,6 +58,11 @@ describe("InferenceTelemetryStore", () => {
     expect(snap.decodeMs).toBe(1000);
     expect(snap.calls).toHaveLength(1);
     expect(snap.calls[0].tokPerSec).toBeCloseTo(200, 6);
+
+    // The settlement sample must carry the exact rate, not an un-pruned live one.
+    const settled = snap.samples[snap.samples.length - 1];
+    expect(settled.settled).toBe(true);
+    expect(settled.tokPerSec).toBe(200);
 
     store.onToolTiming("t1", { durationMs: 5000 });
     snap = store.snapshot("t1");
@@ -121,9 +125,7 @@ describe("InferenceTelemetryStore", () => {
       expect(Number.isFinite(sample.tokPerSec)).toBe(true);
     }
     expect(snap.peakTokPerSec).toBeNull();
-    if (snap.turnAvgTokPerSec !== null) {
-      expect(Number.isFinite(snap.turnAvgTokPerSec)).toBe(true);
-    }
+    expect(snap.turnAvgTokPerSec).toBeNull();
   });
 
   it("excludes aborted calls from turnAvg and prefill/decode sums but keeps them in calls", () => {
@@ -250,6 +252,52 @@ describe("InferenceTelemetryStore", () => {
     unsubscribe();
     store.clearAll();
     expect(count).toBe(1);
+  });
+
+  it("joins mid-line decode chunks into one waterfall line", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "decode", "const ");
+    store.onDelta("t1", "decode", "x = 1;");
+
+    const lines = store.snapshot("t1").waterfall;
+    expect(lines).toHaveLength(1);
+    expect(lines[0].channel).toBe("decode");
+    expect(lines[0].text).toBe("const x = 1;");
+  });
+
+  it("closes a waterfall line when a chunk ends with a newline", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "decode", "foo\\n");
+    store.onDelta("t1", "decode", "bar");
+
+    const texts = store.snapshot("t1").waterfall.map((line) => line.text);
+    expect(texts).toEqual(["foo", "bar"]);
+  });
+
+  it("keeps interleaved decode and text channels on their own lines", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "decode", "const ");
+    store.onDelta("t1", "text", "hello ");
+    store.onDelta("t1", "decode", "x = 1;");
+    store.onDelta("t1", "text", "world");
+
+    const lines = store.snapshot("t1").waterfall;
+    expect(lines.map((line) => [line.channel, line.text])).toEqual([
+      ["decode", "const x = 1;"],
+      ["text", "hello world"],
+    ]);
   });
 
   it("decodes escape sequences on the decode channel but forwards reasoning verbatim", () => {

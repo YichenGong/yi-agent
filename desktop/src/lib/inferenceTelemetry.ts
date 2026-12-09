@@ -101,6 +101,7 @@ interface ThreadState {
   samples: ThroughputSample[];
   waterfall: WaterfallLine[];
   waterfallBytes: number;
+  openLines: Partial<Record<WaterfallChannel, number>>;
   formatter: DecodeStreamFormatter;
   arrivals: Arrival[];
   lastSampleTs: number;
@@ -124,6 +125,7 @@ function createThreadState(now: number): ThreadState {
     samples: [],
     waterfall: [],
     waterfallBytes: 0,
+    openLines: {},
     formatter: createDecodeStreamFormatter(),
     arrivals: [],
     lastSampleTs: now,
@@ -166,8 +168,7 @@ export class InferenceTelemetryStore {
 
   onTurnStarted(threadId: string): void {
     const existing = this.threads.get(threadId);
-    const state = existing ?? createThreadState(this.now());
-    const samples = state.samples; // deliberate: keep the wave tail for continuity
+    const samples = existing ? existing.samples : []; // keep the wave tail across turns
     const fresh = createThreadState(this.now());
     fresh.samples = samples;
     this.threads.set(threadId, fresh);
@@ -188,6 +189,7 @@ export class InferenceTelemetryStore {
     state.model = payload.model;
     state.callSeq += 1;
     state.formatter.reset();
+    state.openLines = {};
     state.arrivals = [];
     state.lastSampleTs = this.now();
     this.notify();
@@ -248,8 +250,8 @@ export class InferenceTelemetryStore {
     state.lastEstimated = estimated;
 
     if (!aborted) {
-      state.prefillMs += ttftMs ?? 0;
-      state.decodeMs += decodeMs;
+      state.prefillMs += Number.isFinite(ttftMs) ? (ttftMs as number) : 0;
+      state.decodeMs += Number.isFinite(decodeMs) ? decodeMs : 0;
       if (tokPerSec != null && outputTokens != null) {
         state.turnSumOutputTokens += outputTokens;
         state.turnSumDecodeMs += decodeMs;
@@ -259,9 +261,15 @@ export class InferenceTelemetryStore {
       }
     }
 
-    const live = this.computeLiveRate(state, now);
+    // Prune before reading the window: stale arrivals must not inflate the live
+    // rate that backs the settlement sample.
     this.pruneArrivals(state, now);
-    this.pushSample(state, now, live ?? 0, true);
+    const live = this.computeLiveRate(state, now);
+    // Aborted calls never push a settled sample: their rate is unknown, and a
+    // zero would draw a misleading dip at the end of the waveform.
+    if (!aborted) {
+      this.pushSample(state, now, tokPerSec ?? live ?? 0, true);
+    }
 
     // Phase is owned by call lifecycle: the next onCallStarted resets it to
     // "prefill", onToolTiming flips it to "tool", onTurnCompleted to "idle".
@@ -367,14 +375,55 @@ export class InferenceTelemetryStore {
 
   private pushWaterfall(state: ThreadState, channel: WaterfallChannel, text: string): void {
     const parts = text.split("\n");
-    for (const part of parts) {
-      if (!part) continue;
-      const line: WaterfallLine = { id: nextLineId, channel, text: part };
-      nextLineId += 1;
-      state.waterfall.push(line);
-      state.waterfallBytes += byteLength(part);
+    let startIndex = 0;
+
+    // Token-by-token streaming arrives mid-line: when this channel's trailing
+    // line is still open, extend it instead of starting a new one.
+    const open = this.openLineFor(state, channel);
+    if (open) {
+      const head = parts[0];
+      if (head) {
+        open.text += head;
+        state.waterfallBytes += byteLength(head);
+      }
+      if (parts.length === 1) {
+        this.trimWaterfall(state);
+        return;
+      }
+      delete state.openLines[channel];
+      startIndex = 1;
     }
 
+    for (let i = startIndex; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part) {
+        const id = nextLineId;
+        nextLineId += 1;
+        state.waterfall.push({ id, channel, text: part });
+        state.waterfallBytes += byteLength(part);
+        // The final non-empty part is open; anything before a "\n" is closed.
+        if (i === parts.length - 1) state.openLines[channel] = id;
+        else delete state.openLines[channel];
+      } else if (i === parts.length - 1) {
+        // Chunk ended with "\n": nothing on this channel is open anymore.
+        delete state.openLines[channel];
+      }
+    }
+
+    this.trimWaterfall(state);
+  }
+
+  private openLineFor(state: ThreadState, channel: WaterfallChannel): WaterfallLine | null {
+    const id = state.openLines[channel];
+    if (id == null) return null;
+    for (let i = state.waterfall.length - 1; i >= 0; i -= 1) {
+      if (state.waterfall[i].id === id) return state.waterfall[i];
+    }
+    delete state.openLines[channel];
+    return null;
+  }
+
+  private trimWaterfall(state: ThreadState): void {
     while (state.waterfall.length > MAX_WATERFALL_LINES) {
       const removed = state.waterfall.shift();
       if (removed) state.waterfallBytes -= byteLength(removed.text);
@@ -384,7 +433,17 @@ export class InferenceTelemetryStore {
       if (!removed) break;
       state.waterfallBytes -= byteLength(removed.text);
     }
-    if (state.waterfall.length === 0) state.waterfallBytes = 0;
+    if (state.waterfall.length === 0) {
+      state.waterfallBytes = 0;
+      return;
+    }
+    for (const openChannel of Object.keys(state.openLines) as WaterfallChannel[]) {
+      const id = state.openLines[openChannel];
+      if (id == null) continue;
+      if (!state.waterfall.some((line) => line.id === id)) {
+        delete state.openLines[openChannel];
+      }
+    }
   }
 
   private pushSampleIfDue(state: ThreadState, now: number, settled: boolean): void {
