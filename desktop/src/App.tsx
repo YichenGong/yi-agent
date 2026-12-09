@@ -2843,6 +2843,11 @@ export default function App() {
         v.mode = modeForThread(gs, sess.pinned, t.thread_id) ?? v.mode;
         force((n) => n + 1);
       }
+      // 新建会话后揭示该行：若所属工作区处于收起态，自动展开并计入持久化状态，
+      // 避免用户新建后在侧栏看不到刚创建的会话。必须在 refreshThreads 之后发出，
+      // 这样侧栏才能在最新 groups 里定位到新会话的所属工作区。
+      revealNonce.current += 1;
+      setRevealRequest({ threadId: t.thread_id, nonce: revealNonce.current });
       return t.thread_id;
     } catch (e) {
       setCurrentError(formatError(e));

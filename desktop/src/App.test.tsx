@@ -580,6 +580,7 @@ vi.mock("./lib/platform", async (importOriginal) => {
 });
 
 import App, { REPAIR_REMOVED_TEXT } from "./App";
+import { EXPANDED_WORKSPACES_STORAGE_KEY } from "./lib/workspaceExpansion";
 import { MemoryContentStore } from "./lib/contentStore";
 import { __setClearThreadContent } from "./lib/cacheScope";
 import { nextReconnectDelay } from "./lib/reconnect";
@@ -644,6 +645,18 @@ beforeEach(() => {
   // 主题是全局 DOM 状态，用例间必须清掉，否则首例会污染后续。
   delete document.documentElement.dataset.theme;
   localStorage.clear();
+  // 侧栏工作区自 2026-12-09 起**默认收起**，展开态持久化在
+  // `EXPANDED_WORKSPACES_STORAGE_KEY`。本文件绝大多数用例断言的是「侧栏里能看到
+  // 某条会话行」这类与折叠无关的事，故统一预置为「全部展开」，保持改动前的语义；
+  // 专门验证冷启动默认收起的用例在 render 前显式 `removeItem` 该键。
+  //
+  // 路径集合来自本文件全部 `state.groupWorkspaces` 取值（默认 `["/w"]`）
+  // 与 `data-ws-header` 断言（`/proj` / `/plain` / `/boarded` / `/proj/docs`）。
+  // 多写未渲染的路径无害：侧栏只查 `groups` 里出现的路径。
+  localStorage.setItem(
+    EXPANDED_WORKSPACES_STORAGE_KEY,
+    JSON.stringify(["/w", "/proj", "/plain", "/boarded", "/proj/docs"]),
+  );
 });
 
 afterEach(async () => {
@@ -12065,5 +12078,55 @@ describe("App home-page redesign", () => {
 
     await waitFor(() => expect(screen.queryByTestId("home-hero")).toBeNull());
     expect(document.querySelector('[data-composer-variant="chat"]')).not.toBeNull();
+  });
+});
+
+describe("App 新建会话自动展开所在工作区", () => {
+  it("expands and persists the workspace of a newly created thread", async () => {
+    // 侧栏工作区默认收起：本用例要观察的正是这条冷启动默认，故先清掉
+    // 全局 `beforeEach` 预置的展开集合。
+    localStorage.removeItem(EXPANDED_WORKSPACES_STORAGE_KEY);
+    state.threads = [{ thread_id: "t1", title: "one", permission_mode: "normal" }];
+    // 「+ 新建会话」的目录菜单来自最近目录索引（`workspace/list`），默认是空表。
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: "/w", exists: true }],
+    });
+    // `newThread` 之后 App 会 `refreshThreads()`；桩的 `thread/listAll` 只回
+    // `state.threads`。新会话必须出现在里面，侧栏才能在最新 groups 中定位到它
+    // 所属的工作区，进而展开并落盘。
+    state.dataSources["thread/start"] = () => {
+      const started: ThreadSeed = {
+        thread_id: "new-w",
+        title: "new thread",
+        permission_mode: "normal",
+      };
+      state.threads = [...(state.threads ?? []), started];
+      return { thread_id: started.thread_id, cwd: "/w", model: "m", permission_mode: "normal" };
+    };
+
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 冷启动：/w 收起，因此它下面的会话行一条都不可见。
+    expect(document.querySelector('[data-thread-row="t1"]')).toBeNull();
+    expect(document.querySelector('[data-thread-row="new-w"]')).toBeNull();
+    expect(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)).toBeNull();
+
+    // 侧栏「+ 新建会话」先开目录菜单，条目文案是目录名（basename）。
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^w$/ }));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
+    );
+
+    // 工作区被自动展开：新会话行与同目录的旧会话行同时出现在 DOM 里。
+    await waitFor(() =>
+      expect(document.querySelector('[data-thread-row="new-w"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-thread-row="t1"]')).not.toBeNull();
+    // 并且展开态已落盘，重启后仍然是展开的。
+    expect(JSON.parse(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)!)).toEqual(["/w"]);
   });
 });
