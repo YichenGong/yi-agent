@@ -38,9 +38,9 @@ const PHASE_KEY: Record<InferencePhase, MessageKey> = {
   tool: "inference.phase.tool",
 };
 
-/** 把数值归一化为一个有限的非负整数，避免 NaN / Infinity 进入 SVG 属性。 */
+/** 把数值归一化为一个有限的非负数，避免 NaN / Infinity / 负数进入 SVG 属性与宽度。 */
 function safe(n: number): number {
-  return Number.isFinite(n) ? n : 0;
+  return Number.isFinite(n) ? Math.max(0, n) : 0;
 }
 
 /**
@@ -62,14 +62,108 @@ function formatMs(ms: number): string {
   return `${Math.round(v)}ms`;
 }
 
-/**
- * 三色比例条。总时长为 0 时等分渲染（而不是产生 `NaN%` 宽度）。
- */
 /** 三段占比的标签固定用毫秒，便于横向对比（不折算成秒）。 */
 function formatMsExact(ms: number): string {
   return `${Math.round(safe(ms))}ms`;
 }
 
+/**
+ * 主速率读数：`--` 与 `RollingNumber` 共用同一条解析路径，两种模式行为一致。
+ *
+ * `RollingNumber` 的契约是「先放大成整数，再用 `fractionDigits` 定位小数点」，
+ * 所以 `5.3 tok/s` 必须传 `value={53} fractionDigits={1}`；直接传 `5` 会渲染成
+ * `0.5`（`splitDigits` 对 `5` 只取一位整数）。
+ *
+ * 速率为 `null` 时渲染字面量 `--`，而不是让 `RollingNumber` 显示 `0`——后者会
+ * 与 `aria-label` 里的 `--` 自相矛盾。
+ */
+function RateReadout({
+  rate,
+  usageKey,
+  sizeClass,
+  unitClass,
+  testId,
+}: {
+  rate: number | null;
+  usageKey: string | null;
+  sizeClass: string;
+  unitClass: string;
+  testId: string;
+}) {
+  const { t } = useI18n();
+  // 速率不会是负数；万一出现，显示与 aria 必须同源，都按 0 处理。
+  const value = rate == null ? null : Math.max(0, rate);
+  const fractionDigits = value != null && value < 10 ? 1 : 0;
+  const scaled = value == null ? null : Math.round(value * 10 ** fractionDigits);
+
+  return (
+    <div
+      data-testid={testId}
+      aria-label={`${formatRate(value)} ${t("inference.tokPerSec")}`}
+      className={`flex items-baseline gap-1 font-mono ${sizeClass} text-fg`}
+    >
+      {scaled == null ? (
+        <span className="text-fg-subtle">{t("inference.empty")}</span>
+      ) : (
+        <RollingNumber
+          value={scaled}
+          usageKey={usageKey}
+          fractionDigits={fractionDigits}
+        />
+      )}
+      <span className={`${unitClass} text-fg-subtle`}>{t("inference.tokPerSec")}</span>
+    </div>
+  );
+}
+
+/**
+ * 核心读数区下方的紧凑元信息行：输出 tokens 与纯推理耗时。
+ *
+ * TTFT 已在核心读数行右侧展示，这里不重复。`~est` 紧跟 token 数（它修饰的
+ * 正是这个数），而不是挂在顶栏模型名旁边。
+ */
+function MetaRow({ snapshot }: { snapshot: ThreadTelemetrySnapshot }) {
+  const { t } = useI18n();
+
+  return (
+    <div
+      data-testid="inference-meta"
+      className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[10px] text-fg-subtle"
+    >
+      <span className="inline-flex items-baseline gap-1">
+        <span className="uppercase tracking-wide">{t("inference.outputTokens")}</span>
+        <span
+          data-testid="inference-output-tokens"
+          className="font-mono text-[11px] text-fg-muted"
+        >
+          {snapshot.lastOutputTokens != null
+            ? String(snapshot.lastOutputTokens)
+            : t("inference.empty")}
+        </span>
+        {snapshot.lastOutputTokens != null && snapshot.lastEstimated && (
+          <span
+            data-testid="inference-estimated"
+            title={t("inference.estimatedHint")}
+            className="rounded bg-raised px-1 py-0.5 font-mono text-[10px] text-trace-warning"
+          >
+            {t("inference.estimated")}
+          </span>
+        )}
+      </span>
+      <span className="inline-flex items-baseline gap-1">
+        <span className="uppercase tracking-wide">{t("inference.pureInference")}</span>
+        <span
+          data-testid="inference-decode-ms"
+          className="font-mono text-[11px] text-fg-muted"
+        >
+          {snapshot.decodeMs > 0 ? formatMs(snapshot.decodeMs) : t("inference.empty")}
+        </span>
+      </span>
+    </div>
+  );
+}
+
+/** 三色比例条。总时长为 0 时等分渲染（而不是产生 `NaN%` 宽度）。 */
 function ProportionBar({
   prefillMs,
   decodeMs,
@@ -80,7 +174,7 @@ function ProportionBar({
   toolMs: number;
 }) {
   const { t } = useI18n();
-   const segments: Array<{
+  const segments: Array<{
     key: "prefill" | "decode" | "tool";
     ms: number;
     bar: string;
@@ -134,6 +228,7 @@ function ThroughputWave({
   height: number;
 }) {
   const width = 240;
+  const { t } = useI18n();
 
   const { points, settled } = useMemo(() => {
     const n = samples.length;
@@ -159,7 +254,7 @@ function ThroughputWave({
     <svg
       data-testid="inference-wave"
       role="img"
-      aria-label="inference.waveAria"
+      aria-label={t("inference.waveAria")}
       width={width}
       height={height}
       viewBox={`0 0 ${width} ${height}`}
@@ -213,12 +308,12 @@ export function InferencePanel({
     snapshot.waterfall.length > 0;
 
   // 主读数：演示态优先峰值，日常优先实时速率，最后才是本回合均值。
+  // 两种模式共用同一条解析链，`null` 一律交给 `RateReadout` 渲染 `--`。
   const primaryRate = demoMode
     ? (snapshot.peakTokPerSec ?? snapshot.liveTokPerSec ?? snapshot.turnAvgTokPerSec)
     : (snapshot.liveTokPerSec ?? snapshot.turnAvgTokPerSec ?? snapshot.peakTokPerSec);
 
   const chartHeight = demoMode ? DEMO_CHART_HEIGHT : CHART_HEIGHT;
-  const rateText = primaryRate != null ? Math.round(primaryRate) : 0;
 
   return (
     <div
@@ -235,18 +330,9 @@ export function InferencePanel({
           >
             {t(PHASE_KEY[snapshot.phase])}
           </span>
-          <span className="truncate font-mono text-[11px] text-fg-subtle">
-            {snapshot.model ?? "--"}
+          <span className="truncate font-mono text-[11px] text-fg-subtle" data-testid="inference-model">
+            {snapshot.model ?? t("inference.empty")}
           </span>
-          {snapshot.lastEstimated && (
-            <span
-              data-testid="inference-estimated"
-              title={t("inference.estimatedHint")}
-              className="shrink-0 rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] text-trace-warning"
-            >
-              {t("inference.estimated")}
-            </span>
-          )}
         </div>
         <button
           type="button"
@@ -261,56 +347,60 @@ export function InferencePanel({
       {/* 核心读数区 */}
       {hasData ? (
         demoMode ? (
-          <div className="grid grid-cols-2 gap-3">
-            <div className="rounded-md bg-raised/60 px-3 py-2">
-              <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-                {t("inference.peakTokPerSec")}
+          <div className="space-y-2">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="rounded-md bg-raised/60 px-3 py-2">
+                <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
+                  {t("inference.peakTokPerSec")}
+                </div>
+                <RateReadout
+                  testId="inference-peak"
+                  rate={primaryRate}
+                  usageKey={snapshot.model}
+                  sizeClass="text-2xl"
+                  unitClass="text-xs"
+                />
               </div>
-              <div
-                data-testid="inference-peak"
-                aria-label={`${formatRate(snapshot.peakTokPerSec)} ${t("inference.tokPerSec")}`}
-                className="flex items-baseline gap-1 font-mono text-2xl text-fg"
-              >
-                <RollingNumber value={safe(snapshot.peakTokPerSec ?? 0)} usageKey={snapshot.model} />
-                <span className="text-xs text-fg-subtle">{t("inference.tokPerSec")}</span>
+              <div className="rounded-md bg-raised/60 px-3 py-2">
+                <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
+                  {t("inference.ttft")}
+                </div>
+                <div data-testid="inference-demo-ttft" className="font-mono text-2xl text-fg">
+                  {snapshot.lastTtftMs != null
+                    ? formatMs(snapshot.lastTtftMs)
+                    : t("inference.empty")}
+                </div>
               </div>
             </div>
-            <div className="rounded-md bg-raised/60 px-3 py-2">
-              <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-                {t("inference.ttft")}
-              </div>
-              <div className="font-mono text-2xl text-fg">
-                {snapshot.lastTtftMs != null ? formatMs(snapshot.lastTtftMs) : "--"}
-              </div>
-            </div>
+            <MetaRow snapshot={snapshot} />
           </div>
         ) : (
-          <div className="flex items-end justify-between gap-2">
-            <div>
-              <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-                {t("inference.liveTokPerSec")}
-              </div>
-              <div
-                data-testid="inference-tokps"
-                aria-label={`${formatRate(primaryRate)} ${t("inference.tokPerSec")}`}
-                className="flex items-baseline gap-1 font-mono text-lg text-fg"
-              >
-                <RollingNumber
-                  value={rateText}
+          <div className="space-y-1">
+            <div className="flex items-end justify-between gap-2">
+              <div>
+                <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
+                  {t("inference.liveTokPerSec")}
+                </div>
+                <RateReadout
+                  testId="inference-tokps"
+                  rate={primaryRate}
                   usageKey={snapshot.model}
-                  fractionDigits={primaryRate != null && primaryRate < 10 ? 1 : 0}
+                  sizeClass="text-lg"
+                  unitClass="text-[11px]"
                 />
-                <span className="text-[11px] text-fg-subtle">{t("inference.tokPerSec")}</span>
+              </div>
+              <div className="text-right">
+                <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
+                  {t("inference.ttft")}
+                </div>
+                <div data-testid="inference-ttft" className="font-mono text-sm text-fg-muted">
+                  {snapshot.lastTtftMs != null
+                    ? formatMs(snapshot.lastTtftMs)
+                    : t("inference.empty")}
+                </div>
               </div>
             </div>
-            <div className="text-right">
-              <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-                {t("inference.ttft")}
-              </div>
-              <div className="font-mono text-sm text-fg-muted">
-                {snapshot.lastTtftMs != null ? formatMs(snapshot.lastTtftMs) : "--"}
-              </div>
-            </div>
+            <MetaRow snapshot={snapshot} />
           </div>
         )
       ) : (

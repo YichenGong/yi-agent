@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { I18nProvider } from "../lib/i18n";
+import { STRIP_BASE, stripY } from "../lib/rollingDigits";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
 import { InferencePanel } from "./InferencePanel";
 
@@ -71,7 +72,6 @@ describe("InferencePanel", () => {
     const panel = screen.getByTestId("inference-panel");
     expect(panel.textContent).toContain("--");
     expect(panel.textContent).toContain("Waiting for inference events");
-    // eslint-disable-next-line no-console
     expect(screen.getByTestId("inference-empty-hint")).toBeTruthy();
   });
 
@@ -126,5 +126,82 @@ describe("InferencePanel", () => {
     const chart = screen.getByTestId("inference-wave");
     expect(chart.getAttribute("height")).toBe("120");
     expect(chart.getAttribute("width")).toBeTruthy();
+  });
+
+  // ── fix round 1 ────────────────────────────────────────────────────────────
+
+  /** The visible digits of a `RollingNumber` are its strip transforms. */
+  function stripPositions(scope: HTMLElement): string[] {
+    return Array.from(scope.querySelectorAll<HTMLElement>(".rolling-strip")).map(
+      (el) => el.style.transform,
+    );
+  }
+
+  it("scales a sub-10 rate for RollingNumber instead of showing a tenth of it", () => {
+    renderPanel({ ...activeSnapshot, liveTokPerSec: 5.3 });
+    const readout = screen.getByTestId("inference-tokps");
+    // 5.3 tok/s must be 53 with one fraction digit → digits 5, 3.
+    // The bug passed 5 and rendered 0.5 → digits 0, 5.
+    expect(stripPositions(readout)).toEqual([stripY(STRIP_BASE + 5), stripY(STRIP_BASE + 3)]);
+    expect(readout.textContent).toContain(".");
+    expect(readout.getAttribute("aria-label")).toBe("5.3 tok/s");
+  });
+
+  it("does not render the ~est marker when lastEstimated is false", () => {
+    renderPanel(activeSnapshot);
+    expect(screen.queryByTestId("inference-estimated")).toBeNull();
+    expect(screen.getByTestId("inference-output-tokens").textContent).toBe("512");
+  });
+
+  it("renders -- rather than 0 when the primary rate is null in normal mode", () => {
+    renderPanel({ ...emptySnapshot, model: "gpt-4o-mini", phase: "prefill" });
+    const readout = screen.getByTestId("inference-tokps");
+    expect(readout.textContent).toContain("--");
+    expect(readout.getAttribute("aria-label")).toContain("--");
+    expect(readout.querySelector(".rolling-number")).toBeNull();
+  });
+
+  it("keeps the live rate as the demo readout before the first peak settlement", () => {
+    renderPanel(
+      { ...activeSnapshot, peakTokPerSec: null, liveTokPerSec: 42 },
+      true,
+    );
+    const peak = screen.getByTestId("inference-peak");
+    expect(peak.getAttribute("aria-label")).toBe("42 tok/s");
+    expect(stripPositions(peak)).toEqual([stripY(STRIP_BASE + 4), stripY(STRIP_BASE + 2)]);
+  });
+
+  it("shows the output-token and pure-inference readouts in normal mode", () => {
+    renderPanel(activeSnapshot);
+    const tokens = screen.getByTestId("inference-output-tokens");
+    expect(tokens.textContent).toBe("512");
+    expect(screen.getByTestId("inference-decode-ms").textContent).toBe("4.1s");
+    expect(screen.getByTestId("inference-meta").textContent).toContain("Output tokens");
+    expect(screen.getByTestId("inference-meta").textContent).toContain("Pure inference");
+  });
+
+  it("translates the wave aria label instead of leaking the i18n key", () => {
+    renderPanel(activeSnapshot);
+    expect(screen.getByTestId("inference-wave").getAttribute("aria-label")).toBe(
+      "Throughput waveform",
+    );
+  });
+
+  it("renders equal, finite proportion segments when every total is zero", () => {
+    renderPanel({
+      ...activeSnapshot,
+      prefillMs: 0,
+      decodeMs: 0,
+      toolMs: 0,
+    });
+    const widths = Array.from(
+      screen.getByTestId("inference-panel").querySelectorAll<HTMLElement>("[style]"),
+    )
+      .map((el) => el.getAttribute("style") ?? "")
+      .filter((style) => style.includes("width"));
+    expect(widths.length).toBe(3);
+    expect(widths.every((style) => !style.includes("NaN"))).toBe(true);
+    expect(widths.every((style) => style.includes("33.333%"))).toBe(true);
+    expect(screen.getByTestId("inference-panel").innerHTML).not.toContain("NaN");
   });
 });
