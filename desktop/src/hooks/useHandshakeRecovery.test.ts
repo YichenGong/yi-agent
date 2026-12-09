@@ -184,6 +184,7 @@ function harness(
     setCurrentError: (msg: string) => events.push(`currentError:${msg}`),
     setBuildKind: () => {},
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
+    setInferenceTelemetryEnabled: (v: boolean) => events.push(`inference:${v}`),
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
     islandTouchedRef: { current: options.islandTouched ?? false },
     force: () => {},
@@ -302,6 +303,40 @@ describe("握手与轨迹就绪的顺序", () => {
     expect(events).toContain("lead:true");
     // 组长由服务端 listAll 懒建，客户端不再补建：一个 thread/lead 都不该发出。
     expect(requests.filter((m) => m === "thread/lead")).toHaveLength(0);
+  });
+
+  it("从 flags/list 采纳推理遥测开关，缺省与读失败一律关（fail-closed）", async () => {
+    // 实验开关：只有宿主明确说开才算开。release 构建根本不会有这一行，
+    // 读失败（老宿主 / -32601）同样落到关——前端因此不会渲染侧栏 Tab 与徽章。
+    const on = harness({
+      flags: [
+        { name: "lead_agent", enabled: true },
+        { name: "inference_telemetry", enabled: true },
+      ],
+    });
+    await on.handshake();
+    expect(on.events).toContain("inference:true");
+
+    // flags/list 正常返回但没有这一行（release 构建）：关。
+    const missing = harness({ flags: [{ name: "lead_agent", enabled: false }] });
+    await missing.handshake();
+    expect(missing.events).toContain("inference:false");
+
+    // 读失败：关，且不阻塞握手其余部分。
+    const failed = harness();
+    await failed.handshake();
+    expect(failed.events).toContain("inference:false");
+  });
+
+  it("推理遥测开关只认 true，字符串与数字一律按关", async () => {
+    const truthyish = harness({
+      flags: [
+        { name: "inference_telemetry", enabled: "true" },
+        { name: "inference_telemetry", enabled: 1 },
+      ] as never,
+    });
+    await truthyish.handshake();
+    expect(truthyish.events).toContain("inference:false");
   });
 
   it("读不到 flags 时也不派发看板开关状态", async () => {

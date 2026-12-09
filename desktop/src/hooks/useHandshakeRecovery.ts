@@ -32,6 +32,7 @@ import type { useSettingsState } from "./useSettingsState";
 import { buildListAllParams, type useSessionState } from "./useSessionState";
 import { parseSideCapability, type SideCapabilityRegistry } from "../lib/sideCapability";
 import { storedRemoteConfig, updateRemoteLanUrls } from "../lib/remoteConfig";
+import { INFERENCE_TELEMETRY_FLAG } from "../lib/inferenceTelemetry";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
@@ -127,6 +128,14 @@ export interface HandshakeRecoveryDeps {
   setCurrentError: (msg: string) => void;
   setBuildKind: (v: "dev" | "nogit" | "release") => void;
   setLeadAgentEnabled: (v: boolean) => void;
+  /**
+   * 推理速度遥测实验开关（`flags/list` 里的 `inference_telemetry`）。
+   *
+   * 与组长同一趟读：它同样是「这个项目所在宿主有没有开」的属性，故问活动
+   * 槽位而不是本地全局读取器。读不到 / 没有这一行一律按关（fail-closed）——
+   * release 构建本就 fail-closed，前端因此连入口都不渲染。
+   */
+  setInferenceTelemetryEnabled: (v: boolean) => void;
   /**
    * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。
    *
@@ -225,6 +234,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setCurrentError,
     setBuildKind,
     setLeadAgentEnabled,
+    setInferenceTelemetryEnabled,
     setIslandEnabled,
     islandTouchedRef,
     force,
@@ -387,13 +397,20 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           }>("flags/list", {});
           if (isStale()) return;
           const rows = flags.flags ?? [];
-          leadOn = rows.find((f) => f.name === "lead_agent")?.enabled === true;
+          const read = (name: string) =>
+            rows.find((f) => f.name === name)?.enabled === true;
+          leadOn = read("lead_agent");
           setLeadAgentEnabled(leadOn);
+          // 推理遥测与组长同一趟读：实验开关只有宿主明确说开才算开，缺行
+          // （release 构建）与读失败都落到 `false`。前端据此决定是否渲染
+          // 状态栏徽章与右侧栏「推理速度」Tab。
+          setInferenceTelemetryEnabled(read(INFERENCE_TELEMETRY_FLAG));
         } catch {
           if (isStale()) return;
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
           setLeadAgentEnabled(false);
+          setInferenceTelemetryEnabled(false);
         }
       });
 

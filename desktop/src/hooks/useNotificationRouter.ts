@@ -21,6 +21,7 @@ import { applyAvatarChange, applyTagChange, applyTitleChange } from "../lib/thre
 import { isRemoteClient } from "../lib/platform";
 import { repairRemovedText } from "../lib/repairCopy";
 import type { SubagentTraceController } from "./useSubagentTrace";
+import type { InferenceTelemetryStore } from "../lib/inferenceTelemetry";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
@@ -108,7 +109,9 @@ export interface NotificationRouterDeps {
    * 于是模型推来的 `ui/gitDiff/focus` 与用户点击会得到两种行为。所有生产调用点
    * 都走这里，Tab 的副作用只有一处。
    */
-  changeDetailTab: (tab: "subagents" | "diff" | "processes") => void;
+  changeDetailTab: (
+    tab: "subagents" | "diff" | "processes" | "inference",
+  ) => void;
   /**
    * 后台槽位（非活动）到达的审批请求。
    *
@@ -117,6 +120,18 @@ export interface NotificationRouterDeps {
    * 队列」，并让环境切换器亮红点；用户切过去时再把队首弹出来。
    */
   onBackgroundApproval?: (slot: Slot, request: ApprovalRequest) => void;
+  /**
+   * 推理遥测的落点（实验开关 `inference_telemetry`）。
+   *
+   * `undefined` 时本路由对遥测帧完全无副作用，协议层行为与改动前等价。
+   * `enabled` 是**活**门控（读 ref）而不是建路由那一刻的布尔值：用户会在
+   * 运行中拨开关，而路由闭包只建一次，捕获常量会让开关拨完不生效。
+   * store 自己按 `threadId` 隔离，路由只负责把帧翻译成 store 的方法调用。
+   */
+  inferenceTelemetry?: {
+    store: InferenceTelemetryStore;
+    enabled: () => boolean;
+  };
 }
 
 export function createNotificationRouter(deps: NotificationRouterDeps) {
@@ -144,6 +159,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     changeDetailTab,
     setListSynced,
     onBackgroundApproval,
+    inferenceTelemetry,
   } = deps;
 
   return (client: RpcClient, slot: Slot = LOCAL_SLOT) => {
@@ -195,6 +211,78 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           const params = n.params as { thread_id?: unknown } | null | undefined;
           if (typeof params?.thread_id === "string") {
             notifySyncActivity(params.thread_id);
+          }
+        }
+        // ── 推理遥测（实验开关 `inference_telemetry`）────────────────────────
+        //
+        // 放在槽位归属判定之后：别的项目的遥测帧不该写进这条会话的内存态。
+        //
+        // 四类 `thread/inference/*` 帧是**纯遥测**，不是对话内容：无论开关
+        // 此刻是开是关都必须在这里吞掉。开关关着时不吞，它们会掉进下面
+        // `store.applyNotification` 的兜底分支（当成未知帧），还可能顺手排一次
+        // 无意义的内容落盘。
+        //
+        // 五条既有帧（`turn/started`、`turn/completed`、`item/delta`、
+        // `thread/reasoningDelta`）只是**取数**：喂给 store 之后仍要走正常落盘
+        // 路径，故不 return。
+        //
+        // `enabled()` 读 ref：路由闭包只建一次，捕获建时的布尔值会让用户
+        // 运行中拨开关不生效。
+        if (n.method.startsWith("thread/inference/")) {
+          const stats = inferenceTelemetry;
+          if (stats !== undefined && stats.enabled()) {
+            const store = stats.store;
+            switch (n.method) {
+              case "thread/inference/started":
+                store.onCallStarted(n.params.thread_id, { model: n.params.model });
+                break;
+              case "thread/inference/decodeDelta":
+                // 工具参数 JSON 流：store 内部已经过 `decodeStreamFormatter`，
+                // 这里喂原文，不再重复解转义。
+                store.onDelta(n.params.thread_id, "decode", n.params.text);
+                break;
+              case "thread/inference/completed":
+                store.onCallCompleted(n.params.thread_id, {
+                  outputTokens: n.params.output_tokens ?? null,
+                  inputTokens: n.params.input_tokens ?? null,
+                  ttftMs: n.params.ttft_ms ?? null,
+                  decodeMs: n.params.decode_ms,
+                  totalMs: n.params.total_ms,
+                  aborted: n.params.aborted,
+                });
+                break;
+              case "thread/inference/toolTiming":
+                store.onToolTiming(n.params.thread_id, {
+                  durationMs: n.params.duration_ms,
+                });
+                break;
+              default:
+                // 未知的 `thread/inference/*` 变体（新宿主）：忽略即可，仍吞掉。
+                break;
+            }
+          }
+          return;
+        }
+        if (inferenceTelemetry !== undefined && inferenceTelemetry.enabled()) {
+          const store = inferenceTelemetry.store;
+          switch (n.method) {
+            case "turn/started":
+              store.onTurnStarted(n.params.thread_id);
+              break;
+            case "turn/completed":
+              store.onTurnCompleted(n.params.thread_id);
+              break;
+            case "item/delta":
+              // 正文流：agent 的可见回复。
+              store.onDelta(n.params.thread_id, "text", n.params.delta);
+              break;
+            case "thread/reasoningDelta":
+              // 思考流：`Content` 与 `Summary` 都是模型生成的 token，同属
+              // 「推理中」，归到同一个通道。
+              store.onDelta(n.params.thread_id, "reasoning", n.params.text);
+              break;
+            default:
+              break;
           }
         }
         if (n.method === "thread/historyReady") {

@@ -1,5 +1,13 @@
 import { createDecodeStreamFormatter, type DecodeStreamFormatter } from "./decodeStreamFormatter";
 
+/**
+ * 实验开关名（`yi-agent-flags` 注册表里的同名字面量）。
+ *
+ * 前端只认这一个拼写：握手读 `flags/list`、设置页写 `flags/set`、App 回灌
+ * 权威值全都引用它，避免同一串常量在三处各写一遍漂移。
+ */
+export const INFERENCE_TELEMETRY_FLAG = "inference_telemetry";
+
 export type InferencePhase = "idle" | "prefill" | "decode" | "tool";
 
 export type WaterfallChannel = "decode" | "reasoning" | "text";
@@ -45,6 +53,29 @@ export interface ThreadTelemetrySnapshot {
   calls: readonly InferenceCallRecord[];
   waterfall: readonly WaterfallLine[];
 }
+
+/**
+ * 空快照：`snapshot()` 对一条从没收到过遥测的会话返回的就是这一份。
+ *
+ * 导出成常量而非在每个调用点各写一份字面量：调用方（面板、App）需要它做
+ * 「开关开着但还没有数据」的占位，两处各写一份必然有一天漂移。
+ */
+export const EMPTY_INFERENCE_SNAPSHOT: ThreadTelemetrySnapshot = Object.freeze({
+  phase: "idle",
+  model: null,
+  liveTokPerSec: null,
+  turnAvgTokPerSec: null,
+  peakTokPerSec: null,
+  lastTtftMs: null,
+  lastOutputTokens: null,
+  lastEstimated: false,
+  prefillMs: 0,
+  decodeMs: 0,
+  toolMs: 0,
+  samples: [],
+  calls: [],
+  waterfall: [],
+});
 
 export interface CallStartedPayload {
   model: string;
@@ -286,24 +317,7 @@ export class InferenceTelemetryStore {
 
   snapshot(threadId: string): ThreadTelemetrySnapshot {
     const state = this.threads.get(threadId);
-    if (!state) {
-      return {
-        phase: "idle",
-        model: null,
-        liveTokPerSec: null,
-        turnAvgTokPerSec: null,
-        peakTokPerSec: null,
-        lastTtftMs: null,
-        lastOutputTokens: null,
-        lastEstimated: false,
-        prefillMs: 0,
-        decodeMs: 0,
-        toolMs: 0,
-        samples: [],
-        calls: [],
-        waterfall: [],
-      };
-    }
+    if (!state) return EMPTY_INFERENCE_SNAPSHOT;
 
     const now = this.now();
     this.pruneArrivals(state, now);
