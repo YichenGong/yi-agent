@@ -5552,7 +5552,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-flags"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "serde_json",
 ]
