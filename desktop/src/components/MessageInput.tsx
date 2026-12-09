@@ -479,7 +479,7 @@ export function MessageInput({
   return (
     <div
       data-composer-variant={variant}
-      className={isHome ? "relative w-full" : "relative bg-surface px-4 pb-3 pt-2"}
+      className={isHome ? "relative w-full" : "relative bg-surface pb-3 pt-2"}
     >
       {showPopup && <SlashPopup commands={options} selected={selected} />}
       {(blockedReason ?? commandBlocked) !== null && (
