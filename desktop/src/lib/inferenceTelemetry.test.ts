@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { InferenceTelemetryStore } from "./inferenceTelemetry";
+import { EMPTY_INFERENCE_SNAPSHOT, InferenceTelemetryStore } from "./inferenceTelemetry";
 
 function makeStore(clock: { now: number }) {
   const store = new InferenceTelemetryStore({
@@ -319,5 +319,40 @@ describe("InferenceTelemetryStore", () => {
     expect(snap.waterfall.some((line) => line.channel === "decode" && line.text.includes("\\n"))).toBe(
       false,
     );
+  });
+});
+
+describe("EMPTY_INFERENCE_SNAPSHOT", () => {
+  it("is deeply frozen so no caller can dirty the shared empty state", () => {
+    // 浅冻结只护住对象自身属性；三个数组若可写，任何调用方 `push` 一次就会把
+    // 这份共享常量改脏，之后所有「还没有数据」的会话都读到脏数组。
+    expect(Object.isFrozen(EMPTY_INFERENCE_SNAPSHOT)).toBe(true);
+    expect(Object.isFrozen(EMPTY_INFERENCE_SNAPSHOT.samples)).toBe(true);
+    expect(Object.isFrozen(EMPTY_INFERENCE_SNAPSHOT.calls)).toBe(true);
+    expect(Object.isFrozen(EMPTY_INFERENCE_SNAPSHOT.waterfall)).toBe(true);
+    expect(() => {
+      (EMPTY_INFERENCE_SNAPSHOT.samples as unknown as unknown[]).push({});
+    }).toThrow();
+  });
+});
+
+describe("InferenceTelemetryStore snapshot immutability", () => {
+  it("keeps an already-emitted snapshot frozen when a trailing line grows", () => {
+    // 回归：`snapshot()` 只 `slice()` 浅拷贝数组，元素仍是同一对象引用。
+    // 若未闭合行被原地 `text += chunk`，先前发出的快照会跟着变——UI 上一帧
+    // 已经渲染的内容会被后面到的 chunk 改写。
+    const store = new InferenceTelemetryStore();
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "text", "abc");
+
+    const earlier = store.snapshot("t1");
+    const earlierText = earlier.waterfall[0].text;
+
+    store.onDelta("t1", "text", "def");
+
+    expect(earlier.waterfall[0].text).toBe(earlierText);
+    expect(earlier.waterfall[0].text).toBe("abc");
+    expect(store.snapshot("t1").waterfall[0].text).toBe("abcdef");
   });
 });

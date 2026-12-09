@@ -72,9 +72,11 @@ export const EMPTY_INFERENCE_SNAPSHOT: ThreadTelemetrySnapshot = Object.freeze({
   prefillMs: 0,
   decodeMs: 0,
   toolMs: 0,
-  samples: [],
-  calls: [],
-  waterfall: [],
+  // 三个数组也要各自冻结：`Object.freeze` 只冻结自身属性，浅冻结下调用方
+  // 仍能 `snapshot.samples.push(...)` 把共享常量改脏，之后所有「空」快照都变。
+  samples: Object.freeze([] as ThroughputSample[]),
+  calls: Object.freeze([] as InferenceCallRecord[]),
+  waterfall: Object.freeze([] as WaterfallLine[]),
 });
 
 export interface CallStartedPayload {
@@ -397,7 +399,14 @@ export class InferenceTelemetryStore {
     if (open) {
       const head = parts[0];
       if (head) {
-        open.text += head;
+        // 替换元素而不是原地追加：`snapshot()` 只 `slice()` 浅拷贝数组，
+        // 原地改 `open.text` 会同时改掉**已经发出去**的快照——React 侧读到
+        // 上一帧的旧快照会跟着变，内存里的历史也随之被篡改。
+        const idx = state.waterfall.indexOf(open);
+        if (idx >= 0) {
+          state.waterfall[idx] = { ...open, text: open.text + head };
+          state.openLines[channel] = open.id;
+        }
         state.waterfallBytes += byteLength(head);
       }
       if (parts.length === 1) {
