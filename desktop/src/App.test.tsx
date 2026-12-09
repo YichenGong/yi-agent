@@ -3819,6 +3819,17 @@ describe("App mobile repair path", () => {
       await settle();
       await settle();
 
+      // 换服成功后 `resetCacheScope` 会按规格清掉持久化的展开集合（远端客户端
+      // 切换服务端 URL 即清缓存），所以侧栏此刻回到「默认收起」。本用例关心的是
+      // A 的会话内容是否离场，与折叠状态无关：先把 /w 展开，再看 B 的列表。
+      const expandCaret = document.querySelector<HTMLElement>(
+        '[aria-label="Expand"]',
+      );
+      if (expandCaret) {
+        fireEvent.click(expandCaret);
+        await settle();
+      }
+
       // 标题换成了 B 的（列表来自新服务端）。
       expect(screen.getByText("from-B")).toBeTruthy();
       // **A 的内容必须离场**：这条是本用例的核心。`warm` 不清则 a1 被判
