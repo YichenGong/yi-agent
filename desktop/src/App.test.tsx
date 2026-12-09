@@ -4490,8 +4490,8 @@ describe("App 会话详情栏的开合", () => {
     };
     render(<App />);
     await screen.findByText("one");
-    // 侧栏「+ New thread」先开目录菜单，条目文案是目录名（basename）。
-    fireEvent.click(await screen.findByRole("button", { name: /new thread/i }));
+    // 侧栏「+ 新建会话」先开目录菜单，条目文案是目录名（basename）。
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
     fireEvent.click(await screen.findByRole("menuitem", { name: /^w$/ }));
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
@@ -9429,7 +9429,7 @@ describe("App desktop history snapshot", () => {
 describe("App local runtime wiring", () => {
   const clickNewThreadHere = async (workspace = "w") => {
     // 有最近目录时「新建」先开菜单，菜单条目的文案就是目录名（basename）。
-    const button = await screen.findByRole("button", { name: /new thread/i });
+    const button = await screen.findByRole("button", { name: /新建会话/ });
     fireEvent.click(button);
     const item = await screen.findByRole("menuitem", { name: new RegExp(`^${workspace}$`) });
     fireEvent.click(item);
@@ -10210,7 +10210,7 @@ describe("App 项目看板入口", () => {
     expect(await screen.findByText("项目卡")).toBeTruthy();
 
     // 新建会话（先选目录，再确认走了 thread/start）。
-    fireEvent.click(await screen.findByRole("button", { name: /new thread/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
     fireEvent.click(await screen.findByRole("menuitem", { name: /^proj$/ }));
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
