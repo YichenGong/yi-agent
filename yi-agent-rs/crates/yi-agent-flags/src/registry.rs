@@ -98,9 +98,8 @@ mod tests {
         assert!(!def.owner.is_empty());
     }
 
-    /// `side_conversation` 已于 2026-12-02 从实验功能毕业为默认功能：
-    /// 正式版与开发版同等默认常开，不再受 `flags.json` 与 `build_kind == "dev"`
-    /// 门控。若有人重新登记，会在「实验功能」页里造出一个无效的死开关。
+    /// `inference_telemetry` 是开发版专用的观测开关：默认必须关，且登记信息完整，
+    /// 否则「实验功能」页会少一行或默认打开一个会持续吃 CPU 的采样器。
     #[test]
     fn the_inference_telemetry_flag_is_registered() {
         let def = find(crate::registry::INFERENCE_TELEMETRY_FLAG)
@@ -113,6 +112,9 @@ mod tests {
         assert!(!def.owner.is_empty());
     }
 
+    /// `side_conversation` 已于 2026-12-02 从实验功能毕业为默认功能：
+    /// 正式版与开发版同等默认常开，不再受 `flags.json` 与 `build_kind == "dev"`
+    /// 门控。若有人重新登记，会在「实验功能」页里造出一个无效的死开关。
     #[test]
     fn side_conversation_is_not_a_flag() {
         assert!(

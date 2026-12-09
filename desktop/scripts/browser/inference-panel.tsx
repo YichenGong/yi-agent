@@ -60,6 +60,7 @@ function activeSnapshot(): ThreadTelemetrySnapshot {
       {
         callSeq: 1,
         model: "claude-sonnet-4-5",
+        inputTokens: 900,
         ttftMs: 412,
         decodeMs: 6840,
         totalMs: 7252,

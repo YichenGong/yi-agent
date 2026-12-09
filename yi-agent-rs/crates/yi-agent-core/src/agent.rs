@@ -2930,12 +2930,12 @@ async fn emit_inference_completed(
     aborted: bool,
 ) {
     let total_ms = completed_at
-        .duration_since(started)
+        .saturating_duration_since(started)
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX);
     let ttft_ms = first_token_at.map(|at| {
-        at.duration_since(started)
+        at.saturating_duration_since(started)
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX)

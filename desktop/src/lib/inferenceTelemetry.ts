@@ -187,7 +187,14 @@ export class InferenceTelemetryStore {
   constructor(options: InferenceTelemetryStoreOptions = {}) {
     this.now =
       options.now ??
-      (() => (typeof Date !== "undefined" ? Date.now() : 0));
+      (() => {
+        // 滑动窗口的差值必须是单调的：`Date.now()` 会被 NTP 回拨拉成负数。
+        // `performance.now()` 单调且精度更高，缺失时（老运行时/测试）再退回。
+        if (typeof performance !== "undefined" && typeof performance.now === "function") {
+          return performance.now();
+        }
+        return typeof Date !== "undefined" ? Date.now() : 0;
+      });
     this.scheduleFrame =
       options.scheduleFrame ??
       ((cb) => {
@@ -300,8 +307,11 @@ export class InferenceTelemetryStore {
     const live = this.computeLiveRate(state, now);
     // Aborted calls never push a settled sample: their rate is unknown, and a
     // zero would draw a misleading dip at the end of the waveform.
-    if (!aborted) {
-      this.pushSample(state, now, tokPerSec ?? live ?? 0, true);
+    // 只有真拿到速率才落结算点：`tokPerSec` 与窗口内实测都为 null（解码时长为 0
+    // 或输出 token 未知）时补 0 会在波形末端画一个没有依据的深谷。
+    const settled = tokPerSec ?? live;
+    if (!aborted && settled != null) {
+      this.pushSample(state, now, settled, true);
     }
 
     // Phase is owned by call lifecycle: the next onCallStarted resets it to

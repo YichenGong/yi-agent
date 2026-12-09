@@ -222,7 +222,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // `store.applyNotification` 的兜底分支（当成未知帧），还可能顺手排一次
         // 无意义的内容落盘。
         //
-        // 五条既有帧（`turn/started`、`turn/completed`、`item/delta`、
+        // 四条既有帧（`turn/started`、`turn/completed`、`item/delta`、
         // `thread/reasoningDelta`）只是**取数**：喂给 store 之后仍要走正常落盘
         // 路径，故不 return。
         //

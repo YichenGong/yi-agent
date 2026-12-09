@@ -583,7 +583,7 @@ export default function App() {
   /**
    * 推理速度可视化的实验开关（`flags/list` 里的 `inference_telemetry`）。
    *
-   * `null` 与 `false` 都按关渲染：这是实验特性，release 构建的 `flags/list`
+   * 只有 `true` 才算开，其余一律按关渲染：这是实验特性，release 构建的 `flags/list`
    * 根本没有这一行，缺失即关（fail-closed）。开关打开时状态栏出现 `tok/s`
    * 徽章、右侧栏出现「推理速度」Tab，通知路由开始喂 `InferenceTelemetryStore`。
    */
