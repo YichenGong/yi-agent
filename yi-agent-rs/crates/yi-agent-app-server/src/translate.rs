@@ -607,7 +607,13 @@ impl Translator {
             | AgentEvent::ManualCompactFailed { .. }
             | AgentEvent::DecodeDelta(_)
             | AgentEvent::PermissionRequest { .. }
-            | AgentEvent::PermissionResolved { .. } => {}
+            | AgentEvent::PermissionResolved { .. }
+            // 推理速度遥测三件套:服务端单调时钟采点,只在开关打开时才可能
+            // 变成协议通知(下一步实现)。在此之前必须显式忽略,否则
+            // 非穷尽匹配会让一个新变体悄悄消失。
+            | AgentEvent::InferenceCallStarted { .. }
+            | AgentEvent::InferenceCallCompleted { .. }
+            | AgentEvent::ToolCallTiming { .. } => {}
         }
         out
     }
