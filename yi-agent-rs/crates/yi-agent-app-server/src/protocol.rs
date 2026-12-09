@@ -2359,6 +2359,19 @@ mod tests {
     /// subscription filter applies to it like any other thread frame), keyed by
     /// the thread, with the caller's token echoed verbatim.
     #[test]
+    fn history_ready_notification_is_content_scoped_and_correlates() {
+        let n = Notification::ThreadHistoryReady {
+            thread_id: "t1".to_string(),
+            request_token: "tok-9".to_string(),
+        };
+        let v = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
+        assert_eq!(v["method"], serde_json::json!("thread/historyReady"));
+        assert_eq!(v["params"]["thread_id"], serde_json::json!("t1"));
+        assert_eq!(v["params"]["request_token"], serde_json::json!("tok-9"));
+        assert_eq!(n.delivery(), Delivery::Content);
+        assert_eq!(n.thread_key(), Some("t1"));
+    }
+
     /// 推理遥测四帧：都带 thread 键、都走内容层按订阅过滤，且线上方法名
     /// 与字段口径（u64 为 JSON 数字、可选字段缺省即省略）符合约定。
     #[test]
@@ -2385,6 +2398,7 @@ mod tests {
             v["method"],
             serde_json::json!("thread/inference/decodeDelta")
         );
+        assert_eq!(decode.thread_key(), Some("t1"));
         assert_eq!(decode.delivery(), Delivery::Content);
 
         let completed = Notification::InferenceCompleted {
@@ -2407,6 +2421,7 @@ mod tests {
             v["params"].get("output_tokens").is_none(),
             "absent optional must be omitted: {v:?}"
         );
+        assert_eq!(completed.thread_key(), Some("t1"));
         assert_eq!(completed.delivery(), Delivery::Content);
 
         let tool = Notification::InferenceToolTiming {
@@ -2423,19 +2438,6 @@ mod tests {
         assert_eq!(v["params"]["duration_ms"], serde_json::json!(18));
         assert_eq!(tool.thread_key(), Some("t1"));
         assert_eq!(tool.delivery(), Delivery::Content);
-    }
-
-    fn history_ready_notification_is_content_scoped_and_correlates() {
-        let n = Notification::ThreadHistoryReady {
-            thread_id: "t1".to_string(),
-            request_token: "tok-9".to_string(),
-        };
-        let v = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], serde_json::json!("thread/historyReady"));
-        assert_eq!(v["params"]["thread_id"], serde_json::json!("t1"));
-        assert_eq!(v["params"]["request_token"], serde_json::json!("tok-9"));
-        assert_eq!(n.delivery(), Delivery::Content);
-        assert_eq!(n.thread_key(), Some("t1"));
     }
 
     /// 全局运行中 subagent 数的变化帧：无 thread 键、走列表层恒推。

@@ -281,6 +281,9 @@ impl Translator {
         self.settle_snapshot();
         self.committed.add(&self.turn);
         self.turn = UsageTotals::default();
+        // `Translator` 在每个 thread 内被复用；序号是**回合内**概念，必须归零。
+        // 否则上一轮遗留的序号会把新 turn 的首个 `DecodeDelta` 记到旧调用名下。
+        self.active_call_seq = 0;
         self.turn_id = turn_id;
     }
 
@@ -674,7 +677,10 @@ impl Translator {
             // 独立的 `thread/inference/decodeDelta`(带当前 `call_seq`),**仍然
             // 不进 agent 正文/历史**。关闭时与上述完全一致:直接忽略。
             AgentEvent::DecodeDelta(text) => {
-                if (self.inference_telemetry_gate)() {
+                // `call_seq` 从 1 起算（design §3.1）；0 表示本 turn 还没有
+                // `InferenceCallStarted`（例如开关在调用中途才打开），此时不产帧，
+                // 免得下游出现无法归因的水位行。
+                if (self.inference_telemetry_gate)() && self.active_call_seq != 0 {
                     out.push(Notification::InferenceDecodeDelta {
                         thread_id: self.thread_id.clone(),
                         call_seq: self.active_call_seq,
@@ -1024,6 +1030,52 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    /// 跨 turn 的序号隔离与重试归因。
+    ///
+    /// `Translator` 在一个 thread 内被复用，`active_call_seq` 必须随 `set_turn`
+    /// 归零：否则上一轮遗留的序号会把新 turn 的首个 `DecodeDelta` 记到旧调用
+    /// 名下。同一 turn 内重试（`call_seq` 1 → 2）则各自归属，互不影响。
+    ///
+    /// 另外 `active_call_seq == 0` 时（本 turn 尚未见过 `InferenceCallStarted`，
+    /// 例如开关在某次调用中途才打开）`DecodeDelta` 不产帧：`call_seq` 按 §3.1
+    /// 从 1 起算，0 是无法归因的非法值。
+    #[test]
+    fn decode_delta_call_seq_is_isolated_across_turns_and_zero_is_suppressed() {
+        let mut t = Translator::new("th1".into(), UsageTotals::default())
+            .with_inference_telemetry_gate(Arc::new(|| true));
+
+        t.on_event(AgentEvent::InferenceCallStarted {
+            call_seq: 1,
+            model: "m".into(),
+            prefill_est: 100,
+        });
+        let d1 = t.on_event(AgentEvent::DecodeDelta("{\"a\":1}".into()));
+        assert!(matches!(
+            d1.as_slice(),
+            [Notification::InferenceDecodeDelta { call_seq: 1, .. }]
+        ));
+
+        // 同一 turn 内重试：新调用拿到自己的序号，不沿用上一个。
+        t.on_event(AgentEvent::InferenceCallStarted {
+            call_seq: 2,
+            model: "m".into(),
+            prefill_est: 120,
+        });
+        let d2 = t.on_event(AgentEvent::DecodeDelta("{\"a\":2}".into()));
+        assert!(matches!(
+            d2.as_slice(),
+            [Notification::InferenceDecodeDelta { call_seq: 2, .. }]
+        ));
+
+        // 下一 turn：上一 turn 的序号不得泄漏，且 0 不产帧。
+        t.set_turn("u2".into());
+        let d3 = t.on_event(AgentEvent::DecodeDelta("{\"a\":3}".into()));
+        assert!(
+            d3.is_empty(),
+            "decode delta before this turn's first call must emit nothing, got {d3:?}"
+        );
     }
 
     /// 推理增量必须变成 `thread/reasoningDelta`，并带上本 translator 的 thread。
