@@ -133,4 +133,18 @@ describe("i18n", () => {
     expect(seen[0]).toEqual({ text: "Language", lang: "en" });
     expect(seen.every((s) => s.text === "Language")).toBe(true);
   });
+
+  it("translates kanban UI copy in English as Kanban rather than Board", () => {
+    expect(en["sidebar.kanbanRow"]).toBe("Kanban");
+    expect(en["sidebar.openKanban"]).toBe("Open Kanban");
+    expect(en["sidebar.addKanban"]).toBe("Add Kanban");
+    expect(en["sidebar.removeKanban"]).toBe("Remove Kanban");
+    expect(en["sidebar.openKanbanAria"]).toBe("Open Kanban for {name}");
+    expect(en["app.kanbanAddFailed"]).toBe("Failed to add Kanban: {error}");
+    expect(en["app.kanbanRemoveFailed"]).toBe("Failed to remove Kanban: {error}");
+
+    for (const [key, value] of Object.entries(en)) {
+      expect(value, `en.${key} should not translate kanban as board`).not.toMatch(/\bboards?\b/i);
+    }
+  });
 });
