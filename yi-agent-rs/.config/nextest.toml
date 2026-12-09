@@ -67,6 +67,15 @@ max-threads = 1
 filter = 'binary_id(yi-agent-supervisors::supervisor)'
 test-group = 'spawn-heavy'
 
+# `kanban_daemon_liveness` 是同一类：8 条测试各 fork 一个真实 CLI 子进程，再在
+# 5s 的 `STARTUP_BUDGET` 内等它打出 `daemon probe loop starting`。全量并跑时子进程
+# 排不到 CPU 就会整批红——2026-12-10 实测：`just ci` 里 2/8 红（都是 5.0xs 到期、
+# 日志为空），单独 `-j 1` 复跑 8/8 全绿，耗时最长的一条 10.1s（预算 12s）。
+# 整包只有 8 条，串行代价可忽略，正是本组该收的测试。
+[[profile.default.overrides]]
+filter = 'binary_id(yi-agent::kanban_daemon_liveness)'
+test-group = 'spawn-heavy'
+
 # 另有一条「依赖真实 OS 调度、写成固定超时轮询」的测试，在全量并跑时也会红。
 # 它不在上面那个二进制里，所以按 `test()` 精确点名，不整包串行（那个二进制
 # 有近 1800 条，整包串行的代价无法接受）。
