@@ -144,3 +144,11 @@ yi-agent 的自动化构建、测试、发布流水线。基于 justfile 作为�
   **判据**：GitHub run `47354456519` **conclusion success**，step 2 清代理 success、step 3 checkout success、step 16 上传 Release、step 17 npm、step 18 Homebrew 全 success；npm 四包 `latest` 全为 `0.1.20`；`releases/tags/v0.1.20` 非 draft 且 **6 资产**；Homebrew formula `version "0.1.20"`，其记录的人工 arm64 sha256 `8108ef2d…` 与真实下载的 `yi-agent-aarch64-apple-darwin.tar.gz` **逐字节一致**（mini 上 `shasum -a 256` 复核）。
   **GitLab 侧的一处意外（非缺陷，无害）**：移 tag 后新 pipeline `1700` 在 `check` 阶段因 `ci-push` 在 1273/6056 处被终止而红（同一现象在 11-30 的 3978/3968/3941 都出现过，均为约 130~300 秒被杀、无任何 FAIL 行），`release:macos-dmg` 随之 skipped；但 `v0.1.20` 的 Release 与五个产物已由先前的 `1698` 发布，重跑 `release-dmg.sh` 只是幂等覆盖，故 GitLab 侧无需补救。另：GitLab 的 job trace API 对旧 job 固定只返回前 ~233KB（`Content-Length` 与实际字节数不符，`Range` 请求无效），看不到失败尾部，诊断必须回 runner 日志或重跑。
   **流程教训**：修一个「只在 Node 动作里暴露」的 runner 环境问题后，必须在**打 tag 之前**把它合进 main——tag 快照的是打 tag 那一刻的 workflow，事后修的只有未来 tag 才生效。本次的顺序踩反了，代价是移一次 tag。
+
+- [x] v0.1.21 发版：三个新门禁问题在合并结果上一次修完（clippy / RUSTSEC / 负载敏感测试）
+  **起因**：v0.1.20 之后本地 main 与远端分叉（本地 282 个提交未推、远端 7 个 magpie 提交未合），先把两侧合并成同一提交，再 bump 到 0.1.21。发版前 `just ci` 暴露出三条彼此独立的问题，都不属于本次新功能本身：
+  **(1) clippy `type_complexity`**：`yi-agent-core/src/agent.rs` 的推理计时测试里写了一个六元组 `Vec<(u32, Option<u64>, Option<u64>, Option<u64>, u64, bool)>`，`-D warnings` 下直接失败。改为函数内 `type Completion = (...)`，断言一字未改。
+  **(2) 三个新的 RUSTSEC 公告**：`serde_json 1.0.150` 命中 RUSTSEC-2026-0650 / -0649 / -0659（均 2026-12-06 发布，要求 `>= 1.0.157`）。约束本来已是 `"1"`，故只是**单包** lock 更新（`cargo update -p serde_json`），不是被推迟的全量 `cargo update`——除 `serde_json` 外无任何依赖版本变化。两个 lockfile 都升：`desktop/src-tauri` 自带一份，会随桌面二进制一起发布。
+  **(3) 两条负载敏感测试**：`yi-agent::kanban_daemon_liveness` 的 8 条测试各 fork 一个真实 CLI 子进程、再等它打出启动标记。全量并跑时先是 2/8 红（都在 5.0xs 到期、日志为空），`-j 1` 复跑 8/8 绿；收进 `spawn-heavy` 串行组后，`bound_card_state_is_not_changed_by_probing` 仍在 12.028s 到期——因为它的等待窗口只有 12s，而单跑实测稳定在 11.0~11.1s，余量仅 8%。把该窗口提到 30s（`PROBE_BURST_BUDGET`），断言仍是「必须收满 6 次探测」。
+  **排查方式**：`app-server` 侧另有三条各失败于「临时目录 / sqlite 打不开」的用例，同样单独复跑 3/3 绿；进一步在 `git archive` 出的改动前提交（`5ce784d3`）上独立编译复跑，3/3 也绿——证明它们与本次改动无关，是当时机器负载（另一会话同时在跑同一批测试）导致的偶发。
+  **判据**：`cd yi-agent-rs && just ci` → **`CI passed`**，`6118 tests run: 6118 passed, 26 skipped`，`cargo audit` 只剩 7 条既有豁免警告；版本门禁 `just ios-version-check npm-version-check tag-gate-check` 全绿；`git diff --stat` 的 bump 提交恰好 6 个文件。
