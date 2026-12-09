@@ -26,6 +26,7 @@ const PAGES = {
   "session-completeness": "/scripts/browser/session-completeness.html",
   "runtime-settings": "/scripts/browser/runtime-settings.html",
   "process-panel": "/scripts/browser/process-panel.html",
+  "inference-panel": "/scripts/browser/inference-panel.html",
   "compact-card": "/scripts/browser/compact-card.html",
   "home-page": "/scripts/browser/home-page.html",
   kanban: "/scripts/browser/kanban.html",
