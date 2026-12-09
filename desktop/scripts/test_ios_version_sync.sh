@@ -41,7 +41,8 @@ fixture() { # fixture <dir> [cargo_version]
   # 用 ${2-DEFAULT} 而不是 ${2:-DEFAULT}：后者的「空串」会回落到默认值，
   # 于是「Cargo 里 version = ""」这个用例根本测不到它想测的东西。
   local dir="$1" ver="${2-9.9.9}"
-  mkdir -p "$dir/desktop/scripts" "$dir/desktop/src-tauri/gen/apple/desktop_iOS" "$dir/yi-agent-rs"
+  mkdir -p "$dir/desktop/scripts" "$dir/desktop/src-tauri/gen/apple/desktop_iOS" \
+           "$dir/desktop/src-tauri/src/remote" "$dir/yi-agent-rs"
   cp "$SCRIPT" "$dir/desktop/scripts/sync-ios-version.sh"
   chmod +x "$dir/desktop/scripts/sync-ios-version.sh"
 
@@ -85,6 +86,19 @@ targets:
         CFBundleDisplayName: Yi-Agent
 YML
 
+  # 远端默认二进制版本：曾是「第 7 个版本投影点」，0.1.21 bump 时漏掉，
+  # 而唯一守着它的 Tauri 单元测试不在 workspace 里，just ci 看不见。
+  cat > "$dir/desktop/src-tauri/src/remote/profile.rs" <<'RUST'
+use serde::{Deserialize, Serialize};
+
+/// 本机桌面壳对齐的 yi-agent CLI 版本。
+pub const DEFAULT_BINARY_VERSION: &str = "0.1.0";
+
+pub enum ProfileKey {
+    Local,
+}
+RUST
+
   cat > "$dir/desktop/src-tauri/gen/apple/desktop_iOS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -117,6 +131,7 @@ s="$f/desktop/scripts/sync-ios-version.sh"
 info="$f/desktop/src-tauri/gen/apple/desktop_iOS/Info.plist"
 yml="$f/desktop/src-tauri/gen/apple/project.yml"
 conf="$f/desktop/src-tauri/tauri.conf.json"
+profile="$f/desktop/src-tauri/src/remote/profile.rs"
 
 # 1. 注入后三处都对
 "$s" >/dev/null 2>&1
@@ -125,15 +140,16 @@ check_contains "1a. tauri.conf.json version"            "$conf" '"version": "9.9
 check_contains "1b. project.yml ShortVersionString"     "$yml"  'CFBundleShortVersionString: 9.9.9'
 check_contains "1c. project.yml CFBundleVersion"        "$yml"  'CFBundleVersion: "9.9.9"'
 check_contains "1d. Info.plist ShortVersionString"      "$info" '<string>9.9.9</string>'
+check_contains "1g. remote/profile.rs DEFAULT_BINARY_VERSION" "$profile" 'pub const DEFAULT_BINARY_VERSION: &str = "9.9.9";'
 
 # 1e. Info.plist 两处版本都写成 9.9.9（不是只有第一处）
 got="$(grep -c '<string>9.9.9</string>' "$info")"
 check_eq "1e. Info.plist has both version strings bumped" "2" "$got"
 
 # 2. 幂等：再跑一次，字节完全不变
-before="$(shasum -a 256 "$info" "$yml" "$conf" | awk '{print $1}' | tr '\n' ' ')"
+before="$(shasum -a 256 "$info" "$yml" "$conf" "$profile" | awk '{print $1}' | tr '\n' ' ')"
 "$s" >/dev/null 2>&1
-after="$(shasum -a 256 "$info" "$yml" "$conf" | awk '{print $1}' | tr '\n' ' ')"
+after="$(shasum -a 256 "$info" "$yml" "$conf" "$profile" | awk '{print $1}' | tr '\n' ' ')"
 check_eq "2. idempotent (second run changes nothing)" "$before" "$after"
 
 # 3. 只动目标键：同文件里其它内容保持原样
@@ -142,6 +158,8 @@ check_contains "3b. keeps NSCameraUsageDescription"     "$info" '用于扫描桌
 check_contains "3c. keeps tauri bundle.icon"            "$conf" '"icons/icon.icns"'
 check_contains "3d. keeps productName"                  "$conf" '"productName": "yi-agent"'
 check_contains "3e. keeps PRODUCT_NAME"                 "$yml"  'PRODUCT_NAME: yi-agent'
+check_contains "3g. keeps profile.rs comments"          "$profile" '本机桌面壳对齐的 yi-agent CLI 版本'
+check_contains "3h. keeps profile.rs enum"              "$profile" 'pub enum ProfileKey {'
 
 # 3f. Info.plist 仍是合法 plist
 if command -v plutil >/dev/null 2>&1; then
@@ -164,6 +182,22 @@ case "$out" in
   *) bad "5a. drift message names expected and actual (got: $out)" ;;
 esac
 
+# 5b. --check 必须能单独抓到 remote/profile.rs 的漂移：把其它四处都对齐，
+#     只把 DEFAULT_BINARY_VERSION 留在旧值——这正是 0.1.21 漏 bump 的形态。
+k="$work/drift-profile"
+fixture "$k" 9.9.9
+ks="$k/desktop/scripts/sync-ios-version.sh"
+"$ks" >/dev/null 2>&1
+kprofile="$k/desktop/src-tauri/src/remote/profile.rs"
+sed -i.bak -E 's|^(pub const DEFAULT_BINARY_VERSION: &str = ")[^"]*(";).*|\1 0.1.0\2|' "$kprofile"
+rm -f "$kprofile.bak"
+out="$("$ks" --check 2>&1)"; rc=$?
+check "5b. --check catches a profile.rs-only drift" 1 "$rc"
+case "$out" in
+  *DEFAULT_BINARY_VERSION*) ok "5b1. drift message names DEFAULT_BINARY_VERSION" ;;
+  *) bad "5b1. drift message names DEFAULT_BINARY_VERSION (got: $out)" ;;
+esac
+
 # 6. 非法版本（prerelease / 非语义化）exit 2，且不写坏任何文件
 for badver in "0.1.13-rc1" "abc" ""; do
   g="$work/bad-$RANDOM"
@@ -171,10 +205,11 @@ for badver in "0.1.13-rc1" "abc" ""; do
   bs="$g/desktop/scripts/sync-ios-version.sh"
   binfo="$g/desktop/src-tauri/gen/apple/desktop_iOS/Info.plist"
   byml="$g/desktop/src-tauri/gen/apple/project.yml"
-  bb="$(shasum -a 256 "$binfo" "$byml" | awk '{print $1}' | tr '\n' ' ')"
+  bprofile="$g/desktop/src-tauri/src/remote/profile.rs"
+  bb="$(shasum -a 256 "$binfo" "$byml" "$bprofile" | awk '{print $1}' | tr '\n' ' ')"
   "$bs" >/dev/null 2>&1
   rc=$?
-  ba="$(shasum -a 256 "$binfo" "$byml" | awk '{print $1}' | tr '\n' ' ')"
+  ba="$(shasum -a 256 "$binfo" "$byml" "$bprofile" | awk '{print $1}' | tr '\n' ' ')"
   check "6. invalid version '$badver' exits 2" 2 "$rc"
   check_eq "6a. invalid version '$badver' writes nothing" "$bb" "$ba"
 done
