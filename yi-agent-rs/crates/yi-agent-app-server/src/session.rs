@@ -13,7 +13,16 @@ use crate::protocol::ThreadStatus;
 pub(crate) const INTERJECTION_IN_FLIGHT_CAP: usize = 16;
 
 /// 尝试为一条受背压约束的插话预占一个槽位；若已达 `cap` 则返回 `false` 不自增。
+///
+/// `fetch_update` 在 rustc 1.100 起被标记为 deprecated（重命名为 `try_update`），
+/// 而 `try_update` 需要 1.100 才稳定，workspace 声明的 MSRV 是 1.89
+/// （`just msrv-check` 会用 1.89 真编一遍）。两者无法同时满足，所以保留
+/// `fetch_update` 并就地豁免——这与 `tests/common/live_settings.rs` 里的既有
+/// 处理一致。本项目自己的 CI 用 1.98，看不到这条告警，macOS 的发布 runner 是
+/// 1.100，`-D warnings` 会在那里把它变成错误。等 MSRV 抬到 1.100 后改
+/// `try_update` 并删掉这两个 allow。
 pub(crate) fn try_reserve_in_flight(counter: &AtomicUsize, cap: usize) -> bool {
+    #[allow(deprecated)]
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             (cur < cap).then_some(cur + 1)
@@ -23,6 +32,7 @@ pub(crate) fn try_reserve_in_flight(counter: &AtomicUsize, cap: usize) -> bool {
 
 /// 归还一个已占用的插话槽位（饱和减法，防止异常路径下溢）。
 pub(crate) fn release_in_flight(counter: &AtomicUsize) {
+    #[allow(deprecated)]
     let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
         Some(cur.saturating_sub(1))
     });
