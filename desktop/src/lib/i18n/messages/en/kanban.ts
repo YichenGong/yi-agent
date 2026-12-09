@@ -52,7 +52,7 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "kanban.state.slow.title": "Kanban is slow to respond",
   "kanban.state.slow.body": "The service is working on tasks and retrying automatically…",
   "kanban.state.notAdded.title": "Kanban is not enabled for this project",
-  "kanban.state.notAdded.body": "Right-click the project and choose \"Add kanban\" to start.",
+  "kanban.state.notAdded.body": "Right-click the project and choose \"Add Kanban\" to start.",
   "kanban.state.notAdded.guide": "View kanban guide",
   "kanban.state.unavailable.title": "Kanban is unavailable",
   "kanban.state.unavailable.body":

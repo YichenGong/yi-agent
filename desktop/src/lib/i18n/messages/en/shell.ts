@@ -51,8 +51,8 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.clearedElsewhere":
     "The conversation was cleared elsewhere. Reloading it now.",
 
-  "app.kanbanAddFailed": "Failed to add the kanban board: {error}",
-  "app.kanbanRemoveFailed": "Failed to remove the kanban board: {error}",
+  "app.kanbanAddFailed": "Failed to add Kanban: {error}",
+  "app.kanbanRemoveFailed": "Failed to remove Kanban: {error}",
   "app.installSessionFailed":
     "Could not create the install session. Check the connection and retry.",
   "app.installSendFailed":
@@ -145,13 +145,13 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "sidebar.newThreadHere": "New thread here",
   "sidebar.removeFromList": "Remove from list",
   "sidebar.browse": "Browse…",
-  "sidebar.openKanban": "Open board",
-  "sidebar.addKanban": "Add board",
-  "sidebar.removeKanban": "Remove board",
+  "sidebar.openKanban": "Open Kanban",
+  "sidebar.addKanban": "Add Kanban",
+  "sidebar.removeKanban": "Remove Kanban",
   "sidebar.unlink": "Unlink",
   "sidebar.linkFolder": "Link folder…",
-  "sidebar.kanbanRow": "Board",
-  "sidebar.openKanbanAria": "Open the board for {name}",
+  "sidebar.kanbanRow": "Kanban",
+  "sidebar.openKanbanAria": "Open Kanban for {name}",
   "sidebar.group.collapseAria": "Collapse group {name}",
   "sidebar.group.expandAria": "Expand group {name}",
   "sidebar.group.descriptionPlaceholder": "(Click to add a description)",
