@@ -583,7 +583,7 @@ export default function App() {
   /**
    * 推理速度可视化的实验开关（`flags/list` 里的 `inference_telemetry`）。
    *
-   * `null` 与 `false` 都按关渲染：这是实验特性，release 构建的 `flags/list`
+   * 只有 `true` 才算开，其余一律按关渲染：这是实验特性，release 构建的 `flags/list`
    * 根本没有这一行，缺失即关（fail-closed）。开关打开时状态栏出现 `tok/s`
    * 徽章、右侧栏出现「推理速度」Tab，通知路由开始喂 `InferenceTelemetryStore`。
    */
@@ -1091,6 +1091,11 @@ export default function App() {
   useEffect(() => {
     detailTabRef.current = sess.detailTab;
   }, [sess.detailTab]);
+  /**
+   * `changeDetailTab` 的 ref 影子（理由同上）：`flagsCall` 依赖为空，却在
+   * 关开关时要把 Tab 切回默认值，而切 Tab 的副作用只应有一处实现。
+   */
+  const changeDetailTabRef = useRef<(tab: ThreadDetailTab) => void>(() => {});
   /** 草稿编辑写回父会话（`useSideSession` 首问失败时要把原问题还回输入框）。 */
   const changeDraftRef = useRef<(text: string, id?: string | null) => void>(() => {});
   /**
@@ -1270,6 +1275,7 @@ export default function App() {
     },
     [trace.controller],
   );
+  changeDetailTabRef.current = changeDetailTab;
 
   /**
    * 状态栏 `tok/s` 徽章的点击动作：打开详情栏并落在「推理速度」Tab。
@@ -1563,7 +1569,10 @@ export default function App() {
           setInferenceDemoMode(false);
           // 正停在「推理速度」Tab 就切回默认 Tab，否则用户会看着一张
           // 没有任何入口能回到的空面板。
-          if (detailTabRef.current === "inference") sess.setDetailTab("subagents");
+          // 走 `changeDetailTab` 而不是直接 `sess.setDetailTab`：切 Tab 的副作用
+          // （恢复 trace 可见性、退出演示态）只能有一处实现，绕过去会让用户
+          // 关掉开关后 trace 面板再也回不来，直到手动再切一次 Tab。
+          if (detailTabRef.current === "inference") changeDetailTabRef.current("subagents");
         }
         // 灵动岛**不再**在这里处理：它已经毕业成 preferences.json 里的普通偏好，
         // 由「特色功能」页走 `ui/settings/write` + `onToggleDynamicIsland`。

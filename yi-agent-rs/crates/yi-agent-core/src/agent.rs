@@ -2930,12 +2930,12 @@ async fn emit_inference_completed(
     aborted: bool,
 ) {
     let total_ms = completed_at
-        .duration_since(started)
+        .saturating_duration_since(started)
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX);
     let ttft_ms = first_token_at.map(|at| {
-        at.duration_since(started)
+        at.saturating_duration_since(started)
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX)
@@ -3327,14 +3327,6 @@ mod tests {
     async fn inference_call_and_tool_timings_are_measured_independently() {
         use std::time::Duration;
 
-        /// One completion event, flattened for assertions:
-        /// `(call_seq, input_tokens, output_tokens, ttft_ms, total_ms, aborted)`.
-        ///
-        /// Aliased rather than spelled out at the binding: the raw tuple trips
-        /// `clippy::type_complexity`, and the assertions below read clearer with
-        /// a name than with six `Option<u64>`s in a row.
-        type Completion = (u32, Option<u64>, Option<u64>, Option<u64>, u64, bool);
-
         /// Scripted provider that sleeps briefly before handing back each
         /// stream, so TTFT is a real non-zero measurement without slowing the
         /// test down.
@@ -3455,7 +3447,17 @@ mod tests {
             "the heuristic prefill estimate must be forwarded: {started:?}"
         );
 
-        let completed: Vec<Completion> = events
+        // 命名字段而不是 6 元组：元组到第 5 个位置就没人记得住是哪个，断言读起来
+        // 只能靠位置猜；clippy 的 `type_complexity` 也是对这个形状报警。
+        struct Completed {
+            call_seq: u32,
+            input_tokens: Option<u64>,
+            output_tokens: Option<u64>,
+            ttft_ms: Option<u64>,
+            total_ms: u64,
+            aborted: bool,
+        }
+        let completed: Vec<Completed> = events
             .iter()
             .filter_map(|e| match e {
                 AgentEvent::InferenceCallCompleted {
@@ -3466,30 +3468,51 @@ mod tests {
                     total_ms,
                     aborted,
                     ..
-                } => Some((
-                    *call_seq,
-                    *input_tokens,
-                    *output_tokens,
-                    *ttft_ms,
-                    *total_ms,
-                    *aborted,
-                )),
+                } => Some(Completed {
+                    call_seq: *call_seq,
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    ttft_ms: *ttft_ms,
+                    total_ms: *total_ms,
+                    aborted: *aborted,
+                }),
                 _ => None,
+            })
+            .collect();
+        let describe: Vec<_> = completed
+            .iter()
+            .map(|c| {
+                (
+                    c.call_seq,
+                    c.input_tokens,
+                    c.output_tokens,
+                    c.ttft_ms,
+                    c.total_ms,
+                    c.aborted,
+                )
             })
             .collect();
         assert_eq!(completed.len(), 2, "one completion per attempt: {events:?}");
         assert!(
-            completed.iter().all(|(_, _, _, _, _, aborted)| !aborted),
-            "a cleanly completed call must not be marked aborted: {completed:?}"
+            completed.iter().all(|c| !c.aborted),
+            "a cleanly completed call must not be marked aborted: {describe:?}"
         );
         assert!(
-            completed.iter().all(|(_, _, _, ttft, _, _)| ttft.is_some()),
-            "both calls delivered a delta, so TTFT must be measured: {completed:?}"
+            completed.iter().all(|c| c.ttft_ms.is_some()),
+            "both calls delivered a delta, so TTFT must be measured: {describe:?}"
         );
-        assert_eq!(completed[0].1, Some(120));
-        assert_eq!(completed[0].2, Some(40), "first call usage: {completed:?}");
-        assert_eq!(completed[1].1, Some(160));
-        assert_eq!(completed[1].2, Some(20), "second call usage: {completed:?}");
+        assert_eq!(completed[0].input_tokens, Some(120));
+        assert_eq!(
+            completed[0].output_tokens,
+            Some(40),
+            "first call usage: {describe:?}"
+        );
+        assert_eq!(completed[1].input_tokens, Some(160));
+        assert_eq!(
+            completed[1].output_tokens,
+            Some(20),
+            "second call usage: {describe:?}"
+        );
 
         let tool_timings: Vec<(String, String, u64)> = events
             .iter()
@@ -3518,12 +3541,12 @@ mod tests {
             "tool duration must reflect its real 25ms runtime: {tool_timings:?}"
         );
         assert!(
-            completed[0].4 < 20,
-            "the first call's total_ms must not include the 25ms tool execution: {completed:?}"
+            completed[0].total_ms < 20,
+            "the first call's total_ms must not include the 25ms tool execution: {describe:?}"
         );
         assert!(
-            completed[0].3.unwrap_or(0) <= completed[0].4,
-            "TTFT can never exceed the call total: {completed:?}"
+            completed[0].ttft_ms.unwrap_or(0) <= completed[0].total_ms,
+            "TTFT can never exceed the call total: {describe:?}"
         );
     }
 

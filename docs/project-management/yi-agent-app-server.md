@@ -1,5 +1,11 @@
 # yi-agent-app-server（GUI app-server）
 
+## 推理速度可视化：flag 门控的遥测通知（spec 2026-12-09-inference-speed-visualization）
+
+设计见 [推理速度可视化侧栏设计](../superpowers/specs/2026-12-09-inference-speed-visualization-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-09-inference-speed-visualization.md)。
+
+- [x] 四条 `thread/inference/*` 通知 + 开关门控 — `src/protocol.rs:747-797` 新增 `Notification::{InferenceStarted, InferenceDecodeDelta, InferenceCompleted, InferenceToolTiming}`，线上方法名依次为 `thread/inference/started`、`thread/inference/decodeDelta`、`thread/inference/completed`、`thread/inference/toolTiming`；`thread_key()` 在 `protocol.rs:829-836` 把四者都归入 `Some(thread_id)`，`delivery()` 走既有兜底 `Delivery::Content`（该值只控制订阅过滤，不触发落盘）。`src/translate.rs:158-173` 新增 `inference_telemetry_gate: Arc<dyn Fn() -> bool + Send + Sync>`（默认 `yi_agent_flags::is_enabled(INFERENCE_TELEMETRY_FLAG)`）与 `with_inference_telemetry_gate()` 注入口；`translate.rs:606-690` 在四条 arm 里先查闸门，关时 no-op。`DecodeDelta` 由 `active_call_seq` 补上所属调用序号，`set_turn()`（`translate.rs:279-288`）每轮归零、`active_call_seq == 0` 时抑制该帧（spec §3.1 规定 `call_seq` 从 1 起）。判据：`cargo test -p yi-agent-app-server --lib inference`（3 passed，含 `inference_telemetry_gate_off_emits_zero_notifications`、`inference_telemetry_gate_on_forwards_all_four_notifications`、`inference_notifications_route_to_their_thread_as_content`）、`--lib history_ready`、`--lib decode_delta`（3 passed）、`--lib decode_delta_call_seq_is_isolated_across_turns_and_zero_is_suppressed`；`just bindings-check` 绿（`desktop/src/lib/generated/` 同 commit 更新）。
+
 ## App-server 可靠性修复（六项）
 
 [设计](../superpowers/specs/2026-11-11-app-server-reliability-design.md) · [计划](../superpowers/plans/2026-11-11-app-server-reliability.md) · [验证记录](../superpowers/reports/2026-11-11-app-server-reliability-verification.md)。本组不等价于下方完整只读同步协议，snapshot/probe/delta 对账仍保持未完成。

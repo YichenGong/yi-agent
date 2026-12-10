@@ -72,9 +72,11 @@ export const EMPTY_INFERENCE_SNAPSHOT: ThreadTelemetrySnapshot = Object.freeze({
   prefillMs: 0,
   decodeMs: 0,
   toolMs: 0,
-  samples: [],
-  calls: [],
-  waterfall: [],
+  // 三个数组也要各自冻结：`Object.freeze` 只冻结自身属性，浅冻结下调用方
+  // 仍能 `snapshot.samples.push(...)` 把共享常量改脏，之后所有「空」快照都变。
+  samples: Object.freeze([] as ThroughputSample[]),
+  calls: Object.freeze([] as InferenceCallRecord[]),
+  waterfall: Object.freeze([] as WaterfallLine[]),
 });
 
 export interface CallStartedPayload {
@@ -185,7 +187,14 @@ export class InferenceTelemetryStore {
   constructor(options: InferenceTelemetryStoreOptions = {}) {
     this.now =
       options.now ??
-      (() => (typeof Date !== "undefined" ? Date.now() : 0));
+      (() => {
+        // 滑动窗口的差值必须是单调的：`Date.now()` 会被 NTP 回拨拉成负数。
+        // `performance.now()` 单调且精度更高，缺失时（老运行时/测试）再退回。
+        if (typeof performance !== "undefined" && typeof performance.now === "function") {
+          return performance.now();
+        }
+        return typeof Date !== "undefined" ? Date.now() : 0;
+      });
     this.scheduleFrame =
       options.scheduleFrame ??
       ((cb) => {
@@ -298,8 +307,11 @@ export class InferenceTelemetryStore {
     const live = this.computeLiveRate(state, now);
     // Aborted calls never push a settled sample: their rate is unknown, and a
     // zero would draw a misleading dip at the end of the waveform.
-    if (!aborted) {
-      this.pushSample(state, now, tokPerSec ?? live ?? 0, true);
+    // 只有真拿到速率才落结算点：`tokPerSec` 与窗口内实测都为 null（解码时长为 0
+    // 或输出 token 未知）时补 0 会在波形末端画一个没有依据的深谷。
+    const settled = tokPerSec ?? live;
+    if (!aborted && settled != null) {
+      this.pushSample(state, now, settled, true);
     }
 
     // Phase is owned by call lifecycle: the next onCallStarted resets it to
@@ -397,7 +409,14 @@ export class InferenceTelemetryStore {
     if (open) {
       const head = parts[0];
       if (head) {
-        open.text += head;
+        // 替换元素而不是原地追加：`snapshot()` 只 `slice()` 浅拷贝数组，
+        // 原地改 `open.text` 会同时改掉**已经发出去**的快照——React 侧读到
+        // 上一帧的旧快照会跟着变，内存里的历史也随之被篡改。
+        const idx = state.waterfall.indexOf(open);
+        if (idx >= 0) {
+          state.waterfall[idx] = { ...open, text: open.text + head };
+          state.openLines[channel] = open.id;
+        }
         state.waterfallBytes += byteLength(head);
       }
       if (parts.length === 1) {

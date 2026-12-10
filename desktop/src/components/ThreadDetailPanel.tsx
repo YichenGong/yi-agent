@@ -56,7 +56,9 @@ function viewportSafeWidth(desired: number, viewportWidth: number): number {
     VIEWPORT_SAFETY_MIN,
     Math.floor(viewportWidth * VIEWPORT_SAFETY_RATIO),
   );
-  return Math.min(desired, cap);
+  // 下限 320 是为了可读，但窗口本身窄于 320 时它会把栏顶出视口；此时以视口
+  // 为硬上限，宁可挤也不溢出。
+  return Math.min(desired, cap, viewportWidth);
 }
 
 export function ThreadDetailPanel({
