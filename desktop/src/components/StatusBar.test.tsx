@@ -341,9 +341,11 @@ describe("StatusBar", () => {
 
       rerender(bar({ ...base, inferenceBadge: { tokPerSec: Number.NaN, active: false, onClick } }));
       expect(screen.queryByTestId("inference-badge")).toBeNull();
+      expect(screen.queryByText("tok/s")).toBeNull();
 
       rerender(bar({ ...base, inferenceBadge: { tokPerSec: Number.POSITIVE_INFINITY, active: false, onClick } }));
       expect(screen.queryByTestId("inference-badge")).toBeNull();
+      expect(screen.queryByText("tok/s")).toBeNull();
     });
   });
 
