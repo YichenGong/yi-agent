@@ -234,3 +234,19 @@ describe("light code highlighting contrast", () => {
     });
   }
 });
+
+/**
+ * 侧栏「新建会话」按钮的表面层次。
+ *
+ * 参考原图里这颗按钮是**浅于顶栏**的卡片：顶栏 `--panel-top` 略深，按钮
+ * `--accent-soft` 略浅，视觉上才「浮」在顶栏上。深色主题同构（按钮比顶栏亮）。
+ * 这里钉死关系与浅色主题的原图取色，防止将来调色把层次磨平。
+ */
+describe("new thread button surface hierarchy", () => {
+  it("keeps --accent-soft lighter than --panel-top in both themes", () => {
+    expect(luminance(light["--accent-soft"])).toBeGreaterThan(luminance(light["--panel-top"]));
+    expect(luminance(dark["--accent-soft"])).toBeGreaterThan(luminance(dark["--panel-top"]));
+    expect(light["--accent-soft"]).toBe("#eff1f3");
+    expect(light["--accent-soft-border"]).toBe("#d2d3d6");
+  });
+});

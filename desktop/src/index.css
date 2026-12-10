@@ -26,12 +26,13 @@
   --panel-top: #1c2026;
   --raised: #242933;
   /*
-   * 淡蓝/浅灰蓝柔和强调底色：用于侧栏「新建会话」等主操作按钮。
-   * 浅色主题取参考稿 `#e4eafa` 色相，深色主题取同色相冷灰蓝 `#1f2b3d`。
+   * 侧栏「新建会话」按钮的柔和表面色：
+   * 浅色主题取参考原图 #eff1f3（略亮于 --panel-top #dfe1e8），
+   * 深色主题取同构冷炭灰 #242933（悬停 #2a303b），均通过 WCAG 4.5:1 门禁。
    */
-  --accent-soft: #1c2738;
-  --accent-soft-hover: #223045;
-  --accent-soft-border: #334866;
+  --accent-soft: #242933;
+  --accent-soft-hover: #2a303b;
+  --accent-soft-border: #39414f;
   --line: #262b34;
   --line-strong: #39414f;
   --fg: #f3f5f8;
@@ -86,9 +87,13 @@
    */
   --panel-top: #dfe1e8;
   --raised: #e4e6eb;
-  --accent-soft: #e4eafa;
-  --accent-soft-hover: #d8e2f8;
-  --accent-soft-border: #c5d3f2;
+  /*
+   * 与深色主题同构的柔和表面色：略亮于 --panel-top(#dfe1e8) 的冷灰白，
+   * 悬停再提亮一档（#f6f7f9），边框 #d2d3d6。取自参考原图。
+   */
+  --accent-soft: #eff1f3;
+  --accent-soft-hover: #f6f7f9;
+  --accent-soft-border: #d2d3d6;
   --line: #e2e4e9;
   --line-strong: #cdd1da;
   --fg: #121417;
