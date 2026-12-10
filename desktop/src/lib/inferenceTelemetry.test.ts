@@ -159,6 +159,35 @@ describe("InferenceTelemetryStore", () => {
     expect(snap.calls[1].tokPerSec).toBeNull();
   });
 
+  it("an aborted call never overwrites the TTFT settled by a previous valid call", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onCallCompleted("t1", {
+      outputTokens: 200,
+      decodeMs: 1000,
+      ttftMs: 300,
+      totalMs: 1300,
+      aborted: false,
+    });
+    expect(store.snapshot("t1").lastTtftMs).toBe(300);
+
+    // 被中断的调用回报了局部等待时间，但它不是这次 Prefill 的完整首字耗时。
+    store.onCallStarted("t1", { model: "m" });
+    store.onCallCompleted("t1", {
+      outputTokens: null,
+      decodeMs: 0,
+      ttftMs: 40,
+      totalMs: 40,
+      aborted: true,
+    });
+
+    // 保留上一次有效结算的 TTFT，不被中断调用的局部等待时间盖掉。
+    expect(store.snapshot("t1").lastTtftMs).toBe(300);
+  });
+
   it("enforces bounded buffers: 120 waterfall lines, 16 KiB, 60 samples, 50 calls", () => {
     const clock = { now: 0 };
     const store = makeStore(clock).store;

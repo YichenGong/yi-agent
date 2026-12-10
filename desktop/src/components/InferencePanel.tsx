@@ -387,7 +387,7 @@ function RateColumn({
         unitClass={unitClass}
       />
       {/* TTFT 是 Prefill 阶段的副信息，挂在 Prefill 列下；没有值就整行不渲染。 */}
-      {ttftMs != null && (
+      {ttftMs != null && Number.isFinite(ttftMs) && (
         <div className="mt-0.5 flex items-baseline gap-1">
           <span className="text-[10px] uppercase tracking-wide text-fg-subtle">
             {t("inference.ttft")}

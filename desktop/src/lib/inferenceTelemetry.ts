@@ -394,7 +394,9 @@ export class InferenceTelemetryStore {
     }
 
     // 只有真拿到值才覆盖：一次 aborted 或缺字段的调用不该把已有数字刷成空。
-    if (ttftMs != null && Number.isFinite(ttftMs)) {
+    // TTFT 同理：被中断的调用即便回报了局部等待时间，也不是这次 Prefill 的
+    // 完整首字耗时，不能拿它盖掉上一次有效结算的值。
+    if (!aborted && ttftMs != null && Number.isFinite(ttftMs)) {
       state.lastTtftMs = ttftMs;
     }
     if (!aborted && (outputTokens != null || state.lastOutputTokens == null)) {
