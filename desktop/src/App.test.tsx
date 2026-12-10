@@ -12196,22 +12196,60 @@ describe("App 推理速度可视化开关", () => {
     expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull();
   });
 
-  it("开关打开后出现徽章，点击打开详情栏并落在「推理速度」Tab", async () => {
+  /** 打开详情栏并切到「推理速度」Tab（无徽章可点时唯一的入口）。 */
+  async function openInferencePanel() {
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    await screen.findByLabelText("会话详情");
+    fireEvent.click(await screen.findByRole("tab", { name: "推理速度" }));
+    await screen.findByTestId("inference-panel");
+  }
+
+  it("开关打开后先不显示徽章；测出速度后出现徽章、点击打开「推理速度」Tab，新回合保留读数", async () => {
     state.inferenceFlagEnabled = true;
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
     );
 
-    const badge = await screen.findByTestId("inference-badge");
-    // 还没有任何遥测：徽章如实显示 --，而不是画一个 0。
-    expect(badge.getAttribute("aria-label")).toBe("-- tok/s");
+    // 还没有任何遥测：状态栏不渲染徽章，绝不出现 `-- tok/s`。
+    expect(screen.queryByTestId("inference-badge")).toBeNull();
+    expect(screen.queryByText("tok/s")).toBeNull();
 
-    fireEvent.click(badge);
-    await screen.findByLabelText("会话详情");
-    const tab = screen.getByRole("tab", { name: "推理速度" });
-    expect(tab.getAttribute("aria-selected")).toBe("true");
+    // 但没有徽章不等于没有入口：详情栏里的 Tab 仍然可达。
+    await openInferencePanel();
+    expect(screen.getByRole("tab", { name: "推理速度" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
     expect(screen.getByTestId("inference-panel")).toBeTruthy();
+
+    // 跑一轮推理，结算出 300 / 1.5s = 200 tok/s。
+    notify("turn/started", { thread_id: "t1", turn_id: "u1" });
+    notify("thread/inference/started", {
+      thread_id: "t1",
+      call_seq: 1,
+      model: "claude-x",
+      prefill_est: 1200,
+    });
+    notify("thread/inference/completed", {
+      thread_id: "t1",
+      call_seq: 1,
+      model: "claude-x",
+      input_tokens: 900,
+      output_tokens: 300,
+      ttft_ms: 320,
+      decode_ms: 1500,
+      total_ms: 1820,
+      aborted: false,
+    });
+
+    // 测出有效速率后徽章出现，读数是数值而不是 `--`。
+    const badge = await screen.findByTestId("inference-badge");
+    expect(badge.getAttribute("aria-label")).toBe("200 tok/s");
+
+    // 新回合开始：徽章继续显示上一次测出的速度，不消失、不回退成 `-- tok/s`。
+    notify("turn/started", { thread_id: "t1", turn_id: "u2" });
+    const retained = await screen.findByTestId("inference-badge");
+    expect(retained.getAttribute("aria-label")).toBe("200 tok/s");
   });
 
   it("开关打开后 thread/inference/* 通知实时更新面板与徽章", async () => {
@@ -12222,8 +12260,7 @@ describe("App 推理速度可视化开关", () => {
     );
 
     // 先让面板停在「推理速度」Tab。
-    fireEvent.click(await screen.findByTestId("inference-badge"));
-    await screen.findByTestId("inference-panel");
+    await openInferencePanel();
 
     notify("turn/started", { thread_id: "t1", turn_id: "u1" });
     notify("thread/inference/started", {
@@ -12233,7 +12270,7 @@ describe("App 推理速度可视化开关", () => {
       prefill_est: 1200,
     });
 
-    // 调用开始：模型名与 Prefill 阶段立刻反映到面板上。
+    // 调用开始：模型名立刻反映到面板上。
     await waitFor(() =>
       expect(screen.getByTestId("inference-model").textContent).toBe("claude-x"),
     );
@@ -12265,10 +12302,10 @@ describe("App 推理速度可视化开关", () => {
     const waterfall = screen.getByTestId("inference-waterfall");
     await waitFor(() => expect(waterfall.textContent).toContain("a.ts"));
 
-    // 徽章不再停留在 --：结算速率（精确值）已经可用。
+    // 徽章出现且带的是结算速率，而不是 `-- tok/s`。
     await waitFor(() =>
-      expect(screen.getByTestId("inference-badge").getAttribute("aria-label")).not.toBe(
-        "-- tok/s",
+      expect(screen.getByTestId("inference-badge").getAttribute("aria-label")).toBe(
+        "200 tok/s",
       ),
     );
   });
@@ -12283,8 +12320,9 @@ describe("App 推理速度可视化开关", () => {
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
     );
-    fireEvent.click(await screen.findByTestId("inference-badge"));
-    await screen.findByTestId("inference-panel");
+    // t1 从未测出速率，所以没有徽章可点；从详情栏进「推理速度」。
+    expect(screen.queryByTestId("inference-badge")).toBeNull();
+    await openInferencePanel();
 
     notify("thread/inference/started", {
       thread_id: "t2",
@@ -12307,8 +12345,7 @@ describe("App 推理速度可视化开关", () => {
     );
 
     // 先制造一份遥测并停在「推理速度」Tab。
-    fireEvent.click(await screen.findByTestId("inference-badge"));
-    await screen.findByTestId("inference-panel");
+    await openInferencePanel();
     notify("thread/inference/started", {
       thread_id: "t1",
       call_seq: 1,

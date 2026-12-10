@@ -320,24 +320,30 @@ describe("StatusBar", () => {
       expect(onClick).toHaveBeenCalledTimes(1);
     });
 
-    it("renders a single decimal below ten and -- when there is no rate", () => {
+    it("renders a single decimal below ten", () => {
       const onClick = vi.fn();
-      const { rerender } = render(
-        bar({ ...base, inferenceBadge: { tokPerSec: 5.3, active: true, onClick } }),
-      );
+      render(bar({ ...base, inferenceBadge: { tokPerSec: 5.3, active: true, onClick } }));
       // 5.3 → RollingNumber 收 53 + fractionDigits=1（小数点在渲染期定位）。
       const badge = screen.getByTestId("inference-badge");
       expect(badge.getAttribute("aria-label")).toBe("5.3 tok/s");
       expect(badge.querySelectorAll(".rolling-point")).toHaveLength(1);
       // 活跃态另有一个脉冲点，活跃与否是两种可区分的外观。
       expect(badge.querySelector("[data-inference-pulse]")).not.toBeNull();
+    });
 
-      rerender(bar({ ...base, inferenceBadge: { tokPerSec: null, active: false, onClick } }));
-      const idle = screen.getByTestId("inference-badge");
-      // null 速率显示 --，而不是让 RollingNumber 画一个 0。
-      expect(idle.getAttribute("aria-label")).toBe("-- tok/s");
-      expect(idle.querySelectorAll(".rolling-number")).toHaveLength(0);
-      expect(idle.querySelector("[data-inference-pulse]")).toBeNull();
+    it("omits the badge when tokPerSec is null or non-finite instead of rendering -- tok/s", () => {
+      const onClick = vi.fn();
+      const { rerender } = render(
+        bar({ ...base, inferenceBadge: { tokPerSec: null, active: false, onClick } }),
+      );
+      expect(screen.queryByTestId("inference-badge")).toBeNull();
+      expect(screen.queryByText("tok/s")).toBeNull();
+
+      rerender(bar({ ...base, inferenceBadge: { tokPerSec: Number.NaN, active: false, onClick } }));
+      expect(screen.queryByTestId("inference-badge")).toBeNull();
+
+      rerender(bar({ ...base, inferenceBadge: { tokPerSec: Number.POSITIVE_INFINITY, active: false, onClick } }));
+      expect(screen.queryByTestId("inference-badge")).toBeNull();
     });
   });
 
