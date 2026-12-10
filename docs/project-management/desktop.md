@@ -1,5 +1,13 @@
 # desktop（Tauri GUI）
 
+## 推理速度每秒刷新与瀑布流贴底滚动（spec 2026-12-10-inference-speed-throttle-and-sticky-waterfall-design）
+
+设计见 [推理速度每秒刷新与瀑布流贴底滚动设计](../superpowers/specs/2026-12-10-inference-speed-throttle-and-sticky-waterfall-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-10-inference-speed-throttle-and-sticky-waterfall.md)。修两个体验问题：实时速率读数每秒跳几十次读不清；侧栏瀑布流不跟随同行折行增长，且用户上翻历史时被强行拽回底部。
+
+- [x] 实时速率读数节流为每秒最多刷新一次 — `desktop/src/lib/inferenceTelemetry.ts`：导出 `LIVE_RATE_REFRESH_INTERVAL_MS = 1000`；`ThreadState` 新增 `displayedLiveTokPerSec` / `lastLiveRateUpdateTs`，`createThreadState` 初始为 `null`，`onCallStarted` / `onCallCompleted` / `onTurnCompleted` 均清空二者；`resolveDisplayedLiveRate(state, now)` 在表面速率窗口过期（`computeLiveRate` 为 `null`）时立即清零，首个有效值立即显示，其后每满 1000ms 才换一次数字，节流窗口内只返回暂存值且**不**推进时间戳（否则读数会被饿死永不刷新）。节流只作用于 `snapshot()` 对外暴露的 `liveTokPerSec`；`onCallCompleted` 的结算采样仍用瞬时 `tokPerSec ?? live`，波形末端精度不变。侧栏 `InferencePanel` 与状态栏徽章继续同读 `telemetrySnapshot.liveTokPerSec`（`desktop/src/App.tsx`），不新增任何 UI 定时器。判据：`npx vitest run src/lib/inferenceTelemetry.test.ts`（17 passed，含新增 `InferenceTelemetryStore live rate 1s throttle` 4 例）。
+- [x] 侧栏瀑布流默认贴底、上翻暂停、回底恢复 — `desktop/src/components/InferencePanel.tsx`：瀑布流抽为 `WaterfallStream` 子组件并复用 `desktop/src/lib/useStickToBottom.ts`。子组件边界是必需的：滚动容器只在 `hasData` 为真时渲染，若在 `InferencePanel` 顶层调 hook，空态→有数据态切换时其挂载期 `useEffect(..., [])` 早已跑过且 `ref.current === null`，`scroll` 监听与 `ResizeObserver` 永远绑不上。`didMountRef` 让首次挂载执行 `scrollToBottom()`（内容已溢出也落底），其后以 `[waterfall.length, lastLineId, lastLineLen]` 为信号执行 `followIfAtBottom()`——末行长度进入依赖，同行流式追加折行也能跟随；用户上翻后不动视口，滚回底部 4px 内自动恢复跟随。旧的 `waterfallRef` 与无条件 `scrollTop = scrollHeight` 已删除，滚动行为只剩 hook 一个来源。DOM 契约（`data-testid="inference-waterfall"`、`data-channel`、空态提示、类名）保持不变。判据：`npx vitest run src/components/InferencePanel.test.tsx`（14 passed，含新增 `InferencePanel waterfall stick-to-bottom` 2 例）。
+- [x] 整体回归 — `cd desktop && npm test`（222 文件 / 3670 测试通过）、`npm run build` 通过、`npx tsc --noEmit` 通过；`cd yi-agent-rs && just ci` 全绿。
+
 ## 推理速度可视化侧栏（spec 2026-12-09-inference-speed-visualization）
 
 设计见 [推理速度可视化侧栏设计](../superpowers/specs/2026-12-09-inference-speed-visualization-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-09-inference-speed-visualization.md)。整体由 `inference_telemetry` 实验开关门控：握手读不到该行（release 构建）即按关处理，状态栏徽章与「推理速度」Tab 都不渲染。
