@@ -153,6 +153,7 @@ export const zhShell = {
   "inference.demoMode": "演示模式",
   "inference.exitDemoMode": "退出演示",
   "inference.empty": "--",
+  "inference.measuring": "待测",
   "inference.emptyHint": "等待推理事件…",
   "inference.waveAria": "吞吐波形",
   "inference.chartAria": "推理速度遥测",

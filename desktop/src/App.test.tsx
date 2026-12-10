@@ -12293,10 +12293,10 @@ describe("App 推理速度可视化开关", () => {
       prefill_est: 10,
     });
 
-    // 面板看的是当前会话 t1：t2 的帧不该出现在这里。
-    await waitFor(() =>
-      expect(screen.getByTestId("inference-model").textContent).toBe("--"),
-    );
+    // 面板看的是当前会话 t1：t2 的帧不该出现在这里。t1 从未测出数据，
+    // 所以顶层模型名不渲染（而不是渲染一个 `--` 占位）。
+    await waitFor(() => expect(screen.queryByTestId("inference-model")).toBeNull());
+    expect(screen.getByTestId("inference-panel").textContent).not.toContain("--");
   });
 
   it("在设置里关掉开关：清空遥测并自动切回「子 agent」Tab", async () => {
@@ -12343,11 +12343,11 @@ describe("App 推理速度可视化开关", () => {
     expect(screen.queryByTestId("inference-badge")).toBeNull();
 
     // 重新打开开关：面板必须是干净的（旧遥测已被 clearAll 清掉），
-    // 而不是上一轮留下的 claude-x。
+    // 而不是上一轮留下的 claude-x。没有模型名就不渲染模型行，也不留 `--`。
     fireEvent.click(toggle);
     fireEvent.click(await screen.findByRole("tab", { name: "推理速度" }));
     await screen.findByTestId("inference-panel");
-    expect(screen.getByTestId("inference-model").textContent).toBe("--");
+    expect(screen.queryByTestId("inference-model")).toBeNull();
     expect(screen.getByTestId("inference-empty-hint")).toBeTruthy();
   });
 });

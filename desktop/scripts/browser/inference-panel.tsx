@@ -46,6 +46,10 @@ function activeSnapshot(): ThreadTelemetrySnapshot {
   return {
     phase: "decode",
     model: "claude-sonnet-4-5",
+    // 900 prompt tokens in 412ms of prefill, and the live decode rate — the two
+    // readings the panel now shows side by side.
+    prefillTokPerSec: 2184.5,
+    decodeTokPerSec: 184.6,
     liveTokPerSec: 184.6,
     turnAvgTokPerSec: 171.2,
     peakTokPerSec: 176.4,
@@ -78,6 +82,10 @@ function estimatedSnapshot(): ThreadTelemetrySnapshot {
   return {
     ...activeSnapshot(),
     phase: "idle",
+    // A provider that reported neither a prompt size nor a token count: both
+    // speed columns fall back to the pending label rather than a dash.
+    prefillTokPerSec: null,
+    decodeTokPerSec: null,
     liveTokPerSec: null,
     lastOutputTokens: null,
     lastEstimated: true,

@@ -134,6 +134,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "inference.demoMode": "Demo mode",
   "inference.exitDemoMode": "Exit demo",
   "inference.empty": "--",
+  "inference.measuring": "Pending",
   "inference.emptyHint": "Waiting for inference events…",
   "inference.waveAria": "Throughput waveform",
   "inference.chartAria": "Inference speed telemetry",
