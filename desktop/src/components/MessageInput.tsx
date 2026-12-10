@@ -476,6 +476,50 @@ export function MessageInput({
   const stopDisabled = disabled;
   const isHome = variant === "home";
 
+  // 发送按钮是**圆形向上箭头图标按钮**（桌面与手机同一形态）。图标没有可见文字，
+  // 可访问名称必须显式给出：`aria-label` / `title` 同时取当前语义名，既有
+  // `getByRole("button", { name: "Send" | "压缩中…" })` 选择器因此继续命中。
+  // 压缩中改画环形加载图标，避免四个中文字把圆按钮撑变形。
+  const sendLabel = compacting ? t("input.compacting") : t("input.send");
+  const sendButton = (
+    <button
+      type="button"
+      onClick={handleSendClick}
+      disabled={sendDisabled}
+      aria-label={sendLabel}
+      title={sendLabel}
+      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-blue-600 text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:bg-blue-600/35 disabled:hover:bg-blue-600/35 max-md:ml-auto"
+    >
+      {compacting ? (
+        <svg
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={2}
+          aria-hidden="true"
+          className="h-4 w-4 animate-spin"
+        >
+          <circle cx="8" cy="8" r="5.5" className="opacity-30" />
+          <path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" strokeLinecap="round" />
+        </svg>
+      ) : (
+        <svg
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={2}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          className="h-4 w-4"
+        >
+          <path d="M8 12.5V3.5" />
+          <path d="M4.25 7.25 8 3.5l3.75 3.75" />
+        </svg>
+      )}
+    </button>
+  );
+
   return (
     <div
       data-composer-variant={variant}
@@ -683,14 +727,7 @@ export function MessageInput({
                     {t("input.runCommand")}
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={handleSendClick}
-                    disabled={sendDisabled}
-                    className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
-                  >
-                    {compacting ? t("input.compacting") : t("input.send")}
-                  </button>
+                  sendButton
                 )
               ) : (
                 <>
@@ -705,14 +742,7 @@ export function MessageInput({
                     </button>
                   )}
                   {!(isSideView && turnActive) && (
-                    <button
-                      type="button"
-                      onClick={handleSendClick}
-                      disabled={sendDisabled}
-                      className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
-                    >
-                      {compacting ? t("input.compacting") : t("input.send")}
-                    </button>
+                    sendButton
                   )}
                 </>
               )}
