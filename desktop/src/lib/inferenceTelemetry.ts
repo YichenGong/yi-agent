@@ -106,6 +106,7 @@ export const MAX_WATERFALL_BYTES = 16 * 1024;
 export const MAX_SAMPLES = 60;
 export const MAX_CALLS = 50;
 export const LIVE_WINDOW_MS = 500;
+export const LIVE_RATE_REFRESH_INTERVAL_MS = 1000;
 export const SAMPLE_INTERVAL_MS = 500;
 
 const encoder = new TextEncoder();
@@ -137,6 +138,16 @@ interface ThreadState {
   openLines: Partial<Record<WaterfallChannel, number>>;
   formatter: DecodeStreamFormatter;
   arrivals: Arrival[];
+  /**
+   * 展示用的实时速率与上次刷新时刻。
+   *
+   * `liveTokPerSec` 是界面上唯一的速度读数（侧边栏与状态栏同源），但它是
+   * 500ms 滑动窗口的瞬时值，每个 delta 都会变——每秒跳动几十次根本读不清。
+   * 这里只在 `LIVE_RATE_REFRESH_INTERVAL_MS` 到期（或首个有效值）时才刷新它，
+   * 之后的 `snapshot()` 一直返回同一个数字。
+   */
+  displayedLiveTokPerSec: number | null;
+  lastLiveRateUpdateTs: number | null;
   lastSampleTs: number;
   prefillMs: number;
   decodeMs: number;
@@ -161,6 +172,8 @@ function createThreadState(now: number): ThreadState {
     openLines: {},
     formatter: createDecodeStreamFormatter(),
     arrivals: [],
+    displayedLiveTokPerSec: null,
+    lastLiveRateUpdateTs: null,
     lastSampleTs: now,
     prefillMs: 0,
     decodeMs: 0,
@@ -220,6 +233,8 @@ export class InferenceTelemetryStore {
     if (!state) return;
     state.phase = "idle";
     state.arrivals = [];
+    state.displayedLiveTokPerSec = null;
+    state.lastLiveRateUpdateTs = null;
     this.notify();
   }
 
@@ -231,6 +246,8 @@ export class InferenceTelemetryStore {
     state.formatter.reset();
     state.openLines = {};
     state.arrivals = [];
+    state.displayedLiveTokPerSec = null;
+    state.lastLiveRateUpdateTs = null;
     state.lastSampleTs = this.now();
     this.notify();
   }
@@ -314,6 +331,12 @@ export class InferenceTelemetryStore {
       this.pushSample(state, now, settled, true);
     }
 
+    // Clear live window and throttled display rate so the UI switches immediately
+    // to the settled turnAvg/peak rate without waiting out the 1s display cadence.
+    state.arrivals = [];
+    state.displayedLiveTokPerSec = null;
+    state.lastLiveRateUpdateTs = null;
+
     // Phase is owned by call lifecycle: the next onCallStarted resets it to
     // "prefill", onToolTiming flips it to "tool", onTurnCompleted to "idle".
     this.notify();
@@ -333,7 +356,7 @@ export class InferenceTelemetryStore {
 
     const now = this.now();
     this.pruneArrivals(state, now);
-    const liveTokPerSec = this.computeLiveRate(state, now);
+    const liveTokPerSec = this.resolveDisplayedLiveRate(state, now);
 
     let turnAvgTokPerSec: number | null = null;
     if (state.turnSumDecodeMs > 0) {
@@ -387,6 +410,29 @@ export class InferenceTelemetryStore {
       drop += 1;
     }
     if (drop > 0) state.arrivals.splice(0, drop);
+  }
+
+  /**
+   * 即时速率 → 展示速率。首次拿到有效值立即显示（避免第 1 秒干等 `--`），
+   * 之后每 `LIVE_RATE_REFRESH_INTERVAL_MS` 才换一次数字；
+   * 窗口过期（`raw === null`）则立刻清零，不残留过期的实时读数。
+   */
+  private resolveDisplayedLiveRate(state: ThreadState, now: number): number | null {
+    const raw = this.computeLiveRate(state, now);
+    if (raw == null) {
+      state.displayedLiveTokPerSec = null;
+      state.lastLiveRateUpdateTs = null;
+      return null;
+    }
+    if (
+      state.displayedLiveTokPerSec == null ||
+      state.lastLiveRateUpdateTs == null ||
+      now - state.lastLiveRateUpdateTs >= LIVE_RATE_REFRESH_INTERVAL_MS
+    ) {
+      state.displayedLiveTokPerSec = raw;
+      state.lastLiveRateUpdateTs = now;
+    }
+    return state.displayedLiveTokPerSec;
   }
 
   private computeLiveRate(state: ThreadState, now: number): number | null {

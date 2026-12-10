@@ -216,3 +216,157 @@ describe("InferencePanel", () => {
     expect(screen.getByTestId("inference-panel").innerHTML).not.toContain("NaN");
   });
 });
+
+function installScrollMetrics(
+  el: HTMLElement,
+  init: { scrollHeight: number; clientHeight: number; scrollTop?: number },
+) {
+  const state = {
+    scrollHeight: init.scrollHeight,
+    clientHeight: init.clientHeight,
+    scrollTop: init.scrollTop ?? 0,
+  };
+  Object.defineProperty(el, "scrollHeight", {
+    configurable: true,
+    get: () => state.scrollHeight,
+  });
+  Object.defineProperty(el, "clientHeight", {
+    configurable: true,
+    get: () => state.clientHeight,
+  });
+  Object.defineProperty(el, "scrollTop", {
+    configurable: true,
+    get: () => state.scrollTop,
+    set: (v: number) => {
+      const max = Math.max(0, state.scrollHeight - state.clientHeight);
+      state.scrollTop = Math.max(0, Math.min(v, max));
+    },
+  });
+  return state;
+}
+
+describe("InferencePanel waterfall stick-to-bottom", () => {
+  it("sticks to bottom on mid-line streaming growth and pauses when user scrolls up", () => {
+    const initial: ThreadTelemetrySnapshot = {
+      ...activeSnapshot,
+      waterfall: [{ id: 1, channel: "text", text: "line one" }],
+    };
+    const { rerender } = renderPanel(initial);
+    const box = screen.getByTestId("inference-waterfall");
+    const metrics = installScrollMetrics(box, {
+      scrollHeight: 600,
+      clientHeight: 200,
+      scrollTop: 400,
+    });
+    // Seed baseline at bottom via scroll event.
+    fireEvent.scroll(box);
+
+    // Mid-line append grows scrollHeight without changing waterfall.length.
+    metrics.scrollHeight = 760;
+    rerender(
+      <I18nProvider language="en">
+        <InferencePanel
+          snapshot={{
+            ...initial,
+            waterfall: [{ id: 1, channel: "text", text: "line one + more wrapped text" }],
+          }}
+          demoMode={false}
+          onToggleDemoMode={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(metrics.scrollTop).toBe(560);
+
+    // User scrolls up to read earlier output.
+    metrics.scrollTop = 120;
+    fireEvent.scroll(box);
+
+    // New line arrives: must NOT pull user back to bottom.
+    metrics.scrollHeight = 900;
+    rerender(
+      <I18nProvider language="en">
+        <InferencePanel
+          snapshot={{
+            ...initial,
+            waterfall: [
+              { id: 1, channel: "text", text: "line one + more wrapped text" },
+              { id: 2, channel: "text", text: "line two" },
+            ],
+          }}
+          demoMode={false}
+          onToggleDemoMode={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(metrics.scrollTop).toBe(120);
+
+    // User scrolls back to bottom -> resumes following subsequent deltas.
+    metrics.scrollTop = 700;
+    fireEvent.scroll(box);
+
+    metrics.scrollHeight = 1040;
+    rerender(
+      <I18nProvider language="en">
+        <InferencePanel
+          snapshot={{
+            ...initial,
+            waterfall: [
+              { id: 1, channel: "text", text: "line one + more wrapped text" },
+              { id: 2, channel: "text", text: "line two" },
+              { id: 3, channel: "text", text: "line three" },
+            ],
+          }}
+          demoMode={false}
+          onToggleDemoMode={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(metrics.scrollTop).toBe(840);
+  });
+
+  it("binds scroll tracking properly after transitioning from empty state to active data", () => {
+    const { rerender } = renderPanel(emptySnapshot);
+    expect(screen.queryByTestId("inference-waterfall")).toBeNull();
+
+    const firstData: ThreadTelemetrySnapshot = {
+      ...activeSnapshot,
+      waterfall: [{ id: 1, channel: "text", text: "first" }],
+    };
+    rerender(
+      <I18nProvider language="en">
+        <InferencePanel snapshot={firstData} demoMode={false} onToggleDemoMode={() => {}} />
+      </I18nProvider>,
+    );
+
+    const box = screen.getByTestId("inference-waterfall");
+    const metrics = installScrollMetrics(box, {
+      scrollHeight: 500,
+      clientHeight: 200,
+      scrollTop: 300,
+    });
+    fireEvent.scroll(box);
+
+    // User scrolls up.
+    metrics.scrollTop = 50;
+    fireEvent.scroll(box);
+
+    // Another line arrives: should stay at 50 (not yanked to bottom).
+    metrics.scrollHeight = 650;
+    rerender(
+      <I18nProvider language="en">
+        <InferencePanel
+          snapshot={{
+            ...firstData,
+            waterfall: [
+              { id: 1, channel: "text", text: "first" },
+              { id: 2, channel: "text", text: "second" },
+            ],
+          }}
+          demoMode={false}
+          onToggleDemoMode={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(metrics.scrollTop).toBe(50);
+  });
+});

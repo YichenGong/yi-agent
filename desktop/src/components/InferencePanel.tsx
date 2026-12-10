@@ -10,6 +10,7 @@
  */
 import { useEffect, useMemo, useRef } from "react";
 import { useI18n, type MessageKey } from "../lib/i18n";
+import { useStickToBottom } from "../lib/useStickToBottom";
 import type {
   InferencePhase,
   ThreadTelemetrySnapshot,
@@ -285,6 +286,64 @@ function ThroughputWave({
   );
 }
 
+/**
+ * 瀑布流容器。
+ *
+ * 必须单独成组件：滚动容器只在 `hasData` 为真时才渲染，而
+ * `useStickToBottom` 在自己挂载时的 `useEffect(..., [])` 里绑定 `scroll` 监听与
+ * `ResizeObserver`。若在 `InferencePanel` 顶层调用它，从空态切到有数据态时
+ * 那次 effect 早已跑过且当时 `ref.current === null`，监听永远绑不上。
+ */
+function WaterfallStream({
+  waterfall,
+}: {
+  waterfall: ThreadTelemetrySnapshot["waterfall"];
+}) {
+  const { t } = useI18n();
+  const { ref, scrollToBottom, followIfAtBottom } = useStickToBottom();
+  const didMountRef = useRef(false);
+  const lastLine = waterfall.length > 0 ? waterfall[waterfall.length - 1] : null;
+  const lastLineId = lastLine?.id ?? null;
+  const lastLineLen = lastLine?.text.length ?? 0;
+
+  // 默认贴底；流式新增行或同行追加折行时，仅在用户未向上浏览时继续贴底。
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      scrollToBottom();
+      return;
+    }
+    followIfAtBottom();
+  }, [waterfall.length, lastLineId, lastLineLen, scrollToBottom, followIfAtBottom]);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-1">
+      <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
+        {t("inference.waterfall")}
+      </div>
+      <div
+        ref={ref}
+        data-testid="inference-waterfall"
+        className="min-h-0 flex-1 overflow-y-auto rounded-md bg-surface/70 p-1 font-mono text-[10px] leading-4 text-fg-muted"
+      >
+        {waterfall.length === 0 ? (
+          <div className="px-1 py-0.5 text-fg-faint">{t("inference.emptyHint")}</div>
+        ) : (
+          waterfall.map((line) => (
+            <div
+              key={line.id}
+              data-channel={line.channel}
+              className={`whitespace-pre-wrap break-all border-l-2 py-0.5 pl-2 ${CHANNEL_BORDER[line.channel]}`}
+            >
+              {line.text}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function InferencePanel({
   snapshot,
   demoMode,
@@ -295,13 +354,6 @@ export function InferencePanel({
   onToggleDemoMode: () => void;
 }) {
   const { t } = useI18n();
-  const waterfallRef = useRef<HTMLDivElement>(null);
-
-  // 自动贴底：新行到达后滚到最底，跟着最新的 token 走。
-  useEffect(() => {
-    const el = waterfallRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [snapshot.waterfall.length]);
 
   const hasData =
     snapshot.model != null ||
@@ -429,30 +481,7 @@ export function InferencePanel({
           />
 
           {/* 瀑布 */}
-          <div className="flex min-h-0 flex-1 flex-col gap-1">
-            <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-              {t("inference.waterfall")}
-            </div>
-            <div
-              ref={waterfallRef}
-              data-testid="inference-waterfall"
-              className="min-h-0 flex-1 overflow-y-auto rounded-md bg-surface/70 p-1 font-mono text-[10px] leading-4 text-fg-muted"
-            >
-              {snapshot.waterfall.length === 0 ? (
-                <div className="px-1 py-0.5 text-fg-faint">{t("inference.emptyHint")}</div>
-              ) : (
-                snapshot.waterfall.map((line) => (
-                  <div
-                    key={line.id}
-                    data-channel={line.channel}
-                    className={`whitespace-pre-wrap break-all border-l-2 py-0.5 pl-2 ${CHANNEL_BORDER[line.channel]}`}
-                  >
-                    {line.text}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
+          <WaterfallStream waterfall={snapshot.waterfall} />
         </>
       )}
     </div>
