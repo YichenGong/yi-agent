@@ -11,11 +11,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { useStickToBottom } from "../lib/useStickToBottom";
-import type {
-  InferencePhase,
-  ThreadTelemetrySnapshot,
-  WaterfallChannel,
-} from "../lib/inferenceTelemetry";
+import type { ThreadTelemetrySnapshot, WaterfallChannel } from "../lib/inferenceTelemetry";
 import { RollingNumber } from "./RollingNumber";
 
 /** 日常波形高度（px）；演示态加高到 `DEMO_CHART_HEIGHT`。 */
@@ -32,13 +28,6 @@ const CHANNEL_BORDER: Record<WaterfallChannel, string> = {
   text: "border-l-line-strong",
 };
 
-const PHASE_KEY: Record<InferencePhase, MessageKey> = {
-  idle: "inference.phase.idle",
-  prefill: "inference.phase.prefill",
-  decode: "inference.phase.decode",
-  tool: "inference.phase.tool",
-};
-
 /** 把数值归一化为一个有限的非负数，避免 NaN / Infinity / 负数进入 SVG 属性与宽度。 */
 function safe(n: number): number {
   return Number.isFinite(n) ? Math.max(0, n) : 0;
@@ -51,8 +40,7 @@ function safe(n: number): number {
  * 拿不到真实数值。给容器补一个 `aria-label`，既是无障碍修正，也给测试一个稳定
  * 的断言点（不必去数数字带里的字符）。
  */
-function formatRate(value: number | null): string {
-  if (value == null || !Number.isFinite(value)) return "--";
+function formatRate(value: number): string {
   return value < 10 ? value.toFixed(1) : String(Math.round(value));
 }
 
@@ -69,14 +57,14 @@ function formatMsExact(ms: number): string {
 }
 
 /**
- * 主速率读数：`--` 与 `RollingNumber` 共用同一条解析路径，两种模式行为一致。
+ * 速率读数：有值走 `RollingNumber`，无值走「待测」文案。
  *
  * `RollingNumber` 的契约是「先放大成整数，再用 `fractionDigits` 定位小数点」，
  * 所以 `5.3 tok/s` 必须传 `value={53} fractionDigits={1}`；直接传 `5` 会渲染成
  * `0.5`（`splitDigits` 对 `5` 只取一位整数）。
  *
- * 速率为 `null` 时渲染字面量 `--`，而不是让 `RollingNumber` 显示 `0`——后者会
- * 与 `aria-label` 里的 `--` 自相矛盾。
+ * 速率为空时**不渲染 `--`**，也不渲染 `tok/s` 单位：一个「待测」比两根横线更
+ * 像"还没量到"，也不会让读数行看起来像坏掉了。`aria-label` 与可见文案同源。
  */
 function RateReadout({
   rate,
@@ -93,11 +81,24 @@ function RateReadout({
 }) {
   const { t } = useI18n();
   // 速率不会是负数；万一出现，显示与 aria 必须同源，都按 0 处理。
-  // 非有限值（NaN / Infinity）与 `null` 走同一条 `--` 路径：否则 aria 显示 `--`
+  // 非有限值（NaN / Infinity）与 `null` 走同一条「待测」路径：否则 aria 说有值
   // 而 `RollingNumber` 会收到 `NaN`，两者自相矛盾。
   const value = rate == null || !Number.isFinite(rate) ? null : Math.max(0, rate);
-  const fractionDigits = value != null && value < 10 ? 1 : 0;
-  const scaled = value == null ? null : Math.round(value * 10 ** fractionDigits);
+
+  if (value == null) {
+    return (
+      <div
+        data-testid={testId}
+        aria-label={t("inference.measuring")}
+        className={`flex items-baseline gap-1 font-mono ${sizeClass} text-fg`}
+      >
+        <span className="text-xs font-sans text-fg-faint">{t("inference.measuring")}</span>
+      </div>
+    );
+  }
+
+  const fractionDigits = value < 10 ? 1 : 0;
+  const scaled = Math.round(value * 10 ** fractionDigits);
 
   return (
     <div
@@ -105,15 +106,7 @@ function RateReadout({
       aria-label={`${formatRate(value)} ${t("inference.tokPerSec")}`}
       className={`flex items-baseline gap-1 font-mono ${sizeClass} text-fg`}
     >
-      {scaled == null ? (
-        <span className="text-fg-subtle">{t("inference.empty")}</span>
-      ) : (
-        <RollingNumber
-          value={scaled}
-          usageKey={usageKey}
-          fractionDigits={fractionDigits}
-        />
-      )}
+      <RollingNumber value={scaled} usageKey={usageKey} fractionDigits={fractionDigits} />
       <span className={`${unitClass} text-fg-subtle`}>{t("inference.tokPerSec")}</span>
     </div>
   );
@@ -122,46 +115,57 @@ function RateReadout({
 /**
  * 核心读数区下方的紧凑元信息行：输出 tokens 与纯推理耗时。
  *
- * TTFT 已在核心读数行右侧展示，这里不重复。`~est` 紧跟 token 数（它修饰的
+ * TTFT 已在 Prefill 列下方展示，这里不重复。`~est` 紧跟 token 数（它修饰的
  * 正是这个数），而不是挂在顶栏模型名旁边。
+ *
+ * 两项都没有值时整行不渲染：没有数字时留一串 `--` 只是噪声。同理，
+ * 缺 token 数就不渲染 token 项、耗时为 0 就不渲染耗时项。
  */
 function MetaRow({ snapshot }: { snapshot: ThreadTelemetrySnapshot }) {
   const { t } = useI18n();
+
+  const hasTokens = snapshot.lastOutputTokens != null || snapshot.lastEstimated;
+  const hasDuration = snapshot.decodeMs > 0;
+  if (!hasTokens && !hasDuration) return null;
 
   return (
     <div
       data-testid="inference-meta"
       className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[10px] text-fg-subtle"
     >
-      <span className="inline-flex items-baseline gap-1">
-        <span className="uppercase tracking-wide">{t("inference.outputTokens")}</span>
-        <span
-          data-testid="inference-output-tokens"
-          className="font-mono text-[11px] text-fg-muted"
-        >
-          {snapshot.lastOutputTokens != null
-            ? String(snapshot.lastOutputTokens)
-            : t("inference.empty")}
+      {hasTokens && (
+        <span className="inline-flex items-baseline gap-1">
+          <span className="uppercase tracking-wide">{t("inference.outputTokens")}</span>
+          {snapshot.lastOutputTokens != null && (
+            <span
+              data-testid="inference-output-tokens"
+              className="font-mono text-[11px] text-fg-muted"
+            >
+              {String(snapshot.lastOutputTokens)}
+            </span>
+          )}
+          {snapshot.lastEstimated && (
+            <span
+              data-testid="inference-estimated"
+              title={t("inference.estimatedHint")}
+              className="rounded bg-raised px-1 py-0.5 font-mono text-[10px] text-trace-warning"
+            >
+              {t("inference.estimated")}
+            </span>
+          )}
         </span>
-        {snapshot.lastEstimated && (
+      )}
+      {hasDuration && (
+        <span className="inline-flex items-baseline gap-1">
+          <span className="uppercase tracking-wide">{t("inference.pureInference")}</span>
           <span
-            data-testid="inference-estimated"
-            title={t("inference.estimatedHint")}
-            className="rounded bg-raised px-1 py-0.5 font-mono text-[10px] text-trace-warning"
+            data-testid="inference-decode-ms"
+            className="font-mono text-[11px] text-fg-muted"
           >
-            {t("inference.estimated")}
+            {formatMs(snapshot.decodeMs)}
           </span>
-        )}
-      </span>
-      <span className="inline-flex items-baseline gap-1">
-        <span className="uppercase tracking-wide">{t("inference.pureInference")}</span>
-        <span
-          data-testid="inference-decode-ms"
-          className="font-mono text-[11px] text-fg-muted"
-        >
-          {snapshot.decodeMs > 0 ? formatMs(snapshot.decodeMs) : t("inference.empty")}
         </span>
-      </span>
+      )}
     </div>
   );
 }
@@ -344,6 +348,59 @@ function WaterfallStream({
   );
 }
 
+/**
+ * 核心读数区的一列：标题 + 速率 + 可选的 TTFT。
+ *
+ * Prefill 与 Decode 共用这一份版式，天然保证两列左右对齐、读数同一口径；
+ * 演示态只是换字号与卡片的底色/内边距，不另起一套结构。
+ */
+function RateColumn({
+  label,
+  testId,
+  rate,
+  usageKey,
+  sizeClass,
+  unitClass,
+  ttftMs,
+  ttftClass,
+  cardClass,
+}: {
+  label: string;
+  testId: string;
+  rate: number | null;
+  usageKey: string | null;
+  sizeClass: string;
+  unitClass: string;
+  ttftMs: number | null;
+  ttftClass: string;
+  cardClass: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className={cardClass}>
+      <div className="text-[10px] uppercase tracking-wide text-fg-subtle">{label}</div>
+      <RateReadout
+        testId={testId}
+        rate={rate}
+        usageKey={usageKey}
+        sizeClass={sizeClass}
+        unitClass={unitClass}
+      />
+      {/* TTFT 是 Prefill 阶段的副信息，挂在 Prefill 列下；没有值就整行不渲染。 */}
+      {ttftMs != null && Number.isFinite(ttftMs) && (
+        <div className="mt-0.5 flex items-baseline gap-1">
+          <span className="text-[10px] uppercase tracking-wide text-fg-subtle">
+            {t("inference.ttft")}
+          </span>
+          <span data-testid="inference-ttft" className={`font-mono text-fg-muted ${ttftClass}`}>
+            {formatMs(ttftMs)}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function InferencePanel({
   snapshot,
   demoMode,
@@ -355,17 +412,20 @@ export function InferencePanel({
 }) {
   const { t } = useI18n();
 
+  // 「有没有东西可展示」按会话累计的读数判定：只要本会话测出过速率、有模型名、
+  // 或已有波形/瀑布，就不再是空态。与具体回合无关——新回合等待期间仍显示上次读数。
   const hasData =
     snapshot.model != null ||
+    snapshot.prefillTokPerSec != null ||
+    snapshot.decodeTokPerSec != null ||
     snapshot.liveTokPerSec != null ||
     snapshot.turnAvgTokPerSec != null ||
     snapshot.waterfall.length > 0;
 
-  // 主读数：演示态优先峰值，日常优先实时速率，最后才是本回合均值。
-  // 两种模式共用同一条解析链，`null` 一律交给 `RateReadout` 渲染 `--`。
-  const primaryRate = demoMode
-    ? (snapshot.peakTokPerSec ?? snapshot.liveTokPerSec ?? snapshot.turnAvgTokPerSec)
-    : (snapshot.liveTokPerSec ?? snapshot.turnAvgTokPerSec ?? snapshot.peakTokPerSec);
+  // 右列：日常展示当前 Decode 速度；演示态展示峰值，尚未结算时退回当前速度。
+  const decodeRate = demoMode
+    ? (snapshot.peakTokPerSec ?? snapshot.decodeTokPerSec)
+    : snapshot.decodeTokPerSec;
 
   const chartHeight = demoMode ? DEMO_CHART_HEIGHT : CHART_HEIGHT;
 
@@ -375,18 +435,17 @@ export function InferencePanel({
       aria-label={t("inference.chartAria")}
       className="flex h-full min-h-0 flex-col gap-3 overflow-hidden p-3 text-xs text-fg-muted"
     >
-      {/* 顶栏：模型名 + 阶段徽章 + 演示开关 */}
+      {/* 顶栏：模型名（有才显示）+ 演示开关。不再有来回跳的阶段徽章。 */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span
-            data-testid="inference-phase"
-            className="shrink-0 rounded-full bg-raised px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-fg-subtle"
-          >
-            {t(PHASE_KEY[snapshot.phase])}
-          </span>
-          <span className="truncate font-mono text-[11px] text-fg-subtle" data-testid="inference-model">
-            {snapshot.model ?? t("inference.empty")}
-          </span>
+          {snapshot.model != null && (
+            <span
+              data-testid="inference-model"
+              className="truncate font-mono text-[11px] text-fg-subtle"
+            >
+              {snapshot.model}
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -398,68 +457,37 @@ export function InferencePanel({
         </button>
       </div>
 
-      {/* 核心读数区 */}
+      {/* 核心读数区：Prefill 与 Decode 固定两列并列，两种模式同一版式。 */}
       {hasData ? (
-        demoMode ? (
-          <div className="space-y-2">
-            <div className="grid grid-cols-2 gap-3">
-              <div className="rounded-md bg-raised/60 px-3 py-2">
-                <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-                  {t("inference.peakTokPerSec")}
-                </div>
-                <RateReadout
-                  testId="inference-peak"
-                  rate={primaryRate}
-                  usageKey={snapshot.model}
-                  sizeClass="text-2xl"
-                  unitClass="text-xs"
-                />
-              </div>
-              <div className="rounded-md bg-raised/60 px-3 py-2">
-                <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-                  {t("inference.ttft")}
-                </div>
-                <div data-testid="inference-demo-ttft" className="font-mono text-2xl text-fg">
-                  {snapshot.lastTtftMs != null
-                    ? formatMs(snapshot.lastTtftMs)
-                    : t("inference.empty")}
-                </div>
-              </div>
-            </div>
-            <MetaRow snapshot={snapshot} />
+        <div className="space-y-1">
+          <div className={demoMode ? "grid grid-cols-2 gap-3" : "grid grid-cols-2 gap-2"}>
+            <RateColumn
+              label={t("inference.prefill")}
+              testId="inference-prefill-tokps"
+              rate={snapshot.prefillTokPerSec}
+              usageKey={snapshot.model}
+              sizeClass={demoMode ? "text-2xl" : "text-lg"}
+              unitClass={demoMode ? "text-xs" : "text-[11px]"}
+              ttftMs={snapshot.lastTtftMs}
+              ttftClass={demoMode ? "text-sm" : "text-xs"}
+              cardClass={demoMode ? "rounded-md bg-raised/60 px-3 py-2" : "min-w-0"}
+            />
+            <RateColumn
+              label={demoMode ? t("inference.peakTokPerSec") : t("inference.decode")}
+              testId={demoMode ? "inference-peak" : "inference-tokps"}
+              rate={decodeRate}
+              usageKey={snapshot.model}
+              sizeClass={demoMode ? "text-2xl" : "text-lg"}
+              unitClass={demoMode ? "text-xs" : "text-[11px]"}
+              ttftMs={null}
+              ttftClass=""
+              cardClass={demoMode ? "rounded-md bg-raised/60 px-3 py-2" : "min-w-0"}
+            />
           </div>
-        ) : (
-          <div className="space-y-1">
-            <div className="flex items-end justify-between gap-2">
-              <div>
-                <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-                  {t("inference.liveTokPerSec")}
-                </div>
-                <RateReadout
-                  testId="inference-tokps"
-                  rate={primaryRate}
-                  usageKey={snapshot.model}
-                  sizeClass="text-lg"
-                  unitClass="text-[11px]"
-                />
-              </div>
-              <div className="text-right">
-                <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-                  {t("inference.ttft")}
-                </div>
-                <div data-testid="inference-ttft" className="font-mono text-sm text-fg-muted">
-                  {snapshot.lastTtftMs != null
-                    ? formatMs(snapshot.lastTtftMs)
-                    : t("inference.empty")}
-                </div>
-              </div>
-            </div>
-            <MetaRow snapshot={snapshot} />
-          </div>
-        )
+          <MetaRow snapshot={snapshot} />
+        </div>
       ) : (
         <div className="flex flex-1 flex-col items-center justify-center gap-1 text-center">
-          <div className="font-mono text-2xl text-fg-subtle">{t("inference.empty")}</div>
           <div data-testid="inference-empty-hint" className="text-[11px] text-fg-faint">
             {t("inference.emptyHint")}
           </div>

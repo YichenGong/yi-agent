@@ -6367,13 +6367,12 @@ export default function App() {
               usageId={activeSide !== null ? composerConversationKey : sess.currentId}
               // 推理速率徽章：实验开关打开、且不在旁支视图里才给（旁支没有
               // 自己的遥测，拿父会话的读数会指认错对象）。
+              // `tokPerSec` 取本会话展示用的 Decode 速率（跨回合保留上次测出的值）；
+              // 从未测出有效速率时为 null，徽章整体不渲染，状态栏不会出现 `-- tok/s`。
               inferenceBadge={
                 inferenceTelemetryEnabled && activeSide === null
                   ? {
-                      tokPerSec:
-                        telemetrySnapshot?.liveTokPerSec ??
-                        telemetrySnapshot?.turnAvgTokPerSec ??
-                        null,
+                      tokPerSec: telemetrySnapshot?.decodeTokPerSec ?? null,
                       active:
                         (telemetrySnapshot?.liveTokPerSec ?? null) !== null &&
                         telemetrySnapshot?.phase !== "idle",

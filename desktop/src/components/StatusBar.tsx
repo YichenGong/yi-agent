@@ -36,8 +36,7 @@ function RollingToken({
 }
 
 /** 徽章里的速率文本：与 `InferencePanel` 的 `formatRate` 同一口径。 */
-function formatRate(value: number | null): string {
-  if (value == null || !Number.isFinite(value)) return "--";
+function formatRate(value: number): string {
   return value < 10 ? value.toFixed(1) : String(Math.round(value));
 }
 
@@ -49,9 +48,10 @@ function formatRate(value: number | null): string {
  * `0.5`。这里复制 `InferencePanel` 的 `RateReadout` 缩放逻辑，两处读数因此始终
  * 是同一个数（同一份快照、同一套换算）。
  *
- * 速率为 `null` 时渲染字面量 `--`，而不是让 `RollingNumber` 显示 `0`——后者会
- * 与 `aria-label` 里的 `--` 自相矛盾。数字带整体 `aria-hidden`，读数只经
- * `aria-label` 到达读屏器。
+ * 速率为 `null` / 非有限数时**整个徽章不渲染**：状态栏里一个 `-- tok/s` 既没有
+ * 信息量又占位置，还会让人以为读数坏掉了。同会话测出过的速度会由 store 跨回合
+ * 保留，所以徽章只在「本会话从未测出有效速率」时缺席。数字带整体 `aria-hidden`，
+ * 读数只经 `aria-label` 到达读屏器。
  */
 function InferenceBadge({
   tokPerSec,
@@ -63,10 +63,12 @@ function InferenceBadge({
   onClick: () => void;
 }) {
   const { t } = useI18n();
-  const value =
-    tokPerSec == null || !Number.isFinite(tokPerSec) ? null : Math.max(0, tokPerSec);
-  const fractionDigits = value != null && value < 10 ? 1 : 0;
-  const scaled = value == null ? null : Math.round(value * 10 ** fractionDigits);
+  if (tokPerSec == null || !Number.isFinite(tokPerSec)) return null;
+
+  // 速率不会是负数；万一出现，显示与 aria 必须同源，都按 0 处理。
+  const value = Math.max(0, tokPerSec);
+  const fractionDigits = value < 10 ? 1 : 0;
+  const scaled = Math.round(value * 10 ** fractionDigits);
 
   return (
     <button
@@ -85,11 +87,7 @@ function InferenceBadge({
         />
       )}
       <span aria-hidden="true" className="inline-flex items-baseline gap-0.5">
-        {scaled == null ? (
-          <span className="text-fg-subtle">{t("inference.empty")}</span>
-        ) : (
-          <RollingNumber value={scaled} fractionDigits={fractionDigits} />
-        )}
+        <RollingNumber value={scaled} fractionDigits={fractionDigits} />
         <span className="text-fg-subtle">{t("inference.tokPerSec")}</span>
       </span>
     </button>

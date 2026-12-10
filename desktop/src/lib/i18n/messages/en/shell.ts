@@ -115,12 +115,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   // ══════════════════════════════════════════════════════════════════════════
   // inference.* — inference-speed telemetry panel (experimental, off by default)
   // ══════════════════════════════════════════════════════════════════════════
-  "inference.phase.idle": "Idle",
-  "inference.phase.prefill": "Prefill",
-  "inference.phase.decode": "Decoding",
-  "inference.phase.tool": "In tool",
   "inference.tokPerSec": "tok/s",
-  "inference.liveTokPerSec": "live tok/s",
   "inference.ttft": "TTFT",
   "inference.outputTokens": "Output tokens",
   "inference.pureInference": "Pure inference",
@@ -133,7 +128,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "inference.waterfall": "Code / token waterfall",
   "inference.demoMode": "Demo mode",
   "inference.exitDemoMode": "Exit demo",
-  "inference.empty": "--",
+  "inference.measuring": "Pending",
   "inference.emptyHint": "Waiting for inference events…",
   "inference.waveAria": "Throughput waveform",
   "inference.chartAria": "Inference speed telemetry",

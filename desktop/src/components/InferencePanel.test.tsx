@@ -11,6 +11,8 @@ afterEach(cleanup);
 const emptySnapshot: ThreadTelemetrySnapshot = {
   phase: "idle",
   model: null,
+  prefillTokPerSec: null,
+  decodeTokPerSec: null,
   liveTokPerSec: null,
   turnAvgTokPerSec: null,
   peakTokPerSec: null,
@@ -28,6 +30,8 @@ const emptySnapshot: ThreadTelemetrySnapshot = {
 const activeSnapshot: ThreadTelemetrySnapshot = {
   phase: "decode",
   model: "gpt-4o-mini",
+  prefillTokPerSec: 3200,
+  decodeTokPerSec: 42,
   liveTokPerSec: 42,
   turnAvgTokPerSec: 38,
   peakTokPerSec: 55,
@@ -67,24 +71,31 @@ function renderPanel(
 }
 
 describe("InferencePanel", () => {
-  it("renders an empty state with -- and a waiting hint without crashing", () => {
+  it("renders an empty state with a waiting hint and no -- placeholder", () => {
     renderPanel(emptySnapshot);
     const panel = screen.getByTestId("inference-panel");
-    expect(panel.textContent).toContain("--");
+    expect(panel.textContent).not.toContain("--");
     expect(panel.textContent).toContain("Waiting for inference events");
     expect(screen.getByTestId("inference-empty-hint")).toBeTruthy();
+    expect(screen.queryByTestId("inference-model")).toBeNull();
+    expect(screen.queryByTestId("inference-phase")).toBeNull();
   });
 
-  it("shows model, phase badge, tok/s reading, TTFT, three ms segments, and all waterfall channels", () => {
+  it("shows Prefill and Decode speeds side by side without a switching phase badge", () => {
     renderPanel(activeSnapshot);
     const panel = screen.getByTestId("inference-panel");
     expect(panel.textContent).toContain("gpt-4o-mini");
-    expect(screen.getByTestId("inference-phase").textContent).toContain("Decoding");
-    // RollingNumber is purely visual (aria-hidden strip); the container carries the
-    // real value in aria-label.
-    expect(screen.getByTestId("inference-tokps").getAttribute("aria-label")).toContain("42");
+    expect(screen.queryByTestId("inference-phase")).toBeNull();
+    expect(screen.getByTestId("inference-prefill-tokps").getAttribute("aria-label")).toBe(
+      "3200 tok/s",
+    );
+    expect(screen.getByTestId("inference-tokps").getAttribute("aria-label")).toBe("42 tok/s");
+    expect(screen.getByTestId("inference-ttft").textContent).toContain("320ms");
+    // Two fixed columns: Prefill on the left, Decode on the right.
+    expect(panel.querySelector(".grid-cols-2")).not.toBeNull();
+    expect(panel.textContent).toContain("Prefill");
+    expect(panel.textContent).toContain("Decode");
     expect(panel.textContent).toContain("TTFT");
-    expect(panel.textContent).toContain("320");
     // Three proportion segments with their ms labels.
     expect(screen.getByTestId("seg-prefill").textContent).toContain("320");
     expect(screen.getByTestId("seg-decode").textContent).toContain("4100");
@@ -94,18 +105,61 @@ describe("InferencePanel", () => {
     expect(panel.textContent).toContain("thinking about it");
     expect(panel.textContent).toContain("final answer");
     expect(panel.querySelectorAll("[data-channel]").length).toBe(3);
+    expect(panel.textContent).not.toContain("--");
   });
 
-  it("marks an unreported token count with ~est and shows -- instead of a fake number", () => {
+  it("shows pending text instead of -- when only one speed has been measured", () => {
+    renderPanel({
+      ...emptySnapshot,
+      model: "gpt-4o-mini",
+      prefillTokPerSec: 2500,
+      decodeTokPerSec: null,
+      lastTtftMs: null,
+    });
+    expect(screen.getByTestId("inference-prefill-tokps").getAttribute("aria-label")).toBe(
+      "2500 tok/s",
+    );
+    expect(screen.getByTestId("inference-tokps").textContent).toContain("Pending");
+    expect(screen.getByTestId("inference-panel").textContent).not.toContain("--");
+    expect(screen.queryByTestId("inference-ttft")).toBeNull();
+  });
+
+  it("marks an unreported token count with ~est and never shows a fake number or --", () => {
     // The store sets `lastEstimated = (outputTokens == null)`, so this is the only
     // combination it can actually produce: an estimated count has no precise value.
     renderPanel({ ...activeSnapshot, lastOutputTokens: null, lastEstimated: true });
     const est = screen.getByTestId("inference-estimated");
     expect(est.textContent).toContain("~est");
-    expect(screen.getByTestId("inference-output-tokens").textContent).toBe("--");
+    // No precise value means no token element at all — not a `--` placeholder.
+    expect(screen.queryByTestId("inference-output-tokens")).toBeNull();
+    expect(screen.getByTestId("inference-meta").textContent).not.toContain("--");
+    expect(screen.getByTestId("inference-panel").textContent).not.toContain("--");
   });
 
-  it("toggles demo via onToggleDemoMode and renders the peaked demo layout at demoMode", () => {
+  it("omits the whole meta row when neither a token count nor inference time exists", () => {
+    renderPanel({
+      ...activeSnapshot,
+      lastOutputTokens: null,
+      lastEstimated: false,
+      decodeMs: 0,
+    });
+    expect(screen.queryByTestId("inference-meta")).toBeNull();
+    expect(screen.getByTestId("inference-panel").textContent).not.toContain("--");
+  });
+
+  it("shows Prefill and Peak Decode side by side in demo mode", () => {
+    renderPanel(activeSnapshot, true);
+    const panel = screen.getByTestId("inference-panel");
+    expect(screen.queryByTestId("inference-phase")).toBeNull();
+    expect(screen.getByTestId("inference-prefill-tokps").getAttribute("aria-label")).toBe(
+      "3200 tok/s",
+    );
+    expect(screen.getByTestId("inference-peak").getAttribute("aria-label")).toBe("55 tok/s");
+    expect(screen.getByTestId("inference-ttft").textContent).toContain("320ms");
+    expect(panel.textContent).not.toContain("--");
+  });
+
+  it("toggles demo via onToggleDemoMode and renders the taller demo layout at demoMode", () => {
     const onToggle = vi.fn();
     const { rerender } = renderPanel(activeSnapshot, false, onToggle);
     const button = screen.getByRole("button", { name: /demo mode/i });
@@ -124,7 +178,7 @@ describe("InferencePanel", () => {
     );
     const demoButton = screen.getByRole("button", { name: /exit demo/i });
     expect(demoButton.getAttribute("aria-pressed")).toBe("true");
-    // Demo shows a Peak tok/s primary readout and a taller chart.
+    // Demo shows a Peak tok/s readout and a taller chart.
     expect(screen.getByTestId("inference-peak").getAttribute("aria-label")).toContain("55");
     const chart = screen.getByTestId("inference-wave");
     expect(chart.getAttribute("height")).toBe("120");
@@ -141,7 +195,7 @@ describe("InferencePanel", () => {
   }
 
   it("scales a sub-10 rate for RollingNumber instead of showing a tenth of it", () => {
-    renderPanel({ ...activeSnapshot, liveTokPerSec: 5.3 });
+    renderPanel({ ...activeSnapshot, decodeTokPerSec: 5.3 });
     const readout = screen.getByTestId("inference-tokps");
     // 5.3 tok/s must be 53 with one fraction digit → digits 5, 3.
     // The bug passed 5 and rendered 0.5 → digits 0, 5.
@@ -156,27 +210,35 @@ describe("InferencePanel", () => {
     expect(screen.getByTestId("inference-output-tokens").textContent).toBe("512");
   });
 
-  it("renders -- rather than 0 when the primary rate is null in normal mode", () => {
+  it("renders the pending label rather than 0 when a side has no rate yet", () => {
     renderPanel({ ...emptySnapshot, model: "gpt-4o-mini", phase: "prefill" });
-    const readout = screen.getByTestId("inference-tokps");
-    expect(readout.textContent).toContain("--");
-    expect(readout.getAttribute("aria-label")).toContain("--");
-    expect(readout.querySelector(".rolling-number")).toBeNull();
+    for (const testId of ["inference-prefill-tokps", "inference-tokps"]) {
+      const readout = screen.getByTestId(testId);
+      expect(readout.textContent).toBe("Pending");
+      expect(readout.getAttribute("aria-label")).toBe("Pending");
+      expect(readout.querySelector(".rolling-number")).toBeNull();
+      expect(readout.textContent).not.toContain("tok/s");
+    }
+    expect(screen.getByTestId("inference-panel").textContent).not.toContain("--");
   });
 
-  it("renders -- when the primary rate is non-finite instead of passing NaN into RollingNumber", () => {
-    renderPanel({ ...activeSnapshot, liveTokPerSec: Number.NaN });
-    const readout = screen.getByTestId("inference-tokps");
-    expect(readout.textContent).toContain("--");
-    expect(readout.getAttribute("aria-label")).toBe("-- tok/s");
-    expect(readout.querySelector(".rolling-number")).toBeNull();
+  it("never passes NaN into RollingNumber: a non-finite rate shows the pending label", () => {
+    renderPanel({
+      ...activeSnapshot,
+      prefillTokPerSec: Number.NaN,
+      decodeTokPerSec: Number.POSITIVE_INFINITY,
+    });
+    for (const testId of ["inference-prefill-tokps", "inference-tokps"]) {
+      const readout = screen.getByTestId(testId);
+      expect(readout.textContent).toBe("Pending");
+      expect(readout.getAttribute("aria-label")).toBe("Pending");
+      expect(readout.querySelector(".rolling-number")).toBeNull();
+    }
+    expect(screen.getByTestId("inference-panel").textContent).not.toContain("--");
   });
 
-  it("keeps the live rate as the demo readout before the first peak settlement", () => {
-    renderPanel(
-      { ...activeSnapshot, peakTokPerSec: null, liveTokPerSec: 42 },
-      true,
-    );
+  it("falls back from peak to the decoded rate in demo mode before the first settlement", () => {
+    renderPanel({ ...activeSnapshot, peakTokPerSec: null, decodeTokPerSec: 42 }, true);
     const peak = screen.getByTestId("inference-peak");
     expect(peak.getAttribute("aria-label")).toBe("42 tok/s");
     expect(stripPositions(peak)).toEqual([stripY(STRIP_BASE + 4), stripY(STRIP_BASE + 2)]);

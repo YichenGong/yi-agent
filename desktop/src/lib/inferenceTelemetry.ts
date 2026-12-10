@@ -40,6 +40,21 @@ export interface WaterfallLine {
 export interface ThreadTelemetrySnapshot {
   phase: InferencePhase;
   model: string | null;
+  /**
+   * 本会话最近一次测出的 Prefill 速度（`tokens / (ttft_ms / 1000)`）。
+   *
+   * 首字到达时先用 `prefill_est / 已等待时长` 估一个值让读数立刻有内容，
+   * 调用结算时再用权威的 `input_tokens / ttft_ms` 覆盖。
+   */
+  prefillTokPerSec: number | null;
+  /**
+   * 界面展示用的 Decode 速度，解析优先级
+   * `liveTokPerSec ?? turnAvgTokPerSec ?? lastDecodeTokPerSec`。
+   *
+   * 新回合刚开、本轮还没有任何新速率时回退到同会话上一次测出的值，
+   * 这样侧栏与状态栏都不会回退成空。
+   */
+  decodeTokPerSec: number | null;
   liveTokPerSec: number | null;
   turnAvgTokPerSec: number | null;
   peakTokPerSec: number | null;
@@ -63,6 +78,8 @@ export interface ThreadTelemetrySnapshot {
 export const EMPTY_INFERENCE_SNAPSHOT: ThreadTelemetrySnapshot = Object.freeze({
   phase: "idle",
   model: null,
+  prefillTokPerSec: null,
+  decodeTokPerSec: null,
   liveTokPerSec: null,
   turnAvgTokPerSec: null,
   peakTokPerSec: null,
@@ -81,6 +98,8 @@ export const EMPTY_INFERENCE_SNAPSHOT: ThreadTelemetrySnapshot = Object.freeze({
 
 export interface CallStartedPayload {
   model: string;
+  /** 后端对本次 prompt 的 token 数估算（`prefill_est`），用于首字时估算 Prefill 速度。 */
+  prefillEst?: number | null;
 }
 
 export interface CallCompletedPayload {
@@ -123,6 +142,18 @@ function estimateTokens(text: string): number {
   return tokens;
 }
 
+/**
+ * 严格正有限值，否则 `null`。
+ *
+ * 速率换算的分母来自毫秒时长，分子来自后端字段——两者都可能是 `0`、`null`
+ * 或 `NaN`（老宿主缺字段）。这里一次性收敛：非正数直接当没有，避免下游到处
+ * 写 `> 0 && Number.isFinite` 的重复守卫，也避免 `Infinity` 进到 SVG 属性里。
+ */
+function positiveFinite(v: number | null | undefined): number | null {
+  if (v == null || !Number.isFinite(v) || v <= 0) return null;
+  return v;
+}
+
 interface Arrival {
   ts: number;
   tokens: number;
@@ -159,6 +190,24 @@ interface ThreadState {
   lastOutputTokens: number | null;
   lastEstimated: boolean;
   callSeq: number;
+  /** 本次调用开始的时刻，用于首字时估算 Prefill 耗时。 */
+  callStartedAt: number | null;
+  /** `thread/inference/started` 带来的 prompt token 估算。 */
+  currentPrefillEst: number | null;
+  /** 本次调用的首字是否已到——Prefill 速率只在该调用的第一个 delta 上估算一次。 */
+  prefillMeasuredThisCall: boolean;
+  /** 本会话最近一次有效的 Prefill 速度；跨回合保留。 */
+  prefillTokPerSec: number | null;
+  /** 本会话最近一次测出的 Decode 速度；跨回合保留，供 `decodeTokPerSec` 兜底。 */
+  lastDecodeTokPerSec: number | null;
+  /**
+   * `onTurnStarted` 只打标记，不立刻清零本轮累计。
+   *
+   * 新回合刚开时面板要继续展示上一回合的读数（时长、占比、均速），所以清零必须
+   * 推迟到新回合**第一次真的产生指标**时（首次非 aborted 结算，或首次工具耗时），
+   * 否则等待首字期间会整屏回退成 `--`。
+   */
+  pendingTurnReset: boolean;
 }
 
 function createThreadState(now: number): ThreadState {
@@ -185,6 +234,12 @@ function createThreadState(now: number): ThreadState {
     lastOutputTokens: null,
     lastEstimated: false,
     callSeq: 0,
+    callStartedAt: null,
+    currentPrefillEst: null,
+    prefillMeasuredThisCall: false,
+    prefillTokPerSec: null,
+    lastDecodeTokPerSec: null,
+    pendingTurnReset: false,
   };
 }
 
@@ -219,12 +274,27 @@ export class InferenceTelemetryStore {
       });
   }
 
+  /**
+   * 新回合开始：**保留**本会话已测出的所有读数，只标记「本轮累计待清零」。
+   *
+   * 旧实现直接换一份全新状态（只带过 `samples`），于是每次新回合侧栏与状态栏
+   * 都退回 `--`。现在改为原地保留 `model` / `prefillTokPerSec` /
+   * `lastDecodeTokPerSec` / `lastTtftMs` / `lastOutputTokens` /
+   * `prefillMs` / `decodeMs` / `toolMs` / `peakTokPerSec` / 波形 / 瀑布，
+   * 只清空与「当前正在流式」相关的瞬态字段，等新回合真的产出指标再由
+   * `applyPendingTurnReset` 干净切换。
+   */
   onTurnStarted(threadId: string): void {
-    const existing = this.threads.get(threadId);
-    const samples = existing ? existing.samples : []; // keep the wave tail across turns
-    const fresh = createThreadState(this.now());
-    fresh.samples = samples;
-    this.threads.set(threadId, fresh);
+    const state = this.ensure(threadId);
+    state.pendingTurnReset = true;
+    // 回合边界没有正在进行的调用：phase 回到 idle（旧实现靠整份新状态达到同一
+    // 效果）。这只影响阶段字段，不动任何已保留的读数。
+    state.phase = "idle";
+    state.arrivals = [];
+    state.displayedLiveTokPerSec = null;
+    state.lastLiveRateUpdateTs = null;
+    state.openLines = {};
+    state.formatter.reset();
     this.notify();
   }
 
@@ -240,6 +310,7 @@ export class InferenceTelemetryStore {
 
   onCallStarted(threadId: string, payload: CallStartedPayload): void {
     const state = this.ensure(threadId);
+    const now = this.now();
     state.phase = "prefill";
     state.model = payload.model;
     state.callSeq += 1;
@@ -248,7 +319,11 @@ export class InferenceTelemetryStore {
     state.arrivals = [];
     state.displayedLiveTokPerSec = null;
     state.lastLiveRateUpdateTs = null;
-    state.lastSampleTs = this.now();
+    state.lastSampleTs = now;
+    // 新调用的 prefill 计时起点。上一次测出的 prefill/decode 速度一律保留。
+    state.callStartedAt = now;
+    state.currentPrefillEst = positiveFinite(payload.prefillEst);
+    state.prefillMeasuredThisCall = false;
     this.notify();
   }
 
@@ -263,6 +338,22 @@ export class InferenceTelemetryStore {
 
     state.arrivals.push({ ts: now, tokens: estimateTokens(text) });
     this.pruneArrivals(state, now);
+
+    // 首字到达 = Prefill 阶段结束。此刻用后端给的 prompt token 估算除以已等待
+    // 时长，先给一个 Prefill 速率，长回答不必等到整次调用结算才有读数。
+    if (!state.prefillMeasuredThisCall) {
+      state.prefillMeasuredThisCall = true;
+      if (state.callStartedAt != null) {
+        const elapsedMs = now - state.callStartedAt;
+        if (elapsedMs > 0 && state.currentPrefillEst != null) {
+          const rate = state.currentPrefillEst / (elapsedMs / 1000);
+          if (Number.isFinite(rate)) {
+            state.prefillTokPerSec = rate;
+            state.lastTtftMs = elapsedMs;
+          }
+        }
+      }
+    }
 
     const readable = channel === "decode" ? state.formatter.push(text) : text;
     if (readable) {
@@ -302,11 +393,35 @@ export class InferenceTelemetryStore {
       state.calls.splice(0, state.calls.length - MAX_CALLS);
     }
 
-    state.lastTtftMs = ttftMs;
-    state.lastOutputTokens = outputTokens;
-    state.lastEstimated = estimated;
+    // 只有真拿到值才覆盖：一次 aborted 或缺字段的调用不该把已有数字刷成空。
+    // TTFT 同理：被中断的调用即便回报了局部等待时间，也不是这次 Prefill 的
+    // 完整首字耗时，不能拿它盖掉上一次有效结算的值。
+    if (!aborted && ttftMs != null && Number.isFinite(ttftMs)) {
+      state.lastTtftMs = ttftMs;
+    }
+    if (!aborted && (outputTokens != null || state.lastOutputTokens == null)) {
+      state.lastOutputTokens = outputTokens;
+      state.lastEstimated = estimated;
+    }
 
     if (!aborted) {
+      // 新回合的第一次有效结算：先清掉上一回合的累计，再写入本回合数据。
+      this.applyPendingTurnReset(state);
+
+      // 权威 Prefill 速率：优先 `input_tokens`，缺了就退回 prompt 估算值。
+      const prefillTokens = positiveFinite(payload.inputTokens) ?? state.currentPrefillEst;
+      if (
+        ttftMs != null &&
+        Number.isFinite(ttftMs) &&
+        ttftMs > 0 &&
+        prefillTokens != null
+      ) {
+        const rate = prefillTokens / (ttftMs / 1000);
+        if (Number.isFinite(rate)) {
+          state.prefillTokPerSec = rate;
+        }
+      }
+
       state.prefillMs += Number.isFinite(ttftMs) ? (ttftMs as number) : 0;
       state.decodeMs += Number.isFinite(decodeMs) ? decodeMs : 0;
       if (tokPerSec != null && outputTokens != null) {
@@ -329,6 +444,8 @@ export class InferenceTelemetryStore {
     const settled = tokPerSec ?? live;
     if (!aborted && settled != null) {
       this.pushSample(state, now, settled, true);
+      // 结算速率是本会话最近一次有效 Decode 速度，新回合/等待首字时用它兜底。
+      state.lastDecodeTokPerSec = settled;
     }
 
     // Clear live window and throttled display rate so the UI switches immediately
@@ -345,6 +462,11 @@ export class InferenceTelemetryStore {
   onToolTiming(threadId: string, payload: ToolTimingPayload): void {
     const state = this.ensure(threadId);
     const duration = Number.isFinite(payload.durationMs) ? payload.durationMs : 0;
+    // 新回合的工具耗时也必须只算本回合：旧回合的 prefill/decode 累计若还挂着，
+    // 直接累加会把两轮混在一起。
+    if (duration > 0) {
+      this.applyPendingTurnReset(state);
+    }
     state.toolMs += duration;
     state.phase = "tool";
     this.notify();
@@ -367,6 +489,10 @@ export class InferenceTelemetryStore {
     return {
       phase: state.phase,
       model: state.model,
+      prefillTokPerSec: state.prefillTokPerSec,
+      // 活跃解码显示节流后的实时速率；本轮已结算则显示本轮均速；都没有时
+      // 退回本会话上一次测出的值，让新回合等待期间不闪成空。
+      decodeTokPerSec: liveTokPerSec ?? turnAvgTokPerSec ?? state.lastDecodeTokPerSec,
       liveTokPerSec,
       turnAvgTokPerSec,
       peakTokPerSec: state.peakTokPerSec,
@@ -403,6 +529,25 @@ export class InferenceTelemetryStore {
     return state;
   }
 
+  /**
+   * 把「本轮累计」干净切换到新回合。
+   *
+   * 只在本轮第一次写入有效指标前调用（`pendingTurnReset` 为真时），清的是
+   * `prefillMs` / `decodeMs` / `toolMs` / 均速分子分母 / 峰值这些**按回合**
+   * 统计的量；`prefillTokPerSec` 与 `lastDecodeTokPerSec` 是**按会话**保留的
+   * 最近读数，绝不在这里清。
+   */
+  private applyPendingTurnReset(state: ThreadState): void {
+    if (!state.pendingTurnReset) return;
+    state.prefillMs = 0;
+    state.decodeMs = 0;
+    state.toolMs = 0;
+    state.turnSumOutputTokens = 0;
+    state.turnSumDecodeMs = 0;
+    state.peakTokPerSec = null;
+    state.pendingTurnReset = false;
+  }
+
   private pruneArrivals(state: ThreadState, now: number): void {
     const cutoff = now - LIVE_WINDOW_MS;
     let drop = 0;
@@ -413,9 +558,13 @@ export class InferenceTelemetryStore {
   }
 
   /**
-   * 即时速率 → 展示速率。首次拿到有效值立即显示（避免第 1 秒干等 `--`），
+   * 即时速率 → 展示速率。首次拿到有效值立即显示（避免第 1 秒干等空读数），
    * 之后每 `LIVE_RATE_REFRESH_INTERVAL_MS` 才换一次数字；
    * 窗口过期（`raw === null`）则立刻清零，不残留过期的实时读数。
+   *
+   * 每次展示值真的刷新时同步记进 `lastDecodeTokPerSec`：解码中短暂停顿超过
+   * 500ms 会让实时窗口先归空，靠这份「最近测出的解码速率」继续展示，
+   * 而不是闪一下空态。
    */
   private resolveDisplayedLiveRate(state: ThreadState, now: number): number | null {
     const raw = this.computeLiveRate(state, now);
@@ -431,6 +580,7 @@ export class InferenceTelemetryStore {
     ) {
       state.displayedLiveTokPerSec = raw;
       state.lastLiveRateUpdateTs = now;
+      state.lastDecodeTokPerSec = raw;
     }
     return state.displayedLiveTokPerSec;
   }

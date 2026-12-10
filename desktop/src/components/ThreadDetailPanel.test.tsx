@@ -301,6 +301,8 @@ describe("ThreadDetailPanel", () => {
     const snapshot = {
       phase: "decode" as const,
       model: "claude-x",
+      prefillTokPerSec: 3200,
+      decodeTokPerSec: 184,
       liveTokPerSec: 184,
       turnAvgTokPerSec: 176,
       peakTokPerSec: 210,
