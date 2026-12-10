@@ -104,7 +104,7 @@ export const MarkdownText = memo(
 export const AgentMessage = memo(
   function AgentMessage({ text, query = "" }: { text: string; query?: string }) {
     return (
-      <div className="my-1 max-w-[90%] self-start">
+      <div className="my-1 w-full">
         <MarkdownText text={text} query={query} />
       </div>
     );

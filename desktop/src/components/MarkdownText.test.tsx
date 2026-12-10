@@ -2,7 +2,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, cleanup } from "@testing-library/react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { MarkdownText } from "./MarkdownText";
+import { AgentMessage, MarkdownText } from "./MarkdownText";
 // @ts-ignore -- node 内置模块;本包不依赖 @types/node
 import { readFileSync } from "node:fs";
 // @ts-ignore -- @tailwindcss/typography 以未类型化的 CJS 发布其样式表
@@ -79,6 +79,13 @@ describe("MarkdownText", () => {
   it("does not render a clickable anchor for non-http(s) links", () => {
     const { container } = render(<MarkdownText text={"[x](javascript:alert(1))"} />);
     expect(container.querySelector("a")).toBeNull();
+  });
+
+  it("AgentMessage spans the full transcript column width to align with the composer", () => {
+    const { container } = render(<AgentMessage text={"hello world"} />);
+    const wrapper = container.firstElementChild as HTMLElement;
+    expect(wrapper.className).toContain("w-full");
+    expect(wrapper.className).not.toContain("max-w-[90%]");
   });
 });
 
