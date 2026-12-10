@@ -107,6 +107,21 @@ describe("MessageInput", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("renders the Send button as a circular up-arrow icon button with accessible label", () => {
+    renderInput({ value: "hello" });
+    const btn = screen.getByRole("button", { name: /send/i });
+    expect(btn.className).toContain("rounded-full");
+    expect(btn.querySelector("svg")).not.toBeNull();
+    expect(btn.textContent?.trim()).toBe("");
+  });
+
+  it("keeps the Send button circular on mobile with accessible label", () => {
+    renderInput({ isMobile: true, value: "hello" });
+    const btn = screen.getByRole("button", { name: /send/i });
+    expect(btn.className).toContain("rounded-full");
+    expect(btn.querySelector("svg")).not.toBeNull();
+  });
+
   it("does not send when Enter confirms an IME candidate (keyCode 229)", () => {
     // macOS WKWebView (what Tauri uses) rebuilds the committing keydown after the
     // composition is torn down: isComposing is false, keyCode is forced to 229.
