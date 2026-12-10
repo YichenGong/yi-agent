@@ -11,6 +11,8 @@ afterEach(cleanup);
 const emptySnapshot: ThreadTelemetrySnapshot = {
   phase: "idle",
   model: null,
+  prefillTokPerSec: null,
+  decodeTokPerSec: null,
   liveTokPerSec: null,
   turnAvgTokPerSec: null,
   peakTokPerSec: null,
@@ -28,6 +30,8 @@ const emptySnapshot: ThreadTelemetrySnapshot = {
 const activeSnapshot: ThreadTelemetrySnapshot = {
   phase: "decode",
   model: "gpt-4o-mini",
+  prefillTokPerSec: 3200,
+  decodeTokPerSec: 42,
   liveTokPerSec: 42,
   turnAvgTokPerSec: 38,
   peakTokPerSec: 55,

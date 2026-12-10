@@ -448,3 +448,211 @@ describe("InferenceTelemetryStore live rate 1s throttle", () => {
     expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(100, 6);
   });
 });
+
+describe("InferenceTelemetryStore prefill/decode speeds and per-thread retention", () => {
+  it("computes prefillTokPerSec on first delta from prefillEst and settles with authoritative inputTokens on completion", () => {
+    let now = 1000;
+    const store = new InferenceTelemetryStore({ now: () => now, scheduleFrame: (cb) => cb() });
+
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 1000 });
+    expect(store.snapshot("t1").prefillTokPerSec).toBeNull();
+
+    now = 1250; // 250ms elapsed => 1000 / 0.25s = 4000 tok/s
+    store.onDelta("t1", "text", "hello");
+    const duringDecode = store.snapshot("t1");
+    expect(duringDecode.prefillTokPerSec).toBeCloseTo(4000, 1);
+    expect(duringDecode.lastTtftMs).toBe(250);
+    expect(duringDecode.decodeTokPerSec).toBe(duringDecode.liveTokPerSec);
+
+    now = 2250;
+    store.onCallCompleted("t1", {
+      inputTokens: 1200,
+      outputTokens: 200,
+      ttftMs: 300, // 1200 / 0.3s = 4000 tok/s
+      decodeMs: 1000, // 200 / 1.0s = 200 tok/s
+      totalMs: 1300,
+      aborted: false,
+    });
+    const settled = store.snapshot("t1");
+    expect(settled.prefillTokPerSec).toBeCloseTo(4000, 1);
+    expect(settled.decodeTokPerSec).toBeCloseTo(200, 1);
+    expect(settled.lastTtftMs).toBe(300);
+  });
+
+  it("retains last measured prefill/decode speeds within the same thread across turns and resets turn sums on new settlement", () => {
+    let now = 0;
+    const store = new InferenceTelemetryStore({ now: () => now, scheduleFrame: (cb) => cb() });
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 800 });
+    now = 200;
+    store.onDelta("t1", "text", "a".repeat(100));
+    now = 1200;
+    store.onCallCompleted("t1", {
+      inputTokens: 800,
+      outputTokens: 150,
+      ttftMs: 200,
+      decodeMs: 1000,
+      totalMs: 1200,
+      aborted: false,
+    });
+    store.onTurnCompleted("t1");
+
+    // Start turn 2: previous readings stay visible, no reset to null.
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 600 });
+    const waiting = store.snapshot("t1");
+    expect(waiting.prefillTokPerSec).toBeCloseTo(4000, 1);
+    expect(waiting.decodeTokPerSec).toBeCloseTo(150, 1);
+    expect(waiting.lastTtftMs).toBe(200);
+    expect(waiting.lastOutputTokens).toBe(150);
+    expect(waiting.prefillMs).toBe(200);
+    expect(waiting.decodeMs).toBe(1000);
+    expect(waiting.model).toBe("claude-x");
+
+    // Another unmeasured thread stays empty (no cross-thread leakage).
+    const other = store.snapshot("t2");
+    expect(other.prefillTokPerSec).toBeNull();
+    expect(other.decodeTokPerSec).toBeNull();
+
+    // Turn 2 settles: turn sums reflect only turn 2, not turn 1 + turn 2.
+    now = 2000;
+    store.onCallCompleted("t1", {
+      inputTokens: 600,
+      outputTokens: 300,
+      ttftMs: 150,
+      decodeMs: 1000,
+      totalMs: 1150,
+      aborted: false,
+    });
+    const turn2 = store.snapshot("t1");
+    expect(turn2.prefillTokPerSec).toBeCloseTo(4000, 1);
+    expect(turn2.decodeTokPerSec).toBeCloseTo(300, 1);
+    expect(turn2.prefillMs).toBe(150);
+    expect(turn2.decodeMs).toBe(1000);
+    expect(turn2.turnAvgTokPerSec).toBeCloseTo(300, 1);
+  });
+
+  it("does not clear previous valid speeds on an aborted call", () => {
+    let now = 0;
+    const store = new InferenceTelemetryStore({ now: () => now, scheduleFrame: (cb) => cb() });
+
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 500 });
+    now = 100;
+    store.onCallCompleted("t1", {
+      inputTokens: 500,
+      outputTokens: 100,
+      ttftMs: 100,
+      decodeMs: 500,
+      totalMs: 600,
+      aborted: false,
+    });
+
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 500 });
+    now = 200;
+    store.onCallCompleted("t1", {
+      inputTokens: null,
+      outputTokens: null,
+      ttftMs: null,
+      decodeMs: 0,
+      totalMs: 100,
+      aborted: true,
+    });
+
+    const snap = store.snapshot("t1");
+    expect(snap.prefillTokPerSec).toBeCloseTo(5000, 1);
+    expect(snap.decodeTokPerSec).toBeCloseTo(200, 1);
+    expect(snap.lastTtftMs).toBe(100);
+    expect(snap.lastOutputTokens).toBe(100);
+  });
+
+  it("resets turn accumulators on the first tool timing of a new turn and keeps prior speeds", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m", prefillEst: 400 });
+    clock.now = 100;
+    store.onDelta("t1", "text", "abc");
+    clock.now = 1100;
+    store.onCallCompleted("t1", {
+      inputTokens: 400,
+      outputTokens: 200,
+      ttftMs: 100,
+      decodeMs: 1000,
+      totalMs: 1100,
+      aborted: false,
+    });
+    store.onTurnCompleted("t1");
+    expect(store.snapshot("t1").toolMs).toBe(0);
+
+    // New turn: retention until the first metric write of the turn.
+    store.onTurnStarted("t1");
+    store.onToolTiming("t1", { durationMs: 500 });
+    let snap = store.snapshot("t1");
+    expect(snap.toolMs).toBe(500);
+    expect(snap.prefillMs).toBe(0);
+    expect(snap.decodeMs).toBe(0);
+    expect(snap.turnAvgTokPerSec).toBeNull();
+    expect(snap.peakTokPerSec).toBeNull();
+    expect(snap.prefillTokPerSec).toBeCloseTo(4000, 1);
+
+    // Later tool timings in the same turn accumulate; no second reset.
+    store.onToolTiming("t1", { durationMs: 300 });
+    snap = store.snapshot("t1");
+    expect(snap.toolMs).toBe(800);
+  });
+
+  it("keeps measured speeds through a turn start and settles the first new call cleanly", () => {
+    const clock = { now: 0 };
+    const store = makeStore(clock).store;
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m", prefillEst: 200 });
+    clock.now = 100;
+    store.onDelta("t1", "text", "a");
+    clock.now = 600;
+    store.onCallCompleted("t1", {
+      inputTokens: 200,
+      outputTokens: 100,
+      ttftMs: 100,
+      decodeMs: 500,
+      totalMs: 600,
+      aborted: false,
+    });
+    store.onTurnCompleted("t1");
+
+    store.onTurnStarted("t1");
+    // An aborted first call must not trigger the deferred turn reset.
+    store.onCallStarted("t1", { model: "m", prefillEst: 200 });
+    clock.now = 700;
+    store.onCallCompleted("t1", {
+      inputTokens: null,
+      outputTokens: null,
+      ttftMs: null,
+      decodeMs: 0,
+      totalMs: 100,
+      aborted: true,
+    });
+    let snap = store.snapshot("t1");
+    expect(snap.prefillMs).toBe(100);
+    expect(snap.decodeMs).toBe(500);
+    expect(snap.prefillTokPerSec).toBeCloseTo(2000, 1);
+
+    // First non-aborted call of the turn resets the sums, then records its own.
+    store.onCallStarted("t1", { model: "m", prefillEst: 200 });
+    clock.now = 900;
+    store.onCallCompleted("t1", {
+      inputTokens: 200,
+      outputTokens: 100,
+      ttftMs: 200,
+      decodeMs: 500,
+      totalMs: 700,
+      aborted: false,
+    });
+    snap = store.snapshot("t1");
+    expect(snap.prefillMs).toBe(200);
+    expect(snap.decodeMs).toBe(500);
+    expect(snap.turnAvgTokPerSec).toBeCloseTo(200, 1);
+  });
+});

@@ -234,7 +234,10 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
             const store = stats.store;
             switch (n.method) {
               case "thread/inference/started":
-                store.onCallStarted(n.params.thread_id, { model: n.params.model });
+                store.onCallStarted(n.params.thread_id, {
+                  model: n.params.model,
+                  prefillEst: n.params.prefill_est,
+                });
                 break;
               case "thread/inference/decodeDelta":
                 // 工具参数 JSON 流：store 内部已经过 `decodeStreamFormatter`，
