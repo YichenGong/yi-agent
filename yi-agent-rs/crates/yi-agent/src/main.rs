@@ -1039,6 +1039,7 @@ fn build_headless_root_tools(
     attached_root: &crate::tui::subagents::AttachedRoot,
     caller: crate::tui::subagents::CallerContext,
 ) -> Result<HeadlessSetup> {
+    let max_image_dimension = config.max_image_dimension;
     let mut setup = yi_agent_runtime::bootstrap::build_tool_setup_owned(
         config,
         false,
@@ -1049,6 +1050,9 @@ fn build_headless_root_tools(
             config.sandbox_promotable,
         ),
         Vec::new(),
+        // Headless has no runtime settings binding, so the dimension is frozen at
+        // this session's config value, matching `build_tool_setup_in`'s default.
+        Some(std::sync::Arc::new(move || max_image_dimension)),
     )?;
     let mut registry = (*setup.tools).clone();
     // Embedded sessions build the delegation binding from the attach handle: the
@@ -6049,6 +6053,8 @@ mod tests {
             compact_ratio: 80,
             model_context_length: None,
             model_max_images: None,
+            max_history_images: None,
+            max_image_dimension: yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,
             compact_user_budget_tokens: 8192,
             compact_tool_budget_tokens: 4096,
             yolo: false,
