@@ -19,11 +19,21 @@ pub const DEFAULT_BASE64_BUDGET: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_ENCODED_BASE64_BYTES: usize = DEFAULT_BASE64_BUDGET;
 /// 覆盖 `DEFAULT_BASE64_BUDGET` 的环境变量名。
 const MAX_ENCODED_ENV: &str = "YI_AGENT_VIEW_IMAGE_MAX_BASE64_BYTES";
-/// Longest-edge cap for `detail: high`.
-pub(crate) const HIGH_MAX_DIMENSION: u32 = 2048;
+/// 可配置的图片最大长边默认值（`vision.max_image_dimension` 缺省时使用）。
+pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 2048;
+/// 可配置的最大长边下限：低于它会让图片小到不可读。
+pub const MIN_CONFIGURABLE_IMAGE_DIMENSION: u32 = 256;
+/// 可配置的最大长边上限（与 `detail: original` 同档）。
+pub const MAX_CONFIGURABLE_IMAGE_DIMENSION: u32 = 6000;
+/// Longest-edge cap for `detail: high` when the caller does not override it.
+///
+/// 生产路径一律经 [`prepare_image_bytes_with_max_dim`] 显式传参，故只有测试
+/// 需要这个名字（断言「默认上限」）。
+#[cfg(test)]
+pub(crate) const HIGH_MAX_DIMENSION: u32 = DEFAULT_MAX_IMAGE_DIMENSION;
 /// Longest-edge cap for `detail: original`.
-const ORIGINAL_MAX_DIMENSION: u32 = 6000;
-/// 分辨率下限：降采样到此为止。
+const ORIGINAL_MAX_DIMENSION: u32 = MAX_CONFIGURABLE_IMAGE_DIMENSION;
+/// 分辨率下限：降采样到此为止（若调用方的上限更小，则同步收窄，见 `encode_within_budget`）。
 const MIN_DIMENSION: u32 = 512;
 /// JPEG 质量阶梯（从高到低）。
 const JPEG_QUALITIES: [u8; 4] = [85, 70, 55, 40];
@@ -156,6 +166,7 @@ pub(crate) fn encode_within_budget(
     }
 
     let mut cap = dim_cap;
+    let min_dim = MIN_DIMENSION.min(dim_cap);
     let mut last_size = b64_len(source_bytes.len());
     loop {
         let scaled = resize_to_cap(decoded, cap);
@@ -197,17 +208,21 @@ pub(crate) fn encode_within_budget(
             }
         }
 
-        // 步骤 3：降分辨率重试（512 这一档也要完整试一次）。
-        if cap <= MIN_DIMENSION {
+        // 步骤 3：降分辨率重试（下限这一档也要完整试一次）。
+        //
+        // 下限取 `MIN_DIMENSION.min(dim_cap)`：调用方把上限设到 512 以下
+        // （如 256 / 300）时，降采样必须跟着停在那个上限，否则会在预算压力
+        // 下反向放大，`detail: high` 的承诺就失效了。
+        if cap <= min_dim {
             break;
         }
-        cap = (cap * 3 / 4).max(MIN_DIMENSION);
+        cap = (cap * 3 / 4).max(min_dim);
     }
 
     // 步骤 4：占位文字（非报错）。
     Ok(PreparedImage::Omitted {
         message: format!(
-            "image omitted: still {last_size} bytes at {MIN_DIMENSION}px downscaling, budget {budget}"
+            "image omitted: still {last_size} bytes at {min_dim}px downscaling, budget {budget}"
         ),
     })
 }
@@ -228,11 +243,26 @@ pub enum PreparedImage {
     },
 }
 
-/// 把已读入内存的图片字节处理成可上 wire 的形态。
+/// 把已读入内存的图片字节处理成可上 wire 的形态（`detail: high` 用默认上限）。
 pub fn prepare_image_bytes(
     bytes: &[u8],
     detail: ImageDetail,
     budget: usize,
+) -> Result<PreparedImage, ToolsError> {
+    prepare_image_bytes_with_max_dim(bytes, detail, budget, DEFAULT_MAX_IMAGE_DIMENSION)
+}
+
+/// 同 [`prepare_image_bytes`]，但 `detail: high` 的长边上限由调用方决定。
+///
+/// `high_max_dimension` 会被夹到
+/// [`MIN_CONFIGURABLE_IMAGE_DIMENSION`]..=[`MAX_CONFIGURABLE_IMAGE_DIMENSION`]；
+/// `detail: original` 永远用 `6000`，不受该参数影响（显式查原图的能力不能被
+/// 全局默认清晰度调低而破坏）。
+pub fn prepare_image_bytes_with_max_dim(
+    bytes: &[u8],
+    detail: ImageDetail,
+    budget: usize,
+    high_max_dimension: u32,
 ) -> Result<PreparedImage, ToolsError> {
     let format = image::guess_format(bytes)
         .map_err(|e| ToolsError::ImageDecode(format!("unrecognized image format: {e}")))?;
@@ -254,7 +284,10 @@ pub fn prepare_image_bytes(
         .map_err(|e| ToolsError::ImageDecode(format!("failed to decode image: {e}")))?;
 
     let max_dimension = match detail {
-        ImageDetail::High => HIGH_MAX_DIMENSION,
+        ImageDetail::High => high_max_dimension.clamp(
+            MIN_CONFIGURABLE_IMAGE_DIMENSION,
+            MAX_CONFIGURABLE_IMAGE_DIMENSION,
+        ),
         ImageDetail::Original => ORIGINAL_MAX_DIMENSION,
     };
 
@@ -266,6 +299,16 @@ pub fn prepare_image_file(
     path: &Path,
     detail: ImageDetail,
     budget: usize,
+) -> Result<PreparedImage, ToolsError> {
+    prepare_image_file_with_max_dim(path, detail, budget, DEFAULT_MAX_IMAGE_DIMENSION)
+}
+
+/// 同 [`prepare_image_file`]，但 `detail: high` 的长边上限由调用方决定。
+pub fn prepare_image_file_with_max_dim(
+    path: &Path,
+    detail: ImageDetail,
+    budget: usize,
+    high_max_dimension: u32,
 ) -> Result<PreparedImage, ToolsError> {
     let metadata = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -291,7 +334,7 @@ pub fn prepare_image_file(
 
     let bytes = std::fs::read(path).map_err(ToolsError::Io)?;
 
-    prepare_image_bytes(&bytes, detail, budget)
+    prepare_image_bytes_with_max_dim(&bytes, detail, budget, high_max_dimension)
 }
 
 #[cfg(test)]
@@ -315,6 +358,64 @@ mod tests {
                 assert_eq!(media_type, "image/png");
                 assert_eq!((width, height), (8, 8));
                 assert!(!data.is_empty());
+            }
+            PreparedImage::Omitted { message } => panic!("unexpected omit: {message}"),
+        }
+    }
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        });
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn prepare_image_bytes_with_max_dim_respects_custom_high_cap() {
+        let buf = png_bytes(1200, 600);
+        match prepare_image_bytes_with_max_dim(&buf, ImageDetail::High, DEFAULT_BASE64_BUDGET, 512)
+            .unwrap()
+        {
+            PreparedImage::Ready { width, height, .. } => {
+                assert_eq!(width.max(height), 512);
+            }
+            PreparedImage::Omitted { message } => panic!("unexpected omit: {message}"),
+        }
+    }
+
+    #[test]
+    fn prepare_image_bytes_with_max_dim_below_512_does_not_upscale_under_tight_budget() {
+        let img = image::RgbImage::from_fn(800, 800, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8])
+        });
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        // Cap is 300 (< 512), budget forces JPEG compression; resulting edge must stay <= 300.
+        match prepare_image_bytes_with_max_dim(&buf, ImageDetail::High, 50_000, 300).unwrap() {
+            PreparedImage::Ready { width, height, .. } => {
+                assert!(width.max(height) <= 300, "got {width}x{height}");
+            }
+            PreparedImage::Omitted { message } => panic!("unexpected omit: {message}"),
+        }
+    }
+
+    #[test]
+    fn prepare_image_bytes_with_max_dim_keeps_original_detail_at_6000() {
+        let buf = png_bytes(1200, 600);
+        match prepare_image_bytes_with_max_dim(
+            &buf,
+            ImageDetail::Original,
+            DEFAULT_BASE64_BUDGET,
+            512,
+        )
+        .unwrap()
+        {
+            PreparedImage::Ready { width, height, .. } => {
+                assert_eq!((width, height), (1200, 600));
             }
             PreparedImage::Omitted { message } => panic!("unexpected omit: {message}"),
         }
