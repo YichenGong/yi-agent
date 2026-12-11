@@ -43,4 +43,4 @@ Files: `yi-agent-rs/crates/yi-agent/tests/managed_production_integration.rs`、`
 - [ ] 隔离 App 窗口验证首次与重开历史会话均能委派。当前辅助功能未授权，不能以 stdio 或 prepare 成功替代。独立 bundle 已构建，必须刷新至最终提交与前端再试用。
 - [ ] 用户完成窗口验收后决定是否合并与正式部署；本轮不得自行合并或替换正式 App。
 
-本地证据：`.superpowers/sdd/2026-11-11-desktop-subagent-reconnect-repair/`；进度索引见 `docs/project-management/subagent-runtime.md`。
+本地证据（已清理，未入库）；进度索引见 `docs/project-management/subagent-runtime.md`。
