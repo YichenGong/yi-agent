@@ -314,3 +314,102 @@ fn thread_context_status_omits_none_optional_fields() {
         );
     }
 }
+
+/// 冷态 `/context` 必须报告 `min(用户配置, 模型上限)`，而不是单独任一项。
+///
+/// 用户把历史图片上限设成 2、模型探测上限是 5，真正会裁到 2 张：卡片若报 5，
+/// 用户会以为「设的 2 没生效」；若只报 2 又掩盖了模型更严的情况。两种情况都
+/// 由这条组合规则覆盖，故这里直接用 2 与 5 的不等值来钉住「取小」。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_context_reports_the_smaller_of_user_and_model_image_limits() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // 模型探测上限 5，用户配置 2 → 生效值必须是 2。
+    cfg.model_max_images = Some(5);
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_history_images": 2 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("2 is in range");
+
+    let mut h = Harness::with_live_settings_and_build(cfg, build_test_agent, binding).await;
+    initialize(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(
+        &store,
+        "cold-vision",
+        &cwd,
+        vec![yi_agent_core::Message::user("hello there")],
+    );
+
+    let resp = rpc(
+        &mut h,
+        90,
+        "thread/context/read",
+        json!({ "threadId": "cold-vision" }),
+    )
+    .await;
+    assert!(
+        resp.get("error").is_none(),
+        "a cold thread must answer: {resp}"
+    );
+    assert_eq!(resp["result"]["is_cold"], json!(true));
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(2),
+        "the card must report min(user 2, model 5): {}",
+        resp["result"]
+    );
+    h.shutdown().await;
+}
+
+/// 用户没设上限时，冷态仍报模型上限（`None` 不能把模型上限也吞掉）。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_context_falls_back_to_the_model_limit_without_a_user_cap() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.model_max_images = Some(5);
+
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(
+        &store,
+        "cold-model-cap",
+        &cwd,
+        vec![yi_agent_core::Message::user("hello there")],
+    );
+
+    let resp = rpc(
+        &mut h,
+        91,
+        "thread/context/read",
+        json!({ "threadId": "cold-model-cap" }),
+    )
+    .await;
+    assert_eq!(resp["result"]["is_cold"], json!(true));
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(5),
+        "with no user cap the model limit must still be reported: {}",
+        resp["result"]
+    );
+    h.shutdown().await;
+}

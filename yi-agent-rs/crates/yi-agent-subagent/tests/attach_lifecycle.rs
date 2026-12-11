@@ -83,6 +83,8 @@ fn config_for(repo: &Path) -> yi_agent_runtime::config::RuntimeConfig {
         compact_ratio: 80,
         model_context_length: None,
         model_max_images: None,
+        max_history_images: None,
+        max_image_dimension: yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,
         compact_user_budget_tokens: 20_000,
         compact_tool_budget_tokens: 12_000,
         yolo: false,

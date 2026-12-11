@@ -21,8 +21,8 @@ use crate::server::turn::failure::{fail_announced_turn, rollback_turn};
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::server::{
     BuiltAgent, LeadTarget, ProcessWatch, ProjectRuntimes, ThreadRoots, TurnEvent, apply_session,
-    emit_item, opening_user_item, prepare_turn_core, start_thread_core, turn_prepare_rpc_error,
-    update_status, write_notification,
+    emit_item, opening_user_item, prepare_turn_core, resolve_max_image_dimension,
+    start_thread_core, turn_prepare_rpc_error, update_status, write_notification,
 };
 
 /// 逐字流合并器：按 thread 攒 `(item_id, text)`。跨 item_id 不合并（顺序优先）。
@@ -381,36 +381,41 @@ where
             "input": [{ "type": "text", "text": objective }],
         });
         #[allow(unused_mut)]
-        let mut prepared =
-            match prepare_turn_core(self.threads, self.pending_activation, self.uploads, &params)
-                .await
-            {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    // **绝不在这里碰 `active_turn_id`**(曾有一版在此清占位,是错的)。
-                    //
-                    // `prepare_turn_core` 只在**最后一步**(复制附件成功之后)才写占位
-                    // (`server.rs` 的「占位(复制成功之后)」),而它所有失败返回
-                    // (`UnknownThread` / `TurnInProgress` / `InvalidAttachment` /
-                    // `InvalidImage` …)都在那之前,之后没有任何可能失败的步骤。所以
-                    // 走到这里意味着**本次调用从未设定过占位**:该 thread 上的
-                    // `active_turn_id` 只可能属于**另一个正在跑的 turn**——追问轮撞上
-                    // 忙会话的 TOCTOU(spec §10)。
-                    //
-                    // 清零它就是把那个活 turn 变成无主:`turn/cancel` 静默失效、
-                    // `interrupt_and_wait_for_persist` 立即返回(`thread/delete` 于是可能
-                    // 拆掉一个还在跑的会话)、`is_idle` 谎报空闲(下一拍驱动会收到假的
-                    // 「这轮已结束」)。spec §10 对本行的处置只有一条:干净地回报
-                    // `ok:false`,对既有会话零副作用。
-                    //
-                    // 把具体原因带上:调用方只把它写进 `{ok:false, error}`,
-                    // 「准备失败」四个字不足以定位(是 thread 不在?还是 turn 撞车?)。
-                    return Err(anyhow::anyhow!(
-                        "could not prepare a turn for {thread_id}: {}",
-                        turn_prepare_rpc_error(error).message
-                    ));
-                }
-            };
+        let mut prepared = match prepare_turn_core(
+            self.threads,
+            self.pending_activation,
+            self.uploads,
+            &params,
+            resolve_max_image_dimension(self.live_settings, self.cfg),
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // **绝不在这里碰 `active_turn_id`**(曾有一版在此清占位,是错的)。
+                //
+                // `prepare_turn_core` 只在**最后一步**(复制附件成功之后)才写占位
+                // (`server.rs` 的「占位(复制成功之后)」),而它所有失败返回
+                // (`UnknownThread` / `TurnInProgress` / `InvalidAttachment` /
+                // `InvalidImage` …)都在那之前,之后没有任何可能失败的步骤。所以
+                // 走到这里意味着**本次调用从未设定过占位**:该 thread 上的
+                // `active_turn_id` 只可能属于**另一个正在跑的 turn**——追问轮撞上
+                // 忙会话的 TOCTOU(spec §10)。
+                //
+                // 清零它就是把那个活 turn 变成无主:`turn/cancel` 静默失效、
+                // `interrupt_and_wait_for_persist` 立即返回(`thread/delete` 于是可能
+                // 拆掉一个还在跑的会话)、`is_idle` 谎报空闲(下一拍驱动会收到假的
+                // 「这轮已结束」)。spec §10 对本行的处置只有一条:干净地回报
+                // `ok:false`,对既有会话零副作用。
+                //
+                // 把具体原因带上:调用方只把它写进 `{ok:false, error}`,
+                // 「准备失败」四个字不足以定位(是 thread 不在?还是 turn 撞车?)。
+                return Err(anyhow::anyhow!(
+                    "could not prepare a turn for {thread_id}: {}",
+                    turn_prepare_rpc_error(error).message
+                ));
+            }
+        };
         // 照 spec §4.4 的可见性要求:两个动作(首轮与追问轮)都发 `turn/started`,
         // 且与 `turn/start` 的 RPC 路径同序——它是该轮的第一帧。这是 thread-keyed
         // 的**内容通知**,不是 RPC 响应帧(不引入任何 `write_response`):桌面
@@ -852,6 +857,7 @@ where
                 "threadId": thread_id,
                 "input": [{ "type": "text", "text": text }],
             }),
+            resolve_max_image_dimension(self.live_settings, self.cfg),
         )
         .await
         .map_err(|error| {

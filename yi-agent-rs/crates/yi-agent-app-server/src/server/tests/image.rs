@@ -2169,3 +2169,128 @@ async fn image_read_does_not_scale_with_file_size() {
     );
     h.shutdown().await;
 }
+
+/// 用户发图必须按**实时** `max_image_dimension` 缩放，而不是写死的 2048。
+///
+/// 用真实的 `turn/start` 走 `prepare_turn_core`，再把模型实际收到的图片内容块
+/// 解码出来量像素：只断言「某个参数被传下去」抓不到「参数传了但没用」。
+/// 1200×600 的源图配 512 的上限，正确结果是 512×256；若仍按 2048 处理，
+/// 得到的是原尺寸 1200×600。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_start_downscales_a_user_image_to_the_live_max_dimension() {
+    use base64::Engine as _;
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let workdir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = default_config();
+    cfg.workdir = workdir.path().to_path_buf();
+
+    let messages: Arc<std::sync::Mutex<Vec<Vec<yi_agent_core::Message>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let messages_factory = Arc::clone(&messages);
+    let build = move |session: Option<yi_agent_core::Session>,
+                      _cwd: &std::path::Path,
+                      _mode: crate::thread_store::ThreadMode| {
+        let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingMessagesProvider {
+            messages: Arc::clone(&messages_factory),
+        });
+        let config = yi_agent_core::AgentConfig::default();
+        let mut agent = yi_agent_core::Agent::new(
+            provider.clone(),
+            Arc::new(yi_agent_core::ToolRegistry::new()),
+            config.clone(),
+        );
+        apply_session(&mut agent, session);
+        Ok(BuiltAgent {
+            agent,
+            provider,
+            config,
+            decision_tx: None,
+            decision_rx: None,
+            catalog: None,
+            yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+            process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+            mcp: None,
+        })
+    };
+
+    // 先落一份 512 的配置，再让宿主持有绑定：整条链路是「设置 → 实时快照 →
+    // `prepare_turn_core`」，而不是测试直接塞一个整数。
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_image_dimension": 512 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("512 is in range");
+
+    let mut h = Harness::with_live_settings_and_build(cfg, build, binding).await;
+    let tid = start_thread(&mut h).await;
+
+    let outside = tempfile::TempDir::new().unwrap();
+    let src = outside.path().join("wide.png");
+    ::image::RgbImage::from_fn(1200, 600, |x, y| {
+        ::image::Rgb([(x % 251) as u8, (y % 253) as u8, ((x ^ y) % 255) as u8])
+    })
+    .save_with_format(&src, ::image::ImageFormat::Png)
+    .unwrap();
+
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":60,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"image","path":"{}"}},{{"type":"text","text":"看图"}}]}}}}"#,
+        src.display()
+    ))
+    .await;
+    for _ in 0..40 {
+        let v = h.read_value().await;
+        if v.get("method").and_then(|m| m.as_str()) == Some("turn/completed") {
+            break;
+        }
+    }
+
+    let seen = messages.lock().unwrap().clone();
+    let first = seen
+        .iter()
+        .find(|msgs| {
+            msgs.iter().any(|m| {
+                m.role == yi_agent_core::Role::User
+                    && m.content
+                        .iter()
+                        .any(|b| matches!(b, yi_agent_core::ContentBlock::Text(t) if t == "看图"))
+            })
+        })
+        .expect("the provider must have been called with the turn");
+    let first_user = first
+        .iter()
+        .find(|m| m.role == yi_agent_core::Role::User)
+        .expect("the turn call must carry a user message");
+    let (data, media_type) = first_user
+        .content
+        .iter()
+        .find_map(|b| match b {
+            yi_agent_core::ContentBlock::Image {
+                source: yi_agent_core::ImageSource::Base64 { media_type, data },
+                ..
+            } => Some((data.clone(), media_type.clone())),
+            _ => None,
+        })
+        .expect("the user message must carry an inline image block");
+    assert_eq!(media_type, "image/png");
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .expect("the payload must be base64");
+    let decoded = ::image::load_from_memory(&bytes).expect("the payload must be a decodable image");
+    assert_eq!(
+        (decoded.width(), decoded.height()),
+        (512, 256),
+        "a 1200x600 image must be scaled to the live 512 max edge"
+    );
+    h.shutdown().await;
+}

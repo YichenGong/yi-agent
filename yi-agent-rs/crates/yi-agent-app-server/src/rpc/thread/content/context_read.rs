@@ -68,6 +68,25 @@ pub(crate) async fn handle(
                     metadata.compact_threshold = (ratio > 0 && threshold > 0).then_some(threshold);
                 });
             }
+            // 用户刚把图片上限收得更紧：卡片必须立刻反映，不必等下一轮装配。
+            //
+            // 这里**只收紧、不放宽**，因为热态分支拿不到本会话的模型上限：元数据里
+            // 的 `request_max_images` 已经是 `min(装配时的用户值, 模型上限)`，从它
+            // 反解不出模型那一项。于是：
+            // - 用户收紧（或从「不限」改成有限）→ `min(现值, 新用户值)` 恰是正确
+            //   的合并值；
+            // - 用户放宽 → 现值保持不变，等下一个装配点（`SetModel` /
+            //   `HotApplyImageLimit` / 重建）刷新。这与改动前的行为一致（原先保存
+            //   设置后热态卡片完全不刷新），因此是严格改善而非回归。
+            // 冷态分支没有这个限制：它能现算模型上限，两个方向都精确。
+            if let Some(user_cap) = binding.max_history_images() {
+                inspector.update_metadata(|metadata| {
+                    metadata.request_max_images = match metadata.request_max_images {
+                        Some(current) => Some(current.min(user_cap)),
+                        None => Some(user_cap),
+                    };
+                });
+            }
         }
         let status = inspector.snapshot();
         let body = serde_json::to_value(ThreadContextStatus::from_core(status, false))
@@ -87,6 +106,14 @@ pub(crate) async fn handle(
     let cfg = state.cfg.clone();
     let models_path = state.models_path.to_path_buf();
     let cold_tid = thread_id.clone();
+    // 用户上限在 `spawn_blocking` **之前**读一次：绑定是 `&AppState` 的借用，
+    // 不能跨进 `'static` 闭包。冷态路径本来就要现算，这里取实时值即可（读一次
+    // 与装配期取 `cfg.max_history_images` 的差别只在「刚保存、尚未重建」的窗口，
+    // 而那恰恰是这张卡片要反映的）。
+    let live_user_cap = state
+        .live_settings
+        .and_then(|binding| binding.max_history_images())
+        .or(cfg.max_history_images);
     let outcome = tokio::task::spawn_blocking(
         move || -> std::io::Result<Option<yi_agent_core::ContextStatus>> {
             let Some(loaded) = store.load(&cold_tid)? else {
@@ -120,7 +147,12 @@ pub(crate) async fn handle(
                     .is_none(),
                 compact_threshold: Some(effective.compact_threshold).filter(|&v| v > 0),
                 compact_ratio: Some(effective.compact_ratio),
-                request_max_images: effective.model_max_images,
+                // 报**合并后**的生效上限，而不是单看模型探测值：用户设了更小的
+                // 上限时，卡片若报模型值，用户会以为「我设的数没生效」并反复重试。
+                request_max_images: yi_agent_runtime::config::combine_max_images(
+                    live_user_cap,
+                    effective.model_max_images,
+                ),
                 preserve_thinking: loaded.meta.preserve_thinking,
                 system_prompt_tokens: u32::try_from(system_prompt_tokens).unwrap_or(u32::MAX),
                 // 冷态不拉起工具 / MCP：不猜它们占多少，诚实记 0。
