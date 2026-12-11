@@ -346,24 +346,29 @@ pub(crate) fn attach_delegation(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .contains_key(thread_id);
-    match build_runtime_tooling(
-        &thread_cfg,
-        &root,
-        thread_id,
-        built.yolo.clone(),
-        theme.clone(),
-        git_diff.clone(),
-        extra_roots,
-        // 项目键从本次会话的 cwd 求得(与 `ask_lead` 的投递路由同一来源):
-        // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
-        crate::thread_store::ThreadStore::new(Path::new(cwd)).project_key(),
-        lead_inbox.clone(),
-        lead_action_inbox.clone(),
-        workspaces,
-        anchor_sha,
-        lead_gate,
-        extra_session_env,
-    ) {
+    // `build_runtime_tooling` 会换掉工具集，`view_image` 的长边解析器要跟着
+    // 本次会话的绑定走；绑定经 thread-local 传入（见
+    // `assembly::with_session_live_settings`）。
+    match crate::server::assembly::with_session_live_settings(live_settings.cloned(), || {
+        build_runtime_tooling(
+            &thread_cfg,
+            &root,
+            thread_id,
+            built.yolo.clone(),
+            theme.clone(),
+            git_diff.clone(),
+            extra_roots,
+            // 项目键从本次会话的 cwd 求得(与 `ask_lead` 的投递路由同一来源):
+            // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
+            crate::thread_store::ThreadStore::new(Path::new(cwd)).project_key(),
+            lead_inbox.clone(),
+            lead_action_inbox.clone(),
+            workspaces,
+            anchor_sha,
+            lead_gate,
+            extra_session_env,
+        )
+    }) {
         Ok(tooling) => {
             thread_roots
                 .lock()
