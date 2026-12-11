@@ -10,16 +10,31 @@ use yi_agent_core::{
     ContentBlock, ImageDetail, ImageSource, Tool, ToolMetadata, ToolResult, ToolSource,
 };
 
+/// 读取当前生效的最大长边（`vision.max_image_dimension`）。
+///
+/// 用回调而不是 `u32` 值：设置热生效时只需换掉快照，工具实例不必重建。
+pub type ImageMaxDimResolver = Arc<dyn Fn() -> u32 + Send + Sync>;
+
 pub struct ViewImageTool {
     ctx: Arc<ToolsContext>,
     budget: usize,
+    max_dimension_resolver: ImageMaxDimResolver,
 }
 
 impl ViewImageTool {
     pub fn new(ctx: Arc<ToolsContext>) -> Self {
+        Self::with_max_dimension_resolver(ctx, Arc::new(|| image_prep::DEFAULT_MAX_IMAGE_DIMENSION))
+    }
+
+    /// 同 [`ViewImageTool::new`]，但 `detail: high` 的上限每次调用现取。
+    pub fn with_max_dimension_resolver(
+        ctx: Arc<ToolsContext>,
+        resolver: ImageMaxDimResolver,
+    ) -> Self {
         Self {
             ctx,
             budget: image_prep::resolve_budget(),
+            max_dimension_resolver: resolver,
         }
     }
 }
@@ -71,7 +86,7 @@ impl Tool for ViewImageTool {
                 "detail": {
                     "type": "string",
                     "enum": ["high", "original"],
-                    "description": "Image detail level. 'high' (default) caps the longest edge at 2048px; 'original' preserves up to 6000px."
+                    "description": "Image detail level. 'high' (default) caps the longest edge at the configured limit (default 2048px); 'original' preserves up to 6000px."
                 }
             },
             "required": ["path"]
@@ -91,7 +106,13 @@ impl Tool for ViewImageTool {
 
         let detail: ImageDetail = args.detail.into();
 
-        match image_prep::prepare_image_file(&resolved, detail, self.budget) {
+        let max_dimension = (self.max_dimension_resolver)();
+        match image_prep::prepare_image_file_with_max_dim(
+            &resolved,
+            detail,
+            self.budget,
+            max_dimension,
+        ) {
             Ok(PreparedImage::Ready {
                 media_type,
                 data,
@@ -522,6 +543,7 @@ mod tests {
         let tool = ViewImageTool {
             ctx: Arc::new(ToolsContext::new(tmp.path().to_path_buf())),
             budget: 256 * 1024,
+            max_dimension_resolver: Arc::new(|| image_prep::DEFAULT_MAX_IMAGE_DIMENSION),
         };
         let result = tool.call(serde_json::json!({"path": "photo.png"})).await;
         assert!(!result.is_error);
@@ -535,12 +557,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_max_dimension_resolver_reads_live_value_per_call() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let tmp = TempDir::new().unwrap();
+        write_png(&tmp.path().join("photo.png"), 1200, 600);
+        let cap = Arc::new(AtomicU32::new(512));
+        let live = cap.clone();
+        let tool = ViewImageTool::with_max_dimension_resolver(
+            Arc::new(ToolsContext::new(tmp.path().to_path_buf())),
+            Arc::new(move || live.load(Ordering::Relaxed)),
+        );
+
+        let first = tool.call(serde_json::json!({"path": "photo.png"})).await;
+        assert!(!first.is_error);
+        let (_, bytes) = base64_bytes(image_block(&first));
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(
+            decoded.width().max(decoded.height()),
+            512,
+            "first call honours live cap 512"
+        );
+
+        cap.store(300, Ordering::Relaxed);
+        let second = tool.call(serde_json::json!({"path": "photo.png"})).await;
+        assert!(!second.is_error);
+        let (_, bytes) = base64_bytes(image_block(&second));
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(
+            decoded.width().max(decoded.height()),
+            300,
+            "second call honours the updated cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_max_dimension_resolver_does_not_cap_original_detail() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let tmp = TempDir::new().unwrap();
+        write_png(&tmp.path().join("photo.png"), 1200, 600);
+        let live = Arc::new(AtomicU32::new(300));
+        let resolver = live.clone();
+        let tool = ViewImageTool::with_max_dimension_resolver(
+            Arc::new(ToolsContext::new(tmp.path().to_path_buf())),
+            Arc::new(move || resolver.load(Ordering::Relaxed)),
+        );
+        let result = tool
+            .call(serde_json::json!({"path": "photo.png", "detail": "original"}))
+            .await;
+        assert!(!result.is_error);
+        let (_, bytes) = base64_bytes(image_block(&result));
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (1200, 600),
+            "original detail ignores the resolver"
+        );
+    }
+
+    #[tokio::test]
     async fn view_image_omits_image_with_note_when_budget_unreachable() {
         let tmp = TempDir::new().unwrap();
         write_noisy_png(&tmp.path().join("photo.png"), 3000, 2000);
         let tool = ViewImageTool {
             ctx: Arc::new(ToolsContext::new(tmp.path().to_path_buf())),
             budget: 1,
+            max_dimension_resolver: Arc::new(|| image_prep::DEFAULT_MAX_IMAGE_DIMENSION),
         };
         let result = tool.call(serde_json::json!({"path": "photo.png"})).await;
         assert!(!result.is_error, "omission is not an error");
