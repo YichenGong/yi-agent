@@ -972,7 +972,6 @@ impl Harness {
     ///
     /// `with_live_settings` keeps the stock test agent; image tests need the
     /// capturing provider, so they must not go through it.
-    #[allow(dead_code)]
     pub(crate) async fn with_live_settings_and_build<F>(
         cfg: RuntimeConfig,
         build: F,

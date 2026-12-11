@@ -68,27 +68,31 @@ pub(crate) async fn handle(
                     metadata.compact_threshold = (ratio > 0 && threshold > 0).then_some(threshold);
                 });
             }
-            // 用户刚把图片上限收得更紧：卡片必须立刻反映，不必等下一轮装配。
-            //
-            // 这里**只收紧、不放宽**，因为热态分支拿不到本会话的模型上限：元数据里
-            // 的 `request_max_images` 已经是 `min(装配时的用户值, 模型上限)`，从它
-            // 反解不出模型那一项。于是：
-            // - 用户收紧（或从「不限」改成有限）→ `min(现值, 新用户值)` 恰是正确
-            //   的合并值；
-            // - 用户放宽 → 现值保持不变，等下一个装配点（`SetModel` /
-            //   `HotApplyImageLimit` / 重建）刷新。这与改动前的行为一致（原先保存
-            //   设置后热态卡片完全不刷新），因此是严格改善而非回归。
-            // 冷态分支没有这个限制：它能现算模型上限，两个方向都精确。
-            if let Some(user_cap) = binding.max_history_images() {
-                inspector.update_metadata(|metadata| {
-                    metadata.request_max_images = match metadata.request_max_images {
-                        Some(current) => Some(current.min(user_cap)),
-                        None => Some(user_cap),
-                    };
-                });
-            }
         }
-        let status = inspector.snapshot();
+        let mut status = inspector.snapshot();
+        // 用户刚把图片上限收得更紧：卡片必须立刻反映，不必等下一轮装配。
+        //
+        // 这里**只收紧、不放宽**，因为热态分支拿不到本会话的模型上限：元数据里
+        // 的 `request_max_images` 已经是 `min(装配时的用户值, 模型上限)`，从它
+        // 反解不出模型那一项。于是：
+        // - 用户收紧（或从「不限」改成有限）→ `min(现值, 新用户值)` 恰是正确
+        //   的合并值；
+        // - 用户放宽 → 现值保持不变，等下一个装配点（`SetModel` /
+        //   `HotApplyImageLimit` / 重建）刷新。这与改动前的行为一致（原先保存
+        //   设置后热态卡片完全不刷新），因此是严格改善而非回归。
+        // 冷态分支没有这个限制：它能现算模型上限，两个方向都精确。
+        //
+        // 关键：**改的是本次返回的快照，不是 `inspector` 的元数据**。就地写回
+        // `update_metadata` 会把一次临时的收紧永久烙进元数据——用户随后放宽或
+        // 清空上限时，卡片仍停在收紧值，直到下一次装配/切模型/热应用。改快照
+        // 则「读一次、算一次」：下次请求从元数据重新出发，既不超报、也不会
+        // 把放宽卡住。
+        if let Some(user_cap) = state.live_settings.and_then(|b| b.max_history_images()) {
+            status.request_max_images = match status.request_max_images {
+                Some(current) => Some(current.min(user_cap)),
+                None => Some(user_cap),
+            };
+        }
         let body = serde_json::to_value(ThreadContextStatus::from_core(status, false))
             .unwrap_or(serde_json::Value::Null);
         write_response(state.hub, state.client, ok_response(id, body)).await?;
@@ -107,13 +111,16 @@ pub(crate) async fn handle(
     let models_path = state.models_path.to_path_buf();
     let cold_tid = thread_id.clone();
     // 用户上限在 `spawn_blocking` **之前**读一次：绑定是 `&AppState` 的借用，
-    // 不能跨进 `'static` 闭包。冷态路径本来就要现算，这里取实时值即可（读一次
-    // 与装配期取 `cfg.max_history_images` 的差别只在「刚保存、尚未重建」的窗口，
-    // 而那恰恰是这张卡片要反映的）。
+    // 不能跨进 `'static` 闭包。
+    //
+    // 口径是「有绑定就以绑定为准」：`map(..).unwrap_or(..)` 而不是
+    // `.and_then(..).or(..)`。后者会把「绑定存在、但用户已把该键清空」
+    // （`Some(None)`）压成 `None`，再回退到启动时的 `cfg.max_history_images`，
+    // 于是「恢复默认」后卡片仍显示旧的启动值，直到重启进程。
     let live_user_cap = state
         .live_settings
-        .and_then(|binding| binding.max_history_images())
-        .or(cfg.max_history_images);
+        .map(|binding| binding.max_history_images())
+        .unwrap_or(cfg.max_history_images);
     let outcome = tokio::task::spawn_blocking(
         move || -> std::io::Result<Option<yi_agent_core::ContextStatus>> {
             let Some(loaded) = store.load(&cold_tid)? else {
