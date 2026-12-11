@@ -15,7 +15,7 @@ use yi_agent_core::live_settings::{
     LiveCompactSnapshot, LiveSettingsError, SharedSettingsSource,
 };
 
-use crate::config::{COMPACT_RATIO_DEFAULT, MAX_TURNS_DEFAULT};
+use crate::config::{COMPACT_RATIO_DEFAULT, MAX_IMAGE_DIMENSION_DEFAULT, MAX_TURNS_DEFAULT};
 use crate::live_settings::LiveSettings;
 use crate::live_settings::prompt::LivePromptComposer;
 use crate::live_settings::sources::{FrozenRuntimeSources, ValueSource};
@@ -69,6 +69,29 @@ impl RuntimeSettingsBinding {
     pub fn compact_source(&self, context: AgentSettingsContext) -> SharedSettingsSource {
         self.agent_source(context)
     }
+
+    /// 当前生效的图片最大长边（像素）。
+    ///
+    /// 走与 [`SessionSettingsSource::snapshot_inner`] 完全相同的
+    /// `refresh()` + `resolve_operation` 路径：刚提交的补丁立即可见，不需要
+    /// 重建绑定。**不缓存**——`view_image` 每次调用都重新问一次。
+    ///
+    /// `refresh()` 本身不会失败（读不到 / 坏文件都降级成健康默认快照），因此
+    /// 这里没有错误分支；即便快照是降级结果，取值仍走 `resolve_operation` 的
+    /// 正常兜底（`vision.max_image_dimension` 缺省 = 2048）。唯一可能的
+    /// 降级是「冻结来源与快照都为空」时返回默认值，这正是期望行为。
+    pub fn max_image_dimension(&self) -> u32 {
+        let snapshot = self.live.refresh();
+        resolve_operation(self, &snapshot).max_image_dimension
+    }
+
+    /// 当前生效的用户历史图片张数上限；`None` = 用户未设上限（模型上限仍生效）。
+    ///
+    /// 与 [`Self::max_image_dimension`] 同一路径、同一兜底策略。
+    pub fn max_history_images(&self) -> Option<u32> {
+        let snapshot = self.live.refresh();
+        resolve_operation(self, &snapshot).max_history_images
+    }
 }
 
 /// 一个会话的提示词上下文：真实模型上下文长度 + 统一组合器。
@@ -87,6 +110,8 @@ struct ResolvedOperation {
     catalog_budget: usize,
     catalog_source: ValueSource,
     max_turns: Option<u32>,
+    max_history_images: Option<u32>,
+    max_image_dimension: u32,
     compact_ratio: u32,
     user_budget_tokens: usize,
     tool_budget_tokens: usize,
@@ -126,6 +151,16 @@ fn resolve_operation(
             .as_u64()
             .map(|value| value as u32)
             .or(Some(MAX_TURNS_DEFAULT)),
+        // `null`（未设置）与「不是数字」都落到 `None`：张数上限缺省即不限。
+        max_history_images: value("vision.max_history_images")
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok()),
+        // 长边永远具体：`resolve` 保证该键存在且是数字（缺省为常量），这里
+        // 的 `unwrap_or` 只兜「冻结来源被伪造成非数字」这种构造性错误。
+        max_image_dimension: value("vision.max_image_dimension")
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(MAX_IMAGE_DIMENSION_DEFAULT),
         compact_ratio: value("compact.ratio")
             .as_u64()
             .unwrap_or(u64::from(COMPACT_RATIO_DEFAULT)) as u32,
@@ -211,6 +246,8 @@ impl SessionSettingsSource {
             compact_user_budget_tokens: operation.user_budget_tokens,
             compact_tool_budget_tokens: operation.tool_budget_tokens,
             system_prompt: prompt,
+            max_history_images: operation.max_history_images,
+            max_image_dimension: operation.max_image_dimension,
         }
     }
 }
@@ -1023,6 +1060,300 @@ mod host_tests {
             provider.requests.lock().unwrap().len(),
             1,
             "no second request may be built"
+        );
+    }
+}
+
+#[cfg(test)]
+mod vision_binding_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::StreamExt;
+    use tokio::time::timeout;
+    use yi_agent_core::{
+        Agent, AgentConfig, ContentBlock, ImageSource, Provider, ProviderError, ProviderEvent,
+        ProviderRequest, StopReason, ToolRegistry,
+    };
+
+    use super::*;
+    use crate::config::{MAX_IMAGE_DIMENSION_DEFAULT, sample_config};
+    use crate::live_settings::LiveSettings;
+    use crate::live_settings::prompt::{InitialCatalogPolicy, LivePromptComposer, PromptRole};
+    use crate::settings::store::PatchMode;
+    use serde_json::json;
+
+    struct Fixture {
+        _project: tempfile::TempDir,
+        live: Arc<LiveSettings>,
+        binding: RuntimeSettingsBinding,
+        context: AgentSettingsContext,
+    }
+
+    fn fixture() -> Fixture {
+        let project = tempfile::TempDir::new().unwrap();
+        let cfg = sample_config();
+        let prompt = Arc::new(
+            LivePromptComposer::new(
+                &cfg,
+                PromptRole::Normal,
+                None,
+                InitialCatalogPolicy::Bounded,
+            )
+            .unwrap(),
+        );
+        let live = LiveSettings::shared(project.path().join("settings.json"));
+        Fixture {
+            binding: RuntimeSettingsBinding {
+                live: Arc::clone(&live),
+                sources: Arc::new(FrozenRuntimeSources::default()),
+            },
+            live,
+            context: AgentSettingsContext {
+                model_context_length: 200_000,
+                prompt,
+            },
+            _project: project,
+        }
+    }
+
+    /// 首次快照即带上 vision 默认值：`None` 上限 + 常量长边。
+    #[test]
+    fn the_agent_snapshot_carries_the_vision_defaults() {
+        let fixture = fixture();
+        let snapshot = fixture
+            .binding
+            .agent_source(fixture.context.clone())
+            .snapshot()
+            .unwrap();
+        assert_eq!(snapshot.max_history_images, None);
+        assert_eq!(snapshot.max_image_dimension, MAX_IMAGE_DIMENSION_DEFAULT);
+    }
+
+    /// 提交补丁后，下一次 `snapshot()` 必须看到新值（无需重建绑定）。
+    #[test]
+    fn a_committed_patch_reaches_the_next_agent_snapshot() {
+        let fixture = fixture();
+        fixture
+            .live
+            .commit(
+                &json!({
+                    "vision.max_history_images": 6,
+                    "vision.max_image_dimension": 900,
+                }),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+
+        let snapshot = fixture
+            .binding
+            .agent_source(fixture.context.clone())
+            .snapshot()
+            .unwrap();
+        assert_eq!(snapshot.max_history_images, Some(6));
+        assert_eq!(snapshot.max_image_dimension, 900);
+    }
+
+    /// 访问器与快照同源：提交后立即读到新值，且不缓存。
+    #[test]
+    fn the_accessors_read_the_live_snapshot() {
+        let fixture = fixture();
+        assert_eq!(fixture.binding.max_history_images(), None);
+        assert_eq!(
+            fixture.binding.max_image_dimension(),
+            MAX_IMAGE_DIMENSION_DEFAULT
+        );
+
+        fixture
+            .live
+            .commit(
+                &json!({
+                    "vision.max_history_images": 11,
+                    "vision.max_image_dimension": 1500,
+                }),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(fixture.binding.max_history_images(), Some(11));
+        assert_eq!(fixture.binding.max_image_dimension(), 1500);
+
+        // 删键回落：访问器不缓存旧值。
+        fixture
+            .live
+            .commit(
+                &json!({
+                    "vision.max_history_images": serde_json::Value::Null,
+                    "vision.max_image_dimension": serde_json::Value::Null,
+                }),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(fixture.binding.max_history_images(), None);
+        assert_eq!(
+            fixture.binding.max_image_dimension(),
+            MAX_IMAGE_DIMENSION_DEFAULT
+        );
+    }
+
+    /// 冻结 override 压过 live 编辑：访问器走的是同一条 resolve 路径。
+    #[test]
+    fn a_frozen_override_wins_over_live_edits_in_the_accessors() {
+        let fixture = fixture();
+        let binding = RuntimeSettingsBinding {
+            live: Arc::clone(&fixture.live),
+            sources: Arc::new(FrozenRuntimeSources::from_pairs(&[(
+                "vision.max_image_dimension",
+                json!(333),
+                crate::live_settings::sources::ValueSource::Override,
+            )])),
+        };
+        fixture
+            .live
+            .commit(
+                &json!({"vision.max_image_dimension": 1200}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(binding.max_image_dimension(), 333);
+    }
+
+    /// 坏文件不会让访问器 panic：刷新降级成健康默认，取值回落到默认常量。
+    #[test]
+    fn the_accessors_survive_an_unreadable_settings_file() {
+        let fixture = fixture();
+        std::fs::write(fixture.live.path(), "{ not json").unwrap();
+        assert_eq!(fixture.binding.max_history_images(), None);
+        assert_eq!(
+            fixture.binding.max_image_dimension(),
+            MAX_IMAGE_DIMENSION_DEFAULT
+        );
+    }
+
+    /// 两个视觉键都必须在**真实请求**上生效，而不是只出现在快照里。
+    ///
+    /// `vision.max_history_images` 决定请求里能带几张图；
+    /// `vision.max_image_dimension` 决定二级降级的缩放长边。两者都从 live
+    /// 设置读，所以这里提交补丁后跑一轮，直接看 provider 收到的请求。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_vision_keys_change_the_request_the_provider_receives() {
+        struct RecordingProvider {
+            requests: Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for RecordingProvider {
+            async fn call_stream(
+                &self,
+                req: ProviderRequest,
+            ) -> Result<futures::stream::BoxStream<'static, ProviderEvent>, ProviderError>
+            {
+                self.requests.lock().unwrap().push(req);
+                Ok(futures::stream::iter(vec![
+                    ProviderEvent::TextDelta("done".to_string()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ])
+                .boxed())
+            }
+        }
+
+        /// 记录收到的缩放长边，并真的把 payload 截小（否则不省字节就不降级）。
+        struct RecordingDownscaler {
+            seen: Arc<std::sync::Mutex<Vec<u32>>>,
+        }
+
+        impl yi_agent_core::image_projection::ImageDownscaler for RecordingDownscaler {
+            fn downscale(
+                &self,
+                data: &str,
+                media_type: &str,
+                max_edge: u32,
+            ) -> Option<(String, String)> {
+                self.seen.lock().unwrap().push(max_edge);
+                Some((data[..data.len() / 100].to_string(), media_type.to_string()))
+            }
+        }
+
+        fn image(path: &str) -> ContentBlock {
+            ContentBlock::Image {
+                source: ImageSource::Base64 {
+                    media_type: "image/jpeg".to_string(),
+                    data: "A".repeat(300_000),
+                },
+                detail: Default::default(),
+                path: Some(path.to_string()),
+            }
+        }
+
+        fn image_blocks(request: &ProviderRequest) -> usize {
+            request
+                .messages
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                .count()
+        }
+
+        let fixture = fixture();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(RecordingProvider {
+            requests: Arc::clone(&requests),
+        });
+        let seen_edges = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = AgentConfig {
+            request_body_soft_limit: 10,
+            request_body_hard_limit: 100_000,
+            request_keep_full_images: 0,
+            image_downscaler: Some(Arc::new(RecordingDownscaler {
+                seen: Arc::clone(&seen_edges),
+            })),
+            ..AgentConfig::default()
+        };
+
+        // 两张不同 path 的图：上限设 1 时只能留下一张。
+        let mut session = yi_agent_core::agent::Session::new();
+        session.push(yi_agent_core::Message {
+            role: yi_agent_core::Role::User,
+            content: vec![ContentBlock::Text("look".to_string()), image("a.png")],
+        });
+        session.push(yi_agent_core::Message {
+            role: yi_agent_core::Role::User,
+            content: vec![ContentBlock::Text("and".to_string()), image("b.png")],
+        });
+        let mut agent =
+            Agent::new(provider, Arc::new(ToolRegistry::new()), config).with_session(session);
+        agent.set_live_settings(fixture.binding.agent_source(fixture.context.clone()));
+
+        fixture
+            .live
+            .commit(
+                &json!({
+                    "vision.max_history_images": 1,
+                    "vision.max_image_dimension": 512,
+                }),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+
+        let stream = agent.run("hello".to_string()).await.expect("run starts");
+        timeout(Duration::from_secs(15), async move {
+            stream.collect::<Vec<_>>().await
+        })
+        .await
+        .expect("run must finish");
+
+        let recorded = requests.lock().unwrap().clone();
+        let request = recorded.first().expect("the provider must be called");
+        assert_eq!(
+            image_blocks(request),
+            1,
+            "`vision.max_history_images`=1 must trim the request to one image"
+        );
+        assert_eq!(
+            seen_edges.lock().unwrap().as_slice(),
+            &[512u32],
+            "`vision.max_image_dimension` must bound the downscale edge"
         );
     }
 }

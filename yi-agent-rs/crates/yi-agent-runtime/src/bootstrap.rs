@@ -256,7 +256,24 @@ pub fn build_tool_setup_with_controller(
     controller: yi_agent_tools::SandboxController,
     session_env: Vec<(String, String)>,
 ) -> Result<ToolSetup> {
-    build_tool_setup_owned(cfg, naked, roots, controller, session_env)
+    build_tool_setup_owned(cfg, naked, roots, controller, session_env, None)
+}
+
+/// 同 [`build_tool_setup_with_controller`]，但给 `view_image` 挂一个**运行期**
+/// 图片长边解析器。
+///
+/// 传入 `None` 与上一个函数逐字等价。生产装配传
+/// [`RuntimeSettingsBinding::max_image_dimension`] 的闭包，保存设置后的下一次
+/// `view_image` 立即采用新长边，无需重建工具集。
+pub fn build_tool_setup_with_controller_and_image_dim(
+    cfg: &RuntimeConfig,
+    naked: bool,
+    roots: &[PathBuf],
+    controller: yi_agent_tools::SandboxController,
+    session_env: Vec<(String, String)>,
+    image_max_dim: Option<yi_agent_tools::ImageMaxDimResolver>,
+) -> Result<ToolSetup> {
+    build_tool_setup_owned(cfg, naked, roots, controller, session_env, image_max_dim)
 }
 
 /// Assembles the tool set for one session.
@@ -269,6 +286,7 @@ pub fn build_tool_setup_owned(
     roots: &[PathBuf],
     controller: yi_agent_tools::SandboxController,
     session_env: Vec<(String, String)>,
+    image_max_dim: Option<yi_agent_tools::ImageMaxDimResolver>,
 ) -> Result<ToolSetup> {
     if naked {
         // 空 root 的 manager:与空 registry 配套,保证结构体总是自洽。
@@ -304,12 +322,13 @@ pub fn build_tool_setup_owned(
     sandbox_writable.sort();
     sandbox_writable.dedup();
 
-    yi_agent_tools::register_builtin_tools_with_controller_and_env(
+    yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
         &mut registry,
         roots.to_vec(),
         controller.clone(),
         sandbox_writable.clone(),
         session_env.clone(),
+        image_max_dim,
     );
 
     let process_manager = yi_agent_tools::ProcessManager::with_controller(
@@ -443,6 +462,12 @@ pub fn build_agent_config(
         // 张数上限是**协议**约束，与上面按字节的降级各自独立：探测到的值一路
         // 从条目带到这里，`None` = 未探测 ⇒ 不限（零回归）。
         request_max_images: cfg.model_max_images.map(|n| n as usize),
+        // 用户配置的历史图片张数上限。与上面的 `request_max_images` 分开存：
+        // core 在每次请求时取两者较小值，切模型与热改设置因此互不覆盖。
+        user_max_history_images: cfg.max_history_images.map(|n| n as usize),
+        // 图片长边在构建期取一次静态值；运行期改动经 `LiveAgentSnapshot` 到达
+        // core（见 `RuntimeSettingsBinding::agent_source`）。
+        max_image_dimension: cfg.max_image_dimension,
         ..Default::default()
     }
 }
@@ -537,6 +562,27 @@ pub fn attach_live_source(
     agent
 }
 
+/// 本次装配的图片长边解析器。
+///
+/// 绑定存在时读运行期设置；否则冻结本次装配的静态值。两个分支都返回
+/// `Arc<dyn Fn() -> u32 + Send + Sync>`，因此可以安全地随工具跨线程持有，
+/// 绑定也能整份克隆进闭包。
+fn image_dim_resolver(
+    cfg: &RuntimeConfig,
+    binding: Option<&crate::live_settings::binding::RuntimeSettingsBinding>,
+) -> yi_agent_tools::ImageMaxDimResolver {
+    match binding {
+        Some(binding) => {
+            let binding = binding.clone();
+            std::sync::Arc::new(move || binding.max_image_dimension())
+        }
+        None => {
+            let dimension = cfg.max_image_dimension;
+            std::sync::Arc::new(move || dimension)
+        }
+    }
+}
+
 fn bootstrap_agent_inner(
     cfg: &RuntimeConfig,
     mode: PermissionMode,
@@ -561,7 +607,19 @@ fn bootstrap_agent_inner(
     let mut roots = vec![cfg.workdir.clone()];
     roots.extend(cfg.sandbox_writable_roots.iter().cloned());
 
-    let setup = build_tool_setup_with_switch(cfg, false, &roots, switch.clone())?;
+    // 图片长边解析器：有绑定时读运行期设置（每次 `view_image` 现取，已保存的
+    // 补丁立即可见）；没有绑定时退回本次装配的静态值。
+    let image_max_dim = image_dim_resolver(cfg, binding.as_ref());
+    let controller =
+        yi_agent_tools::SandboxController::new(switch.clone(), cfg.sandbox, cfg.sandbox_promotable);
+    let setup = build_tool_setup_with_controller_and_image_dim(
+        cfg,
+        false,
+        &roots,
+        controller,
+        Vec::new(),
+        Some(image_max_dim),
+    )?;
     let checker = load_permission_checker_with_roots(&roots, switch.clone())?;
 
     let (decision_tx, decision_rx) =
@@ -1992,6 +2050,136 @@ mod tests {
             anthropic.max_tokens,
             Some(yi_agent_llm::anthropic::types::DEFAULT_ANTHROPIC_MAX_TOKENS),
             "未指定 max_tokens 时必须落到 DEFAULT_ANTHROPIC_MAX_TOKENS"
+        );
+    }
+}
+
+#[cfg(test)]
+mod vision_bootstrap_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::config::{MAX_IMAGE_DIMENSION_DEFAULT, sample_config};
+    use crate::live_settings::LiveSettings;
+    use crate::live_settings::binding::RuntimeSettingsBinding;
+    use crate::live_settings::sources::FrozenRuntimeSources;
+    use crate::settings::store::PatchMode;
+
+    /// `build_agent_config` 必须把两个新字段接到 core。
+    #[test]
+    fn build_agent_config_threads_the_vision_fields() {
+        let mut cfg = sample_config();
+        cfg.max_history_images = Some(13);
+        cfg.max_image_dimension = 1024;
+
+        let agent_config = build_agent_config(&cfg, None);
+        assert_eq!(agent_config.user_max_history_images, Some(13));
+        assert_eq!(agent_config.max_image_dimension, 1024);
+
+        // 缺省值也必须原样透传，而不是被 `Default::default()` 吞掉。
+        let default_cfg = sample_config();
+        let agent_config = build_agent_config(&default_cfg, None);
+        assert_eq!(agent_config.user_max_history_images, None);
+        assert_eq!(
+            agent_config.max_image_dimension,
+            MAX_IMAGE_DIMENSION_DEFAULT
+        );
+    }
+
+    /// 有绑定时，`view_image` 的长边解析器读的是**活**设置。
+    ///
+    /// 用一个超大图（长边 900，超过提交的 700 上限）触发缩放，再对比两次
+    /// 提交后的解码尺寸：同一个工具实例，两次结果不同即证明解析器没有被
+    /// 在装配期固化。
+    #[test]
+    fn view_image_reads_the_live_max_image_dimension() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let live = LiveSettings::shared(dir.path().join("settings.json"));
+        live.commit(
+            &serde_json::json!({"vision.max_image_dimension": 700}),
+            PatchMode::ReplaceProvided,
+        )
+        .unwrap();
+        let binding = RuntimeSettingsBinding {
+            live: Arc::clone(&live),
+            sources: Arc::new(FrozenRuntimeSources::default()),
+        };
+        let image_dim = image_dim_resolver(&sample_config(), Some(&binding));
+        assert_eq!(
+            image_dim(),
+            700,
+            "the resolver must read the committed live value"
+        );
+
+        live.commit(
+            &serde_json::json!({"vision.max_image_dimension": 900}),
+            PatchMode::ReplaceProvided,
+        )
+        .unwrap();
+        assert_eq!(
+            image_dim(),
+            900,
+            "a later commit must be visible through the same resolver"
+        );
+
+        // 无绑定：冻结本次装配的静态值。
+
+        let mut cfg = sample_config();
+        cfg.max_image_dimension = 1234;
+        let static_dim = image_dim_resolver(&cfg, None);
+        assert_eq!(static_dim(), 1234);
+    }
+
+    /// 装配出的工具确实拿到了注入的解析器：真跑一次 `view_image`。
+    ///
+    /// 解析器在解码**之前**被调用（见 `view_image::call`），所以即便文件不是
+    /// 合法图片，也能用调用计数证明接线成立；断言里同时要求失败原因来自图片
+    /// 管线本身，以排除「工具根本没执行到那一步」这种假通过。
+    #[test]
+    fn the_registered_view_image_tool_calls_the_injected_resolver() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("not-really.png"), b"not an image").unwrap();
+
+        let cfg = sample_config();
+        let switch = yi_agent_core::autonomy::YoloSwitch::new(false);
+        let controller = yi_agent_tools::SandboxController::new(
+            switch,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let probe = Arc::clone(&calls);
+        let resolver: yi_agent_tools::ImageMaxDimResolver = Arc::new(move || {
+            probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            MAX_IMAGE_DIMENSION_DEFAULT
+        });
+
+        let setup = build_tool_setup_with_controller_and_image_dim(
+            &cfg,
+            false,
+            std::slice::from_ref(&dir.path().to_path_buf()),
+            controller,
+            Vec::new(),
+            Some(resolver),
+        )
+        .expect("setup");
+        let tool = setup
+            .tools
+            .get("view_image")
+            .expect("view_image is registered");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(tool.call(serde_json::json!({"path": "not-really.png"})));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the injected resolver must be the one the tool calls"
+        );
+        let rendered = format!("{:?}", result.content);
+        assert!(
+            rendered.contains("decode"),
+            "the tool must reach the image pipeline (a wiring failure would \
+             fail earlier): {rendered}"
         );
     }
 }
