@@ -30,6 +30,10 @@ pub struct LiveAgentSnapshot {
     pub compact_tool_budget_tokens: usize,
     /// Effective system prompt for the next normal THINK request.
     pub system_prompt: Option<String>,
+    /// User-configured history image cap; `None` = no user cap (model cap still applies).
+    pub max_history_images: Option<u32>,
+    /// Effective max longest edge in pixels for vision images (256..=6000, default 2048).
+    pub max_image_dimension: u32,
 }
 
 /// The compaction-owned subset of a [`LiveAgentSnapshot`].

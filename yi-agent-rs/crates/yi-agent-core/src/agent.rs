@@ -198,7 +198,16 @@ pub struct AgentConfig {
     ///
     /// 与上面两个**字节**阈值不同，这是**协议**约束：上游按张数直接拒绝，
     /// 图片再小也不管用。取值一律来自实测探测，缺省不猜。
+    ///
+    /// 这里只存**模型探测**上限。用户通过 `vision.max_history_images` 配置的
+    /// 上限单独放在 `user_max_history_images`，两者取小见
+    /// [`AgentConfig::effective_request_max_images`]——分开存是让切模型与热改
+    /// 用户配置互不覆盖。
     pub request_max_images: Option<usize>,
+    /// 用户配置的历史图片张数上限（`vision.max_history_images`）；`None` = 不额外限制。
+    pub user_max_history_images: Option<usize>,
+    /// 视觉图片的最大长边像素（`vision.max_image_dimension`，256..=6000）。
+    pub max_image_dimension: u32,
     /// 第 2 级降级用的图片缩放器。`None` = 无法缩放，直接退到占位（第 3 级）。
     ///
     /// 实现放在能依赖图像编解码库的 crate（`yi-agent-tools`）：`core` 不引
@@ -213,6 +222,9 @@ pub struct AgentConfig {
     /// hard guarantee: the current tool loop's credentials must round-trip).
     pub preserve_thinking: bool,
 }
+
+/// 视觉图片默认最大长边（像素）；与 `vision.max_image_dimension` 的默认值一致。
+pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 2048;
 
 impl Default for AgentConfig {
     fn default() -> Self {
@@ -240,6 +252,8 @@ impl Default for AgentConfig {
             // 未探测 ⇒ 不限。缺省绝不能被换成某个「合理」张数：猜小了无端丢图，
             // 猜大了照样被上游拒绝。
             request_max_images: Some(3),
+            user_max_history_images: None,
+            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
             image_downscaler: None,
             preserve_thinking: true,
         }
@@ -252,6 +266,25 @@ impl AgentConfig {
     /// `system_prompt`.
     pub fn default_system_prompt() -> String {
         crate::system_prompt::DEFAULT_SYSTEM_PROMPT.to_string()
+    }
+
+    /// 本次请求生效的图片张数上限：`min(用户配置, 模型探测上限)`。
+    ///
+    /// 只在两个上限都缺失时才为 `None`（不裁剪）。装配、热快照合并、切模型与
+    /// 后台探测热应用都走这一个函数，避免多处口径漂移。
+    pub fn effective_request_max_images(&self) -> Option<usize> {
+        effective_max_images(self.user_max_history_images, self.request_max_images)
+    }
+}
+
+/// 合并用户配置上限与模型探测上限：取较小者；只有一个存在时用它自身；
+/// 两个都没有时为 `None`（不裁剪张数）。
+pub fn effective_max_images(user: Option<usize>, model: Option<usize>) -> Option<usize> {
+    match (user, model) {
+        (Some(user), Some(model)) => Some(user.min(model)),
+        (Some(user), None) => Some(user),
+        (None, Some(model)) => Some(model),
+        (None, None) => None,
     }
 }
 
@@ -1564,9 +1597,13 @@ async fn think_phase(
                     soft_limit: effective.request_body_soft_limit,
                     hard_limit: effective.request_body_hard_limit,
                     keep_full_images: effective.request_keep_full_images,
-                    // 单请求图片张数上限由配置链注入；缺省（`None`）= 不限，
-                    // 与本字段上线前的行为逐字一致。
-                    max_images: effective.request_max_images,
+                    // 单请求图片张数上限 = `min(用户配置, 模型探测上限)`；
+                    // 缺省（`None`）= 不限，与本字段上线前的行为逐字一致。
+                    max_images: effective.effective_request_max_images(),
+                    // 第 2 级降级的目标长边跟着用户配置收窄；用户设到 1024
+                    // 以下时不能反而放大，故取 `min`。
+                    downscale_max_edge: crate::image_projection::DOWNSCALE_MAX_EDGE
+                        .min(effective.max_image_dimension),
                 },
                 effective.image_downscaler.as_deref(),
             );
@@ -1586,8 +1623,8 @@ async fn think_phase(
                 // 此时补一句上限值；其余四级保持原文案逐字不变。
                 let cap_note = if projected.step == crate::image_projection::ProjectionStep::Trimmed
                 {
-                    match effective.request_max_images {
-                        Some(cap) => format!("（模型单请求最多 {cap} 张图片）"),
+                    match effective.effective_request_max_images() {
+                        Some(cap) => format!("（单请求最多 {cap} 张图片）"),
                         None => String::new(),
                     }
                 } else {
@@ -3052,6 +3089,10 @@ fn merge_static_and_live(
     effective.compact_threshold = live.compact_threshold;
     effective.compact_user_budget_tokens = live.compact_user_budget_tokens;
     effective.compact_tool_budget_tokens = live.compact_tool_budget_tokens;
+    // 用户图片上限与最大长边来自热快照；`request_max_images` 是**模型**上限，
+    // 只由模型探测/切换写入，热快照不得覆盖它。
+    effective.user_max_history_images = live.max_history_images.map(|n| n as usize);
+    effective.max_image_dimension = live.max_image_dimension;
     effective
 }
 
@@ -3106,6 +3147,8 @@ mod tests {
             compact_user_budget_tokens: 11_000,
             compact_tool_budget_tokens: 9_000,
             system_prompt: Some("live-prompt".into()),
+            max_history_images: Some(4),
+            max_image_dimension: 1024,
         };
 
         let merged = super::merge_static_and_live(&static_config, Some(&live));
@@ -3121,6 +3164,53 @@ mod tests {
         assert_eq!(merged.think_stall_retry_limit, 1);
         assert_eq!(merged.gen_params, static_config.gen_params);
         assert_eq!(merged.preserve_thinking, static_config.preserve_thinking);
+    }
+
+    /// `merge_static_and_live` 只改用户图片上限与最大长边；`request_max_images`
+    /// 是模型探测上限，热快照不得覆盖，且合并后的生效张数是两者取小。
+    #[test]
+    fn merge_static_and_live_updates_vision_fields_without_clobbering_model_cap() {
+        let static_config = super::AgentConfig {
+            request_max_images: Some(10),
+            user_max_history_images: Some(9),
+            max_image_dimension: 2048,
+            ..super::AgentConfig::default()
+        };
+        let live = LiveAgentSnapshot {
+            revision: "rev".into(),
+            max_turns: None,
+            compact_threshold: None,
+            compact_user_budget_tokens: 1,
+            compact_tool_budget_tokens: 1,
+            system_prompt: None,
+            max_history_images: Some(4),
+            max_image_dimension: 640,
+        };
+
+        let merged = super::merge_static_and_live(&static_config, Some(&live));
+
+        assert_eq!(merged.user_max_history_images, Some(4));
+        assert_eq!(merged.max_image_dimension, 640);
+        assert_eq!(
+            merged.request_max_images,
+            Some(10),
+            "the model probe cap must survive a live snapshot"
+        );
+        assert_eq!(
+            merged.effective_request_max_images(),
+            Some(4),
+            "effective cap is min(user, model)"
+        );
+    }
+
+    /// `min(user, model)` 的四种组合；两者都缺时为 `None`（不裁剪）。
+    #[test]
+    fn effective_max_images_takes_the_smaller_of_user_and_model() {
+        assert_eq!(super::effective_max_images(Some(10), Some(5)), Some(5));
+        assert_eq!(super::effective_max_images(Some(2), Some(5)), Some(2));
+        assert_eq!(super::effective_max_images(Some(4), None), Some(4));
+        assert_eq!(super::effective_max_images(None, Some(6)), Some(6));
+        assert_eq!(super::effective_max_images(None, None), None);
     }
 
     /// `None` must be a pure clone: the static agent's request stays identical.
@@ -3149,6 +3239,8 @@ mod tests {
             compact_user_budget_tokens: 1,
             compact_tool_budget_tokens: 1,
             system_prompt: None,
+            max_history_images: None,
+            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
         };
         let merged = super::merge_static_and_live(&static_config, Some(&live));
         assert_eq!(merged.system_prompt, None);
@@ -7804,6 +7896,8 @@ mod tests {
                     compact_user_budget_tokens: 40_000,
                     compact_tool_budget_tokens: 80_000,
                     system_prompt: Some("live-prompt".into()),
+                    max_history_images: None,
+                    max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
                 })
             }
         }
@@ -7941,6 +8035,8 @@ mod tests {
             request_body_hard_limit: 8 * 1024 * 1024,
             request_keep_full_images: 3,
             request_max_images: Some(3),
+            user_max_history_images: None,
+            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
             image_downscaler: None,
             preserve_thinking: true,
         };

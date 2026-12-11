@@ -210,6 +210,8 @@ pub fn snapshot(revision: &str, prompt: &str) -> LiveAgentSnapshot {
         compact_user_budget_tokens: 40_000,
         compact_tool_budget_tokens: 80_000,
         system_prompt: Some(prompt.to_string()),
+        max_history_images: None,
+        max_image_dimension: yi_agent_core::agent::DEFAULT_MAX_IMAGE_DIMENSION,
     }
 }
 
