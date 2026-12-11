@@ -256,7 +256,22 @@ pub fn build_tool_setup_with_controller(
     controller: yi_agent_tools::SandboxController,
     session_env: Vec<(String, String)>,
 ) -> Result<ToolSetup> {
-    build_tool_setup_owned(cfg, naked, roots, controller, session_env, None)
+    // `view_image detail: high` 的长边必须跟着本会话的 `max_image_dimension`
+    // 走（CLI / env / settings > 默认 2048）。这里没有运行期绑定，故冻结编译
+    // 进本次装配的值；需要热生效的调用方请改用
+    // [`build_tool_setup_with_controller_and_image_dim`] 并传入绑定解析器。
+    //
+    // 曾经这里传 `None`，导致 `yi-agent run --max-image-dimension 512` 仍是
+    // 2048：参数的解析与传递都正确，唯独最后一步没接上。
+    let image_max_dim = image_dim_resolver(cfg, None);
+    build_tool_setup_owned(
+        cfg,
+        naked,
+        roots,
+        controller,
+        session_env,
+        Some(image_max_dim),
+    )
 }
 
 /// 同 [`build_tool_setup_with_controller`]，但给 `view_image` 挂一个**运行期**
@@ -567,7 +582,7 @@ pub fn attach_live_source(
 /// 绑定存在时读运行期设置；否则冻结本次装配的静态值。两个分支都返回
 /// `Arc<dyn Fn() -> u32 + Send + Sync>`，因此可以安全地随工具跨线程持有，
 /// 绑定也能整份克隆进闭包。
-fn image_dim_resolver(
+pub fn image_dim_resolver(
     cfg: &RuntimeConfig,
     binding: Option<&crate::live_settings::binding::RuntimeSettingsBinding>,
 ) -> yi_agent_tools::ImageMaxDimResolver {
@@ -2180,6 +2195,47 @@ mod vision_bootstrap_tests {
             rendered.contains("decode"),
             "the tool must reach the image pipeline (a wiring failure would \
              fail earlier): {rendered}"
+        );
+    }
+
+    /// headless 装配路径（`build_tool_setup_in` / `build_tool_setup_with_switch`
+    /// / `build_tool_setup_with_controller`）也必须把 `cfg.max_image_dimension`
+    /// 冻结进 `view_image`。
+    ///
+    /// 回归用例：这三条路径曾经给 `view_image` 传 `None`，于是
+    /// `yi-agent run --max-image-dimension 512`（以及同源的 env / settings）
+    /// 在查看图片时仍按写死的 2048 处理——参数解析与传递都对，唯独最后一步
+    /// 没接上。
+    ///
+    /// 判据取工具返回的文本标签 `viewed <path> (<w>x<h>, ...)`：那是**缩放后**
+    /// 的真实尺寸，比断言「某个参数被传下去」更能抓到「传了但没用」。
+    #[test]
+    fn headless_tool_setup_freezes_the_configured_max_image_dimension() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let img = image::RgbImage::from_fn(1200, 600, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 253) as u8, ((x ^ y) % 255) as u8])
+        });
+        img.save_with_format(dir.path().join("wide.png"), image::ImageFormat::Png)
+            .unwrap();
+
+        let mut cfg = sample_config();
+        cfg.max_image_dimension = 512;
+
+        // `build_tool_setup_in` 正是 `yi-agent run` 的入口。
+        let setup = build_tool_setup_in(&cfg, false, &[dir.path().to_path_buf()])
+            .expect("headless setup must succeed");
+        let tool = setup
+            .tools
+            .get("view_image")
+            .expect("view_image is registered");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(tool.call(serde_json::json!({"path": "wide.png"})));
+        let rendered = format!("{:?}", result.content);
+        assert!(
+            rendered.contains("512x256"),
+            "a 1200x600 image must be scaled to the configured 512 edge, not \
+             the hardcoded 2048 (which would keep 1200x600): {rendered}"
         );
     }
 }

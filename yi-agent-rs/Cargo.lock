@@ -5340,6 +5340,7 @@ dependencies = [
  "clap",
  "dirs",
  "futures",
+ "image",
  "libc",
  "serde",
  "serde_json",

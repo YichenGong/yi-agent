@@ -105,6 +105,22 @@ pub(crate) fn apply_session(
         agent.session_handle().lock().unwrap().adopt_token_state(&s);
     }
 }
+/// 读**当前**的用户历史图片上限（`vision.max_history_images`）。
+///
+/// `agent.config().user_max_history_images` 是**启动时**的值：用户随后在设置里
+/// 清空或放宽，它不会跟着变。装配点（`SetModel` / `HotApplyImageLimit`）要刷新
+/// `/context` 卡片，必须读热快照，否则「放宽」永远到不了卡片——热态读路径只
+/// 收紧、不放大，正是靠这两个装配点负责放大方向。
+///
+/// 返回 `None` = 没有绑定或快照读取失败，调用方应保留原值（不能把「读不到」
+/// 当成「用户取消上限」，那会把一个真实生效的上限抹掉）。
+fn live_user_max_history_images(agent: &yi_agent_core::Agent) -> Option<Option<u32>> {
+    agent
+        .live_settings_source()
+        .and_then(|source| source.snapshot().ok())
+        .map(|snapshot| snapshot.max_history_images)
+}
+
 /// Carry the live-settings bindings from `source` onto a freshly rebuilt agent.
 ///
 /// Every rebuild below (`SetModel`, `SetReasoningEffort`, `ReloadMcp`,
@@ -308,6 +324,12 @@ pub(crate) async fn apply_session_command(
             // 原 config，避免切模型顺带重置别的设置）。
             let mut next_config = agent.config().clone();
             next_config.model = effective.model.clone();
+            // 用户上限只来自热快照：`agent.config()` 里的那份可能是启动值，
+            // 用户随后清空/放宽过。不刷新就会让 `/context` 卡在旧值上（热态
+            // 读路径刻意只收紧，放大方向由本装配点负责）。
+            if let Some(live) = live_user_max_history_images(&agent) {
+                next_config.user_max_history_images = live.map(|n| n as usize);
+            }
             // 自动压缩阈值跟模型窗口走：切模型后必须同步到 `AgentConfig`，否则 `/context`
             // 报新阈值、实际压缩却仍按旧模型阈值触发。
             next_config.compact_threshold = {
@@ -516,6 +538,10 @@ pub(crate) async fn apply_session_command(
             // 因此这里不 send、也不返回 Err——失败无从报告，也不该报告。
             let mut next_config = agent.config().clone();
             next_config.request_max_images = Some(max_images as usize);
+            // 同上：装配点负责把「用户放宽/清空上限」带进 `/context`。
+            if let Some(live) = live_user_max_history_images(&agent) {
+                next_config.user_max_history_images = live.map(|n| n as usize);
+            }
             // 探测值只是**模型上限**，不能写进用户抽屉：赋值之后立刻算一次合并值，
             // 后面写 inspector 用它。若把 `Some(max_images)` 直接当生效值，
             // 用户设的更小上限会被这张卡片谎报成更大的数。

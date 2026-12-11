@@ -570,3 +570,137 @@ async fn warm_context_tightens_from_the_live_cap_without_latching_it() {
     );
     h.shutdown().await;
 }
+
+/// 装配点（`thread/setModel`）必须把**实时**用户上限带进 `/context`。
+///
+/// 回归用例：会话启动时 `cfg.max_history_images = Some(4)`，随后用户在设置里
+/// 清空该键。热态读路径刻意只收紧、不放大，放大方向由装配点负责——曾经的
+/// `SetModel` / `HotApplyImageLimit` 从 `agent.config().clone()` 取用户上限，
+/// 那是**启动时**的值，于是清空之后卡片仍报 4，切模型也救不回来。
+///
+/// 这里用真实 `thread/setModel` 触发装配点，再读卡片：必须在**没有**用户上限、
+/// 也没有模型上限时整项省略，而不是回退到启动值 4。
+#[tokio::test(flavor = "multi_thread")]
+async fn set_model_refreshes_the_context_cap_from_live_settings_not_the_boot_value() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // 启动时的用户上限 4；模型上限 10（比用户上限宽，故组装值是 4）。
+    cfg.max_history_images = Some(4);
+    cfg.model_max_images = Some(10);
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+
+    // 夹具的 `build_test_agent` 用 `AgentConfig::default()`（模型上限 3），
+    // 与 `cfg` 无关；这里要的恰恰是「装配时的用户上限来自 cfg」，故自带工厂。
+    //
+    // 工厂还必须自己挂上 live source：生产的 `bootstrap_agent_with_binding` 会
+    // 挂（见 `bootstrap_agent_inner`），而测试夹具的裸工厂不会。缺了它，
+    // `SetModel` 读不到实时快照，本用例就退化成在测一条没有绑定的路径。
+    let source_binding = binding.clone();
+    let cfg_for_source = cfg.clone();
+    let build = move |session: Option<yi_agent_core::Session>,
+                      _cwd: &std::path::Path,
+                      _mode: crate::thread_store::ThreadMode| {
+        let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+        let config = yi_agent_core::AgentConfig {
+            model: crate::test_support::TEST_MODEL.to_string(),
+            user_max_history_images: Some(4),
+            request_max_images: Some(10),
+            ..yi_agent_core::AgentConfig::default()
+        };
+        let mut agent = yi_agent_core::Agent::new(
+            provider.clone(),
+            Arc::new(yi_agent_core::ToolRegistry::new()),
+            config.clone(),
+        );
+        if let Some(source) = yi_agent_runtime::bootstrap::live_source_for(
+            &cfg_for_source,
+            None,
+            Some(&source_binding),
+        ) {
+            agent.set_live_settings(source);
+        }
+        apply_session(&mut agent, session);
+        Ok(BuiltAgent {
+            agent,
+            provider,
+            config,
+            decision_tx: None,
+            decision_rx: None,
+            catalog: None,
+            yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+            process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+            mcp: None,
+        })
+    };
+    let mut h = Harness::with_live_settings_and_build(cfg, build, binding.clone()).await;
+    initialize(&mut h).await;
+    let tid = start_thread(&mut h).await;
+
+    // 前置：装配时的卡片确实报了启动值 4（min(4, 10)）。
+    let resp = rpc(
+        &mut h,
+        96,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(4),
+        "precondition: the assembled cap must be the boot-time 4: {}",
+        resp["result"]
+    );
+
+    // 用户在设置里「恢复默认」。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_history_images": serde_json::Value::Null }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("null clears the key");
+    assert_eq!(
+        binding.max_history_images(),
+        None,
+        "precondition: the live cap must really be cleared"
+    );
+
+    // 装配点：切模型（这里清覆盖，回到清单默认）。它按实时设置重建 agent。
+    let resp = rpc(
+        &mut h,
+        97,
+        "thread/setModel",
+        json!({ "threadId": tid, "name": serde_json::Value::Null }),
+    )
+    .await;
+    assert!(
+        resp.get("error").is_none(),
+        "the model switch must succeed: {resp}"
+    );
+
+    // 装配点之后：用户上限已清空 ⇒ 只剩模型上限 10（装配值）。若装配点误用
+    // 启动值，会报 min(4, 10) = 4。
+    let resp = rpc(
+        &mut h,
+        98,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(10),
+        "a cleared live cap must not survive a model switch as the boot-time 4: {}",
+        resp["result"]
+    );
+    h.shutdown().await;
+}

@@ -39,6 +39,8 @@ async-trait = "0.1"
 # `start_paused` / `advance` for the 30-minute idle-deadline test.
 tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
+# 造真 PNG 断言「装配冻结了 max_image_dimension」；与 app-server/tools 同版本同特性。
+image = { version = "0.25", default-features = false, features = ["png"] }
 # 仅测试用:借助 ValueEnum 枚举 SandboxMode 的全部变体,给手写解析加编译器守卫。
 # 生产依赖里绝不能出现 clap。
 clap = { workspace = true }
