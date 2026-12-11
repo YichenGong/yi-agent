@@ -39,7 +39,12 @@ pub(crate) fn build_context_metadata(
         context_window_is_default: cfg.model_context_length.filter(|&v| v > 0).is_none(),
         compact_threshold: agent_cfg.compact_threshold.filter(|&v| v > 0),
         compact_ratio: Some(cfg.compact_ratio),
-        request_max_images: agent_cfg.request_max_images.map(|v| v as u32),
+        // 报**合并后**的生效上限（`min(用户配置, 模型上限)`），与 core 在
+        // 安全执行点实际裁图的口径一致：只报模型值，用户设了更小的上限时会
+        // 显示一个根本不会发生的张数。
+        request_max_images: agent_cfg
+            .effective_request_max_images()
+            .and_then(|v| u32::try_from(v).ok()),
         preserve_thinking: agent_cfg.preserve_thinking,
         system_prompt_tokens: agent_cfg
             .system_prompt
@@ -52,9 +57,16 @@ pub(crate) fn build_context_metadata(
 }
 
 /// 切模型后重算「窗口 / 阈值 / 比例 / 图片上限」这组跟随模型的元数据。
+///
+/// 图片上限取 `agent_cfg` 的**合并值**，不取 `cfg.model_max_images`：后者只是
+/// 模型探测值，用户通过 `vision.max_history_images` 设的上限更小时，卡片必须报
+/// 那个更小的值。`agent_cfg` 是重建后 agent 的配置，`request_max_images` 已被
+/// 换成新条目的模型上限、`user_max_history_images` 仍是用户原值——合并就在
+/// [`yi_agent_core::AgentConfig::effective_request_max_images`] 里发生。
 fn sync_model_metadata(
     inspector: &ContextInspector,
     cfg: &yi_agent_runtime::config::RuntimeConfig,
+    agent_cfg: &yi_agent_core::AgentConfig,
 ) {
     let window = cfg
         .model_context_length
@@ -70,7 +82,9 @@ fn sync_model_metadata(
             (cfg.compact_ratio > 0 && threshold > 0).then_some(threshold)
         };
         m.compact_ratio = Some(cfg.compact_ratio);
-        m.request_max_images = cfg.model_max_images;
+        m.request_max_images = agent_cfg
+            .effective_request_max_images()
+            .and_then(|v| u32::try_from(v).ok());
     });
 }
 
@@ -327,7 +341,11 @@ pub(crate) async fn apply_session_command(
             // 必须同步，否则 `/context` 仍按旧模型的分母报余量。`effective` 是本次
             // 切到的条目，与 `next_config`/`rebuilt` 一致。
             if let Some(inspector) = inspector {
-                sync_model_metadata(inspector, &effective);
+                // 用**重建后**的配置算合并值：`request_max_images` 已是新条目的
+                // 模型上限，`user_max_history_images` 随 `agent.config().clone()`
+                // 原样带过来，故这一处同时满足「切换模型不覆盖用户上限」与
+                // 「卡片报 min(user, model)」。
+                sync_model_metadata(inspector, &effective, rebuilt.config());
             }
             // Design §5.3 step 4:重建成功后广播本会话的生效模型,让所有订阅该
             // thread 的客户端(桌面 + 手机)立刻刷新,无需轮询。
@@ -498,6 +516,10 @@ pub(crate) async fn apply_session_command(
             // 因此这里不 send、也不返回 Err——失败无从报告，也不该报告。
             let mut next_config = agent.config().clone();
             next_config.request_max_images = Some(max_images as usize);
+            // 探测值只是**模型上限**，不能写进用户抽屉：赋值之后立刻算一次合并值，
+            // 后面写 inspector 用它。若把 `Some(max_images)` 直接当生效值，
+            // 用户设的更小上限会被这张卡片谎报成更大的数。
+            let effective_max_images = next_config.effective_request_max_images();
             let session_handle = agent.session_handle();
             let tools = agent.tools();
             let permission = agent.permission_checker();
@@ -511,7 +533,8 @@ pub(crate) async fn apply_session_command(
             tracing::info!(max_images, "session image limit applied from probe");
             // `/context`：图片上限是策略摘要的一项，热生效后立即同步。
             if let Some(inspector) = inspector {
-                inspector.update_metadata(|m| m.request_max_images = Some(max_images));
+                let reported = effective_max_images.and_then(|v| u32::try_from(v).ok());
+                inspector.update_metadata(|m| m.request_max_images = reported);
             }
             agent = rebuilt;
         }

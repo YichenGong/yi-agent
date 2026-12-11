@@ -34,8 +34,8 @@ use crate::server::driver::lead::{
 use crate::server::turn::failure::rollback_turn;
 use crate::server::{
     ChildrenWatch, ProcessWatch, ProjectRuntimes, ThreadRoots, TraceWatch, TurnEvent, ViewFrames,
-    linked_extra_roots, prepare_turn_core, start_thread_core, turn_prepare_rpc_error,
-    write_notification,
+    linked_extra_roots, prepare_turn_core, resolve_max_image_dimension, start_thread_core,
+    turn_prepare_rpc_error, write_notification,
 };
 use crate::session::ThreadSession;
 use crate::theme_tool::ThemeHandle;
@@ -302,12 +302,15 @@ impl LeadActionCtx<'_> {
             "threadId": thread_id,
             "input": [{ "type": "text", "text": text }],
         });
-        let prepared =
-            prepare_turn_core(self.threads, self.pending_activation, self.uploads, &params)
-                .await
-                .map_err(|error| {
-                    format!("准备首轮失败：{}", turn_prepare_rpc_error(error).message)
-                })?;
+        let prepared = prepare_turn_core(
+            self.threads,
+            self.pending_activation,
+            self.uploads,
+            &params,
+            resolve_max_image_dimension(self.live_settings, self.cfg),
+        )
+        .await
+        .map_err(|error| format!("准备首轮失败：{}", turn_prepare_rpc_error(error).message))?;
         // 同步向订阅端宣告本轮开始 + 运行中状态 + 首条用户气泡:
         // 与 `ServeLauncher::launch_inner`、`start_turn_core` 同一顺序。少了这三步,
         // 客户端正在看这个刚建好的会话时会先看到助手输出流, 首条 `[来自项目组长]`

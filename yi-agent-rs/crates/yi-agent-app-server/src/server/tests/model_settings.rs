@@ -3337,3 +3337,174 @@ async fn ui_settings_write_broadcasts_language_updated() {
     assert_eq!(ev["params"]["language"], "en", "{ev}");
     h.shutdown().await;
 }
+
+// ---- `min(用户上限, 模型上限)`：切模型与热应用都必须守住用户上限 ----------
+
+/// `SetModel` 只换**模型**上限，用户配置的上限必须原样保留，inspector 报取小值。
+///
+/// 破坏方式：把用户上限也写进 `request_max_images`。那样切到一个更宽松的模型
+/// 会顺手抹掉用户「最多 2 张」的偏好；切到更严的模型又会把用户值覆盖成模型值，
+/// 于是「用户设置」在第一次切模型后就永久丢失。
+#[tokio::test]
+async fn set_model_keeps_the_user_image_cap_and_reports_the_minimum() {
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
+
+    // 起点：用户上限 2，模型上限 3。
+    let config = yi_agent_core::AgentConfig {
+        request_max_images: Some(3),
+        user_max_history_images: Some(2),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let (agent, inspector, _checker) = inspector_fixture(&provider, tools, config.clone());
+
+    // 切到一个更宽松的条目：模型上限 9，仍然只该裁到用户设定的 2。
+    let mut effective = crate::test_support::test_config();
+    effective.model = "switched-model".into();
+    effective.model_max_images = Some(9);
+
+    let (reply, answer) = oneshot::channel();
+    let (agent, _result) = apply_session_command(
+        agent,
+        SessionCommand::SetModel {
+            effective: Box::new(effective),
+            model_ref: Some("B".into()),
+            reply,
+        },
+        &provider,
+        &config,
+        &store,
+        "thread-vision-set-model",
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        None,
+        &std::env::temp_dir(),
+        &mut Default::default(),
+        Some(&inspector),
+    )
+    .await;
+    answer.await.unwrap().unwrap();
+
+    assert_eq!(
+        agent.config().request_max_images,
+        Some(9),
+        "the model cap must follow the switched entry"
+    );
+    assert_eq!(
+        agent.config().user_max_history_images,
+        Some(2),
+        "switching models must never overwrite the user cap"
+    );
+    assert_eq!(
+        inspector.snapshot().request_max_images,
+        Some(2),
+        "the card must report min(user 2, model 9)"
+    );
+}
+
+/// `HotApplyImageLimit` 只改模型上限，用户上限不变，卡片报取小值。
+///
+/// 探测出的上限若是 9 而用户设了 2，真正生效的仍是 2：卡片报 9 会让用户以为
+/// 「我设的 2 没生效」，进而反复重试。
+#[tokio::test]
+async fn hot_apply_image_limit_keeps_the_user_cap_and_reports_the_minimum() {
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
+
+    let config = yi_agent_core::AgentConfig {
+        request_max_images: None,
+        user_max_history_images: Some(2),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let (agent, inspector, _checker) = inspector_fixture(&provider, tools, config.clone());
+
+    let (agent, result) = apply_session_command(
+        agent,
+        SessionCommand::HotApplyImageLimit { max_images: 9 },
+        &provider,
+        &config,
+        &store,
+        "thread-vision-hot-apply",
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        None,
+        &std::env::temp_dir(),
+        &mut Default::default(),
+        Some(&inspector),
+    )
+    .await;
+    assert!(result.is_ok(), "the hot apply must succeed: {result:?}");
+
+    assert_eq!(
+        agent.config().request_max_images,
+        Some(9),
+        "the probe result is the model cap"
+    );
+    assert_eq!(
+        agent.config().user_max_history_images,
+        Some(2),
+        "the probe must not overwrite the user cap"
+    );
+    assert_eq!(
+        inspector.snapshot().request_max_images,
+        Some(2),
+        "the card must report min(user 2, model 9)"
+    );
+}
+
+/// 用户上限更宽松时，模型上限才是真正的约束：卡片报模型值。
+#[tokio::test]
+async fn hot_apply_image_limit_reports_the_model_cap_when_it_is_smaller() {
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
+
+    let config = yi_agent_core::AgentConfig {
+        request_max_images: None,
+        user_max_history_images: Some(50),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let (agent, inspector, _checker) = inspector_fixture(&provider, tools, config.clone());
+
+    let (_agent, result) = apply_session_command(
+        agent,
+        SessionCommand::HotApplyImageLimit { max_images: 4 },
+        &provider,
+        &config,
+        &store,
+        "thread-vision-hot-apply-min",
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        None,
+        &std::env::temp_dir(),
+        &mut Default::default(),
+        Some(&inspector),
+    )
+    .await;
+    assert!(result.is_ok(), "the hot apply must succeed: {result:?}");
+    assert_eq!(
+        inspector.snapshot().request_max_images,
+        Some(4),
+        "the model limit is the binding one here"
+    );
+}

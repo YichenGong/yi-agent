@@ -108,6 +108,7 @@ async fn sleep_hardening_rpc_start_with_closed_receiver_settles_once() {
             "input": [{ "type": "text", "text": "hello" }],
         }),
         RequestId::Num(7),
+        yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,
     )
     .await;
 
@@ -307,6 +308,7 @@ async fn run_injected(
             "input": [{ "type": "text", "text": "hello" }],
         }),
         RequestId::Num(7),
+        yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,
         Some(stage),
     )
     .await;
@@ -394,6 +396,7 @@ async fn sleep_hardening_successful_start_hands_off_without_failure() {
             "input": [{ "type": "text", "text": "hello" }],
         }),
         RequestId::Num(7),
+        yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,
     )
     .await
     .expect("a live driver accepts the prompt");
