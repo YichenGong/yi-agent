@@ -87,6 +87,7 @@ pub struct Settings {
     pub startup: StartupSettings,
     pub tui: TuiSettings,
     pub power: PowerSettings,
+    pub vision: VisionSettings,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +171,23 @@ pub struct PowerSettings {
     /// 最近一次远端交互在多长时间内仍算「有活」（分钟）。范围 1–60。
     #[serde(default, deserialize_with = "de_optional_u64")]
     pub remote_touch_minutes: Option<u64>,
+}
+
+/// 视觉图片设置。
+///
+/// 两个字段都是 `Option<u32>`：`None` = 未设置，用默认值。「恢复默认」即删键，
+/// 将来默认值改了用户跟着变。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisionSettings {
+    /// 单次请求保留的最近历史图片张数（1–1000）；`None` = 不额外限制，
+    /// 仍受模型探测上限约束，二者冲突时取较小值。
+    #[serde(default, deserialize_with = "de_optional_u32")]
+    pub max_history_images: Option<u32>,
+    /// 发送图片与 `view_image`（`detail: high`）时的长边像素上限
+    /// （256–6000）；`None` = 默认 `2048`。
+    #[serde(default, deserialize_with = "de_optional_u32")]
+    pub max_image_dimension: Option<u32>,
 }
 
 /// 表单控件类型。`Number` 与 `Text` 在 JSON 里都是标量，区别只在渲染与校验。
@@ -425,6 +443,29 @@ pub static FIELDS: &[FieldSpec] = &[
         options: &["unfocused", "always"],
         min: None,
         max: None,
+    },
+    FieldSpec {
+        key: "vision.max_history_images",
+        group: "vision",
+        label: "历史图片张数上限",
+        field_type: FieldType::Number,
+        default_display: "",
+        description: "单次请求保留的最近历史图片张数；留空表示不额外限制（仍受模型上限约束）。范围 1–1000",
+        options: &[],
+        min: Some(crate::config::MAX_HISTORY_IMAGES_MIN as u64),
+        max: Some(crate::config::MAX_HISTORY_IMAGES_MAX as u64),
+    },
+    FieldSpec {
+        key: "vision.max_image_dimension",
+        group: "vision",
+        label: "图片最大长边（像素）",
+        field_type: FieldType::Number,
+        // 常量在 `config.rs`；由 `default_display_matches_the_runtime_constants` 钉住。
+        default_display: "2048",
+        description: "发送图片与查看图片时的长边像素上限；留空表示默认 2048。范围 256–6000",
+        options: &[],
+        min: Some(crate::config::MAX_IMAGE_DIMENSION_MIN as u64),
+        max: Some(crate::config::MAX_IMAGE_DIMENSION_MAX as u64),
     },
 ];
 
@@ -698,6 +739,11 @@ impl Settings {
         clamp!(
             "power.remote_touch_minutes",
             self.power.remote_touch_minutes
+        );
+        clamp!("vision.max_history_images", self.vision.max_history_images);
+        clamp!(
+            "vision.max_image_dimension",
+            self.vision.max_image_dimension
         );
 
         // 枚举白名单：只认 `parse_sandbox_mode` 那份映射，不另写一遍。
@@ -1189,6 +1235,13 @@ malformed line
             (
                 "power.remote_touch_minutes",
                 POWER_REMOTE_TOUCH_MINUTES_DEFAULT.to_string(),
+            ),
+            // 「未设置」的默认文案是空串：张数上限的默认语义是「不额外限制」，
+            // 不是一个数字。长边永远具体，所以展示常量的字符串形式。
+            ("vision.max_history_images", String::new()),
+            (
+                "vision.max_image_dimension",
+                crate::config::MAX_IMAGE_DIMENSION_DEFAULT.to_string(),
             ),
         ];
         for (key, expected) in cases {
@@ -2002,6 +2055,174 @@ malformed line
                     if keys == &vec!["power.remote_touch_minutes".to_string()]
             ),
             "touching the inverted pair must be rejected, got {error:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod vision_settings_tests {
+    use super::*;
+
+    fn temp_path() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.json");
+        (dir, path)
+    }
+
+    /// 读 / 写都必须能往返两个字段，且写出来的形状是嵌套分组。
+    #[test]
+    fn vision_fields_round_trip_through_write_and_load() {
+        let (_dir, path) = temp_path();
+        write_to(
+            &path,
+            &serde_json::json!({
+                "vision.max_history_images": 12,
+                "vision.max_image_dimension": 1024,
+            }),
+        )
+        .unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["vision"],
+            serde_json::json!({"max_history_images": 12, "max_image_dimension": 1024}),
+            "writes must nest under the `vision` group"
+        );
+
+        let settings = load_from(&path);
+        assert_eq!(settings.vision.max_history_images, Some(12));
+        assert_eq!(settings.vision.max_image_dimension, Some(1024));
+    }
+
+    /// 越界值在写入侧整批拒绝，且文件不发生任何变化。
+    #[test]
+    fn vision_fields_reject_out_of_range_values() {
+        let cases = [
+            ("vision.max_history_images", 0u64),
+            ("vision.max_history_images", 1001),
+            ("vision.max_image_dimension", 255),
+            ("vision.max_image_dimension", 6001),
+        ];
+        for (key, value) in cases {
+            let (_dir, path) = temp_path();
+            let error = write_to(&path, &serde_json::json!({ key: value })).unwrap_err();
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(key),
+                "{key}={value} must be rejected with the key in the message, got {rendered}"
+            );
+            assert!(
+                !path.exists(),
+                "{key}={value}: a rejected write must not create the file"
+            );
+        }
+    }
+
+    /// 边界值可写：1 / 1000 / 256 / 6000。
+    #[test]
+    fn vision_fields_accept_their_boundaries() {
+        let (_dir, path) = temp_path();
+        write_to(
+            &path,
+            &serde_json::json!({
+                "vision.max_history_images": 1000,
+                "vision.max_image_dimension": 256,
+            }),
+        )
+        .unwrap();
+        let settings = load_from(&path);
+        assert_eq!(settings.vision.max_history_images, Some(1000));
+        assert_eq!(settings.vision.max_image_dimension, Some(256));
+
+        write_to(
+            &path,
+            &serde_json::json!({
+                "vision.max_history_images": 1,
+                "vision.max_image_dimension": 6000,
+            }),
+        )
+        .unwrap();
+        let settings = load_from(&path);
+        assert_eq!(settings.vision.max_history_images, Some(1));
+        assert_eq!(settings.vision.max_image_dimension, Some(6000));
+    }
+
+    /// 写 `null` 即删键，读回来是「未设置」——恢复默认靠删键而不是写默认值。
+    #[test]
+    fn clearing_vision_fields_restores_the_unset_default() {
+        let (_dir, path) = temp_path();
+        write_to(
+            &path,
+            &serde_json::json!({
+                "vision.max_history_images": 5,
+                "vision.max_image_dimension": 512,
+            }),
+        )
+        .unwrap();
+        write_to(
+            &path,
+            &serde_json::json!({
+                "vision.max_history_images": serde_json::Value::Null,
+                "vision.max_image_dimension": serde_json::Value::Null,
+            }),
+        )
+        .unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            raw.get("vision").is_none(),
+            "an emptied group must be removed entirely, got {raw}"
+        );
+        assert_eq!(load_from(&path), Settings::default());
+    }
+
+    /// 一个越界字段只清掉它自己，另一个合法字段照常生效。
+    #[test]
+    fn an_out_of_range_vision_value_does_not_discard_the_whole_file() {
+        let (_dir, path) = temp_path();
+        std::fs::write(
+            &path,
+            r#"{"vision":{"max_history_images":0,"max_image_dimension":1024}}"#,
+        )
+        .unwrap();
+        let settings = load_from(&path);
+        assert_eq!(
+            settings.vision.max_history_images, None,
+            "an out-of-range history cap falls back to `None`"
+        );
+        assert_eq!(
+            settings.vision.max_image_dimension,
+            Some(1024),
+            "the sibling valid field must survive"
+        );
+    }
+
+    /// `normalized()` 对越界值清零（宽容加载降级到默认，而不是报错）。
+    #[test]
+    fn normalized_clears_out_of_range_vision_values() {
+        let mut settings = Settings::default();
+        settings.vision.max_history_images = Some(5000);
+        settings.vision.max_image_dimension = Some(10);
+        let normalized = settings.normalized();
+        assert_eq!(normalized.vision.max_history_images, None);
+        assert_eq!(normalized.vision.max_image_dimension, None);
+
+        let mut settings = Settings::default();
+        settings.vision.max_history_images = Some(500);
+        settings.vision.max_image_dimension = Some(2048);
+        assert_eq!(settings.clone().normalized(), settings);
+    }
+
+    /// 非对象的分组整组拒绝，并点名分组——不是静默回默认。
+    #[test]
+    fn a_non_object_vision_group_is_rejected_by_document_validation() {
+        let error = crate::settings::document::validate_document(serde_json::json!({"vision": 5}))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("vision"),
+            "the error must name the broken group, got {error}"
         );
     }
 }

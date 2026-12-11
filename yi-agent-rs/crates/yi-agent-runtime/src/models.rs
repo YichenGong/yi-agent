@@ -2392,6 +2392,8 @@ mod resolve_tests {
             compact_ratio: 80,
             model_context_length: None,
             model_max_images: None,
+            max_history_images: None,
+            max_image_dimension: crate::config::MAX_IMAGE_DIMENSION_DEFAULT,
             compact_user_budget_tokens: 100,
             compact_tool_budget_tokens: 100,
             yolo: false,

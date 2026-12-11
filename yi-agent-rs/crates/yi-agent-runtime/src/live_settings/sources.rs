@@ -136,6 +136,16 @@ impl FrozenRuntimeSources {
                 Value::String(mode.as_str().to_string()),
             );
         }
+        if let Some(value) = overrides.max_history_images {
+            insert_override(&mut values, "vision.max_history_images", Value::from(value));
+        }
+        if let Some(value) = overrides.max_image_dimension {
+            insert_override(
+                &mut values,
+                "vision.max_image_dimension",
+                Value::from(value),
+            );
+        }
 
         // ---- 真实环境变量层（同一键已有 override 时不再读）----
         if !values.contains_key("agent.max_turns")
@@ -215,6 +225,31 @@ impl FrozenRuntimeSources {
                 &mut values,
                 "startup.sandbox",
                 Value::String(mode.as_str().to_string()),
+            );
+        }
+        // vision 的两个数字：环境变量没有错误通道，越界值按「无效回落」处理
+        // （warn 后忽略），与其它非法数字 env 的既有行为一致。范围拒绝是 CLI
+        // 与 settings 写入侧各自的职责。
+        if !values.contains_key("vision.max_history_images")
+            && let Some(value) = env_parse_in_range(
+                "YI_AGENT_MAX_HISTORY_IMAGES",
+                config::MAX_HISTORY_IMAGES_MIN,
+                config::MAX_HISTORY_IMAGES_MAX,
+            )
+        {
+            insert_environment(&mut values, "vision.max_history_images", Value::from(value));
+        }
+        if !values.contains_key("vision.max_image_dimension")
+            && let Some(value) = env_parse_in_range(
+                "YI_AGENT_MAX_IMAGE_DIMENSION",
+                config::MAX_IMAGE_DIMENSION_MIN,
+                config::MAX_IMAGE_DIMENSION_MAX,
+            )
+        {
+            insert_environment(
+                &mut values,
+                "vision.max_image_dimension",
+                Value::from(value),
             );
         }
 
@@ -360,6 +395,26 @@ fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
         .and_then(|value| value.parse().ok())
 }
 
+/// 读一个带合法区间的 `u32` 环境变量。
+///
+/// 环境变量没有错误通道：解析失败与越界都按「没有提供」处理（越界额外
+/// `warn`，让用户知道它被忽略了），由 settings / 默认值接手。设置文件与 CLI
+/// 各有自己的拒绝路径，无需在此重复。
+fn env_parse_in_range(name: &str, min: u32, max: u32) -> Option<u32> {
+    let value = env_parse::<u32>(name)?;
+    if (min..=max).contains(&value) {
+        Some(value)
+    } else {
+        tracing::warn!(
+            variable = name,
+            min,
+            max,
+            "ignoring out-of-range value for {name}; expected {min}..={max}"
+        );
+        None
+    }
+}
+
 /// 取值能否装进该字段的 Rust 宽度。宽度由旧实现的反序列化类型决定。
 fn number_fits_key(key: &str, value: u64) -> bool {
     match key {
@@ -372,6 +427,7 @@ fn number_fits_key(key: &str, value: u64) -> bool {
         | "compact.tool_budget_tokens" => usize::try_from(value).is_ok(),
         // u64 -> u64 always fits;列出这两个键是为了让宽度来源完整可读。
         "power.idle_grace_minutes" | "power.remote_touch_minutes" => true,
+        "vision.max_history_images" | "vision.max_image_dimension" => u32::try_from(value).is_ok(),
         _ => false,
     }
 }
@@ -420,6 +476,8 @@ fn settings_value(settings: &Settings, key: &str) -> Option<Value> {
         "power.prevent_idle_sleep" => settings.power.prevent_idle_sleep.clone().map(Value::String),
         "power.idle_grace_minutes" => settings.power.idle_grace_minutes.map(Value::from),
         "power.remote_touch_minutes" => settings.power.remote_touch_minutes.map(Value::from),
+        "vision.max_history_images" => settings.vision.max_history_images.map(Value::from),
+        "vision.max_image_dimension" => settings.vision.max_image_dimension.map(Value::from),
         _ => None,
     }
 }
@@ -450,6 +508,10 @@ fn default_value(key: &str) -> Value {
         "power.remote_touch_minutes" => {
             Value::from(crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT)
         }
+        // 张数上限缺省是「不额外限制」，在 JSON 里如实表达为 null；长边永远
+        // 具体，缺省取 `config.rs` 的常量（不另写一份 2048）。
+        "vision.max_history_images" => Value::Null,
+        "vision.max_image_dimension" => Value::from(config::MAX_IMAGE_DIMENSION_DEFAULT),
         _ => Value::Null,
     }
 }
@@ -544,6 +606,16 @@ mod tests {
                 "power.remote_touch_minutes",
                 Value::from(crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT),
                 Some(Value::from(10u64)),
+            ),
+            (
+                "vision.max_history_images",
+                Value::Null,
+                Some(Value::from(12u32)),
+            ),
+            (
+                "vision.max_image_dimension",
+                Value::from(config::MAX_IMAGE_DIMENSION_DEFAULT),
+                Some(Value::from(1024u32)),
             ),
         ];
         assert_eq!(
@@ -747,6 +819,8 @@ mod tests {
             "YI_AGENT_SYSTEM_PROMPT",
             "YI_AGENT_SANDBOX",
             "YI_AGENT_COMPACT_RATIO",
+            "YI_AGENT_MAX_HISTORY_IMAGES",
+            "YI_AGENT_MAX_IMAGE_DIMENSION",
         ]);
 
         // 非法数字忽略回落；合法数字生效。
@@ -867,6 +941,12 @@ mod tests {
             }
             "power.idle_grace_minutes" => settings.power.idle_grace_minutes = value.as_u64(),
             "power.remote_touch_minutes" => settings.power.remote_touch_minutes = value.as_u64(),
+            "vision.max_history_images" => {
+                settings.vision.max_history_images = value.as_u64().map(|v| v as u32)
+            }
+            "vision.max_image_dimension" => {
+                settings.vision.max_image_dimension = value.as_u64().map(|v| v as u32)
+            }
             other => panic!("unhandled key {other}"),
         }
         settings
@@ -886,12 +966,12 @@ mod tests {
         }
     }
 
-    struct EnvVarGuard {
+    pub(super) struct EnvVarGuard {
         original: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
 
     impl EnvVarGuard {
-        fn new(names: impl IntoIterator<Item = &'static str>) -> Self {
+        pub(super) fn new(names: impl IntoIterator<Item = &'static str>) -> Self {
             Self {
                 original: names
                     .into_iter()
@@ -900,11 +980,11 @@ mod tests {
             }
         }
 
-        fn set(&self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+        pub(super) fn set(&self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
             unsafe { std::env::set_var(name, value) };
         }
 
-        fn remove(&self, name: &'static str) {
+        pub(super) fn remove(&self, name: &'static str) {
             unsafe { std::env::remove_var(name) };
         }
     }
@@ -920,5 +1000,141 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod vision_source_tests {
+    use super::tests::EnvVarGuard;
+    use super::*;
+    use crate::config::{ConfigOverrides, MAX_IMAGE_DIMENSION_DEFAULT};
+
+    /// 空表解析：张数上限是 `null`（不清空 settings 的语义），长边是常量。
+    #[test]
+    fn vision_keys_resolve_to_null_and_constant_defaults() {
+        let resolved = FrozenRuntimeSources::default().resolve(&Settings::default());
+        assert_eq!(resolved.values["vision.max_history_images"], Value::Null);
+        assert_eq!(
+            resolved.values["vision.max_image_dimension"],
+            Value::from(MAX_IMAGE_DIMENSION_DEFAULT)
+        );
+        assert_eq!(
+            resolved.sources["vision.max_history_images"],
+            ValueSource::Default
+        );
+        assert_eq!(
+            resolved.sources["vision.max_image_dimension"],
+            ValueSource::Default
+        );
+    }
+
+    /// `capture` 只在来源真的提供值时才冻结；初次 merge 的默认值绝不进表。
+    #[test]
+    fn capture_freezes_vision_only_when_a_source_provides_a_value() {
+        let _lock = crate::config::test_support::ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = EnvVarGuard::new([
+            "YI_AGENT_MAX_HISTORY_IMAGES",
+            "YI_AGENT_MAX_IMAGE_DIMENSION",
+        ]);
+        guard.remove("YI_AGENT_MAX_HISTORY_IMAGES");
+        guard.remove("YI_AGENT_MAX_IMAGE_DIMENSION");
+
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
+        assert!(frozen.frozen("vision.max_history_images").is_none());
+        assert!(frozen.frozen("vision.max_image_dimension").is_none());
+
+        // 覆盖项存在时才冻结，且来源是 Override。
+        let overrides = ConfigOverrides {
+            max_history_images: Some(9),
+            max_image_dimension: Some(777),
+            ..Default::default()
+        };
+        let frozen = FrozenRuntimeSources::capture(&overrides).unwrap();
+        assert_eq!(
+            frozen.frozen("vision.max_history_images").unwrap().value,
+            Value::from(9u32)
+        );
+        assert_eq!(
+            frozen.frozen("vision.max_image_dimension").unwrap().source,
+            ValueSource::Override
+        );
+        frozen.validate().unwrap();
+    }
+
+    /// 合法 env 被冻结；越界 env 被丢弃（warn）而不是冻结成一个坏值。
+    #[test]
+    fn capture_keeps_valid_vision_env_and_drops_out_of_range_ones() {
+        let _lock = crate::config::test_support::ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = EnvVarGuard::new([
+            "YI_AGENT_MAX_HISTORY_IMAGES",
+            "YI_AGENT_MAX_IMAGE_DIMENSION",
+        ]);
+
+        guard.set("YI_AGENT_MAX_HISTORY_IMAGES", "25");
+        guard.set("YI_AGENT_MAX_IMAGE_DIMENSION", "3000");
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
+        frozen.validate().unwrap();
+        assert_eq!(
+            frozen.frozen("vision.max_history_images").unwrap().value,
+            Value::from(25u32)
+        );
+        assert_eq!(
+            frozen.frozen("vision.max_image_dimension").unwrap().source,
+            ValueSource::Environment
+        );
+
+        // 越界 / 非数字：整条不冻结，回落默认。
+        guard.set("YI_AGENT_MAX_HISTORY_IMAGES", "1001");
+        guard.set("YI_AGENT_MAX_IMAGE_DIMENSION", "not-a-number");
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
+        assert!(
+            frozen.frozen("vision.max_history_images").is_none(),
+            "an out-of-range env cap must not be frozen"
+        );
+        assert!(
+            frozen.frozen("vision.max_image_dimension").is_none(),
+            "an unparsable env dimension must not be frozen"
+        );
+
+        // 覆盖项压过 env。
+        guard.set("YI_AGENT_MAX_HISTORY_IMAGES", "25");
+        let overrides = ConfigOverrides {
+            max_history_images: Some(4),
+            ..Default::default()
+        };
+        let frozen = FrozenRuntimeSources::capture(&overrides).unwrap();
+        assert_eq!(
+            frozen.frozen("vision.max_history_images").unwrap().source,
+            ValueSource::Override
+        );
+        assert_eq!(
+            frozen.frozen("vision.max_history_images").unwrap().value,
+            Value::from(4u32)
+        );
+    }
+
+    /// settings 里的值能表达，但冻结表永远不写 Settings 来源。
+    #[test]
+    fn settings_supplied_vision_values_are_not_frozen() {
+        let mut settings = Settings::default();
+        settings.vision.max_history_images = Some(15);
+        settings.vision.max_image_dimension = Some(1000);
+        let resolved = FrozenRuntimeSources::default().resolve(&settings);
+        assert_eq!(
+            resolved.values["vision.max_history_images"],
+            Value::from(15u32)
+        );
+        assert_eq!(
+            resolved.sources["vision.max_history_images"],
+            ValueSource::Settings
+        );
+        assert_eq!(
+            resolved.values["vision.max_image_dimension"],
+            Value::from(1000u32)
+        );
     }
 }
