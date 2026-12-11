@@ -22,15 +22,19 @@ import type { Locale } from "../lib/i18n";
 import { RuntimeFieldRow } from "./RuntimeFieldRow";
 
 /**
- * 按「影响面从大到小」排：agent 是主循环，compact 是它的兜底，tui 是另一个前端。
- * `power` 影响整机、改动频率最低，放末尾。
+ * 按「影响面从大到小」排：agent 是主循环，compact 是它的兜底。
+ *
+ * `vision` 紧跟在 compact 之后：它管的是**请求体积**（历史图片张数与长边像素），
+ * 影响面和 compact 同属「一次请求发出去多大」，比只管界面呈现的 tui / startup 更靠前。
+ * `tui` 是另一个前端，`startup` 只在启动时生效，`power` 影响整机、改动频率最低，放末尾。
  */
-export const GROUP_ORDER = ["agent", "compact", "tui", "startup", "power"];
+export const GROUP_ORDER = ["agent", "compact", "vision", "tui", "startup", "power"];
 
 /** 已知分组的标题（按当前 locale）。未知分组由调用方回落到后端原始 group 名。 */
 const GROUP_LABEL_KEYS: Record<string, Keyed> = {
   agent: "settings.runtime.group.agent",
   compact: "settings.runtime.group.compact",
+  vision: "settings.runtime.group.vision",
   startup: "settings.runtime.group.startup",
   tui: "settings.runtime.group.tui",
   power: "settings.runtime.group.power",
@@ -40,6 +44,7 @@ const GROUP_LABEL_KEYS: Record<string, Keyed> = {
 const GROUP_HINT_KEYS: Record<string, Keyed> = {
   agent: "settings.runtime.group.agent.hint",
   compact: "settings.runtime.group.compact.hint",
+  vision: "settings.runtime.group.vision.hint",
   tui: "settings.runtime.group.tui.hint",
   startup: "settings.runtime.group.startup.hint",
   power: "settings.runtime.group.power.hint",
@@ -112,6 +117,8 @@ export function fieldLabel(field: RuntimeField, locale: Locale = getActiveLocale
   if (field.key === "compact.ratio") return translate("settings.runtime.field.compact.ratio.label", undefined, locale);
   if (field.key === "compact.user_budget_tokens") return translate("settings.runtime.field.compact.user_budget_tokens.label", undefined, locale);
   if (field.key === "compact.tool_budget_tokens") return translate("settings.runtime.field.compact.tool_budget_tokens.label", undefined, locale);
+  if (field.key === "vision.max_history_images") return translate("settings.runtime.field.vision.max_history_images.label", undefined, locale);
+  if (field.key === "vision.max_image_dimension") return translate("settings.runtime.field.vision.max_image_dimension.label", undefined, locale);
   if (field.key === "startup.sandbox") return translate("settings.runtime.field.startup.sandbox.label", undefined, locale);
   if (field.key === "tui.notifications") return translate("settings.runtime.field.tui.notifications.label", undefined, locale);
   if (field.key === "tui.terminal_title") return translate("settings.runtime.field.tui.terminal_title.label", undefined, locale);
@@ -134,6 +141,8 @@ export function fieldDescription(field: RuntimeField, locale: Locale = getActive
   if (field.key === "compact.ratio") return translate("settings.runtime.field.compact.ratio.description", undefined, locale);
   if (field.key === "compact.user_budget_tokens") return translate("settings.runtime.field.compact.user_budget_tokens.description", undefined, locale);
   if (field.key === "compact.tool_budget_tokens") return translate("settings.runtime.field.compact.tool_budget_tokens.description", undefined, locale);
+  if (field.key === "vision.max_history_images") return translate("settings.runtime.field.vision.max_history_images.description", undefined, locale);
+  if (field.key === "vision.max_image_dimension") return translate("settings.runtime.field.vision.max_image_dimension.description", undefined, locale);
   if (field.key === "startup.sandbox") return translate("settings.runtime.field.startup.sandbox.description", undefined, locale);
   if (field.key === "tui.notifications") return translate("settings.runtime.field.tui.notifications.description", undefined, locale);
   if (field.key === "tui.terminal_title") return translate("settings.runtime.field.tui.terminal_title.description", undefined, locale);
