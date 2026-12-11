@@ -61,8 +61,9 @@ pub(crate) fn build_context_metadata(
 /// 图片上限取 `agent_cfg` 的**合并值**，不取 `cfg.model_max_images`：后者只是
 /// 模型探测值，用户通过 `vision.max_history_images` 设的上限更小时，卡片必须报
 /// 那个更小的值。`agent_cfg` 是重建后 agent 的配置，`request_max_images` 已被
-/// 换成新条目的模型上限、`user_max_history_images` 仍是用户原值——合并就在
-/// [`yi_agent_core::AgentConfig::effective_request_max_images`] 里发生。
+/// 换成新条目的模型上限、`user_max_history_images` 已由
+/// [`live_user_max_history_images`] 从实时快照刷新（不是装配期的旧值）——合并
+/// 就在 [`yi_agent_core::AgentConfig::effective_request_max_images`] 里发生。
 fn sync_model_metadata(
     inspector: &ContextInspector,
     cfg: &yi_agent_runtime::config::RuntimeConfig,
@@ -364,9 +365,10 @@ pub(crate) async fn apply_session_command(
             // 切到的条目，与 `next_config`/`rebuilt` 一致。
             if let Some(inspector) = inspector {
                 // 用**重建后**的配置算合并值：`request_max_images` 已是新条目的
-                // 模型上限，`user_max_history_images` 随 `agent.config().clone()`
-                // 原样带过来，故这一处同时满足「切换模型不覆盖用户上限」与
-                // 「卡片报 min(user, model)」。
+                // 模型上限，`user_max_history_images` 在这次 `SetModel` 开头就已
+                // 从实时快照刷新过（见 `live_user_max_history_images`）。只沿用
+                // `agent.config().clone()` 会把装配期的旧上限带过来，导致用户
+                // 清空设置后 `/context` 永远报旧值。
                 sync_model_metadata(inspector, &effective, rebuilt.config());
             }
             // Design §5.3 step 4:重建成功后广播本会话的生效模型,让所有订阅该

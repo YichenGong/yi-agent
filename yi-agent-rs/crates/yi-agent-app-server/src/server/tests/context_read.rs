@@ -578,8 +578,8 @@ async fn warm_context_tightens_from_the_live_cap_without_latching_it() {
 /// `SetModel` / `HotApplyImageLimit` 从 `agent.config().clone()` 取用户上限，
 /// 那是**启动时**的值，于是清空之后卡片仍报 4，切模型也救不回来。
 ///
-/// 这里用真实 `thread/setModel` 触发装配点，再读卡片：必须在**没有**用户上限、
-/// 也没有模型上限时整项省略，而不是回退到启动值 4。
+/// 这里用真实 `thread/setModel` 触发装配点，再读卡片：必须报**模型上限** 10，
+/// 而不是回退到启动值 4。
 #[tokio::test(flavor = "multi_thread")]
 async fn set_model_refreshes_the_context_cap_from_live_settings_not_the_boot_value() {
     use yi_agent_runtime::live_settings::LiveSettings;

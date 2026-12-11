@@ -277,9 +277,12 @@ pub fn build_tool_setup_with_controller(
 /// 同 [`build_tool_setup_with_controller`]，但给 `view_image` 挂一个**运行期**
 /// 图片长边解析器。
 ///
-/// 传入 `None` 与上一个函数逐字等价。生产装配传
-/// [`RuntimeSettingsBinding::max_image_dimension`] 的闭包，保存设置后的下一次
+/// 传 `None` 时 `view_image` 退回写死的默认长边；传
+/// [`RuntimeSettingsBinding::max_image_dimension`] 的闭包则保存设置后的下一次
 /// `view_image` 立即采用新长边，无需重建工具集。
+///
+/// 注意 `None` **不等于**上一个函数：`build_tool_setup_with_controller` 会把
+/// `cfg.max_image_dimension` 冻结成解析器，这里传 `None` 反而是显式关掉。
 pub fn build_tool_setup_with_controller_and_image_dim(
     cfg: &RuntimeConfig,
     naked: bool,
