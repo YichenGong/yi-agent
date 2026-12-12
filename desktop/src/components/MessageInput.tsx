@@ -645,7 +645,9 @@ export function MessageInput({
             }
             // 无边框、透明底的文本区：边框与聚焦指示都归卡片（见上）。卡片内是竖排，
             // 故 textarea 直接占满整行；宽度由 `w-full` 决定，不再需要 `flex-1` / `max-md:*`。
-            className={`min-w-0 w-full resize-none bg-transparent text-sm text-fg placeholder:text-fg-faint focus:outline-none disabled:opacity-50 ${
+            // placeholder 用 `fg-faint/60` 降一级灰度：`--fg-faint` 为满足全底色 WCAG 4.5:1
+            // 在 `bg-surface` 上偏深，叠 60% 透明度后在深/浅主题下都呈现柔和的占位灰且仍清晰可辨。
+            className={`min-w-0 w-full resize-none bg-transparent text-sm text-fg placeholder:text-fg-faint/60 focus:outline-none disabled:opacity-50 ${
               isHome ? "px-4 pt-3.5 pb-1" : "px-3.5 pt-2.5 pb-1"
             }`}
           />
