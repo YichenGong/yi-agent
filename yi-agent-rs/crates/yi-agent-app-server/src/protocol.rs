@@ -1502,6 +1502,17 @@ pub enum ToolStatus {
     Failed,
 }
 
+/// 一条 `Item` 的稳定 id（用于 `thread/readItems` 的 `afterItemId` 切片与前端去重）。
+pub(crate) fn item_id(item: &Item) -> Option<&str> {
+    match item {
+        Item::UserMessage { id, .. }
+        | Item::AgentMessage { id, .. }
+        | Item::ToolCall { id, .. }
+        | Item::UserInterjection { id, .. }
+        | Item::Thinking { id, .. } => Some(id),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

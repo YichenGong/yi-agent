@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use yi_agent_core::Message;
 
-use crate::protocol::Item;
-use crate::server::item_id;
+use crate::protocol::{Item, item_id};
 use crate::thread_store::{TurnLine, TurnUsage, UsageTotals};
 
 /// How many newest rows [`ThreadDb::scan`] will walk looking for the last

@@ -672,7 +672,7 @@ impl ThreadStore {
         if partial.items.is_empty() {
             return Ok(Some((partial, false)));
         }
-        let first = partial.items.first().and_then(crate::server::item_id);
+        let first = partial.items.first().and_then(crate::protocol::item_id);
         let committed = match first {
             Some(first) => self.db().contains_item_id(id, first)?,
             None => false,
@@ -820,18 +820,18 @@ impl ThreadStore {
         // `if let Some(u) = loaded.usage` 会挡掉 None 时的整个用量通知，
         // 只给 usage_total 的话客户端仍显示 0。
         let totals = loaded.totals;
+        // 累计值封顶而不是回绕：溢出的后果是数字突然变小，比封顶更难解释。
+        let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
         let usage_total = TurnUsage {
             model: loaded
                 .usage
                 .as_ref()
                 .map(|u| u.model.clone())
                 .unwrap_or_else(|| loaded.meta.model.clone()),
-            input_tokens: crate::server::saturate_u32(totals.input_tokens),
-            output_tokens: crate::server::saturate_u32(totals.output_tokens),
-            cache_creation_input_tokens: crate::server::saturate_u32(
-                totals.cache_creation_input_tokens,
-            ),
-            cache_read_input_tokens: crate::server::saturate_u32(totals.cache_read_input_tokens),
+            input_tokens: sat(totals.input_tokens),
+            output_tokens: sat(totals.output_tokens),
+            cache_creation_input_tokens: sat(totals.cache_creation_input_tokens),
+            cache_read_input_tokens: sat(totals.cache_read_input_tokens),
             prompt_total_tokens: None,
         };
         self.append_turn(
@@ -912,7 +912,7 @@ impl ThreadStore {
         match first {
             Some(first) => items
                 .iter()
-                .any(|it| crate::server::item_id(it) == Some(first)),
+                .any(|it| crate::protocol::item_id(it) == Some(first)),
             None => false,
         }
     }
@@ -923,7 +923,7 @@ impl ThreadStore {
     /// 这是 `load` 与 `promote_partial` **共用**的唯一判据：传给本函数的 `log_items`
     /// 必须是主 jsonl（不含 partial 合流）的 items，两个调用点才一致。
     fn partial_is_committed(partial: &PartialTurn, log_items: &[Item]) -> bool {
-        let first = partial.items.first().and_then(crate::server::item_id);
+        let first = partial.items.first().and_then(crate::protocol::item_id);
         Self::log_contains_item_id(log_items, first)
     }
 
@@ -1072,10 +1072,9 @@ impl ThreadStore {
                 if !committed {
                     for item in partial.items {
                         // 防御性去重：正常不与已落盘 items 重叠。
-                        if !items
-                            .iter()
-                            .any(|it| crate::server::item_id(it) == crate::server::item_id(&item))
-                        {
+                        if !items.iter().any(|it| {
+                            crate::protocol::item_id(it) == crate::protocol::item_id(&item)
+                        }) {
                             items.push(item);
                         }
                     }
@@ -1258,7 +1257,7 @@ impl ThreadStore {
                 // 防御性去重：正常不与已落盘 items 重叠。
                 if !items
                     .iter()
-                    .any(|it| crate::server::item_id(it) == crate::server::item_id(&item))
+                    .any(|it| crate::protocol::item_id(it) == crate::protocol::item_id(&item))
                 {
                     items.push(item);
                 }
@@ -1571,7 +1570,7 @@ impl ThreadStore {
             partial
                 .items
                 .iter()
-                .any(|it| crate::server::item_id(it) == Some(item_id))
+                .any(|it| crate::protocol::item_id(it) == Some(item_id))
         }))
     }
 
@@ -1593,7 +1592,7 @@ impl ThreadStore {
             && let Some(found) = partial
                 .items
                 .into_iter()
-                .find(|it| crate::server::item_id(it) == Some(item_id))
+                .find(|it| crate::protocol::item_id(it) == Some(item_id))
         {
             return Ok(ReadItemLookup::Found(found));
         }
@@ -1969,7 +1968,7 @@ impl ThreadStore {
             self.clear_partial(id)?;
             return Ok(false);
         }
-        let first = partial.items.first().and_then(crate::server::item_id);
+        let first = partial.items.first().and_then(crate::protocol::item_id);
         let committed = match first {
             Some(first) => self.db().contains_item_id(id, first)?,
             None => false,
@@ -2074,7 +2073,7 @@ impl ThreadStore {
                 (std::mem::take(&mut page.items), has_older, false, page)
             } else if let Some(idx) = p_items
                 .iter()
-                .position(|it| crate::server::item_id(it) == Some(aid.as_str()))
+                .position(|it| crate::protocol::item_id(it) == Some(aid.as_str()))
             {
                 // 锚点在未提交的 partial 里:返回其后的一切。
                 let items = p_items[idx + 1..].to_vec();
@@ -2110,7 +2109,7 @@ impl ThreadStore {
                 (items, has_older, false, db_page)
             } else if let Some(idx) = p_items
                 .iter()
-                .position(|it| crate::server::item_id(it) == Some(bid.as_str()))
+                .position(|it| crate::protocol::item_id(it) == Some(bid.as_str()))
             {
                 // 锚点在 partial 里:`p_items[..idx]` 即它的上文;若本身已够一页
                 // 就直接裁尾部,否则向库里补更旧的行(库里的行整体更旧)。
@@ -2146,7 +2145,7 @@ impl ThreadStore {
 
         let oldest_item_id = items
             .first()
-            .and_then(crate::server::item_id)
+            .and_then(crate::protocol::item_id)
             .map(str::to_string);
         Ok(Some(ReadItemsPage {
             items,
@@ -4682,7 +4681,7 @@ mod tests {
         let ids: Vec<String> = loaded
             .items
             .iter()
-            .map(|i| crate::server::item_id(i).unwrap().to_string())
+            .map(|i| crate::protocol::item_id(i).unwrap().to_string())
             .collect();
         assert_eq!(ids, vec!["user-t1", "user-turn-t2", "item-turn-t2-1"]);
         assert!(loaded.pending_turn, "uncommitted partial ⇒ pending_turn");
@@ -4775,7 +4774,7 @@ mod tests {
         let ids: Vec<String> = loaded
             .items
             .iter()
-            .map(|i| crate::server::item_id(i).unwrap().to_string())
+            .map(|i| crate::protocol::item_id(i).unwrap().to_string())
             .collect();
         assert_eq!(ids, vec!["user-t1", "user-turn-t2", "item-turn-t2-1"]);
         assert!(!loaded.pending_turn);
@@ -6026,7 +6025,7 @@ mod tests {
         let loaded = store.load("thread-early").unwrap().unwrap();
         assert_eq!(loaded.items.len(), 1);
         assert_eq!(
-            crate::server::item_id(&loaded.items[0]),
+            crate::protocol::item_id(&loaded.items[0]),
             Some("user-turn-e"),
             "the opening prompt must be recoverable"
         );
@@ -6374,7 +6373,7 @@ mod tests {
         let ids: Vec<&str> = page
             .items
             .iter()
-            .map(|it| crate::server::item_id(it).unwrap())
+            .map(|it| crate::protocol::item_id(it).unwrap())
             .collect();
         assert_eq!(ids, vec!["legacy-2", "legacy-3"], "latest 2 items");
         assert!(page.has_older, "one item is older than the window");
@@ -6395,7 +6394,7 @@ mod tests {
         let loaded = s.load("legacy").unwrap().unwrap();
         assert_eq!(loaded.items.len(), 3);
         assert_eq!(
-            crate::server::item_id(&loaded.items[0]),
+            crate::protocol::item_id(&loaded.items[0]),
             Some("legacy-1"),
             "load returns full history in display order"
         );
@@ -6440,7 +6439,7 @@ mod tests {
         let ids: Vec<&str> = page
             .items
             .iter()
-            .map(|it| crate::server::item_id(it).unwrap())
+            .map(|it| crate::protocol::item_id(it).unwrap())
             .collect();
         assert_eq!(ids, vec!["item-4", "partial-0", "partial-1"]);
         assert!(page.has_older);
@@ -6484,7 +6483,7 @@ mod tests {
         let ids: Vec<&str> = page
             .items
             .iter()
-            .map(|it| crate::server::item_id(it).unwrap())
+            .map(|it| crate::protocol::item_id(it).unwrap())
             .collect();
         assert_eq!(ids, vec!["item-3", "item-4", "partial-0"]);
         assert!(page.has_older, "item-0..2 are still older than this page");
@@ -6505,7 +6504,7 @@ mod tests {
         let all_ids: Vec<&str> = all_before
             .items
             .iter()
-            .map(|it| crate::server::item_id(it).unwrap())
+            .map(|it| crate::protocol::item_id(it).unwrap())
             .collect();
         assert_eq!(
             all_ids,
@@ -6558,7 +6557,7 @@ mod tests {
         let ids: Vec<&str> = page
             .items
             .iter()
-            .map(|it| crate::server::item_id(it).unwrap())
+            .map(|it| crate::protocol::item_id(it).unwrap())
             .collect();
         assert_eq!(ids, vec!["p1", "p2"]);
         assert!(page.has_older, "p0 is older than this page");
@@ -6578,7 +6577,7 @@ mod tests {
         let exact_ids: Vec<&str> = exact
             .items
             .iter()
-            .map(|it| crate::server::item_id(it).unwrap())
+            .map(|it| crate::protocol::item_id(it).unwrap())
             .collect();
         assert_eq!(exact_ids, vec!["p0", "p1", "p2"]);
         assert!(!exact.has_older);
@@ -6615,7 +6614,7 @@ mod tests {
         let ids: Vec<&str> = page
             .items
             .iter()
-            .map(|it| crate::server::item_id(it).unwrap())
+            .map(|it| crate::protocol::item_id(it).unwrap())
             .collect();
         assert_eq!(ids, vec!["p0", "p1"]);
         assert!(page.has_older, "db-0 is older than the 2-item tail");
