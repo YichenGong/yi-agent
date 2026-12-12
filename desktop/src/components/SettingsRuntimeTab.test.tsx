@@ -751,3 +751,179 @@ describe("runtime field localization", () => {
     expect(fieldDescription(unknown as never, "en")).toBe("后端新加，前端还不知道");
   });
 });
+
+/**
+ * 视觉图片组（`vision`）。
+ *
+ * 后端的 `label` / `description` 在这里故意写成与字典不同的文字：字典命中时
+ * 页面必须显示字典值，回落逻辑一旦生效就会露出这些占位文案，测试立刻变红。
+ */
+describe("SettingsRuntimeTab vision group", () => {
+  const visionFields = () => [
+    field({
+      key: "vision.max_history_images",
+      group: "vision",
+      label: "后端原始标题-历史图片",
+      type: "number",
+      value: null,
+      default: "",
+      description: "后端原始说明-历史图片",
+      min: 1,
+      max: 1000,
+    }),
+    field({
+      key: "vision.max_image_dimension",
+      group: "vision",
+      label: "后端原始标题-长边",
+      type: "number",
+      value: null,
+      default: "2048",
+      description: "后端原始说明-长边",
+      min: 256,
+      max: 6000,
+    }),
+  ];
+
+  it("renders the vision heading, hint, labels, and descriptions in Chinese", async () => {
+    // 显式指定语言：模块级 locale 会被前面用 `I18nProvider language="en"` 的测试改成 en，
+    // 且 `cleanup` 不会还原它。靠默认值断言就是在依赖测试执行顺序。
+    render(
+      <I18nProvider language="zh-CN">
+        <SettingsRuntimeTab call={callWith(visionFields())} />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByRole("heading", { name: "视觉图片" })).toBeTruthy();
+    expect(
+      screen.getByText("历史图片保留数量与发送/查看时的分辨率缩放上限"),
+    ).toBeTruthy();
+
+    const historyInput = (await screen.findByLabelText("历史图片数量上限")) as HTMLInputElement;
+    const dimensionInput = screen.getByLabelText("图片最大长边（像素）") as HTMLInputElement;
+    // 字段的 type / min / max 必须原样落到控件上，否则用户能输入越界值。
+    expect(historyInput.type).toBe("number");
+    expect(historyInput.min).toBe("1");
+    expect(historyInput.max).toBe("1000");
+    expect(dimensionInput.type).toBe("number");
+    expect(dimensionInput.min).toBe("256");
+    expect(dimensionInput.max).toBe("6000");
+    // 未设置项显示默认值：空默认串显示成破折号，有默认值则显示数字。
+    expect(screen.getByText("默认 —")).toBeTruthy();
+    expect(screen.getByText("默认 2048")).toBeTruthy();
+
+    expect(
+      screen.getByText(
+        "单次请求最多保留的最近历史图片张数（留空表示仅受模型上限约束；与模型上限冲突时取较小值）",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText("发送图片及默认高清看图时的长边像素上限（256–6000，默认 2048）"),
+    ).toBeTruthy();
+
+    // 绝不能漏出后端原始文案或英文组名。
+    expect(screen.queryByText("后端原始标题-历史图片")).toBeNull();
+    expect(screen.queryByText("vision")).toBeNull();
+  });
+
+  it("places the vision group directly after compaction and before the other UI groups", async () => {
+    const fields = [
+      field({ key: "agent.max_turns" }),
+      field({ key: "compact.ratio", group: "compact", label: "压缩触发占比（%）" }),
+      ...visionFields(),
+      field({
+        key: "tui.notifications",
+        group: "tui",
+        label: "通知方式",
+        type: "select",
+        options: ["true", "false"],
+      }),
+    ];
+    render(
+      <I18nProvider language="zh-CN">
+        <SettingsRuntimeTab call={callWith(fields)} />
+      </I18nProvider>,
+    );
+    await screen.findByRole("heading", { name: "视觉图片" });
+
+    const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
+    expect(headings).toEqual(["Agent", "上下文压缩", "视觉图片", "终端通知"]);
+    // 顺序表本身也要登记 vision，否则上面的渲染顺序只是巧合。
+    expect(GROUP_ORDER.indexOf("vision")).toBe(GROUP_ORDER.indexOf("compact") + 1);
+  });
+
+  it("saves both vision fields as dotted keys in one patch", async () => {
+    const call = callWith(visionFields());
+    render(
+      <I18nProvider language="zh-CN">
+        <SettingsRuntimeTab call={call} />
+      </I18nProvider>,
+    );
+
+    fireEvent.change(await screen.findByLabelText("历史图片数量上限"), {
+      target: { value: "12" },
+    });
+    fireEvent.change(screen.getByLabelText("图片最大长边（像素）"), {
+      target: { value: "1024" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
+
+    // 数字输入框给出的是字符串，`settings/write` 的既有契约就是原样透传
+    // （后端按 `FieldSpec.type = number` 解析），不能在这里偷偷 `Number()`。
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith("settings/write", {
+        patch: {
+          "vision.max_history_images": "12",
+          "vision.max_image_dimension": "1024",
+        },
+      });
+    });
+  });
+
+  it("renders the vision group in English inside a provider", async () => {
+    render(
+      <I18nProvider language="en">
+        <SettingsRuntimeTab call={callWith(visionFields())} />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByRole("heading", { name: "Vision images" })).toBeTruthy();
+    expect(
+      screen.getByText(
+        "How many history images to keep, and the resolution cap for sent and previewed images",
+      ),
+    ).toBeTruthy();
+    expect(await screen.findByLabelText("Max history images")).toBeTruthy();
+    expect(screen.getByLabelText("Max image longest edge (px)")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Maximum number of most recent history images kept in a single request (leave empty to rely only on the model limit; when both apply, the smaller wins)",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Longest-edge pixel cap for sent images and default high-detail image viewing (256–6000, default 2048)",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("maps the vision keys through fieldLabel and fieldDescription", () => {
+    const [history, dimension] = visionFields();
+    expect(fieldLabel(history as never, "zh-CN")).toBe("历史图片数量上限");
+    expect(fieldLabel(history as never, "en")).toBe("Max history images");
+    expect(fieldDescription(history as never, "en")).toBe(
+      "Maximum number of most recent history images kept in a single request (leave empty to rely only on the model limit; when both apply, the smaller wins)",
+    );
+    expect(fieldDescription(history as never, "zh-CN")).toBe(
+      "单次请求最多保留的最近历史图片张数（留空表示仅受模型上限约束；与模型上限冲突时取较小值）",
+    );
+    expect(fieldLabel(dimension as never, "zh-CN")).toBe("图片最大长边（像素）");
+    expect(fieldLabel(dimension as never, "en")).toBe("Max image longest edge (px)");
+    expect(fieldDescription(dimension as never, "zh-CN")).toBe(
+      "发送图片及默认高清看图时的长边像素上限（256–6000，默认 2048）",
+    );
+    // 分组标题与说明表也要登记 vision，否则页面会露出英文组名。
+    // 这两张兼容导出在模块加载时按当时 locale 求值，本文件加载时为 zh-CN。
+    expect(GROUP_LABELS.vision).toBe("视觉图片");
+    expect(GROUP_HINTS.vision).toBe("历史图片保留数量与发送/查看时的分辨率缩放上限");
+  });
+});

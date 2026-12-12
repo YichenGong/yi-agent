@@ -2739,6 +2739,8 @@ async fn thread_compact_uses_the_live_entry_point() {
                 compact_user_budget_tokens: 8,
                 compact_tool_budget_tokens: 1,
                 system_prompt: Some("live prompt".into()),
+                max_history_images: None,
+                max_image_dimension: yi_agent_core::agent::DEFAULT_MAX_IMAGE_DIMENSION,
             })
         }
     }

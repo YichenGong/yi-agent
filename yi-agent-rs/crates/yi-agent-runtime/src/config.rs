@@ -85,6 +85,34 @@ pub const COMPACT_TOOL_BUDGET_DEFAULT: usize = 12_000;
 /// 注入系统提示词的技能目录字节预算。
 pub const SKILLS_CATALOG_BUDGET_DEFAULT: usize = 8_192;
 
+/// 单请求历史图片张数上限的合法区间下限（`vision.max_history_images`）。
+pub const MAX_HISTORY_IMAGES_MIN: u32 = 1;
+/// 单请求历史图片张数上限的合法区间上限（`vision.max_history_images`）。
+pub const MAX_HISTORY_IMAGES_MAX: u32 = 1000;
+
+/// 图片最大长边的默认值（`vision.max_image_dimension`）。
+pub const MAX_IMAGE_DIMENSION_DEFAULT: u32 = 2048;
+/// 图片最大长边的合法区间下限（`vision.max_image_dimension`）。
+pub const MAX_IMAGE_DIMENSION_MIN: u32 = 256;
+/// 图片最大长边的合法区间上限（`vision.max_image_dimension`）。
+pub const MAX_IMAGE_DIMENSION_MAX: u32 = 6000;
+
+/// 合并「用户配置上限」与「模型探测上限」：两者都有取较小值，只有一个就用它，
+/// 都没有则不限（`None`）。
+///
+/// 这是 `yi_agent_core::agent::effective_max_images` 在 `u32` 上的镜像。刻意
+/// 保持两份而不是把 core 的函数泛型化：core 面向 `usize`（`AgentConfig` 的
+/// 字段类型），runtime 面向 `u32`（设置与探测结果的类型），泛型化只会把两边的
+/// 类型参数泄漏到调用点。**语义必须同步**，两处各有一条覆盖四组合的单元测试。
+pub fn combine_max_images(user: Option<u32>, model: Option<u32>) -> Option<u32> {
+    match (user, model) {
+        (Some(user), Some(model)) => Some(user.min(model)),
+        (Some(user), None) => Some(user),
+        (None, Some(model)) => Some(model),
+        (None, None) => None,
+    }
+}
+
 /// 运行时配置,由调用方覆盖项和环境变量合并而来。
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -117,6 +145,14 @@ pub struct RuntimeConfig {
     /// 发不出去，图片再小也没用。取值只能来自实测探测 —— 不猜、不给默认值：
     /// 猜小了无端丢图，猜大了照样被拒。
     pub model_max_images: Option<u32>,
+    /// 用户配置的单请求历史图片张数上限（`vision.max_history_images`）。
+    ///
+    /// 这是**用户意图**，`None` = 不额外限制。真正发给模型的上限是它与
+    /// [`Self::model_max_images`] 的较小值，见 [`Self::effective_max_images`]。
+    pub max_history_images: Option<u32>,
+    /// 图片最大长边（`vision.max_image_dimension`），永远具体，默认
+    /// [`MAX_IMAGE_DIMENSION_DEFAULT`]。
+    pub max_image_dimension: u32,
     pub compact_user_budget_tokens: usize,
     pub compact_tool_budget_tokens: usize,
     pub yolo: bool,
@@ -170,6 +206,11 @@ pub struct ConfigOverrides {
     pub compact_keep_turns: Option<u32>,
     pub compact_user_budget_tokens: Option<usize>,
     pub compact_tool_budget_tokens: Option<usize>,
+    /// CLI `--max-history-images`（或 GUI 显式覆盖）。`Option<u32>` 与其它数字
+    /// 覆盖项同形，范围拒绝是 CLI 层的事。
+    pub max_history_images: Option<u32>,
+    /// CLI `--max-image-dimension`（或 GUI 显式覆盖）。
+    pub max_image_dimension: Option<u32>,
     pub yolo: bool,
     pub skip_permissions: bool,
     pub sandbox: Option<yi_agent_tools::SandboxMode>,
@@ -240,6 +281,15 @@ impl RuntimeConfig {
     /// 与 `resolve_effective` 的兜底同源，避免两处各写一份常量而漂移。
     pub fn default_api_style() -> ApiStyle {
         ApiStyle::Auto
+    }
+
+    /// 本次请求实际使用的历史图片张数上限：用户配置与模型探测取较小值。
+    ///
+    /// 语义与 `yi_agent_core::AgentConfig::effective_request_max_images` 一致
+    /// （core 在 `usize` 上做同一件事），底层是
+    /// [`combine_max_images`]。`None` = 两边都没限制。
+    pub fn effective_max_images(&self) -> Option<u32> {
+        combine_max_images(self.max_history_images, self.model_max_images)
     }
 
     /// 从覆盖项 + 环境变量加载配置；**允许 API key 缺失**（回空串）。
@@ -475,6 +525,22 @@ impl RuntimeConfig {
             Some("false")
         );
 
+        // vision 组：从同一份 `resolved` 取，优先级与其它字段完全一致
+        // （override > env > settings > default）。`max_history_images` 允许
+        // 缺省（None = 不额外限制）；`max_image_dimension` 必须具体，故
+        // 缺省回落到常量。
+        let max_history_images = resolved
+            .values
+            .get("vision.max_history_images")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok());
+        let max_image_dimension = resolved
+            .values
+            .get("vision.max_image_dimension")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(MAX_IMAGE_DIMENSION_DEFAULT);
+
         Ok((
             RuntimeConfig {
                 provider,
@@ -494,6 +560,8 @@ impl RuntimeConfig {
                 // 只有 `resolve_effective` 会填它：进程启动时还不知道默认条目
                 // 探测到了什么。缺省即「不限」，与上线前逐字一致。
                 model_max_images: None,
+                max_history_images,
+                max_image_dimension,
                 compact_user_budget_tokens,
                 compact_tool_budget_tokens,
                 yolo,
@@ -586,6 +654,8 @@ pub(crate) fn sample_config() -> RuntimeConfig {
         compact_ratio: 80,
         model_context_length: None,
         model_max_images: None,
+        max_history_images: None,
+        max_image_dimension: MAX_IMAGE_DIMENSION_DEFAULT,
         compact_user_budget_tokens: 20_000,
         compact_tool_budget_tokens: 12_000,
         yolo: false,
@@ -690,6 +760,8 @@ mod tests {
             "YI_AGENT_SKILLS_CATALOG_BUDGET",
             "YI_AGENT_MAX_RESIDENT_SUBAGENTS",
             "YI_AGENT_MAX_DIRECT_CHILDREN",
+            "YI_AGENT_MAX_HISTORY_IMAGES",
+            "YI_AGENT_MAX_IMAGE_DIMENSION",
             "YI_AGENT_HOME",
         ]);
         // 测试必须把 HOME 指到一个不存在的位置：否则会读到开发者机器上真实的
@@ -718,6 +790,8 @@ mod tests {
             "YI_AGENT_SKILLS_CATALOG_BUDGET",
             "YI_AGENT_MAX_RESIDENT_SUBAGENTS",
             "YI_AGENT_MAX_DIRECT_CHILDREN",
+            "YI_AGENT_MAX_HISTORY_IMAGES",
+            "YI_AGENT_MAX_IMAGE_DIMENSION",
             "YI_AGENT_HOME",
         ] {
             env.remove(key);
@@ -989,6 +1063,13 @@ mod tests {
             (
                 "power.remote_touch_minutes",
                 POWER_REMOTE_TOUCH_MINUTES_DEFAULT.to_string(),
+            ),
+            // 「未设置」的默认文案是空串：张数上限的默认语义是「不额外限制」，
+            // 不是一个数字。长边永远具体，所以展示常量的字符串形式。
+            ("vision.max_history_images", String::new()),
+            (
+                "vision.max_image_dimension",
+                crate::config::MAX_IMAGE_DIMENSION_DEFAULT.to_string(),
             ),
         ];
         for (key, expected) in cases {
@@ -1401,6 +1482,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1434,6 +1517,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1472,6 +1557,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1502,6 +1589,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1531,6 +1620,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1559,6 +1650,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1593,6 +1686,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1624,6 +1719,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1669,6 +1766,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1743,6 +1842,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1780,6 +1881,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -1974,6 +2077,8 @@ mod tests {
             compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
+            max_history_images: None,
+            max_image_dimension: None,
             yolo: false,
             sandbox: None,
             sandbox_writable_roots: Vec::new(),
@@ -2063,6 +2168,261 @@ mod tests {
             DIRECT_CHILDREN_DEFAULT,
             yi_agent_core::subagent::supervisor::MAX_DIRECT_CHILDREN as u16,
             "the runtime config default and the core supervisor default must not diverge"
+        );
+    }
+}
+
+#[cfg(test)]
+mod vision_config_tests {
+    use super::test_support::ENV_TEST_MUTEX;
+    use super::*;
+
+    struct EnvGuard {
+        original: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            let names = [
+                "HOME",
+                "YI_AGENT_HOME",
+                "YI_AGENT_MAX_HISTORY_IMAGES",
+                "YI_AGENT_MAX_IMAGE_DIMENSION",
+            ];
+            let original = names
+                .into_iter()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect();
+            let mut guard = Self { original };
+            guard.set(
+                "HOME",
+                std::env::temp_dir()
+                    .join(format!(
+                        "yi-agent-vision-config-home-{}",
+                        std::process::id()
+                    ))
+                    .as_os_str(),
+            );
+            for name in [
+                "YI_AGENT_HOME",
+                "YI_AGENT_MAX_HISTORY_IMAGES",
+                "YI_AGENT_MAX_IMAGE_DIMENSION",
+            ] {
+                guard.remove(name);
+            }
+            guard
+        }
+
+        fn set(&mut self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+            unsafe { std::env::set_var(name, value) };
+        }
+
+        fn remove(&mut self, name: &'static str) {
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.original {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        settings_path: std::path::PathBuf,
+        workdir: std::path::PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::TempDir::new().unwrap();
+        Fixture {
+            settings_path: dir.path().join("settings.json"),
+            workdir: dir.path().to_path_buf(),
+            _dir: dir,
+        }
+    }
+
+    fn load(fixture: &Fixture, overrides: ConfigOverrides) -> RuntimeConfig {
+        RuntimeConfig::load_lenient_with_binding(&overrides, &fixture.settings_path)
+            .expect("loading must succeed")
+            .0
+    }
+
+    fn with_workdir(fixture: &Fixture) -> ConfigOverrides {
+        ConfigOverrides {
+            workdir: Some(fixture.workdir.clone()),
+            ..Default::default()
+        }
+    }
+
+    /// 无任何来源时：张数上限为 `None`（不限），长边为常量默认值。
+    #[test]
+    fn vision_defaults_are_unset_cap_and_dimension_constant() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::new();
+        let fixture = fixture();
+
+        let config = load(&fixture, with_workdir(&fixture));
+        assert_eq!(config.max_history_images, None);
+        assert_eq!(config.max_image_dimension, MAX_IMAGE_DIMENSION_DEFAULT);
+        assert_eq!(config.effective_max_images(), None);
+    }
+
+    /// settings.json 生效。
+    #[test]
+    fn vision_settings_file_values_are_loaded() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::new();
+        let fixture = fixture();
+        std::fs::write(
+            &fixture.settings_path,
+            r#"{"vision":{"max_history_images":7,"max_image_dimension":1024}}"#,
+        )
+        .unwrap();
+
+        let config = load(&fixture, with_workdir(&fixture));
+        assert_eq!(config.max_history_images, Some(7));
+        assert_eq!(config.max_image_dimension, 1024);
+    }
+
+    /// 环境变量压过 settings.json。
+    #[test]
+    fn vision_environment_beats_the_settings_file() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = EnvGuard::new();
+        let fixture = fixture();
+        std::fs::write(
+            &fixture.settings_path,
+            r#"{"vision":{"max_history_images":7,"max_image_dimension":1024}}"#,
+        )
+        .unwrap();
+        env.set("YI_AGENT_MAX_HISTORY_IMAGES", "30");
+        env.set("YI_AGENT_MAX_IMAGE_DIMENSION", "512");
+
+        let config = load(&fixture, with_workdir(&fixture));
+        assert_eq!(config.max_history_images, Some(30));
+        assert_eq!(config.max_image_dimension, 512);
+    }
+
+    /// CLI 覆盖项压过环境变量（克隆重载路径与其它字段完全同序）。
+    #[test]
+    fn vision_overrides_beat_the_environment() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = EnvGuard::new();
+        let fixture = fixture();
+        env.set("YI_AGENT_MAX_HISTORY_IMAGES", "30");
+        env.set("YI_AGENT_MAX_IMAGE_DIMENSION", "512");
+
+        let config = load(
+            &fixture,
+            ConfigOverrides {
+                workdir: Some(fixture.workdir.clone()),
+                max_history_images: Some(3),
+                max_image_dimension: Some(3000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(config.max_history_images, Some(3));
+        assert_eq!(config.max_image_dimension, 3000);
+    }
+
+    /// 越界的 env 值被忽略（回落 settings），不让坏 env 把启动搞死。
+    #[test]
+    fn out_of_range_vision_environment_values_fall_back_to_settings() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = EnvGuard::new();
+        let fixture = fixture();
+        std::fs::write(
+            &fixture.settings_path,
+            r#"{"vision":{"max_history_images":7,"max_image_dimension":1024}}"#,
+        )
+        .unwrap();
+        env.set("YI_AGENT_MAX_HISTORY_IMAGES", "0");
+        env.set("YI_AGENT_MAX_IMAGE_DIMENSION", "99999");
+
+        let config = load(&fixture, with_workdir(&fixture));
+        assert_eq!(
+            config.max_history_images,
+            Some(7),
+            "an out-of-range env cap must not be frozen"
+        );
+        assert_eq!(
+            config.max_image_dimension, 1024,
+            "an out-of-range env dimension must not be frozen"
+        );
+    }
+
+    /// `effective_max_images` 覆盖全部四种组合，取较小值。
+    #[test]
+    fn effective_max_images_combines_user_and_model_caps_by_minimum() {
+        let mut config = sample_config();
+        let cases = [
+            (None, None, None),
+            (Some(10), None, Some(10)),
+            (None, Some(5), Some(5)),
+            (Some(10), Some(5), Some(5)),
+            (Some(3), Some(9), Some(3)),
+        ];
+        for (user, model, expected) in cases {
+            config.max_history_images = user;
+            config.model_max_images = model;
+            assert_eq!(
+                config.effective_max_images(),
+                expected,
+                "user={user:?} model={model:?}"
+            );
+        }
+    }
+
+    /// `combine_max_images` 的 u32 语义与 core 的 `effective_max_images` 一致。
+    ///
+    /// 两份实现刻意各写一遍（宽度不同），这条测试是它们的对齐钉。
+    #[test]
+    fn combine_max_images_mirrors_the_core_semantics() {
+        let cases = [
+            (None, None),
+            (Some(10), None),
+            (None, Some(5)),
+            (Some(10), Some(5)),
+        ];
+        for (user, model) in cases {
+            let ours = combine_max_images(user, model);
+            let theirs = yi_agent_core::agent::effective_max_images(
+                user.map(|value| value as usize),
+                model.map(|value| value as usize),
+            );
+            assert_eq!(
+                ours.map(|value| value as usize),
+                theirs,
+                "user={user:?} model={model:?}: runtime and core must agree"
+            );
+        }
+    }
+
+    /// 常量本身就是 core 的默认值，不允许两处漂移。
+    #[test]
+    fn the_runtime_dimension_default_matches_the_core_constant() {
+        assert_eq!(
+            MAX_IMAGE_DIMENSION_DEFAULT,
+            yi_agent_core::agent::DEFAULT_MAX_IMAGE_DIMENSION
         );
     }
 }

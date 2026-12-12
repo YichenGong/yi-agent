@@ -64,11 +64,13 @@ export const zhSettings = {
   // 分组标题与一句话说明（后端组 key 固定）
   "settings.runtime.group.agent": "Agent",
   "settings.runtime.group.compact": "上下文压缩",
+  "settings.runtime.group.vision": "视觉图片",
   "settings.runtime.group.startup": "启动",
   "settings.runtime.group.tui": "终端通知",
   "settings.runtime.group.power": "电源与休眠",
   "settings.runtime.group.agent.hint": "单次对话的执行上限与提示词覆盖",
   "settings.runtime.group.compact.hint": "上下文接近上限时的自动压缩策略",
+  "settings.runtime.group.vision.hint": "历史图片保留数量与发送/查看时的分辨率缩放上限",
   "settings.runtime.group.tui.hint": "命令行界面在回合结束时的提示方式",
   "settings.runtime.group.startup.hint": "启动时生效的默认档位",
   "settings.runtime.group.power.hint": "有网且（插电 或 有活在跑）时阻止系统空闲休眠",
@@ -115,6 +117,12 @@ export const zhSettings = {
   "settings.runtime.field.compact.user_budget_tokens.description": "压缩时保留的真实用户输入 token 数",
   "settings.runtime.field.compact.tool_budget_tokens.label": "压缩保留工具 token",
   "settings.runtime.field.compact.tool_budget_tokens.description": "压缩时保留的完整工具交互 token 数",
+  "settings.runtime.field.vision.max_history_images.label": "历史图片数量上限",
+  "settings.runtime.field.vision.max_history_images.description":
+    "单次请求最多保留的最近历史图片张数（留空表示仅受模型上限约束；与模型上限冲突时取较小值）",
+  "settings.runtime.field.vision.max_image_dimension.label": "图片最大长边（像素）",
+  "settings.runtime.field.vision.max_image_dimension.description":
+    "发送图片及默认高清看图时的长边像素上限（256–6000，默认 2048）",
   "settings.runtime.field.startup.sandbox.label": "默认沙箱档位",
   "settings.runtime.field.startup.sandbox.description": "启动时的文件写入沙箱；空表示用默认档位",
   "settings.runtime.field.tui.notifications.label": "终端通知",

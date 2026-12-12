@@ -24,6 +24,7 @@ use yi_agent_core::ToolRegistry;
 
 pub use context::ToolsContext;
 pub use error::ToolsError;
+pub use fs::view_image::ImageMaxDimResolver;
 pub use fs::{EditTool, GlobTool, GrepTool, ReadDocumentTool, ReadTool, ViewImageTool, WriteTool};
 pub use process::{
     ManagedProcessSnapshot, OnExitPolicy, ProcessEvent, ProcessKillTool, ProcessListTool,
@@ -120,6 +121,28 @@ pub fn register_builtin_tools_with_controller_and_env(
     sandbox_writable_roots: Vec<PathBuf>,
     session_env: Vec<(String, String)>,
 ) {
+    register_builtin_tools_with_controller_env_and_image_dim(
+        registry,
+        roots,
+        controller,
+        sandbox_writable_roots,
+        session_env,
+        None,
+    );
+}
+
+/// 同 [`register_builtin_tools_with_controller_and_env`]，但可为 `view_image`
+/// 注入「当前生效最大长边」的读取回调（`vision.max_image_dimension` 热生效）。
+///
+/// `None` 表示使用默认上限（`image_prep::DEFAULT_MAX_IMAGE_DIMENSION`）。
+pub fn register_builtin_tools_with_controller_env_and_image_dim(
+    registry: &mut ToolRegistry,
+    roots: Vec<PathBuf>,
+    controller: SandboxController,
+    sandbox_writable_roots: Vec<PathBuf>,
+    session_env: Vec<(String, String)>,
+    image_max_dim: Option<ImageMaxDimResolver>,
+) {
     // FS 根集 = 整集（关联根也进工具层）；shell 沙箱的主根仍取 `ctx.root()`（主根），
     // 额外可写根只认调用方给的沙箱汇总项。
     let ctx = Arc::new(ToolsContext::with_roots_and_env(roots, session_env));
@@ -128,7 +151,10 @@ pub fn register_builtin_tools_with_controller_and_env(
     // process-level file-write denial enforced for shell commands.
     registry.register(Arc::new(ReadTool::new(ctx.clone())));
     // Image viewing is read-only, so it stays available in read-only sessions.
-    registry.register(Arc::new(ViewImageTool::new(ctx.clone())));
+    registry.register(Arc::new(match image_max_dim {
+        Some(resolver) => ViewImageTool::with_max_dimension_resolver(ctx.clone(), resolver),
+        None => ViewImageTool::new(ctx.clone()),
+    }));
     // Document reading is read-only, so it stays available in read-only sessions too.
     registry.register(Arc::new(ReadDocumentTool::new(ctx.clone())));
     if sandbox.allows_writes() {

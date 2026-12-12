@@ -86,6 +86,26 @@ pub struct Cli {
     #[arg(long)]
     pub skills_catalog_budget: Option<usize>,
 
+    /// Maximum number of history images retained per model request (1-1000)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(
+            yi_agent_runtime::config::MAX_HISTORY_IMAGES_MIN as i64
+                ..=yi_agent_runtime::config::MAX_HISTORY_IMAGES_MAX as i64
+        )
+    )]
+    pub max_history_images: Option<u32>,
+
+    /// Maximum longest edge in pixels for vision images (256-6000, default: 2048)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(
+            yi_agent_runtime::config::MAX_IMAGE_DIMENSION_MIN as i64
+                ..=yi_agent_runtime::config::MAX_IMAGE_DIMENSION_MAX as i64
+        )
+    )]
+    pub max_image_dimension: Option<u32>,
+
     /// Enable debug-level tracing for conversation content (LLM messages and responses)
     #[arg(long)]
     pub debug: bool,
@@ -369,6 +389,8 @@ impl From<&Cli> for yi_agent_runtime::config::ConfigOverrides {
             sandbox: cli.sandbox,
             sandbox_writable_roots: cli.sandbox_writable_roots.clone(),
             skills_catalog_budget: cli.skills_catalog_budget,
+            max_history_images: cli.max_history_images,
+            max_image_dimension: cli.max_image_dimension,
         }
     }
 }
@@ -578,6 +600,10 @@ mod tests {
             "--dangerously-skip-permissions",
             "--skills-catalog-budget",
             "2048",
+            "--max-history-images",
+            "8",
+            "--max-image-dimension",
+            "1024",
         ]);
 
         let overrides: ConfigOverrides = (&cli).into();
@@ -611,6 +637,99 @@ mod tests {
             vec![PathBuf::from("/tmp/one"), PathBuf::from("/tmp/two")]
         );
         assert_eq!(overrides.skills_catalog_budget, Some(2_048));
+        assert_eq!(overrides.max_history_images, Some(8));
+        assert_eq!(overrides.max_image_dimension, Some(1_024));
+    }
+
+    /// 视觉图片上限：解析成功、边界值被接受。
+    #[test]
+    fn cli_parses_vision_image_limits() {
+        use yi_agent_runtime::config::{
+            MAX_HISTORY_IMAGES_MAX, MAX_HISTORY_IMAGES_MIN, MAX_IMAGE_DIMENSION_MAX,
+            MAX_IMAGE_DIMENSION_MIN,
+        };
+
+        let cli = Cli::try_parse_from([
+            "yi-agent",
+            "--max-history-images",
+            "8",
+            "--max-image-dimension",
+            "1024",
+        ])
+        .expect("in-range vision flags must parse");
+        assert_eq!(cli.max_history_images, Some(8));
+        assert_eq!(cli.max_image_dimension, Some(1_024));
+
+        // 区间两端恰好可解析：闭区间语义由 clap 的 range 定义。
+        let low = Cli::try_parse_from([
+            "yi-agent",
+            "--max-history-images",
+            &MAX_HISTORY_IMAGES_MIN.to_string(),
+            "--max-image-dimension",
+            &MAX_IMAGE_DIMENSION_MIN.to_string(),
+        ])
+        .expect("lower bounds must be accepted");
+        assert_eq!(low.max_history_images, Some(MAX_HISTORY_IMAGES_MIN));
+        assert_eq!(low.max_image_dimension, Some(MAX_IMAGE_DIMENSION_MIN));
+
+        let high = Cli::try_parse_from([
+            "yi-agent",
+            "--max-history-images",
+            &MAX_HISTORY_IMAGES_MAX.to_string(),
+            "--max-image-dimension",
+            &MAX_IMAGE_DIMENSION_MAX.to_string(),
+        ])
+        .expect("upper bounds must be accepted");
+        assert_eq!(high.max_history_images, Some(MAX_HISTORY_IMAGES_MAX));
+        assert_eq!(high.max_image_dimension, Some(MAX_IMAGE_DIMENSION_MAX));
+    }
+
+    /// 越界必须让解析失败，而不是在配置层被静默夹紧。
+    #[test]
+    fn cli_rejects_out_of_range_vision_image_limits() {
+        for args in [
+            vec!["yi-agent", "--max-history-images", "0"],
+            vec!["yi-agent", "--max-history-images", "1001"],
+            vec!["yi-agent", "--max-image-dimension", "255"],
+            vec!["yi-agent", "--max-image-dimension", "6001"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.clone()).is_err(),
+                "out-of-range value must be rejected: {args:?}"
+            );
+        }
+    }
+
+    /// CLI 直接引用运行时常量作为区间；这条测试把常量钉在 spec 的文档值上，
+    /// 防止有人改常量却不改文档（或反之）。
+    #[test]
+    fn vision_flag_ranges_match_documented_values() {
+        use yi_agent_runtime::config::{
+            MAX_HISTORY_IMAGES_MAX, MAX_HISTORY_IMAGES_MIN, MAX_IMAGE_DIMENSION_MAX,
+            MAX_IMAGE_DIMENSION_MIN,
+        };
+
+        assert_eq!((MAX_HISTORY_IMAGES_MIN, MAX_HISTORY_IMAGES_MAX), (1, 1_000));
+        assert_eq!(
+            (MAX_IMAGE_DIMENSION_MIN, MAX_IMAGE_DIMENSION_MAX),
+            (256, 6_000)
+        );
+
+        // 帮助文本必须写出区间与默认值（spec 4.4 的可见契约）。
+        use clap::CommandFactory;
+        let help = Cli::command()
+            .get_arguments()
+            .map(|arg| arg.get_help().map(|h| h.to_string()).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            help.contains("(1-1000)"),
+            "help text missing history range: {help}"
+        );
+        assert!(
+            help.contains("(256-6000, default: 2048)"),
+            "help text missing dimension range/default: {help}"
+        );
     }
 
     /// 未传任何 flag 时,所有覆盖项都必须为空,让环境变量 / 默认值生效。
@@ -637,6 +756,8 @@ mod tests {
         assert_eq!(overrides.sandbox, None);
         assert!(overrides.sandbox_writable_roots.is_empty());
         assert_eq!(overrides.skills_catalog_budget, None);
+        assert_eq!(overrides.max_history_images, None);
+        assert_eq!(overrides.max_image_dimension, None);
     }
 
     #[test]

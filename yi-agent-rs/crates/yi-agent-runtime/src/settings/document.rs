@@ -35,7 +35,7 @@ pub enum ApplyPolicy {
 
 /// 已知分组的固定顺序；错误里的键名按它排列，保证同一份输入产生同样的
 /// 诊断次序。
-const GROUPS: &[&str] = &["agent", "compact", "startup", "tui", "power"];
+const GROUPS: &[&str] = &["agent", "compact", "startup", "tui", "power", "vision"];
 
 /// 旧键所在分组与字段名。字面量，不引用 `PREVENT_IDLE_SLEEP_KEY`——那个
 /// 常量已经指向新键，引用它会让迁移随常量漂移。
@@ -274,7 +274,7 @@ mod tests {
     /// `next_safe_point`，让已有会话被新默认改权限。
     #[test]
     fn every_runtime_field_has_one_apply_policy() {
-        assert_eq!(crate::settings::FIELDS.len(), 16);
+        assert_eq!(crate::settings::FIELDS.len(), 18);
         for field in crate::settings::FIELDS {
             let policy = apply_policy(field.key).expect(field.key);
             assert_eq!(
@@ -506,5 +506,72 @@ mod tests {
             document.raw
         );
         assert_eq!(document.raw["unknown"], serde_json::json!({"future": true}));
+    }
+}
+
+#[cfg(test)]
+mod vision_document_tests {
+    use super::{ApplyPolicy, apply_policy, validate_document};
+
+    /// 合法的 vision 分组被接受，并按标量写回规范原文（字符串数字也收口）。
+    #[test]
+    fn a_valid_vision_group_is_accepted_and_canonicalized() {
+        let validated = validate_document(serde_json::json!({
+            "vision": {"max_history_images": "20", "max_image_dimension": 1024}
+        }))
+        .expect("a valid vision group must be accepted");
+        assert_eq!(
+            validated.raw["vision"],
+            serde_json::json!({"max_history_images": 20, "max_image_dimension": 1024}),
+            "string numbers must be canonicalized to JSON numbers"
+        );
+    }
+
+    /// 越界的 vision 字段整份拒绝，并点名具体键。
+    #[test]
+    fn out_of_range_vision_fields_reject_the_document() {
+        for (payload, key) in [
+            (
+                serde_json::json!({"vision": {"max_history_images": 0}}),
+                "vision.max_history_images",
+            ),
+            (
+                serde_json::json!({"vision": {"max_history_images": 1001}}),
+                "vision.max_history_images",
+            ),
+            (
+                serde_json::json!({"vision": {"max_image_dimension": 255}}),
+                "vision.max_image_dimension",
+            ),
+            (
+                serde_json::json!({"vision": {"max_image_dimension": 6001}}),
+                "vision.max_image_dimension",
+            ),
+        ] {
+            let error = validate_document(payload).expect_err("out of range must be rejected");
+            assert!(
+                error.to_string().contains(key),
+                "{key} missing from {error}"
+            );
+        }
+    }
+
+    /// 非对象的分组点名分组名。
+    #[test]
+    fn a_non_object_vision_group_is_named_in_the_error() {
+        let error = validate_document(serde_json::json!({"vision": []}))
+            .expect_err("a non-object group cannot be interpreted");
+        assert!(
+            error.to_string().contains("vision"),
+            "the group name must appear, got {error}"
+        );
+    }
+
+    /// 两个 vision 键都走「下一个安全执行点」策略，不是「下次会话」。
+    #[test]
+    fn vision_keys_apply_at_the_next_safe_point() {
+        for key in ["vision.max_history_images", "vision.max_image_dimension"] {
+            assert_eq!(apply_policy(key), Some(ApplyPolicy::NextSafePoint), "{key}");
+        }
     }
 }

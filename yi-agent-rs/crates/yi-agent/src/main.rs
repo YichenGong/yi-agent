@@ -1039,6 +1039,7 @@ fn build_headless_root_tools(
     attached_root: &crate::tui::subagents::AttachedRoot,
     caller: crate::tui::subagents::CallerContext,
 ) -> Result<HeadlessSetup> {
+    let max_image_dimension = config.max_image_dimension;
     let mut setup = yi_agent_runtime::bootstrap::build_tool_setup_owned(
         config,
         false,
@@ -1049,6 +1050,9 @@ fn build_headless_root_tools(
             config.sandbox_promotable,
         ),
         Vec::new(),
+        // Headless has no runtime settings binding, so the dimension is frozen at
+        // this session's config value, matching `build_tool_setup_in`'s default.
+        Some(std::sync::Arc::new(move || max_image_dimension)),
     )?;
     let mut registry = (*setup.tools).clone();
     // Embedded sessions build the delegation binding from the attach handle: the
@@ -1176,6 +1180,9 @@ fn build_tui_root_tools(
     attached_root: &crate::tui::subagents::AttachedRoot,
     caller: crate::tui::subagents::CallerContext,
     mcp: &std::sync::Arc<yi_agent_mcp::McpManager>,
+    // `/config` 的进程级绑定：`view_image` 的长边要从这里现读，否则换根重建会
+    // 把启动时接好的解析器换成写死的 2048。
+    settings_binding: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 ) -> yi_agent_core::ToolRegistry {
     let mut registry = base_registry.clone();
     // `base_registry` 只有 skills,`mcp_reload` 是在主注册表上登记的;切根目录
@@ -1195,12 +1202,14 @@ fn build_tui_root_tools(
         config.sandbox,
         config.sandbox_promotable,
     );
-    yi_agent_tools::register_builtin_tools_with_controller_and_env(
+    let image_max_dim = yi_agent_runtime::bootstrap::image_dim_resolver(config, settings_binding);
+    yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
         &mut registry,
         vec![attached_root.workspace.path.clone()],
         controller,
         config.sandbox_writable_roots.clone(),
         Vec::new(),
+        Some(image_max_dim),
     );
     let binding = crate::tui::subagents::root_binding(runtime_socket, attached_root);
     let delegation_controller = yi_agent_tools::SandboxController::new(
@@ -1831,11 +1840,27 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
     // and adds workspace-rooted builtin tools + subagent tools on top.
     let base_registry = registry.clone();
     // 单根会话：FS 根集与 shell 沙箱可写根分别照原值传入。
-    yi_agent_tools::register_builtin_tools_with_sandbox(
+    //
+    // `view_image detail: high` 的长边走**运行期**设置：这个进程持有
+    // `settings_binding`，保存 `vision.max_image_dimension` 后下一次查看图片
+    // 立即采用新值。曾经这里走不带解析器的注册函数，于是 `--max-image-dimension`
+    // 与设置都停在写死的 2048。
+    let image_max_dim =
+        yi_agent_runtime::bootstrap::image_dim_resolver(&config, Some(&settings_binding));
+    yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
         &mut registry,
         vec![config.workdir.clone()],
-        config.sandbox,
+        // controller 参数与改动前的 `register_builtin_tools_with_sandbox` 逐字
+        // 保持一致（yolo 关闭、不可提权）：本次只接图片长边解析器，不顺带改动
+        // 沙箱与 YOLO 的耦合方式。
+        yi_agent_tools::SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            config.sandbox,
+            false,
+        ),
         config.sandbox_writable_roots.clone(),
+        Vec::new(),
+        Some(image_max_dim),
     );
     let process_manager = yi_agent_tools::ProcessManager::with_sandbox(
         config.workdir.clone(),
@@ -3329,6 +3354,7 @@ fn run_tui_agent(
                         &attached_root,
                         caller_for_attach.clone(),
                         &mcp_for_driver,
+                        settings_binding.as_ref(),
                     );
                     mcp_for_driver.refresh_registry(&mut next_registry);
                     let next_tools = Arc::new(next_registry);
@@ -6049,6 +6075,8 @@ mod tests {
             compact_ratio: 80,
             model_context_length: None,
             model_max_images: None,
+            max_history_images: None,
+            max_image_dimension: yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,
             compact_user_budget_tokens: 8192,
             compact_tool_budget_tokens: 4096,
             yolo: false,
@@ -6198,6 +6226,7 @@ mod tests {
             &root,
             crate::tui::subagents::CallerContext::unbound(),
             &mcp,
+            None,
         );
         let names = registry
             .schemas()

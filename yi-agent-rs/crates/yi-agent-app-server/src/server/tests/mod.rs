@@ -967,6 +967,39 @@ impl Harness {
             None,
         )
     }
+    /// Harness whose server holds a live-settings binding **and** uses a custom
+    /// agent factory.
+    ///
+    /// `with_live_settings` keeps the stock test agent; image tests need the
+    /// capturing provider, so they must not go through it.
+    pub(crate) async fn with_live_settings_and_build<F>(
+        cfg: RuntimeConfig,
+        build: F,
+        binding: yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding,
+    ) -> Self
+    where
+        F: Fn(
+                Option<yi_agent_core::Session>,
+                &std::path::Path,
+                crate::thread_store::ThreadMode,
+            ) -> anyhow::Result<BuiltAgent>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::with_config_and_scope_and_watchman_in(
+            cfg,
+            build,
+            PERMISSION_TIMEOUT,
+            Scope::Admin,
+            crate::lead_gate::constant(false),
+            None,
+            Some(binding),
+            Arc::new(|| true),
+            None,
+        )
+    }
+
     fn with_config_and_scope<F>(
         cfg: RuntimeConfig,
         build: F,

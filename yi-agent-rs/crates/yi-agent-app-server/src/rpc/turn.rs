@@ -82,6 +82,9 @@ pub(crate) async fn handle(
                 state.client,
                 &req.params,
                 id,
+                // 用户发图的编码上限取**实时**设置：设置页刚保存的 512 必须从
+                // 下一轮起生效，不能等会话重建。
+                crate::server::turn::resolve_max_image_dimension(state.live_settings, state.cfg),
             )
             .await?
             .is_none()

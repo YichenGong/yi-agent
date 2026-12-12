@@ -54,11 +54,14 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   // Group headings and one-line hints (backend group keys are fixed)
   "settings.runtime.group.agent": "Agent",
   "settings.runtime.group.compact": "Context compaction",
+  "settings.runtime.group.vision": "Vision images",
   "settings.runtime.group.startup": "Startup",
   "settings.runtime.group.tui": "Terminal notifications",
   "settings.runtime.group.power": "Power & sleep",
   "settings.runtime.group.agent.hint": "Execution limits and prompt overrides for a single conversation",
   "settings.runtime.group.compact.hint": "Automatic compaction strategy when context nears its limit",
+  "settings.runtime.group.vision.hint":
+    "How many history images to keep, and the resolution cap for sent and previewed images",
   "settings.runtime.group.tui.hint": "How the terminal UI notifies you when a turn ends",
   "settings.runtime.group.startup.hint": "Defaults that take effect at startup",
   "settings.runtime.group.power.hint":
@@ -111,6 +114,12 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.runtime.field.compact.tool_budget_tokens.label": "Tool tokens kept on compaction",
   "settings.runtime.field.compact.tool_budget_tokens.description":
     "Number of complete tool-interaction tokens to keep when compacting",
+  "settings.runtime.field.vision.max_history_images.label": "Max history images",
+  "settings.runtime.field.vision.max_history_images.description":
+    "Maximum number of most recent history images kept in a single request (leave empty to rely only on the model limit; when both apply, the smaller wins)",
+  "settings.runtime.field.vision.max_image_dimension.label": "Max image longest edge (px)",
+  "settings.runtime.field.vision.max_image_dimension.description":
+    "Longest-edge pixel cap for sent images and default high-detail image viewing (256–6000, default 2048)",
   "settings.runtime.field.startup.sandbox.label": "Default sandbox mode",
   "settings.runtime.field.startup.sandbox.description":
     "File-write sandbox at startup; empty means the default mode",

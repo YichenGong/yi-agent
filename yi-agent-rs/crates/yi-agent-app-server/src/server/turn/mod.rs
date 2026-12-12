@@ -71,6 +71,20 @@ pub(crate) struct PreparedTurn {
     pub(crate) activate: Option<Arc<ThreadRoot>>,
     pub(crate) status_handle: Arc<std::sync::Mutex<ThreadStatus>>,
 }
+/// 解析本轮图片编码应使用的最大长边。
+///
+/// 有活设置绑定时取它（**实时**，刚保存的值立即生效，不必等会话重建）；没有
+/// 绑定的裸装配退回装配期写进 `cfg` 的静态值。口径与 core 在安全执行点合并
+/// `LiveAgentSnapshot::max_image_dimension` 时一致——两处若各算一份，用户会看到
+/// 「设置说 512，发出去的图仍是 2048」。
+pub(crate) fn resolve_max_image_dimension(
+    live: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    cfg: &yi_agent_runtime::config::RuntimeConfig,
+) -> u32 {
+    live.map(|binding| binding.max_image_dimension())
+        .unwrap_or(cfg.max_image_dimension)
+}
+
 /// 起一个 turn 的**无帧准备段**:校验 thread 存在、`active_turn_id` 空闲、
 /// 提取 prompt、占 `active_turn_id = Some(turn_id)`、构造 `TurnPrompt`。
 ///
@@ -82,6 +96,7 @@ pub(crate) async fn prepare_turn_core(
     pending_activation: &HashMap<String, Option<Arc<ThreadRoot>>>,
     uploads: &mut crate::image_upload::UploadRegistry,
     params: &serde_json::Value,
+    max_image_dimension: u32,
 ) -> Result<PreparedTurn, TurnPrepareError> {
     let thread_id = params
         .get("threadId")
@@ -211,10 +226,11 @@ pub(crate) async fn prepare_turn_core(
             }
         };
         let stored_abs = Path::new(&cwd).join(&stored.path);
-        match yi_agent_tools::image_prep::prepare_image_file(
+        match yi_agent_tools::image_prep::prepare_image_file_with_max_dim(
             &stored_abs,
             yi_agent_core::ImageDetail::High,
             yi_agent_tools::image_prep::resolve_budget(),
+            max_image_dimension,
         ) {
             Ok(yi_agent_tools::image_prep::PreparedImage::Ready {
                 media_type, data, ..
@@ -378,6 +394,12 @@ pub(crate) async fn emit_item(
 /// 校验失败时在此就地写错误响应并返回 `Ok(None)`,调用方据此 continue——帧的
 /// 顺序与错误响应语义与 6a 抽取前逐字一致(响应急在 prompt 投递之前)。
 /// 成功返回 `Ok(Some(thread_id))`。
+///
+/// 参数与 `start_turn_core_inner` 一一对应，只是少了测试注入点。多出的
+/// `max_image_dimension` 是「用户发图的编码上限」——它既不在 `params` 里，也不在
+/// 线程表上，只能由最外层从活设置解析后传进来。拆成结构体只会把「哪些是真实
+/// 参数」藏起来，故与 `_inner` 一样显式允许。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_turn_core(
     threads: &mut HashMap<String, ThreadSession>,
     pending_activation: &HashMap<String, Option<Arc<ThreadRoot>>>,
@@ -386,6 +408,7 @@ pub(crate) async fn start_turn_core(
     client: &crate::broadcast::ClientId,
     params: &serde_json::Value,
     id: RequestId,
+    max_image_dimension: u32,
 ) -> anyhow::Result<Option<String>> {
     start_turn_core_inner(
         threads,
@@ -395,6 +418,7 @@ pub(crate) async fn start_turn_core(
         client,
         params,
         id,
+        max_image_dimension,
         None,
     )
     .await
@@ -426,10 +450,19 @@ async fn start_turn_core_inner(
     client: &crate::broadcast::ClientId,
     params: &serde_json::Value,
     id: RequestId,
+    max_image_dimension: u32,
     fault: Option<StartStage>,
 ) -> anyhow::Result<Option<String>> {
     // 普通 RPC 回合不占插件准入：用户聊天与插件排空无关。
-    let prepared = match prepare_turn_core(threads, pending_activation, uploads, params).await {
+    let prepared = match prepare_turn_core(
+        threads,
+        pending_activation,
+        uploads,
+        params,
+        max_image_dimension,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(error) => {
             write_response(hub, client, err_response(id, turn_prepare_rpc_error(error))).await?;

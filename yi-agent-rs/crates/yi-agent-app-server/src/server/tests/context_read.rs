@@ -314,3 +314,393 @@ fn thread_context_status_omits_none_optional_fields() {
         );
     }
 }
+
+/// 冷态 `/context` 必须报告 `min(用户配置, 模型上限)`，而不是单独任一项。
+///
+/// 用户把历史图片上限设成 2、模型探测上限是 5，真正会裁到 2 张：卡片若报 5，
+/// 用户会以为「设的 2 没生效」；若只报 2 又掩盖了模型更严的情况。两种情况都
+/// 由这条组合规则覆盖，故这里直接用 2 与 5 的不等值来钉住「取小」。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_context_reports_the_smaller_of_user_and_model_image_limits() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // 模型探测上限 5，用户配置 2 → 生效值必须是 2。
+    cfg.model_max_images = Some(5);
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_history_images": 2 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("2 is in range");
+
+    let mut h = Harness::with_live_settings_and_build(cfg, build_test_agent, binding).await;
+    initialize(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(
+        &store,
+        "cold-vision",
+        &cwd,
+        vec![yi_agent_core::Message::user("hello there")],
+    );
+
+    let resp = rpc(
+        &mut h,
+        90,
+        "thread/context/read",
+        json!({ "threadId": "cold-vision" }),
+    )
+    .await;
+    assert!(
+        resp.get("error").is_none(),
+        "a cold thread must answer: {resp}"
+    );
+    assert_eq!(resp["result"]["is_cold"], json!(true));
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(2),
+        "the card must report min(user 2, model 5): {}",
+        resp["result"]
+    );
+    h.shutdown().await;
+}
+
+/// 用户没设上限时，冷态仍报模型上限（`None` 不能把模型上限也吞掉）。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_context_falls_back_to_the_model_limit_without_a_user_cap() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.model_max_images = Some(5);
+
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(
+        &store,
+        "cold-model-cap",
+        &cwd,
+        vec![yi_agent_core::Message::user("hello there")],
+    );
+
+    let resp = rpc(
+        &mut h,
+        91,
+        "thread/context/read",
+        json!({ "threadId": "cold-model-cap" }),
+    )
+    .await;
+    assert_eq!(resp["result"]["is_cold"], json!(true));
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(5),
+        "with no user cap the model limit must still be reported: {}",
+        resp["result"]
+    );
+    h.shutdown().await;
+}
+
+/// 「恢复默认」后冷态卡片不能把**启动时**的用户上限翻出来。
+///
+/// 回归用例：进程启动时 `cfg.max_history_images = Some(5)`（来自 flag / env /
+/// 当时的 settings.json），随后用户在设置里清空了该键。绑定存在且实时值是
+/// `None`，口径必须是「用户不再限制」——即上报模型上限（这里没有模型上限，
+/// 故该字段整项省略）。
+///
+/// 曾经的写法 `live_settings.and_then(..).or(cfg.max_history_images)` 把
+/// `Some(None)` 压成 `None` 再回退到启动值，于是清空之后卡片仍显示 5，直到
+/// 重启进程。这条用例钉住 `map(..).unwrap_or(..)` 的语义。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_context_honours_a_cleared_live_cap_over_the_boot_time_value() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // 启动时的用户上限 5，没有模型上限。
+    cfg.max_history_images = Some(5);
+    cfg.model_max_images = None;
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+    // 用户在设置里「恢复默认」：显式提交 null，实时值回到未设置。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_history_images": serde_json::Value::Null }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("null clears the key");
+    assert_eq!(
+        binding.max_history_images(),
+        None,
+        "precondition: the live cap must really be cleared"
+    );
+
+    let mut h = Harness::with_live_settings_and_build(cfg, build_test_agent, binding).await;
+    initialize(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(
+        &store,
+        "cold-cleared-cap",
+        &cwd,
+        vec![yi_agent_core::Message::user("hello there")],
+    );
+
+    let resp = rpc(
+        &mut h,
+        92,
+        "thread/context/read",
+        json!({ "threadId": "cold-cleared-cap" }),
+    )
+    .await;
+    assert_eq!(resp["result"]["is_cold"], json!(true));
+    assert!(
+        resp["result"].get("request_max_images").is_none(),
+        "a cleared live cap must not resurface the boot-time 5: {}",
+        resp["result"]
+    );
+    h.shutdown().await;
+}
+
+/// 热态卡片：收紧跟手保存立刻生效，但**不把收紧值烙进元数据**。
+///
+/// 会话装配时卡片有一个上限 `assembled`（本夹具来自
+/// `AgentConfig::default()` 的模型上限，用户未设上限）。随后：
+/// 1. 用户收紧到 2 → 立刻报 2（不必等下一轮装配）；
+/// 2. 用户恢复默认（提交 null）→ 必须回到 `assembled`。
+///
+/// 第 2 步是重点：若热态分支用 `inspector.update_metadata` 就地写回，元数据会
+/// 永久停在 2，清空之后仍报 2，直到切模型 / 热应用 / 重建。这里改为只调整本次
+/// 返回的快照，故下一次请求从元数据重新出发。
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_context_tightens_from_the_live_cap_without_latching_it() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+
+    let mut h = Harness::with_live_settings_and_build(cfg, build_test_agent, binding.clone()).await;
+    let tid = start_thread(&mut h).await;
+
+    let resp = rpc(
+        &mut h,
+        93,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["is_cold"], json!(false));
+    let assembled = resp["result"]["request_max_images"]
+        .as_u64()
+        .expect("the fixture must assemble a concrete cap");
+    assert!(
+        assembled > 2,
+        "fixture assumption: the assembled cap must leave room to tighten, got {assembled}"
+    );
+
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_history_images": 2 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("2 is in range");
+    let resp = rpc(
+        &mut h,
+        94,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(2),
+        "a freshly saved tighter cap must show immediately: {}",
+        resp["result"]
+    );
+
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_history_images": serde_json::Value::Null }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("null clears the key");
+    let resp = rpc(
+        &mut h,
+        95,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(assembled),
+        "clearing the live cap must fall back to the assembled {assembled}, not latch at 2: {}",
+        resp["result"]
+    );
+    h.shutdown().await;
+}
+
+/// 装配点（`thread/setModel`）必须把**实时**用户上限带进 `/context`。
+///
+/// 回归用例：会话启动时 `cfg.max_history_images = Some(4)`，随后用户在设置里
+/// 清空该键。热态读路径刻意只收紧、不放大，放大方向由装配点负责——曾经的
+/// `SetModel` / `HotApplyImageLimit` 从 `agent.config().clone()` 取用户上限，
+/// 那是**启动时**的值，于是清空之后卡片仍报 4，切模型也救不回来。
+///
+/// 这里用真实 `thread/setModel` 触发装配点，再读卡片：必须报**模型上限** 10，
+/// 而不是回退到启动值 4。
+#[tokio::test(flavor = "multi_thread")]
+async fn set_model_refreshes_the_context_cap_from_live_settings_not_the_boot_value() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // 启动时的用户上限 4；模型上限 10（比用户上限宽，故组装值是 4）。
+    cfg.max_history_images = Some(4);
+    cfg.model_max_images = Some(10);
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+
+    // 夹具的 `build_test_agent` 用 `AgentConfig::default()`（模型上限 3），
+    // 与 `cfg` 无关；这里要的恰恰是「装配时的用户上限来自 cfg」，故自带工厂。
+    //
+    // 工厂还必须自己挂上 live source：生产的 `bootstrap_agent_with_binding` 会
+    // 挂（见 `bootstrap_agent_inner`），而测试夹具的裸工厂不会。缺了它，
+    // `SetModel` 读不到实时快照，本用例就退化成在测一条没有绑定的路径。
+    let source_binding = binding.clone();
+    let cfg_for_source = cfg.clone();
+    let build = move |session: Option<yi_agent_core::Session>,
+                      _cwd: &std::path::Path,
+                      _mode: crate::thread_store::ThreadMode| {
+        let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+        let config = yi_agent_core::AgentConfig {
+            model: crate::test_support::TEST_MODEL.to_string(),
+            user_max_history_images: Some(4),
+            request_max_images: Some(10),
+            ..yi_agent_core::AgentConfig::default()
+        };
+        let mut agent = yi_agent_core::Agent::new(
+            provider.clone(),
+            Arc::new(yi_agent_core::ToolRegistry::new()),
+            config.clone(),
+        );
+        if let Some(source) = yi_agent_runtime::bootstrap::live_source_for(
+            &cfg_for_source,
+            None,
+            Some(&source_binding),
+        ) {
+            agent.set_live_settings(source);
+        }
+        apply_session(&mut agent, session);
+        Ok(BuiltAgent {
+            agent,
+            provider,
+            config,
+            decision_tx: None,
+            decision_rx: None,
+            catalog: None,
+            yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+            process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+            mcp: None,
+        })
+    };
+    let mut h = Harness::with_live_settings_and_build(cfg, build, binding.clone()).await;
+    initialize(&mut h).await;
+    let tid = start_thread(&mut h).await;
+
+    // 前置：装配时的卡片确实报了启动值 4（min(4, 10)）。
+    let resp = rpc(
+        &mut h,
+        96,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(4),
+        "precondition: the assembled cap must be the boot-time 4: {}",
+        resp["result"]
+    );
+
+    // 用户在设置里「恢复默认」。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_history_images": serde_json::Value::Null }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("null clears the key");
+    assert_eq!(
+        binding.max_history_images(),
+        None,
+        "precondition: the live cap must really be cleared"
+    );
+
+    // 装配点：切模型（这里清覆盖，回到清单默认）。它按实时设置重建 agent。
+    let resp = rpc(
+        &mut h,
+        97,
+        "thread/setModel",
+        json!({ "threadId": tid, "name": serde_json::Value::Null }),
+    )
+    .await;
+    assert!(
+        resp.get("error").is_none(),
+        "the model switch must succeed: {resp}"
+    );
+
+    // 装配点之后：用户上限已清空 ⇒ 只剩模型上限 10（装配值）。若装配点误用
+    // 启动值，会报 min(4, 10) = 4。
+    let resp = rpc(
+        &mut h,
+        98,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(
+        resp["result"]["request_max_images"],
+        json!(10),
+        "a cleared live cap must not survive a model switch as the boot-time 4: {}",
+        resp["result"]
+    );
+    h.shutdown().await;
+}

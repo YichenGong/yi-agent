@@ -142,6 +142,22 @@
       "target": "yi-agent",
       "test_name": "tui::app::notification_tests::should_notify_respects_condition",
       "consumes": "通知条件真的参与“这一条发不发”的判定"
+    },
+    {
+      "key": "vision.max_history_images",
+      "package": "yi-agent-runtime",
+      "target_kind": "lib",
+      "target": "",
+      "test_name": "live_settings::binding::vision_binding_tests::the_vision_keys_change_the_request_the_provider_receives",
+      "consumes": "上限设为 1 时真实请求里的图片块从 2 降到 1：证明张数裁剪读的是实时值"
+    },
+    {
+      "key": "vision.max_image_dimension",
+      "package": "yi-agent-runtime",
+      "target_kind": "lib",
+      "target": "",
+      "test_name": "live_settings::binding::vision_binding_tests::the_vision_keys_change_the_request_the_provider_receives",
+      "consumes": "二级降级收到的目标长边等于已提交的 512：证明缩放上限读的是实时值"
     }
   ]
 }

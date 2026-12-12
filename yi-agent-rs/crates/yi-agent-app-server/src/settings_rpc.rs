@@ -308,6 +308,8 @@ fn current_value(current: &settings::Settings, spec: &FieldSpec) -> Value {
             option_to_json(current.tui.notification_condition.as_deref())
         }
         "tui.terminal_title" => option_to_json(current.tui.terminal_title.as_deref()),
+        "vision.max_history_images" => option_to_json(current.vision.max_history_images),
+        "vision.max_image_dimension" => option_to_json(current.vision.max_image_dimension),
         // `FIELDS` 与这里的 match 必须同步。漏一个就会静默返回 null，
         // 故有一条测试遍历 FIELDS 断言每个键都能取到值。
         _ => Value::Null,
@@ -765,5 +767,117 @@ mod tests {
         let error = write_value(&path, &json!({"agent.max_turns": 0})).unwrap_err();
         let rpc = write_error(error);
         assert_eq!(rpc.data.as_ref().unwrap()["key"], "agent.max_turns");
+    }
+
+    /// `vision.*` 两个键必须与其它键一样能读回真实值，而不是静默 `null`。
+    ///
+    /// 破坏方式：`current_value` 的 match 漏掉这两个 arm。此时 `FIELDS` 里有键、
+    /// 文件里有值，读回的却是 `null`，前端只会显示「未设置」，用户刚保存的设置
+    /// 看起来凭空消失。
+    #[test]
+    fn vision_fields_read_back_their_saved_values() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.json");
+        write_value(
+            &path,
+            &json!({
+                "vision.max_history_images": 12,
+                "vision.max_image_dimension": 1024,
+            }),
+        )
+        .expect("both values are in range");
+
+        let current = settings::load_from(&path);
+        let field = |key: &str| {
+            settings::FIELDS
+                .iter()
+                .find(|spec| spec.key == key)
+                .unwrap_or_else(|| panic!("{key} must be in FIELDS"))
+        };
+        assert_eq!(
+            current_value(&current, field("vision.max_history_images")),
+            json!(12)
+        );
+        assert_eq!(
+            current_value(&current, field("vision.max_image_dimension")),
+            json!(1024)
+        );
+    }
+
+    /// live 读视图必须带上这两个键的 `group` / `apply_policy`，前端据此归组。
+    #[test]
+    fn vision_fields_are_listed_under_the_vision_group_at_the_safe_point() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let binding = live_binding(&dir);
+        let view = read_live_value(&binding);
+        for key in ["vision.max_history_images", "vision.max_image_dimension"] {
+            let field = view["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["key"] == key)
+                .unwrap_or_else(|| panic!("{key} must be listed"));
+            assert_eq!(field["group"], "vision", "{field}");
+            assert_eq!(field["apply_policy"], "next_safe_point", "{field}");
+            assert_eq!(field["type"], "number", "{field}");
+        }
+        let max_images = view["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "vision.max_history_images")
+            .unwrap();
+        assert_eq!(max_images["min"], 1);
+        assert_eq!(max_images["max"], 1000);
+        assert_eq!(max_images["default"], "");
+        let dimension = view["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "vision.max_image_dimension")
+            .unwrap();
+        assert_eq!(dimension["min"], 256);
+        assert_eq!(dimension["max"], 6000);
+        assert_eq!(dimension["default"], "2048");
+    }
+
+    /// 越界值必须整批拒绝，且错在**这个键**上。
+    ///
+    /// 范围规则来自 Task 3 的 `FIELDS`/`validate_document`；这里钉住 RPC 外壳
+    /// 真的把越界翻成 `invalid_setting` 并带上键名，而不是静默截断成一个
+    /// 「看起来保存成功」的值。
+    #[test]
+    fn out_of_range_vision_values_are_rejected_by_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let binding = live_binding(&dir);
+        for (key, value) in [
+            ("vision.max_history_images", 0u64),
+            ("vision.max_history_images", 1001u64),
+            ("vision.max_image_dimension", 255u64),
+            ("vision.max_image_dimension", 6001u64),
+        ] {
+            let error = write_live_value(&binding, &json!({ key: value }))
+                .expect_err(&format!("{key}={value} must be rejected"));
+            let rpc = write_error(error);
+            assert_eq!(
+                rpc.data.as_ref().unwrap()["key"],
+                json!(key),
+                "{key}={value} must name the offending key"
+            );
+        }
+
+        // 边界值恰好合法：1 / 1000 / 256 / 6000 都必须写得进去。
+        for (key, value) in [
+            ("vision.max_history_images", 1u64),
+            ("vision.max_history_images", 1000u64),
+            ("vision.max_image_dimension", 256u64),
+            ("vision.max_image_dimension", 6000u64),
+        ] {
+            write_live_value(&binding, &json!({ key: value }))
+                .unwrap_or_else(|error| panic!("{key}={value} is in range: {error}"));
+        }
+        let current = settings::load_from(binding.live.path());
+        assert_eq!(current.vision.max_history_images, Some(1000));
+        assert_eq!(current.vision.max_image_dimension, Some(6000));
     }
 }

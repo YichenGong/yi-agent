@@ -26,6 +26,10 @@ pub struct ProjectionLimits {
     /// 这是**协议**约束而非体积优化：上游网关按张数直接 400，超了请求发不
     /// 出去，与字节多少无关。
     pub max_images: Option<usize>,
+    /// 第 2 级缩放的目标长边。默认 `DOWNSCALE_MAX_EDGE`；调用方按用户的
+    /// `vision.max_image_dimension` 传 `DOWNSCALE_MAX_EDGE.min(用户上限)`，
+    /// 这样用户把上限设到 1024 以下时二次降级不会反向放大。
+    pub downscale_max_edge: u32,
 }
 
 impl Default for ProjectionLimits {
@@ -35,6 +39,7 @@ impl Default for ProjectionLimits {
             hard_limit: 8 * 1024 * 1024,
             keep_full_images: 3,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         }
     }
 }
@@ -342,7 +347,12 @@ pub fn project_with(
                     continue;
                 }
                 if let Some(downscaler) = downscaler
-                    && let Some(saved) = downscale_at(&mut projected, &occurrence, downscaler)
+                    && let Some(saved) = downscale_at(
+                        &mut projected,
+                        &occurrence,
+                        downscaler,
+                        limits.downscale_max_edge,
+                    )
                 {
                     remaining = remaining.saturating_sub(saved);
                     downscaled += 1;
@@ -377,6 +387,7 @@ fn downscale_at(
     messages: &mut [Message],
     occurrence: &ImageOccurrence,
     downscaler: &dyn ImageDownscaler,
+    max_edge: u32,
 ) -> Option<usize> {
     let message = messages.get_mut(occurrence.message)?;
     let outer = message.content.get_mut(occurrence.block)?;
@@ -395,7 +406,7 @@ fn downscale_at(
         return None;
     };
     let before = data.len();
-    let (new_data, new_media_type) = downscaler.downscale(data, media_type, DOWNSCALE_MAX_EDGE)?;
+    let (new_data, new_media_type) = downscaler.downscale(data, media_type, max_edge)?;
     if new_data.len() >= before {
         return None; // 缩小反而没省字节，不值得降质
     }
@@ -477,6 +488,7 @@ mod tests {
             hard_limit: 100_000,
             keep_full_images: 10,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let mut messages = vec![Message::user("look")];
@@ -503,6 +515,7 @@ mod tests {
             hard_limit: 10 * 1024 * 1024,
             keep_full_images: 3,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut messages = vec![Message::user("look")];
         for index in 0..4 {
@@ -523,6 +536,7 @@ mod tests {
             hard_limit: 100_000,
             keep_full_images: 3,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut messages = vec![Message::user("look")];
         for index in 0..6 {
@@ -552,6 +566,7 @@ mod tests {
             hard_limit: 1,
             keep_full_images: 0,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut image_block = image("ignored.png", 50_000);
         if let ContentBlock::Image { path, .. } = &mut image_block {
@@ -626,6 +641,7 @@ mod tests {
             hard_limit: 10,
             keep_full_images: 0,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut messages = vec![Message::user("look")];
         for index in 0..3 {
@@ -657,6 +673,61 @@ mod tests {
         }
     }
 
+    /// 记录收到的目标长边，供「按 limits 传参」的断言使用。
+    struct RecordingDownscaler {
+        seen_max_edge: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl RecordingDownscaler {
+        fn new() -> Self {
+            Self {
+                seen_max_edge: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn seen(&self) -> Vec<u32> {
+            self.seen_max_edge.lock().unwrap().clone()
+        }
+    }
+
+    impl ImageDownscaler for RecordingDownscaler {
+        fn downscale(
+            &self,
+            data: &str,
+            media_type: &str,
+            max_edge: u32,
+        ) -> Option<(String, String)> {
+            self.seen_max_edge.lock().unwrap().push(max_edge);
+            Some((data[..data.len() / 100].to_string(), media_type.to_string()))
+        }
+    }
+
+    /// 第 2 级降级的目标长边来自 `limits.downscale_max_edge`，而不是硬编码的
+    /// `DOWNSCALE_MAX_EDGE`：用户把 `vision.max_image_dimension` 设到 1024 以下
+    /// 时，二次降级必须跟着收窄，否则会反向放大。
+    #[test]
+    fn level_two_downscale_uses_the_limits_cap() {
+        let limits = ProjectionLimits {
+            soft_limit: 10,
+            hard_limit: 100_000,
+            keep_full_images: 0,
+            max_images: None,
+            downscale_max_edge: 512,
+        };
+        let mut messages = vec![Message::user("look")];
+        messages.extend(tool_round_trip("t1", "a.png", 300_000));
+        let downscaler = RecordingDownscaler::new();
+
+        let projection = project_with(&messages, &limits, Some(&downscaler));
+
+        assert_eq!(projection.step, ProjectionStep::Downscaled);
+        assert_eq!(
+            downscaler.seen(),
+            vec![512],
+            "level 2 must use limits.downscale_max_edge, not 1024"
+        );
+    }
+
     /// 缩不动的降级器：用来验证「缩不动就退到占位」。
     struct UnsupportedDownscaler;
 
@@ -673,6 +744,7 @@ mod tests {
             hard_limit: 100_000,
             keep_full_images: 0,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "a.png", 300_000));
@@ -700,6 +772,7 @@ mod tests {
             hard_limit: 1000,
             keep_full_images: 0,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "a.png", 300_000));
@@ -718,6 +791,7 @@ mod tests {
             hard_limit: 1000,
             keep_full_images: 0,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "a.png", 300_000));
@@ -828,6 +902,7 @@ mod tests {
             hard_limit: usize::MAX,
             keep_full_images: 0,
             max_images: Some(3),
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let projection = project_with(&messages, &limits, None);
@@ -857,6 +932,7 @@ mod tests {
             hard_limit: usize::MAX,
             keep_full_images: 0,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let projection = project_with(&messages, &limits, None);
@@ -883,6 +959,7 @@ mod tests {
             hard_limit: usize::MAX,
             keep_full_images: 0,
             max_images: Some(2),
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let projection = project_with(&messages, &limits, None);
@@ -915,6 +992,7 @@ mod tests {
             hard_limit: usize::MAX,
             keep_full_images: 0,
             max_images: Some(2),
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let projection = project_with(&messages, &limits, None);
@@ -954,6 +1032,7 @@ mod tests {
             hard_limit: usize::MAX,
             keep_full_images: 0,
             max_images: Some(2),
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let projection = project_with(&messages, &limits, None);
@@ -982,6 +1061,7 @@ mod tests {
             hard_limit: 100_000,
             keep_full_images: 0,
             max_images: Some(2),
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let projection = project_with(&messages, &limits, Some(&HalvingDownscaler));
@@ -1014,6 +1094,7 @@ mod tests {
             hard_limit: 1,
             keep_full_images: 0,
             max_images: Some(1),
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let projection = project_with(&messages, &limits, Some(&UnsupportedDownscaler));
@@ -1036,6 +1117,7 @@ mod tests {
             hard_limit: usize::MAX,
             keep_full_images: 0,
             max_images: Some(10),
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
 
         let projection = project_with(&messages, &limits, None);
@@ -1053,6 +1135,7 @@ mod tests {
             hard_limit: 320_000, // 缩掉一张（省 297k）即可收敛
             keep_full_images: 1,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "old.png", 300_000));
@@ -1086,6 +1169,7 @@ mod tests {
             hard_limit: 100_000,
             keep_full_images: 1,
             max_images: None,
+            downscale_max_edge: DOWNSCALE_MAX_EDGE,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "old.png", 300_000));

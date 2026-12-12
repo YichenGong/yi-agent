@@ -226,7 +226,16 @@ pub(crate) fn build_runtime_tooling(
     // subagent spawn tools, and it reads the thread's live YOLO switch.
     let controller =
         yi_agent_tools::SandboxController::new(yolo.clone(), cfg.sandbox, cfg.sandbox_promotable);
-    let setup = yi_agent_runtime::bootstrap::build_tool_setup_with_controller(
+    // 本函数**替换**掉 `bootstrap_agent` 建的那份工具集，所以 `view_image` 的
+    // 长边解析器必须在这里重新接上：漏接就让 `vision.max_image_dimension` 在
+    // 委派/挂根之后退回写死的 2048。绑定经 thread-local 传入（见
+    // [`with_session_live_settings`]），与本文件既有的 `SESSION_MODEL_REF` 同形：
+    // 工厂闭包是 `Fn + 'static`，签名里带不进逐会话参数。
+    let image_max_dim = SESSION_LIVE_SETTINGS.with(|slot| {
+        let guard = slot.borrow();
+        yi_agent_runtime::bootstrap::image_dim_resolver(cfg, guard.as_ref())
+    });
+    let setup = yi_agent_runtime::bootstrap::build_tool_setup_with_controller_and_image_dim(
         cfg,
         false,
         &roots,
@@ -234,6 +243,7 @@ pub(crate) fn build_runtime_tooling(
         std::iter::once(("YI_AGENT_THREAD_ID".to_string(), thread_id.to_string()))
             .chain(extra_session_env)
             .collect(),
+        Some(image_max_dim),
     )
     .map_err(|error| error.to_string())?;
     let mut registry = (*setup.tools).clone();
@@ -504,6 +514,31 @@ thread_local! {
     pub(crate) static SESSION_MODEL_REF: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
+thread_local! {
+    /// 本次 `build_runtime_tooling` 调用所属会话的运行期设置绑定。理由同
+    /// [`SESSION_MODEL_REF`]：装配函数参数很多，且测试要逐个补一个只会传
+    /// `None` 的实参；用 thread-local 传入能让「新会话 / resume / 委派挂根」三条
+    /// 生产路径共用一处接线，测试则自动继承 `None` 的旧行为。
+    ///
+    /// 设值范围严格包住同步的 `build_runtime_tooling` 调用：期间无 `await`，
+    /// 不会被别的任务读到。
+    pub(crate) static SESSION_LIVE_SETTINGS:
+        std::cell::RefCell<Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// 在装配本会话工具集前设定运行期设置绑定，返回后**恢复**调用前的值。
+pub(crate) fn with_session_live_settings<T>(
+    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    f: impl FnOnce() -> T,
+) -> T {
+    SESSION_LIVE_SETTINGS.with(|slot| {
+        let previous = slot.replace(binding);
+        let out = f();
+        slot.replace(previous);
+        out
+    })
+}
+
 /// 在调用工厂(`build_agent`)前设定本次会话的模型覆盖(清单显示名),供工厂解析。
 ///
 /// 调用返回后恢复调用前的值,故嵌套调用(如 `thread/start` 内再建其它 agent)不会
