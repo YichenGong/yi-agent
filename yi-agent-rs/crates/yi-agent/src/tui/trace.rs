@@ -668,18 +668,8 @@ fn state_color_with(state: &str, theme: TuiTheme) -> Color {
     state_color_for(task_state_presentation(state).tone, theme)
 }
 
-/// Colors come from [`TuiTheme::DARK`]. Render paths that know the terminal
-/// background must use [`render_subagent_list_with`].
-#[allow(dead_code)] // Kept as the pre-theming signature; `app.rs` uses `_with`.
-pub fn render_subagent_list(
-    popup: &TraceListPopup,
-    children: &SubagentListState,
-    area: Rect,
-) -> Paragraph<'static> {
-    render_subagent_list_with(popup, children, area, TuiTheme::DARK)
-}
-
-/// Theme-aware [`render_subagent_list`]. Also paints the raised surface.
+/// Renders the subagent list with the given theme. Also paints the raised
+/// surface.
 ///
 /// Pure in `popup`/`children`/`area`/`theme`: the scroll window is computed
 /// locally from the cursor (seeded by `scroll_top`) and never written back.
@@ -955,19 +945,6 @@ pub fn drill_targets<'a>(
 /// The trace body is rendered by [`HistoryView`], the same widget the main
 /// transcript uses, so folding and scrolling behave identically in both places.
 ///
-/// Colors come from [`TuiTheme::DARK`]. Render paths that know the terminal
-/// background must use [`render_subagent_detail_with`].
-#[allow(dead_code)] // Kept as the pre-theming signature; `app.rs` uses `_with`.
-pub fn render_subagent_detail(
-    f: &mut Frame,
-    detail: &TraceDetailPopup,
-    children: &SubagentListState,
-    prompt: &DetailPrompt<'_>,
-    area: Rect,
-) {
-    render_subagent_detail_with(f, detail, children, prompt, area, TuiTheme::DARK);
-}
-
 /// The fixed identity header height (border included).
 const DETAIL_HEADER_H: u16 = 4;
 /// The smallest the trace body may shrink to before the children bar degrades.
@@ -1058,9 +1035,9 @@ pub fn detail_trace_viewport(
     (width, height)
 }
 
-/// Theme-aware [`render_subagent_detail`]. The theme reaches the embedded
-/// [`HistoryView`] too: a light popup around a dark-palette transcript would be
-/// half-themed.
+/// Renders the open task's trace/detail with the given theme. The theme reaches
+/// the embedded [`HistoryView`] too: a light popup around a dark-palette
+/// transcript would be half-themed.
 ///
 /// The layout is four optional sections: a fixed identity header, a children
 /// bar only when there is something to drill into, the trace itself, and a
@@ -2662,7 +2639,14 @@ mod tests {
         terminal
             .draw(|f| {
                 let area = f.area();
-                render_subagent_detail(f, detail, state, &DetailPrompt::default(), area);
+                render_subagent_detail_with(
+                    f,
+                    detail,
+                    state,
+                    &DetailPrompt::default(),
+                    area,
+                    TuiTheme::DARK,
+                );
             })
             .expect("draw the detail");
         let buffer = terminal.backend().buffer();

@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::tui::state::TaskStatus;
 use ratatui::style::Color;
