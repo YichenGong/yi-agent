@@ -55,6 +55,33 @@ pub enum MessageDeliveryError {
     RecipientTerminal,
 }
 
+/// Why a supervisor mutation was refused.
+///
+/// Every variant keeps the semantics of the `String` it replaced, so existing
+/// log greps still find the same situations; only the *type* is new, which is
+/// what lets callers branch on cause instead of parsing prose.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SupervisorError {
+    /// No record exists for this id. Replaces every `"task does not exist"`.
+    #[error("unknown task {0}")]
+    TaskNotFound(TaskId),
+    /// The session container was explicitly closed and no longer admits work.
+    #[error("session container {0} is closed")]
+    SessionClosed(TaskId),
+    /// The task exists but its current state forbids the operation.
+    #[error("{detail}")]
+    InvalidState {
+        task_id: Option<TaskId>,
+        detail: String,
+    },
+    /// The arguments, not the task state, are unusable.
+    #[error("{0}")]
+    Validation(String),
+    /// A worker-level precondition failed (missing worker, terminal worker).
+    #[error("{0}")]
+    Worker(String),
+}
+
 /// Why `start_worker` could not install a worker.
 ///
 /// `Factory` carries every id whose state changed. That is usually just the
@@ -277,7 +304,7 @@ impl AgentSupervisor {
     ///
     /// This is the *only* place a session's open lifetime ends. A normal turn
     /// end, a temporary detach or a daemon restart must not call it.
-    pub fn close_session_container(&mut self) -> Result<Vec<TaskId>, String> {
+    pub fn close_session_container(&mut self) -> Result<Vec<TaskId>, SupervisorError> {
         let root = self.root_task_id.clone();
         if self
             .records
@@ -285,7 +312,10 @@ impl AgentSupervisor {
             .map(|record| record.task.role() != TaskRole::SessionContainer)
             != Some(false)
         {
-            return Err("this supervisor's root is not a session container".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(root.clone()),
+                detail: "this supervisor's root is not a session container".into(),
+            });
         }
         self.mark_session_container_closed();
         let mut changed = Vec::new();
@@ -450,13 +480,13 @@ impl AgentSupervisor {
         objective: String,
         workspace_mode: ChildWriteMode,
         model: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupervisorError> {
         let parent_id = task
             .parent_id
             .clone()
-            .ok_or_else(|| "hydrated child has no parent".to_string())?;
+            .ok_or_else(|| SupervisorError::Validation("hydrated child has no parent".into()))?;
         if !self.records.contains_key(&parent_id) {
-            return Err("hydrated child parent is missing".into());
+            return Err(SupervisorError::TaskNotFound(parent_id));
         }
         let task_id = task.id.clone();
         let mut record = TaskRecord::new(task, objective);
@@ -473,9 +503,9 @@ impl AgentSupervisor {
         &mut self,
         task_id: TaskId,
         report: String,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupervisorError> {
         let Some(record) = self.records.get_mut(&task_id) else {
-            return Err("hydrated completion report references a missing task".into());
+            return Err(SupervisorError::TaskNotFound(task_id));
         };
         record.completion_report = Some(report);
         Ok(())
@@ -492,11 +522,11 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         delivery: DeliveryReport,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupervisorError> {
         let record = self
             .records
             .get_mut(task_id)
-            .ok_or_else(|| "hydrated delivery references a missing task".to_string())?;
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?;
         record.task.hydrate_delivery(delivery);
         Ok(())
     }
@@ -519,12 +549,14 @@ impl AgentSupervisor {
         objective: String,
         workspace_mode: ChildWriteMode,
         model: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupervisorError> {
         if !self.records.contains_key(&parent_id) {
-            return Err("recovered child parent is missing".into());
+            return Err(SupervisorError::TaskNotFound(parent_id));
         }
         if matches!(depth, super::task::TaskDepth::Root) {
-            return Err("recovered child has root depth".into());
+            return Err(SupervisorError::Validation(
+                "recovered child has root depth".into(),
+            ));
         }
         let root_session_id = self
             .records
@@ -670,9 +702,13 @@ impl AgentSupervisor {
     /// how an autonomous session is told to run in an isolated worktree instead of
     /// in the project directory. The directory must already exist: the runtime
     /// resolves a path, it never creates one.
-    pub fn set_workdir(&mut self, task_id: &TaskId, workdir: PathBuf) -> Result<(), String> {
+    pub fn set_workdir(
+        &mut self,
+        task_id: &TaskId,
+        workdir: PathBuf,
+    ) -> Result<(), SupervisorError> {
         let Some(record) = self.record_mut(task_id) else {
-            return Err("task does not exist".into());
+            return Err(SupervisorError::TaskNotFound(task_id.clone()));
         };
         record.workdir = Some(Some(workdir));
         self.notify_update();
@@ -706,12 +742,18 @@ impl AgentSupervisor {
         }
     }
 
-    pub fn set_objective(&mut self, task_id: &TaskId, objective: String) -> Result<(), String> {
+    pub fn set_objective(
+        &mut self,
+        task_id: &TaskId,
+        objective: String,
+    ) -> Result<(), SupervisorError> {
         if objective.trim().is_empty() {
-            return Err("task objective must be non-empty".into());
+            return Err(SupervisorError::Validation(
+                "task objective must be non-empty".into(),
+            ));
         }
         let Some(record) = self.record_mut(task_id) else {
-            return Err("task does not exist".into());
+            return Err(SupervisorError::TaskNotFound(task_id.clone()));
         };
         record.objective = objective;
         self.notify_update();
@@ -805,7 +847,7 @@ impl AgentSupervisor {
 
     /// Requests a cooperative safe checkpoint from every active worker. The
     /// caller is responsible for durably recording the paired runtime events.
-    pub fn request_safe_checkpoints(&mut self) -> Result<Vec<TaskId>, String> {
+    pub fn request_safe_checkpoints(&mut self) -> Result<Vec<TaskId>, SupervisorError> {
         let task_ids = self
             .records
             .iter()
@@ -821,7 +863,7 @@ impl AgentSupervisor {
     /// Records a recovery boundary for workers that missed the daemon's safe
     /// checkpoint deadline. The handles are removed so no provider/tool work
     /// can be replayed by this process after shutdown begins.
-    pub fn interrupt_unacknowledged_workers(&mut self) -> Result<Vec<TaskId>, String> {
+    pub fn interrupt_unacknowledged_workers(&mut self) -> Result<Vec<TaskId>, SupervisorError> {
         let task_ids = self
             .records
             .iter()
@@ -868,16 +910,16 @@ impl AgentSupervisor {
         task_id: &TaskId,
         _message_ids: &[super::task::MessageId],
         evidence: impl Into<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupervisorError> {
         self.records
             .get(task_id)
             .and_then(|record| record.worker.as_ref())
-            .ok_or_else(|| "worker does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::Worker(format!("worker does not exist: {task_id}")))?
             .cancel();
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
@@ -989,7 +1031,8 @@ impl AgentSupervisor {
         let message_capability = start.message_capability.clone();
         // Admission is visible before the application factory can create any
         // side effects. A factory failure is reduced to a terminal task state.
-        self.start_task(task_id)?;
+        self.start_task(task_id)
+            .map_err(|error| WorkerStartError::Catalogue(error.to_string()))?;
         let handle = match factory
             .start_with_provider_turn_gate(start, provider_turn_gate)
             .await
@@ -1004,7 +1047,7 @@ impl AgentSupervisor {
                 let message = error.to_string();
                 let affected = self
                     .fail_task(task_id, message.clone())
-                    .map_err(WorkerStartError::Catalogue)?;
+                    .map_err(|error| WorkerStartError::Catalogue(error.to_string()))?;
                 return Err(WorkerStartError::Factory { message, affected });
             }
         };
@@ -1015,11 +1058,11 @@ impl AgentSupervisor {
         Ok(())
     }
 
-    pub fn cancel_worker(&mut self, task_id: &TaskId) -> Result<(), String> {
+    pub fn cancel_worker(&mut self, task_id: &TaskId) -> Result<(), SupervisorError> {
         self.records
             .get(task_id)
             .and_then(|record| record.worker.as_ref())
-            .ok_or_else(|| "worker does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::Worker(format!("worker does not exist: {task_id}")))?
             .cancel();
         Ok(())
     }
@@ -1028,11 +1071,11 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         workspace: WorkspaceLeaseId,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupervisorError> {
         let record = self
             .records
             .get_mut(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?;
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?;
         record.task.workspace = Some(workspace);
         self.notify_update();
         Ok(())
@@ -1042,7 +1085,7 @@ impl AgentSupervisor {
     /// terminal tasks. A normal model completion without a structured delivery
     /// is intentionally not a coding completion: a coding child finishes only
     /// by delivering a validated commit.
-    pub fn reconcile_worker_events(&mut self) -> Result<Vec<TaskId>, String> {
+    pub fn reconcile_worker_events(&mut self) -> Result<Vec<TaskId>, SupervisorError> {
         let events = self
             .records
             .iter()
@@ -1074,7 +1117,7 @@ impl AgentSupervisor {
             let record = self
                 .records
                 .get(&task_id)
-                .ok_or_else(|| "worker task does not exist".to_string())?;
+                .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?;
             if record.task.state().is_terminal() {
                 continue;
             }
@@ -1097,19 +1140,17 @@ impl AgentSupervisor {
                             .task
                             .parent_id
                             .clone()
-                            .ok_or_else(|| {
-                                "root tasks cannot submit parent delivery".to_string()
+                            .ok_or_else(|| SupervisorError::InvalidState {
+                                task_id: Some(task_id.clone()),
+                                detail: "root tasks cannot submit parent delivery".into(),
                             })?;
-                        affected.extend(
-                            self.reduce_task(
-                                &task_id,
-                                TaskEvent::WorkerDelivered {
-                                    attempt_id: attempt_id.clone(),
-                                    delivery: delivery.clone(),
-                                },
-                            )
-                            .map_err(|error| error.to_string())?,
-                        );
+                        affected.extend(self.reduce_task(
+                            &task_id,
+                            TaskEvent::WorkerDelivered {
+                                attempt_id: attempt_id.clone(),
+                                delivery: delivery.clone(),
+                            },
+                        )?);
                         (attempt_id, parent_id)
                     };
                     // The child's terminal outcome is normally the parent's next
@@ -1138,7 +1179,7 @@ impl AgentSupervisor {
                     if let Err(error) = notification
                         && !matches!(error, MessageDeliveryError::RecipientTerminal)
                     {
-                        return Err(error.to_string());
+                        return Err(SupervisorError::Worker(error.to_string()));
                     }
                 }
                 WorkerEvent::Completed { report } => {
@@ -1149,9 +1190,10 @@ impl AgentSupervisor {
                         .task
                         .active_attempt_id()
                         .clone();
-                    affected = self
-                        .reduce_task(&task_id, TaskEvent::WorkerCompletedNoChanges { attempt_id })
-                        .map_err(|error| error.to_string())?;
+                    affected = self.reduce_task(
+                        &task_id,
+                        TaskEvent::WorkerCompletedNoChanges { attempt_id },
+                    )?;
                     if let Some(record) = self.records.get_mut(&task_id) {
                         record.completion_report = Some(report);
                     }
@@ -1164,15 +1206,13 @@ impl AgentSupervisor {
                         .task
                         .active_attempt_id()
                         .clone();
-                    affected = self
-                        .reduce_task(
-                            &task_id,
-                            TaskEvent::WorkerBudgetExhausted {
-                                attempt_id,
-                                kind: BudgetKind::Turns,
-                            },
-                        )
-                        .map_err(|error| error.to_string())?;
+                    affected = self.reduce_task(
+                        &task_id,
+                        TaskEvent::WorkerBudgetExhausted {
+                            attempt_id,
+                            kind: BudgetKind::Turns,
+                        },
+                    )?;
                     // Keep the partial transcript: a truncated report is still
                     // the parent's only window into what the child managed.
                     if let Some(record) = self.records.get_mut(&task_id) {
@@ -1187,9 +1227,8 @@ impl AgentSupervisor {
                         .task
                         .active_attempt_id()
                         .clone();
-                    affected = self
-                        .reduce_task(&task_id, TaskEvent::PauseAcknowledged { attempt_id })
-                        .map_err(|error| error.to_string())?;
+                    affected =
+                        self.reduce_task(&task_id, TaskEvent::PauseAcknowledged { attempt_id })?;
                 }
                 WorkerEvent::Failed(message) => {
                     let attempt_id = self
@@ -1199,15 +1238,13 @@ impl AgentSupervisor {
                         .task
                         .active_attempt_id()
                         .clone();
-                    affected = self
-                        .reduce_task(
-                            &task_id,
-                            TaskEvent::WorkerFailed {
-                                attempt_id,
-                                failure: TaskFailure::new(message),
-                            },
-                        )
-                        .map_err(|error| error.to_string())?;
+                    affected = self.reduce_task(
+                        &task_id,
+                        TaskEvent::WorkerFailed {
+                            attempt_id,
+                            failure: TaskFailure::new(message),
+                        },
+                    )?;
                 }
                 WorkerEvent::RecoveryConflict(message) => {
                     let attempt_id = self
@@ -1217,15 +1254,13 @@ impl AgentSupervisor {
                         .task
                         .active_attempt_id()
                         .clone();
-                    affected = self
-                        .reduce_task(
-                            &task_id,
-                            TaskEvent::RecoveryConflict {
-                                attempt_id,
-                                reason: BlockReason(format!("recovery_conflict: {message}")),
-                            },
-                        )
-                        .map_err(|error| error.to_string())?;
+                    affected = self.reduce_task(
+                        &task_id,
+                        TaskEvent::RecoveryConflict {
+                            attempt_id,
+                            reason: BlockReason(format!("recovery_conflict: {message}")),
+                        },
+                    )?;
                 }
                 WorkerEvent::Cancelled => {
                     // Cancelling the task reduces it to `Cancelled`, a settled
@@ -1241,17 +1276,15 @@ impl AgentSupervisor {
                         .task
                         .active_attempt_id()
                         .clone();
-                    affected = self
-                        .reduce_task(
-                            &task_id,
-                            TaskEvent::WorkerFailed {
-                                attempt_id,
-                                failure: TaskFailure::new(
-                                    "worker completed without a structured delivery report",
-                                ),
-                            },
-                        )
-                        .map_err(|error| error.to_string())?;
+                    affected = self.reduce_task(
+                        &task_id,
+                        TaskEvent::WorkerFailed {
+                            attempt_id,
+                            failure: TaskFailure::new(
+                                "worker completed without a structured delivery report",
+                            ),
+                        },
+                    )?;
                 }
             }
             for id in std::iter::once(task_id.clone()).chain(affected) {
@@ -1347,9 +1380,9 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         recursive: bool,
-    ) -> Result<Vec<TaskId>, String> {
+    ) -> Result<Vec<TaskId>, SupervisorError> {
         if !self.records.contains_key(task_id) {
-            return Err("task does not exist".into());
+            return Err(SupervisorError::TaskNotFound(task_id.clone()));
         }
         let mut task_ids = Vec::new();
         self.collect_cancellation_targets(task_id, recursive, &mut task_ids);
@@ -1387,14 +1420,20 @@ impl AgentSupervisor {
         Ok(affected)
     }
 
-    pub fn pause_task(&mut self, task_id: &TaskId, reason: PauseReason) -> Result<(), String> {
+    pub fn pause_task(
+        &mut self,
+        task_id: &TaskId,
+        reason: PauseReason,
+    ) -> Result<(), SupervisorError> {
         if !self.has_worker(task_id) {
-            return Err("worker does not exist".to_string());
+            return Err(SupervisorError::Worker(format!(
+                "worker does not exist: {task_id}"
+            )));
         }
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
@@ -1412,11 +1451,11 @@ impl AgentSupervisor {
         Ok(())
     }
 
-    pub fn resume_task(&mut self, task_id: &TaskId) -> Result<(), String> {
+    pub fn resume_task(&mut self, task_id: &TaskId) -> Result<(), SupervisorError> {
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
@@ -1758,14 +1797,16 @@ impl AgentSupervisor {
         &mut self,
         recipient: &TaskId,
         message_id: &super::task::MessageId,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupervisorError> {
         let body = self
             .records
             .get(recipient)
-            .ok_or_else(|| "recipient task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(recipient.clone()))?
             .mailbox
             .user_instruction(message_id)
-            .ok_or_else(|| "committed user instruction does not exist".to_string())?;
+            .ok_or_else(|| {
+                SupervisorError::Validation("committed user instruction does not exist".into())
+            })?;
         if let Some(worker) = self
             .records
             .get(recipient)
@@ -1827,16 +1868,19 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         reason: PauseReason,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupervisorError> {
         if self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .state()
             .is_terminal()
         {
-            return Err("terminal task cannot be paused".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(task_id.clone()),
+                detail: "terminal task cannot be paused".into(),
+            });
         }
         if matches!(
             self.records.get(task_id).map(|record| record.task.state()),
@@ -1974,19 +2018,25 @@ impl AgentSupervisor {
     /// Only a task with no worker and no committed children may be abandoned; those
     /// invariants are asserted rather than assumed, because abandoning a live task
     /// would strand its worker outside every enumerable set.
-    pub fn abandon_uncommitted_task(&mut self, task_id: &TaskId) -> Result<(), String> {
+    pub fn abandon_uncommitted_task(&mut self, task_id: &TaskId) -> Result<(), SupervisorError> {
         if !self.records.contains_key(task_id) {
             return Ok(());
         }
         if self.has_worker(task_id) {
-            return Err("a task with a worker cannot be abandoned".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(task_id.clone()),
+                detail: "a task with a worker cannot be abandoned".into(),
+            });
         }
         let has_children = self
             .records
             .get(task_id)
             .is_some_and(|record| !record.children.is_empty());
         if has_children {
-            return Err("a task with children cannot be abandoned".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(task_id.clone()),
+                detail: "a task with children cannot be abandoned".into(),
+            });
         }
         if let Some(record) = self.records.remove(task_id) {
             let parent_id = record.task.parent_id.unwrap_or_else(|| task_id.clone());
@@ -2006,11 +2056,11 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         message: impl Into<String>,
-    ) -> Result<Vec<TaskId>, String> {
+    ) -> Result<Vec<TaskId>, SupervisorError> {
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
@@ -2027,7 +2077,7 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         evidence: WatchdogEvidence,
-    ) -> Result<Vec<TaskId>, String> {
+    ) -> Result<Vec<TaskId>, SupervisorError> {
         self.reduce_watchdog_event(task_id, |attempt_id| TaskEvent::WatchdogStalled {
             attempt_id,
             evidence,
@@ -2038,7 +2088,7 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         kind: TimeoutKind,
-    ) -> Result<Vec<TaskId>, String> {
+    ) -> Result<Vec<TaskId>, SupervisorError> {
         self.reduce_watchdog_event(task_id, |attempt_id| TaskEvent::WatchdogTimedOut {
             attempt_id,
             kind,
@@ -2049,7 +2099,7 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         kind: BudgetKind,
-    ) -> Result<Vec<TaskId>, String> {
+    ) -> Result<Vec<TaskId>, SupervisorError> {
         self.reduce_watchdog_event(task_id, |attempt_id| TaskEvent::WatchdogBudgetExhausted {
             attempt_id,
             kind,
@@ -2063,7 +2113,7 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         event: impl FnOnce(AttemptId) -> TaskEvent,
-    ) -> Result<Vec<TaskId>, String> {
+    ) -> Result<Vec<TaskId>, SupervisorError> {
         if let Some(worker) = self
             .records
             .get(task_id)
@@ -2074,21 +2124,24 @@ impl AgentSupervisor {
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
         self.reduce_task(task_id, event(attempt_id))
     }
 
-    pub fn start_task(&mut self, task_id: &TaskId) -> Result<(), String> {
+    pub fn start_task(&mut self, task_id: &TaskId) -> Result<(), SupervisorError> {
         let task = &self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task;
         if task.role() == TaskRole::SessionContainer {
-            return Err("a session container does not run as a worker".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(task_id.clone()),
+                detail: "a session container does not run as a worker".into(),
+            });
         }
         let attempt_id = task.active_attempt_id().clone();
         self.reduce_task(task_id, TaskEvent::AdmissionGranted { attempt_id })?;
@@ -2102,14 +2155,17 @@ impl AgentSupervisor {
     /// refusing it; but its row still records "the first turn began", and the
     /// in-memory task must agree with that row or the next hydration would read
     /// two different states. This performs only the reducer transition.
-    pub fn admit_session_container(&mut self, task_id: &TaskId) -> Result<(), String> {
+    pub fn admit_session_container(&mut self, task_id: &TaskId) -> Result<(), SupervisorError> {
         let task = &self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task;
         if task.role() != TaskRole::SessionContainer {
-            return Err("only a session container is admitted without a worker".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(task_id.clone()),
+                detail: "only a session container is admitted without a worker".into(),
+            });
         }
         let attempt_id = task.active_attempt_id().clone();
         self.reduce_task(task_id, TaskEvent::AdmissionGranted { attempt_id })?;
@@ -2122,11 +2178,11 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         request: PermissionRequestId,
-    ) -> Result<AttemptId, String> {
+    ) -> Result<AttemptId, SupervisorError> {
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
@@ -2148,11 +2204,11 @@ impl AgentSupervisor {
         task_id: &TaskId,
         request: PermissionRequestId,
         decision: PermissionDecision,
-    ) -> Result<AttemptId, String> {
+    ) -> Result<AttemptId, SupervisorError> {
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
@@ -2179,7 +2235,7 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         message: impl Into<String>,
-    ) -> Result<Vec<TaskId>, String> {
+    ) -> Result<Vec<TaskId>, SupervisorError> {
         if matches!(
             self.task(task_id).map(AgentTask::state),
             Some(TaskState::Queued)
@@ -2189,7 +2245,7 @@ impl AgentSupervisor {
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
@@ -2206,19 +2262,28 @@ impl AgentSupervisor {
 
     /// Creates a fresh attempt only after a terminal outcome, preserving the
     /// prior attempt's evidence for later user inspection.
-    pub fn retry_task(&mut self, task_id: &TaskId) -> Result<super::task::TaskAttempt, String> {
+    pub fn retry_task(
+        &mut self,
+        task_id: &TaskId,
+    ) -> Result<super::task::TaskAttempt, SupervisorError> {
         let task = &self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task;
         if task.role() == TaskRole::SessionContainer {
             // Re-delegation is a fresh binding/turn, never a re-run of the old
             // execution and never a new worker attempt.
-            return Err("a session container is refreshed by a new turn, not a retry".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(task_id.clone()),
+                detail: "a session container is refreshed by a new turn, not a retry".into(),
+            });
         }
         if !task.state().is_terminal() {
-            return Err("retry requires a terminal task state".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(task_id.clone()),
+                detail: "retry requires a terminal task state".into(),
+            });
         }
         // A cancelled worker may still have a handle until its asynchronous
         // event is reconciled; a successor attempt must not inherit it.
@@ -2229,7 +2294,7 @@ impl AgentSupervisor {
         let attempt_id = self
             .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?
             .task
             .active_attempt_id()
             .clone();
@@ -2247,12 +2312,15 @@ impl AgentSupervisor {
     pub fn resume_recovery_task(
         &mut self,
         task_id: &TaskId,
-    ) -> Result<super::task::TaskAttempt, String> {
+    ) -> Result<super::task::TaskAttempt, SupervisorError> {
         if !matches!(
             self.task(task_id).map(|task| task.state()),
             Some(TaskState::RecoveryRequired(_))
         ) {
-            return Err("recovery resume requires a recovery-required task".into());
+            return Err(SupervisorError::InvalidState {
+                task_id: Some(task_id.clone()),
+                detail: "recovery resume requires a recovery-required task".into(),
+            });
         }
         self.retry_task(task_id)
     }
@@ -2376,7 +2444,7 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         event: TaskEvent,
-    ) -> Result<Vec<TaskId>, String> {
+    ) -> Result<Vec<TaskId>, SupervisorError> {
         self.reduce_task_returning_transition(task_id, event)
             .map(|(changed, _transition)| changed)
     }
@@ -2391,16 +2459,19 @@ impl AgentSupervisor {
         &mut self,
         task_id: &TaskId,
         event: TaskEvent,
-    ) -> Result<(Vec<TaskId>, TransitionResult), String> {
+    ) -> Result<(Vec<TaskId>, TransitionResult), SupervisorError> {
         let transition = {
             let record = self
                 .records
                 .get_mut(task_id)
-                .ok_or_else(|| "task does not exist".to_string())?;
+                .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?;
             record
                 .task
                 .reduce(event, chrono::Utc::now())
-                .map_err(|error| error.to_string())?
+                .map_err(|error| SupervisorError::InvalidState {
+                    task_id: Some(task_id.clone()),
+                    detail: error.to_string(),
+                })?
         };
         let mut changed = vec![task_id.clone()];
         changed.extend(self.settle_terminal(task_id));
@@ -2970,7 +3041,10 @@ mod tests {
         let error = supervisor
             .set_workdir(&unknown, PathBuf::from("/tmp/example-worktree"))
             .unwrap_err();
-        assert_eq!(error, "task does not exist");
+        assert!(
+            matches!(error, SupervisorError::TaskNotFound(ref id) if id == &unknown),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -3387,5 +3461,35 @@ mod tests {
         // Clearing extra roots is the same "never set" state, not a stale set.
         supervisor.set_extra_roots(&child, Vec::new());
         assert!(supervisor.extra_roots(&child).is_none());
+    }
+
+    /// The typed error has to actually distinguish causes, not just replace one
+    /// opaque `String` with another. These are the two branches the runtime and
+    /// the UI make different decisions on.
+    #[test]
+    fn supervisor_error_distinguishes_unknown_task_and_validation() {
+        let mut supervisor =
+            AgentSupervisor::new_with_objective(RootSessionId::new(), "first".into());
+        let missing = TaskId::new();
+
+        let error = supervisor.start_task(&missing).unwrap_err();
+        assert!(
+            matches!(error, SupervisorError::TaskNotFound(ref id) if id == &missing),
+            "a missing task must be typed, got {error:?}"
+        );
+
+        let root = supervisor.root_task_id().clone();
+        let error = supervisor.set_objective(&root, "   ".into()).unwrap_err();
+        assert!(
+            matches!(error, SupervisorError::Validation(_)),
+            "blank objective is an argument problem, not a missing task, got {error:?}"
+        );
+
+        // A state refusal names the task it refused, so a UI can address it.
+        let error = supervisor.admit_session_container(&root).unwrap_err();
+        assert!(
+            matches!(error, SupervisorError::InvalidState { task_id: Some(ref id), .. } if id == &root),
+            "admitting a non-container is a state refusal, got {error:?}"
+        );
     }
 }
