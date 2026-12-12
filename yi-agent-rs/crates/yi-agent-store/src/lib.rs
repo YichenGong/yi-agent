@@ -1,8 +1,10 @@
-//! yi-agent-store: session persistence layer.
+//! yi-agent-store: daemon & subagent runtime state store (`runtime.db`).
 //!
-//! 负责会话历史的本地持久化(类似 ~/.claude/projects/)。
-//! 依赖 `yi-agent-core` 的 `Session` 抽象,具体存储后端(如 SQLite)
-//! 在本 crate 内实现。
+//! 负责 daemon / subagent 运行时任务状态持久化（SQLite `runtime.db`，schema v21）、
+//! `RuntimeCoordinator` 任务编排与本地 Unix socket IPC。
+//!
+//! 对话/线程历史持久化（`threads.db`、`<id>.meta.json`、`<id>.partial.json`、`<id>.lock`）
+//! 属于正交业务域，位于 `yi-agent-app-server::thread_store`。
 
 pub mod deadline;
 pub mod ipc;
