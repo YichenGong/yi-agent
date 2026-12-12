@@ -221,6 +221,8 @@ describe("MessageInput", () => {
     const card = screen.getByTestId("composer-card");
     expect(card.className).toContain("rounded-2xl");
     expect(card.className).toContain("shadow-sm");
+    const textarea = screen.getByRole("textbox");
+    expect(textarea.className.split(/\s+/)).toContain("placeholder:text-fg-faint/60");
   });
 
   it("keeps the docked chat variant as the default composer shape", () => {
