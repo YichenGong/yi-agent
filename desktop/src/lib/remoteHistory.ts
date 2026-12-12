@@ -13,7 +13,7 @@
  * `hasOlder` is the only non-obvious part of the response, so it lives here
  * (with tests) instead of being re-derived inline in `App.tsx`.
  */
-import type { Item, WireTotals, WireUsage } from "./protocol";
+import type { Item, WireSubagentTotals, WireTotals, WireUsage } from "./protocol";
 
 /**
  * Mobile/remote client paging bounds.
@@ -40,6 +40,14 @@ export interface ReadItemsResponse {
   totalCount?: number;
   /** The `beforeItemId` we sent no longer exists in the server's log. */
   anchorMissing?: boolean;
+  /**
+   * Best-effort subagent usage total for the conversation.
+   *
+   * Optional: a server that cannot reach the store daemon omits the key. The
+   * client treats a missing value as "nothing to adopt" and keeps its own
+   * state, which starts at zero.
+   */
+  subagentTotals?: WireSubagentTotals | null;
 }
 
 /**
