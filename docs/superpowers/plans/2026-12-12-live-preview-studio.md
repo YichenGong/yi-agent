@@ -4,7 +4,7 @@
 
 **Goal:** Build the experimental `live_preview` right-sidebar preview studio with automatic localhost dev-server detection, multi-file incremental snapshot recording, timeline rewind/playback over real HMR, and a runnable multi-file Vite demo app to verify and showcase the entire flow end-to-end.
 
-**Architecture:** The feature is strictly gated behind `LIVE_PREVIEW_FLAG = "live_preview"` (`yi-agent-flags`, default `false`, fail-closed in `release` builds). On the backend (`yi-agent-app-server`), we add localhost URL extraction for running managed processes, a session-scoped incremental snapshot store (`~/.yi-agent/preview-snapshots/<thread_id>/`) that hooks into successful `write`/`edit` tool results and auto-restores LIVE head before `turn/start`, plus 3 RPC methods (`preview/timeline`, `preview/checkout`, `preview/setStepSkipped`) and 1 notification (`preview/snapshotAdded`). On the desktop frontend (`desktop/`), we narrow Tauri CSP `frame-src` to `http://localhost:* http://127.0.0.1:*`, add a `preview` tab to `ThreadDetailPanel` with `LivePreviewPanel`, playback controls, file capsules, Hot Reload toast, and demo-width toggle, and provide a standalone multi-file Vite demo project in `examples/live-preview-demo/` (ignored or self-contained) that can be run and showcased immediately.
+**Architecture:** The feature is strictly gated behind `LIVE_PREVIEW_FLAG = "live_preview"` (`yi-agent-flags`, default `false`, fail-closed in `release` builds). On the backend (`yi-agent-app-server`), we add localhost URL extraction for running managed processes, a session-scoped incremental snapshot store (`~/.yi-agent/preview-snapshots/<thread_id>/`) that hooks into successful `write`/`edit` tool results and auto-restores LIVE head before `turn/start`, plus 3 RPC methods (`preview/timeline`, `preview/checkout`, `preview/setStepSkipped`) and 1 notification (`preview/snapshotAdded`). On the desktop frontend (`desktop/`), we narrow Tauri CSP `frame-src` to `http://localhost:* http://127.0.0.1:*`, add a `preview` tab to `ThreadDetailPanel` with `LivePreviewPanel`, playback controls, file capsules, Hot Reload toast, and demo-width toggle, and generate a standalone multi-file Vite demo project under the gitignored `.artifacts/live-preview-demo/` directory purely for local verification and showcase (never tracked by git).
 
 **Tech Stack:** Rust (`yi-agent-flags`, `yi-agent-app-server`, `ts-rs`, `serde`, `regex`), TypeScript / React 19 / Tailwind CSS v4 / Vitest (`desktop/`), Tauri v2 (`tauri.conf.json`), Vite 6 (runnable multi-file showcase example).
 
@@ -43,7 +43,7 @@
 | `desktop/src/components/ThreadDetailPanel.test.tsx` | Modify | Add gate and tab-switching tests for `livePreviewEnabled` |
 | `desktop/src/hooks/useHandshakeRecovery.ts` & `desktop/src/App.tsx` | Modify | Read `live_preview` flag from `flags/list`, wire `usePreviewState`, handle `preview/snapshotAdded` & auto-restore on flag off |
 | `desktop/src/lib/i18n/messages/{zh,en}/shell.ts` | Modify | Add Chinese and English UI strings for the preview tab and controls |
-| `examples/live-preview-demo/` | Create | Runnable multi-file Vite Canvas baseball showcase app (4 modules + `index.html` + `package.json`) with step-by-step verification script |
+| `.artifacts/live-preview-demo/` | Create (untracked) | Local-only runnable multi-file Vite Canvas baseball showcase app (already gitignored via `/.artifacts/`, never committed) |
 
 ---
 
@@ -460,25 +460,24 @@ git commit -m "feat(desktop): add experimental LivePreviewPanel with playback an
 
 ---
 
-### Task 7: Runnable Multi-File Showcase Example (`examples/live-preview-demo/`)
+### Task 7: Local Verification Multi-File Showcase (`.artifacts/live-preview-demo/`, Untracked)
 
-**Files:**
-- Create: `examples/live-preview-demo/package.json`
-- Create: `examples/live-preview-demo/index.html`
-- Create: `examples/live-preview-demo/vite.config.js`
-- Create: `examples/live-preview-demo/src/main.js`
-- Create: `examples/live-preview-demo/src/camera.js`
-- Create: `examples/live-preview-demo/src/stadium.js`
-- Create: `examples/live-preview-demo/src/physics.js`
-- Create: `examples/live-preview-demo/src/game.js`
-- Create: `examples/live-preview-demo/README.md`
+**Files (gitignored via `/.artifacts/` — MUST NOT be added or committed to git):**
+- Create (local only): `.artifacts/live-preview-demo/package.json`
+- Create (local only): `.artifacts/live-preview-demo/index.html`
+- Create (local only): `.artifacts/live-preview-demo/vite.config.js`
+- Create (local only): `.artifacts/live-preview-demo/src/main.js`
+- Create (local only): `.artifacts/live-preview-demo/src/camera.js`
+- Create (local only): `.artifacts/live-preview-demo/src/stadium.js`
+- Create (local only): `.artifacts/live-preview-demo/src/physics.js`
+- Create (local only): `.artifacts/live-preview-demo/src/game.js`
 
 **Interfaces:**
-- Produces: A zero-backend, runnable multi-file Vite Canvas baseball batting game (`npm install && npm run dev`) listening on `http://localhost:5179` with instant Vite HMR, explicitly structured across 5 source files so live multi-file editing, Hot Reload toast, file capsules, and step-by-step rewind playback can be demonstrated and verified end-to-end.
+- Produces: A zero-backend, runnable multi-file Vite Canvas baseball batting game (`npm install && npm run dev`) listening on `http://localhost:5179` with instant Vite HMR, explicitly structured across 5 source files so live multi-file editing, Hot Reload toast, file capsules, and step-by-step rewind playback can be demonstrated and verified end-to-end without polluting git history.
 
-- [ ] **Step 1: Scaffold the multi-file Vite project**
+- [ ] **Step 1: Scaffold the multi-file Vite project under `.artifacts/live-preview-demo/`**
 
-Create `examples/live-preview-demo/` with:
+Create `.artifacts/live-preview-demo/` with:
 - `package.json`: Vite dev server (`"dev": "vite --port 5179 --strictPort"`), `"build": "vite build"`.
 - `index.html`: responsive canvas container + HUD bar matching clean dark/light neutral styling.
 - `src/camera.js`: 3D perspective projection helper & depth grid renderer (Stage 1).
@@ -487,17 +486,18 @@ Create `examples/live-preview-demo/` with:
 - `src/game.js`: batter swing animation (click / tap / Space), timing meter (Early / Perfect / Late), home-run fireworks + WebAudio hit sound, and 6-pitch playable round with replay button (Stages 5–9).
 - `src/main.js`: clean module entry point with `import.meta.hot` support so editing any module updates the live canvas smoothly without breaking the loop.
 
-- [ ] **Step 2: Verify the showcase example installs, builds, and serves cleanly**
+- [ ] **Step 2: Verify git ignores it and the demo builds & serves cleanly**
 
 Run:
 ```bash
-cd examples/live-preview-demo && npm install && npm run build
+git check-ignore -v .artifacts/live-preview-demo/package.json
+cd .artifacts/live-preview-demo && npm install && npm run build
 ```
-Expected: exit 0, `dist/` built with zero errors.
+Expected: `git check-ignore` matches `/.artifacts/` in `.gitignore`, and `npm run build` exits 0.
 
 Start dev server briefly and confirm HTTP 200 on `http://localhost:5179`:
 ```bash
-cd examples/live-preview-demo && npx vite --port 5179 --strictPort &
+cd .artifacts/live-preview-demo && npx vite --port 5179 --strictPort &
 SERVER_PID=$!
 sleep 2
 curl -fsS http://localhost:5179 | grep -q "canvas"
@@ -505,19 +505,10 @@ kill $SERVER_PID
 ```
 Expected: exit 0.
 
-- [ ] **Step 3: Document the live showcase runbook in `examples/live-preview-demo/README.md`**
+- [ ] **Step 3: Confirm `git status` remains clean**
 
-Include:
-1. How to enable `live_preview` in `dev` build (`设置 → 实验功能 → 实时预览台`).
-2. How to launch the demo dev server via `yi-agent` in `examples/live-preview-demo/`.
-3. A 3-step live-edit prompt script (modify `stadium.js` → `physics.js` → `game.js`) to verify automatic URL detection, HMR hot reload toast, file capsule switching, playable 6-pitch game, and timeline rewind/playback.
-
-- [ ] **Step 4: Commit**
-
-```bash
-git add examples/live-preview-demo/
-git commit -m "feat(examples): add runnable multi-file Vite live-preview baseball demo"
-```
+Run: `git status --short`
+Expected: zero files under `.artifacts/live-preview-demo/` appear as untracked or staged.
 
 ---
 
@@ -535,10 +526,10 @@ cd ../desktop && npm test && npm run build
 ```
 Expected: all checks pass, zero warnings/errors.
 
-- [ ] **Step 2: Manual end-to-end verification with `examples/live-preview-demo`**
+- [ ] **Step 2: Manual end-to-end verification with `.artifacts/live-preview-demo`**
 
 1. Launch desktop app in `dev` mode and enable `live_preview` in Settings → Experimental Flags.
-2. Open a thread in `examples/live-preview-demo/`, start `npm run dev` as a background process.
+2. Open a thread in `.artifacts/live-preview-demo/`, start `npm run dev` as a background process.
 3. Open right-sidebar **Preview** tab → verify `http://localhost:5179` is auto-detected and renders the playable baseball canvas.
 4. Trigger 2–3 multi-file edits (`stadium.js`, `physics.js`, `game.js`) → verify Hot Reload toast appears, stage capsules accumulate, and file chips jump to Git Diff.
 5. Click stage capsules and run Auto-Playback → verify real HMR switches between historical versions; click `回到 LIVE` and verify workspace files match latest.
