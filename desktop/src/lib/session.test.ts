@@ -154,6 +154,46 @@ describe("Session", () => {
     });
   });
 
+  it("adopts persisted subagentTotals when no live tokenUsage has arrived", () => {
+    const s = new Session();
+    s.adoptPersistedSubagentTotals({ input: 300, output: 50, cacheRead: 20 });
+    expect(s.subagentTotals).toEqual({ input: 300, output: 50, cacheRead: 20 });
+  });
+
+  it("does not let persisted subagentTotals overwrite live tokenUsage updates", () => {
+    const s = new Session();
+    s.apply({
+      method: "thread/tokenUsage/updated",
+      params: {
+        thread_id: "t1",
+        model: "claude-sonnet-4",
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        prompt_total_tokens: 100,
+        total_input_tokens: 100,
+        total_output_tokens: 20,
+        total_cache_creation_input_tokens: 0,
+        total_cache_read_input_tokens: 0,
+        subagent_input_tokens: 900,
+        subagent_output_tokens: 150,
+        subagent_cache_read_tokens: 60,
+      },
+    } as never);
+
+    s.adoptPersistedSubagentTotals({ input: 300, output: 50, cacheRead: 20 });
+    expect(s.subagentTotals).toEqual({ input: 900, output: 150, cacheRead: 60 });
+  });
+
+  it("adopts persisted subagentTotals only until a zero-set has been filled", () => {
+    const s = new Session();
+    // An older snapshot must not replace a local non-zero value either.
+    s.adoptPersistedSubagentTotals({ input: 10, output: 1, cacheRead: 0 });
+    s.adoptPersistedSubagentTotals({ input: 20, output: 2, cacheRead: 0 });
+    expect(s.subagentTotals).toEqual({ input: 10, output: 1, cacheRead: 0 });
+  });
+
   it("adopts persisted usage only when no live snapshot exists", () => {
     const s = new Session();
     s.adoptPersistedUsage({ model: "m", input: 10, output: 1, cacheRead: 0, cacheWrite: 0 });

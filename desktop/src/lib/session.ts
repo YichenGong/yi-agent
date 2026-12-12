@@ -188,6 +188,13 @@ export class Session {
    * 所以客户端不需要「缺失」这一种额外状态。`> 0` 才是「有没有 subagent」的判据。
    */
   subagentTotals: SubagentTotals = NO_SUBAGENTS;
+  /**
+   * 是否已经收到过 live `thread/tokenUsage/updated` 里的 subagent 数字。
+   *
+   * 只读路径（`thread/readItems`）捎带的汇总只是「服务端此刻的副本」，可能比
+   * 实时推送旧；一旦有 live 值，就不允许再被它覆盖。
+   */
+  private hasLiveSubagentTotals = false;
   retrying: { attempt: number; max: number; cause: RetryCause } | null = null;
 
   /**
@@ -449,6 +456,8 @@ export class Session {
     this.usageTotals = null;
     // `/clear` 后子 agent 也归零：历史都没了，留着旧数字会让人以为清空没生效。
     this.subagentTotals = NO_SUBAGENTS;
+    // 清空之后允许重新从只读快照垫底：此前的 live 值已随历史一起作废。
+    this.hasLiveSubagentTotals = false;
     this.returnedInterjections = [];
     this.lastServerItemId = null;
     this.openReasoning = null;
@@ -650,6 +659,25 @@ export class Session {
   adoptPersistedTotals(t: UsageTotals | null): void {
     if (t === null || this.usageTotals !== null) return;
     this.usageTotals = t;
+  }
+
+  /**
+   * 用 `thread/readItems` 捎带的 subagent 汇总垫底。
+   *
+   * 只读路径（远端冷开、运行中会话的补齐读、重连补差）不会收到 live 用量通知，
+   * 不垫底就永远显示 0。两条守住「不覆盖 live」的规则：
+   * - 已经收到过 live subagent 数字时，一律不写；
+   * - 本地已有非零值时也不写（服务端快照可能比它更旧）。
+   */
+  adoptPersistedSubagentTotals(s: SubagentTotals | null): void {
+    if (s === null || this.hasLiveSubagentTotals) return;
+    if (
+      this.subagentTotals.input === 0 &&
+      this.subagentTotals.output === 0 &&
+      this.subagentTotals.cacheRead === 0
+    ) {
+      this.subagentTotals = s;
+    }
   }
 
   /** Append a command-output line (never sent to the agent). */
@@ -1096,6 +1124,7 @@ export class Session {
         // （初始为全零），而不是把它写成 `undefined`——那会让后续拼接得到 NaN。
         const subagentInput = notification.params.subagent_input_tokens;
         if (typeof subagentInput === "number") {
+          this.hasLiveSubagentTotals = true;
           this.subagentTotals = {
             input: subagentInput,
             output: notification.params.subagent_output_tokens ?? 0,
