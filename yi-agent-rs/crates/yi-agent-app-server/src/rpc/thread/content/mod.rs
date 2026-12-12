@@ -134,7 +134,10 @@ fn compact_summary_value(value: &serde_json::Value) -> serde_json::Value {
 ///
 /// 独立成函数是为了把线上契约（键名与「`anchorMissing` 仅在 true 时出现」）
 /// 钉在单测里——组装散落在 `spawn_blocking` 分支之间时，没有任何测试能覆盖它。
-fn read_items_result(page: crate::thread_store::ReadItemsPage) -> serde_json::Value {
+fn read_items_result(
+    page: crate::thread_store::ReadItemsPage,
+    subagent_totals: Option<crate::protocol::SubagentTotals>,
+) -> serde_json::Value {
     let mut result = json!({
         "items": page.items,
         "usage": page.usage,
@@ -146,6 +149,15 @@ fn read_items_result(page: crate::thread_store::ReadItemsPage) -> serde_json::Va
     // 仅锚点缺失时附带；省略即表示 false（设计 §2.1）。
     if page.anchor_missing {
         result["anchorMissing"] = json!(true);
+    }
+    // 子 agent 累计用量同样「有才给」：daemon 不可达时传 `None`，响应与老服务端
+    // 逐字节一致，客户端把它当成「没什么可垫底的」，而不是「归零」。
+    if let Some(totals) = subagent_totals {
+        result["subagentTotals"] = json!({
+            "input_tokens": totals.input,
+            "output_tokens": totals.output,
+            "cache_read_tokens": totals.cache_read,
+        });
     }
     result
 }
@@ -486,7 +498,39 @@ pub(crate) async fn handle(
             // 是同一份（`read_items_page` 与 `load` 共用折叠规则）。回传它的理由：
             // 运行中的会话按既有约束**绝不 resume**、只走这里，不回传就等于让客户端
             // 在那条路径上永远拿不到这份已经读出来的数据。
-            let result = read_items_result(page);
+            // 子 agent 累计用量：尽力而为。这只读会话**绝不**因它失败，
+            // 所以解析 socket、等 daemon 回包都在这里降级成 `None`。
+            //
+            // socket 必须在主循环上解析（要借用 `state.runtimes`/`state.threads`），
+            // 而 IPC 是同步阻塞调用，必须整体丢进 `spawn_blocking`，否则一次慢
+            // daemon 就会卡住整个推送循环。
+            let subagent_totals =
+                match crate::server::socket_for_thread(state.runtimes, state.threads, &thread_id) {
+                    Some(socket) => {
+                        let tid = thread_id.clone();
+                        tokio::task::spawn_blocking(
+                            move || match yi_agent_store::ipc::send_request(
+                                &socket,
+                                yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
+                                    session_id: None,
+                                    active_only: false,
+                                    thread_id: Some(tid.clone()),
+                                },
+                            ) {
+                                Ok(yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks }) => {
+                                    let children = crate::server::children_for_thread(&tasks, &tid);
+                                    Some(crate::server::subagent_totals(&children))
+                                }
+                                _ => None,
+                            },
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                    }
+                    None => None,
+                };
+            let result = read_items_result(page, subagent_totals);
             write_response(state.hub, state.client, ok_response(id, result)).await?;
         }
         "thread/readItem" => {
@@ -606,7 +650,7 @@ mod read_items_tests {
     /// 这六个键必须始终存在且取自对应的页字段。
     #[test]
     fn result_emits_the_contract_keys_from_the_page() {
-        let result = read_items_result(page());
+        let result = read_items_result(page(), None);
         assert_eq!(result["items"].as_array().unwrap().len(), 1);
         assert_eq!(result["hasOlder"], json!(true));
         assert_eq!(result["oldestItemId"], json!("item-0"));
@@ -618,7 +662,7 @@ mod read_items_tests {
     /// `anchorMissing` 只在 true 时出现：省略即表示 false，老客户端按缺省理解。
     #[test]
     fn result_omits_anchor_missing_unless_set() {
-        let result = read_items_result(page());
+        let result = read_items_result(page(), None);
         assert!(
             result.get("anchorMissing").is_none(),
             "false 时必须省略该键: {result}"
@@ -626,7 +670,32 @@ mod read_items_tests {
 
         let mut p = page();
         p.anchor_missing = true;
-        assert_eq!(read_items_result(p)["anchorMissing"], json!(true));
+        assert_eq!(read_items_result(p, None)["anchorMissing"], json!(true));
+    }
+
+    /// `subagentTotals` 是尽力而为的附加键：有值才出现，`None` 时整键省略，
+    /// 老服务端/daemon 不可达的响应因此与之前逐字节一致。
+    #[test]
+    fn read_items_result_includes_subagent_totals_when_present_and_omits_when_none() {
+        let without = read_items_result(page(), None);
+        assert!(
+            without.get("subagentTotals").is_none(),
+            "None 时必须省略该键: {without}"
+        );
+        // 其余契约键不受影响。
+        assert_eq!(without["totalCount"], json!(9));
+
+        let with = read_items_result(
+            page(),
+            Some(crate::protocol::SubagentTotals {
+                input: 120,
+                output: 34,
+                cache_read: 56,
+            }),
+        );
+        assert_eq!(with["subagentTotals"]["input_tokens"], json!(120));
+        assert_eq!(with["subagentTotals"]["output_tokens"], json!(34));
+        assert_eq!(with["subagentTotals"]["cache_read_tokens"], json!(56));
     }
 
     // ---- 分页语义（经真实 ThreadStore，覆盖懒迁移后的 SQLite 路径）--------
