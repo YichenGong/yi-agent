@@ -86,6 +86,30 @@ describe("validatePreviewUrl", () => {
     }
   });
 
+  it("rejects hosts that only look local (suffix, trailing dot, userinfo prefix)", () => {
+    for (const raw of [
+      "https://localhost:5173",
+      "http://localhost.evil.com:5173",
+      "http://127.0.0.1@evil.com",
+      "http://localhost.:5173",
+    ]) {
+      const result = validatePreviewUrl(raw);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.reason).toBe("disallowed_origin");
+    }
+  });
+
+  it("rejects embedded userinfo even when the real host is local", () => {
+    for (const raw of [
+      "http://evil.com@localhost:5173",
+      "http://user:pass@127.0.0.1:3000",
+    ]) {
+      const result = validatePreviewUrl(raw);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.reason).toBe("disallowed_origin");
+    }
+  });
+
   it("reports malformed input distinctly from a disallowed origin", () => {
     expect(validatePreviewUrl("http://")).toEqual({
       ok: false,

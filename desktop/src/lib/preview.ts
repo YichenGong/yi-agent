@@ -48,6 +48,7 @@ const BARE_LOCAL = /^(localhost|127\.0\.0\.1)(?::\d+)?(?:[/?#].*)?$/i;
  * - 空串 → `empty`
  * - 裸 `localhost:5173` → 自动补 `http://`
  * - 非 http 协议（https / file / javascript / data…）→ `disallowed_origin`
+ * - 带 userinfo（`user:pass@` / `host@`）→ `disallowed_origin`
  * - http 但主机不是 localhost / 127.0.0.1 → `disallowed_origin`
  * - 结构上无法解析 → `invalid_url`
  */
@@ -67,6 +68,12 @@ export function validatePreviewUrl(raw: string): PreviewUrlResult {
   // 先卡协议再卡主机：`https://example.com` 属于「来源不允许」，
   // 与 `file:` 这类危险协议归为同一类提示。
   if (parsed.protocol !== "http:") {
+    return { ok: false, reason: "disallowed_origin" };
+  }
+  // userinfo 在 `<iframe src>` 里既无用途又容易被误读成「主机是 localhost」：
+  // `http://evil.com@localhost:5173` 的真实主机是 localhost，但展示出的前缀是
+  // evil.com。放在主机判定之前，裸输入补 scheme 后同样覆盖。
+  if (parsed.username !== "" || parsed.password !== "") {
     return { ok: false, reason: "disallowed_origin" };
   }
   if (!ALLOWED_HOSTNAMES.has(parsed.hostname)) {
