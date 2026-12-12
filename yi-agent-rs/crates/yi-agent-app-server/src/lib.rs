@@ -34,6 +34,8 @@ pub mod pairing;
 /// 插件被自己的 flag 关掉的判定。与 `lead_gate` 同一手法：构造点算一次。
 pub(crate) mod power_busy;
 pub(crate) mod power_guard;
+/// 会话级增量文件快照：实时预览台的倒带回放与 LIVE 恢复。
+pub(crate) mod preview_snapshot;
 /// 从托管后台进程输出中提取本机开发服务器 URL（实时预览台用）。
 pub(crate) mod preview_urls;
 pub mod protocol;
