@@ -1,0 +1,877 @@
+//! Inline unit tests for the runtime coordinator, moved verbatim from `runtime.rs`.
+
+use super::*;
+
+#[cfg(test)]
+mod lock_unpoisoned_tests {
+    use super::*;
+
+    /// A panic elsewhere must not turn every later coordinator call into a panic.
+    ///
+    /// Mutex poisoning is the only way a single failed thread can keep failing
+    /// work it never touched: the guard is "poisoned" because a panic unwound
+    /// while it was held, and every subsequent `lock()` returns `Err` for a
+    /// critical section whose data is still intact.
+    #[test]
+    fn a_poisoned_mutex_is_recoverable() {
+        let mutex = std::sync::Arc::new(Mutex::new(7u32));
+        let poisoner = std::sync::Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("a worker panicked while holding the guard");
+        })
+        .join();
+        assert!(mutex.lock().is_err(), "precondition: the mutex is poisoned");
+
+        assert_eq!(
+            *lock_unpoisoned(&mutex),
+            7,
+            "the data written before the panic must still be reachable"
+        );
+        // And it keeps working: the guard must not leave it poisoned forever.
+        *lock_unpoisoned(&mutex) = 8;
+        assert_eq!(*lock_unpoisoned(&mutex), 8);
+    }
+}
+
+#[cfg(test)]
+mod provider_turn_admission_tests {
+    use super::*;
+
+    #[test]
+    fn worker_failure_terminal_evidence_is_bounded_without_splitting_utf8() {
+        let message = format!("{}終", "x".repeat(4 * 1024));
+        let terminal = worker_failure_terminal_json(&message).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&terminal).unwrap();
+        assert_eq!(payload["reason"], "worker_failed");
+        assert_eq!(payload["error"].as_str().unwrap(), "x".repeat(4 * 1024));
+    }
+
+    fn test_repository(root: &RootSessionId, tasks: &[TaskId]) -> Arc<Mutex<RuntimeRepository>> {
+        let mut repository = RuntimeRepository::open(":memory:").unwrap();
+        for task in tasks {
+            repository.create_task(task, root, "running").unwrap();
+        }
+        Arc::new(Mutex::new(repository))
+    }
+
+    #[test]
+    fn queued_provider_turn_is_assigned_to_its_selected_task_after_release() {
+        let mut resources = ResourceCoordinator::new();
+        resources.set_capacity("llm:test", 1);
+        let root = RootSessionId::new();
+        let first_task = TaskId::new();
+        let second_task = TaskId::new();
+        let repository = test_repository(&root, &[first_task.clone(), second_task.clone()]);
+        let admissions =
+            ProviderTurnAdmissions::new(Arc::new(Mutex::new(resources)), Arc::clone(&repository));
+
+        let first = admissions
+            .acquire_now(
+                root.clone(),
+                first_task.clone(),
+                first_task.clone(),
+                "llm:test",
+                AdmissionPriority::Normal,
+            )
+            .unwrap();
+        assert!(first.is_some());
+        assert!(
+            repository
+                .lock()
+                .unwrap()
+                .has_active_lease_prefix(&first_task, "llm:")
+                .unwrap()
+        );
+        assert!(
+            repository
+                .lock()
+                .unwrap()
+                .admission_cursor("llm:test")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            admissions
+                .acquire_now(
+                    root.clone(),
+                    second_task.clone(),
+                    second_task.clone(),
+                    "llm:test",
+                    AdmissionPriority::Normal,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        drop(first);
+        assert!(
+            !repository
+                .lock()
+                .unwrap()
+                .has_active_lease_prefix(&first_task, "llm:")
+                .unwrap()
+        );
+
+        assert!(
+            admissions
+                .acquire_now(
+                    root,
+                    second_task.clone(),
+                    second_task,
+                    "llm:test",
+                    AdmissionPriority::Normal
+                )
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn failed_provider_turn_persistence_returns_its_in_memory_permit() {
+        let mut resources = ResourceCoordinator::new();
+        resources.set_capacity("llm:test", 1);
+        let root = RootSessionId::new();
+        let missing_task = TaskId::new();
+        let valid_task = TaskId::new();
+        let repository = test_repository(&root, std::slice::from_ref(&valid_task));
+        let admissions = ProviderTurnAdmissions::new(Arc::new(Mutex::new(resources)), repository);
+
+        // The foreign-key write fails because this task was never persisted.
+        assert!(
+            admissions
+                .acquire_now(
+                    root.clone(),
+                    missing_task.clone(),
+                    missing_task,
+                    "llm:test",
+                    AdmissionPriority::Normal,
+                )
+                .is_err()
+        );
+
+        // A later valid task must not inherit a leaked permit from the failed
+        // durable grant.
+        assert!(
+            admissions
+                .acquire_now(
+                    root,
+                    valid_task.clone(),
+                    valid_task,
+                    "llm:test",
+                    AdmissionPriority::Normal,
+                )
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_provider_turn_gate_wakes_after_a_lease_releases() {
+        let mut resources = ResourceCoordinator::new();
+        resources.set_capacity("llm:test", 1);
+        let root = RootSessionId::new();
+        let supervisor = Arc::new(AsyncMutex::new(AgentSupervisor::new(root.clone())));
+        let first_task = supervisor.lock().await.root_task_id().clone();
+        let second_task = TaskId::new();
+        let repository = test_repository(&root, &[first_task.clone(), second_task.clone()]);
+        let admissions = Arc::new(ProviderTurnAdmissions::new(
+            Arc::new(Mutex::new(resources)),
+            repository,
+        ));
+        let first = admissions
+            .acquire_now(
+                root.clone(),
+                first_task.clone(),
+                first_task,
+                "llm:test",
+                AdmissionPriority::Normal,
+            )
+            .unwrap()
+            .unwrap();
+        let gate = RuntimeProviderTurnGate {
+            admissions,
+            root_id: root,
+            parent_id: second_task.clone(),
+            task_id: second_task,
+            profile_id: "test".into(),
+            supervisor,
+        };
+
+        let waiter = tokio::spawn(async move { gate.acquire().await });
+        tokio::task::yield_now().await;
+        drop(first);
+
+        let lease = tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .expect("release must wake the queued provider turn")
+            .unwrap()
+            .unwrap();
+        drop(lease);
+    }
+
+    #[test]
+    fn coordination_provider_turn_admits_after_regular_pool_is_saturated() {
+        let mut resources = ResourceCoordinator::new();
+        resources.configure_provider_llm_capacity("test");
+        let root = RootSessionId::new();
+        let tasks = (0..8).map(|_| TaskId::new()).collect::<Vec<_>>();
+        let repository = test_repository(&root, &tasks);
+        let admissions = ProviderTurnAdmissions::new(Arc::new(Mutex::new(resources)), repository);
+        let mut regular_leases = Vec::new();
+
+        for task in &tasks[..7] {
+            regular_leases.push(
+                admissions
+                    .acquire_now(
+                        root.clone(),
+                        task.clone(),
+                        task.clone(),
+                        "llm:test",
+                        AdmissionPriority::Normal,
+                    )
+                    .unwrap()
+                    .expect("regular pool has seven permits"),
+            );
+        }
+
+        let coordination = admissions
+            .acquire_now(
+                root,
+                tasks[7].clone(),
+                tasks[7].clone(),
+                "llm-coordination:test",
+                AdmissionPriority::High,
+            )
+            .unwrap();
+        assert!(
+            coordination.is_some(),
+            "parent coordination uses the reserve"
+        );
+        drop(coordination);
+        drop(regular_leases);
+    }
+
+    #[test]
+    fn queued_provider_turn_migrates_to_coordination_reserve_without_duplicate_request() {
+        let mut resources = ResourceCoordinator::new();
+        resources.configure_provider_llm_capacity("test");
+        let root = RootSessionId::new();
+        let tasks = (0..9).map(|_| TaskId::new()).collect::<Vec<_>>();
+        let repository = test_repository(&root, &tasks);
+        let admissions =
+            ProviderTurnAdmissions::new(Arc::new(Mutex::new(resources)), Arc::clone(&repository));
+        let mut regular_leases = Vec::new();
+
+        for task in &tasks[..7] {
+            regular_leases.push(
+                admissions
+                    .acquire_now(
+                        root.clone(),
+                        task.clone(),
+                        task.clone(),
+                        "llm:test",
+                        AdmissionPriority::Normal,
+                    )
+                    .unwrap()
+                    .expect("regular pool has seven permits"),
+            );
+        }
+
+        // An already eligible coordination request prevents a regular turn
+        // from borrowing the reserve, so the target is deterministically
+        // queued on the regular key.
+        admissions
+            .resources
+            .lock()
+            .unwrap()
+            .enqueue_with_priority_for_parent_at(
+                root.clone(),
+                tasks[8].clone(),
+                tasks[8].clone(),
+                ResourceRequest {
+                    scope: ResourceScope::ProviderKey,
+                    key: "llm-coordination:test".into(),
+                    mode: LeaseMode::Shared,
+                    units: 1,
+                    deadline: None,
+                },
+                AdmissionPriority::High,
+                Utc::now(),
+            );
+
+        assert!(
+            admissions
+                .acquire_now(
+                    root.clone(),
+                    tasks[7].clone(),
+                    tasks[7].clone(),
+                    "llm:test",
+                    AdmissionPriority::Normal,
+                )
+                .unwrap()
+                .is_none(),
+            "the eighth normal request waits for a regular permit"
+        );
+        admissions
+            .resources
+            .lock()
+            .unwrap()
+            .cancel_task_requests(&tasks[8]);
+
+        let coordination = admissions
+            .acquire_now(
+                root,
+                tasks[7].clone(),
+                tasks[7].clone(),
+                "llm-coordination:test",
+                AdmissionPriority::High,
+            )
+            .unwrap();
+        assert!(
+            coordination.is_some(),
+            "a waiting task becomes eligible for the coordination reserve"
+        );
+        assert_eq!(
+            admissions.resources.lock().unwrap().queued_request_count(),
+            0,
+            "migration removes the obsolete normal queue request"
+        );
+        drop(coordination);
+        drop(regular_leases);
+    }
+
+    /// A factory that reports a specific resident capacity, so the test can
+    /// prove the value survives the trip into the coordinator.
+    struct CapacityFactory {
+        units: u16,
+        direct_children: usize,
+    }
+
+    impl AgentWorkerFactory for CapacityFactory {
+        fn is_available(&self) -> bool {
+            false
+        }
+        fn max_resident_subagents(&self) -> u16 {
+            self.units
+        }
+        fn max_direct_children(&self) -> usize {
+            self.direct_children
+        }
+        fn start(
+            &self,
+            _request: yi_agent_core::subagent::worker::WorkerStart,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<WorkerHandle, yi_agent_core::subagent::worker::WorkerError>,
+        > {
+            Box::pin(async {
+                Err(yi_agent_core::subagent::worker::WorkerError::Startup(
+                    "unused".into(),
+                ))
+            })
+        }
+    }
+
+    #[test]
+    fn the_factorys_resident_capacity_reaches_the_coordinator() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(
+            &database,
+            Arc::new(CapacityFactory {
+                units: 128,
+                direct_children: 4,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            coordinator.resident_capacity(),
+            Some(128),
+            "the configured capacity must reach the coordinator, not just the constant"
+        );
+    }
+
+    #[test]
+    fn the_factorys_direct_child_limit_reaches_the_coordinator() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(
+            &database,
+            Arc::new(CapacityFactory {
+                units: 128,
+                direct_children: 3,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            coordinator.max_direct_children(),
+            3,
+            "the configured limit must reach the coordinator, not the default"
+        );
+    }
+
+    /// The cascade write resolves each victim's attempt at commit time, so a
+    /// retry that swapped the victim's active attempt after the supervisor lock
+    /// was dropped cannot make the guarded update fail. Releasing the guard
+    /// before the writes (the bug) captured the stale attempt id and left the
+    /// victim `running` with an active lease; re-reading it here cancels the
+    /// successor attempt's row instead.
+    #[test]
+    fn a_cascade_write_re_reads_the_victims_active_attempt_at_commit_time() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(
+            &database,
+            Arc::new(CapacityFactory {
+                units: 8,
+                direct_children: 4,
+            }),
+        )
+        .unwrap();
+        let root = RootSessionId::new();
+        let victim = TaskId::new();
+        let stale_attempt = AttemptId::new();
+        let successor_attempt = AttemptId::new();
+        {
+            let mut repository = RuntimeRepository::open(&database).unwrap();
+            repository
+                .create_task_with_attempt(&victim, &root, &stale_attempt, 1, "running")
+                .unwrap();
+            // A concurrent retry replaced the victim's active attempt while the
+            // supervisor guard was dropped in the buggy ordering.
+            repository
+                .activate_successor_attempt(
+                    &victim,
+                    &successor_attempt,
+                    2,
+                    "queued",
+                    RuntimeEvent::TaskQueued,
+                )
+                .unwrap();
+        }
+
+        coordinator
+            .persist_cascaded_tasks(vec![victim.clone()])
+            .unwrap();
+
+        let repository = RuntimeRepository::open(&database).unwrap();
+        assert_eq!(
+            repository.task_state(&victim).unwrap(),
+            "cancelled",
+            "the successor attempt's row must be ended, not left queued"
+        );
+        assert_eq!(
+            repository.active_attempt_id(&victim).unwrap(),
+            successor_attempt
+        );
+        assert_ne!(
+            repository.active_attempt_id(&victim).unwrap(),
+            stale_attempt
+        );
+    }
+
+    #[test]
+    fn startup_releases_provider_leases_and_restores_the_cursor() {
+        struct ProfileFactory;
+        impl AgentWorkerFactory for ProfileFactory {
+            fn provider_profile_id(&self) -> Option<String> {
+                Some("test".into())
+            }
+            fn start(
+                &self,
+                request: yi_agent_core::subagent::worker::WorkerStart,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<
+                    yi_agent_core::subagent::worker::WorkerHandle,
+                    yi_agent_core::subagent::worker::WorkerError,
+                >,
+            > {
+                Box::pin(async move {
+                    Ok(yi_agent_core::subagent::worker::WorkerHandle::new(
+                        request.cancellation,
+                    ))
+                })
+            }
+        }
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let root = RootSessionId::new();
+        let task = TaskId::new();
+        let mut repository = RuntimeRepository::open(&database).unwrap();
+        repository.create_task(&task, &root, "queued").unwrap();
+        repository
+            .save_provider_turn_grant("interrupted-turn", &task, "llm:test", &root, &task, 41)
+            .unwrap();
+        drop(repository);
+
+        let coordinator = RuntimeCoordinator::open(&database, Arc::new(ProfileFactory)).unwrap();
+        assert_eq!(
+            coordinator
+                .resource_coordinator
+                .lock()
+                .unwrap()
+                .admission_cursor("llm:test")
+                .sequence,
+            41
+        );
+        assert!(
+            !RuntimeRepository::open(&database)
+                .unwrap()
+                .has_active_lease_prefix(&task, "llm:")
+                .unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod child_snapshot_contention_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A factory is never started here; only the coordinator's bookkeeping is
+    /// exercised, so an unavailable worker is the honest answer.
+    struct IdleFactory;
+
+    impl AgentWorkerFactory for IdleFactory {
+        fn is_available(&self) -> bool {
+            false
+        }
+        fn start(
+            &self,
+            _request: yi_agent_core::subagent::worker::WorkerStart,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<WorkerHandle, yi_agent_core::subagent::worker::WorkerError>,
+        > {
+            Box::pin(async {
+                Err(yi_agent_core::subagent::worker::WorkerError::Startup(
+                    "unused".into(),
+                ))
+            })
+        }
+    }
+
+    /// Reading the snapshot while the supervisor guard is held must wait, not
+    /// report `supervisor is busy`.
+    ///
+    /// This is the contract the bounded `wait_agent` path depends on: after a
+    /// timeout it takes this snapshot to report partial completions, and it runs
+    /// right after the wait released the guard. The old `try_lock` turned that
+    /// ordinary hand-off into `invalid_state`, which the caller could neither
+    /// explain nor retry. The test holds the guard itself, so it fails
+    /// deterministically instead of only under load.
+    #[tokio::test]
+    async fn a_held_supervisor_guard_delays_the_snapshot_instead_of_failing_it() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(&database, Arc::new(IdleFactory)).unwrap();
+
+        let session = RootSessionId::new();
+        let supervisor = Arc::new(AsyncMutex::new(AgentSupervisor::new(session.clone())));
+        let caller = supervisor.lock().await.root_task_id().clone();
+        coordinator
+            .supervisors
+            .lock()
+            .expect("runtime supervisor mutex poisoned")
+            .insert(session.clone(), Arc::clone(&supervisor));
+
+        let guard = supervisor.lock().await;
+        let reader = tokio::spawn({
+            let coordinator_session = session.clone();
+            let coordinator_caller = caller.clone();
+            async move {
+                coordinator
+                    .child_completion_snapshot(&coordinator_session, &coordinator_caller)
+                    .await
+            }
+        });
+        // Give the reader a chance to run into the held guard.
+        tokio::task::yield_now().await;
+        assert!(
+            !reader.is_finished(),
+            "the snapshot must wait for the guard, not return while it is held"
+        );
+
+        drop(guard);
+        let snapshot = reader
+            .await
+            .expect("the reader task must not panic")
+            .expect("a held guard must not surface as an error");
+        assert!(snapshot.0.is_empty(), "the root has no children yet");
+    }
+
+    /// Regression test for the ABBA deadlock between `RuntimeCoordinator`
+    /// (`repository` -> `resource_coordinator` via `release_resident_lease`)
+    /// and `ProviderTurnAdmissions::acquire_now` (`resources` -> `repository`).
+    ///
+    /// When `reconcile_worker_events` holds `self.repository` across
+    /// `self.release_resident_lease`, a worker concurrently calling
+    /// `ProviderTurnAdmissions::acquire_now` holds `resource_coordinator` and
+    /// waits for `repository`, permanently wedging the daemon.
+    #[tokio::test]
+    async fn reconcile_worker_events_does_not_deadlock_with_provider_turn_admissions() {
+        struct ImmediateFailFactory;
+
+        impl AgentWorkerFactory for ImmediateFailFactory {
+            fn provider_profile_id(&self) -> Option<String> {
+                Some("test-profile".into())
+            }
+
+            fn recovery_context(&self) -> yi_agent_core::subagent::worker::WorkerRecoveryContext {
+                yi_agent_core::subagent::worker::WorkerRecoveryContext {
+                    worktree_lease: Some("worktree:test-lease".into()),
+                    checkpoint_json: "{}".into(),
+                    ..Default::default()
+                }
+            }
+
+            fn start(
+                &self,
+                request: yi_agent_core::subagent::worker::WorkerStart,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<WorkerHandle, yi_agent_core::subagent::worker::WorkerError>,
+            > {
+                Box::pin(async move {
+                    let (witness, confirmation) =
+                        yi_agent_core::subagent::worker::StopWitness::pair();
+                    witness.mark_joined();
+                    let handle =
+                        WorkerHandle::new(request.cancellation).with_confirmation(confirmation);
+                    handle.report_failure("boom");
+                    Ok(handle)
+                })
+            }
+        }
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator =
+            Arc::new(RuntimeCoordinator::open(&database, Arc::new(ImmediateFailFactory)).unwrap());
+
+        let session = coordinator
+            .create_session_with_objective_and_mode(
+                "deadlock regression".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+            )
+            .unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+        let worker_task = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "failing worker".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let provider_task = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "provider worker".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        coordinator
+            .start_worker(&session, &worker_task)
+            .await
+            .unwrap();
+
+        // Hold `resource_coordinator` in a background thread that then requests
+        // `repository`, replicating the old `ProviderTurnAdmissions::acquire_now`
+        // lock order. On the unpatched `reconcile_worker_events`, `reconcile`
+        // holds `repository` and blocks on `resource_coordinator`, causing an
+        // ABBA deadlock. With the fix, `reconcile` drops `repository` before
+        // locking `resource_coordinator`, so the background thread acquires
+        // `repository`, releases both locks, and `reconcile` completes cleanly.
+        let resources = Arc::clone(&coordinator.resource_coordinator);
+        let repository = Arc::clone(&coordinator.repository);
+        let entered_resources = Arc::new(std::sync::Barrier::new(2));
+        let proceed_to_repo = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&entered_resources);
+        let b2 = Arc::clone(&proceed_to_repo);
+        let provider_thread = std::thread::spawn(move || {
+            let _res_guard = lock_unpoisoned(&resources);
+            b1.wait();
+            b2.wait();
+            let _repo_guard = lock_unpoisoned(&repository);
+        });
+
+        // Wait until the provider thread holds `resource_coordinator`.
+        entered_resources.wait();
+        let reconcile_coord = Arc::clone(&coordinator);
+        let reconcile_handle = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(reconcile_coord.reconcile_worker_events())
+        });
+        // Give reconcile a moment to reach the repository / resource lock, then
+        // release the provider thread to attempt locking repository.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        proceed_to_repo.wait();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !reconcile_handle.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reconcile_worker_events deadlocked against ProviderTurnAdmissions lock order"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        reconcile_handle.join().unwrap().unwrap();
+        provider_thread.join().unwrap();
+
+        // Also verify ProviderTurnAdmissions::acquire_now still works.
+        let admissions = coordinator.provider_turn_admissions.as_ref().unwrap();
+        let lease = admissions
+            .acquire_now(
+                session.clone(),
+                root.clone(),
+                provider_task.clone(),
+                "llm:test-profile",
+                AdmissionPriority::Normal,
+            )
+            .unwrap();
+        assert!(lease.is_some());
+    }
+}
+
+#[cfg(test)]
+mod admission_race_tests {
+    use super::*;
+
+    /// A factory is never started here; only the coordinator's bookkeeping is
+    /// exercised, so an unavailable worker is the honest answer.
+    struct IdleFactory;
+
+    impl AgentWorkerFactory for IdleFactory {
+        fn is_available(&self) -> bool {
+            false
+        }
+        fn start(
+            &self,
+            _request: yi_agent_core::subagent::worker::WorkerStart,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<WorkerHandle, yi_agent_core::subagent::worker::WorkerError>,
+        > {
+            Box::pin(async {
+                Err(yi_agent_core::subagent::worker::WorkerError::Startup(
+                    "unused".into(),
+                ))
+            })
+        }
+    }
+
+    /// A drain that lands after the child is built in the supervisor but before
+    /// its row is written must not leave the child behind in memory.
+    ///
+    /// Admission is re-checked immediately before the INSERT, so a concurrent
+    /// drain is refused there rather than admitted into a tree that is shutting
+    /// down. By then the child already exists in the supervisor and nothing in
+    /// the repository describes it: keeping it would make work enumerable that
+    /// was never admitted, and the drain's reclamation would chase a task with
+    /// no row.
+    ///
+    /// The window is reached deterministically rather than by racing: the spawn
+    /// is held at the supervisor guard it takes before building the child,
+    /// which is the last suspension point ahead of the re-check. The drain flag
+    /// is set directly because `begin_draining()` would block on that same
+    /// guard; it is the only thing `begin_draining()` writes before it walks the
+    /// supervisors.
+    #[tokio::test]
+    async fn a_drain_between_commit_and_insert_does_not_leave_an_uncommitted_child() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(&database, Arc::new(IdleFactory)).unwrap();
+
+        // The supervisor is installed directly so the spawn takes the same lock
+        // it would take through `self.supervisor(session)`; the session is never
+        // hydrated because nothing here needs the repository's view of it.
+        let session = RootSessionId::new();
+        let supervisor = Arc::new(AsyncMutex::new(AgentSupervisor::new(session.clone())));
+        let caller = supervisor.lock().await.root_task_id().clone();
+        coordinator
+            .supervisors
+            .lock()
+            .expect("runtime supervisor mutex poisoned")
+            .insert(session.clone(), Arc::clone(&supervisor));
+        let tasks_before = supervisor.lock().await.task_ids().len();
+
+        // Hold the guard so the spawn suspends before it builds the child, then
+        // arm the drain while it is suspended.
+        let guard = supervisor.lock().await;
+        let mut spawn = Box::pin(coordinator.spawn_child_with_objective(
+            &session,
+            &caller,
+            "must not outlive a refused commit".into(),
+            ChildWriteMode::ReadOnly,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(
+            futures::poll!(&mut spawn).is_pending(),
+            "the spawn must be waiting for the supervisor guard this test holds"
+        );
+        coordinator.draining.store(true, Ordering::Release);
+        drop(guard);
+
+        let outcome = spawn.await;
+        let tasks_after = supervisor.lock().await.task_ids().len();
+        assert_eq!(
+            tasks_after, tasks_before,
+            "a commit refused for draining must abandon the child it already built \
+             in the supervisor; a child with no row is work nobody can reclaim"
+        );
+        match outcome {
+            Err(RuntimeCoordinatorError::Draining) => {}
+            other => panic!("expected the commit to be refused with Draining, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod extra_roots_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn child_inherits_parent_extra_roots_when_not_given_explicitly() {
+        // 直接测"解析函数"而非整条 daemon 链路（后者由 app-server 的端到端测试覆盖）。
+        let parent_roots = vec!["/tmp/linked".to_string()];
+        let resolved = resolve_extra_roots(None, Some(&parent_roots));
+        assert_eq!(resolved, parent_roots);
+        // 显式给值则用显式值（未来逐 spawn 覆盖的接缝）。
+        let explicit = vec!["/tmp/other".to_string()];
+        assert_eq!(
+            resolve_extra_roots(Some(&explicit), Some(&parent_roots)),
+            explicit
+        );
+        // 父子都没有 → 空。
+        assert!(resolve_extra_roots(None, None).is_empty());
+    }
+}
