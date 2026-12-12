@@ -1792,6 +1792,61 @@ describe("会话分组框", () => {
     expect(container.querySelectorAll('[data-thread-row="c"]').length).toBe(1);
   });
 
+  it("主项目分组框左外边距与直属会话行对齐，框内成员使用框内相对缩进", () => {
+    const { container, getByLabelText } = renderSidebar({ groups: boxGroups });
+    const box = container.querySelector<HTMLElement>('[data-group-box="grp-1"]')!;
+    const directRow = container.querySelector<HTMLElement>('[data-thread-row="a"]')!;
+    expect(directRow.className).toContain("pl-7");
+    expect(box.className).toContain("ml-7");
+    expect(box.className).toContain("mr-2");
+    expect(box.className).not.toContain("mx-2");
+
+    fireEvent.click(getByLabelText("展开分组 登录模块"));
+    const memberRow = container.querySelector<HTMLElement>('[data-thread-row="b"]')!;
+    expect(memberRow.className).toContain("pl-5");
+    expect(memberRow.className).not.toContain("pl-10");
+    expect(memberRow.className).not.toContain("pl-12");
+  });
+
+  it("附属目录分组框左外边距与附属目录会话行对齐，框内成员不重复叠加缩进", () => {
+    const linkedGroups: WorkspaceGroup[] = [
+      {
+        workspace: "/work/parent",
+        exists: true,
+        threads: [thread("p1", "P1", "/work/parent")],
+      },
+      {
+        workspace: "/work/child",
+        exists: true,
+        threads: [
+          { ...thread("c1", "C1", "/work/child"), updated_at: 30 },
+          { ...thread("c2", "C2", "/work/child"), updated_at: 20 },
+          { ...thread("c3", "C3", "/work/child"), updated_at: 10 },
+        ],
+        groups: [{ id: "grp-child", name: "子目录组", description: "", threadIds: ["c2", "c3"] }],
+      },
+    ];
+    const linkedWorkspaces: Workspace[] = [
+      { path: "/work/parent", exists: true },
+      { path: "/work/child", exists: true, linked_to: "/work/parent" },
+    ];
+    const { container, getByLabelText } = renderSidebar({
+      groups: linkedGroups,
+      workspaces: linkedWorkspaces,
+    });
+    const childDirect = container.querySelector<HTMLElement>('[data-thread-row="c1"]')!;
+    const childBox = container.querySelector<HTMLElement>('[data-group-box="grp-child"]')!;
+    expect(childDirect.className).toContain("pl-12");
+    expect(childBox.className).toContain("ml-12");
+    expect(childBox.className).toContain("mr-2");
+    expect(childBox.className).not.toContain("mx-2");
+
+    fireEvent.click(getByLabelText("展开分组 子目录组"));
+    const memberRow = container.querySelector<HTMLElement>('[data-thread-row="c2"]')!;
+    expect(memberRow.className).toContain("pl-5");
+    expect(memberRow.className).not.toContain("pl-12");
+  });
+
   it("多选两个会话后点「新建组」并回车，发出正确的 RPC 参数", async () => {
     const onCreateGroup = vi.fn().mockResolvedValue(true);
     renderSidebar({ groups: [{ workspace: "/work/projA", exists: true, threads: boxThreads }], onCreateGroup });

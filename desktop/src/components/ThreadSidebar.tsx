@@ -1168,6 +1168,8 @@ export function ThreadSidebar({
     members: ThreadSummary[],
     indentLevel: 0 | 2,
   ) => {
+    // 与同级普通会话左起点对齐：主项目直属行 pl-7 → 框 ml-7；附属目录行 pl-12 → 框 ml-12。
+    const boxMargin = indentLevel === 2 ? "ml-12 mr-2 my-1" : "ml-7 mr-2 my-1";
     // 搜索期间强制展开（与目录折叠同一口径）：命中成员被折叠挡住等于搜不到。
     const boxExpanded = searching || expandedGroups.has(group.id);
     const editing =
@@ -1195,7 +1197,7 @@ export function ThreadSidebar({
           setGroupDropTarget(group.id);
         }}
         onPointerLeave={() => setGroupDropTarget((cur) => (cur === group.id ? null : cur))}
-        className={`mx-2 my-1 rounded-md border ${
+        className={`${boxMargin} rounded-md border ${
           groupDropTarget === group.id
             ? "border-fg-subtle bg-raised/40 ring-1 ring-fg-subtle"
             : "border-line-strong"
@@ -1295,7 +1297,7 @@ export function ThreadSidebar({
         )}
         {boxExpanded &&
           members.map((t) =>
-            renderThread(t, { rowAttr: "group", indentLevel: indentLevel === 2 ? 2 : 1 }),
+            renderThread(t, { rowAttr: "group", indentLevel, inGroupBox: true }),
           )}
         <Popover open={menuOpen} onClose={closeMenus}>
           <div
@@ -1329,6 +1331,8 @@ export function ThreadSidebar({
        * 「看板会话」小节里），2=附属根小节里的会话行（嵌在缩进的附属根小节里）。
        * 默认 0，保持既有渲染逐像素不变。 */
       indentLevel?: 0 | 1 | 2;
+      /** 位于分组框内部：框本身已用 ml-7 / ml-12 对齐同级会话，成员只需相对框内左缘缩进一档（pl-5）。 */
+      inGroupBox?: boolean;
       /**
        * 本行是本项目组的组长。只影响三处呈现：图标位换成 `LeadAvatar`、
        * 隐藏置顶/删除按钮、带上 `data-lead-row`（移动端长按菜单据此跳过）。
@@ -1346,16 +1350,19 @@ export function ThreadSidebar({
     // 按着修饰键时不拖——那时用户点的是多选，不是拖拽（见 `modifierDown`）。
     const canDragIntoGroup = opts.rowAttr === "group";
     // 缩进逐档递增，与工作区组头（mx-1 + px-2 + caret + folder icon ≈ 28px）对齐：
-    // 0→pl-7（直属会话，落在文件夹图标起点）、1→pl-10（看板会话 / 组框内成员）、
-    // 2→pl-12（附属根内会话）；置顶区没有工作区头，保持 pl-3。
+    // 0→pl-7（直属会话，落在文件夹图标起点）、1→pl-10（看板会话）、
+    // 2→pl-12（附属根内会话）；分组框内成员用相对框内的 pl-5（框已用 ml-7 / ml-12 对齐）；
+    // 置顶区没有工作区头，保持 pl-3。
     const indent =
       opts.rowAttr === "pinned"
         ? "pl-3"
-        : opts.indentLevel === 2
-          ? "pl-12"
-          : opts.indentLevel === 1
-            ? "pl-10"
-            : "pl-7";
+        : opts.inGroupBox
+          ? "pl-5"
+          : opts.indentLevel === 2
+            ? "pl-12"
+            : opts.indentLevel === 1
+              ? "pl-10"
+              : "pl-7";
     const isLead = opts.isLead === true;
     const rowKind: "group" | "pinned" = opts.rowAttr === "pinned" ? "pinned" : "group";
     const isThreadMenuOpen =
