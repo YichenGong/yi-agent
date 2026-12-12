@@ -61,6 +61,37 @@ pub(crate) fn ensure_children_watch(
     ));
     watches.insert(thread_id.to_string(), crate::server::ChildrenWatch { task });
 }
+
+/// 子任务列表与 subagent 用量的轮询周期。
+///
+/// 500ms 是「右侧栏能接受的最慢刷新」的旧值；子 agent 的收尾瞬间与最后一次
+/// 用量写入之间常只差一两拍，慢一拍就表现为「任务已完成、数字还是旧的」。
+/// 200ms 仍远低于一次 `ListTaskSummaries` 的本地 IPC 成本，也不会让守护进程
+/// 变忙。
+pub(crate) const CHILDREN_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 替换式重建某 thread 的子任务守望者。
+///
+/// `thread/resume` 会重建 `turn_driver` 与 `(subagent_tx, subagent_rx)`；
+/// 旧守望者手里攥的是**已废弃的那一个** `subagent_tx`，它继续正常推送列表变更，
+/// 但新 driver 的 `subagent_rx` 永远收不到 `changed()`，会话页的 subagent 用量
+/// 就此停滞。故 resume 路径必须先停旧守望者，再按新的 `subagent_tx` 重建。
+///
+/// 与 `agent/children/list` / `thread/start` 用的幂等 [`ensure_children_watch`]
+/// 相对：那两条路径不该打断一个正常运行的守望者。
+pub(crate) async fn replace_children_watch(
+    hub: &Arc<crate::broadcast::Broadcaster>,
+    runtimes: &crate::server::ProjectRuntimes,
+    threads: &std::collections::HashMap<String, crate::server::ThreadSession>,
+    thread_id: &str,
+    initial: Vec<crate::protocol::AgentChild>,
+    watches: &mut std::collections::HashMap<String, crate::server::ChildrenWatch>,
+) {
+    if let Some(previous) = watches.remove(thread_id) {
+        previous.stop().await;
+    }
+    ensure_children_watch(hub, runtimes, threads, thread_id, initial, watches);
+}
 /// 这个轮询失败是否在说「那个守护进程已经不在了」。
 ///
 /// 只认 `connect` 阶段就可能出现的失败——请求一个字节都没写出去，也没有任何
@@ -104,8 +135,23 @@ pub(crate) async fn watch_children(
     subagent_tx: tokio::sync::watch::Sender<SubagentTotals>,
 ) {
     let mut last = initial;
+    // 起始快照非空时立刻发布一次：`subagent_tx` 是 resume 时新开的 watch 通道，
+    // 初值全零；若这条列表此后不再变化，下面的 diff 分支永不触发，新 driver 就
+    // 一直读到 0。发布放在第一次轮询之前，恢复会话后毫秒级就有真实汇总。
+    let initial_totals = subagent_totals(&last);
+    if initial_totals != SubagentTotals::default() {
+        subagent_tx.send_replace(initial_totals);
+    }
+    // `initial` 为空（`thread/resume` / `thread/start` 传入 `Vec::new()`）时，
+    // 调用方尚未同步问过 daemon：首轮直接拉取，消除首屏等待；非空时
+    // （`agent/children/list` 刚查过一次）先等一拍，避免紧邻的重复 IPC。
+    let mut sleep_first = !last.is_empty();
     loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        if sleep_first {
+            tokio::time::sleep(CHILDREN_POLL_INTERVAL).await;
+        } else {
+            sleep_first = true;
+        }
         let tasks = match yi_agent_store::ipc::send_request(
             &socket,
             yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
@@ -122,7 +168,7 @@ pub(crate) async fn watch_children(
             // 守护进程「连不上」不是一次抖动，而是「它不在了」：会话所在项目
             // 的 daemon 已退出，或整个 runtime 目录被删（worktree 被移除）。
             // 这种状态不会自行恢复——恢复的路径是重新 attach，而那条路径会建
-            // 一个新的守望者——所以继续每 500ms 问一次只是在写日志：2026-11-27
+            // 一个新的守望者——所以继续按轮询周期问下去只是在写日志：2026-11-27
             // 两条孤儿会话一小时打掉 5 万条告警，占当天全部日志的 99%。
             Err(error) if socket_is_gone(&error) => {
                 tracing::info!(
@@ -383,7 +429,7 @@ mod tests {
     }
 
     /// 没有 attach 的项目 runtime 时不要建守望者：`watch_children` 只有 socket
-    /// 才能轮询，建出来也只会每 500ms 空转并永远推不出一帧。等到真正 attach 的
+    /// 才能轮询，建出来也只会每轮空转并永远推不出一帧。等到真正 attach 的
     /// 那次调用（下一次 resume 或列表读取）再建。
     #[tokio::test]
     async fn ensure_children_watch_skips_when_no_runtime_is_attached() {
@@ -561,7 +607,7 @@ mod tests {
             &mut watches,
         );
 
-        // 第二轮轮询（1000ms 处）才拿到真列表，故给足两轮的时间。
+        // 首轮立即拉取（`initial` 为空），第二拍才拿到真列表，故给足两轮的时间。
         let pushed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let frame = frames.recv().await.expect("the client stays registered");
@@ -586,12 +632,12 @@ mod tests {
     }
 
     /// 播种时那条 socket 就已经不存在了（会话所在项目的守护进程早已退出、或
-    /// 其 runtime 目录被删），守望者必须自己结束，不能以 500ms 的节奏空转到本
-    /// 进程退出。
+    /// 其 runtime 目录被删），守望者必须自己结束，不能按轮询周期空转到本进程
+    /// 退出。
     ///
     /// 现场：2026-11-27 两条孤儿会话在一小时内打掉 5 万条 `children watch poll
-    /// failed`（占当天全部告警的 99%），`8641 条/分钟 ÷ 500ms × 2 个线程` 正好
-    /// 对上。日志被这类噪声淹没的同时，真问题反而看不见。
+    /// failed`（占当天全部告警的 99%）。日志被这类噪声淹没的同时，真问题反而
+    /// 看不见。
     ///
     /// 判据是**定向**的：只认「连不上或路径不存在」这类传输层失败，且必须在
     /// 一次轮询内就放弃——不是攒够若干次失败再退，因为守护进程没了之后它不会
@@ -629,7 +675,8 @@ mod tests {
             &mut watches,
         );
 
-        // 一轮轮询是 500ms；给两轮的时间，足以区分「自己停了」与「还没开始」。
+        // 一轮轮询是 CHILDREN_POLL_INTERVAL；给足两轮以上的时间，足以区分
+        // 「自己停了」与「还没开始」。
         let watch = watches.remove("thread-a").expect("the watch is seeded");
         let finished = tokio::time::timeout(std::time::Duration::from_millis(1500), watch.task)
             .await
@@ -715,5 +762,225 @@ mod tests {
         if let Some(watch) = watches.remove("thread-a") {
             watch.stop().await;
         }
+    }
+
+    /// 起始快照非空时，守望者必须立刻把汇总写进 `subagent_tx`——不等第一次
+    /// 轮询、也不等列表发生变化。
+    ///
+    /// 现场缺陷：`thread/resume` 会新建 driver 与 `(subagent_tx, subagent_rx)`，
+    /// 而这个通道的**初值是全零**。旧守望者只在列表 diff 时才 `send_replace`，
+    /// 于是 resume 之后如果子任务都已经完成、列表不再变化，新 driver 永远拿不到
+    /// 真实汇总，UI 停在 0。
+    #[tokio::test]
+    async fn watch_children_emits_initial_nonzero_totals_even_without_poll_diff() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("no-poll.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(SubagentTotals::default());
+        let initial = vec![crate::protocol::AgentChild {
+            task_id: "leaf-1".to_string(),
+            parent_task_id: Some("child-1".to_string()),
+            objective: Some("grandchild".to_string()),
+            state: "completed".to_string(),
+            last_step: None,
+            subagent_role: None,
+            model: None,
+            usage: crate::protocol::AgentChildUsage {
+                input_tokens: 400,
+                output_tokens: 80,
+                cache_read_tokens: 10,
+            },
+        }];
+
+        let task = tokio::spawn(watch_children(
+            Arc::clone(&hub),
+            "thread-init".to_string(),
+            socket,
+            initial,
+            tx,
+        ));
+
+        tokio::time::timeout(Duration::from_millis(100), rx.changed())
+            .await
+            .expect("initial non-zero totals must be published immediately")
+            .unwrap();
+        assert_eq!(
+            *rx.borrow(),
+            SubagentTotals {
+                input: 400,
+                output: 80,
+                cache_read: 10,
+            }
+        );
+        task.abort();
+    }
+
+    /// `replace_children_watch` 必须停掉旧任务，并把新的 `subagent_tx` 绑上去。
+    ///
+    /// 现场缺陷：`thread/resume` 新建 driver 后若沿用守卫式的 `ensure_*`，
+    /// 旧守望者会继续向已废弃的 `subagent_tx` 写入，新 driver 永远收不到
+    /// `subagent_rx.changed()`，会话页的 subagent 用量停滞。
+    #[tokio::test]
+    async fn replace_children_watch_stops_old_task_and_binds_new_sender() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("runtime.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+
+        // 一个 fixed binding：`socket_for_thread` 只读 socket 路径，不去连它。
+        let handle = yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: socket.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            session_id: "s".to_string(),
+            task_id: "t".to_string(),
+            capability: "c".to_string(),
+        };
+        let mut runtimes = HashMap::new();
+        runtimes.insert(
+            crate::server::project_key(dir.path()),
+            Ok(yi_agent_subagent::binding::RuntimeBinding::fixed(handle)),
+        );
+        let runtimes: crate::server::ProjectRuntimes = Arc::new(StdMutex::new(runtimes));
+
+        // 新 driver 的通道：replace 之后它必须收到起始汇总。
+        let (new_tx, mut new_rx) = tokio::sync::watch::channel(SubagentTotals::default());
+        let mut session = session_at(dir.path(), "thread-a");
+        session.subagent_tx = new_tx;
+        let mut threads = HashMap::new();
+        threads.insert("thread-a".to_string(), session);
+
+        // 旧守望者：一个永不自己结束的占位任务。
+        let old_task = tokio::spawn(std::future::pending::<()>());
+        let old_abort = old_task.abort_handle();
+        let mut watches = HashMap::new();
+        watches.insert(
+            "thread-a".to_string(),
+            crate::server::ChildrenWatch { task: old_task },
+        );
+
+        let seeded = vec![crate::protocol::AgentChild {
+            task_id: "t-1".to_string(),
+            parent_task_id: Some("root".to_string()),
+            objective: Some("child".to_string()),
+            state: "completed".to_string(),
+            last_step: None,
+            subagent_role: None,
+            model: None,
+            usage: crate::protocol::AgentChildUsage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_read_tokens: 50,
+            },
+        }];
+
+        replace_children_watch(&hub, &runtimes, &threads, "thread-a", seeded, &mut watches).await;
+        assert!(
+            old_abort.is_finished(),
+            "old children watch must be aborted on replace"
+        );
+
+        tokio::time::timeout(Duration::from_millis(200), new_rx.changed())
+            .await
+            .expect("new driver's subagent_rx must receive initial totals")
+            .unwrap();
+        assert_eq!(
+            *new_rx.borrow(),
+            SubagentTotals {
+                input: 120,
+                output: 30,
+                cache_read: 50,
+            }
+        );
+        if let Some(watch) = watches.remove("thread-a") {
+            watch.stop().await;
+        }
+    }
+
+    /// `initial` 为空时（`thread/resume` / `thread/start`），首轮不 sleep：
+    /// 恢复会话后必须在远小于旧 500ms 的窗口内拿到真实汇总与列表，否则首屏
+    /// 会先显示 0 再跳。
+    #[tokio::test]
+    async fn watch_children_with_empty_initial_polls_immediately() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("runtime.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        // 假 daemon：第一问就回一个带用量的子任务。
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut line = String::new();
+                if BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .is_err()
+                {
+                    continue;
+                }
+                let request: yi_agent_store::ipc::RequestEnvelope =
+                    serde_json::from_str(&line).expect("watch sends well-formed IPC");
+                let tasks = vec![yi_agent_store::ipc::IpcTaskSummary {
+                    task_id: "child-1".to_string(),
+                    state: "completed".to_string(),
+                    is_root: false,
+                    parent_task_id: Some("root".to_string()),
+                    thread_id: Some("thread-fast".to_string()),
+                    usage: yi_agent_store::ipc::IpcTaskUsage {
+                        input_tokens: 77,
+                        output_tokens: 11,
+                        cache_read_tokens: 2,
+                    },
+                    role: "execution".to_string(),
+                    container_activity: "unknown".to_string(),
+                    historical_execution_state: None,
+                    objective: Some("quick".to_string()),
+                    subagent_role: None,
+                    model: None,
+                    last_step: None,
+                }];
+                let reply = yi_agent_store::ipc::ResponseEnvelope {
+                    protocol_version: yi_agent_store::ipc::PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    event_id: None,
+                    event: None,
+                    result: yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks },
+                };
+                let body = serde_json::to_vec(&reply).unwrap();
+                let _ = stream.write_all(&body);
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(SubagentTotals::default());
+        let task = tokio::spawn(watch_children(
+            Arc::clone(&hub),
+            "thread-fast".to_string(),
+            socket_path,
+            Vec::new(),
+            tx,
+        ));
+
+        // 远小于旧 500ms 首睡：首轮必须立刻拉取。
+        tokio::time::timeout(Duration::from_millis(150), rx.changed())
+            .await
+            .expect("an empty initial must poll immediately, not after a 500ms sleep")
+            .unwrap();
+        assert_eq!(
+            *rx.borrow(),
+            SubagentTotals {
+                input: 77,
+                output: 11,
+                cache_read: 2,
+            }
+        );
+        task.abort();
+        drop(server);
     }
 }
