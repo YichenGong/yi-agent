@@ -110,31 +110,60 @@ pub struct CompletedChildReport {
     pub delivery: Option<String>,
 }
 
+/// Everything the supervisor knows about one task.
+///
+/// Replaces the thirteen parallel `HashMap<TaskId, _>` tables that used to sit
+/// on [`AgentSupervisor`]. A task's record is created with the task itself, so
+/// no attribute table can drift out of step with the task map: a task that
+/// exists always has a complete record.
+struct TaskRecord {
+    task: AgentTask,
+    objective: String,
+    workspace_mode: Option<ChildWriteMode>,
+    inherited_sandbox: Option<InheritedSandbox>,
+    /// The linked roots a task's worker runs with, primary root excluded. Same
+    /// shape as `inherited_sandbox`: a child that names none of its own
+    /// inherits its parent's set, so a grandchild gets the same roots without
+    /// anyone re-forwarding them per spawn. `None` means "never set".
+    extra_roots: Option<Vec<PathBuf>>,
+    /// The caller's conversation a forked child should start from. Written
+    /// after a spawn resolves its fork token and read when the worker starts.
+    fork_messages: Option<Vec<Message>>,
+    /// `None` means the workdir was never written; `Some(None)` means it was
+    /// explicitly cleared. Equivalent to the old `HashMap<TaskId, Option<_>>`.
+    workdir: Option<Option<PathBuf>>,
+    model: Option<String>,
+    children: Vec<TaskId>,
+    mailbox: Mailbox,
+    worker: Option<WorkerHandle>,
+    completion_report: Option<String>,
+    worker_message_capability: Option<String>,
+}
+
+impl TaskRecord {
+    fn new(task: AgentTask, objective: String) -> Self {
+        Self {
+            task,
+            objective,
+            workspace_mode: None,
+            inherited_sandbox: None,
+            extra_roots: None,
+            fork_messages: None,
+            workdir: None,
+            model: None,
+            children: Vec::new(),
+            mailbox: Mailbox::default(),
+            worker: None,
+            completion_report: None,
+            worker_message_capability: None,
+        }
+    }
+}
+
 pub struct AgentSupervisor {
     root_task_id: TaskId,
     max_direct_children: usize,
-    tasks: HashMap<TaskId, AgentTask>,
-    objectives: HashMap<TaskId, String>,
-    workspace_modes: HashMap<TaskId, ChildWriteMode>,
-    inherited_sandboxes: HashMap<TaskId, InheritedSandbox>,
-    /// The linked roots a task's worker runs with, primary root excluded. Same
-    /// shape as `inherited_sandboxes`: a child that names none of its own
-    /// inherits its parent's set, so a grandchild gets the same roots without
-    /// anyone re-forwarding them per spawn.
-    extra_roots: HashMap<TaskId, Vec<PathBuf>>,
-    /// The caller's conversation a forked child should start from, keyed by the
-    /// child task. Written after a spawn resolves its fork token and read when
-    /// the worker starts. Mirrors the sibling `inherited_sandboxes` field: a
-    /// plain map is enough because the whole supervisor is held behind
-    /// `Arc<Mutex<..>>`.
-    fork_messages: HashMap<TaskId, Vec<Message>>,
-    workdirs: HashMap<TaskId, Option<PathBuf>>,
-    models: HashMap<TaskId, String>,
-    children: HashMap<TaskId, Vec<TaskId>>,
-    mailboxes: HashMap<TaskId, Mailbox>,
-    workers: HashMap<TaskId, WorkerHandle>,
-    completion_reports: HashMap<TaskId, String>,
-    worker_message_capabilities: HashMap<TaskId, String>,
+    records: HashMap<TaskId, TaskRecord>,
     pending_user_override_acks: Vec<(TaskId, super::task::MessageId)>,
     events: Vec<SupervisorEvent>,
     updates: watch::Sender<u64>,
@@ -172,29 +201,13 @@ impl AgentSupervisor {
             None => AgentTask::new_root(root_session_id),
         };
         let root_task_id = root.id.clone();
-        let mut tasks = HashMap::new();
-        tasks.insert(root_task_id.clone(), root);
-        let mut mailboxes = HashMap::new();
-        mailboxes.insert(root_task_id.clone(), Mailbox::default());
-        let mut objectives = HashMap::new();
-        objectives.insert(root_task_id.clone(), objective);
+        let mut records = HashMap::new();
+        records.insert(root_task_id.clone(), TaskRecord::new(root, objective));
         let (updates, _) = watch::channel(0_u64);
         Self {
             root_task_id,
             max_direct_children: MAX_DIRECT_CHILDREN,
-            tasks,
-            objectives,
-            workspace_modes: HashMap::new(),
-            inherited_sandboxes: HashMap::new(),
-            extra_roots: HashMap::new(),
-            fork_messages: HashMap::new(),
-            workdirs: HashMap::new(),
-            models: HashMap::new(),
-            children: HashMap::new(),
-            mailboxes,
-            workers: HashMap::new(),
-            completion_reports: HashMap::new(),
-            worker_message_capabilities: HashMap::new(),
+            records,
             pending_user_override_acks: Vec::new(),
             events: Vec::new(),
             updates,
@@ -252,14 +265,10 @@ impl AgentSupervisor {
         let root_id = root.id.clone();
         let mut supervisor = Self::new_with_objective(root_session_id, objective.clone());
         supervisor.root_task_id = root_id.clone();
-        supervisor.tasks.clear();
-        supervisor.tasks.insert(root_id.clone(), root);
-        supervisor.mailboxes.clear();
+        supervisor.records.clear();
         supervisor
-            .mailboxes
-            .insert(root_id.clone(), Mailbox::default());
-        supervisor.objectives.clear();
-        supervisor.objectives.insert(root_id, objective);
+            .records
+            .insert(root_id, TaskRecord::new(root, objective));
         supervisor
     }
 
@@ -271,9 +280,9 @@ impl AgentSupervisor {
     pub fn close_session_container(&mut self) -> Result<Vec<TaskId>, String> {
         let root = self.root_task_id.clone();
         if self
-            .tasks
+            .records
             .get(&root)
-            .map(|task| task.role() != TaskRole::SessionContainer)
+            .map(|record| record.task.role() != TaskRole::SessionContainer)
             != Some(false)
         {
             return Err("this supervisor's root is not a session container".into());
@@ -284,14 +293,21 @@ impl AgentSupervisor {
             if id == root {
                 continue;
             }
-            let Some(task) = self.tasks.get_mut(&id) else {
+            // Two-phase borrow: cancel the worker before taking the record, so
+            // the record borrow is the only one live while it is mutated.
+            if let Some(worker) = self
+                .records
+                .get(&id)
+                .and_then(|record| record.worker.as_ref())
+            {
+                worker.cancel();
+            }
+            let Some(record) = self.records.get_mut(&id) else {
                 continue;
             };
+            let task = &mut record.task;
             if classify_terminal(task.state()) != TerminalKind::NonTerminal {
                 continue;
-            }
-            if let Some(worker) = self.workers.get(&id) {
-                worker.cancel();
             }
             let attempt_id = task.active_attempt_id().clone();
             if task
@@ -329,9 +345,9 @@ impl AgentSupervisor {
     /// on, so the check lives here rather than being repeated.
     fn mark_session_container_closed(&mut self) {
         if self
-            .tasks
+            .records
             .get(&self.root_task_id)
-            .is_some_and(|task| task.role() == TaskRole::SessionContainer)
+            .is_some_and(|record| record.task.role() == TaskRole::SessionContainer)
         {
             self.closed_containers.insert(self.root_task_id.clone());
         }
@@ -371,29 +387,13 @@ impl AgentSupervisor {
             attempt_id,
             attempt_number,
         );
-        let mut tasks = HashMap::new();
-        tasks.insert(root_task_id.clone(), root);
-        let mut mailboxes = HashMap::new();
-        mailboxes.insert(root_task_id.clone(), Mailbox::default());
-        let mut objectives = HashMap::new();
-        objectives.insert(root_task_id.clone(), objective);
+        let mut records = HashMap::new();
+        records.insert(root_task_id.clone(), TaskRecord::new(root, objective));
         let (updates, _) = watch::channel(0_u64);
         Self {
             root_task_id,
             max_direct_children: MAX_DIRECT_CHILDREN,
-            tasks,
-            objectives,
-            workspace_modes: HashMap::new(),
-            inherited_sandboxes: HashMap::new(),
-            extra_roots: HashMap::new(),
-            fork_messages: HashMap::new(),
-            workdirs: HashMap::new(),
-            models: HashMap::new(),
-            children: HashMap::new(),
-            mailboxes,
-            workers: HashMap::new(),
-            completion_reports: HashMap::new(),
-            worker_message_capabilities: HashMap::new(),
+            records,
             pending_user_override_acks: Vec::new(),
             events: Vec::new(),
             updates,
@@ -415,43 +415,28 @@ impl AgentSupervisor {
             attempt_number,
             objective,
         );
-        supervisor.tasks.insert(
-            root_task_id.clone(),
-            AgentTask::recovered_gated_root(
+        // `from_recovered_root` just inserted this record, so replacing its task
+        // in place keeps the id, objective and mailbox seeded there.
+        if let Some(record) = supervisor.records.get_mut(&root_task_id) {
+            record.task = AgentTask::recovered_gated_root(
                 root_session_id,
                 root_task_id,
                 attempt_id,
                 attempt_number,
-            ),
-        );
+            );
+        }
         supervisor
     }
 
     pub fn from_hydrated_review_root(task: AgentTask, objective: String) -> Self {
         let root_task_id = task.id.clone();
-        let mut tasks = HashMap::new();
-        tasks.insert(root_task_id.clone(), task);
-        let mut mailboxes = HashMap::new();
-        mailboxes.insert(root_task_id.clone(), Mailbox::default());
-        let mut objectives = HashMap::new();
-        objectives.insert(root_task_id.clone(), objective);
+        let mut records = HashMap::new();
+        records.insert(root_task_id.clone(), TaskRecord::new(task, objective));
         let (updates, _) = watch::channel(0_u64);
         Self {
             root_task_id,
             max_direct_children: MAX_DIRECT_CHILDREN,
-            tasks,
-            objectives,
-            workspace_modes: HashMap::new(),
-            inherited_sandboxes: HashMap::new(),
-            extra_roots: HashMap::new(),
-            fork_messages: HashMap::new(),
-            workdirs: HashMap::new(),
-            models: HashMap::new(),
-            children: HashMap::new(),
-            mailboxes,
-            workers: HashMap::new(),
-            completion_reports: HashMap::new(),
-            worker_message_capabilities: HashMap::new(),
+            records,
             pending_user_override_acks: Vec::new(),
             events: Vec::new(),
             updates,
@@ -470,20 +455,17 @@ impl AgentSupervisor {
             .parent_id
             .clone()
             .ok_or_else(|| "hydrated child has no parent".to_string())?;
-        if !self.tasks.contains_key(&parent_id) {
+        if !self.records.contains_key(&parent_id) {
             return Err("hydrated child parent is missing".into());
         }
         let task_id = task.id.clone();
-        self.tasks.insert(task_id.clone(), task);
-        self.mailboxes.insert(task_id.clone(), Mailbox::default());
-        self.objectives.insert(task_id.clone(), objective);
-        self.workspace_modes.insert(task_id.clone(), workspace_mode);
-        self.inherited_sandboxes.remove(&task_id);
-        self.extra_roots.remove(&task_id);
-        if let Some(model) = model {
-            self.models.insert(task_id.clone(), model);
+        let mut record = TaskRecord::new(task, objective);
+        record.workspace_mode = Some(workspace_mode);
+        record.model = model;
+        self.records.insert(task_id.clone(), record);
+        if let Some(parent) = self.records.get_mut(&parent_id) {
+            parent.children.push(task_id);
         }
-        self.children.entry(parent_id).or_default().push(task_id);
         Ok(())
     }
 
@@ -492,10 +474,10 @@ impl AgentSupervisor {
         task_id: TaskId,
         report: String,
     ) -> Result<(), String> {
-        if !self.tasks.contains_key(&task_id) {
+        let Some(record) = self.records.get_mut(&task_id) else {
             return Err("hydrated completion report references a missing task".into());
-        }
-        self.completion_reports.insert(task_id, report);
+        };
+        record.completion_report = Some(report);
         Ok(())
     }
 
@@ -511,16 +493,18 @@ impl AgentSupervisor {
         task_id: &TaskId,
         delivery: DeliveryReport,
     ) -> Result<(), String> {
-        let task = self
-            .tasks
+        let record = self
+            .records
             .get_mut(task_id)
             .ok_or_else(|| "hydrated delivery references a missing task".to_string())?;
-        task.hydrate_delivery(delivery);
+        record.task.hydrate_delivery(delivery);
         Ok(())
     }
 
     pub fn completion_report(&self, task_id: &TaskId) -> Option<&str> {
-        self.completion_reports.get(task_id).map(String::as_str)
+        self.records
+            .get(task_id)
+            .and_then(|record| record.completion_report.as_deref())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -536,16 +520,17 @@ impl AgentSupervisor {
         workspace_mode: ChildWriteMode,
         model: Option<String>,
     ) -> Result<(), String> {
-        if !self.tasks.contains_key(&parent_id) {
+        if !self.records.contains_key(&parent_id) {
             return Err("recovered child parent is missing".into());
         }
         if matches!(depth, super::task::TaskDepth::Root) {
             return Err("recovered child has root depth".into());
         }
         let root_session_id = self
-            .tasks
+            .records
             .get(&parent_id)
             .expect("recovered parent was checked")
+            .task
             .root_session_id
             .clone();
         let task = if recovery_gated {
@@ -567,16 +552,13 @@ impl AgentSupervisor {
                 attempt_number,
             )
         };
-        self.tasks.insert(task_id.clone(), task);
-        self.mailboxes.insert(task_id.clone(), Mailbox::default());
-        self.objectives.insert(task_id.clone(), objective);
-        self.workspace_modes.insert(task_id.clone(), workspace_mode);
-        self.inherited_sandboxes.remove(&task_id);
-        self.extra_roots.remove(&task_id);
-        if let Some(model) = model {
-            self.models.insert(task_id.clone(), model);
+        let mut record = TaskRecord::new(task, objective);
+        record.workspace_mode = Some(workspace_mode);
+        record.model = model;
+        self.records.insert(task_id.clone(), record);
+        if let Some(parent) = self.records.get_mut(&parent_id) {
+            parent.children.push(task_id);
         }
-        self.children.entry(parent_id).or_default().push(task_id);
         Ok(())
     }
 
@@ -585,7 +567,11 @@ impl AgentSupervisor {
     }
 
     pub fn task(&self, task_id: &TaskId) -> Option<&AgentTask> {
-        self.tasks.get(task_id)
+        self.records.get(task_id).map(|record| &record.task)
+    }
+
+    fn record_mut(&mut self, task_id: &TaskId) -> Option<&mut TaskRecord> {
+        self.records.get_mut(task_id)
     }
 
     /// Every task this supervisor knows, in no particular order.
@@ -594,61 +580,77 @@ impl AgentSupervisor {
     /// set from a side table that may disagree with it. Used by the foreground
     /// lifecycle fixtures, which must assert about what was really registered.
     pub fn task_ids(&self) -> Vec<TaskId> {
-        self.tasks.keys().cloned().collect()
+        self.records.keys().cloned().collect()
     }
 
     pub fn objective(&self, task_id: &TaskId) -> Option<&str> {
-        self.objectives.get(task_id).map(String::as_str)
+        self.records
+            .get(task_id)
+            .map(|record| record.objective.as_str())
     }
 
     /// Records the model the child should run with. The runtime seeds this
     /// from the persisted task row so it survives a restart.
     pub fn set_model(&mut self, task_id: &TaskId, model: String) {
-        self.models.insert(task_id.clone(), model);
+        if let Some(record) = self.record_mut(task_id) {
+            record.model = Some(model);
+        }
     }
 
     pub fn model(&self, task_id: &TaskId) -> Option<&str> {
-        self.models.get(task_id).map(String::as_str)
+        self.records
+            .get(task_id)
+            .and_then(|record| record.model.as_deref())
     }
 
     pub fn set_workspace_mode(&mut self, task_id: &TaskId, mode: ChildWriteMode) {
-        self.workspace_modes.insert(task_id.clone(), mode);
+        if let Some(record) = self.record_mut(task_id) {
+            record.workspace_mode = Some(mode);
+        }
     }
 
     pub fn set_inherited_sandbox(&mut self, task_id: &TaskId, sandbox: InheritedSandbox) {
-        self.inherited_sandboxes.insert(task_id.clone(), sandbox);
+        if let Some(record) = self.record_mut(task_id) {
+            record.inherited_sandbox = Some(sandbox);
+        }
     }
 
     pub fn inherited_sandbox(&self, task_id: &TaskId) -> Option<InheritedSandbox> {
-        self.inherited_sandboxes.get(task_id).copied()
+        self.records
+            .get(task_id)
+            .and_then(|record| record.inherited_sandbox)
     }
 
     /// Records the linked roots this task's worker should run with. An empty set
-    /// removes the entry, so "never set" and "explicitly none" are one state and
+    /// clears the entry, so "never set" and "explicitly none" are one state and
     /// a cleared task is indistinguishable from one that never had roots.
     pub fn set_extra_roots(&mut self, task_id: &TaskId, roots: Vec<PathBuf>) {
-        if roots.is_empty() {
-            self.extra_roots.remove(task_id);
-        } else {
-            self.extra_roots.insert(task_id.clone(), roots);
+        if let Some(record) = self.record_mut(task_id) {
+            record.extra_roots = if roots.is_empty() { None } else { Some(roots) };
         }
     }
 
     /// The linked roots recorded for a task, if any. `None` means "no linked
     /// roots": the worker falls back to its single primary root.
     pub fn extra_roots(&self, task_id: &TaskId) -> Option<Vec<PathBuf>> {
-        self.extra_roots.get(task_id).cloned()
+        self.records
+            .get(task_id)
+            .and_then(|record| record.extra_roots.clone())
     }
 
     /// Records the caller's conversation a forked child should start from.
     pub fn set_fork_messages(&mut self, task_id: &TaskId, messages: Vec<Message>) {
-        self.fork_messages.insert(task_id.clone(), messages);
+        if let Some(record) = self.record_mut(task_id) {
+            record.fork_messages = Some(messages);
+        }
     }
 
     /// The forked conversation prefix recorded for a task, if any. Read when
     /// the task's worker starts so the worker can seed its session.
     pub fn fork_messages(&self, task_id: &TaskId) -> Option<Vec<Message>> {
-        self.fork_messages.get(task_id).cloned()
+        self.records
+            .get(task_id)
+            .and_then(|record| record.fork_messages.clone())
     }
 
     /// Removes and returns the forked conversation prefix recorded for a task.
@@ -660,7 +662,8 @@ impl AgentSupervisor {
     /// worker recovers from its own checkpoint and the prefix is dropped with
     /// the process anyway -- so taking it cannot strand a resume.
     pub fn take_fork_messages(&mut self, task_id: &TaskId) -> Option<Vec<Message>> {
-        self.fork_messages.remove(task_id)
+        self.record_mut(task_id)
+            .and_then(|record| record.fork_messages.take())
     }
 
     /// Binds a directory to a task. A root has no workdir by default, so this is
@@ -668,26 +671,33 @@ impl AgentSupervisor {
     /// in the project directory. The directory must already exist: the runtime
     /// resolves a path, it never creates one.
     pub fn set_workdir(&mut self, task_id: &TaskId, workdir: PathBuf) -> Result<(), String> {
-        if !self.tasks.contains_key(task_id) {
+        let Some(record) = self.record_mut(task_id) else {
             return Err("task does not exist".into());
-        }
-        self.workdirs.insert(task_id.clone(), Some(workdir));
+        };
+        record.workdir = Some(Some(workdir));
         self.notify_update();
         Ok(())
+    }
+
+    /// The directory this task's parent asked it to run in, if any.
+    pub fn spawn_workdir(&self, task_id: &TaskId) -> Option<PathBuf> {
+        self.records
+            .get(task_id)
+            .and_then(|record| record.workdir.clone())
+            .flatten()
     }
 
     /// The task's workspace mode. A registered entry wins; otherwise the root
     /// defaults to `Coding` (it owns session isolation) and any other task to
     /// `ReadOnly`. The root's implicit `Coding` is a default pending persisted
     /// mode hydration.
-    /// The directory this task's parent asked it to run in, if any.
-    pub fn spawn_workdir(&self, task_id: &TaskId) -> Option<PathBuf> {
-        self.workdirs.get(task_id).cloned().flatten()
-    }
-
     pub fn workspace_mode(&self, task_id: &TaskId) -> ChildWriteMode {
-        if let Some(mode) = self.workspace_modes.get(task_id) {
-            return *mode;
+        if let Some(mode) = self
+            .records
+            .get(task_id)
+            .and_then(|record| record.workspace_mode)
+        {
+            return mode;
         }
         if task_id == &self.root_task_id {
             ChildWriteMode::Coding
@@ -700,10 +710,10 @@ impl AgentSupervisor {
         if objective.trim().is_empty() {
             return Err("task objective must be non-empty".into());
         }
-        if !self.tasks.contains_key(task_id) {
+        let Some(record) = self.record_mut(task_id) else {
             return Err("task does not exist".into());
-        }
-        self.objectives.insert(task_id.clone(), objective);
+        };
+        record.objective = objective;
         self.notify_update();
         Ok(())
     }
@@ -722,7 +732,10 @@ impl AgentSupervisor {
     }
 
     pub fn children_of(&self, task_id: &TaskId) -> &[TaskId] {
-        self.children.get(task_id).map(Vec::as_slice).unwrap_or(&[])
+        self.records
+            .get(task_id)
+            .map(|record| record.children.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn events(&self) -> &[SupervisorEvent] {
@@ -730,7 +743,7 @@ impl AgentSupervisor {
     }
 
     pub fn mailbox(&self, task_id: &TaskId) -> Option<&Mailbox> {
-        self.mailboxes.get(task_id)
+        self.records.get(task_id).map(|record| &record.mailbox)
     }
 
     /// High-priority parent/root mailbox work must be able to consume the
@@ -752,11 +765,16 @@ impl AgentSupervisor {
     }
 
     pub fn has_worker(&self, task_id: &TaskId) -> bool {
-        self.workers.contains_key(task_id)
+        self.records
+            .get(task_id)
+            .is_some_and(|record| record.worker.is_some())
     }
 
     pub fn worker_task_ids(&self) -> impl Iterator<Item = &TaskId> {
-        self.workers.keys()
+        self.records
+            .iter()
+            .filter(|(_, record)| record.worker.is_some())
+            .map(|(task_id, _)| task_id)
     }
 
     /// The stop proofs held by the current workers, keyed by task.
@@ -764,9 +782,14 @@ impl AgentSupervisor {
     /// Callers take these *before* reconciling, because a terminal transition
     /// removes the handle — and the proof with it — inside `reconcile_worker_events`.
     pub fn worker_stop_confirmations(&self) -> std::collections::HashMap<TaskId, StopConfirmation> {
-        self.workers
+        self.records
             .iter()
-            .map(|(task, handle)| (task.clone(), handle.stop_confirmation()))
+            .filter_map(|(task, record)| {
+                record
+                    .worker
+                    .as_ref()
+                    .map(|handle| (task.clone(), handle.stop_confirmation()))
+            })
             .collect()
     }
 
@@ -774,15 +797,21 @@ impl AgentSupervisor {
         &self,
         task_id: &TaskId,
     ) -> Option<tokio_util::sync::CancellationToken> {
-        self.workers
+        self.records
             .get(task_id)
+            .and_then(|record| record.worker.as_ref())
             .map(WorkerHandle::cancellation_token)
     }
 
     /// Requests a cooperative safe checkpoint from every active worker. The
     /// caller is responsible for durably recording the paired runtime events.
     pub fn request_safe_checkpoints(&mut self) -> Result<Vec<TaskId>, String> {
-        let task_ids = self.workers.keys().cloned().collect::<Vec<_>>();
+        let task_ids = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.worker.is_some())
+            .map(|(task_id, _)| task_id.clone())
+            .collect::<Vec<_>>();
         for task_id in &task_ids {
             self.pause_task(task_id, PauseReason("daemon is draining".into()))?;
         }
@@ -793,20 +822,24 @@ impl AgentSupervisor {
     /// checkpoint deadline. The handles are removed so no provider/tool work
     /// can be replayed by this process after shutdown begins.
     pub fn interrupt_unacknowledged_workers(&mut self) -> Result<Vec<TaskId>, String> {
-        let task_ids = self.workers.keys().cloned().collect::<Vec<_>>();
+        let task_ids = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.worker.is_some())
+            .map(|(task_id, _)| task_id.clone())
+            .collect::<Vec<_>>();
         let mut affected = Vec::new();
         for task_id in &task_ids {
-            let worker = self
-                .workers
+            let record = self
+                .records
                 .get(task_id)
                 .expect("worker key was collected from this map");
-            worker.cancel();
-            let attempt_id = self
-                .tasks
-                .get(task_id)
-                .expect("worker task is retained by its supervisor")
-                .active_attempt_id()
-                .clone();
+            record
+                .worker
+                .as_ref()
+                .expect("record was collected with a worker")
+                .cancel();
+            let attempt_id = record.task.active_attempt_id().clone();
             affected.extend(self.reduce_task(
                 task_id,
                 TaskEvent::RuntimeInterrupted {
@@ -814,8 +847,10 @@ impl AgentSupervisor {
                     evidence: RecoveryEvidence("safe checkpoint grace deadline elapsed".into()),
                 },
             )?);
-            self.workers.remove(task_id);
-            self.worker_message_capabilities.remove(task_id);
+            if let Some(record) = self.records.get_mut(task_id) {
+                record.worker = None;
+                record.worker_message_capability = None;
+            }
         }
         if !task_ids.is_empty() {
             self.notify_update();
@@ -834,14 +869,16 @@ impl AgentSupervisor {
         _message_ids: &[super::task::MessageId],
         evidence: impl Into<String>,
     ) -> Result<(), String> {
-        self.workers
+        self.records
             .get(task_id)
+            .and_then(|record| record.worker.as_ref())
             .ok_or_else(|| "worker does not exist".to_string())?
             .cancel();
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         self.reduce_task(
@@ -851,8 +888,10 @@ impl AgentSupervisor {
                 evidence: RecoveryEvidence(evidence.into()),
             },
         )?;
-        self.workers.remove(task_id);
-        self.worker_message_capabilities.remove(task_id);
+        if let Some(record) = self.records.get_mut(task_id) {
+            record.worker = None;
+            record.worker_message_capability = None;
+        }
         self.notify_update();
         Ok(())
     }
@@ -874,31 +913,46 @@ impl AgentSupervisor {
         task_id: &TaskId,
         provider_turn_gate: Option<Arc<dyn ProviderTurnGate>>,
     ) -> Result<(), WorkerStartError> {
-        if self.workers.contains_key(task_id) {
+        if self.has_worker(task_id) {
             return Err(WorkerStartError::Catalogue(
                 "task already owns a worker".into(),
             ));
         }
-        let task = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| WorkerStartError::Catalogue("task does not exist".into()))?;
-        let objective = self
-            .objective(task_id)
-            .ok_or_else(|| WorkerStartError::Catalogue("task objective does not exist".into()))?
-            .to_string();
-        let initial_user_messages = self
-            .mailboxes
-            .get(task_id)
-            .expect("task mailbox is created with task")
-            .pending_worker_inputs();
-        // Everything the `WorkerStart` needs from the task map is captured here
-        // so the immutable borrow of `self.tasks` ends before the one-shot fork
-        // prefix is taken (which needs `&mut self`).
-        let task_id_value = task.id.clone();
-        let attempt_id = task.active_attempt_id().clone();
-        let root_session_id = task.root_session_id.clone();
-        let workspace_lease = task.workspace.clone();
+        // Everything the `WorkerStart` needs is captured before the one-shot fork
+        // prefix is taken, because taking it needs `&mut self` while the record
+        // borrow would still be live.
+        // `workspace_mode` falls back to the root/child default when the record
+        // carries no explicit mode, so it is resolved through the accessor.
+        let workspace_mode = self.workspace_mode(task_id);
+        let (
+            objective,
+            initial_user_messages,
+            task_id_value,
+            attempt_id,
+            root_session_id,
+            workspace_lease,
+            inherited_sandbox,
+            extra_roots,
+            model,
+        ) = {
+            let record = self
+                .records
+                .get(task_id)
+                .ok_or_else(|| WorkerStartError::Catalogue("task does not exist".into()))?;
+            let task = &record.task;
+            let objective = record.objective.clone();
+            (
+                objective,
+                record.mailbox.pending_worker_inputs(),
+                task.id.clone(),
+                task.active_attempt_id().clone(),
+                task.root_session_id.clone(),
+                task.workspace.clone(),
+                record.inherited_sandbox,
+                record.extra_roots.clone().unwrap_or_default(),
+                record.model.clone().unwrap_or_default(),
+            )
+        };
         // The fork prefix is a one-shot seed: take it as the `WorkerStart` is
         // assembled, so the supervisor does not retain a forked child's whole
         // transcript for the daemon's life.
@@ -910,10 +964,6 @@ impl AgentSupervisor {
         let fork_messages = self
             .take_fork_messages(task_id)
             .map(super::fork_context::forked_seed);
-        let workspace_mode = self.workspace_mode(task_id);
-        let inherited_sandbox = self.inherited_sandbox(task_id);
-        let extra_roots = self.extra_roots(task_id).unwrap_or_default();
-        let model = self.model(task_id).unwrap_or_default().to_string();
         let start = WorkerStart::new(task_id_value, attempt_id, root_session_id)
             .with_objective(objective)
             .with_workspace_mode(workspace_mode)
@@ -958,15 +1008,17 @@ impl AgentSupervisor {
                 return Err(WorkerStartError::Factory { message, affected });
             }
         };
-        self.worker_message_capabilities
-            .insert(task_id.clone(), message_capability);
-        self.workers.insert(task_id.clone(), handle);
+        if let Some(record) = self.records.get_mut(task_id) {
+            record.worker_message_capability = Some(message_capability);
+            record.worker = Some(handle);
+        }
         Ok(())
     }
 
     pub fn cancel_worker(&mut self, task_id: &TaskId) -> Result<(), String> {
-        self.workers
+        self.records
             .get(task_id)
+            .and_then(|record| record.worker.as_ref())
             .ok_or_else(|| "worker does not exist".to_string())?
             .cancel();
         Ok(())
@@ -977,11 +1029,11 @@ impl AgentSupervisor {
         task_id: &TaskId,
         workspace: WorkspaceLeaseId,
     ) -> Result<(), String> {
-        let task = self
-            .tasks
+        let record = self
+            .records
             .get_mut(task_id)
             .ok_or_else(|| "task does not exist".to_string())?;
-        task.workspace = Some(workspace);
+        record.task.workspace = Some(workspace);
         self.notify_update();
         Ok(())
     }
@@ -992,8 +1044,9 @@ impl AgentSupervisor {
     /// by delivering a validated commit.
     pub fn reconcile_worker_events(&mut self) -> Result<Vec<TaskId>, String> {
         let events = self
-            .workers
+            .records
             .iter()
+            .filter_map(|(task_id, record)| record.worker.as_ref().map(|h| (task_id, h)))
             .flat_map(|(task_id, handle)| {
                 handle
                     .take_events()
@@ -1005,8 +1058,9 @@ impl AgentSupervisor {
         let mut changed = Vec::new();
         for (task_id, event) in events {
             if let WorkerEvent::MessageConsumed { message_id } = event {
-                if self.mailboxes.get(&task_id).is_some_and(|mailbox| {
-                    mailbox
+                if self.records.get(&task_id).is_some_and(|record| {
+                    record
+                        .mailbox
                         .pending_user_overrides()
                         .iter()
                         .any(|(id, _)| id == &message_id)
@@ -1017,11 +1071,11 @@ impl AgentSupervisor {
                 }
                 continue;
             }
-            let task = self
-                .tasks
+            let record = self
+                .records
                 .get(&task_id)
                 .ok_or_else(|| "worker task does not exist".to_string())?;
-            if task.state().is_terminal() {
+            if record.task.state().is_terminal() {
                 continue;
             }
             let mut affected = Vec::new();
@@ -1030,15 +1084,17 @@ impl AgentSupervisor {
                 WorkerEvent::Delivered(delivery) => {
                     let (attempt_id, parent_id) = {
                         let attempt_id = self
-                            .tasks
+                            .records
                             .get(&task_id)
                             .expect("worker task was checked above")
+                            .task
                             .active_attempt_id()
                             .clone();
                         let parent_id = self
-                            .tasks
+                            .records
                             .get(&task_id)
                             .expect("worker task was checked above")
+                            .task
                             .parent_id
                             .clone()
                             .ok_or_else(|| {
@@ -1087,21 +1143,25 @@ impl AgentSupervisor {
                 }
                 WorkerEvent::Completed { report } => {
                     let attempt_id = self
-                        .tasks
+                        .records
                         .get(&task_id)
                         .expect("worker task was checked above")
+                        .task
                         .active_attempt_id()
                         .clone();
                     affected = self
                         .reduce_task(&task_id, TaskEvent::WorkerCompletedNoChanges { attempt_id })
                         .map_err(|error| error.to_string())?;
-                    self.completion_reports.insert(task_id.clone(), report);
+                    if let Some(record) = self.records.get_mut(&task_id) {
+                        record.completion_report = Some(report);
+                    }
                 }
                 WorkerEvent::BudgetExhausted { report } => {
                     let attempt_id = self
-                        .tasks
+                        .records
                         .get(&task_id)
                         .expect("worker task was checked above")
+                        .task
                         .active_attempt_id()
                         .clone();
                     affected = self
@@ -1115,13 +1175,16 @@ impl AgentSupervisor {
                         .map_err(|error| error.to_string())?;
                     // Keep the partial transcript: a truncated report is still
                     // the parent's only window into what the child managed.
-                    self.completion_reports.insert(task_id.clone(), report);
+                    if let Some(record) = self.records.get_mut(&task_id) {
+                        record.completion_report = Some(report);
+                    }
                 }
                 WorkerEvent::Paused => {
                     let attempt_id = self
-                        .tasks
+                        .records
                         .get(&task_id)
                         .expect("worker task was checked above")
+                        .task
                         .active_attempt_id()
                         .clone();
                     affected = self
@@ -1130,9 +1193,10 @@ impl AgentSupervisor {
                 }
                 WorkerEvent::Failed(message) => {
                     let attempt_id = self
-                        .tasks
+                        .records
                         .get(&task_id)
                         .expect("worker task was checked above")
+                        .task
                         .active_attempt_id()
                         .clone();
                     affected = self
@@ -1147,9 +1211,10 @@ impl AgentSupervisor {
                 }
                 WorkerEvent::RecoveryConflict(message) => {
                     let attempt_id = self
-                        .tasks
+                        .records
                         .get(&task_id)
                         .expect("worker task was checked above")
+                        .task
                         .active_attempt_id()
                         .clone();
                     affected = self
@@ -1170,9 +1235,10 @@ impl AgentSupervisor {
                 }
                 WorkerEvent::CompletedWithoutDelivery => {
                     let attempt_id = self
-                        .tasks
+                        .records
                         .get(&task_id)
                         .expect("worker task was checked above")
+                        .task
                         .active_attempt_id()
                         .clone();
                     affected = self
@@ -1189,11 +1255,14 @@ impl AgentSupervisor {
                 }
             }
             for id in std::iter::once(task_id.clone()).chain(affected) {
-                if self.tasks.get(&id).is_some_and(|task| {
-                    task.state().is_terminal() || matches!(task.state(), TaskState::Paused(_))
+                if self.records.get(&id).is_some_and(|record| {
+                    record.task.state().is_terminal()
+                        || matches!(record.task.state(), TaskState::Paused(_))
                 }) {
-                    self.workers.remove(&id);
-                    self.worker_message_capabilities.remove(&id);
+                    if let Some(record) = self.records.get_mut(&id) {
+                        record.worker = None;
+                        record.worker_message_capability = None;
+                    }
                     if !changed.contains(&id) {
                         changed.push(id);
                     }
@@ -1207,8 +1276,9 @@ impl AgentSupervisor {
     /// Drains non-terminal watchdog facts without applying task transitions.
     /// The coordinator persists these separately from reducer-owned events.
     pub fn take_worker_watchdog_events(&self) -> Vec<(TaskId, WorkerWatchdogEvent)> {
-        self.workers
+        self.records
             .iter()
+            .filter_map(|(task_id, record)| record.worker.as_ref().map(|h| (task_id, h)))
             .flat_map(|(task_id, handle)| {
                 handle
                     .take_watchdog_events()
@@ -1223,8 +1293,9 @@ impl AgentSupervisor {
     /// produced them. Destructive: a second call yields nothing until a worker
     /// reports again. Persistence belongs to the coordinator.
     pub fn take_worker_trace_events(&self) -> Vec<(TaskId, TraceFact)> {
-        self.workers
+        self.records
             .iter()
+            .filter_map(|(task_id, record)| record.worker.as_ref().map(|h| (task_id, h)))
             .flat_map(|(task_id, handle)| {
                 handle
                     .take_trace_events()
@@ -1253,9 +1324,9 @@ impl AgentSupervisor {
         message_id: &super::task::MessageId,
     ) {
         if self
-            .mailboxes
+            .records
             .get_mut(task_id)
-            .is_some_and(|mailbox| mailbox.mark_user_override_consumed(message_id))
+            .is_some_and(|record| record.mailbox.mark_user_override_consumed(message_id))
         {
             self.pending_user_override_acks
                 .retain(|ack| ack != &(task_id.clone(), message_id.clone()));
@@ -1277,25 +1348,30 @@ impl AgentSupervisor {
         task_id: &TaskId,
         recursive: bool,
     ) -> Result<Vec<TaskId>, String> {
-        if !self.tasks.contains_key(task_id) {
+        if !self.records.contains_key(task_id) {
             return Err("task does not exist".into());
         }
         let mut task_ids = Vec::new();
         self.collect_cancellation_targets(task_id, recursive, &mut task_ids);
         let mut affected = Vec::new();
         for id in &task_ids {
-            if let Some(worker) = self.workers.get(id) {
+            if let Some(worker) = self
+                .records
+                .get(id)
+                .and_then(|record| record.worker.as_ref())
+            {
                 worker.cancel();
             }
             if self
-                .tasks
+                .records
                 .get(id)
-                .is_some_and(|task| !task.state().is_terminal())
+                .is_some_and(|record| !record.task.state().is_terminal())
             {
                 let attempt_id = self
-                    .tasks
+                    .records
                     .get(id)
                     .expect("collected task exists")
+                    .task
                     .active_attempt_id()
                     .clone();
                 affected.extend(self.reduce_task(
@@ -1312,19 +1388,24 @@ impl AgentSupervisor {
     }
 
     pub fn pause_task(&mut self, task_id: &TaskId, reason: PauseReason) -> Result<(), String> {
-        if !self.workers.contains_key(task_id) {
+        if !self.has_worker(task_id) {
             return Err("worker does not exist".to_string());
         }
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         // A pause request is not a terminal transition, so no cascade can fire
         // and the handle can be re-fetched after the reduction.
         self.reduce_task(task_id, TaskEvent::PauseRequested { attempt_id, reason })?;
-        if let Some(worker) = self.workers.get(task_id) {
+        if let Some(worker) = self
+            .records
+            .get(task_id)
+            .and_then(|record| record.worker.as_ref())
+        {
             worker.request_pause();
         }
         self.notify_update();
@@ -1333,14 +1414,17 @@ impl AgentSupervisor {
 
     pub fn resume_task(&mut self, task_id: &TaskId) -> Result<(), String> {
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         self.reduce_task(task_id, TaskEvent::ResumeRequested { attempt_id })?;
-        self.workers.remove(task_id);
-        self.worker_message_capabilities.remove(task_id);
+        if let Some(record) = self.records.get_mut(task_id) {
+            record.worker = None;
+            record.worker_message_capability = None;
+        }
         self.notify_update();
         Ok(())
     }
@@ -1413,8 +1497,8 @@ impl AgentSupervisor {
         self.children_of(caller)
             .iter()
             .filter(|child| {
-                self.task(child).is_some_and(|task| {
-                    task.state().is_terminal() || self.completion_reports.contains_key(*child)
+                self.records.get(child).is_some_and(|record| {
+                    record.task.state().is_terminal() || record.completion_report.is_some()
                 })
             })
             .cloned()
@@ -1446,7 +1530,10 @@ impl AgentSupervisor {
                 Some(CompletedChildReport {
                     task_id: child.clone(),
                     state: task_state_label(task.state()).to_string(),
-                    report: self.completion_reports.get(child).cloned(),
+                    report: self
+                        .records
+                        .get(child)
+                        .and_then(|record| record.completion_report.clone()),
                     delivery: task
                         .active_attempt()
                         .delivery
@@ -1479,9 +1566,11 @@ impl AgentSupervisor {
         request: SpawnRequest,
     ) -> Result<TaskId, SpawnError> {
         let parent = self
-            .tasks
+            .records
             .get(&parent_id)
-            .ok_or(SpawnError::ParentNotFound)?;
+            .ok_or(SpawnError::ParentNotFound)?
+            .task
+            .clone();
         // A settled parent is finished: any child spawned now falls outside the
         // terminal cascade (which only fires on the transition itself) and its
         // result has nowhere to go, because deliver_message refuses a terminal
@@ -1496,7 +1585,7 @@ impl AgentSupervisor {
         // container itself is still open. Its admission is decided by the daemon's
         // binding/turn fence before this point; the role check here is the
         // authoritative second half of that rule, not a replacement for it.
-        if execution_is_settled(parent) {
+        if execution_is_settled(&parent) {
             return Err(SpawnError::ParentSettled {
                 state: task_state_label(parent.state()),
             });
@@ -1534,20 +1623,15 @@ impl AgentSupervisor {
             .with_workspace(WorkspaceLeaseId::new());
         child.depth = child_depth;
         let child_id = child.id.clone();
-        self.tasks.insert(child_id.clone(), child);
-        self.objectives
-            .insert(child_id.clone(), request.objective.clone());
-        self.workspace_modes.insert(child_id.clone(), request.mode);
+        let mut record = TaskRecord::new(child, request.objective.clone());
+        record.workspace_mode = Some(request.mode);
         // A child starts with no recorded inheritance; the caller (coordinator)
         // seeds it from the persisted task row before the worker starts.
-        self.inherited_sandboxes.remove(&child_id);
-        self.extra_roots.remove(&child_id);
-        self.workdirs.insert(child_id.clone(), request.workdir);
-        self.mailboxes.insert(child_id.clone(), Mailbox::default());
-        self.children
-            .entry(parent_id.clone())
-            .or_default()
-            .push(child_id.clone());
+        record.workdir = Some(request.workdir);
+        self.records.insert(child_id.clone(), record);
+        if let Some(parent) = self.records.get_mut(&parent_id) {
+            parent.children.push(child_id.clone());
+        }
         self.events.push(SupervisorEvent::TaskSpawned {
             parent_id,
             task_id: child_id.clone(),
@@ -1595,10 +1679,11 @@ impl AgentSupervisor {
             )),
             _ => None,
         };
-        let sender_task = self
-            .tasks
+        let sender_task = &self
+            .records
             .get(sender)
-            .ok_or(MessageDeliveryError::SenderNotFound)?;
+            .ok_or(MessageDeliveryError::SenderNotFound)?
+            .task;
         // Same rule as the recipient side: a container's historical terminal
         // state says an old execution ended, never that the conversation did.
         // Reading it as a bare `is_terminal()` refused live sessions their own
@@ -1606,10 +1691,11 @@ impl AgentSupervisor {
         if enforce_live_sender && mailbox_is_closed(sender_task, &self.closed_containers) {
             return Err(MessageDeliveryError::SenderTerminal);
         }
-        let recipient_task = self
-            .tasks
+        let recipient_task = &self
+            .records
             .get(&recipient)
-            .ok_or(MessageDeliveryError::RecipientNotFound)?;
+            .ok_or(MessageDeliveryError::RecipientNotFound)?
+            .task;
         // A container's historical terminal state is evidence about an old
         // execution, not "this mailbox is gone". `mailbox_is_closed` is the one
         // rule every delivery path shares, sender and recipient, so this cannot
@@ -1618,9 +1704,9 @@ impl AgentSupervisor {
             return Err(MessageDeliveryError::RecipientTerminal);
         }
         let is_parent = self
-            .tasks
+            .records
             .get(sender)
-            .is_some_and(|sender_task| sender_task.parent_id.as_ref() == Some(&recipient));
+            .is_some_and(|record| record.task.parent_id.as_ref() == Some(&recipient));
         let is_child = self
             .children_of(sender)
             .iter()
@@ -1629,11 +1715,17 @@ impl AgentSupervisor {
             return Err(MessageDeliveryError::RecipientNotAdjacent);
         }
         let receipt = self
-            .mailboxes
+            .records
             .get_mut(&recipient)
             .expect("task mailbox is created with task")
+            .mailbox
             .push(draft);
-        if let (Some(body), Some(worker)) = (worker_message, self.workers.get(&recipient)) {
+        if let (Some(body), Some(worker)) = (
+            worker_message,
+            self.records
+                .get(&recipient)
+                .and_then(|record| record.worker.as_ref()),
+        ) {
             worker.deliver_worker_message(WorkerMessage {
                 id: receipt.message_id,
                 body,
@@ -1651,11 +1743,11 @@ impl AgentSupervisor {
         draft: MailboxMessageDraft,
     ) -> Result<(), MessageDeliveryError> {
         let recipient = draft.recipient().clone();
-        let mailbox = self
-            .mailboxes
+        let record = self
+            .records
             .get_mut(&recipient)
             .ok_or(MessageDeliveryError::RecipientNotFound)?;
-        mailbox.push(draft);
+        record.mailbox.push(draft);
         Ok(())
     }
 
@@ -1668,12 +1760,17 @@ impl AgentSupervisor {
         message_id: &super::task::MessageId,
     ) -> Result<(), String> {
         let body = self
-            .mailboxes
+            .records
             .get(recipient)
             .ok_or_else(|| "recipient task does not exist".to_string())?
+            .mailbox
             .user_instruction(message_id)
             .ok_or_else(|| "committed user instruction does not exist".to_string())?;
-        if let Some(worker) = self.workers.get(recipient) {
+        if let Some(worker) = self
+            .records
+            .get(recipient)
+            .and_then(|record| record.worker.as_ref())
+        {
             worker.deliver_worker_message(WorkerMessage {
                 id: message_id.clone(),
                 body,
@@ -1709,18 +1806,18 @@ impl AgentSupervisor {
         task: &TaskId,
         capability: &str,
     ) -> Result<(), MessageDeliveryError> {
-        if self
-            .worker_message_capabilities
+        let record = self
+            .records
             .get(task)
+            .ok_or(MessageDeliveryError::SenderNotFound)?;
+        if record
+            .worker_message_capability
+            .as_deref()
             .is_none_or(|expected| expected != capability)
         {
             return Err(MessageDeliveryError::SenderNotFound);
         }
-        let task = self
-            .tasks
-            .get(task)
-            .ok_or(MessageDeliveryError::SenderNotFound)?;
-        if task.state().is_terminal() {
+        if record.task.state().is_terminal() {
             return Err(MessageDeliveryError::SenderTerminal);
         }
         Ok(())
@@ -1732,24 +1829,26 @@ impl AgentSupervisor {
         reason: PauseReason,
     ) -> Result<(), String> {
         if self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .state()
             .is_terminal()
         {
             return Err("terminal task cannot be paused".into());
         }
         if matches!(
-            self.tasks.get(task_id).map(|task| task.state()),
+            self.records.get(task_id).map(|record| record.task.state()),
             Some(TaskState::Paused(_))
         ) {
             return Ok(());
         }
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .expect("task existence was checked above")
+            .task
             .active_attempt_id()
             .clone();
         self.reduce_task(task_id, TaskEvent::PauseRequested { attempt_id, reason })?;
@@ -1774,14 +1873,16 @@ impl AgentSupervisor {
         recipient: &TaskId,
     ) -> Result<(), MessageDeliveryError> {
         self.can_use_worker_capability(sender, capability)?;
-        let sender_task = self
-            .tasks
+        let sender_task = &self
+            .records
             .get(sender)
-            .ok_or(MessageDeliveryError::SenderNotFound)?;
-        let recipient_task = self
-            .tasks
+            .ok_or(MessageDeliveryError::SenderNotFound)?
+            .task;
+        let recipient_task = &self
+            .records
             .get(recipient)
-            .ok_or(MessageDeliveryError::RecipientNotFound)?;
+            .ok_or(MessageDeliveryError::RecipientNotFound)?
+            .task;
         // The same rule `deliver_message` follows: an execution's terminal state
         // closes its mailbox, a container's does not. A child reporting to the
         // conversation it belongs to has to keep working after that conversation's
@@ -1826,15 +1927,20 @@ impl AgentSupervisor {
     ) -> Result<(), MessageDeliveryError> {
         self.can_accept_user_override(&recipient)?;
         let receipt = self
-            .mailboxes
+            .records
             .get_mut(&recipient)
             .expect("task mailbox is created with task")
+            .mailbox
             .push(MailboxMessageDraft::user_override_with_id(
                 message_id,
                 recipient.clone(),
                 message.clone(),
             ));
-        if let Some(worker) = self.workers.get(&recipient) {
+        if let Some(worker) = self
+            .records
+            .get(&recipient)
+            .and_then(|record| record.worker.as_ref())
+        {
             worker.deliver_worker_message(WorkerMessage {
                 id: receipt.message_id.clone(),
                 body: message,
@@ -1845,10 +1951,11 @@ impl AgentSupervisor {
     }
 
     pub fn can_accept_user_override(&self, recipient: &TaskId) -> Result<(), MessageDeliveryError> {
-        let recipient_task = self
-            .tasks
+        let recipient_task = &self
+            .records
             .get(recipient)
-            .ok_or(MessageDeliveryError::RecipientNotFound)?;
+            .ok_or(MessageDeliveryError::RecipientNotFound)?
+            .task;
         if mailbox_is_closed(recipient_task, &self.closed_containers) {
             return Err(MessageDeliveryError::RecipientTerminal);
         }
@@ -1868,32 +1975,25 @@ impl AgentSupervisor {
     /// invariants are asserted rather than assumed, because abandoning a live task
     /// would strand its worker outside every enumerable set.
     pub fn abandon_uncommitted_task(&mut self, task_id: &TaskId) -> Result<(), String> {
-        if !self.tasks.contains_key(task_id) {
+        if !self.records.contains_key(task_id) {
             return Ok(());
         }
-        if self.workers.contains_key(task_id) {
+        if self.has_worker(task_id) {
             return Err("a task with a worker cannot be abandoned".into());
         }
         let has_children = self
-            .children
+            .records
             .get(task_id)
-            .is_some_and(|children| !children.is_empty());
+            .is_some_and(|record| !record.children.is_empty());
         if has_children {
             return Err("a task with children cannot be abandoned".into());
         }
-        if let Some(task) = self.tasks.remove(task_id) {
-            self.children
-                .entry(task.parent_id.unwrap_or_else(|| task_id.clone()))
-                .and_modify(|children| children.retain(|child| child != task_id));
+        if let Some(record) = self.records.remove(task_id) {
+            let parent_id = record.task.parent_id.unwrap_or_else(|| task_id.clone());
+            if let Some(parent) = self.records.get_mut(&parent_id) {
+                parent.children.retain(|child| child != task_id);
+            }
         }
-        self.children.remove(task_id);
-        self.objectives.remove(task_id);
-        self.mailboxes.remove(task_id);
-        self.workspace_modes.remove(task_id);
-        self.inherited_sandboxes.remove(task_id);
-        self.extra_roots.remove(task_id);
-        self.models.remove(task_id);
-        self.worker_message_capabilities.remove(task_id);
         self.notify_update();
         Ok(())
     }
@@ -1908,9 +2008,10 @@ impl AgentSupervisor {
         message: impl Into<String>,
     ) -> Result<Vec<TaskId>, String> {
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         self.reduce_task(
@@ -1963,23 +2064,29 @@ impl AgentSupervisor {
         task_id: &TaskId,
         event: impl FnOnce(AttemptId) -> TaskEvent,
     ) -> Result<Vec<TaskId>, String> {
-        if let Some(worker) = self.workers.get(task_id) {
+        if let Some(worker) = self
+            .records
+            .get(task_id)
+            .and_then(|record| record.worker.as_ref())
+        {
             worker.cancel();
         }
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         self.reduce_task(task_id, event(attempt_id))
     }
 
     pub fn start_task(&mut self, task_id: &TaskId) -> Result<(), String> {
-        let task = self
-            .tasks
+        let task = &self
+            .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?;
+            .ok_or_else(|| "task does not exist".to_string())?
+            .task;
         if task.role() == TaskRole::SessionContainer {
             return Err("a session container does not run as a worker".into());
         }
@@ -1996,10 +2103,11 @@ impl AgentSupervisor {
     /// in-memory task must agree with that row or the next hydration would read
     /// two different states. This performs only the reducer transition.
     pub fn admit_session_container(&mut self, task_id: &TaskId) -> Result<(), String> {
-        let task = self
-            .tasks
+        let task = &self
+            .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?;
+            .ok_or_else(|| "task does not exist".to_string())?
+            .task;
         if task.role() != TaskRole::SessionContainer {
             return Err("only a session container is admitted without a worker".into());
         }
@@ -2016,9 +2124,10 @@ impl AgentSupervisor {
         request: PermissionRequestId,
     ) -> Result<AttemptId, String> {
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         self.reduce_task(
@@ -2041,9 +2150,10 @@ impl AgentSupervisor {
         decision: PermissionDecision,
     ) -> Result<AttemptId, String> {
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         self.reduce_task(
@@ -2077,9 +2187,10 @@ impl AgentSupervisor {
             self.start_task(task_id)?;
         }
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         let affected = self.reduce_task(
@@ -2096,10 +2207,11 @@ impl AgentSupervisor {
     /// Creates a fresh attempt only after a terminal outcome, preserving the
     /// prior attempt's evidence for later user inspection.
     pub fn retry_task(&mut self, task_id: &TaskId) -> Result<super::task::TaskAttempt, String> {
-        let task = self
-            .tasks
+        let task = &self
+            .records
             .get(task_id)
-            .ok_or_else(|| "task does not exist".to_string())?;
+            .ok_or_else(|| "task does not exist".to_string())?
+            .task;
         if task.role() == TaskRole::SessionContainer {
             // Re-delegation is a fresh binding/turn, never a re-run of the old
             // execution and never a new worker attempt.
@@ -2110,12 +2222,15 @@ impl AgentSupervisor {
         }
         // A cancelled worker may still have a handle until its asynchronous
         // event is reconciled; a successor attempt must not inherit it.
-        self.workers.remove(task_id);
-        self.worker_message_capabilities.remove(task_id);
+        if let Some(record) = self.records.get_mut(task_id) {
+            record.worker = None;
+            record.worker_message_capability = None;
+        }
         let attempt_id = self
-            .tasks
+            .records
             .get(task_id)
             .ok_or_else(|| "task does not exist".to_string())?
+            .task
             .active_attempt_id()
             .clone();
         let (_affected, transition) = self
@@ -2146,7 +2261,11 @@ impl AgentSupervisor {
     /// settled terminal state must not leave live descendants behind. Returns only
     /// ids whose state actually changed, so callers persist exactly what moved.
     fn settle_terminal(&mut self, task_id: &TaskId) -> Vec<TaskId> {
-        let Some(state) = self.tasks.get(task_id).map(|task| task.state().clone()) else {
+        let Some(state) = self
+            .records
+            .get(task_id)
+            .map(|record| record.task.state().clone())
+        else {
             return Vec::new();
         };
         // A container's state is a historical execution result. Cascading on it
@@ -2154,9 +2273,9 @@ impl AgentSupervisor {
         // behaviour this feature removes. Explicit close cancels the subtree
         // instead (`close_session_container`).
         if self
-            .tasks
+            .records
             .get(task_id)
-            .is_some_and(|task| task.role() == TaskRole::SessionContainer)
+            .is_some_and(|record| record.task.role() == TaskRole::SessionContainer)
         {
             return Vec::new();
         }
@@ -2168,8 +2287,8 @@ impl AgentSupervisor {
                 .collect_subtree(task_id)
                 .into_iter()
                 .filter(|id| {
-                    self.tasks.get(id).is_some_and(|task| {
-                        classify_terminal(task.state()) == TerminalKind::NonTerminal
+                    self.records.get(id).is_some_and(|record| {
+                        classify_terminal(record.task.state()) == TerminalKind::NonTerminal
                     })
                 })
                 .collect();
@@ -2186,14 +2305,19 @@ impl AgentSupervisor {
             if id == *task_id {
                 continue;
             }
-            let Some(task) = self.tasks.get_mut(&id) else {
+            if let Some(worker) = self
+                .records
+                .get(&id)
+                .and_then(|record| record.worker.as_ref())
+            {
+                worker.cancel();
+            }
+            let Some(record) = self.records.get_mut(&id) else {
                 continue;
             };
+            let task = &mut record.task;
             if classify_terminal(task.state()) != TerminalKind::NonTerminal {
                 continue;
-            }
-            if let Some(worker) = self.workers.get(&id) {
-                worker.cancel();
             }
             let attempt_id = task.active_attempt_id().clone();
             let cancel_state = task.state().clone();
@@ -2269,11 +2393,13 @@ impl AgentSupervisor {
         event: TaskEvent,
     ) -> Result<(Vec<TaskId>, TransitionResult), String> {
         let transition = {
-            let task = self
-                .tasks
+            let record = self
+                .records
                 .get_mut(task_id)
                 .ok_or_else(|| "task does not exist".to_string())?;
-            task.reduce(event, chrono::Utc::now())
+            record
+                .task
+                .reduce(event, chrono::Utc::now())
                 .map_err(|error| error.to_string())?
         };
         let mut changed = vec![task_id.clone()];
@@ -2459,10 +2585,10 @@ mod provider_turn_priority_tests {
         let parent = supervisor.root_task_id().clone();
         let child = supervisor.spawn(parent.clone()).unwrap();
         let workspace = WorkspaceLeaseId::new();
-        supervisor.tasks.get_mut(&child).unwrap().workspace = Some(workspace.clone());
+        supervisor.records.get_mut(&child).unwrap().task.workspace = Some(workspace.clone());
         supervisor.start_task(&child).unwrap();
         let handle = WorkerHandle::new(tokio_util::sync::CancellationToken::new());
-        supervisor.workers.insert(child.clone(), handle.clone());
+        supervisor.records.get_mut(&child).unwrap().worker = Some(handle.clone());
         let delivery = DeliveryReport::coding("deadbeef", "main", workspace, "checks passed");
         handle.report_delivery(delivery.clone());
         supervisor.reconcile_worker_events().unwrap();
@@ -2723,8 +2849,10 @@ mod tests {
         let child = supervisor.spawn(root.clone()).unwrap();
         let capability = "worker-capability-of-the-child".to_string();
         supervisor
-            .worker_message_capabilities
-            .insert(child.clone(), capability.clone());
+            .records
+            .get_mut(&child)
+            .unwrap()
+            .worker_message_capability = Some(capability.clone());
 
         assert!(
             supervisor
@@ -3204,5 +3332,60 @@ mod tests {
             Role::User,
             "the boundary must be a user turn so the objective follows as user"
         );
+    }
+
+    /// The record is the single owner of every per-task attribute. This test is
+    /// the regression net for the consolidation: if any attribute drifts back
+    /// into its own map, one of these getters stops agreeing with the setter.
+    #[test]
+    fn task_record_keeps_all_per_task_attributes_in_sync() {
+        let mut supervisor =
+            AgentSupervisor::new_with_objective(RootSessionId::new(), "root objective".into());
+        let root = supervisor.root_task_id().clone();
+        let child = supervisor
+            .spawn_with_objective(
+                root,
+                SpawnRequest::new("child objective".into(), ChildWriteMode::ReadOnly, None),
+            )
+            .expect("spawn child");
+
+        supervisor.set_model(&child, "test-model".into());
+        supervisor
+            .set_workdir(&child, PathBuf::from("/tmp/child-work"))
+            .expect("a spawned child owns a record");
+        supervisor.set_extra_roots(&child, vec![PathBuf::from("/tmp/extra")]);
+        supervisor.set_inherited_sandbox(&child, InheritedSandbox::ReadOnly);
+        supervisor
+            .hydrate_completion_report(child.clone(), "child finished".into())
+            .expect("a spawned child owns a record");
+        supervisor.set_fork_messages(&child, vec![Message::user("hi")]);
+
+        assert_eq!(supervisor.objective(&child), Some("child objective"));
+        assert_eq!(supervisor.model(&child), Some("test-model"));
+        assert_eq!(
+            supervisor.spawn_workdir(&child),
+            Some(PathBuf::from("/tmp/child-work"))
+        );
+        assert_eq!(
+            supervisor.extra_roots(&child).map(|roots| roots.len()),
+            Some(1)
+        );
+        assert_eq!(
+            supervisor.inherited_sandbox(&child),
+            Some(InheritedSandbox::ReadOnly)
+        );
+        assert_eq!(supervisor.completion_report(&child), Some("child finished"));
+        assert_eq!(supervisor.workspace_mode(&child), ChildWriteMode::ReadOnly);
+
+        // The fork prefix is a one-shot seed: take yields it exactly once.
+        assert_eq!(
+            supervisor.take_fork_messages(&child).map(|m| m.len()),
+            Some(1)
+        );
+        assert!(supervisor.fork_messages(&child).is_none());
+
+        // Clearing extra roots is the same "never set" state, not a stale set.
+        supervisor.set_extra_roots(&child, Vec::new());
+        assert!(supervisor.extra_roots(&child).is_none());
     }
 }
