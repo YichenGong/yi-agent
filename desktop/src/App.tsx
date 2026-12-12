@@ -30,6 +30,7 @@ import {
 } from "./hooks/useHandshakeRecovery";
 import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
 import { useProcessState } from "./hooks/useProcessState";
+import { usePreviewState } from "./hooks/usePreviewState";
 import { useSessionState } from "./hooks/useSessionState";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useSettingsState } from "./hooks/useSettingsState";
@@ -40,6 +41,7 @@ import {
   INFERENCE_TELEMETRY_FLAG,
   type ThreadTelemetrySnapshot,
 } from "./lib/inferenceTelemetry";
+import { LIVE_PREVIEW_FLAG } from "./lib/preview";
 import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { defaultRedeem } from "./pairing";
@@ -591,6 +593,14 @@ export default function App() {
     false,
   );
   /**
+   * 实时预览台的实验开关（`flags/list` 里的 `live_preview`）。
+   *
+   * 与推理遥测同一口径：只有宿主明确说 `true` 才算开，缺行（release 构建）
+   * 与读失败都按关处理。关着时右侧栏不渲染「实时预览」Tab，也不发任何
+   * `preview/*` 请求——实验特性必须「关掉即无感」。
+   */
+  const [livePreviewEnabled, setLivePreviewEnabled] = useState<boolean>(false);
+  /**
    * 内存遥测态的唯一实例。**不落盘**：它只描述当前进程里最近发生的推理。
    *
    * 放 ref 而不是 state：`InferenceTelemetryStore` 自己就是订阅源，组件经
@@ -616,6 +626,14 @@ export default function App() {
   useEffect(() => {
     inferenceTelemetryEnabledRef.current = inferenceTelemetryEnabled;
   }, [inferenceTelemetryEnabled]);
+  /**
+   * 路由/回调闭包读的活门控：路由只建一次，开关状态必须按**此刻**判定。
+   * （`preview/snapshotAdded` 的总线本身不门控——订阅方自己按开关决定是否挂。）
+   */
+  const livePreviewEnabledRef = useRef(livePreviewEnabled);
+  useEffect(() => {
+    livePreviewEnabledRef.current = livePreviewEnabled;
+  }, [livePreviewEnabled]);
   /**
    * 用户是否已拨过灵动岛开关。
    *
@@ -1299,6 +1317,48 @@ export default function App() {
     force,
     currentId: sess.currentId,
   });
+  /**
+   * 实时预览台的会话级状态（实验特性 `live_preview`）。
+   *
+   * 与进程状态并列创建：探测地址直接派生自 `proc.processes`，两者本来就同源。
+   * `request` 传 `rpc`（活动槽位的连接）——预览的 `<iframe>` 加载的是**本机**
+   * dev server，而 `preview/*` 操作的是本地工作区，远端槽位下的预览没有意义。
+   */
+  const preview = usePreviewState({
+    request: rpc,
+    threadId: sess.currentId,
+    processes: proc.processes,
+    enabled: livePreviewEnabled,
+  });
+  /**
+   * 预览状态的 ref 影子。
+   *
+   * `flagsCall` 的依赖为空（只闭合 ref 与稳定 setter），拿不到最新渲染帧里的
+   * `preview`；而「关开关时还原 LIVE」必须按**此刻**的会话判定。`checkout` 自身
+   * 是稳定回调（依赖链只到 `rpc`），经 ref 调用既不丢最新会话，也不会引发重渲染。
+   */
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
+  /**
+   * 实时预览开关「开 → 关」的唯一收拾出口。
+   *
+   * `flags/set` 的回灌、握手失败时的 fail-closed、重连后 `flags/list` 少了一行，
+   * 三条路都会让 `livePreviewEnabled` 变假；收拾动作只在这里写一次：
+   * 1. 工作区若停在历史快照上，立刻 `checkout(null)` 还原 LIVE——否则用户的
+   *    文件永久卡在旧版本，而他连回到 LIVE 的按钮都没有了。
+   * 2. 正停在「实时预览」Tab 就切回默认 Tab，否则会看到一张没有入口的空面板。
+   *
+   * 用 ref 记住上一帧而不是把副作用塞进 setter：开关可能被握手路径（非用户
+   * 操作）改掉，只认 setter 会漏掉那条路。
+   */
+  const prevLivePreviewEnabledRef = useRef(livePreviewEnabled);
+  useEffect(() => {
+    const prev = prevLivePreviewEnabledRef.current;
+    prevLivePreviewEnabledRef.current = livePreviewEnabled;
+    if (!prev || livePreviewEnabled) return;
+    previewRef.current.checkout(null);
+    if (detailTabRef.current === "preview") changeDetailTabRef.current("subagents");
+  }, [livePreviewEnabled]);
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
   // 见 `hooks/useDiffState.ts`。面板开合不在这里：它属会话关注点，由下面几处
   // 调用点在重置 diff 的同一现场自己收起。
@@ -1574,6 +1634,11 @@ export default function App() {
           // 关掉开关后 trace 面板再也回不来，直到手动再切一次 Tab。
           if (detailTabRef.current === "inference") changeDetailTabRef.current("subagents");
         }
+        // 实时预览台：这里只回灌权威值。开关「开 → 关」时的资源收拾（还原
+        // LIVE、切走预览 Tab）由下面那个**迁移效应**统一负责——`flags/set`、
+        // 握手失败回灌、重连后 `flags/list` 少了一行，三条路都会走到同一个出口，
+        // 不会出现「某条路径忘了还原工作区」。
+        setLivePreviewEnabled(read(LIVE_PREVIEW_FLAG));
         // 灵动岛**不再**在这里处理：它已经毕业成 preferences.json 里的普通偏好，
         // 由「特色功能」页走 `ui/settings/write` + `onToggleDynamicIsland`。
         // 看板**也不在这里**处理：它已转正为默认功能，不由 `flags/list` 门控，
@@ -3652,6 +3717,7 @@ export default function App() {
       setBuildKind,
       setLeadAgentEnabled,
       setInferenceTelemetryEnabled,
+      setLivePreviewEnabled,
       setIslandEnabled,
       islandTouchedRef,
       force,
@@ -6505,6 +6571,20 @@ export default function App() {
                 },
               }}
               isMobile={isMobile}
+              // 实时预览台：门控与 props 一次交清，面板本身不持有开关、也不
+              // 决定何时可用。`threadId` 让面板在换会话时重建 iframe（保活只
+              // 限同会话内切 Tab）。
+              livePreviewEnabled={livePreviewEnabled}
+              previewProps={
+                livePreviewEnabled && sess.currentId !== null
+                  ? {
+                      threadId: sess.currentId,
+                      state: preview,
+                      processes: proc.processes,
+                      onJumpToDiff: () => changeDetailTab("diff"),
+                    }
+                  : undefined
+              }
             />
           )}
         </div>

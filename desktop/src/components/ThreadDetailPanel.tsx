@@ -30,8 +30,9 @@ import type { ComponentProps } from "react";
 import { useI18n } from "../lib/i18n";
 import { InferencePanel } from "./InferencePanel";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
+import { LivePreviewPanel, type LivePreviewPanelProps } from "./LivePreviewPanel";
 
-export type Tab = "subagents" | "diff" | "processes" | "inference";
+export type Tab = "subagents" | "diff" | "processes" | "inference" | "preview";
 
 /**
  * 演示态的临时栏宽（px）。
@@ -40,6 +41,14 @@ export type Tab = "subagents" | "diff" | "processes" | "inference";
  * 精确还原用户的日常宽度（spec §5.2 / §6）。
  */
 const DEMO_PANEL_WIDTH = 520;
+
+/**
+ * 实时预览台的演示加宽（px）。
+ *
+ * 预览画面需要比 360px 的日常栏宽更大的画布才看得出布局；与推理演示同一机制：
+ * 只放大**展示宽度**，绝不写进 `savePanelWidth`，切走预览 Tab 或退出演示即还原。
+ */
+const DEMO_PREVIEW_WIDTH = 640;
 
 /** 视口安全上限：临时扩宽也不许把聊天区挤到不可用。 */
 const VIEWPORT_SAFETY_RATIO = 0.6;
@@ -75,6 +84,8 @@ export function ThreadDetailPanel({
   isMobile,
   inferenceTelemetryEnabled = false,
   inferenceProps,
+  livePreviewEnabled = false,
+  previewProps,
 }: {
   tab: Tab;
   onTabChange: (t: Tab) => void;
@@ -117,6 +128,18 @@ export function ThreadDetailPanel({
     demoMode: boolean;
     onToggleDemoMode: () => void;
   };
+  /**
+   * 实时预览实验开关（`live_preview`）。为假时不渲染「实时预览」Tab，
+   * 侧栏与改动前逐像素一致。
+   */
+  livePreviewEnabled?: boolean;
+  /**
+   * 「实时预览」Tab 的面板 props。
+   *
+   * `threadId` 只用作 key：换会话时必须**卸载** iframe（否则旧会话的画面会连着
+   * 旧 dev server 继续活着），而同会话内切 Tab 只隐藏、不卸载（保活）。
+   */
+  previewProps?: LivePreviewPanelProps & { threadId: string };
 }) {
   const { t } = useI18n();
   const [width, setWidth] = useState(loadPanelWidth);
@@ -197,7 +220,12 @@ export function ThreadDetailPanel({
           Math.max(width, DEMO_PANEL_WIDTH),
           typeof window !== "undefined" ? window.innerWidth : 0,
         )
-      : null;
+      : !isMobile && tab === "preview" && previewProps?.state.demoWide === true
+        ? viewportSafeWidth(
+            Math.max(width, DEMO_PREVIEW_WIDTH),
+            typeof window !== "undefined" ? window.innerWidth : 0,
+          )
+        : null;
   const effectiveWidth = demoWidth ?? width;
 
   const activeProcesses = activeProcessCount(processProps.processes);
@@ -278,6 +306,20 @@ export function ThreadDetailPanel({
             {t("app.detail.tab.diff")}
           </button>
           {/*
+            实时预览 Tab 与推理速度同一门控：实验开关关着时连按钮都不渲染。
+          */}
+          {livePreviewEnabled && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "preview"}
+              className={tabClass("preview")}
+              onClick={() => onTabChange("preview")}
+            >
+              {t("app.detail.tab.preview")}
+            </button>
+          )}
+          {/*
             推理速度 Tab 只在实验开关打开时出现：release 构建的 `flags/list`
             根本不会给出这一行，于是这里连按钮都不渲染。
           */}
@@ -304,6 +346,25 @@ export function ThreadDetailPanel({
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col">
+        {/*
+          实时预览的**保活宿主**：只要开关开着、预览 props 在，iframe 就始终挂载，
+          切到别的 Tab 时只加 `hidden`（display:none），切回来画面与游戏进度原封
+          不动（spec §4.3「切 Tab 保活策略」）。
+
+          卸载只发生在三种情况：
+          - `livePreviewEnabled` 变假（App 同时会把 Tab 切走）；
+          - `previewProps` 消失；
+          - 换会话 —— `key={threadId}` 让整棵子树重建，旧会话的 iframe 与 dev
+            server 连接随之销毁（这是刻意的：不同会话连着不同的本地服务）。
+        */}
+        {livePreviewEnabled && previewProps ? (
+          <div
+            key={previewProps.threadId}
+            className={tab === "preview" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+          >
+            <LivePreviewPanel {...previewProps} />
+          </div>
+        ) : null}
         {tab === "subagents" ? (
           selectedTaskId && traceProps ? (
             /*
@@ -340,7 +401,7 @@ export function ThreadDetailPanel({
             onClose={processProps.onCloseProcess}
             onKill={processProps.onKill}
           />
-        ) : (
+        ) : tab === "preview" ? null : (
           <ProcessRail
             processes={processProps.processes}
             selectedProcessId={processProps.selectedProcessId}

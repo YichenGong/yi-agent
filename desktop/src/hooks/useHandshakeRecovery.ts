@@ -33,6 +33,7 @@ import { buildListAllParams, type useSessionState } from "./useSessionState";
 import { parseSideCapability, type SideCapabilityRegistry } from "../lib/sideCapability";
 import { storedRemoteConfig, updateRemoteLanUrls } from "../lib/remoteConfig";
 import { INFERENCE_TELEMETRY_FLAG } from "../lib/inferenceTelemetry";
+import { LIVE_PREVIEW_FLAG } from "../lib/preview";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
@@ -136,6 +137,8 @@ export interface HandshakeRecoveryDeps {
    * release 构建本就 fail-closed，前端因此连入口都不渲染。
    */
   setInferenceTelemetryEnabled: (v: boolean) => void;
+  /** 实时预览台实验开关（`live_preview`），与推理遥测同口径 fail-closed。 */
+  setLivePreviewEnabled: (v: boolean) => void;
   /**
    * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。
    *
@@ -235,6 +238,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setBuildKind,
     setLeadAgentEnabled,
     setInferenceTelemetryEnabled,
+    setLivePreviewEnabled,
     setIslandEnabled,
     islandTouchedRef,
     force,
@@ -405,12 +409,16 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           // （release 构建）与读失败都落到 `false`。前端据此决定是否渲染
           // 状态栏徽章与右侧栏「推理速度」Tab。
           setInferenceTelemetryEnabled(read(INFERENCE_TELEMETRY_FLAG));
+          // 实时预览台：同一趟读、同一口径——缺行（release 构建）与读失败都按
+          // 关处理。前端据此决定右侧栏是否长出「实时预览」Tab。
+          setLivePreviewEnabled(read(LIVE_PREVIEW_FLAG));
         } catch {
           if (isStale()) return;
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
           setLeadAgentEnabled(false);
           setInferenceTelemetryEnabled(false);
+          setLivePreviewEnabled(false);
         }
       });
 

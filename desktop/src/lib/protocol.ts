@@ -428,6 +428,14 @@ export interface ProcessInfo {
   // 旧 sidecar 不返回此字段 ⇒ `undefined`，必须按 false 解读。
   // 当前没有 UI 消费者；将来消费时必须用 `info.prevent_idle_sleep ?? false`。
   prevent_idle_sleep?: boolean;
+  /**
+   * 从该进程输出里探测到的本机 dev-server URL（`http://localhost:<port>` 等）。
+   *
+   * `process/list` 在服务端扫描输出缓冲得到，**空时省略该字段**（
+   * `#[serde(default, skip_serializing_if = "Vec::is_empty")]`），所以读取一律
+   * 用 `info.detected_urls ?? []`。实时预览台用它填充地址下拉。
+   */
+  detected_urls?: string[];
 }
 
 /** `process/list` 的响应。 */
