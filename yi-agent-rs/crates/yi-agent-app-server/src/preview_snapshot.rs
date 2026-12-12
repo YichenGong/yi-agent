@@ -172,6 +172,9 @@ impl PreviewSnapshotStore {
 
         let step = manifest.steps.last().map_or(1, |s| s.step + 1);
         let step_dir = self.root.join(STEPS_DIR).join(step.to_string());
+        // 上一次同号步骤若中途失败，manifest 没有前进，步骤号会被复用；
+        // 先整体清空，保证复用的目录绝不继承上次残留的孤儿文件。
+        remove_dir_contents(&step_dir)?;
         let mut files = BTreeSet::new();
         let mut absent = Vec::new();
         for rel in &rel_paths {
@@ -185,7 +188,12 @@ impl PreviewSnapshotStore {
             }
             files.insert(wire);
         }
-        manifest.step_absent.insert(step.to_string(), absent);
+        // 正常步骤不写空数组，保持 manifest 干净；重复步骤号也要清掉旧键。
+        if absent.is_empty() {
+            manifest.step_absent.remove(&step.to_string());
+        } else {
+            manifest.step_absent.insert(step.to_string(), absent);
+        }
         let record = PreviewStepRecord {
             step,
             turn_id,
@@ -216,7 +224,7 @@ impl PreviewSnapshotStore {
     pub fn checkout(&self, target_step: Option<u32>) -> anyhow::Result<Vec<String>> {
         let _guard = self.lock();
         let mut manifest = self.load_manifest()?;
-        let restored = match target_step {
+        match target_step {
             Some(step) => {
                 if !manifest.steps.iter().any(|s| s.step == step) {
                     bail!("未知的预览步骤 {step}");
@@ -224,14 +232,23 @@ impl PreviewSnapshotStore {
                 if manifest.checkout_step.is_none() {
                     self.backup_live_head(&mut manifest)?;
                 }
-                self.restore_to_step(&manifest, step)?
+                // 顺序很重要：先落盘「已进入回放」的意图，再改工作区文件。
+                // 若 restore_to_step 中途失败，checkout_step 已非 None，重试时
+                // 不会再执行 backup_live_head（那会把半还原的目录当成 LIVE 备份）。
+                // 失败后保留 checkout_step 也是正确的：它如实反映回放意图。
+                manifest.checkout_step = Some(step);
+                self.save_manifest(&manifest)?;
+                Ok(self.restore_to_step(&manifest, step)?)
             }
-            None if manifest.checkout_step.is_some() => self.restore_live_head(&mut manifest)?,
-            None => Vec::new(),
-        };
-        manifest.checkout_step = target_step;
-        self.save_manifest(&manifest)?;
-        Ok(restored)
+            // 已经是 LIVE：无操作，也不能创建 manifest / 快照目录。
+            None if manifest.checkout_step.is_none() => Ok(Vec::new()),
+            None => {
+                let restored = self.restore_live_head(&mut manifest)?;
+                manifest.checkout_step = None;
+                self.save_manifest(&manifest)?;
+                Ok(restored)
+            }
+        }
     }
 
     pub fn set_step_skipped(&self, step: u32, skipped: bool) -> anyhow::Result<()> {
@@ -402,8 +419,8 @@ impl PreviewSnapshotStore {
                 // 记录为不存在 → 回到 LIVE 时也不该存在。
                 Some(false) => remove_file_if_exists(&self.workspace_root.join(rel))?,
                 // 没有台账（例如 manifest 来自更早版本）→ 无从判断，保持现状。
-                // 宁可少动一个文件，也不要误删用户的代码。
-                None => {}
+                // 宁可少动一个文件，也不要误删用户的代码；也不列为「已恢复」。
+                None => continue,
             }
             restored.push(wire);
         }
@@ -420,6 +437,11 @@ impl PreviewSnapshotStore {
             let rel = Path::new(wire);
             let mut applied = false;
             for candidate in manifest.steps.iter().filter(|s| s.step <= step).rev() {
+                // 该步没有声明过这个文件 → 目录里若有同名文件只能是残留
+                // （例如上次同号步骤失败留下的孤儿），绝不能拿来还原。
+                if !candidate.files.iter().any(|f| f == wire) {
+                    continue;
+                }
                 let snapshot = self
                     .root
                     .join(STEPS_DIR)
@@ -803,5 +825,197 @@ mod tests {
 
         // 越界路径不应在工作区外留下任何文件。
         assert!(!fx.tmp.path().join("outside.txt").exists());
+    }
+
+    // ---- Fix round 1: 孤儿步骤文件不得在回放中复活 ----
+
+    #[test]
+    fn orphaned_step_file_is_not_restored_by_checkout() {
+        let fx = Fixture::new();
+        let store = fx.store();
+
+        // 模拟上半轮 `record_step` 失败后留下的孤儿：步骤 1 目录里有幽灵文件，
+        // 但 manifest 里没有任何步骤记录。
+        let step_dir = fx.store_dir().join("steps").join("1");
+        fs::create_dir_all(step_dir.join("src")).unwrap();
+        fs::write(step_dir.join("src/ghost.ts"), "ghost").unwrap();
+
+        // 现在正常记录第 1 步：它只负责 a.ts，绝不该继承 src/ghost.ts。
+        let a = fx.rel("src/a.ts");
+        fx.write("src/a.ts", "a-v1");
+        store.capture_baseline_if_needed(&a).unwrap();
+        store
+            .record_step(None, std::slice::from_ref(&a), "create a".into())
+            .unwrap();
+
+        assert!(
+            !step_dir.join("src/ghost.ts").exists(),
+            "复用的步骤目录必须先被清空"
+        );
+
+        store.checkout(Some(1)).unwrap();
+        assert_eq!(fx.read("src/a.ts"), "a-v1");
+        assert!(!fx.exists("src/ghost.ts"), "孤儿文件不得被 checkout 复活");
+    }
+
+    #[test]
+    fn step_never_touching_a_file_does_not_restore_it_from_its_dir() {
+        let fx = Fixture::new();
+        let store = fx.store();
+
+        let a = fx.rel("src/a.ts");
+        let b = fx.rel("src/b.ts");
+        fx.write("src/a.ts", "a-v1");
+        fx.write("src/b.ts", "b-v1");
+        store.capture_baseline_if_needed(&a).unwrap();
+        store.capture_baseline_if_needed(&b).unwrap();
+
+        // 步骤 1 只动 a.ts。
+        store
+            .record_step(None, std::slice::from_ref(&a), "edit a".into())
+            .unwrap();
+
+        // 人为制造“步骤 1 目录里也有 b.ts”的假象：若 restore_to_step 只做
+        // exists() 探测而不校验步骤声明，b.ts 就会被错误地视为已声明。
+        let step_dir = fx.store_dir().join("steps").join("1");
+        fs::write(step_dir.join("src/b.ts"), "b-bogus").unwrap();
+
+        store.checkout(Some(1)).unwrap();
+        // 步骤 1 从未声称改过 b.ts → b.ts 应回到基线（b-v1），而不是 b-bogus。
+        assert_eq!(fx.read("src/b.ts"), "b-v1");
+    }
+
+    // ---- Fix round 1: LIVE 无操作不得落盘 ----
+
+    #[test]
+    fn checkout_none_when_already_live_does_not_create_manifest() {
+        let fx = Fixture::new();
+        let store = fx.store();
+
+        assert!(store.checkout(None).unwrap().is_empty());
+        assert!(
+            !fx.store_dir().join("manifest.json").exists(),
+            "LIVE 态 checkout(None) 是无操作，不应创建快照目录"
+        );
+    }
+
+    // ---- Fix round 1: 未被任何步骤触及的文件从基线恢复 ----
+
+    #[test]
+    fn untouched_file_restores_from_baseline_on_checkout() {
+        let fx = Fixture::new();
+        let store = fx.store();
+
+        let page = fx.rel("index.html");
+        let other = fx.rel("src/other.ts");
+        fx.write("index.html", "original-page");
+        fx.write("src/other.ts", "other-v1");
+        store.capture_baseline_if_needed(&page).unwrap();
+        store.capture_baseline_if_needed(&other).unwrap();
+
+        // 步骤 1 只改 other.ts；index.html 从未被任何步骤触及。
+        fx.write("src/other.ts", "other-v2");
+        store
+            .record_step(None, std::slice::from_ref(&other), "edit other".into())
+            .unwrap();
+
+        // 用户在 LIVE 手工改了 index.html，回放时应先回到它的基线。
+        fx.write("index.html", "manual-live-page");
+        store.checkout(Some(1)).unwrap();
+        assert_eq!(fx.read("index.html"), "original-page");
+
+        store.checkout(None).unwrap();
+        assert_eq!(fx.read("index.html"), "manual-live-page");
+    }
+
+    // ---- Fix round 1: 回放 → 回放 → LIVE 不覆盖 LIVE 备份 ----
+
+    #[test]
+    fn replay_to_replay_keeps_live_head_intact() {
+        let fx = Fixture::new();
+        let store = fx.store();
+
+        let a = fx.rel("src/a.ts");
+        fx.write("src/a.ts", "a-v1");
+        store.capture_baseline_if_needed(&a).unwrap();
+        store
+            .record_step(None, std::slice::from_ref(&a), "a1".into())
+            .unwrap();
+
+        fx.write("src/a.ts", "a-v2");
+        store
+            .record_step(None, std::slice::from_ref(&a), "a2".into())
+            .unwrap();
+
+        // LIVE 手工改动。
+        fx.write("src/a.ts", "manual-live");
+
+        store.checkout(Some(1)).unwrap();
+        assert_eq!(fx.read("src/a.ts"), "a-v1");
+
+        // 再切到第 2 步：仍然处于回放态，不得重新备份 LIVE（否则会存下 a-v1）。
+        store.checkout(Some(2)).unwrap();
+        assert_eq!(fx.read("src/a.ts"), "a-v2");
+
+        store.checkout(None).unwrap();
+        assert_eq!(
+            fx.read("src/a.ts"),
+            "manual-live",
+            "第二次回放不得覆盖 live_head/，手工改动必须存活"
+        );
+    }
+
+    // ---- Fix round 1: 步骤记录时已删除的文件 ----
+
+    #[test]
+    fn file_deleted_before_step_is_absent_at_that_step() {
+        let fx = Fixture::new();
+        let store = fx.store();
+
+        let a = fx.rel("src/a.ts");
+        fx.write("src/a.ts", "a-v1");
+        store.capture_baseline_if_needed(&a).unwrap();
+        store
+            .record_step(None, std::slice::from_ref(&a), "keep a".into())
+            .unwrap();
+
+        // 步骤 2：文件在记录前就被删掉了。
+        fs::remove_file(fx.workspace.join("src/a.ts")).unwrap();
+        fx.write("src/b.ts", "b-v1");
+        let b = fx.rel("src/b.ts");
+        store.capture_baseline_if_needed(&b).unwrap();
+        store
+            .record_step(None, &[a.clone(), b], "delete a, add b".into())
+            .unwrap();
+
+        store.checkout(Some(2)).unwrap();
+        assert!(!fx.exists("src/a.ts"), "步骤 2 记录时 a.ts 已不存在");
+
+        store.checkout(Some(1)).unwrap();
+        assert_eq!(fx.read("src/a.ts"), "a-v1", "回到步骤 1 应恢复 a.ts");
+    }
+
+    // ---- Fix round 1: 正常步骤不写空 step_absent 数组 ----
+
+    #[test]
+    fn normal_step_does_not_write_empty_absent_entries() {
+        let fx = Fixture::new();
+        let store = fx.store();
+        let a = fx.rel("src/a.ts");
+        fx.write("src/a.ts", "a-v1");
+        store.capture_baseline_if_needed(&a).unwrap();
+        store
+            .record_step(None, std::slice::from_ref(&a), "edit a".into())
+            .unwrap();
+
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fx.store_dir().join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let absent = manifest["step_absent"].as_object().expect("step_absent");
+        assert!(
+            absent.is_empty(),
+            "没有删除的步骤不应留下空数组: {manifest}"
+        );
     }
 }
