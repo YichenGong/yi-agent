@@ -25,7 +25,6 @@ pub mod kanban_gate;
 // 项目看板按需自愈的去重与指数退避登记表。
 /// 插件 worktree 的识别（`driver_worktree`）：看板卡片 worktree 不是项目。
 pub(crate) mod driver_worktree;
-pub mod flags_rpc;
 pub(crate) mod kanban_wake;
 /// 同局域网直连：局域网监听端口绑定 + 本机私网 IPv4 发现。
 pub(crate) mod lan_direct;
@@ -35,9 +34,7 @@ pub(crate) mod lead_index;
 pub mod lead_memory;
 pub(crate) mod legacy_compat;
 pub mod live_sessions;
-pub mod mcp_rpc;
 pub mod model_rpc;
-pub mod onboarding_rpc;
 pub mod pair_uri;
 pub mod pairing;
 /// 插件被自己的 flag 关掉的判定。与 `lead_gate` 同一手法：构造点算一次。
@@ -61,7 +58,6 @@ pub mod settings_store;
 
 pub mod side_conversation;
 pub mod side_gate;
-pub mod skill_rpc;
 /// 跨传输复用的测试夹具（`ws.rs` 的 E2E 与 `mod tests` 共用）。
 ///
 /// 放在 `mod tests` 之外，因为 `#[cfg(test)]` 的 `mod tests` 对其它文件不可见；
@@ -74,7 +70,6 @@ pub(crate) mod thread_db;
 pub mod thread_store;
 pub mod translate;
 pub mod transport;
-pub mod websearch_rpc;
 pub mod workspace_index;
 pub(crate) mod worktree_reclaim;
 pub mod ws;

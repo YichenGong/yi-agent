@@ -247,7 +247,7 @@ pub(super) fn missing_model_error(
     let reasons = match yi_agent_runtime::onboarding::assess(Some(&catalog)) {
         yi_agent_runtime::onboarding::Assessment::Needed { reasons } => reasons
             .into_iter()
-            .map(|m| crate::onboarding_rpc::missing_name(m).to_string())
+            .map(|m| crate::rpc::onboarding::missing_name(m).to_string())
             .collect(),
         yi_agent_runtime::onboarding::Assessment::Ready => Vec::new(),
     };
