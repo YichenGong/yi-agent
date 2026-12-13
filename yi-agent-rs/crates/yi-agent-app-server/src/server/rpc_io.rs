@@ -203,7 +203,7 @@ pub(crate) async fn write_notification(
             | Notification::InterjectionsReturned { .. }
             | Notification::TurnRetry { .. }
     ) {
-        hub.broadcast_required(key, frame);
+        hub.broadcast_required(key, frame).await;
     } else {
         hub.broadcast_for(key, frame);
     }

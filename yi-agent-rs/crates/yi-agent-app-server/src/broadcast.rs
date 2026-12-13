@@ -17,6 +17,10 @@ pub const CLIENT_QUEUE: usize = 256;
 /// 历史/关键帧等待 WebSocket 出口腾出空位的上限；持续停滞则断开重同步。
 const WS_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// 必达内容帧（`ItemStarted` / `ItemCompleted` 等）等待出口腾出空位的上限；
+/// 瞬时拥塞走背压排队，超过预算仍无法入队则断开该客户端触发重连恢复。
+const REQUIRED_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// 一个客户端可订阅的 thread 上限（防止"订阅全部"退化成"全收"）。
 pub const MAX_SUBSCRIPTIONS: usize = 16;
 
@@ -156,8 +160,9 @@ impl Broadcaster {
     /// 注册一个**可靠**客户端(仅 stdio 的 `local` 使用)。
     ///
     /// Delta frames may be dropped under transient pressure; replies and historical
-    /// replay retain backpressure. Final material uses `broadcast_required`: inability
-    /// to admit it explicitly disconnects even local stdio for recovery.
+    /// replay retain backpressure. Final material uses `broadcast_required`, which
+    /// applies bounded backpressure (waiting for the outbound queue to drain) before
+    /// disconnecting a persistently stalled client for recovery.
     pub fn register_reliable(&self, id: ClientId) -> mpsc::Receiver<Value> {
         self.register_inner(id, true)
     }
@@ -292,22 +297,57 @@ impl Broadcaster {
     }
 
     /// Final material cannot be dropped while pretending the connection is healthy.
-    /// Admission is nonblocking and follows the same subscription scope as deltas.
-    pub fn broadcast_required(&self, key: Option<&str>, frame: Value) {
-        self.clients
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|id, client| {
-                if !client.feed.accepts(key) || client.tx.try_send(frame.clone()).is_ok() {
-                    true
-                } else {
-                    tracing::warn!(
-                        client = id.as_str(),
-                        "final material not admitted; disconnecting for recovery"
-                    );
-                    false
-                }
-            });
+    /// Admission waits up to [`REQUIRED_SEND_TIMEOUT`] for outbound backpressure to
+    /// clear, and disconnects only clients that stay stalled past the budget or whose
+    /// channel is already closed. Follows the same subscription scope as deltas.
+    pub async fn broadcast_required(&self, key: Option<&str>, frame: Value) {
+        self.broadcast_required_with_timeout(key, frame, REQUIRED_SEND_TIMEOUT)
+            .await;
+    }
+
+    /// Testable bounded-timeout implementation of [`Self::broadcast_required`].
+    pub async fn broadcast_required_with_timeout(
+        &self,
+        key: Option<&str>,
+        frame: Value,
+        timeout: std::time::Duration,
+    ) {
+        let targets: Vec<(ClientId, mpsc::Sender<Value>)> = {
+            let guard = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .filter(|(_, c)| c.feed.accepts(key))
+                .map(|(id, c)| (id.clone(), c.tx.clone()))
+                .collect()
+        };
+        let results = futures::future::join_all(targets.into_iter().map(|(id, tx)| {
+            let frame = frame.clone();
+            async move {
+                let failure = match tokio::time::timeout(timeout, tx.send(frame)).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(_)) => Some("closed"),
+                    Err(_) => Some("timeout"),
+                };
+                (id, tx, failure)
+            }
+        }))
+        .await;
+
+        let mut guard = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+        for (id, tx, failure) in results {
+            let Some(reason) = failure else {
+                continue;
+            };
+            if guard.get(&id).is_some_and(|c| c.tx.same_channel(&tx)) {
+                guard.remove(&id);
+                tracing::warn!(
+                    client = id.as_str(),
+                    reason,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "final material not admitted; disconnecting for recovery"
+                );
+            }
+        }
     }
 
     /// 历史/关键帧按 thread 键带背压扇出：本地 reliable 客户端等待入队，
@@ -783,10 +823,14 @@ mod tests {
         assert_eq!(fast_rx.recv().await.unwrap()["ok"], true);
     }
 
+    /// A full queue must never silently lose a final item while the connection
+    /// stays healthy. Admission now waits for backpressure to clear, so the test
+    /// drains the queue while `write_notification` is pending: the final frame
+    /// arrives in order and the client is never evicted.
     #[tokio::test]
     async fn final_content_is_delivered_or_the_connection_explicitly_fails() {
         for reliable in [true, false] {
-            let hub = Broadcaster::new();
+            let hub = Arc::new(Broadcaster::new());
             let id = if reliable {
                 ClientId::local()
             } else {
@@ -800,28 +844,41 @@ mod tests {
             for n in 0..CLIENT_QUEUE {
                 hub.broadcast(serde_json::json!({"n":n}));
             }
-            crate::server::write_notification(
-                &hub,
-                &crate::protocol::Notification::ItemCompleted {
-                    thread_id: "t1".into(),
-                    item: crate::protocol::Item::AgentMessage {
-                        id: "answer".into(),
-                        text: "complete answer".into(),
+            let hub_send = Arc::clone(&hub);
+            let send_task = tokio::spawn(async move {
+                crate::server::write_notification(
+                    &hub_send,
+                    &crate::protocol::Notification::ItemCompleted {
+                        thread_id: "t1".into(),
+                        item: crate::protocol::Item::AgentMessage {
+                            id: "answer".into(),
+                            text: "complete answer".into(),
+                        },
                     },
-                },
-            )
-            .await
-            .unwrap();
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let mut found = false;
-            while let Ok(frame) = rx.try_recv() {
-                found |= frame["method"] == "item/completed";
+            for _ in 0..(CLIENT_QUEUE + 1) {
+                let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("rx recv timed out")
+                    .expect("rx closed unexpectedly");
+                if frame["method"] == "item/completed" {
+                    found = true;
+                    break;
+                }
             }
+            send_task.await.unwrap().unwrap();
+            assert!(found, "full queue must not silently lose a final item");
             assert!(
-                found || !hub.is_connected(&id),
-                "full queue must not silently lose a final item while staying connected"
+                hub.is_connected(&id),
+                "a transiently full queue must not evict the client (reliable={reliable})"
             );
         }
     }
+
     #[tokio::test]
     async fn required_content_preserves_subscription_filtering() {
         let hub = Broadcaster::new();
@@ -834,11 +891,147 @@ mod tests {
         for n in 0..CLIENT_QUEUE {
             hub.broadcast_for(Some("t2"), serde_json::json!({"n":n}));
         }
-        hub.broadcast_required(Some("t1"), serde_json::json!({"final":"answer"}));
+        hub.broadcast_required(Some("t1"), serde_json::json!({"final":"answer"}))
+            .await;
         assert_eq!(wanted_rx.recv().await.unwrap()["final"], "answer");
         assert!(
             hub.is_connected(&other),
             "a full non-subscriber must not be evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_required_waits_for_backpressure_and_delivers_when_drained() {
+        for reliable in [true, false] {
+            let hub = Arc::new(Broadcaster::new());
+            let id = if reliable {
+                ClientId::local()
+            } else {
+                ClientId::ws(uuid::Uuid::new_v4())
+            };
+            let mut rx = if reliable {
+                hub.register_reliable(id.clone())
+            } else {
+                hub.register(id.clone())
+            };
+            for n in 0..CLIENT_QUEUE {
+                hub.broadcast(serde_json::json!({"n": n}));
+            }
+
+            let hub_send = Arc::clone(&hub);
+            let send_task = tokio::spawn(async move {
+                hub_send
+                    .broadcast_required_with_timeout(
+                        Some("t1"),
+                        serde_json::json!({"method": "item/completed", "final": true}),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            });
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut found = false;
+            for _ in 0..(CLIENT_QUEUE + 1) {
+                let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("rx recv timed out")
+                    .expect("rx closed unexpectedly");
+                if frame["method"] == "item/completed" {
+                    found = true;
+                    break;
+                }
+            }
+            send_task.await.unwrap();
+            assert!(found, "required frame must be delivered once queue drains");
+            assert!(
+                hub.is_connected(&id),
+                "client must remain connected after transient backpressure (reliable={reliable})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcast_required_disconnects_on_timeout_when_stalled() {
+        for reliable in [true, false] {
+            let hub = Broadcaster::new();
+            let id = if reliable {
+                ClientId::local()
+            } else {
+                ClientId::ws(uuid::Uuid::new_v4())
+            };
+            let _rx = if reliable {
+                hub.register_reliable(id.clone())
+            } else {
+                hub.register(id.clone())
+            };
+            for n in 0..CLIENT_QUEUE {
+                hub.broadcast(serde_json::json!({"n": n}));
+            }
+
+            let started = std::time::Instant::now();
+            hub.broadcast_required_with_timeout(
+                Some("t1"),
+                serde_json::json!({"method": "item/completed"}),
+                Duration::from_millis(50),
+            )
+            .await;
+
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "stalled required broadcast must respect timeout budget"
+            );
+            assert!(
+                !hub.is_connected(&id),
+                "persistently stalled client must be disconnected for recovery (reliable={reliable})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcast_required_disconnects_immediately_when_receiver_closed() {
+        let hub = Broadcaster::new();
+        let id = ClientId::local();
+        let rx = hub.register_reliable(id.clone());
+        drop(rx);
+
+        let started = std::time::Instant::now();
+        hub.broadcast_required(Some("t1"), serde_json::json!({"method": "item/completed"}))
+            .await;
+
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "closed receiver must disconnect immediately without waiting for timeout"
+        );
+        assert!(!hub.is_connected(&id));
+    }
+
+    #[tokio::test]
+    async fn broadcast_required_does_not_evict_reconnected_same_id() {
+        let hub = Arc::new(Broadcaster::new());
+        let id = ClientId::local();
+        let _old_rx = hub.register_reliable(id.clone());
+        for n in 0..CLIENT_QUEUE {
+            hub.broadcast(serde_json::json!({"n": n}));
+        }
+
+        let hub_send = Arc::clone(&hub);
+        let send_task = tokio::spawn(async move {
+            hub_send
+                .broadcast_required_with_timeout(
+                    Some("t1"),
+                    serde_json::json!({"method": "item/completed"}),
+                    Duration::from_millis(100),
+                )
+                .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _new_rx = hub.register_reliable(id.clone());
+
+        send_task.await.unwrap();
+        assert!(
+            hub.is_connected(&id),
+            "timeout on old channel must not evict a re-registered connection with the same id"
         );
     }
 
