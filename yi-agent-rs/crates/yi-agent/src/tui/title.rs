@@ -388,8 +388,10 @@ impl TitleHandle {
         }
     }
 
-    /// 永不写入。给那些只关心渲染、不关心标题的既有测试用。
-    #[cfg(test)]
+    /// 永不写入的句柄。
+    ///
+    /// 测试用它避开真实终端；`run_tui` 在生产路径上也用它当**占位**：退出清理
+    /// 要把真正的句柄从 `TuiApp` 里取出来，`mem::replace` 需要先有一份。
     pub fn disabled() -> Self {
         Self {
             writer: TitleWriter::with_sink(false, false, Box::new(StdoutSink)),
