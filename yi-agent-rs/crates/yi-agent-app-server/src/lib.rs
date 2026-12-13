@@ -53,7 +53,6 @@ pub mod server;
 pub mod session;
 pub(crate) mod session_driver;
 pub mod session_sandbox;
-pub mod settings_rpc;
 pub mod settings_store;
 
 pub mod side_conversation;

@@ -1,6 +1,6 @@
 //! `settings/read`、`settings/write` 与 `settings/changed` 走真实 dispatcher。
 //!
-//! 单元测试（`settings_rpc`）只证明 view/receipt 的*形状*；这里证明*路由与广播*：
+//! 单元测试（`rpc::settings`）只证明 view/receipt 的*形状*；这里证明*路由与广播*：
 //! 写请求经共享实例提交（而不是无状态的 path facade），成功后真的广播了一条全局帧，
 //! 失败时既不落盘也不广播。这两半任一缺失都不会让单元测试变红。
 //!

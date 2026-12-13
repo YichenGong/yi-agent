@@ -726,7 +726,7 @@ where
                     };
                 }
 
-                // 16 个臂的差异只有域模块名，故用局部宏收敛成一行。
+                // 20 个域臂的差异只有域模块名，故用局部宏收敛成一行。
                 // 不能抽成函数：`app_state!` 按名捕获 serve() 的局部量、
                 // 且臂体内联 `continue`，两者都无法跨函数。
                 macro_rules! dispatch_domain {
@@ -741,6 +741,7 @@ where
 
                 match crate::rpc::domain_for(method.as_str()) {
                     crate::rpc::Domain::Ui => dispatch_domain!(crate::rpc::ui::handle),
+                    crate::rpc::Domain::Settings => dispatch_domain!(crate::rpc::settings::handle),
                     crate::rpc::Domain::Model => dispatch_domain!(crate::rpc::model::handle),
                     crate::rpc::Domain::Onboarding => dispatch_domain!(crate::rpc::onboarding::handle),
                     crate::rpc::Domain::Resident => dispatch_domain!(crate::rpc::resident::handle),

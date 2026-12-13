@@ -343,9 +343,10 @@ async fn unknown_method_returns_method_not_found() {
         // ---- Ui(`ui/*`,外加并入的 `config/read`) ----
         ("config/read", Domain::Ui),
         ("ui/settings/read", Domain::Ui),
-        ("settings/read", Domain::Ui),
-        ("settings/write", Domain::Ui),
         ("ui/settings/write", Domain::Ui),
+        // ---- Settings ----
+        ("settings/read", Domain::Settings),
+        ("settings/write", Domain::Settings),
         // ---- Model ----
         ("model/list", Domain::Model),
         ("model/test", Domain::Model),

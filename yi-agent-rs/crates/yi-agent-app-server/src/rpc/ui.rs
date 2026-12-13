@@ -5,14 +5,16 @@
 //! 等),臂内的 `method.as_str()` 改成 `req.method.as_str()`(本模块的形参不再
 //! 叫 `method`),以及 `continue` 换成 `return Ok(Flow::Continue)`——后者的语义由
 //! `serve()` 翻回 `continue`,与搬移前逐字一致。
+//!
+//! `settings/*` 已独立成域(`crate::rpc::settings`),本模块只留 `config/read`
+//! 与 `ui/settings/*`。前者对 live 设置上下文的注解仍取自 settings 域,因为
+//! 那份知识只该有一处。
 
 use serde_json::json;
 
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
-use crate::server::{
-    TAG_NAME_MAX_LEN, err_response, ok_response, write_notification, write_response,
-};
+use crate::server::{TAG_NAME_MAX_LEN, write_notification};
 
 /// 处理本域的一个 RPC 请求。
 ///
@@ -26,7 +28,7 @@ pub(crate) async fn handle(
 ) -> anyhow::Result<Flow> {
     match req.method.as_str() {
         "config/read" => {
-            let response = match req.params.get("threadId").and_then(|v| v.as_str()) {
+            let mut result = match req.params.get("threadId").and_then(|v| v.as_str()) {
                 // 桌面端传当前会话:卡片要的是**这个会话**生效的配置,而不是
                 // sidecar 启动快照(workdir = sidecar cwd、model = 清单默认、
                 // yolo = 启动 flag)。
@@ -37,38 +39,28 @@ pub(crate) async fn handle(
                         state.cfg,
                         thread_id,
                     ) {
-                        Some(cwd) => {
-                            let view = crate::rpc::thread_config_view(
-                                state.cfg,
-                                state.threads,
-                                state.workspaces,
-                                state.models_path,
-                                thread_id,
-                                &cwd,
-                            );
-                            ok_response(id, view)
-                        }
+                        Some(cwd) => Ok(crate::rpc::thread_config_view(
+                            state.cfg,
+                            state.threads,
+                            state.workspaces,
+                            state.models_path,
+                            thread_id,
+                            &cwd,
+                        )),
                         // 未知 thread 绝不静默回退成进程快照:那等于用一个与
                         // 会话无关的配置冒充「当前配置」。
-                        None => err_response(id, RpcError::unknown_thread(thread_id)),
+                        None => Err(RpcError::unknown_thread(thread_id)),
                     }
                 }
-                None => ok_response(id, state.cfg.redacted_view()),
+                None => Ok(state.cfg.redacted_view()),
             };
             // A live host restates the plan's runtime tunables from the current
             // effective values and reports where each one comes from. Without a
             // binding the historic redacted view is returned untouched.
-            let response = match state.live_settings {
-                Some(binding) => {
-                    let mut response = response;
-                    if let Some(view) = response.result.as_mut() {
-                        crate::settings_rpc::annotate_live_config_view(view, binding);
-                    }
-                    response
-                }
-                None => response,
-            };
-            write_response(state.hub, state.client, response).await?;
+            if let (Some(binding), Ok(view)) = (state.live_settings, result.as_mut()) {
+                crate::rpc::settings::annotate_live_config_view(view, binding);
+            }
+            state.respond(id, result).await?;
         }
         "ui/settings/read" => {
             // 以共享句柄的当前值为权威（与 `set_theme` 工具同一实例）;
@@ -106,10 +98,8 @@ pub(crate) async fn handle(
             // 界面语言：与 theme 同处一个 preferences.json。缺省/坏值回落 `auto`，
             // 与 `load` 的容错策略一致。
             let language = crate::settings_store::load_language(workdir);
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(
+            state
+                .ok(
                     id,
                     json!({
                         "theme": theme.as_str(),
@@ -123,97 +113,8 @@ pub(crate) async fn handle(
                         crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY: lead_max_auto_exchanges,
                         crate::settings_store::LANGUAGE_KEY: language.as_str(),
                     }),
-                ),
-            )
-            .await?;
-        }
-        "settings/read" => {
-            // With a live binding the answer carries revision/health/policy for
-            // every field; without one (a caller that never assembled a runtime)
-            // the historic shape is returned unchanged rather than fabricated.
-            let value = match state.live_settings.as_ref() {
-                Some(binding) => crate::settings_rpc::read_live_value(binding),
-                None => crate::settings_rpc::read_value(state.settings_path),
-            };
-            write_response(state.hub, state.client, ok_response(id, value)).await?;
-        }
-        "settings/write" => {
-            if state.client_scope < crate::settings_rpc::write_scope() {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        RpcError::insufficient_scope(crate::settings_rpc::write_scope()),
-                    ),
                 )
                 .await?;
-                return Ok(Flow::Continue);
-            }
-            let patch = req
-                .params
-                .get("patch")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            // 受管写入在阻塞线程池里执行：等实例写锁是同步睡眠，直接在本
-            // async 任务里做会占住 reactor（`main` 循环也就发不出别的响应）。
-            //
-            // With a live binding the commit goes through the shared instance so
-            // every attached conversation resolves the new values at its next
-            // safe point. Without one there is nothing to share, and the write
-            // is the plain file commit it always was.
-            let result = match state.live_settings.cloned() {
-                Some(binding) => crate::settings_rpc::write_live_value_async(binding, patch).await,
-                None => {
-                    crate::settings_rpc::write_value_async(state.settings_path.to_path_buf(), patch)
-                        .await
-                }
-            };
-            match result {
-                Ok(value) => {
-                    // Response first: the receipt describes a commit that already
-                    // happened. A notification failure must not turn it into an
-                    // error the user would retry.
-                    let changed_keys: Vec<String> = value
-                        .get("changed_keys")
-                        .and_then(|v| v.as_array())
-                        .map(|keys| {
-                            keys.iter()
-                                .filter_map(|k| k.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let revision = value
-                        .get("revision")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    write_response(state.hub, state.client, ok_response(id, value)).await?;
-                    if let Some(revision) = revision
-                        && (!changed_keys.is_empty() || state.live_settings.is_some())
-                    {
-                        // Empty `changed_keys` is meaningful: it says "the record
-                        // may have changed (health, say) but no logical value
-                        // did", which is exactly what a client needs to know to
-                        // re-read rather than to resync its drafts.
-                        let _ = write_notification(
-                            state.hub,
-                            &Notification::SettingsChanged {
-                                revision,
-                                changed_keys,
-                            },
-                        )
-                        .await;
-                    }
-                }
-                Err(error) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, crate::settings_rpc::write_error(error)),
-                    )
-                    .await?
-                }
-            }
         }
         "ui/settings/write" => {
             // 连续自动交互上限：先校验再落盘，非法值不该改动磁盘（与字号/主题
@@ -225,10 +126,8 @@ pub(crate) async fn handle(
             {
                 let Some(limit) = crate::settings_store::parse_lead_max_auto_exchanges(raw_limit)
                 else {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!(
                                 "{} must be an integer between {} and {}",
@@ -236,35 +135,26 @@ pub(crate) async fn handle(
                                 crate::settings_store::MIN_LEAD_MAX_AUTO_EXCHANGES,
                                 crate::settings_store::MAX_LEAD_MAX_AUTO_EXCHANGES,
                             )),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 };
                 let workdir = state.theme_handle.workdir();
                 if let Err(error) =
                     crate::settings_store::save_lead_max_auto_exchanges(workdir, limit)
                 {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
-                write_response(
-                    state.hub,
-                    state.client,
-                    ok_response(
+                state
+                    .ok(
                         id,
                         json!({
                             "ok": true,
                             crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY: limit,
                         }),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 界面语言：先校验后落盘，非法值不改动磁盘（与字号/主题同一口径）。
@@ -278,18 +168,11 @@ pub(crate) async fn handle(
                     match parsed {
                         Some(lang) => Some(lang),
                         None => {
-                            write_response(
-                            state.hub,
-                            state.client,
-                            err_response(
-                                id,
-                                RpcError::invalid_params(format!(
-                                    "unsupported language '{}': expected 'auto', 'zh-CN' or 'en'",
-                                    value.as_str().unwrap_or("<non-string>")
-                                )),
-                            ),
-                        )
-                        .await?;
+                            let error = RpcError::invalid_params(format!(
+                                "unsupported language '{}': expected 'auto', 'zh-CN' or 'en'",
+                                value.as_str().unwrap_or("<non-string>")
+                            ));
+                            state.err(id, error).await?;
                             return Ok(Flow::Continue);
                         }
                     }
@@ -318,19 +201,16 @@ pub(crate) async fn handle(
                 match parsed {
                     Some(scale) => font_scales.push((platform, scale)),
                     None => {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(
+                        state
+                            .err(
                                 id,
                                 RpcError::invalid_params(format!(
                                     "unsupported {} '{}': expected 'small', 'standard' or 'large'",
                                     platform.key(),
                                     value.as_str().unwrap_or("<non-string>")
                                 )),
-                            ),
-                        )
-                        .await?;
+                            )
+                            .await?;
                         return Ok(Flow::Continue);
                     }
                 }
@@ -349,17 +229,10 @@ pub(crate) async fn handle(
                     "dark" => Some(crate::settings_store::Theme::Dark),
                     "light" => Some(crate::settings_store::Theme::Light),
                     other => {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(
-                                id,
-                                RpcError::invalid_params(format!(
-                                    "unsupported theme '{other}': expected 'auto', 'dark' or 'light'"
-                                )),
-                            ),
-                        )
-                        .await?;
+                        let error = RpcError::invalid_params(format!(
+                            "unsupported theme '{other}': expected 'auto', 'dark' or 'light'"
+                        ));
+                        state.err(id, error).await?;
                         return Ok(Flow::Continue);
                     }
                 }
@@ -374,17 +247,14 @@ pub(crate) async fn handle(
                     None => None,
                     Some(value) => {
                         let Some(object) = value.as_object() else {
-                            write_response(
-                                state.hub,
-                                state.client,
-                                err_response(
+                            state
+                                .err(
                                     id,
                                     RpcError::invalid_params(
                                         "tag_names must be an object of color id -> name",
                                     ),
-                                ),
-                            )
-                            .await?;
+                                )
+                                .await?;
                             return Ok(Flow::Continue);
                         };
                         let mut updates = std::collections::BTreeMap::new();
@@ -413,12 +283,7 @@ pub(crate) async fn handle(
                         }
                         match error {
                             Some(message) => {
-                                write_response(
-                                    state.hub,
-                                    state.client,
-                                    err_response(id, RpcError::invalid_params(message)),
-                                )
-                                .await?;
+                                state.err(id, RpcError::invalid_params(message)).await?;
                                 return Ok(Flow::Continue);
                             }
                             None => Some(updates),
@@ -434,12 +299,7 @@ pub(crate) async fn handle(
                     if let Err(error) =
                         crate::settings_store::save_font_scale(workdir, *platform, Some(*scale))
                     {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(id, RpcError::internal(error.to_string())),
-                        )
-                        .await?;
+                        state.err(id, RpcError::internal(error.to_string())).await?;
                         return Ok(Flow::Continue);
                     }
                 }
@@ -450,12 +310,7 @@ pub(crate) async fn handle(
             if let Some(lang) = requested_language {
                 let workdir = state.theme_handle.workdir();
                 if let Err(error) = crate::settings_store::save_language(workdir, lang) {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -463,12 +318,7 @@ pub(crate) async fn handle(
             if let Some(updates) = &tag_updates {
                 let workdir = state.theme_handle.workdir();
                 if let Err(error) = crate::settings_store::save_tag_names(workdir, updates) {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -482,12 +332,7 @@ pub(crate) async fn handle(
             {
                 let workdir = state.theme_handle.workdir();
                 if let Err(error) = crate::settings_store::save_relay_url(workdir, value.as_str()) {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -505,12 +350,7 @@ pub(crate) async fn handle(
                 if let Err(error) =
                     crate::settings_store::save_dynamic_island_enabled(workdir, enabled)
                 {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -518,12 +358,7 @@ pub(crate) async fn handle(
             if let Some(theme) = requested_theme {
                 state.theme_handle.set(theme);
             }
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "ok": true })),
-            )
-            .await?;
+            state.ok(id, json!({ "ok": true })).await?;
             // 名字落盘成功后广播权威覆盖映射（全局帧），让其它设备
             // 立即刷新菜单与搜索。放在最后：主题/中继的写入都已生效，
             // 且响应已先入队——读响应的一方必先见到 id，再见到通知。

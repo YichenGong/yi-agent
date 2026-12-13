@@ -1,9 +1,12 @@
-//! `settings/read` 与 `settings/write`：`settings.json` 的 RPC 外壳。
+//! `settings/*` 域：`settings.json` 的 RPC 外壳 + 两个 handler 臂。
 //!
 //! 逻辑全在 `yi_agent_runtime::settings`。本模块只做两件事：把类型化的
 //! `Settings` 摊成前端能渲染的 JSON 数组，以及把 `SettingsError` 翻成 RPC 错误。
 //! **校验规则只在这里调用一次**（`write_to` 内部），不另写一份——多一份就是
 //! 多一处迟早漂移的规则。
+//!
+//! `config/read` 的 live 注解（[`annotate_live_config_view`]）也留在这里：它读的
+//! 是同一份 live 设置上下文，放在 `ui/*` 一侧只会让两个域各持半份知识。
 
 use std::path::Path;
 
@@ -14,14 +17,105 @@ use yi_agent_runtime::settings::document::{ApplyPolicy, apply_policy};
 use yi_agent_runtime::settings::store::PatchMode;
 use yi_agent_runtime::settings::{self, FieldSpec, FieldType, SettingsError};
 
-use crate::protocol::{RpcError, Scope};
+use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope};
+use crate::rpc::{AppState, Flow};
+use crate::server::write_notification;
+
+/// 处理本域的一个 RPC 请求。
+///
+/// 返回 [`Flow::Continue`] 表示「本域已应答,主循环回到下一轮」;[`Flow::Unknown`]
+/// 表示方法不在本域内,交回 `serve()` 的原始 dispatch(走既有的
+/// `method_not_found`)。
+pub(crate) async fn handle(
+    state: &mut AppState<'_>,
+    req: &RequestEnvelope,
+    id: RequestId,
+) -> anyhow::Result<Flow> {
+    match req.method.as_str() {
+        "settings/read" => {
+            // With a live binding the answer carries revision/health/policy for
+            // every field; without one (a caller that never assembled a runtime)
+            // the historic shape is returned unchanged rather than fabricated.
+            let value = match state.live_settings.as_ref() {
+                Some(binding) => read_live_value(binding),
+                None => read_value(state.settings_path),
+            };
+            state.ok(id, value).await?;
+        }
+        "settings/write" => {
+            if !state.require_scope(&id, write_scope()).await? {
+                return Ok(Flow::Continue);
+            }
+            let patch = req
+                .params
+                .get("patch")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            // 受管写入在阻塞线程池里执行：等实例写锁是同步睡眠，直接在本
+            // async 任务里做会占住 reactor（`main` 循环也就发不出别的响应）。
+            //
+            // With a live binding the commit goes through the shared instance so
+            // every attached conversation resolves the new values at its next
+            // safe point. Without one there is nothing to share, and the write
+            // is the plain file commit it always was.
+            let result = match state.live_settings.cloned() {
+                Some(binding) => write_live_value_async(binding, patch).await,
+                None => write_value_async(state.settings_path.to_path_buf(), patch).await,
+            };
+            match result {
+                Ok(value) => {
+                    // Response first: the receipt describes a commit that already
+                    // happened. A notification failure must not turn it into an
+                    // error the user would retry.
+                    let changed_keys: Vec<String> = value
+                        .get("changed_keys")
+                        .and_then(|v| v.as_array())
+                        .map(|keys| {
+                            keys.iter()
+                                .filter_map(|k| k.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let revision = value
+                        .get("revision")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    state.ok(id, value).await?;
+                    if let Some(revision) = revision
+                        && (!changed_keys.is_empty() || state.live_settings.is_some())
+                    {
+                        // Empty `changed_keys` is meaningful: it says "the record
+                        // may have changed (health, say) but no logical value
+                        // did", which is exactly what a client needs to know to
+                        // re-read rather than to resync its drafts.
+                        let _ = write_notification(
+                            state.hub,
+                            &Notification::SettingsChanged {
+                                revision,
+                                changed_keys,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                Err(error) => {
+                    state.err(id, write_error(error)).await?;
+                }
+            }
+        }
+        // 域内兜底:本模块只实现上面列出的方法。若 `domain_for` 把别的同前缀
+        // 方法也划给本域,交回 `serve()` 原始 dispatch,而不是在这里自行编造响应。
+        _ => return Ok(Flow::Unknown),
+    }
+    Ok(Flow::Continue)
+}
 
 /// `settings/read` 的响应体。
 ///
 /// `value` 为 `null` 表示**未设置**——前端必须据此显示「默认 X」并禁用「恢复默认」
 /// 按钮。不要把 `null` 归一成 `default`：那正是旧 `get_config` 的做法，它让
 /// 「保存一次后所有字段都显示成已设置」。
-pub fn read_value(path: &Path) -> Value {
+pub(crate) fn read_value(path: &Path) -> Value {
     let current = settings::load_from(path);
     let fields: Vec<Value> = settings::FIELDS
         .iter()
@@ -50,7 +144,7 @@ pub fn read_value(path: &Path) -> Value {
 ///
 /// Absent means "this server predates live settings": a client must then show
 /// only "saved", never promise that running conversations will adopt the change.
-pub const LIVE_APPLY_VERSION: u32 = 1;
+pub(crate) const LIVE_APPLY_VERSION: u32 = 1;
 
 /// `settings/read` for a live binding: the historic `fields`/`path` shape plus
 /// revision, health and per-field host context.
@@ -63,7 +157,7 @@ pub const LIVE_APPLY_VERSION: u32 = 1;
 /// running conversation's effective value: a conversation may be narrower
 /// because of its own recorded baseline, and the UI must not read this as "what
 /// my session is doing right now".
-pub fn read_live_value(binding: &RuntimeSettingsBinding) -> Value {
+pub(crate) fn read_live_value(binding: &RuntimeSettingsBinding) -> Value {
     let path = binding.live.path().to_path_buf();
     let snapshot = binding.live.refresh();
     let effective = binding.sources.resolve(&snapshot.settings);
@@ -125,7 +219,7 @@ pub fn read_live_value(binding: &RuntimeSettingsBinding) -> Value {
 /// off the reactor. Returning the receipt lets the caller build the response
 /// *before* any broadcast, so a failing notification can never turn a committed
 /// save into an error the user would retry.
-pub fn write_live_value(
+pub(crate) fn write_live_value(
     binding: &RuntimeSettingsBinding,
     patch: &Value,
 ) -> Result<Value, SettingsError> {
@@ -204,7 +298,7 @@ fn config_view_source_key(key: &str) -> Option<&'static str> {
 ///
 /// Nothing here changes any conversation's permissions or model: this is a
 /// read-only restatement for diagnostics.
-pub fn annotate_live_config_view(view: &mut Value, binding: &RuntimeSettingsBinding) {
+pub(crate) fn annotate_live_config_view(view: &mut Value, binding: &RuntimeSettingsBinding) {
     let snapshot = binding.live.refresh();
     let effective = binding.sources.resolve(&snapshot.settings);
 
@@ -250,7 +344,7 @@ pub fn annotate_live_config_view(view: &mut Value, binding: &RuntimeSettingsBind
     }
 }
 
-pub fn apply_policy_name(key: &str) -> &'static str {
+pub(crate) fn apply_policy_name(key: &str) -> &'static str {
     match apply_policy(key) {
         Some(ApplyPolicy::NextSession) => "next_session",
         // Unknown keys cannot reach here (FIELDS is authoritative), and the safe
@@ -332,7 +426,7 @@ fn type_name(field_type: FieldType) -> &'static str {
 ///
 /// 同步版本；异步调用方必须走 [`write_value_async`]，否则等实例写锁（最多 5 秒）
 /// 会直接占住 reactor 线程。
-pub fn write_value(path: &Path, patch: &Value) -> Result<Value, SettingsError> {
+pub(crate) fn write_value(path: &Path, patch: &Value) -> Result<Value, SettingsError> {
     settings::write_to(path, patch)?;
     Ok(json!({"ok": true}))
 }
@@ -343,7 +437,7 @@ pub fn write_value(path: &Path, patch: &Value) -> Result<Value, SettingsError> {
 /// The receipt is returned rather than broadcast from here so the caller can
 /// write the response first. A committed save must never be reported as a
 /// failure because a notification could not be delivered.
-pub async fn write_live_value_async(
+pub(crate) async fn write_live_value_async(
     binding: RuntimeSettingsBinding,
     patch: Value,
 ) -> Result<Value, SettingsError> {
@@ -359,7 +453,7 @@ pub async fn write_live_value_async(
 ///
 /// 写锁等待是同步睡眠，不能直接跑在 async 任务里。`spawn_blocking` 的 join
 /// 失败（panic / 运行时关闭）翻成受控 `Io` 错误，而不是让请求静默消失。
-pub async fn write_value_async(
+pub(crate) async fn write_value_async(
     path: std::path::PathBuf,
     patch: Value,
 ) -> Result<Value, SettingsError> {
@@ -373,7 +467,7 @@ pub async fn write_value_async(
 
 /// 把 `SettingsError` 翻成 RPC 错误。`invalid_setting` 是稳定词汇，UI 据此
 /// 在对应输入框旁内联提示，而不是弹一个整页错误。
-pub fn write_error(error: SettingsError) -> RpcError {
+pub(crate) fn write_error(error: SettingsError) -> RpcError {
     match error {
         SettingsError::InvalidSetting { key, reason } => RpcError {
             code: -32602,
@@ -407,7 +501,7 @@ pub fn write_error(error: SettingsError) -> RpcError {
 }
 
 /// `settings/write` 需要 `Control`：它改的是本机的长期运行参数。
-pub fn write_scope() -> Scope {
+pub(crate) fn write_scope() -> Scope {
     Scope::Control
 }
 

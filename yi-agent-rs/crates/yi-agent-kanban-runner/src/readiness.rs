@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn the_skill_roots_match_the_hosts_three_layers() {
-        // 与 `yi-agent-app-server::skill_rpc::roots` 同一布置；不一致会让插件
+        // 与 `yi-agent-app-server::rpc::skill` 的 `roots` 同一布置；不一致会让插件
         // 说"没装"而宿主说"装了两份"。
         let roots = skill_roots(Path::new("/p"), Path::new("/h"));
         assert_eq!(

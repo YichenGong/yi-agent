@@ -19,7 +19,7 @@ use crate::server::{WsDeviceRegistry, is_load_bearing};
 /// 定位配置，所以设置页必须能把作用域指到它要配置的那个项目。空串与纯空白都
 /// 视为未指定——面板里清空输入框不该把作用域挪到当前目录。
 ///
-/// 只此一份实现：`mcp_rpc` 与 `skill_rpc` 都用它，避免「空白 project 怎么办」
+/// 只此一份实现：`rpc::mcp` 与 `rpc::skill` 都用它，避免「空白 project 怎么办」
 /// 这类细节在两处悄悄分叉。
 pub(crate) fn request_project_scope(
     host_workdir: &std::path::Path,

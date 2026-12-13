@@ -25,6 +25,7 @@ pub(crate) mod pair;
 pub(crate) mod preview;
 pub(crate) mod process;
 pub(crate) mod resident;
+pub(crate) mod settings;
 pub(crate) mod side;
 pub(crate) mod skill;
 pub(crate) mod thread;
@@ -188,6 +189,8 @@ pub(crate) async fn write_or_fatal(
 pub(crate) enum Domain {
     /// `ui/*` 与 `config/*`(config/read)。
     Ui,
+    /// `settings/*`(运行期全局设置读写与热生效)。
+    Settings,
     /// `model/*`。
     Model,
     /// `onboarding/*`。
@@ -238,7 +241,8 @@ pub(crate) enum Domain {
 /// [`Domain::Unknown`],`serve()` 照旧处理。
 pub(crate) fn domain_for(method: &str) -> Domain {
     match method.split_once('/').map(|(head, _)| head) {
-        Some("ui") | Some("config") | Some("settings") => Domain::Ui,
+        Some("ui") | Some("config") => Domain::Ui,
+        Some("settings") => Domain::Settings,
         Some("model") => Domain::Model,
         Some("onboarding") => Domain::Onboarding,
         Some("resident") => Domain::Resident,
