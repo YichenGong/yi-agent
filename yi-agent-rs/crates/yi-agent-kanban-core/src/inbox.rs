@@ -24,14 +24,34 @@ pub fn enqueue_path(state_dir: &Path, id: &str) -> PathBuf {
 /// 写一个投递文件。同 id 覆盖（幂等）；temp + rename 原子替换，
 /// 读者永远看不到半个文件。
 pub fn deliver_card(state_dir: &Path, id: &str, spec: &str, plan: &str) -> std::io::Result<()> {
+    deliver_card_with_deps(state_dir, id, spec, plan, &[])
+}
+
+/// 带前置依赖的建卡投递：`{"id","spec_path","plan_path"[,"depends_on"]}`。
+///
+/// `depends_on` 为空时**不落该键**：没有依赖的投递文件必须与旧版逐字节同形，
+/// 消费端也就不必区分「空数组」和「没这个字段」两种情况。
+///
+/// 投递时只做「写文件」，绝不在这里校验依赖——同一 tick 内被依赖的卡可能还没
+/// 入队（见 `pending_non_prequeued_ids`）。真正的校验在消费端第三趟。
+pub fn deliver_card_with_deps(
+    state_dir: &Path,
+    id: &str,
+    spec: &str,
+    plan: &str,
+    depends_on: &[String],
+) -> std::io::Result<()> {
     let dir = inbox_dir(state_dir);
     std::fs::create_dir_all(&dir)?;
     let path = enqueue_path(state_dir, id);
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "id": id,
         "spec_path": spec,
         "plan_path": plan,
     });
+    if !depends_on.is_empty() {
+        body["depends_on"] = serde_json::json!(depends_on);
+    }
     let text = serde_json::to_string_pretty(&body).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
@@ -95,6 +115,21 @@ pub fn deliver_promote_card(
     plan: &str,
     title: Option<&str>,
 ) -> std::io::Result<()> {
+    deliver_promote_card_with_deps(state_dir, id, spec, plan, title, &[])
+}
+
+/// 带前置依赖的提升投递。`depends_on` 为空时不落该键（同 `deliver_card_with_deps`）。
+///
+/// 校验同样留给消费端第三趟：提升的目标卡此刻还是 `PreQueued`，
+/// 而 `Board::set_depends_on` 只接受 `Queued` 卡，顺序必须是「先提升、再写依赖」。
+pub fn deliver_promote_card_with_deps(
+    state_dir: &Path,
+    id: &str,
+    spec: &str,
+    plan: &str,
+    title: Option<&str>,
+    depends_on: &[String],
+) -> std::io::Result<()> {
     let dir = inbox_dir(state_dir);
     std::fs::create_dir_all(&dir)?;
     let path = promote_path(state_dir, id);
@@ -107,10 +142,63 @@ pub fn deliver_promote_card(
     if let Some(title) = title {
         body["title"] = serde_json::Value::String(title.to_string());
     }
+    if !depends_on.is_empty() {
+        body["depends_on"] = serde_json::json!(depends_on);
+    }
     let text = serde_json::to_string_pretty(&body).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)
+}
+
+/// `inbox/` 里**尚未被消费**、且将来会是一张可被依赖的卡的 id 集合。
+///
+/// 投递预检（`add --depends-on` / `promote --depends-on` / IPC）用它补上「同一
+/// tick 内先投 A、再投依赖 A 的 B」这一窗口：此时 A 还没进 `Board`，只看板子
+/// 会把合法依赖误判成不存在。
+///
+/// 只收非 `PreQueued` 的投递：预排队卡的名分就是「还没到能排期的状态」，让它
+/// 充当合法前置等于把校验让过去。读不出来的投递也不收——它们马上会被 runner
+/// 归档到 `rejected/`，不能当凭据。
+pub fn pending_non_prequeued_ids(state_dir: &Path) -> std::collections::HashSet<String> {
+    #[derive(serde::Deserialize)]
+    struct PendingId {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    let Ok(entries) = std::fs::read_dir(inbox_dir(state_dir)) else {
+        return ids;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(delivery) = serde_json::from_str::<PendingId>(&text) else {
+            continue;
+        };
+        if delivery.kind.as_deref() == Some("prequeued") {
+            continue;
+        }
+        // 正文没有 id 时退回文件名（`idea.promote.json` → `idea.promote` → `idea`）。
+        let id = delivery.id.or_else(|| {
+            path.file_stem().map(|stem| {
+                stem.to_string_lossy()
+                    .trim_end_matches(".promote")
+                    .to_string()
+            })
+        });
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            ids.insert(id);
+        }
+    }
+    ids
 }
 
 /// 尚未被占用的预排队卡 id：既避开看板上已有的卡，也避开 `<state_dir>/inbox`
@@ -275,6 +363,80 @@ mod tests {
         deliver_prequeued_card(dir.path(), &first.0, "idea", None).unwrap();
         let second = next_free_prequeued_id(&board, dir.path(), "idea", now);
         assert_eq!(second.0, "idea-2");
+    }
+
+    #[test]
+    fn a_card_delivery_carries_depends_on_when_given() {
+        let dir = tempfile::tempdir().unwrap();
+        deliver_card_with_deps(
+            dir.path(),
+            "b",
+            "b.spec.md",
+            "b.plan.md",
+            &["a".to_string(), "c".to_string()],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.path().join("inbox/b.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["depends_on"], serde_json::json!(["a", "c"]));
+    }
+
+    #[test]
+    fn a_card_delivery_without_deps_omits_the_key() {
+        // 没有依赖时不落空数组：投递文件必须与旧版逐字节同形，消费端也少一条
+        // 「有没有 depends_on」的分支歧义。
+        let dir = tempfile::tempdir().unwrap();
+        deliver_card_with_deps(dir.path(), "b", "b.spec.md", "b.plan.md", &[]).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("inbox/b.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("depends_on").is_none());
+    }
+
+    #[test]
+    fn a_promote_delivery_carries_depends_on_when_given() {
+        let dir = tempfile::tempdir().unwrap();
+        deliver_promote_card_with_deps(
+            dir.path(),
+            "idea",
+            "idea.spec.md",
+            "idea.plan.md",
+            None,
+            &["a".to_string()],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.path().join("inbox/idea.promote.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["depends_on"], serde_json::json!(["a"]));
+        assert!(value.get("title").is_none(), "没给标题就不落该键");
+    }
+
+    #[test]
+    fn pending_ids_cover_impl_merge_and_promote_but_not_prequeued() {
+        // 预检白名单的判据只有一个：这张投递**将来**会不会成为一张可被依赖的卡。
+        let dir = tempfile::tempdir().unwrap();
+        deliver_card(dir.path(), "impl", "s", "p").unwrap();
+        deliver_merge_card(dir.path(), "merge-a", "kanban/a", "main", None).unwrap();
+        deliver_promote_card(dir.path(), "idea", "s", "p", None).unwrap();
+        deliver_prequeued_card(dir.path(), "maybe", "一个想法", None).unwrap();
+
+        let pending = pending_non_prequeued_ids(dir.path());
+        assert!(pending.contains("impl"), "实现卡投递算合法前置");
+        assert!(pending.contains("merge-a"), "合并卡投递也算（它已在板上）");
+        assert!(pending.contains("idea"), "提升投递算（提升后就是 Queued）");
+        assert!(
+            !pending.contains("maybe"),
+            "预排队卡不许被依赖：它的状态就是 PreQueued"
+        );
+        assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn pending_ids_ignore_unreadable_deliveries() {
+        // 读不出来的投递马上会被 runner reject，不能让它充当「合法前置」。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("inbox")).unwrap();
+        std::fs::write(dir.path().join("inbox/bad.json"), "{ not json").unwrap();
+        assert!(pending_non_prequeued_ids(dir.path()).is_empty());
     }
 
     #[test]
