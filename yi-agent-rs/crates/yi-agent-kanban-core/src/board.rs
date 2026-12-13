@@ -430,6 +430,38 @@ impl Board {
         before - self.cards.len()
     }
 
+    /// 撤销一次刚发生的入队：从板上移除该卡，返回它是否确实存在。
+    ///
+    /// 只给 `inbox::consume` 的回滚用：第三趟写依赖失败时，这一 tick 新建的卡
+    /// 必须整张撤回，否则它会以「没有依赖」的样子混进队列、被调度器直接启动。
+    /// 与 `purge` 的区别是**不看 `archived`**——刚建的卡从没归档过。
+    pub fn remove_card(&mut self, id: &CardId) -> bool {
+        match self.cards.iter().position(|card| &card.id == id) {
+            Some(index) => {
+                self.cards.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 恢复一张卡的完整快照（`inbox::consume` 撤销提升时用）。
+    ///
+    /// 提升会改 `spec_path` / `plan_path` / `title` / `order` / `state` 五处，
+    /// 逐个字段回写迟早漏一个；直接换回提升前的快照最稳。`next_order` **不**
+    /// 回退：它只是「下一个新卡的排序键」，让出去再发一次只会让后来的卡插队。
+    pub fn restore_card(&mut self, card: Card) {
+        match self
+            .cards
+            .iter_mut()
+            .find(|existing| existing.id == card.id)
+        {
+            Some(existing) => *existing = card,
+            // 提升不会删卡，正常路径上一定找得到；找不到就补回去，绝不静默丢失。
+            None => self.cards.push(card),
+        }
+    }
+
     /// 归档「已到终态且超过宽限期」的卡；返回被归档的 id。非终态永不触碰。
     pub fn archive_due(&mut self, now: DateTime<Local>, grace: chrono::Duration) -> Vec<CardId> {
         let mut swept = Vec::new();
