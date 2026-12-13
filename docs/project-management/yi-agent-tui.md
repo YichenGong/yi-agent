@@ -29,7 +29,7 @@ yi-agent 的终端用户界面（TUI），基于 ratatui 实现全屏布局。�
 
 **不做什么：**
 - 不做 InlineRenderer 的功能扩展（已 deprecated，待移除）
-- 不做 syntax-highlight（可选 feature，默认关闭）
+- 不做 syntax-highlight（曾是可选的 `syntect` feature，2026-12-13 作为死依赖连同 feature 一并删除）
 - 不做侧边栏 / 模态框（YAGNI）
 - 不做 spinner / 进度条（YAGNI）
 

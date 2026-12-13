@@ -34,7 +34,6 @@ yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
 yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
 
 tokio = { workspace = true }
-tokio-util = { version = "0.7", features = ["rt"] }
 url = { workspace = true }
 anyhow = { workspace = true }
 futures = { workspace = true }
@@ -47,13 +46,10 @@ crossterm = { workspace = true }
 qrcode = "0.14"
 axum = { workspace = true }
 
-dirs = "5"
-
 ratatui = { workspace = true }
 unicode-width = { workspace = true }
 unicode-segmentation = { workspace = true }
 pulldown-cmark = { workspace = true }
-syntect = { workspace = true, optional = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -76,18 +72,9 @@ yi-agent-app-server = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-# 集成测试现场打一个签名包：清单与元数据的编码规则复用生产实现，
-# 不在这里手抄一份（两份规则分叉正是签名验证被绕过的形状）。
-tar = "0.4"
-flate2 = "1"
 sha2 = "0.10"
-base64 = "0.22"
 serde_json = { workspace = true }
 libc = "0.2"
 proptest = { workspace = true }
 toml = "0.8"
 regex = "1"
-
-[features]
-default = []
-syntax-highlight = ["dep:syntect"]

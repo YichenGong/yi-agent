@@ -18,7 +18,6 @@ anyhow.workspace = true
 async-trait = "0.1"
 base64 = "0.22"
 futures = { workspace = true }
-serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -29,4 +28,3 @@ uuid.workspace = true
 tempfile = "3"
 # 集成测试用 flock 精确复现「别人正在起 daemon」的启动窗口。
 libc = "0.2"
-yi-agent-runtime = { workspace = true }
