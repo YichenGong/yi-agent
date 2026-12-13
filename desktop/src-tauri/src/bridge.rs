@@ -1038,10 +1038,11 @@ fn remote_enabled_now() -> bool {
 
 /// `remote_ssh` 闸门令牌。封装在私有子模块里。
 ///
-/// 关键点：`RemoteGateToken(())` 的字段只在 `gate_token` 内可见，于是
-/// **整个 crate 里唯一的构造点**是 [`gate_token::check`] —— 也就等价于
-/// [`remote_gate`]。连本文件里的 `#[cfg(test)] mod tests`（`use super::*`
-/// 之后看似能摸到 `RemoteGateToken`）也构造不出它，因为元组字段是私有的。
+/// 关键点：`RemoteGateToken(())` 的字段只在 `gate_token` 内可见，且外部唯一的
+/// 铸造入口是 [`gate_token::acquire`]（它自己读取真实开关）——所以整个 crate 里
+/// 能拿到令牌的路径**只有 [`remote_gate`]**。连本文件里的 `#[cfg(test)] mod tests`
+/// （`use super::*` 之后看似能摸到 `RemoteGateToken`）也构造不出它：元组字段私有，
+/// `check` 也私有，`acquire` 读的是真实 `remote_enabled_now()`。
 ///
 /// 因此任何「做真实远端动作」的私有 helper 只要签名要求 `RemoteGateToken`，
 /// 漏调闸门就是**编译错误**：拿不到 token 就没法调用 helper。这比原来用
@@ -1051,12 +1052,9 @@ mod gate_token {
     /// 零大小证明：`remote_ssh` 闸门已经检查过。
     pub(super) struct RemoteGateToken(());
 
-    /// 唯一构造点：`enabled` 为真时才发令牌。
-    pub(super) fn check(
-        enabled: bool,
-        flag: &str,
-        build_kind: &str,
-    ) -> Result<RemoteGateToken, String> {
+    /// 令牌铸造的真值表。**私有**：外部唯一入口是 [`acquire`]，它自己读取真实
+    /// 开关；`bridge.rs` 根（含 `mod tests`）摸不到这个函数，也就伪造不出令牌。
+    fn check(enabled: bool, flag: &str, build_kind: &str) -> Result<RemoteGateToken, String> {
         if enabled {
             Ok(RemoteGateToken(()))
         } else {
@@ -1065,16 +1063,33 @@ mod gate_token {
             ))
         }
     }
+
+    /// 读取真实开关并发放令牌。这是 `bridge.rs` 里**唯一**能拿到令牌的路径。
+    pub(super) fn acquire() -> Result<RemoteGateToken, String> {
+        check(
+            super::remote_enabled_now(),
+            yi_agent_flags::registry::REMOTE_SSH_FLAG,
+            yi_agent_flags::build_kind(),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `check` 的真值表：关时拒绝、开时放行。`check` 私有，只有本子模块能测它。
+        #[test]
+        fn check_only_mints_when_enabled() {
+            assert!(check(false, "flag", "release").is_err());
+            assert!(check(true, "flag", "dev").is_ok());
+        }
+    }
 }
 
 use gate_token::RemoteGateToken;
 
 fn remote_gate() -> Result<RemoteGateToken, String> {
-    gate_token::check(
-        remote_enabled_now(),
-        yi_agent_flags::registry::REMOTE_SSH_FLAG,
-        yi_agent_flags::build_kind(),
-    )
+    gate_token::acquire()
 }
 
 /// 开始连一台远端服务器。启动后由监督循环维持（断线自动重连、退避到 60s）。
@@ -1279,7 +1294,8 @@ fn remote_reports_version(server: &RemoteServer, version: &str) -> bool {
 ///
 /// **刻意不过闸**：这是收尾动作。开关刚被关掉时前端可能正在收尾，此时再要求
 /// 「开关开着才能断开」会让远端进程留在那里没有入口可以杀——`kill_remote_slots`
-/// 同理。`every_remote_command_is_gated_or_is_cleanup` 把这条例外钉在测试里。
+/// 同理。这些收尾命令的签名都不接收 `RemoteGateToken`，所以「关着也可调用」由类型
+/// 系统结构性保证。
 #[tauri::command]
 pub fn remote_disconnect(app: AppHandle, server_id: String) -> Result<(), String> {
     let key = ProfileKey::Remote(server_id);
@@ -1450,7 +1466,8 @@ fn remove_remote(_gate: RemoteGateToken, app: AppHandle, server_id: String) -> R
 /// 信任一台主机：`ssh-keyscan` 取指纹并追加 `~/.ssh/known_hosts`。
 ///
 /// **必须先过闸**：这是会往用户 `known_hosts` 写内容的动作，开关关着时不该
-/// 可达。静态审计 `every_remote_command_is_gated_or_is_cleanup` 也钉着这一点。
+/// 可达。`trust_host` 的签名要求 `RemoteGateToken`，而令牌只有 `remote_gate()`
+/// 能铸造，所以漏闸是编译错误。
 #[tauri::command]
 pub async fn remote_trust_host(host: String, port: Option<u16>) -> Result<String, String> {
     let gate = remote_gate()?;
@@ -1662,7 +1679,9 @@ mod tests {
         scheme: String,
         #[serde(rename = "localSlot")]
         local_slot: String,
-        kinds: Vec<String>,
+        // 反序列化成 `EventKind`：既校验 JSON 的 `kinds` 与枚举的 serde 线名一致
+        // （`#[serde(rename_all = "snake_case")]`），又复用 `EventKind` 的 derive。
+        kinds: Vec<EventKind>,
     }
 
     #[test]
@@ -1684,12 +1703,11 @@ mod tests {
             LOCAL_SLOT,
             "ProfileKey::Local must equal the shared localSlot"
         );
-
-        let kinds: Vec<&str> = [EventKind::Message, EventKind::Request, EventKind::Status]
-            .iter()
-            .map(|kind| kind.as_str())
-            .collect();
-        assert_eq!(contract.kinds, kinds, "kinds drifted from the JSON");
+        assert_eq!(
+            contract.kinds,
+            vec![EventKind::Message, EventKind::Request, EventKind::Status],
+            "kinds (and their order) drifted from the JSON"
+        );
 
         // 事件名本身也必须由契约常量拼出来。
         assert_eq!(
@@ -1713,16 +1731,6 @@ mod tests {
                 "error must name the flag, got: {error}"
             ),
         }
-    }
-
-    /// 令牌的真实值表：`check(false, ..)` 永远给不出令牌，`check(true, ..)` 才能。
-    ///
-    /// 这是 `remote_gate()` 行为的内核；直接测 `gate_token::check` 能同时覆盖
-    /// 「关时拒绝」与「开时放行」两个分支，且不需要 dev 构建。
-    #[test]
-    fn gate_token_is_only_minted_when_enabled() {
-        assert!(gate_token::check(false, "flag", "release").is_err());
-        assert!(gate_token::check(true, "flag", "dev").is_ok());
     }
 
     /// 受闸门的命令在闸门关着时必须立刻报错，且**不碰任何真实副作用**。
