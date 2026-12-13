@@ -96,12 +96,13 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 
 | 动词 | 作用 | 何时用 |
 |---|---|---|
-| `yi-agent kanban add <spec> <plan>` | 投递一张正式排队卡 | 两份文件已存在 |
+| `yi-agent kanban add <spec> <plan> [--depends-on <id>]...` | 投递一张正式排队卡 | 两份文件已存在 |
 | `yi-agent kanban add-prequeued <title>` | 投递一张预排队卡 | 需求定了、文件没写 |
-| `yi-agent kanban promote <id> <spec> <plan> [--title <t>]` | 预排队卡提升为正式排队 | 文件补齐后 |
+| `yi-agent kanban promote <id> <spec> <plan> [--title <t>] [--depends-on <id>]...` | 预排队卡提升为正式排队 | 文件补齐后 |
 | `yi-agent kanban add-merge <source> [--base <ref>]` | 为**没有实现卡**的分支投一张合并卡 | 手工建的分支要合 |
 | `yi-agent kanban state <id> <state> [--detail <t>]` | **声明卡片状态**（见 §4） | 结束回合 / 等人决策 / 完成时 |
 | `yi-agent kanban state --self <state> [--detail <t>]` | 同上，卡号取环境变量 | 卡片会话里最常用 |
+| `yi-agent kanban deps <id> [--add <dep-id>...｜--remove <dep-id>...｜--set <dep-id>...｜--clear]` | 查看/改写前置依赖（见 §2e） | 卡要等另一张卡先合入 |
 | `yi-agent kanban merge-request <id>` | 把 `awaiting_merge` 的卡**排进**合并队列 | 用户确认要合并时 |
 | `yi-agent kanban merge-finish <id>` | 释放合并名额（不判成败） | 会话外手工合并收尾；队列推进的回合由 daemon 自己回收 |
 | `yi-agent kanban merge-cancel <id>` | 退出合并队列（仅在 `merge_queued`） | 用户反悔不想合了 |
@@ -333,6 +334,38 @@ yi-agent kanban state --self <state> [--detail "<原因>"]
   `request_id` 查一次结果（`board/operation`），拿到 `committed` 就是已经落盘了。
   插件不替你承诺任意外部 `git` 操作的 exactly-once——合并、push 这类动作失败后要
   自己看清仓库现状再决定，别假设"没写进去"。
+
+### 2e. 前置依赖：卡要等另一张卡
+
+一张卡可以声明「必须等这些卡 `done` 之后才能开跑」。阻塞状态**不落盘**，由前置卡的
+当前状态实时推导：前置全 `done` → 就绪；前置还在排队/执行/待合并 → 等待；前置
+`failed`/`cancelled`/被清掉 → **异常阻塞**，不会自己好，必须有人处理。
+
+```bash
+# 入队时声明（可重复传）
+yi-agent kanban add <spec> <plan> --depends-on <card-id>
+yi-agent kanban promote <id> <spec> <plan> --depends-on <card-id>
+
+# 查看：每个前置的当前状态与是否满足，以及谁在等本卡
+yi-agent kanban deps <id>
+
+# 事后改写（仅限仍处于 queued 的实现卡；一旦开跑就只读）
+yi-agent kanban deps <id> --add <dep-id>
+yi-agent kanban deps <id> --remove <dep-id>
+yi-agent kanban deps <id> --set <dep-id> <dep-id>
+yi-agent kanban deps <id> --clear
+```
+
+- **前置必须是同一块看板上真实存在的卡**，且不能是 `pre_queued`（还没到能排期的
+  名分）。已归档的 `done` 卡可以当前置——它已经合入了。
+- **不会成环**：加一条会造成环的依赖会被拒绝并打印整条环路径。
+- **同 tick 也能引用**：先投递 A 再投递依赖 A 的 B 是合法的，不必等 A 出现在
+  `list` 里。
+- `add-prequeued` 与 `add-merge` **不接受** `--depends-on`。
+- `list` 会在被挡住的队列卡后面加摘要：`[waiting: <id> (<state>)]` 是正常等待，
+  会自己好；`[blocked: <id> (<reason>)]` 是异常，**需要用户决定**（改依赖或处理
+  前置），不要重试也不会自己好。
+- 前置异常时下游卡会停在队列里并被高亮，**不会**自动失败、也不会被静默跳过。
 
 ### 3. 确认状态
 

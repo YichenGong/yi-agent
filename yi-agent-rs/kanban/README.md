@@ -82,7 +82,7 @@ yi-agent kanban add-merge kanban/2026-10-03-a-feature --base develop
 ```
 
 ## 命令行
-`yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest>`——`run` 是 daemon 守护的推进循环，
+`yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|deps|archive|purge|list|on|off|workdir|manifest>`——`run` 是 daemon 守护的推进循环，
 其余是一次性查询/写入。`workdir` 报告状态目录对应的项目根；`manifest` 把监督清单打到
 stdout（供人工核对与手工安装，不写盘——宿主 `plugin/install` **不**读它，
 而是按同一份定义在进程内组装，见上面「安装」）。
