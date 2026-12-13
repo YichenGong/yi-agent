@@ -35,7 +35,7 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   // —— Kanban: card dependencies (list summary / downstream badge) ——
   "kanban.deps.waitingOne": "Waiting for \u201c{title}\u201d to merge",
   "kanban.deps.waitingMany":
-    "Waiting on {count} dependencies (first: \u201c{title}\u201d)",
+    "Waiting on {count} dependencies to merge (first: \u201c{title}\u201d)",
   "kanban.deps.abnormalOne": "Dependency \u201c{title}\u201d {reason}",
   "kanban.deps.abnormalMany": "Dependency \u201c{title}\u201d {reason}, plus {count} more",
   "kanban.deps.reasonFailed": "failed",
