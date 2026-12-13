@@ -8659,7 +8659,7 @@ fn delivered_messages_are_not_re_held_until_turn_end() {
         catalog_for_tests(),
     );
 
-    // First submit: idle -> sent. Second: app.loop_bk.queued.
+    // First submit: idle -> sent. Second: queued.
     for text in ["first", "second"] {
         app.main_input.buffer = text.to_string();
         app.main_input.cursor = app.main_input.buffer.len();
@@ -10964,6 +10964,10 @@ fn press_key(
         crate::tui::notify::Condition::Unfocused,
         &crate::tui::notify::TerminalEnv::from_process(),
     );
+    // The app env gets its own ProcessManager: `handle_key_intercepts` only
+    // reads `self.env.process_manager` on Ctrl+P and the runtime-popup kill
+    // branch, and no caller here exercises those; `manager` only seeds
+    // LoopBookkeeping below.
     let mut app = test_app(
         TuiChannels::from_senders(
             &channels.input,

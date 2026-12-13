@@ -130,16 +130,6 @@ impl StatusBarState {
     pub fn spinner_hue(&self) -> u32 {
         self.spinner_phase
     }
-    /// Breathing dot for the default (dark) theme.
-    ///
-    /// Kept for callers that predate theming; new call sites should pass the
-    /// active theme to [`StatusBarState::spinner_color_for`]. `render_statusbar_with`
-    /// uses the theme-aware form, so this only has test callers today.
-    #[allow(dead_code)]
-    pub fn spinner_color(&self) -> Color {
-        self.spinner_color_for(TuiTheme::DARK)
-    }
-
     /// Breathing dot between the theme's faint and body foreground.
     ///
     /// The old gray↔white ramp peaked at `Rgb(255,255,255)`, which is 1.00:1 on
@@ -252,32 +242,10 @@ impl SideStatusLabel {
 ///   `prefill <n>  decode <m>`
 ///   `<model>`
 ///
-/// Dark-theme forwarder. The TUI draws with [`render_statusbar_with`] so it can
-/// pass the detected theme; this keeps the pre-theming signature available
-/// (tests call it) and only has test callers today.
-#[allow(dead_code)]
-pub fn render_statusbar<'a>(
-    state: &'a StatusBarState,
-    tasks: &'a RunningTaskRegistry,
-    active_process_count: usize,
-    trimmed_history: usize,
-    model: &'a str,
-    width: u16,
-) -> Line<'a> {
-    render_statusbar_with(
-        state,
-        tasks,
-        active_process_count,
-        trimmed_history,
-        model,
-        width,
-        TuiTheme::DARK,
-    )
-}
-
-/// Theme-aware [`render_statusbar`]. Every color comes from a semantic slot so
+/// Theme-aware status-bar renderer. Every color comes from a semantic slot so
 /// the row stays readable on a light terminal instead of relying on ANSI slots
 /// (`Gray`/`DarkGray`) whose contrast depends on the user's palette.
+#[cfg(test)]
 pub fn render_statusbar_with<'a>(
     state: &'a StatusBarState,
     tasks: &'a RunningTaskRegistry,
@@ -304,6 +272,7 @@ pub fn render_statusbar_with<'a>(
 /// 旁支段放在费用段**之前**：旁支身份与返回命令是「我在哪、怎么走」，
 /// 比 token 计数更要紧；窄屏预算不够时先丢的是后者（费用/模型本来就会被
 /// 逐段让位）。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_statusbar_with_side<'a>(
     state: &'a StatusBarState,
@@ -700,13 +669,14 @@ mod tests {
         state.set_token_target(123_456, 7_890);
         let tasks = RunningTaskRegistry::new();
         for width in [20u16, 40, 80] {
-            let line = render_statusbar(
+            let line = render_statusbar_with(
                 &state,
                 &tasks,
                 0,
                 0,
                 "claude-opus-4-with-a-long-name",
                 width,
+                TuiTheme::DARK,
             );
             let w: usize = line
                 .spans
@@ -727,7 +697,7 @@ mod tests {
         state.set_token_target(123_456, 7_890);
         let tasks = RunningTaskRegistry::new();
 
-        let line = render_statusbar(&state, &tasks, 0, 3, "claude-opus-4", 80);
+        let line = render_statusbar_with(&state, &tasks, 0, 3, "claude-opus-4", 80, TuiTheme::DARK);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("已略去"), "notice must be labelled: {text:?}");
         assert!(text.contains('3'), "dropped count must be shown: {text:?}");
@@ -737,7 +707,8 @@ mod tests {
         );
 
         // Nothing dropped yet → the segment must be entirely absent.
-        let clean = render_statusbar(&state, &tasks, 0, 0, "claude-opus-4", 80);
+        let clean =
+            render_statusbar_with(&state, &tasks, 0, 0, "claude-opus-4", 80, TuiTheme::DARK);
         let clean_text: String = clean.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(
             !clean_text.contains("历史"),
@@ -747,7 +718,8 @@ mod tests {
         // The one-line width invariant still holds, including when the notice
         // is the only segment that fits.
         for width in [20u16, 24, 40, 80] {
-            let line = render_statusbar(&state, &tasks, 0, 3, "claude-opus-4", width);
+            let line =
+                render_statusbar_with(&state, &tasks, 0, 3, "claude-opus-4", width, TuiTheme::DARK);
             let w: usize = line
                 .spans
                 .iter()
@@ -761,7 +733,7 @@ mod tests {
     fn statusbar_keeps_the_model_name_when_it_fits() {
         let state = StatusBarState::default();
         let tasks = RunningTaskRegistry::new();
-        let line = render_statusbar(&state, &tasks, 0, 0, "model", 80);
+        let line = render_statusbar_with(&state, &tasks, 0, 0, "model", 80, TuiTheme::DARK);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("model"), "model name was dropped: {text:?}");
     }
@@ -779,7 +751,7 @@ mod tests {
     fn test_render_statusbar_empty_state() {
         let state = StatusBarState::default();
         let tasks = RunningTaskRegistry::new();
-        let line = render_statusbar(&state, &tasks, 0, 0, "claude-opus-4", 80);
+        let line = render_statusbar_with(&state, &tasks, 0, 0, "claude-opus-4", 80, TuiTheme::DARK);
         let text: String = line
             .spans
             .iter()
@@ -797,7 +769,7 @@ mod tests {
         let mut tasks = RunningTaskRegistry::new();
         tasks.on_tool_call("t1", "bash", "ls", 120);
         let state = StatusBarState::default();
-        let line = render_statusbar(&state, &tasks, 0, 0, "model", 80);
+        let line = render_statusbar_with(&state, &tasks, 0, 0, "model", 80, TuiTheme::DARK);
         let text: String = line
             .spans
             .iter()
@@ -811,7 +783,7 @@ mod tests {
     fn test_render_statusbar_omits_inactive_managed_processes() {
         let state = StatusBarState::default();
         let tasks = RunningTaskRegistry::new();
-        let line = render_statusbar(&state, &tasks, 0, 0, "model", 80);
+        let line = render_statusbar_with(&state, &tasks, 0, 0, "model", 80, TuiTheme::DARK);
         let text: String = line
             .spans
             .iter()
@@ -827,7 +799,7 @@ mod tests {
     fn test_render_statusbar_shows_managed_process_count_without_duration() {
         let state = StatusBarState::default();
         let tasks = RunningTaskRegistry::new();
-        let line = render_statusbar(&state, &tasks, 2, 0, "model", 80);
+        let line = render_statusbar_with(&state, &tasks, 2, 0, "model", 80, TuiTheme::DARK);
         let text: String = line
             .spans
             .iter()
@@ -848,7 +820,7 @@ mod tests {
         let mut tasks = RunningTaskRegistry::new();
         tasks.on_tool_call("bash-1", "bash", "sleep 10", 120);
         let state = StatusBarState::default();
-        let line = render_statusbar(&state, &tasks, 1, 0, "model", 80);
+        let line = render_statusbar_with(&state, &tasks, 1, 0, "model", 80, TuiTheme::DARK);
         let text: String = line
             .spans
             .iter()
