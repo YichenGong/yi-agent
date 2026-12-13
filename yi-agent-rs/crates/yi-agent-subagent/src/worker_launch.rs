@@ -8,7 +8,7 @@
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use yi_agent_core::ProviderTurnGate;
 use yi_agent_core::live_settings::SharedSettingsSource;
@@ -52,6 +52,8 @@ pub(crate) struct WorkerLaunchPlan {
     pub(crate) root_session_id: yi_agent_core::subagent::task::RootSessionId,
     pub(crate) task_id: yi_agent_core::subagent::task::TaskId,
     pub(crate) message_capability: String,
+    /// How often a long in-flight tool call refreshes the watchdog clock.
+    pub(crate) tool_heartbeat_interval: Duration,
 }
 
 /// The pure preparation half of a worker launch.
@@ -186,6 +188,7 @@ pub(crate) fn resolve_worker_plan(
         root_session_id: request.root_session_id,
         task_id: request.task_id,
         message_capability: request.message_capability,
+        tool_heartbeat_interval: factory.tool_heartbeat_interval,
     })
 }
 
@@ -213,6 +216,7 @@ pub(crate) fn spawn_worker_thread(
         root_session_id,
         task_id,
         message_capability,
+        tool_heartbeat_interval,
     } = plan;
 
     if objective.trim().is_empty() {
@@ -343,6 +347,15 @@ pub(crate) fn spawn_worker_thread(
                 let mut message_prompt = None;
                 let mut assistant_report = String::new();
                 trace_tool_results.clear();
+                // Created per stream pass: `'run` restarts after a provider
+                // retry or a follow-up prompt, and each pass begins with no
+                // tool in flight.
+                let mut tool_heartbeat = tokio::time::interval(tool_heartbeat_interval);
+                tool_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // `interval` fires immediately on its first tick. Consume it so
+                // the first heartbeat lands one full interval after a tool
+                // actually starts.
+                tool_heartbeat.tick().await;
                 loop {
                     // A silent stretch must still release buffered
                     // text, so the window is checked every pass.
@@ -377,6 +390,12 @@ pub(crate) fn spawn_worker_thread(
                         _ = pause.requested(), if !pause_forwarded => {
                             agent_cancellation.cancel();
                             pause_forwarded = true;
+                        },
+                        // Armed only while a tool is outstanding: a long
+                        // healthy call must refresh the idle clock, but
+                        // generated text and streamed stdout alone never may.
+                        _ = tool_heartbeat.tick(), if !trace_tool_results.is_empty() => {
+                            reporter.report_meaningful_progress();
                         },
                         event = stream.next() => match event {
                             Some(AgentEvent::Usage { usage, .. }) => {
@@ -570,6 +589,12 @@ pub(crate) fn spawn_worker_thread(
                                 break 'run;
                             }
                             Some(AgentEvent::ToolCall { id, name, input }) => {
+                                // First tool of this pass: restart the
+                                // heartbeat clock so the first tick is a full
+                                // interval away.
+                                if trace_tool_results.is_empty() {
+                                    tool_heartbeat.reset();
+                                }
                                 trace_tool_results.insert(id, name.clone());
                                 let facts = aggregator.push_tool_call(
                                     &name,
@@ -579,6 +604,11 @@ pub(crate) fn spawn_worker_thread(
                                 for fact in facts {
                                     reporter.report_trace(fact);
                                 }
+                                // Starting a tool call is an external action,
+                                // not generated text: this also covers a
+                                // non-fatal tool error followed by a follow-up
+                                // call.
+                                reporter.report_meaningful_progress();
                             }
                             Some(_) => {}
                         }

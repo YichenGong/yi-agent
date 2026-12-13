@@ -539,6 +539,15 @@ impl RuntimeCoordinator {
                 .expect("resident lease release is idempotent");
         }
         lock_unpoisoned(&self.resident_tasks).remove(task);
+        // Every terminal path already funnels through here, so this is the one
+        // place that guarantees a dead task stops holding an `llm:*` slot.
+        // Without it, a subagent that is watchdog-killed / cancelled / cascaded
+        // while holding or awaiting a provider turn leaks that permit for the
+        // life of the daemon -- every later subagent in every session then
+        // waits on a permanently shrunken pool.
+        if let Some(admissions) = self.provider_turn_admissions.as_ref() {
+            admissions.cancel_task(task);
+        }
     }
 
     /// Persists every parent-terminal cascade victim in one repository
@@ -1911,6 +1920,44 @@ impl RuntimeCoordinator {
                 }
             })?;
         }
+        // Validate a parent-prepared workdir BEFORE anything is mutated.
+        //
+        // The parent prepares the directory (`git worktree add`) and hands over
+        // its path; the daemon only observes it. A bad path must fail the spawn
+        // rather than defer to worker start, so the parent learns immediately
+        // that its workdir was not usable -- and it must fail here, before the
+        // supervisor spawn and the row INSERT, because a `?` after either of
+        // those leaves an orphan: a supervisor entry nobody committed and a
+        // `queued` row no worker will ever start, which the watchdog later
+        // marks `stalled`. One bad path per spawn would otherwise litter a busy
+        // session with ghost tasks.
+        //
+        // Read-only children are exempt: `prepare_task_workspace` ignores a
+        // read-only task's `workdir` entirely and inherits the nearest
+        // ancestor's position, so validating a directory that will never be used
+        // only manufactures a failure unrelated to what the task does.
+        //
+        // `register_prepared` is deferred until after the writes commit, so the
+        // workspace is only recorded as prepared once the row that will use it
+        // exists. (Note `observe_workdir` itself may already cache the
+        // observation; that cache entry is never the thing a later failure
+        // depends on, and it is not an orphan task.)
+        let observed_workspace: Option<(Arc<dyn WorkerWorkspaceService>, WorkerWorkspace)> =
+            if workspace_mode == ChildWriteMode::Coding
+                && let Some(workdir) = workdir.as_deref()
+            {
+                let service = self.factory.default_workspace_service().ok_or_else(|| {
+                    RuntimeCoordinatorError::Supervisor(
+                        "coding child requires a prepared-workspace service".into(),
+                    )
+                })?;
+                let observed = service
+                    .observe_workdir(workdir)
+                    .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
+                Some((service, observed))
+            } else {
+                None
+            };
         // Resolve the marker before the child row is written so the inherited
         // value lands in the same INSERT as the row: there is no intermediate
         // state in which the task exists but its marker does not.
@@ -2046,26 +2093,13 @@ impl RuntimeCoordinator {
         if !child_extra.is_empty() {
             lock_unpoisoned(&self.repository).set_task_extra_roots(&child, &child_extra)?;
         }
-        // Auto-registration: the parent prepares the directory (`git worktree
-        // add`) and hands over its path; the daemon only records that position.
-        // A bad path fails the spawn rather than deferring to worker start, so
-        // the parent learns immediately that its workdir was not usable.
-        //
-        // Read-only children are exempt: `prepare_task_workspace` ignores a
-        // read-only task's `workdir` entirely and inherits the nearest
-        // ancestor's position, so validating a directory that will never be used
-        // only manufactures a failure unrelated to what the task does.
-        if workspace_mode == ChildWriteMode::Coding
-            && let Some(workdir) = workdir.as_deref()
-        {
-            let service = self.factory.default_workspace_service().ok_or_else(|| {
-                RuntimeCoordinatorError::Supervisor(
-                    "coding child requires a prepared-workspace service".into(),
-                )
-            })?;
-            let observed = service
-                .observe_workdir(workdir)
-                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
+        // Auto-registration, deferred until the row exists: the parent prepares
+        // the directory and hands over its path, and this records that position
+        // for worker start. Observation already happened at the top of the
+        // spawn, so a bad path never reaches here. Read-only children were
+        // exempt there and stay exempt: `prepare_task_workspace` ignores their
+        // `workdir` entirely.
+        if let Some((service, observed)) = observed_workspace {
             service.register_prepared(&observed);
         }
         if let Some(model) = model {
@@ -3021,6 +3055,17 @@ impl RuntimeCoordinator {
             }
             awaiting_stop
         };
+        // Tasks still awaiting stop confirmation do not reach
+        // `release_resident_lease` until `release_confirmed_stops` runs, which
+        // can be up to `STOP_CONFIRMATION_GRACE` later. Free their `llm:*`
+        // slots now: the cancellation is already a decision, and a worker that
+        // is on its way out must not keep blocking the pool it was queued on.
+        // The repository guard is provably dropped above.
+        if let Some(admissions) = self.provider_turn_admissions.as_ref() {
+            for task in &awaiting_stop {
+                admissions.cancel_task(task);
+            }
+        }
         if !awaiting_stop.is_empty() {
             self.await_confirmed_stops(&awaiting_stop, STOP_CONFIRMATION_GRACE)
                 .await;
@@ -4205,8 +4250,24 @@ struct ProviderTurnAdmissions {
     resources: Arc<Mutex<ResourceCoordinator>>,
     repository: Arc<Mutex<RuntimeRepository>>,
     queued: Mutex<HashMap<TaskId, QueuedProviderTurn>>,
+    /// Grants selected by `grant_next` whose durable row is not yet committed.
+    ///
+    /// The window exists because the repository write must happen without
+    /// holding `resources`/`queued` (see the lock-order note in `acquire_now`).
+    /// During it a grant is in neither `queued` nor `assigned`, so without this
+    /// map a concurrent cancellation cannot see it and the permit leaks.
+    in_flight: Mutex<HashMap<TaskId, InFlightGrant>>,
     assigned: Mutex<HashMap<TaskId, LeaseId>>,
     notify: Arc<Notify>,
+}
+
+/// One grant between selection and its durable commit.
+#[derive(Debug, Clone)]
+struct InFlightGrant {
+    lease_id: LeaseId,
+    /// Set by `cancel_task` when the task died mid-window. The owner of the
+    /// grant rolls it back once the write returns instead of publishing it.
+    cancelled: bool,
 }
 
 /// 解析一次 spawn 实际使用的关联根：显式值优先，否则继承父任务。
@@ -4408,6 +4469,7 @@ impl ProviderTurnAdmissions {
             resources,
             repository,
             queued: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             assigned: Mutex::new(HashMap::new()),
             notify: Arc::new(Notify::new()),
         }
@@ -4421,7 +4483,29 @@ impl ProviderTurnAdmissions {
         resource_key: &str,
         priority: AdmissionPriority,
     ) -> Result<Option<ProviderTurnLeaseHandle>, RepositoryError> {
-        if let Some(lease_id) = lock_unpoisoned(&self.assigned).remove(&task_id) {
+        self.acquire_now_inner(root_id, parent_id, task_id, resource_key, priority, |_| {})
+    }
+
+    /// `acquire_now` with a seam before the durable grant is written.
+    ///
+    /// The hook exists so a test can interleave a cancellation (or a competing
+    /// waiter) into the window where the in-memory permit is already granted but
+    /// its durable lease row is not yet committed — the exact window a real
+    /// multithreaded daemon races in. Production callers pass a no-op, which
+    /// monomorphizes away.
+    fn acquire_now_inner(
+        &self,
+        root_id: RootSessionId,
+        parent_id: TaskId,
+        task_id: TaskId,
+        resource_key: &str,
+        priority: AdmissionPriority,
+        before_persist: impl FnOnce(&TaskId),
+    ) -> Result<Option<ProviderTurnLeaseHandle>, RepositoryError> {
+        // Bound first so the `assigned` guard is gone before the branches below
+        // take `resources` or `repository`: `assigned` is always locked alone.
+        let assigned_lease = lock_unpoisoned(&self.assigned).remove(&task_id);
+        if let Some(lease_id) = assigned_lease {
             if priority == AdmissionPriority::Normal {
                 return Ok(Some(ProviderTurnLeaseHandle {
                     resources: Arc::clone(&self.resources),
@@ -4441,8 +4525,19 @@ impl ProviderTurnAdmissions {
         }
 
         let (grant, cursor) = {
+            // Lock order: `resources -> queued -> in_flight`. Never `repository`.
             let mut resources = lock_unpoisoned(&self.resources);
             let mut queued = lock_unpoisoned(&self.queued);
+            let mut in_flight = lock_unpoisoned(&self.in_flight);
+            if in_flight
+                .get(&task_id)
+                .is_some_and(|entry| !entry.cancelled)
+            {
+                // Another caller is already persisting this task's grant. A
+                // second request would enqueue a duplicate and let one task
+                // draw from the provider pool twice.
+                return Ok(None);
+            }
             let queued_request = QueuedProviderTurn {
                 resource_key: resource_key.into(),
                 priority,
@@ -4479,12 +4574,30 @@ impl ProviderTurnAdmissions {
             };
             let cursor = resources.admission_cursor(resource_key);
             queued.remove(&grant.task_id);
+            // Record the selection before the locks are released: from here
+            // until the durable row commits, `in_flight` is the only trace of
+            // this grant, and it is what lets `cancel_task` reach it.
+            in_flight.insert(
+                grant.task_id.clone(),
+                InFlightGrant {
+                    lease_id: grant.lease_id.clone(),
+                    cancelled: false,
+                },
+            );
             (grant, cursor)
         };
+        // A granted request is no longer in `self.queued` but is not yet in
+        // `self.assigned`; `self.in_flight` above is the only record of it
+        // during this window, which is what lets `cancel_task` see and cancel a
+        // grant whose persistence has not landed yet.
+        before_persist(&grant.task_id);
         // Persist after dropping `self.resources` and `self.queued` so this
         // never nests `resources -> repository` (which deadlocks against any
         // path that holds `repository` while touching `resource_coordinator`).
-        if let Err(error) = lock_unpoisoned(&self.repository).save_provider_turn_grant(
+        // The result is bound first so the `repository` guard is released at the
+        // semicolon: the rollback below takes `in_flight` and `resources`, and
+        // `repository` must not still be held while it does.
+        let saved = lock_unpoisoned(&self.repository).save_provider_turn_grant(
             &grant.lease_id.to_string(),
             &grant.task_id,
             resource_key,
@@ -4494,10 +4607,19 @@ impl ProviderTurnAdmissions {
                 .as_ref()
                 .expect("granted lease has parent cursor"),
             cursor.sequence,
-        ) {
+        );
+        if let Err(error) = saved {
             // A selected request cannot run until its durable grant and
             // cursor commit. Undo the in-memory selection on write failure so
             // it never leaks capacity until the daemon restarts.
+            let mut in_flight = lock_unpoisoned(&self.in_flight);
+            if in_flight
+                .get(&grant.task_id)
+                .is_some_and(|entry| entry.lease_id == grant.lease_id)
+            {
+                in_flight.remove(&grant.task_id);
+            }
+            drop(in_flight);
             lock_unpoisoned(&self.resources)
                 .release(grant.lease_id.clone())
                 .expect("provider turn grant can be rolled back");
@@ -4506,6 +4628,33 @@ impl ProviderTurnAdmissions {
         }
         let granted_task = grant.task_id.clone();
         let lease_id = grant.lease_id;
+        // Close the window: take the entry out and learn whether the task was
+        // cancelled while the write was in flight.
+        let was_cancelled = {
+            let mut in_flight = lock_unpoisoned(&self.in_flight);
+            match in_flight.get(&granted_task) {
+                Some(entry) if entry.lease_id == lease_id => {
+                    let cancelled = entry.cancelled;
+                    in_flight.remove(&granted_task);
+                    cancelled
+                }
+                // Replaced or already reclaimed by another path: treat the
+                // grant as abandoned rather than publishing it.
+                _ => true,
+            }
+        };
+        if was_cancelled {
+            // The task died during the write. Its lease exists durably now, so
+            // roll back both halves and never hand it out: a cancelled task
+            // must not consume provider capacity.
+            lock_unpoisoned(&self.resources)
+                .release(lease_id.clone())
+                .expect("provider turn lease release is idempotent");
+            let _ = lock_unpoisoned(&self.repository)
+                .release_provider_turn_lease(&lease_id.to_string());
+            self.notify.notify_waiters();
+            return Ok(None);
+        }
         if granted_task == task_id {
             return Ok(Some(ProviderTurnLeaseHandle {
                 resources: Arc::clone(&self.resources),
@@ -4515,13 +4664,27 @@ impl ProviderTurnAdmissions {
             }));
         }
         lock_unpoisoned(&self.assigned).insert(granted_task, lease_id);
+        // Another task's lease was selected on this caller's behalf. The task
+        // that asked for it is asleep on `notified`; without this broadcast it
+        // would keep sleeping while holding the permit (lost wakeup).
+        self.notify.notify_waiters();
         Ok(None)
     }
 
     fn cancel_task(&self, task_id: &TaskId) {
         lock_unpoisoned(&self.resources).cancel_task_requests(task_id);
         lock_unpoisoned(&self.queued).remove(task_id);
-        if let Some(lease_id) = lock_unpoisoned(&self.assigned).remove(task_id) {
+        // A grant that is still being persisted has no `assigned` entry yet, so
+        // marking it here is the only way its owner learns to roll it back. The
+        // guard is dropped at the closing `}`, which is safe because no other
+        // lock is taken inside the block.
+        if let Some(entry) = lock_unpoisoned(&self.in_flight).get_mut(task_id) {
+            entry.cancelled = true;
+        }
+        // Bound first so the `assigned` guard is gone before `resources` and
+        // `repository` are locked: `assigned` is always locked alone.
+        let assigned_lease = lock_unpoisoned(&self.assigned).remove(task_id);
+        if let Some(lease_id) = assigned_lease {
             lock_unpoisoned(&self.resources)
                 .release(lease_id.clone())
                 .expect("provider turn lease release is idempotent");
@@ -4641,6 +4804,139 @@ mod provider_turn_admission_tests {
             repository.create_task(task, root, "running").unwrap();
         }
         Arc::new(Mutex::new(repository))
+    }
+
+    /// A worker that is watchdog-killed while holding (or parked on) a
+    /// provider-turn slot must not keep that slot.
+    ///
+    /// The production failure this pins: a subagent dies as `stalled`, its
+    /// `llm:<profile>` permit is never released, and every later subagent in
+    /// every session blocks on a pool that is permanently short one permit
+    /// until the daemon restarts. The leak is purely in-process: the watchdog
+    /// transaction already releases the durable `resource_leases` row, so
+    /// asserting on the database would pass even while the daemon is wedged.
+    ///
+    /// The slot is leaked in its `assigned` shape, which is the one a queued
+    /// request turns into the moment *another* task's admission draws the
+    /// permit on its behalf. `release_resident_lease` already cleared queued
+    /// requests, so the queued shape is not enough to observe the bug; the
+    /// parked grant is.
+    #[tokio::test]
+    async fn watchdog_terminal_releases_provider_turn_admission() {
+        struct ProfileFactory;
+
+        impl AgentWorkerFactory for ProfileFactory {
+            fn provider_profile_id(&self) -> Option<String> {
+                Some("test".into())
+            }
+
+            fn start(
+                &self,
+                request: WorkerStart,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<WorkerHandle, yi_agent_core::subagent::worker::WorkerError>,
+            > {
+                Box::pin(async move { Ok(WorkerHandle::new(request.cancellation)) })
+            }
+        }
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(&database, Arc::new(ProfileFactory)).unwrap();
+        // One provider permit, and no coordination pool to borrow from: a
+        // saturated regular pool must stay saturated instead of silently
+        // drawing the reserved coordination slot.
+        {
+            let mut resources = lock_unpoisoned(&coordinator.resource_coordinator);
+            resources.set_capacity("llm:test", 0);
+            resources.set_capacity("llm-coordination:test", 0);
+        }
+
+        let session = coordinator.create_session().unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+        let child_a = coordinator.spawn_child(&session, &root).await.unwrap();
+        let child_b = coordinator.spawn_child(&session, &root).await.unwrap();
+        let admissions = coordinator
+            .provider_turn_admissions
+            .as_ref()
+            .expect("a provider profile installs turn admissions");
+
+        // `child_a` asks first against an exhausted pool and is parked.
+        assert!(
+            admissions
+                .acquire_now(
+                    session.clone(),
+                    root.clone(),
+                    child_a.clone(),
+                    "llm:test",
+                    AdmissionPriority::Normal,
+                )
+                .unwrap()
+                .is_none(),
+            "the first request must be parked while the pool is empty"
+        );
+        lock_unpoisoned(&coordinator.resource_coordinator).set_capacity("llm:test", 1);
+        // `child_b`'s admission draws the permit on `child_a`'s behalf, parking
+        // it in `assigned` with nothing in the caller's hands to drop. A running
+        // turn holds a `ProviderTurnLease` instead (whose `Drop` releases the
+        // slot), so this parked grant is precisely the shape that leaks: it is
+        // durable only until a waiter wakes to claim it.
+        assert!(
+            admissions
+                .acquire_now(
+                    session.clone(),
+                    root.clone(),
+                    child_b.clone(),
+                    "llm:test",
+                    AdmissionPriority::Normal,
+                )
+                .unwrap()
+                .is_none(),
+            "the permit must be parked for the older waiter, not handed to this caller"
+        );
+        assert!(
+            admissions.assigned.lock().unwrap().contains_key(&child_a),
+            "child_a must hold the parked permit before the watchdog runs"
+        );
+
+        // The watchdog settles `child_a` as `stalled` -- a terminal path that
+        // funnels through `release_resident_lease`.
+        let evidence = WatchdogEvidence {
+            last_meaningful_event_id: None,
+            last_meaningful_at: DateTime::parse_from_rfc3339("2026-08-09T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            elapsed_secs: 601,
+            current_wait: None,
+        };
+        assert!(
+            coordinator
+                .record_watchdog_terminal(&session, &child_a, WatchdogTerminal::Stalled, evidence,)
+                .await
+                .unwrap(),
+            "the watchdog verdict must settle the task"
+        );
+
+        assert!(
+            !admissions.assigned.lock().unwrap().contains_key(&child_a),
+            "a stalled task must not keep a parked provider turn grant"
+        );
+        let lease = admissions
+            .acquire_now(
+                session.clone(),
+                root.clone(),
+                child_b.clone(),
+                "llm:test",
+                AdmissionPriority::Normal,
+            )
+            .unwrap();
+        assert!(
+            lease.is_some(),
+            "a stalled task must not keep its provider turn slot: the surviving \
+             task has to be able to take the permit"
+        );
+        drop(lease);
     }
 
     #[test]
@@ -4796,6 +5092,202 @@ mod provider_turn_admission_tests {
             .unwrap()
             .unwrap();
         drop(lease);
+    }
+
+    /// A parked waiter must be woken when `grant_next` selects it on behalf of
+    /// *another* task.
+    ///
+    /// In production this is a race between two waiters woken by one release:
+    /// whichever of them runs its `acquire_now` pass first gets the permit by
+    /// fairness for the *older* one, parks it in `assigned`, and returns
+    /// `Ok(None)`. If that pass never broadcasts, the selected waiter stays
+    /// asleep holding the `llm:` permit — the slot is consumed for the whole
+    /// idle window and the watchdog kills a healthy worker as `stalled`.
+    ///
+    /// The test forces that ordering instead of racing for it: capacity is
+    /// opened out of band so exactly one `acquire_now` pass runs while the
+    /// waiter sleeps, which reaches the same `granted_task != task_id` branch.
+    /// The waiter's `notified` future is created before its pass, so a
+    /// broadcast at any point after that is observed.
+    #[tokio::test]
+    async fn cross_task_assignment_wakes_the_selected_waiter() {
+        let mut resources = ResourceCoordinator::new();
+        resources.set_capacity("llm:test", 1);
+        let root = RootSessionId::new();
+        let holder_task = TaskId::new();
+        let waiter_task = TaskId::new();
+        let other_task = TaskId::new();
+        let repository = test_repository(
+            &root,
+            &[holder_task.clone(), waiter_task.clone(), other_task.clone()],
+        );
+        let admissions = Arc::new(ProviderTurnAdmissions::new(
+            Arc::new(Mutex::new(resources)),
+            Arc::clone(&repository),
+        ));
+
+        // The holder keeps the only permit; the waiter therefore parks.
+        let holder = admissions
+            .acquire_now(
+                root.clone(),
+                holder_task.clone(),
+                holder_task.clone(),
+                "llm:test",
+                AdmissionPriority::Normal,
+            )
+            .unwrap()
+            .expect("the sole permit is free");
+
+        let waiting = Arc::clone(&admissions);
+        let waited_root = root.clone();
+        let waited_parent = waiter_task.clone();
+        let (parked_sender, parked) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let mut parked_sender = Some(parked_sender);
+            loop {
+                let notified = waiting.notify.notified();
+                if let Some(lease) = waiting
+                    .acquire_now(
+                        waited_root.clone(),
+                        waited_parent.clone(),
+                        waited_parent.clone(),
+                        "llm:test",
+                        AdmissionPriority::Normal,
+                    )
+                    .unwrap()
+                {
+                    return lease;
+                }
+                if let Some(sender) = parked_sender.take() {
+                    sender.send(()).expect("the test still waits");
+                }
+                notified.await;
+            }
+        });
+        parked.await.expect("the waiter parks once it is queued");
+
+        // Capacity grows without an admissions release. No broadcast can reach
+        // the parked waiter from this path.
+        admissions
+            .resources
+            .lock()
+            .unwrap()
+            .set_capacity("llm:test", 2);
+
+        // `other_task` runs `grant_next`, which fairness assigns to the older
+        // queued waiter. It must wake that waiter as part of doing so.
+        let granted_other = admissions
+            .acquire_now(
+                root.clone(),
+                other_task.clone(),
+                other_task.clone(),
+                "llm:test",
+                AdmissionPriority::Normal,
+            )
+            .unwrap();
+        assert!(
+            granted_other.is_none(),
+            "fairness must hand the permit to the older waiter, not the caller"
+        );
+
+        let lease = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the selected waiter must be woken, not left holding the permit asleep")
+            .expect("the waiting task must not panic");
+        drop(lease);
+        drop(holder);
+    }
+
+    /// Cancelling a task in the window between `grant_next` and the durable
+    /// grant write must roll that grant back instead of leaking it.
+    ///
+    /// In that window the request has already left `queued` and has not yet
+    /// reached `assigned`, so a plain `cancel_task` finds nothing to release.
+    /// Pre-fix, `acquire_now` then committed the dead task's lease into
+    /// `assigned`, permanently consuming one `llm:` permit and leaving an
+    /// active `resource_leases` row behind.
+    #[tokio::test]
+    async fn cancelling_an_in_flight_grant_rolls_back_permit_and_db_lease() {
+        let mut resources = ResourceCoordinator::new();
+        resources.set_capacity("llm:test", 1);
+        let root = RootSessionId::new();
+        let cancelled_task = TaskId::new();
+        let next_task = TaskId::new();
+        let repository = test_repository(&root, &[cancelled_task.clone(), next_task.clone()]);
+        let admissions =
+            ProviderTurnAdmissions::new(Arc::new(Mutex::new(resources)), Arc::clone(&repository));
+
+        let hook_admissions = &admissions;
+        let hook_task = cancelled_task.clone();
+        let outcome = admissions.acquire_now_inner(
+            root.clone(),
+            cancelled_task.clone(),
+            cancelled_task.clone(),
+            "llm:test",
+            AdmissionPriority::Normal,
+            move |granted| {
+                assert_eq!(
+                    granted, &hook_task,
+                    "the hook must observe the in-flight grant for this task"
+                );
+                // The task is cancelled while its grant is only in memory.
+                hook_admissions.cancel_task(granted);
+            },
+        );
+
+        assert!(
+            outcome.unwrap().is_none(),
+            "a cancelled task must never be handed its in-flight lease"
+        );
+        assert!(
+            !repository
+                .lock()
+                .unwrap()
+                .has_active_lease_prefix(&cancelled_task, "llm:")
+                .unwrap(),
+            "the cancelled grant must not survive as an active durable lease"
+        );
+        assert!(
+            !admissions
+                .assigned
+                .lock()
+                .unwrap()
+                .contains_key(&cancelled_task),
+            "the cancelled grant must not be parked in `assigned`"
+        );
+        assert!(
+            !admissions
+                .in_flight
+                .lock()
+                .unwrap()
+                .contains_key(&cancelled_task),
+            "the in-flight entry must be cleared once it is rolled back"
+        );
+        assert_eq!(
+            admissions.resources.lock().unwrap().queued_request_count(),
+            0,
+            "no stale request may stay queued after the rollback"
+        );
+
+        let next = admissions
+            .acquire_now(
+                root.clone(),
+                next_task.clone(),
+                next_task.clone(),
+                "llm:test",
+                AdmissionPriority::Normal,
+            )
+            .unwrap();
+        let next = next.expect("the rolled-back permit must be immediately reusable");
+        drop(next);
+        assert!(
+            !repository
+                .lock()
+                .unwrap()
+                .has_active_lease_prefix(&next_task, "llm:")
+                .unwrap(),
+            "dropping the replacement lease must release its durable row"
+        );
     }
 
     #[test]
