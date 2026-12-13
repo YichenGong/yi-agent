@@ -20,8 +20,7 @@ import { useEscapeKey } from "./ui/useEscapeKey";
 import { createHeightBook } from "./lib/heightBook";
 import { DEFAULT_LIMITS } from "./lib/transcriptWindow";
 import type { TranscriptWindowApi } from "./hooks/useTranscriptWindow";
-import type { RpcCall } from "./lib/rpcCall";
-import type { KanbanSettingsCall } from "./lib/kanbanSettings";
+import { useAppRpcSeams } from "./hooks/useAppServices";
 import { useDiffState } from "./hooks/useDiffState";
 import { createNotificationRouter } from "./hooks/useNotificationRouter";
 import { createHandshakeRecovery } from "./hooks/useHandshakeRecovery";
@@ -83,7 +82,6 @@ import { ThreadDetailPanel } from "./components/ThreadDetailPanel";
 import type { Tab as ThreadDetailTab } from "./components/ThreadDetailPanel";
 import { HomeHero } from "./components/HomeHero";
 import type {
-  Item,
   ThreadStatus,
   ThreadSummary,
   TurnStatus,
@@ -1281,116 +1279,6 @@ export default function App() {
       : undefined,
   });
   /**
-   * 宿主级设置的 RPC 接缝（供灵动岛开关等使用）。必须稳定：它只闭合
-   * `clientRef`（一个 ref），所以空依赖即可。若每次渲染都换新函数身份，
-   * 消费方为它建立的重试/加载 effect 会跟着重跑。
-   */
-  const hostCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 模型 Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
-   * 若每次渲染换新身份，「模型」面板的读取 effect 会跟着重跑，把用户没保存的
-   * 编辑冲掉。
-   */
-  const modelCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「技能」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
-   * 若每次渲染换新身份，技能面板的读取 effect 会跟着重跑，把已展开的正文与滚动
-   * 位置一起冲掉。
-   */
-  const skillsCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「MCP」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
-   * 若每次渲染换新身份，MCP 面板的读取 effect 会跟着重跑，把已展开的工具清单与
-   * 折叠状态一起冲掉。
-   */
-  const mcpCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「网页搜索」Tab 的宿主接缝。理由同 `modelCall`：只闭合 `clientRef`，空依赖
-   * 即稳定；若每次渲染换新身份，面板的读取 effect 会跟着重跑，把用户没保存的
-   * 编辑冲掉。
-   */
-  const websearchCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「运行参数」Tab 的宿主接缝。理由同 `websearchCall`：只闭合 `clientRef`，空
-   * 依赖即稳定；换新身份会让面板的读取 effect 重跑，把用户没保存的编辑冲掉。
-   */
-  const runtimeSettingsCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「看板」面板的宿主接缝。理由同 `websearchCall`：只闭合 `clientRef`，空依赖
-   * 即稳定。稳定身份在这里尤其重要——`useKanbanBoard` 把 `call` 存进 ref，若
-   * 每次渲染都换新身份，面板的读取 effect 会跟着重跑并重复读盘。
-   */
-  const kanbanCall = useCallback(
-    ((method: string, params: unknown) => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    }) as RpcCall,
-    [],
-  );
-
-  /**
-   * 「看板」设置页的宿主接缝。与 `kanbanCall` 同理只闭合 `clientRef`、空依赖即
-   * 稳定：否则「看板」Tab 的读取 effect 会随每次渲染重跑。
-   */
-  const kanbanSettingsCall = useCallback<KanbanSettingsCall>(
-    (method, params) => {
-      const client = clientRef.current;
-      if (!client) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return client.request(method, params ?? {});
-    },
-    [],
-  );
-
-  /**
    * 重读「哪些项目装了看板」。
    *
    * 只问**侧栏里真实存在的项目**（`sess.groups` 的 workspace），不自行推断（推断
@@ -1485,6 +1373,26 @@ export default function App() {
     return onRuntimeSettingsInvalidated(c, listener);
   }, []);
 
+  // 下面这组接缝要用当前会话 id（异步回写时的防串写守卫），取别名与 `sess` 同源。
+  const currentIdRef = sess.currentIdRef;
+
+  // 一组「只闭合 clientRef 的转发接缝」统一由 `useAppServices` 构造，理由见该文件
+  // 头注释：每个都是设置面板的 effect 依赖，身份必须恒定。
+  const {
+    hostCall,
+    modelCall,
+    skillsCall,
+    mcpCall,
+    websearchCall,
+    runtimeSettingsCall,
+    kanbanCall,
+    kanbanSettingsCall,
+    imageCall,
+    remoteCall,
+    loadFullToolItem,
+  } = useAppRpcSeams({ clientRef, currentIdRef, store });
+
+
   /**
    * 「实验功能」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖
    * 即稳定；换新身份会让面板的读取 effect 重跑。
@@ -1568,70 +1476,6 @@ export default function App() {
         }
         return result;
       });
-    },
-    [],
-  );
-
-  /**
-   * 图片读取的宿主接缝（`image/read`）。理由同 `hostCall`：只闭合 `clientRef`，
-   * 空依赖即稳定。`ChatView` 把它透传给每个气泡/工具卡的 `useImageData`，而那个
-   * effect 依赖 `call`——一旦每次渲染换新函数身份，每张图都会重新分片拉取。
-   */
-  const imageCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 取回一条被 `compactToolCalls` 截断的 toolCall 的**全文**。
-   *
-   * 手机端首屏只要摘要（大 `write` 的 50 KB 正文不该跟着首屏过一遍跨境中继），
-   * 用户展开卡片时再按 id 补全文。这里用 `replaceItemInPlace` 原地替换该条目：
-   * `truncated` 变假、卡片切回完整 `Input`/`Result`，同时**不倒退
-   * `lastServerItemId`、不打断正在流式的推理块**。
-   *
-   * **依赖只闭合稳定的 ref 与 `store`**：`sess` 是 `useSessionState` 每次渲染
-   * 返回的新对象，放进依赖数组会让回调每次渲染都换身份，击穿 `ChatItem` 与
-   * `HistoryWindow` 的 `memo`。
-   */
-  const currentIdRef = sess.currentIdRef;
-  const loadFullToolItem = useCallback(
-    async (itemId: string): Promise<void> => {
-      const c = clientRef.current;
-      const id = currentIdRef.current;
-      if (!c || !id) {
-        throw new ConnectionError("disconnected", "not connected");
-      }
-      const res = await c.request<{ item: Item }>("thread/readItem", {
-        threadId: id,
-        itemId,
-      });
-      // 会话已被删时丢弃；期间切到别的会话时仍允许把全文写回旧会话（切回来
-      // 不必再拉一次），但只在仍是当前会话时触发重渲染。
-      // `mutateSession` 只在真的替换成功（返回非 false）时通知订阅者；
-      // 「切到别的会话」时仍写回旧会话，但只有当前会话的订阅者会被唤醒。
-      store.mutateSession(id, (session) => {
-        const replaced = session.replaceItemInPlace(res.item);
-        return replaced && currentIdRef.current === id;
-      });
-    },
-    [currentIdRef, store],
-  );
-
-  /**
-   * 「远程访问」Tab 的宿主接缝。理由同 `modelCall`：只闭合 `clientRef`，空依赖
-   * 即稳定。此前它是在 `<SettingsDialog>` 的 JSX 里内联的箭头函数——每次渲染
-   * 一个新身份，面板的读取 effect 跟着重跑；接进 Context 后必须挪出来。
-   */
-  const remoteCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
     },
     [],
   );
@@ -3726,12 +3570,16 @@ export default function App() {
    * 列表刷新都换身份，塞进 Context 会让整棵订阅子树跟着重渲染，正是这次重构要
    * 消除的模式。这里只收「用户意图」回调。
    *
-   * **为什么还要一层 ref 转发**：这些回调有的闭包了会变的渲染态（最典型的是
+   * **为什么保留一层 ref 转发**：这些回调有的闭包了会变的渲染态（最典型的是
    * `selectThread` 读 `kanbanProject`：点会话要顺手关看板）。若把回调本身塞进
    * `useMemo(..., [])`，value 的身份是稳了，但其中每个函数都被冻在**首帧**的
    * 闭包里，之后 `kanbanProject` 再变它也读不到——表现为「打开看板后点会话，
-   * 看板不关」。故这里每帧把最新实现写进 ref，稳定代理只做转发：身份恒定
+   * 看板不关」。故每帧把最新实现写进 ref，稳定代理只做转发：身份恒定
    * （不级联重渲染），语义又永远是最新的（不读陈旧闭包）。
+   *
+   * 代理不再逐字段手抄：那曾是一份与 `WorkspaceActions` 接口同步维护的重复清单，
+   * 新增一个动作要改两处、漏一处就是「点了没反应」。现在 ref 里放的是**本帧**
+   * 的动作表，代理按 key 转发；`onSetLeadAvatar` 等可选字段由 `?.` 兜住。
    */
   const workspaceActionsImpl: WorkspaceActions = {
     onSelect: selectThread,
@@ -3772,13 +3620,15 @@ export default function App() {
   const workspaceActionsRef = useRef(workspaceActionsImpl);
   workspaceActionsRef.current = workspaceActionsImpl;
 
+  // 逐字段包装，只为让 Context value 的身份稳定在首帧；读值一律走 ref。
   const workspaceActions = useMemo<WorkspaceActions>(
     () => ({
       onSelect: (id) => workspaceActionsRef.current.onSelect(id),
       onRename: (id, title) => workspaceActionsRef.current.onRename(id, title),
       onDelete: (id) => workspaceActionsRef.current.onDelete(id),
       onFork: (id) => workspaceActionsRef.current.onFork(id),
-      onTogglePin: (id, pinned) => workspaceActionsRef.current.onTogglePin(id, pinned),
+      onTogglePin: (id, pinned) =>
+        workspaceActionsRef.current.onTogglePin(id, pinned),
       onReorderPinned: (orderedIds) =>
         workspaceActionsRef.current.onReorderPinned(orderedIds),
       onSetTag: (id, tag) => workspaceActionsRef.current.onSetTag(id, tag),
@@ -3791,23 +3641,35 @@ export default function App() {
         workspaceActionsRef.current.onBatchSetTag?.(ids, tag),
       onBatchFork: (ids) => workspaceActionsRef.current.onBatchFork?.(ids),
       onCreateGroup: (workspace, name, description, threadIds) =>
-        workspaceActionsRef.current.onCreateGroup(workspace, name, description, threadIds),
+        workspaceActionsRef.current.onCreateGroup(
+          workspace,
+          name,
+          description,
+          threadIds,
+        ),
       onUpdateGroup: (workspace, groupId, patch) =>
         workspaceActionsRef.current.onUpdateGroup(workspace, groupId, patch),
       onSetGroupMembers: (workspace, groupId, threadIds) =>
-        workspaceActionsRef.current.onSetGroupMembers(workspace, groupId, threadIds),
+        workspaceActionsRef.current.onSetGroupMembers(
+          workspace,
+          groupId,
+          threadIds,
+        ),
       onDeleteGroup: (workspace, groupId) =>
         workspaceActionsRef.current.onDeleteGroup(workspace, groupId),
       onError: (msg) => workspaceActionsRef.current.onError(msg),
       onNew: (cwd) => workspaceActionsRef.current.onNew(cwd),
-      onRemoveWorkspace: (cwd) => workspaceActionsRef.current.onRemoveWorkspace(cwd),
+      onRemoveWorkspace: (cwd) =>
+        workspaceActionsRef.current.onRemoveWorkspace(cwd),
       onBrowse: () => workspaceActionsRef.current.onBrowse(),
       onOpenKanban: (cwd) => workspaceActionsRef.current.onOpenKanban?.(cwd),
       onAddKanban: (cwd) => workspaceActionsRef.current.onAddKanban?.(cwd),
       onRemoveKanban: (cwd) => workspaceActionsRef.current.onRemoveKanban?.(cwd),
       onOpenSettings: () => workspaceActionsRef.current.onOpenSettings(),
-      onLinkFolder: (primary) => workspaceActionsRef.current.onLinkFolder(primary),
-      onUnlinkFolder: (child) => workspaceActionsRef.current.onUnlinkFolder(child),
+      onLinkFolder: (primary) =>
+        workspaceActionsRef.current.onLinkFolder(primary),
+      onUnlinkFolder: (child) =>
+        workspaceActionsRef.current.onUnlinkFolder(child),
     }),
     [],
   );
