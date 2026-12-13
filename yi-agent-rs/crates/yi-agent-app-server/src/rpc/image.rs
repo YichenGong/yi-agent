@@ -14,10 +14,7 @@ use serde_json::json;
 
 use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
-use crate::server::{
-    IMAGE_READ_CHUNK_BYTES, IMAGE_READ_MAX_BYTES, err_response, image_media_type, ok_response,
-    thread_cwd, write_response,
-};
+use crate::server::{IMAGE_READ_CHUNK_BYTES, IMAGE_READ_MAX_BYTES, image_media_type, thread_cwd};
 
 /// 判定图片格式所需的头部字节数。
 ///
@@ -74,33 +71,24 @@ pub(crate) async fn handle(
         // 本 RPC 就成了任意文件读取原语。
         "image/read" => {
             let Some(thread_id) = req.params.get("threadId").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("threadId required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("threadId required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(rel) = req.params.get("path").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("path required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("path required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 该 thread 的 cwd:内存优先,其次按 store 定位;都落空即
             // 未知 thread。与既有路径限额同源。
             let Some(root) = thread_cwd(state.threads, state.workspaces, state.cfg, thread_id)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("unknown thread")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("unknown thread"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 限根:join 后 canonicalize,再要求结果落在 cwd 之内。
@@ -109,26 +97,20 @@ pub(crate) async fn handle(
             let canonical = match root.join(rel).canonicalize() {
                 Ok(p) => p,
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!("cannot read image: {e}")),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
             let root_canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
             if !canonical.starts_with(&root_canonical) {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("path escapes the workspace")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("path escapes the workspace"))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 先按**元数据**长度设闸:否则一个几 GB 的文件会先被整个读进
@@ -142,51 +124,39 @@ pub(crate) async fn handle(
                     // thread)挂住。故 `!is_file()` 直接拒绝,不再多发
                     // 一次 `metadata` 系统调用。
                     if !m.is_file() {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(id, RpcError::invalid_params("not a regular file")),
-                        )
-                        .await?;
+                        state
+                            .err(id, RpcError::invalid_params("not a regular file"))
+                            .await?;
                         return Ok(Flow::Continue);
                     }
                     m.len()
                 }
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!("cannot read image: {e}")),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
             if declared_len > IMAGE_READ_MAX_BYTES {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("image too large")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("image too large"))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 头部足够判格式(见 `IMAGE_HEADER_BYTES` 的说明),不必读全文。
             let header = match read_header(&canonical) {
                 Ok(h) => h,
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!("cannot read image: {e}")),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -194,12 +164,9 @@ pub(crate) async fn handle(
             let format = match image::guess_format(&header) {
                 Ok(f) => f,
                 Err(_) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params("not a supported image")),
-                    )
-                    .await?;
+                    state
+                        .err(id, RpcError::invalid_params("not a supported image"))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -228,25 +195,20 @@ pub(crate) async fn handle(
             let bytes = match read_range(&canonical, start, want) {
                 Ok(b) => b,
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!("cannot read image: {e}")),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
             let end = start + bytes.len() as u64;
             let next = if end < declared_len { Some(end) } else { None };
             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(
+            state
+                .ok(
                     id,
                     json!({
                         "data": data,
@@ -254,9 +216,8 @@ pub(crate) async fn handle(
                         "mediaType": image_media_type(format),
                         "size": declared_len,
                     }),
-                ),
-            )
-            .await?;
+                )
+                .await?;
         }
         // iOS 分片上传（设计 §3(3)）：begin / chunk / commit / abort。
         //
@@ -269,22 +230,16 @@ pub(crate) async fn handle(
         // 由记录带出再解析 cwd。
         "image/upload/begin" => {
             let Some(thread_id) = req.params.get("threadId").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("threadId required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("threadId required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(root) = thread_cwd(state.threads, state.workspaces, state.cfg, thread_id)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("unknown thread")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("unknown thread"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let name = req
@@ -293,67 +248,45 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .unwrap_or("image");
             let Some(size) = req.params.get("size").and_then(|v| v.as_u64()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("size required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("size required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 大小/条数上限都在 `begin` 里设闸：一个已认证客户端不能靠
             // 反复 begin 占满 inode/fd（见 `image_upload` 的常量注释）。
             match state.uploads.begin(&root, thread_id, name, size) {
                 Ok(upload_id) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(
+                    state
+                        .ok(
                             id,
                             json!({
                                 "uploadId": upload_id,
                                 "chunkSize": crate::image_upload::UPLOAD_CHUNK_BYTES,
                             }),
-                        ),
-                    )
-                    .await?
+                        )
+                        .await?
                 }
-                Err(message) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params(message)),
-                    )
-                    .await?
-                }
+                Err(message) => state.err(id, RpcError::invalid_params(message)).await?,
             }
         }
         "image/upload/chunk" => {
             let Some(upload_id) = req.params.get("uploadId").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("uploadId required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("uploadId required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(index) = req.params.get("index").and_then(|v| v.as_u64()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("index required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("index required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(data) = req.params.get("data").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("data required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("data required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 服务端解码（裁定 R6）：解码失败即拒，绝不把半个块写进
@@ -361,74 +294,51 @@ pub(crate) async fn handle(
             let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!("invalid base64 chunk: {e}")),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
             match state.uploads.append(upload_id, index, &bytes) {
-                Ok(()) => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?
-                }
-                Err(message) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params(message)),
-                    )
-                    .await?
-                }
+                Ok(()) => state.ok(id, json!({})).await?,
+                Err(message) => state.err(id, RpcError::invalid_params(message)).await?,
             }
         }
         "image/upload/commit" => {
             let Some(upload_id) = req.params.get("uploadId").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("uploadId required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("uploadId required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 设计的 `commit` 参数只有 `{uploadId}`：thread 从记录带出，
             // 再解析它该落在哪个工作区。
             let Some(thread_id) = state.uploads.thread_id_of(upload_id) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         RpcError::invalid_params(format!("unknown upload: {upload_id}")),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(root) = thread_cwd(state.threads, state.workspaces, state.cfg, &thread_id)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("unknown thread")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("unknown thread"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 裁定 R1：返回**解析句柄**（`path` 给客户端渲染，`uploadId`
             // 仍是送模型时的引用），而不是只回一个 `uploadId`。
             match state.uploads.commit(&root, &thread_id, upload_id) {
                 Ok(attachment) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(
+                    state
+                        .ok(
                             id,
                             json!({
                                 "path": attachment.path,
@@ -437,33 +347,22 @@ pub(crate) async fn handle(
                                     .unwrap_or_else(|| "application/octet-stream".to_string()),
                                 "size": attachment.size,
                             }),
-                        ),
-                    )
-                    .await?
+                        )
+                        .await?
                 }
-                Err(message) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params(message)),
-                    )
-                    .await?
-                }
+                Err(message) => state.err(id, RpcError::invalid_params(message)).await?,
             }
         }
         "image/upload/abort" => {
             let Some(upload_id) = req.params.get("uploadId").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("uploadId required")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("uploadId required"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 幂等：未知/已 abort 的 id 也回 `{}`（客户端重试不必区分）。
             state.uploads.abort(upload_id);
-            write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+            state.ok(id, json!({})).await?;
         }
         // 域内兜底:本模块只实现上面列出的方法。若 `domain_for` 把别的同前缀
         // 方法也划给本域,交回 `serve()` 原始 dispatch,而不是在这里自行编造响应。

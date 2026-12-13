@@ -1,13 +1,23 @@
-//! `mcp/*` 域的 RPC 处理函数。
+//! `mcp/*` 域：RPC 分派与设置页「MCP」面板的只读接缝同处一文件。
 //!
-//! 与 `skill/*` 同构:臂体在域内应答后回主循环下一轮,`_` 交回 `serve()` 的原始
-//! dispatch。权限档位 `Observe`——只读、不碰凭据值、不落盘,与 `skill/list`、
-//! `plugins/list` 同档,故本域**不加**臂内门禁(门禁只落在 `Control`/`Admin`
-//! 方法上,见 `serve()` 里的 `ADMIN_METHODS` 与各域内的 `client_scope` 判断)。
+//! 与 `skill/list` / `plugins/list` 同类：**按项目解析根目录**，缺省回落宿主
+//! workdir。差别在于它读的是 `.yi-agent/mcp.json`（配置）与 `.yi-agent/mcp-cache.json`
+//! （工具 schema），并把两者合成一份扁平视图。
+//!
+//! **纯只读**：不起 MCP 子进程、不发网络请求。工具清单来自磁盘缓存——首次调用
+//! 某个 server 时才会被真正探测。缓存缺失或指纹不匹配时如实回 `tools: null`
+//! （「尚未探测」），绝不假装清单是最新的。
+//!
+//! 权限档位：`mcp/list` 只需 `Observe`——只读盘、不碰凭据值、不落盘。iOS 设备默认
+//! `Control`，故手机端可用；`mcp/set` 触及配置落盘，与 `flags/set` 同档需 `Control`。
 
-use crate::protocol::{RequestEnvelope, RequestId};
+use std::path::Path;
+
+use serde_json::{Value, json};
+use yi_agent_mcp::{McpConfig, ServerKind};
+
+use crate::protocol::{RequestEnvelope, RequestId, RpcError, Scope};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, write_response};
 
 /// 处理本域的一个 RPC 请求。
 ///
@@ -21,37 +31,24 @@ pub(crate) async fn handle(
     match req.method.as_str() {
         // 设置页「MCP」面板:按项目列出 server 与缓存中的工具清单。
         "mcp/list" => {
-            match crate::mcp_rpc::handle_mcp_request(
-                state.theme_handle.workdir(),
-                req.method.as_str(),
-                &req.params,
-            ) {
-                Ok(value) => {
-                    write_response(state.hub, state.client, ok_response(id, value)).await?
-                }
-                Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?
-                }
-            }
+            state
+                .respond(
+                    id,
+                    handle_mcp_request(
+                        state.theme_handle.workdir(),
+                        req.method.as_str(),
+                        &req.params,
+                    ),
+                )
+                .await?;
         }
         // 改配置与 `flags/set` / `model/upsert` 同档:需要 Control。
         // 只读的 `mcp/list` 保持 `Observe`,手机上也能看。
         "mcp/set" => {
-            if state.client_scope < crate::protocol::Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::insufficient_scope(
-                            crate::protocol::Scope::Control,
-                        ),
-                    ),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
-            match crate::mcp_rpc::handle_mcp_request(
+            match handle_mcp_request(
                 state.theme_handle.workdir(),
                 req.method.as_str(),
                 &req.params,
@@ -96,10 +93,10 @@ pub(crate) async fn handle(
                             }
                         });
                     }
-                    write_response(state.hub, state.client, ok_response(id, value)).await?
+                    state.ok(id, value).await?;
                 }
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?
+                    state.err(id, error).await?;
                 }
             }
         }
@@ -111,8 +108,459 @@ pub(crate) async fn handle(
     Ok(Flow::Continue)
 }
 
+/// 生产入口：宿主 workdir。测试一律用 [`handle_mcp_request_at`]。
+fn handle_mcp_request(
+    host_workdir: &Path,
+    method: &str,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    handle_mcp_request_at(host_workdir, method, params)
+}
+
+/// 可测核心：作用域由调用方注入（与 `handle_skill_request_at` 同形），
+/// 故测试不必改 `HOME` 之类的进程全局量。
+fn handle_mcp_request_at(
+    host_workdir: &Path,
+    method: &str,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "mcp/list" => list(host_workdir, params),
+        "mcp/set" => set(host_workdir, params),
+        _ => Err(RpcError::method_not_found(method)),
+    }
+}
+
+fn list(host_workdir: &Path, params: &Value) -> Result<Value, RpcError> {
+    // 项目作用域与技能面板共用一份实现：两者指的都是「项目目录下的
+    // .yi-agent」，各抄一份会让「空白 project 怎么办」这类细节悄悄分叉。
+    let project = crate::server::request_project_scope(host_workdir, params);
+    let path = yi_agent_mcp::config_path(&project);
+
+    let cfg = match McpConfig::load(&project) {
+        Ok(Some(cfg)) => cfg,
+        // 没配 MCP 是正常态，不是错误：面板据 `configured: false` 显示空态。
+        Ok(None) => {
+            return Ok(json!({
+                "configured": false,
+                "path": path.to_string_lossy(),
+                "enabled": false,
+                "servers": Vec::<Value>::new(),
+            }));
+        }
+        Err(error) => {
+            // 报错必须点名文件，用户才知道去改哪一个。
+            return Err(RpcError::invalid_params(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+
+    let mut servers: Vec<Value> = Vec::new();
+    for (name, sc) in &cfg.mcp_servers {
+        let kind = match sc.kind {
+            ServerKind::Stdio => "stdio",
+            ServerKind::Http => "http",
+        };
+        // 缓存命中 ⇒ Some(tools)；缺失/指纹不匹配 ⇒ None（尚未探测）。
+        let cached = yi_agent_mcp::cached_tools_for(&project, name, sc);
+        let (tools, tool_count, read_only_count) = match &cached {
+            None => (Value::Null, 0usize, 0usize),
+            Some(entries) => {
+                let read_only = entries.iter().filter(|t| t.read_only).count();
+                let rows: Vec<Value> = entries
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "description": t.description.clone().unwrap_or_default(),
+                            "read_only": t.read_only,
+                        })
+                    })
+                    .collect();
+                (Value::Array(rows), entries.len(), read_only)
+            }
+        };
+        servers.push(json!({
+            "name": name,
+            "kind": kind,
+            "enabled": sc.enabled,
+            // stdio 的可执行文件与参数；http 下为 null/空。
+            "command": sc.command,
+            "args": sc.args,
+            // http 的 endpoint；stdio 下为 null。
+            "url": sc.url,
+            // 只给键名：这些值常是 token，面板没必要把明文摊出来（见 spec 决策 #6）。
+            "env_keys": sc.env.keys().collect::<Vec<_>>(),
+            "header_keys": sc.headers.keys().collect::<Vec<_>>(),
+            "tools": tools,
+            "tool_count": tool_count,
+            "read_only_count": read_only_count,
+        }));
+    }
+
+    Ok(json!({
+        "configured": true,
+        "path": path.to_string_lossy(),
+        "enabled": cfg.enabled,
+        "servers": servers,
+    }))
+}
+
+/// 打开/关闭全局开关或某个 server，落盘后返回新的完整视图。
+///
+/// `scope: "master"` 改顶层 `enabled`；`scope: "server"` 改指定 server 的
+/// `enabled`，此时 `name` 必填。
+///
+/// 返回的是**写盘之后**重新读出来的视图：面板据它更新，避免乐观更新与真实
+/// 状态分叉。写盘失败直接报错，不做「内存里改了、磁盘没改」的假成功。
+fn set(host_workdir: &Path, params: &Value) -> Result<Value, RpcError> {
+    let project = crate::server::request_project_scope(host_workdir, params);
+    let enabled = params
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| RpcError::invalid_params("enabled must be a boolean"))?;
+    let scope = params
+        .get("scope")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("scope must be \"master\" or \"server\""))?;
+
+    let path = yi_agent_mcp::config_path(&project);
+    let mut cfg = match McpConfig::load(&project) {
+        Ok(Some(cfg)) => cfg,
+        // 没有配置文件时改开关没有意义：凭空建一个空配置只会让用户困惑
+        // （面板会从「未配置」变成「已配置但 0 个 server」）。
+        Ok(None) => {
+            return Err(RpcError::invalid_params(format!(
+                "no MCP config at {}",
+                path.display()
+            )));
+        }
+        Err(error) => {
+            return Err(RpcError::invalid_params(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+
+    match scope {
+        "master" => cfg.enabled = enabled,
+        "server" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| {
+                    RpcError::invalid_params("name is required when scope is \"server\"")
+                })?;
+            let entry = cfg
+                .mcp_servers
+                .get_mut(name)
+                .ok_or_else(|| RpcError::invalid_params(format!("no MCP server named {name:?}")))?;
+            entry.enabled = enabled;
+        }
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "unknown scope {other:?}; expected \"master\" or \"server\""
+            )));
+        }
+    }
+
+    cfg.save(&project).map_err(|error| {
+        RpcError::invalid_params(format!("cannot write {}: {error}", path.display()))
+    })?;
+
+    // 回读而非复用内存里的 cfg：save 走的是临时文件 + rename，回读能顺带
+    // 验证落盘内容可解析，也让面板拿到的一定是磁盘现状。
+    list(host_workdir, params)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// 造一个项目目录并写入 mcp.json；返回项目根。
+    fn project_with_config(raw: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join(".yi-agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("mcp.json"), raw).unwrap();
+        dir
+    }
+
+    /// 读一个项目目录的 `mcp/list` 视图。
+    fn list_view(project: &Path) -> Value {
+        handle_mcp_request_at(project, "mcp/list", &json!({})).unwrap()
+    }
+
+    #[test]
+    fn set_toggles_the_master_switch_and_persists_it() {
+        let dir = project_with_config(r#"{"enabled":true,"mcpServers":{}}"#);
+        let out = handle_mcp_request_at(
+            dir.path(),
+            "mcp/set",
+            &json!({"scope": "master", "enabled": false}),
+        )
+        .unwrap();
+        assert_eq!(out["enabled"], false, "response must reflect the new state");
+        // 回读磁盘，确认真的写了，而不是只改了返回值。
+        let on_disk = McpConfig::load(dir.path()).unwrap().unwrap();
+        assert!(!on_disk.enabled, "flag must be persisted");
+    }
+
+    #[test]
+    fn set_toggles_one_server_without_touching_others() {
+        let dir = project_with_config(
+            r#"{"enabled":true,"mcpServers":{"fs":{"command":"npx"},"ws":{"type":"http","url":"https://x/mcp"}}}"#,
+        );
+        let out = handle_mcp_request_at(
+            dir.path(),
+            "mcp/set",
+            &json!({"scope": "server", "name": "fs", "enabled": false}),
+        )
+        .unwrap();
+
+        let fs = out["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "fs")
+            .unwrap();
+        assert_eq!(fs["enabled"], false);
+        let ws = out["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "ws")
+            .unwrap();
+        assert_eq!(ws["enabled"], true, "other servers must be untouched");
+
+        let on_disk = McpConfig::load(dir.path()).unwrap().unwrap();
+        assert!(!on_disk.mcp_servers["fs"].enabled);
+        assert!(on_disk.mcp_servers["ws"].enabled);
+        // 其他字段不能被开关操作弄丢（曾出现过只写 enabled 把 args 清空的写法）。
+        assert_eq!(on_disk.mcp_servers["fs"].command.as_deref(), Some("npx"));
+    }
+
+    #[test]
+    fn set_rejects_a_server_scope_without_a_name() {
+        let dir = project_with_config(r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
+        let err = handle_mcp_request_at(
+            dir.path(),
+            "mcp/set",
+            &json!({"scope": "server", "enabled": false}),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("name"), "got {}", err.message);
+    }
+
+    #[test]
+    fn set_rejects_an_unknown_server() {
+        let dir = project_with_config(r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
+        let err = handle_mcp_request_at(
+            dir.path(),
+            "mcp/set",
+            &json!({"scope": "server", "name": "nope", "enabled": false}),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("nope"), "got {}", err.message);
+    }
+
+    #[test]
+    fn set_refuses_when_there_is_no_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = handle_mcp_request_at(
+            dir.path(),
+            "mcp/set",
+            &json!({"scope": "master", "enabled": true}),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no MCP config"), "got {}", err.message);
+        // 不能顺手创建文件。
+        assert!(!dir.path().join(".yi-agent/mcp.json").exists());
+    }
+
+    #[test]
+    fn set_rejects_a_bad_scope_and_a_non_boolean_enabled() {
+        let dir = project_with_config(r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
+        assert!(
+            handle_mcp_request_at(
+                dir.path(),
+                "mcp/set",
+                &json!({"scope": "everything", "enabled": true})
+            )
+            .is_err()
+        );
+        assert!(handle_mcp_request_at(dir.path(), "mcp/set", &json!({"scope": "master"})).is_err());
+    }
+
+    #[test]
+    fn reports_not_configured_when_the_file_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = list_view(dir.path());
+        assert_eq!(out["configured"], false);
+        assert_eq!(out["servers"].as_array().unwrap().len(), 0);
+        // 路径照实回项目下的解析值，供「如何添加」文案用。
+        assert!(
+            out["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(".yi-agent/mcp.json")
+        );
+    }
+
+    #[test]
+    fn lists_a_stdio_server_with_command_and_args() {
+        let dir = project_with_config(
+            r#"{"enabled":true,"mcpServers":{"fs":{"command":"npx","args":["-y","pkg"]}}}"#,
+        );
+        let out = list_view(dir.path());
+        assert_eq!(out["configured"], true);
+        assert_eq!(out["enabled"], true);
+        let s = &out["servers"][0];
+        assert_eq!(s["name"], "fs");
+        assert_eq!(s["kind"], "stdio");
+        assert_eq!(s["enabled"], true);
+        assert_eq!(s["command"], "npx");
+        assert_eq!(s["args"], json!(["-y", "pkg"]));
+        assert_eq!(s["url"], Value::Null);
+        // 没有缓存 ⇒ 尚未探测（null），而不是「没有工具」（[]）。
+        assert_eq!(s["tools"], Value::Null);
+        assert_eq!(s["tool_count"], 0);
+    }
+
+    #[test]
+    fn lists_an_http_server_with_url() {
+        let dir =
+            project_with_config(r#"{"mcpServers":{"ws":{"type":"http","url":"https://x/mcp"}}}"#);
+        let out = list_view(dir.path());
+        let s = &out["servers"][0];
+        assert_eq!(s["kind"], "http");
+        assert_eq!(s["url"], "https://x/mcp");
+        assert_eq!(s["command"], Value::Null);
+    }
+
+    #[test]
+    fn reports_only_key_names_never_values() {
+        let dir = project_with_config(
+            r#"{"mcpServers":{"fs":{"command":"npx","env":{"TOKEN":"secret-token"}},"ws":{"type":"http","url":"https://x/mcp","headers":{"Authorization":"Bearer secret-token"}}}}"#,
+        );
+        let out = list_view(dir.path());
+        // `mcpServers` 是 BTreeMap ⇒ 顺序按名字：fs 在前，ws 在后。
+        let by_name = |n: &str| {
+            out["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == n)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by_name("fs")["env_keys"], json!(["TOKEN"]));
+        assert_eq!(by_name("ws")["header_keys"], json!(["Authorization"]));
+        let text = out.to_string();
+        assert!(
+            !text.contains("secret-token"),
+            "env/header values must never leave the server: {text}"
+        );
+    }
+
+    #[test]
+    fn reports_per_server_disabled_state() {
+        let dir = project_with_config(
+            r#"{"enabled":false,"mcpServers":{"fs":{"command":"npx","enabled":false}}}"#,
+        );
+        let out = list_view(dir.path());
+        assert_eq!(out["enabled"], false);
+        assert_eq!(out["servers"][0]["enabled"], false);
+    }
+
+    #[test]
+    fn surfaces_cached_tools_and_counts() {
+        let dir = project_with_config(r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
+        // 直接用 crate 的缓存写入 API 造命中缓存（指纹由同一份实现算）。
+        let sc = yi_agent_mcp::ServerConfig {
+            kind: yi_agent_mcp::ServerKind::Stdio,
+            command: Some("npx".into()),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: None,
+            headers: std::collections::BTreeMap::new(),
+            enabled: true,
+        };
+        let mut cache = yi_agent_mcp::test_support::cache_with(dir.path());
+        cache.put(
+            "fs",
+            &sc,
+            vec![
+                yi_agent_mcp::test_support::cached_tool("read_file", true),
+                yi_agent_mcp::test_support::cached_tool("write_file", false),
+            ],
+            yi_agent_mcp::now_unix(),
+        );
+        cache.save(dir.path()).unwrap();
+
+        let out = list_view(dir.path());
+        let s = &out["servers"][0];
+        assert_eq!(s["tool_count"], 2);
+        assert_eq!(s["read_only_count"], 1);
+        assert_eq!(s["tools"][0]["name"], "read_file");
+        assert_eq!(s["tools"][0]["read_only"], true);
+        // schema 不下发。
+        assert!(s["tools"][0].get("input_schema").is_none());
+    }
+
+    #[test]
+    fn stale_cache_fingerprint_reports_unprobed_instead_of_stale_tools() {
+        let dir = project_with_config(r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
+        let other = yi_agent_mcp::ServerConfig {
+            kind: yi_agent_mcp::ServerKind::Stdio,
+            command: Some("uvx".into()), // 与文件里的 command 不同 ⇒ 指纹不匹配
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: None,
+            headers: std::collections::BTreeMap::new(),
+            enabled: true,
+        };
+        let mut cache = yi_agent_mcp::test_support::cache_with(dir.path());
+        cache.put(
+            "fs",
+            &other,
+            vec![yi_agent_mcp::test_support::cached_tool("x", true)],
+            yi_agent_mcp::now_unix(),
+        );
+        cache.save(dir.path()).unwrap();
+
+        let out = list_view(dir.path());
+        assert_eq!(
+            out["servers"][0]["tools"],
+            Value::Null,
+            "a stale cache must show as unprobed, never as a fresh tool list"
+        );
+    }
+
+    #[test]
+    fn invalid_json_reports_an_error_naming_the_file() {
+        let dir = project_with_config("{ not json");
+        let err = handle_mcp_request_at(dir.path(), "mcp/list", &json!({})).unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(
+            err.message.contains("mcp.json"),
+            "the error must name the file to fix: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn unknown_method_is_method_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = handle_mcp_request_at(dir.path(), "mcp/bogus", &json!({})).unwrap_err();
+        assert_eq!(err.code, -32601);
+    }
+
     /// `mcp/set` 带 `threadId` 时的重载必须**在后台**跑。
     ///
     /// 这个 handler 在主循环里被 await:一旦在这里等 `ReloadMcp` 的回包,整条
@@ -130,7 +578,7 @@ mod tests {
             .find("if let Some(thread_id) = req")
             .expect("the reload block must exist");
         let end = source[start..]
-            .find("write_response(state.hub, state.client, ok_response(id, value))")
+            .find("state.ok(id, value).await?")
             .map(|offset| start + offset)
             .expect("the reload block must be followed by the response");
         let block = &source[start..end];

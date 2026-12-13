@@ -1,5 +1,7 @@
 # superpowers-kanban（看板）
 
+> 2026-12-13 起 `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
+
 ## 模块说明
 
 看板把 spec+plan 排成队列，在限流窗口内按顺序起会话开发，跑完在原会话里申请合并名额。

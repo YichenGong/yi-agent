@@ -25,6 +25,7 @@ pub(crate) mod pair;
 pub(crate) mod preview;
 pub(crate) mod process;
 pub(crate) mod resident;
+pub(crate) mod settings;
 pub(crate) mod side;
 pub(crate) mod skill;
 pub(crate) mod thread;
@@ -46,7 +47,7 @@ use yi_agent_runtime::config::RuntimeConfig;
 
 use crate::broadcast::{Broadcaster, ClientId};
 use crate::pairing::PairingState;
-use crate::protocol::Scope;
+use crate::protocol::{RequestId, RpcError, Scope};
 use crate::session::ThreadSession;
 use crate::theme_tool::ThemeHandle;
 use crate::workspace_index::WorkspaceIndex;
@@ -188,6 +189,8 @@ pub(crate) async fn write_or_fatal(
 pub(crate) enum Domain {
     /// `ui/*` 与 `config/*`(config/read)。
     Ui,
+    /// `settings/*`(运行期全局设置读写与热生效)。
+    Settings,
     /// `model/*`。
     Model,
     /// `onboarding/*`。
@@ -238,7 +241,8 @@ pub(crate) enum Domain {
 /// [`Domain::Unknown`],`serve()` 照旧处理。
 pub(crate) fn domain_for(method: &str) -> Domain {
     match method.split_once('/').map(|(head, _)| head) {
-        Some("ui") | Some("config") | Some("settings") => Domain::Ui,
+        Some("ui") | Some("config") => Domain::Ui,
+        Some("settings") => Domain::Settings,
         Some("model") => Domain::Model,
         Some("onboarding") => Domain::Onboarding,
         Some("resident") => Domain::Resident,
@@ -273,7 +277,7 @@ pub(crate) fn domain_for(method: &str) -> Domain {
 /// 主循环的可变局部量(按域分批搬入,见 `batch 3` 一节)与 `batch 4` 新增的
 /// 宿主路径 / 组长信箱一组。三层里已全部有主:域 handler 需要的量都已在结构里
 /// 就位。唯一的构造点是 `serve()` 里的 `app_state!()` 宏,它按**字段名**逐项写出
-/// 32 个字段(见 [`AppState`] 各字段的注释),故加一个字段只需改该宏一处;同类型
+/// 43 个字段(见 [`AppState`] 各字段的注释),故加一个字段只需改该宏一处;同类型
 /// 的相邻字段因逐名写出而不会错位 —— 四个相邻的 `&Path`(`models_path` 到
 /// `onboarding_preferences_path`)尤其需要这条保证。
 ///
@@ -319,7 +323,7 @@ pub(crate) struct AppState<'a> {
     /// 进程内「正在探测」的模型名登记表：`model/probe` 与 `model/upsert` 的
     /// 后台探测共用同一张表，保证同名条目的探测不会并发跑两轮。它只是内存态，
     /// 每个 app-server 进程一份（见 `serve()` 里的构造）。
-    pub(crate) probes: &'a crate::model_rpc::ProbeRegistry,
+    pub(crate) probes: &'a crate::rpc::model::ProbeRegistry,
     /// 进程内项目看板按需自愈的去重与退避登记表：`kanban/board` 与 `kanban/add`
     /// 共用同一张表，避免轮询并发拉起多个 daemon 或在故障时打爆宿主机。
     pub(crate) kanban_wakes: &'a crate::kanban_wake::KanbanWakeRegistry,
@@ -452,4 +456,51 @@ pub(crate) struct AppState<'a> {
     /// 先取消它们,再去收口管理器,否则一个卡在解析里的 `open` 会在管理器已经
     /// 拒绝新旁支之后才把结果写回来。
     pub(crate) side_tasks: &'a mut tokio::task::JoinSet<()>,
+}
+
+impl AppState<'_> {
+    /// 向当前客户端写入一条成功 JSON-RPC 响应。
+    pub(crate) async fn ok(&self, id: RequestId, value: serde_json::Value) -> anyhow::Result<()> {
+        crate::server::write_response(self.hub, self.client, crate::server::ok_response(id, value))
+            .await
+    }
+
+    /// 向当前客户端写入一条错误 JSON-RPC 响应。
+    pub(crate) async fn err(&self, id: RequestId, error: RpcError) -> anyhow::Result<()> {
+        crate::server::write_response(
+            self.hub,
+            self.client,
+            crate::server::err_response(id, error),
+        )
+        .await
+    }
+
+    /// 将 `Result<Value, RpcError>` 直接写为 JSON-RPC 成功或错误响应。
+    pub(crate) async fn respond(
+        &self,
+        id: RequestId,
+        result: Result<serde_json::Value, RpcError>,
+    ) -> anyhow::Result<()> {
+        match result {
+            Ok(value) => self.ok(id, value).await,
+            Err(error) => self.err(id, error).await,
+        }
+    }
+
+    /// 检查当前客户端是否具备 `required` 权限。
+    ///
+    /// 权限满足时返回 `Ok(true)`（不消费 `id`）；权限不足时立即向客户端写入
+    /// `RpcError::insufficient_scope(required)` 并返回 `Ok(false)`。
+    pub(crate) async fn require_scope(
+        &self,
+        id: &RequestId,
+        required: Scope,
+    ) -> anyhow::Result<bool> {
+        if self.client_scope < required {
+            self.err(id.clone(), RpcError::insufficient_scope(required))
+                .await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
 }

@@ -2,9 +2,7 @@
 
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope};
 use crate::rpc::{AppState, Flow};
-use crate::server::{
-    err_response, ok_response, require_thread_id, store_lookup, write_notification, write_response,
-};
+use crate::server::{require_thread_id, store_lookup, write_notification};
 use crate::session::SessionCommand;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -17,13 +15,7 @@ pub(crate) async fn handle(
     match req.method.as_str() {
         "thread/setModel" => {
             // 与 `model/*` 写路径同档:切模型会改 provider/凭据,需 `Control`。
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
@@ -37,15 +29,12 @@ pub(crate) async fn handle(
                 None | Some(serde_json::Value::Null) => None,
                 Some(serde_json::Value::String(n)) => Some(n.clone()),
                 Some(_) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params("name must be a string or null"),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -56,12 +45,7 @@ pub(crate) async fn handle(
             if let Some(n) = &name
                 && !catalog.models.iter().any(|m| &m.name == n)
             {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::model_not_found(n)),
-                )
-                .await?;
+                state.err(id, RpcError::model_not_found(n)).await?;
                 return Ok(Flow::Continue);
             }
             // 生效串按 清单条目 → 全局默认 → cfg 解析;校验通过后再落盘。
@@ -97,19 +81,16 @@ pub(crate) async fn handle(
                 // 同样意味着无法保证生效,一并按失败处理。
                 let switched = send_result.is_ok() && matches!(reply_rx.await, Ok(Ok(())));
                 if !switched {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::internal(
                                 "the live session could not switch to the requested \
                                  model; it is still running the previous one"
                                     .to_string(),
                             ),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -118,19 +99,9 @@ pub(crate) async fn handle(
             let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
             if let Err(e) = store.set_model(&thread_id, name.as_deref(), &effective.model) {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 } else {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
                 return Ok(Flow::Continue);
             }
@@ -151,23 +122,14 @@ pub(crate) async fn handle(
             if let Some(sessions) = state.live_sessions {
                 sessions.set_model_ref(&thread_id, name.clone());
             }
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "ok": true, "model": effective.model })),
-            )
-            .await?;
+            state
+                .ok(id, json!({ "ok": true, "model": effective.model }))
+                .await?;
         }
         "thread/setPermissionMode" => {
             // 与 `thread/setModel` 同档:Control 起。Observe 拿到的是
             // 掩码级视图,不得放开 OS 沙箱。
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
@@ -181,15 +143,12 @@ pub(crate) async fn handle(
                 Some("normal") => crate::thread_store::ThreadMode::Normal,
                 Some("yolo") => crate::thread_store::ThreadMode::Yolo,
                 _ => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params("mode must be \"normal\" or \"yolo\""),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -197,12 +156,7 @@ pub(crate) async fn handle(
             // 线程必先经 thread/start 或 thread/resume 进入内存。冷线程没有运行期
             // switch 可翻转(其持久化模式在 resume 时被读取),故此处不为其落盘。
             let Some(session) = state.threads.get(&thread_id) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 return Ok(Flow::Continue);
             };
             // 运行期开关立即生效:与权限层、沙箱共享同一 `Arc`,故
@@ -231,7 +185,7 @@ pub(crate) async fn handle(
                 },
             )
             .await;
-            write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+            state.ok(id, json!({})).await?;
         }
         _ => return Ok(Flow::Unknown),
     }

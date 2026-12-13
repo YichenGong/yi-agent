@@ -401,7 +401,7 @@ fn the_startup_path_still_finds_the_legacy_file_under_home() {
 /// 输出即可；`serve()` 里保留的那句调用由编译保证（不传就编不过）。
 #[test]
 fn the_startup_sweeps_orphan_kanban_manifests() {
-    let targets = crate::kanban_rpc::sweep_targets(
+    let targets = crate::rpc::kanban::ops::sweep_targets(
         [std::path::PathBuf::from("/proj/one")],
         std::path::Path::new("/host"),
     );

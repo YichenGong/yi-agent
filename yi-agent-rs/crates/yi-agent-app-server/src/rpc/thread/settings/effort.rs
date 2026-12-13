@@ -2,9 +2,7 @@
 
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope};
 use crate::rpc::{AppState, Flow};
-use crate::server::{
-    err_response, ok_response, require_thread_id, store_lookup, write_notification, write_response,
-};
+use crate::server::{require_thread_id, store_lookup, write_notification};
 use crate::session::SessionCommand;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -18,13 +16,7 @@ pub(crate) async fn handle(
         "thread/setReasoningEffort" => {
             // 与 `thread/setModel` 同档:effort 会改推理行为(能力面/计费),
             // 需 `Control`。
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
@@ -34,7 +26,7 @@ pub(crate) async fn handle(
             };
             // `effort: null`(或缺失)= 清覆盖;字符串必须在七档白名单内,
             // 否则 `-32602`;其余 JSON 类型同样 `-32602`,不静默当作清覆盖。
-            // 白名单与 `model_rpc::upsert` 的条目校验逐字一致。
+            // 白名单与 `rpc::model::ops::upsert` 的条目校验逐字一致。
             let effort = match req.params.get("effort") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(serde_json::Value::String(s)) => {
@@ -42,32 +34,26 @@ pub(crate) async fn handle(
                         s.as_str(),
                         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
                     ) {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(
+                        state
+                            .err(
                                 id,
                                 RpcError::invalid_params(
                                     "effort must be one of \
                                      none|minimal|low|medium|high|xhigh|max",
                                 ),
-                            ),
-                        )
-                        .await?;
+                            )
+                            .await?;
                         return Ok(Flow::Continue);
                     }
                     Some(s.clone())
                 }
                 Some(_) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params("effort must be a string or null"),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -98,18 +84,15 @@ pub(crate) async fn handle(
                     } else {
                         allowed.join(", ")
                     };
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!(
                                 "reasoning effort '{effort}' is not supported by this \
                                  model; supported: {supported}"
                             )),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -141,19 +124,16 @@ pub(crate) async fn handle(
                 // 同样意味着无法保证生效,一并按失败处理。
                 let applied = send_result.is_ok() && matches!(reply_rx.await, Ok(Ok(())));
                 if !applied {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::internal(
                                 "the live session could not switch to the requested \
                                  reasoning effort; it is still running the previous one"
                                     .to_string(),
                             ),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -162,19 +142,9 @@ pub(crate) async fn handle(
             let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
             if let Err(e) = store.set_reasoning_effort(&thread_id, effort.as_deref()) {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 } else {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
                 return Ok(Flow::Continue);
             }
@@ -188,23 +158,14 @@ pub(crate) async fn handle(
                 },
             )
             .await;
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "ok": true, "effort": effort })),
-            )
-            .await?;
+            state
+                .ok(id, json!({ "ok": true, "effort": effort }))
+                .await?;
         }
         "thread/setPreserveThinking" => {
             // 与 `thread/setReasoningEffort` 同档:开关会改请求体(是否回传
             // 历史轮的推理凭证),需 `Control`。
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
@@ -218,12 +179,9 @@ pub(crate) async fn handle(
             let preserve = match req.params.get("preserve") {
                 Some(serde_json::Value::Bool(b)) => *b,
                 _ => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params("preserve must be a boolean")),
-                    )
-                    .await?;
+                    state
+                        .err(id, RpcError::invalid_params("preserve must be a boolean"))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -256,10 +214,8 @@ pub(crate) async fn handle(
                 // 同样意味着无法保证生效,一并按失败处理。
                 let applied = send_result.is_ok() && matches!(reply_rx.await, Ok(Ok(())));
                 if !applied {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::internal(
                                 "the live session could not switch the \
@@ -267,9 +223,8 @@ pub(crate) async fn handle(
                                  previous value"
                                     .to_string(),
                             ),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -278,19 +233,9 @@ pub(crate) async fn handle(
             let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
             if let Err(e) = store.set_preserve_thinking(&thread_id, preserve) {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 } else {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
                 return Ok(Flow::Continue);
             }
@@ -304,12 +249,9 @@ pub(crate) async fn handle(
                 },
             )
             .await;
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "ok": true, "preserve": preserve })),
-            )
-            .await?;
+            state
+                .ok(id, json!({ "ok": true, "preserve": preserve }))
+                .await?;
         }
         _ => return Ok(Flow::Unknown),
     }

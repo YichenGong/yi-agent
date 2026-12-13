@@ -4,9 +4,9 @@
 //! 落盘约定在 `yi_agent_runtime::models`，本模块只负责把 JSON-RPC 的
 //! `method` + `params` 翻译成对清单的读/校验/改，再交回 JSON 值或 [`RpcError`]。
 //!
-//! 纯函数、无 I/O 之外的状态：清单路径经 [`handle_model_request_at`] 注入，
-//! 生产入口 [`handle_model_request`] 用 `models_path()`（`$HOME/.yi-agent/`）。
-//! 之所以不让测试改 `HOME`：cargo 并行跑测试，进程全局变量会让用例互相竞态。
+//! 纯函数、无 I/O 之外的状态：清单路径经 [`handle_model_request_at`] 注入
+//! （RPC 层传 `AppState::models_path`，测试传临时目录）。之所以不让测试改
+//! `HOME`：cargo 并行跑测试，进程全局变量会让用例互相竞态。
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,21 +17,12 @@ use yi_agent_core::subagent::SubagentRole;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_runtime::models::{
     ModelCatalog, ModelEntry, ModelProvider, effective_entry_for, has_overlay_model,
-    load_catalog_from, load_overlay_models_for, mask_key, models_path, try_load_catalog_from,
-    update_catalog, update_catalog_if,
+    load_catalog_from, load_overlay_models_for, mask_key, try_load_catalog_from, update_catalog,
+    update_catalog_if,
 };
 use yi_agent_runtime::reasoning_probe::ProbeOutcome;
 
 use crate::protocol::RpcError;
-
-/// 生产入口：读写 `~/.yi-agent/models.json`。
-pub fn handle_model_request(
-    method: &str,
-    params: &Value,
-    fallback: &RuntimeConfig,
-) -> Result<Value, RpcError> {
-    handle_model_request_at(&models_path(), method, params, fallback)
-}
 
 /// 可测核心：清单文件路径与兜底 cfg 均由调用方注入。
 pub fn handle_model_request_at(
@@ -168,7 +159,9 @@ impl ProbeRegistry {
         }
     }
 
-    pub fn is_running(&self, name: &str) -> bool {
+    /// 仅测试读取：生产路径只关心 `try_begin` 的返回值。
+    #[cfg(test)]
+    pub(crate) fn is_running(&self, name: &str) -> bool {
         self.0.lock().map(|set| set.contains(name)).unwrap_or(false)
     }
 }
@@ -925,7 +918,7 @@ mod tests {
     #[test]
     fn upsert_makes_the_first_entry_the_default() {
         let (dir, path) = catalog_path();
-        super::upsert(
+        upsert(
             &path,
             &json!({"name":"A","provider":"anthropic","api_url":"https://a.example","model":"m","api_key":"k"}),
         )
@@ -939,12 +932,12 @@ mod tests {
     #[test]
     fn upsert_does_not_steal_an_existing_default() {
         let (dir, path) = catalog_path();
-        super::upsert(
+        upsert(
             &path,
             &json!({"name":"A","provider":"anthropic","api_url":"https://a.example","model":"m","api_key":"k"}),
         )
         .unwrap();
-        super::upsert(
+        upsert(
             &path,
             &json!({"name":"B","provider":"anthropic","api_url":"https://b.example","model":"m","api_key":"k"}),
         )

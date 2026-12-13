@@ -11,10 +11,7 @@ use serde_json::json;
 
 use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
-use crate::server::{
-    err_response, extract_prompt, ok_response, require_thread_id, start_turn_core, store_lookup,
-    write_response,
-};
+use crate::server::{extract_prompt, require_thread_id, start_turn_core, store_lookup};
 use crate::session::InterjectionRequest;
 
 /// 处理本域的一个 RPC 请求。
@@ -53,12 +50,9 @@ pub(crate) async fn handle(
                     None => false,
                 };
                 if epoch_stale || anchor_gone {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id.clone(), RpcError::stale_context(thread_id)),
-                    )
-                    .await?;
+                    state
+                        .err(id.clone(), RpcError::stale_context(thread_id))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -133,12 +127,7 @@ pub(crate) async fn handle(
                 return Ok(Flow::Continue);
             };
             let Some(session) = state.threads.get(&thread_id) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 return Ok(Flow::Continue);
             };
             let already_idle = match session.active_turn_id.clone() {
@@ -154,12 +143,7 @@ pub(crate) async fn handle(
                 // 都在这里空转。显式回一个标志,让客户端能就地清掉它。
                 None => true,
             };
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "alreadyIdle": already_idle })),
-            )
-            .await?;
+            state.ok(id, json!({ "alreadyIdle": already_idle })).await?;
         }
         "turn/interject" => {
             let Some(thread_id) =
@@ -170,12 +154,9 @@ pub(crate) async fn handle(
             let text = match extract_prompt(&req.params) {
                 Some(p) => p,
                 None => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params("missing or empty input text")),
-                    )
-                    .await?;
+                    state
+                        .err(id, RpcError::invalid_params("missing or empty input text"))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -183,23 +164,13 @@ pub(crate) async fn handle(
             // 就没有可并入的上下文,返回 -32013 让客户端改走 turn/start。
             let (tx, turn_id) = {
                 let Some(session) = state.threads.get(&thread_id) else {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                     return Ok(Flow::Continue);
                 };
                 match session.active_turn_id.clone() {
                     Some(turn_id) => (session.interject_tx.clone(), turn_id),
                     None => {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(id, RpcError::not_running()),
-                        )
-                        .await?;
+                        state.err(id, RpcError::not_running()).await?;
                         return Ok(Flow::Continue);
                     }
                 }
@@ -217,12 +188,7 @@ pub(crate) async fn handle(
                 .is_err()
             {
                 // driver 已退出:没有接收方,按"没有活跃 turn"报。
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::not_running()),
-                )
-                .await?;
+                state.err(id, RpcError::not_running()).await?;
                 return Ok(Flow::Continue);
             }
             // 中途追加也是「用户输入」：让这条会话立刻排到侧栏最前。
@@ -235,18 +201,15 @@ pub(crate) async fn handle(
             {
                 eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
             }
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(
+            state
+                .ok(
                     id,
                     json!({
                         "turn_id": turn_id,
                         "interjection_id": interjection_id,
                     }),
-                ),
-            )
-            .await?;
+                )
+                .await?;
         }
         // 域内兜底:本模块只实现上面列出的方法。若 `domain_for` 把别的同前缀
         // 方法也划给本域,交回 `serve()` 原始 dispatch,而不是在这里自行编造响应。

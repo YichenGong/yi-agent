@@ -22,7 +22,7 @@ use crate::protocol::{
     SideCloseStateWire, SideOpenParams, SideTurnInterruptParams, SideTurnStartParams,
 };
 use crate::rpc::{AppState, Flow};
-use crate::server::{SideResponseSender, err_response, write_response};
+use crate::server::SideResponseSender;
 use yi_agent_runtime::side_conversation::{CloseOutcome, CloseReason, SideError, SideErrorReason};
 
 /// 本域认领的方法（与 `side_methods_baseline.txt` 一一对应）。
@@ -53,21 +53,10 @@ pub(crate) async fn handle(
     // 功能不存在时，权限档不构成回答：客户端要能区分「本版本没有旁支」与
     // 「你没有权限」，否则会渲染一个必然失败的面板。
     if !(state.side_gate)() {
-        write_response(
-            state.hub,
-            state.client,
-            err_response(id, RpcError::method_not_found(method)),
-        )
-        .await?;
+        state.err(id, RpcError::method_not_found(method)).await?;
         return Ok(Flow::Continue);
     }
-    if state.client_scope < required_scope(method) {
-        write_response(
-            state.hub,
-            state.client,
-            err_response(id, RpcError::insufficient_scope(required_scope(method))),
-        )
-        .await?;
+    if !state.require_scope(&id, required_scope(method)).await? {
         return Ok(Flow::Continue);
     }
 
@@ -82,7 +71,7 @@ pub(crate) async fn handle(
             let params: SideOpenParams = match parse(&req.params) {
                 Ok(params) => params,
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -98,7 +87,7 @@ pub(crate) async fn handle(
             let params: SideTurnStartParams = match parse(&req.params) {
                 Ok(params) => params,
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -114,7 +103,7 @@ pub(crate) async fn handle(
             let params: SideTurnInterruptParams = match parse(&req.params) {
                 Ok(params) => params,
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -131,24 +120,21 @@ pub(crate) async fn handle(
             let params: SideCloseParams = match parse(&req.params) {
                 Ok(params) => params,
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                     return Ok(Flow::Continue);
                 }
             };
             // 组合校验：形状合法不代表组合合法。至少给一个定位字段。
             if params.side_id.is_none() && params.parent_thread_id.is_none() {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         RpcError::side(&SideError::new(
                             SideErrorReason::InvalidParams,
                             "需要 sideId 或 parentThreadId",
                         )),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             let id_for_task = id.clone();

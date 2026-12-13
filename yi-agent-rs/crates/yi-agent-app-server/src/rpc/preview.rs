@@ -24,7 +24,7 @@ use crate::protocol::{
     PreviewCheckoutResult, PreviewTimelineResult, RequestEnvelope, RequestId, RpcError,
 };
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, store_lookup, write_response};
+use crate::server::store_lookup;
 
 /// 处理本域的一个 RPC 请求。
 ///
@@ -49,12 +49,9 @@ pub(crate) async fn handle(
         .and_then(|v| v.as_str())
         .map(str::to_string)
     else {
-        write_response(
-            state.hub,
-            state.client,
-            err_response(id, RpcError::invalid_params("missing thread_id")),
-        )
-        .await?;
+        state
+            .err(id, RpcError::invalid_params("missing thread_id"))
+            .await?;
         return Ok(Flow::Continue);
     };
 
@@ -71,10 +68,7 @@ pub(crate) async fn handle(
         _ => unreachable!("method filtered above"),
     };
 
-    match outcome {
-        Ok(value) => write_response(state.hub, state.client, ok_response(id, value)).await?,
-        Err(error) => write_response(state.hub, state.client, err_response(id, error)).await?,
-    }
+    state.respond(id, outcome).await?;
 
     Ok(Flow::Continue)
 }

@@ -325,7 +325,7 @@ pub(crate) struct RuntimeAttachments {
     /// 生产构造点统一传 [`crate::kanban_gate::from_process_environment`]，它恒为
     /// `true`——看板已是默认功能，不再有 `build_kind` 或 `flags.json` 门控。
     /// 留成可注入的闭包只为测试：注入 `false` 走「用户显式关掉」那条防御分支
-    /// （[`crate::kanban_rpc::UnavailableReason::Disabled`]），以及验证判定是
+    /// （[`crate::rpc::kanban::ops::UnavailableReason::Disabled`]），以及验证判定是
     /// 每请求现读而非装配快照。
     pub(crate) kanban_gate: crate::kanban_gate::KanbanGate,
     /// Where `preferences.json` lives, for the `onboarding_dismissed` marker.

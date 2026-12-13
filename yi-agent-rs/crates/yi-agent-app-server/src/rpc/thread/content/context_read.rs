@@ -17,7 +17,7 @@
 
 use crate::protocol::{RequestEnvelope, RequestId, RpcError, ThreadContextStatus};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, require_thread_id, store_lookup, write_response};
+use crate::server::{require_thread_id, store_lookup};
 use std::sync::Arc;
 use yi_agent_core::context_status::{ContextMetadata, compute_context_status};
 use yi_agent_core::token_estimate::estimate_text_tokens;
@@ -95,7 +95,7 @@ pub(crate) async fn handle(
         }
         let body = serde_json::to_value(ThreadContextStatus::from_core(status, false))
             .unwrap_or(serde_json::Value::Null);
-        write_response(state.hub, state.client, ok_response(id, body)).await?;
+        state.ok(id, body).await?;
         return Ok(Flow::Continue);
     }
 
@@ -178,39 +178,26 @@ pub(crate) async fn handle(
         Ok(Ok(Some(status))) => status,
         // 内存没有、盘上也没有：这才是真正的 unknown thread。
         Ok(Ok(None)) => {
-            write_response(
-                state.hub,
-                state.client,
-                err_response(id, RpcError::unknown_thread(&thread_id)),
-            )
-            .await?;
+            state.err(id, RpcError::unknown_thread(&thread_id)).await?;
             return Ok(Flow::Continue);
         }
         Ok(Err(error)) => {
-            write_response(
-                state.hub,
-                state.client,
-                err_response(id, RpcError::internal(error.to_string())),
-            )
-            .await?;
+            state.err(id, RpcError::internal(error.to_string())).await?;
             return Ok(Flow::Continue);
         }
         // 阻塞任务 panic 了。把调用栈留在服务端日志，只给客户端一句固定文案：
         // 客户端要的是「这次读失败」，不是进程内部细节。
         Err(join_error) => {
             tracing::warn!(thread_id = %thread_id, error = %join_error, "context read cold path panicked");
-            write_response(
-                state.hub,
-                state.client,
-                err_response(id, RpcError::internal("context read failed".to_string())),
-            )
-            .await?;
+            state
+                .err(id, RpcError::internal("context read failed".to_string()))
+                .await?;
             return Ok(Flow::Continue);
         }
     };
 
     let body = serde_json::to_value(ThreadContextStatus::from_core(status, true))
         .unwrap_or(serde_json::Value::Null);
-    write_response(state.hub, state.client, ok_response(id, body)).await?;
+    state.ok(id, body).await?;
     Ok(Flow::Continue)
 }

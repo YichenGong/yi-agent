@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, forget_ws_device, ok_response, write_response};
+use crate::server::forget_ws_device;
 
 /// 处理本域的一个 RPC 请求。
 ///
@@ -28,15 +28,12 @@ pub(crate) async fn handle(
             // 铸一枚一次性配对码,交桌面端渲染二维码。设备注册属于
             // `pair/redeem`(见下),这里只铸码。
             let code = state.pairing.create_code();
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(
+            state
+                .ok(
                     id,
                     json!({ "code": code.code, "expires_in": code.expires_in }),
-                ),
-            )
-            .await?;
+                )
+                .await?;
         }
         "pair/redeem" => {
             // 帧级兑换:一次性配对码换设备 token。与 ws 升级时的
@@ -53,12 +50,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing code")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing code"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let name = req
@@ -69,29 +63,21 @@ pub(crate) async fn handle(
                 .to_string();
             match state.pairing.redeem(&code, &name) {
                 Ok((device, token)) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(
+                    state
+                        .ok(
                             id,
                             json!({
                                 "device_id": device.id,
                                 "token": token,
                                 "scope": device.scope,
                             }),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                 }
                 Err(_) => {
                     // 码不存在/已用/已过期:与"无 token"一致的说法,
                     // 不泄露码是否存在。
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_pairing_code()),
-                    )
-                    .await?;
+                    state.err(id, RpcError::invalid_pairing_code()).await?;
                 }
             }
         }
@@ -111,12 +97,7 @@ pub(crate) async fn handle(
                     })
                 })
                 .collect();
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "devices": devices })),
-            )
-            .await?;
+            state.ok(id, json!({ "devices": devices })).await?;
         }
         "device/revoke" => {
             let Some(device_id) = req
@@ -125,12 +106,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing device_id")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing device_id"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let revoked = state.pairing.revoke(&device_id).unwrap_or(false);
@@ -139,12 +117,7 @@ pub(crate) async fn handle(
                     state.hub.unregister(&cid);
                 }
             }
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "revoked": revoked })),
-            )
-            .await?;
+            state.ok(id, json!({ "revoked": revoked })).await?;
         }
         // 域内兜底:本模块只实现上面列出的方法。若 `domain_for` 把别的同前缀
         // 方法也划给本域,交回 `serve()` 原始 dispatch,而不是在这里自行编造响应。

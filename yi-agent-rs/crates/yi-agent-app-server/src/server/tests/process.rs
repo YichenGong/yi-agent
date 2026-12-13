@@ -1286,7 +1286,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
             Arc::new(crate::server::tests::StubSideResolver { gate: None }),
             dir.path(),
         );
-        let probes = crate::model_rpc::ProbeRegistry::default();
+        let probes = crate::rpc::model::ProbeRegistry::default();
         let workspaces = Arc::new(WorkspaceIndex::new(dir.path().join("workspaces.json")));
         let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
             dir.path().join("devices.json"),

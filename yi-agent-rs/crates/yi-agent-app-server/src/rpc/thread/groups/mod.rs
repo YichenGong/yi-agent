@@ -4,9 +4,7 @@
 
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope};
 use crate::rpc::{AppState, Flow};
-use crate::server::{
-    err_response, ok_response, resolve_thread_cwd, write_notification, write_response,
-};
+use crate::server::{resolve_thread_cwd, write_notification};
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
@@ -35,12 +33,9 @@ pub(crate) async fn handle(
             // 放在参数校验之前：否则关掉时传错参数会得到 `invalid_params`，
             // 让人以为是调用方的问题，而不是「这个能力没有」。
             if !(state.lead_gate)() {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::method_not_found("thread/lead")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::method_not_found("thread/lead"))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 组长归属当前请求的项目根。与 `thread/start` 同源,保证
@@ -70,18 +65,15 @@ pub(crate) async fn handle(
                 Some(baseline),
             ) {
                 Ok((meta, created)) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(
+                    state
+                        .ok(
                             id,
                             json!({
                                 "thread_id": meta.thread_id,
                                 "created": created,
                             }),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                 }
                 Err(e) => {
                     // 看板 worktree 之类的「不是项目」是调用方问错了目录(InvalidInput),
@@ -91,7 +83,7 @@ pub(crate) async fn handle(
                     } else {
                         RpcError::internal(e.to_string())
                     };
-                    write_response(state.hub, state.client, err_response(id, rpc_error)).await?;
+                    state.err(id, rpc_error).await?;
                 }
             }
         }
@@ -99,19 +91,13 @@ pub(crate) async fn handle(
         | "thread/group/update"
         | "thread/group/setMembers"
         | "thread/group/delete" => {
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let dirs = state.workspaces.list();
             match apply_group_mutation(&req.method, &req.params, &dirs) {
                 Ok((workspace, result)) => {
-                    write_response(state.hub, state.client, ok_response(id, result)).await?;
+                    state.ok(id, result).await?;
                     // 广播给所有客户端（含本端）：列表层恒推，各自重拉
                     // `thread/listAll` 才能看到新组——通知本身不带组表。
                     let _ =
@@ -119,7 +105,7 @@ pub(crate) async fn handle(
                             .await;
                 }
                 Err(e) => {
-                    write_response(state.hub, state.client, err_response(id, e)).await?;
+                    state.err(id, e).await?;
                 }
             }
         }
