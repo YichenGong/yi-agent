@@ -17,7 +17,7 @@ use yi_agent_core::RootSessionId;
 use yi_agent_core::subagent::task::{AttemptId, TaskId, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryContext, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_store::ipc::{Daemon, IpcErrorCode, IpcRequest, IpcResponse, send_request};
 
@@ -25,7 +25,7 @@ struct StaticWorkspaceService {
     repository_root: PathBuf,
 }
 
-impl WorkerWorkspaceProvider for StaticWorkspaceService {
+impl WorkerWorkspaceService for StaticWorkspaceService {
     fn in_place_workspace(
         &self,
         root_session_id: &RootSessionId,
@@ -86,7 +86,7 @@ impl AgentWorkerFactory for RecordingFactory {
         }
     }
 
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(StaticWorkspaceService {
             repository_root: self.repository_root.clone(),
         }))

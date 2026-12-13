@@ -16,7 +16,7 @@ use yi_agent_core::subagent::task::{
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
     WorkerRecoveryContext, WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider, WorkerWorkspaceRegistry,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_store::repository::{
     RuntimeEvent, RuntimeRepository, WatchdogEvidence, WatchdogResourceWait, WatchdogTerminal,
@@ -148,8 +148,7 @@ struct MessageRecordingFactory {
     handles: Arc<Mutex<Vec<WorkerHandle>>>,
     recovery_preflights: Arc<Mutex<Vec<WorkerRecoveryPreflight>>>,
     recovery_probes: Arc<Mutex<Vec<WorkerStart>>>,
-    workspace_service: Option<Arc<dyn WorkerWorkspaceProvider>>,
-    workspace_registry: Option<Arc<dyn WorkerWorkspaceRegistry>>,
+    workspace_service: Option<Arc<dyn WorkerWorkspaceService>>,
 }
 
 impl AgentWorkerFactory for MessageRecordingFactory {
@@ -181,12 +180,8 @@ impl AgentWorkerFactory for MessageRecordingFactory {
         Box::pin(async move { Ok(handle) })
     }
 
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         self.workspace_service.clone()
-    }
-
-    fn worker_workspace_registry(&self) -> Option<Arc<dyn WorkerWorkspaceRegistry>> {
-        self.workspace_registry.clone()
     }
 }
 
@@ -216,7 +211,7 @@ struct StaticWorkspaceService {
     workspace: WorkerWorkspace,
 }
 
-impl WorkerWorkspaceProvider for StaticWorkspaceService {
+impl WorkerWorkspaceService for StaticWorkspaceService {
     fn in_place_workspace(
         &self,
         _root_session_id: &RootSessionId,
@@ -246,11 +241,7 @@ impl WorkerWorkspaceProvider for StaticWorkspaceService {
         // Read-only runs in the same place; the mode never changes a position.
         Ok(self.workspace.clone())
     }
-}
 
-/// The prepared-workspace lookup the runtime consults for a parent-chosen
-/// workdir. The test double holds exactly one prepared workspace.
-impl WorkerWorkspaceRegistry for StaticWorkspaceService {
     fn register_prepared(&self, workspace: &WorkerWorkspace) {
         let _ = workspace;
     }
@@ -269,6 +260,8 @@ impl WorkerWorkspaceRegistry for StaticWorkspaceService {
     }
 }
 
+/// The prepared-workspace lookup the runtime consults for a parent-chosen
+/// workdir. The test double holds exactly one prepared workspace.
 struct GitWorkspaceService {
     repository_root: std::path::PathBuf,
 }
@@ -279,7 +272,7 @@ impl GitWorkspaceService {
     }
 }
 
-impl WorkerWorkspaceProvider for GitWorkspaceService {
+impl WorkerWorkspaceService for GitWorkspaceService {
     fn in_place_workspace(
         &self,
         _root_session_id: &RootSessionId,
@@ -337,14 +330,7 @@ impl WorkerWorkspaceProvider for GitWorkspaceService {
             base_commit: String::new(),
         })
     }
-}
 
-/// Models a non-git application root: read-only provisioning works in place,
-/// while any coding request must be rejected by the coordinator before the
-/// service is asked for a worktree.
-/// Inspection is the registry's concern, so the double mirrors production: the
-/// provider resolves positions, the registry reports deliveries.
-impl WorkerWorkspaceRegistry for GitWorkspaceService {
     fn register_prepared(&self, _workspace: &WorkerWorkspace) {}
 
     fn prepared_workspace_for_workdir(
@@ -378,12 +364,17 @@ impl WorkerWorkspaceRegistry for GitWorkspaceService {
     }
 }
 
+/// Models a non-git application root: read-only provisioning works in place,
+/// while any coding request must be rejected by the coordinator before the
+/// service is asked for a worktree.
+/// Inspection is the registry's concern, so the double mirrors production: the
+/// provider resolves positions, the registry reports deliveries.
 #[derive(Clone)]
 struct NonGitWorkspaceService {
     repository_root: std::path::PathBuf,
 }
 
-impl WorkerWorkspaceProvider for NonGitWorkspaceService {
+impl WorkerWorkspaceService for NonGitWorkspaceService {
     fn read_only_workspace(
         &self,
         parent: Option<&WorkerWorkspace>,
@@ -428,8 +419,7 @@ impl WorkerWorkspaceProvider for NonGitWorkspaceService {
 struct WorkspaceObservingFactory {
     starts: Arc<Mutex<Vec<WorkerStart>>>,
     handles: Arc<Mutex<Vec<WorkerHandle>>>,
-    workspace_service: Arc<dyn WorkerWorkspaceProvider>,
-    workspace_registry: Option<Arc<dyn WorkerWorkspaceRegistry>>,
+    workspace_service: Arc<dyn WorkerWorkspaceService>,
 }
 
 impl AgentWorkerFactory for WorkspaceObservingFactory {
@@ -441,12 +431,8 @@ impl AgentWorkerFactory for WorkspaceObservingFactory {
             .unwrap_or_else(durable_context)
     }
 
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::clone(&self.workspace_service))
-    }
-
-    fn worker_workspace_registry(&self) -> Option<Arc<dyn WorkerWorkspaceRegistry>> {
-        self.workspace_registry.clone()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -477,7 +463,7 @@ struct DerivedWorkspaceService {
     repository_root: std::path::PathBuf,
 }
 
-impl WorkerWorkspaceProvider for DerivedWorkspaceService {
+impl WorkerWorkspaceService for DerivedWorkspaceService {
     fn in_place_workspace(
         &self,
         _root_session_id: &RootSessionId,
@@ -513,7 +499,7 @@ impl WorkerWorkspaceProvider for DerivedWorkspaceService {
 #[derive(Clone, Default)]
 struct FailingWorkspaceService;
 
-impl WorkerWorkspaceProvider for FailingWorkspaceService {
+impl WorkerWorkspaceService for FailingWorkspaceService {
     fn in_place_workspace(
         &self,
         _root_session_id: &RootSessionId,
@@ -675,7 +661,6 @@ async fn worker_receives_its_assigned_workspace_before_provider_start() {
         workspace_service: Arc::new(StaticWorkspaceService {
             workspace: workspace.clone(),
         }),
-        workspace_registry: None,
     });
     let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
     let session = coordinator.create_session().unwrap();
@@ -703,7 +688,6 @@ async fn child_recovery_context_uses_the_in_memory_workspace_assignment() {
         workspace_service: Arc::new(DerivedWorkspaceService {
             repository_root: directory.path().join("repo"),
         }),
-        workspace_registry: None,
     });
     let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
     let session = coordinator.create_session().unwrap();
@@ -757,7 +741,6 @@ async fn child_delivery_uses_the_assigned_workspace_lease() {
         workspace_service: Arc::new(DerivedWorkspaceService {
             repository_root: directory.path().join("repo"),
         }),
-        workspace_registry: None,
     });
     let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
     let session = coordinator.create_session().unwrap();
@@ -811,7 +794,6 @@ async fn workspace_provisioning_failure_is_terminal_before_provider_start() {
         starts: Arc::clone(&starts),
         handles,
         workspace_service: Arc::new(FailingWorkspaceService),
-        workspace_registry: None,
     });
     let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
     let session = coordinator.create_session().unwrap();
@@ -2920,7 +2902,7 @@ struct PreparedWorkdirService {
     prepared: WorkerWorkspace,
 }
 
-impl WorkerWorkspaceProvider for PreparedWorkdirService {
+impl WorkerWorkspaceService for PreparedWorkdirService {
     fn in_place_workspace(
         &self,
         _root_session_id: &RootSessionId,
@@ -2937,9 +2919,7 @@ impl WorkerWorkspaceProvider for PreparedWorkdirService {
     ) -> Result<WorkerWorkspace, WorkerError> {
         Ok(self.prepared.clone())
     }
-}
 
-impl WorkerWorkspaceRegistry for PreparedWorkdirService {
     fn register_prepared(&self, workspace: &WorkerWorkspace) {
         let _ = workspace;
     }
@@ -2952,7 +2932,6 @@ impl WorkerWorkspaceRegistry for PreparedWorkdirService {
         (self.prepared.path == workdir).then(|| self.prepared.clone())
     }
 }
-
 #[tokio::test]
 async fn a_coding_child_runs_in_the_workdir_its_parent_prepared() {
     let directory = TempDir::new().unwrap();
@@ -2986,8 +2965,7 @@ async fn a_coding_child_runs_in_the_workdir_its_parent_prepared() {
         prepared: workspace.clone(),
     });
     let factory = Arc::new(MessageRecordingFactory {
-        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceProvider>),
-        workspace_registry: Some(service as Arc<dyn WorkerWorkspaceRegistry>),
+        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceService>),
         ..Default::default()
     });
     let coordinator = RuntimeCoordinator::open(&database, factory.clone()).unwrap();
@@ -3049,7 +3027,6 @@ async fn a_root_runs_in_the_project_directory_without_creating_a_worktree() {
                 base_commit: String::new(),
             },
         }),
-        workspace_registry: None,
     });
     let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
     let session = coordinator.create_session().unwrap();
@@ -3089,8 +3066,7 @@ async fn mode_only_changes_write_access_not_the_directory() {
     let factory = Arc::new(WorkspaceObservingFactory {
         starts: Arc::clone(&starts),
         handles: Arc::new(Mutex::new(Vec::new())),
-        workspace_service: service.clone() as Arc<dyn WorkerWorkspaceProvider>,
-        workspace_registry: Some(service as Arc<dyn WorkerWorkspaceRegistry>),
+        workspace_service: service.clone() as Arc<dyn WorkerWorkspaceService>,
     });
     let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
     let session = coordinator.create_session().unwrap();
@@ -3148,8 +3124,7 @@ async fn a_relative_workdir_resolves_against_the_parents_position() {
         },
     });
     let factory = Arc::new(MessageRecordingFactory {
-        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceProvider>),
-        workspace_registry: Some(service as Arc<dyn WorkerWorkspaceRegistry>),
+        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceService>),
         ..Default::default()
     });
     let coordinator = RuntimeCoordinator::open(&database, factory.clone()).unwrap();
@@ -3198,8 +3173,7 @@ async fn read_only_child_runs_in_place_without_a_workspace_row() {
     initialize_git_repository(&repository_root);
     let service = Arc::new(GitWorkspaceService::new(repository_root.clone()));
     let factory = Arc::new(MessageRecordingFactory {
-        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceProvider>),
-        workspace_registry: Some(service as Arc<dyn WorkerWorkspaceRegistry>),
+        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceService>),
         ..Default::default()
     });
     let coordinator = RuntimeCoordinator::open(&database, factory.clone()).unwrap();
@@ -4644,8 +4618,7 @@ async fn non_git_coding_child_is_refused_without_a_queued_row() {
     std::fs::create_dir(&plain).unwrap();
     let service = Arc::new(GitWorkspaceService::new(repository_root.clone()));
     let factory = Arc::new(MessageRecordingFactory {
-        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceProvider>),
-        workspace_registry: Some(service as Arc<dyn WorkerWorkspaceRegistry>),
+        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceService>),
         ..Default::default()
     });
     let coordinator = RuntimeCoordinator::open(&database, factory.clone()).unwrap();
@@ -4714,8 +4687,7 @@ async fn an_empty_repository_is_refused_for_missing_head() {
     );
     let service = Arc::new(GitWorkspaceService::new(repository_root.clone()));
     let factory = Arc::new(MessageRecordingFactory {
-        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceProvider>),
-        workspace_registry: Some(service as Arc<dyn WorkerWorkspaceRegistry>),
+        workspace_service: Some(service.clone() as Arc<dyn WorkerWorkspaceService>),
         ..Default::default()
     });
     let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
@@ -4994,7 +4966,6 @@ async fn a_session_container_survives_worker_deadlines() {
         workspace_service: Arc::new(StaticWorkspaceService {
             workspace: workspace_position,
         }),
-        workspace_registry: None,
     });
     let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
     // A plain application-root attach promotes the root to a session container: a

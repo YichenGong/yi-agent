@@ -17,7 +17,7 @@ use yi_agent_core::live_settings::{AdmissionLimits, AdmissionLimitsSource, LiveS
 use yi_agent_core::subagent::task::{AttemptId, RootSessionId, TaskId, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryContext, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_store::runtime::RuntimeCoordinator;
 
@@ -76,7 +76,7 @@ struct LiveFactory {
     starts: Arc<Mutex<Vec<WorkerStart>>>,
 }
 
-impl WorkerWorkspaceProvider for LiveFactory {
+impl WorkerWorkspaceService for LiveFactory {
     fn in_place_workspace(
         &self,
         root: &RootSessionId,
@@ -104,7 +104,7 @@ impl WorkerWorkspaceProvider for LiveFactory {
 }
 
 impl AgentWorkerFactory for LiveFactory {
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(LiveFactory {
             limits: Arc::clone(&self.limits),
             static_units: self.static_units,
@@ -479,7 +479,7 @@ async fn a_failing_source_refuses_admission_with_a_stable_code() {
         starts: Arc<Mutex<Vec<WorkerStart>>>,
     }
 
-    impl WorkerWorkspaceProvider for BrokenFactory {
+    impl WorkerWorkspaceService for BrokenFactory {
         fn in_place_workspace(
             &self,
             root: &RootSessionId,
@@ -507,7 +507,7 @@ async fn a_failing_source_refuses_admission_with_a_stable_code() {
     }
 
     impl AgentWorkerFactory for BrokenFactory {
-        fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+        fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
             Some(Arc::new(BrokenFactory {
                 starts: Arc::clone(&self.starts),
             }))

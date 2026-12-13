@@ -32,7 +32,7 @@ use yi_agent_core::subagent::trace::TraceAggregator;
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, StopWitness, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
     WorkerRecoveryContext, WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider, WorkerWorkspaceRegistry,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_core::{
     Agent, AgentConfig, AgentError, AgentEvent, ContentBlock, Message, Provider, ProviderError,
@@ -200,10 +200,10 @@ pub struct DaemonAgentWorkerFactory {
     runtime_socket: PathBuf,
     sandbox: yi_agent_tools::SandboxMode,
     sandbox_writable_roots: Vec<PathBuf>,
+    /// The single service the coordinator registers a parent-prepared workdir
+    /// into and workers read it back from. One instance, one map: the register
+    /// and the read must reach the same state or a spawn resolves no workspace.
     workspace_service: Option<Arc<DaemonWorkspaceService>>,
-    /// The single registry instance the coordinator registers into and workers
-    /// read from. Separate from the position provider so both sides share one map.
-    workspace_registry: Option<Arc<DaemonWorkspaceService>>,
     recovery_workspace: Option<PathBuf>,
     catalog: Option<yi_agent_runtime::bootstrap::SkillsCatalogHandle>,
     /// Resident subagent capacity the daemon's coordinator admits. Roots do not
@@ -297,7 +297,6 @@ impl DaemonAgentWorkerFactory {
             sandbox: yi_agent_tools::SandboxMode::WorkspaceWrite,
             sandbox_writable_roots: Vec::new(),
             workspace_service: None,
-            workspace_registry: None,
             recovery_workspace: None,
             catalog: None,
             max_resident_subagents: yi_agent_runtime::config::RESIDENT_SUBAGENTS_DEFAULT,
@@ -402,8 +401,7 @@ impl DaemonAgentWorkerFactory {
     /// Configures the Git repository from which task worktrees are created.
     pub fn with_workspace(mut self, workspace: PathBuf) -> Self {
         self.recovery_workspace = Some(workspace.clone());
-        self.workspace_service = Some(Arc::new(DaemonWorkspaceService::new(workspace.clone())));
-        self.workspace_registry = Some(Arc::new(DaemonWorkspaceService::new(workspace)));
+        self.workspace_service = Some(Arc::new(DaemonWorkspaceService::new(workspace)));
         self
     }
 
@@ -713,7 +711,7 @@ impl DaemonWorkspaceService {
     }
 }
 
-impl WorkerWorkspaceProvider for DaemonWorkspaceService {
+impl WorkerWorkspaceService for DaemonWorkspaceService {
     fn read_only_workspace(
         &self,
         parent: Option<&WorkerWorkspace>,
@@ -761,9 +759,7 @@ impl WorkerWorkspaceProvider for DaemonWorkspaceService {
         // itself when this instance holds no record (a different instance than
         // the one the spawn registered into). A workdir the parent never created
         // is still refused.
-        if let Some(workspace) =
-            WorkerWorkspaceRegistry::prepared_workspace_for_workdir(self, workdir)
-        {
+        if let Some(workspace) = self.prepared_workspace_for_workdir(workdir) {
             return Ok(workspace);
         }
         let canonical = workdir
@@ -777,9 +773,7 @@ impl WorkerWorkspaceProvider for DaemonWorkspaceService {
         }
         self.register_workdir(&canonical)
     }
-}
 
-impl WorkerWorkspaceRegistry for DaemonWorkspaceService {
     fn inspect_delivery(&self, workspace: &WorkerWorkspace) -> Result<DeliveryReport, WorkerError> {
         self.inspect_delivery_report(workspace)
     }
@@ -871,28 +865,19 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
             .map(|binding| binding.admission_source())
     }
 
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         self.workspace_service
             .as_ref()
-            .map(|service| Arc::clone(service) as Arc<dyn WorkerWorkspaceProvider>)
+            .map(|service| Arc::clone(service) as Arc<dyn WorkerWorkspaceService>)
     }
 
     fn workspace_service_for_project(
         &self,
         workspace: &std::path::Path,
-    ) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(DaemonWorkspaceService::new(
             workspace.to_path_buf(),
         )))
-    }
-
-    fn worker_workspace_registry(&self) -> Option<Arc<dyn WorkerWorkspaceRegistry>> {
-        // One registry instance for the whole daemon: the coordinator registers a
-        // parent-prepared workdir here, and the worker-start read must reach the
-        // same map. The per-project position provider stays separate.
-        self.workspace_registry
-            .as_ref()
-            .map(|service| service.clone() as Arc<dyn WorkerWorkspaceRegistry>)
     }
 
     fn project_workspace_matches(
@@ -4680,7 +4665,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_round_trips_a_prepared_workdir_to_its_workspace() {
+    fn service_round_trips_a_prepared_workdir_to_its_workspace() {
         let directory = TempDir::new().unwrap();
         let repository = directory.path().join("repository");
         std::fs::create_dir(&repository).unwrap();
@@ -4688,18 +4673,18 @@ mod tests {
         let service = DaemonWorkspaceService::new(repository.clone());
 
         let workspace = service.observe_workdir(&repository).unwrap();
-        let registry: Arc<dyn WorkerWorkspaceRegistry> =
+        let service: Arc<dyn WorkerWorkspaceService> =
             Arc::new(DaemonWorkspaceService::new(repository.clone()));
-        registry.register_prepared(&workspace);
+        service.register_prepared(&workspace);
 
         assert_eq!(
-            registry
+            service
                 .prepared_workspace_for_workdir(&repository)
                 .map(|found| found.path),
             Some(workspace.path.clone())
         );
         assert_eq!(
-            registry.prepared_workspace_for_workdir(&directory.path().join("elsewhere")),
+            service.prepared_workspace_for_workdir(&directory.path().join("elsewhere")),
             None
         );
     }

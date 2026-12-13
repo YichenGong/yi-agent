@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use yi_agent_core::subagent::task::{DeliveryReport, TaskId, TaskRole, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryContext, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider, WorkerWorkspaceRegistry,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_store::ipc::{Daemon, IpcRequest, IpcResponse, send_request};
 use yi_agent_store::repository::RuntimeRepository;
@@ -18,7 +18,7 @@ struct DeliveryFactory {
     handles: Arc<Mutex<Vec<WorkerHandle>>>,
 }
 
-impl WorkerWorkspaceProvider for DeliveryFactory {
+impl WorkerWorkspaceService for DeliveryFactory {
     fn in_place_workspace(
         &self,
         root: &yi_agent_core::RootSessionId,
@@ -49,20 +49,7 @@ impl WorkerWorkspaceProvider for DeliveryFactory {
         position.lease_id = WorkspaceLeaseId::new();
         Ok(position)
     }
-}
 
-fn workspace(root: &yi_agent_core::RootSessionId, task: &yi_agent_core::TaskId) -> WorkerWorkspace {
-    WorkerWorkspace {
-        lease_id: WorkspaceLeaseId::new(),
-        repository_root: format!("/tmp/{root}").into(),
-        path: format!("/tmp/{root}/{task}").into(),
-        branch: format!("child-{task}"),
-        parent_branch: "main".into(),
-        base_commit: "fedcba9876543210fedcba9876543210fedcba98".into(),
-    }
-}
-
-impl WorkerWorkspaceRegistry for DeliveryFactory {
     fn register_prepared(&self, _workspace: &WorkerWorkspace) {}
 
     fn prepared_workspace_for_workdir(
@@ -82,14 +69,21 @@ impl WorkerWorkspaceRegistry for DeliveryFactory {
     }
 }
 
+fn workspace(root: &yi_agent_core::RootSessionId, task: &yi_agent_core::TaskId) -> WorkerWorkspace {
+    WorkerWorkspace {
+        lease_id: WorkspaceLeaseId::new(),
+        repository_root: format!("/tmp/{root}").into(),
+        path: format!("/tmp/{root}/{task}").into(),
+        branch: format!("child-{task}"),
+        parent_branch: "main".into(),
+        base_commit: "fedcba9876543210fedcba9876543210fedcba98".into(),
+    }
+}
 impl AgentWorkerFactory for DeliveryFactory {
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(self.clone()))
     }
 
-    fn worker_workspace_registry(&self) -> Option<Arc<dyn WorkerWorkspaceRegistry>> {
-        Some(Arc::new(self.clone()))
-    }
     fn recovery_context(&self) -> WorkerRecoveryContext {
         WorkerRecoveryContext {
             workspace_lease_id: Some("workspace:test".into()),

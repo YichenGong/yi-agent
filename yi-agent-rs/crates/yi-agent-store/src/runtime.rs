@@ -35,7 +35,7 @@ use yi_agent_core::subagent::trace::TraceFact;
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, StopConfirmation, WorkerError, WorkerHandle, WorkerRecoveryContext,
     WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart, WorkerWatchdogEvent,
-    WorkerWorkspace,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 
 use crate::repository::{
@@ -273,10 +273,9 @@ struct ForkUpload {
 pub struct RuntimeCoordinator {
     repository: Arc<Mutex<RuntimeRepository>>,
     factory: Arc<dyn AgentWorkerFactory>,
-    workspace_service: Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>>,
-    application_root_workspace_services: Mutex<
-        HashMap<RootSessionId, Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>>,
-    >,
+    workspace_service: Option<Arc<dyn WorkerWorkspaceService>>,
+    application_root_workspace_services:
+        Mutex<HashMap<RootSessionId, Arc<dyn WorkerWorkspaceService>>>,
     supervisors: Mutex<HashMap<RootSessionId, Arc<AsyncMutex<AgentSupervisor>>>>,
     resident_tasks: Mutex<HashSet<TaskId>>,
     resident_leases: Mutex<HashMap<TaskId, LeaseId>>,
@@ -416,22 +415,14 @@ impl AgentWorkerFactory for RoleAssignedFactory<'_> {
         self.inner.live_admission_limits()
     }
 
-    fn default_workspace_service(
-        &self,
-    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         self.inner.default_workspace_service()
-    }
-
-    fn worker_workspace_registry(
-        &self,
-    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceRegistry>> {
-        self.inner.worker_workspace_registry()
     }
 
     fn workspace_service_for_project(
         &self,
         workspace: &std::path::Path,
-    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         self.inner.workspace_service_for_project(workspace)
     }
 
@@ -2067,15 +2058,15 @@ impl RuntimeCoordinator {
         if workspace_mode == ChildWriteMode::Coding
             && let Some(workdir) = workdir.as_deref()
         {
-            let registry = self.factory.worker_workspace_registry().ok_or_else(|| {
+            let service = self.factory.default_workspace_service().ok_or_else(|| {
                 RuntimeCoordinatorError::Supervisor(
-                    "coding child requires a prepared-workspace registry".into(),
+                    "coding child requires a prepared-workspace service".into(),
                 )
             })?;
-            let observed = registry
+            let observed = service
                 .observe_workdir(workdir)
                 .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
-            registry.register_prepared(&observed);
+            service.register_prepared(&observed);
         }
         if let Some(model) = model {
             supervisor.lock().await.set_model(&child, model);
@@ -2437,7 +2428,7 @@ impl RuntimeCoordinator {
     fn workspace_service_for(
         &self,
         session: &RootSessionId,
-    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         lock_unpoisoned(&self.application_root_workspace_services)
             .get(session)
             .cloned()

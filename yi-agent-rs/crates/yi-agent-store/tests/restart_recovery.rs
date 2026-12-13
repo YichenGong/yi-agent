@@ -18,7 +18,7 @@ use yi_agent_core::subagent::task::{AttemptId, TaskId, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
     WorkerRecoveryContext, WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_store::repository::RuntimeRepository;
 use yi_agent_store::runtime::RuntimeCoordinator;
@@ -325,7 +325,7 @@ struct FixedWorkspaceProvider {
     root: PathBuf,
 }
 
-impl WorkerWorkspaceProvider for FixedWorkspaceProvider {
+impl WorkerWorkspaceService for FixedWorkspaceProvider {
     fn in_place_workspace(
         &self,
         _root_session_id: &RootSessionId,
@@ -385,7 +385,7 @@ impl AgentWorkerFactory for WorkspaceCapturingFactory {
     fn workspace_service_for_project(
         &self,
         workspace: &Path,
-    ) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(FixedWorkspaceProvider {
             root: workspace.to_path_buf(),
         }))
