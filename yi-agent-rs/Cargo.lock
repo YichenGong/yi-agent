@@ -5262,6 +5262,7 @@ name = "yi-agent-kanban-runner"
 version = "0.1.21"
 dependencies = [
  "chrono",
+ "clap",
  "libc",
  "serde",
  "serde_json",
