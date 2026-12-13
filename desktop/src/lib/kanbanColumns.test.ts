@@ -10,6 +10,7 @@ import {
   cardStatusLabel,
   cardStatusMeta,
   cardDependencySummary,
+  dependencyStateLabel,
   eligibleDependencyCandidates,
   filterCards,
   formatRelativeTime,
@@ -905,5 +906,27 @@ describe("isWaitingOnDependencies", () => {
     // 状态行说「执行中 / 合并中」时，旁边挂一个等前置的链条图标自相矛盾。
     expect(isWaitingOnDependencies(running)).toBe(false);
     expect(isWaitingOnDependencies(merging)).toBe(false);
+  });
+});
+
+describe("dependencyStateLabel", () => {
+  it("下游卡片即使是终态也说出真实状态，而不是一律「等待前置」", () => {
+    setActiveLocale("zh-CN");
+    // 下游行传 status: "waiting"，但终态卡的 state 必须优先于这个占位原因；
+    // 否则一张已完成的卡会被说成「等待前置」，读起来像它还卡着别人。
+    expect(dependencyStateLabel({ state: "done", status: "waiting" })).toBe("已完成");
+    expect(dependencyStateLabel({ state: "failed", status: "waiting" })).toBe("失败");
+    expect(dependencyStateLabel({ state: "cancelled", status: "waiting" })).toBe("已取消");
+    // 进行中的状态照旧。
+    expect(dependencyStateLabel({ state: "running", status: "waiting" })).toBe("执行中");
+    // 未知 state 才回落到通用文案。
+    expect(dependencyStateLabel({ state: "mystery", status: "waiting" })).toBe("等待前置");
+  });
+
+  it("派生原因优先于卡片状态", () => {
+    setActiveLocale("zh-CN");
+    expect(dependencyStateLabel({ state: "done", status: "satisfied" })).toBe("已完成");
+    expect(dependencyStateLabel({ state: "running", status: "failed" })).toBe("失败");
+    expect(dependencyStateLabel({ state: null, status: "missing" })).toBe("已删除");
   });
 });

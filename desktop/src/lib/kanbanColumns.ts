@@ -661,6 +661,15 @@ export function dependencyStateLabel(entry: {
           return t("common.kanban.status.awaitingMerge");
         case "merge_queued":
           return t("common.kanban.status.mergeQueued");
+        // 终态也要逐个说出真实名字：下游清单给每行传 `status: "waiting"` 只是
+        // 因为「它能不能开跑」对下游没有意义，并不代表这张卡真在等谁。少了这三
+        // 行，一张已完成的卡会被说成「等待前置」，看起来像还卡着别人。
+        case "done":
+          return t("common.kanban.status.done");
+        case "failed":
+          return t("common.kanban.status.failed");
+        case "cancelled":
+          return t("common.kanban.status.cancelled");
         default:
           return t("common.kanban.status.waitingDeps");
       }
