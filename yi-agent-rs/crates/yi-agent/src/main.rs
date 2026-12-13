@@ -379,6 +379,16 @@ fn format_revoke_result(device_id: &str, removed: bool) -> String {
     }
 }
 
+/// `app-server` 退出时等待 Tokio runtime 阻塞池收尾的上限。
+/// `tokio::io::stdin()` 内部依赖 `spawn_blocking` 阻塞在 `read(0)` 上；
+/// 默认 `Runtime::drop` 会无限等待，必须用 `shutdown_timeout` 兜底，
+/// 确保桌面端监督循环能在数秒内拉起新 sidecar。
+const APP_SERVER_RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn shutdown_app_server_runtime(rt: tokio::runtime::Runtime, timeout: std::time::Duration) {
+    rt.shutdown_timeout(timeout);
+}
+
 /// Run the JSON-RPC 2.0 app-server over stdio for the desktop GUI sidecar, over
 /// `ws://` for network clients, or as a merged stdio + relay session.
 ///
@@ -394,7 +404,7 @@ fn run_app_server(cli: Cli) -> Result<()> {
     // one source so a save is visible to all of them at once.
     let (config, settings_binding) = config::load_lenient_with_binding(&cli)?;
     let rt = tokio::runtime::Runtime::new()?;
-    match mode {
+    let res = match mode {
         AppServerMode::Stdio => rt.block_on(yi_agent_app_server::run_with_binding(
             tokio::io::stdin(),
             tokio::io::stdout(),
@@ -442,7 +452,9 @@ fn run_app_server(cli: Cli) -> Result<()> {
                 Some(settings_binding),
             ))
         }
-    }
+    };
+    shutdown_app_server_runtime(rt, APP_SERVER_RUNTIME_SHUTDOWN_TIMEOUT);
+    res
 }
 
 /// 中继出站模式:本地起一个只监听环回的 ws app-server,再把它与中继桥起来。
@@ -7457,5 +7469,25 @@ mod tests {
                 "per-turn delegation machinery must be gone, still found: {gone}"
             );
         }
+    }
+
+    #[test]
+    fn shutdown_app_server_runtime_returns_within_timeout_with_stuck_blocking_task() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("blocking task should start");
+
+        let started = std::time::Instant::now();
+        shutdown_app_server_runtime(rt, std::time::Duration::from_millis(100));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "runtime shutdown must not block indefinitely on stuck stdin/blocking threads"
+        );
     }
 }
