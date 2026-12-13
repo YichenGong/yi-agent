@@ -148,6 +148,7 @@ fn bare_method(method: &str) -> &str {
         "board/storePrefs" => "settings.write",
         "board/startLifecycle" => "lifecycle/create",
         "board/stopLifecycle" => "lifecycle/remove",
+        "board/setDeps" => "card.deps",
         "board/operation" => "board.operation",
         other => other,
     }
@@ -220,6 +221,7 @@ fn is_write(method: &str) -> bool {
             | "merge_recover"
             | "merge_cancel"
             | "card.state"
+            | "card.deps"
             | "lifecycle/create"
             | "lifecycle/remove"
             | "settings.write"
@@ -554,6 +556,37 @@ fn dispatch_in(
             service.set_state(card_id, parsed, detail)?;
             Ok(json!({ "ok": true }))
         }
+        // 整表替换依赖。之所以是整表而不是增删：并发编辑下「加一条」会与别人的
+        // 「减一条」互相覆盖，整表写入天然收敛到最后一个意图（spec §3.4）。
+        //
+        // 参数键是 `id`——app-server 的 `kanban/setDeps` 原样转发 `{id, depends_on}`。
+        // `depends_on` 必须显式给出（可以是空数组表示清空）：缺字段与「清空」
+        // 是两种意图，替调用方猜一种会让一次漏参变成一次静默删依赖。
+        "card.deps" => {
+            let card_id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "card.deps needs an `id`".to_string())?;
+            let depends_on = params
+                .get("depends_on")
+                .ok_or_else(|| "card.deps needs a `depends_on` array".to_string())?;
+            let depends_on = depends_on
+                .as_array()
+                .ok_or_else(|| "card.deps needs a `depends_on` array".to_string())?
+                .iter()
+                .map(|dep| {
+                    dep.as_str()
+                        .filter(|dep| !dep.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            "card.deps only accepts non-empty dependency ids".to_string()
+                        })
+                })
+                .collect::<Result<Vec<String>, String>>()?;
+            let saved = service.set_deps(card_id, depends_on)?;
+            Ok(json!({ "id": card_id, "depends_on": saved }))
+        }
         "lifecycle/create" => {
             let project = params
                 .get("project")
@@ -754,6 +787,166 @@ mod tests {
             .expect("enqueue must return an id");
         let delivered = yi_agent_kanban_core::inbox::enqueue_path(dir.path(), id);
         assert!(delivered.is_file(), "expected a delivery at {delivered:?}");
+    }
+
+    /// `card.deps` 是整表替换：写什么就是什么，返回落盘后的值。
+    #[test]
+    fn card_deps_replaces_the_whole_list_on_a_queued_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        board.enqueue(
+            yi_agent_kanban_core::card::CardId::new("card-1"),
+            PathBuf::from("a.spec.md"),
+            PathBuf::from("a.plan.md"),
+            chrono::Local::now(),
+        );
+        board.enqueue(
+            yi_agent_kanban_core::card::CardId::new("card-2"),
+            PathBuf::from("b.spec.md"),
+            PathBuf::from("b.plan.md"),
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let result = dispatch_with_global(
+            dir.path(),
+            None,
+            "card.deps",
+            &json!({ "id": "card-2", "depends_on": ["card-1"] }),
+        )
+        .unwrap();
+        assert_eq!(result, json!({ "id": "card-2", "depends_on": ["card-1"] }));
+        // 结果必须来自磁盘，不是内存里的回声。
+        let stored = crate::persist::load_board_strict(&dir.path().join("board.json")).unwrap();
+        assert_eq!(
+            stored
+                .get(&yi_agent_kanban_core::card::CardId::new("card-2"))
+                .unwrap()
+                .depends_on
+                .len(),
+            1
+        );
+    }
+
+    /// 清单名 `board/setDeps` 必须接到同一个分支上。
+    #[test]
+    fn the_declared_set_deps_name_reaches_the_same_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        for id in ["card-1", "card-2"] {
+            board.enqueue(
+                yi_agent_kanban_core::card::CardId::new(id),
+                PathBuf::from(format!("{id}.spec.md")),
+                PathBuf::from(format!("{id}.plan.md")),
+                chrono::Local::now(),
+            );
+        }
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let params = json!({ "id": "card-2", "depends_on": ["card-1"] });
+        let declared = dispatch_with_global(dir.path(), None, "board/setDeps", &params).unwrap();
+        let bare = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap();
+        assert_eq!(declared, bare);
+    }
+
+    /// 带 `request_id` 的整表写按账本幂等：重放不再写一次，只回同一个结果。
+    #[test]
+    fn card_deps_replays_from_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        for id in ["card-1", "card-2"] {
+            board.enqueue(
+                yi_agent_kanban_core::card::CardId::new(id),
+                PathBuf::from(format!("{id}.spec.md")),
+                PathBuf::from(format!("{id}.plan.md")),
+                chrono::Local::now(),
+            );
+        }
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let params = json!({
+            "id": "card-2", "depends_on": ["card-1"], "request_id": "req-1"
+        });
+        let first = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap();
+        // 走账本重放：同一个 request id 不再执行第二遍。
+        let replay = dispatch_with_global(dir.path(), None, "board/setDeps", &params).unwrap();
+        assert_eq!(first, replay);
+    }
+
+    /// 缺 `id` 或 `depends_on` 时必须拒绝，而不是猜一个空表写进去。
+    #[test]
+    fn card_deps_rejects_missing_params() {
+        let dir = tempfile::tempdir().unwrap();
+        for params in [json!({ "depends_on": [] }), json!({ "id": "card-1" })] {
+            let error = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap_err();
+            assert!(
+                error.contains("card.deps needs"),
+                "expected a param error for {params}: {error}"
+            );
+        }
+    }
+
+    /// 已经开跑的卡不能再改依赖：并发竞争下这一步必须在锁内挡。
+    #[test]
+    fn card_deps_rejects_a_card_that_left_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        for id in ["card-1", "card-2"] {
+            board.enqueue(
+                yi_agent_kanban_core::card::CardId::new(id),
+                PathBuf::from(format!("{id}.spec.md")),
+                PathBuf::from(format!("{id}.plan.md")),
+                chrono::Local::now(),
+            );
+        }
+        board
+            .transition(
+                &yi_agent_kanban_core::card::CardId::new("card-2"),
+                yi_agent_kanban_core::card::CardState::Running,
+            )
+            .unwrap();
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let error = dispatch_with_global(
+            dir.path(),
+            None,
+            "card.deps",
+            &json!({ "id": "card-2", "depends_on": ["card-1"] }),
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot declare dependencies"), "{error}");
+    }
+
+    /// 成环必须在 IPC 层被同一份校验挡住，且错误带环路径。
+    #[test]
+    fn card_deps_rejects_a_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        for id in ["card-1", "card-2"] {
+            board.enqueue(
+                yi_agent_kanban_core::card::CardId::new(id),
+                PathBuf::from(format!("{id}.spec.md")),
+                PathBuf::from(format!("{id}.plan.md")),
+                chrono::Local::now(),
+            );
+        }
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        dispatch_with_global(
+            dir.path(),
+            None,
+            "card.deps",
+            &json!({ "id": "card-2", "depends_on": ["card-1"] }),
+        )
+        .unwrap();
+        let error = dispatch_with_global(
+            dir.path(),
+            None,
+            "card.deps",
+            &json!({ "id": "card-1", "depends_on": ["card-2"] }),
+        )
+        .unwrap_err();
+        assert!(error.contains("cycle detected"), "{error}");
     }
 
     #[test]
@@ -2419,6 +2612,7 @@ max_tasks = 5
             "board/storePrefs",
             "board/startLifecycle",
             "board/stopLifecycle",
+            "board/setDeps",
         ];
         for name in known {
             assert!(
