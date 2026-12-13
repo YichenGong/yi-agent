@@ -112,6 +112,49 @@ pub struct KanbanCardView {
     pub stale: bool,
     pub merging: bool,
     pub merge_queue_position: Option<usize>,
+    /// 本卡启动前必须先 `Done` 的前置卡 id（持久化事实，顺序稳定无重复）。
+    pub depends_on: Vec<String>,
+    /// `depends_on` 的实时投影：含已归档 / 已删除的前置卡，标题已在看板侧解析好。
+    pub dependency_items: Vec<DependencyItemView>,
+    /// 未满足的前置条目；非 `queued` 或已全部满足时为空。
+    pub blocked_by: Vec<BlockedByEntryView>,
+    /// 正在等本卡的未归档下游卡片。
+    pub dependents: Vec<DependentEntryView>,
+}
+
+/// 单条前置依赖的展示项（spec §3.3）。
+///
+/// `status` 是看板**派生**的语义状态，不是卡片当前状态：已归档的 `Done` 前置卡
+/// 仍是 `satisfied`，而被 `purge` 掉的前置卡是 `missing`。TUI 只负责展示，
+/// 绝不从可见卡里自己重算——归档卡根本不在板面上。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyItemView {
+    pub id: String,
+    pub title: String,
+    /// 前置卡当前状态；看板上已经没有这张卡时为 `None`。
+    pub state: Option<String>,
+    /// 已归档的 `Done` 前置卡仍算满足，但板面上不再展示。
+    pub archived: bool,
+    /// `satisfied` / `waiting` / `failed` / `cancelled` / `missing`。
+    pub status: String,
+}
+
+/// 一条未满足的前置依赖：列表标记与详情段落都读它。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedByEntryView {
+    pub id: String,
+    pub title: String,
+    pub state: Option<String>,
+    /// `waiting` / `failed` / `cancelled` / `missing`。
+    pub reason: String,
+}
+
+/// 一张在等本卡的下游卡片。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependentEntryView {
+    pub id: String,
+    pub title: String,
+    pub state: String,
 }
 
 /// 合并被卡住的信息。`phase == "uncertain"` 时可在线恢复。
@@ -386,6 +429,11 @@ fn parse_online_cards(value: &Value) -> (Vec<KanbanCardView>, Option<String>) {
             stale: entry.get("stale").and_then(Value::as_bool) == Some(true),
             merging: entry.get("merging").and_then(Value::as_bool) == Some(true),
             merge_queue_position: merge_queue_position(entry),
+            // 旧 daemon 不带这四个字段：缺省即「没有依赖」，行为与改版前一致。
+            depends_on: dependency_ids(entry.get("depends_on")),
+            dependency_items: dependency_items_of(entry.get("dependency_items")),
+            blocked_by: blocked_by_of(entry.get("blocked_by")),
+            dependents: dependents_of(entry.get("dependents")),
             id,
         });
     }
@@ -457,7 +505,10 @@ fn offline_board(state_dir: &Path, reason: String) -> KanbanBoardSnapshot {
     let mut parse_warning = None;
     let cards = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<Board>(&text) {
-            Ok(board) => board.visible().map(card_to_view).collect(),
+            Ok(board) => board
+                .visible()
+                .map(|card| card_to_view(&board, card))
+                .collect(),
             Err(error) => {
                 parse_warning = Some(format!("board.json 解析失败：{error}"));
                 Vec::new()
@@ -491,7 +542,7 @@ fn read_switch_offline(state_dir: &Path) -> (bool, String) {
     (resolve(global, project).is_enabled(), scope.to_string())
 }
 
-fn card_to_view(card: &Card) -> KanbanCardView {
+fn card_to_view(board: &Board, card: &Card) -> KanbanCardView {
     let id = card.id.0.clone();
     let spec_path = path_string(&card.spec_path);
     // 状态与种类都走 serde：与 `board/list` 的在线 JSON 同源，绝不自写 match。
@@ -522,6 +573,39 @@ fn card_to_view(card: &Card) -> KanbanCardView {
         stale: false,
         merging: false,
         merge_queue_position: None,
+        // 依赖三项都问 `Board`：已归档的前置卡不在 `visible()` 里，只有它能
+        // 同时给出标题、归档标记与派生状态（spec §3.3）。
+        depends_on: card.depends_on.iter().map(|id| id.0.clone()).collect(),
+        dependency_items: board
+            .dependency_items(card)
+            .into_iter()
+            .map(|item| DependencyItemView {
+                id: item.id.0,
+                title: item.title,
+                state: item.state.map(enum_name),
+                archived: item.archived,
+                status: enum_name(item.status),
+            })
+            .collect(),
+        blocked_by: board
+            .blocked_by(card)
+            .into_iter()
+            .map(|entry| BlockedByEntryView {
+                id: entry.id.0,
+                title: entry.title,
+                state: entry.state.map(enum_name),
+                reason: enum_name(entry.reason),
+            })
+            .collect(),
+        dependents: board
+            .dependents(&card.id)
+            .into_iter()
+            .map(|entry| DependentEntryView {
+                id: entry.id.0,
+                title: entry.title,
+                state: enum_name(entry.state),
+            })
+            .collect(),
         id,
     }
 }
@@ -594,6 +678,127 @@ fn enum_name<T: serde::Serialize>(value: T) -> String {
         .unwrap_or_default()
 }
 
+/// `depends_on` 数组 → id 列表。缺字段 / 非数组一律为空；空串丢弃。
+fn dependency_ids(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| non_empty(item.as_str()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 依赖状态只认五个契约值：认不出的条目**丢掉**而不是补默认值。
+///
+/// 补一个 `"waiting"` 出去会把一张状态未知的卡说成「在等它」，比少显示一条
+/// 更误导；桌面端 `toCards` 用的是同一条规矩。
+fn dependency_status(value: Option<&Value>) -> Option<String> {
+    const STATUSES: [&str; 5] = ["satisfied", "waiting", "failed", "cancelled", "missing"];
+    let status = non_empty(value?.as_str())?;
+    STATUSES
+        .iter()
+        .find(|known| **known == status)
+        .map(|known| (*known).to_string())
+}
+
+/// 未满足原因只认四个契约值（`satisfied` 不在其中）。
+fn blocked_reason(value: Option<&Value>) -> Option<String> {
+    const REASONS: [&str; 4] = ["waiting", "failed", "cancelled", "missing"];
+    let reason = non_empty(value?.as_str())?;
+    REASONS
+        .iter()
+        .find(|known| **known == reason)
+        .map(|known| (*known).to_string())
+}
+
+/// 前置卡的 `state` 可以是 `null`（已被 `purge`）。
+fn nullable_state_of(value: Option<&Value>) -> Option<String> {
+    non_empty(value.and_then(Value::as_str))
+}
+
+fn dependency_items_of(value: Option<&Value>) -> Vec<DependencyItemView> {
+    let Some(entries) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let Some(id) = non_empty(object.get("id").and_then(Value::as_str)) else {
+            continue;
+        };
+        // 缺 status 的条目整条丢掉：见 `dependency_status` 的取舍说明。
+        let Some(status) = dependency_status(object.get("status")) else {
+            continue;
+        };
+        items.push(DependencyItemView {
+            title: non_empty(object.get("title").and_then(Value::as_str))
+                .unwrap_or_else(|| id.clone()),
+            state: nullable_state_of(object.get("state")),
+            archived: object.get("archived").and_then(Value::as_bool) == Some(true),
+            status,
+            id,
+        });
+    }
+    items
+}
+
+fn blocked_by_of(value: Option<&Value>) -> Vec<BlockedByEntryView> {
+    let Some(entries) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let Some(id) = non_empty(object.get("id").and_then(Value::as_str)) else {
+            continue;
+        };
+        let Some(reason) = blocked_reason(object.get("reason")) else {
+            continue;
+        };
+        out.push(BlockedByEntryView {
+            title: non_empty(object.get("title").and_then(Value::as_str))
+                .unwrap_or_else(|| id.clone()),
+            state: nullable_state_of(object.get("state")),
+            reason,
+            id,
+        });
+    }
+    out
+}
+
+fn dependents_of(value: Option<&Value>) -> Vec<DependentEntryView> {
+    let Some(entries) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let Some(id) = non_empty(object.get("id").and_then(Value::as_str)) else {
+            continue;
+        };
+        out.push(DependentEntryView {
+            title: non_empty(object.get("title").and_then(Value::as_str))
+                .unwrap_or_else(|| id.clone()),
+            state: object
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            id,
+        });
+    }
+    out
+}
+
 /// 队列名次只认正整数：`null` 表示不在队列，0 / 负数都算契约漂移。
 fn merge_queue_position(entry: &Value) -> Option<usize> {
     entry
@@ -612,7 +817,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use yi_agent_kanban_core::board::Board;
-    use yi_agent_kanban_core::card::CardId;
+    use yi_agent_kanban_core::card::{CardId, CardState};
     use yi_agent_kanban_ipc::server::socket_path;
 
     // -- helpers -----------------------------------------------------------
@@ -1110,5 +1315,262 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&prefs).expect("read prefs"))
                 .expect("prefs json");
         assert_eq!(value["superpowers_kanban"], json!(false));
+    }
+
+    // -- 依赖字段（spec §3.3） --------------------------------------------
+
+    /// 在线应答里的四个依赖字段逐条归一化；认不出形状的条目丢弃而不是猜。
+    #[test]
+    fn online_snapshot_parses_dependency_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+
+        let board = json!({
+            "cards": [{
+                "id": "target",
+                "state": "queued",
+                "spec_path": "/proj/target.spec.md",
+                "enqueued_at": "2026-12-01T00:00:00+08:00",
+                "depends_on": ["dep-a", "dep-b"],
+                "dependency_items": [
+                    {
+                        "id": "dep-a",
+                        "title": "前置 A",
+                        "state": "running",
+                        "archived": false,
+                        "status": "waiting",
+                    },
+                    {
+                        "id": "dep-b",
+                        "title": "前置 B",
+                        "state": "done",
+                        "archived": true,
+                        "status": "satisfied",
+                    },
+                    // 缺 status：整条丢弃。
+                    {"id": "dep-c", "title": "坏条目", "state": "queued"},
+                    // 缺 id：整条丢弃。
+                    {"title": "无 id", "status": "waiting"},
+                ],
+                "blocked_by": [{
+                    "id": "dep-a",
+                    "title": "前置 A",
+                    "state": "running",
+                    "reason": "waiting",
+                }],
+                "dependents": [{"id": "down-1", "title": "下游 1", "state": "queued"}],
+            }],
+        });
+        let _ = serve(&state_dir, 2, move |method, _params| match method {
+            "board/list" => board.clone(),
+            "board/readSwitch" => json!({"on": true, "source": "project"}),
+            other => panic!("unexpected method: {other}"),
+        });
+
+        let snapshot = fetch_board(workdir);
+        let card = snapshot.find_card("target").expect("target");
+
+        assert_eq!(
+            card.depends_on,
+            vec!["dep-a".to_string(), "dep-b".to_string()]
+        );
+
+        assert_eq!(
+            card.dependency_items.len(),
+            2,
+            "{:?}",
+            card.dependency_items
+        );
+        let first = &card.dependency_items[0];
+        assert_eq!(first.id, "dep-a");
+        assert_eq!(first.title, "前置 A");
+        assert_eq!(first.state.as_deref(), Some("running"));
+        assert!(!first.archived);
+        assert_eq!(first.status, "waiting");
+        let second = &card.dependency_items[1];
+        assert_eq!(second.state.as_deref(), Some("done"));
+        assert!(second.archived);
+        assert_eq!(second.status, "satisfied");
+
+        assert_eq!(card.blocked_by.len(), 1);
+        assert_eq!(card.blocked_by[0].reason, "waiting");
+        assert_eq!(card.blocked_by[0].state.as_deref(), Some("running"));
+
+        assert_eq!(card.dependents.len(), 1);
+        assert_eq!(card.dependents[0].id, "down-1");
+        assert_eq!(card.dependents[0].title, "下游 1");
+        assert_eq!(card.dependents[0].state, "queued");
+    }
+
+    /// 旧 daemon 的应答没有这四个字段：一律回落为空，渲染与改版前完全一致。
+    #[test]
+    fn online_snapshot_without_dependency_fields_defaults_to_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+
+        let board = json!({
+            "cards": [card("old-1", "queued", "2026-12-01T00:00:00+08:00")],
+        });
+        let _ = serve(&state_dir, 2, move |method, _params| match method {
+            "board/list" => board.clone(),
+            "board/readSwitch" => json!({"on": true, "source": "project"}),
+            other => panic!("unexpected method: {other}"),
+        });
+
+        let snapshot = fetch_board(workdir);
+        let card = snapshot.find_card("old-1").expect("old-1");
+        assert!(card.depends_on.is_empty());
+        assert!(card.dependency_items.is_empty());
+        assert!(card.blocked_by.is_empty());
+        assert!(card.dependents.is_empty());
+    }
+
+    /// 离线路径必须问 `Board`，不能从可见卡里自己拼：已归档的 `Done` 前置卡
+    /// 不在 `visible()` 里，却仍要解析出标题与 `satisfied`。
+    #[test]
+    fn offline_snapshot_resolves_dependency_fields_through_the_board() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+
+        let now = chrono::Local::now();
+        let mut board = Board::new();
+        for id in ["dep-done", "dep-fail", "dep-wait", "target", "down-1"] {
+            board.enqueue(
+                CardId::new(id),
+                PathBuf::from(format!("/proj/{id}.spec.md")),
+                PathBuf::from(format!("/proj/{id}.plan.md")),
+                now,
+            );
+        }
+        // dep-done: 跑完并归档 → 已满足，但不在板面上。
+        board.claim_next_launch();
+        board
+            .transition(&CardId::new("dep-done"), CardState::Done)
+            .unwrap();
+        board.archive(&CardId::new("dep-done")).unwrap();
+        // dep-fail: 异常前置。
+        board
+            .transition(&CardId::new("dep-fail"), CardState::Failed)
+            .unwrap();
+        // target 同时依赖三者；down-1 依赖 target。
+        board
+            .set_depends_on(
+                &CardId::new("target"),
+                vec![
+                    CardId::new("dep-done"),
+                    CardId::new("dep-fail"),
+                    CardId::new("dep-wait"),
+                ],
+            )
+            .unwrap();
+        board
+            .set_depends_on(&CardId::new("down-1"), vec![CardId::new("target")])
+            .unwrap();
+
+        std::fs::write(
+            state_dir.join("board.json"),
+            serde_json::to_string(&board).expect("encode board"),
+        )
+        .expect("write board");
+
+        let snapshot = fetch_board(workdir);
+        assert!(matches!(snapshot.mode, BoardMode::OfflineReadOnly { .. }));
+        // 归档卡不展示。
+        assert!(snapshot.find_card("dep-done").is_none());
+
+        let target = snapshot.find_card("target").expect("target");
+        assert_eq!(target.state, "queued");
+        assert_eq!(target.depends_on.len(), 3);
+
+        let items = &target.dependency_items;
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id, "dep-done");
+        // 标题与状态都从 Board 解析，不是 id 占位。
+        assert_eq!(items[0].title, "dep-done.spec.md");
+        assert_eq!(items[0].state.as_deref(), Some("done"));
+        assert!(items[0].archived, "归档标记必须来自 Board");
+        assert_eq!(items[0].status, "satisfied");
+
+        assert_eq!(items[1].status, "failed");
+        assert!(!items[1].archived);
+        assert_eq!(items[2].status, "waiting");
+
+        // 未满足项只有后两条：`blocked_by` 由 Board 过滤。
+        let blocked: Vec<&str> = target
+            .blocked_by
+            .iter()
+            .map(|e| e.reason.as_str())
+            .collect();
+        assert_eq!(blocked, vec!["failed", "waiting"]);
+        assert_eq!(target.blocked_by[0].id, "dep-fail");
+
+        // 下游：target 的 down-1。
+        assert_eq!(target.dependents.len(), 1);
+        assert_eq!(target.dependents[0].id, "down-1");
+        assert_eq!(target.dependents[0].state, "queued");
+        assert_eq!(target.dependents[0].title, "down-1.spec.md");
+
+        // dep-wait 有一个下游（target），自身没有前置。
+        let wait = snapshot.find_card("dep-wait").expect("dep-wait");
+        assert!(wait.dependency_items.is_empty());
+        assert!(wait.blocked_by.is_empty());
+        assert_eq!(wait.dependents.len(), 1);
+        assert_eq!(wait.dependents[0].id, "target");
+    }
+
+    /// 前置卡被 `purge` 后板面上没有它：`state` 为 `None`、状态为 `missing`，
+    /// 下游必须亮红灯而不是静默当作已满足。
+    #[test]
+    fn offline_snapshot_marks_purged_dependency_as_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+
+        let now = chrono::Local::now();
+        let mut board = Board::new();
+        board.enqueue(
+            CardId::new("gone"),
+            PathBuf::from("/proj/gone.spec.md"),
+            PathBuf::from("/proj/gone.plan.md"),
+            now,
+        );
+        board.enqueue(
+            CardId::new("target"),
+            PathBuf::from("/proj/target.spec.md"),
+            PathBuf::from("/proj/target.plan.md"),
+            now,
+        );
+        board
+            .transition(&CardId::new("gone"), CardState::Cancelled)
+            .unwrap();
+        board.archive(&CardId::new("gone")).unwrap();
+        board
+            .set_depends_on(&CardId::new("target"), vec![CardId::new("gone")])
+            .unwrap();
+        board.purge(&CardId::new("gone")).unwrap();
+
+        std::fs::write(
+            state_dir.join("board.json"),
+            serde_json::to_string(&board).expect("encode board"),
+        )
+        .expect("write board");
+
+        let target = fetch_board(workdir)
+            .find_card("target")
+            .cloned()
+            .expect("target");
+        assert_eq!(target.dependency_items.len(), 1);
+        let item = &target.dependency_items[0];
+        assert_eq!(item.id, "gone");
+        assert_eq!(item.state, None);
+        assert!(!item.archived);
+        assert_eq!(item.status, "missing");
+        assert_eq!(target.blocked_by.len(), 1);
+        assert_eq!(target.blocked_by[0].reason, "missing");
     }
 }

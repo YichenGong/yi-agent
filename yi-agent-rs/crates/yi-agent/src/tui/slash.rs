@@ -1676,6 +1676,10 @@ mod tests {
                 stale: false,
                 merging: false,
                 merge_queue_position: None,
+                depends_on: Vec::new(),
+                dependency_items: Vec::new(),
+                blocked_by: Vec::new(),
+                dependents: Vec::new(),
             }
         }
 
