@@ -8,6 +8,5 @@ pub mod manifest;
 pub mod query_client;
 pub mod refresh;
 pub mod supervisor;
-pub mod switch;
 pub mod watch;
 pub mod watchman;
