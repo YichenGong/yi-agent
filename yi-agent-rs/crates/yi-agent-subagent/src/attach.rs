@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use yi_agent_core::subagent::worker::AgentWorkerFactory;
 use yi_agent_runtime::config::RuntimeConfig;
-use yi_agent_store::ipc::{Daemon, DaemonClient, IpcError, IpcResponse, RemoteError};
+use yi_agent_store::ipc::{Daemon, DaemonClient, IpcError, IpcResponse};
 
 use crate::AttachedRoot;
 
@@ -421,7 +421,9 @@ pub fn attach_project_runtime_with_environment_and_binding(
             // The typed call turns the daemon's rejection into `Err`, so the
             // actionable one-liner is built from it here rather than from a
             // frame that no longer exists.
-            IpcError::Remote { .. } => AttachFailure::new("attach", describe_rejection(&error)),
+            IpcError::Remote { .. } => {
+                AttachFailure::new("attach", describe_rejection("attachment", &error))
+            }
             _ => AttachFailure::new("attach", error),
         })?;
     // 借用了别人的 daemon 就不监督：监督者应是那个真正拥有 daemon 的进程。
@@ -453,21 +455,19 @@ pub fn attach_project_runtime_with_environment_and_binding(
 /// behind `Remote { code: InvalidState, message: Some(...) }`, which reads like
 /// an internal admission fault rather than the local git state the user can fix.
 ///
-/// Rendering goes through [`RemoteError`] so the message keeps the exact
-/// `{code}: {message}` / `{code}` shape it had when this read a raw frame; the
-/// prefix is the trace's stable contract, so it stays even though the typed
-/// call no longer hands back a response variant.
-fn describe_rejection(error: &IpcError) -> String {
-    match error {
-        IpcError::Remote { code, message } => {
-            let rejection = RemoteError {
-                code: *code,
-                message: message.clone(),
-            };
-            format!("daemon rejected the runtime attachment: {rejection}")
-        }
-        other => format!("daemon rejected the runtime attachment: {other}"),
-    }
+/// `stage` names the step that was rejected -- attaching a root and activating
+/// one are different steps on the same trace, and a line that names the wrong
+/// one sends the reader to the wrong place. It is a parameter rather than a
+/// constant so each caller keeps the wording it had when it formatted a raw
+/// frame, and so a future step cannot inherit a neighbour's name by accident.
+///
+/// The tail is [`IpcError`]'s own `Display`. Since `IpcError::Remote` renders
+/// `{code}` / `{code}: {message}` exactly as `RemoteError` does (an absent or
+/// empty message prints the bare code), reusing it keeps the shape this line
+/// had when it read a raw frame -- and keeps the two in step by construction
+/// rather than by a clone that has to be kept in step.
+fn describe_rejection(stage: &str, error: &IpcError) -> String {
+    format!("daemon rejected the runtime {stage}: {error}")
 }
 
 /// This crate's root expressed as the store's, for the typed client.
@@ -495,10 +495,16 @@ pub fn activate_root(
     DaemonClient::with_socket(socket_path.to_path_buf())
         .activate_root(&as_ipc_root(root), objective)
         .map_err(|error| match error {
-            // The rejection keeps the trace's `daemon rejected ...` framing it
-            // had when this formatted the raw frame; the typed call replaces the
-            // old `{other:?}` dump with the code and message the user can act on.
-            IpcError::Remote { .. } => describe_rejection(&error),
+            // A rejection keeps the trace's `daemon rejected ...` framing, and
+            // names *this* step: activating is not attaching, and a line that
+            // said "attachment" here would point at the wrong call.
+            IpcError::Remote { .. } => describe_rejection("activation", &error),
+            // Everything else keeps the plain `Display` it had before. The old
+            // arm here was a `{other:?}` dump, which printed the whole
+            // `InvalidData { .. }` tree; `Display` says the same thing in one
+            // readable line, and -- unlike the attach path, whose `stage` field
+            // is already `attach` -- there is no `AttachFailure` to supply a
+            // stage, so prefixing would invent a wording no caller ever had.
             other => other.to_string(),
         })
 }
@@ -1355,6 +1361,38 @@ mod tests {
             factory.resolved_model_for_test(),
             "healed",
             "a fixed catalog must take effect on the next call"
+        );
+    }
+
+    /// 附着与激活是两步，拒绝文案必须点出是哪一步。
+    ///
+    /// 这两句曾共用一个 "attachment" 前缀，因为激活的 `Remote` 拒绝被路由给
+    /// 了附着的格式化助手。用户读到 "rejected the runtime attachment" 却是在
+    /// 激活失败时，会去查附着调用，查不到问题。`stage` 是参数正是为了让每个
+    /// 调用点只能写自己的那一步。
+    #[test]
+    fn a_rejection_names_the_stage_that_failed() {
+        let error = yi_agent_store::ipc::IpcError::Remote {
+            code: yi_agent_store::ipc::IpcErrorCode::InvalidState,
+            message: Some("the checkout is dirty".to_string()),
+        };
+        assert_eq!(
+            super::describe_rejection("attachment", &error),
+            "daemon rejected the runtime attachment: invalid_state: the checkout is dirty"
+        );
+        assert_eq!(
+            super::describe_rejection("activation", &error),
+            "daemon rejected the runtime activation: invalid_state: the checkout is dirty"
+        );
+
+        // 无 message 的帧只留裸 code：与 `RemoteError` 同一形状，也仍是旧文案。
+        let bare = yi_agent_store::ipc::IpcError::Remote {
+            code: yi_agent_store::ipc::IpcErrorCode::NotFound,
+            message: None,
+        };
+        assert_eq!(
+            super::describe_rejection("activation", &bare),
+            "daemon rejected the runtime activation: not_found"
         );
     }
 }
