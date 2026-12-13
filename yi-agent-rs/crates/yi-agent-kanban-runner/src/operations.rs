@@ -35,9 +35,8 @@
 //! 业务状态的幂等性（例如 inbox 投递按卡片 id 去重），账本只负责不替调用方
 //! 编造一个"成功了"的结论。
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -337,22 +336,11 @@ impl OperationLedger {
     ///
     /// 不在 drop 时 unlink：删文件会让另一个进程在旧 inode 上持锁、在新
     /// inode 上再取到锁，等于没锁（与 `persist.rs` 同理由）。
-    fn lock(&self) -> Result<File, LedgerError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| LedgerError::Io(error.to_string()))?;
-        }
+    /// 该不变量由 [`crate::file_lock::FileLock`] 统一保证。
+    fn lock(&self) -> Result<crate::file_lock::FileLock, LedgerError> {
         let path = self.path.with_extension("lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|error| LedgerError::Io(error.to_string()))?;
-        let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if outcome != 0 {
-            return Err(LedgerError::Io(std::io::Error::last_os_error().to_string()));
-        }
-        Ok(file)
+        crate::file_lock::FileLock::lock_blocking(&path)
+            .map_err(|error| LedgerError::Io(error.to_string()))
     }
 }
 
