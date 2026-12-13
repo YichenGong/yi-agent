@@ -2683,13 +2683,16 @@ impl BoardService {
             }
             Ok(next_state)
         })?;
-        {
+        // 短锁只摘内存态：`MergeLock` / `Lease` 是 OS 锁句柄，drop 即 `flock`
+        // 释放，必须留到锁外。
+        let (gate, lease) = {
             let mut inner = self.lock();
-            inner.merge_gate = None;
             inner.merge_accepted_on_tick = None;
-            inner.leases.remove(&id);
-        }
+            (inner.merge_gate.take(), inner.leases.remove(&id))
+        };
         crate::merge_lock::clear_holder(&self.state_dir);
+        drop(gate);
+        drop(lease);
         Ok(MergeRecoverOutcome {
             card_id: card_id.to_string(),
             action_id: action_id.to_string(),
@@ -2860,18 +2863,24 @@ impl BoardService {
             &record.action_id,
         ) {
             Ok(true) => {
-                let mut inner = self.lock();
-                inner.merge_gate = None;
-                inner.merge_accepted_on_tick = None;
-                inner
-                    .leases
-                    .retain(|id, _| id != &CardId::new(record.card_id.clone()));
-                drop(inner);
+                // 短锁只做内存态摘除：`MergeLock` 与 `Lease` 都是 OS 锁句柄，
+                // drop 即 `flock` 释放，必须在锁外做。
+                let (gate, lease) = {
+                    let mut inner = self.lock();
+                    let gate = inner.merge_gate.take();
+                    inner.merge_accepted_on_tick = None;
+                    let lease = inner.leases.remove(&CardId::new(record.card_id.clone()));
+                    (gate, lease)
+                };
+                // 仍持有 gate 时清 holder：先放 OS 锁再清记录，中间那一瞬别的
+                // 进程可能已经抢到锁，我们就会把它的记录误删。
                 crate::merge_lock::clear_holder_if_matches(
                     &self.state_dir,
                     &record.card_id,
                     std::process::id(),
                 );
+                drop(gate);
+                drop(lease);
                 if let Err(error) = persist::with_board(&self.state_dir, |board| {
                     board
                         .set_detail(&CardId::new(record.card_id.clone()), None)
