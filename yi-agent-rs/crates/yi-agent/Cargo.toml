@@ -73,8 +73,6 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 sha2 = "0.10"
-serde_json = { workspace = true }
-libc = "0.2"
 proptest = { workspace = true }
 toml = "0.8"
 regex = "1"
