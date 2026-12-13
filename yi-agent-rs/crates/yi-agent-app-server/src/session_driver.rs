@@ -244,25 +244,6 @@ pub(crate) struct DriverState {
     pub results: Vec<ActionResult>,
 }
 
-/// 驱动动作的准入闸门。
-///
-/// # 为什么是一个 trait 而不是直接判权限
-///
-/// 判定要读磁盘上的绑定、授权表与生命周期（见 `plugin_manager`），而
-/// `session_driver` 是纯协议层：它不该知道那些文件长什么样。更实际的理由是
-/// 测试：要证明"没有 Launch 权限时不会起会话"，必须能注入一个"现在拒绝"的
-/// 判定，而不是去构造一整套实例根、签名包与授权表——那测的是夹具，不是门禁。
-///
-/// 返回 `Err` 即拒绝，错误原样上行到动作结果。**不做重试、不转成"无事可做"**：
-/// 一次权限拒绝若被伪装成"插件没安排活"，用户会看到系统安静地停摆。
-pub(crate) trait DriverGate: Send + Sync {
-    /// 允许这个插件在这个项目里**新建**会话吗。
-    ///
-    /// 只用于 `Launch`。`Append` 续跑的是宿主已持有的会话，它的准入在建会话时
-    /// 已经判过一次；每轮再判会导致插件升级后正在跑的会话被拦腰截断。
-    fn may_launch(&self, project: &Path, plugin: &str) -> Result<(), String>;
-}
-
 /// 执行动作的副作用。真实现复用 `start_thread_core` / `prepare_turn_core` 的
 /// 无响应帧路径；测试用替身驱动纯逻辑。
 pub(crate) trait SessionLauncher {

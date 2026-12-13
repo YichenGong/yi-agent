@@ -305,9 +305,6 @@ pub(crate) async fn driver_tick_for_projects<F>(
                 // 替所有项目写一遍 meta,并把「谁拉起组长」变成驱动器。`None`
                 // 是诚实取值:该 launcher 只负责起被驱动的会话。
                 lead_target: None,
-                // 驱动闸门：插件平台移除后没有授权表可读，故不设闸。
-                // `DriverGate` trait 本身保留，等内建驱动接入时再决定权限模型。
-                driver_gate: None,
                 #[cfg(test)]
                 before_prompt_send: None,
             };

@@ -372,12 +372,12 @@ pub fn build_tool_setup_owned(
     //
     // 配置损坏(`Err`)同样退回空 manager:一份坏掉的 JSON 不该把「修好它」的
     // 唯一入口(`mcp_reload`)一起废掉。
-    let mcp = match yi_agent_mcp::register_mcp_tools_with(&mut registry, &cfg.workdir, None) {
+    let mcp = match yi_agent_mcp::register_mcp_tools(&mut registry, &cfg.workdir) {
         Ok(Some(manager)) => manager,
-        Ok(None) => yi_agent_mcp::McpManager::empty_with_launcher(None),
+        Ok(None) => yi_agent_mcp::McpManager::empty(),
         Err(err) => {
             tracing::warn!("MCP config unavailable; starting with an empty manager: {err:#}");
-            yi_agent_mcp::McpManager::empty_with_launcher(None)
+            yi_agent_mcp::McpManager::empty()
         }
     };
 

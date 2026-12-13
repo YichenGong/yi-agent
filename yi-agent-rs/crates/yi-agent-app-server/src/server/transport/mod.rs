@@ -1006,7 +1006,6 @@ where
                             // 本动作是「把已投递的消息补开一轮」而非组长唤醒：
                             // 目标由事件给定，不需要解析，也不需要落盘组长 meta。
                             lead_target: None,
-                            driver_gate: None,
                             #[cfg(test)]
                             before_prompt_send: None,
                         };
@@ -1236,8 +1235,7 @@ where
                     lead_inbox: &lead_inbox,
                     lead_action_inbox: &lead_action_inbox,
                     lead_target: Some(target),
-                    // 组长路径：不绑插件、不设准入闸门、不落绑定。
-                    driver_gate: None,
+                    // 组长路径：不绑插件、不落绑定。
                     #[cfg(test)]
                     before_prompt_send: None,
                 };

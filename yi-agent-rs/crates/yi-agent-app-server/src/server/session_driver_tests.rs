@@ -94,7 +94,6 @@ impl Host {
             lead_action_inbox: &self.lead_action_inbox,
             lead_gate: &self.lead_gate,
             lead_target: None,
-            driver_gate: None,
             threads: &mut self.threads,
             pending_activation: &mut self.pending_activation,
             process_watches: &mut self.process_watches,
