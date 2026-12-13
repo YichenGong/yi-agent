@@ -1,0 +1,322 @@
+/** @vitest-environment jsdom */
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ThreadStore } from "../lib/threadStore";
+import type { ThreadSummary } from "../lib/protocol";
+import type { RpcClient } from "../lib/rpc";
+import type { PendingAttachment } from "../lib/attachmentLimits";
+import {
+  useComposerActions,
+  type ComposerActionsDeps,
+} from "./useComposerActions";
+
+/**
+ * `useComposerActions` 的四条契约（brief 里的 1–4）。
+ *
+ * 与兄弟 hook 的测试同口径：跑**真** `ThreadStore`，只把 `RpcClient.request`
+ * 换成记录器。断言落在 store 的可观察结果上（会话错误位、compacting、分页游标、
+ * 乐观回显），而不是「我调用了我自己」。
+ */
+
+function summary(threadId: string): ThreadSummary {
+  return {
+    thread_id: threadId,
+    cwd: "/tmp",
+    model: "gpt-5",
+    title: threadId,
+    created_at: 1767225600,
+    updated_at: 1767225600,
+  };
+}
+
+function makeDeps(
+  overrides: Partial<ComposerActionsDeps> & { store?: ThreadStore } = {},
+): ComposerActionsDeps {
+  const store = overrides.store ?? new ThreadStore();
+  const request = vi.fn();
+  const client = { request } as unknown as RpcClient;
+  const deps: ComposerActionsDeps = {
+    clientRef: { current: client },
+    store,
+    // 桌面端已连上：`connecting` 判据不拦。
+    status: "connected",
+    offline: false,
+    isMobile: false,
+    listSyncedRef: { current: true },
+    ensureRuntimeActive: vi.fn(async () => true),
+    ensureRuntimeActiveRef: { current: vi.fn(async () => true) },
+    selectThread: vi.fn(async () => "full_resume"),
+    pendingResumes: { current: new Map() },
+    selectionRevision: { current: 0 },
+    sideSessionRef: { current: { active: null } },
+    warm: { current: new Set<string>() },
+    inFlightResume: { current: new Set<string>() },
+    cachedAt: { current: new Map<string, number>() },
+    deleteCachedContent: vi.fn(),
+    pending: {},
+    setPending: vi.fn(),
+    sess: { refreshThreads: vi.fn(async () => null) },
+    newThread: vi.fn(async () => "t-new"),
+    kanbanProject: null,
+    current: null,
+    markKanbanGuideSeen: vi.fn(),
+    setKanbanGuideOpen: vi.fn(),
+    imageCall: vi.fn() as never,
+    maybePrewarmRuntime: vi.fn(),
+    tr: (key) => String(key),
+    ...overrides,
+  };
+  return deps;
+}
+
+function requestSpy(deps: ComposerActionsDeps): ReturnType<typeof vi.fn> {
+  return (deps.clientRef.current as unknown as { request: ReturnType<typeof vi.fn> })
+    .request;
+}
+
+/** 播种一条已同步、已激活的空闲会话并选中它。 */
+function seedIdle(store: ThreadStore, id = "t1"): void {
+  store.seed([summary(id)]);
+  store.select(id);
+  store.setSyncState(id, "synced");
+  store.setRuntimeState(id, "active", null);
+}
+
+afterEach(() => {
+  localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+describe("useComposerActions", () => {
+  it("send 在空闲会话发 turn/start", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.send("hello");
+    });
+
+    expect(ok).toBe(true);
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "turn/start",
+      expect.objectContaining({
+        threadId: "t1",
+        input: [{ type: "text", text: "hello" }],
+      }),
+    );
+    // 成功才清草稿与待发附件，并重拉列表拿新的侧栏顺序。
+    expect(store.peek("t1")?.draft).toBe("");
+    expect(deps.sess.refreshThreads).toHaveBeenCalled();
+  });
+
+  it("send 在运行中且无附件时发 turn/interject", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setStatus("t1", "running");
+    store.mutateSession("t1", (s) => {
+      s.turnActive = true;
+    });
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("ping");
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "turn/interject",
+      expect.objectContaining({ threadId: "t1" }),
+    );
+  });
+
+  it("send 带附件时即便运行中也只走 turn/start（interject 会丢附件）", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setStatus("t1", "running");
+    store.mutateSession("t1", (s) => {
+      s.turnActive = true;
+    });
+    const attachment: PendingAttachment = {
+      path: "/tmp/a.pdf",
+      name: "a.pdf",
+      size: 0,
+      kind: "document",
+    };
+    const deps = makeDeps({ store, pending: { t1: [attachment] } });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("see file");
+    });
+
+    // 运行中带附件必须被拦下（服务端会丢附件，@ 引用也会失效）。
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(store.peek("t1")?.session.lastError).toBe("app.sendBlockedAttachment");
+  });
+
+  it("send 失败时写会话错误、回滚乐观回显且不留下运行中的回合", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockRejectedValue(new Error("server down"));
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.send("will fail");
+    });
+
+    expect(ok).toBe(false);
+    const view = store.peek("t1");
+    expect(view?.session.lastError).toContain("server down");
+    // 乐观回显的那条必须被摘掉，否则转录里会留下一条「已发出」的幽灵消息。
+    expect(view?.session.items.filter((i) => i.type === "userMessage")).toHaveLength(0);
+    // 失败不能把会话留在「正在跑」：那会让发送按钮永远显示 Stop。
+    expect(view?.status).toBe("idle");
+    expect(view?.session.turnActive).toBe(false);
+  });
+
+  it("runCompact 在途置 compacting=true，成功后复位并清理分页游标", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    let resolve: (v: unknown) => void = () => {};
+    requestSpy(deps).mockImplementationOnce(
+      () => new Promise((r) => { resolve = r; }),
+    );
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    // 分页游标：先放一个「还有更早消息」的锚点，压缩成功后必须被清掉。
+    store.mutateThread("t1", (v) => {
+      v.oldestItemId = "i-old";
+      v.hasOlder = true;
+    });
+
+    let pending: Promise<boolean> | null = null;
+    await act(async () => {
+      pending = result.current.runCompact("t1", { submittedDraft: "d" });
+    });
+    // 请求还没回包：卡片与按钮的状态必须已经上屏。
+    expect(store.peek("t1")?.compacting).toBe(true);
+
+    await act(async () => {
+      resolve({ status: "compacted", beforeMessages: 10, afterMessages: 2,
+                beforeTokens: 900, afterTokens: 100 });
+      await pending;
+    });
+
+    expect(store.peek("t1")?.compacting).toBe(false);
+    // 压缩重写了历史，旧锚点失效：分页游标必须复位，否则顶部会留一个
+    // 指向不存在历史的「加载更早消息」。
+    expect(store.peek("t1")?.hasOlder).toBe(false);
+    expect(store.peek("t1")?.oldestItemId).toBeNull();
+  });
+
+  it("runCompact 在会话正跑回合时拒绝受理且不置 compacting", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setStatus("t1", "running");
+    const deps = makeDeps({ store });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.runCompact("t1");
+    });
+
+    expect(ok).toBe(false);
+    expect(store.peek("t1")?.compacting).toBe(false);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+  });
+
+  it("onSlashCommand('/clear') 清空会话内容与分页", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.mutateSession("t1", (s) => {
+      s.addUserMessage("old message", []);
+    });
+    store.mutateThread("t1", (v) => {
+      v.oldestItemId = "i-old";
+      v.hasOlder = true;
+    });
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.onSlashCommand("clear", null);
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/clear", {
+      threadId: "t1",
+    });
+    // 内容清空，但会追加一条 `app.cleared` 提示（这是原语义，不是残留内容）。
+    expect(
+      store.peek("t1")?.session.items.filter((i) => i.type === "userMessage"),
+    ).toHaveLength(0);
+    expect(store.peek("t1")?.hasOlder).toBe(false);
+  });
+
+  it("onSlashCommand('/clear') 失败时保留界面内容", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.mutateSession("t1", (s) => {
+      s.addUserMessage("keep me", []);
+    });
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockRejectedValueOnce(new Error("denied"));
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("clear", null);
+    });
+
+    expect(ok).toBe(false);
+    // 失败绝不清界面：否则会出现「看着清了、服务端还记得」的假象。
+    expect(
+      store.peek("t1")?.session.items.filter((i) => i.type === "userMessage"),
+    ).toHaveLength(1);
+  });
+
+  it("stopTurn 发 turn/interrupt 并在服务端说已空闲时清掉本地 Stop", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({ alreadyIdle: true });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      result.current.stopTurn();
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("turn/interrupt", {
+      threadId: "t1",
+    });
+    expect(store.peek("t1")?.session.turnActive).toBe(false);
+  });
+
+  it("send 在离线时不发请求，只写等待提示并保留草稿", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraft("t1", "keep");
+    const deps = makeDeps({ store, offline: true });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.send("keep");
+    });
+
+    expect(ok).toBe(false);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(store.peek("t1")?.session.lastError).toBe("app.connectingWait");
+    expect(store.peek("t1")?.draft).toBe("keep");
+  });
+});

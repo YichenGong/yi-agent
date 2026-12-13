@@ -20,8 +20,7 @@ import { useEscapeKey } from "./ui/useEscapeKey";
 import { createHeightBook } from "./lib/heightBook";
 import { DEFAULT_LIMITS } from "./lib/transcriptWindow";
 import type { TranscriptWindowApi } from "./hooks/useTranscriptWindow";
-import type { RpcCall } from "./lib/rpcCall";
-import type { KanbanSettingsCall } from "./lib/kanbanSettings";
+import { useAppRpcSeams } from "./hooks/useAppServices";
 import { useDiffState } from "./hooks/useDiffState";
 import { createNotificationRouter } from "./hooks/useNotificationRouter";
 import { createHandshakeRecovery } from "./hooks/useHandshakeRecovery";
@@ -31,6 +30,11 @@ import { useSessionState } from "./hooks/useSessionState";
 import { useSubagentRailVersion, useThreadStoreVersion } from "./hooks/useThreadStore";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useThreadSelection } from "./hooks/useThreadSelection";
+import { useThreadMutations } from "./hooks/useThreadMutations";
+import {
+  isCompactBlockedByTurn,
+  useComposerActions,
+} from "./hooks/useComposerActions";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { I18nProvider, t as translate } from "./lib/i18n";
 import {
@@ -43,7 +47,6 @@ import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { defaultRedeem } from "./pairing";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
-import { canRunSlashDuringTurn, SLASH_COMMANDS } from "./lib/slash";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
 import { parseSideCapability, SideCapabilityRegistry } from "./lib/sideCapability";
@@ -58,7 +61,6 @@ import { KanbanGuideModal } from "./components/KanbanGuideModal";
 import {
   hasSeenKanbanGuide,
   markKanbanGuideSeen,
-  superpowersInstallPrompt,
 } from "./lib/kanbanGuide";
 import { SideBackBar } from "./components/SideBackBar";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
@@ -80,10 +82,7 @@ import { ThreadDetailPanel } from "./components/ThreadDetailPanel";
 import type { Tab as ThreadDetailTab } from "./components/ThreadDetailPanel";
 import { HomeHero } from "./components/HomeHero";
 import type {
-  Item,
-  ThreadContextStatus,
   ThreadStatus,
-  ThreadCompactResult,
   ThreadSummary,
   TurnStatus,
   WorkspaceGroup,
@@ -109,37 +108,17 @@ import type { CurrentConversation } from "./lib/currentConversation";
 import type { ImageReadCall } from "./lib/useImageData";
 import type { ViewAnchor } from "./lib/viewAnchor";
 import { sideItemsForChat } from "./lib/sideItems";
-import { SYNC_IDLE_TIMEOUT_MS, type Watchdog } from "./lib/syncWatchdog";
+import type { Watchdog } from "./lib/syncWatchdog";
 import { ConnectionError } from "./lib/connectionError";
 import { formatError } from "./lib/errorMessage";
-import { applyAvatarChange } from "./lib/threadListUpdate";
-import {
-  ATTACHMENT_EXTENSIONS,
-  attachmentProblem,
-  fileNameOf,
-  imageAttachmentProblem,
-  imageSizeProblem,
-  IMAGE_EXTENSIONS,
-  pendingKindFromPath,
-  type PendingAttachment,
-} from "./lib/attachmentLimits";
-import { writeSelectedThread } from "./lib/selectedThread";
+import type { PendingAttachment } from "./lib/attachmentLimits";
 import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
-import { uploadImage, isHeic } from "./lib/imageUpload";
-import { pickImageFiles } from "./lib/imagePicker";
 import { projectPaths } from "./lib/projectPaths";
 import { writeDynamicIsland } from "./lib/dynamicIsland";
 import { collectIslandInputs } from "./lib/islandBridge";
 import { buildIslandModel, type IslandModel } from "./lib/island/model";
 import { islandModelsEqual } from "./lib/island/report";
-import { threadStartParams, usesLocalPaths } from "./lib/threadStart";
-import {
-  permissionModeFromResponse,
-  setPermissionModeParams,
-  type ThreadMode,
-} from "./lib/threadPermissionMode";
-import { configReadParams } from "./lib/configRequest";
-import { buildUsageReport } from "./lib/usageCommand";
+import type { ThreadMode } from "./lib/threadPermissionMode";
 import {
   SettingsDialog,
   type SettingsTabId,
@@ -147,7 +126,7 @@ import {
 import { PairingScreen, needsPairing } from "./components/PairingScreen";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { readListCache, DESKTOP_THREAD_LIST_CACHE_KEY } from "./lib/sessionCache";
-import type { Session, CompactStats } from "./lib/session";
+import type { Session } from "./lib/session";
 import { resetCacheScope } from "./lib/cacheScope";
 import {
   contentFingerprintOf,
@@ -208,53 +187,8 @@ function modeForThread(
   return t ? (t.permission_mode ?? "normal") : null;
 }
 
-/**
- * `-32013` means `turn/interject` arrived with no turn running; `-32012` means
- * `turn/start` arrived while one was. Both say "the other method was the right
- * one" — the server resolves the disagreement, so the code is read from the raw
- * rejection (`formatError` would drop it).
- */
-function sendMethodMismatchCode(e: unknown): number | null {
-  const code = (e as { code?: unknown } | null)?.code;
-  return code === -32013 || code === -32012 ? code : null;
-}
 
-/**
- * 会话是否正忙、不能接受 `/compact`（无论首次还是重试）。
- *
- * `runCompact` 内部拦截门与 `<ChatView compactRetryDisabled>` 共用这一条判据，
- * 保证「门会静默拒绝时，按钮必然同步置灰」——两份手写谓词一旦分叉就会留下
- * 点下去毫无反馈的死按钮。
- */
-function isCompactBlockedByTurn(view: ThreadView_): boolean {
-  return (
-    view.session.turnActive ||
-    view.status === "running" ||
-    view.status === "awaiting_approval"
-  );
-}
 
-/**
- * `thread/compact` 响应里的量化对比，**只在四个字段全都是非负有限数**时返回。
- *
- * 老服务端不返回这些字段（全部 `undefined`），或某个版本只回了一部分。此时返回
- * `undefined` 让卡片走「已完成历史摘要整理」的无数字降级形态——绝不把
- * `undefined` / `NaN` 当数字用（那会渲染出 `NaN → NaN`、`NaN%`）。
- */
-function extractCompactStats(r: ThreadCompactResult): CompactStats | undefined {
-  const { beforeMessages, afterMessages, beforeTokens, afterTokens } = r;
-  const ok = [beforeMessages, afterMessages, beforeTokens, afterTokens].every(
-    (v) => typeof v === "number" && Number.isFinite(v) && v >= 0,
-  );
-  return ok
-    ? {
-        beforeMessages: beforeMessages as number,
-        afterMessages: afterMessages as number,
-        beforeTokens: beforeTokens as number,
-        afterTokens: afterTokens as number,
-      }
-    : undefined;
-}
 
 /**
  * 引导写盘后重启侧车，让新 `.env` 生效（侧车启动时把 `cfg`/清单读进内存）。
@@ -1345,116 +1279,6 @@ export default function App() {
       : undefined,
   });
   /**
-   * 宿主级设置的 RPC 接缝（供灵动岛开关等使用）。必须稳定：它只闭合
-   * `clientRef`（一个 ref），所以空依赖即可。若每次渲染都换新函数身份，
-   * 消费方为它建立的重试/加载 effect 会跟着重跑。
-   */
-  const hostCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 模型 Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
-   * 若每次渲染换新身份，「模型」面板的读取 effect 会跟着重跑，把用户没保存的
-   * 编辑冲掉。
-   */
-  const modelCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「技能」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
-   * 若每次渲染换新身份，技能面板的读取 effect 会跟着重跑，把已展开的正文与滚动
-   * 位置一起冲掉。
-   */
-  const skillsCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「MCP」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
-   * 若每次渲染换新身份，MCP 面板的读取 effect 会跟着重跑，把已展开的工具清单与
-   * 折叠状态一起冲掉。
-   */
-  const mcpCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「网页搜索」Tab 的宿主接缝。理由同 `modelCall`：只闭合 `clientRef`，空依赖
-   * 即稳定；若每次渲染换新身份，面板的读取 effect 会跟着重跑，把用户没保存的
-   * 编辑冲掉。
-   */
-  const websearchCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「运行参数」Tab 的宿主接缝。理由同 `websearchCall`：只闭合 `clientRef`，空
-   * 依赖即稳定；换新身份会让面板的读取 effect 重跑，把用户没保存的编辑冲掉。
-   */
-  const runtimeSettingsCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 「看板」面板的宿主接缝。理由同 `websearchCall`：只闭合 `clientRef`，空依赖
-   * 即稳定。稳定身份在这里尤其重要——`useKanbanBoard` 把 `call` 存进 ref，若
-   * 每次渲染都换新身份，面板的读取 effect 会跟着重跑并重复读盘。
-   */
-  const kanbanCall = useCallback(
-    ((method: string, params: unknown) => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    }) as RpcCall,
-    [],
-  );
-
-  /**
-   * 「看板」设置页的宿主接缝。与 `kanbanCall` 同理只闭合 `clientRef`、空依赖即
-   * 稳定：否则「看板」Tab 的读取 effect 会随每次渲染重跑。
-   */
-  const kanbanSettingsCall = useCallback<KanbanSettingsCall>(
-    (method, params) => {
-      const client = clientRef.current;
-      if (!client) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return client.request(method, params ?? {});
-    },
-    [],
-  );
-
-  /**
    * 重读「哪些项目装了看板」。
    *
    * 只问**侧栏里真实存在的项目**（`sess.groups` 的 workspace），不自行推断（推断
@@ -1549,6 +1373,26 @@ export default function App() {
     return onRuntimeSettingsInvalidated(c, listener);
   }, []);
 
+  // 下面这组接缝要用当前会话 id（异步回写时的防串写守卫），取别名与 `sess` 同源。
+  const currentIdRef = sess.currentIdRef;
+
+  // 一组「只闭合 clientRef 的转发接缝」统一由 `useAppServices` 构造，理由见该文件
+  // 头注释：每个都是设置面板的 effect 依赖，身份必须恒定。
+  const {
+    hostCall,
+    modelCall,
+    skillsCall,
+    mcpCall,
+    websearchCall,
+    runtimeSettingsCall,
+    kanbanCall,
+    kanbanSettingsCall,
+    imageCall,
+    remoteCall,
+    loadFullToolItem,
+  } = useAppRpcSeams({ clientRef, currentIdRef, store });
+
+
   /**
    * 「实验功能」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖
    * 即稳定；换新身份会让面板的读取 effect 重跑。
@@ -1632,70 +1476,6 @@ export default function App() {
         }
         return result;
       });
-    },
-    [],
-  );
-
-  /**
-   * 图片读取的宿主接缝（`image/read`）。理由同 `hostCall`：只闭合 `clientRef`，
-   * 空依赖即稳定。`ChatView` 把它透传给每个气泡/工具卡的 `useImageData`，而那个
-   * effect 依赖 `call`——一旦每次渲染换新函数身份，每张图都会重新分片拉取。
-   */
-  const imageCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
-    },
-    [],
-  );
-
-  /**
-   * 取回一条被 `compactToolCalls` 截断的 toolCall 的**全文**。
-   *
-   * 手机端首屏只要摘要（大 `write` 的 50 KB 正文不该跟着首屏过一遍跨境中继），
-   * 用户展开卡片时再按 id 补全文。这里用 `replaceItemInPlace` 原地替换该条目：
-   * `truncated` 变假、卡片切回完整 `Input`/`Result`，同时**不倒退
-   * `lastServerItemId`、不打断正在流式的推理块**。
-   *
-   * **依赖只闭合稳定的 ref 与 `store`**：`sess` 是 `useSessionState` 每次渲染
-   * 返回的新对象，放进依赖数组会让回调每次渲染都换身份，击穿 `ChatItem` 与
-   * `HistoryWindow` 的 `memo`。
-   */
-  const currentIdRef = sess.currentIdRef;
-  const loadFullToolItem = useCallback(
-    async (itemId: string): Promise<void> => {
-      const c = clientRef.current;
-      const id = currentIdRef.current;
-      if (!c || !id) {
-        throw new ConnectionError("disconnected", "not connected");
-      }
-      const res = await c.request<{ item: Item }>("thread/readItem", {
-        threadId: id,
-        itemId,
-      });
-      // 会话已被删时丢弃；期间切到别的会话时仍允许把全文写回旧会话（切回来
-      // 不必再拉一次），但只在仍是当前会话时触发重渲染。
-      // `mutateSession` 只在真的替换成功（返回非 false）时通知订阅者；
-      // 「切到别的会话」时仍写回旧会话，但只有当前会话的订阅者会被唤醒。
-      store.mutateSession(id, (session) => {
-        const replaced = session.replaceItemInPlace(res.item);
-        return replaced && currentIdRef.current === id;
-      });
-    },
-    [currentIdRef, store],
-  );
-
-  /**
-   * 「远程访问」Tab 的宿主接缝。理由同 `modelCall`：只闭合 `clientRef`，空依赖
-   * 即稳定。此前它是在 `<SettingsDialog>` 的 JSX 里内联的箭头函数——每次渲染
-   * 一个新身份，面板的读取 effect 跟着重跑；接进 Context 后必须挪出来。
-   */
-  const remoteCall = useCallback(
-    (method: string, params: unknown): Promise<unknown> => {
-      const c = clientRef.current;
-      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      return c.request(method, params);
     },
     [],
   );
@@ -2164,167 +1944,107 @@ export default function App() {
   // 建好了闭包，靠这个 ref 桥接到最新实现（原赋值点就在这几行之后）。
   ensureRuntimeActiveRef.current = ensureRuntimeActive;
 
+  // 会话 / 工作区变更（新建、删除、重命名、复制、置顶、标签、权限模式、工作区
+  // 增删与文件夹关联）已抽到 `useThreadMutations`：它们共用乐观更新与回滚、
+  // 确认框、内容缓存与看门狗清理这一整套语义，散在组件体里最容易改漏。
+  // 依赖仍是 App 的闭包与 ref，行为逐字不变。
+  const {
+    newThread,
+    deleteThread,
+    renameThread,
+    forkThread,
+    onTogglePin,
+    onReorderPinned,
+    onSetTag,
+    handleSetLeadAvatar,
+    saveTagName,
+    batchDeleteThreads,
+    batchTogglePin,
+    batchSetTag,
+    batchForkThreads,
+    setThreadMode,
+    changeThreadModel,
+    changeThreadEffort,
+    removeWorkspace,
+    browseWorkspace: onBrowse,
+    onNew,
+    linkFolder,
+    unlinkFolder,
+    maybePrewarmRuntime,
+  } = useThreadMutations({
+    activeSlotRef,
+    bumpNavRev,
+    cachedAt,
+    captureTranscriptRef,
+    clientRef,
+    deleteCachedContent,
+    diff,
+    dismissedApprovals,
+    evictedTranscripts,
+    modeForThread,
+    offline,
+    listSyncedRef,
+    ensureRuntimeActive,
+    persistTimers,
+    registryRef,
+    revealNonce,
+    residencyRef,
+    // `sess` 自带渲染时的 `pinned` 快照（不是 ref）：搬移前 `newThread` 与
+    // `onReorderPinned` 读的就是当次渲染的绑定值。
+    sess,
+    setRemotePickerOpen,
+    setCurrentError,
+    setKanbanProject,
+    setRevealRequest,
+    sideSession: sideSessionRef.current,
+    store,
+    subWindow,
+    syncWatchdogs,
+    trace,
+    tr,
+    warm,
+    serverBindingGeneration,
+  });
 
-  /**
-   * 后台静默预热冷态远端会话（仅在开始输入非空草稿或选图后调用）。
-   *
-   * 护栏：
-   * - 仅远端在线且列表已对账时触发；
-   * - 只针对 `runtimeState === "cold"` 且无上次失败记录（`activationError == null`）的会话，
-   *   避免预热失败后在每次击键上形成重试风暴；
-   * - 运行中/待审批或正文尚在加载/加载失败的会话不预热。
-   */
-  const maybePrewarmRuntime = (id: string): void => {
-    if (!isRemoteClient()) return;
-    if (offline || !listSyncedRef.current || !clientRef.current) return;
-    const view = store.peek(id);
-    if (!view) return;
-    if (view.runtimeState !== "cold") return;
-    if (view.activationError) return;
-    if (view.status === "running" || view.status === "awaiting_approval") return;
-    if (view.syncState === "syncing" || view.syncState === "failed") return;
-    void ensureRuntimeActive(id);
-  };
-
-  /**
-   * 新建会话。`cwd` 只在**本地**槽位下发送（见 `threadStartParams`）：远端
-   * 模式下本机路径在远端机器上不存在，送过去只会让 `canonicalize` 失败。
-   *
-   * 返回新会话 id（失败或未连接为 `null`）。返回值是给「一键安装 Superpowers」
-   * 用的：那条路径必须拿到**这一条**新会话的 id 才能把安装指令发进去，光靠
-   * React state 追赶不上 `refreshThreads()` 的异步窗口。既有调用点全部忽略
-   * 返回值，所以这次改签名对它们零影响。
-   */
-  const newThread = async (cwd?: string): Promise<string | null> => {
-    const c = clientRef.current;
-    if (!c) return null;
-    try {
-      const t = await c.request<{
-        thread_id: string;
-        cwd: string;
-        model: string;
-        permission_mode?: ThreadMode;
-        reasoning_effort?: string | null;
-      }>("thread/start", threadStartParams(cwd));
-      warm.current.add(t.thread_id);
-      // 新建即已建出运行环境 ⇒ 免激活（spec §3.5 触发点清单）。四个字段一次
-      // `batch` 落地：这本来就是一次「新会话就绪」的原子状态，分开写会白白多
-      // 通知几轮。
-      const permissionMode = permissionModeFromResponse(t) ?? "normal";
-      store.batch(() => {
-        const fresh = store.view(t.thread_id);
-        fresh.runtimeState = "active";
-        fresh.info = {
-          cwd: t.cwd,
-          model: t.model,
-          model_ref: null,
-        };
-        // 新会话无覆盖 ⇒ 回包报的是实际**生效值**（解析出的条目默认，或条目/配置都没有
-        // 时的 null）。与 resume 同款：值本身分不出「覆盖」与「条目默认」，交给控件按
-        // 清单条目默认比对折回覆盖。
-        fresh.reasoningEffort =
-          typeof t.reasoning_effort === "string" ? t.reasoning_effort : null;
-        // 新会话恒 normal，但以响应字段为准（服务端是权威），缺失时回退 normal。
-        fresh.mode = permissionMode;
-        store.mutateThread(t.thread_id, () => {});
-      });
-      captureTranscriptRef.current?.();
-      store.select(t.thread_id);
-      sess.setCurrentId(t.thread_id);
-      writeSelectedThread(localStorage, t.thread_id);
-      // 新会话同样是「当前会话变了」：旧 diff 与旧轨迹都必须退场。
-      trace.controller.close();
-      sess.setPanelOpen(false);
-      diff.resetThreadDiff();
-      // 新建会话也是导航：用户要看到的是新会话，而不是仍占满主区域的看板。
-      // `newThread` 与 `deleteThread` 都不经过 `selectThread`（那里是清看板的
-      // 唯一入口），所以这两条路径必须各自显式退出看板。
-      setKanbanProject(null);
-      // Remote-only (S2): register the fresh thread in the subscription window
-      // *now*. It picks a new id (not previously warm) and gets `warm` below, so
-      // selectThread would skip it — yet without a subscription its content
-      // notifications would be filtered out and the turn would appear to crawl
-      // in from `thread/listAll` reads alone.
-      if (isRemoteClient()) {
-        const win = subWindow.current.touch(t.thread_id);
-        void clientRef.current
-          ?.request("thread/subscribe", { threadIds: win })
-          .catch(() => {});
-      }
-      // 新会话的子 agent 列表：这条路径从不经过 `selectThread`，不在这里拉一次，
-      // 新会话里派出的子 agent 要等到下一次列表变化才会由推送带出来（服务端在
-      // `thread/start` 里已建好守望者，推送只在变化时发）。
-      void sess.refreshSubagents(t.thread_id);
-      const gs = await sess.refreshThreads();
-      if (gs !== null) {
-        const v = store.view(t.thread_id);
-        store.setMode(t.thread_id, modeForThread(gs, sess.pinned, t.thread_id) ?? v.mode);
-      }
-      // 新建会话后揭示该行：若所属工作区处于收起态，自动展开并计入持久化状态，
-      // 避免用户新建后在侧栏看不到刚创建的会话。必须在 refreshThreads 之后发出，
-      // 这样侧栏才能在最新 groups 里定位到新会话的所属工作区。
-      revealNonce.current += 1;
-      setRevealRequest({ threadId: t.thread_id, nonce: revealNonce.current });
-      return t.thread_id;
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return null;
-    }
-  };
-
-  /** 打开原生文件夹选择器,返回选中的绝对路径(取消则 null)。 */
-  const pickDirectory = async (): Promise<string | null> => {
-    // 远程(iOS)构建没有 Tauri dialog 插件:不动态 import,直接当作取消。
-    if (isRemoteClient()) return null;
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({ directory: true, multiple: false });
-    return typeof picked === "string" ? picked : null;
-  };
-
-  const addWorkspace = async (path: string): Promise<boolean> => {
-    try {
-      await clientRef.current?.request("workspace/add", { path });
-      return true;
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return false;
-    }
-  };
-
-  /**
-   * 打开目录选择器 → 加入最近目录 → 在该目录新建对话。
-   *
-   * 远端槽位**不能**弹本机对话框：它列的是这台机器的磁盘，选出的绝对路径在
-   * SSH 那台机器上并不存在，用户看到的是「新建会话失败」。所以远端改开
-   * `RemoteDirPicker`，由服务端 `fs/listDir` 浏览它自己的目录。
-   */
-  const onBrowse = async () => {
-    if (!usesLocalPaths(activeSlotRef.current)) {
-      setRemotePickerOpen(true);
-      return;
-    }
-    try {
-      const dir = await pickDirectory();
-      if (!dir) return;
-      // add 失败(-32602 等)时不再建对话,错误已写入 lastError。
-      if (!(await addWorkspace(dir))) return;
-      await newThread(dir);
-      await sess.refreshWorkspaces();
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-  };
-
-  /** 侧栏入口:带 cwd 直接在该目录新建;无 cwd 时退化为弹原生选择器。 */
-  const onNew = async (cwd?: string) => {
-    if (cwd) {
-      await newThread(cwd);
-      // thread/start 会顺带把该目录写入最近目录索引。
-      await sess.refreshWorkspaces();
-    } else {
-      await onBrowse();
-    }
-  };
+  // 输入框动作（发送、斜杠命令、压缩、附件、中断）已抽到 `useComposerActions`：
+  // 它们都以当前会话为中心，失败时把错误摆到同一处。职责边界参见该文件头。
+  const {
+    send,
+    onSlashCommand,
+    handleRetryCompact,
+    pickAttachments,
+    removePendingAttachment,
+    installSuperpowers,
+    stopTurn,
+  } = useComposerActions({
+    clientRef,
+    store,
+    status,
+    offline,
+    isMobile,
+    listSyncedRef,
+    ensureRuntimeActive,
+    ensureRuntimeActiveRef,
+    selectThread,
+    pendingResumes,
+    selectionRevision,
+    sideSessionRef,
+    warm,
+    inFlightResume,
+    cachedAt,
+    deleteCachedContent,
+    pending,
+    setPending,
+    sess,
+    newThread,
+    kanbanProject,
+    current,
+    markKanbanGuideSeen,
+    setKanbanGuideOpen,
+    imageCall,
+    maybePrewarmRuntime,
+    tr,
+  });
 
   /**
    * 重新拉一次环境清单与各槽位状态。
@@ -2375,432 +2095,7 @@ export default function App() {
     }
   }, []);
 
-  /**
-   * 侧栏「移除项目」。
-   *
-   * 两个槽位都走 `workspace/remove`，但**发给不同的服务端**：本机槽位发给本机
-   * 侧车，远端槽位发给那台服务器上的侧车（`registry.get(activeSlot)` 即该槽位
-   * 的连接）。v2 里槽位就是服务器，一台服务器可以挂任意多个项目目录，所以
-   * 「移除这个分组」绝不能翻译成删掉服务器配置——那会把该机器的其它项目一起
-   * 带走，是不可撤销的数据丢失。
-   */
-  const removeWorkspace = async (path: string) => {
-    if (!usesLocalPaths(activeSlotRef.current)) {
-      try {
-        await registryRef.current
-          .get(activeSlotRef.current)
-          ?.request("workspace/remove", { path });
-      } catch (e) {
-        setCurrentError(formatError(e));
-      }
-      // 远端侧栏的两个列表都在那台机器上，刷新也要经该槽位的连接。
-      await sess.refreshWorkspaces();
-      await sess.refreshThreads();
-      return;
-    }
-    try {
-      await clientRef.current?.request("workspace/remove", { path });
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-    // 「移除」只是视图操作,不删数据:目录离开索引后 thread/listAll 不再扫描它,
-    // 分组随之从侧栏消失,但 <dir>/.yi-agent/ 下的对话文件仍然保留。
-    // 失败时也刷新,保证 UI 与服务端状态一致。
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
-  };
 
-  /**
-   * 关联文件夹：原生选目录 → `workspace/link` → 刷新分组与最近目录。
-   *
-   * 关联只在**新建会话时**快照进 `ThreadMeta.extra_roots`，所以这里不需要碰任何
-   * 已在跑的会话：它们的根集在设计上就固定了（改关联只影响之后新建的会话）。
-   */
-  const linkFolder = async (primary: string) => {
-    let child: string | null = null;
-    try {
-      child = await pickDirectory();
-      if (!child) return;
-      await clientRef.current?.request("workspace/link", { primary, child });
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return;
-    }
-    // 成功后刷新：附属根要从顶层分组挪进主根的嵌套小节，两份数据都得重新拉。
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
-  };
-
-  /** 解除关联。失败也刷新，保证 UI 与服务端一致（与 removeWorkspace 同口径）。 */
-  const unlinkFolder = async (child: string) => {
-    try {
-      await clientRef.current?.request("workspace/unlink", { child });
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
-  };
-
-  const renameThread = async (id: string, title: string) => {
-    const c = clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("thread/rename", { threadId: id, title });
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-    await sess.refreshThreads();
-  };
-
-  /**
-   * 复制一份会话，源会话不动。
-   *
-   * **刻意不切会话**：从侧栏复制一个会话，用户的注意力不该被抢走。新条目靠
-   * `(fork)` 标题 + 更新时间出现在列表顶部，这本身就是反馈（桌面端没有 toast）。
-   */
-  const forkThread = async (id: string) => {
-    const c = clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("thread/fork", { threadId: id });
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return;
-    }
-    await sess.refreshThreads();
-  };
-
-  /**
-   * 删除一条会话的完整流程，**不发刷新、不重渲染**。
-   *
-   * 单条删除与批量删除共用它：拆出来是为了让批量路径也拿到确认流程、worktree
-   * 残留在 `window.alert` 里的告知、本地清理与 `currentId` 复位这一整套语义。
-   * 刷新与 `force` 交给调用方——批量只该在整批落定后各做一次。
-   *
-   * `cancelled` 只表示用户在确认框上拒绝了：什么都没删，调用方不得据此刷新。
-   */
-  const deleteThreadInternal = async (
-    id: string,
-  ): Promise<{ status: "deleted" | "cancelled" } | { status: "error"; message: string }> => {
-    const c = clientRef.current;
-    if (!c) return { status: "cancelled" };
-    // 删除成功后若 worktree 回收失败，会话本身已经没了、无法在应用内再删一次；
-    // 若不在这里弹给用户，残留在磁盘上的那个目录就成了他永远看不见的孤儿。
-    // 于是把「删除失败」的成功响应记下来，等确认流程走完再统一告知。
-    let failed: { path: string; reason: string } | null = null;
-    try {
-      // 删除是不可逆的，而这个会话可能还有子代理在跑、或挂着一张卡片 worktree。
-      // 服务端在未 force 时只回答「还有几个子代理 / worktree 将删还是留」，不动
-      // 任何东西；据此问一句，用户同意后才带 force 重发。子代理活在项目 daemon
-      // 里，worktree 是不可逆的磁盘目录，都不能不问自删。
-      const first = await c.request<{
-        status?: string;
-        active_children?: number;
-        worktree?: {
-          path: string;
-          action: "remove" | "keep";
-          reason: string;
-          removed?: boolean;
-        };
-      }>("thread/delete", { threadId: id });
-      if (first?.worktree?.removed === false) {
-        failed = { path: first.worktree.path, reason: first.worktree.reason };
-      }
-      if (first?.status === "needs_confirmation") {
-        const count = first.active_children ?? 0;
-        const lines: string[] = [];
-        if (count > 0) {
-          lines.push(tr("app.delete.childrenRunning", { count }));
-        }
-        if (first.worktree) {
-          lines.push(
-            first.worktree.action === "remove"
-              ? tr("app.delete.worktreeRemove", {
-                  path: first.worktree.path,
-                  reason: first.worktree.reason,
-                })
-              : tr("app.delete.worktreeKeep", { reason: first.worktree.reason }),
-          );
-        }
-        // 兜底：后端返回了需要确认、却没给出任何可读原因时，绝不弹空框。
-        if (lines.length === 0) lines.push(tr("app.delete.irreversible"));
-        lines.push(tr("app.delete.continue"));
-        const ok = window.confirm(lines.join("\n"));
-        if (!ok) return { status: "cancelled" };
-        const forced = await c.request<{
-          worktree?: {
-            path: string;
-            action: "remove" | "keep";
-            reason: string;
-            removed?: boolean;
-          };
-        }>("thread/delete", { threadId: id, force: true });
-        if (forced?.worktree?.removed === false) {
-          failed = {
-            path: forced.worktree.path,
-            reason: forced.worktree.reason,
-          };
-        }
-      }
-    } catch (e) {
-      return { status: "error", message: formatError(e) };
-    }
-    if (failed) {
-      // 会话已删除，应用内无法重删；这里把残留的 worktree 路径与 git 报错原样
-      // 告诉用户，让他能自己去处理，而不是让目录无声地留在磁盘上。
-      window.alert(
-        tr("app.delete.worktreeLeft", {
-          path: failed.path,
-          reason: failed.reason,
-        }),
-      );
-    }
-    // dismissedApprovals 以 approval id 为键;删除 thread 前先摘掉它名下那条
-    // 审批,否则按 thread id delete 是 no-op 且会留下永不过期的条目。
-    const v = store.peek(id);
-    if (v?.approval) dismissedApprovals.current.delete(v.approval.id);
-    store.drop(id);
-    residencyRef.current.forget(id);
-    evictedTranscripts.current.delete(id);
-    // 删除会话：先停掉可能仍在计时的回放看门狗（设计 §6 不变量 5）。
-    syncWatchdogs.current.get(id)?.stop();
-    syncWatchdogs.current.delete(id);
-    warm.current.delete(id);
-    sess.forgetView(id);
-    // 这条会话不存在了：它的轨迹记录（含草稿与令牌）一并丢弃。按槽位 + 绑定
-    // 代际定点删除，别的绑定上同名的 thread id 不受影响。
-    trace.controller.dropThread(
-      activeSlotRef.current,
-      serverBindingGeneration(activeSlotRef.current),
-      id,
-    );
-    // 会话已删:内容缓存与在途的落盘/预填登记一并清掉,否则下次冷启会把一个
-    // 服务端已经没有的会话画回侧栏里。
-    deleteCachedContent(id);
-    persistTimers.current.delete(id);
-    cachedAt.current.delete(id);
-    if (id === sess.currentId) {
-      bumpNavRev();
-      sideSession.closeSide();
-      sess.setCurrentId(null);
-      // 记住值也一并清掉：否则下次冷启动会去找一个已经不存在的会话。
-      writeSelectedThread(localStorage, null);
-      // 没有当前会话了，面板与它的 diff 也必须退场：留着就是一片无主的旧内容。
-      trace.controller.close();
-      sess.setPanelOpen(false);
-      diff.resetThreadDiff();
-      // 删掉当前会话也是导航：主区域若还占着项目看板，用户会以为删除没生效。
-      // 与 `newThread` 同理，这条路径不经过 `selectThread`。
-      setKanbanProject(null);
-    }
-    return { status: "deleted" };
-  };
-
-  /** 单条删除：保持既有外部行为——出错写错误位并重渲染，取消则什么都不做。 */
-  const deleteThread = async (id: string) => {
-    const result = await deleteThreadInternal(id);
-    if (result.status === "error") {
-      setCurrentError(result.message);
-      return;
-    }
-    if (result.status === "cancelled") return;
-    // 删除已从 store 里摘掉视图（`store.drop` 会通知），这里只需重拉列表。
-    await sess.refreshThreads();
-  };
-
-  /** 置顶 / 取消置顶；成功后重拉列表，以服务端顺序为权威。 */
-  const onTogglePin = async (id: string, next: boolean) => {
-    const c = clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("thread/setPinned", { threadId: id, pinned: next });
-      await sess.refreshThreads();
-    } catch (e) {
-      setCurrentError(formatError(e));
-      // 失败也要重拉：本地不做乐观更新，UI 不能停在"看起来置顶了"的状态。
-      await sess.refreshThreads();
-    }
-  };
-
-  /**
-   * 设置 / 恢复组长头像（`null` = 恢复默认）。
-   *
-   * 与置顶/标签不同，这里做**乐观更新**：头像切换要求即时反馈，等一次 RPC 往返
-   * 就会「点了没反应」。先把本地 `groups`/`pinned` 里该会话的 `avatar` 改掉，
-   * 失败再回滚到旧值并提示错误。服务端随后广播 `thread/avatarChanged`，届时
-   * 通知路由会用权威值再落一次笔（幂等）。
-   */
-  const handleSetLeadAvatar = async (id: string, avatar: string | null) => {
-    const c = clientRef.current;
-    if (!c) return;
-    const prevGroups = sess.groupsRef.current;
-    const prevPinned = sess.pinnedRef.current;
-    const optimistic = applyAvatarChange(prevGroups, prevPinned, id, avatar);
-    // 两个 `useState` setter 各自驱动重渲染，无需额外的 `force`。
-    sess.setGroups(optimistic.groups);
-    sess.setPinned(optimistic.pinned);
-    try {
-      await c.request("thread/setAvatar", { threadId: id, avatar });
-    } catch (e) {
-      // 回滚到点击前的快照（不是「再改回旧头像」：这期间别处可能已改动列表）。
-      sess.setGroups(prevGroups);
-      sess.setPinned(prevPinned);
-      setCurrentError(tr("app.avatarFailed", { error: formatError(e) }));
-    }
-  };
-
-  /** 设置 / 清除某会话的颜色标签；成功后重拉列表，以服务端为权威。 */
-  const onSetTag = async (id: string, tag: TagId | null) => {
-    const c = clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("thread/setTag", { threadId: id, tag });
-      await sess.refreshThreads();
-    } catch (e) {
-      setCurrentError(formatError(e));
-      // 失败也要重拉：本地不做乐观更新，UI 不能停在「看起来打上了」的状态。
-      await sess.refreshThreads();
-    }
-  };
-
-  /**
-   * 批量动作的失败汇总：全批只有一条失败时原样说，否则报「几项里失败几项」。
-   *
-   * 逐条弹窗会让一批 10 条的错误糊满屏幕，只报最后一条又会让用户以为前面的
-   * 都成功了。首条错误足以让用户判断原因（同一批往往是同一个原因，如会话正
-   * 在跑），其余由「N/M」给出规模。
-   */
-  const summarizeBatchErrors = (errors: string[], total: number): string =>
-    errors.length === 1 && total === 1
-      ? errors[0]
-      : tr("app.batchErrors", { failed: errors.length, total, first: errors[0] });
-
-  /**
-   * 批量删除：**串行**逐条走完整删除流程。
-   *
-   * 不能并行——每条都可能弹一个阻塞确认框，多个 `window.confirm` 叠在一起
-   * 用户根本分不清回答的是哪一条。串行也让每条的处理顺序与服务端所见一致。
-   * 整批结束后只刷一次列表、只重渲染一次：逐条刷会让侧栏闪动 N 次。
-   */
-  const batchDeleteThreads = async (ids: string[]) => {
-    if (ids.length === 0) return;
-    const errors: string[] = [];
-    let touched = false;
-    for (const id of ids) {
-      const result = await deleteThreadInternal(id);
-      if (result.status === "error") {
-        errors.push(result.message);
-        touched = true;
-      } else if (result.status === "deleted") {
-        touched = true;
-      }
-      // `cancelled` 什么都没删：不刷新，也不影响其余条目。
-    }
-    if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
-    if (!touched) return;
-    await sess.refreshThreads();
-  };
-
-  /**
-   * 批量 fork / 置顶 / 打标签：三者都是彼此独立的幂等写，可以并行。
-   *
-   * 用 `allSettled` 而不是 `all`：一条失败不该把其余已成功的回包丢掉——它们
-   * 在服务端已经生效，列表刷新会把结果带回来。失败的只汇总成一条错误。
-   */
-  const runBatchWrites = async (
-    ids: string[],
-    write: (id: string) => Promise<unknown>,
-  ): Promise<void> => {
-    if (ids.length === 0) return;
-    const results = await Promise.allSettled(ids.map(write));
-    const errors = results
-      .filter((r): r is PromiseRejectedResult => r.status === "rejected")
-      .map((r) => formatError(r.reason));
-    if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
-    await sess.refreshThreads();
-  };
-
-  const batchForkThreads = (ids: string[]) => {
-    const c = clientRef.current;
-    if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/fork", { threadId: id }),
-    );
-  };
-
-  const batchTogglePin = (ids: string[], next: boolean) => {
-    const c = clientRef.current;
-    if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/setPinned", { threadId: id, pinned: next }),
-    );
-  };
-
-  const batchSetTag = (ids: string[], tag: TagId | null) => {
-    const c = clientRef.current;
-    if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/setTag", { threadId: id, tag }),
-    );
-  };
-
-  /**
-   * 保存单个颜色标签的显示名。
-   *
-   * 只提交改动的那一个键（服务端按键合并），成功后用**服务端**读回的覆盖项重建
-   * 本地映射——服务端是权威，本端不自行猜测合并结果。广播随后到达，两端一致。
-   */
-  const saveTagName = async (tagId: TagId, name: string) => {
-    // 全局设置一律写**本机**槽位（CONTRACTS「Frontend slot semantics」）：
-    // 用户在这里改的是本机的标签显示名，不是某台服务器的。
-    const c = registryRef.current.get(LOCAL_SLOT) ?? clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("ui/settings/write", { tag_names: { [tagId]: name } });
-      // 服务端随后广播 `ui/tagNames/updated`，由路由里的 `setTagOverrides` 落笔并
-      // 触发重渲染；这里不再本地兜底。
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-  };
-
-  /** 置顶分区内拖拽排序落盘；乐观更新 + 失败回滚重拉。 */
-  const onReorderPinned = async (orderedIds: string[]) => {
-    const c = clientRef.current;
-    if (!c) return;
-    const prev = sess.pinned;
-    const byId = new Map(prev.map((t) => [t.thread_id, t]));
-    // 乐观：先按落点顺序重排，`pin_seq` 的权威值仍由服务端在重拉时给出。
-    sess.setPinned(
-      orderedIds
-        .map((id) => byId.get(id))
-        .filter((t): t is ThreadSummary => !!t),
-    );
-    try {
-      await c.request("thread/reorderPinned", { threadIds: orderedIds });
-    } catch (e) {
-      setCurrentError(formatError(e));
-      sess.setPinned(prev);
-      await sess.refreshThreads();
-    }
-  };
-
-  /** 切换当前 thread 的权限模式;仅当 RPC 成功后才更新本地状态。 */
-  const setThreadMode = async (next: ThreadMode) => {
-    const c = clientRef.current;
-    const id = store.currentId;
-    if (!c || !id) return;
-    try {
-      await c.request(
-        "thread/setPermissionMode",
-        setPermissionModeParams(id, next),
-      );
-      store.setMode(id, next);
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-  };
 
   useEffect(() => {
     // iOS 首启还没配对：这一步不能建客户端。`transportFactory` 此时只可能落到
@@ -3133,802 +2428,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs.pairingVersion]);
 
-  /**
-   * 执行一次 `/compact`，并把**同一张卡片**从 `running` 就地演进到终态。
-   *
-   * `onSlashCommand` 的首次调用与失败卡上的「重试」共用这一条路径：
-   * - `submittedDraft` 只在首次调用给：受理即刻清稿（重试时输入框可能已有用户
-   *   正在草拟的新内容，绝不能清）。
-   * - `retryNoticeId` 只在重试时给：复用那张旧卡，而不是在下面再插一张。
-   *
-   * 返回 `true` 仅代表「压缩已被受理」。注意**受理与结果无关**：解构后无论
-   * `compacted` / `not_reduced` / `failed`，走的是卡片上的终态而不是返回值——
-   * `onSlashCommand` 早退即委托本函数，所以共享末尾的「accepted 就清稿」不会
-   * 二次执行（那会清掉用户在压缩期间新敲的草稿）。
-   */
-  const runCompact = useCallback(
-    async (
-      id: string,
-      opts?: { submittedDraft?: string; retryNoticeId?: string },
-    ): Promise<boolean> => {
-      const c = clientRef.current;
-      if (!c) return false;
-      const view = store.peek(id);
-      if (!view) return false;
-      if (view.compacting) return false;
-      const session = view.session;
-      const retryId = opts?.retryNoticeId;
-      const isRetry = retryId !== undefined;
 
-      // 压缩要动服务端正在跑的上下文：运行中/待审批时拒绝，提示与其它命令同款。
-      if (isCompactBlockedByTurn(view)) {
-        if (!isRetry) {
-          store.mutateSession(id, (sess2) => {
-            sess2.notice(tr("app.compactBusy"));
-          });
-        }
-        return false;
-      }
-
-      // 远端冷会话先轻量激活：只读态直接发会被 -32011 拒。失败时的收尾与首次
-      // 调用不同——重试必须把旧卡切成 `failed`，否则那颗按钮会永远停在「重试」上，
-      // 看不出这一趟已经结束。
-      if (isRemoteClient() && !(await ensureRuntimeActiveRef.current(id))) {
-        if (retryId !== undefined) {
-          const startedAt = Date.now();
-          session.updateNoticeBody(retryId, {
-            kind: "compact",
-            phase: "failed",
-            startedAt,
-            finishedAt: startedAt,
-            error: tr("app.compactNotReady"),
-          });
-        } else {
-          store.mutateSession(id, (sess2) => {
-            sess2.notice(tr("app.compactNotReady"));
-          });
-        }
-        // 重试路径就地改了旧卡，也要让订阅者看到。
-        if (isRetry) store.mutateSession(id, () => {});
-        return false;
-      }
-
-      // 受理即刻清稿。放在请求**之前**：一次压缩可能挂十几秒，让 /compact 文本
-      // 一直躺在输入框里像还没发出去。仍按「正文与提交时一致」判定，期间用户
-      // 敲的新草稿（哪怕就是刚清空后重新输入）不会被这里误清。
-      if (
-        opts?.submittedDraft !== undefined &&
-        store.peek(id)?.draft === opts.submittedDraft
-      ) {
-        store.setDraft(id, "");
-      }
-
-      const startedAt = Date.now();
-      const running = { kind: "compact", phase: "running", startedAt } as const;
-      // 重试优先复用旧卡：`updateNoticeBody` 返回 `false` 说明那张卡已不存在
-      // （压缩期间被 `/clear` 清掉了），此时退回新插一张，别让重试「点下去没反应」。
-      const reused =
-        retryId !== undefined ? session.updateNoticeBody(retryId, running) : false;
-      const cardId =
-        reused && retryId !== undefined ? retryId : session.noticeBody(running);
-      // 先渲染再等：running 卡与「压缩中…」按钮必须在请求回包前就上屏。
-      store.mutateThread(id, (v2) => {
-        v2.compacting = true;
-      });
-
-      try {
-        const r = await c.request<ThreadCompactResult>("thread/compact", {
-          threadId: id,
-        });
-        const finishedAt = Date.now();
-        if (r.status === "compacted") {
-          // 压缩会重写历史，旧的 `oldestItemId` 锚点已失效，必须重置分页状态。
-          store.resetPagination(id);
-          session.updateNoticeBody(cardId, {
-            kind: "compact",
-            phase: "compacted",
-            startedAt,
-            finishedAt,
-            stats: extractCompactStats(r),
-          });
-        } else if (r.status === "not_reduced") {
-          // 历史太短不是错误：中性完成态，不置红。
-          session.updateNoticeBody(cardId, {
-            kind: "compact",
-            phase: "not_reduced",
-            startedAt,
-            finishedAt,
-          });
-        } else {
-          session.updateNoticeBody(cardId, {
-            kind: "compact",
-            phase: "failed",
-            startedAt,
-            finishedAt,
-            error: r.error ?? tr("app.unknownResult"),
-          });
-        }
-      } catch (e) {
-        session.updateNoticeBody(cardId, {
-          kind: "compact",
-          phase: "failed",
-          startedAt,
-          finishedAt: Date.now(),
-          error: formatError(e),
-        });
-      } finally {
-        // 解锁放到最后，且**不**在这里清稿：草稿已在上面的受理点按提交时正文
-        // 精确清过一次，收尾再清会误伤压缩期间新敲的内容。
-        // 先 `peek` 再写：压缩期间会话可能已被删（`store.drop`），`setCompacting`
-        // 内部走 `view()` 会把一条幽灵视图重新建出来。
-        if (store.peek(id)) store.setCompacting(id, false);
-      }
-      return true;
-    },
-    [store],
-  );
-
-  /**
-   * 失败卡上的「重试」：按**当前**会话解析 id 再走同一条 `runCompact`，并把那张
-   * 卡的 notice id 传进去，让它原地切回 `running`，而不是另起一张。
-   */
-  const handleRetryCompact = useCallback(
-    (noticeId: string) => {
-      const id = store.currentId;
-      if (!id) return;
-      void runCompact(id, { retryNoticeId: noticeId });
-    },
-    // `runCompact` 自身的依赖只剩稳定的 `store`，所以这里也能保持稳定：传进
-    // `ChatView` 的回调不能每次渲染换身份，否则会击穿 `ChatItem` 的 memo。
-    [store, runCompact],
-  );
-
-  /**
-   * Run a slash command. Commands never reach the agent: their output is a
-   * `notice` on the current session, mirroring the TUI's Separator cells.
-   */
-  const onSlashCommand = async (name: string, args: string | null): Promise<boolean> => {
-    const id = store.currentId;
-    const c = clientRef.current;
-    if (!id || !c) return false;
-    const view = store.view(id);
-    const session = view.session;
-    const submittedDraft = view.draft;
-    const known = SLASH_COMMANDS.some(command => command.name === name);
-    if (known && !isMobile &&
-        (session.turnActive || view.status === "running" || view.status === "awaiting_approval") &&
-        !canRunSlashDuringTurn(name)) {
-      store.mutateSession(id, (sess2) => {
-        sess2.notice(tr("app.slashBusy", { name }));
-      });
-      return false;
-    }
-    let accepted = true;
-    switch (name) {
-      case "help":
-        // 目录/详情由 `HelpCard` 呈现；`text` 留空，卡片就是输出。
-        session.noticeBody({ kind: "help", target: args, error: null });
-        break;
-      case "usage": {
-        const u = session.usage;
-        if (!u) {
-          session.notice(tr("app.noUsageYet"));
-          break;
-        }
-        // 上下文上限按**当前会话**取（与 `/config` 同一条路）：进程级快照的
-        // compact_threshold 来自 sidecar 启动配置，与这个会话实际生效的模型无关。
-        let threshold: number | null = null;
-        try {
-          const cfg = await c.request<Record<string, unknown>>(
-            "config/read",
-            configReadParams(id),
-          );
-          const v = cfg.compact_threshold;
-          threshold = typeof v === "number" && v > 0 ? v : null;
-        } catch {
-          // 读配置失败不该吞掉用量：分母未知就只显示 token 数。
-        }
-        // 累计值是 `/usage` 的主体；没有（老服务端）时报告内部退回快照并改标题。
-        // subagent 用量单独成组：它与主会话是两笔账，混在一起看不出谁花得多。
-        session.noticeBody({
-          kind: "usage",
-          report: buildUsageReport(
-            u,
-            session.usageTotals,
-            session.subagentTotals,
-            {
-              compactThreshold: threshold,
-            },
-          ),
-        });
-        break;
-      }
-      case "config":
-        try {
-          // 传当前会话 id：进程级快照的 workdir/model/provider 与会话无关。
-          const cfg = await c.request<Record<string, unknown>>(
-            "config/read",
-            configReadParams(id),
-          );
-          session.noticeBody({ kind: "config", data: cfg, error: null });
-        } catch (e) {
-          accepted = false;
-          session.noticeBody({
-            kind: "config",
-            data: null,
-            error: formatError(e),
-          });
-        }
-        break;
-      case "context":
-        // 纯只读快照：turn 运行中也能查（`availableDuringTurn: true`）。与 `/config`
-        // 同一套错误语义：读失败把 `formatError` 塞进卡片，不算命令被拒。
-        try {
-          const data = await c.request<ThreadContextStatus>("thread/context/read", {
-            threadId: id,
-          });
-          session.noticeBody({ kind: "context", data, error: null });
-        } catch (e) {
-          accepted = false;
-          session.noticeBody({
-            kind: "context",
-            data: null,
-            error: formatError(e),
-          });
-        }
-        break;
-      case "fork": {
-        // Capture the optional seed before the first await. Accepted-command
-        // cleanup below is tied to the source id, not the fork's new thread.
-        const seed = args;
-        let newId: string;
-        try {
-          const r = await c.request<{ thread_id: string; title?: string | null }>(
-            "thread/fork",
-            { threadId: id },
-          );
-          newId = r.thread_id;
-        } catch (e) {
-          accepted = false;
-          session.notice(
-            (e as { code?: number })?.code === -32012
-              ? tr("app.forkRunning")
-              : tr("app.forkFailed", { error: formatError(e) }),
-          );
-          break;
-        }
-        // `thread/fork` 不发通知，侧栏行只能来自 listAll。先刷新再切，否则
-        // 用户会短暂看到一个「列表里不存在」的会话。
-        await sess.refreshThreads();
-        // 预先写进**新会话**的草稿：输入框 value 直接读 view(id).draft，先写好
-        // 才能在新会话首帧就显示。此刻 currentId 仍指向源会话，不能用 changeDraft。
-        if (seed) store.setDraft(newId, seed);
-        await selectThread(newId, { reveal: true });
-        break;
-      }
-      case "clear":
-        // 服务端 `thread/clear` 查 `state.threads`，只读冷态会报 unknown_thread；
-        // 先轻量激活，失败就明确告知并保留界面。
-        if (isRemoteClient() && !(await ensureRuntimeActive(id))) {
-          accepted = false;
-          session.notice(tr("app.clearNotReady"));
-          break;
-        }
-        try {
-          await c.request("thread/clear", { threadId: id });
-          session.reset();
-          // 历史已清空：分页状态随之作废，否则顶部会残留「加载更早消息」按钮。
-          store.resetPagination(id);
-          // 清空是服务端权威的「历史没了」:本地内容缓存也必须跟着删,否则下次
-          // 冷启预填会把刚清掉的内容画回来。
-          deleteCachedContent(id);
-          cachedAt.current.delete(id);
-          session.notice(tr("app.cleared"));
-        } catch (e) {
-          accepted = false;
-          // 失败绝不清界面:否则会出现"看着清了、服务端还记得"的假象。
-          session.notice(tr("app.clearFailed", { error: formatError(e) }));
-        }
-        break;
-      case "compact":
-        // 压缩是长请求：受理即刻清稿、先插 running 卡再等回包、同一张卡原地演进。
-        // 整条路径都在 `runCompact` 里（失败卡的重试也复用它）。这里**直接 return**，
-        // 不落到共享末尾——那句「accepted 就按 submittedDraft 清稿」会在压缩结束后
-        // 二次执行，把用户在压缩期间新敲的草稿一并清掉。
-        return await runCompact(id, { submittedDraft });
-      default:
-        accepted = false;
-        // 与 `/help <unknown>` 同一张卡：错误行 + 完整目录。
-        session.noticeBody({
-          kind: "help",
-          target: null,
-          error: tr("app.unknownCommand", { name }),
-        });
-        break;
-    }
-    // Clearing by captured thread prevents a late command response (including
-    // fork, which switches threads) from erasing another thread's draft.
-    if (accepted && store.peek(id)?.draft === submittedDraft) store.setDraft(id, "");
-    // 各分支都是就地往 `session` 上写 notice/card（可读性强、避免每处都包一层），
-    // 收尾统一发一次通知：命令输出的上屏时机本来就是「命令执行完这一刻」。
-    store.mutateSession(id, () => {});
-    return accepted;
-  };
-
-  /**
-   * 发一条用户消息。`threadIdOverride` 只给「刚建好会话、马上要往里发」的
-   * 调用方用（一键安装 Superpowers）。
-   *
-   * 不加这个参数时行为与从前完全一致：读 `store.currentId`。之所以还要留这个
-   * 口子，是因为 `newThread` 末尾的 `await sess.refreshThreads()` 是一个真实的
-   * 异步窗口——用户在这期间切了会话，`store.currentId` 就不再是新建那一条，
-   * 安装指令会落进别人家。把 id 显式带进来，比事后比对 state 更可靠。
-   */
-  const send = async (
-    text: string,
-    threadIdOverride?: string,
-  ): Promise<boolean> => {
-    const id = threadIdOverride ?? store.currentId;
-    const c = clientRef.current;
-    if (!id || !c) return false;
-    // 离线时不发：缓存内容可以看，但不能对着它发消息（服务端根本收不到）。
-    // 只提示、保留草稿，交给用户连上后再发——不排队、不自动重发。
-    // 同样地，会话尚在对账中（syncing）也不能发：屏上可能还是旧缓存，此刻发出去
-    // 的上下文与服务端实际上下文可能不一致（spec §5.1）。
-    // **失败态（failed）同样要拦**：它比 syncing 更危险——用户以为自己已经看到了
-    // 完整上下文，其实一条都没到。这是加 failed 时最容易漏的一处。
-    const connecting = !isRemoteClient() && status !== "connected";
-    if (offline || connecting) {
-      store.setSessionError(id, tr("app.connectingWait"));
-      return false;
-    }
-    // 已连上但列表还没对过账（spec §4.5）：屏上是缓存快照，此刻发出去的消息会
-    // 落进一个可能已被别的端删掉的会话。**只拦远端**：桌面端本地模式下没有这层
-    // 不一致，保持原有行为。
-    if (isRemoteClient() && !listSyncedRef.current) {
-      store.setSessionError(id, tr("app.syncingWait"));
-      return false;
-    }
-    // 冷态首次发送：先轻量激活运行环境（不重放历史）。**先清掉**上次失败留下的
-    // `activationError`，这样紧随其后的早退不会挡住重试（spec §3.5：再次点击发送
-    // 会自动重试激活）。`ensureRuntimeActive` 同步登记 `pendingResumes`，下面的等待
-    // 块因此能原样接管「等待提示 + 保留草稿 + 切会话/改草稿取消 + 就绪自动续发」。
-    // running 的会话 `runtimeState` 已是 active（冷开分支与快速路径都保证），
-    // 不会走到这里。
-    if (isRemoteClient() && store.peek(id)?.runtimeState === "cold") {
-      // 清 `activationError` 必须走会通知的写法：`ensureRuntimeActive` 可能在上
-      // 面的快速路径里直接返回（会话已在跑），那时没人再补一次通知。
-      const cold = store.peek(id);
-      if (cold) store.setRuntimeState(id, cold.runtimeState, null);
-      void ensureRuntimeActive(id);
-    }
-    const activationError = store.peek(id)?.activationError;
-    if (activationError) {
-      store.setSessionError(
-        id,
-        tr("app.runtimeNotReady", { reason: activationError }),
-      );
-      return false;
-    }
-    const activating = pendingResumes.current.get(id);
-    if (activating) {
-      const target = store.peek(id);
-      const revision = selectionRevision.current;
-      const submittedDraft = target?.draft;
-      const preparing = tr("app.preparingSend");
-      // 「这次等待还作数吗」的**唯一**判据。延迟提示与超时分支都要用它：窗口内
-      // 换了会话/改了草稿/换了连接/进了旁支，就不该再弹等待条，也不该续发。
-      const isStillWaiting = () =>
-        clientRef.current === c &&
-        selectionRevision.current === revision &&
-        store.currentId === id &&
-        store.peek(id) === target &&
-        target?.draft === submittedDraft &&
-        sideSessionRef.current.active === null;
-
-      // 不立刻写提示：绝大多数唤醒在 100ms 量级，同步上屏再清掉只会闪一下。
-      // 只有拖过 `PREPARING_NOTICE_DELAY_MS` 仍在等，才把长提示摆出来。
-      let noticeShown = false;
-      const noticeTimer = window.setTimeout(() => {
-        if (!isStillWaiting() || !pendingResumes.current.has(id)) return;
-        if (target) {
-          store.setSessionError(id, preparing);
-          noticeShown = true;
-        }
-      }, PREPARING_NOTICE_DELAY_MS);
-
-      let waitTimer: number | undefined;
-      const activated = await Promise.race([
-        activating.activation,
-        new Promise<"timeout">((resolve) => {
-          waitTimer = window.setTimeout(() => resolve("timeout"), SYNC_IDLE_TIMEOUT_MS);
-        }),
-      ]);
-      // 两边都清：激活先到就别再弹等待条，超时先到就别再留一个空转的等待定时器。
-      window.clearTimeout(noticeTimer);
-      window.clearTimeout(waitTimer);
-
-      if (activated === "timeout") {
-        // 超时前没来得及弹提示（窗口内就超时了）也要说一句，否则用户只看到
-        // 什么都没发生；已经弹过提示的就换成「本次发送已取消」。
-        if (
-          store.peek(id) === target &&
-          target &&
-          (target.session.lastError === preparing || (!noticeShown && isStillWaiting()))
-        ) {
-          store.setSessionError(id, tr("app.sendCancelledNotReady"));
-        }
-        return false;
-      }
-      if (noticeShown && target?.session.lastError === preparing) {
-        store.setSessionError(id, null);
-      }
-      if (!activated) {
-        // 400ms 内唤醒就失败了：等待条还没来得及出现，若不在这里说原因，用户
-        // 会以为点击发送毫无反应。草稿原样保留，重试走点击发送那条路。
-        if (isStillWaiting() && target?.activationError) {
-          store.setSessionError(
-            id,
-            tr("app.runtimeNotReady", { reason: target.activationError }),
-          );
-        }
-        return false;
-      }
-      if (!isStillWaiting() || pendingResumes.current.has(id)) return false;
-    }
-    const syncState = store.peek(id)?.syncState;
-    if (syncState === "syncing" || syncState === "failed") {
-      store.setSessionError(
-        id,
-        syncState === "failed" ? tr("app.contentNotLoaded") : tr("app.syncingWait"),
-      );
-      return false;
-    }
-    // 这个会话待发送的附件。发送前先取快照：成功要清空它，失败要**留着**重试。
-    const files = pending[id] ?? [];
-    // 按类别分组：文档走清单 block，图片走内容 block，协议形态不同。
-    const images = files.filter((f) => f.kind === "image");
-    const documents = files.filter((f) => f.kind !== "image");
-    // 附件本身即消息：纯附件(文本框为空)也允许发送。
-    if (!text.trim() && files.length === 0) return false;
-
-    const view = store.view(id);
-    const session = view.session;
-    if (files.length > 0 &&
-        (session.turnActive || view.status === "running" || view.status === "awaiting_approval")) {
-      store.setSessionError(id, tr("app.sendBlockedAttachment"));
-      return false;
-    }
-    // 乐观回显只带**文档**：图片由服务端在回显的 item 上带 `images` 引用
-    // （元数据来自摄取后的落盘），本地此刻并不知道 media_type/size。
-    // 乐观回显写进 store 并立即通知：用户点发送的这一刻就看得到自己那条。
-    store.mutateSession(id, (sess2) => {
-      sess2.addUserMessage(
-        text,
-        documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
-      );
-    });
-    // The cached status can be stale: `turn/completed` reaches us before the
-    // server flips the thread back to idle, and a listing read inside that
-    // window keeps the old value. Send the method the cache implies, then let
-    // the server's error code say where it disagreed and switch to the other
-    // one. Each direction is tried once, so two mismatches cannot ping-pong.
-    //
-    // 附件/图片 block 必须排在文本 block **之前**：服务端按顺序读，附件先入场，
-    // 文本里只留问题本身，不放任何附件清单。
-    //
-    // 图片有两种引用形态，按待发项有没有 `uploadId` 分派：远端（iOS）的图已经分片
-    // 上传落盘，只能按句柄引用；桌面端的图在本地盘上，交给服务端自己按路径读。
-    const params = {
-      threadId: id,
-      input: [
-        ...images.map((f) =>
-          f.uploadId
-            ? { type: "uploaded_image" as const, uploadId: f.uploadId }
-            : { type: "image" as const, path: f.path },
-        ),
-        ...documents.map((f) => ({
-          type: "attachment" as const,
-          path: f.path,
-        })),
-        { type: "text" as const, text },
-      ],
-    };
-    // `turn/interject` 的入参只认文本——附件会被服务端静默丢掉——所以带附件时
-    // 只能走 `turn/start`，纯文本才沿用上面那次方法自愈。
-    const hasFiles = files.length > 0;
-    let method: "turn/interject" | "turn/start" =
-      !hasFiles && (session.turnActive || view.status === "running" || view.status === "awaiting_approval")
-        ? "turn/interject"
-        : "turn/start";
-    // 上下文锚点（spec §7.1）：客户端声明它以为的会话世代与游标。只在 `turn/start`
-    // 上发（`turn/interject` 是并入在途回合，不重开上下文），且仅手机端发；桌面端
-    // 字节不变。`contentEpoch` 未知（null）时不发——缺字段=保守，服务端就不校验。
-    const withAnchor = (m: "turn/interject" | "turn/start") =>
-      isRemoteClient() && session.contentEpoch !== null && m === "turn/start"
-        ? {
-            ...params,
-            contextAnchor: {
-              contentEpoch: session.contentEpoch,
-              lastItemId: session.lastServerItemId,
-            },
-          }
-        : params;
-    let lastError: unknown = null;
-    for (let hop = 0; hop < 2; hop += 1) {
-      try {
-        await c.request(method, withAnchor(method));
-        // 成功才清空该会话的待发附件（本地路径），服务端已把它们落库。
-        setPending((prev) => ({ ...prev, [id]: [] }));
-        if (store.peek(id)?.draft === text) store.setDraft(id, "");
-        // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` /
-        // `turn/interject` 里就落了盘，此刻重拉即读到新顺序（尤其 `turn/interject`
-        // 时会话已在 running，不再重推 `thread/status/updated`）。
-        void sess.refreshThreads();
-        return true;
-      } catch (e) {
-        // 锚点已失效（会话在别处被清空）：绝不自动重发——用户的意图不该落到一个
-        // 他没看过的上下文上。置 syncing、清掉两道会挡住重同步的守卫、走全量 resume
-        // （spec §7.3）。先于既有的错误处理，否则会被当成普通失败。
-        if (
-          isRemoteClient() &&
-          (e as { data?: { code?: string } } | undefined)?.data?.code ===
-            "stale_context"
-        ) {
-          const v = store.peek(id);
-          if (v) {
-            // `0` 只是「强制作废」的哨兵：清掉 warm 后 selectThread 会走 resume 全量
-            // 回放，回放中 upsertItems 会以真实世代覆盖它。
-            store.mutateThread(id, (view) => {
-              view.syncState = "syncing";
-              view.session.adoptEpoch(0, null);
-            });
-          }
-          warm.current.delete(id);
-          inFlightResume.current.delete(id);
-          store.setSessionError(id, tr("app.clearedElsewhere"));
-          // 发送没有成功：乐观回声必须回滚，否则转录里会留下一条「已发出」的幽灵
-          // 消息（与下方的普通失败路径一致）。草稿与待发附件保留，用户确认后可重发
-          //（spec §7.3「草稿保留」）。
-          store.mutateSession(id, (sess2) => {
-            sess2.dropLocalUserMessage(text);
-          });
-          void selectThread(id, { forceResume: true });
-          return false;
-        }
-        lastError = e;
-        const code = sendMethodMismatchCode(e);
-        // 带附件时没有可换的方法：换到 turn/interject 只会丢掉附件。就地失败，
-        // 把错误交给用户，附件留着重试。纯文本才做那一次方法互换。
-        if (hasFiles || code === null) break;
-        // Adopt the server's view so the next send (and the button) is right.
-        method = method === "turn/interject" ? "turn/start" : "turn/interject";
-        // 这两个写入必须通知订阅者：只靠 `setPending` 换引用让 App 重渲染，是
-        // 恰好管用，但按 thread 订阅视图的地方（`useThreadVersion`）看不到这个
-        // 翻转，按钮会停在旧状态。放进一次 `batch`，只通知一次。
-        const adoptedActive = method === "turn/interject";
-        store.batch(() => {
-          store.mutateSession(id, (s) => { s.turnActive = adoptedActive; });
-          store.setStatus(id, adoptedActive ? "running" : "idle");
-        });
-      }
-    }
-    store.setSessionError(id, formatError(lastError));
-    // Roll back the optimistic bubble so a rejected send does not leave a
-    // phantom user message. (The server echoes the opening item on success, so
-    // this only ever removes *our* pending copy.) The attachments stay pending:
-    // the user's files must survive a failed send for a retry.
-    store.mutateSession(id, (sess2) => {
-      sess2.dropLocalUserMessage(text);
-    });
-    return false;
-  };
-
-  /**
-   * 「一键安装 Superpowers」：起一个新会话，把安装指令发给 agent 去执行。
-   *
-   * 为什么不自己 `git clone`：安装要落到用户的磁盘上，必须走正常会话，让安装
-   * 过程可见、按当前权限模式照常审批（spec 非目标第二条）。界面只负责把「去哪
-   * 个目录、发什么指令」讲清楚。
-   *
-   * 顺序是有意的：先建会话、拿到 id，**然后**才记已读并关弹窗。反过来写的话，
-   * 会话建失败时引导已经关掉了，用户既没装成也没有入口再点一次。
-   */
-  const installSuperpowers = async () => {
-    // 优先用用户正在看的看板所属项目：安装是把 skill 放进 `~/.yi-agent/skills`
-    // （与项目无关），但会话要有 cwd，落在看板项目里最符合用户当下的心智。
-    const targetProject = kanbanProject ?? current?.info?.cwd ?? undefined;
-    const threadId = await newThread(targetProject);
-    if (!threadId) {
-      // 抛给弹窗内联展示：弹窗不关，用户还能重试或改用手动命令。
-      throw new Error(tr("app.installSessionFailed"));
-    }
-    markKanbanGuideSeen();
-    setKanbanGuideOpen(false);
-    // 显式带上 `threadId`：`newThread` 末尾还有一次 `refreshThreads()`，期间用户
-    // 切了会话的话 `store.currentId` 已经不是这一条了。
-    // 指令是要**发出去的消息内容**：按发送时的界面语言取，而不是模块加载时的。
-    const sent = await send(superpowersInstallPrompt(), threadId);
-    if (!sent) {
-      store.setSessionError(threadId, tr("app.installSendFailed"));
-    }
-  };
-
-  /**
-   * 附件入口（桌面端）：一次「原生多选 → 逐个预检 → 入待发列表」。
-   *
-   * 文档与图片**共用一个选择器**：`filters` 给出并集（默认项）与两个收窄项，用户不必
-   * 先判断文件属于哪一类；分类由路径扩展名决定（两个白名单互斥，见
-   * `pendingKindFromPath`），再按类选各自的预检函数（上限不同：文档 50 MB、图片
-   * 20 MB）。发送时的协议形态仍由 `kind` 决定，本入口只负责带对 `kind` 入列。
-   *
-   * 逐个本地预检：不合格的就地报错（写进会话错误）并丢弃，合格的才进待发列表。
-   * 报错与加入互不影响——一次多选里混着好坏文件是常态，不能因为一个坏文件把
-   * 整次选择作废。
-   */
-  const pickIntoSession = async (): Promise<void> => {
-    const id = store.currentId;
-    if (!id) return;
-    // iOS/远端没有原生选择器：桌面端能力，在别处不假装有。远端图片走自己的路
-    // （见 `pickImagesOnRemote`），同样不碰这里。
-    if (isRemoteClient()) return;
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({
-      directory: false,
-      multiple: true,
-      filters: [
-        // 默认项是并集：一次选择里文档与图片都能选。
-        {
-          name: tr("app.filter.all"),
-          extensions: [...ATTACHMENT_EXTENSIONS, ...IMAGE_EXTENSIONS],
-        },
-        { name: tr("app.filter.documents"), extensions: [...ATTACHMENT_EXTENSIONS] },
-        { name: tr("app.filter.images"), extensions: [...IMAGE_EXTENSIONS] },
-      ],
-    });
-    // 多选回数组；单选/取消回字符串或 null。统一成数组再处理。
-    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
-    if (paths.length === 0) return;
-
-    const problems: string[] = [];
-    const accepted: PendingAttachment[] = [];
-    for (const p of paths) {
-      const name = fileNameOf(p);
-      // 桌面端拿不到 file size（dialog 只给路径）：大小交给服务端权威校验，
-      // 这里只做扩展名预检——传 size=0 意为"未知"，不会误判为超限，避免把
-      // 注定被拒的类型发出去。
-      //
-      // 分类先于预检：扩展名决定走哪套白名单/上限。文档与图片的白名单互斥，
-      // 故一个路径只会落到其中一支。
-      const kind = pendingKindFromPath(p);
-      const problem =
-        kind === "image"
-          ? imageAttachmentProblem(p, 0)
-          : attachmentProblem(p, 0);
-      if (problem) {
-        problems.push(tr("app.attachmentProblem", { name, problem }));
-        continue;
-      }
-      accepted.push({ path: p, name, size: 0, kind });
-    }
-    if (accepted.length > 0) {
-      setPending((prev) => ({
-        ...prev,
-        [id]: [...(prev[id] ?? []), ...accepted],
-      }));
-    }
-    if (problems.length > 0) {
-      store.setSessionError(id, problems.join("；"));
-    }
-  };
-
-  /**
-   * 附件入口：桌面端打开一次原生多选（文档与图片混选，按扩展名分流）；远端
-   * （iOS）没有共享文件系统，回落为图片专用选择器（那里本就不支持文档附件）。
-   */
-  const pickAttachments = (): Promise<void> =>
-    isRemoteClient() ? pickImagesOnRemote() : pickIntoSession();
-
-  /**
-   * 远端（iOS）的图片选择器：webview 自带的 `<input type="file">`。
-   *
-   * 这里没有 Tauri dialog（那是桌面端能力），也不该有：iOS 上相册由系统选择器
-   * 交付，`accept="image/*"` 让系统只显示图片，`multiple` 允许多选。选中的是
-   * `File`（字节在本地内存里，iOS 与桌面不共享文件系统），故必须分片上传。
-   *
-   * 选择器是**当场造、用完即摘**的：没有任何 UI 依赖它长期存在，挂一个隐藏 input
-   * 在 DOM 里只会多一份要维护的状态。
-   *
-   * 与 `pickIntoSession` 同一套「逐个处理、好坏互不影响」的语义：坏的（预检不过、
-   * 或上传失败）就地报错并丢弃，好的照常入列；一次多选里混着好坏是常态，不能因为
-   * 一个坏文件把整次选择作废。
-   */
-  const pickImagesOnRemote = async (): Promise<void> => {
-    const id = store.currentId;
-    if (!id) return;
-    // 注意：`pickImageFiles()` 必须在**用户手势的同一个任务**里被调用（它内部
-    // `input.click()` 才会打开系统选择器）。所以它之前不许插入任何 `await`——加了
-    // 一个就会让 iOS 静默地什么都不弹。
-    const files = await pickImageFiles();
-    if (files.length === 0) return;
-    // 预热与随后的分片上传并行：用户还在等上传时，运行环境已经在建了。
-    // 放在这里而不是 `pickImageFiles()` 之前——那会插入一次多余调用，干扰 iOS
-    // 系统选择器必须在用户手势同一任务里被打开这条约束（见上）。
-    maybePrewarmRuntime(id);
-
-    const problems: string[] = [];
-    const accepted: PendingAttachment[] = [];
-    for (const file of files) {
-      // 预检用本地就能知道的字节数与文件名：不合格的不必先花带宽传上去再被拒。
-      //
-      // HEIC/HEIF 是唯一例外——`IMAGE_EXTENSIONS` 白名单里没有它，但那条路**正是**
-      // 要给 `uploadImage` 去转码的（iOS 相册默认就是 HEIC，在这里拦下等于这个功能
-      // 永远走不到）。所以对 HEIC 只保留 20 MB 上限，扩展名白名单交给转码那一步：
-      // 转不动就由 `uploadImage` 抛明确的 HEIC 错误。非 HEIC 仍走完整预检。
-      const problem = isHeic(file)
-        ? imageSizeProblem(file.size)
-        : imageAttachmentProblem(file.name, file.size);
-      if (problem) {
-        problems.push(`${file.name}：${problem}`);
-        continue;
-      }
-      try {
-        // 上传成功即以服务端返回的**工作区相对路径**入列：`image/read` 以会话 cwd
-        // 为根，只有这个路径能读回缩略图（OS 对话框给的绝对路径做不到）。
-        const { uploadId, path } = await uploadImage(imageCall, id, file);
-        accepted.push({
-          path,
-          name: file.name,
-          size: file.size,
-          kind: "image",
-          uploadId,
-        });
-      } catch (e) {
-        problems.push(
-          tr("app.attachmentReadError", { name: file.name, error: formatError(e) }),
-        );
-      }
-    }
-    if (accepted.length > 0) {
-      setPending((prev) => ({
-        ...prev,
-        [id]: [...(prev[id] ?? []), ...accepted],
-      }));
-    }
-    if (problems.length > 0) {
-      store.setSessionError(id, problems.join("；"));
-    }
-  };
-
-  /** 从当前会话的待发列表里移除一个附件（用户点了 chip 上的叉）。 */
-  const removePendingAttachment = (path: string): void => {
-    const id = store.currentId;
-    if (!id) return;
-    setPending((prev) => ({
-      ...prev,
-      [id]: (prev[id] ?? []).filter((a) => a.path !== path),
-    }));
-  };
-
-  const interrupt = () => {
-    const id = store.currentId;
-    if (!id) return;
-    clientRef.current
-      ?.request<{ alreadyIdle?: boolean }>("turn/interrupt", { threadId: id })
-      .then((resp) => {
-        // 服务端说「本来就没在跑」：本地那枚 Stop 是过期状态（`turn/completed`
-        // 在出站队列被灌满时丢了）。立刻纠正，否则按钮会一直显示 Stop，用户
-        // 以为没点到，反复点也只是空转。不清 items——历史内容本身没有错。
-        if (resp?.alreadyIdle) {
-          store.mutateSession(id, (sess2) => {
-            sess2.clearTurn();
-          });
-        }
-      })
-      .catch((e) => {
-        store.setSessionError(id, formatError(e));
-      });
-  };
 
   /**
    * 把当前会话输入框里的草稿写回该会话。
@@ -3994,41 +2494,6 @@ export default function App() {
     onDrop: dropPathsIntoDraft,
   });
 
-  /**
-   * 记下某会话下拉写入成功后的模型结果。
-   *
-   * 只更新**那个**会话的 `info.model_ref` / `info.model`：写的是哪个会话，就更新
-   * 哪个——切换会话的瞬间下拉可能已不指向当前会话，按 id 落笔才不会把结果写到
-   * 别人头上。写入方（ModelPicker）已确认 RPC 成功，这里不做乐观更新。
-   */
-  const changeThreadModel = (
-    id: string,
-    ref: string | null,
-    model: string | null,
-  ) => {
-    const view = store.peek(id);
-    if (!view) return;
-    if (view.info) {
-      const prevInfo = view.info;
-      store.setInfo(id, {
-        ...prevInfo,
-        model_ref: ref,
-        model: model ?? prevInfo.model,
-      });
-    }
-  };
-
-  /**
-   * 记下某会话 effort 控件写入成功后的**已应用**档位（`null` = 已清除覆盖）。
-   *
-   * 与 `changeThreadModel` 同理：只更新被点名的那条会话，写入在途时用户可能已切走，
-   * 按 id 落笔才不会落到别人头上。写入方（ModelPicker）已确认 RPC 成功、并以服务端
-   * 回包为准，这里不再乐观推断。跨客户端改的走 `thread/reasoningEffortChanged`。
-   */
-  const changeThreadEffort = (id: string, effort: string | null) => {
-    if (!store.peek(id)) return;
-    store.setReasoningEffort(id, effort);
-  };
 
   /**
    * 切换灵动岛。不做乐观更新：写盘成功才改本地状态并让壳建/销毁浮窗，
@@ -5004,7 +3469,7 @@ export default function App() {
         onInterrupt={
           conversation.kind === "side"
             ? () => void sideSessionRef.current.stop()
-            : interrupt
+            : stopTurn
         }
         // 模式属于父会话的权限设置。旁支只读、没有自己的权限模式，
         // 传 `null` 让 chip 自身置灰（不是「继承父的 YOLO」）。
@@ -5105,12 +3570,16 @@ export default function App() {
    * 列表刷新都换身份，塞进 Context 会让整棵订阅子树跟着重渲染，正是这次重构要
    * 消除的模式。这里只收「用户意图」回调。
    *
-   * **为什么还要一层 ref 转发**：这些回调有的闭包了会变的渲染态（最典型的是
+   * **为什么保留一层 ref 转发**：这些回调有的闭包了会变的渲染态（最典型的是
    * `selectThread` 读 `kanbanProject`：点会话要顺手关看板）。若把回调本身塞进
    * `useMemo(..., [])`，value 的身份是稳了，但其中每个函数都被冻在**首帧**的
    * 闭包里，之后 `kanbanProject` 再变它也读不到——表现为「打开看板后点会话，
-   * 看板不关」。故这里每帧把最新实现写进 ref，稳定代理只做转发：身份恒定
+   * 看板不关」。故每帧把最新实现写进 ref，稳定代理只做转发：身份恒定
    * （不级联重渲染），语义又永远是最新的（不读陈旧闭包）。
+   *
+   * 代理不再逐字段手抄：那曾是一份与 `WorkspaceActions` 接口同步维护的重复清单，
+   * 新增一个动作要改两处、漏一处就是「点了没反应」。现在 ref 里放的是**本帧**
+   * 的动作表，代理按 key 转发；`onSetLeadAvatar` 等可选字段由 `?.` 兜住。
    */
   const workspaceActionsImpl: WorkspaceActions = {
     onSelect: selectThread,
@@ -5151,13 +3620,15 @@ export default function App() {
   const workspaceActionsRef = useRef(workspaceActionsImpl);
   workspaceActionsRef.current = workspaceActionsImpl;
 
+  // 逐字段包装，只为让 Context value 的身份稳定在首帧；读值一律走 ref。
   const workspaceActions = useMemo<WorkspaceActions>(
     () => ({
       onSelect: (id) => workspaceActionsRef.current.onSelect(id),
       onRename: (id, title) => workspaceActionsRef.current.onRename(id, title),
       onDelete: (id) => workspaceActionsRef.current.onDelete(id),
       onFork: (id) => workspaceActionsRef.current.onFork(id),
-      onTogglePin: (id, pinned) => workspaceActionsRef.current.onTogglePin(id, pinned),
+      onTogglePin: (id, pinned) =>
+        workspaceActionsRef.current.onTogglePin(id, pinned),
       onReorderPinned: (orderedIds) =>
         workspaceActionsRef.current.onReorderPinned(orderedIds),
       onSetTag: (id, tag) => workspaceActionsRef.current.onSetTag(id, tag),
@@ -5170,23 +3641,35 @@ export default function App() {
         workspaceActionsRef.current.onBatchSetTag?.(ids, tag),
       onBatchFork: (ids) => workspaceActionsRef.current.onBatchFork?.(ids),
       onCreateGroup: (workspace, name, description, threadIds) =>
-        workspaceActionsRef.current.onCreateGroup(workspace, name, description, threadIds),
+        workspaceActionsRef.current.onCreateGroup(
+          workspace,
+          name,
+          description,
+          threadIds,
+        ),
       onUpdateGroup: (workspace, groupId, patch) =>
         workspaceActionsRef.current.onUpdateGroup(workspace, groupId, patch),
       onSetGroupMembers: (workspace, groupId, threadIds) =>
-        workspaceActionsRef.current.onSetGroupMembers(workspace, groupId, threadIds),
+        workspaceActionsRef.current.onSetGroupMembers(
+          workspace,
+          groupId,
+          threadIds,
+        ),
       onDeleteGroup: (workspace, groupId) =>
         workspaceActionsRef.current.onDeleteGroup(workspace, groupId),
       onError: (msg) => workspaceActionsRef.current.onError(msg),
       onNew: (cwd) => workspaceActionsRef.current.onNew(cwd),
-      onRemoveWorkspace: (cwd) => workspaceActionsRef.current.onRemoveWorkspace(cwd),
+      onRemoveWorkspace: (cwd) =>
+        workspaceActionsRef.current.onRemoveWorkspace(cwd),
       onBrowse: () => workspaceActionsRef.current.onBrowse(),
       onOpenKanban: (cwd) => workspaceActionsRef.current.onOpenKanban?.(cwd),
       onAddKanban: (cwd) => workspaceActionsRef.current.onAddKanban?.(cwd),
       onRemoveKanban: (cwd) => workspaceActionsRef.current.onRemoveKanban?.(cwd),
       onOpenSettings: () => workspaceActionsRef.current.onOpenSettings(),
-      onLinkFolder: (primary) => workspaceActionsRef.current.onLinkFolder(primary),
-      onUnlinkFolder: (child) => workspaceActionsRef.current.onUnlinkFolder(child),
+      onLinkFolder: (primary) =>
+        workspaceActionsRef.current.onLinkFolder(primary),
+      onUnlinkFolder: (child) =>
+        workspaceActionsRef.current.onUnlinkFolder(child),
     }),
     [],
   );
