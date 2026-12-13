@@ -286,38 +286,11 @@ fn snapshot_origin_name(origin: yi_agent_runtime::live_settings::SnapshotOrigin)
 }
 
 /// 从已加载的 `Settings` 里取某个字段的 JSON 值；`None` → `null`。
+///
+/// 投影本体是 [`settings::Settings::field_value`]，保证 `FIELDS` 与读取口径
+/// 只有一份。守卫是 `tests::every_field_in_fields_can_be_read_back`。
 fn current_value(current: &settings::Settings, spec: &FieldSpec) -> Value {
-    match spec.key {
-        "agent.max_turns" => option_to_json(current.agent.max_turns),
-        "agent.max_direct_children" => option_to_json(current.agent.max_direct_children),
-        "agent.max_resident_subagents" => option_to_json(current.agent.max_resident_subagents),
-        "agent.system_prompt" => option_to_json(current.agent.system_prompt.as_deref()),
-        "agent.skills_catalog_budget" => option_to_json(current.agent.skills_catalog_budget),
-        settings::PREVENT_IDLE_SLEEP_KEY => {
-            option_to_json(current.power.prevent_idle_sleep.as_deref())
-        }
-        "power.idle_grace_minutes" => option_to_json(current.power.idle_grace_minutes),
-        "power.remote_touch_minutes" => option_to_json(current.power.remote_touch_minutes),
-        "compact.ratio" => option_to_json(current.compact.ratio),
-        "compact.user_budget_tokens" => option_to_json(current.compact.user_budget_tokens),
-        "compact.tool_budget_tokens" => option_to_json(current.compact.tool_budget_tokens),
-        "startup.sandbox" => option_to_json(current.startup.sandbox.as_deref()),
-        "tui.notifications" => option_to_json(current.tui.notifications.as_deref()),
-        "tui.notification_method" => option_to_json(current.tui.notification_method.as_deref()),
-        "tui.notification_condition" => {
-            option_to_json(current.tui.notification_condition.as_deref())
-        }
-        "tui.terminal_title" => option_to_json(current.tui.terminal_title.as_deref()),
-        "vision.max_history_images" => option_to_json(current.vision.max_history_images),
-        "vision.max_image_dimension" => option_to_json(current.vision.max_image_dimension),
-        // `FIELDS` 与这里的 match 必须同步。漏一个就会静默返回 null，
-        // 故有一条测试遍历 FIELDS 断言每个键都能取到值。
-        _ => Value::Null,
-    }
-}
-
-fn option_to_json<T: Into<Value>>(value: Option<T>) -> Value {
-    value.map(Into::into).unwrap_or(Value::Null)
+    current.field_value(spec.key).unwrap_or(Value::Null)
 }
 
 fn type_name(field_type: FieldType) -> &'static str {
@@ -415,8 +388,8 @@ pub fn write_scope() -> Scope {
 mod tests {
     use super::*;
 
-    /// `FIELDS` 与 `current_value` 的 match 必须同步：漏一个键会让它静默
-    /// 返回 null，前端显示「未设置」而文件里其实有值。
+    /// `FIELDS` 与 [`settings::Settings::field_value`] 必须同步：漏一个键会让
+    /// `current_value` 静默返回 null，前端显示「未设置」而文件里其实有值。
     #[test]
     fn every_field_in_fields_can_be_read_back() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -771,7 +744,7 @@ mod tests {
 
     /// `vision.*` 两个键必须与其它键一样能读回真实值，而不是静默 `null`。
     ///
-    /// 破坏方式：`current_value` 的 match 漏掉这两个 arm。此时 `FIELDS` 里有键、
+    /// 破坏方式：`Settings::field_value` 漏掉这两个键。此时 `FIELDS` 里有键、
     /// 文件里有值，读回的却是 `null`，前端只会显示「未设置」，用户刚保存的设置
     /// 看起来凭空消失。
     #[test]
