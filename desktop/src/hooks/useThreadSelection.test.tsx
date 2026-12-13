@@ -1,0 +1,273 @@
+/** @vitest-environment jsdom */
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { ContentMetaItem } from "../lib/contentMetaIndex";
+import type { Item } from "../lib/protocol";
+import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
+import type { RpcClient } from "../lib/rpc";
+import type { Slot } from "../lib/slots";
+import { ThreadStore } from "../lib/threadStore";
+import { SubscriptionWindow } from "../lib/subscriptionWindow";
+import { TranscriptResidencyTracker } from "../lib/transcriptEviction";
+import { useThreadSelection, type ThreadSelectionDeps } from "./useThreadSelection";
+
+/**
+ * `useThreadSelection` 的四条契约（brief 里的 1–4）。
+ *
+ * 这些测试跑的是**真** `ThreadStore` 与真 `RpcClient` 形状（远端模式下把
+ * `request` 换成记录器即可）：语义都落在 store 的写入与订阅通知上，用假 store
+ * 只会把断言变成"我调用了我自己"。
+ */
+
+/** 远端模式由持久化的配对配置判定（与 `transportFactory` 同一判据）。 */
+function useRemoteMode(): void {
+  localStorage.setItem(
+    REMOTE_STORAGE_KEY,
+    JSON.stringify({ url: "wss://relay.invalid/ws", token: "yia_test" }),
+  );
+}
+
+function item(id: string, text: string): Item {
+  return { type: "agentMessage", id, text };
+}
+
+function makeDeps(
+  overrides: Partial<ThreadSelectionDeps> & { store?: ThreadStore } = {},
+): ThreadSelectionDeps {
+  const store = overrides.store ?? new ThreadStore();
+  const request = vi.fn();
+  const client = { request } as unknown as RpcClient;
+  const deps: ThreadSelectionDeps = {
+    activeSlotRef: { current: "local" as Slot },
+    adoptReadItems: vi.fn(),
+    bumpNavRev: vi.fn(),
+    cacheMetaRef: { current: new Map<string, ContentMetaItem>() },
+    cachedAt: { current: new Map<string, number>() },
+    captureTranscriptRef: { current: null },
+    clientRef: { current: client },
+    confirmedHistory: { current: new WeakSet() },
+    diff: { resetThreadDiff: vi.fn() },
+    evictIdleTranscripts: vi.fn(),
+    evictedTranscripts: { current: new Set<string>() },
+    failSync: vi.fn(),
+    flushContent: vi.fn(async () => null),
+    getContentStore: () => ({ delete: vi.fn() }) as never,
+    inFlightResume: { current: new Set<string>() },
+    isEvictedAndEmpty: () => false,
+    isMobile: false,
+    kanbanProject: null,
+    markThreadRead: vi.fn(),
+    modeForThread: () => null,
+    pendingResumes: { current: new Map() },
+    persistedFp: { current: new Map<string, string>() },
+    prefillFromCache: vi.fn(),
+    proc: {
+      refreshProcesses: vi.fn(async () => []),
+      setOpenProcessId: vi.fn(),
+      setProcessOutput: vi.fn(),
+    },
+    residencyRef: { current: new TranscriptResidencyTracker() },
+    revealNonce: { current: 0 },
+    selectionRevision: { current: 0 },
+    sess: {
+      currentId: null,
+      currentIdRef: { current: null },
+      pinned: [],
+      groups: [],
+      setCurrentId: vi.fn(),
+      setSidebarOpen: vi.fn(),
+      setPanelOpen: vi.fn(),
+      refreshSubagents: vi.fn(async () => undefined),
+      refreshThreads: vi.fn(async () => null),
+    },
+    setKanbanProject: vi.fn(),
+    setRevealRequest: vi.fn(),
+    sideSessionRef: { current: { closeSide: vi.fn() } },
+    store,
+    subWindow: { current: new SubscriptionWindow() },
+    syncMetaIndex: vi.fn(),
+    syncPlanRef: { current: new Map() },
+    syncWatchdogs: { current: new Map() },
+    toppedUp: { current: new Set<string>() },
+    tr: (key) => String(key),
+    trace: { controller: { close: vi.fn() } },
+    warm: { current: new Set<string>() },
+    ...overrides,
+  };
+  return deps;
+}
+
+/** 取 deps 里那个记录器，供断言请求参数。只在拿得到 `request` 的用例里用。 */
+function requestSpy(deps: ThreadSelectionDeps): ReturnType<typeof vi.fn> {
+  return (deps.clientRef.current as unknown as { request: ReturnType<typeof vi.fn> })
+    .request;
+}
+
+afterEach(() => {
+  localStorage.clear();
+});
+
+describe("useThreadSelection", () => {
+  it("selectThread 更新 store.currentId 并通知订阅者", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    const listener = vi.fn();
+    store.subscribe(listener);
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    await act(async () => {
+      await result.current.selectThread("t1");
+    });
+
+    expect(store.currentId).toBe("t1");
+    expect(listener).toHaveBeenCalled();
+    // 已读上报与最后选中项落盘都必须真的发生（否则重连后蓝点会回来）。
+    expect(deps.markThreadRead).toHaveBeenCalledWith("t1");
+    expect(localStorage.getItem("yi-agent.selectedThread")).toBe("t1");
+  });
+
+  it("t1 → t2 快速切换后，t1 的慢响应不再被当作当前选择", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    // 模拟 `send()` 在 t1 上取的那份快照（真实保护点在 App 的等待块里）。
+    const revisionAtT1 = result.current.selectionRevisionRef.current;
+
+    await act(async () => {
+      await result.current.selectThread("t1");
+    });
+    await act(async () => {
+      await result.current.selectThread("t2");
+    });
+
+    // 每换一条会话 +1：t1 那一趟的判据必须已经失效。
+    expect(result.current.selectionRevisionRef.current).toBe(revisionAtT1 + 2);
+    const stillCurrent = result.current.selectionRevisionRef.current === revisionAtT1;
+    expect(stillCurrent).toBe(false);
+    // 迟到的 t1 回包因此不会把视图改回去。
+    expect(store.currentId).toBe("t2");
+  });
+
+  it("loadOlderItems 成功时前插更早的消息并推进分页", async () => {
+    useRemoteMode();
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    const view = store.view("t1");
+    view.session.upsertItems([item("i-tail", "tail")]);
+    view.hasOlder = true;
+    view.oldestItemId = "i-tail";
+    requestSpy(deps).mockResolvedValue({
+      items: [item("i-older", "older")],
+      hasOlder: false,
+      oldestItemId: "i-older",
+    });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    await act(async () => {
+      await result.current.loadOlderItems("t1");
+    });
+
+    expect(view.session.items.map((i) => i.id)).toEqual(["i-older", "i-tail"]);
+    expect(view.hasOlder).toBe(false);
+    expect(view.oldestItemId).toBe("i-older");
+    expect(view.loadingOlder).toBe(false);
+    expect(view.olderError).toBeNull();
+  });
+
+  it("loadOlderItems 失败时写入 store.setOlderError 并清在途标记", async () => {
+    useRemoteMode();
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    const view = store.view("t1");
+    view.session.upsertItems([item("i-tail", "tail")]);
+    view.hasOlder = true;
+    view.oldestItemId = "i-tail";
+    requestSpy(deps).mockRejectedValue(new Error("network down"));
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    await act(async () => {
+      await result.current.loadOlderItems("t1");
+    });
+
+    expect(view.olderError).toBe("network down");
+    expect(view.loadingOlder).toBe(false);
+    // 内容不被失败影响：翻页失败不该动已渲染的历史。
+    expect(view.session.items.map((i) => i.id)).toEqual(["i-tail"]);
+  });
+
+  it("ensureRuntimeActive 对冷会话发一次轻量激活并置为 active", async () => {
+    useRemoteMode();
+    const store = new ThreadStore("cold");
+    const deps = makeDeps({ store });
+    store.view("t1");
+    requestSpy(deps).mockResolvedValue({
+      permission_mode: "yolo",
+      reasoning_effort: "high",
+    });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    const ok = await act(async () => result.current.ensureRuntimeActive("t1"));
+
+    expect(ok).toBe(true);
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/resume", {
+      threadId: "t1",
+      skipHistory: true,
+    });
+    expect(store.peek("t1")?.runtimeState).toBe("active");
+    expect(store.peek("t1")?.mode).toBe("yolo");
+  });
+
+  it("ensureRuntimeActive 对已 active 的会话直接返回，不发请求", async () => {
+    useRemoteMode();
+    const store = new ThreadStore("active");
+    const deps = makeDeps({ store });
+    store.view("t1");
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    const ok = await act(async () => result.current.ensureRuntimeActive("t1"));
+
+    expect(ok).toBe(true);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+  });
+
+  it("resetSelectionState 停掉看门狗并清空在途记账", () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    const stop = vi.fn();
+    deps.syncWatchdogs.current.set("t1", { touch: vi.fn(), stop } as never);
+    deps.warm.current.add("t1");
+    deps.inFlightResume.current.add("t1");
+    deps.pendingResumes.current.set("t1", {
+      token: "tok",
+      client: deps.clientRef.current!,
+      historyReady: vi.fn(),
+      activation: Promise.resolve(true),
+    });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    act(() => {
+      result.current.resetSelectionState();
+    });
+
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(deps.syncWatchdogs.current.size).toBe(0);
+    expect(deps.warm.current.size).toBe(0);
+    expect(deps.inFlightResume.current.size).toBe(0);
+    expect(deps.pendingResumes.current.size).toBe(0);
+    expect(result.current.selectionRevisionRef.current).toBe(1);
+  });
+
+  it("返回的 ref 与调用方传进来的同一份引用（所有权仍在 App）", () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    expect(result.current.warmRef).toBe(deps.warm);
+    expect(result.current.inFlightResumeRef).toBe(deps.inFlightResume);
+    expect(result.current.pendingResumesRef).toBe(deps.pendingResumes);
+    expect(result.current.selectionRevisionRef).toBe(deps.selectionRevision);
+    expect(result.current.syncWatchdogsRef).toBe(deps.syncWatchdogs);
+  });
+});
