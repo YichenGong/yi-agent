@@ -83,13 +83,21 @@ pub(crate) async fn handle(
                     let body = if let Some(commit) = commit {
                         let (unified_diff, truncated) =
                             crate::git_diff::commit_diff(&repo, &commit);
-                        json!({ "unifiedDiff": unified_diff, "truncated": truncated })
+                        serde_json::to_value(crate::protocol::DiffTextResult {
+                            unified_diff,
+                            truncated,
+                        })
+                        .unwrap_or(json!(null))
                     } else if let Some(path) = path {
                         // 锚点由 Task 2 从 thread meta 接上；本任务先传 `None`（行为不变）。
                         let d = crate::git_diff::thread_diff(&repo, base.as_deref(), None);
                         let (unified_diff, truncated) =
                             crate::git_diff::file_diff(&repo, d.merge_base.as_deref(), &path);
-                        json!({ "unifiedDiff": unified_diff, "truncated": truncated })
+                        serde_json::to_value(crate::protocol::DiffTextResult {
+                            unified_diff,
+                            truncated,
+                        })
+                        .unwrap_or(json!(null))
                     } else {
                         serde_json::to_value(crate::git_diff::thread_diff(
                             &repo,
@@ -146,17 +154,22 @@ pub(crate) async fn handle(
 /// 只在 `spawn_blocking` panic 时走到,属降级路径,故 `baseKind` 取 `"none"`。
 pub(crate) fn diff_read_fallback(wants_text: bool, base: Option<&str>) -> serde_json::Value {
     if wants_text {
-        return json!({ "unifiedDiff": "", "truncated": false });
+        return serde_json::to_value(crate::protocol::DiffTextResult {
+            unified_diff: String::new(),
+            truncated: false,
+        })
+        .unwrap_or(serde_json::Value::Null);
     }
     // 字段必须是**齐的**:`ThreadDiff` 带 `#[serde(rename_all = "camelCase")]`,
     // 故这里是 camelCase 而非 snake_case。
-    json!({
-        "base": base,
-        "baseKind": "none",
-        "mergeBase": serde_json::Value::Null,
-        "commits": [],
-        "files": [],
-        "unifiedDiff": "",
-        "truncated": false,
+    serde_json::to_value(crate::git_diff::ThreadDiff {
+        base: base.map(str::to_string),
+        base_kind: "none".to_string(),
+        merge_base: None,
+        commits: Vec::new(),
+        files: Vec::new(),
+        unified_diff: String::new(),
+        truncated: false,
     })
+    .unwrap_or(serde_json::Value::Null)
 }

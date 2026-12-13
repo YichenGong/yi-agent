@@ -153,11 +153,9 @@ fn read_items_result(
     // 子 agent 累计用量同样「有才给」：daemon 不可达时传 `None`，响应与老服务端
     // 逐字节一致，客户端把它当成「没什么可垫底的」，而不是「归零」。
     if let Some(totals) = subagent_totals {
-        result["subagentTotals"] = json!({
-            "input_tokens": totals.input,
-            "output_tokens": totals.output,
-            "cache_read_tokens": totals.cache_read,
-        });
+        result["subagentTotals"] =
+            serde_json::to_value(crate::protocol::WireSubagentTotals::from(totals))
+                .unwrap_or(serde_json::Value::Null);
     }
     result
 }

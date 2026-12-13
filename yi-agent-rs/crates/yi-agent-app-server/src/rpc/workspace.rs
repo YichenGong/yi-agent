@@ -33,7 +33,7 @@ pub(crate) async fn handle(
             // 文件夹,混进菜单只会让十几个 `2026-10-31-xxx-design-...` 盖住项目名。
             // 索引本身仍保留它们:`thread/listAll` 靠它发现卡片会话。
             let dirs = state.workspaces.picker_list();
-            let list: Vec<serde_json::Value> = dirs
+            let list: Vec<crate::protocol::Workspace> = dirs
                 .iter()
                 .map(|p| {
                     // 只在主根仍登记时上报 linked_to：主根被「Remove from
@@ -44,11 +44,11 @@ pub(crate) async fn handle(
                         .workspaces
                         .linked_to(Path::new(p))
                         .filter(|primary| dirs.iter().any(|d| d == primary));
-                    json!({
-                        "path": p,
-                        "exists": Path::new(p).is_dir(),
-                        "linked_to": linked_to,
-                    })
+                    crate::protocol::Workspace {
+                        path: p.clone(),
+                        exists: Path::new(p).is_dir(),
+                        linked_to,
+                    }
                 })
                 .collect();
             write_response(

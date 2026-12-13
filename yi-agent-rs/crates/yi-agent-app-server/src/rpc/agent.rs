@@ -66,7 +66,11 @@ pub(crate) async fn handle(
             write_response(
                 state.hub,
                 state.client,
-                ok_response(id, json!({ "children": children })),
+                ok_response(
+                    id,
+                    serde_json::to_value(crate::protocol::AgentChildrenListResult { children })
+                        .unwrap_or(serde_json::Value::Null),
+                ),
             )
             .await?;
         }
@@ -106,7 +110,14 @@ pub(crate) async fn handle(
                     write_response(
                         state.hub,
                         state.client,
-                        ok_response(id, json!({ "rows": rows, "highWaterId": high_water_id })),
+                        ok_response(
+                            id,
+                            serde_json::to_value(crate::protocol::AgentTraceSnapshotResult {
+                                rows,
+                                high_water_id,
+                            })
+                            .unwrap_or(serde_json::Value::Null),
+                        ),
                     )
                     .await?;
                 }
@@ -167,7 +178,14 @@ pub(crate) async fn handle(
                     write_response(
                         state.hub,
                         state.client,
-                        ok_response(id, json!({ "rows": rows, "highWaterId": high_water_id })),
+                        ok_response(
+                            id,
+                            serde_json::to_value(crate::protocol::AgentTraceSnapshotResult {
+                                rows,
+                                high_water_id,
+                            })
+                            .unwrap_or(serde_json::Value::Null),
+                        ),
                     )
                     .await?;
                 }
@@ -287,11 +305,12 @@ pub(crate) async fn handle(
                         state.client,
                         ok_response(
                             id,
-                            json!({
-                                "confirmationToken": confirmation_token,
-                                "taskIds": task_ids,
-                                "expiresInSecs": expires_in_secs,
-                            }),
+                            serde_json::to_value(crate::protocol::AgentCancelPreviewResult {
+                                confirmation_token,
+                                task_ids,
+                                expires_in_secs,
+                            })
+                            .unwrap_or(serde_json::Value::Null),
                         ),
                     )
                     .await?;
