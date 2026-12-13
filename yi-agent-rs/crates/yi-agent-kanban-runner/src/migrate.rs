@@ -127,7 +127,7 @@ pub fn scan(state_dir: &Path) -> Result<LegacyScan, MigrateError> {
     }
     let board_path = state_dir.join("board.json");
     let cards = if board_path.is_file() {
-        read_legacy_board(&board_path)?.cards_len()
+        read_legacy_board(&board_path)?.cards().len()
     } else {
         0
     };
@@ -388,16 +388,6 @@ fn parse_state(raw: &str) -> Option<CardState> {
         "cancelled" => CardState::Cancelled,
         _ => return None,
     })
-}
-
-trait CardsLen {
-    fn cards_len(&self) -> usize;
-}
-
-impl CardsLen for Board {
-    fn cards_len(&self) -> usize {
-        self.cards().len()
-    }
 }
 
 /// 接管后的自检：每一张旧卡都在，且 id / 状态 / 次序逐张相同。
