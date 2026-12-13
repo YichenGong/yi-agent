@@ -57,7 +57,6 @@ export interface NotificationRouterDeps {
   setStatus: (v: string) => void;
   /** 与握手同口径：只存用户覆盖项，默认名由 `App` 按当前 locale 现算。 */
   setTagOverrides: (v: Record<string, string>) => void;
-  force: (updater: (v: number) => number) => void;
   markThreadRead: (id: string) => void;
   schedulePersist: (id: string) => void;
   /**
@@ -148,7 +147,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     warm,
     setStatus,
     setTagOverrides,
-    force,
     markThreadRead,
     notifySyncActivity,
     schedulePersist,
@@ -345,7 +343,8 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
                 .find((row) => row.taskId === selected.taskId) ?? null,
             );
           }
-          force((v) => v + 1);
+          // `railStore.applyNotification` 自己会广播该 thread 的新版本，App 挂着
+          // `useSubagentRailVersion` 即可重渲染，故无需 `force`。
           return;
         }
         if (n.method === "ui/settings/updated") {
@@ -431,7 +430,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           );
           sess.setGroups(next.groups);
           sess.setPinned(next.pinned);
-          force((v) => v + 1);
+          // `sess.setGroups`/`setPinned` 是 `useState` setter，本身就驱动重渲染。
           return;
         }
         if (n.method === "thread/tagChanged") {
@@ -444,7 +443,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           );
           sess.setGroups(next.groups);
           sess.setPinned(next.pinned);
-          force((v) => v + 1);
           return;
         }
         if (n.method === "thread/avatarChanged") {
@@ -457,7 +455,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           );
           sess.setGroups(next.groups);
           sess.setPinned(next.pinned);
-          force((v) => v + 1);
           return;
         }
         if (n.method === "thread/groupsChanged") {
@@ -479,19 +476,18 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         if (n.method === "ui/tagNames/updated") {
           // 标签显示名变更（全局帧）：只存**用户覆盖项**，默认名由 `App` 按当前
           // locale 现算。色点 title / 菜单 aria-label / 搜索匹配随之更新。
+          // `setTagOverrides` 是 `useState` setter，本身就驱动重渲染。
           setTagOverrides(n.params.tag_names ?? {});
-          force((v) => v + 1);
           return;
         }
         // 按 thread_id 路由:后台 thread 的流式输出照常累积,切回去即最新。
         //
-        // 只在这一帧**真的有可见变化**时重渲染。bash 每 4 KiB 输出就推一帧
-        // `item/delta`，而基线 UI 不渲染工具流式输出；照旧每帧 `force()` 会让长
-        // 命令（构建日志、`cat` 大文件）持续把整棵树重绘，主线程被占住时连 Stop
-        // 都点不下去。`turn/completed` 例外：它虽已把内容变化算进返回值，但还要
-        // 触发下面的列表刷新，所以单独保证重渲染。
-        const changed = store.applyNotification(n);
-        if (changed || n.method === "turn/completed") force((v) => v + 1);
+        // `ThreadStore.applyNotification` 自己在**真有可见变化**时 `emit`，故这里
+        // 不再手动 `force`。这一点尤其重要：bash 每 4 KiB 输出就推一帧
+        // `item/delta`，而基线 UI 不渲染工具流式输出——若无变化也逐帧重渲染，长
+        // 命令（构建日志、`cat` 大文件）会把整棵树持续重绘，主线程被占住时连
+        // Stop 都点不下去。
+        store.applyNotification(n);
         if (n.method === "turn/completed") {
           // 用户正看着的这个会话里跑完了一轮：内容他就读在眼前，本地不会亮蓝点，
           // 但**服务端水位还停在这一轮之前**。不上报的话，重连/刷新后
@@ -525,8 +521,8 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // 只有活动槽位直接弹框。非活动槽位的请求若也弹，用户会在「本机」界面上
         // 批准一台 SSH 服务器的命令，而对话框里没有任何东西说明来源。
         if (ownsThreadView(slot, activeSlotRef.current, "thread/approval")) {
+          // `store.setApproval` 已自行 `emit`，App 的 store 订阅会重渲染。
           store.setApproval(owned);
-          force((v) => v + 1);
           return;
         }
         onBackgroundApproval?.(slot, owned);

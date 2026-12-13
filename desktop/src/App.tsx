@@ -3620,7 +3620,6 @@ export default function App() {
       warm,
       setStatus,
       setTagOverrides,
-      force,
       markThreadRead,
       notifySyncActivity: (id) => notifySyncActivity.current(id),
       onHistoryReady: (client, id, token) => notifyHistoryReady.current(client, id, token),
