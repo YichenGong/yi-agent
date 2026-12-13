@@ -5,6 +5,7 @@
 //! 在本 crate 内实现。
 
 pub mod deadline;
+pub mod flock;
 pub mod ipc;
 pub mod paths;
 pub mod repository;
