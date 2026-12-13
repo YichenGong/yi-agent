@@ -41,6 +41,12 @@
 > UI 与 `plugins/{contracts,sdk,fixtures}` 均已删除。宿主侧只保留通用的受管进程与
 > `session_driver` 框架。下文标 `[-]` 的条目是被这次移除带走的插件化能力。
 
+> **2026-12-13 清理：删掉已退役的受管插件接管迁移模块。** 旧看板数据接管层
+> `yi-agent-kanban-runner/src/migrate.rs` 及其集成测试 `tests/managed_migration.rs`
+> 已随插件平台下线失去任何 CLI/生产入口，本次整文件删除；同时移除该 crate 随之
+> 不再使用的 `toml` 依赖。注意这与**仍在服役**的 `service.rs::migrate_legacy_running`
+> （daemon 启动时把遗留 `Running` 卡纠正为 `NeedsYou`）无关，后者保留。
+
 本模块文档只管**看板本体与它的 skill**；宿主侧的解耦改造记在
 `yi-agent-app-server.md`，桌面记在 `desktop.md`。
 
