@@ -259,7 +259,10 @@ impl KanbanPopup {
                 KanbanKeyResult::Handled
             }
             PendingConfirm::StopProject => {
-                if cancel {
+                // `[y/N]` 里的大写 `N` 是「默认不」的承诺:回车必须等于拒绝。
+                // 只认 `y` 会让回车落进下面的 `Handled` 而无事发生——用户按了回车,
+                // 界面毫无反应,只能以为按键丢了。
+                if cancel || matches!(key.code, KeyCode::Enter) {
                     self.confirm = None;
                     return KanbanKeyResult::Handled;
                 }
@@ -605,7 +608,7 @@ fn render_header(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiT
         BoardMode::EmptyNoBoard => (
             "[未初始化]",
             theme.fg_muted,
-            Some("当前项目暂无看板记录".to_string()),
+            Some("当前项目暂无看板记录（按 s 启动看板）".to_string()),
         ),
     };
     let switch_state = if snapshot.switch_enabled {
@@ -1658,6 +1661,21 @@ mod tests {
             popup.handle_key(key(KeyCode::Char('n'))),
             KanbanKeyResult::Handled
         );
+        assert!(popup.confirm.is_none(), "`n` must clear the confirm state");
+        assert_eq!(
+            popup.handle_key(key(KeyCode::Char('X'))),
+            KanbanKeyResult::Handled
+        );
+
+        // 回车也取消：`[y/N]` 里的大写 `N` 承诺「默认不」。
+        assert_eq!(
+            popup.handle_key(key(KeyCode::Enter)),
+            KanbanKeyResult::Handled
+        );
+        assert!(
+            popup.confirm.is_none(),
+            "Enter must cancel, not silently do nothing"
+        );
         assert_eq!(
             popup.handle_key(key(KeyCode::Char('X'))),
             KanbanKeyResult::Handled
@@ -1683,6 +1701,12 @@ mod tests {
         let empty = popup_with(Vec::new(), BoardMode::EmptyNoBoard, None);
         let text = render(&empty, 120, 30);
         assert!(text.contains("s 启动看板"), "offline footer:\n{text}");
+        // 空态提示本身也要指出启动入口——底部按键栏在窄屏会被截断,头部才是
+        // 用户第一眼看到的那一行。
+        assert!(
+            text.contains("按 s 启动看板"),
+            "empty-state note must point at the start key:\n{text}"
+        );
         assert!(
             !text.contains("X 停止看板"),
             "offline must not advertise stop:\n{text}"

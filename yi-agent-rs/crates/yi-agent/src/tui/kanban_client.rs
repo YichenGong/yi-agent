@@ -595,8 +595,18 @@ fn start_project_kanban_in(
 
     if desktop_online {
         if let Some(home) = instance_home {
-            // 登记失败不是致命错误：桌面端的驱动循环仍会按需自愈。
-            let _ = yi_agent_store::resident::require(home, workdir, "superpowers-kanban");
+            // 登记失败不是致命错误：桌面端的驱动循环仍会按需自愈。但**不能静默**：
+            // `resident-daemons.json` 损坏或不可写时桌面端就一直不知道要驱动这个
+            // 项目，用户只看到「已启动」却永远没有卡片被推进——留一条日志才有线索。
+            if let Err(error) =
+                yi_agent_store::resident::require(home, workdir, "superpowers-kanban")
+            {
+                tracing::warn!(
+                    project = %workdir.display(),
+                    error = %error,
+                    "failed to register resident project after starting kanban"
+                );
+            }
         }
         yi_agent_supervisors::daemon::ensure_running(workdir)?;
         return finish_start(workdir, "当前项目看板已启动（由桌面端驱动）");
@@ -635,7 +645,15 @@ fn stop_project_kanban_in(workdir: &Path, instance_home: Option<&Path>) -> Resul
     }
 
     if let Some(home) = instance_home {
-        let _ = yi_agent_store::resident::release(home, workdir, "superpowers-kanban");
+        // 与启动侧同理：释放失败不翻转结果（清单已删、`added.json` 已清），但要
+        // 留痕，否则「resident 表里永远残留这个项目」将无从排查。
+        if let Err(error) = yi_agent_store::resident::release(home, workdir, "superpowers-kanban") {
+            tracing::warn!(
+                project = %workdir.display(),
+                error = %error,
+                "failed to release resident project after stopping kanban"
+            );
+        }
     }
 
     // 宿主在自己的驱动循环里看到「已移除」就会退出并停掉 daemon；这里等的是
