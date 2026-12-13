@@ -14,7 +14,6 @@ use serde_json::json;
 
 use crate::protocol::{RequestEnvelope, RequestId};
 use crate::rpc::{AppState, Flow};
-use crate::server::{ok_response, write_response};
 
 /// 已登记项目，形状即线格式：`{"projects":[{"project":..,"required_by":[..]}]}`。
 ///
@@ -46,7 +45,7 @@ pub(crate) async fn handle(
     match req.method.as_str() {
         "resident/list" => {
             let payload = projects_payload(state.resident_dir);
-            write_response(state.hub, state.client, ok_response(id, payload)).await?;
+            state.ok(id, payload).await?;
         }
         // 域内兜底：本模块只实现上面的方法。若 `domain_for` 把别的同前缀方法也
         // 划给本域，交回 `serve()` 原始 dispatch，而不是在这里自行编造响应。

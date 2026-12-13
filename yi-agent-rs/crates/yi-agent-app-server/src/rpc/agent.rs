@@ -16,9 +16,9 @@ use serde_json::json;
 use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    TraceWatch, children_for_thread, ensure_children_watch, err_response, forward_to_daemon,
-    list_task_summaries, ok_response, read_task_trace, require_known_thread, require_thread_id,
-    snapshot_for_watch, socket_for_thread, stop_trace_watch, stream_trace, write_response,
+    TraceWatch, children_for_thread, ensure_children_watch, forward_to_daemon, list_task_summaries,
+    read_task_trace, require_known_thread, require_thread_id, snapshot_for_watch,
+    socket_for_thread, stop_trace_watch, stream_trace,
 };
 /// 处理本域的一个 RPC 请求。
 ///
@@ -63,12 +63,7 @@ pub(crate) async fn handle(
                 children.clone(),
                 state.children_watches,
             );
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "children": children })),
-            )
-            .await?;
+            state.ok(id, json!({ "children": children })).await?;
         }
         "agent/trace/read" => {
             let Some(thread_id) =
@@ -93,25 +88,19 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing taskId")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing taskId"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             match read_task_trace(state.runtimes, state.threads, &thread_id, &task_id) {
                 Ok((rows, high_water_id)) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, json!({ "rows": rows, "highWaterId": high_water_id })),
-                    )
-                    .await?;
+                    state
+                        .ok(id, json!({ "rows": rows, "highWaterId": high_water_id }))
+                        .await?;
                 }
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                 }
             }
         }
@@ -138,12 +127,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing taskId")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing taskId"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 替换而不是叠加:一个 thread 只关注一个任务,旧流必须先停,
@@ -164,15 +150,12 @@ pub(crate) async fn handle(
                     state
                         .trace_watches
                         .insert(thread_id.clone(), TraceWatch { task: handle });
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, json!({ "rows": rows, "highWaterId": high_water_id })),
-                    )
-                    .await?;
+                    state
+                        .ok(id, json!({ "rows": rows, "highWaterId": high_water_id }))
+                        .await?;
                 }
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                 }
             }
         }
@@ -204,12 +187,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let (Some(task_id), Some(message)) = (task_id, message) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing taskId or message")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing taskId or message"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             match forward_to_daemon(
@@ -222,15 +202,10 @@ pub(crate) async fn handle(
                 },
             ) {
                 Ok(_) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, json!({ "queued": true })),
-                    )
-                    .await?;
+                    state.ok(id, json!({ "queued": true })).await?;
                 }
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                 }
             }
         }
@@ -257,12 +232,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing taskId")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing taskId"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 取消必须两步:预览拿 token,确认才真取消。这里只做第一步,
@@ -282,35 +254,29 @@ pub(crate) async fn handle(
                     expires_in_secs,
                     ..
                 }) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(
+                    state
+                        .ok(
                             id,
                             json!({
                                 "confirmationToken": confirmation_token,
                                 "taskIds": task_ids,
                                 "expiresInSecs": expires_in_secs,
                             }),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                 }
                 Ok(other) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::internal(format!(
                                 "daemon returned a non-preview response: {other:?}"
                             )),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                 }
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                 }
             }
         }
@@ -342,17 +308,14 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let (Some(task_id), Some(confirmation_token)) = (task_id, confirmation_token) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         RpcError::invalid_params(
                             "missing taskId or confirmationToken; preview first",
                         ),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             };
             match forward_to_daemon(
@@ -366,15 +329,10 @@ pub(crate) async fn handle(
                 },
             ) {
                 Ok(_) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, json!({ "cancelled": true })),
-                    )
-                    .await?;
+                    state.ok(id, json!({ "cancelled": true })).await?;
                 }
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                 }
             }
         }
@@ -398,12 +356,7 @@ pub(crate) async fn handle(
             // 只停轨迹流:这个请求的语义是「离开任务详情」。子任务列表与
             // 进程状态流属于整个会话,由 `thread/delete` 统一收尾。
             stop_trace_watch(&thread_id, state.trace_watches).await;
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "stopped": true })),
-            )
-            .await?;
+            state.ok(id, json!({ "stopped": true })).await?;
         }
         // 域内兜底:本模块只实现上面列出的方法。若 `domain_for` 把别的同前缀
         // 方法也划给本域,交回 `serve()` 原始 dispatch,而不是在这里自行编造响应。

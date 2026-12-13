@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, write_notification, write_response};
+use crate::server::write_notification;
 
 /// 处理本域的一个 RPC 请求。
 ///
@@ -51,12 +51,7 @@ pub(crate) async fn handle(
                     })
                 })
                 .collect();
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "workspaces": list })),
-            )
-            .await?;
+            state.ok(id, json!({ "workspaces": list })).await?;
         }
         "workspace/link" => {
             let primary = req
@@ -83,17 +78,14 @@ pub(crate) async fn handle(
                             canonical.display()
                         );
                     }
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?
+                    state.ok(id, json!({})).await?
                 }
                 // 拒绝一律 `-32602` + 面向用户的原因（UI 原样显示），与
                 // `workspace/add` 的非目录拒绝同码。
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params(e.to_string())),
-                    )
-                    .await?
+                    state
+                        .err(id, RpcError::invalid_params(e.to_string()))
+                        .await?
                 }
             }
         }
@@ -108,17 +100,8 @@ pub(crate) async fn handle(
             // no-op。canonicalize 失败（路径已不存在）时回退原始串，保持幂等。
             let key = std::fs::canonicalize(child).unwrap_or_else(|_| PathBuf::from(child));
             match state.workspaces.unlink(&key) {
-                Ok(()) => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?
-                }
-                Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?
-                }
+                Ok(()) => state.ok(id, json!({})).await?,
+                Err(e) => state.err(id, RpcError::internal(e.to_string())).await?,
             }
         }
         "workspace/add" => {
@@ -132,33 +115,18 @@ pub(crate) async fn handle(
                     let value = p.to_string_lossy().to_string();
                     match state.workspaces.add(&p) {
                         Ok(()) => {
-                            write_response(
-                                state.hub,
-                                state.client,
-                                ok_response(id, json!({ "path": value })),
-                            )
-                            .await?;
+                            state.ok(id, json!({ "path": value })).await?;
                             // 另一端要多出一个项目组，只能靠重拉列表得知。
                             let _ =
                                 write_notification(state.hub, &Notification::ListChanged {}).await;
                         }
-                        Err(e) => {
-                            write_response(
-                                state.hub,
-                                state.client,
-                                err_response(id, RpcError::internal(e.to_string())),
-                            )
-                            .await?
-                        }
+                        Err(e) => state.err(id, RpcError::internal(e.to_string())).await?,
                     }
                 }
                 _ => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params("path is not a directory")),
-                    )
-                    .await?;
+                    state
+                        .err(id, RpcError::invalid_params("path is not a directory"))
+                        .await?;
                 }
             }
         }
@@ -174,20 +142,13 @@ pub(crate) async fn handle(
             let key = std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
             match state.workspaces.remove(&key) {
                 Ok(()) => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    state.ok(id, json!({})).await?;
                     // 另一端少一个项目组。`remove` 幂等（目录本就不在索引里也回
                     // `Ok(())`），故这里可能多发一次「重拉」——代价只是一次廉价
                     // 扫描，换来的是「移除后原地不动的另一台设备也收敛」。
                     let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
-                Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?
-                }
+                Err(e) => state.err(id, RpcError::internal(e.to_string())).await?,
             }
         }
         // 域内兜底:本模块只实现上面列出的方法。若 `domain_for` 把别的同前缀

@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, write_response};
 
 /// 把一个进程快照的 JSON 值补上 `detected_urls`（从输出里解析出的本机 dev
 /// server 地址）。空则整个键省略：旧客户端不认识它，省略比塞一个空数组更贴近
@@ -55,12 +54,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing thread_id")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing thread_id"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 未知 thread 返回空表而非错误:切走再切回、thread 已删除
@@ -100,12 +96,7 @@ pub(crate) async fn handle(
                 }
                 None => Vec::new(),
             };
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "processes": processes })),
-            )
-            .await?;
+            state.ok(id, json!({ "processes": processes })).await?;
         }
         "process/read" => {
             let Some(thread_id) = req
@@ -114,12 +105,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing thread_id")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing thread_id"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(process_id) = req
@@ -129,35 +117,24 @@ pub(crate) async fn handle(
                 .filter(|value| !value.trim().is_empty())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing process_id")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing process_id"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(session) = state.threads.get(&thread_id) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 return Ok(Flow::Continue);
             };
             let options: ProcessReadOptions = match serde_json::from_value(req.params.clone()) {
                 Ok(options) => options,
                 Err(err) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!("invalid read arguments: {err}")),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -173,24 +150,14 @@ pub(crate) async fn handle(
                 .await
             {
                 Ok(result) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(
+                    state
+                        .ok(
                             id,
                             serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
-                        ),
-                    )
-                    .await?
+                        )
+                        .await?
                 }
-                Err(message) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params(message)),
-                    )
-                    .await?
-                }
+                Err(message) => state.err(id, RpcError::invalid_params(message)).await?,
             }
         }
         "process/kill" => {
@@ -200,12 +167,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing thread_id")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing thread_id"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(process_id) = req
@@ -215,21 +179,13 @@ pub(crate) async fn handle(
                 .filter(|value| !value.trim().is_empty())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing process_id")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing process_id"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let Some(session) = state.threads.get(&thread_id) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 return Ok(Flow::Continue);
             };
             match session
@@ -237,22 +193,8 @@ pub(crate) async fn handle(
                 .kill(yi_agent_tools::ProcessSelector::Id(process_id))
                 .await
             {
-                Ok(()) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, json!({ "ok": true })),
-                    )
-                    .await?
-                }
-                Err(message) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params(message)),
-                    )
-                    .await?
-                }
+                Ok(()) => state.ok(id, json!({ "ok": true })).await?,
+                Err(message) => state.err(id, RpcError::invalid_params(message)).await?,
             }
         }
         // 域内兜底:本模块只实现上面列出的方法。若 `domain_for` 把别的同前缀

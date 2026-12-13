@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 
 use crate::protocol::{RequestEnvelope, RequestId};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, write_response};
 
 /// 把请求里的 `path` 解析成用于枚举的绝对路径。
 ///
@@ -113,18 +112,10 @@ pub(crate) async fn handle(
             // 这类「只看已登记项目」的只读方法暴露面大得多。桌面（stdio）永远是
             // `Admin`，所以提到 `Admin` 不挡正常使用，却挡住配对设备（默认
             // `Control`）在局域网/中继上按路径扫本机文件系统。
-            if state.client_scope < crate::protocol::Scope::Admin {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::insufficient_scope(
-                            crate::protocol::Scope::Admin,
-                        ),
-                    ),
-                )
-                .await?;
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Admin)
+                .await?
+            {
                 return Ok(Flow::Continue);
             }
             let raw_path = req.params.get("path").and_then(Value::as_str);
@@ -136,11 +127,12 @@ pub(crate) async fn handle(
             // 本进程自己的 `$HOME`：远端槽位里这就是那台服务器的家目录。
             let home = crate::server::home_dir();
             let result = list_dir_entries(raw_path, include_hidden, Some(home.as_path()));
-            let response = match result {
-                Ok(value) => ok_response(id, value),
-                Err(msg) => err_response(id, crate::protocol::RpcError::invalid_params(msg)),
-            };
-            write_response(state.hub, state.client, response).await?;
+            state
+                .respond(
+                    id,
+                    result.map_err(crate::protocol::RpcError::invalid_params),
+                )
+                .await?;
         }
         // 域内兜底：本模块只实现上面列出的方法。
         _ => return Ok(Flow::Unknown),
