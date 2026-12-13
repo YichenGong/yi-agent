@@ -13,7 +13,7 @@ use yi_agent_core::subagent::supervisor::MAX_DIRECT_CHILDREN;
 use yi_agent_core::subagent::task::{MessageId, PermissionRequestId, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryContext, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_core::{AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, TaskId};
 use yi_agent_store::ipc::{
@@ -123,7 +123,7 @@ struct ReportingWorkerFactory {
 }
 
 impl AgentWorkerFactory for ReportingWorkerFactory {
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(StaticWorkspaceService))
     }
 
@@ -146,7 +146,7 @@ struct ProjectWorkspaceService {
     repository_root: PathBuf,
 }
 
-impl WorkerWorkspaceProvider for ProjectWorkspaceService {
+impl WorkerWorkspaceService for ProjectWorkspaceService {
     fn in_place_workspace(
         &self,
         _root_session_id: &RootSessionId,
@@ -214,7 +214,7 @@ impl AgentWorkerFactory for ProjectWorkspaceFactory {
     fn workspace_service_for_project(
         &self,
         workspace: &std::path::Path,
-    ) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(ProjectWorkspaceService {
             repository_root: workspace.to_path_buf(),
         }))
@@ -233,7 +233,7 @@ impl AgentWorkerFactory for ProjectWorkspaceFactory {
     }
 }
 
-impl WorkerWorkspaceProvider for StaticWorkspaceService {
+impl WorkerWorkspaceService for StaticWorkspaceService {
     fn in_place_workspace(
         &self,
         root_session_id: &RootSessionId,
@@ -273,7 +273,7 @@ impl WorkerWorkspaceProvider for StaticWorkspaceService {
 
 #[derive(Clone)]
 struct ApplicationRootFactory {
-    workspace_service: Arc<dyn WorkerWorkspaceProvider>,
+    workspace_service: Arc<dyn WorkerWorkspaceService>,
     starts: Arc<Mutex<Vec<WorkerStart>>>,
 }
 
@@ -288,7 +288,7 @@ impl AgentWorkerFactory for TextCompletionFactory {
         durable_context()
     }
 
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(StaticWorkspaceService))
     }
 
@@ -305,7 +305,7 @@ impl AgentWorkerFactory for ApplicationRootFactory {
         durable_context()
     }
 
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(self.workspace_service.clone())
     }
 

@@ -15,7 +15,7 @@ use yi_agent_core::RootSessionId;
 use yi_agent_core::subagent::task::{AttemptId, TaskId, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryContext, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_store::runtime::{FORK_UPLOAD_TTL, RuntimeCoordinator, RuntimeCoordinatorError};
 
@@ -39,7 +39,7 @@ fn workspace(root: &RootSessionId, task: &TaskId) -> WorkerWorkspace {
     }
 }
 
-impl WorkerWorkspaceProvider for StaticWorkspaceFactory {
+impl WorkerWorkspaceService for StaticWorkspaceFactory {
     fn in_place_workspace(
         &self,
         root: &RootSessionId,
@@ -67,7 +67,7 @@ impl WorkerWorkspaceProvider for StaticWorkspaceFactory {
 }
 
 impl AgentWorkerFactory for StaticWorkspaceFactory {
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(StaticWorkspaceFactory {
             starts: Arc::clone(&self.starts),
         }))

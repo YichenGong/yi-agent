@@ -762,7 +762,16 @@ pub enum WorkerError {
     Startup(String),
 }
 
-pub trait WorkerWorkspaceProvider: Send + Sync {
+/// Everything the daemon needs to place a task's work and read its result.
+///
+/// This used to be two traits: a *provider* (resolve a workspace) and a
+/// *registry* (remember a parent-prepared one). They were always implemented by
+/// the same object and injected through the same factory hook, so the split only
+/// produced pairs of near-identical accessors and two `Arc`s to keep in sync.
+/// One trait with defaulted optional operations says the same thing without the
+/// duplication: a service that cannot observe workdirs or inspect deliveries
+/// simply keeps the refusals.
+pub trait WorkerWorkspaceService: Send + Sync {
     fn in_place_workspace(
         &self,
         root_session_id: &RootSessionId,
@@ -771,7 +780,7 @@ pub trait WorkerWorkspaceProvider: Send + Sync {
     ) -> Result<WorkerWorkspace, WorkerError>;
 
     /// Resolves the workspace a coding task runs in, from the workdir its parent
-    /// prepared. The provider looks the path up; it never creates a directory.
+    /// prepared. The service looks the path up; it never creates a directory.
     fn workspace_in(
         &self,
         task_id: &TaskId,
@@ -790,44 +799,49 @@ pub trait WorkerWorkspaceProvider: Send + Sync {
             "workspace service does not support read-only tasks".into(),
         ))
     }
-}
 
-/// Application-owned lookup from a `spawn_agent` workdir to the workspace the
-/// runtime resolved for it. The runtime asks the registry; it never creates a
-/// directory itself.
-pub trait WorkerWorkspaceRegistry: Send + Sync {
     /// Remembers a workspace so a later lookup resolves the same lease.
-    fn register_prepared(&self, workspace: &WorkerWorkspace);
+    fn register_prepared(&self, _workspace: &WorkerWorkspace) {}
 
     /// Returns the workspace for `workdir`, when one was prepared.
-    fn prepared_workspace_for_workdir(&self, workdir: &std::path::Path) -> Option<WorkerWorkspace>;
+    fn prepared_workspace_for_workdir(
+        &self,
+        _workdir: &std::path::Path,
+    ) -> Option<WorkerWorkspace> {
+        None
+    }
 
     /// Observes a parent-prepared workdir, records it, and returns its position.
     ///
     /// The parent prepares the directory itself (`git worktree add`); the daemon
-    /// only observes it. A workdir the provider cannot accept (missing, or not
+    /// only observes it. A workdir the service cannot accept (missing, or not
     /// inside a git worktree) is refused.
     fn observe_workdir(&self, _workdir: &std::path::Path) -> Result<WorkerWorkspace, WorkerError> {
         Err(WorkerError::Startup(
-            "workspace registry cannot observe a workdir".into(),
+            "workspace service cannot observe a workdir".into(),
         ))
     }
 
     /// Reads a workspace's delivery, probing its directory rather than a
     /// daemon-managed worktree. The facts a delivery carries (head, branch,
     /// cleanliness) all come from the workdir itself.
-    fn inspect_delivery(&self, workspace: &WorkerWorkspace) -> Result<DeliveryReport, WorkerError> {
-        let _ = workspace;
+    fn inspect_delivery(
+        &self,
+        _workspace: &WorkerWorkspace,
+    ) -> Result<DeliveryReport, WorkerError> {
         Err(WorkerError::Startup(
-            "workspace registry cannot inspect deliveries".into(),
+            "workspace service cannot inspect deliveries".into(),
         ))
     }
 }
 
+/// The service installed where no workspace can exist: every placement is
+/// refused, so a task that reaches it fails loudly instead of running in the
+/// wrong directory.
 #[derive(Debug, Default)]
-pub struct UnavailableWorkspaceProvider;
+pub struct UnavailableWorkspaceService;
 
-impl WorkerWorkspaceProvider for UnavailableWorkspaceProvider {
+impl WorkerWorkspaceService for UnavailableWorkspaceService {
     fn in_place_workspace(
         &self,
         _root_session_id: &RootSessionId,
@@ -892,13 +906,9 @@ pub trait AgentWorkerFactory: Send + Sync {
         None
     }
 
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
-        None
-    }
-
-    /// The application's prepared-workspace registry, when it has one. The
-    /// runtime uses it to resolve a parent-chosen workdir to its workspace.
-    fn worker_workspace_registry(&self) -> Option<Arc<dyn WorkerWorkspaceRegistry>> {
+    /// The application's workspace service, when it has one. It both places
+    /// work and resolves a parent-chosen workdir to its workspace.
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         None
     }
 
@@ -908,7 +918,7 @@ pub trait AgentWorkerFactory: Send + Sync {
     fn workspace_service_for_project(
         &self,
         _workspace: &std::path::Path,
-    ) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         self.default_workspace_service()
     }
 

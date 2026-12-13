@@ -12,35 +12,45 @@
 
 pub mod attach;
 pub mod binding;
+mod delegation_tools;
 pub mod thread_root;
+pub mod worker_launch;
+
+#[cfg(test)]
+#[cfg(test)]
+pub(crate) use delegation_tools::ForkChoice;
+pub(crate) use delegation_tools::{
+    DaemonCancelAgentTool, DaemonInspectAgentTool, DaemonSendMessageTool, DaemonSpawnAgentTool,
+    DaemonWaitAgentTool,
+};
+#[cfg(test)]
+pub(crate) use delegation_tools::{
+    coding_requires_git_payload, drive_fork_upload, spawn_agent_description, spawn_agent_schema,
+    spawn_fork, spawn_fork_token, spawn_mode, spawn_model, spawn_role, spawn_sandbox,
+};
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
-use base64::Engine as _;
-use futures::StreamExt;
 use serde_json::{Value, json};
 use yi_agent_core::subagent::task::DeliveryReport;
 use yi_agent_core::subagent::task::{
     AttemptId, ChildWriteMode, RootSessionId, TaskId, WorkspaceLeaseId,
 };
-use yi_agent_core::subagent::trace::TraceAggregator;
 use yi_agent_core::subagent::worker::{
-    AgentWorkerFactory, StopWitness, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
+    AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
     WorkerRecoveryContext, WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart,
-    WorkerWorkspace, WorkerWorkspaceProvider, WorkerWorkspaceRegistry,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 use yi_agent_core::{
-    Agent, AgentConfig, AgentError, AgentEvent, ContentBlock, Message, Provider, ProviderError,
-    ProviderTurnGate, Session, Tool, ToolRegistry, ToolResult,
+    AgentConfig, AgentError, ContentBlock, Message, Provider, ProviderError, ProviderTurnGate,
+    Session, ToolRegistry, ToolResult,
 };
 use yi_agent_runtime::models::CatalogWatcher;
-use yi_agent_store::schedule::{RetryDecision, RetryFailure, evaluate_retry};
-use yi_agent_store::terminal::text_completion_report;
+use yi_agent_store::schedule::RetryFailure;
 
 const DEFAULT_PROVIDER_RETRY_LIMIT: u16 = 3;
 
@@ -48,9 +58,9 @@ const DEFAULT_PROVIDER_RETRY_LIMIT: u16 = 3;
 /// schema requires a name, and this is never a plausible tool name.
 const UNKNOWN_TOOL_NAME: &str = "unknown";
 #[cfg(not(test))]
-const TUI_WAIT_AGENT_TIMEOUT_MS: u64 = 120_000;
+pub(crate) const TUI_WAIT_AGENT_TIMEOUT_MS: u64 = 120_000;
 #[cfg(test)]
-const TUI_WAIT_AGENT_TIMEOUT_MS: u64 = 10;
+pub(crate) const TUI_WAIT_AGENT_TIMEOUT_MS: u64 = 10;
 
 /// Reuses the selected provider, tool registry, and system prompt for each
 /// delegated worker while the supervisor supplies its narrow objective.
@@ -200,10 +210,10 @@ pub struct DaemonAgentWorkerFactory {
     runtime_socket: PathBuf,
     sandbox: yi_agent_tools::SandboxMode,
     sandbox_writable_roots: Vec<PathBuf>,
+    /// The single service the coordinator registers a parent-prepared workdir
+    /// into and workers read it back from. One instance, one map: the register
+    /// and the read must reach the same state or a spawn resolves no workspace.
     workspace_service: Option<Arc<DaemonWorkspaceService>>,
-    /// The single registry instance the coordinator registers into and workers
-    /// read from. Separate from the position provider so both sides share one map.
-    workspace_registry: Option<Arc<DaemonWorkspaceService>>,
     recovery_workspace: Option<PathBuf>,
     catalog: Option<yi_agent_runtime::bootstrap::SkillsCatalogHandle>,
     /// Resident subagent capacity the daemon's coordinator admits. Roots do not
@@ -297,7 +307,6 @@ impl DaemonAgentWorkerFactory {
             sandbox: yi_agent_tools::SandboxMode::WorkspaceWrite,
             sandbox_writable_roots: Vec::new(),
             workspace_service: None,
-            workspace_registry: None,
             recovery_workspace: None,
             catalog: None,
             max_resident_subagents: yi_agent_runtime::config::RESIDENT_SUBAGENTS_DEFAULT,
@@ -402,8 +411,7 @@ impl DaemonAgentWorkerFactory {
     /// Configures the Git repository from which task worktrees are created.
     pub fn with_workspace(mut self, workspace: PathBuf) -> Self {
         self.recovery_workspace = Some(workspace.clone());
-        self.workspace_service = Some(Arc::new(DaemonWorkspaceService::new(workspace.clone())));
-        self.workspace_registry = Some(Arc::new(DaemonWorkspaceService::new(workspace)));
+        self.workspace_service = Some(Arc::new(DaemonWorkspaceService::new(workspace)));
         self
     }
 
@@ -713,7 +721,7 @@ impl DaemonWorkspaceService {
     }
 }
 
-impl WorkerWorkspaceProvider for DaemonWorkspaceService {
+impl WorkerWorkspaceService for DaemonWorkspaceService {
     fn read_only_workspace(
         &self,
         parent: Option<&WorkerWorkspace>,
@@ -761,9 +769,7 @@ impl WorkerWorkspaceProvider for DaemonWorkspaceService {
         // itself when this instance holds no record (a different instance than
         // the one the spawn registered into). A workdir the parent never created
         // is still refused.
-        if let Some(workspace) =
-            WorkerWorkspaceRegistry::prepared_workspace_for_workdir(self, workdir)
-        {
+        if let Some(workspace) = self.prepared_workspace_for_workdir(workdir) {
             return Ok(workspace);
         }
         let canonical = workdir
@@ -777,9 +783,7 @@ impl WorkerWorkspaceProvider for DaemonWorkspaceService {
         }
         self.register_workdir(&canonical)
     }
-}
 
-impl WorkerWorkspaceRegistry for DaemonWorkspaceService {
     fn inspect_delivery(&self, workspace: &WorkerWorkspace) -> Result<DeliveryReport, WorkerError> {
         self.inspect_delivery_report(workspace)
     }
@@ -871,28 +875,19 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
             .map(|binding| binding.admission_source())
     }
 
-    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         self.workspace_service
             .as_ref()
-            .map(|service| Arc::clone(service) as Arc<dyn WorkerWorkspaceProvider>)
+            .map(|service| Arc::clone(service) as Arc<dyn WorkerWorkspaceService>)
     }
 
     fn workspace_service_for_project(
         &self,
         workspace: &std::path::Path,
-    ) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         Some(Arc::new(DaemonWorkspaceService::new(
             workspace.to_path_buf(),
         )))
-    }
-
-    fn worker_workspace_registry(&self) -> Option<Arc<dyn WorkerWorkspaceRegistry>> {
-        // One registry instance for the whole daemon: the coordinator registers a
-        // parent-prepared workdir here, and the worker-start read must reach the
-        // same map. The per-project position provider stays separate.
-        self.workspace_registry
-            .as_ref()
-            .map(|service| service.clone() as Arc<dyn WorkerWorkspaceRegistry>)
     }
 
     fn project_workspace_matches(
@@ -959,510 +954,14 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
         request: WorkerStart,
         provider_turn_gate: Option<Arc<dyn ProviderTurnGate>>,
     ) -> futures::future::BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
-        // 装了刷新器就用「当前清单」重建出的派生件；否则用 `new()` 传入的静态字段。
-        // The role is a lightweight model router: it picks which `WorkerParts`
-        // (and so which model) this task runs on, and nothing else. A role with no
-        // usable catalog entry falls back to the generic parts.
-        let refreshed = self
-            .refresh
-            .as_ref()
-            .and_then(|refresh| refresh.parts(request.subagent_role));
-        // Backfill the model this task actually resolved before execution starts,
-        // so every list/card read sees it immediately. Display metadata only: a
-        // write failure must never block the task.
-        if let (Some(recorder), Some(parts)) = (&self.task_model_recorder, refreshed.as_ref())
-            && let Err(error) = recorder.record(&request.task_id, &parts.display_model)
-        {
-            tracing::warn!(
-                %error,
-                task = %request.task_id,
-                model = %parts.display_model,
-                "could not record the resolved worker model on the task; continuing"
-            );
-        }
-        let provider = refreshed
-            .as_ref()
-            .map(|parts| Arc::clone(&parts.provider))
-            .unwrap_or_else(|| Arc::clone(&self.provider));
-        let Some(workspace) = request.workspace.clone() else {
-            return Box::pin(async {
-                Err(WorkerError::Startup(
-                    "worker workspace assignment is required".into(),
-                ))
-            });
-        };
-        let workspace_mode = request.workspace_mode;
-        let base_sandbox = refreshed
-            .as_ref()
-            .map_or(self.sandbox, |parts| parts.sandbox);
-        let effective_sandbox = match workspace_mode {
-            ChildWriteMode::Coding => {
-                resolve_effective_sandbox(base_sandbox, request.inherited_sandbox)
-            }
-            ChildWriteMode::ReadOnly => yi_agent_tools::SandboxMode::ReadOnly,
-        };
-        // `request.extra_roots` is not `Copy` and `request` is partially moved
-        // further down (`objective`, `initial_user_messages`, `fork_messages`),
-        // so take the root set before those moves.
-        let extra_roots = request.extra_roots.clone();
-        let worker_tools = Arc::new(match refreshed.as_ref() {
-            Some(parts) => self.worker_tool_registry_with_base(
-                &workspace,
-                workspace_mode,
-                request.inherited_sandbox,
-                extra_roots.clone(),
-                Arc::clone(&parts.tools),
-            ),
-            None => self.worker_tool_registry(
-                &workspace,
-                workspace_mode,
-                request.inherited_sandbox,
-                extra_roots.clone(),
-            ),
-        });
-        let mut config = refreshed
-            .as_ref()
-            .map(|parts| parts.config.clone())
-            .unwrap_or_else(|| self.config.clone());
-        // 未装刷新器时才走静态取值：有刷新器时 `parts.config.model` 已是当前
-        // 清单解析出的模型，不能被静态配置覆盖回去。
-        if refreshed.is_none() {
-            config.model = self.worker_config_model(&request.model);
-        }
-        if let Some(catalog) = &self.catalog
-            && let Some(prompt) = catalog.current_system_prompt()
-        {
-            config.system_prompt = Some(prompt);
-        }
-        let runtime_socket = self.runtime_socket.clone();
-        let cancellation = request.cancellation.clone();
-        let objective = request.objective;
-        let initial_user_messages = request.initial_user_messages;
-        // The caller's transcript to seed the worker's session with, when the
-        // caller asked for a fork. Moved into the spawned thread below.
-        let fork_messages = request.fork_messages;
-        // The worker's own live transcript, handed to its delegation tools just
-        // before the runtime starts so a child forking *this* worker reads the
-        // worker's real conversation.
-        let worker_caller = CallerContext::unbound();
-        let workspace_service = self.workspace_service.clone();
-        let workspace_for_delivery = workspace.clone();
-        // Built once per worker: the source holds the shared settings `Arc` and
-        // the frozen fixed-source table, so the worker adopts a save at its next
-        // safe point. The composer is the one that rendered this worker's static
-        // prompt, keeping the stable context byte-identical across a refresh.
-        let live_settings = match (&self.live_settings, refreshed.as_ref()) {
-            (Some(binding), Some(parts)) => Some(binding.agent_source(
-                yi_agent_runtime::live_settings::binding::AgentSettingsContext {
-                    model_context_length: parts.model_context_length,
-                    prompt: Arc::clone(&parts.composer),
-                },
-            )),
-            (Some(binding), None) => self.live_static.as_ref().map(|(composer, length)| {
-                binding.agent_source(
-                    yi_agent_runtime::live_settings::binding::AgentSettingsContext {
-                        model_context_length: *length,
-                        prompt: Arc::clone(composer),
-                    },
+        match worker_launch::resolve_worker_plan(self, request) {
+            Ok(plan) => {
+                Box::pin(
+                    async move { worker_launch::spawn_worker_thread(plan, provider_turn_gate) },
                 )
-            }),
-            (None, _) => None,
-        };
-
-        Box::pin(async move {
-            if objective.trim().is_empty() {
-                return Err(WorkerError::Startup("worker objective is required".into()));
             }
-            // The stop proof comes from an observer that joins the real thread,
-            // never from the worker's own terminal report. A worker may report
-            // `Completed` while its thread, provider stream, and tool children are
-            // still alive; only the join returning proves the execution is over.
-            let (stop_witness, stop_confirmation) = StopWitness::pair();
-            let handle =
-                WorkerHandle::new(cancellation.clone()).with_confirmation(stop_confirmation);
-            for message in initial_user_messages {
-                handle.deliver_worker_message(message);
-            }
-            let reporter = handle.clone();
-            let mut mailbox = handle.subscribe_messages();
-            let mut pause = handle.subscribe_pause();
-            let mut worker_tools = (*worker_tools).clone();
-            // A worker is a short-lived child of the daemon that admitted it, so
-            // nothing can replace that daemon underneath it: a fixed binding keeps
-            // today's behaviour -- one frozen socket and root for the worker's life.
-            let worker_binding =
-                crate::binding::RuntimeBinding::fixed(crate::binding::RuntimeHandle {
-                    socket_path: runtime_socket.clone(),
-                    workspace_root: workspace.path.clone(),
-                    session_id: request.root_session_id.to_string(),
-                    task_id: request.task_id.to_string(),
-                    capability: request.message_capability.clone(),
-                });
-            let worker_root = crate::thread_root::ThreadRoot::from_handle(
-                Arc::clone(&worker_binding),
-                crate::AttachedRoot {
-                    session_id: request.root_session_id.to_string(),
-                    task_id: request.task_id.to_string(),
-                    capability: request.message_capability.clone(),
-                    workspace: workspace.clone(),
-                },
-            );
-            for tool in [
-                Arc::new(DaemonSpawnAgentTool {
-                    root: Arc::clone(&worker_root),
-                    sandbox: effective_sandbox,
-                    // Bound to the worker's own live session below, once the
-                    // Agent (and any forked session) exists.
-                    caller: worker_caller.clone(),
-                }) as Arc<dyn Tool>,
-                Arc::new(DaemonSendMessageTool {
-                    root: Arc::clone(&worker_root),
-                }),
-                Arc::new(DaemonWaitAgentTool {
-                    root: Arc::clone(&worker_root),
-                }),
-                Arc::new(DaemonInspectAgentTool {
-                    root: Arc::clone(&worker_root),
-                }),
-                Arc::new(DaemonCancelAgentTool {
-                    root: Arc::clone(&worker_root),
-                }),
-            ] {
-                worker_tools.register(tool);
-            }
-            let worker_tools = Arc::new(worker_tools);
-            let worker_thread = std::thread::Builder::new()
-                .name("yi-agent-subagent-worker".into())
-                .spawn(move || {
-                    // The panic fallback needs its own handle: the body below moves
-                    // `reporter` into the closures the event loop builds.
-                    let panic_reporter = reporter.clone();
-                    run_worker_guarding_panics(panic_reporter, move || {
-                    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-                        reporter.report_failure("could not initialize subagent runtime");
-                        return;
-                    };
-                    runtime.block_on(async move {
-                        let mut agent = Agent::new(provider, worker_tools, config);
-                        if let Some(fork) = fork_messages {
-                            agent = agent.with_session(yi_agent_core::Session::from_messages(fork));
-                        }
-                        // Reattach after construction: `Agent::new` starts with no
-                        // source, and a worker without one would run forever on the
-                        // values this daemon was started with.
-                        agent = yi_agent_runtime::bootstrap::attach_live_source(
-                            agent,
-                            live_settings.clone(),
-                        );
-                        // Ordering matters: bind *after* `with_session`, or the
-                        // tool handle would point at the replaced session Arc.
-                        worker_caller.bind(agent.session_handle());
-                        if let Some(gate) = provider_turn_gate {
-                            agent = agent.with_provider_turn_gate(gate);
-                        }
-                        let mut aggregator = TraceAggregator::new();
-                        // Tool call names, kept so a result can be labelled
-                        // even though the result event carries only the id.
-                        let mut trace_tool_results: HashMap<String, String> = HashMap::new();
-                        // Releases buffered text and then states why the child
-                        // stopped, so the trace ends with the child's own last
-                        // words followed by the reason. Callers run this before
-                        // the terminal `reporter.report_*` for that ordering.
-                        let end_trace = |aggregator: &mut TraceAggregator, note: &str| {
-                            let mut facts = aggregator.flush(Instant::now());
-                            facts.extend(aggregator.push_state_note(note, Instant::now()));
-                            for fact in facts {
-                                reporter.report_trace(fact);
-                            }
-                        };
-                        let mut prompt = objective;
-                        let mut provider_retries = 0;
-                        let mut requested_delivery_commit = false;
-                        let mut retrying_provider = false;
-                        'run: loop {
-                            let stream = match if retrying_provider {
-                                agent.retry_current_session().await
-                            } else {
-                                agent.run(prompt.clone()).await
-                            } {
-                                Ok(stream) => stream,
-                                Err(error) => {
-                                    end_trace(&mut aggregator, &format!("failed: {error}"));
-                                    reporter.report_failure(error.to_string());
-                                    return;
-                                }
-                            };
-                            let agent_cancellation = agent.cancel_token();
-                            let mut stream = Box::pin(stream);
-                            let mut cancellation_forwarded = false;
-                            let mut pause_forwarded = false;
-                            let mut message_prompt = None;
-                            let mut assistant_report = String::new();
-                            trace_tool_results.clear();
-                            loop {
-                                // A silent stretch must still release buffered
-                                // text, so the window is checked every pass.
-                                for fact in aggregator.due(Instant::now()) {
-                                    reporter.report_trace(fact);
-                                }
-                                tokio::select! {
-                                    message = mailbox.recv(), if message_prompt.is_none() => {
-                                        let Some(message) = message else {
-                                            end_trace(
-                                                &mut aggregator,
-                                                "failed: worker mailbox closed",
-                                            );
-                                            reporter.report_failure("worker mailbox closed");
-                                            break 'run;
-                                        };
-                                        // Agent cancellation rolls back an incomplete tool turn.
-                                        // The next run keeps the session and adds this message.
-                                        message_prompt = Some(format!(
-                                            "Direct task message received. Incorporate it before continuing:\n{}",
-                                            message.body,
-                                        ));
-                                        // The message is now bound to the next prompt. Report this
-                                        // checkpoint so the daemon can durably prevent replay.
-                                        reporter.report_message_consumed(message.id);
-                                        agent_cancellation.cancel();
-                                    },
-                                    _ = cancellation.cancelled(), if !cancellation_forwarded => {
-                                        agent_cancellation.cancel();
-                                        cancellation_forwarded = true;
-                                    },
-                                    _ = pause.requested(), if !pause_forwarded => {
-                                        agent_cancellation.cancel();
-                                        pause_forwarded = true;
-                                    },
-                                    event = stream.next() => match event {
-                                        Some(AgentEvent::Usage { usage, .. }) => {
-                                            // 四个分项全带上：worker 是子任务的用量源头，
-                                            // 只报 input+output 会让 cache read 在这一层就丢失。
-                                            // `cache_*` 是 Option：老 provider 不回该字段。
-                                            reporter.report_provider_usage(
-                                                u64::from(usage.input_tokens),
-                                                u64::from(usage.output_tokens),
-                                                u64::from(
-                                                    usage.cache_creation_input_tokens.unwrap_or(0),
-                                                ),
-                                                u64::from(
-                                                    usage.cache_read_input_tokens.unwrap_or(0),
-                                                ),
-                                            );
-                                        }
-                                        Some(AgentEvent::AssistantText(text)) => {
-                                            assistant_report.push_str(&text);
-                                            for fact in aggregator.push_text(&text, Instant::now()) {
-                                                reporter.report_trace(fact);
-                                            }
-                                        }
-                                        Some(AgentEvent::ToolRetry { .. }) => {
-                                            reporter.report_tool_retry();
-                                        }
-                                        Some(AgentEvent::ProviderRetry { .. }) => {
-                                            reporter.report_provider_retry();
-                                        }
-                                        Some(AgentEvent::ToolResult { id, result }) => {
-                                            // Recorded before the success-only
-                                            // watchdog signal below, so a failed
-                                            // result still reaches the trace.
-                                            let name = trace_tool_results
-                                                .remove(&id)
-                                                .unwrap_or_else(|| UNKNOWN_TOOL_NAME.to_string());
-                                            let facts = aggregator.push_tool_result(
-                                                &name,
-                                                result.is_error,
-                                                &trace_tool_result_summary(&result),
-                                                Instant::now(),
-                                            );
-                                            for fact in facts {
-                                                reporter.report_trace(fact);
-                                            }
-                                            if !result.is_error {
-                                                // A successful tool result is external, durable progress;
-                                                // generated text and streamed stdout are intentionally excluded.
-                                                reporter.report_meaningful_progress();
-                                            }
-                                        }
-                                        done @ (Some(AgentEvent::Done { .. }) | None) => {
-                                            // `None` is the stream ending, which is
-                                            // never a turn-budget stop; only an
-                                            // explicit MaxTurns done is.
-                                            let done_reason = match &done {
-                                                Some(AgentEvent::Done { reason }) => Some(reason),
-                                                _ => None,
-                                            };
-                                            if pause_forwarded {
-                                                end_trace(&mut aggregator, "paused");
-                                                reporter.report_paused();
-                                                break 'run;
-                                            }
-                                            if matches!(
-                                                done_reason,
-                                                Some(yi_agent_core::agent::DoneReason::MaxTurns)
-                                            ) {
-                                                // The loop was cut off at its turn
-                                                // ceiling. Never dress the truncated
-                                                // transcript up as a finished report.
-                                                if workspace_mode == ChildWriteMode::Coding {
-                                                    match workspace_service.as_ref() {
-                                                        Some(service)
-                                                            if service
-                                                                .inspect_delivery(&workspace_for_delivery)
-                                                                .is_ok() =>
-                                                        {
-                                                            // Real work landed; the
-                                                            // delivery is the result.
-                                                            end_trace(&mut aggregator, "completed");
-                                                            reporter
-                                                                .report_completed_without_delivery();
-                                                            break 'run;
-                                                        }
-                                                        _ => {}
-                                                    }
-                                                }
-                                                end_trace(&mut aggregator, "budget_exhausted");
-                                                reporter.report_budget_exhausted(
-                                                    assistant_report.trim(),
-                                                );
-                                                break 'run;
-                                            }
-                                            if let Some(next_prompt) = message_prompt.take() {
-                                                prompt = next_prompt;
-                                                retrying_provider = false;
-                                                assistant_report.clear();
-                                                continue 'run;
-                                            }
-                                            if workspace_mode == ChildWriteMode::Coding {
-                                                if let Some(service) = workspace_service.as_ref() {
-                                                    match service.inspect_delivery(&workspace_for_delivery) {
-                                                        Ok(delivery) => {
-                                                            end_trace(&mut aggregator, "completed");
-                                                            reporter.report_delivery(delivery)
-                                                        }
-                                                        Err(error)
-                                                            if !requested_delivery_commit
-                                                                && is_dirty_delivery_error(&error) =>
-                                                        {
-                                                            requested_delivery_commit = true;
-                                                            prompt = "Your worktree contains uncommitted changes, so the delivery cannot be reviewed. Run `git status --porcelain`, then stage every intended change with `git add` and create a commit with `git commit -m` in your assigned worktree. Do not only describe the commands; execute them. After committing, verify `git status --porcelain` is empty.".into();
-                                                            retrying_provider = false;
-                                                            assistant_report.clear();
-                                                            continue 'run;
-                                                        }
-                                                        Err(error)
-                                                            if !assistant_report.trim().is_empty()
-                                                                && is_empty_delivery_error(&error) =>
-                                                        {
-                                                            end_trace(&mut aggregator, "completed");
-                                                            reporter.report_completed(assistant_report.trim())
-                                                        }
-                                                        Err(error) => {
-                                                            end_trace(
-                                                                &mut aggregator,
-                                                                &format!("failed: {error}"),
-                                                            );
-                                                            reporter.report_failure(error.to_string())
-                                                        }
-                                                    }
-                                                } else {
-                                                    end_trace(&mut aggregator, "completed");
-                                                    reporter.report_completed(assistant_report.trim());
-                                                }
-                                            } else {
-                                                end_trace(&mut aggregator, "completed");
-                                                reporter.report_completed(assistant_report.trim());
-                                            }
-                                            break 'run;
-                                        }
-                                        Some(AgentEvent::Cancelled) => {
-                                            if pause_forwarded {
-                                                end_trace(&mut aggregator, "paused");
-                                                reporter.report_paused();
-                                                break 'run;
-                                            }
-                                            if let Some(next_prompt) = message_prompt.take() {
-                                                prompt = next_prompt;
-                                                retrying_provider = false;
-                                                assistant_report.clear();
-                                                continue 'run;
-                                            }
-                                            end_trace(&mut aggregator, "cancelled");
-                                            reporter.report_cancelled();
-                                            break 'run;
-                                        }
-                                        Some(AgentEvent::Error(error)) => {
-                                            let retry = provider_retry_failure(&error).and_then(|failure| {
-                                                match evaluate_retry(
-                                                    failure,
-                                                    provider_retries,
-                                                    DEFAULT_PROVIDER_RETRY_LIMIT,
-                                                    retry_jitter_millis(),
-                                                ) {
-                                                    RetryDecision::RetryAfter(delay) => Some(delay),
-                                                    RetryDecision::Blocked | RetryDecision::Failed => None,
-                                                }
-                                            });
-                                            if let Some(delay) = retry {
-                                                provider_retries += 1;
-                                                retrying_provider = true;
-                                                reporter.report_provider_retry();
-                                                tokio::select! {
-                                                    _ = tokio::time::sleep(delay) => continue 'run,
-                                                    _ = cancellation.cancelled() => {
-                                                        end_trace(&mut aggregator, "cancelled");
-                                                        reporter.report_cancelled();
-                                                        break 'run;
-                                                    }
-                                                    _ = pause.requested() => {
-                                                        end_trace(&mut aggregator, "paused");
-                                                        reporter.report_paused();
-                                                        break 'run;
-                                                    }
-                                                }
-                                            }
-                                            end_trace(&mut aggregator, &format!("failed: {error}"));
-                                            reporter.report_failure(error.to_string());
-                                            break 'run;
-                                        }
-                                        Some(AgentEvent::ToolCall { id, name, input }) => {
-                                            trace_tool_results.insert(id, name.clone());
-                                            let facts = aggregator.push_tool_call(
-                                                &name,
-                                                &trace_tool_call_summary(&input),
-                                                Instant::now(),
-                                            );
-                                            for fact in facts {
-                                                reporter.report_trace(fact);
-                                            }
-                                        }
-                                        Some(_) => {}
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    });
-                })
-                .map_err(|error| {
-                    WorkerError::Startup(format!("could not start worker thread: {error}"))
-                })?;
-            // Observer: its only job is to join. Proof is published *after* the
-            // join returns, so the handle can never claim a stop while the real
-            // thread still runs. A panic inside the worker also reaches here --
-            // `join` returns `Err` once it has unwound -- and still counts as
-            // stopped, which is true: the thread is gone.
-            std::thread::Builder::new()
-                .name("yi-agent-subagent-observer".into())
-                .spawn(move || {
-                    let _ = worker_thread.join();
-                    stop_witness.mark_joined();
-                })
-                .map_err(|error| {
-                    WorkerError::Startup(format!("could not start worker observer: {error}"))
-                })?;
-            Ok(handle)
-        })
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
     }
 }
 
@@ -1565,7 +1064,7 @@ fn resolve_effective_sandbox(
     }
 }
 
-fn sandbox_mode_str(mode: yi_agent_tools::SandboxMode) -> &'static str {
+pub(crate) fn sandbox_mode_str(mode: yi_agent_tools::SandboxMode) -> &'static str {
     use yi_agent_tools::SandboxMode;
     match mode {
         SandboxMode::ReadOnly => "read-only",
@@ -1729,127 +1228,6 @@ fn validate_recovery_context(
     })
 }
 
-struct DaemonApplicationSendMessageTool {
-    root: Arc<crate::thread_root::ThreadRoot>,
-}
-
-struct DaemonSendMessageTool {
-    root: Arc<crate::thread_root::ThreadRoot>,
-}
-
-#[async_trait]
-impl Tool for DaemonApplicationSendMessageTool {
-    fn name(&self) -> &str {
-        "send_message"
-    }
-
-    fn description(&self) -> &str {
-        "Send a direct message to an adjacent agent."
-    }
-
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "recipient": { "type": "string", "description": "Recipient task ID." },
-                "message": { "type": "string", "description": "Message body." }
-            },
-            "required": ["recipient", "message"],
-            "additionalProperties": false
-        })
-    }
-
-    async fn call(&self, args: Value) -> ToolResult {
-        let Some(recipient) = args.get("recipient").and_then(Value::as_str) else {
-            return ToolResult::error("recipient is required");
-        };
-        let Some(message) = args.get("message").and_then(Value::as_str) else {
-            return ToolResult::error("message is required");
-        };
-        if message.trim().is_empty() {
-            return ToolResult::error("message must be non-empty");
-        }
-        let recipient = recipient.to_owned();
-        let message = message.to_owned();
-        // 发消息会改变 daemon 状态：身份层失败不重放，只修好运行时并让模型重试。
-        match self
-            .root
-            .send_as_root(crate::thread_root::RetryPolicy::SingleShot, |handle| {
-                yi_agent_store::ipc::IpcRequest::SendApplicationMessage {
-                    session_id: handle.session_id.clone(),
-                    sender_task_id: handle.task_id.clone(),
-                    capability: handle.capability.clone(),
-                    recipient_task_id: recipient.clone(),
-                    message: message.clone(),
-                }
-            }) {
-            Ok(yi_agent_store::ipc::IpcResponse::MessageQueued) => {
-                ToolResult::text("message queued")
-            }
-            Ok(other) => ToolResult::error(format_ipc_rejection("message", &other)),
-            Err(error) => ToolResult::error(format!("daemon is unavailable: {error}")),
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for DaemonSendMessageTool {
-    fn name(&self) -> &str {
-        "send_message"
-    }
-
-    fn description(&self) -> &str {
-        "Send a structured message to a direct parent or child task."
-    }
-
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "recipient": { "type": "string", "description": "Direct parent or child task ID." },
-                "message": { "type": "string", "description": "Non-empty message body." }
-            },
-            "required": ["recipient", "message"],
-            "additionalProperties": false
-        })
-    }
-
-    async fn call(&self, args: Value) -> ToolResult {
-        let Some(recipient) = args.get("recipient").and_then(Value::as_str) else {
-            return ToolResult::error("recipient is required");
-        };
-        if recipient.parse::<yi_agent_core::TaskId>().is_err() {
-            return ToolResult::error("recipient must be a task UUID");
-        }
-        let Some(message) = args.get("message").and_then(Value::as_str) else {
-            return ToolResult::error("message is required");
-        };
-        if message.trim().is_empty() {
-            return ToolResult::error("message must be non-empty");
-        }
-        let recipient = recipient.to_owned();
-        let message = message.to_owned();
-        // 发消息会改变 daemon 状态：身份层失败不重放，只修好运行时并让模型重试。
-        match self
-            .root
-            .send_as_root(crate::thread_root::RetryPolicy::SingleShot, |handle| {
-                yi_agent_store::ipc::IpcRequest::SendMessage {
-                    session_id: handle.session_id.clone(),
-                    sender_task_id: handle.task_id.clone(),
-                    worker_capability: handle.capability.clone(),
-                    recipient_task_id: recipient.clone(),
-                    message: message.clone(),
-                }
-            }) {
-            Ok(yi_agent_store::ipc::IpcResponse::MessageQueued) => {
-                ToolResult::text("message queued")
-            }
-            Ok(other) => ToolResult::error(format_ipc_rejection("message", &other)),
-            Err(error) => ToolResult::error(format!("daemon is unavailable: {error}")),
-        }
-    }
-}
-
 /// The live conversation of whoever is calling a delegation tool.
 ///
 /// Held by the tools and re-resolved on every call, so a rebuilt Agent (new
@@ -1921,24 +1299,7 @@ pub fn register_attached_root_tools(
     controller: yi_agent_tools::SandboxController,
     caller: CallerContext,
 ) {
-    register_attached_root_tools_in_thread(registry, root, controller, None, caller);
-}
-
-/// Register the delegation tools with a conversation marker.
-///
-/// The marker has to be captured here, at assembly time, because the model that
-/// calls `spawn_agent` never sees a thread id: it only knows the objective. A
-/// client that runs several conversations in one directory therefore binds each
-/// conversation's id into its own tool instances, and every child spawned
-/// through them is tagged with the conversation that asked for it.
-pub fn register_attached_root_tools_in_thread(
-    registry: &mut ToolRegistry,
-    root: Arc<crate::thread_root::ThreadRoot>,
-    controller: yi_agent_tools::SandboxController,
-    thread_id: Option<String>,
-    caller: CallerContext,
-) {
-    register_application_subagent_tools_in_thread(registry, root, controller, thread_id, caller);
+    register_application_subagent_tools_in_thread(registry, root, controller, None, caller);
 }
 
 pub fn register_application_subagent_tools(
@@ -1957,14 +1318,17 @@ pub fn register_application_subagent_tools_in_thread(
     thread_id: Option<String>,
     caller: CallerContext,
 ) {
-    registry.register(Arc::new(DaemonApplicationSpawnAgentTool {
+    registry.register(Arc::new(DaemonSpawnAgentTool {
         root: Arc::clone(&root),
-        controller,
-        thread_id,
+        dialect: delegation_tools::DelegationDialect::application(
+            controller.clone(),
+            thread_id.clone(),
+        ),
         caller,
     }));
-    registry.register(Arc::new(DaemonApplicationSendMessageTool {
+    registry.register(Arc::new(DaemonSendMessageTool {
         root: Arc::clone(&root),
+        dialect: delegation_tools::DelegationDialect::application(controller, thread_id),
     }));
     registry.register(Arc::new(DaemonWaitAgentTool {
         root: Arc::clone(&root),
@@ -1988,814 +1352,6 @@ fn format_ipc_rejection(action: &str, response: &yi_agent_store::ipc::IpcRespons
             message: None,
         } => format!("daemon rejected {action}: {code}"),
         other => format!("daemon rejected {action}: {other:?}"),
-    }
-}
-
-/// Resolves the optional `mode` argument for a daemon `spawn_agent` call via the
-/// canonical [`ChildWriteMode::parse`], so the tool, the core tool, and the
-/// IPC helper agree on the accepted spellings. An omitted mode defaults to
-/// read-only; an explicit unknown or non-string value is rejected.
-fn spawn_mode(args: &Value) -> Result<ChildWriteMode, ToolResult> {
-    match args.get("mode") {
-        None => Ok(ChildWriteMode::ReadOnly),
-        Some(Value::String(value)) => ChildWriteMode::parse(value)
-            .ok_or_else(|| ToolResult::error("mode must be 'coding' or 'read_only'")),
-        Some(_) => Err(ToolResult::error("mode must be a string")),
-    }
-}
-
-/// Resolves the optional `workdir` argument for a daemon `spawn_agent` call.
-/// A blank or non-string value is rejected rather than silently ignored; an
-/// omitted workdir means the runtime chooses the child's position.
-fn spawn_workdir(args: &Value) -> Result<Option<String>, ToolResult> {
-    match args.get("workdir") {
-        None => Ok(None),
-        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
-        Some(Value::String(_)) => Err(ToolResult::error("workdir must not be blank")),
-        Some(_) => Err(ToolResult::error("workdir must be a string")),
-    }
-}
-
-/// Resolves the optional `model` argument for a daemon `spawn_agent` call.
-///
-/// A child always inherits the configured model, so the only accepted shape is
-/// an omitted `model`. An explicit one is refused here rather than forwarded to
-/// the provider: a name the endpoint does not serve (`haiku` on a DeepSeek
-/// endpoint) fails the worker with a 404 and strands its card in `running`
-/// forever, which is exactly the failure this guard exists to prevent.
-fn spawn_model(args: &Value) -> Result<Option<String>, ToolResult> {
-    match args.get("model") {
-        None => Ok(None),
-        Some(_) => Err(ToolResult::error(
-            "model is not caller-selectable: omit `model` so the child inherits the configured model",
-        )),
-    }
-}
-
-/// Resolves the optional `role` argument for a daemon `spawn_agent` call.
-///
-/// A role only routes the child to a configured model; it changes no sandbox,
-/// worktree, or prompt. An omitted or explicit `null` role means "generic child",
-/// exactly as before this argument existed. Any other non-string or unknown value
-/// is rejected so a typo fails loudly instead of silently running on the generic
-/// model.
-fn spawn_role(args: &Value) -> Result<Option<yi_agent_core::subagent::SubagentRole>, String> {
-    let rejected = || format!("role must be one of: {}", subagent_role_names());
-    match args.get("role") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => yi_agent_core::subagent::SubagentRole::parse(value)
-            .map(Some)
-            .ok_or_else(rejected),
-        Some(_) => Err(rejected()),
-    }
-}
-
-/// The `sandbox` IPC field for a spawn: only a coding child inherits the
-/// caller's effective sandbox; a read-only child carries nothing.
-fn spawn_sandbox(
-    args: &Value,
-    effective: yi_agent_tools::SandboxMode,
-) -> Result<Option<String>, ToolResult> {
-    match spawn_mode(args)? {
-        ChildWriteMode::Coding => Ok(Some(sandbox_mode_str(effective).to_string())),
-        ChildWriteMode::ReadOnly => Ok(None),
-    }
-}
-
-/// The raw bytes of forked context carried by each `AppendForkChunk`. Chosen
-/// well under the IPC frame cap so a base64-encoded chunk still fits one frame.
-const FORK_CHUNK_BYTES: usize = 256 * 1024;
-
-/// Which fork behaviour a `spawn_agent` call asked for.
-///
-/// The distinction matters because the strict contract differs by origin: a
-/// caller that explicitly asked to fork must never silently receive a
-/// contextless child, while the default path must degrade to an unforked spawn
-/// rather than fail a routine delegation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ForkChoice {
-    /// `fork` was omitted: fork, but degrade instead of failing.
-    Default,
-    /// `fork: true`: fork, and report a failure if that is impossible.
-    Yes,
-    /// `fork: false`: do not fork at all.
-    No,
-}
-
-/// Resolves the optional `fork` argument for a daemon `spawn_agent` call.
-///
-/// Omitted means fork (the default); an explicit non-boolean value is rejected
-/// rather than ignored.
-fn spawn_fork(args: &Value) -> Result<ForkChoice, ToolResult> {
-    match args.get("fork") {
-        None => Ok(ForkChoice::Default),
-        Some(Value::Bool(true)) => Ok(ForkChoice::Yes),
-        Some(Value::Bool(false)) => Ok(ForkChoice::No),
-        Some(_) => Err(ToolResult::error("fork must be a boolean")),
-    }
-}
-
-/// How a fork upload talks to the daemon: one request in, one response or a
-/// transport error out.
-///
-/// A seam rather than a socket, so the failure handling can be unit tested
-/// without a live daemon.
-type ForkTransport<'a> = dyn FnMut(
-        yi_agent_store::ipc::IpcRequest,
-    ) -> Result<yi_agent_store::ipc::IpcResponse, yi_agent_store::ipc::IpcError>
-    + 'a;
-
-/// Drops a half-received upload. Best effort and silent: this runs on a path
-/// that is already failing, and aborting an unknown or already-consumed token
-/// is itself an error.
-fn abort_fork_upload(transport: &mut ForkTransport<'_>, token: &str) {
-    let _ = transport(yi_agent_store::ipc::IpcRequest::AbortForkUpload {
-        fork_token: token.to_string(),
-    });
-}
-
-/// Opens an upload, pushes `payload` as base64 chunks, and returns the token the
-/// spawn request names.
-///
-/// Every failure after `BeginForkUpload` succeeds aborts the upload before
-/// returning. A chunk rejected by the daemon arrives as
-/// `Ok(IpcResponse::Error { .. })` -- `send_request` hands back whatever frame
-/// the daemon sent and only transport faults become `Err` -- so the `Ok(other)`
-/// arm is the normal rejection channel (bad base64, a seq gap, an over-length
-/// chunk, an unknown token), not an exotic one. The store keeps abandoned
-/// uploads until process exit with no TTL and no eviction, so a token dropped
-/// here would leak its payload for the daemon's lifetime. The
-/// `BeginForkUpload` request itself is the one failure with no token to abort.
-fn drive_fork_upload(
-    transport: &mut ForkTransport<'_>,
-    session_id: String,
-    caller_task_id: String,
-    capability: String,
-    payload: Vec<u8>,
-) -> Result<String, ToolResult> {
-    let token = match transport(yi_agent_store::ipc::IpcRequest::BeginForkUpload {
-        session_id,
-        caller_task_id,
-        capability,
-        total_bytes: payload.len() as u64,
-    }) {
-        Ok(yi_agent_store::ipc::IpcResponse::ForkUploadStarted { fork_token }) => fork_token,
-        Ok(other) => {
-            return Err(ToolResult::error(format_ipc_rejection(
-                "fork upload",
-                &other,
-            )));
-        }
-        Err(error) => return Err(ToolResult::error(format!("daemon is unavailable: {error}"))),
-    };
-    for (seq, chunk) in payload.chunks(FORK_CHUNK_BYTES).enumerate() {
-        let data = base64::engine::general_purpose::STANDARD.encode(chunk);
-        let response = transport(yi_agent_store::ipc::IpcRequest::AppendForkChunk {
-            fork_token: token.clone(),
-            seq: seq as u64,
-            data,
-        });
-        match response {
-            Ok(yi_agent_store::ipc::IpcResponse::ForkChunkAccepted { .. }) => {}
-            Ok(other) => {
-                abort_fork_upload(transport, &token);
-                return Err(ToolResult::error(format_ipc_rejection(
-                    "fork chunk",
-                    &other,
-                )));
-            }
-            Err(error) => {
-                abort_fork_upload(transport, &token);
-                return Err(ToolResult::error(format!("daemon is unavailable: {error}")));
-            }
-        }
-    }
-    Ok(token)
-}
-
-/// Uploads the caller's current transcript as a forked-context payload and
-/// returns the token the spawn request names.
-///
-/// The snapshot is taken here, at call time, so the child inherits the caller's
-/// history as of this delegation rather than at tool-assembly time.
-///
-/// Failures here are returned as `Err`; whether they are fatal is decided by the
-/// caller ([`spawn_fork_token`]): a `fork:true` request reports them, while the
-/// default path degrades to an unforked spawn. This function deliberately does
-/// not classify its failures, because the degradation policy is identical for
-/// both cases and the daemon's size cap is env-configurable
-/// (`YI_AGENT_FORK_MAX_BYTES`), so a client-side mirror of it would only drift.
-fn upload_forked_context(
-    socket: &Path,
-    handle: &crate::binding::RuntimeHandle,
-    caller: &CallerContext,
-) -> Result<String, ToolResult> {
-    let Some(messages) = caller.snapshot() else {
-        return Err(ToolResult::error(
-            "fork requested but no caller context available",
-        ));
-    };
-    let payload = serde_json::to_vec(&messages)
-        .map_err(|error| ToolResult::error(format!("could not encode forked context: {error}")))?;
-    let mut transport = |request| yi_agent_store::ipc::send_request(socket, request);
-    drive_fork_upload(
-        &mut transport,
-        handle.session_id.clone(),
-        handle.task_id.clone(),
-        handle.capability.clone(),
-        payload,
-    )
-}
-
-/// Aborts a forked-context upload whose token a spawn request was meant to
-/// consume but did not.
-///
-/// Reaching the failure arms of a spawn means no child was created, so nothing
-/// will ever take the token: the store would retain the payload until process
-/// exit. Best effort, like `abort_fork_upload`: a token already consumed by a
-/// spawn that failed later is simply no longer there to abort. A `None` token
-/// means the call did not fork, and there is nothing to clean up.
-fn abort_unconsumed_fork(socket: &Path, fork_token: &Option<String>) {
-    if let Some(token) = fork_token {
-        let _ = yi_agent_store::ipc::send_request(
-            socket,
-            yi_agent_store::ipc::IpcRequest::AbortForkUpload {
-                fork_token: token.clone(),
-            },
-        );
-    }
-}
-
-/// Turns a spawn response into the tool result both spawn tools return.
-///
-/// Shared because the two tools differ only in which IPC request they send; the
-/// response handling -- the queued payload, the abort of an unconsumed fork on
-/// rejection, and the daemon-unavailable error -- is identical. Keeping it in one
-/// place is what stops the `forked` contract from drifting between them.
-/// The stable prefix the daemon puts on a git-precondition refusal. Mirrors
-/// `yi_agent_store::runtime::CODING_REQUIRES_GIT_PREFIX`; this crate cannot
-/// import it without a dependency cycle, so `spawn_agent_schema_pins_the_wire_contract`
-/// and the tests below pin the spelling on both sides.
-const CODING_REQUIRES_GIT_PREFIX: &str = "coding_requires_git:";
-
-/// Rebuilds a structured rejection from the daemon's prefixed message.
-///
-/// The IPC protocol carries only `code` and `message`, so the model would
-/// otherwise see `validation: coding_requires_git:...` and have to parse a
-/// sentence. This turns it into the facts a model can act on: which directory,
-/// why, what to run, and what to ask the user.
-///
-/// The prefix is located rather than anchored: the daemon wraps its message in
-/// `daemon rejected spawn request: <code>: <message>`.
-fn coding_requires_git_payload(message: &str) -> Option<String> {
-    let start = message.find(CODING_REQUIRES_GIT_PREFIX)?;
-    let rest = &message[start + CODING_REQUIRES_GIT_PREFIX.len()..];
-    // Shape: "<reason> at <path>". Split from the right so a reason can never
-    // swallow part of the path; the path may itself contain " at ".
-    let (reason, workdir) = rest.rsplit_once(" at ")?;
-    let reason = match reason.trim() {
-        "not_a_repository" => "not_a_repository",
-        "no_initial_commit" => "no_initial_commit",
-        _ => return None,
-    };
-    let workdir = workdir.trim();
-    if workdir.is_empty() {
-        return None;
-    }
-    // `git init` only makes sense when there is no repository yet. Telling a
-    // user to re-initialize an existing repo is wrong and sounds destructive.
-    let commands: Vec<&str> = if reason == "not_a_repository" {
-        vec!["git init", "git add -A", "git commit -m \"initial commit\""]
-    } else {
-        vec!["git add -A", "git commit -m \"initial commit\""]
-    };
-    Some(
-        json!({
-            "code": "coding_requires_git",
-            "workdir": workdir,
-            "reason": reason,
-            "remedy": {
-                "commands": commands,
-                // Stated explicitly because `git init` alone still fails: with
-                // no commit, `rev-parse HEAD` has nothing to point at.
-                "requires_initial_commit": true,
-                "note": "a repository with no commits still fails: the runtime needs a HEAD to recover into",
-            },
-            "ask_user": format!(
-                "The coding subagent needs version control in {workdir}. I can create a git repository there and make an initial commit. Do you want me to?"
-            ),
-        })
-        .to_string(),
-    )
-}
-
-fn spawn_outcome(
-    response: Result<yi_agent_store::ipc::IpcResponse, String>,
-    socket: &Path,
-    fork_token: &Option<String>,
-    objective: &str,
-) -> ToolResult {
-    match response {
-        Ok(yi_agent_store::ipc::IpcResponse::TaskSpawned { task_id }) => ToolResult::text(
-            json!({
-                "task_id": task_id,
-                "objective": objective,
-                "status": "queued",
-                "forked": fork_token.is_some(),
-            })
-            .to_string(),
-        ),
-        Ok(other) => {
-            abort_unconsumed_fork(socket, fork_token);
-            let message = format_ipc_rejection("spawn request", &other);
-            ToolResult::error(coding_requires_git_payload(&message).unwrap_or(message))
-        }
-        Err(error) => {
-            abort_unconsumed_fork(socket, fork_token);
-            // `send_as_root` 在身份层失败且策略为 SingleShot 时返回的提示已经
-            // 说明「没有重发」；这里原样透出，不要包上 "daemon is unavailable"，
-            // 否则模型会以为运行时挂了而实际上它刚被修好。
-            if error.contains("was NOT re-sent") {
-                return ToolResult::error(error);
-            }
-            let message = format!("daemon is unavailable: {error}");
-            ToolResult::error(coding_requires_git_payload(&message).unwrap_or(message))
-        }
-    }
-}
-
-/// Resolves the `fork_token` a spawn request should carry: uploading the
-/// caller's transcript whenever fork is enabled, which it is by default. `None`
-/// means the child gets no inherited context, which happens only for an explicit
-/// `fork: false` or a degraded default.
-///
-/// A [`ForkChoice::Default`] attempt that cannot produce a payload degrades to
-/// `None`; a [`ForkChoice::Yes`] attempt reports the failure, because a caller
-/// that asked for a fork must not silently get a contextless child.
-fn spawn_fork_token(
-    args: &Value,
-    handle: &crate::binding::RuntimeHandle,
-    caller: &CallerContext,
-) -> Result<Option<String>, ToolResult> {
-    match spawn_fork(args)? {
-        ForkChoice::No => Ok(None),
-        ForkChoice::Yes => upload_forked_context(&handle.socket_path, handle, caller).map(Some),
-        ForkChoice::Default => match upload_forked_context(&handle.socket_path, handle, caller) {
-            Ok(token) => Ok(Some(token)),
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    "default fork is unavailable; spawning without inherited context"
-                );
-                Ok(None)
-            }
-        },
-    }
-}
-
-struct DaemonSpawnAgentTool {
-    root: Arc<crate::thread_root::ThreadRoot>,
-    sandbox: yi_agent_tools::SandboxMode,
-    /// The live conversation that owns this tool, so a `fork:true` spawn can
-    /// upload the caller's transcript at call time rather than at assembly.
-    caller: CallerContext,
-}
-
-struct DaemonApplicationSpawnAgentTool {
-    root: Arc<crate::thread_root::ThreadRoot>,
-    controller: yi_agent_tools::SandboxController,
-    /// The conversation this tool belongs to, captured at assembly time. Every
-    /// child it spawns is tagged with it so a client can scope children to the
-    /// conversation that asked for them. An older caller leaves it `None` and
-    /// the daemon inherits the parent task's marker instead.
-    thread_id: Option<String>,
-    /// The live conversation that owns this tool, so a `fork:true` spawn can
-    /// upload the caller's transcript at call time rather than at assembly.
-    caller: CallerContext,
-}
-
-struct DaemonInspectAgentTool {
-    root: Arc<crate::thread_root::ThreadRoot>,
-}
-
-struct DaemonCancelAgentTool {
-    root: Arc<crate::thread_root::ThreadRoot>,
-}
-
-struct DaemonWaitAgentTool {
-    root: Arc<crate::thread_root::ThreadRoot>,
-}
-
-/// The role names derived from the single source of truth so the schema enum and
-/// the rejection message cannot drift from `SubagentRole::ALL`.
-fn subagent_roles() -> Vec<&'static str> {
-    yi_agent_core::subagent::SubagentRole::ALL
-        .iter()
-        .map(|role| role.as_str())
-        .collect()
-}
-
-/// The schema's `enum` for the `role` property: exactly the five routing roles.
-fn subagent_role_enum() -> serde_json::Value {
-    serde_json::Value::from(subagent_roles())
-}
-
-/// The role names as one comma-separated list, for the rejection message.
-fn subagent_role_names() -> String {
-    subagent_roles().join(", ")
-}
-
-/// `spawn_agent` 面向模型的文案。
-///
-/// 普通 worker（`DaemonSpawnAgentTool`）与应用级子代理
-/// （`DaemonApplicationSpawnAgentTool`）共用这一份，避免文案漂移。
-pub(crate) fn spawn_agent_description() -> &'static str {
-    "Create an asynchronously scheduled direct child agent. A 'coding' child needs a git \
-     worktree with at least one commit; when the spawn is refused with 'coding_requires_git', \
-     ask the user whether to create one there, and do not retry a coding spawn in this session \
-     once they decline. The task tree is only two levels deep (root -> child -> leaf): an agent \
-     that is already a leaf cannot spawn, so do that work yourself instead. Pass an optional `role` \
-     ('explore', 'plan', 'coding', 'review', 'chore') to run the child on that role's configured model; \
-     omit it for a general child."
-}
-
-/// `spawn_agent` 的 JSON schema。
-///
-/// 两个 `Daemon*SpawnAgentTool` 共用；两工具的差异只在 `call()` 里沙箱来源
-/// （`self.sandbox` vs `self.controller.effective()`），与 schema 无关。
-pub(crate) fn spawn_agent_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "properties": {
-            "task": { "type": "string", "description": "Delegated objective." },
-            "mode": {
-                "type": "string",
-                "enum": ["coding", "read_only"],
-                "description": "Use 'coding' only when the child must change files. Defaults to 'read_only'."
-            },
-            "workdir": {
-                "type": "string",
-                "description": "Directory the child works in. Required for 'coding': it must be inside a git worktree that already has a commit. Create it yourself with `git worktree add <path> -b <branch>` first, or after the user agrees to initialize the project with `git init` plus an initial commit. Omit it for 'read_only': a read-only child runs in your own position and works in non-git directories."
-            },
-            "fork": {
-                "type": "boolean",
-                "default": true,
-                "description": "The child inherits this conversation's history by default. Pass false for an isolated child that should start clean."
-            },
-            "role": {
-                "type": "string",
-                "enum": subagent_role_enum(),
-                "description": "Optional specialization that selects the configured model for this child: 'explore' (codebase search and research), 'plan' (architecture and planning), 'coding' (implementation), 'review' (code review and verification), 'chore' (routine maintenance, cleanup, and mechanical tasks). Omit for general tasks."
-            }
-        },
-        "required": ["task"],
-        "additionalProperties": false
-    })
-}
-
-#[async_trait]
-impl Tool for DaemonApplicationSpawnAgentTool {
-    fn name(&self) -> &str {
-        "spawn_agent"
-    }
-
-    fn description(&self) -> &str {
-        spawn_agent_description()
-    }
-
-    fn schema(&self) -> Value {
-        spawn_agent_schema()
-    }
-
-    async fn call(&self, args: Value) -> ToolResult {
-        let Some(task) = args.get("task").and_then(Value::as_str) else {
-            return ToolResult::error("task is required");
-        };
-        if task.trim().is_empty() {
-            return ToolResult::error("task must not be empty");
-        }
-        let mode = match spawn_mode(&args) {
-            Ok(mode) => mode,
-            Err(error) => return error,
-        };
-        let model = match spawn_model(&args) {
-            Ok(model) => model,
-            Err(error) => return error,
-        };
-        let subagent_role = match spawn_role(&args) {
-            Ok(role) => role,
-            Err(error) => return ToolResult::error(error),
-        };
-        let workdir = match spawn_workdir(&args) {
-            Ok(workdir) => workdir,
-            Err(error) => return error,
-        };
-        let sandbox = match spawn_sandbox(&args, self.controller.effective()) {
-            Ok(sandbox) => sandbox,
-            Err(error) => return error,
-        };
-        let mode = mode.as_str().to_string();
-        let objective = task.to_string();
-        // fork 上传必须先于 spawn，且它自己也走 wire：先把句柄拿到，再上传
-        // （上传失败时 `spawn_fork_token` 已经按 fork 策略降级或报错）。
-        let handle = match self.root.handle() {
-            Ok(handle) => handle,
-            Err(error) => return ToolResult::error(format!("daemon is unavailable: {error}")),
-        };
-        let fork_token = match spawn_fork_token(&args, &handle, &self.caller) {
-            Ok(fork_token) => fork_token,
-            Err(error) => return error,
-        };
-        let thread_id = self.thread_id.clone();
-        // spawn 会创建子任务：身份层失败绝不重放，只修好运行时并让模型重试。
-        let response =
-            self.root
-                .send_as_root(crate::thread_root::RetryPolicy::SingleShot, |handle| {
-                    yi_agent_store::ipc::IpcRequest::SpawnApplicationChild {
-                        session_id: handle.session_id.clone(),
-                        parent_task_id: handle.task_id.clone(),
-                        capability: handle.capability.clone(),
-                        objective: objective.clone(),
-                        mode: Some(mode.clone()),
-                        model: model.clone(),
-                        workdir: workdir.clone(),
-                        sandbox: sandbox.clone(),
-                        fork_token: fork_token.clone(),
-                        thread_id: thread_id.clone(),
-                        subagent_role,
-                    }
-                });
-        spawn_outcome(response, &handle.socket_path, &fork_token, &objective)
-    }
-}
-
-#[async_trait]
-impl Tool for DaemonInspectAgentTool {
-    fn name(&self) -> &str {
-        "inspect_agent"
-    }
-
-    fn description(&self) -> &str {
-        "Read one descendant's state, delivery and report, and optionally its diff. The task must be in your own subtree, and it may already be finished."
-    }
-
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "task_id": { "type": "string", "description": "The child task to inspect." },
-                "include_diff": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Also return the child's delivered diff. Off by default."
-                }
-            },
-            "required": ["task_id"],
-            "additionalProperties": false
-        })
-    }
-
-    async fn call(&self, args: Value) -> ToolResult {
-        let Some(task_id) = args.get("task_id").and_then(Value::as_str) else {
-            return ToolResult::error("task_id is required");
-        };
-        if task_id.parse::<yi_agent_core::TaskId>().is_err() {
-            return ToolResult::error("task_id must be a task UUID");
-        }
-        let include_diff = args
-            .get("include_diff")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let task_id = task_id.to_owned();
-        // 只读查询：身份层失败（root 属于被换掉的 daemon）可以安全重放一次。
-        let response =
-            self.root
-                .send_as_root(crate::thread_root::RetryPolicy::Idempotent, |handle| {
-                    yi_agent_store::ipc::IpcRequest::InspectChild {
-                        session_id: handle.session_id.clone(),
-                        caller_task_id: handle.task_id.clone(),
-                        capability: handle.capability.clone(),
-                        task_id: task_id.clone(),
-                    }
-                });
-        let detail = match response {
-            Ok(yi_agent_store::ipc::IpcResponse::TaskDetail(detail)) => detail,
-            Ok(other) => return ToolResult::error(format_ipc_rejection("inspect request", &other)),
-            Err(error) => return ToolResult::error(format!("daemon is unavailable: {error}")),
-        };
-        let delivery: Value = serde_json::from_str(&detail.delivery_json).unwrap_or(Value::Null);
-        let report = text_completion_report(detail.terminal_json.as_deref());
-        let mut payload = json!({
-            "task_id": detail.task_id,
-            "state": detail.state,
-            "delivery": delivery,
-            "report": report,
-        });
-        if include_diff {
-            // `send_as_root` 不返回句柄，而 diff 请求要打到当届 socket 上。此时
-            // inspect 已经走通（root 已被证明可用），重新取一次句柄即可；若取不
-            // 到就不附 diff，与过去「diff 请求失败就不附」的处理一致。
-            let hop = self.root.handle();
-            let diff = hop.map(|handle| {
-                yi_agent_store::ipc::send_request(
-                    &handle.socket_path,
-                    yi_agent_store::ipc::IpcRequest::ReadTaskDiff {
-                        task_id: task_id.clone(),
-                    },
-                )
-            });
-            if let Ok(Ok(yi_agent_store::ipc::IpcResponse::TaskDiff { diff, .. })) = diff {
-                payload["diff"] = json!(diff);
-            }
-        }
-        ToolResult::text(payload.to_string())
-    }
-}
-
-#[async_trait]
-impl Tool for DaemonCancelAgentTool {
-    fn name(&self) -> &str {
-        "cancel_agent"
-    }
-
-    fn description(&self) -> &str {
-        "Cancel one of your descendants. Use recursive to cancel its whole subtree. Only tasks in your own subtree may be cancelled."
-    }
-
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "task_id": { "type": "string", "description": "The descendant task to cancel." },
-                "recursive": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Also cancel the target's own descendants."
-                }
-            },
-            "required": ["task_id"],
-            "additionalProperties": false
-        })
-    }
-
-    async fn call(&self, args: Value) -> ToolResult {
-        let Some(task_id) = args.get("task_id").and_then(Value::as_str) else {
-            return ToolResult::error("task_id is required");
-        };
-        if task_id.parse::<yi_agent_core::TaskId>().is_err() {
-            return ToolResult::error("task_id must be a task UUID");
-        }
-        let recursive = args
-            .get("recursive")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let task_id = task_id.to_owned();
-        // 取消在 daemon 侧按稳定 task id 幂等（第二次找不到可取消目标即返回），
-        // 所以身份层失败后可以安全重放一次。
-        let response =
-            self.root
-                .send_as_root(crate::thread_root::RetryPolicy::Idempotent, |handle| {
-                    yi_agent_store::ipc::IpcRequest::CancelChild {
-                        session_id: handle.session_id.clone(),
-                        caller_task_id: handle.task_id.clone(),
-                        capability: handle.capability.clone(),
-                        task_id: task_id.clone(),
-                        recursive,
-                    }
-                });
-        match response {
-            Ok(yi_agent_store::ipc::IpcResponse::TaskCancelled) => {
-                ToolResult::text(json!({ "task_id": task_id, "status": "cancelled" }).to_string())
-            }
-            Ok(other) => ToolResult::error(format_ipc_rejection("cancel request", &other)),
-            Err(error) => ToolResult::error(format!("daemon is unavailable: {error}")),
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for DaemonWaitAgentTool {
-    fn name(&self) -> &str {
-        "wait_agent"
-    }
-
-    fn description(&self) -> &str {
-        "Wait for one, all, or any direct child to report a terminal result."
-    }
-
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": { "mode": { "type": "string", "enum": ["one", "all", "any"] } },
-            "required": ["mode"],
-            "additionalProperties": false
-        })
-    }
-
-    async fn call(&self, args: Value) -> ToolResult {
-        let Some(mode) = args.get("mode").and_then(Value::as_str) else {
-            return ToolResult::error("mode is required");
-        };
-        if !matches!(mode, "one" | "any" | "all") {
-            return ToolResult::error("mode must be one, any, or all");
-        }
-        let mode = mode.to_owned();
-        // 等待是查询：重放一次只是多等一次，没有额外副作用。
-        let response =
-            self.root
-                .send_as_root(crate::thread_root::RetryPolicy::Idempotent, |handle| {
-                    yi_agent_store::ipc::IpcRequest::WaitAgent {
-                        session_id: handle.session_id.clone(),
-                        caller_task_id: handle.task_id.clone(),
-                        capability: handle.capability.clone(),
-                        mode: mode.clone(),
-                        timeout_ms: Some(TUI_WAIT_AGENT_TIMEOUT_MS),
-                    }
-                });
-        match response {
-            Ok(yi_agent_store::ipc::IpcResponse::WaitCompleted {
-                status,
-                children,
-                reports,
-            }) => ToolResult::text(
-                json!({ "status": status, "children": children, "reports": reports }).to_string(),
-            ),
-            Ok(other) => ToolResult::error(format_ipc_rejection("wait request", &other)),
-            Err(error) => ToolResult::error(format!("daemon is unavailable: {error}")),
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for DaemonSpawnAgentTool {
-    fn name(&self) -> &str {
-        "spawn_agent"
-    }
-
-    fn description(&self) -> &str {
-        spawn_agent_description()
-    }
-
-    fn schema(&self) -> Value {
-        spawn_agent_schema()
-    }
-
-    async fn call(&self, args: Value) -> ToolResult {
-        let Some(task) = args.get("task").and_then(Value::as_str) else {
-            return ToolResult::error("task is required");
-        };
-        if task.trim().is_empty() {
-            return ToolResult::error("task must not be empty");
-        }
-        let mode = match spawn_mode(&args) {
-            Ok(mode) => mode,
-            Err(error) => return error,
-        };
-        let model = match spawn_model(&args) {
-            Ok(model) => model,
-            Err(error) => return error,
-        };
-        let subagent_role = match spawn_role(&args) {
-            Ok(role) => role,
-            Err(error) => return ToolResult::error(error),
-        };
-        let workdir = match spawn_workdir(&args) {
-            Ok(workdir) => workdir,
-            Err(error) => return error,
-        };
-        let sandbox = match spawn_sandbox(&args, self.sandbox) {
-            Ok(sandbox) => sandbox,
-            Err(error) => return error,
-        };
-        let mode = mode.as_str().to_string();
-        let objective = task.to_string();
-        // fork 上传必须先于 spawn，且它自己也走 wire：先把句柄拿到，再上传
-        // （上传失败时 `spawn_fork_token` 已经按 fork 策略降级或报错）。
-        let handle = match self.root.handle() {
-            Ok(handle) => handle,
-            Err(error) => return ToolResult::error(format!("daemon is unavailable: {error}")),
-        };
-        let fork_token = match spawn_fork_token(&args, &handle, &self.caller) {
-            Ok(fork_token) => fork_token,
-            Err(error) => return error,
-        };
-        // spawn 会创建子任务：身份层失败绝不重放，只修好运行时并让模型重试。
-        let response =
-            self.root
-                .send_as_root(crate::thread_root::RetryPolicy::SingleShot, |handle| {
-                    yi_agent_store::ipc::IpcRequest::SpawnChild {
-                        session_id: handle.session_id.clone(),
-                        parent_task_id: handle.task_id.clone(),
-                        objective: objective.clone(),
-                        mode: Some(mode.clone()),
-                        model: model.clone(),
-                        workdir: workdir.clone(),
-                        sandbox: sandbox.clone(),
-                        fork_token: fork_token.clone(),
-                        subagent_role,
-                    }
-                });
-        spawn_outcome(response, &handle.socket_path, &fork_token, &objective)
     }
 }
 
@@ -2850,6 +1406,8 @@ mod worker_panic_isolation_tests {
 
 #[cfg(test)]
 mod tests {
+    use yi_agent_core::Tool as _;
+
     /// Review I1: the runtime retry category for a non-timeout connection break
     /// must be the one a non-timeout transport break already had. Before the
     /// `Connection` variant existed those failures arrived as `Stream`, so
@@ -2984,19 +1542,21 @@ mod tests {
     /// The application spawn tool's schema, so the `fork` contract is asserted
     /// against the same tool a client actually registers.
     fn application_spawn_schema() -> Value {
-        DaemonApplicationSpawnAgentTool {
+        DaemonSpawnAgentTool {
             root: test_root(
                 PathBuf::from("/tmp/unused.sock"),
                 "s".into(),
                 "t".into(),
                 "c".into(),
             ),
-            controller: yi_agent_tools::SandboxController::new(
-                yi_agent_core::autonomy::YoloSwitch::new(false),
-                yi_agent_tools::SandboxMode::WorkspaceWrite,
-                false,
+            dialect: crate::delegation_tools::DelegationDialect::application(
+                yi_agent_tools::SandboxController::new(
+                    yi_agent_core::autonomy::YoloSwitch::new(false),
+                    yi_agent_tools::SandboxMode::WorkspaceWrite,
+                    false,
+                ),
+                None,
             ),
-            thread_id: None,
             caller: CallerContext::unbound(),
         }
         .schema()
@@ -3011,7 +1571,9 @@ mod tests {
                 "t".into(),
                 "c".into(),
             ),
-            sandbox: yi_agent_tools::SandboxMode::ReadOnly,
+            dialect: crate::delegation_tools::DelegationDialect::worker(
+                yi_agent_tools::SandboxMode::ReadOnly,
+            ),
             caller: CallerContext::unbound(),
         }
         .schema()
@@ -3080,7 +1642,9 @@ mod tests {
                 "t".into(),
                 "c".into(),
             ),
-            sandbox: yi_agent_tools::SandboxMode::ReadOnly,
+            dialect: crate::delegation_tools::DelegationDialect::worker(
+                yi_agent_tools::SandboxMode::ReadOnly,
+            ),
             caller: CallerContext::unbound(),
         };
 
@@ -4680,7 +3244,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_round_trips_a_prepared_workdir_to_its_workspace() {
+    fn service_round_trips_a_prepared_workdir_to_its_workspace() {
         let directory = TempDir::new().unwrap();
         let repository = directory.path().join("repository");
         std::fs::create_dir(&repository).unwrap();
@@ -4688,18 +3252,18 @@ mod tests {
         let service = DaemonWorkspaceService::new(repository.clone());
 
         let workspace = service.observe_workdir(&repository).unwrap();
-        let registry: Arc<dyn WorkerWorkspaceRegistry> =
+        let service: Arc<dyn WorkerWorkspaceService> =
             Arc::new(DaemonWorkspaceService::new(repository.clone()));
-        registry.register_prepared(&workspace);
+        service.register_prepared(&workspace);
 
         assert_eq!(
-            registry
+            service
                 .prepared_workspace_for_workdir(&repository)
                 .map(|found| found.path),
             Some(workspace.path.clone())
         );
         assert_eq!(
-            registry.prepared_workspace_for_workdir(&directory.path().join("elsewhere")),
+            service.prepared_workspace_for_workdir(&directory.path().join("elsewhere")),
             None
         );
     }
@@ -5648,6 +4212,9 @@ mod tests {
                 session_id,
                 child_task_id,
                 "forged".into(),
+            ),
+            dialect: crate::delegation_tools::DelegationDialect::worker(
+                yi_agent_tools::SandboxMode::ReadOnly,
             ),
         };
         let result = tool

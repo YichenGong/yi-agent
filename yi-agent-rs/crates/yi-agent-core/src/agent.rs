@@ -1382,40 +1382,59 @@ async fn abort_run(tx: &EventTx, inbox: &Option<InboxHandle>, session: &Arc<Mute
 /// event is already out) it forms the caller's three-way choice. Collapsing
 /// "stopped" into the same branch as "not retried" made a cancelled run
 /// additionally report the failure it was backing off from.
-#[allow(clippy::too_many_arguments)]
-async fn wait_for_retry(
-    tx: &EventTx,
-    inbox: &Option<InboxHandle>,
-    session: &Arc<Mutex<Session>>,
-    config: &AgentConfig,
-    cancel_token: &CancellationToken,
-    turn: u32,
-    stall_retries: &mut u16,
+/// What one transient failure asks for: where it lands in the backoff schedule
+/// and how the user is told. `None` from [`RetryFailure::retry_notice`] means the
+/// failure is deterministic and resending cannot help.
+struct RetryNotice {
     cause: RetryCause,
     limit: u16,
     idle_secs: u64,
+    /// Exponential backoff base (`base * 2^(n-1)`, capped at 30s).
+    backoff_base: std::time::Duration,
     log_message: &'static str,
+}
+
+/// Sleep one backoff step and report whether to try again.
+///
+/// The turn lease is released *before* sleeping so a backoff never holds
+/// provider capacity; the retry takes a fresh lease but keeps the caller's
+/// immutable operation snapshot.
+///
+/// `wait_for_retry` returns one of two [`RetryWait`] results; the third outcome
+/// ("not retried at all") never reaches it — a deterministic failure or an
+/// exhausted budget is decided by the caller *before* the call. Together with
+/// "retry" (continue the attempt loop) and "stopped" (a terminal event is
+/// already out) it forms the caller's three-way choice. Collapsing "stopped"
+/// into the same branch as "not retried" made a cancelled run additionally
+/// report the failure it was backing off from.
+async fn wait_for_retry(
+    ctx: &RunContext<'_>,
+    turn: u32,
+    stall_retries: &mut u16,
+    notice: RetryNotice,
     lease: Option<Box<dyn ProviderTurnLease>>,
 ) -> RetryWait {
     *stall_retries += 1;
-    let delay = stall_backoff_delay(config.think_stall_backoff_base, *stall_retries);
+    let delay = stall_backoff_delay(notice.backoff_base, *stall_retries);
     tracing::warn!(
         turn,
         attempt = *stall_retries,
-        max = limit,
+        max = notice.limit,
         delay_ms = delay.as_millis() as u64,
-        ?cause,
-        "{log_message}"
+        cause = ?notice.cause,
+        "{}",
+        notice.log_message
     );
     // Surface it: a silent backoff looks like a hang. `max`/`cause` come from
     // the limit that actually applied to this failure, so the client can word
     // the notice accurately.
-    if tx
+    if ctx
+        .tx
         .send(AgentEvent::ProviderRetry {
             attempt: *stall_retries,
-            max: limit,
-            idle_secs,
-            cause,
+            max: notice.limit,
+            idle_secs: notice.idle_secs,
+            cause: notice.cause,
         })
         .await
         .is_err()
@@ -1425,11 +1444,11 @@ async fn wait_for_retry(
     drop(lease);
     tokio::select! {
         _ = tokio::time::sleep(delay) => RetryWait::Retry,
-        _ = cancel_token.cancelled() => {
+        _ = ctx.cancel_token.cancelled() => {
             info!(turn, "agent loop cancelled during retry backoff");
             // Same policy at every cancel point: keep the run's user prompt
             // and completed round-trips, drop only a dangling tool_use.
-            abort_run(tx, inbox, session).await;
+            abort_run(ctx.tx, ctx.inbox, ctx.session).await;
             RetryWait::Stopped
         }
     }
@@ -1458,514 +1477,745 @@ enum ThinkOutcome {
     RestartTurn,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn think_phase(
-    tx: &EventTx,
-    inbox: &Option<InboxHandle>,
-    session: &Arc<Mutex<Session>>,
-    provider: &Arc<dyn Provider>,
-    tools: &Arc<ToolRegistry>,
-    config: &AgentConfig,
-    cancel_token: &CancellationToken,
-    provider_turn_gate: &Option<Arc<dyn ProviderTurnGate>>,
-    live_settings: &Option<Arc<dyn AgentSettingsSource>>,
-    // The snapshot the caller already took for this iteration, before the cap
-    // check. It is the authoritative read when there is no admission wait to
-    // survive; with a gate, the post-admission read below replaces it.
-    pre_iteration: Option<&crate::live_settings::LiveAgentSnapshot>,
-    messages: &mut Vec<Message>,
-    turn: u32,
-    payload_leases: &mut Vec<crate::run_budget::BudgetLease>,
-    effective_config: &Arc<Mutex<AgentConfig>>,
-    call_seq: &mut u32,
-) -> ThinkOutcome {
-    // 1. THINK
-    //
-    // The semantic request for this operation is built exactly once, and only
-    // after the first provider admission has succeeded: waiting for admission
-    // is not "the model operation has started", so a save that lands during
-    // that wait must still be honoured. Every transport retry below re-acquires
-    // admission (a fresh lease) but reuses this same request snapshot — a retry
-    // resends the original semantic request, it does not rebuild the prompt.
-    //
-    // 关闭跨轮保留时，剥离**历史轮**的思考块，仅保留最后一条 assistant（当前
-    // 工具循环）的——轮内硬保证：本轮的凭证必须回传，否则 Anthropic 的
-    // signature 校验会失败。剥离只作用于**请求副本**：session 自身（落盘/展示
-    // 的权威）在默认路径下原样保留，故 `preserve_thinking` 为默认 `true` 时
-    // 请求体逐字不变（零回归）。
-    let mut operation: Option<ProviderRequest> = None;
+/// How one THINK attempt hands control back to `think_phase`: try again, leave
+/// the run, or stop retrying and let the caller report the failure.
+///
+/// Splitting `GiveUp` out of `Stopped` is what keeps the two failure surfaces
+/// from drifting: a request rejection and a drained-but-failed stream report
+/// their terminal event differently (an `Error` versus an interruption reason),
+/// yet both share one budget decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryDecision {
+    /// Another attempt is allowed and the backoff elapsed.
+    Retry,
+    /// A terminal event is already out; the caller must return `Stopped`.
+    Stopped,
+    /// Deterministic, or the shared budget is exhausted: report it.
+    GiveUp,
+}
 
-    // Retry loop for a transiently failed THINK attempt. Two families are
-    // retried: an idle stall / request deadline that ended the *stream*, and
-    // an outright provider rejection (429 / 5xx / network) that produced *no*
-    // stream at all. Both consume the same `stall_retries` budget, so the
-    // worst case inside one turn stays bounded by a single limit rather than
-    // two. Each attempt is a fresh provider turn (own lease); a failed
-    // attempt's partial content is never committed to the session.
-    let mut stall_retries: u16 = 0;
-    let (content, end, last_usage, frag_leases) = loop {
-        // One admission per attempt. Attempt 1 therefore takes exactly one
-        // lease (it is not acquired a second time just to build the request).
-        let provider_turn_lease = match provider_turn_gate {
-            Some(gate) => match tokio::select! {
-                lease = gate.acquire() => lease,
-                _ = cancel_token.cancelled() => {
-                    flush_unconsumed(tx, inbox).await;
-                    let _ = tx.send(AgentEvent::Cancelled).await;
-                    return ThinkOutcome::Stopped;
+/// Read-only view of the retry knobs on [`AgentConfig`].
+///
+/// The attempt loop and its retry helper both need the same four values; a
+/// view keeps them from threading four independent config fields through every
+/// call site (which is how the two failure paths drifted apart before).
+struct RetryPolicy {
+    idle_timeout: Option<std::time::Duration>,
+    stall_retry_limit: u16,
+    backoff_base: std::time::Duration,
+    provider_error_retry_limit: u16,
+}
+
+impl AgentConfig {
+    fn retry_policy(&self) -> RetryPolicy {
+        RetryPolicy {
+            idle_timeout: self.think_idle_timeout,
+            stall_retry_limit: self.think_stall_retry_limit,
+            backoff_base: self.think_stall_backoff_base,
+            provider_error_retry_limit: self.provider_error_retry_limit,
+        }
+    }
+
+    /// Read-only view of the request-body budget knobs.
+    ///
+    /// Built from the *effective* config (static merged with live settings), so
+    /// a saved change applies to the next operation rather than the running one.
+    fn request_budget(&self) -> RequestBudget {
+        RequestBudget {
+            soft_limit: self.request_body_soft_limit,
+            hard_limit: self.request_body_hard_limit,
+            keep_full_images: self.request_keep_full_images,
+            max_images: self.effective_request_max_images(),
+            downscale_max_edge: crate::image_projection::DOWNSCALE_MAX_EDGE
+                .min(self.max_image_dimension),
+            downscaler: self.image_downscaler.clone(),
+        }
+    }
+}
+
+/// The request-body budget resolved from one effective config snapshot.
+struct RequestBudget {
+    soft_limit: usize,
+    hard_limit: usize,
+    keep_full_images: usize,
+    max_images: Option<usize>,
+    downscale_max_edge: u32,
+    downscaler: Option<Arc<dyn crate::image_projection::ImageDownscaler>>,
+}
+
+impl RequestBudget {
+    fn projection_limits(&self) -> crate::image_projection::ProjectionLimits {
+        crate::image_projection::ProjectionLimits {
+            soft_limit: self.soft_limit,
+            hard_limit: self.hard_limit,
+            keep_full_images: self.keep_full_images,
+            // 单请求图片张数上限 = `min(用户配置, 模型探测上限)`；缺省
+            // （`None`）= 不限，与本字段上线前的行为逐字一致。
+            max_images: self.max_images,
+            // 第 2 级降级的目标长边跟着用户配置收窄；用户设到 1024 以下时
+            // 不能反而放大，故取 `min`。
+            downscale_max_edge: self.downscale_max_edge,
+        }
+    }
+}
+
+/// Everything one `run_loop` invocation shares with its phases, borrowed for
+/// the whole run. Grouping them keeps a phase signature expressive instead of
+/// positional (the previous 14-argument `think_phase` was the symptom).
+struct RunContext<'a> {
+    tx: &'a EventTx,
+    inbox: &'a Option<InboxHandle>,
+    session: &'a Arc<Mutex<Session>>,
+    provider: &'a Arc<dyn Provider>,
+    tools: &'a Arc<ToolRegistry>,
+    config: &'a AgentConfig,
+    cancel_token: &'a CancellationToken,
+    provider_turn_gate: &'a Option<Arc<dyn ProviderTurnGate>>,
+    live_settings: &'a Option<Arc<dyn AgentSettingsSource>>,
+    effective_config: &'a Arc<Mutex<AgentConfig>>,
+    permission_checker: &'a Option<Arc<crate::permission::PermissionChecker>>,
+    decision_rx: &'a Option<DecisionRx>,
+    tool_call_tokens: &'a ToolCallTokens,
+    children: &'a crate::managed_run::ChildTasks,
+}
+
+/// The state that outlives one semantic iteration: the transcript under
+/// construction, the turn counter, the payload leases charged for it, and the
+/// run-wide provider-attempt counter.
+struct TurnState {
+    messages: Vec<Message>,
+    turn: u32,
+    /// Payload leases for everything this run committed. They must outlive the
+    /// run so the session's bytes stay charged (a lease frees its budget when
+    /// dropped), and so a second turn cannot reuse the first turn's accounting.
+    payload_leases: Vec<crate::run_budget::BudgetLease>,
+    /// Monotonic provider-attempt counter for the whole run. It lives here, not
+    /// in `think_phase`, because a tool round-trip re-enters that function: a
+    /// per-invocation counter would restart at 1 and two calls in one user turn
+    /// would collide on the same `call_seq`.
+    call_seq: u32,
+}
+
+/// A failure that may be worth another attempt, in the two shapes THINK
+/// produces: a rejection before any stream existed, or a stream that drained
+/// and ended transiently.
+enum ThinkFailure<'a> {
+    /// `provider.call_stream` rejected the request outright (429 / 5xx /
+    /// network / connection) — no stream exists to drain.
+    Rejected(&'a ProviderError),
+    /// A stream was drained; `end` says how it ended.
+    Stream(&'a StreamEnd),
+}
+
+impl ThinkFailure<'_> {
+    /// Where this failure lands in the backoff schedule, or `None` when it is
+    /// deterministic (resending cannot help) and must not consume budget.
+    ///
+    /// Two shorthands matter here and must not be widened:
+    /// - `Failed(Network)` means "the request deadline elapsed": the providers
+    ///   classify only a *timeout* as `Network`, every other transport break as
+    ///   `Connection`. It keeps the `RequestTimeout` cause (and its wording).
+    /// - `Stalled` is a synthesized stop (no terminal event arrived), not a
+    ///   provider error; it keeps the `IdleStall` cause.
+    fn retry_notice(&self, policy: &RetryPolicy) -> Option<RetryNotice> {
+        let idle_secs = policy.idle_timeout.map(|t| t.as_secs()).unwrap_or(0);
+        match self {
+            Self::Rejected(error) => retryable_provider_error_cause(error).map(|cause| {
+                RetryNotice {
+                    cause,
+                    limit: policy.provider_error_retry_limit,
+                    idle_secs: 0,
+                    backoff_base: policy.backoff_base,
+                    log_message: "provider rejected the request transiently; retrying after backoff",
                 }
-            } {
-                Ok(lease) => Some(lease),
+            }),
+            Self::Stream(end) => match end {
+                StreamEnd::Stopped(StopReason::Stalled) => Some(RetryNotice {
+                    cause: RetryCause::IdleStall,
+                    limit: policy.stall_retry_limit,
+                    idle_secs,
+                    backoff_base: policy.backoff_base,
+                    log_message: "think phase failed transiently; retrying after backoff",
+                }),
+                StreamEnd::Failed(ProviderError::Network(_)) => Some(RetryNotice {
+                    cause: RetryCause::RequestTimeout,
+                    limit: policy.stall_retry_limit,
+                    idle_secs,
+                    backoff_base: policy.backoff_base,
+                    log_message: "think phase failed transiently; retrying after backoff",
+                }),
+                StreamEnd::Failed(error) => retryable_provider_error_cause(error).map(|cause| {
+                    RetryNotice {
+                        cause,
+                        limit: policy.provider_error_retry_limit,
+                        idle_secs,
+                        backoff_base: policy.backoff_base,
+                        log_message: "think phase failed transiently; retrying after backoff",
+                    }
+                }),
+                StreamEnd::Stopped(_) => None,
+            },
+        }
+    }
+}
+
+/// The clocks and counters that identify one provider attempt, so the
+/// accumulator and the completion event cannot disagree about which call they
+/// belong to.
+struct AttemptClock {
+    call_seq: u32,
+    started_at: std::time::Instant,
+    /// Filled by the accumulator on the first non-empty delta: this is how TTFT
+    /// is measured without a second pass over the stream.
+    first_token_at: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+impl AttemptClock {
+    fn start(call_seq: u32) -> Self {
+        Self {
+            call_seq,
+            started_at: std::time::Instant::now(),
+            first_token_at: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn first_token(&self) -> Option<std::time::Instant> {
+        first_token_taken(&self.first_token_at)
+    }
+
+    /// Emit `InferenceCallCompleted` for this attempt. Called exactly once per
+    /// attempt on every exit path (success, retry, terminal failure, cancel).
+    async fn complete(&self, tx: &EventTx, model: &str, usage: Option<&TokenUsage>, aborted: bool) {
+        emit_inference_completed(
+            tx,
+            self.call_seq,
+            model,
+            usage,
+            self.started_at,
+            std::time::Instant::now(),
+            self.first_token(),
+            aborted,
+        )
+        .await;
+    }
+}
+
+/// One drained attempt, before the retry decision is made.
+struct ThinkAttempt {
+    content: Vec<ContentBlock>,
+    end: StreamEnd,
+    usage: Option<TokenUsage>,
+    frag_leases: Vec<crate::run_budget::BudgetLease>,
+}
+
+/// What one attempt hands back to `think_phase`.
+enum ConsumeOutcome {
+    /// The stream drained. The lease comes back so the caller can release it
+    /// explicitly before any backoff sleep (invariant 1).
+    Drained(ThinkAttempt, Option<Box<dyn ProviderTurnLease>>),
+    /// The provider rejected the request before any stream existed. The lease is
+    /// handed back for the same reason: `wait_for_retry` drops it before
+    /// sleeping.
+    Rejected(ProviderError, Option<Box<dyn ProviderTurnLease>>),
+    /// A terminal event is already out (cancel, or a deterministic stream
+    /// error).
+    Stopped,
+}
+
+/// Take one provider turn. `Ok(None)` when no gate is configured, in which case
+/// there is nothing to hold.
+async fn acquire_provider_turn(
+    ctx: &RunContext<'_>,
+) -> Result<Option<Box<dyn ProviderTurnLease>>, ThinkOutcome> {
+    let Some(gate) = ctx.provider_turn_gate else {
+        return Ok(None);
+    };
+    match tokio::select! {
+        lease = gate.acquire() => lease,
+        _ = ctx.cancel_token.cancelled() => {
+            flush_unconsumed(ctx.tx, ctx.inbox).await;
+            let _ = ctx.tx.send(AgentEvent::Cancelled).await;
+            return Err(ThinkOutcome::Stopped);
+        }
+    } {
+        Ok(lease) => Ok(Some(lease)),
+        Err(error) => {
+            let _ = ctx
+                .tx
+                .send(AgentEvent::Error(AgentError::ProviderTurnAdmission(error)))
+                .await;
+            Err(ThinkOutcome::Stopped)
+        }
+    }
+}
+
+/// The semantic request for this operation, built exactly once and only after
+/// the first provider admission has succeeded: waiting for admission is not
+/// "the model operation has started", so a save that lands during that wait
+/// must still be honoured.
+///
+/// 关闭跨轮保留时，剥离**历史轮**的思考块，仅保留最后一条 assistant（当前
+/// 工具循环）的——轮内硬保证：本轮的凭证必须回传，否则 Anthropic 的
+/// signature 校验会失败。剥离只作用于**请求副本**：session 自身（落盘/展示
+/// 的权威）在默认路径下原样保留，故 `preserve_thinking` 为默认 `true` 时
+/// 请求体逐字不变（零回归）。
+async fn prepare_think_request(
+    ctx: &RunContext<'_>,
+    state: &mut TurnState,
+    pre_iteration: Option<&crate::live_settings::LiveAgentSnapshot>,
+) -> Result<ProviderRequest, ThinkOutcome> {
+    // Without an admission gate there was no wait between the caller's snapshot
+    // and this point, so that snapshot *is* the post-wait read: consulting the
+    // source again would only sample the same safe point twice. With a gate,
+    // admission may have parked for a long time, so the value must be refreshed
+    // here (spec §5.2).
+    //
+    // A source failure is a controlled, recoverable stop: no request is built
+    // from unknown settings, and the caller's lease drops with its own scope.
+    let live_snapshot = if ctx.provider_turn_gate.is_some() {
+        match ctx.live_settings {
+            Some(source) => match source.snapshot() {
+                Ok(snapshot) => Some(snapshot),
                 Err(error) => {
-                    let _ = tx
-                        .send(AgentEvent::Error(AgentError::ProviderTurnAdmission(error)))
+                    // Same contract as the admission-error path: hand queued
+                    // interjections back before reporting, so a controlled stop
+                    // never swallows the user's text.
+                    flush_unconsumed(ctx.tx, ctx.inbox).await;
+                    let _ = ctx
+                        .tx
+                        .send(AgentEvent::Error(AgentError::LiveSettings(error.code)))
                         .await;
-                    return ThinkOutcome::Stopped;
+                    return Err(ThinkOutcome::Stopped);
                 }
             },
             None => None,
+        }
+    } else {
+        pre_iteration.cloned()
+    };
+    let effective = merge_static_and_live(ctx.config, live_snapshot.as_ref());
+    // Publish what a real request will run with *before* the request is sent.
+    // Writing here, not in a getter, is what keeps a consumer from triggering a
+    // project-prompt rescan of its own.
+    *ctx.effective_config
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = effective.clone();
+
+    // Waiting for admission is not "the iteration has started": a cap lowered
+    // during that wait must stop this iteration here, before a request exists.
+    // The turn index was already counted by the caller, so this neither adds nor
+    // rewinds a turn.
+    let turn = state.turn;
+    if let Some(max) = effective.max_turns
+        && u64::from(turn) > u64::from(max)
+    {
+        info!(turn, max, "live max turns reached after admission wait");
+        flush_unconsumed(ctx.tx, ctx.inbox).await;
+        let _ = ctx
+            .tx
+            .send(AgentEvent::Done {
+                reason: DoneReason::MaxTurns,
+            })
+            .await;
+        return Err(ThinkOutcome::Stopped);
+    }
+
+    let request_messages = if effective.preserve_thinking {
+        state.messages.clone()
+    } else {
+        crate::thinking::strip_thinking_except_last_assistant(&state.messages)
+    };
+    // 请求体字节闸：网关按**字节**拒绝超限请求（413），而 auto-compact 只按
+    // token 触发，长会话里内联图片的 base64 能让两者相差三个数量级。这里只在
+    // 请求副本上降级：`session` 与落盘的 `.jsonl` 逐字不变（桌面端按 path 读回
+    // 原图渲染，故界面零影响）。
+    //
+    // 它必须留在 safe point 之内：降级看的是本操作最终的请求副本，若在准入
+    // 等待之前算好，等待期间到达的设置保存就会作用到一份已经定型的请求上。
+    let budget = effective.request_budget();
+    let projected = crate::image_projection::project_with(
+        &request_messages,
+        &budget.projection_limits(),
+        budget.downscaler.as_deref(),
+    );
+    if projected.step != crate::image_projection::ProjectionStep::AsIs {
+        tracing::info!(
+            step = ?projected.step,
+            bytes_before = projected.bytes_before,
+            bytes_after = projected.bytes_after,
+            placeheld = projected.placeheld,
+            downscaled = projected.downscaled,
+            turn,
+            "request images projected to fit the body budget"
+        );
+        // 提示要把**原因**说清：只说「省略了几张」，用户看到图片变少却找不到
+        // 理由——「省略」既可能是张数上限，也可能是字节阶梯的去重/缩图/占位。
+        // `Trimmed` 是唯一由模型张数上限引起的降级，此时补一句上限值；其余四
+        // 级保持原文案逐字不变。
+        let cap_note = if projected.step == crate::image_projection::ProjectionStep::Trimmed {
+            match budget.max_images {
+                Some(cap) => format!("（单请求最多 {cap} 张图片）"),
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let _ = ctx.tx.try_send(AgentEvent::Notice {
+            level: NoticeLevel::Info,
+            text: format!(
+                "请求体 {} → {}（省略 {} 张、缩放 {} 张历史图片）{}",
+                human_bytes(projected.bytes_before),
+                human_bytes(projected.bytes_after),
+                projected.placeheld,
+                projected.downscaled,
+                cap_note
+            ),
+        });
+    }
+    // 兜底（阶梯最后一级）：降级到底仍超硬阈值时**不发**，本地说明原因。发出
+    // 去只会换来网关的 413，错误信息还远离真正的成因。
+    if projected.bytes_after > budget.hard_limit {
+        let _ = ctx
+            .tx
+            .send(AgentEvent::Error(AgentError::RequestTooLarge {
+                bytes: projected.bytes_after,
+                limit: budget.hard_limit,
+            }))
+            .await;
+        return Err(ThinkOutcome::Stopped);
+    }
+    let request = ProviderRequest {
+        model: effective.model.clone(),
+        system: effective.system_prompt.clone(),
+        messages: projected.messages,
+        tools: ctx.tools.schemas(),
+        params: effective.gen_params.clone(),
+    };
+    // Emit a heuristic prefill estimate so the status bar shows activity before
+    // the provider returns real usage (OpenAI-compatible APIs only send usage at
+    // stream end).
+    let prefill_estimate = estimate_prefill_tokens(&request);
+    {
+        // 本轮发请求前：记下本次估算，并清掉上一轮的实测值。若本轮 provider 不
+        // 报 usage，下一轮的判据必须回落到这份估算，而不是被上一轮的旧实测值
+        // 遮蔽。
+        let mut current = ctx.session.lock().unwrap();
+        current.set_last_request_estimate(Some(prefill_estimate));
+        current.set_last_input_tokens(None);
+        current.set_last_output_tokens(None);
+    }
+    let _ = ctx
+        .tx
+        .try_send(AgentEvent::EstimatedPrefill(prefill_estimate));
+    Ok(request)
+}
+
+/// Call the provider and drain whatever stream comes back, emitting the
+/// per-attempt telemetry exactly once. The retry decision is *not* made here:
+/// both failure shapes return to `think_phase`, which owns the shared budget.
+async fn consume_think_stream(
+    ctx: &RunContext<'_>,
+    turn: u32,
+    req: &ProviderRequest,
+    lease: Option<Box<dyn ProviderTurnLease>>,
+    clock: AttemptClock,
+) -> ConsumeOutcome {
+    let tx = ctx.tx;
+    let model = &ctx.config.model;
+
+    // `call_started_at` brackets the provider call only — tool execution later
+    // in the loop is a separate clock and must never be folded in here.
+    let stream = tokio::select! {
+        result = ctx.provider.call_stream(req.clone()) => match result {
+            Ok(stream) => {
+                tracing::info!(turn, "provider call_stream returned Ok, entering accumulate");
+                stream
+            }
+            Err(error) => {
+                warn!(turn, error = %error, "provider call failed");
+                clock.complete(tx, model, None, true).await;
+                return ConsumeOutcome::Rejected(error, lease);
+            }
+        },
+        _ = ctx.cancel_token.cancelled() => {
+            // Cancel while the provider request is still in flight (the HTTP
+            // response headers have not arrived yet). Real providers await the
+            // network here for up to `DEFAULT_TIMEOUT_SECS` (300s), so without
+            // this arm a Stop would be swallowed until the call returned. No
+            // assistant reply exists yet, so keep the run's user prompt and
+            // completed round-trips — same policy as a cancel during THINK.
+            info!(turn, "agent loop cancelled during provider call");
+            clock.complete(tx, model, None, true).await;
+            abort_run(tx, ctx.inbox, ctx.session).await;
+            return ConsumeOutcome::Stopped;
+        }
+    };
+
+    let attempt = tokio::select! {
+        result = accumulate_provider_stream(
+            stream,
+            tx,
+            model,
+            ctx.config.think_idle_timeout,
+            Arc::clone(&clock.first_token_at),
+        ) => match result {
+            Ok(attempt) => {
+                tracing::info!(
+                    turn,
+                    stop_reason = ?attempt.1,
+                    content_blocks = attempt.0.len(),
+                    "accumulate returned Ok"
+                );
+                attempt
+            }
+            Err(error) => {
+                warn!(turn, error = %error, "provider stream error");
+                clock.complete(tx, model, None, true).await;
+                let _ = tx.send(AgentEvent::Error(error)).await;
+                return ConsumeOutcome::Stopped;
+            }
+        },
+        _ = ctx.cancel_token.cancelled() => {
+            info!(turn, "agent loop cancelled during think");
+            clock.complete(tx, model, None, true).await;
+            // Cancel during THINK: no assistant reply exists yet, so this keeps
+            // the run's user prompt and every completed round-trip.
+            abort_run(tx, ctx.inbox, ctx.session).await;
+            return ConsumeOutcome::Stopped;
+        }
+    };
+
+    // The call is over the moment the stream is drained. A `Failed` end or a
+    // synthesized stall did not complete the request, so it is reported as
+    // aborted; a real stop reason is a clean completion. Emitted before the
+    // retry decision so every attempt is accounted for exactly once (retry,
+    // terminal failure and success all pass here).
+    let clean_completion = matches!(
+        attempt.1,
+        StreamEnd::Stopped(
+            StopReason::EndTurn
+                | StopReason::MaxTokens
+                | StopReason::StopSequence
+                | StopReason::Other(_)
+        )
+    );
+    clock
+        .complete(tx, model, attempt.2.as_ref(), !clean_completion)
+        .await;
+
+    let (content, end, usage, frag_leases) = attempt;
+    ConsumeOutcome::Drained(
+        ThinkAttempt {
+            content,
+            end,
+            usage,
+            frag_leases,
+        },
+        lease,
+    )
+}
+
+/// Decide whether one transient failure gets another attempt, and take the
+/// backoff when it does.
+///
+/// This is the single place the retry budget is spent: a request rejection, a
+/// stall and a mid-stream transport break all funnel through here, so the two
+/// failure points cannot drift.
+async fn handle_think_retry(
+    ctx: &RunContext<'_>,
+    turn: u32,
+    failure: ThinkFailure<'_>,
+    lease: Option<Box<dyn ProviderTurnLease>>,
+    stall_retries: &mut u16,
+    policy: &RetryPolicy,
+) -> RetryDecision {
+    let Some(notice) = failure.retry_notice(policy) else {
+        return RetryDecision::GiveUp;
+    };
+    if *stall_retries >= notice.limit {
+        return RetryDecision::GiveUp;
+    }
+    match wait_for_retry(ctx, turn, stall_retries, notice, lease).await {
+        RetryWait::Retry => RetryDecision::Retry,
+        RetryWait::Stopped => RetryDecision::Stopped,
+    }
+}
+
+/// 1. THINK
+///
+/// The attempt loop. Three invariants hold here and are pinned by
+/// `agent_shares_one_retry_budget_across_stall_and_timeout` and the live-settings
+/// tests:
+///
+/// 1. the turn lease is released before any backoff sleep;
+/// 2. `operation` is built once, after the first admission, and every transport
+///    retry reuses that same snapshot (a retry resends the original semantic
+///    request, it does not rebuild the prompt);
+/// 3. every transient failure — stream stall, request deadline, outright
+///    rejection — consumes the same `stall_retries` budget, so the worst case
+///    inside one turn stays bounded by a single limit rather than two.
+async fn think_phase(
+    ctx: &RunContext<'_>,
+    state: &mut TurnState,
+    pre_iteration: Option<&crate::live_settings::LiveAgentSnapshot>,
+) -> ThinkOutcome {
+    let policy = ctx.config.retry_policy();
+    let turn = state.turn;
+    let mut operation: Option<ProviderRequest> = None;
+    let mut stall_retries: u16 = 0;
+
+    let attempt = loop {
+        // One admission per attempt. Attempt 1 therefore takes exactly one lease
+        // (it is not acquired a second time just to build the request).
+        let provider_turn_lease = match acquire_provider_turn(ctx).await {
+            Ok(lease) => lease,
+            Err(outcome) => return outcome,
         };
 
         // Safe point: admission above has completed for this operation, so a
-        // settings save that raced the wait is visible here. A source failure
-        // is a controlled, recoverable stop: the lease drops with this scope
-        // and no request is built from unknown settings.
+        // settings save that raced the wait is visible here.
         if operation.is_none() {
-            // Without an admission gate there was no wait between the caller's
-            // snapshot and this point, so that snapshot *is* the post-wait read:
-            // consulting the source again would only sample the same safe point
-            // twice. With a gate, admission may have parked for a long time, so
-            // the value must be refreshed here (spec §5.2).
-            let live_snapshot = if provider_turn_gate.is_some() {
-                match live_settings {
-                    Some(source) => match source.snapshot() {
-                        Ok(snapshot) => Some(snapshot),
-                        Err(error) => {
-                            // Same contract as the admission-error path above:
-                            // hand queued interjections back before reporting, so
-                            // a controlled stop never swallows the user's text.
-                            flush_unconsumed(tx, inbox).await;
-                            let _ = tx
-                                .send(AgentEvent::Error(AgentError::LiveSettings(error.code)))
-                                .await;
-                            return ThinkOutcome::Stopped;
-                        }
-                    },
-                    None => None,
-                }
-            } else {
-                pre_iteration.cloned()
-            };
-            let effective = merge_static_and_live(config, live_snapshot.as_ref());
-            // Publish what a real request will run with *before* the request is
-            // sent. Writing here, not in a getter, is what keeps a consumer from
-            // triggering a project-prompt rescan of its own.
-            *effective_config
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = effective.clone();
-            // Waiting for admission is not "the iteration has started": a cap
-            // lowered during that wait must stop this iteration here, before a
-            // request exists. The turn index was already counted by the caller,
-            // so this neither adds nor rewinds a turn.
-            if let Some(max) = effective.max_turns
-                && u64::from(turn) > u64::from(max)
-            {
-                info!(turn, max, "live max turns reached after admission wait");
-                flush_unconsumed(tx, inbox).await;
-                let _ = tx
-                    .send(AgentEvent::Done {
-                        reason: DoneReason::MaxTurns,
-                    })
-                    .await;
-                return ThinkOutcome::Stopped;
+            match prepare_think_request(ctx, state, pre_iteration).await {
+                Ok(request) => operation = Some(request),
+                Err(outcome) => return outcome,
             }
-            let request_messages = if effective.preserve_thinking {
-                messages.clone()
-            } else {
-                crate::thinking::strip_thinking_except_last_assistant(messages)
-            };
-            // 请求体字节闸：网关按**字节**拒绝超限请求（413），而 auto-compact 只按
-            // token 触发，长会话里内联图片的 base64 能让两者相差三个数量级。这里只在
-            // 请求副本上降级：`session` 与落盘的 `.jsonl` 逐字不变（桌面端按 path 读回
-            // 原图渲染，故界面零影响）。
-            //
-            // 它必须留在 safe point 之内：降级看的是本操作最终的请求副本，若在准入
-            // 等待之前算好，等待期间到达的设置保存就会作用到一份已经定型的请求上。
-            let projected = crate::image_projection::project_with(
-                &request_messages,
-                &crate::image_projection::ProjectionLimits {
-                    soft_limit: effective.request_body_soft_limit,
-                    hard_limit: effective.request_body_hard_limit,
-                    keep_full_images: effective.request_keep_full_images,
-                    // 单请求图片张数上限 = `min(用户配置, 模型探测上限)`；
-                    // 缺省（`None`）= 不限，与本字段上线前的行为逐字一致。
-                    max_images: effective.effective_request_max_images(),
-                    // 第 2 级降级的目标长边跟着用户配置收窄；用户设到 1024
-                    // 以下时不能反而放大，故取 `min`。
-                    downscale_max_edge: crate::image_projection::DOWNSCALE_MAX_EDGE
-                        .min(effective.max_image_dimension),
-                },
-                effective.image_downscaler.as_deref(),
-            );
-            if projected.step != crate::image_projection::ProjectionStep::AsIs {
-                tracing::info!(
-                    step = ?projected.step,
-                    bytes_before = projected.bytes_before,
-                    bytes_after = projected.bytes_after,
-                    placeheld = projected.placeheld,
-                    downscaled = projected.downscaled,
-                    turn,
-                    "request images projected to fit the body budget"
-                );
-                // 提示要把**原因**说清：只说「省略了几张」，用户看到图片变少
-                // 却找不到理由——「省略」既可能是张数上限，也可能是字节阶梯的
-                // 去重/缩图/占位。`Trimmed` 是唯一由模型张数上限引起的降级，
-                // 此时补一句上限值；其余四级保持原文案逐字不变。
-                let cap_note = if projected.step == crate::image_projection::ProjectionStep::Trimmed
-                {
-                    match effective.effective_request_max_images() {
-                        Some(cap) => format!("（单请求最多 {cap} 张图片）"),
-                        None => String::new(),
-                    }
-                } else {
-                    String::new()
-                };
-                let _ = tx.try_send(AgentEvent::Notice {
-                    level: NoticeLevel::Info,
-                    text: format!(
-                        "请求体 {} → {}（省略 {} 张、缩放 {} 张历史图片）{}",
-                        human_bytes(projected.bytes_before),
-                        human_bytes(projected.bytes_after),
-                        projected.placeheld,
-                        projected.downscaled,
-                        cap_note
-                    ),
-                });
-            }
-            // 兜底（阶梯最后一级）：降级到底仍超硬阈值时**不发**，本地说明原因。
-            // 发出去只会换来网关的 413，错误信息还远离真正的成因。
-            if projected.bytes_after > effective.request_body_hard_limit {
-                let _ = tx
-                    .send(AgentEvent::Error(AgentError::RequestTooLarge {
-                        bytes: projected.bytes_after,
-                        limit: effective.request_body_hard_limit,
-                    }))
-                    .await;
-                return ThinkOutcome::Stopped;
-            }
-            let request = ProviderRequest {
-                model: effective.model.clone(),
-                system: effective.system_prompt.clone(),
-                messages: projected.messages,
-                tools: tools.schemas(),
-                params: effective.gen_params.clone(),
-            };
-            // Emit a heuristic prefill estimate so the status bar shows
-            // activity before the provider returns real usage
-            // (OpenAI-compatible APIs only send usage at stream end).
-            let prefill_estimate = estimate_prefill_tokens(&request);
-            {
-                // 本轮发请求前：记下本次估算，并清掉上一轮的实测值。
-                // 若本轮 provider 不报 usage，下一轮的判据必须回落到这份估算，
-                // 而不是被上一轮的旧实测值遮蔽。
-                let mut current = session.lock().unwrap();
-                current.set_last_request_estimate(Some(prefill_estimate));
-                current.set_last_input_tokens(None);
-                current.set_last_output_tokens(None);
-            }
-            let _ = tx.try_send(AgentEvent::EstimatedPrefill(prefill_estimate));
-            operation = Some(request);
         }
         let req = operation
             .as_ref()
             .expect("operation snapshot is built after the first admission");
 
-        // Telemetry: one clock pair per attempt. `call_started_at` brackets the
-        // provider call only — tool execution later in the loop is a separate
-        // clock and must never be folded in here. `first_token_at` is filled by
-        // the accumulator on the first non-empty delta and is how TTFT is
-        // measured without a second pass over the stream.
-        *call_seq = call_seq.saturating_add(1);
-        let this_call = *call_seq;
+        state.call_seq = state.call_seq.saturating_add(1);
+        let call_seq = state.call_seq;
         // Telemetry is dev-only information: it must never be able to cancel a
         // managed run the way a full-queue `try_send` would. The start event is
         // queued before the clock starts, so queue wait never inflates TTFT.
-        let _ = tx
+        let _ = ctx
+            .tx
             .send(AgentEvent::InferenceCallStarted {
-                call_seq: this_call,
-                model: config.model.clone(),
+                call_seq,
+                model: ctx.config.model.clone(),
                 prefill_est: estimate_prefill_tokens(req),
             })
             .await;
-        let call_started_at = std::time::Instant::now();
-        let first_token_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        let clock = AttemptClock::start(call_seq);
 
-        let stream = tokio::select! {
-            result = provider.call_stream(req.clone()) => match result {
-                Ok(s) => {
-                    tracing::info!(
-                        turn,
-                        "provider call_stream returned Ok, entering accumulate"
-                    );
-                    s
-                }
-                Err(e) => {
-                    warn!(turn, error = %e, "provider call failed");
-                    emit_inference_completed(
-                        tx,
-                        this_call,
-                        &config.model,
-                        None,
-                        call_started_at,
-                        std::time::Instant::now(),
-                        None,
-                        true,
-                    )
-                    .await;
-                    // A retryable outright rejection (429/5xx/network/connection)
-                    // is retried with backoff instead of killing the turn: these
-                    // are capacity/transport conditions, so resending the same
-                    // request is the standard remedy. Deterministic failures
-                    // (InvalidRequest, Auth, malformed Stream) get no such
-                    // treatment. This consumes the same budget as a stream-time
-                    // failure.
-                    if let Some(cause) = retryable_provider_error_cause(&e)
-                        && stall_retries < config.provider_error_retry_limit
-                    {
-                        match wait_for_retry(
-                            tx,
-                            inbox,
-                            session,
-                            config,
-                            cancel_token,
-                            turn,
-                            &mut stall_retries,
-                            cause,
-                            config.provider_error_retry_limit,
-                            0,
-                            "provider rejected the request transiently; retrying after backoff",
-                            provider_turn_lease,
-                        )
-                        .await
-                        {
-                            RetryWait::Retry => continue,
-                            // Cancelled (or receiver gone) during the backoff:
-                            // the terminal event is already out, so reporting
-                            // the rejection too would contradict it.
-                            RetryWait::Stopped => return ThinkOutcome::Stopped,
-                        }
-                    }
-                    // Not retryable, or the budget was exhausted.
-                    if tx
-                        .send(AgentEvent::Error(AgentError::Provider(e)))
-                        .await
-                        .is_err()
-                    {
-                        return ThinkOutcome::Stopped; // Receiver dropped, stop the loop
-                    }
-                    return ThinkOutcome::Stopped;
-                }
-            },
-            _ = cancel_token.cancelled() => {
-                // Cancel while the provider request is still in flight (the
-                // HTTP response headers have not arrived yet). Real providers
-                // await the network here for up to `DEFAULT_TIMEOUT_SECS`
-                // (300s), so without this arm a Stop would be swallowed
-                // until the call returned. No assistant reply exists yet,
-                // so keep the run's user prompt and completed round-trips —
-                // same policy as a cancel during THINK.
-                info!(turn, "agent loop cancelled during provider call");
-                emit_inference_completed(
-                    tx,
-                    this_call,
-                    &config.model,
+        let attempt = match consume_think_stream(ctx, turn, req, provider_turn_lease, clock).await {
+            ConsumeOutcome::Drained(attempt, lease) => {
+                // Release the turn lease before sleeping: a retry backoff must
+                // not hold provider capacity. The retry takes a fresh lease but
+                // keeps the original operation snapshot.
+                drop(lease);
+                match handle_think_retry(
+                    ctx,
+                    turn,
+                    ThinkFailure::Stream(&attempt.end),
                     None,
-                    call_started_at,
-                    std::time::Instant::now(),
-                    first_token_taken(&first_token_at),
-                    true,
+                    &mut stall_retries,
+                    &policy,
                 )
-                .await;
-                abort_run(tx, inbox, session).await;
-                return ThinkOutcome::Stopped;
-            }
-        };
-
-        // Check 2: THINK 中 — select! between accumulate and cancel
-        let attempt = tokio::select! {
-            result = accumulate_provider_stream(stream, tx, &config.model, config.think_idle_timeout, Arc::clone(&first_token_at)) => match result {
-                Ok(v) => {
-                    tracing::info!(turn, stop_reason = ?v.1, content_blocks = v.0.len(), "accumulate returned Ok");
-                    v
+                .await
+                {
+                    RetryDecision::Retry => continue,
+                    // Cancelled during the backoff: the terminal event is out.
+                    RetryDecision::Stopped => return ThinkOutcome::Stopped,
+                    RetryDecision::GiveUp => attempt,
                 }
-                Err(e) => {
-                    warn!(turn, error = %e, "provider stream error");
-                    emit_inference_completed(
-                        tx,
-                        this_call,
-                        &config.model,
-                        None,
-                        call_started_at,
-                        std::time::Instant::now(),
-                        first_token_taken(&first_token_at),
-                        true,
-                    )
-                    .await;
-                    if tx.send(AgentEvent::Error(e)).await.is_err() {
+            }
+            ConsumeOutcome::Rejected(error, lease) => {
+                match handle_think_retry(
+                    ctx,
+                    turn,
+                    ThinkFailure::Rejected(&error),
+                    lease,
+                    &mut stall_retries,
+                    &policy,
+                )
+                .await
+                {
+                    RetryDecision::Retry => continue,
+                    // Cancelled (or receiver gone) during the backoff: the
+                    // terminal event is already out, so reporting the rejection
+                    // too would contradict it.
+                    RetryDecision::Stopped => return ThinkOutcome::Stopped,
+                    // Not retryable, or the budget was exhausted.
+                    RetryDecision::GiveUp => {
+                        let _ = ctx
+                            .tx
+                            .send(AgentEvent::Error(AgentError::Provider(error)))
+                            .await;
                         return ThinkOutcome::Stopped;
                     }
-                    return ThinkOutcome::Stopped;
                 }
-            },
-            _ = cancel_token.cancelled() => {
-                info!(turn, "agent loop cancelled during think");
-                emit_inference_completed(
-                    tx,
-                    this_call,
-                    &config.model,
-                    None,
-                    call_started_at,
-                    std::time::Instant::now(),
-                    first_token_taken(&first_token_at),
-                    true,
-                )
-                .await;
-                // Cancel during THINK: no assistant reply exists yet, so this
-                // keeps the run's user prompt and every completed round-trip.
-                abort_run(tx, inbox, session).await;
-                return ThinkOutcome::Stopped;
             }
+            ConsumeOutcome::Stopped => return ThinkOutcome::Stopped,
         };
 
-        // Telemetry: the call is over the moment the stream is drained. A
-        // `Failed` end or a synthesized stall did not complete the request, so
-        // it is reported as aborted; a real stop reason is a clean completion.
-        // Emitted before the retry decision so every attempt is accounted for
-        // exactly once (retry, terminal failure and success all pass here).
-        let clean_completion = matches!(
-            attempt.1,
-            StreamEnd::Stopped(
-                StopReason::EndTurn
-                    | StopReason::MaxTokens
-                    | StopReason::StopSequence
-                    | StopReason::Other(_)
-            )
-        );
-        emit_inference_completed(
-            tx,
-            this_call,
-            &config.model,
-            attempt.2.as_ref(),
-            call_started_at,
-            std::time::Instant::now(),
-            first_token_taken(&first_token_at),
-            !clean_completion,
-        )
-        .await;
-
-        // Release the turn lease before sleeping: a retry backoff must not
-        // hold provider capacity. The retry takes a fresh lease but keeps the
-        // original operation snapshot.
-        drop(provider_turn_lease);
-
-        // Three transient outcomes are retryable: an idle stall, a request
-        // deadline, and any provider error the shared classifier deems
-        // transient (a 5xx/rate-limit/connection break that arrived *inside*
-        // the stream). Everything else — malformed SSE payloads, auth failures,
-        // invalid requests — is deterministic and terminal.
-        //
-        // Two shorthands matter here and must not be widened:
-        // - `Failed(Network)` means "the request deadline elapsed": the
-        //   providers classify only a *timeout* as `Network`, and every other
-        //   transport break as `Connection`. It keeps the `RequestTimeout`
-        //   cause (and therefore its interruption wording).
-        // - `Stalled` is a synthesized stop (no terminal event arrived), not a
-        //   provider error; it keeps the `IdleStall` cause.
-        //
-        // The classifier handles the rest through the SAME function the
-        // request-time path uses, so the two failure points cannot drift.
-        let (retry_cause, retry_limit) = match &attempt.1 {
-            StreamEnd::Stopped(StopReason::Stalled) => {
-                (Some(RetryCause::IdleStall), config.think_stall_retry_limit)
-            }
-            StreamEnd::Failed(ProviderError::Network(_)) => (
-                Some(RetryCause::RequestTimeout),
-                config.think_stall_retry_limit,
-            ),
-            StreamEnd::Failed(error) => (
-                retryable_provider_error_cause(error),
-                config.provider_error_retry_limit,
-            ),
-            StreamEnd::Stopped(_) => (None, 0),
-        };
-        if let Some(cause) = retry_cause
-            && stall_retries < retry_limit
-        {
-            let idle_secs = config.think_idle_timeout.map(|t| t.as_secs()).unwrap_or(0);
-            match wait_for_retry(
-                tx,
-                inbox,
-                session,
-                config,
-                cancel_token,
-                turn,
-                &mut stall_retries,
-                cause,
-                retry_limit,
-                idle_secs,
-                "think phase failed transiently; retrying after backoff",
-                None,
-            )
-            .await
-            {
-                RetryWait::Retry => continue,
-                // Cancelled during the backoff: the terminal event is out.
-                RetryWait::Stopped => return ThinkOutcome::Stopped,
-            }
-        }
         break attempt;
     };
+    commit_think_attempt(ctx, state, attempt, stall_retries).await
+}
 
-    if let Some(usage) = last_usage {
-        let mut current = session.lock().unwrap();
+/// Finish one drained attempt: publish usage, refuse to commit a partial
+/// failure, charge and store the assistant message, then translate the stop
+/// reason into the next control step.
+///
+/// Split out of `think_phase` so the attempt loop reads as the loop it is: the
+/// retry invariants live above, the transcript rules live here.
+async fn commit_think_attempt(
+    ctx: &RunContext<'_>,
+    state: &mut TurnState,
+    attempt: ThinkAttempt,
+    stall_retries: u16,
+) -> ThinkOutcome {
+    let ThinkAttempt {
+        content,
+        end,
+        usage,
+        frag_leases,
+    } = attempt;
+    let turn = state.turn;
+    if let Some(usage) = usage {
+        let mut current = ctx.session.lock().unwrap();
         current.set_last_input_tokens(Some(usage.prompt_total_tokens()));
         current.set_last_output_tokens(Some(usage.output_tokens));
     }
 
-    // Log the full accumulated response content at debug level (never repeats across turns).
+    // Log the full accumulated response content at debug level (never repeats
+    // across turns).
     debug!(turn, content = ?content, "think: response");
 
     // A failure discovered inside the stream is terminal once the retry budget
-    // is spent (or if it was never retryable). This must be handled *before*
-    // any commit: a stream can end mid-tool-call, leaving an unpaired
-    // `tool_use` that would make the next provider request invalid, and a
-    // failed `thinking` block would be replayed without its credential.
+    // is spent (or if it was never retryable). This must be handled *before* any
+    // commit: a stream can end mid-tool-call, leaving an unpaired `tool_use`
+    // that would make the next provider request invalid, and a failed
+    // `thinking` block would be replayed without its credential.
     //
     // A request deadline keeps its established `Done::Interrupted` wording
-    // (emitted in the stop-reason match below); every other failure surfaces
-    // the original `ProviderError` exactly once.
+    // (emitted in the stop-reason match below); every other failure surfaces the
+    // original `ProviderError` exactly once.
     if let StreamEnd::Failed(error) = &end
         && !matches!(error, ProviderError::Network(_))
     {
-        let _ = tx
+        let _ = ctx
+            .tx
             .send(AgentEvent::Error(AgentError::Provider(error.clone())))
             .await;
         return ThinkOutcome::Stopped;
     }
 
-    // An exhausted transient failure is terminal and its partial must NOT
-    // enter the session. This covers a stalled stream and *any* `Failed` end
-    // (timeout, connection break, server/rate-limit failure mid-stream).
+    // An exhausted transient failure is terminal and its partial must NOT enter
+    // the session. This covers a stalled stream and *any* `Failed` end (timeout,
+    // connection break, server/rate-limit failure mid-stream).
     let exhausted_stall = matches!(end, StreamEnd::Stopped(StopReason::Stalled));
     let stream_failed = matches!(end, StreamEnd::Failed(_));
     if !exhausted_stall && !stream_failed {
         // The committed message is charged as a whole (serialized envelope
         // included) *before* it enters the session. The in-flight fragment
-        // leases are then released: they stood in for exactly this content
-        // while it was still being accumulated, so keeping both would charge
-        // the same bytes twice.
+        // leases are then released: they stood in for exactly this content while
+        // it was still being accumulated, so keeping both would charge the same
+        // bytes twice.
         let message = Message::assistant(content.clone());
-        if let Some(budget) = tx.payload_budget() {
+        if let Some(budget) = ctx.tx.payload_budget() {
             let size = crate::run_budget::measure_message_size(&message);
             let text = budget.reserve_text(size.text_bytes).and_then(|lease| {
                 budget
@@ -1974,25 +2224,29 @@ async fn think_phase(
             });
             match text {
                 Ok((text_lease, binary_lease)) => {
-                    payload_leases.push(text_lease);
-                    payload_leases.push(binary_lease);
+                    state.payload_leases.push(text_lease);
+                    state.payload_leases.push(binary_lease);
                 }
                 Err(error) => {
-                    let _ = tx.send(AgentEvent::Error(AgentError::Budget(error))).await;
+                    let _ = ctx
+                        .tx
+                        .send(AgentEvent::Error(AgentError::Budget(error)))
+                        .await;
                     return ThinkOutcome::Stopped;
                 }
             }
         }
         drop(frag_leases);
-        messages.push(message.clone());
-        session.lock().unwrap().push(message);
+        state.messages.push(message.clone());
+        ctx.session.lock().unwrap().push(message);
     }
 
     let stop_reason = match end {
         StreamEnd::Stopped(reason) => reason,
         StreamEnd::Failed(ProviderError::Network(_)) => {
-            flush_unconsumed(tx, inbox).await;
-            let _ = tx
+            flush_unconsumed(ctx.tx, ctx.inbox).await;
+            let _ = ctx
+                .tx
                 .send(AgentEvent::Done {
                     reason: DoneReason::Interrupted {
                         reason: format!("request timeout after {stall_retries} retries"),
@@ -2007,8 +2261,9 @@ async fn think_phase(
 
     match stop_reason {
         StopReason::Stalled => {
-            flush_unconsumed(tx, inbox).await;
-            let _ = tx
+            flush_unconsumed(ctx.tx, ctx.inbox).await;
+            let _ = ctx
+                .tx
                 .send(AgentEvent::Done {
                     reason: DoneReason::Interrupted {
                         reason: format!("idle timeout after {stall_retries} retries"),
@@ -2019,16 +2274,19 @@ async fn think_phase(
         }
         StopReason::EndTurn => {}
         StopReason::MaxTokens => {
-            messages.push(Message::user(CONTINUE_AFTER_TRUNCATION));
-            session
+            state
+                .messages
+                .push(Message::user(CONTINUE_AFTER_TRUNCATION));
+            ctx.session
                 .lock()
                 .unwrap()
                 .push(Message::user(CONTINUE_AFTER_TRUNCATION));
             return ThinkOutcome::RestartTurn;
         }
         StopReason::StopSequence => {
-            flush_unconsumed(tx, inbox).await;
-            let _ = tx
+            flush_unconsumed(ctx.tx, ctx.inbox).await;
+            let _ = ctx
+                .tx
                 .send(AgentEvent::Done {
                     reason: DoneReason::Interrupted {
                         reason: "stop sequence".into(),
@@ -2038,8 +2296,9 @@ async fn think_phase(
             return ThinkOutcome::Stopped;
         }
         StopReason::Other(reason) => {
-            flush_unconsumed(tx, inbox).await;
-            let _ = tx
+            flush_unconsumed(ctx.tx, ctx.inbox).await;
+            let _ = ctx
+                .tx
                 .send(AgentEvent::Done {
                     reason: DoneReason::Interrupted { reason },
                 })
@@ -2050,7 +2309,6 @@ async fn think_phase(
     ThinkOutcome::Content(content)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// What one ACT pass produced. `results` keeps `join_all`'s `Option` on
 /// purpose: `None` means the event channel was gone, so that tool's outcome is
 /// unknown and must not enter the transcript — flattening it here would make
@@ -2060,20 +2318,21 @@ struct ActOutcome {
     denied: Vec<(String, ToolResult)>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn act_phase(
-    tx: &EventTx,
-    inbox: &Option<InboxHandle>,
-    session: &Arc<Mutex<Session>>,
-    tools: &Arc<ToolRegistry>,
-    tool_call_tokens: &ToolCallTokens,
-    permission_checker: &Option<Arc<crate::permission::PermissionChecker>>,
-    decision_rx: &Option<DecisionRx>,
-    cancel_token: &CancellationToken,
+    ctx: &RunContext<'_>,
+    state: &TurnState,
     tool_uses: Vec<(String, String, Value)>,
-    turn: u32,
-    children: &crate::managed_run::ChildTasks,
 ) -> Option<ActOutcome> {
+    let tx = ctx.tx;
+    let inbox = ctx.inbox;
+    let session = ctx.session;
+    let tools = ctx.tools;
+    let cancel_token = ctx.cancel_token;
+    let permission_checker = ctx.permission_checker;
+    let decision_rx = ctx.decision_rx;
+    let tool_call_tokens = ctx.tool_call_tokens;
+    let children = ctx.children;
+    let turn = state.turn;
     // 3. ACT - permission check + parallel execution
     info!(turn, tool_count = tool_uses.len(), tools = ?tool_uses.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>(), "act: executing tools");
 
@@ -2381,28 +2640,45 @@ async fn run_loop(
     effective_config: Arc<Mutex<AgentConfig>>,
     children: crate::managed_run::ChildTasks,
 ) {
-    let mut messages = session.lock().unwrap().messages().to_vec();
-    // Payload leases for everything this run committed. They must outlive the
-    // run so the session's bytes stay charged (a lease frees its budget when
-    // dropped), and so a second turn cannot reuse the first turn's accounting.
-    let mut payload_leases: Vec<crate::run_budget::BudgetLease> = Vec::new();
-    let mut turn = 0u32;
-    // Monotonic provider-attempt counter for the whole run. It lives here, not
-    // in `think_phase`, because a tool round-trip re-enters that function: a
-    // per-invocation counter would restart at 1 and two calls in one user turn
-    // would collide on the same `call_seq`.
-    let mut call_seq: u32 = 0;
+    // The run-wide shared state: the transcript under construction, the turn
+    // counter, the payload leases charged for it, and the provider-attempt
+    // counter. `think_phase`/`act_phase` borrow it instead of taking a dozen
+    // positional arguments.
+    let mut state = TurnState {
+        messages: session.lock().unwrap().messages().to_vec(),
+        turn: 0,
+        payload_leases: Vec::new(),
+        call_seq: 0,
+    };
     // Cursor for incremental request logging: only log messages[last_logged..] each turn.
     let mut last_logged = 0usize;
+    // The run-wide immutable borrows. Built once so each phase call is a short,
+    // named argument list.
+    let ctx = RunContext {
+        tx: &tx,
+        inbox: &inbox,
+        session: &session,
+        provider: &provider,
+        tools: &tools,
+        config: &config,
+        cancel_token: &cancel_token,
+        provider_turn_gate: &provider_turn_gate,
+        live_settings: &live_settings,
+        effective_config: &effective_config,
+        permission_checker: &permission_checker,
+        decision_rx: &decision_rx,
+        tool_call_tokens: &tool_call_tokens,
+        children: &children,
+    };
 
     let model = config.model.clone();
-    let loop_span = info_span!("agent_loop", model = %model, msg_count = messages.len());
+    let loop_span = info_span!("agent_loop", model = %model, msg_count = state.messages.len());
     let _loop_enter = loop_span.enter();
 
     loop {
         // Check 1: THINK 前
         if cancel_token.is_cancelled() {
-            info!(turn, "agent loop cancelled before think");
+            info!(turn = state.turn, "agent loop cancelled before think");
             flush_unconsumed(&tx, &inbox).await;
             let _ = tx.send(AgentEvent::Cancelled).await;
             return;
@@ -2448,11 +2724,11 @@ async fn run_loop(
 
         // Check the cap *before* compaction: an iteration that will not run must
         // not spend a summary request. `u64` avoids overflow at `u32::MAX`.
-        let next = u64::from(turn) + 1;
+        let next = u64::from(state.turn) + 1;
         if let Some(max) = effective.max_turns
             && next > u64::from(max)
         {
-            info!(turn, max, "agent loop reached max turns");
+            info!(turn = state.turn, max, "agent loop reached max turns");
             flush_unconsumed(&tx, &inbox).await;
             let _ = tx
                 .send(AgentEvent::Done {
@@ -2472,7 +2748,7 @@ async fn run_loop(
             &provider,
             &config,
             &effective,
-            turn.saturating_add(1),
+            state.turn.saturating_add(1),
             &session,
             &cancel_token,
             &live_settings,
@@ -2483,12 +2759,18 @@ async fn run_loop(
             // future was dropped at its await, so nothing was replaced; keep the
             // run's user prompt and completed round-trips (same policy as a
             // cancel during the provider call).
-            info!(turn, "agent loop cancelled during auto-compact");
+            info!(
+                turn = state.turn,
+                "agent loop cancelled during auto-compact"
+            );
             abort_run(&tx, &inbox, &session).await;
             return;
         }
         if matches!(compacted, AutoCompact::MaxTurns) {
-            info!(turn, "agent loop reached max turns after compaction wait");
+            info!(
+                turn = state.turn,
+                "agent loop reached max turns after compaction wait"
+            );
             flush_unconsumed(&tx, &inbox).await;
             let _ = tx
                 .send(AgentEvent::Done {
@@ -2498,7 +2780,7 @@ async fn run_loop(
             return;
         }
         if let AutoCompact::Compacted(new_messages) = compacted {
-            messages = new_messages;
+            state.messages = new_messages;
             // Compaction replaced the history, so the incremental request-log
             // cursor no longer refers to this message vector.
             last_logged = 0;
@@ -2546,9 +2828,12 @@ async fn run_loop(
         };
         if compaction_waited
             && let Some(max) = effective.max_turns
-            && u64::from(turn) + 1 > u64::from(max)
+            && u64::from(state.turn) + 1 > u64::from(max)
         {
-            info!(turn, max, "live max turns reached after the summary wait");
+            info!(
+                turn = state.turn,
+                max, "live max turns reached after the summary wait"
+            );
             flush_unconsumed(&tx, &inbox).await;
             let _ = tx
                 .send(AgentEvent::Done {
@@ -2558,45 +2843,31 @@ async fn run_loop(
             return;
         }
 
-        turn += 1;
+        state.turn += 1;
 
         // Fold in anything the user sent while the previous request/tools ran.
         // Placed after the max_turns check (so an interjection consumes a turn)
         // and before the request-delta log (so it shows up there).
-        inject_pending(&tx, &inbox, &mut messages, &session).await;
+        inject_pending(ctx.tx, ctx.inbox, &mut state.messages, ctx.session).await;
 
-        info!(turn, msg_count = messages.len(), "think: calling provider");
+        info!(
+            turn = state.turn,
+            msg_count = state.messages.len(),
+            "think: calling provider"
+        );
 
         // Log the request delta (only new messages since last turn) at debug level.
         // Avoids O(N^2) duplication of conversation history across turns.
         debug!(
-            turn,
+            turn = state.turn,
             system = ?config.system_prompt,
-            new_msgs = ?&messages[last_logged..],
+            new_msgs = ?&state.messages[last_logged..],
             "think: request delta"
         );
-        last_logged = messages.len();
+        last_logged = state.messages.len();
 
         // 1. THINK
-        let content = match think_phase(
-            &tx,
-            &inbox,
-            &session,
-            &provider,
-            &tools,
-            &config,
-            &cancel_token,
-            &provider_turn_gate,
-            &live_settings,
-            live.as_ref(),
-            &mut messages,
-            turn,
-            &mut payload_leases,
-            &effective_config,
-            &mut call_seq,
-        )
-        .await
-        {
+        let content = match think_phase(&ctx, &mut state, live.as_ref()).await {
             ThinkOutcome::Content(content) => content,
             ThinkOutcome::Stopped => return,
             ThinkOutcome::RestartTurn => continue,
@@ -2617,11 +2888,11 @@ async fn run_loop(
             // A message can land after the model's last tool call but before the
             // loop decides to finish. Check once more so it joins this turn
             // instead of being replayed as a brand-new prompt later.
-            if inject_pending(&tx, &inbox, &mut messages, &session).await {
+            if inject_pending(ctx.tx, ctx.inbox, &mut state.messages, ctx.session).await {
                 continue;
             }
-            info!(turn, "agent loop done: end_turn");
-            tracing::info!(turn, "emitting AgentEvent::Done(EndTurn)");
+            info!(turn = state.turn, "agent loop done: end_turn");
+            tracing::info!(turn = state.turn, "emitting AgentEvent::Done(EndTurn)");
             flush_unconsumed(&tx, &inbox).await;
             if tx
                 .send(AgentEvent::Done {
@@ -2636,36 +2907,25 @@ async fn run_loop(
         }
 
         // 3. ACT - permission check + parallel execution
-        let Some(outcome) = act_phase(
-            &tx,
-            &inbox,
-            &session,
-            &tools,
-            &tool_call_tokens,
-            &permission_checker,
-            &decision_rx,
-            &cancel_token,
-            tool_uses,
-            turn,
-            &children,
-        )
-        .await
-        else {
+        let Some(outcome) = act_phase(&ctx, &state, tool_uses).await else {
             return;
         };
 
         // 4. OBSERVE - feed results back in tool_use_id order
         if let Err(error) = observe_phase(
-            &mut messages,
-            &session,
+            &mut state.messages,
+            ctx.session,
             outcome.results,
             outcome.denied,
-            tx.payload_budget(),
-            &mut payload_leases,
+            ctx.tx.payload_budget(),
+            &mut state.payload_leases,
         ) {
             // Over budget: report it and end the run rather than keeping an
             // unaccounted transcript.
-            let _ = tx.send(AgentEvent::Error(AgentError::Budget(error))).await;
+            let _ = ctx
+                .tx
+                .send(AgentEvent::Error(AgentError::Budget(error)))
+                .await;
             return;
         }
     }

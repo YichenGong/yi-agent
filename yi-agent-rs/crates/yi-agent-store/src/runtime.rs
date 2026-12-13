@@ -35,7 +35,7 @@ use yi_agent_core::subagent::trace::TraceFact;
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, StopConfirmation, WorkerError, WorkerHandle, WorkerRecoveryContext,
     WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart, WorkerWatchdogEvent,
-    WorkerWorkspace,
+    WorkerWorkspace, WorkerWorkspaceService,
 };
 
 use crate::repository::{
@@ -273,10 +273,9 @@ struct ForkUpload {
 pub struct RuntimeCoordinator {
     repository: Arc<Mutex<RuntimeRepository>>,
     factory: Arc<dyn AgentWorkerFactory>,
-    workspace_service: Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>>,
-    application_root_workspace_services: Mutex<
-        HashMap<RootSessionId, Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>>,
-    >,
+    workspace_service: Option<Arc<dyn WorkerWorkspaceService>>,
+    application_root_workspace_services:
+        Mutex<HashMap<RootSessionId, Arc<dyn WorkerWorkspaceService>>>,
     supervisors: Mutex<HashMap<RootSessionId, Arc<AsyncMutex<AgentSupervisor>>>>,
     resident_tasks: Mutex<HashSet<TaskId>>,
     resident_leases: Mutex<HashMap<TaskId, LeaseId>>,
@@ -416,22 +415,14 @@ impl AgentWorkerFactory for RoleAssignedFactory<'_> {
         self.inner.live_admission_limits()
     }
 
-    fn default_workspace_service(
-        &self,
-    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
+    fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
         self.inner.default_workspace_service()
-    }
-
-    fn worker_workspace_registry(
-        &self,
-    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceRegistry>> {
-        self.inner.worker_workspace_registry()
     }
 
     fn workspace_service_for_project(
         &self,
         workspace: &std::path::Path,
-    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         self.inner.workspace_service_for_project(workspace)
     }
 
@@ -715,7 +706,7 @@ impl RuntimeCoordinator {
                         task.workspace_mode,
                         model,
                     )
-                    .map_err(RuntimeCoordinatorError::Supervisor)?;
+                    .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
                 // Seed after the insert: `insert_recovered_child` clears any
                 // stale entry for the id, so the recovered value must win.
                 if let Some(inherited_sandbox) = inherited_sandbox {
@@ -973,7 +964,7 @@ impl RuntimeCoordinator {
             let mut supervisor = handle.lock().await;
             supervisor
                 .set_workdir(&root_task_id, workdir)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         }
         self.start_worker(&session_id, &root_task_id).await?;
         Ok(AutonomousSession {
@@ -1201,7 +1192,7 @@ impl RuntimeCoordinator {
             // (stalled/completed/...) reads as a settled parent.
             hydrated
                 .hydrate_session_role(task.role)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             if task.parent_id.is_none() {
                 let mut supervisor =
                     AgentSupervisor::from_hydrated_review_root(hydrated, objective)
@@ -1234,7 +1225,7 @@ impl RuntimeCoordinator {
                 })?;
                 supervisor
                     .insert_hydrated_review_child(hydrated, objective, mode, model)
-                    .map_err(RuntimeCoordinatorError::Supervisor)?;
+                    .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
                 // A child rehydrated here is one whose supervisor was reclaimed
                 // while the daemon stayed up, so `open()`'s recovery hydration
                 // never saw it: nothing else will restore what its row recorded,
@@ -1490,7 +1481,7 @@ impl RuntimeCoordinator {
         if activated {
             supervisor
                 .set_objective(root_task, objective)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             sync_foreground_root_running(&mut supervisor, root_task)?;
             return Ok(());
         }
@@ -1506,7 +1497,7 @@ impl RuntimeCoordinator {
             _ if role == TaskRole::SessionContainer => {
                 supervisor
                     .set_objective(root_task, objective)
-                    .map_err(RuntimeCoordinatorError::Supervisor)?;
+                    .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
                 Ok(())
             }
             // 只有 Execution 会走到这里：容器已经被上面那条 arm 接走了。
@@ -1551,7 +1542,7 @@ impl RuntimeCoordinator {
                 .clone();
             supervisor
                 .pause_foreground_task(root_task, PauseReason("foreground TUI detached".into()))
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             attempt
         };
         {
@@ -2010,7 +2001,7 @@ impl RuntimeCoordinator {
                 .lock()
                 .await
                 .abandon_uncommitted_task(&child)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             return Err(error);
         }
         // Bound first so the repository guard is dropped at the semicolon. Holding
@@ -2044,7 +2035,7 @@ impl RuntimeCoordinator {
                 .lock()
                 .await
                 .abandon_uncommitted_task(&child)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             return Err(RuntimeCoordinatorError::Repository(error));
         }
         // Persisted beside the row above: an inherited set that lived only in
@@ -2067,15 +2058,15 @@ impl RuntimeCoordinator {
         if workspace_mode == ChildWriteMode::Coding
             && let Some(workdir) = workdir.as_deref()
         {
-            let registry = self.factory.worker_workspace_registry().ok_or_else(|| {
+            let service = self.factory.default_workspace_service().ok_or_else(|| {
                 RuntimeCoordinatorError::Supervisor(
-                    "coding child requires a prepared-workspace registry".into(),
+                    "coding child requires a prepared-workspace service".into(),
                 )
             })?;
-            let observed = registry
+            let observed = service
                 .observe_workdir(workdir)
                 .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
-            registry.register_prepared(&observed);
+            service.register_prepared(&observed);
         }
         if let Some(model) = model {
             supervisor.lock().await.set_model(&child, model);
@@ -2289,7 +2280,7 @@ impl RuntimeCoordinator {
                 WorkerRecoveryPreflightResult::Conflict(reason) => {
                     let affected = supervisor
                         .record_recovery_conflict(task, reason.clone())
-                        .map_err(RuntimeCoordinatorError::Supervisor)?;
+                        .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
                     let evidence = serde_json::to_string(&serde_json::json!({
                         "reason": "recovery_conflict",
                         "evidence": reason,
@@ -2437,7 +2428,7 @@ impl RuntimeCoordinator {
     fn workspace_service_for(
         &self,
         session: &RootSessionId,
-    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
         lock_unpoisoned(&self.application_root_workspace_services)
             .get(session)
             .cloned()
@@ -2521,7 +2512,7 @@ impl RuntimeCoordinator {
                 .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             supervisor
                 .assign_workspace(task, workspace.lease_id.clone())
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             self.remember_task_position(task, &workspace);
             return Ok(Some(workspace));
         }
@@ -2537,7 +2528,7 @@ impl RuntimeCoordinator {
         // persisted, so there is no row to write and no worktree to own.
         supervisor
             .assign_workspace(task, workspace.lease_id.clone())
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         self.remember_task_position(task, &workspace);
         Ok(Some(workspace))
     }
@@ -2563,7 +2554,7 @@ impl RuntimeCoordinator {
             .lock()
             .await
             .retry_task(task)
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         {
             let mut repository = lock_unpoisoned(&self.repository);
             repository.activate_successor_attempt(
@@ -2892,7 +2883,7 @@ impl RuntimeCoordinator {
             WatchdogTerminal::TimedOut(kind) => supervisor.timeout_task(task, kind),
             WatchdogTerminal::BudgetExhausted(kind) => supervisor.exhaust_task_budget(task, kind),
         }
-        .map_err(RuntimeCoordinatorError::Supervisor)?;
+        .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         // Drop the guard only after the victims are persisted. A concurrent
         // `retry_task` / `resume_task` for a victim needs the same supervisor,
         // so it cannot install a successor attempt in the window between the
@@ -2975,7 +2966,7 @@ impl RuntimeCoordinator {
         let mut supervisor = supervisor.lock().await;
         let cancelled = supervisor
             .cancel_task_tree(task, recursive)
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         let cancelled_attempts = cancelled
             .iter()
             .map(|task| {
@@ -3079,7 +3070,7 @@ impl RuntimeCoordinator {
             .lock()
             .await
             .pause_task(task, PauseReason("paused by user".into()))
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         lock_unpoisoned(&self.repository).append_event(task, RuntimeEvent::TaskPauseRequested)?;
         Ok(())
     }
@@ -3105,12 +3096,12 @@ impl RuntimeCoordinator {
                 Some(
                     supervisor
                         .resume_recovery_task(task)
-                        .map_err(RuntimeCoordinatorError::Supervisor)?,
+                        .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?,
                 )
             } else {
                 supervisor
                     .resume_task(task)
-                    .map_err(RuntimeCoordinatorError::Supervisor)?;
+                    .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
                 None
             }
         };
@@ -3170,7 +3161,7 @@ impl RuntimeCoordinator {
         )?;
         supervisor
             .request_permission(task, request)
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         Ok(())
     }
 
@@ -3214,7 +3205,7 @@ impl RuntimeCoordinator {
         )?;
         supervisor
             .resolve_permission(&task, request.clone(), decision.clone())
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         if matches!(decision, PermissionDecision::Deny)
             && !matches!(
                 supervisor.task(&task).expect("task was checked").depth,
@@ -3557,7 +3548,8 @@ impl RuntimeCoordinator {
             let changed = match supervisor.reconcile_worker_events() {
                 Ok(changed) => changed,
                 Err(error) => {
-                    first_error.get_or_insert(RuntimeCoordinatorError::Supervisor(error));
+                    first_error
+                        .get_or_insert(RuntimeCoordinatorError::Supervisor(error.to_string()));
                     continue;
                 }
             };
@@ -3843,7 +3835,7 @@ impl RuntimeCoordinator {
                     .lock()
                     .await
                     .request_safe_checkpoints()
-                    .map_err(RuntimeCoordinatorError::Supervisor)?,
+                    .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?,
             );
         }
         let mut repository = lock_unpoisoned(&self.repository);
@@ -3866,7 +3858,7 @@ impl RuntimeCoordinator {
             let mut supervisor = supervisor.lock().await;
             let tasks = supervisor
                 .interrupt_unacknowledged_workers()
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             for task in tasks {
                 let attempt = supervisor
                     .task(&task)
@@ -4289,7 +4281,7 @@ fn hydrate_completion_report(
     if let Some(report) = report {
         supervisor
             .hydrate_completion_report(task_id, report)
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
     }
     Ok(())
 }
@@ -4304,7 +4296,7 @@ fn hydrate_delivered_child(
 ) -> Result<(), RuntimeCoordinatorError> {
     supervisor
         .hydrate_delivered_child(task_id, delivery)
-        .map_err(RuntimeCoordinatorError::Supervisor)
+        .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))
 }
 
 fn sync_foreground_root_running(
@@ -4325,25 +4317,25 @@ fn sync_foreground_root_running(
         TaskState::Running => Ok(()),
         TaskState::Queued if is_container => supervisor
             .admit_session_container(root_task)
-            .map_err(RuntimeCoordinatorError::Supervisor),
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string())),
         TaskState::Queued => supervisor
             .start_task(root_task)
-            .map_err(RuntimeCoordinatorError::Supervisor),
+            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string())),
         TaskState::Paused(_) if is_container => {
             supervisor
                 .resume_task(root_task)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             supervisor
                 .admit_session_container(root_task)
-                .map_err(RuntimeCoordinatorError::Supervisor)
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))
         }
         TaskState::Paused(_) => {
             supervisor
                 .resume_task(root_task)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             supervisor
                 .start_task(root_task)
-                .map_err(RuntimeCoordinatorError::Supervisor)
+                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))
         }
         other if other.is_terminal() => Err(RuntimeCoordinatorError::Supervisor(
             "terminal application root cannot be activated".into(),

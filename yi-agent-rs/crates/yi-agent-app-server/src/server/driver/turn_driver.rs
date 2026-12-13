@@ -101,7 +101,7 @@ pub(crate) async fn run_thread_driver(
     // activated it. Later turns carry `activate: None` (activation is once per thread),
     // so the driver has to remember instead of asking the prompt again.
     let mut foreground_root: Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>> = None;
-    // 本对话的委派工具在装配期就装好了（`register_attached_root_tools_in_thread`），
+    // 本对话的委派工具在装配期就装好了（`register_application_subagent_tools_in_thread`），
     // 它们每次调用都重新解析 root 的实时句柄。驱动这里只需要知道“这一轮有没有一个
     // 已激活的 root”，用来决定通报 `ready` 以及是否显式禁用委派。
 
@@ -379,7 +379,7 @@ pub(crate) async fn run_thread_driver(
         }
         // 本回合能否委派，只取决于这一轮是否**持有一个已 attach、已激活的 root**。
         //
-        // 委派工具是装配期注册的（`register_attached_root_tools_in_thread`），它们
+        // 委派工具是装配期注册的（`register_application_subagent_tools_in_thread`），它们
         // 每次调用都重新解析 root 的实时句柄，所以这里不再有“每回合换一份工具集”
         // 这一步：没有 per-turn secret，也就没有 per-turn 的安装/摘除。
         //
