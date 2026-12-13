@@ -4485,7 +4485,10 @@ impl ProviderTurnAdmissions {
         priority: AdmissionPriority,
         before_persist: impl FnOnce(&TaskId),
     ) -> Result<Option<ProviderTurnLeaseHandle>, RepositoryError> {
-        if let Some(lease_id) = lock_unpoisoned(&self.assigned).remove(&task_id) {
+        // Bound first so the `assigned` guard is gone before the branches below
+        // take `resources` or `repository`: `assigned` is always locked alone.
+        let assigned_lease = lock_unpoisoned(&self.assigned).remove(&task_id);
+        if let Some(lease_id) = assigned_lease {
             if priority == AdmissionPriority::Normal {
                 return Ok(Some(ProviderTurnLeaseHandle {
                     resources: Arc::clone(&self.resources),
@@ -4573,7 +4576,10 @@ impl ProviderTurnAdmissions {
         // Persist after dropping `self.resources` and `self.queued` so this
         // never nests `resources -> repository` (which deadlocks against any
         // path that holds `repository` while touching `resource_coordinator`).
-        if let Err(error) = lock_unpoisoned(&self.repository).save_provider_turn_grant(
+        // The result is bound first so the `repository` guard is released at the
+        // semicolon: the rollback below takes `in_flight` and `resources`, and
+        // `repository` must not still be held while it does.
+        let saved = lock_unpoisoned(&self.repository).save_provider_turn_grant(
             &grant.lease_id.to_string(),
             &grant.task_id,
             resource_key,
@@ -4583,7 +4589,8 @@ impl ProviderTurnAdmissions {
                 .as_ref()
                 .expect("granted lease has parent cursor"),
             cursor.sequence,
-        ) {
+        );
+        if let Err(error) = saved {
             // A selected request cannot run until its durable grant and
             // cursor commit. Undo the in-memory selection on write failure so
             // it never leaks capacity until the daemon restarts.
@@ -4651,12 +4658,15 @@ impl ProviderTurnAdmissions {
         lock_unpoisoned(&self.queued).remove(task_id);
         // A grant that is still being persisted has no `assigned` entry yet, so
         // marking it here is the only way its owner learns to roll it back. The
-        // guard is dropped at the semicolon: `in_flight` is never held while
-        // `resources` or `repository` is locked.
+        // guard is dropped at the closing `}`, which is safe because no other
+        // lock is taken inside the block.
         if let Some(entry) = lock_unpoisoned(&self.in_flight).get_mut(task_id) {
             entry.cancelled = true;
         }
-        if let Some(lease_id) = lock_unpoisoned(&self.assigned).remove(task_id) {
+        // Bound first so the `assigned` guard is gone before `resources` and
+        // `repository` are locked: `assigned` is always locked alone.
+        let assigned_lease = lock_unpoisoned(&self.assigned).remove(task_id);
+        if let Some(lease_id) = assigned_lease {
             lock_unpoisoned(&self.resources)
                 .release(lease_id.clone())
                 .expect("provider turn lease release is idempotent");
