@@ -41,9 +41,10 @@ struct RawDelivery {
 
 /// 消费 `<state_dir>/inbox` 下的全部投递。
 ///
-/// **两趟**：先处理建卡类（implementation / merge / prequeued），再处理 promote。
-/// 同一张卡可能在同一 tick 内先 `add-prequeued` 后 `promote`，文件到达顺序不可
-/// 依赖，所以必须显式保证「先建后提」。
+/// **三趟**：先处理建卡类（implementation / merge / prequeued），再处理 promote，
+/// 最后统一写 `depends_on`。同一张卡可能在同一 tick 内先 `add-prequeued` 后
+/// `promote`，文件到达顺序不可依赖，所以必须显式保证「先建后提」；依赖同理——
+/// 「先投 A、再投依赖 A 的 B」只有在 A 已经进板之后才解析得到。
 ///
 /// 校验成对 → 入队 → 删除；校验失败或损坏 → 移到 `inbox/rejected/` 并记录原因
 /// （绝不静默丢弃、绝不 panic）。
@@ -84,7 +85,9 @@ pub fn consume(state_dir: &Path, board: &mut Board, now: DateTime<Local>) -> Vec
             continue;
         }
         let applied = apply_delivery(&inbox, path, id_from_file, delivery, board, now);
-        if let Some(deferred) = applied.defer {
+        let outcome_index = outcomes.len();
+        if let Some(mut deferred) = applied.defer {
+            deferred.outcome_index = outcome_index;
             deferred_deps.push(deferred);
         }
         outcomes.push(applied.outcome);
@@ -95,7 +98,9 @@ pub fn consume(state_dir: &Path, board: &mut Board, now: DateTime<Local>) -> Vec
             continue;
         }
         let applied = apply_delivery(&inbox, path, id_from_file, delivery, board, now);
-        if let Some(deferred) = applied.defer {
+        let outcome_index = outcomes.len();
+        if let Some(mut deferred) = applied.defer {
+            deferred.outcome_index = outcome_index;
             deferred_deps.push(deferred);
         }
         outcomes.push(applied.outcome);
@@ -103,32 +108,36 @@ pub fn consume(state_dir: &Path, board: &mut Board, now: DateTime<Local>) -> Vec
     // 第三趟：写依赖。必须等前两趟全部跑完——同一 tick 内「先投 A、再投依赖 A
     // 的 B」只有在 A 已经进板之后才能解析到，文件名顺序不可依赖。
     //
-    // 失败时回滚这一 tick 对卡片的改动（新建的卡整张撤掉、提升的卡换回快照），
-    // 再把投递归档：留着它只会每 tick 失败一次，留一张「半条命」的卡更糟。
-    for deferred in deferred_deps {
-        let deps: Vec<CardId> = deferred.deps.iter().cloned().map(CardId::new).collect();
-        let id = CardId::new(deferred.id.clone());
-        match board.set_depends_on(&id, deps) {
-            Ok(_) => {
+    // 一整轮里只要有失败就回滚那一项、归档它的投递，然后从头再校验一遍剩余的：
+    // 一张卡被撤掉之后，依赖它的同批卡就失去了前置（成环的另一半同理），必须
+    // 一起回滚。否则结果会取决于文件名排序，留下指向已撤卡的悬空依赖。
+    // 每轮至少少一项，所以必定终止。
+    while !deferred_deps.is_empty() {
+        let mut failed = None;
+        for (index, deferred) in deferred_deps.iter().enumerate() {
+            let deps: Vec<CardId> = deferred.deps.iter().cloned().map(CardId::new).collect();
+            let id = CardId::new(deferred.id.clone());
+            if let Err(error) = board.set_depends_on(&id, deps) {
+                failed = Some((index, error.to_string()));
+                break;
+            }
+        }
+        let Some((index, reason)) = failed else {
+            // 全轮无失败：依赖已经落在每一张还活着的卡上，现在才删投递文件。
+            for deferred in deferred_deps {
                 let _ = std::fs::remove_file(&deferred.path);
-                // 前两趟已经把成功结果压进 `outcomes`，这里只补「依赖也落盘了」。
-                // 结果不变，故不重复记录——同一 id 出现两条只会让调用方困惑。
             }
-            Err(error) => {
-                let failed_id = deferred.id.clone();
-                let failed_path = deferred.path.clone();
-                deferred.rollback(board);
-                reject_path(&inbox, &failed_path);
-                // 覆盖同 id 之前那条 `Ok`：这张卡最终**没有**留下。
-                if let Some(outcome) = outcomes.iter_mut().find(|o| o.id == failed_id) {
-                    outcome.result = Err(error.to_string());
-                } else {
-                    outcomes.push(InboxOutcome {
-                        id: failed_id,
-                        result: Err(error.to_string()),
-                    });
-                }
-            }
+            break;
+        };
+        let deferred = deferred_deps.remove(index);
+        let outcome_index = deferred.outcome_index;
+        let rejected_path = deferred.path.clone();
+        deferred.rollback(board);
+        reject_path(&inbox, &rejected_path);
+        // 只覆盖这条投递自己那一格：同一 id 可能在同 tick 既有建卡又有提升，
+        // 两格分别描述两件事，覆盖错的那一格等于谎报成功。
+        if let Some(outcome) = outcomes.get_mut(outcome_index) {
+            outcome.result = Err(reason);
         }
     }
     outcomes
@@ -151,7 +160,10 @@ struct DeferredDeps {
     /// 投递文件。只有依赖写成功才删；失败时归档到 `rejected/`。
     path: PathBuf,
     deps: Vec<String>,
-    /// 失败时要撤销的卡片改动：`None` = 这张卡是本 tick 新建的（整张删掉）。
+    /// 这条投递在前两趟压出的结果在 `outcomes` 里的下标。第三趟失败时只改这一格
+    /// ——同一 id 可能既有建卡投递又有提升投递，两格必须分别描述各自投递。
+    outcome_index: usize,
+    /// 失败时要撤销的卡片改动：新建的卡整张删掉，提升的卡换回快照。
     rollback: Rollback,
 }
 
@@ -195,6 +207,8 @@ impl AppliedDelivery {
                 id: id.to_string(),
                 path: path.to_path_buf(),
                 deps,
+                // 由 `consume` 在压入 `outcomes` 时回填。
+                outcome_index: 0,
                 rollback,
             }),
             // 结果此刻是「成功」；第三趟失败会把它改写为拒绝。
@@ -253,6 +267,18 @@ fn apply_delivery(
         return apply_promote(inbox, path, delivery, board);
     }
     if delivery.kind.as_deref() == Some("prequeued") {
+        // 预排队卡不是 `Queued`，写不了依赖；静默丢掉 `depends_on` 等于让调用方
+        // 以为依赖已生效，所以带依赖的预排队投递必须显式拒绝。
+        if !delivery.depends_on.is_empty() {
+            reject_path(inbox, path);
+            return AppliedDelivery::settled(InboxOutcome {
+                id: delivery.id.clone(),
+                result: Err(format!(
+                    "prequeued delivery {} cannot carry depends_on; promote it first",
+                    delivery.id
+                )),
+            });
+        }
         let title = delivery.title.clone().unwrap_or_default();
         if title.trim().is_empty() {
             reject_path(inbox, path);
@@ -269,6 +295,17 @@ fn apply_delivery(
         });
     }
     if delivery.kind.as_deref() == Some("merge") {
+        // 合并卡不是实现卡，永远不参与依赖；同样不能静默丢掉 `depends_on`。
+        if !delivery.depends_on.is_empty() {
+            reject_path(inbox, path);
+            return AppliedDelivery::settled(InboxOutcome {
+                id: delivery.id.clone(),
+                result: Err(format!(
+                    "merge delivery {} cannot carry depends_on",
+                    delivery.id
+                )),
+            });
+        }
         let (source, base) = (
             delivery.source.clone().unwrap_or_default(),
             delivery.base.clone().unwrap_or_default(),
@@ -941,6 +978,181 @@ mod tests {
             "既有卡不得被改动"
         );
         assert!(inbox.join("rejected/a.json").exists());
+    }
+
+    /// 同一 tick 内传递性失败：子卡 → 父卡 → `missing`。
+    ///
+    /// 子卡先按文件名被处理且此时校验通过，若不重算，它就会带着一条指向已撤卡的
+    /// 悬空依赖留在板上；结果还会随文件名排序变化，所以两种排序都要得到同一个结局。
+    #[test]
+    fn a_transitive_failure_in_one_tick_rolls_back_every_dependent() {
+        // 子卡排在前、父卡排在前，两种字典序都必须撤干净。
+        for (child, parent) in [("0-child", "9-parent"), ("0-parent", "9-child")] {
+            let dir = tempfile::tempdir().unwrap();
+            let inbox = dir.path().join("inbox");
+            std::fs::create_dir_all(&inbox).unwrap();
+            let write_card = |id: &str, deps: &[&str]| {
+                let spec = dir.path().join(format!("{id}.spec.md"));
+                let plan = dir.path().join(format!("{id}.plan.md"));
+                std::fs::write(&spec, "# doc").unwrap();
+                std::fs::write(&plan, "# doc").unwrap();
+                let mut body = serde_json::json!({
+                    "id": id,
+                    "spec_path": spec.to_str().unwrap(),
+                    "plan_path": plan.to_str().unwrap(),
+                });
+                if !deps.is_empty() {
+                    body["depends_on"] = serde_json::json!(deps);
+                }
+                std::fs::write(inbox.join(format!("{id}.json")), body.to_string()).unwrap();
+            };
+            write_card(child, &[parent]);
+            write_card(parent, &["missing"]);
+
+            let mut board = Board::new();
+            let outcomes = consume(dir.path(), &mut board, at());
+            assert!(
+                board.get(&CardId::new(parent)).is_none(),
+                "父卡失败必须撤掉（{child}/{parent}）"
+            );
+            assert!(
+                board.get(&CardId::new(child)).is_none(),
+                "父卡被撤之后，子卡的依赖悬空，必须一起回滚（{child}/{parent}）"
+            );
+            for id in [child, parent] {
+                assert!(
+                    inbox.join(format!("rejected/{id}.json")).exists(),
+                    "{id} 的投递必须归档（{child}/{parent}）"
+                );
+                assert!(!inbox.join(format!("{id}.json")).exists(), "{id} 不许留下");
+                assert!(
+                    outcomes.iter().any(|o| o.id == id && o.result.is_err()),
+                    "{id} 的结果必须是拒绝: {outcomes:?}"
+                );
+            }
+        }
+    }
+
+    /// 同一 tick 内互依赖成环：谁先被校验都「合法」，撤掉一个之后另一个才暴露。
+    #[test]
+    fn a_same_tick_mutual_cycle_rolls_back_both_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        for (id, dep) in [("a", "b"), ("b", "a")] {
+            let spec = dir.path().join(format!("{id}.spec.md"));
+            let plan = dir.path().join(format!("{id}.plan.md"));
+            std::fs::write(&spec, "# doc").unwrap();
+            std::fs::write(&plan, "# doc").unwrap();
+            std::fs::write(
+                inbox.join(format!("{id}.json")),
+                serde_json::json!({
+                    "id": id,
+                    "spec_path": spec.to_str().unwrap(),
+                    "plan_path": plan.to_str().unwrap(),
+                    "depends_on": [dep],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let mut board = Board::new();
+        let outcomes = consume(dir.path(), &mut board, at());
+        assert!(board.get(&CardId::new("a")).is_none(), "环尾必须被回滚");
+        assert!(board.get(&CardId::new("b")).is_none(), "环头必须被回滚");
+        for id in ["a", "b"] {
+            assert!(inbox.join(format!("rejected/{id}.json")).exists());
+            assert!(
+                outcomes.iter().any(|o| o.id == id && o.result.is_err()),
+                "{outcomes:?}"
+            );
+        }
+    }
+
+    /// 同一 tick 先 `prequeued` 建卡、再 `promote` 且提升带非法依赖：失败必须记在
+    /// 提升那条投递上，不能把建卡那条 `Ok` 改成 `Err`。
+    #[test]
+    fn a_failed_promote_outcome_does_not_overwrite_its_creation_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let spec = dir.path().join("idea.spec.md");
+        let plan = dir.path().join("idea.plan.md");
+        std::fs::write(&spec, "# doc").unwrap();
+        std::fs::write(&plan, "# doc").unwrap();
+        std::fs::write(
+            inbox.join("idea.json"),
+            r#"{"kind":"prequeued","id":"idea","title":"my idea"}"#,
+        )
+        .unwrap();
+        // 前置卡不存在 → 提升的依赖校验失败。
+        std::fs::write(
+            inbox.join("idea.promote.json"),
+            serde_json::json!({
+                "kind": "promote",
+                "id": "idea",
+                "spec_path": spec.to_str().unwrap(),
+                "plan_path": plan.to_str().unwrap(),
+                "depends_on": ["ghost"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut board = Board::new();
+        let outcomes = consume(dir.path(), &mut board, at());
+        assert_eq!(outcomes.len(), 2, "建卡与提升各一条结果: {outcomes:?}");
+        // 建卡那条仍然是成功——预排队卡确实进了板。
+        assert_eq!(outcomes[0].id, "idea");
+        assert_eq!(outcomes[0].result, Ok(()), "建卡结果不得被提升失败污染");
+        // 提升那条才是失败。
+        assert_eq!(outcomes[1].id, "idea");
+        assert!(outcomes[1].result.is_err(), "提升必须报告失败");
+        assert_eq!(
+            board.get(&CardId::new("idea")).unwrap().state,
+            yi_agent_kanban_core::card::CardState::PreQueued,
+            "提升已整体回滚"
+        );
+        assert!(inbox.join("rejected/idea.promote.json").exists());
+        assert!(!inbox.join("idea.promote.json").exists());
+    }
+
+    /// `prequeued` 与 `merge` 都不是实现卡，带依赖时不能静默忽略。
+    #[test]
+    fn deps_on_prequeued_and_merge_deliveries_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(
+            inbox.join("idea.json"),
+            r#"{"kind":"prequeued","id":"idea","title":"my idea","depends_on":["x"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            inbox.join("m.json"),
+            r#"{"kind":"merge","id":"m","source":"s","base":"b","depends_on":["x"]}"#,
+        )
+        .unwrap();
+
+        let mut board = Board::new();
+        let outcomes = consume(dir.path(), &mut board, at());
+        assert!(
+            board.get(&CardId::new("idea")).is_none(),
+            "预排队卡不该进板"
+        );
+        assert!(board.get(&CardId::new("m")).is_none(), "合并卡不该进板");
+        for id in ["idea", "m"] {
+            assert!(
+                outcomes.iter().any(|o| o.id == id && o.result.is_err()),
+                "{id} 带依赖必须被拒: {outcomes:?}"
+            );
+            assert!(
+                inbox.join(format!("rejected/{id}.json")).exists(),
+                "{id} 的投递必须归档"
+            );
+            assert!(!inbox.join(format!("{id}.json")).exists());
+        }
     }
 
     #[test]
