@@ -242,53 +242,6 @@ fn catalog_for_tests() -> yi_agent_runtime::models::ModelCatalog {
     yi_agent_runtime::models::ModelCatalog::default()
 }
 
-/// Run the TUI loop with any ratatui backend (used by tests with TestBackend).
-/// Does NOT call enable_raw_mode / EnterAlternateScreen.
-#[cfg(test)]
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-pub fn run_tui_with_backend<B: Backend>(
-    terminal: &mut Terminal<B>,
-    agent_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
-    input_tx: &tokio::sync::mpsc::Sender<String>,
-    interrupt_tx: &tokio::sync::mpsc::Sender<()>,
-    kill_tx: &tokio::sync::mpsc::Sender<String>,
-    control_tx: &tokio::sync::mpsc::Sender<crate::DriverControl>,
-    decision_tx: &tokio::sync::mpsc::Sender<(u64, yi_agent_core::permission::Decision)>,
-    is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    workdir: &std::path::Path,
-) -> std::io::Result<()> {
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let channels = TuiChannels {
-        input: input_tx.clone(),
-        interrupt: interrupt_tx.clone(),
-        kill: kill_tx.clone(),
-        control: control_tx.clone(),
-        decision: decision_tx.clone(),
-        side: None,
-    };
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        terminal,
-        agent_rx,
-        &mut history,
-        &mut input,
-        channels,
-        is_running,
-        &CrosstermEventSource,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        workdir.to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
-    )
-    .map(|_dropped| ())
-}
-
 /// Testable variant: accepts a custom EventSource for injecting fake key events.
 ///
 /// Forwards [`TuiTheme::DARK`]: the ~31 existing callers assert the historical
@@ -1323,7 +1276,7 @@ impl TuiApp {
         }
     }
 
-    #[allow(dead_code)] // used by the key/paste routing moved in Task 6
+    #[cfg(test)]
     pub(crate) fn active_input_mut(&mut self) -> &mut InputLine {
         if self.side.in_side() {
             &mut self.side.input
@@ -1370,7 +1323,6 @@ impl TuiApp {
             let side_capable = self.env.channels.side.is_some();
 
             let size = terminal.size()?;
-            let width = size.width;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
 
             let mut pending_events = Vec::new();
@@ -1387,8 +1339,7 @@ impl TuiApp {
             }
 
             // 本帧会「转正」的队列条目：回合结束时排在最前的一条立刻下发并写进
-            // 历史。队列预览因此要按转正**之后**的样子量高度,否则本帧压入的
-            // 每一条都会按错的高度折行。
+            // 历史。事件按这个高度折行，所以预演要按转正**之后**的样子量。
             let promotion_count = pending_events
                 .iter()
                 .filter(|event| {
@@ -1399,15 +1350,11 @@ impl TuiApp {
                 })
                 .count()
                 .min(self.loop_bk.queued.len());
-            let queued_lines = crate::tui::queued::render_queued_preview_with(
-                &self.loop_bk.queued.items()[promotion_count..],
-                width,
-                self.env.theme,
-            );
 
-            // 本帧几何只算这一次。之后的事件折算宽度、视口锚点迁移、鼠标命中
-            // 测试、绘制全部读同一份 `FramePlan`,不会各算一套。
-            let mut frame = self.plan_frame(area, queued_lines);
+            // 事件写入时的几何。之后事件会让队列真正出队、历史越过视口多占一列
+            // 滚动条，所以事件应用完还要 `replan_frame`:键路由、鼠标命中与绘制
+            // 读的必须是同一份**事件之后**的几何。
+            let mut frame = self.plan_frame(area, &self.loop_bk.queued.items()[promotion_count..]);
 
             // 视口锚点必须按「本帧事件写入之前」的滚动位置取:只有在内容增长
             // 前看过顶部,才知道要不要把它钉住。
@@ -1508,8 +1455,12 @@ impl TuiApp {
                 .capture_viewport_anchor(final_text_width, frame.history_height)
                 .map(|anchor| (anchor, final_text_width, frame.history_height));
 
-            // 本帧滚动上界要跟着刚写入的内容走：键路由读的就是它。
-            frame.refresh_scroll_bound(self.active_history());
+            // 事件已经应用完毕：重新按**事件之后**的真实状态规划这一帧。
+            // 转正/回执会真正清掉队列条目（上面的事件按转正后的高度折行，但预览
+            // 仍按 pre-event 队列渲染），历史也可能刚越过视口多占一列滚动条。
+            // 从这一刻起 `frame` 描述的就是将要绘制的那一帧：键路由、鼠标命中
+            // 测试与绘制读同一份 post-event 几何。
+            self.replan_frame(&mut frame, area);
 
             // Advance status bar interpolation + spinner (~30hz).
             self.session.statusbar_state.tick();

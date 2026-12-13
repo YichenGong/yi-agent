@@ -171,6 +171,19 @@ pub(crate) fn compute_layout(
     }
 }
 
+/// The queued-message preview rows for a frame, folded to `width`.
+///
+/// Both plans of a frame render the preview through this one helper so the
+/// pre-event measure and the post-event re-render can never disagree about how
+/// a line is folded.
+pub(crate) fn queued_preview_lines(
+    items: &[String],
+    width: u16,
+    theme: TuiTheme,
+) -> Vec<Line<'static>> {
+    crate::tui::queued::render_queued_preview_with(items, width, theme)
+}
+
 /// Blank padding rows above and below the input text inside the input card.
 ///
 /// The card is deliberately more than one row tall so it reads as a card rather
@@ -307,16 +320,21 @@ pub(crate) fn wrap_input_buffer_with_cursor(
     (lines, resolved_cursor_row)
 }
 
-/// Everything one frame needs to know about geometry, computed once per frame
-/// and then shared by rendering, scroll anchoring and key routing.
+/// Everything one frame needs to know about geometry, shared by rendering,
+/// scroll anchoring and key routing.
 ///
 /// Before this existed, a single frame called `compute_layout` up to three
 /// times and `text_width` three times. Any of those call sites could disagree
 /// with the others, which is how "the mouse scrolled a region the renderer had
 /// already moved" bugs happen.
+///
+/// A frame is planned twice, both times through [`TuiApp::plan_frame`]: once
+/// before its agent events land (so event cells are wrapped at the width the
+/// frame will paint) and once via [`TuiApp::replan_frame`] after them, so key
+/// routing, mouse hit-testing and the draw all read post-event geometry.
 pub(crate) struct FramePlan {
     /// The full terminal rect this frame covers.
-    #[allow(dead_code)] // read by tests and by the key routing moved in Task 6
+    #[cfg(test)]
     pub(crate) area: ratatui::layout::Rect,
     pub(crate) layout: LayoutInfo,
     pub(crate) history_width: u16,
@@ -327,35 +345,27 @@ pub(crate) struct FramePlan {
     pub(crate) history_text_width: u16,
     /// Largest meaningful scroll offset for the visible history right now.
     pub(crate) max_scroll_offset: usize,
-    /// The queued-message preview rows this frame will draw. Kept here so the
-    /// preview is rendered once, not once for measuring and once for drawing.
+    /// The queued-message preview rows this frame will draw. Planned once from
+    /// the pre-promotion queue (to size the event wrap width) and re-rendered
+    /// by the replan from the queue's real post-event contents.
     pub(crate) queued_lines: Vec<Line<'static>>,
 }
 
-impl FramePlan {
-    /// Re-derive the scroll bound after this frame's agent events were applied.
-    ///
-    /// Geometry is fixed for the frame (a queued-preview change is already
-    /// accounted for by the caller), but the *content* grows as events land, so
-    /// the scrollbar bound has to follow it.
-    pub(crate) fn refresh_scroll_bound(&mut self, history: &HistoryState) {
-        self.max_scroll_offset =
-            history.max_scroll_offset(self.history_text_width, self.history_height);
-    }
-}
-
 impl TuiApp {
-    /// Compute the frame geometry exactly once.
+    /// Compute the frame geometry for a frame whose events have not been
+    /// applied yet.
     ///
-    /// `queued_lines` must already be the rows this frame will draw — i.e. the
-    /// queue *after* the promotions this frame is about to perform, otherwise
-    /// the history area would be measured too short and every cell this frame
-    /// pushes would be wrapped at the wrong width.
+    /// `queued_items` must already exclude the promotions this frame is about
+    /// to perform, otherwise the history area would be measured too short and
+    /// every cell this frame pushes would be wrapped at the wrong width. The
+    /// caller must call [`TuiApp::replan_frame`] once those events have landed,
+    /// so the same frame object describes the post-event frame that is drawn.
     pub(crate) fn plan_frame(
         &self,
         area: ratatui::layout::Rect,
-        queued_lines: Vec<Line<'static>>,
+        queued_items: &[String],
     ) -> FramePlan {
+        let queued_lines = queued_preview_lines(queued_items, area.width, self.env.theme);
         let layout = compute_layout(
             area,
             self.active_input(),
@@ -368,6 +378,7 @@ impl TuiApp {
         let history_text_width = history.text_width(history_area.width, history_area.height);
         let max_scroll_offset = history.max_scroll_offset(history_text_width, history_area.height);
         FramePlan {
+            #[cfg(test)]
             area,
             history_width: history_area.width,
             history_height: history_area.height,
@@ -377,6 +388,50 @@ impl TuiApp {
             queued_lines,
             layout,
         }
+    }
+
+    /// Recompute `frame` from the state reached after this frame's events were
+    /// applied.
+    ///
+    /// The pre-event plan sizes history/input/queue from the queue *after* the
+    /// promotions this frame performs, which is what the event cells must be
+    /// wrapped at. Applying events then changes the queue (a promotion or an
+    /// interjection receipt) and grows history, so the frame that key routing,
+    /// mouse hit-testing and the draw read has to be recomputed from the
+    /// post-event state: `queued_lines` is re-rendered from the queue's real
+    /// contents and every geometry field — including `history_text_width`, which
+    /// gains or loses the scrollbar column as content crosses the viewport — is
+    /// re-derived. Leaving any field derived from pre-event content is the stale
+    /// geometry this exists to prevent.
+    ///
+    /// Must be called before key routing and the draw.
+    pub(crate) fn replan_frame(&self, frame: &mut FramePlan, area: ratatui::layout::Rect) {
+        let queued_lines =
+            queued_preview_lines(self.loop_bk.queued.items(), area.width, self.env.theme);
+        let layout = compute_layout(
+            area,
+            self.active_input(),
+            self.loop_bk.pending_quit,
+            &self.popups.popup,
+            queued_lines.len() as u16,
+        );
+        let history_area = layout.chunks[HISTORY_CHUNK];
+        let history = self.active_history();
+        let history_text_width = history.text_width(history_area.width, history_area.height);
+        // Carried so a second replan does not need the caller to remember the
+        // terminal size; only tests ever read it back.
+        #[cfg(test)]
+        {
+            frame.area = area;
+        }
+        frame.history_width = history_area.width;
+        frame.history_height = history_area.height;
+        frame.input_width = layout.chunks[INPUT_CHUNK].width;
+        frame.history_text_width = history_text_width;
+        frame.max_scroll_offset =
+            history.max_scroll_offset(history_text_width, history_area.height);
+        frame.queued_lines = queued_lines;
+        frame.layout = layout;
     }
 
     /// Draw one frame from an already-computed [`FramePlan`].

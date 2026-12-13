@@ -399,10 +399,8 @@ impl TuiApp {
                 KeyOutcome::None
             }
             SlashCommand::Effort => {
-                // 与 `/model` 同形状：清单相关的判定（当前条目默认档）已经由
-                // run_loop 解析成 `current_effort`/`effort_source` 传进来，
-                // 这里只负责校验 + 下发 + 打印状态。
-                // 条目选择与 `current_effort` 同一条规则：会话覆盖 > 注入 > 清单默认。
+                // 当前档位与来源由本函数开头的 `resolve_effort_state` 解析
+                // （会话覆盖 > 注入 > 清单默认），这里只负责校验 + 下发 + 打印状态。
                 // 能力未知（`None`）时 `handle_effort_command` 沿用七档白名单。
                 let supported = yi_agent_runtime::models::effective_entry_with_injection(
                     catalog,

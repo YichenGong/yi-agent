@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::queued::SubmitOutcome;
 use crate::tui::state::TaskStatus;
 use ratatui::style::Color;
 use unicode_width::UnicodeWidthStr;
@@ -13464,7 +13465,7 @@ pub(super) struct TestAppHandles {
 fn frame_plan_captures_consistent_geometry_for_main_view() {
     let area = ratatui::layout::Rect::new(0, 0, 100, 30);
     let (app, _handles) = test_tui_app();
-    let plan = app.plan_frame(area, Vec::new());
+    let plan = app.plan_frame(area, &[]);
 
     assert_eq!(plan.area, area);
     assert_eq!(plan.history_width, plan.layout.chunks[HISTORY_CHUNK].width);
@@ -13480,10 +13481,10 @@ fn frame_plan_captures_consistent_geometry_for_main_view() {
 }
 
 #[test]
-fn frame_plan_scroll_bound_follows_the_content_it_is_refreshed_against() {
+fn frame_plan_replan_follows_the_content_it_is_replanned_against() {
     let area = ratatui::layout::Rect::new(0, 0, 40, 12);
     let (mut app, _handles) = test_tui_app();
-    let mut plan = app.plan_frame(area, Vec::new());
+    let mut plan = app.plan_frame(area, &[]);
     assert_eq!(
         plan.max_scroll_offset, 0,
         "an empty history cannot scroll at all"
@@ -13497,7 +13498,7 @@ fn frame_plan_scroll_bound_follows_the_content_it_is_refreshed_against() {
             plan.history_text_width,
         );
     }
-    plan.refresh_scroll_bound(app.active_history());
+    app.replan_frame(&mut plan, area);
     assert!(
         plan.max_scroll_offset > 0,
         "content taller than the viewport must report a real scroll bound"
@@ -13506,6 +13507,117 @@ fn frame_plan_scroll_bound_follows_the_content_it_is_refreshed_against() {
         plan.max_scroll_offset,
         app.active_history()
             .max_scroll_offset(plan.history_text_width, plan.history_height),
+    );
+}
+
+/// Regression: the frame drawn by a tick must be measured *after* that tick's
+/// events land. The pre-event plan fits the viewport, so it keeps the full
+/// history width; once the pushed cells overflow it the renderer reserves the
+/// scrollbar column, and the frame that keys and draws have to read is one
+/// column narrower. The old bound refresh kept the pre-event width, so key
+/// routing clamped against a width the draw did not use.
+#[test]
+fn replan_after_overflow_moves_history_text_width_with_the_scrollbar() {
+    let area = ratatui::layout::Rect::new(0, 0, 40, 12);
+    let (mut app, _handles) = test_tui_app();
+    let mut frame = app.plan_frame(area, &[]);
+    assert_eq!(
+        frame.history_text_width, frame.history_width,
+        "content that fits shows no scrollbar, so text may use the full width"
+    );
+    assert_eq!(frame.max_scroll_offset, 0);
+
+    let height = frame.history_height as usize;
+    for index in 0..height * 2 {
+        app.main_history.push(
+            HistoryCell::AssistantMessage {
+                markdown: format!("line {index}"),
+            },
+            frame.history_width,
+        );
+    }
+    app.replan_frame(&mut frame, area);
+
+    assert_eq!(
+        frame.history_text_width,
+        frame.history_width - 1,
+        "an overflowing viewport reserves the scrollbar column"
+    );
+    assert_eq!(
+        frame.max_scroll_offset,
+        app.active_history()
+            .max_scroll_offset(frame.history_text_width, frame.history_height),
+        "the bound must be computed at the post-event width"
+    );
+    assert!(frame.max_scroll_offset > 0);
+}
+
+/// Regression: an interjection receipt or a turn-end promotion drains the queue
+/// during the frame's event loop. The pre-event preview was measured before the
+/// drain, so it still contains rows the frame must not paint; the replan must
+/// re-render from the drained queue.
+#[test]
+fn replan_after_queue_drain_drops_stale_preview_rows() {
+    let area = ratatui::layout::Rect::new(0, 0, 60, 20);
+    let (mut app, _handles) = test_tui_app();
+
+    // Queue two interjections behind the in-flight turn.
+    assert_eq!(
+        app.loop_bk.queued.submit("queued one".into()),
+        SubmitOutcome::Sent
+    );
+    assert_eq!(
+        app.loop_bk.queued.submit("queued two".into()),
+        SubmitOutcome::Queued
+    );
+    assert_eq!(
+        app.loop_bk.queued.submit("queued three".into()),
+        SubmitOutcome::Queued
+    );
+    let mut frame = app.plan_frame(area, app.loop_bk.queued.items());
+    assert_eq!(frame.queued_lines.len(), 3, "header + two managed entries");
+
+    // Apply the receipt the way the event loop does, then replan.
+    apply_interjection_event(
+        &AgentEvent::InterjectionAccepted {
+            seq: 1,
+            text: "queued two".into(),
+            tag: None,
+        },
+        &mut app.loop_bk.queued,
+        &mut app.main_input,
+        &mut app.main_history,
+        frame.history_text_width,
+    );
+    let after_drain: Vec<String> = app.loop_bk.queued.items().to_vec();
+    assert_eq!(
+        after_drain,
+        vec!["queued three".to_string()],
+        "the receipt drains the oldest entry"
+    );
+    app.replan_frame(&mut frame, area);
+
+    assert_eq!(
+        frame.queued_lines,
+        queued_preview_lines(&after_drain, area.width, app.env.theme),
+        "the preview must be re-rendered from the post-event queue"
+    );
+    assert_eq!(frame.queued_lines.len(), 2, "header + one managed entry");
+    assert!(
+        !frame
+            .queued_lines
+            .iter()
+            .any(|line| line.to_string().contains("queued two")),
+        "no stale preview row may survive the drain"
+    );
+
+    // A turn-end promotion drains one more; the replan must follow that too.
+    let promoted = app.loop_bk.queued.on_turn_end();
+    assert_eq!(promoted.as_deref(), Some("queued three"));
+    app.replan_frame(&mut frame, area);
+    assert!(
+        frame.queued_lines.is_empty(),
+        "a drained queue renders no preview at all"
     );
 }
 

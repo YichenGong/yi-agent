@@ -262,6 +262,8 @@ impl ModelPicker {
     }
 }
 
+/// 当前浮在最上层的东西：命令补全弹窗、运行时选择弹窗、子 agent 列表、
+/// trace 流、运行时提示。同一时刻通常只有一个非空，但它们各自独立开关。
 pub(crate) struct PopupStack {
     pub(crate) popup: Option<CommandPopup>,
     pub(crate) runtime_popup: RuntimePopup,
