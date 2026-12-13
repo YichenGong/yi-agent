@@ -458,10 +458,10 @@ impl Tool for BashTool {
 
         // Build the result text. The buffer was already capped at
         // MAX_OUTPUT_BYTES by `append_with_truncation`; the `*_truncated`
-        // flag + `*_skipped` count carry the information needed to build
-        // the prefix. `truncate_output` alone can't tell us whether
-        // truncation happened (the buffer is exactly at the cap, not
-        // above it).
+        // flag + `*_skipped` count carry the information `format_truncated`
+        // needs to build the prefix. The buffer length alone can't tell us
+        // whether truncation happened (it is exactly at the cap, not above
+        // it).
         let stdout_text = format_truncated(&stdout_buf, stdout_truncated, stdout_skipped);
         let stderr_text = format_truncated(&stderr_buf, stderr_truncated, stderr_skipped);
 
@@ -527,22 +527,6 @@ fn format_truncated(bytes: &[u8], truncated: bool, skipped: usize) -> String {
         )
     } else {
         String::from_utf8_lossy(bytes).into_owned()
-    }
-}
-
-/// Legacy helper kept for compatibility: truncates a raw buffer to the last
-/// MAX_OUTPUT_BYTES with a prefix. Kept for any callers that haven't been
-/// migrated to `format_truncated`.
-#[allow(dead_code)]
-fn truncate_output(bytes: &[u8]) -> Vec<u8> {
-    if bytes.len() <= MAX_OUTPUT_BYTES {
-        bytes.to_vec()
-    } else {
-        let start = bytes.len() - MAX_OUTPUT_BYTES;
-        let mut truncated =
-            format!("[truncated: showed last 100KB of {}B]\n", bytes.len()).into_bytes();
-        truncated.extend_from_slice(&bytes[start..]);
-        truncated
     }
 }
 

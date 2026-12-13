@@ -420,23 +420,6 @@ impl McpManager {
             .clone()
     }
 
-    /// 磁盘上的配置是否与上次见到的不一样(只比指纹)。
-    ///
-    /// `needs_reload` 走的是「读一次、复用解析结果」的路径,不使用本方法;
-    /// 它保留给只需要布尔判断的调用方(既有测试与将来的一次性检查)。
-    ///
-    /// 文件缺失且从未见过配置时返回 `false`(没什么可重载的);文件从有到无
-    /// 返回 `true`(server 全删了,得把它清出 registry)。
-    #[allow(dead_code)]
-    fn fingerprint_changed(&self, workdir: &Path) -> bool {
-        let current = self.config_fingerprint(workdir);
-        let last = self.last_seen_fingerprint();
-        match (current, last) {
-            (None, None) => false,
-            (a, b) => a != b,
-        }
-    }
-
     /// 每轮开跑前:是否需要重新 `reload`。
     ///
     /// 判据必须与 [`reload`](Self::reload) 的短路逐条对齐——`reload` 不会做任何事
