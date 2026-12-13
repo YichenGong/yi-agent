@@ -287,7 +287,7 @@ impl Sidecar {
             self.note_error(key, reason.clone());
         }
         let payload = status_payload(&state, reason, error_code);
-        let _ = app.emit(&event_name("status", key), payload);
+        let _ = app.emit(&event_name(EventKind::Status, key), payload);
     }
 }
 
@@ -349,14 +349,42 @@ impl Sidecar {
     }
 }
 
+/// 事件名契约的唯一来源：`desktop/bridge-events.json`。
+///
+/// 前端 `slots.ts` 从同一个 JSON 派生 `LOCAL_SLOT` / `EventKind` / `eventName`；
+/// 这里的常量必须与它逐字一致，由单测
+/// [`tests::bridge_event_constants_match_shared_json_contract`] 钉住。改契约时
+/// 只改 JSON 一处，两边都会在编译/测试阶段对不上而报错。
+const EVENT_SCHEME: &str = "app-server://";
+const LOCAL_SLOT: &str = "local";
+
+/// 桥接收到的三种帧各自对应一条前端事件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EventKind {
+    Message,
+    Request,
+    Status,
+}
+
+impl EventKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            EventKind::Message => "message",
+            EventKind::Request => "request",
+            EventKind::Status => "status",
+        }
+    }
+}
+
 /// 事件名格式的唯一来源：`app-server://{kind}/{slot}`。
-fn event_name(kind: &str, slot: &ProfileKey) -> String {
-    format!("app-server://{kind}/{}", slot.as_str())
+fn event_name(kind: EventKind, slot: &ProfileKey) -> String {
+    format!("{EVENT_SCHEME}{}/{}", kind.as_str(), slot.as_str())
 }
 
 /// 前端的槽位标识 → `ProfileKey`。`"local"` 是保留字。
 fn slot_key(raw: &str) -> ProfileKey {
-    if raw == "local" {
+    if raw == LOCAL_SLOT {
         ProfileKey::Local
     } else {
         ProfileKey::Remote(raw.to_string())
@@ -566,7 +594,7 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                 // 免得 UI 同时处理两种「断了」的表示。
                                 if matches!(key, ProfileKey::Local) {
                                     let _ = app.emit(
-                                        &event_name("status", &key),
+                                        &event_name(EventKind::Status, &key),
                                         serde_json::json!({"state":"exited","code":payload.code}),
                                     );
                                 }
@@ -1008,16 +1036,45 @@ fn remote_enabled_now() -> bool {
     )
 }
 
-fn remote_gate() -> Result<(), String> {
-    if remote_enabled_now() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`{}` is off (build kind: {}, see 实验开关)",
-            yi_agent_flags::registry::REMOTE_SSH_FLAG,
-            yi_agent_flags::build_kind()
-        ))
+/// `remote_ssh` 闸门令牌。封装在私有子模块里。
+///
+/// 关键点：`RemoteGateToken(())` 的字段只在 `gate_token` 内可见，于是
+/// **整个 crate 里唯一的构造点**是 [`gate_token::check`] —— 也就等价于
+/// [`remote_gate`]。连本文件里的 `#[cfg(test)] mod tests`（`use super::*`
+/// 之后看似能摸到 `RemoteGateToken`）也构造不出它，因为元组字段是私有的。
+///
+/// 因此任何「做真实远端动作」的私有 helper 只要签名要求 `RemoteGateToken`，
+/// 漏调闸门就是**编译错误**：拿不到 token 就没法调用 helper。这比原来用
+/// `include_str!("bridge.rs")` 扫源码的静态审计更硬——那条测试只要求函数体
+/// 里出现 `remote_gate()` 字样，写个永不执行的调用也能骗过它。
+mod gate_token {
+    /// 零大小证明：`remote_ssh` 闸门已经检查过。
+    pub(super) struct RemoteGateToken(());
+
+    /// 唯一构造点：`enabled` 为真时才发令牌。
+    pub(super) fn check(
+        enabled: bool,
+        flag: &str,
+        build_kind: &str,
+    ) -> Result<RemoteGateToken, String> {
+        if enabled {
+            Ok(RemoteGateToken(()))
+        } else {
+            Err(format!(
+                "`{flag}` is off (build kind: {build_kind}, see 实验开关)"
+            ))
+        }
     }
+}
+
+use gate_token::RemoteGateToken;
+
+fn remote_gate() -> Result<RemoteGateToken, String> {
+    gate_token::check(
+        remote_enabled_now(),
+        yi_agent_flags::registry::REMOTE_SSH_FLAG,
+        yi_agent_flags::build_kind(),
+    )
 }
 
 /// 开始连一台远端服务器。启动后由监督循环维持（断线自动重连、退避到 60s）。
@@ -1033,7 +1090,17 @@ pub async fn remote_connect(
     // 气隙环境、或发布渠道里没有这台机器的产物时，用户自带一份同架构二进制。
     from_path: Option<String>,
 ) -> Result<(), String> {
-    remote_gate()?;
+    let gate = remote_gate()?;
+    connect_remote(gate, app, server_id, from_path).await
+}
+
+/// [`remote_connect`] 的真实实现。要求 [`RemoteGateToken`]：调用方必须先过闸。
+async fn connect_remote(
+    _gate: RemoteGateToken,
+    app: AppHandle,
+    server_id: String,
+    from_path: Option<String>,
+) -> Result<(), String> {
     validate_profile_id(&server_id).map_err(|e| e.to_string())?;
     let key = ProfileKey::Remote(server_id.clone());
 
@@ -1232,7 +1299,11 @@ pub fn remote_disconnect(app: AppHandle, server_id: String) -> Result<(), String
 /// 「ssh 起了但还没握手」与「真的连上了」。
 #[tauri::command]
 pub fn remote_status(app: AppHandle) -> Result<serde_json::Value, String> {
-    remote_gate()?;
+    let gate = remote_gate()?;
+    remote_status_impl(gate, app)
+}
+
+fn remote_status_impl(_gate: RemoteGateToken, app: AppHandle) -> Result<serde_json::Value, String> {
     let state = app.state::<Sidecar>();
     let mut slots = serde_json::Map::new();
     for key in remote_status_keys(&state) {
@@ -1300,7 +1371,14 @@ pub fn remote_list() -> Result<serde_json::Value, String> {
 /// 之后再连），在这里探测会让「保存」按钮在断网时变成一条报错。
 #[tauri::command]
 pub async fn remote_upsert(server: serde_json::Value) -> Result<serde_json::Value, String> {
-    remote_gate()?;
+    let gate = remote_gate()?;
+    upsert_remote(gate, server).await
+}
+
+async fn upsert_remote(
+    _gate: RemoteGateToken,
+    server: serde_json::Value,
+) -> Result<serde_json::Value, String> {
     let path = remote_config_path();
     let mut config = crate::remote::config::load(&path);
     // 编辑时把被编辑的那一条从「已占用 id」里排除：否则它会与自己冲突，
@@ -1345,7 +1423,11 @@ pub async fn remote_upsert(server: serde_json::Value) -> Result<serde_json::Valu
 /// 删掉一台远端服务器：先断开（否则监督循环会继续为重连而持有它），再落盘。
 #[tauri::command]
 pub fn remote_remove(app: AppHandle, server_id: String) -> Result<(), String> {
-    remote_gate()?;
+    let gate = remote_gate()?;
+    remove_remote(gate, app, server_id)
+}
+
+fn remove_remote(_gate: RemoteGateToken, app: AppHandle, server_id: String) -> Result<(), String> {
     validate_profile_id(&server_id).map_err(|e| e.to_string())?;
 
     let path = remote_config_path();
@@ -1371,7 +1453,15 @@ pub fn remote_remove(app: AppHandle, server_id: String) -> Result<(), String> {
 /// 可达。静态审计 `every_remote_command_is_gated_or_is_cleanup` 也钉着这一点。
 #[tauri::command]
 pub async fn remote_trust_host(host: String, port: Option<u16>) -> Result<String, String> {
-    remote_gate()?;
+    let gate = remote_gate()?;
+    trust_host(gate, host, port).await
+}
+
+async fn trust_host(
+    _gate: RemoteGateToken,
+    host: String,
+    port: Option<u16>,
+) -> Result<String, String> {
     let host = host.trim().to_string();
     if host.is_empty() {
         return Err("host must not be empty".to_string());
@@ -1537,10 +1627,10 @@ fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) -> bool {
 
     match frame {
         Frame::ReverseRequest => {
-            let _ = app.emit(&event_name("request", slot), &value);
+            let _ = app.emit(&event_name(EventKind::Request, slot), &value);
         }
         Frame::Notification | Frame::Response => {
-            let _ = app.emit(&event_name("message", slot), &value);
+            let _ = app.emit(&event_name(EventKind::Message, slot), &value);
         }
         Frame::Garbage => {
             // 只报"有一帧非协议帧"，不打内容：静默丢弃会让排查变难，而整帧
@@ -1560,66 +1650,131 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// 开关是本功能的唯一入口（spec §5.3）：只要有一个 `remote_*` 命令没被闸住，
-    /// 关掉开关后它仍然可以从 webview 里调，等于开关没关。
+    // ---- 事件名契约与 remote_ssh 闸门（计划 03 · Task 3）----
+
+    /// 共享契约 `desktop/bridge-events.json` 必须与本文件的常量逐字一致。
     ///
-    /// 用 `include_str!` 读源码做静态审计，因为「有没有调用闸门」是结构事实，
-    /// 运行时测不到——闸门关着时每个命令都返回同一个错误，测不出谁漏了。
-    /// 例外只有两类，且都是**关开关时必须还能用**的收尾动作：
-    /// - `remote_disconnect` / `kill_remote_slots`：关开关要能杀进程、清状态
-    /// - `remote_enabled`：它就是回答「开关开了吗」，自己不能先闸
+    /// 前端 `slots.ts` 从同一个 JSON 派生事件名，Rust 这边是事件的生产者。任何
+    /// 一边改了字面量而没改 JSON（或反过来），这条测试就会红——比「两边各写一遍、
+    /// 靠 review 记得同步」可靠。
+    #[derive(serde::Deserialize)]
+    struct BridgeEventsContract {
+        scheme: String,
+        #[serde(rename = "localSlot")]
+        local_slot: String,
+        kinds: Vec<String>,
+    }
+
     #[test]
-    fn every_remote_command_is_gated_or_is_cleanup() {
-        let source = include_str!("bridge.rs");
-        let body_start = source.find("mod tests").expect("tests module");
+    fn bridge_event_constants_match_shared_json_contract() {
+        let raw = include_str!("../../bridge-events.json");
+        let contract: BridgeEventsContract =
+            serde_json::from_str(raw).expect("bridge-events.json must parse");
 
-        let mut ungated = Vec::new();
-        let mut cursor = 0usize;
-        while let Some(found) = source[cursor..].find("#[tauri::command]") {
-            let marker = cursor + found;
-            cursor = marker + 1;
-            if marker > body_start {
-                break;
-            }
-            let rest = &source[marker..];
-            let Some(fn_at) = rest.find("pub ") else {
-                continue;
-            };
-            let signature = &rest[fn_at..];
-            let Some(paren) = signature.find('(') else {
-                continue;
-            };
-            let name = signature["pub ".len()..paren]
-                .trim()
-                .trim_start_matches("async ")
-                .trim_start_matches("fn ")
-                .to_string();
-            if !name.starts_with("remote_") && name != "kill_remote_slots" {
-                continue;
-            }
-            // 函数体到下一个命令属性为止，足够覆盖本文件的写法。
-            // 起点必须越过属性行本身：`rest` 是从 `#[tauri::command]` 开始的，
-            // 直接 find 会立刻命中它自己（返回 0），把函数体截成空串——那样
-            // 每个命令都会被误判成「没闸」。这个断言必须自己先是对的。
-            let next = rest[1..]
-                .find("#[tauri::command]")
-                .map(|offset| offset + 1)
-                .unwrap_or(rest.len());
-            let body = &rest[..next];
-            let gated = body.contains("remote_gate()") || body.contains("remote_enabled_now()");
-            let cleanup = matches!(
-                name.as_str(),
-                "remote_disconnect" | "kill_remote_slots" | "remote_enabled"
-            );
-            if !gated && !cleanup {
-                ungated.push(name);
-            }
-        }
-
-        assert!(
-            ungated.is_empty(),
-            "these commands bypass the remote_ssh gate: {ungated:?}"
+        assert_eq!(
+            contract.scheme, EVENT_SCHEME,
+            "scheme drifted from the JSON"
         );
+        assert_eq!(
+            contract.local_slot, LOCAL_SLOT,
+            "localSlot drifted from the JSON"
+        );
+        assert_eq!(
+            ProfileKey::Local.as_str(),
+            LOCAL_SLOT,
+            "ProfileKey::Local must equal the shared localSlot"
+        );
+
+        let kinds: Vec<&str> = [EventKind::Message, EventKind::Request, EventKind::Status]
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect();
+        assert_eq!(contract.kinds, kinds, "kinds drifted from the JSON");
+
+        // 事件名本身也必须由契约常量拼出来。
+        assert_eq!(
+            event_name(EventKind::Message, &ProfileKey::Local),
+            format!("{EVENT_SCHEME}message/{LOCAL_SLOT}")
+        );
+    }
+
+    /// 闸门关着时 `remote_gate()` 必须返回错误。
+    ///
+    /// 测试构建里 `build_kind()` 恒为 `"release"`（`YI_BUILD_KIND` 从未注入），
+    /// 所以 `remote_enabled_now()` 恒为 false——这正好把「关」这一半钉住。
+    #[test]
+    fn remote_gate_returns_err_when_disabled() {
+        assert!(!remote_enabled_now(), "tests must run with the gate closed");
+        // 不用 `expect_err`：`RemoteGateToken` 刻意不实现 `Debug`（它不该被打印）。
+        match remote_gate() {
+            Ok(_) => panic!("gate must be closed in tests"),
+            Err(error) => assert!(
+                error.contains(yi_agent_flags::registry::REMOTE_SSH_FLAG),
+                "error must name the flag, got: {error}"
+            ),
+        }
+    }
+
+    /// 令牌的真实值表：`check(false, ..)` 永远给不出令牌，`check(true, ..)` 才能。
+    ///
+    /// 这是 `remote_gate()` 行为的内核；直接测 `gate_token::check` 能同时覆盖
+    /// 「关时拒绝」与「开时放行」两个分支，且不需要 dev 构建。
+    #[test]
+    fn gate_token_is_only_minted_when_enabled() {
+        assert!(gate_token::check(false, "flag", "release").is_err());
+        assert!(gate_token::check(true, "flag", "dev").is_ok());
+    }
+
+    /// 受闸门的命令在闸门关着时必须立刻报错，且**不碰任何真实副作用**。
+    ///
+    /// 闸门是每个命令的第一条语句：`remote_gate()?` 失败就在此返回，不会进入
+    /// `app.state::<Sidecar>()`、ssh、配置读写。
+    ///
+    /// 覆盖面说明（C4 的 fallback）：`remote_upsert` 与 `remote_trust_host` 不接收
+    /// `AppHandle`，可以直接按真实入口行为级调用。另外三个（`remote_connect` /
+    /// `remote_status` / `remote_remove`）需要 `AppHandle`，而 `#[tauri::command]`
+    /// 把整个函数对 `Wry` 单态化、宏又拒绝泛型运行时，所以拿不到可传入的
+    /// `MockRuntime` 句柄（实测 `E0277` / `E0308`）。它们的拒绝路径由两点保证：
+    /// (1) 包装体是同一句 `let gate = remote_gate()?; helper(gate, app, …)`，闸门
+    ///     失败即在进入 helper 前返回；(2) 各自的 helper 签名要求 `RemoteGateToken`，
+    ///     而该令牌只有 `remote_gate()` 能铸造——漏闸就是编译错误。
+    fn assert_gate_closed<T>(result: Result<T, String>, command: &str) {
+        match result {
+            Ok(_) => panic!("{command} must refuse when the gate is closed"),
+            Err(error) => assert!(
+                error.contains(yi_agent_flags::registry::REMOTE_SSH_FLAG),
+                "{command} error must name the flag, got: {error}"
+            ),
+        }
+    }
+
+    #[test]
+    fn remote_commands_deny_when_gate_closed() {
+        assert_gate_closed(
+            tauri::async_runtime::block_on(remote_upsert(json!({}))),
+            "remote_upsert",
+        );
+        assert_gate_closed(
+            tauri::async_runtime::block_on(remote_trust_host("host".into(), None)),
+            "remote_trust_host",
+        );
+    }
+
+    /// 收尾动作必须**不**过闸：关开关时要能杀进程、清状态、回答「开关开了吗」。
+    ///
+    /// 它们从不接收 `RemoteGateToken`（签名里没有），所以「关着也可调用」是结构
+    /// 事实。这里行为级确认 `remote_enabled()` 不 panic 且与闸门真值一致。
+    #[test]
+    fn cleanup_commands_remain_callable_when_gate_closed() {
+        assert_eq!(remote_enabled(), remote_enabled_now());
+        assert!(
+            !remote_enabled(),
+            "cleanup path must not panic and must read the gate"
+        );
+        // `remote_list` 关闸时返回 `{enabled:false, servers:[]}` 而不是报错。
+        let listed = remote_list().expect("remote_list must not error when closed");
+        assert_eq!(listed["enabled"], json!(false));
+        assert_eq!(listed["servers"], json!([]));
     }
 
     #[test]
@@ -1799,8 +1954,8 @@ mod tests {
 
     #[test]
     fn event_names_are_per_slot() {
-        let local = event_name("message", &ProfileKey::Local);
-        let remote = event_name("message", &ProfileKey::Remote("alpha".into()));
+        let local = event_name(EventKind::Message, &ProfileKey::Local);
+        let remote = event_name(EventKind::Message, &ProfileKey::Remote("alpha".into()));
         assert_eq!(local, "app-server://message/local");
         assert_eq!(remote, "app-server://message/alpha");
         assert_ne!(local, remote);
@@ -1813,13 +1968,14 @@ mod tests {
     /// 「本地」在前后端有第二套命名。
     #[test]
     fn local_slot_keeps_the_historical_event_prefix() {
-        for kind in ["message", "request", "status"] {
+        for kind in [EventKind::Message, EventKind::Request, EventKind::Status] {
             let name = event_name(kind, &ProfileKey::Local);
             assert!(
-                name.starts_with(&format!("app-server://{kind}")),
-                "{name} must keep the app-server://{kind} prefix"
+                name.starts_with(&format!("app-server://{}", kind.as_str())),
+                "{name} must keep the app-server://{} prefix",
+                kind.as_str()
             );
-            assert_eq!(name, format!("app-server://{kind}/local"));
+            assert_eq!(name, format!("app-server://{}/local", kind.as_str()));
         }
     }
 

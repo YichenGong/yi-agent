@@ -1,20 +1,24 @@
 /**
  * 槽位标识与事件名。
  *
- * **必须与 Rust 侧 `bridge.rs` 的 `event_name` 保持一致**：那里是
- * `format!("app-server://{kind}/{}", slot.as_str())`，本地固定 `"local"`。
- * 两边各写一遍是既有架构的既成事实（前端不 import Rust），所以这里只做一件事：
- * 把它变成唯一常量，别处不再出现裸字符串。
+ * **事件名契约的唯一来源是 `desktop/bridge-events.json`**，三处共用它：
+ * 本文件（前端消费）、`desktop/src-tauri/src/bridge.rs`（Rust 生产）与
+ * 契约校验单测 `bridge_event_constants_match_shared_json_contract`。
+ * 以前是「两边各写一遍」，改一边忘另一边只能靠人肉 review；现在两边都从
+ * 同一个 JSON 派生，漂移会在 tsc 或 Rust 单测里直接爆炸。
  */
 
+import contract from "../../bridge-events.json";
+
 /** 本地 sidecar 的固定槽位名，与 `ProfileKey::Local.as_str()` 对齐。 */
-export const LOCAL_SLOT = "local";
+export const LOCAL_SLOT: string = contract.localSlot;
 
 /** 远端槽位名即 `remote.json` 里的 profile id。 */
 export type Slot = string;
 
-export type EventKind = "message" | "request" | "status";
+/** 事件种类，派生自共享契约的 `kinds`。 */
+export type EventKind = (typeof contract.kinds)[number];
 
 export function eventName(kind: EventKind, slot: Slot): string {
-  return `app-server://${kind}/${slot}`;
+  return `${contract.scheme}${kind}/${slot}`;
 }
