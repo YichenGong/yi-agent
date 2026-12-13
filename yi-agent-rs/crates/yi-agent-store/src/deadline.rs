@@ -1,83 +1,31 @@
 //! Monotonic total-budget accounting.
 //!
 //! Every deadline in this protocol is a *total* budget for a whole operation, not
-//! a per-syscall timeout. That distinction is load-bearing: the spec forbids
-//! reusing the business IPC's 30-second request timeout as if it were the 10-second
-//! teardown guarantee, and it forbids per-object budgets that would multiply by
-//! the number of clients. One `Deadline` object is threaded through every hop of
-//! an operation instead.
-//!
-//! Time is read from a [`Clock`] rather than directly from `Instant::now()`, so a
-//! test can drive a whole teardown sequence without sleeping, and a suspend/resume
-//! adapter can substitute a suspend-aware clock where one exists. `Clock` itself
-//! has no Tokio or business dependency, so it stays usable from the smallest
-//! consumers that need only a budget.
+//! a per-syscall timeout. One `Deadline` object is threaded through every hop of
+//! an operation so budgets never multiply across retries or hops.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// A monotonic time source, expressed as time since an arbitrary origin.
-///
-/// Implementations must be monotonic. `Duration` (not `Instant`) is the unit so
-/// the trait stays object-safe, serializable in handover state, and usable from a
-/// fake clock in tests.
-pub trait Clock: Send + Sync {
-    /// Time elapsed since this clock's origin.
-    fn now(&self) -> Duration;
-}
-
-/// The production clock: process-monotonic, immune to wall-clock jumps and NTP.
-pub struct MonotonicClock {
-    origin: Instant,
-}
-
-impl MonotonicClock {
-    pub fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
-    }
-}
-
-impl Default for MonotonicClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Clock for MonotonicClock {
-    fn now(&self) -> Duration {
-        self.origin.elapsed()
-    }
-}
-
-#[derive(Clone)]
-struct DeadlineInner {
-    clock: Arc<dyn Clock>,
-    /// `clock.now()` at which the budget is exhausted.
-    expires_at: Duration,
-}
-
 /// A total budget for one operation, shared by every I/O hop inside it.
-#[derive(Clone)]
-pub struct Deadline(DeadlineInner);
+#[derive(Clone, Copy)]
+pub struct Deadline {
+    expires_at: Option<Instant>,
+}
 
 impl Deadline {
-    /// A budget of `budget` starting now, on the production monotonic clock.
+    /// A budget of `budget` starting now, on the process monotonic clock.
     pub fn after(budget: Duration) -> Self {
-        Self::with_clock(budget, Arc::new(MonotonicClock::new()))
-    }
-
-    /// A budget driven by an injected clock. Tests supply a fake; a
-    /// suspend-aware adapter supplies a platform clock.
-    pub fn with_clock(budget: Duration, clock: Arc<dyn Clock>) -> Self {
-        let expires_at = clock.now().saturating_add(budget);
-        Self(DeadlineInner { clock, expires_at })
+        Self {
+            expires_at: Instant::now().checked_add(budget),
+        }
     }
 
     /// Budget left, saturating at zero. Never negative, never panics on overflow.
     pub fn remaining(&self) -> Duration {
-        self.0.expires_at.saturating_sub(self.0.clock.now())
+        match self.expires_at {
+            Some(expires_at) => expires_at.saturating_duration_since(Instant::now()),
+            None => Duration::MAX,
+        }
     }
 
     /// `ask` capped by what is left. Callers pass their own per-hop timeout
@@ -98,5 +46,39 @@ impl std::fmt::Debug for Deadline {
         f.debug_struct("Deadline")
             .field("remaining", &self.remaining())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_budget_is_immediately_expired() {
+        let deadline = Deadline::after(Duration::ZERO);
+        assert!(deadline.is_expired());
+        assert_eq!(deadline.remaining(), Duration::ZERO);
+        assert_eq!(deadline.clamp(Duration::from_secs(2)), Duration::ZERO);
+    }
+
+    #[test]
+    fn clamp_caps_request_to_remaining_budget() {
+        let deadline = Deadline::after(Duration::from_secs(10));
+        assert!(!deadline.is_expired());
+        assert_eq!(
+            deadline.clamp(Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        assert!(deadline.clamp(Duration::from_secs(60)) <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn huge_budget_does_not_panic_on_overflow() {
+        let deadline = Deadline::after(Duration::MAX);
+        assert!(!deadline.is_expired());
+        assert_eq!(
+            deadline.clamp(Duration::from_secs(2)),
+            Duration::from_secs(2)
+        );
     }
 }

@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -353,12 +352,6 @@ fn glob_match(pattern: &str, path: &str) -> bool {
     glob::Pattern::new(pattern)
         .map(|p| p.matches(path))
         .unwrap_or(false)
-}
-
-#[async_trait]
-pub trait PrefixExtractor: Send + Sync {
-    /// 从 bash 命令提取前缀。返回 None 表示 LLM 不可用或超时。
-    async fn extract(&self, command: &str) -> Option<String>;
 }
 
 /// 简单规则兜底:取管道前的第一个 token + 子命令(若存在且非参数)

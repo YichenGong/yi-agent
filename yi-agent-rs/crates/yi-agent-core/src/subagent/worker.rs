@@ -835,35 +835,6 @@ pub trait WorkerWorkspaceService: Send + Sync {
     }
 }
 
-/// The service installed where no workspace can exist: every placement is
-/// refused, so a task that reaches it fails loudly instead of running in the
-/// wrong directory.
-#[derive(Debug, Default)]
-pub struct UnavailableWorkspaceService;
-
-impl WorkerWorkspaceService for UnavailableWorkspaceService {
-    fn in_place_workspace(
-        &self,
-        _root_session_id: &RootSessionId,
-        _task_id: &TaskId,
-        _attempt_id: &AttemptId,
-    ) -> Result<WorkerWorkspace, WorkerError> {
-        Err(WorkerError::Startup(
-            "coding workspace service is unavailable".into(),
-        ))
-    }
-
-    fn workspace_in(
-        &self,
-        _task_id: &TaskId,
-        _workdir: &std::path::Path,
-    ) -> Result<WorkerWorkspace, WorkerError> {
-        Err(WorkerError::Startup(
-            "coding workspace service is unavailable".into(),
-        ))
-    }
-}
-
 /// Constructs an application-specific `Agent` worker without making core
 /// depend on the CLI, provider bootstrap, or tool registry construction.
 pub trait AgentWorkerFactory: Send + Sync {
