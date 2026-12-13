@@ -10,7 +10,7 @@
 //! 释放的唯一依据是观测到的会话死亡，而不是卡片的某个状态字。
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Local};
 use serde::Deserialize;
@@ -23,6 +23,7 @@ use crate::inbox::{self, InboxOutcome};
 use crate::lease::{self, Lease};
 use crate::merge;
 use crate::persist;
+use crate::quota;
 use crate::resident;
 use crate::worktree::{ensure_worktree, slugify};
 
@@ -324,15 +325,33 @@ pub struct DriverResult {
     pub error_code: Option<String>,
 }
 
+/// 服务的内存态，由 `BoardService::inner` 这把互斥量保护。
+///
+/// **持锁期间只许碰内存与本进程的 OS 锁句柄交接。** 具体地说，持有 `self.lock()`
+/// 返回的 guard 时禁止：
+///
+/// - 任何磁盘 I/O（`persist::with_board`、`merge_attempt::*`、`observation::*`、
+///   读租约目录……统统不行）;
+/// - 任何 `FileLock` 获取（`lease::acquire_in`、`merge_lock::acquire_with_holder`、
+///   `quota::LocalActivity::publish`……）;
+/// - 任何子进程;
+/// - `kill(pid, 0)` 之类的存活探测（`merge_lock::holder_alive`）。
+///
+/// 这些都是慢操作，甚至可能在等锁/等子进程时无限期阻塞；把它们放在 `inner` 里，
+/// 同进程所有拍都会陪着一起卡。需要放掉 OS 锁句柄（`Lease` / `MergeLock`）时，
+/// 在锁内把它 `take` / `remove` 进局部变量，`drop(inner)` 之后再在外面 drop。
+///
+/// 与其它锁的关系：**没有跨锁顺序**。`Inner`、`activity`、`board.lock` 三者
+/// 任意时刻只能持有一把；需要同时用两把时，必须先在短锁内复制出局部数据并释放。
+///
+/// 只放常量级字段：不随每拍变化、不可变的配置（如租约目录）挂在
+/// `BoardService` 上，不占这里的锁。
 struct Inner {
     /// 已认领卡片持有的槽位租约。`Running` 卡片也仍在这里，直到终态释放。
     ///
     /// 这是**进程态**：`flock` fd 只能活在持有它的进程里，因此绝不进
     /// board.json。看板数据本身是共享态，只在磁盘上有一份真相。
     leases: std::collections::HashMap<CardId, Lease>,
-    /// `None` 表示拿不到全局租约目录：`next_launch` 必须报错而不是私自
-    /// 造一个目录，否则会和别的进程用两个互不相干的池子、悄悄超配额。
-    leases_dir: Option<PathBuf>,
     /// 已交给宿主、还没收到回报的动作，按 `action_id` 索引。
     ///
     /// 两副担子：① 它是 `card_id → thread_id` 映射的另一半——`thread_id` 只由
@@ -354,11 +373,6 @@ struct Inner {
     driver_tick_seq: u64,
     /// 记录被受理（`Accepted`）在第几拍。`None` 表示还没有一条被受理的合并记录。
     merge_accepted_on_tick: Option<u64>,
-    /// 本实例在整机活动表里的登记（`<quota-domain>/activity/<owner>.activity`）。
-    ///
-    /// 惰性建立：只有真的推进过一拍才写。`None` 表示配额域不可解析（`HOME`
-    /// 缺失）或还没发布过——两者都不该让本实例"看起来在跑"。
-    activity: Option<crate::quota::LocalActivity>,
 }
 
 /// 一个已交出、等回报的动作。
@@ -396,6 +410,19 @@ enum PendingKind {
     ResumeForMerge,
 }
 
+/// 看板服务：把 board.json 与全局并发槽位收敛到一把锁。
+///
+/// **锁纪律**（违反任意一条都会把慢操作塞进热路径，或造成 AB/BA 死锁）：
+///
+/// - `inner`（`self.lock()`）只保护内存态：持锁期间禁止磁盘 I/O、`FileLock`
+///   获取、子进程、存活探测。需要放掉 `Lease` / `MergeLock` 时，在锁内把它们
+///   移进局部变量，`drop(inner)` 之后再在外面 drop。
+/// - `activity`（`self.lock_activity()`）是**叶子锁**：在里面绝不碰 `Inner`、
+///   `board.lock` 或任何其它服务锁。`LocalActivity::publish` 会写磁盘，那正是
+///   它必须独立成锁的原因。
+/// - 三者 `{Inner, activity, board.lock}` **没有**跨锁顺序：任意时刻只持一把。
+///
+/// 不可变的派生数据（`leases_dir`）直接挂在 `Self` 上，因此读它不需要任何锁。
 pub struct BoardService {
     state_dir: PathBuf,
     project_root: PathBuf,
@@ -424,6 +451,21 @@ pub struct BoardService {
     /// 注入后**不读**真实 `$HOME`——否则测试会读到跑测试那台机器上的真实配额，
     /// 结果随环境而变。`None` 时才回退到真实 `HOME`。
     home: Option<PathBuf>,
+    /// 全机共享的租约目录。`None` 表示拿不到全局租约目录：`next_launch` 必须
+    /// 报错而不是私自造一个目录，否则会和别的进程用两个互不相干的池子、悄悄
+    /// 超配额。
+    ///
+    /// **构造后不再变**，所以直接在 `Self` 上无锁读：它曾是 `Inner` 的字段，
+    /// 每次 `next_launch` / `driver_step` 都要抢 `inner` 只为克隆一个路径。
+    leases_dir: Option<PathBuf>,
+    /// 本实例在整机活动表里的登记（`<quota-domain>/activity/<owner>.activity`）。
+    ///
+    /// 惰性建立：只有真的推进过一拍才写。`None` 表示配额域不可解析（`HOME`
+    /// 缺失）或还没发布过——两者都不该让本实例"看起来在跑"。
+    ///
+    /// 独立的叶子锁：`publish` 会写磁盘，把它留在 `inner` 里等于每拍都持着
+    /// 服务主锁做一次文件 I/O。**锁内绝不碰 `Inner` 或 `board.lock`。**
+    activity: Mutex<Option<crate::quota::LocalActivity>>,
     inner: Mutex<Inner>,
 }
 
@@ -454,7 +496,7 @@ impl BoardService {
     }
 
     pub fn new(state_dir: PathBuf, project_root: PathBuf, home: Option<PathBuf>) -> Self {
-        // 先按借用算 resident_dir，再让 leases_dir 的 `map` 消费 `home`。
+        // 先按借用算 resident_dir，再让 leases_dir 的 `map` 借用 `home`。
         let resident_dir = home
             .as_ref()
             .map(|home| home.join(".yi-agent"))
@@ -464,13 +506,12 @@ impl BoardService {
         // 写不了宿主日志的真实落点；所以这里只认 `YI_AGENT_HOME` / 真实 `HOME`，
         // 测试通过 `with_instance_home` 显式替换。
         let instance_home = instance_home_from_env();
+        // 与 `lease::global_leases_dir` 同一条解析链，只是注入 `home` 时以它
+        // 为准（测试据此不碰真实的 `$HOME`）。
         let leases_dir = home
-            .as_ref()
-            .map(|home| {
-                home.join(".yi-agent")
-                    .join("superpowers-kanban")
-                    .join("leases")
-            })
+            .as_deref()
+            .and_then(crate::quota::QuotaDomain::resolve)
+            .map(|domain| domain.leases_dir())
             .or_else(lease::global_leases_dir);
         Self {
             state_dir,
@@ -482,9 +523,10 @@ impl BoardService {
             // 受管入口显式打开。
             managed: false,
             home,
+            leases_dir,
+            activity: Mutex::new(None),
             inner: Mutex::new(Inner {
                 leases: Default::default(),
-                leases_dir,
                 pending_actions: Default::default(),
                 merge_gate: None,
                 next_action_seq: 0,
@@ -495,7 +537,6 @@ impl BoardService {
                     std::process::id(),
                     chrono::Local::now().timestamp_millis()
                 ),
-                activity: None,
             }),
         }
     }
@@ -564,6 +605,14 @@ impl BoardService {
         self.inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// 活动登记的叶子锁。中毒同样照样用：那份状态只是要写出去的计数，
+    /// `panic` 不会让它半写，因此毒化不值得让整拍停摆。
+    fn lock_activity(&self) -> MutexGuard<'_, Option<quota::LocalActivity>> {
+        self.activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 本拍**允许写进观测旁路**的会话 ID 集合。
@@ -733,7 +782,7 @@ impl BoardService {
         // 前置检查必须**早于**消费回报：拿不到全局租约目录时 `next_launch` 只会
         // 整拍报错，而错误会让宿主把这批回报当作「没送到」重发；可回报已经消费
         // 掉了，重发的那份会被当成陌生动作丢弃，那次账就永久丢了。
-        if self.lock().leases_dir.is_none() {
+        if self.leases_dir.is_none() {
             return Err("no lease directory".into());
         }
 
@@ -1188,11 +1237,19 @@ impl BoardService {
             // 清不掉:安全门仍在,这是**正确**的保守结局,但必须让人看见。
             eprintln!("yi-agent kanban: {error}");
         }
-        let mut inner = self.lock();
-        inner.merge_gate = None;
-        inner.merge_accepted_on_tick = None;
-        inner.leases.remove(&CardId::new(card_id));
+        let (gate, lease) = {
+            let mut inner = self.lock();
+            inner.merge_accepted_on_tick = None;
+            (
+                inner.merge_gate.take(),
+                inner.leases.remove(&CardId::new(card_id)),
+            )
+        };
+        // 锁外清 holder 再放 OS 锁：清 holder 时仍持有 gate（若本进程拥有），
+        // 防止其他进程提前抢锁后再被我们误删。
         crate::merge_lock::clear_holder_if_matches(&self.state_dir, card_id, std::process::id());
+        drop(gate);
+        drop(lease);
     }
 
     /// 看板快照（克隆）：一次决策取一份，避免边决策边读到漂移的状态。
@@ -1260,7 +1317,7 @@ impl BoardService {
         // FIFO 只看入队时刻;同一时刻（旧数据没有时间戳）按 order 再按 id 兜底,
         // 保证每拍挑中的是同一张。判据与 `list` 报出的名次共用一份。
         candidates.sort_by(cmp_merge_queue_order);
-        let leases_dir = inner.leases_dir.clone()?;
+        let leases_dir = self.leases_dir.clone()?;
         for card in candidates {
             // 实现卡要先确认能回到原会话,否则连名额都不该拿:一张缺绑定的卡
             // 交给人工,而不是占着额度反复重试。
@@ -1773,10 +1830,9 @@ impl BoardService {
             return;
         };
         let owner = format!("{}-{}", self.instance_owner_prefix(), std::process::id());
-        let mut inner = self.lock();
-        let activity = inner
-            .activity
-            .get_or_insert_with(|| crate::quota::LocalActivity::new(domain, owner));
+        // 活动登记是**叶子锁**：`publish` 会写磁盘，绝不能把它塞进 `inner`。
+        let mut guard = self.lock_activity();
+        let activity = guard.get_or_insert_with(|| crate::quota::LocalActivity::new(domain, owner));
         if let Err(error) = activity.publish(sessions) {
             eprintln!("yi-agent kanban: could not publish activity: {error}");
         }
@@ -1905,7 +1961,7 @@ impl BoardService {
             return Ok(None);
         }
         let mut inner = self.lock();
-        let Some(dir) = inner.leases_dir.clone() else {
+        let Some(dir) = self.leases_dir.clone() else {
             return Err("no lease directory".into());
         };
         // 租约池按**峰值**开，不用 `budget`：`acquire_in` 按 `0..limit` 编号复用
@@ -2004,7 +2060,7 @@ impl BoardService {
     ///    这是最容易漏的一类：若不保留，每拍都会先丢掉自己的名额再抢回来，
     ///    中间那一瞬足以让另一张卡启动。
     fn reconcile_leases_locked(&self, inner: &mut Inner, limit: u16) {
-        let Some(dir) = inner.leases_dir.clone() else {
+        let Some(dir) = self.leases_dir.clone() else {
             return;
         };
         let observations = crate::observation::load(&self.state_dir);
@@ -2528,16 +2584,19 @@ impl BoardService {
     pub fn merge_finish(&self, card_id: &str) -> Result<MergeFinish, String> {
         // 安全记录还在:这一轮有没有结束不是调用方说了算。daemon 会在
         // 「匹配结果之后的一拍、匹配会话明确 idle」时自己放门。
+        //
+        // 读盘在锁外：安全记录不属于 `Inner`，也不该让整拍陪着等一次文件 I/O。
         let attempt = crate::merge_attempt::read(&self.state_dir)?;
-        if let Some(record) = &attempt {
-            if record.card_id != card_id {
-                // 不是这张卡的账:零副作用（不碰 holder、不碰 gate）。
-                return Ok(MergeFinish::Waiting);
-            }
+        if attempt.is_some() {
+            // 在飞（无论是不是这张卡的账）：零副作用，不碰 holder、不碰 gate。
             return Ok(MergeFinish::Waiting);
         }
-        let mut inner = self.lock();
-        let Some(gate) = inner.merge_gate.take() else {
+        // 短锁：只把 gate 交出来，随即放锁。
+        let gate = {
+            let mut inner = self.lock();
+            inner.merge_gate.take()
+        };
+        let Some(gate) = gate else {
             // 本进程没有名额。但记录的持有者可能已经死了（崩溃、或被换掉了）：
             // 那是条无从释放的残留，留着只会让 `list` 永远显示 `[merging]`、
             // 让用户以为还有人在合。`flock` 本身由内核释放，清记录是安全的。
@@ -2554,6 +2613,7 @@ impl BoardService {
         {
             crate::merge_lock::clear_holder(&self.state_dir);
         }
+        // 锁外放 OS 锁：`drop` 会走 `flock` 释放，不能让 `inner` 等它。
         drop(gate);
         Ok(MergeFinish::Released)
     }
@@ -5774,7 +5834,7 @@ mod tests {
         service.merge_request("card-1").unwrap();
         // 峰值 1,而这张卡自己的会话已经在跑并占着那一份。
         // 先取租约再进锁:同一个表达式里锁两次就是自锁。
-        let leases_dir = service.lock().leases_dir.clone().unwrap();
+        let leases_dir = service.leases_dir.clone().unwrap();
         let own_lease = crate::lease::acquire_in(&leases_dir, 1).expect("the card's own lease");
         service
             .lock()
