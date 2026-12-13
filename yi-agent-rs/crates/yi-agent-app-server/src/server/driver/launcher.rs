@@ -136,16 +136,6 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     /// 组长开关的判定函数。交给 `start_thread_core`，使被驱动的会话与手工会话
     /// 用同一个判定；每请求现读（spec §4.5），不在装配时冻结。
     pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
-    /// 驱动动作的准入闸门。`None` = 不设闸（RPC 路径用不着它：`turn/start` 的
-    /// 权限由 RPC scope 管，与插件无关）。
-    ///
-    /// # 为什么闸门在 launcher 里而不是在 driver_step 里
-    ///
-    /// `driver_step` 是纯协议逻辑（问插件、解析动作），它不该认识"谁能起会话"。
-    /// 但**执行**动作的是 launcher，所以判定必须紧贴执行点：解析成功但没权限时，
-    /// 既不能执行，也不能把失败记成"插件给了坏动作"——那会把一次权限拒绝伪装成
-    /// 插件 bug。放在这里，"拒绝"发生在任何会话被创建之前，且原因能原样上送。
-    pub(crate) driver_gate: Option<&'a (dyn crate::session_driver::DriverGate + 'a)>,
     /// 测试专用：在**真实** prepare 完成之后、**真实** send 之前插入一次实例级
     /// 回调。回调只替换本次 `prepared` 的发送端为「接收端已关闭」的真实 mpsc，
     /// 让 `send` 自己失败——不模拟 `send` 的结果，也不替换 prepare / launcher
@@ -179,13 +169,6 @@ where
                 driver_ref,
                 env,
             } => {
-                // 起会话之前先过闸。顺序是"先判权限，再解析归属/建会话"：
-                // 反过来的话，一次被拒绝的启动已经动了 `threads` 并落了盘，
-                // "拒绝"就只是给用户看的字。
-                if let Some(gate) = self.driver_gate {
-                    gate.may_launch(Path::new(workdir), plugin)
-                        .map_err(|reason| anyhow::anyhow!(reason))?;
-                }
                 self
                     // 归属由插件在动作里给出（`driver_project` 项目根 / `driver_ref` 驱动
                     // 方句柄），宿主原样落进 meta。缺字段（旧插件）时为 `None`，退化成

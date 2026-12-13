@@ -375,7 +375,6 @@ pub async fn serve_single_project_driver(
                             lead_action_inbox: &lead_action_inbox,
                             // 这是「补开一轮」而非组长唤醒:目标由事件给定。
                             lead_target: None,
-                            driver_gate: None,
                             #[cfg(test)]
                             before_prompt_send: None,
                         };

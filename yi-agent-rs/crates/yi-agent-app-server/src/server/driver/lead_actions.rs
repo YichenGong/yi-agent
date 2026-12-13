@@ -544,7 +544,6 @@ impl LeadActionCtx<'_> {
             lead_action_inbox: self.lead_action_inbox,
             lead_target: None,
             lead_gate: self.lead_gate,
-            driver_gate: None,
             #[cfg(test)]
             before_prompt_send: None,
         };
