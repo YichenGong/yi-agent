@@ -6,7 +6,7 @@
 //! 不再自动合并，也不再从任务状态推导卡片状态。
 //!
 //! 并发槽位与卡片状态**解耦**：一张卡被标了 `done` 但会话还开着，它仍然占名额，
-//! 因为它确实还在烧 token。租约按「活会话」持有（见 `reconcile_leases_locked`），
+//! 因为它确实还在烧 token。租约按「活会话」持有（见 `reconcile_leases`），
 //! 释放的唯一依据是观测到的会话死亡，而不是卡片的某个状态字。
 
 use std::path::{Path, PathBuf};
@@ -1348,7 +1348,7 @@ impl BoardService {
             //    一样拿不到,继续试只是白烧 CPU。
             //
             //    已经在跑的卡（绑定变了、或模型早写了一轮）不该再领第二份:
-            //    `reconcile_leases_locked` 已经按活会话给它记过一份。
+            //    `reconcile_leases` 已经按活会话给它记过一份。
             let already_leased = inner.leases.contains_key(&card.id);
             // 名额拿不到就整拍不推进（换一张卡也一样拿不到）。用 `then` +
             // `?` 表达，而不是 `let...else`：后者在 `Option` 返回里会被
@@ -1940,7 +1940,7 @@ impl BoardService {
     /// 认领下一张排队卡：先补账本进程已占的槽位，再领新租约、建 worktree。
     ///
     /// 名额的判据只有一条：**全局租约池还有空位**。卡片状态不参与——一张标了
-    /// `done` 但会话还开着的卡仍然占着它的租约（见 `reconcile_leases_locked`）。
+    /// `done` 但会话还开着的卡仍然占着它的租约（见 `reconcile_leases`）。
     pub fn next_launch(
         &self,
         budget: usize,
@@ -1960,83 +1960,118 @@ impl BoardService {
             eprintln!("yi-agent kanban: not launching: {reason}");
             return Ok(None);
         }
-        let mut inner = self.lock();
-        let Some(dir) = self.leases_dir.clone() else {
+        let Some(dir) = self.leases_dir.as_deref() else {
             return Err("no lease directory".into());
         };
         // 租约池按**峰值**开，不用 `budget`：`acquire_in` 按 `0..limit` 编号复用
         // 槽位，拿会变小的 `budget` 去开池会让两批会话撞到同一个槽。
         let limit = self.calendar().limit_at(now) as usize;
-        // 先补账：内存里的租约可能已经对应到死掉的会话（或反过来说，磁盘上还有
-        // 活会话但本进程是刚重启的，手里一个租约都没有）。这一步把「谁该占槽」
-        // 与「实际占槽」对齐，否则重启后名额会被别的项目抢走。
-        self.reconcile_leases_locked(&mut inner, limit as u16);
+        // 先补账，再占槽（全程不持 Inner）：内存里的租约可能已经对应到死掉的
+        // 会话（或反过来说，磁盘上还有活会话但本进程是刚重启的，手里一个租约
+        // 都没有）。这一步把「谁该占槽」与「实际占槽」对齐，否则重启后名额会被
+        // 别的项目抢走。
+        self.reconcile_leases(limit as u16);
         // 再占槽：拿不到就说明名额已满（含本进程自己已持有的）。
-        let Some(lease) = lease::acquire_in(&dir, limit) else {
+        let Some(lease) = lease::acquire_in(dir, limit) else {
             return Ok(None);
         };
-        let project_root = self.project_root.clone();
-        // 建 worktree 失败的错误在这里暂存：`with_board` 在闭包返回 `Err` 时**不
-        // 落盘**，而失败路径必须先落盘 `Failed`，所以闭包必须成功返回、错误留到
-        // 锁外再抛（见下）。
-        let mut worktree_failure: Option<String> = None;
-        // 队空时把刚拿到的租约原地丢掉（drop 即释放）。
+
+        struct ClaimedCard {
+            card_id: CardId,
+            is_merge: bool,
+            base_ref: Option<String>,
+            title: String,
+        }
+
+        // 阶段 1：短 `board.lock` 认领并落盘 `Running`（无 Inner、无 git 子进程）。
+        //
+        // 认领即占槽：卡片一旦进了 `Running`，它就必须有租约兜着，所以租约在
+        // 认领**之前**就拿到了；队空时把它原地丢掉（drop 即释放）。
         let claimed = persist::with_board(&self.state_dir, |board| {
             let Some(card_id) = board.claim_next_launch() else {
                 return Ok(None);
             };
-            let is_merge = board
+            let (is_merge, base_ref) = board
                 .get(&card_id)
-                .is_some_and(|card| card.kind == CardKind::Merge);
-            // 合并卡不建 kanban 分支：它的活儿是在**检出 base 的那棵树**里做合并。
-            // 实现卡才需要一张自己的 worktree 与 `kanban/<id>` 分支。
-            let workdir = if is_merge {
-                let base = board
-                    .get(&card_id)
-                    .and_then(|card| card.base_ref.clone())
-                    .unwrap_or_else(|| merge::default_branch(&project_root));
-                merge::prepare(&project_root, &base).map(|worktree| worktree.path)
-            } else {
-                let branch = format!("kanban/{}", slugify(&card_id));
-                ensure_worktree(&project_root, &card_id, &branch).map_err(|error| error.to_string())
-            };
-            let workdir = match workdir {
-                Ok(path) => path,
-                Err(error) => {
-                    // 认领即占槽：建 worktree 失败必须把卡片标为 Failed **并落盘**，
-                    // 否则它会卡在 Running 永远不再被认领。
-                    //
-                    // 用 `return Ok(None)`（闭包成功）而不是 `return Err(..)`：后者会让
-                    // `with_board` 丢弃上面这次 `transition(Failed)`，卡片就卡死了。
-                    //
-                    // 判词一并落盘：这是全自动路径上最常见的启动失败，只写 stderr
-                    // 的话重启后无处可查。
-                    let reason = format!("worktree for {card_id} failed: {error}");
-                    let _ = board.transition(&card_id, CardState::Failed);
-                    let _ = board.set_detail(&card_id, Some(reason.clone()));
-                    worktree_failure = Some(reason);
-                    return Ok(None);
-                }
-            };
-            let _ = board.set_workdir(&card_id, workdir.clone());
+                .map(|card| (card.kind == CardKind::Merge, card.base_ref.clone()))
+                .unwrap_or((false, None));
             let title = title_for(board, &card_id);
-            Ok(Some(LaunchClaim {
-                card_id: card_id.0,
-                workdir,
-                title,
+            Ok(Some(ClaimedCard {
+                card_id,
                 is_merge,
+                base_ref,
+                title,
             }))
         })?;
-        // 建 worktree 失败：状态已落盘为 `Failed`，现在才把错误抛出去（时机见上）。
-        if let Some(error) = worktree_failure {
+        let Some(claimed) = claimed else {
+            drop(lease);
+            return Ok(None);
+        };
+
+        // 阶段 2：双锁皆无，在锁外执行 git 子进程准备 worktree。
+        //
+        // 这是本函数唯一做重活的地方，也正是必须两阶段的原因：`merge::prepare`
+        // 与 `ensure_worktree` 会 fork git、可能跑几秒。若还把 `inner` 或
+        // `board.lock` 攥在手里，整个 daemon 这一拍都被一次 git 调用拖住。
+        let workdir_result = if claimed.is_merge {
+            let base = claimed
+                .base_ref
+                .unwrap_or_else(|| merge::default_branch(&self.project_root));
+            merge::prepare(&self.project_root, &base).map(|worktree| worktree.path)
+        } else {
+            let branch = format!("kanban/{}", slugify(&claimed.card_id));
+            ensure_worktree(&self.project_root, &claimed.card_id, &branch)
+                .map_err(|error| error.to_string())
+        };
+
+        // 阶段 3：短 `board.lock` 落账（写 workdir 或标 Failed），再短锁 Inner
+        // 入库租约。
+        let workdir = match workdir_result {
+            Ok(path) => path,
+            Err(error) => {
+                // 认领即占槽：建 worktree 失败必须把卡片标为 Failed **并落盘**，
+                // 否则它会卡在 Running 永远不再被认领。
+                //
+                // 判词一并落盘：这是全自动路径上最常见的启动失败，只写 stderr
+                // 的话重启后无处可查。**先落盘，再返回 `Err`**——`with_board`
+                // 在闭包返回 `Err` 时不会保存，所以闭包必须成功返回，错误留到
+                // 这里再抛。
+                let reason = format!("worktree for {} failed: {error}", claimed.card_id);
+                let _ = persist::with_board(&self.state_dir, |board| {
+                    if board.get(&claimed.card_id).is_some() {
+                        let _ = board.transition(&claimed.card_id, CardState::Failed);
+                        let _ = board.set_detail(&claimed.card_id, Some(reason.clone()));
+                    }
+                    Ok(())
+                });
+                // 卡片没启动成功，名额必须还回池子，否则这一槽白占一拍。
+                drop(lease);
+                return Err(reason);
+            }
+        };
+
+        if let Err(error) = persist::with_board(&self.state_dir, |board| {
+            board
+                .set_workdir(&claimed.card_id, workdir.clone())
+                .map_err(|err| err.to_string())
+        }) {
+            drop(lease);
             return Err(error);
         }
-        if let Some(claim) = &claimed {
-            inner
-                .leases
-                .insert(CardId::new(claim.card_id.clone()), lease);
-        }
-        Ok(claimed)
+
+        // 短锁入库：同一张卡若已有一份租约（并发补账），旧的那份在锁外 drop。
+        let replaced = {
+            let mut inner = self.lock();
+            inner.leases.insert(claimed.card_id.clone(), lease)
+        };
+        drop(replaced);
+
+        Ok(Some(LaunchClaim {
+            card_id: claimed.card_id.0,
+            workdir,
+            title: claimed.title,
+            is_merge: claimed.is_merge,
+        }))
     }
 
     /// 把本进程持有的租约与「观测到的活会话」对齐。
@@ -2059,18 +2094,17 @@ impl BoardService {
     /// 3. 刚认领、`thread_id` 还没回来的卡（它有一个在飞的 `launch` 动作）——
     ///    这是最容易漏的一类：若不保留，每拍都会先丢掉自己的名额再抢回来，
     ///    中间那一瞬足以让另一张卡启动。
-    fn reconcile_leases_locked(&self, inner: &mut Inner, limit: u16) {
-        let Some(dir) = self.leases_dir.clone() else {
+    ///
+    /// **锁纪律**：磁盘读取（board.json / 观测 / merge journal）全部在取 `Inner`
+    /// 之前完成；`Inner` 只在两段短临界区里被持有——第一段算出「要放谁、要补
+    /// 谁」，第二段把新租约入库。`flock`（`lease::acquire_in`）与 drop 租约都在
+    /// 锁外，因此持 `self.lock()` 时不做任何 I/O、不碰 `FileLock`。
+    fn reconcile_leases(&self, limit: u16) {
+        let Some(dir) = self.leases_dir.as_deref() else {
             return;
         };
         let observations = crate::observation::load(&self.state_dir);
         let cards = persist::read_board(&self.state_dir).cards().to_vec();
-        let awaiting_thread: std::collections::HashSet<CardId> = inner
-            .pending_actions
-            .values()
-            .filter(|pending| pending.kind == PendingKind::Launch)
-            .map(|pending| pending.card_id.clone())
-            .collect();
         // 合并安全记录保护的卡集合：这三个阶段都说明「一次合并可能还在写目标
         // 树」。它们的会话这一拍哪怕没被完整快照命中，也**不能**凭一次未加载
         // 就把 lease 提前放走——放走的一瞬间别的项目就会在同一个名额上再起一个
@@ -2091,68 +2125,115 @@ impl BoardService {
                 }
                 Ok(None) => std::collections::HashSet::new(),
             };
-        let live: std::collections::HashSet<CardId> = cards
-            .iter()
-            .filter(
-                |card| match card.thread_id.as_deref().filter(|id| !id.is_empty()) {
-                    Some(thread) => match observations.threads.get(thread) {
-                        Some(observation) => observation.alive,
-                        // **没观测到**：对已交付的卡按「不活」算，其余按「活」算。
-                        //
-                        // 保守地把「缺证据」当「还活着」是为了不超发并发位——
-                        // 一张刚认领、宿主还没上报的卡，若凭缺失就放名额，
-                        // 同一拍里会凭空多出一个位子。但这个保守只对**可能还在
-                        // 起跑线上**的卡成立。
-                        //
-                        // `done` / `cancelled` 的卡没有在飞的动作，它身上的
-                        // thread_id 只是历史记录。线上出过事故：三张 `done` 卡带着
-                        // 旧 thread_id，`observations.json` 恰是空的（daemon 刚重启、
-                        // 宿主还没上报），于是它们被永久判为「活」，全局名额被占满，
-                        // 后面 `queued` 的卡一张都起不来，日志只说
-                        // 「no slot could be re-adopted」——看起来像没有名额，
-                        // 实际是名额被早就跑完的卡占着。
-                        //
-                        // 这里**不**用 `is_terminal()`：`failed` 虽也是终态，却常是
-                        // 「会话还活着但报了失败」（见 `release` 的契约与用例
-                        // `a_released_card_keeps_its_slot_while_its_session_is_alive`），
-                        // 那种情况名额必须继续算它头上。
-                        None => !matches!(card.state, CardState::Done | CardState::Cancelled),
+
+        // 短锁：计算活会话集合、抽离过期租约（留到锁外 drop）、并列出待补领卡号。
+        let (stale, missing) = {
+            let mut inner = self.lock();
+            let awaiting_thread: std::collections::HashSet<CardId> = inner
+                .pending_actions
+                .values()
+                .filter(|pending| pending.kind == PendingKind::Launch)
+                .map(|pending| pending.card_id.clone())
+                .collect();
+            let live: std::collections::HashSet<CardId> = cards
+                .iter()
+                .filter(
+                    |card| match card.thread_id.as_deref().filter(|id| !id.is_empty()) {
+                        Some(thread) => match observations.threads.get(thread) {
+                            Some(observation) => observation.alive,
+                            // **没观测到**：对已交付的卡按「不活」算，其余按「活」算。
+                            //
+                            // 保守地把「缺证据」当「还活着」是为了不超发并发位——
+                            // 一张刚认领、宿主还没上报的卡，若凭缺失就放名额，
+                            // 同一拍里会凭空多出一个位子。但这个保守只对**可能
+                            // 还在起跑线上**的卡成立。
+                            //
+                            // `done` / `cancelled` 的卡没有在飞的动作，它身上的
+                            // thread_id 只是历史记录。线上出过事故：三张 `done` 卡
+                            // 带着旧 thread_id，`observations.json` 恰是空的（daemon
+                            // 刚重启、宿主还没上报），于是它们被永久判为「活」，全局
+                            // 名额被占满，后面 `queued` 的卡一张都起不来，日志只说
+                            // 「no slot could be re-adopted」——看起来像没有名额，
+                            // 实际是名额被早就跑完的卡占着。
+                            //
+                            // 这里**不**用 `is_terminal()`：`failed` 虽也是终态，却常
+                            // 是「会话还活着但报了失败」（见 `release` 的契约与用例
+                            // `a_released_card_keeps_its_slot_while_its_session_is_alive`），
+                            // 那种情况名额必须继续算它头上。
+                            None => !matches!(card.state, CardState::Done | CardState::Cancelled),
+                        },
+                        None => {
+                            card.state == CardState::Running && awaiting_thread.contains(&card.id)
+                        }
                     },
-                    None => card.state == CardState::Running && awaiting_thread.contains(&card.id),
-                },
-            )
-            .map(|card| card.id.clone())
-            .collect();
-        // 放：不再对应活会话的租约一律 drop（drop 即归还名额）。受保护的合并卡
-        // 例外——见 `protected` 的注释。
-        inner
-            .leases
-            .retain(|card_id, _| live.contains(card_id) || protected.contains(card_id));
-        // 领：活的卡还没有租约就补一个（领不到只做尽力而为，不 panic）。
-        // 领：只给「活着的」卡补租约。受保护但这一拍看起来不活的卡不在 `live`
-        // 里，所以也不会被领第二份——同卡永远只持一份 lease。
-        for card in cards.iter().filter(|card| live.contains(&card.id)) {
-            if inner.leases.contains_key(&card.id) {
-                continue;
-            }
-            match lease::acquire_in(&dir, limit as usize) {
-                Some(lease) => {
-                    inner.leases.insert(card.id.clone(), lease);
+                )
+                .map(|card| card.id.clone())
+                .collect();
+
+            // 放：不再对应活会话的租约一律抽出来（drop 即归还名额）。受保护的
+            // 合并卡例外——见 `protected` 的注释。
+            let stale_keys: Vec<CardId> = inner
+                .leases
+                .keys()
+                .filter(|card_id| !live.contains(*card_id) && !protected.contains(*card_id))
+                .cloned()
+                .collect();
+            let mut stale = Vec::with_capacity(stale_keys.len());
+            for key in stale_keys {
+                if let Some(lease) = inner.leases.remove(&key) {
+                    stale.push(lease);
                 }
+            }
+
+            // 领：只给「活着的」卡补租约。受保护但这一拍看起来不活的卡不在
+            // `live` 里，所以也不会被领第二份——同卡永远只持一份 lease。
+            let missing: Vec<CardId> = cards
+                .iter()
+                .filter(|card| live.contains(&card.id) && !inner.leases.contains_key(&card.id))
+                .map(|card| card.id.clone())
+                .collect();
+            (stale, missing)
+        };
+
+        // 先在锁外归还过期槽位，确保本轮补领可立即复用：`acquire_in` 扫的是
+        // 文件锁，过期槽位还开着的话这一拍就补不回来（下一条卡会白等一拍）。
+        drop(stale);
+
+        let mut acquired = Vec::new();
+        for card_id in missing {
+            match lease::acquire_in(dir, limit as usize) {
+                Some(lease) => acquired.push((card_id, lease)),
                 None => {
                     eprintln!(
                         "yi-agent kanban: {} has a live session but no slot could be re-adopted",
-                        card.id.0
+                        card_id.0
                     );
                 }
             }
+        }
+
+        if !acquired.is_empty() {
+            let mut excess = Vec::new();
+            {
+                let mut inner = self.lock();
+                // 补领期间另一拍可能已经给同一张卡补过租约：多出来的那份留到
+                // 锁外 drop，避免持锁做释放。
+                for (card_id, lease) in acquired {
+                    match inner.leases.entry(card_id) {
+                        std::collections::hash_map::Entry::Occupied(_) => excess.push(lease),
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(lease);
+                        }
+                    }
+                }
+            }
+            drop(excess);
         }
     }
 
     /// 启动时补领本进程既有活会话的全局名额（`next_launch` 每拍也会做一次）。
     pub fn adopt_running_leases(&self, limit: u16) {
-        let mut inner = self.lock();
-        self.reconcile_leases_locked(&mut inner, limit);
+        self.reconcile_leases(limit);
     }
 
     /// 会话已起来：记下 thread id。
@@ -2200,7 +2281,7 @@ impl BoardService {
                 .map_err(|error| error.to_string())
         })?;
         // 名额不在这里放：会话可能还活着（模型只是提前声明了状态）。租约由
-        // `reconcile_leases_locked` 按观测统一收放。
+        // `reconcile_leases` 按观测统一收放。
         Ok(())
     }
 
@@ -2227,7 +2308,7 @@ impl BoardService {
         })?;
         // 名额不在这里放：`release` 就是启动没成，本来没有会话，但只要卡片还可能
         // 带着 thread id（调用方拿它当通用失败口用），当场归还就会凭空多出一个
-        // 并发位。租约统一由 `reconcile_leases_locked` 按观测收放，只有一个释放者。
+        // 并发位。租约统一由 `reconcile_leases` 按观测收放，只有一个释放者。
         Ok(())
     }
 
@@ -2315,7 +2396,7 @@ impl BoardService {
     /// 跑。收成 `needs_you` 而不是自动重开：重开可能造出第二个会话重复跑同一张
     /// 卡，把事实摆到人面前才是诚实的收场。
     ///
-    /// 名额不在这里处理：租约按观测收放（`reconcile_leases_locked`），没有会话
+    /// 名额不在这里处理：租约按观测收放（`reconcile_leases`），没有会话
     /// 的卡本来就不该占着名额。
     pub fn migrate_legacy_running(&self) {
         let orphaned: Vec<CardId> = persist::with_board(&self.state_dir, |board| {
