@@ -75,11 +75,6 @@ impl QuotaDomain {
         self.root.join("activity")
     }
 
-    /// 维护所有权目录。与租约、活动同域：维护动作也是"整机只许一个"。
-    pub fn owners_dir(&self) -> PathBuf {
-        self.root.join("owners")
-    }
-
     /// 读配置。`Ok(None)` 表示没有配置（没人授权过整机配额）。
     ///
     /// 坏文件报 `Err` 而不是当空：当成空表会让调用方以为"还没有人设过"，
@@ -144,13 +139,12 @@ impl QuotaDomain {
 ///
 /// `Drop` 关闭描述符即释放 `flock`，别的实例下一轮就看不到这一行。
 pub struct ActivityClaim {
-    _file: std::fs::File,
-    path: PathBuf,
+    lock: crate::file_lock::FileLock,
 }
 
 impl ActivityClaim {
     pub fn path(&self) -> &Path {
-        &self.path
+        self.lock.path()
     }
 }
 
@@ -178,38 +172,38 @@ impl LocalActivity {
     /// 锁只在第一次建立，之后一直持有——中途释放再拿会让别人短暂看到"这个
     /// 实例没了"，从而多发名额。
     pub fn publish(&mut self, sessions: u32) -> Result<(), String> {
-        use std::os::unix::io::AsRawFd;
-
         self.sessions = sessions;
         if self.claim.is_none() {
             let dir = self.domain.activity_dir();
-            std::fs::create_dir_all(&dir)
-                .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
             let path = dir.join(format!("{}.activity", sanitize(&self.owner)));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(|error| format!("could not open {}: {error}", path.display()))?;
-            let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if outcome != 0 {
-                // 同名登记被别人占着：说明同名 owner 还活着。这不是常见路径
-                // （owner 里带 pid），报出来比静默覆盖安全。
-                let error = std::io::Error::last_os_error();
-                return Err(format!(
-                    "activity file {} is held by another live instance ({error}); \
-                     two instances must not share one owner name",
-                    path.display()
-                ));
+            // `try_lock` 会自建父目录，并对真实 I/O 错误与「被占用」分别返回
+            // `Err` / `Contended`，两者都不能当成"拿到了"。
+            match crate::file_lock::FileLock::try_lock(&path) {
+                Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+                    self.claim = Some(ActivityClaim { lock });
+                }
+                Ok(crate::file_lock::TryLockOutcome::Contended) => {
+                    // 同名登记被别人占着：说明同名 owner 还活着。这不是常见路径
+                    // （owner 里带 pid），报出来比静默覆盖安全。
+                    return Err(format!(
+                        "activity file {} is held by another live instance; \
+                         two instances must not share one owner name",
+                        path.display()
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "could not lock activity file {}: {error}",
+                        path.display()
+                    ));
+                }
             }
-            self.claim = Some(ActivityClaim { _file: file, path });
         }
         let claim = self.claim.as_ref().expect("just established");
         // 计数写在锁内：读到旧值的唯一可能是"上一个持有者已死"，那种情况下
         // 我们的锁已经拿到了，因此这里的写入必然是最新的。
-        std::fs::write(&claim.path, self.sessions.to_string())
-            .map_err(|error| format!("could not write {}: {error}", claim.path.display()))
+        std::fs::write(claim.path(), self.sessions.to_string())
+            .map_err(|error| format!("could not write {}: {error}", claim.path().display()))
     }
 
     /// 本实例最后一次发布的会话数。
@@ -253,8 +247,6 @@ impl MachineActivity {
 /// 这些都让它"很久没动"，但它确实还开着会话。按时间回收会把它的额度再发
 /// 一次，于是整机超发。
 pub fn observe_machine(domain: &QuotaDomain) -> Result<MachineActivity, String> {
-    use std::os::unix::io::AsRawFd;
-
     let dir = domain.activity_dir();
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -277,38 +269,11 @@ pub fn observe_machine(domain: &QuotaDomain) -> Result<MachineActivity, String> 
         else {
             continue;
         };
-        let Ok(probe) = std::fs::OpenOptions::new().write(true).open(&path) else {
-            // 打不开不能证明"没人持有"，保守地按仍然活着处理：多算一个人
-            // 只是少发名额，少算一个人会让整机超发。
-            activity.dead_claims += 0;
-            let count = read_count(&path);
-            activity
-                .per_owner
-                .entry(owner)
-                .and_modify(|existing| *existing = (*existing).max(count))
-                .or_insert(count);
-            continue;
-        };
-        let outcome = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if outcome == 0 {
-            // 拿到锁：持有者已死。立刻放开，不占用这个文件。
-            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+        // 探活规则只有一条：拿得到锁 = 持有者已死；拿不到 = 活着。
+        // `Err`（含文件刚被删的 NotFound）不能证明已死，保守按活着计入：
+        // 多算一个人只是少发名额，少算一个人会让整机超发。
+        if let Ok(false) = crate::file_lock::probe_contended(&path) {
             activity.dead_claims += 1;
-            continue;
-        }
-        let error = std::io::Error::last_os_error();
-        let contended = matches!(
-            error.raw_os_error(),
-            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-        );
-        if !contended {
-            // 真故障：不能当成"没人"，按活着计入。
-            let count = read_count(&path);
-            activity
-                .per_owner
-                .entry(owner)
-                .and_modify(|existing| *existing = (*existing).max(count))
-                .or_insert(count);
             continue;
         }
         let count = read_count(&path);

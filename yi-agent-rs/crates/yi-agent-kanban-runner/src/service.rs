@@ -6,11 +6,11 @@
 //! 不再自动合并，也不再从任务状态推导卡片状态。
 //!
 //! 并发槽位与卡片状态**解耦**：一张卡被标了 `done` 但会话还开着，它仍然占名额，
-//! 因为它确实还在烧 token。租约按「活会话」持有（见 `reconcile_leases_locked`），
+//! 因为它确实还在烧 token。租约按「活会话」持有（见 `reconcile_leases`），
 //! 释放的唯一依据是观测到的会话死亡，而不是卡片的某个状态字。
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Local};
 use serde::Deserialize;
@@ -23,6 +23,7 @@ use crate::inbox::{self, InboxOutcome};
 use crate::lease::{self, Lease};
 use crate::merge;
 use crate::persist;
+use crate::quota;
 use crate::resident;
 use crate::worktree::{ensure_worktree, slugify};
 
@@ -324,15 +325,33 @@ pub struct DriverResult {
     pub error_code: Option<String>,
 }
 
+/// 服务的内存态，由 `BoardService::inner` 这把互斥量保护。
+///
+/// **持锁期间只许碰内存与本进程的 OS 锁句柄交接。** 具体地说，持有 `self.lock()`
+/// 返回的 guard 时禁止：
+///
+/// - 任何磁盘 I/O（`persist::with_board`、`merge_attempt::*`、`observation::*`、
+///   读租约目录……统统不行）;
+/// - 任何 `FileLock` 获取（`lease::acquire_in`、`merge_lock::acquire_with_holder`、
+///   `quota::LocalActivity::publish`……）;
+/// - 任何子进程;
+/// - `kill(pid, 0)` 之类的存活探测（`merge_lock::holder_alive`）。
+///
+/// 这些都是慢操作，甚至可能在等锁/等子进程时无限期阻塞；把它们放在 `inner` 里，
+/// 同进程所有拍都会陪着一起卡。需要放掉 OS 锁句柄（`Lease` / `MergeLock`）时，
+/// 在锁内把它 `take` / `remove` 进局部变量，`drop(inner)` 之后再在外面 drop。
+///
+/// 与其它锁的关系：**没有跨锁顺序**。`Inner`、`activity`、`board.lock` 三者
+/// 任意时刻只能持有一把；需要同时用两把时，必须先在短锁内复制出局部数据并释放。
+///
+/// 只放常量级字段：不随每拍变化、不可变的配置（如租约目录）挂在
+/// `BoardService` 上，不占这里的锁。
 struct Inner {
     /// 已认领卡片持有的槽位租约。`Running` 卡片也仍在这里，直到终态释放。
     ///
     /// 这是**进程态**：`flock` fd 只能活在持有它的进程里，因此绝不进
     /// board.json。看板数据本身是共享态，只在磁盘上有一份真相。
     leases: std::collections::HashMap<CardId, Lease>,
-    /// `None` 表示拿不到全局租约目录：`next_launch` 必须报错而不是私自
-    /// 造一个目录，否则会和别的进程用两个互不相干的池子、悄悄超配额。
-    leases_dir: Option<PathBuf>,
     /// 已交给宿主、还没收到回报的动作，按 `action_id` 索引。
     ///
     /// 两副担子：① 它是 `card_id → thread_id` 映射的另一半——`thread_id` 只由
@@ -354,11 +373,6 @@ struct Inner {
     driver_tick_seq: u64,
     /// 记录被受理（`Accepted`）在第几拍。`None` 表示还没有一条被受理的合并记录。
     merge_accepted_on_tick: Option<u64>,
-    /// 本实例在整机活动表里的登记（`<quota-domain>/activity/<owner>.activity`）。
-    ///
-    /// 惰性建立：只有真的推进过一拍才写。`None` 表示配额域不可解析（`HOME`
-    /// 缺失）或还没发布过——两者都不该让本实例"看起来在跑"。
-    activity: Option<crate::quota::LocalActivity>,
 }
 
 /// 一个已交出、等回报的动作。
@@ -396,6 +410,19 @@ enum PendingKind {
     ResumeForMerge,
 }
 
+/// 看板服务：把 board.json 与全局并发槽位收敛到一把锁。
+///
+/// **锁纪律**（违反任意一条都会把慢操作塞进热路径，或造成 AB/BA 死锁）：
+///
+/// - `inner`（`self.lock()`）只保护内存态：持锁期间禁止磁盘 I/O、`FileLock`
+///   获取、子进程、存活探测。需要放掉 `Lease` / `MergeLock` 时，在锁内把它们
+///   移进局部变量，`drop(inner)` 之后再在外面 drop。
+/// - `activity`（`self.lock_activity()`）是**叶子锁**：在里面绝不碰 `Inner`、
+///   `board.lock` 或任何其它服务锁。`LocalActivity::publish` 会写磁盘，那正是
+///   它必须独立成锁的原因。
+/// - 三者 `{Inner, activity, board.lock}` **没有**跨锁顺序：任意时刻只持一把。
+///
+/// 不可变的派生数据（`leases_dir`）直接挂在 `Self` 上，因此读它不需要任何锁。
 pub struct BoardService {
     state_dir: PathBuf,
     project_root: PathBuf,
@@ -424,6 +451,21 @@ pub struct BoardService {
     /// 注入后**不读**真实 `$HOME`——否则测试会读到跑测试那台机器上的真实配额，
     /// 结果随环境而变。`None` 时才回退到真实 `HOME`。
     home: Option<PathBuf>,
+    /// 全机共享的租约目录。`None` 表示拿不到全局租约目录：`next_launch` 必须
+    /// 报错而不是私自造一个目录，否则会和别的进程用两个互不相干的池子、悄悄
+    /// 超配额。
+    ///
+    /// **构造后不再变**，所以直接在 `Self` 上无锁读：它曾是 `Inner` 的字段，
+    /// 每次 `next_launch` / `driver_step` 都要抢 `inner` 只为克隆一个路径。
+    leases_dir: Option<PathBuf>,
+    /// 本实例在整机活动表里的登记（`<quota-domain>/activity/<owner>.activity`）。
+    ///
+    /// 惰性建立：只有真的推进过一拍才写。`None` 表示配额域不可解析（`HOME`
+    /// 缺失）或还没发布过——两者都不该让本实例"看起来在跑"。
+    ///
+    /// 独立的叶子锁：`publish` 会写磁盘，把它留在 `inner` 里等于每拍都持着
+    /// 服务主锁做一次文件 I/O。**锁内绝不碰 `Inner` 或 `board.lock`。**
+    activity: Mutex<Option<crate::quota::LocalActivity>>,
     inner: Mutex<Inner>,
 }
 
@@ -454,7 +496,7 @@ impl BoardService {
     }
 
     pub fn new(state_dir: PathBuf, project_root: PathBuf, home: Option<PathBuf>) -> Self {
-        // 先按借用算 resident_dir，再让 leases_dir 的 `map` 消费 `home`。
+        // 先按借用算 resident_dir，再让 leases_dir 的 `map` 借用 `home`。
         let resident_dir = home
             .as_ref()
             .map(|home| home.join(".yi-agent"))
@@ -464,13 +506,12 @@ impl BoardService {
         // 写不了宿主日志的真实落点；所以这里只认 `YI_AGENT_HOME` / 真实 `HOME`，
         // 测试通过 `with_instance_home` 显式替换。
         let instance_home = instance_home_from_env();
+        // 与 `lease::global_leases_dir` 同一条解析链，只是注入 `home` 时以它
+        // 为准（测试据此不碰真实的 `$HOME`）。
         let leases_dir = home
-            .as_ref()
-            .map(|home| {
-                home.join(".yi-agent")
-                    .join("superpowers-kanban")
-                    .join("leases")
-            })
+            .as_deref()
+            .and_then(crate::quota::QuotaDomain::resolve)
+            .map(|domain| domain.leases_dir())
             .or_else(lease::global_leases_dir);
         Self {
             state_dir,
@@ -482,9 +523,10 @@ impl BoardService {
             // 受管入口显式打开。
             managed: false,
             home,
+            leases_dir,
+            activity: Mutex::new(None),
             inner: Mutex::new(Inner {
                 leases: Default::default(),
-                leases_dir,
                 pending_actions: Default::default(),
                 merge_gate: None,
                 next_action_seq: 0,
@@ -495,7 +537,6 @@ impl BoardService {
                     std::process::id(),
                     chrono::Local::now().timestamp_millis()
                 ),
-                activity: None,
             }),
         }
     }
@@ -564,6 +605,14 @@ impl BoardService {
         self.inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// 活动登记的叶子锁。中毒同样照样用：那份状态只是要写出去的计数，
+    /// `panic` 不会让它半写，因此毒化不值得让整拍停摆。
+    fn lock_activity(&self) -> MutexGuard<'_, Option<quota::LocalActivity>> {
+        self.activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 本拍**允许写进观测旁路**的会话 ID 集合。
@@ -733,7 +782,7 @@ impl BoardService {
         // 前置检查必须**早于**消费回报：拿不到全局租约目录时 `next_launch` 只会
         // 整拍报错，而错误会让宿主把这批回报当作「没送到」重发；可回报已经消费
         // 掉了，重发的那份会被当成陌生动作丢弃，那次账就永久丢了。
-        if self.lock().leases_dir.is_none() {
+        if self.leases_dir.is_none() {
             return Err("no lease directory".into());
         }
 
@@ -793,12 +842,11 @@ impl BoardService {
         // 3) 合并队列：用户确认过的卡在这里排到队。放在启动之前——合并优先，
         //    且它一拍最多开一个、开完即返回，本拍不会再起新会话。
         //    余量为 0 时不动队：合并回合一样要跑一次真实的模型回合。
-        if budget > 0 && !settled_merge {
-            let mut inner = self.lock();
-            if let Some(action) = self.promote_merge_queue(&mut inner, limit, capabilities, threads)
-            {
-                return Ok(Some(action));
-            }
+        if budget > 0
+            && !settled_merge
+            && let Some(action) = self.promote_merge_queue(limit, capabilities, threads)
+        {
+            return Ok(Some(action));
         }
         // 4) 启动：队首、有名额、日历放行 → 交出 `launch`。
         let cards = self.locked_cards();
@@ -1188,11 +1236,19 @@ impl BoardService {
             // 清不掉:安全门仍在,这是**正确**的保守结局,但必须让人看见。
             eprintln!("yi-agent kanban: {error}");
         }
-        let mut inner = self.lock();
-        inner.merge_gate = None;
-        inner.merge_accepted_on_tick = None;
-        inner.leases.remove(&CardId::new(card_id));
+        let (gate, lease) = {
+            let mut inner = self.lock();
+            inner.merge_accepted_on_tick = None;
+            (
+                inner.merge_gate.take(),
+                inner.leases.remove(&CardId::new(card_id)),
+            )
+        };
+        // 锁外清 holder 再放 OS 锁：清 holder 时仍持有 gate（若本进程拥有），
+        // 防止其他进程提前抢锁后再被我们误删。
         crate::merge_lock::clear_holder_if_matches(&self.state_dir, card_id, std::process::id());
+        drop(gate);
+        drop(lease);
     }
 
     /// 看板快照（克隆）：一次决策取一份，避免边决策边读到漂移的状态。
@@ -1213,7 +1269,6 @@ impl BoardService {
     /// 等额度,期间本项目所有合并都被堵住,而它们本可以排在后面等着。
     fn promote_merge_queue(
         &self,
-        inner: &mut Inner,
         limit: u16,
         capabilities: &DriverCapabilities,
         threads: &[ThreadFacts],
@@ -1260,7 +1315,7 @@ impl BoardService {
         // FIFO 只看入队时刻;同一时刻（旧数据没有时间戳）按 order 再按 id 兜底,
         // 保证每拍挑中的是同一张。判据与 `list` 报出的名次共用一份。
         candidates.sort_by(cmp_merge_queue_order);
-        let leases_dir = inner.leases_dir.clone()?;
+        let leases_dir = self.leases_dir.clone()?;
         for card in candidates {
             // 实现卡要先确认能回到原会话,否则连名额都不该拿:一张缺绑定的卡
             // 交给人工,而不是占着额度反复重试。
@@ -1290,19 +1345,17 @@ impl BoardService {
             // a) 会话名额。拿不到就整拍不推进——名额是全机共享的,换一张卡也
             //    一样拿不到,继续试只是白烧 CPU。
             //
-            //    已经在跑的卡（绑定变了、或模型早写了一轮）不该再领第二份:
-            //    `reconcile_leases_locked` 已经按活会话给它记过一份。
-            let already_leased = inner.leases.contains_key(&card.id);
-            // 名额拿不到就整拍不推进（换一张卡也一样拿不到）。用 `then` +
-            // `?` 表达，而不是 `let...else`：后者在 `Option` 返回里会被
-            // Clippy 要求改成 `?`，但 `?` 只能直接返回 `None`，包不进 `Some`。
+            // 已经在跑的卡（绑定变了、或模型早写了一轮）不该再领第二份:
+            //    `reconcile_leases` 已经按活会话给它记过一份。
+            let already_leased = {
+                let inner = self.lock();
+                inner.leases.contains_key(&card.id)
+            };
+            // 名额拿不到就整拍不推进（换一张卡也一样拿不到）。
             let lease = if already_leased {
                 None
             } else {
-                let lease = (!already_leased)
-                    .then(|| lease::acquire_in(&leases_dir, limit as usize))
-                    .flatten()?;
-                Some(lease)
+                Some(lease::acquire_in(&leases_dir, limit as usize)?)
             };
             // b) 合并锁。拿不到说明别的进程刚抢到:把本次新领的名额放回,换下一张。
             let gate = match crate::merge_lock::acquire_with_holder(&self.state_dir, &card.id.0) {
@@ -1323,20 +1376,18 @@ impl BoardService {
                 }
             };
             // c) 目标树与 objective。
-            let action_id = self.next_action_id(inner);
+            let action_id = self.mint_action_id();
             match resume {
                 Some(mut ledger) => {
                     ledger.action_id = action_id.clone();
-                    if let Some(action) = self.dispatch_resume(inner, &card, &ledger, gate, lease) {
+                    if let Some(action) = self.dispatch_resume(&card, &ledger, gate, lease) {
                         return Some(action);
                     }
                     // 落盘失败:安全门与名额都留着,本拍不再派别的。下一拍重来。
                     return None;
                 }
                 None => {
-                    if let Some(action) =
-                        self.dispatch_standalone(inner, &card, &action_id, gate, lease)
-                    {
+                    if let Some(action) = self.dispatch_standalone(&card, &action_id, gate, lease) {
                         return Some(action);
                     }
                     return None;
@@ -1408,7 +1459,6 @@ impl BoardService {
     /// 再写 `Running`,两步都成功才把动作交出去。
     fn dispatch_resume(
         &self,
-        inner: &mut Inner,
         card: &Card,
         ledger: &ResumeLedger,
         gate: crate::merge_lock::MergeLock,
@@ -1416,6 +1466,8 @@ impl BoardService {
     ) -> Option<DriverAction> {
         // 目标树要在写记录**之前**准备好:准备失败就不该留下任何安全记录。
         // 合并在这棵树里做,而开发树只用来定位原会话。
+        //
+        // `base` 只算一次:派发失败时要 CAS 清掉安全记录,而 objective 也要用它。
         let base = card
             .base_ref
             .clone()
@@ -1473,6 +1525,12 @@ impl BoardService {
             board
                 .transition(&card.id, CardState::Running)
                 .map_err(|error| error.to_string())?;
+            // 退队标记与 `Running` 在**同一次提交**里落地:两次 `with_board` 会留下
+            // 一个「已 Running、还带着 merge_queued_at」的中间窗口,那一拍里这张
+            // 卡既不该再排队、又看起来像刚排进来的。
+            if let Some(live) = board.get_mut(&card.id) {
+                live.clear_merge_queued();
+            }
             crate::merge_attempt::save(&self.state_dir, &record)
                 .map_err(|error| format!("could not record the merge attempt: {error}"))
         });
@@ -1501,34 +1559,54 @@ impl BoardService {
             return None;
         }
         // 记录与 `Running` 都已落盘,现在才把动作交出去。
-        if let Err(error) = persist::with_board(&self.state_dir, |board| {
-            if let Some(live) = board.get_mut(&card.id) {
-                live.clear_merge_queued();
+        //
+        // 防御:提交内存态前重验合并门仍空着。`promote_merge_queue` 全程不持锁,
+        // 同一进程的另一拍理论上可能已经拿到门;此时**不能**覆盖它。按 CAS 清掉
+        // 本次刚写的记录与 holder,把门和名额丢在锁外,返回 `None`。
+        let committed = {
+            let mut inner = self.lock();
+            if inner.merge_gate.is_some() {
+                Err((gate, lease))
+            } else {
+                inner.merge_gate = Some(gate);
+                // 被替换的旧租约留到锁外 drop：`Lease` 的 drop 会走 `flock`
+                // 释放，持 `Inner` 做这件事正是本分支要消灭的违约。
+                let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
+                inner.pending_actions.insert(
+                    ledger.action_id.clone(),
+                    PendingAction {
+                        card_id: card.id.clone(),
+                        kind: PendingKind::ResumeForMerge,
+                        resume: Some(ledger.clone()),
+                    },
+                );
+                Ok(replaced)
             }
-            Ok(())
-        }) {
-            eprintln!(
-                "yi-agent kanban: could not clear the queue mark for {}: {error}",
-                card.id
-            );
-        }
-        inner.merge_gate = Some(gate);
-        if let Some(lease) = lease {
-            inner.leases.insert(card.id.clone(), lease);
-        }
-        inner.pending_actions.insert(
-            ledger.action_id.clone(),
-            PendingAction {
-                card_id: card.id.clone(),
-                kind: PendingKind::ResumeForMerge,
-                resume: Some(ledger.clone()),
-            },
-        );
+        };
+        let replaced = match committed {
+            Ok(replaced) => replaced,
+            Err((gate, lease)) => {
+                eprintln!(
+                    "yi-agent kanban: merge gate already occupied while committing {}",
+                    card.id
+                );
+                let _ = crate::merge_attempt::clear_if_matches(
+                    &self.state_dir,
+                    &card.id.0,
+                    &ledger.action_id,
+                );
+                let _ = crate::merge_lock::clear_holder_if_matches(
+                    &self.state_dir,
+                    &card.id.0,
+                    std::process::id(),
+                );
+                drop(gate);
+                drop(lease);
+                return None;
+            }
+        };
+        drop(replaced);
         let source = merge_source(card);
-        let base = card
-            .base_ref
-            .clone()
-            .unwrap_or_else(|| crate::merge::default_branch(&self.project_root));
         Some(DriverAction::ResumeAppend {
             action_id: ledger.action_id.clone(),
             card_id: card.id.0.clone(),
@@ -1549,7 +1627,6 @@ impl BoardService {
     /// 独立合并卡:沿用既有 `Launch` 路径（spec §6.8）。
     fn dispatch_standalone(
         &self,
-        inner: &mut Inner,
         card: &Card,
         action_id: &str,
         gate: crate::merge_lock::MergeLock,
@@ -1617,18 +1694,47 @@ impl BoardService {
             drop(lease);
             return None;
         }
-        inner.merge_gate = Some(gate);
-        if let Some(lease) = lease {
-            inner.leases.insert(card.id.clone(), lease);
-        }
-        inner.pending_actions.insert(
-            action_id.to_string(),
-            PendingAction {
-                card_id: card.id.clone(),
-                kind: PendingKind::LaunchForMerge,
-                resume: None,
-            },
-        );
+        // 与 `dispatch_resume` 同一防御:提交内存态前重验合并门仍空着。已有门
+        // 说明另一拍抢先,不能覆盖;按 CAS 清掉本次记录与 holder,锁外释放。
+        let committed = {
+            let mut inner = self.lock();
+            if inner.merge_gate.is_some() {
+                Err((gate, lease))
+            } else {
+                inner.merge_gate = Some(gate);
+                // 同 `dispatch_resume`：被替换的旧租约留到锁外 drop。
+                let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
+                inner.pending_actions.insert(
+                    action_id.to_string(),
+                    PendingAction {
+                        card_id: card.id.clone(),
+                        kind: PendingKind::LaunchForMerge,
+                        resume: None,
+                    },
+                );
+                Ok(replaced)
+            }
+        };
+        let replaced = match committed {
+            Ok(replaced) => replaced,
+            Err((gate, lease)) => {
+                eprintln!(
+                    "yi-agent kanban: merge gate already occupied while committing {}",
+                    card.id
+                );
+                let _ =
+                    crate::merge_attempt::clear_if_matches(&self.state_dir, &card.id.0, action_id);
+                let _ = crate::merge_lock::clear_holder_if_matches(
+                    &self.state_dir,
+                    &card.id.0,
+                    std::process::id(),
+                );
+                drop(gate);
+                drop(lease);
+                return None;
+            }
+        };
+        drop(replaced);
         Some(DriverAction::Launch {
             action_id: action_id.to_string(),
             driver_project: self.project_root.to_string_lossy().into_owned(),
@@ -1662,12 +1768,6 @@ impl BoardService {
                 .set_detail(card_id, Some(reason.to_string()))
                 .map_err(|error| error.to_string())
         })
-    }
-
-    /// 取下一个动作 id。就地递增,避免在已持有 `inner` 的地方再锁一次。
-    fn next_action_id(&self, inner: &mut Inner) -> String {
-        inner.next_action_seq += 1;
-        format!("act-{}-{}", inner.action_nonce, inner.next_action_seq)
     }
 
     /// 合并视图配置：并发字段来自注入的 home（`None` 时回退真实 `$HOME`）。
@@ -1773,10 +1873,9 @@ impl BoardService {
             return;
         };
         let owner = format!("{}-{}", self.instance_owner_prefix(), std::process::id());
-        let mut inner = self.lock();
-        let activity = inner
-            .activity
-            .get_or_insert_with(|| crate::quota::LocalActivity::new(domain, owner));
+        // 活动登记是**叶子锁**：`publish` 会写磁盘，绝不能把它塞进 `inner`。
+        let mut guard = self.lock_activity();
+        let activity = guard.get_or_insert_with(|| crate::quota::LocalActivity::new(domain, owner));
         if let Err(error) = activity.publish(sessions) {
             eprintln!("yi-agent kanban: could not publish activity: {error}");
         }
@@ -1884,7 +1983,7 @@ impl BoardService {
     /// 认领下一张排队卡：先补账本进程已占的槽位，再领新租约、建 worktree。
     ///
     /// 名额的判据只有一条：**全局租约池还有空位**。卡片状态不参与——一张标了
-    /// `done` 但会话还开着的卡仍然占着它的租约（见 `reconcile_leases_locked`）。
+    /// `done` 但会话还开着的卡仍然占着它的租约（见 `reconcile_leases`）。
     pub fn next_launch(
         &self,
         budget: usize,
@@ -1904,83 +2003,118 @@ impl BoardService {
             eprintln!("yi-agent kanban: not launching: {reason}");
             return Ok(None);
         }
-        let mut inner = self.lock();
-        let Some(dir) = inner.leases_dir.clone() else {
+        let Some(dir) = self.leases_dir.as_deref() else {
             return Err("no lease directory".into());
         };
         // 租约池按**峰值**开，不用 `budget`：`acquire_in` 按 `0..limit` 编号复用
         // 槽位，拿会变小的 `budget` 去开池会让两批会话撞到同一个槽。
         let limit = self.calendar().limit_at(now) as usize;
-        // 先补账：内存里的租约可能已经对应到死掉的会话（或反过来说，磁盘上还有
-        // 活会话但本进程是刚重启的，手里一个租约都没有）。这一步把「谁该占槽」
-        // 与「实际占槽」对齐，否则重启后名额会被别的项目抢走。
-        self.reconcile_leases_locked(&mut inner, limit as u16);
+        // 先补账，再占槽（全程不持 Inner）：内存里的租约可能已经对应到死掉的
+        // 会话（或反过来说，磁盘上还有活会话但本进程是刚重启的，手里一个租约
+        // 都没有）。这一步把「谁该占槽」与「实际占槽」对齐，否则重启后名额会被
+        // 别的项目抢走。
+        self.reconcile_leases(limit as u16);
         // 再占槽：拿不到就说明名额已满（含本进程自己已持有的）。
-        let Some(lease) = lease::acquire_in(&dir, limit) else {
+        let Some(lease) = lease::acquire_in(dir, limit) else {
             return Ok(None);
         };
-        let project_root = self.project_root.clone();
-        // 建 worktree 失败的错误在这里暂存：`with_board` 在闭包返回 `Err` 时**不
-        // 落盘**，而失败路径必须先落盘 `Failed`，所以闭包必须成功返回、错误留到
-        // 锁外再抛（见下）。
-        let mut worktree_failure: Option<String> = None;
-        // 队空时把刚拿到的租约原地丢掉（drop 即释放）。
+
+        struct ClaimedCard {
+            card_id: CardId,
+            is_merge: bool,
+            base_ref: Option<String>,
+            title: String,
+        }
+
+        // 阶段 1：短 `board.lock` 认领并落盘 `Running`（无 Inner、无 git 子进程）。
+        //
+        // 认领即占槽：卡片一旦进了 `Running`，它就必须有租约兜着，所以租约在
+        // 认领**之前**就拿到了；队空时把它原地丢掉（drop 即释放）。
         let claimed = persist::with_board(&self.state_dir, |board| {
             let Some(card_id) = board.claim_next_launch() else {
                 return Ok(None);
             };
-            let is_merge = board
+            let (is_merge, base_ref) = board
                 .get(&card_id)
-                .is_some_and(|card| card.kind == CardKind::Merge);
-            // 合并卡不建 kanban 分支：它的活儿是在**检出 base 的那棵树**里做合并。
-            // 实现卡才需要一张自己的 worktree 与 `kanban/<id>` 分支。
-            let workdir = if is_merge {
-                let base = board
-                    .get(&card_id)
-                    .and_then(|card| card.base_ref.clone())
-                    .unwrap_or_else(|| merge::default_branch(&project_root));
-                merge::prepare(&project_root, &base).map(|worktree| worktree.path)
-            } else {
-                let branch = format!("kanban/{}", slugify(&card_id));
-                ensure_worktree(&project_root, &card_id, &branch).map_err(|error| error.to_string())
-            };
-            let workdir = match workdir {
-                Ok(path) => path,
-                Err(error) => {
-                    // 认领即占槽：建 worktree 失败必须把卡片标为 Failed **并落盘**，
-                    // 否则它会卡在 Running 永远不再被认领。
-                    //
-                    // 用 `return Ok(None)`（闭包成功）而不是 `return Err(..)`：后者会让
-                    // `with_board` 丢弃上面这次 `transition(Failed)`，卡片就卡死了。
-                    //
-                    // 判词一并落盘：这是全自动路径上最常见的启动失败，只写 stderr
-                    // 的话重启后无处可查。
-                    let reason = format!("worktree for {card_id} failed: {error}");
-                    let _ = board.transition(&card_id, CardState::Failed);
-                    let _ = board.set_detail(&card_id, Some(reason.clone()));
-                    worktree_failure = Some(reason);
-                    return Ok(None);
-                }
-            };
-            let _ = board.set_workdir(&card_id, workdir.clone());
+                .map(|card| (card.kind == CardKind::Merge, card.base_ref.clone()))
+                .unwrap_or((false, None));
             let title = title_for(board, &card_id);
-            Ok(Some(LaunchClaim {
-                card_id: card_id.0,
-                workdir,
-                title,
+            Ok(Some(ClaimedCard {
+                card_id,
                 is_merge,
+                base_ref,
+                title,
             }))
         })?;
-        // 建 worktree 失败：状态已落盘为 `Failed`，现在才把错误抛出去（时机见上）。
-        if let Some(error) = worktree_failure {
+        let Some(claimed) = claimed else {
+            drop(lease);
+            return Ok(None);
+        };
+
+        // 阶段 2：双锁皆无，在锁外执行 git 子进程准备 worktree。
+        //
+        // 这是本函数唯一做重活的地方，也正是必须两阶段的原因：`merge::prepare`
+        // 与 `ensure_worktree` 会 fork git、可能跑几秒。若还把 `inner` 或
+        // `board.lock` 攥在手里，整个 daemon 这一拍都被一次 git 调用拖住。
+        let workdir_result = if claimed.is_merge {
+            let base = claimed
+                .base_ref
+                .unwrap_or_else(|| merge::default_branch(&self.project_root));
+            merge::prepare(&self.project_root, &base).map(|worktree| worktree.path)
+        } else {
+            let branch = format!("kanban/{}", slugify(&claimed.card_id));
+            ensure_worktree(&self.project_root, &claimed.card_id, &branch)
+                .map_err(|error| error.to_string())
+        };
+
+        // 阶段 3：短 `board.lock` 落账（写 workdir 或标 Failed），再短锁 Inner
+        // 入库租约。
+        let workdir = match workdir_result {
+            Ok(path) => path,
+            Err(error) => {
+                // 认领即占槽：建 worktree 失败必须把卡片标为 Failed **并落盘**，
+                // 否则它会卡在 Running 永远不再被认领。
+                //
+                // 判词一并落盘：这是全自动路径上最常见的启动失败，只写 stderr
+                // 的话重启后无处可查。**先落盘，再返回 `Err`**——`with_board`
+                // 在闭包返回 `Err` 时不会保存，所以闭包必须成功返回，错误留到
+                // 这里再抛。
+                let reason = format!("worktree for {} failed: {error}", claimed.card_id);
+                let _ = persist::with_board(&self.state_dir, |board| {
+                    if board.get(&claimed.card_id).is_some() {
+                        let _ = board.transition(&claimed.card_id, CardState::Failed);
+                        let _ = board.set_detail(&claimed.card_id, Some(reason.clone()));
+                    }
+                    Ok(())
+                });
+                // 卡片没启动成功，名额必须还回池子，否则这一槽白占一拍。
+                drop(lease);
+                return Err(reason);
+            }
+        };
+
+        if let Err(error) = persist::with_board(&self.state_dir, |board| {
+            board
+                .set_workdir(&claimed.card_id, workdir.clone())
+                .map_err(|err| err.to_string())
+        }) {
+            drop(lease);
             return Err(error);
         }
-        if let Some(claim) = &claimed {
-            inner
-                .leases
-                .insert(CardId::new(claim.card_id.clone()), lease);
-        }
-        Ok(claimed)
+
+        // 短锁入库：同一张卡若已有一份租约（并发补账），旧的那份在锁外 drop。
+        let replaced = {
+            let mut inner = self.lock();
+            inner.leases.insert(claimed.card_id.clone(), lease)
+        };
+        drop(replaced);
+
+        Ok(Some(LaunchClaim {
+            card_id: claimed.card_id.0,
+            workdir,
+            title: claimed.title,
+            is_merge: claimed.is_merge,
+        }))
     }
 
     /// 把本进程持有的租约与「观测到的活会话」对齐。
@@ -2003,18 +2137,17 @@ impl BoardService {
     /// 3. 刚认领、`thread_id` 还没回来的卡（它有一个在飞的 `launch` 动作）——
     ///    这是最容易漏的一类：若不保留，每拍都会先丢掉自己的名额再抢回来，
     ///    中间那一瞬足以让另一张卡启动。
-    fn reconcile_leases_locked(&self, inner: &mut Inner, limit: u16) {
-        let Some(dir) = inner.leases_dir.clone() else {
+    ///
+    /// **锁纪律**：磁盘读取（board.json / 观测 / merge journal）全部在取 `Inner`
+    /// 之前完成；`Inner` 只在两段短临界区里被持有——第一段算出「要放谁、要补
+    /// 谁」，第二段把新租约入库。`flock`（`lease::acquire_in`）与 drop 租约都在
+    /// 锁外，因此持 `self.lock()` 时不做任何 I/O、不碰 `FileLock`。
+    fn reconcile_leases(&self, limit: u16) {
+        let Some(dir) = self.leases_dir.as_deref() else {
             return;
         };
         let observations = crate::observation::load(&self.state_dir);
         let cards = persist::read_board(&self.state_dir).cards().to_vec();
-        let awaiting_thread: std::collections::HashSet<CardId> = inner
-            .pending_actions
-            .values()
-            .filter(|pending| pending.kind == PendingKind::Launch)
-            .map(|pending| pending.card_id.clone())
-            .collect();
         // 合并安全记录保护的卡集合：这三个阶段都说明「一次合并可能还在写目标
         // 树」。它们的会话这一拍哪怕没被完整快照命中，也**不能**凭一次未加载
         // 就把 lease 提前放走——放走的一瞬间别的项目就会在同一个名额上再起一个
@@ -2035,68 +2168,115 @@ impl BoardService {
                 }
                 Ok(None) => std::collections::HashSet::new(),
             };
-        let live: std::collections::HashSet<CardId> = cards
-            .iter()
-            .filter(
-                |card| match card.thread_id.as_deref().filter(|id| !id.is_empty()) {
-                    Some(thread) => match observations.threads.get(thread) {
-                        Some(observation) => observation.alive,
-                        // **没观测到**：对已交付的卡按「不活」算，其余按「活」算。
-                        //
-                        // 保守地把「缺证据」当「还活着」是为了不超发并发位——
-                        // 一张刚认领、宿主还没上报的卡，若凭缺失就放名额，
-                        // 同一拍里会凭空多出一个位子。但这个保守只对**可能还在
-                        // 起跑线上**的卡成立。
-                        //
-                        // `done` / `cancelled` 的卡没有在飞的动作，它身上的
-                        // thread_id 只是历史记录。线上出过事故：三张 `done` 卡带着
-                        // 旧 thread_id，`observations.json` 恰是空的（daemon 刚重启、
-                        // 宿主还没上报），于是它们被永久判为「活」，全局名额被占满，
-                        // 后面 `queued` 的卡一张都起不来，日志只说
-                        // 「no slot could be re-adopted」——看起来像没有名额，
-                        // 实际是名额被早就跑完的卡占着。
-                        //
-                        // 这里**不**用 `is_terminal()`：`failed` 虽也是终态，却常是
-                        // 「会话还活着但报了失败」（见 `release` 的契约与用例
-                        // `a_released_card_keeps_its_slot_while_its_session_is_alive`），
-                        // 那种情况名额必须继续算它头上。
-                        None => !matches!(card.state, CardState::Done | CardState::Cancelled),
+
+        // 短锁：计算活会话集合、抽离过期租约（留到锁外 drop）、并列出待补领卡号。
+        let (stale, missing) = {
+            let mut inner = self.lock();
+            let awaiting_thread: std::collections::HashSet<CardId> = inner
+                .pending_actions
+                .values()
+                .filter(|pending| pending.kind == PendingKind::Launch)
+                .map(|pending| pending.card_id.clone())
+                .collect();
+            let live: std::collections::HashSet<CardId> = cards
+                .iter()
+                .filter(
+                    |card| match card.thread_id.as_deref().filter(|id| !id.is_empty()) {
+                        Some(thread) => match observations.threads.get(thread) {
+                            Some(observation) => observation.alive,
+                            // **没观测到**：对已交付的卡按「不活」算，其余按「活」算。
+                            //
+                            // 保守地把「缺证据」当「还活着」是为了不超发并发位——
+                            // 一张刚认领、宿主还没上报的卡，若凭缺失就放名额，
+                            // 同一拍里会凭空多出一个位子。但这个保守只对**可能
+                            // 还在起跑线上**的卡成立。
+                            //
+                            // `done` / `cancelled` 的卡没有在飞的动作，它身上的
+                            // thread_id 只是历史记录。线上出过事故：三张 `done` 卡
+                            // 带着旧 thread_id，`observations.json` 恰是空的（daemon
+                            // 刚重启、宿主还没上报），于是它们被永久判为「活」，全局
+                            // 名额被占满，后面 `queued` 的卡一张都起不来，日志只说
+                            // 「no slot could be re-adopted」——看起来像没有名额，
+                            // 实际是名额被早就跑完的卡占着。
+                            //
+                            // 这里**不**用 `is_terminal()`：`failed` 虽也是终态，却常
+                            // 是「会话还活着但报了失败」（见 `release` 的契约与用例
+                            // `a_released_card_keeps_its_slot_while_its_session_is_alive`），
+                            // 那种情况名额必须继续算它头上。
+                            None => !matches!(card.state, CardState::Done | CardState::Cancelled),
+                        },
+                        None => {
+                            card.state == CardState::Running && awaiting_thread.contains(&card.id)
+                        }
                     },
-                    None => card.state == CardState::Running && awaiting_thread.contains(&card.id),
-                },
-            )
-            .map(|card| card.id.clone())
-            .collect();
-        // 放：不再对应活会话的租约一律 drop（drop 即归还名额）。受保护的合并卡
-        // 例外——见 `protected` 的注释。
-        inner
-            .leases
-            .retain(|card_id, _| live.contains(card_id) || protected.contains(card_id));
-        // 领：活的卡还没有租约就补一个（领不到只做尽力而为，不 panic）。
-        // 领：只给「活着的」卡补租约。受保护但这一拍看起来不活的卡不在 `live`
-        // 里，所以也不会被领第二份——同卡永远只持一份 lease。
-        for card in cards.iter().filter(|card| live.contains(&card.id)) {
-            if inner.leases.contains_key(&card.id) {
-                continue;
-            }
-            match lease::acquire_in(&dir, limit as usize) {
-                Some(lease) => {
-                    inner.leases.insert(card.id.clone(), lease);
+                )
+                .map(|card| card.id.clone())
+                .collect();
+
+            // 放：不再对应活会话的租约一律抽出来（drop 即归还名额）。受保护的
+            // 合并卡例外——见 `protected` 的注释。
+            let stale_keys: Vec<CardId> = inner
+                .leases
+                .keys()
+                .filter(|card_id| !live.contains(*card_id) && !protected.contains(*card_id))
+                .cloned()
+                .collect();
+            let mut stale = Vec::with_capacity(stale_keys.len());
+            for key in stale_keys {
+                if let Some(lease) = inner.leases.remove(&key) {
+                    stale.push(lease);
                 }
+            }
+
+            // 领：只给「活着的」卡补租约。受保护但这一拍看起来不活的卡不在
+            // `live` 里，所以也不会被领第二份——同卡永远只持一份 lease。
+            let missing: Vec<CardId> = cards
+                .iter()
+                .filter(|card| live.contains(&card.id) && !inner.leases.contains_key(&card.id))
+                .map(|card| card.id.clone())
+                .collect();
+            (stale, missing)
+        };
+
+        // 先在锁外归还过期槽位，确保本轮补领可立即复用：`acquire_in` 扫的是
+        // 文件锁，过期槽位还开着的话这一拍就补不回来（下一条卡会白等一拍）。
+        drop(stale);
+
+        let mut acquired = Vec::new();
+        for card_id in missing {
+            match lease::acquire_in(dir, limit as usize) {
+                Some(lease) => acquired.push((card_id, lease)),
                 None => {
                     eprintln!(
                         "yi-agent kanban: {} has a live session but no slot could be re-adopted",
-                        card.id.0
+                        card_id.0
                     );
                 }
             }
+        }
+
+        if !acquired.is_empty() {
+            let mut excess = Vec::new();
+            {
+                let mut inner = self.lock();
+                // 补领期间另一拍可能已经给同一张卡补过租约：多出来的那份留到
+                // 锁外 drop，避免持锁做释放。
+                for (card_id, lease) in acquired {
+                    match inner.leases.entry(card_id) {
+                        std::collections::hash_map::Entry::Occupied(_) => excess.push(lease),
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(lease);
+                        }
+                    }
+                }
+            }
+            drop(excess);
         }
     }
 
     /// 启动时补领本进程既有活会话的全局名额（`next_launch` 每拍也会做一次）。
     pub fn adopt_running_leases(&self, limit: u16) {
-        let mut inner = self.lock();
-        self.reconcile_leases_locked(&mut inner, limit);
+        self.reconcile_leases(limit);
     }
 
     /// 会话已起来：记下 thread id。
@@ -2144,7 +2324,7 @@ impl BoardService {
                 .map_err(|error| error.to_string())
         })?;
         // 名额不在这里放：会话可能还活着（模型只是提前声明了状态）。租约由
-        // `reconcile_leases_locked` 按观测统一收放。
+        // `reconcile_leases` 按观测统一收放。
         Ok(())
     }
 
@@ -2171,7 +2351,7 @@ impl BoardService {
         })?;
         // 名额不在这里放：`release` 就是启动没成，本来没有会话，但只要卡片还可能
         // 带着 thread id（调用方拿它当通用失败口用），当场归还就会凭空多出一个
-        // 并发位。租约统一由 `reconcile_leases_locked` 按观测收放，只有一个释放者。
+        // 并发位。租约统一由 `reconcile_leases` 按观测收放，只有一个释放者。
         Ok(())
     }
 
@@ -2259,7 +2439,7 @@ impl BoardService {
     /// 跑。收成 `needs_you` 而不是自动重开：重开可能造出第二个会话重复跑同一张
     /// 卡，把事实摆到人面前才是诚实的收场。
     ///
-    /// 名额不在这里处理：租约按观测收放（`reconcile_leases_locked`），没有会话
+    /// 名额不在这里处理：租约按观测收放（`reconcile_leases`），没有会话
     /// 的卡本来就不该占着名额。
     pub fn migrate_legacy_running(&self) {
         let orphaned: Vec<CardId> = persist::with_board(&self.state_dir, |board| {
@@ -2506,13 +2686,16 @@ impl BoardService {
             }
             Ok(next_state)
         })?;
-        {
+        // 短锁只摘内存态：`MergeLock` / `Lease` 是 OS 锁句柄，drop 即 `flock`
+        // 释放，必须留到锁外。
+        let (gate, lease) = {
             let mut inner = self.lock();
-            inner.merge_gate = None;
             inner.merge_accepted_on_tick = None;
-            inner.leases.remove(&id);
-        }
+            (inner.merge_gate.take(), inner.leases.remove(&id))
+        };
         crate::merge_lock::clear_holder(&self.state_dir);
+        drop(gate);
+        drop(lease);
         Ok(MergeRecoverOutcome {
             card_id: card_id.to_string(),
             action_id: action_id.to_string(),
@@ -2528,16 +2711,19 @@ impl BoardService {
     pub fn merge_finish(&self, card_id: &str) -> Result<MergeFinish, String> {
         // 安全记录还在:这一轮有没有结束不是调用方说了算。daemon 会在
         // 「匹配结果之后的一拍、匹配会话明确 idle」时自己放门。
+        //
+        // 读盘在锁外：安全记录不属于 `Inner`，也不该让整拍陪着等一次文件 I/O。
         let attempt = crate::merge_attempt::read(&self.state_dir)?;
-        if let Some(record) = &attempt {
-            if record.card_id != card_id {
-                // 不是这张卡的账:零副作用（不碰 holder、不碰 gate）。
-                return Ok(MergeFinish::Waiting);
-            }
+        if attempt.is_some() {
+            // 在飞（无论是不是这张卡的账）：零副作用，不碰 holder、不碰 gate。
             return Ok(MergeFinish::Waiting);
         }
-        let mut inner = self.lock();
-        let Some(gate) = inner.merge_gate.take() else {
+        // 短锁：只把 gate 交出来，随即放锁。
+        let gate = {
+            let mut inner = self.lock();
+            inner.merge_gate.take()
+        };
+        let Some(gate) = gate else {
             // 本进程没有名额。但记录的持有者可能已经死了（崩溃、或被换掉了）：
             // 那是条无从释放的残留，留着只会让 `list` 永远显示 `[merging]`、
             // 让用户以为还有人在合。`flock` 本身由内核释放，清记录是安全的。
@@ -2554,6 +2740,7 @@ impl BoardService {
         {
             crate::merge_lock::clear_holder(&self.state_dir);
         }
+        // 锁外放 OS 锁：`drop` 会走 `flock` 释放，不能让 `inner` 等它。
         drop(gate);
         Ok(MergeFinish::Released)
     }
@@ -2679,18 +2866,24 @@ impl BoardService {
             &record.action_id,
         ) {
             Ok(true) => {
-                let mut inner = self.lock();
-                inner.merge_gate = None;
-                inner.merge_accepted_on_tick = None;
-                inner
-                    .leases
-                    .retain(|id, _| id != &CardId::new(record.card_id.clone()));
-                drop(inner);
+                // 短锁只做内存态摘除：`MergeLock` 与 `Lease` 都是 OS 锁句柄，
+                // drop 即 `flock` 释放，必须在锁外做。
+                let (gate, lease) = {
+                    let mut inner = self.lock();
+                    let gate = inner.merge_gate.take();
+                    inner.merge_accepted_on_tick = None;
+                    let lease = inner.leases.remove(&CardId::new(record.card_id.clone()));
+                    (gate, lease)
+                };
+                // 仍持有 gate 时清 holder：先放 OS 锁再清记录，中间那一瞬别的
+                // 进程可能已经抢到锁，我们就会把它的记录误删。
                 crate::merge_lock::clear_holder_if_matches(
                     &self.state_dir,
                     &record.card_id,
                     std::process::id(),
                 );
+                drop(gate);
+                drop(lease);
                 if let Err(error) = persist::with_board(&self.state_dir, |board| {
                     board
                         .set_detail(&CardId::new(record.card_id.clone()), None)
@@ -2999,10 +3192,16 @@ impl BoardService {
                 match crate::merge_lock::acquire_with_holder(&self.state_dir, &record.card_id) {
                     Ok(crate::merge_lock::MergeAttempt::Granted(lock))
                     | Ok(crate::merge_lock::MergeAttempt::Reclaimed(lock)) => {
-                        let mut inner = self.lock();
-                        inner.merge_gate = Some(lock);
-                        // 见函数注释：新进程的第一拍是 1，严格晚于它。
-                        inner.merge_accepted_on_tick = Some(0);
+                        // 被替换的 gate 留到锁外 drop：它的 drop 会走 `flock`
+                        // 释放，持 `Inner` 做这件事是违约。
+                        let replaced = {
+                            let mut inner = self.lock();
+                            let replaced = inner.merge_gate.replace(lock);
+                            // 见函数注释：新进程的第一拍是 1，严格晚于它。
+                            inner.merge_accepted_on_tick = Some(0);
+                            replaced
+                        };
+                        drop(replaced);
                         Ok(Some(format!(
                             "adopted in-flight accepted merge attempt for {} (action {}); \
                              waiting for the session to finish and become idle",
@@ -5774,7 +5973,7 @@ mod tests {
         service.merge_request("card-1").unwrap();
         // 峰值 1,而这张卡自己的会话已经在跑并占着那一份。
         // 先取租约再进锁:同一个表达式里锁两次就是自锁。
-        let leases_dir = service.lock().leases_dir.clone().unwrap();
+        let leases_dir = service.leases_dir.clone().unwrap();
         let own_lease = crate::lease::acquire_in(&leases_dir, 1).expect("the card's own lease");
         service
             .lock()
@@ -8217,6 +8416,214 @@ mod tests {
                 );
             }
             other => panic!("expected Launch, got {other:?}"),
+        }
+    }
+
+    /// 只搭一个**可派活**的服务：不预埋卡片，其余布置与 `service_with_card` 一致
+    /// （隔离 home、钉住实例根、把声明的上游技能装齐）。
+    ///
+    /// 为什么要钉实例根：`BoardService::new` 会从环境解析它，而测试绝不能读到
+    /// 开发机上的真实实例——否则 `launch_blocked_reason` 的结论随机器状态变化。
+    fn bare_service(dir: &std::path::Path) -> BoardService {
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let project_root = dir.join("repo");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let instance_home = dir.join("home/.yi-agent");
+        make_ready(&instance_home);
+        BoardService::new(state_dir, project_root, Some(dir.join("home")))
+            .with_instance_home(Some(instance_home))
+    }
+
+    /// 锁纪律回归：`next_launch` 卡在 `board.lock` 上时，`Inner` 与活动登记必须
+    /// 仍然可用。
+    ///
+    /// 这是两阶段认领的核心不变量：若 `next_launch` 在持 `board.lock` 期间去抢
+    /// `Inner`（或反过来），CLI 的每一次写入都会把整个 daemon 拖住一拍。
+    #[test]
+    fn next_launch_waiting_on_board_lock_does_not_block_inner() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(bare_service(dir.path()));
+        let state_dir = service.state_dir.clone();
+
+        // 预先占住 board.lock，迫使 next_launch 阻塞在阶段 1 的 with_board 上。
+        let board_lock =
+            crate::file_lock::FileLock::lock_blocking(&state_dir.join("board.lock")).unwrap();
+
+        let service_bg = std::sync::Arc::clone(&service);
+        let launch_thread =
+            std::thread::spawn(move || service_bg.next_launch(1, chrono::Local::now()));
+
+        // 给后台线程一点时间走到 board.lock。
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // 它不可能已经返回：返回唯一的路是拿到 board.lock，而锁在我们手里。
+        assert!(
+            !launch_thread.is_finished(),
+            "next_launch must still be waiting on board.lock"
+        );
+
+        // 主线程此时调用依赖 Inner 和 activity 的方法，必须在短时间内完成。
+        let start = std::time::Instant::now();
+        let id1 = service.mint_action_id();
+        let id2 = service.mint_action_id();
+        assert_ne!(id1, id2);
+        service.publish_activity(1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "Inner / activity must not stall while next_launch waits on board.lock"
+        );
+
+        drop(board_lock);
+        let outcome = launch_thread.join().unwrap().unwrap();
+        assert!(outcome.is_none(), "empty board should return Ok(None)");
+    }
+
+    /// 锁纪律回归：活动登记与 `Inner` 是两把互不嵌套的叶子锁，两位写者并发
+    /// 各推 30 轮不得死锁、不得互相拖住。
+    #[test]
+    fn publish_activity_and_inner_operations_run_concurrently_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(bare_service(dir.path()));
+
+        let s1 = std::sync::Arc::clone(&service);
+        let t1 = std::thread::spawn(move || {
+            for i in 0..30 {
+                s1.publish_activity(i % 4);
+            }
+        });
+        let s2 = std::sync::Arc::clone(&service);
+        let t2 = std::thread::spawn(move || {
+            for i in 0..30 {
+                let action_id = s2.mint_action_id();
+                let card_id = CardId::new(format!("card-{i}"));
+                s2.remember_pending(&action_id, &card_id, PendingKind::Launch);
+                assert!(s2.take_pending(&action_id).is_some());
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    /// 两阶段回滚回归：阶段 2（建 worktree）失败后，卡片必须落盘为 `Failed`、
+    /// 租约必须还回池子、`Inner` 不得留下残留。
+    ///
+    /// 三件事少任何一件都会让这张卡和这个槽位永久卡死：不落盘 `Failed` 它就
+    /// 停在 `Running` 不再被认领；不还租约名额就永远少一个。
+    #[test]
+    fn next_launch_rolls_back_state_and_lease_when_worktree_creation_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        // 不是 git 仓库：阶段 2 ensure_worktree 必定失败。
+        let project_root = dir.path().join("not-a-git-repo");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let instance_home = dir.path().join("home/.yi-agent");
+        make_ready(&instance_home);
+
+        let service = BoardService::new(
+            state_dir.clone(),
+            project_root,
+            Some(dir.path().join("home")),
+        )
+        .with_instance_home(Some(instance_home));
+        service.enqueue_card_for_test("card-fail");
+
+        // `LaunchClaim` 未实现 `Debug`，用 match 而不是 `expect_err`。
+        let error = match service.next_launch(1, chrono::Local::now()) {
+            Err(error) => error,
+            Ok(_) => panic!("non-git project_root must fail worktree creation"),
+        };
+        assert!(error.contains("worktree for card-fail failed"), "{error}");
+
+        // 看板中该卡已落盘为 Failed 且附带原因。
+        let board = persist::read_board(&state_dir);
+        let card = board.get(&CardId::new("card-fail")).unwrap();
+        assert_eq!(card.state, CardState::Failed);
+        assert!(
+            card.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("worktree for card-fail failed"))
+        );
+
+        // Inner 无残留：失败路径在锁外 drop 了租约，没把它塞进 `leases`。
+        assert!(service.lock().leases.is_empty());
+
+        // 租约已归还：limit=1 时可再次拿到槽位。`flock` 的释放经内核异步完成，
+        // 故有界轮询（同 `lease` / `merge_lock` 自己的用例）。
+        let leases_dir = service.leases_dir.as_ref().unwrap().clone();
+        assert!(
+            wait_until(|| crate::lease::acquire_in(&leases_dir, 1).is_some()),
+            "lease slot must be released after stage-2 worktree failure"
+        );
+    }
+
+    /// 锁纪律回归：`release_dispatch_resources` 与 `merge_finish` 都必须在
+    /// `Inner` 之外放 gate / lease，并清掉 holder 记录。
+    ///
+    /// bd298fd 把 drop 顺序改成「短锁摘出 → 锁外清 holder → 锁外 drop」，这里
+    /// 钉住结果：返回时 gate 与 lease 都已真正释放（可被重新领取）。
+    #[test]
+    fn merge_finish_and_release_dispatch_resources_clear_holder_and_release_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = bare_service(dir.path());
+        let state_dir = service.state_dir.clone();
+        let leases_dir = service.leases_dir.as_ref().unwrap().clone();
+
+        let gate = match crate::merge_lock::acquire_with_holder(&state_dir, "card-m1").unwrap() {
+            crate::merge_lock::MergeAttempt::Granted(lock) => lock,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        let lease = crate::lease::acquire_in(&leases_dir, 1).unwrap();
+        {
+            let mut inner = service.lock();
+            inner.merge_gate = Some(gate);
+            inner.leases.insert(CardId::new("card-m1"), lease);
+        }
+
+        service.release_dispatch_resources("card-m1", "act-1");
+        assert!(service.lock().merge_gate.is_none());
+        assert!(service.lock().leases.is_empty());
+        assert!(crate::merge_lock::read_holder(&state_dir).is_none());
+        assert!(
+            wait_until(|| crate::lease::acquire_in(&leases_dir, 1).is_some()),
+            "the lease slot must be free after release_dispatch_resources"
+        );
+
+        // 再测试 merge_finish 的 Released 路径。gate 的释放经内核异步完成，
+        // 有界轮询直到真的拿到（不把「还没释放」当成通过）。
+        let gate2 = wait_until_merge_gate(&state_dir, "card-m2");
+        service.lock().merge_gate = Some(gate2);
+        assert_eq!(
+            service.merge_finish("card-m2").unwrap(),
+            MergeFinish::Released
+        );
+        assert!(service.lock().merge_gate.is_none());
+        assert!(crate::merge_lock::read_holder(&state_dir).is_none());
+        assert!(
+            wait_until(|| crate::merge_lock::acquire(&state_dir).is_some()),
+            "the merge gate must be free after merge_finish released it"
+        );
+    }
+
+    /// 有界轮询直到拿到合并闸（`drop` 后的 `flock` 释放是异步的）。
+    fn wait_until_merge_gate(
+        state_dir: &std::path::Path,
+        card_id: &str,
+    ) -> crate::merge_lock::MergeLock {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match crate::merge_lock::acquire_with_holder(state_dir, card_id).unwrap() {
+                crate::merge_lock::MergeAttempt::Granted(lock) => return lock,
+                crate::merge_lock::MergeAttempt::Reclaimed(lock) => return lock,
+                crate::merge_lock::MergeAttempt::Busy { .. } => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the merge gate was never released for {card_id}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
         }
     }
 }

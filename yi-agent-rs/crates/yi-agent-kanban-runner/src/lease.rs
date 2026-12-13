@@ -11,18 +11,22 @@
 //! *including* on `SIGKILL`. A PID file cannot — PIDs are recycled, so a slot
 //! left by a dead plugin would look owned by an unrelated process and the quota
 //! would be permanently short by one.
+//!
+//! All locking goes through [`crate::file_lock`], the crate's single `flock`
+//! site. That module also owns the "never unlink the lock file" rule: deleting a
+//! lock file lets one process keep the old inode locked while another locks a
+//! fresh inode at the same path, which is no lock at all.
 
-use std::fs::{File, OpenOptions};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// One held concurrency slot. Releasing is dropping it: closing the descriptor
 /// releases the `flock`, and a process that dies without unwinding releases it
 /// just the same.
+#[derive(Debug)]
 pub struct Lease {
-    /// Closing this file's descriptor is the entire release protocol, so it is
-    /// never read — only kept alive for as long as the lease is held.
-    _file: File,
+    /// Closing this descriptor is the entire release protocol, so it is never
+    /// read — only kept alive for as long as the lease is held.
+    _lock: crate::file_lock::FileLock,
     path: PathBuf,
 }
 
@@ -45,15 +49,13 @@ impl Lease {
 ///
 /// This comment used to say "fall back to per-project limiting", which the code
 /// has never done. The comment was the bug (G3 §6.2); the code is the contract.
+///
+/// The path comes from [`crate::quota::QuotaDomain::leases_dir`] rather than a
+/// second hand-built join, so the lease pool and the quota domain cannot drift
+/// apart.
 pub fn global_leases_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".yi-agent")
-                .join("superpowers-kanban")
-                .join("leases")
-        })
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+    crate::quota::QuotaDomain::resolve(Path::new(&home)).map(|domain| domain.leases_dir())
 }
 
 /// Takes one of `limit` slots in `dir`, or returns `None` when all are held.
@@ -67,27 +69,16 @@ pub fn acquire_in(dir: &Path, limit: usize) -> Option<Lease> {
     std::fs::create_dir_all(dir).ok()?;
     for slot in 0..limit {
         let path = dir.join(format!("slot-{slot}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .ok()?;
-        let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if outcome == 0 {
-            return Some(Lease { _file: file, path });
-        }
-        let error = std::io::Error::last_os_error();
-        // `EWOULDBLOCK`/`EAGAIN` is contention: this slot is taken, try the next.
-        // Anything else (a bad descriptor, an unsupported filesystem) is a real
-        // failure — stop rather than loop, so the error is visible instead of
-        // being reported as a full pool.
-        let contended = matches!(
-            error.raw_os_error(),
-            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-        );
-        if !contended {
-            return None;
+        // `try_lock` already separates "slot is taken" from "the lock could not
+        // be taken for a real reason". Only the former should move us on to the
+        // next slot; the latter stops the scan so the failure is visible instead
+        // of being reported as a full pool.
+        match crate::file_lock::FileLock::try_lock(&path) {
+            Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+                return Some(Lease { _lock: lock, path });
+            }
+            Ok(crate::file_lock::TryLockOutcome::Contended) => continue,
+            Err(_) => return None,
         }
     }
     None

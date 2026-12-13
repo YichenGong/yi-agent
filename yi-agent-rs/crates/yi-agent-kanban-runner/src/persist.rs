@@ -1,6 +1,4 @@
-use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use yi_agent_kanban_core::board::Board;
@@ -77,8 +75,8 @@ pub fn save_board(path: &Path, board: &Board) -> Result<(), PersistError> {
 /// （只有 `run` 取），这把锁表达「谁在读改写 board.json」（任何写者都取）。
 /// 混用会让一次性的 CLI 动词被误判为「第二实例」而遭拒。
 struct BoardLock {
-    /// 关闭这个描述符就是全部释放协议，所以它从不被读——只为把锁按住而保活。
-    _file: File,
+    /// 持有 `board.lock` 的排他锁；drop 关闭描述符即释放。
+    _lock: crate::file_lock::FileLock,
 }
 
 /// 取 `<state_dir>/board.lock` 的独占锁，**阻塞**直到拿到。
@@ -89,19 +87,10 @@ struct BoardLock {
 ///
 /// 与 `merge_lock.rs` / `single_instance.rs` 同理由，**不在 drop 时 unlink**：
 /// 删除文件会让另一个进程在旧 inode 上持锁、在新 inode 上再取到锁，等于没锁。
+/// 该不变量由 [`crate::file_lock::FileLock`] 统一保证。
 fn acquire_board_lock(state_dir: &Path) -> std::io::Result<BoardLock> {
-    std::fs::create_dir_all(state_dir)?;
-    let path = state_dir.join("board.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)?;
-    let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if outcome != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(BoardLock { _file: file })
+    let lock = crate::file_lock::FileLock::lock_blocking(&state_dir.join("board.lock"))?;
+    Ok(BoardLock { _lock: lock })
 }
 
 /// 锁内 `load → 改 → save`。**任何**对 board.json 的读-改-写都必须经此。
@@ -111,6 +100,11 @@ fn acquire_board_lock(state_dir: &Path) -> std::io::Result<BoardLock> {
 ///
 /// 读走 [`load_board_strict`]：一份读不懂的 board 会让这次写入**失败**,而不是
 /// 被当成空看板覆盖掉。
+///
+/// 锁纪律：闭包 `f` 在持有阻塞锁 `board.lock` 期间执行，**严禁**：
+/// - 调用任何 `BoardService` 方法（特别是获取 `Inner` 互斥锁）；
+/// - 嵌套调用 `with_board`（同进程打开第二个 fd 对同一文件 `flock` 会自死锁）；
+/// - 启动子进程（如 `git`），否则会把毫秒级临界区拉长到秒级并阻塞 CLI 与 daemon。
 pub fn with_board<T>(
     state_dir: &Path,
     f: impl FnOnce(&mut Board) -> Result<T, String>,

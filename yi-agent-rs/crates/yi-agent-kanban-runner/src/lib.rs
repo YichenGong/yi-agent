@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod client;
 pub mod drain;
+pub(crate) mod file_lock;
 pub mod inbox;
 pub mod lease;
 pub mod managed;
