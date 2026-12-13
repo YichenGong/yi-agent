@@ -666,9 +666,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Accepts one connection, records the request, and answers with a frame
-    /// carrying the *same* request id — the client rejects a mismatched
-    /// envelope identity before the method ever sees the body.
     /// "Is a daemon there?" and "can it serve me?" are different questions.
     ///
     /// A daemon wedged on a broken repository still owns its socket and still
@@ -702,6 +699,9 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// Accepts one connection, records the request, and answers with a frame
+    /// carrying the *same* request id — the client rejects a mismatched
+    /// envelope identity before the method ever sees the body.
     fn serve_one(response: IpcResponse) -> (Fixture, std::thread::JoinHandle<Vec<IpcRequest>>) {
         serve_many(vec![response])
     }
