@@ -17,6 +17,10 @@
       "effect": "Write"
     },
     {
+      "name": "board/setDeps",
+      "effect": "Write"
+    },
+    {
       "name": "board/readSwitch",
       "effect": "Read"
     },
