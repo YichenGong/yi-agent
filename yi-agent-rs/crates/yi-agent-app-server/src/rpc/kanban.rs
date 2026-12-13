@@ -370,6 +370,83 @@ pub(crate) async fn handle(
             };
             write_response(state.hub, state.client, response).await?;
         }
+        // 设置一张卡的前置依赖（spec §3.4）。与 `mergeRequest` 同一套模式：
+        // Control 权限 → 参数形状 → 已登记项目 → 整表转发给项目看板的 `card.deps`。
+        //
+        // **整表替换**而不是增删：并发增删会让两张卡各自看到的依赖表分叉，
+        // 而「最后写入者赢」的整表语义在看板的文件锁里是原子的。环、自依赖、
+        // 卡片是否还 `queued` 全由看板判断，宿主只做搬运。
+        "kanban/setDeps" => {
+            if state.client_scope < crate::protocol::Scope::Control {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::insufficient_scope(
+                            crate::protocol::Scope::Control,
+                        ),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let parsed = match parse_set_deps_params(&req.params) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, crate::protocol::RpcError::invalid_params(error)),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            // 只认已登记项目：拼错的路径不该让宿主去别处找清单、连 socket。
+            if !state
+                .workspaces
+                .list()
+                .iter()
+                .any(|known| known == &parsed.project)
+            {
+                let project = &parsed.project;
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let project = parsed.project;
+            // 看板 `card.deps` 的规范键是 `id`，不是 RPC 侧的 `card_id`。
+            let forwarded = serde_json::json!({
+                "id": parsed.card_id,
+                "depends_on": parsed.depends_on,
+            });
+            let switch_on = (state.kanban_gate)();
+            // socket 一问是同步阻塞的，不能放在主 RPC 循环上。
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::kanban_rpc::query_project_command(
+                    Path::new(&project),
+                    switch_on,
+                    "card.deps",
+                    &forwarded,
+                    BOARD_TIMEOUT,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
+            let response = match outcome {
+                Ok(value) => ok_response(id, value),
+                Err(error) => err_response(id, crate::protocol::RpcError::internal(error)),
+            };
+            write_response(state.hub, state.client, response).await?;
+        }
         // 看板：一次取全部卡片，列映射交给前端。
         //
         // 应答永远是 `ok` 信封，`state` 字段区分 `ok` / `unavailable`：
@@ -847,6 +924,55 @@ fn parse_card_command_params(params: &serde_json::Value) -> Result<(String, Stri
     Ok((required("project")?, required("cardId")?))
 }
 
+/// `kanban/setDeps` 解析后的入参。
+///
+/// 键名是 `card_id`（RPC 侧与设计稿一致），转发给看板时才改名为 `id`——那是
+/// 看板 `card.deps` 自己的规范键。两个名字的翻译只发生在一处，不让两边各猜。
+#[derive(Debug)]
+struct SetDepsParams {
+    project: String,
+    card_id: String,
+    depends_on: Vec<String>,
+}
+
+/// 解析 `kanban/setDeps` 的入参：`project` / `card_id` 必填，`depends_on` 必须
+/// 是「非空字符串」组成的数组。
+///
+/// 空数组是**合法**的：它就是「清空整张依赖表」。只有字段缺失或形状不对才是
+/// 参数错误。依赖图本身（自依赖、成环、卡片是否还 `queued`）不在这里判断——
+/// 宿主复制一份业务规则，两份迟早不一致。
+fn parse_set_deps_params(params: &serde_json::Value) -> Result<SetDepsParams, String> {
+    let required = |key: &str| -> Result<String, String> {
+        params
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("`{key}` is required"))
+    };
+    let project = required("project")?;
+    let card_id = required("card_id")?;
+    let entries = params
+        .get("depends_on")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "`depends_on` must be an array of card ids".to_string())?;
+    let mut depends_on = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let id = entry
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| "`depends_on` must only contain non-empty card ids".to_string())?;
+        depends_on.push(id.to_string());
+    }
+    Ok(SetDepsParams {
+        project,
+        card_id,
+        depends_on,
+    })
+}
+
 /// 从请求里取 `projects` 列表。非数组、非字符串元素一律丢弃。
 ///
 /// 为什么让前端传项目列表：侧栏可能只展示了一部分（分组折叠、附属根），宿主
@@ -993,6 +1119,64 @@ mod tests {
                 "project": "/p", "cardId": "c1", "actionId": "a1", "targetState": 7,
             }))
             .is_err()
+        );
+    }
+
+    /// `kanban/setDeps` 的入参解析：`project` / `card_id` 必填，
+    /// `depends_on` 必须是「非空字符串」组成的数组（空数组合法 = 清空依赖）。
+    ///
+    /// 这一层只做形状校验：环、自依赖、卡片状态是否还允许改，统统由看板侧判断。
+    /// 但**形状错**必须在这里挡掉，否则会变成一次注定失败的 socket 往返。
+    #[test]
+    fn parse_set_deps_params_requires_project_card_id_and_a_string_array() {
+        // 缺失两个必填项。
+        assert_eq!(
+            parse_set_deps_params(&json!({})).unwrap_err(),
+            "`project` is required"
+        );
+        assert_eq!(
+            parse_set_deps_params(&json!({ "project": "/p" })).unwrap_err(),
+            "`card_id` is required"
+        );
+        // 空白与错类型同样拒绝。
+        assert!(
+            parse_set_deps_params(&json!({ "project": "  ", "card_id": "c1", "depends_on": [] }))
+                .is_err()
+        );
+        assert!(
+            parse_set_deps_params(&json!({ "project": "/p", "card_id": 7, "depends_on": [] }))
+                .is_err()
+        );
+
+        // `depends_on` 缺失、非数组、数组里有非字符串或空串，全部拒绝。
+        for params in [
+            json!({ "project": "/p", "card_id": "c1" }),
+            json!({ "project": "/p", "card_id": "c1", "depends_on": "a" }),
+            json!({ "project": "/p", "card_id": "c1", "depends_on": ["a", 1] }),
+            json!({ "project": "/p", "card_id": "c1", "depends_on": ["a", "  "] }),
+            json!({ "project": "/p", "card_id": "c1", "depends_on": [null] }),
+        ] {
+            let error = parse_set_deps_params(&params)
+                .expect_err(&format!("must reject malformed depends_on: {params}"));
+            assert!(
+                error.contains("depends_on"),
+                "the error must name the offending field: {error}"
+            );
+        }
+
+        // 合法值：去掉首尾空白；空数组是合法的「清空」。
+        let parsed = parse_set_deps_params(&json!({
+            "project": " /p/x ", "card_id": " c1 ", "depends_on": [" a ", "b"],
+        }))
+        .unwrap();
+        assert_eq!(parsed.project, "/p/x");
+        assert_eq!(parsed.card_id, "c1");
+        assert_eq!(parsed.depends_on, vec!["a".to_string(), "b".to_string()]);
+        assert!(
+            parse_set_deps_params(&json!({ "project": "/p", "card_id": "c1", "depends_on": [] }))
+                .unwrap()
+                .depends_on
+                .is_empty()
         );
     }
 

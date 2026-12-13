@@ -669,3 +669,219 @@ async fn kanban_add_and_remove_dispatch_past_the_build_gate_in_a_release_build()
     }
     h.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// `kanban/setDeps`：卡片依赖的透传。
+//
+// 宿主不判断依赖合不合法（成环、自依赖、卡片是否还 queued），那些都在看板侧；
+// 这里要钉住的是**接线**：权限门禁、参数形状、已登记项目校验，以及最终送到
+// 看板 socket 上的「方法名 + 参数形状」。
+// ---------------------------------------------------------------------------
+
+/// `Observe` 不能改依赖：必须回 `insufficient_scope`（-32014）。
+///
+/// 门禁在参数解析之前，所以这里连 `project` 都不传——拒绝理由必须是权限，
+/// 而不是「参数不对」。
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_scope_cannot_set_dependencies() {
+    let mut h = Harness::with_scope(Scope::Observe).await;
+    initialize(&mut h).await;
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "kanban/setDeps", "params": {},
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["error"]["code"], -32014,
+        "`kanban/setDeps` must be refused for scope Observe: {v}"
+    );
+    assert!(
+        v.get("result").is_none(),
+        "a refused write must not carry a result: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 参数形状错误与未登记项目都必须在连 socket 之前被拒（-32602）。
+///
+/// 用只观察的 socket 证明「一个字节都没发出去」：拒绝的写操作不该为一次注定
+/// 失败的调用去探测进程。
+#[tokio::test(flavor = "multi_thread")]
+async fn set_deps_refuses_bad_params_and_unknown_projects_before_connecting() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let socket = write_manifest_with_socket(&project_dir);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    let cases = [
+        (
+            10u64,
+            serde_json::json!({ "card_id": "c1", "depends_on": [] }),
+            "`project` is required",
+        ),
+        (
+            11,
+            serde_json::json!({ "project": project_dir, "depends_on": [] }),
+            "`card_id` is required",
+        ),
+        (
+            12,
+            serde_json::json!({ "project": project_dir, "card_id": "   ", "depends_on": [] }),
+            "`card_id` is required",
+        ),
+        (
+            13,
+            serde_json::json!({ "project": project_dir, "card_id": "c1" }),
+            "depends_on",
+        ),
+        (
+            14,
+            serde_json::json!({
+                "project": project_dir, "card_id": "c1", "depends_on": "a",
+            }),
+            "depends_on",
+        ),
+        (
+            15,
+            serde_json::json!({
+                "project": project_dir, "card_id": "c1", "depends_on": ["a", 2],
+            }),
+            "depends_on",
+        ),
+    ];
+    for (id, params, expected) in cases {
+        h.send(
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "kanban/setDeps", "params": params,
+            })
+            .to_string(),
+        )
+        .await;
+        let v = read_response(&mut h, id).await;
+        assert_eq!(
+            v["error"]["code"], -32602,
+            "malformed params must be invalid_params (id {id}): {v}"
+        );
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(expected),
+            "the error must explain what is wrong (id {id}): {v}"
+        );
+    }
+
+    // 未登记项目：拒绝，且错误里点名它。
+    let unknown_dir = tempfile::tempdir().unwrap();
+    let unknown = unknown_dir.path().canonicalize().unwrap();
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 21, "method": "kanban/setDeps",
+            "params": { "project": unknown, "card_id": "c1", "depends_on": [] },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 21).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("未知项目"), "{v}");
+
+    assert!(
+        listener.accept().is_err(),
+        "a rejected request must never touch the board socket"
+    );
+    h.shutdown().await;
+}
+
+/// 完整的 RPC 分派：`kanban/setDeps` 必须把 `card.deps` 送到看板，参数键是
+/// 看板自己的 `id`（不是 `card_id`），应答原样回去。
+///
+/// 这条是整个任务的接线点：方法名翻译错了，桌面端「添加前置依赖」永远报
+/// 未知方法；参数键写错了，看板侧只会说缺 `id`。
+#[tokio::test(flavor = "multi_thread")]
+async fn set_deps_forwards_card_deps_and_relays_the_answer() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"id":"card-7","depends_on":["card-1","card-2"]}}"#,
+    );
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/setDeps",
+            "params": {
+                "project": project_dir,
+                "card_id": "card-7",
+                "depends_on": ["card-1", "card-2"],
+            },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+
+    let frame = board.received();
+    assert_eq!(
+        frame["method"], "card.deps",
+        "the RPC name must be translated to the board's method: {frame}"
+    );
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({ "id": "card-7", "depends_on": ["card-1", "card-2"] }),
+        "the board must receive `id` (not `card_id`) plus the whole list: {frame}"
+    );
+    assert_eq!(
+        frame["type"], "plugin.query",
+        "unexpected frame shape: {frame}"
+    );
+
+    assert!(v.get("error").is_none(), "setting deps must succeed: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "id": "card-7", "depends_on": ["card-1", "card-2"] }),
+        "the board's answer must be relayed verbatim: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 空列表是合法的「清空依赖」，必须照样转发，不能被当成缺参数。
+#[tokio::test(flavor = "multi_thread")]
+async fn set_deps_forwards_an_empty_list_as_clear() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"id":"card-7","depends_on":[]}}"#,
+    );
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/setDeps",
+            "params": { "project": project_dir, "card_id": "card-7", "depends_on": [] },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+
+    let frame = board.received();
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({ "id": "card-7", "depends_on": [] }),
+        "an empty list means `clear`, not `missing`: {frame}"
+    );
+    assert!(v.get("error").is_none(), "{v}");
+    h.shutdown().await;
+}
