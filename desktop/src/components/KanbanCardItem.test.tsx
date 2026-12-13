@@ -322,6 +322,36 @@ describe("KanbanCardItem dependency visuals", () => {
     // 正常等待不进「需关注」，色点仍是中性灰。
     expect(container.querySelector(".bg-trace-danger")).toBeNull();
     expect(container.querySelector(".bg-fg-faint")).not.toBeNull();
+    // 规格 §4.1.1：等待前置要带链条小图标，让「卡住了」不只靠文字表达。
+    expect(container.querySelector("[data-waiting-deps]")).not.toBeNull();
+  });
+
+  it("shows the chain icon only for waiting, not for ready or abnormal cards", () => {
+    const ready = renderCard([{ id: "ready", title: "Ready", state: "queued" }]);
+    expect(ready.container.querySelector("[data-waiting-deps]")).toBeNull();
+    ready.unmount();
+
+    const abnormal = renderCard([
+      {
+        id: "bad",
+        title: "Bad",
+        state: "queued",
+        blocked_by: [{ id: "a", title: "Card A", state: "failed", reason: "failed" }],
+      },
+    ]);
+    expect(abnormal.container.querySelector("[data-waiting-deps]")).toBeNull();
+  });
+
+  it("drops the neutral border class when a neighbour is highlighted", () => {
+    // 两条边框颜色工具类同时存在时胜负由样式表顺序决定，所以必须互斥。
+    const { container } = renderCard(
+      [{ id: "a", title: "Card A", state: "queued" }],
+      0,
+      { related: "upstream" },
+    );
+    const item = container.querySelector("[data-related]")!;
+    expect(item.className).toContain("border-trace-info/60");
+    expect(item.className).not.toContain("border-line ");
   });
 
   it("marks an abnormal dependency with a danger tone and danger summary", () => {

@@ -754,6 +754,18 @@ describe("card dependencies", () => {
         }),
       ).label,
     ).toBe("前置异常");
+
+    // 两条都 `failed`：异常原因只有一种，精确措辞不必退化成「前置异常」。
+    expect(
+      cardStatusMeta(
+        cardOf({
+          blockedBy: [
+            { id: "a", title: "A", state: "failed", reason: "failed" },
+            { id: "b", title: "B", state: "failed", reason: "failed" },
+          ],
+        }),
+      ),
+    ).toEqual({ label: "前置已失败", tone: "danger", needsAttention: true });
   });
 
   it("keeps non-queued states unaffected by blocked_by", () => {
@@ -792,7 +804,8 @@ describe("card dependencies", () => {
         ],
       }),
     );
-    expect(many?.text).toBe("等「Card A」等 2 项合并");
+    // 规格 §4.1.2：N 是未满足前置的**总数**（3 项），不是「除首项外还有几项」。
+    expect(many?.text).toBe("等「Card A」等 3 项合并");
     expect(many?.abnormal).toBe(false);
     expect(many?.tooltip).toContain("Card A：执行中");
     expect(many?.tooltip).toContain("Card B：排队中");
@@ -838,25 +851,25 @@ describe("card dependencies", () => {
         },
         { id: "idea", title: "Idea", state: "pre_queued" },
         { id: "done", title: "Done", state: "done" },
-        { id: "self", title: "Self", state: "queued" },
+        { id: "free", title: "Free", state: "queued" },
       ],
     });
     const byId = (id: string) => cards.find((card) => card.id === id)!;
 
-    // 编辑 A：B→A、C→B 会让传递闭包成环，B、C 都必须被排除；`self` 没有出边，
+    // 编辑 A：B→A、C→B 会让传递闭包成环，B、C 都必须被排除；`free` 没有出边，
     // 仍是合法候选（成环只取决于候选能否走回本卡）。
     expect(
       eligibleDependencyCandidates(byId("a"), cards).map((card) => card.id),
-    ).toEqual(["done", "self"]);
+    ).toEqual(["done", "free"]);
 
     // 编辑 C：A 可加为前置；B 已在 C 的 dependsOn 里，自身与 pre_queued 被排除。
     expect(
       eligibleDependencyCandidates(byId("c"), cards).map((card) => card.id),
-    ).toEqual(["a", "done", "self"]);
+    ).toEqual(["a", "done", "free"]);
 
-    // 已有依赖不重复出现在候选里：A 已在前置中，C 会成环，只剩 done 与 self。
+    // 已有依赖不重复出现在候选里：A 已在前置中，C 会成环，只剩 done 与 free。
     expect(
       eligibleDependencyCandidates(byId("b"), cards).map((card) => card.id),
-    ).toEqual(["done", "self"]);
+    ).toEqual(["done", "free"]);
   });
 });

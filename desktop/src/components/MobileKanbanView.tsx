@@ -12,6 +12,7 @@ import {
   cardStatusMeta,
   formatRelativeTime,
   getColumnTitles,
+  isWaitingOnDependencies,
   visibleDoneCards,
 } from "../lib/kanbanColumns";
 
@@ -75,15 +76,21 @@ function toneDotClass(tone: ReturnType<typeof cardStatusMeta>["tone"]): string {
   }
 }
 
-/** 关联高亮的柔和描边；与桌面卡片同一套色，两个视口说法一致。 */
-function relatedBorderClass(related: KanbanCardRelation | undefined): string {
+/**
+ * 卡片外框样式：关联高亮与普通外框**互斥**。
+ *
+ * Tailwind 里两条边框颜色工具类谁生效取决于样式表顺序，不是 class 字符串顺序，
+ * 所以不能让 `border-line` 和高亮色同时挂在同一个元素上。桌面卡片同此实现。
+ */
+function cardBorderClass(selected: boolean, related: KanbanCardRelation): string {
+  if (selected) return "border-line-strong bg-raised/50";
   switch (related) {
     case "upstream":
-      return " border-trace-info/60";
+      return "border-trace-info/60 bg-surface";
     case "downstream":
-      return " border-trace-success/60";
+      return "border-trace-success/60 bg-surface";
     default:
-      return "";
+      return "border-line bg-surface";
   }
 }
 
@@ -360,8 +367,10 @@ export function MobileKanbanView({
                           cardPrimaryTimestamp(card),
                         );
                         const dependencySummary = cardDependencySummary(card);
+                        // 旧 daemon 不带新字段时按「没有下游」处理。
+                        const dependents = card.dependents ?? [];
                         const blockingCount =
-                          card.state !== "done" ? card.dependents.length : 0;
+                          card.state !== "done" ? dependents.length : 0;
                         const related: KanbanCardRelation =
                           relatedCardIds?.[card.id] ?? null;
                         // 传了 onSelectCard 就打开抽屉，不再要求卡带会话；
@@ -380,12 +389,10 @@ export function MobileKanbanView({
                             key={card.id}
                             data-card-id={card.id}
                             data-related={related ?? undefined}
-                            className={`rounded-md border p-2.5 ${
-                              card.id === selectedCardId
-                                ? "border-line-strong bg-raised/50"
-                                : "border-line bg-surface" +
-                                  relatedBorderClass(related)
-                            }`}
+                            className={`rounded-md border p-2.5 ${cardBorderClass(
+                              card.id === selectedCardId,
+                              related,
+                            )}`}
                           >
                             {/*
                               标题单独一个按钮，和下面的合并/取消按钮、右上角
@@ -452,6 +459,22 @@ export function MobileKanbanView({
                                   className={`size-1.5 shrink-0 rounded-full ${toneDotClass(meta.tone)}`}
                                 />
                                 <span className="truncate">{meta.label}</span>
+                                {isWaitingOnDependencies(card) && (
+                                  <svg
+                                    data-waiting-deps=""
+                                    viewBox="0 0 16 16"
+                                    className="size-3 shrink-0 text-fg-faint"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.5"
+                                    aria-hidden="true"
+                                  >
+                                    {/* 链节：两环相扣，「在等另一张卡」比锁更贴合排队语义。 */}
+                                    <path d="M6.5 9.5 9.5 6.5" />
+                                    <path d="M7.4 4.6 8.8 3.2a2.6 2.6 0 0 1 3.7 3.7l-1.4 1.4" />
+                                    <path d="M8.6 11.4l-1.4 1.4a2.6 2.6 0 0 1-3.7-3.7l1.4-1.4" />
+                                  </svg>
+                                )}
                               </span>
                               {relativeTime !== null && (
                                 <span className="shrink-0 text-[11px] text-fg-faint tabular-nums">
@@ -480,7 +503,7 @@ export function MobileKanbanView({
                             {blockingCount > 0 && (
                               <p
                                 data-blocking-count=""
-                                title={card.dependents
+                                title={dependents
                                   .map((dependent) => dependent.title)
                                   .join("\n")}
                                 className="mt-1 truncate text-[11px] text-fg-subtle"

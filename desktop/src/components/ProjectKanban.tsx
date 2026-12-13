@@ -241,10 +241,10 @@ export function ProjectKanban({
     const relations: Record<string, KanbanCardRelation> = {};
     if (selectedCard === null) return relations;
     const visibleIds = new Set(cards.map((card) => card.id));
-    for (const dependencyId of selectedCard.dependsOn) {
+    for (const dependencyId of selectedCard.dependsOn ?? []) {
       if (visibleIds.has(dependencyId)) relations[dependencyId] = "upstream";
     }
-    for (const dependent of selectedCard.dependents) {
+    for (const dependent of selectedCard.dependents ?? []) {
       if (visibleIds.has(dependent.id)) relations[dependent.id] = "downstream";
     }
     // 自己若同时出现在两端（脏数据），以「不是自己」为准。

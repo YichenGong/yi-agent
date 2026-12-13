@@ -341,6 +341,18 @@ describe("MobileKanbanView", () => {
     expect(screen.getByText("等待前置")).toBeTruthy();
     expect(screen.getByText("前置已失败")).toBeTruthy();
 
+    // 「等待前置」带链条图标；异常卡不带上它。
+    expect(
+      container
+        .querySelector('[data-card-id="waiting"]')!
+        .querySelector("[data-waiting-deps]"),
+    ).not.toBeNull();
+    expect(
+      container
+        .querySelector('[data-card-id="abnormal"]')!
+        .querySelector("[data-waiting-deps]"),
+    ).toBeNull();
+
     const summaries = container.querySelectorAll("[data-dependency-summary]");
     expect(summaries).toHaveLength(2);
     expect(summaries[0].textContent).toBe("等「前置 A」合并");
@@ -359,6 +371,11 @@ describe("MobileKanbanView", () => {
     ).toContain("异常卡");
     // 普通卡没有任何额外视觉噪音。
     expect(container.querySelectorAll("[data-dependency-summary]").length).toBe(2);
+
+    // 关联高亮与普通外框互斥：高亮卡不再带 `border-line`。
+    const highlighted = container.querySelector('[data-related="upstream"]')!;
+    expect(highlighted.className).toContain("border-trace-info/60");
+    expect(highlighted.className).not.toContain("border-line ");
   });
 
   it("无依赖的普通卡不渲染依赖摘要或角标", () => {

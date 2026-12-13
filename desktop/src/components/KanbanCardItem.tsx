@@ -7,6 +7,7 @@ import {
   cardPrimaryTimestamp,
   cardStatusMeta,
   formatRelativeTime,
+  isWaitingOnDependencies,
 } from "../lib/kanbanColumns";
 
 /**
@@ -46,15 +47,20 @@ function toneDotClass(tone: KanbanStatusTone): string {
   }
 }
 
-/** 关联高亮的柔和描边；未选中任何卡时返回空串（卡片外观与改版前一致）。 */
-function relationBorderClass(related: KanbanCardRelation): string {
+/**
+ * 卡片外框样式。关联高亮与普通外框**必须互斥**：Tailwind 里两条边框颜色工具类
+ * 的胜负由样式表顺序决定，不看 class 字符串顺序，所以「基础外框 + 高亮色」拼在
+ * 一起时 `border-line` 可能盖掉高亮。
+ */
+function cardBorderClass(selected: boolean, related: KanbanCardRelation): string {
+  if (selected) return "border-line-strong bg-raised/50 ring-1 ring-line-strong/60";
   switch (related) {
     case "upstream":
-      return " border-trace-info/60";
+      return "border-trace-info/60 bg-surface hover:border-trace-info hover:bg-raised/25";
     case "downstream":
-      return " border-trace-success/60";
+      return "border-trace-success/60 bg-surface hover:border-trace-success hover:bg-raised/25";
     default:
-      return "";
+      return "border-line bg-surface hover:border-line-strong hover:bg-raised/25";
   }
 }
 
@@ -86,8 +92,9 @@ export function KanbanCardItem({
   const dependencySummary = cardDependencySummary(card);
   // 完成卡不再阻塞任何人：那时下游早已被解锁（或由人工另行处理），角标只会
   // 在历史卡上留一句过时的话。
-  const blockingCount =
-    card.state !== "done" ? card.dependents.length : 0;
+  // 旧 daemon 不带新字段 / 历史调用点只给了部分字面量：缺字段等价于「没有下游」。
+  const dependents = card.dependents ?? [];
+  const blockingCount = card.state !== "done" ? dependents.length : 0;
   const canOpenThread = Boolean(card.threadId && onOpenThread);
 
   const renderActions = () => {
@@ -138,12 +145,10 @@ export function KanbanCardItem({
     <li
       data-card-id={card.id}
       data-related={related ?? undefined}
-      className={`group rounded border px-2 py-1.5 text-xs transition-colors ${
-        selected
-          ? "border-line-strong bg-raised/50 ring-1 ring-line-strong/60"
-          : "border-line bg-surface hover:border-line-strong hover:bg-raised/25" +
-            relationBorderClass(related)
-      }`}
+      className={`group rounded border px-2 py-1.5 text-xs transition-colors ${cardBorderClass(
+        selected,
+        related,
+      )}`}
     >
       <div className="flex items-start justify-between gap-1.5">
         {/*
@@ -189,6 +194,22 @@ export function KanbanCardItem({
             }`}
           />
           <span className="truncate">{meta.label}</span>
+          {isWaitingOnDependencies(card) && (
+            <svg
+              data-waiting-deps=""
+              viewBox="0 0 16 16"
+              className="size-3 shrink-0 text-fg-faint"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              aria-hidden="true"
+            >
+              {/* 链节：两环相扣，「在等另一张卡」比锁更贴合排队语义。 */}
+              <path d="M6.5 9.5 9.5 6.5" />
+              <path d="M7.4 4.6 8.8 3.2a2.6 2.6 0 0 1 3.7 3.7l-1.4 1.4" />
+              <path d="M8.6 11.4l-1.4 1.4a2.6 2.6 0 0 1-3.7-3.7l1.4-1.4" />
+            </svg>
+          )}
         </span>
         {relativeTime !== null && (
           <span className="shrink-0 text-[11px] text-fg-faint tabular-nums">
@@ -213,7 +234,7 @@ export function KanbanCardItem({
       {blockingCount > 0 && (
         <p
           data-blocking-count=""
-          title={card.dependents.map((dependent) => dependent.title).join("\n")}
+          title={dependents.map((dependent) => dependent.title).join("\n")}
           className="mt-1 truncate text-[11px] text-fg-subtle"
         >
           {t("kanban.deps.blocking", { count: blockingCount })}

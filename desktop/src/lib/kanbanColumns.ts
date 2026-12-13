@@ -535,9 +535,10 @@ function queuedStatusMeta(card: KanbanCard): KanbanStatusMeta {
       needsAttention: false,
     };
   }
-  // 精确提示只在「唯一一条未满足前置」时成立：旁边还有正常等待的项，或混着
-  // 两种异常原因时，任何单一措辞都会漏掉一半事实，统一说「前置异常」。
-  if (abnormalReasons.size > 1 || blockedBy.length > 1) {
+  // 精确提示只在「未满足前置只说了这一件事」时成立：混着两种异常原因，或旁边
+  // 还有正常等待的项（那项不异常），任何单一措辞都会漏掉一半事实，统一说
+  // 「前置异常」。反之，两条都 `failed` 仍只有一种异常原因，精确提示不必退化。
+  if (abnormalReasons.size > 1 || blockedBy.some((entry) => entry.reason === "waiting")) {
     return {
       label: t("common.kanban.status.depAbnormal"),
       tone: "danger",
@@ -552,6 +553,17 @@ function queuedStatusMeta(card: KanbanCard): KanbanStatusMeta {
         ? t("common.kanban.status.depCancelled")
         : t("common.kanban.status.depMissing");
   return { label, tone: "danger", needsAttention: true };
+}
+
+/**
+ * `queued` 卡是否处于「等待前置」子态：有未满足前置，且每一条都只是正常等待。
+ *
+ * 列表徽章旁边的链条图标靠它决定是否渲染——不从文案反推（文案会随语言变），
+ * 也不从 `blockedBy.length > 0` 推断（异常阻塞是另一档，图标与红色描述冲突）。
+ */
+export function isWaitingOnDependencies(card: KanbanCard): boolean {
+  const blockedBy = card.blockedBy ?? [];
+  return blockedBy.length > 0 && blockedBy.every((entry) => entry.reason === "waiting");
 }
 
 export function cardStatusMeta(card: KanbanCard): KanbanStatusMeta {
@@ -702,7 +714,9 @@ export function cardDependencySummary(card: KanbanCard): {
           ? t("kanban.deps.waitingOne", { title: first.title })
           : t("kanban.deps.waitingMany", {
               title: first.title,
-              count: ordered.length - 1,
+              // 规格 §4.1.2 的 N 是**未满足前置总数**（「等「A」等 3 项合并」），
+              // 不是「除首项外还有几项」。异常摘要里的「另等 M 项」才是剩余数。
+              count: ordered.length,
             }),
       tooltip,
       abnormal: false,
