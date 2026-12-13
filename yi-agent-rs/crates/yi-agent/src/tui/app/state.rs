@@ -1,6 +1,6 @@
 use super::*;
 
-/// `run_loop` / `handle_key` 共用的出向 channel 集合。
+/// 主循环与 `handle_key` 共用的出向 channel 集合。
 ///
 /// 这些 channel 在整场 TUI 会话里成组存在、成组传递，故打包成一个结构体，
 /// 避免每加一个能力就给 `handle_key` 再加一个参数（它已因此长到 25 个）。
@@ -56,7 +56,7 @@ pub struct SideRuntime {
 }
 
 impl SideRuntime {
-    /// 无旁支能力。仅测试用(生产一律 `run_loop_with_side`)。
+    /// 无旁支能力。仅测试用(生产一律经 `TuiLaunchParams` 装配)。
     #[cfg(test)]
     pub fn disabled() -> Self {
         Self {
@@ -237,8 +237,8 @@ impl EventSource for CrosstermEventSource {
 /// 会话级 UI 的初始种子：resume 时把上次的模型选择、effort 覆盖与状态栏
 /// token 带回首帧。
 ///
-/// 收成一个结构而不是继续加函数参数：`run_tui` / `run_loop_with_side` 的参数
-/// 已经很长，再加三个 `Option`/整数会让调用点难以核对。全新会话用
+/// 收成一个结构而不是继续加函数参数：`TuiLaunchParams` 的参数已经很长，
+/// 再加三个 `Option`/整数会让调用点难以核对。全新会话用
 /// [`TuiSessionSeed::default`]，等价于今天「UI 从空开始」的行为。
 #[derive(Debug, Clone, Default)]
 pub struct TuiSessionSeed {
@@ -257,7 +257,7 @@ pub struct TuiSessionSeed {
 /// 会话级 UI 状态：用户选的模型与 effort、状态栏、成本累计。
 ///
 /// 这些值「活到下一帧」——任何时刻都可读可写，没有「必须在此之前释放」
-/// 的时序约束。把散落的 `let mut` 收在这里，`run_loop` 的其余部分才看得清
+/// 的时序约束。把散落的 `let mut` 收在这里，主循环的其余部分才看得清
 /// 主流程。
 pub(crate) struct SessionUi {
     pub(crate) current_model: String,
@@ -312,7 +312,7 @@ pub(crate) struct ModelState {
 
 impl ModelState {
     /// 用启动时的清单播种。`path` 只用于重读，不在这里读盘：仓库里
-    /// `run_loop` 的调用点大多传的是内存清单（测试不该碰 HOME），入口处
+    /// 装配时的调用点大多传的是内存清单（测试不该碰 HOME），入口处
     /// 再读一次会把这些测试的清单冲掉。
     pub(crate) fn new(
         catalog: yi_agent_runtime::models::ModelCatalog,
