@@ -338,6 +338,34 @@ export function ProjectKanban({
     [runAction, t],
   );
 
+  /**
+   * 提交某张卡的整份依赖列表。
+   *
+   * 失败时**抛回给抽屉**，由它在依赖区块里就地展示原话：错误属于那一次点击，
+   * 不是「这一屏读不出来了」。无论成败都重读板面——被拒的典型原因是卡片恰好
+   * 已被调度器认领为 `running`，此时板面已经比界面新。
+   */
+  const handleSetDeps = useCallback(
+    async (cardId: string, dependsOn: string[]) => {
+      const boundProject = project;
+      try {
+        await call("kanban/setDeps", {
+          project: boundProject,
+          card_id: cardId,
+          depends_on: dependsOn,
+        });
+      } catch (error) {
+        if (mountedRef.current && projectRef.current === boundProject) {
+          refresh();
+        }
+        throw error;
+      }
+      if (!mountedRef.current || projectRef.current !== boundProject) return;
+      refresh();
+    },
+    [call, project, refresh],
+  );
+
   /** 顶层的「合并被卡住」视图：`uncertain` 可在线解锁，`corrupt` 只能解释。 */
   const mergeBlock = useMemo(
     () => parseMergeBlock(displayBoard),
@@ -685,6 +713,9 @@ export function ProjectKanban({
         pendingAction={selectedCard ? pendingCards[selectedCard.id] : undefined}
         mergeBusy={mergeBusy}
         isMobile={isMobile}
+        allCards={cards}
+        onSelectCard={setSelectedCardId}
+        onSetDeps={handleSetDeps}
         onClose={() => setSelectedCardId(null)}
         onOpenThread={onOpenThread}
         onMergeRequest={handleMergeRequest}

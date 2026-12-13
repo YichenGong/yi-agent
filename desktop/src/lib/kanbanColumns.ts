@@ -562,6 +562,10 @@ function queuedStatusMeta(card: KanbanCard): KanbanStatusMeta {
  * 也不从 `blockedBy.length > 0` 推断（异常阻塞是另一档，图标与红色描述冲突）。
  */
 export function isWaitingOnDependencies(card: KanbanCard): boolean {
+  // 只认 `queued`：状态行说「执行中 / 合并中」时挂一个等前置的链条图标
+  // 自相矛盾。生产快照里非 `queued` 卡的 `blocked_by` 本就是空的，这道
+  // 守卫是给陈旧 / 脏数据用的。
+  if (card.state !== "queued" || card.merging) return false;
   const blockedBy = card.blockedBy ?? [];
   return blockedBy.length > 0 && blockedBy.every((entry) => entry.reason === "waiting");
 }

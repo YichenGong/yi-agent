@@ -1224,3 +1224,106 @@ describe("ProjectKanban dependency relation highlight", () => {
     expect(container.querySelectorAll("[data-related]")).toHaveLength(0);
   });
 });
+
+describe("ProjectKanban dependency editing", () => {
+  const editableBoard = () =>
+    vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/setDeps") {
+        return { state: "ok", id: "target", depends_on: ["candidate"] };
+      }
+      return {
+        state: "ok",
+        board: {
+          cards: [
+            {
+              id: "target",
+              title: "目标卡",
+              state: "queued",
+              kind: "implementation",
+              depends_on: ["waiter"],
+              dependency_items: [
+                { id: "waiter", title: "等待中的前置", state: "running", archived: false, status: "waiting" },
+              ],
+              blocked_by: [
+                { id: "waiter", title: "等待中的前置", state: "running", reason: "waiting" },
+              ],
+            },
+            { id: "waiter", title: "等待中的前置", state: "running" },
+            { id: "candidate", title: "可选的无关卡", state: "queued" },
+          ],
+        },
+      };
+    });
+
+  const openTargetDrawer = async () => {
+    fireEvent.click(await screen.findByText("目标卡"));
+    return screen.findByRole("dialog");
+  };
+
+  it("添加前置时调用 kanban/setDeps 并带上项目与整份列表，随后重读板面", async () => {
+    const call = editableBoard();
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+    await openTargetDrawer();
+
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(within(section).getByRole("button", { name: /可选的无关卡/ }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/setDeps", {
+        project: "/proj/a",
+        card_id: "target",
+        depends_on: ["waiter", "candidate"],
+      }),
+    );
+    // 成功后必须重读板面，否则抽屉里还挂着旧依赖。
+    await waitFor(() => {
+      const boardReads = call.mock.calls.filter(
+        ([method]) => method !== "kanban/setDeps",
+      );
+      expect(boardReads.length).toBeGreaterThan(1);
+    });
+  });
+
+  it("setDeps 被拒时把错误留在抽屉里，并重读板面", async () => {
+    const call = vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/setDeps") {
+        throw new Error("card target is no longer queued (state: running)");
+      }
+      return {
+        state: "ok",
+        board: {
+          cards: [
+            {
+              id: "target",
+              title: "目标卡",
+              state: "queued",
+              kind: "implementation",
+              depends_on: ["waiter"],
+              dependency_items: [
+                { id: "waiter", title: "等待中的前置", state: "running", archived: false, status: "waiting" },
+              ],
+            },
+            { id: "waiter", title: "等待中的前置", state: "running" },
+            { id: "candidate", title: "可选的无关卡", state: "queued" },
+          ],
+        },
+      };
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+    await openTargetDrawer();
+
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(within(section).getByRole("button", { name: /可选的无关卡/ }));
+
+    expect(await within(section).findByRole("alert")).toBeTruthy();
+    expect(
+      within(section).getByText(/no longer queued/),
+    ).toBeTruthy();
+    await waitFor(() => {
+      const boardReads = call.mock.calls.filter(
+        ([method]) => method !== "kanban/setDeps",
+      );
+      expect(boardReads.length).toBeGreaterThan(1);
+    });
+  });
+});
