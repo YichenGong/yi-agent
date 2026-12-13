@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use yi_agent_core::subagent::worker::AgentWorkerFactory;
 use yi_agent_runtime::config::RuntimeConfig;
-use yi_agent_store::ipc::{Daemon, IpcError, IpcResponse, send_request};
+use yi_agent_store::ipc::{Daemon, DaemonClient, IpcError, IpcResponse, RemoteError};
 
 use crate::AttachedRoot;
 
@@ -401,46 +401,40 @@ pub fn attach_project_runtime_with_environment_and_binding(
         cfg.workdir.display(),
         uuid::Uuid::new_v4()
     );
-    let response = send_request(
-        &socket_path,
-        yi_agent_store::ipc::IpcRequest::AttachApplicationRoot {
+    let client = DaemonClient::with_socket(socket_path.clone());
+    let attached = client
+        .attach_root(
             idempotency_key,
-            workspace: cfg.workdir.clone(),
+            cfg.workdir.clone(),
             // This attach path carries no linked roots, so the root session
             // stays single-root -- today's behavior, byte for byte.
-            extra_roots: Vec::new(),
+            Vec::new(),
             // An embedded daemon has no guardian to attribute this root to beyond
             // the key itself.
-            client_run_id: None,
-        },
-    )
-    .map_err(|error| match &error {
-        // A peer that holds the instance lock but has not bound its socket yet
-        // is *starting*, not broken: report it as transient so the caller waits
-        // instead of caching a miss.
-        IpcError::Io(io) if is_startup_io(io) => AttachFailure::transient("attach", error),
-        _ => AttachFailure::new("attach", error),
-    })?;
-    let IpcResponse::ApplicationRootAttached {
-        session_id,
-        root_task_id,
-        message_capability,
-        workspace,
-    } = response
-    else {
-        return Err(AttachFailure::new("attach", describe_rejection(&response)));
-    };
+            None,
+        )
+        .map_err(|error| match &error {
+            // A peer that holds the instance lock but has not bound its socket yet
+            // is *starting*, not broken: report it as transient so the caller waits
+            // instead of caching a miss.
+            IpcError::Io(io) if is_startup_io(io) => AttachFailure::transient("attach", error),
+            // The typed call turns the daemon's rejection into `Err`, so the
+            // actionable one-liner is built from it here rather than from a
+            // frame that no longer exists.
+            IpcError::Remote { .. } => AttachFailure::new("attach", describe_rejection(&error)),
+            _ => AttachFailure::new("attach", error),
+        })?;
     // 借用了别人的 daemon 就不监督：监督者应是那个真正拥有 daemon 的进程。
     let owns_daemon = embedded_daemon.is_some();
     Ok(AttachedProjectRuntime {
         socket_path,
-        workspace_root: workspace.path.clone(),
+        workspace_root: attached.workspace.path.clone(),
         project_root: cfg.workdir.clone(),
         attached_root: AttachedRoot {
-            session_id,
-            task_id: root_task_id,
-            capability: message_capability,
-            workspace,
+            session_id: attached.session_id,
+            task_id: attached.root_task_id,
+            capability: attached.message_capability,
+            workspace: attached.workspace,
         },
         embedded_daemon,
         supervisor: yi_agent_runtime::supervise::for_daemon_ownership_with_environment(
@@ -453,25 +447,41 @@ pub fn attach_project_runtime_with_environment_and_binding(
     })
 }
 
-/// Turns a rejected attach response into one actionable line for the trace.
+/// Turns the daemon's rejection into one actionable line for the trace.
 ///
-/// A raw `{response:?}` dump buries the real cause (for example a dirty
-/// checkout) behind `Error { code: InvalidState, message: Some(...) }`, which
-/// reads like an internal admission fault rather than the local git state the
-/// user can fix.
-fn describe_rejection(response: &IpcResponse) -> String {
-    match response {
-        IpcResponse::Error {
-            code,
-            message: Some(message),
-        } => format!("daemon rejected the runtime attachment: {code}: {message}"),
-        IpcResponse::Error {
-            code,
-            message: None,
-        } => {
-            format!("daemon rejected the runtime attachment: {code}")
+/// A raw `{error:?}` dump buries the real cause (for example a dirty checkout)
+/// behind `Remote { code: InvalidState, message: Some(...) }`, which reads like
+/// an internal admission fault rather than the local git state the user can fix.
+///
+/// Rendering goes through [`RemoteError`] so the message keeps the exact
+/// `{code}: {message}` / `{code}` shape it had when this read a raw frame; the
+/// prefix is the trace's stable contract, so it stays even though the typed
+/// call no longer hands back a response variant.
+fn describe_rejection(error: &IpcError) -> String {
+    match error {
+        IpcError::Remote { code, message } => {
+            let rejection = RemoteError {
+                code: *code,
+                message: message.clone(),
+            };
+            format!("daemon rejected the runtime attachment: {rejection}")
         }
-        other => format!("daemon rejected the runtime attachment: {other:?}"),
+        other => format!("daemon rejected the runtime attachment: {other}"),
+    }
+}
+
+/// This crate's root expressed as the store's, for the typed client.
+///
+/// The two structs carry the same four values under different names (`task_id`
+/// vs `root_task_id`, `capability` vs `message_capability`), so the conversion
+/// is a rename and a clone, not a re-parse. Kept here rather than as an `impl`
+/// so the public type stays exactly what hosts already construct.
+pub(crate) fn as_ipc_root(root: &AttachedRoot) -> yi_agent_store::ipc::AttachedRoot {
+    yi_agent_store::ipc::AttachedRoot {
+        session_id: root.session_id.clone(),
+        root_task_id: root.task_id.clone(),
+        message_capability: root.capability.clone(),
+        workspace: root.workspace.clone(),
     }
 }
 
@@ -482,34 +492,23 @@ pub fn activate_root(
     root: &AttachedRoot,
     objective: &str,
 ) -> Result<(), String> {
-    let response = send_request(
-        socket_path,
-        yi_agent_store::ipc::IpcRequest::ActivateApplicationRoot {
-            session_id: root.session_id.clone(),
-            root_task_id: root.task_id.clone(),
-            capability: root.capability.clone(),
-            objective: objective.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    match response {
-        IpcResponse::ApplicationRootActivated => Ok(()),
-        other => Err(format!("daemon rejected the runtime activation: {other:?}")),
-    }
+    DaemonClient::with_socket(socket_path.to_path_buf())
+        .activate_root(&as_ipc_root(root), objective)
+        .map_err(|error| match error {
+            // The rejection keeps the trace's `daemon rejected ...` framing it
+            // had when this formatted the raw frame; the typed call replaces the
+            // old `{other:?}` dump with the code and message the user can act on.
+            IpcError::Remote { .. } => describe_rejection(&error),
+            other => other.to_string(),
+        })
 }
 
 /// Detaches the root. Best effort: a failure is a trace line, never an error
 /// that could mask the reason the process is winding down.
 pub fn detach_root(socket_path: &Path, root: &AttachedRoot) {
-    let response = send_request(
-        socket_path,
-        yi_agent_store::ipc::IpcRequest::DetachApplicationRoot {
-            session_id: root.session_id.clone(),
-            root_task_id: root.task_id.clone(),
-            capability: root.capability.clone(),
-        },
-    );
-    if let Err(error) = response {
+    if let Err(error) =
+        DaemonClient::with_socket(socket_path.to_path_buf()).detach_root(&as_ipc_root(root))
+    {
         tracing::warn!(%error, "could not detach the application root");
     }
 }
@@ -555,10 +554,8 @@ pub enum LiveApplyProbe {
 /// for an older daemon, not an error: the frame parses and the capability is
 /// simply absent.
 pub fn probe_live_apply(socket_path: &std::path::Path) -> LiveApplyProbe {
-    match send_request(socket_path, yi_agent_store::ipc::IpcRequest::Status) {
-        Ok(yi_agent_store::ipc::IpcResponse::Status {
-            live_apply_version, ..
-        }) => match live_apply_version {
+    match DaemonClient::with_socket(socket_path.to_path_buf()).status() {
+        Ok(status) => match status.live_apply_version {
             Some(version) if version >= yi_agent_store::ipc::LIVE_APPLY_VERSION => {
                 LiveApplyProbe::Supported
             }
@@ -568,7 +565,10 @@ pub fn probe_live_apply(socket_path: &std::path::Path) -> LiveApplyProbe {
             Some(_) => LiveApplyProbe::Unsupported,
             None => LiveApplyProbe::Unsupported,
         },
-        Ok(_) | Err(_) => LiveApplyProbe::Unknown,
+        // An error frame is `Err(IpcError::Remote)` here, which is still "could
+        // not be asked": the probe's third answer is `Unknown`, exactly as a
+        // non-status frame used to be.
+        Err(_) => LiveApplyProbe::Unknown,
     }
 }
 
@@ -577,14 +577,17 @@ pub fn probe_live_apply(socket_path: &std::path::Path) -> LiveApplyProbe {
 /// `Status` creates no session and writes no attachment, so probing is free of
 /// side effects. A wedged daemon fails it exactly as it fails everything else.
 pub fn probe_runtime(socket_path: &std::path::Path) -> RuntimeProbe {
-    match send_request(socket_path, yi_agent_store::ipc::IpcRequest::Status) {
-        Ok(yi_agent_store::ipc::IpcResponse::Status { .. }) => RuntimeProbe::Healthy,
-        Ok(yi_agent_store::ipc::IpcResponse::Error {
+    // The typed call converts a daemon error frame into `Err(IpcError::Remote)`,
+    // so the wedged case now arrives as a rejection rather than `Ok(Error)`. It
+    // must stay distinct from `Dead`: a daemon answering `internal` is alive and
+    // must be retired, not treated as absent (which would start a rival).
+    match DaemonClient::with_socket(socket_path.to_path_buf()).status() {
+        Ok(_) => RuntimeProbe::Healthy,
+        Err(IpcError::Remote {
             code: yi_agent_store::ipc::IpcErrorCode::Internal,
             ..
         }) => RuntimeProbe::Wedged,
-        Ok(_) => RuntimeProbe::Unknown,
-        Err(yi_agent_store::ipc::IpcError::Io(error)) if is_dead_io(&error) => RuntimeProbe::Dead,
+        Err(IpcError::Io(error)) if is_dead_io(&error) => RuntimeProbe::Dead,
         Err(_) => RuntimeProbe::Unknown,
     }
 }
@@ -600,17 +603,13 @@ pub fn probe_runtime(socket_path: &std::path::Path) -> RuntimeProbe {
 /// `Dead` -- and `ensure_owned_runtime` answers `Dead` by starting a
 /// replacement daemon.
 fn is_dead_io(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind;
-    matches!(
-        error.kind(),
-        ErrorKind::NotFound
-            | ErrorKind::ConnectionRefused
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::BrokenPipe
-            | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof
-    )
+    // Delegates to the shared seven-kind set rather than repeating it. The set
+    // is exactly the one this function used to spell out, so behaviour is
+    // unchanged; the `io::Error` entry point stays because `probe_runtime`
+    // reaches it through `IpcError::Io` and the pinned test asserts on a kind.
+    // The message is not part of the predicate, so rebuilding the error from
+    // its kind loses nothing `is_transport_gone` looks at.
+    IpcError::Io(std::io::Error::from(error.kind())).is_transport_gone()
 }
 
 /// How long a caller waits for a peer daemon that holds the instance lock but
@@ -761,8 +760,9 @@ pub fn retire_if_wedged(socket_path: &std::path::Path) -> bool {
         "local runtime answered `internal`; retiring it so this session can start a working one"
     );
     matches!(
-        send_request(socket_path, yi_agent_store::ipc::IpcRequest::Stop),
-        Ok(yi_agent_store::ipc::IpcResponse::Stopping)
+        DaemonClient::with_socket(socket_path.to_path_buf())
+            .send(yi_agent_store::ipc::IpcRequest::Stop),
+        Ok(IpcResponse::Stopping)
     )
 }
 

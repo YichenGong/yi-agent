@@ -726,16 +726,17 @@ impl Tool for DaemonInspectAgentTool {
             // inspect 已经走通（root 已被证明可用），重新取一次句柄即可；若取不
             // 到就不附 diff，与过去「diff 请求失败就不附」的处理一致。
             let hop = self.root.handle();
-            let diff = hop.map(|handle| {
-                yi_agent_store::ipc::send_request(
-                    &handle.socket_path,
-                    yi_agent_store::ipc::IpcRequest::ReadTaskDiff {
-                        task_id: task_id.clone(),
-                    },
-                )
+            let diff = hop.ok().and_then(|handle| {
+                yi_agent_store::ipc::DaemonClient::with_socket(handle.socket_path)
+                    .read_diff(&task_id)
+                    .ok()
             });
-            if let Ok(Ok(yi_agent_store::ipc::IpcResponse::TaskDiff { diff, .. })) = diff {
-                payload["diff"] = json!(diff);
+            // `IpcTaskDiff.diff` is `Option<String>` just like the frame's field
+            // was, so assigning it whole keeps the old rendering: a task that
+            // delivered but produced no diff still carries `"diff": null`
+            // rather than losing the key.
+            if let Some(diff) = diff {
+                payload["diff"] = json!(diff.diff);
             }
         }
         ToolResult::text(payload.to_string())

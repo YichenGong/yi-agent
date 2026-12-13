@@ -1365,16 +1365,12 @@ pub fn register_application_subagent_tools_in_thread(
 }
 
 fn format_ipc_rejection(action: &str, response: &yi_agent_store::ipc::IpcResponse) -> String {
-    match response {
-        yi_agent_store::ipc::IpcResponse::Error {
-            code,
-            message: Some(message),
-        } => format!("daemon rejected {action}: {code}: {message}"),
-        yi_agent_store::ipc::IpcResponse::Error {
-            code,
-            message: None,
-        } => format!("daemon rejected {action}: {code}"),
-        other => format!("daemon rejected {action}: {other:?}"),
+    // `RemoteError`'s Display is exactly `"{code}: {message}"` / `"{code}"`, so
+    // the two rejection forms keep their pinned strings; a non-error frame still
+    // falls back to the debug dump, which only an internal bug can reach.
+    match yi_agent_store::ipc::remote_error(response) {
+        Some(rejection) => format!("daemon rejected {action}: {rejection}"),
+        None => format!("daemon rejected {action}: {response:?}"),
     }
 }
 
