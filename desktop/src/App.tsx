@@ -31,6 +31,7 @@ import {
 import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
 import { useProcessState } from "./hooks/useProcessState";
 import { useSessionState } from "./hooks/useSessionState";
+import { useSubagentRailVersion, useThreadStoreVersion } from "./hooks/useThreadStore";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { I18nProvider, t as translate } from "./lib/i18n";
@@ -295,7 +296,10 @@ export default function App() {
     storeRef.current = new ThreadStore(isRemoteClient() ? "cold" : "active");
   }
   const store = storeRef.current;
-  const [, force] = useState(0);
+  // Per-thread state lives in a mutable store; these two version hooks are how
+  // React learns that a view changed (the views are mutated in place). 每个裸写
+  // 点都改成了会通知订阅者的 store 写方法，故不再需要手动的 `force` tick。
+  useThreadStoreVersion(store);
   // 转录区 boundary 的重试计数：boundary 的 hasError 一旦置位就粘住，
   // 重试必须换 resetKey 才清得掉。用独立的计数器而不是复用一个现有值，
   // 是为了让「切换会话」与「点重试」两条复位路径互不干扰。
@@ -515,6 +519,13 @@ export default function App() {
   const residencyRef = useRef(new TranscriptResidencyTracker());
   // Approvals the user has dismissed from the banner; keyed by approval id.
   const dismissedApprovals = useRef(new Set<string>());
+  // 划掉横幅只改动上面那个 ref（多了条目的集合），React 看不见 ref 的变化；
+  // 用一个小计数器把那一次「用户操作」翻译成一次重渲染，banner 的过滤随之重算。
+  const [, setBannerTick] = useState(0);
+  // 旁支能力注册表是 ref（按连接实例存），自愈重握手 `initialize` 回来时会原地
+  // 更新它。同样需要一个 tick 把「注册表变了」翻译成一次重渲染，`sideSupported`
+  // 才会在下一帧读到新能力（否则要多等一次无关的重渲染才生效）。
+  const [, setSideCapTick] = useState(0);
   // 每个会话待发送的附件。按会话隔离，与草稿同理：切走时留在原会话、切回时
   // 原样出现，绝不会把 A 的附件发到 B 上。
   const [pending, setPending] = useState<Record<string, PendingAttachment[]>>(
@@ -796,18 +807,21 @@ export default function App() {
         // 已被判过过期（世代变化）⇒ 绝不把旧内容注回（spec §6.4）。
         if (v.session.epochInvalidated) return;
         if (v.session.items.length > 0) return; // 服务端已经填过
-        v.session.upsertItems(entry.items);
-        v.session.lastServerItemId =
-          v.session.lastServerItemId ?? entry.lastServerItemId;
         cachedAt.current.set(id, entry.savedAt);
-        // 从一条被裁过的缓存恢复：头部缺口是分页的事，与「缓存是否过期」无关。
-        // 这里也置一次（不只是 `none` 裁决路径），因为增量补齐的会话不会经过那一支；
-        // 冷开在 readItems 回来后会按服务端 `hasOlder` 覆盖它（spec §3.2 第 2 点）。
-        if (entry.trimmed) {
-          v.hasOlder = true;
-          v.oldestItemId = v.oldestItemId ?? v.session.firstServerItemId();
-        }
-        force((n) => n + 1);
+        // 内容与分页状态一起落在一次 `mutateThread` 里：两者同属「缓存预填」这一
+        // 次变更，分两次通知会让首帧多渲染一遍。
+        store.mutateThread(id, (view) => {
+          view.session.upsertItems(entry.items);
+          view.session.lastServerItemId =
+            view.session.lastServerItemId ?? entry.lastServerItemId;
+          // 从一条被裁过的缓存恢复：头部缺口是分页的事，与「缓存是否过期」无关。
+          // 这里也置一次（不只是 `none` 裁决路径），因为增量补齐的会话不会经过那一支；
+          // 冷开在 readItems 回来后会按服务端 `hasOlder` 覆盖它（spec §3.2 第 2 点）。
+          if (entry.trimmed) {
+            view.hasOlder = true;
+            view.oldestItemId = view.oldestItemId ?? view.session.firstServerItemId();
+          }
+        });
       })
       .catch(() => {
         // 预填是附加能力：读失败保留空态，由 resume 兜底。
@@ -959,10 +973,15 @@ export default function App() {
     void getContentStore().delete(id).catch(() => {});
   };
 
-  /** Write an error onto the current thread's session (if any). */
+  /**
+   * 往当前会话的 `Session` 写一条错误。
+   *
+   * 走 `store.setSessionError` 而不是裸写 `session.lastError`：后者只有靠 App 的
+   * 全局 `force` 才会被看见，而 `force` 正在被逐批移除。store 的写方法会在写入后
+   * 通知该会话的订阅者，故错误始终能上屏。
+   */
   const setCurrentError = (msg: string) => {
-    const s = store.current()?.session;
-    if (s) s.lastError = msg;
+    if (store.currentId) store.setSessionError(store.currentId, msg);
   };
 
   // 设置关注点（设置页/配对界面开合、首启引导、本机中继地址、主题、重配提示）
@@ -983,7 +1002,6 @@ export default function App() {
   const prefs = useSettingsState({
     // 全局偏好只写本机；见 `localRpc`。
     rpc: localRpc,
-    force,
     setCurrentError,
     isMobile,
   });
@@ -1015,13 +1033,17 @@ export default function App() {
   const sess = useSessionState({
     rpc,
     store,
-    force,
     setCurrentError,
     railStore,
     initialListCache,
     cacheLocal,
     pairingVersion: prefs.pairingVersion,
   });
+
+  // 子 agent 暂留区也有自己的版本流：`useSessionState.refreshSubagents` 与
+  // 通知路由都会往 `railStore` 里写，写后自行广播。挂上它，那些写入就不再需要
+  // App 层的 `force` 才能上屏（`railStore` 是可变实例，读到的永远是当前值）。
+  useSubagentRailVersion(railStore, sess.currentId);
 
   /**
    * 当前会话的遥测快照（实验开关 `inference_telemetry`）。
@@ -1125,8 +1147,8 @@ export default function App() {
       // 主视图由 hook 完成，这里只把**原因**说出来。不能说成父会话的错误——
       // 那会把「你问的那条旁问没了」读成「父会话出问题了」。
       closedReason.current = reason;
+      // `setSideNotice` 是 `useState` setter，本身就驱动重渲染。
       setSideNotice(describeCloseReason(reason));
-      force((v) => v + 1);
     },
   });
   const sideSessionRef = useRef(sideSession);
@@ -1296,7 +1318,6 @@ export default function App() {
   const proc = useProcessState({
     rpc,
     store,
-    force,
     currentId: sess.currentId,
   });
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
@@ -1485,8 +1506,8 @@ export default function App() {
         setKanbanGuideOpen(true);
       }
     } catch (e) {
+      // `setCurrentError` 经 `store.setSessionError` 写入并广播。
       setCurrentError(tr("app.kanbanAddFailed", { error: formatError(e) }));
-      force((v) => v + 1);
     }
   };
 
@@ -1505,8 +1526,8 @@ export default function App() {
       if (kanbanProject === cwd) setKanbanProject(null);
       await refreshKanbanAdded();
     } catch (e) {
+      // `setCurrentError` 经 `store.setSessionError` 写入并广播。
       setCurrentError(tr("app.kanbanRemoveFailed", { error: formatError(e) }));
-      force((v) => v + 1);
     }
   };
 
@@ -1604,7 +1625,6 @@ export default function App() {
           // 清单/状态跟着开关走：关掉之后切换器要整块消失，而不是留一排灰点。
           void refreshRemoteEnvironments();
           syncActiveClientRef.current();
-          force((v) => v + 1);
         }
         return result;
       });
@@ -1652,11 +1672,12 @@ export default function App() {
       });
       // 会话已被删时丢弃；期间切到别的会话时仍允许把全文写回旧会话（切回来
       // 不必再拉一次），但只在仍是当前会话时触发重渲染。
-      const v = store.peek(id);
-      if (!v) return;
-      if (v.session.replaceItemInPlace(res.item) && currentIdRef.current === id) {
-        force((n) => n + 1);
-      }
+      // `mutateSession` 只在真的替换成功（返回非 false）时通知订阅者；
+      // 「切到别的会话」时仍写回旧会话，但只有当前会话的订阅者会被唤醒。
+      store.mutateSession(id, (session) => {
+        const replaced = session.replaceItemInPlace(res.item);
+        return replaced && currentIdRef.current === id;
+      });
     },
     [currentIdRef, store],
   );
@@ -1780,7 +1801,8 @@ export default function App() {
       sess.setCurrentId(c.selectedId);
       void prefillFromCache(c.selectedId);
     }
-    force((v) => v + 1);
+    // 上面 `store.select`/`seed`/`sess.setCurrentId` 都会各自通知：`select` 走
+    // store，`setCurrentId` 是 `useState` setter。故这里不再需要一次全局 `force`。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1900,15 +1922,15 @@ export default function App() {
    * `clearConnectionErrorFrom` 自愈逻辑。
    */
   const failSync = (id: string, error: string): void => {
-    const v = store.peek(id);
-    if (v) {
-      v.syncState = "failed";
-      v.syncError = error;
-      v.session.lastError = error;
+    if (store.peek(id)) {
+      store.mutateThread(id, (view) => {
+        view.syncState = "failed";
+        view.syncError = error;
+        view.session.lastError = error;
+      });
     }
     subWindow.current.forget(id);
     warm.current.delete(id);
-    force((n) => n + 1);
   };
 
   notifySyncActivity.current = (threadId: string) => {
@@ -1946,6 +1968,7 @@ export default function App() {
    * 来、`hasOlder` 缺省要降级）。
    */
   const adoptReadItems = (
+    id: string,
     v: ThreadView_,
     mode: "tail" | "after",
     r: ReadItemsResponse,
@@ -1960,14 +1983,21 @@ export default function App() {
       // 只有它明确退化成了尾部窗口才重建。
       if (r.hasOlder === true) {
         const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-        v.hasOlder = pg.hasOlder;
-        v.oldestItemId = pg.oldestItemId;
+        store.mutateThread(id, (view) => {
+          view.hasOlder = pg.hasOlder;
+          view.oldestItemId = pg.oldestItemId;
+        });
+      } else {
+        // 正文与用量已就地写进 `v`，仍要通知一次：否则首屏预取的内容画不出来。
+        store.mutateThread(id, () => {});
       }
       return;
     }
     const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-    v.hasOlder = pg.hasOlder;
-    v.oldestItemId = pg.oldestItemId;
+    store.mutateThread(id, (view) => {
+      view.hasOlder = pg.hasOlder;
+      view.oldestItemId = pg.oldestItemId;
+    });
   };
 
   /**
@@ -2105,7 +2135,8 @@ export default function App() {
       sess.setPanelOpen(false);
       diff.resetThreadDiff();
     }
-    force((v) => v + 1);
+    // 换会话的落盘（`store.select` 与各 `setX`）已各自通知订阅者；
+    // `sess.setPanelOpen` 是 `useState` setter。故无需全局 `force`。
     // 该对话的子 agent 列表:重进对话时重新拉取,免得依赖"通知一定到过"。
     void sess.refreshSubagents(id);
     // 该对话的后台进程:重进对话时重新拉取。
@@ -2258,7 +2289,7 @@ export default function App() {
         if (catchingUp || silentTopUp) {
           const after = store.peek(id)?.session.lastServerItemId ?? null;
           // 对账开始：内容随时可能是旧的，UI 与发送门槛据此收紧（spec §5.1）。
-          if (curView && !silentTopUp) curView.syncState = "syncing";
+          if (curView && !silentTopUp) store.setSyncState(id, "syncing");
           // 握手已经为**这条会话**发过一次读（首屏预取）：静默补齐是对同一件事
           // 的第二遍，复用它即可。重复一遍不会错（`upsertItems` 幂等），但重连
           // 路径会把每连接的补齐读从一条变成两条——`toppedUp` 的「每连接一次」
@@ -2290,24 +2321,24 @@ export default function App() {
                           compactToolCalls: true,
                         },
                   ));
-              const v = store.peek(id);
-              if (v) {
-                v.session.upsertItems(r.items);
-                // 远端的补齐读一律有界（`initialSize`）。`after` 正常命中时服务端只
-                // 回增量，分页状态不动；否则 `after` 缺失或锚点失效退化成了尾部
-                // 窗口，`v.hasOlder`/`v.oldestItemId` 必须按这次回包重建，否则用户
-                // 拿到一段被截断的尾部却翻不到更早的历史。
-                if (reuseMode === "tail" || !after || r.hasOlder === true) {
-                  const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-                  v.hasOlder = pg.hasOlder;
-                  v.oldestItemId = pg.oldestItemId;
-                }
-                // 这条路径上不会有 live 用量通知（会话在跑、只读补齐、不 resume）：
-                // 不垫上服务端回传的上一轮快照，`/usage` 就永远显示「没有用量」。
-                v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-                // 累计值同理：它是会话历史之和，只从服务端来，本地无从推导。
-                v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-                force((n) => n + 1);
+              if (store.peek(id)) {
+                store.mutateThread(id, (v) => {
+                  v.session.upsertItems(r.items);
+                  // 远端的补齐读一律有界（`initialSize`）。`after` 正常命中时服务端只
+                  // 回增量，分页状态不动；否则 `after` 缺失或锚点失效退化成了尾部
+                  // 窗口，`v.hasOlder`/`v.oldestItemId` 必须按这次回包重建，否则用户
+                  // 拿到一段被截断的尾部却翻不到更早的历史。
+                  if (reuseMode === "tail" || !after || r.hasOlder === true) {
+                    const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
+                    v.hasOlder = pg.hasOlder;
+                    v.oldestItemId = pg.oldestItemId;
+                  }
+                  // 这条路径上不会有 live 用量通知（会话在跑、只读补齐、不 resume）：
+                  // 不垫上服务端回传的上一轮快照，`/usage` 就永远显示「没有用量」。
+                  v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
+                  // 累计值同理：它是会话历史之和，只从服务端来，本地无从推导。
+                  v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+                });
               }
             } catch (e) {
               // 补齐是附加能力：读失败就保留已有内容。但要记下来——否则下面那个
@@ -2315,27 +2346,24 @@ export default function App() {
               failed = e;
             } finally {
               // 无论成败都必须收敛，否则用户会永久卡在"正在同步"（spec §11 风险 3）。
-              const v = store.peek(id);
-              if (v) {
+              if (store.peek(id)) {
                 if (!silentTopUp) {
                   if (failed === null) {
-                    v.syncState = "synced";
+                    store.setSyncState(id, "synced");
                     // 该会话已与服务端对过账：去掉"这是缓存"的标注（spec §5.3）。
                     // 静默补齐保留标注：内容仍源自缓存，离线时理应继续标注（§5.3）。
                     cachedAt.current.delete(id);
-                  } else if (v.session.items.length === 0) {
+                  } else if ((store.peek(id)?.session.items.length ?? 0) === 0) {
                     // 没补到任何内容又失败了：这才是真的没东西可看。
                     // 有内容时不打扰——用户手上至少不是一片空白。
-                    v.syncState = "failed";
-                    v.syncError = formatError(failed);
+                    store.setSyncState(id, "failed", formatError(failed));
                   } else {
                     // 有内容但补齐失败：既不显示失败占位（有内容不打扰），也不能
                     // 说「已对账」。取 synced 是为了不让发送被永久拦住——内容已经
                     // 能看，用户发送是合理的。
-                    v.syncState = "synced";
+                    store.setSyncState(id, "synced");
                   }
                 }
-                force((n) => n + 1);
               }
             }
           })();
@@ -2353,10 +2381,9 @@ export default function App() {
             .then((r) => {
               // 期间切了会话/换了连接：这条结果不再属于当前视图。
               if (store.peek(id) !== curView || clientRef.current !== c0) return;
-              adoptReadItems(curView, prefetchedHere.mode, r);
-              curView.syncState = "synced";
+              adoptReadItems(id, curView, prefetchedHere.mode, r);
               cachedAt.current.delete(id);
-              force((n) => n + 1);
+              store.setSyncState(id, "synced");
             })
             // 预取失败：保留缓存内容，交给下一次重连或用户手动重试。不在这里
             // 翻成失败态——有内容时不该打扰（与所有补齐分支同口径）。
@@ -2381,7 +2408,7 @@ export default function App() {
       if (tailClient && (!warm.current.has(id) || opts?.forceResume)) {
         const v = store.view(id);
         const slot = activeSlotRef.current;
-        v.syncState = "syncing";
+        store.setSyncState(id, "syncing");
 
         // 停掉该会话可能残留的旧看门狗，避免旧计时器误伤本次冷开。
         syncWatchdogs.current.get(id)?.stop();
@@ -2404,12 +2431,11 @@ export default function App() {
           if (v.session.items.length === 0) {
             failSync(id, tr("app.loadTimeout"));
           } else {
-            v.syncState = "synced";
-            force((n) => n + 1);
+            store.setSyncState(id, "synced");
           }
         });
         syncWatchdogs.current.set(id, watchdog);
-        force((n) => n + 1);
+        store.setSyncState(id, "syncing");
         // 握手时已经提前发出过一次读（spec §3.1 阶段 3）：复用那个**在途**
         // promise，不顺着 `listAll` 重发一遍。这是首屏省掉一个中继 RTT 的全部
         // 意义所在——**无论**它是否已在早落地分支里装过内容都要复用：早落地只
@@ -2435,21 +2461,24 @@ export default function App() {
             if (!currentAttempt()) return;
             settled = true;
             clearWatchdog(watchdog);
-            adoptReadItems(v, readMode, r);
-            v.syncState = "synced";
+            adoptReadItems(id, v, readMode, r);
             cachedAt.current.delete(id);
             confirmedHistory.current.add(v.session);
             warm.current.add(id);
             // 完整尾部读已把内存与盘上内容对齐：这条会话不再处于「被回收」状态。
             evictedTranscripts.current.delete(id);
-            // 只读态：服务端可能没有这条会话的内存 agent。但若会话正在跑/待审批，
-            // 服务端必然已持有它（否则无从运行），故记 active——这样 `send()` 不会
-            // 去清掉一条合法设置的 activationError，也不会白发一次 skipHistory。
-            v.runtimeState = running ? "active" : "cold";
             // 当服务端明确告知没有更早历史时，本次尾部读就是权威快照：若会话已在
             // 服务端被清空（items 为空），`authoritative: true` 会清掉本地残留缓存。
-            void flushContent(id, { authoritative: !(v.hasOlder === true) });
-            force((n) => n + 1);
+            const authoritative = !(v.hasOlder === true);
+            // 收尾的两笔状态一起写：分两次通知会让首屏多渲染一遍。
+            store.mutateThread(id, (view) => {
+              view.syncState = "synced";
+              // 只读态：服务端可能没有这条会话的内存 agent。但若会话正在跑/待审批，
+              // 服务端必然已持有它（否则无从运行），故记 active——这样 `send()` 不会
+              // 去清掉一条合法设置的 activationError，也不会白发一次 skipHistory。
+              view.runtimeState = running ? "active" : "cold";
+            });
+            void flushContent(id, { authoritative });
           } catch (e) {
             if (!currentAttempt()) return;
             settled = true;
@@ -2459,8 +2488,7 @@ export default function App() {
             if (v.session.items.length === 0) {
               failSync(id, formatError(e));
             } else {
-              v.syncState = "synced";
-              force((n) => n + 1);
+              store.setSyncState(id, "synced");
             }
           }
         })();
@@ -2499,17 +2527,18 @@ export default function App() {
                 !inFlightResume.current.has(id)) {
               confirmedHistory.current.add(v.session);
               evictedTranscripts.current.delete(id);
-              if (fullSnapshot) {
-                // Re-establish server order without deleting live items that
-                // arrived while the read-only snapshot was in flight.
-                v.session.beginReplay();
-                v.session.apply({ method: "items/completed", params: { thread_id: id, items: r.items } });
-                v.session.endReplay();
-              } else v.session.upsertItems(r.items);
-              // 同远端分支：这是运行中会话唯一的数据来源。
-              v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-              v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-              force((n) => n + 1);
+              store.mutateThread(id, (view) => {
+                if (fullSnapshot) {
+                  // Re-establish server order without deleting live items that
+                  // arrived while the read-only snapshot was in flight.
+                  view.session.beginReplay();
+                  view.session.apply({ method: "items/completed", params: { thread_id: id, items: r.items } });
+                  view.session.endReplay();
+                } else view.session.upsertItems(r.items);
+                // 同远端分支：这是运行中会话唯一的数据来源。
+                view.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
+                view.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+              });
             }
           } catch {
             // 补齐是附加能力:读失败就保留已有内容,不改动会话状态。
@@ -2531,8 +2560,14 @@ export default function App() {
     const slot = activeSlotRef.current;
     const localPreparation = !isRemoteClient() && usesLocalPaths(slot);
     const coldView = store.view(id);
-    if (coldView.activationError) coldView.session.lastError = null;
-    coldView.activationError = null;
+    // 原语义：重置激活错误；只有它本来就非空时才顺带清 `lastError`（业务错误
+    // 与激活失败无关，不能被这次冷开顺手抹掉）。
+    if (coldView.activationError !== null) {
+      store.mutateThread(id, (view) => {
+        view.session.lastError = null;
+        view.activationError = null;
+      });
+    }
     inFlightResume.current.add(id);
     // Preparing the project is not replaying history. Start the history idle
     // budget only when the resume request actually leaves this client.
@@ -2556,10 +2591,11 @@ export default function App() {
     // 指向已删除操作的措辞。
     const activationFailed = (reason: string) => {
       if (!currentAttempt()) return;
-      coldView.activationError = reason;
-      coldView.session.lastError = tr("app.runtimeNotReady", { reason });
+      store.mutateThread(id, (view) => {
+        view.activationError = reason;
+        view.session.lastError = tr("app.runtimeNotReady", { reason });
+      });
       warm.current.delete(id);
-      force((v) => v + 1);
     };
     const finishHistory = (confirmed = false) => {
       if (!replayStarted || reconciled || !currentAttempt()) return;
@@ -2571,10 +2607,9 @@ export default function App() {
       // Legacy servers without that signal keep the no-frames safety guard.
       authoritative = replayed !== null && (confirmed || replayed.size > 0);
       if (authoritative && replayed !== null) replaySession.dropStale(replayed);
-      store.view(id).syncState = "synced";
+      store.setSyncState(id, "synced");
       cachedAt.current.delete(id);
       void flushContent(id, { authoritative });
-      force((v) => v + 1);
       releaseHistory();
     };
     // Defer execution one microtask so even a synchronous transport reply sees
@@ -2583,14 +2618,13 @@ export default function App() {
     const activation = Promise.resolve().then(async (): Promise<boolean> => {
       try {
         if (!currentAttempt()) return false;
-        coldView.syncState = "syncing";
+        store.setSyncState(id, "syncing");
         replayStarted = true;
         replaySession.beginReplay();
         watchdog = createWatchdog(SYNC_IDLE_TIMEOUT_MS, () => {
           if (currentAttempt()) failSync(id, tr("app.loadTimeout"));
         });
         syncWatchdogs.current.set(id, watchdog);
-        force((v) => v + 1);
         const resumed = await c.request<{
           permission_mode?: ThreadMode;
           reasoning_effort?: string | null;
@@ -2618,7 +2652,7 @@ export default function App() {
         // 有内容。现在会话已登记，这一次拿得到真表。
         void sess.refreshSubagents(id);
         // 对账完成：内容已是服务端权威，解禁发送并去掉"这是缓存"的标注（spec §5.1/§5.3）。
-        view.syncState = "synced";
+        store.setSyncState(id, "synced");
         cachedAt.current.delete(id);
         // 不要挪进 `if (authoritative)`：false 时仍然要落盘（那是预填内容），
         // 只是不授权删除。
@@ -2626,24 +2660,24 @@ export default function App() {
         // 响应直接带权威 mode：一次请求即定,不受 listAll 快照的竞态/失败影响
         // （「手机上打开会话时 YOLO 概率性没同步过来」的修复点）。
         const fromResponse = permissionModeFromResponse(resumed);
-        if (fromResponse !== null) view.mode = fromResponse;
         // effort 同样以 resume 回包为权威：服务端报的是**实际建出**的 agent 的生效
         // **值**（清过覆盖时 meta 是 null，但工厂已回落条目默认，故回包仍是实际值）。
         // 这个值是「生效值」而非「覆盖值」——无覆盖时它就等于条目默认，本字段便
         // 无法自己区分两者。控件（ModelPicker）拿清单里的条目默认与之比对折回覆盖：
         // 相等即当「无覆盖」，显示「未设置（继承 X）」，不会把默认档错误打勾。故这里
         // 如实记下服务端报告的值即可（旧服务端不带该字段时记 null）。
-        view.reasoningEffort =
-          typeof resumed.reasoning_effort === "string"
-            ? resumed.reasoning_effort
-            : null;
+        store.mutateThread(id, (updated) => {
+          if (fromResponse !== null) updated.mode = fromResponse;
+          updated.reasoningEffort =
+            typeof resumed.reasoning_effort === "string"
+              ? resumed.reasoning_effort
+              : null;
+        });
         // listAll 只是附属兜底，不能阻塞内容同步收尾或连接握手。
         // 重连/删除后晚到的列表也不能再修改旧视图。
-        force((v) => v + 1);
         void sess.refreshThreads().then((gs) => {
           if (gs !== null && clientRef.current === c && store.peek(id) === view) {
-            view.mode = modeForThread(gs, sess.pinned, id) ?? view.mode;
-            force((v) => v + 1);
+            store.setMode(id, modeForThread(gs, sess.pinned, id) ?? view.mode);
           }
         }).catch(() => {
           // 内容已成功加载；附属刷新失败不能将其标为同步失败。
@@ -2690,7 +2724,7 @@ export default function App() {
       token, client: c,
       historyReady: () => finishHistory(true), activation,
     });
-    force((v) => v + 1);
+    store.setSyncState(id, "syncing");
     await Promise.race([activation, historyReady]);
     // 走到这里说明这是一次全量 resume（缓存快路径的早退都在上面）。
     return "full_resume";
@@ -2725,9 +2759,10 @@ export default function App() {
     if (!v.hasOlder || v.loadingOlder || !v.oldestItemId) return;
     const epoch = v.session.contentEpoch;
     const cursor = v.oldestItemId;
-    v.loadingOlder = true;
-    v.olderError = null;
-    force((n) => n + 1);
+    store.mutateThread(id, (view) => {
+      view.loadingOlder = true;
+      view.olderError = null;
+    });
     // 仍是「同一次翻页」的判据：连接、会话实例、世代、游标四者未变。
     const stillCurrent = () =>
       clientRef.current === client && store.peek(id) === v &&
@@ -2751,17 +2786,22 @@ export default function App() {
       const added = v.session.prependItems(Array.isArray(r.items) ? r.items : []);
       const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
       // 空页却仍说「还有更早」：服务端异常，若照信就会永远重发同一条空请求。
-      v.hasOlder = added === 0 && (r.items?.length ?? 0) === 0 ? false : pg.hasOlder;
-      v.oldestItemId = pg.oldestItemId;
-      v.olderError = null;
+      const hasOlder =
+        added === 0 && (r.items?.length ?? 0) === 0 ? false : pg.hasOlder;
+      store.mutateThread(id, (view) => {
+        view.hasOlder = hasOlder;
+        view.oldestItemId = pg.oldestItemId;
+        view.olderError = null;
+      });
     } catch (e) {
       if (!stillCurrent()) return;
-      v.olderError = formatError(e);
+      store.setOlderError(id, formatError(e));
     } finally {
       // 只清**当前那个**视图的在途标记：会话被换掉时新视图有自己的状态。
       if (clientRef.current === client && store.peek(id) === v) {
-        v.loadingOlder = false;
-        force((n) => n + 1);
+        store.mutateThread(id, (view) => {
+          view.loadingOlder = false;
+        });
       }
     }
   };
@@ -2789,11 +2829,13 @@ export default function App() {
       ...(isRemoteClient() ? { compactToolCalls: true } : {}),
     });
     if (clientRef.current !== client || store.peek(id) !== v || v.session !== target) return;
-    v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
+    const items = Array.isArray(r.items) ? r.items : [];
     const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-    v.hasOlder = pg.hasOlder;
-    v.oldestItemId = pg.oldestItemId;
-    force((n) => n + 1);
+    store.mutateThread(id, (view) => {
+      view.session.upsertItems(items);
+      view.hasOlder = pg.hasOlder;
+      view.oldestItemId = pg.oldestItemId;
+    });
   };
 
   /**
@@ -2837,9 +2879,7 @@ export default function App() {
       token, client: c,
       historyReady: () => {}, activation,
     });
-    view.runtimeState = "activating";
-    view.activationError = null;
-    force((n) => n + 1);
+    store.setRuntimeState(id, "activating", null);
     let timer: number | undefined;
     try {
       const resumed = await Promise.race([
@@ -2871,13 +2911,14 @@ export default function App() {
       if (!isEvictedAndEmpty(id)) {
         warm.current.add(id);
       }
-      view.runtimeState = "active";
-      view.activationError = null;
       const fromResponse = permissionModeFromResponse(resumed);
-      if (fromResponse !== null) view.mode = fromResponse;
-      view.reasoningEffort =
-        typeof resumed.reasoning_effort === "string" ? resumed.reasoning_effort : null;
-      force((n) => n + 1);
+      store.mutateThread(id, (updated) => {
+        updated.runtimeState = "active";
+        updated.activationError = null;
+        if (fromResponse !== null) updated.mode = fromResponse;
+        updated.reasoningEffort =
+          typeof resumed.reasoning_effort === "string" ? resumed.reasoning_effort : null;
+      });
       resolveActivation(true);
       return true;
     } catch (e) {
@@ -2886,12 +2927,13 @@ export default function App() {
         const now = store.peek(id);
         // 等待期间会话开跑了（别的端启动）：服务端已持有它，不当作失败。
         if (now === view && !(now.status === "running" || now.status === "awaiting_approval")) {
-          now.runtimeState = "cold";
-          now.activationError = timedOut ? tr("app.activationTimeout") : formatError(e);
-          force((n) => n + 1);
+          store.setRuntimeState(
+            id,
+            "cold",
+            timedOut ? tr("app.activationTimeout") : formatError(e),
+          );
         } else if (now === view) {
-          now.runtimeState = "active";
-          force((n) => n + 1);
+          store.setRuntimeState(id, "active");
           resolveActivation(true);
           return true;
         }
@@ -2904,7 +2946,6 @@ export default function App() {
       if (pendingResumes.current.get(id)?.token === token) {
         pendingResumes.current.delete(id);
       }
-      force((n) => n + 1);
     }
   };
 
@@ -2978,7 +3019,6 @@ export default function App() {
       // `newThread` 与 `deleteThread` 都不经过 `selectThread`（那里是清看板的
       // 唯一入口），所以这两条路径必须各自显式退出看板。
       setKanbanProject(null);
-      force((v) => v + 1);
       // Remote-only (S2): register the fresh thread in the subscription window
       // *now*. It picks a new id (not previously warm) and gets `warm` below, so
       // selectThread would skip it — yet without a subscription its content
@@ -2997,8 +3037,7 @@ export default function App() {
       const gs = await sess.refreshThreads();
       if (gs !== null) {
         const v = store.view(t.thread_id);
-        v.mode = modeForThread(gs, sess.pinned, t.thread_id) ?? v.mode;
-        force((n) => n + 1);
+        store.setMode(t.thread_id, modeForThread(gs, sess.pinned, t.thread_id) ?? v.mode);
       }
       // 新建会话后揭示该行：若所属工作区处于收起态，自动展开并计入持久化状态，
       // 避免用户新建后在侧栏看不到刚创建的会话。必须在 refreshThreads 之后发出，
@@ -3008,7 +3047,6 @@ export default function App() {
       return t.thread_id;
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
       return null;
     }
   };
@@ -3028,7 +3066,6 @@ export default function App() {
       return true;
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
       return false;
     }
   };
@@ -3054,7 +3091,6 @@ export default function App() {
       await sess.refreshWorkspaces();
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
     }
   };
 
@@ -3139,14 +3175,12 @@ export default function App() {
       // 远端侧栏的两个列表都在那台机器上，刷新也要经该槽位的连接。
       await sess.refreshWorkspaces();
       await sess.refreshThreads();
-      force((v) => v + 1);
       return;
     }
     try {
       await clientRef.current?.request("workspace/remove", { path });
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
     }
     // 「移除」只是视图操作,不删数据:目录离开索引后 thread/listAll 不再扫描它,
     // 分组随之从侧栏消失,但 <dir>/.yi-agent/ 下的对话文件仍然保留。
@@ -3169,7 +3203,6 @@ export default function App() {
       await clientRef.current?.request("workspace/link", { primary, child });
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
       return;
     }
     // 成功后刷新：附属根要从顶层分组挪进主根的嵌套小节，两份数据都得重新拉。
@@ -3183,7 +3216,6 @@ export default function App() {
       await clientRef.current?.request("workspace/unlink", { child });
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
     }
     await sess.refreshThreads();
     await sess.refreshWorkspaces();
@@ -3196,7 +3228,6 @@ export default function App() {
       await c.request("thread/rename", { threadId: id, title });
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
     }
     await sess.refreshThreads();
   };
@@ -3214,7 +3245,6 @@ export default function App() {
       await c.request("thread/fork", { threadId: id });
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
       return;
     }
     await sess.refreshThreads();
@@ -3351,11 +3381,10 @@ export default function App() {
     const result = await deleteThreadInternal(id);
     if (result.status === "error") {
       setCurrentError(result.message);
-      force((v) => v + 1);
       return;
     }
     if (result.status === "cancelled") return;
-    force((v) => v + 1);
+    // 删除已从 store 里摘掉视图（`store.drop` 会通知），这里只需重拉列表。
     await sess.refreshThreads();
   };
 
@@ -3366,12 +3395,10 @@ export default function App() {
     try {
       await c.request("thread/setPinned", { threadId: id, pinned: next });
       await sess.refreshThreads();
-      force((v) => v + 1);
     } catch (e) {
       setCurrentError(formatError(e));
       // 失败也要重拉：本地不做乐观更新，UI 不能停在"看起来置顶了"的状态。
       await sess.refreshThreads();
-      force((v) => v + 1);
     }
   };
 
@@ -3389,16 +3416,15 @@ export default function App() {
     const prevGroups = sess.groupsRef.current;
     const prevPinned = sess.pinnedRef.current;
     const optimistic = applyAvatarChange(prevGroups, prevPinned, id, avatar);
+    // 两个 `useState` setter 各自驱动重渲染，无需额外的 `force`。
     sess.setGroups(optimistic.groups);
     sess.setPinned(optimistic.pinned);
-    force((v) => v + 1);
     try {
       await c.request("thread/setAvatar", { threadId: id, avatar });
     } catch (e) {
       // 回滚到点击前的快照（不是「再改回旧头像」：这期间别处可能已改动列表）。
       sess.setGroups(prevGroups);
       sess.setPinned(prevPinned);
-      force((v) => v + 1);
       setCurrentError(tr("app.avatarFailed", { error: formatError(e) }));
     }
   };
@@ -3410,12 +3436,10 @@ export default function App() {
     try {
       await c.request("thread/setTag", { threadId: id, tag });
       await sess.refreshThreads();
-      force((v) => v + 1);
     } catch (e) {
       setCurrentError(formatError(e));
       // 失败也要重拉：本地不做乐观更新，UI 不能停在「看起来打上了」的状态。
       await sess.refreshThreads();
-      force((v) => v + 1);
     }
   };
 
@@ -3454,7 +3478,6 @@ export default function App() {
     }
     if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
     if (!touched) return;
-    force((v) => v + 1);
     await sess.refreshThreads();
   };
 
@@ -3474,7 +3497,6 @@ export default function App() {
       .filter((r): r is PromiseRejectedResult => r.status === "rejected")
       .map((r) => formatError(r.reason));
     if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
-    force((v) => v + 1);
     await sess.refreshThreads();
   };
 
@@ -3515,7 +3537,8 @@ export default function App() {
     if (!c) return;
     try {
       await c.request("ui/settings/write", { tag_names: { [tagId]: name } });
-      force((v) => v + 1);
+      // 服务端随后广播 `ui/tagNames/updated`，由路由里的 `setTagOverrides` 落笔并
+      // 触发重渲染；这里不再本地兜底。
     } catch (e) {
       setCurrentError(formatError(e));
     }
@@ -3533,14 +3556,12 @@ export default function App() {
         .map((id) => byId.get(id))
         .filter((t): t is ThreadSummary => !!t),
     );
-    force((v) => v + 1);
     try {
       await c.request("thread/reorderPinned", { threadIds: orderedIds });
     } catch (e) {
       setCurrentError(formatError(e));
       sess.setPinned(prev);
       await sess.refreshThreads();
-      force((v) => v + 1);
     }
   };
 
@@ -3554,11 +3575,9 @@ export default function App() {
         "thread/setPermissionMode",
         setPermissionModeParams(id, next),
       );
-      store.view(id).mode = next;
-      force((v) => v + 1);
+      store.setMode(id, next);
     } catch (e) {
       setCurrentError(formatError(e));
-      force((v) => v + 1);
     }
   };
 
@@ -3608,7 +3627,6 @@ export default function App() {
       warm,
       setStatus,
       setTagOverrides,
-      force,
       markThreadRead,
       notifySyncActivity: (id) => notifySyncActivity.current(id),
       onHistoryReady: (client, id, token) => notifyHistoryReady.current(client, id, token),
@@ -3626,7 +3644,6 @@ export default function App() {
           if (existing.some((r) => r.id === request.id)) return prev;
           return { ...prev, [slot]: [...existing, request] };
         });
-        force((v) => v + 1);
       },
       trace: trace.controller,
       changeDetailTab,
@@ -3654,7 +3671,6 @@ export default function App() {
       setInferenceTelemetryEnabled,
       setIslandEnabled,
       islandTouchedRef,
-      force,
       selectThread,
       /**
        * 首屏预取的裁决输入；返回 `null` = 这条会话这一步不需要补读。
@@ -3697,11 +3713,12 @@ export default function App() {
         // `view()` 而不是 `peek()`：冷启首屏这一刻 store 里可能还没有这条会话
         // （列表缓存为空、或那条缓存里没有它），而预取的内容正是要画出来的东西。
         // 与 `selectThread` 冷开分支同一做法，随后 `store.seed` 只补元信息。
+        // `view()` 而不是 `peek()`：冷启首屏这一刻 store 里可能还没有这条会话
+        // （列表缓存为空、或那条缓存里没有它），而预取的内容正是要画出来的东西。
         const v = store.view(threadId);
-        adoptReadItems(v, mode, res);
-        v.syncState = "synced";
+        adoptReadItems(threadId, v, mode, res);
+        store.setSyncState(threadId, "synced");
         cachedAt.current.delete(threadId);
-        force((n) => n + 1);
       },
       scheduleReconnect: () => scheduleReconnectRef(),
       resetAttempt: () => {
@@ -3759,10 +3776,11 @@ export default function App() {
               failSync(id, tr("app.connectionRebuiltSync"));
             }
             if (view && connection.slot === LOCAL_SLOT && !isRemoteClient()) {
-              view.activationError = tr("app.connectionRebuilt");
-              view.session.lastError = tr("app.connectionRebuiltRetry");
+              store.mutateThread(id, (v) => {
+                v.activationError = tr("app.connectionRebuilt");
+                v.session.lastError = tr("app.connectionRebuiltRetry");
+              });
               warm.current.delete(id);
-              force((v) => v + 1);
             }
           }
         }
@@ -3822,14 +3840,17 @@ export default function App() {
             v.session.upsertItems(r.items);
             // 同 selectThread 的补齐分支：`after` 缺失或服务端退化成尾部窗口时，
             // 分页状态必须跟着这次回包走，否则上翻入口与实际内容脱节。
-            if (remote && (!after || r.hasOlder === true)) {
-              const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-              v.hasOlder = pg.hasOlder;
-              v.oldestItemId = pg.oldestItemId;
-            }
-            v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-            v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-            force((n) => n + 1);
+            const pg = remote && (!after || r.hasOlder === true)
+              ? derivePaginationFromRead(r, v.session.firstServerItemId())
+              : null;
+            store.mutateThread(id, (view2) => {
+              if (pg) {
+                view2.hasOlder = pg.hasOlder;
+                view2.oldestItemId = pg.oldestItemId;
+              }
+              view2.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
+              view2.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+            });
           } catch {
             // 静默：补齐是附加能力，读失败就保留已有内容。
           }
@@ -3876,7 +3897,7 @@ export default function App() {
           ? (storedRemoteConfig(localStorage)?.scope ?? "control")
           : "admin";
         sideCapabilityRef.current.set(client, parseSideCapability(initialized, scope));
-        force((v) => v + 1);
+        setSideCapTick((n) => n + 1);
         const source = trace.controller.connectionFor(client, slot);
         if (source !== null) trace.controller.setConnectionReady(source, true);
       }
@@ -3923,8 +3944,9 @@ export default function App() {
       // 压缩要动服务端正在跑的上下文：运行中/待审批时拒绝，提示与其它命令同款。
       if (isCompactBlockedByTurn(view)) {
         if (!isRetry) {
-          session.notice(tr("app.compactBusy"));
-          force((v) => v + 1);
+          store.mutateSession(id, (sess2) => {
+            sess2.notice(tr("app.compactBusy"));
+          });
         }
         return false;
       }
@@ -3943,9 +3965,12 @@ export default function App() {
             error: tr("app.compactNotReady"),
           });
         } else {
-          session.notice(tr("app.compactNotReady"));
+          store.mutateSession(id, (sess2) => {
+            sess2.notice(tr("app.compactNotReady"));
+          });
         }
-        force((v) => v + 1);
+        // 重试路径就地改了旧卡，也要让订阅者看到。
+        if (isRetry) store.mutateSession(id, () => {});
         return false;
       }
 
@@ -3959,7 +3984,6 @@ export default function App() {
         store.setDraft(id, "");
       }
 
-      view.compacting = true;
       const startedAt = Date.now();
       const running = { kind: "compact", phase: "running", startedAt } as const;
       // 重试优先复用旧卡：`updateNoticeBody` 返回 `false` 说明那张卡已不存在
@@ -3969,7 +3993,9 @@ export default function App() {
       const cardId =
         reused && retryId !== undefined ? retryId : session.noticeBody(running);
       // 先渲染再等：running 卡与「压缩中…」按钮必须在请求回包前就上屏。
-      force((v) => v + 1);
+      store.mutateThread(id, (v2) => {
+        v2.compacting = true;
+      });
 
       try {
         const r = await c.request<ThreadCompactResult>("thread/compact", {
@@ -4014,8 +4040,7 @@ export default function App() {
       } finally {
         // 解锁放到最后，且**不**在这里清稿：草稿已在上面的受理点按提交时正文
         // 精确清过一次，收尾再清会误伤压缩期间新敲的内容。
-        view.compacting = false;
-        force((v) => v + 1);
+        store.setCompacting(id, false);
       }
       return true;
     },
@@ -4052,8 +4077,9 @@ export default function App() {
     if (known && !isMobile &&
         (session.turnActive || view.status === "running" || view.status === "awaiting_approval") &&
         !canRunSlashDuringTurn(name)) {
-      session.notice(tr("app.slashBusy", { name }));
-      force(v => v + 1);
+      store.mutateSession(id, (sess2) => {
+        sess2.notice(tr("app.slashBusy", { name }));
+      });
       return false;
     }
     let accepted = true;
@@ -4202,7 +4228,9 @@ export default function App() {
     // Clearing by captured thread prevents a late command response (including
     // fork, which switches threads) from erasing another thread's draft.
     if (accepted && store.peek(id)?.draft === submittedDraft) store.setDraft(id, "");
-    force((v) => v + 1);
+    // 各分支都是就地往 `session` 上写 notice/card（可读性强、避免每处都包一层），
+    // 收尾统一发一次通知：命令输出的上屏时机本来就是「命令执行完这一刻」。
+    store.mutateSession(id, () => {});
     return accepted;
   };
 
@@ -4230,16 +4258,14 @@ export default function App() {
     // 完整上下文，其实一条都没到。这是加 failed 时最容易漏的一处。
     const connecting = !isRemoteClient() && status !== "connected";
     if (offline || connecting) {
-      store.view(id).session.lastError = tr("app.connectingWait");
-      force((v) => v + 1);
+      store.setSessionError(id, tr("app.connectingWait"));
       return false;
     }
     // 已连上但列表还没对过账（spec §4.5）：屏上是缓存快照，此刻发出去的消息会
     // 落进一个可能已被别的端删掉的会话。**只拦远端**：桌面端本地模式下没有这层
     // 不一致，保持原有行为。
     if (isRemoteClient() && !listSyncedRef.current) {
-      store.view(id).session.lastError = tr("app.syncingWait");
-      force((v) => v + 1);
+      store.setSessionError(id, tr("app.syncingWait"));
       return false;
     }
     // 冷态首次发送：先轻量激活运行环境（不重放历史）。**先清掉**上次失败留下的
@@ -4254,10 +4280,10 @@ export default function App() {
     }
     const activationError = store.peek(id)?.activationError;
     if (activationError) {
-      store.view(id).session.lastError = tr("app.runtimeNotReady", {
-        reason: activationError,
-      });
-      force((v) => v + 1);
+      store.setSessionError(
+        id,
+        tr("app.runtimeNotReady", { reason: activationError }),
+      );
       return false;
     }
     const activating = pendingResumes.current.get(id);
@@ -4282,9 +4308,8 @@ export default function App() {
       const noticeTimer = window.setTimeout(() => {
         if (!isStillWaiting() || !pendingResumes.current.has(id)) return;
         if (target) {
-          target.session.lastError = preparing;
+          store.setSessionError(id, preparing);
           noticeShown = true;
-          force((v) => v + 1);
         }
       }, PREPARING_NOTICE_DELAY_MS);
 
@@ -4307,23 +4332,21 @@ export default function App() {
           target &&
           (target.session.lastError === preparing || (!noticeShown && isStillWaiting()))
         ) {
-          target.session.lastError = tr("app.sendCancelledNotReady");
-          force((v) => v + 1);
+          store.setSessionError(id, tr("app.sendCancelledNotReady"));
         }
         return false;
       }
       if (noticeShown && target?.session.lastError === preparing) {
-        target.session.lastError = null;
-        force((v) => v + 1);
+        store.setSessionError(id, null);
       }
       if (!activated) {
         // 400ms 内唤醒就失败了：等待条还没来得及出现，若不在这里说原因，用户
         // 会以为点击发送毫无反应。草稿原样保留，重试走点击发送那条路。
         if (isStillWaiting() && target?.activationError) {
-          target.session.lastError = tr("app.runtimeNotReady", {
-        reason: target.activationError,
-      });
-          force((v) => v + 1);
+          store.setSessionError(
+            id,
+            tr("app.runtimeNotReady", { reason: target.activationError }),
+          );
         }
         return false;
       }
@@ -4331,10 +4354,10 @@ export default function App() {
     }
     const syncState = store.peek(id)?.syncState;
     if (syncState === "syncing" || syncState === "failed") {
-      store.view(id).session.lastError = syncState === "failed"
-        ? tr("app.contentNotLoaded")
-            : tr("app.syncingWait");
-      force((v) => v + 1);
+      store.setSessionError(
+        id,
+        syncState === "failed" ? tr("app.contentNotLoaded") : tr("app.syncingWait"),
+      );
       return false;
     }
     // 这个会话待发送的附件。发送前先取快照：成功要清空它，失败要**留着**重试。
@@ -4349,17 +4372,18 @@ export default function App() {
     const session = view.session;
     if (files.length > 0 &&
         (session.turnActive || view.status === "running" || view.status === "awaiting_approval")) {
-      session.lastError = tr("app.sendBlockedAttachment");
-      force(v => v + 1);
+      store.setSessionError(id, tr("app.sendBlockedAttachment"));
       return false;
     }
     // 乐观回显只带**文档**：图片由服务端在回显的 item 上带 `images` 引用
     // （元数据来自摄取后的落盘），本地此刻并不知道 media_type/size。
-    session.addUserMessage(
-      text,
-      documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
-    );
-    force((v) => v + 1);
+    // 乐观回显写进 store 并立即通知：用户点发送的这一刻就看得到自己那条。
+    store.mutateSession(id, (sess2) => {
+      sess2.addUserMessage(
+        text,
+        documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
+      );
+    });
     // The cached status can be stale: `turn/completed` reaches us before the
     // server flips the thread back to idle, and a listing read inside that
     // window keeps the old value. Send the method the cache implies, then let
@@ -4417,7 +4441,6 @@ export default function App() {
         // `turn/interject` 里就落了盘，此刻重拉即读到新顺序（尤其 `turn/interject`
         // 时会话已在 running，不再重推 `thread/status/updated`）。
         void sess.refreshThreads();
-        force(v => v + 1);
         return true;
       } catch (e) {
         // 锚点已失效（会话在别处被清空）：绝不自动重发——用户的意图不该落到一个
@@ -4430,20 +4453,22 @@ export default function App() {
         ) {
           const v = store.peek(id);
           if (v) {
-            v.syncState = "syncing";
             // `0` 只是「强制作废」的哨兵：清掉 warm 后 selectThread 会走 resume 全量
             // 回放，回放中 upsertItems 会以真实世代覆盖它。
-            v.session.adoptEpoch(0, null);
+            store.mutateThread(id, (view) => {
+              view.syncState = "syncing";
+              view.session.adoptEpoch(0, null);
+            });
           }
           warm.current.delete(id);
           inFlightResume.current.delete(id);
-          store.view(id).session.lastError =
-            tr("app.clearedElsewhere");
+          store.setSessionError(id, tr("app.clearedElsewhere"));
           // 发送没有成功：乐观回声必须回滚，否则转录里会留下一条「已发出」的幽灵
           // 消息（与下方的普通失败路径一致）。草稿与待发附件保留，用户确认后可重发
           //（spec §7.3「草稿保留」）。
-          session.dropLocalUserMessage(text);
-          force((n) => n + 1);
+          store.mutateSession(id, (sess2) => {
+            sess2.dropLocalUserMessage(text);
+          });
           void selectThread(id, { forceResume: true });
           return false;
         }
@@ -4460,13 +4485,14 @@ export default function App() {
           view.status = method === "turn/interject" ? "running" : "idle";
       }
     }
-    session.lastError = formatError(lastError);
+    store.setSessionError(id, formatError(lastError));
     // Roll back the optimistic bubble so a rejected send does not leave a
     // phantom user message. (The server echoes the opening item on success, so
     // this only ever removes *our* pending copy.) The attachments stay pending:
     // the user's files must survive a failed send for a retry.
-    session.dropLocalUserMessage(text);
-    force((v) => v + 1);
+    store.mutateSession(id, (sess2) => {
+      sess2.dropLocalUserMessage(text);
+    });
     return false;
   };
 
@@ -4496,9 +4522,7 @@ export default function App() {
     // 指令是要**发出去的消息内容**：按发送时的界面语言取，而不是模块加载时的。
     const sent = await send(superpowersInstallPrompt(), threadId);
     if (!sent) {
-      store.view(threadId).session.lastError =
-        tr("app.installSendFailed");
-      force((v) => v + 1);
+      store.setSessionError(threadId, tr("app.installSendFailed"));
     }
   };
 
@@ -4566,8 +4590,7 @@ export default function App() {
       }));
     }
     if (problems.length > 0) {
-      store.view(id).session.lastError = problems.join("；");
-      force((v) => v + 1);
+      store.setSessionError(id, problems.join("；"));
     }
   };
 
@@ -4645,8 +4668,7 @@ export default function App() {
       }));
     }
     if (problems.length > 0) {
-      store.view(id).session.lastError = problems.join("；");
-      force((v) => v + 1);
+      store.setSessionError(id, problems.join("；"));
     }
   };
 
@@ -4670,13 +4692,13 @@ export default function App() {
         // 在出站队列被灌满时丢了）。立刻纠正，否则按钮会一直显示 Stop，用户
         // 以为没点到，反复点也只是空转。不清 items——历史内容本身没有错。
         if (resp?.alreadyIdle) {
-          store.view(id).session.clearTurn();
-          force((v) => v + 1);
+          store.mutateSession(id, (sess2) => {
+            sess2.clearTurn();
+          });
         }
       })
       .catch((e) => {
-        store.view(id).session.lastError = formatError(e);
-        force((v) => v + 1);
+        store.setSessionError(id, formatError(e));
       });
   };
 
@@ -4699,7 +4721,6 @@ export default function App() {
     if (text.trim().length > 0) {
       maybePrewarmRuntime(id);
     }
-    force((v) => v + 1);
   };
   // `useSideSession` 首问失败时把原问题还回输入框（避免吞掉用户输入）。
   changeDraftRef.current = (text, id) => changeDraft(text, id ?? store.currentId);
@@ -4736,7 +4757,6 @@ export default function App() {
     store.setDraft(id, text);
     composerCaret.current = caret;
     setCaretSeek({ seq: ++seekSeq.current, pos: caret });
-    force((v) => v + 1);
   };
 
   const dragDrop = useDragDropPaths({
@@ -4760,13 +4780,14 @@ export default function App() {
   ) => {
     const view = store.peek(id);
     if (!view) return;
-    if (view.info)
-      view.info = {
-        ...view.info,
+    if (view.info) {
+      const prevInfo = view.info;
+      store.setInfo(id, {
+        ...prevInfo,
         model_ref: ref,
-        model: model ?? view.info.model,
-      };
-    force((v) => v + 1);
+        model: model ?? prevInfo.model,
+      });
+    }
   };
 
   /**
@@ -4777,10 +4798,8 @@ export default function App() {
    * 回包为准，这里不再乐观推断。跨客户端改的走 `thread/reasoningEffortChanged`。
    */
   const changeThreadEffort = (id: string, effort: string | null) => {
-    const view = store.peek(id);
-    if (!view) return;
-    view.reasoningEffort = effort;
-    force((v) => v + 1);
+    if (!store.peek(id)) return;
+    store.setReasoningEffort(id, effort);
   };
 
   /**
@@ -4795,10 +4814,8 @@ export default function App() {
     try {
       await writeDynamicIsland(hostCall, next);
     } catch (e) {
-      // `setCurrentError` 只改 session 对象、不触发渲染，与 `changeTheme` 的失败
-      // 分支同一处理：再要一个渲染 tick，红条才会真的出现在输入框上方。
+      // `setCurrentError` 现在经 `store.setSessionError` 写入并广播，红条会自己出现。
       setCurrentError(formatError(e));
-      force((v) => v + 1);
       return;
     }
     setIslandEnabled(next);
@@ -4849,12 +4866,12 @@ export default function App() {
    * 浮窗上报：模型变了才发。
    *
    * **刻意不写依赖数组。** 这不是漏写：`status` / `unread` / `lastCompletedAt`
-   * 全挂在 `ThreadStore` 这个可变对象上，React 看不见它们的写入。
-   * `turn/completed` 只改 store 再调 `force()` 换一个 tick 让整棵树重绘，
-   * `groups` / `pinned` 两个数组的引用**不会变**。所以写成
-   * `useEffect(..., [sess.groups, sess.pinned])` 会让「任务跑完」这个核心事件
-   * 永远不进 effect——岛不再报告完成。要加依赖就必须先把 store 的变更
-   * 提升成 state，那是另一个量级的改动，不在本期。
+   * 全挂在 `ThreadStore` 这个可变对象上，React 看不见它们的写入（store 的订阅是
+   * 通过 `useThreadStoreVersion` 订阅**版本号**，不是这些字段的引用）。
+   * `turn/completed` 只改 store 并通知订阅者，而 `groups` / `pinned` 两个数组的
+   * 引用**不会变**。所以写成 `useEffect(..., [sess.groups, sess.pinned])` 会让
+   * 「任务跑完」这个核心事件永远不进 effect——岛不再报告完成。要加依赖就必须先
+   * 把 store 的变更提升成 state，那是另一个量级的改动，不在本期。
    *
    * 每帧的代价已经量过：`collectIslandInputs` 是一次 `Map` 构建 + N 次
    * `store.peek`（O(N)，N = 会话条数，量级几十到几百），微秒级。真正贵的是
@@ -5189,11 +5206,8 @@ export default function App() {
    */
   const openSide = async (question: string): Promise<boolean> => {
     const ok = await sideSessionRef.current.open(question);
-    if (!ok) {
-      // open 阶段失败：hook 记在 `error` 上，这里同步一条给父视图的错误位，
-      // 让主视图的反馈行当场显示（Rendered 后由 composerFeedback 读 sideSession.error）。
-      force((v) => v + 1);
-    }
+    // open 阶段失败时 hook 把原因记在自己的 `error` 上，它在渲染期即被读到；
+    // 无需额外的全局 tick。
     return ok;
   };
 
@@ -5262,20 +5276,17 @@ export default function App() {
     switch (command.kind) {
       case "invalid":
         setCurrentError(command.message);
-        force((v) => v + 1);
         return false;
       case "command":
         // help/config/usage：走旁支作用域的实现，绝不溜回父会话的
         // `onSlashCommand`（那会读到父的配置与父的用量）。
         runSideScopedSlash(command.name, command.args);
-        force((v) => v + 1);
         return true;
       case "back":
         // 主视图里 `/back` 是空操作，但**必须说一句**：否则用户敲了之后既没
         // 换视图也没有反馈，会以为没生效。
         if (sideSessionRef.current.active === null) {
           setSideNotice(tr("app.side.alreadyMain"));
-          force((v) => v + 1);
         } else {
           sideSessionRef.current.closeSide("back");
         }
@@ -5424,7 +5435,6 @@ export default function App() {
         });
         store.setApproval(popped);
       }
-      force((v) => v + 1);
     },
     [diff, sess, store],
   );
@@ -5751,10 +5761,8 @@ export default function App() {
             ? () => sideSessionRef.current.dismissError()
             : conversation.kind === "main" && current?.session.lastError
               ? () => {
-                  if (current) {
-                    current.session.lastError = null;
-                    force((v) => v + 1);
-                  }
+                  // `current` 就是当前会话的视图；id 取「此刻选中谁」。
+                  if (sess.currentId) store.setSessionError(sess.currentId, null);
                 }
               : undefined
         }
@@ -6296,13 +6304,12 @@ export default function App() {
                                 ) ?? clientRef.current;
                               await target?.respond(approval.id, decision);
                             } catch (e) {
-                              const s = store.peek(
+                              store.setSessionError(
                                 approval.params.thread_id,
-                              )?.session;
-                              if (s) s.lastError = formatError(e);
+                                formatError(e),
+                              );
                             } finally {
                               store.clearApproval(approval.params.thread_id);
-                              force((v) => v + 1);
                             }
                           }}
                         />
@@ -6330,7 +6337,8 @@ export default function App() {
               onDismiss={() => {
                 for (const r of bannerItems)
                   dismissedApprovals.current.add(r.id);
-                force((v) => v + 1);
+                // 被划掉的是 ref 里的集合；下一帧的 `bannerItems` 计算已能读到它。
+                setBannerTick((n) => n + 1);
               }}
             />
             {/* StatusBar 保持无条件渲染：看板只覆盖会话区，状态栏是窗口级的。 */}
