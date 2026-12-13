@@ -13,8 +13,10 @@ use crate::anthropic::stream::AnthropicStream;
 use crate::anthropic::types::AnthropicRequest;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const DEFAULT_API_VERSION: &str = "2023-06-01";
-const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// Anthropic API 版本 header 唯一真源。`probe` 与正式请求都从这里取值。
+pub const DEFAULT_API_VERSION: &str = "2023-06-01";
+/// 空闲超时；唯一真源在 `yi_agent_core::agent`，与 HTTP `read_timeout` 同值。
+const DEFAULT_TIMEOUT_SECS: u64 = yi_agent_core::agent::DEFAULT_STREAM_TIMEOUT_SECS;
 
 #[cfg(test)]
 mod tests {
@@ -116,19 +118,19 @@ impl Provider for AnthropicProvider {
 
         let body: AnthropicRequest = req.into();
 
-        let resp = self
-            .client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", &self.api_version)
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::warn!(provider = "anthropic", error = %e, "request failed");
-                ProviderError::Network(e.to_string())
-            })?;
+        let resp = crate::auth::anthropic_headers(
+            self.client.post(format!("{}/v1/messages", self.base_url)),
+            &self.api_key,
+            &self.api_version,
+        )
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::warn!(provider = "anthropic", error = %e, "request failed");
+            ProviderError::Network(e.to_string())
+        })?;
 
         let status = resp.status();
         tracing::info!(provider = "anthropic", status = %status, "response received");

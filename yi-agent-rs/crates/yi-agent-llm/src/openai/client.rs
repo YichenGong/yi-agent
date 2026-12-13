@@ -23,7 +23,8 @@ use crate::openai::stream::OpenaiStream;
 use crate::openai::types::OpenaiRequest;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// 空闲超时；唯一真源在 `yi_agent_core::agent`，与 HTTP `read_timeout` 同值。
+const DEFAULT_TIMEOUT_SECS: u64 = yi_agent_core::agent::DEFAULT_STREAM_TIMEOUT_SECS;
 
 /// 「网关瞬时拒绝」时的重投次数（首次之外）。
 const TRANSIENT_RETRY_ATTEMPTS: u32 = 2;
@@ -205,18 +206,18 @@ impl OpenaiProvider {
             Channel::Responses => "/responses",
         };
 
-        let resp = self
-            .client
-            .post(format!("{}{}", self.base_url, path))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("content-type", "application/json")
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::warn!(provider = "openai", error = %e, "request failed");
-                PostError::Transport(ProviderError::Network(e.to_string()))
-            })?;
+        let resp = crate::auth::openai_bearer(
+            self.client.post(format!("{}{}", self.base_url, path)),
+            &self.api_key,
+        )
+        .header("content-type", "application/json")
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::warn!(provider = "openai", error = %e, "request failed");
+            PostError::Transport(ProviderError::Network(e.to_string()))
+        })?;
 
         let status = resp.status();
         tracing::info!(provider = "openai", %status, ?channel, "response received");

@@ -225,6 +225,16 @@ pub struct AgentConfig {
 
 /// 视觉图片默认最大长边（像素）；与 `vision.max_image_dimension` 的默认值一致。
 pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 2048;
+/// 可配置的图片最大长边下限（像素）：低于它会让图片小到不可读。
+///
+/// 唯一真源。`yi_agent_tools::image_prep` 与 `yi_agent_runtime::config` 都从
+/// 这里 re-export / 绑定，不再各自手写 `256`。
+pub const MIN_CONFIGURABLE_IMAGE_DIMENSION: u32 = 256;
+/// 可配置的图片最大长边上限（像素，与 `detail: original` 同档）。
+pub const MAX_CONFIGURABLE_IMAGE_DIMENSION: u32 = 6000;
+/// 流式请求的空闲超时（秒）。与 HTTP 层 `read_timeout` 必须同值：二者谁更小，
+/// 谁就会先把正常的长输出砍断；谁更大，真正卡死的连接就要多挂一会儿。
+pub const DEFAULT_STREAM_TIMEOUT_SECS: u64 = 300;
 
 impl Default for AgentConfig {
     fn default() -> Self {
@@ -242,7 +252,7 @@ impl Default for AgentConfig {
             // before flushing it as a single SSE frame, during which no deltas
             // arrive for over a minute. Still bounded so a genuinely dead
             // connection resolves instead of hanging forever.
-            think_idle_timeout: Some(std::time::Duration::from_secs(300)),
+            think_idle_timeout: Some(std::time::Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS)),
             think_stall_retry_limit: 3,
             think_stall_backoff_base: std::time::Duration::from_secs(2),
             provider_error_retry_limit: 3,
