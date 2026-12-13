@@ -463,7 +463,7 @@ impl Board {
 pub enum DependencyStatus {
     /// 前置已 `Done`（开发完成且已合入），含已归档的 `Done`。
     Satisfied,
-    /// 前置仍在进行中（队列、执行、待处理、待合并且未入合并队列）。
+    /// 前置仍在进行中（排队、执行、待处理、待合并——含已入合并队列的 `merge_queued`）。
     Waiting,
     Failed,
     Cancelled,
@@ -611,8 +611,12 @@ impl Board {
             if dep == id {
                 return Err(DependencyError::SelfDependency(id.clone()));
             }
+            // 投递凭据压过看板现状：同 tick 的 `promote A` 还没落盘时，A 在
+            // `board.json` 里仍是 `PreQueued`，但它的提升投递已经就位——这一点
+            // 必须判为合法，否则「先提升再依赖」这条正当路径会被误拒。
             let in_inbox = pending_valid_ids.contains(&dep.0);
             match self.get(dep) {
+                Some(_) if in_inbox => {}
                 Some(card) if card.state == CardState::PreQueued => {
                     return Err(DependencyError::PreQueuedDependency(dep.clone()));
                 }
@@ -624,9 +628,13 @@ impl Board {
         }
         // 成环检查：从每个前置沿 `depends_on` 走，若能走回本卡就是环。
         // 走边时只认板上存在的卡——指向已删除卡的边不构成环。
+        //
+        // `cleared` 跨前置共享：目标是同一张卡，「这个节点到不了它」是一次性
+        // 结论。菱形链上同一子图会被反复走到，不记这一笔就退化成指数级。
+        let mut cleared: HashSet<CardId> = HashSet::new();
         for dep in &deduped {
             let mut path = vec![id.clone()];
-            if self.reaches(dep, id, &mut path) {
+            if self.reaches(dep, id, &mut path, &mut cleared) {
                 path.push(id.clone());
                 return Err(DependencyError::Cycle(path));
             }
@@ -635,7 +643,16 @@ impl Board {
     }
 
     /// DFS：从 `from` 沿 `depends_on` 是否能到达 `target`；能则把路径写进 `path`。
-    fn reaches(&self, from: &CardId, target: &CardId, path: &mut Vec<CardId>) -> bool {
+    ///
+    /// `cleared` 记已经证过「到不了 `target`」的节点，避免同一条菱形链把同一子图
+    /// 反复展开。只记这类节点，因此它等价于一张可达性记忆表。
+    fn reaches(
+        &self,
+        from: &CardId,
+        target: &CardId,
+        path: &mut Vec<CardId>,
+        cleared: &mut HashSet<CardId>,
+    ) -> bool {
         if from == target {
             return true;
         }
@@ -643,16 +660,17 @@ impl Board {
             return false;
         };
         // 环里已经出现过的节点不再展开：只有「回到目标」才算命中。
-        if path.contains(from) {
+        if path.contains(from) || cleared.contains(from) {
             return false;
         }
         path.push(from.clone());
         for next in &card.depends_on {
-            if self.reaches(next, target, path) {
+            if self.reaches(next, target, path, cleared) {
                 return true;
             }
         }
         path.pop();
+        cleared.insert(from.clone());
         false
     }
 
@@ -1431,6 +1449,29 @@ mod tests {
         assert_eq!(saved, vec![id("sibling")]);
     }
 
+    /// 同 tick 的 `promote A` + `add B --depends-on A`：A 此刻还以 `PreQueued`
+    /// 留在盘上看板里，但它的提升投递已经就位。预检必须让 `pending_valid_ids`
+    /// 压过看板状态——否则「先提升再依赖」这条正当路径会被误判为
+    /// `PreQueuedDependency`，而投递还没落盘就失败。
+    #[test]
+    fn a_pre_queued_card_pending_in_the_same_tick_is_an_acceptable_dependency() {
+        let mut board = board_with(&["target"]);
+        board.enqueue_prequeued(id("idea"), "想法".into(), None, at(2, 0));
+        let mut pending = std::collections::HashSet::new();
+        pending.insert("idea".to_string());
+        let saved = board
+            .validate_depends_on(&id("target"), &[id("idea")], &pending)
+            .unwrap();
+        assert_eq!(saved, vec![id("idea")]);
+
+        // 没有投递凭据时，同一张 `PreQueued` 卡仍然必须被拒：预排队卡不该被依赖。
+        let empty = std::collections::HashSet::new();
+        let error = board
+            .validate_depends_on(&id("target"), &[id("idea")], &empty)
+            .unwrap_err();
+        assert_eq!(error, DependencyError::PreQueuedDependency(id("idea")));
+    }
+
     #[test]
     fn next_startable_skips_a_blocked_head_card() {
         let mut board = board_with(&["a", "b"]);
@@ -1480,9 +1521,6 @@ mod tests {
     #[test]
     fn dependency_items_report_each_derived_status() {
         let mut board = board_with(&["target", "waiting", "done", "failed", "cancelled", "gone"]);
-        // waiting: 仍在队列里。
-        board.transition(&id("target"), CardState::Running).unwrap();
-        board.transition(&id("target"), CardState::Queued).unwrap();
         // done / failed / cancelled 是终态。
         board.transition(&id("done"), CardState::Done).unwrap();
         board.transition(&id("failed"), CardState::Failed).unwrap();
