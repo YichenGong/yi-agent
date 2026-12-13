@@ -548,6 +548,15 @@ impl RuntimeCoordinator {
                 .expect("resident lease release is idempotent");
         }
         lock_unpoisoned(&self.resident_tasks).remove(task);
+        // Every terminal path already funnels through here, so this is the one
+        // place that guarantees a dead task stops holding an `llm:*` slot.
+        // Without it, a subagent that is watchdog-killed / cancelled / cascaded
+        // while holding or awaiting a provider turn leaks that permit for the
+        // life of the daemon -- every later subagent in every session then
+        // waits on a permanently shrunken pool.
+        if let Some(admissions) = self.provider_turn_admissions.as_ref() {
+            admissions.cancel_task(task);
+        }
     }
 
     /// Persists every parent-terminal cascade victim in one repository
@@ -3030,6 +3039,17 @@ impl RuntimeCoordinator {
             }
             awaiting_stop
         };
+        // Tasks still awaiting stop confirmation do not reach
+        // `release_resident_lease` until `release_confirmed_stops` runs, which
+        // can be up to `STOP_CONFIRMATION_GRACE` later. Free their `llm:*`
+        // slots now: the cancellation is already a decision, and a worker that
+        // is on its way out must not keep blocking the pool it was queued on.
+        // The repository guard is provably dropped above.
+        if let Some(admissions) = self.provider_turn_admissions.as_ref() {
+            for task in &awaiting_stop {
+                admissions.cancel_task(task);
+            }
+        }
         if !awaiting_stop.is_empty() {
             self.await_confirmed_stops(&awaiting_stop, STOP_CONFIRMATION_GRACE)
                 .await;
@@ -4756,6 +4776,137 @@ mod provider_turn_admission_tests {
             repository.create_task(task, root, "running").unwrap();
         }
         Arc::new(Mutex::new(repository))
+    }
+
+    /// A worker that is watchdog-killed while holding (or parked on) a
+    /// provider-turn slot must not keep that slot.
+    ///
+    /// The production failure this pins: a subagent dies as `stalled`, its
+    /// `llm:<profile>` permit is never released, and every later subagent in
+    /// every session blocks on a pool that is permanently short one permit
+    /// until the daemon restarts. The leak is purely in-process: the watchdog
+    /// transaction already releases the durable `resource_leases` row, so
+    /// asserting on the database would pass even while the daemon is wedged.
+    ///
+    /// The slot is leaked in its `assigned` shape, which is the one a queued
+    /// request turns into the moment *another* task's admission draws the
+    /// permit on its behalf. `release_resident_lease` already cleared queued
+    /// requests, so the queued shape is not enough to observe the bug; the
+    /// parked grant is.
+    #[tokio::test]
+    async fn watchdog_terminal_releases_provider_turn_admission() {
+        struct ProfileFactory;
+
+        impl AgentWorkerFactory for ProfileFactory {
+            fn provider_profile_id(&self) -> Option<String> {
+                Some("test".into())
+            }
+
+            fn start(
+                &self,
+                request: WorkerStart,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<WorkerHandle, yi_agent_core::subagent::worker::WorkerError>,
+            > {
+                Box::pin(async move { Ok(WorkerHandle::new(request.cancellation)) })
+            }
+        }
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(&database, Arc::new(ProfileFactory)).unwrap();
+        // One provider permit, and no coordination pool to borrow from: a
+        // saturated regular pool must stay saturated instead of silently
+        // drawing the reserved coordination slot.
+        {
+            let mut resources = lock_unpoisoned(&coordinator.resource_coordinator);
+            resources.set_capacity("llm:test", 0);
+            resources.set_capacity("llm-coordination:test", 0);
+        }
+
+        let session = coordinator.create_session().unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+        let child_a = coordinator.spawn_child(&session, &root).await.unwrap();
+        let child_b = coordinator.spawn_child(&session, &root).await.unwrap();
+        let admissions = coordinator
+            .provider_turn_admissions
+            .as_ref()
+            .expect("a provider profile installs turn admissions");
+
+        // `child_a` asks first against an exhausted pool and is parked.
+        assert!(
+            admissions
+                .acquire_now(
+                    session.clone(),
+                    root.clone(),
+                    child_a.clone(),
+                    "llm:test",
+                    AdmissionPriority::Normal,
+                )
+                .unwrap()
+                .is_none(),
+            "the first request must be parked while the pool is empty"
+        );
+        lock_unpoisoned(&coordinator.resource_coordinator).set_capacity("llm:test", 1);
+        // `child_b`'s admission draws the permit on `child_a`'s behalf, parking
+        // it in `assigned` with nothing in the caller's hands to drop. This is
+        // exactly the state a live subagent is in while it runs a turn.
+        assert!(
+            admissions
+                .acquire_now(
+                    session.clone(),
+                    root.clone(),
+                    child_b.clone(),
+                    "llm:test",
+                    AdmissionPriority::Normal,
+                )
+                .unwrap()
+                .is_none(),
+            "the permit must be parked for the older waiter, not handed to this caller"
+        );
+        assert!(
+            admissions.assigned.lock().unwrap().contains_key(&child_a),
+            "child_a must hold the parked permit before the watchdog runs"
+        );
+
+        // The watchdog settles `child_a` as `stalled` -- a terminal path that
+        // funnels through `release_resident_lease`.
+        let evidence = WatchdogEvidence {
+            last_meaningful_event_id: None,
+            last_meaningful_at: DateTime::parse_from_rfc3339("2026-08-09T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            elapsed_secs: 601,
+            current_wait: None,
+        };
+        assert!(
+            coordinator
+                .record_watchdog_terminal(&session, &child_a, WatchdogTerminal::Stalled, evidence,)
+                .await
+                .unwrap(),
+            "the watchdog verdict must settle the task"
+        );
+
+        assert!(
+            !admissions.assigned.lock().unwrap().contains_key(&child_a),
+            "a stalled task must not keep a parked provider turn grant"
+        );
+        let lease = admissions
+            .acquire_now(
+                session.clone(),
+                root.clone(),
+                child_b.clone(),
+                "llm:test",
+                AdmissionPriority::Normal,
+            )
+            .unwrap();
+        assert!(
+            lease.is_some(),
+            "a stalled task must not keep its provider turn slot: the surviving \
+             task has to be able to take the permit"
+        );
+        drop(lease);
     }
 
     #[test]
