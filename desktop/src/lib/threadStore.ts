@@ -590,6 +590,124 @@ export class ThreadStore {
     return changed;
   }
 
+  /**
+   * 对账状态（`syncing` / `synced` / `failed`）与失败原因。
+   *
+   * 两笔一起写：`syncError` 的契约是「只在 `failed` 时被读取」，分开写会留下
+   * 「状态已恢复正常、错误文案还挂着」的中间态。`error` 省略表示「保持现状」，
+   * 显式传 `null` 才是「清空」。
+   */
+  setSyncState(id: string, state: ThreadView["syncState"], error?: string | null): void {
+    const v = this.view(id);
+    v.syncState = state;
+    if (error !== undefined) v.syncError = error;
+    this.emit(id);
+  }
+
+  /** 运行环境激活状态；`activationError` 省略表示保持现状。 */
+  setRuntimeState(id: string, state: RuntimeState, activationError?: string | null): void {
+    const v = this.view(id);
+    v.runtimeState = state;
+    if (activationError !== undefined) v.activationError = activationError;
+    this.emit(id);
+  }
+
+  /** `/compact` 在途标志。值没变就不通知——它是长任务的守卫位，重写不携带新信息。 */
+  setCompacting(id: string, compacting: boolean): void {
+    const v = this.view(id);
+    if (v.compacting === compacting) return;
+    v.compacting = compacting;
+    this.emit(id);
+  }
+
+  /** 会话身份（cwd / model / model_ref）。 */
+  setInfo(id: string, info: ThreadView["info"]): void {
+    this.view(id).info = info;
+    this.emit(id);
+  }
+
+  /** 服务端权威权限模式。值没变就不通知。 */
+  setMode(id: string, mode: ThreadMode | null): void {
+    const v = this.view(id);
+    if (v.mode === mode) return;
+    v.mode = mode;
+    this.emit(id);
+  }
+
+  /** 本会话的 reasoning effort（见 `ThreadView.reasoningEffort` 的语义）。 */
+  setReasoningEffort(id: string, effort: string | null): void {
+    const v = this.view(id);
+    if (v.reasoningEffort === effort) return;
+    v.reasoningEffort = effort;
+    this.emit(id);
+  }
+
+  /** 「本会话不能派活」的原因。 */
+  setDelegationWarning(id: string, warning: DelegationWarning | null): void {
+    this.view(id).delegationWarning = warning;
+    this.emit(id);
+  }
+
+  /** 会话运行状态徽标。 */
+  setStatus(id: string, status: ThreadStatus): void {
+    const v = this.view(id);
+    v.status = status;
+    this.emit(id);
+  }
+
+  /** 向上翻页失败的原因；`null` 表示清除。 */
+  setOlderError(id: string, error: string | null): void {
+    this.view(id).olderError = error;
+    this.emit(id);
+  }
+
+  /**
+   * 往某会话的 `Session` 上写一条错误（`null` 清除）。
+   *
+   * 供 `setCurrentError` 使用：它原先直接裸写 `session.lastError`，靠 App 的
+   * `force` 才被看见；现在写入即通知该会话的订阅者。
+   */
+  setSessionError(id: string, msg: string | null): void {
+    this.view(id).session.lastError = msg;
+    this.emit(id);
+  }
+
+  /**
+   * 遍历全部会话，按 `clearFn` 清理连接类错误；有实际清理才通知一次。
+   *
+   * 返回「是否清掉了至少一条」。走 `batch`：断线重连时通常一次清掉多条，
+   * 订阅者只该被惊动一次。
+   */
+  clearConnectionErrors(clearFn: (session: Session) => boolean): boolean {
+    let cleared = false;
+    this.batch(() => {
+      for (const [id, v] of this.views) {
+        if (clearFn(v.session)) {
+          cleared = true;
+          this.emit(id);
+        }
+      }
+    });
+    return cleared;
+  }
+
+  /**
+   * 组合写入的统一入口：把 `fn` 里的多处字段改动当一次变更通知。
+   *
+   * `fn` 返回 `false` 表示「其实什么都没变」，此时不通知。返回 `void` 或 `true`
+   * 都视为已变更——绝大多数调用点不需要显式 `return true`。
+   */
+  mutateThread(id: string, fn: (view: ThreadView) => boolean | void): void {
+    const res = fn(this.view(id));
+    if (res !== false) this.emit(id);
+  }
+
+  /** `Session` 写操作（`apply` / `reset` / `clearTurn` / `prependOlder` …）的统一入口。 */
+  mutateSession(id: string, fn: (session: Session) => boolean | void): void {
+    const res = fn(this.view(id).session);
+    if (res !== false) this.emit(id);
+  }
+
   setApproval(r: ApprovalRequest): void {
     const v = this.view(r.params.thread_id);
     v.approval = r;

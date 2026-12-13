@@ -691,3 +691,113 @@ describe("ThreadStore reactivity", () => {
     expect(globalSpy).toHaveBeenCalledTimes(4);
   });
 });
+
+describe("ThreadStore explicit mutation methods", () => {
+  it("setSyncState writes syncState and syncError and notifies", () => {
+    const store = new ThreadStore();
+    const globalSpy = vi.fn();
+    const t1Spy = vi.fn();
+    store.subscribe(globalSpy);
+    store.subscribeThread("t1", t1Spy);
+
+    store.setSyncState("t1", "failed", "boom");
+
+    expect(store.view("t1").syncState).toBe("failed");
+    expect(store.view("t1").syncError).toBe("boom");
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("each field setter writes its field and notifies its thread", () => {
+    const store = new ThreadStore();
+    const t1Spy = vi.fn();
+    store.subscribeThread("t1", t1Spy);
+
+    store.setRuntimeState("t1", "cold", "act failed");
+    expect(store.view("t1").runtimeState).toBe("cold");
+    expect(store.view("t1").activationError).toBe("act failed");
+
+    store.setCompacting("t1", true);
+    expect(store.view("t1").compacting).toBe(true);
+
+    store.setInfo("t1", { cwd: "/w", model: "m", model_ref: null });
+    expect(store.view("t1").info).toEqual({ cwd: "/w", model: "m", model_ref: null });
+
+    store.setMode("t1", "yolo");
+    expect(store.view("t1").mode).toBe("yolo");
+
+    store.setReasoningEffort("t1", "high");
+    expect(store.view("t1").reasoningEffort).toBe("high");
+
+    const warning = { code: "no_delegate", message: "no delegation", detail: "" };
+    store.setDelegationWarning("t1", warning);
+    expect(store.view("t1").delegationWarning).toBe(warning);
+
+    store.setStatus("t1", "running");
+    expect(store.view("t1").status).toBe("running");
+
+    store.setOlderError("t1", "older failed");
+    expect(store.view("t1").olderError).toBe("older failed");
+
+    store.setSessionError("t1", "session failed");
+    expect(store.view("t1").session.lastError).toBe("session failed");
+
+    expect(t1Spy).toHaveBeenCalledTimes(9);
+  });
+
+  it("no-op setters do not notify", () => {
+    const store = new ThreadStore();
+    const t1Spy = vi.fn();
+    store.subscribeThread("t1", t1Spy);
+
+    store.setCompacting("t1", false);
+    store.setMode("t1", null);
+    store.setReasoningEffort("t1", null);
+
+    expect(t1Spy).toHaveBeenCalledTimes(0);
+  });
+
+  it("clearConnectionErrors notifies once only when something was cleared", () => {
+    const store = new ThreadStore();
+    store.view("t1").session.lastError = "old";
+    store.view("t2").session.lastError = "old";
+    const globalSpy = vi.fn();
+    store.subscribe(globalSpy);
+
+    const cleanedNone = store.clearConnectionErrors(() => false);
+    expect(cleanedNone).toBe(false);
+    expect(globalSpy).toHaveBeenCalledTimes(0);
+
+    const cleaned = store.clearConnectionErrors((s) => {
+      if (s.lastError === null) return false;
+      s.lastError = null;
+      return true;
+    });
+    expect(cleaned).toBe(true);
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(store.view("t1").session.lastError).toBeNull();
+    expect(store.view("t2").session.lastError).toBeNull();
+  });
+
+  it("mutateThread and mutateSession notify unless the callback returns false", () => {
+    const store = new ThreadStore();
+    const t1Spy = vi.fn();
+    store.subscribeThread("t1", t1Spy);
+
+    store.mutateThread("t1", (v) => {
+      v.loadingOlder = true;
+    });
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+
+    store.mutateThread("t1", () => false);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+
+    store.mutateSession("t1", (s) => {
+      s.lastError = "x";
+    });
+    expect(t1Spy).toHaveBeenCalledTimes(2);
+
+    store.mutateSession("t1", () => false);
+    expect(t1Spy).toHaveBeenCalledTimes(2);
+  });
+});
