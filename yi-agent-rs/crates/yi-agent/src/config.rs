@@ -250,6 +250,18 @@ pub enum Command {
     },
     /// 列出当前目录的会话。
     Threads,
+    /// 内部命令：TUI 独活时为单个项目运行的无头看板宿主。
+    ///
+    /// TUI 在 `/kanban start` 且桌面端不在线时自行拉起它。它不该出现在
+    /// `--help` 里（用户没有理由手工调用），但必须有真子命令：宿主需要
+    /// `config::load_lenient_with_binding` 拿到与 TUI 同源的运行期配置，而那
+    /// 条链只认 `Cli`。
+    #[command(hide = true)]
+    KanbanHost {
+        /// 要驱动的项目根目录。
+        #[arg(long)]
+        project: PathBuf,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1012,6 +1024,22 @@ mod tests {
             cancel.command,
             Some(Command::Agent { action: AgentAction::Cancel { task_id, recursive: true, yes: true, confirmation: Some(confirmation) } })
                 if task_id == "task-123" && confirmation == "preview-token"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod kanban_host_cli_tests {
+    use super::*;
+    use clap::Parser;
+    use std::path::Path;
+
+    #[test]
+    fn cli_parses_hidden_kanban_host_subcommand() {
+        let cli = Cli::parse_from(["yi-agent", "kanban-host", "--project", "/tmp/demo"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::KanbanHost { ref project }) if project == Path::new("/tmp/demo")
         ));
     }
 }

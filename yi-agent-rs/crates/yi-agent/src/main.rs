@@ -4,6 +4,7 @@ mod build_info;
 mod config;
 mod control_commands;
 mod flags_cmd;
+mod kanban_host;
 mod llm_prefix;
 mod onboarding_prompt;
 mod resume;
@@ -66,6 +67,15 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    // `kanban-host` 同样早退，但理由不同：它是后台进程，stdout/stderr 已被
+    // `spawn_kanban_host_detached` 接到 /dev/null。走到 tracing 初始化与
+    // managed-context 安装只会多做无用功；更重要的是它需要 `&cli`（`Cli` 不可
+    // 复制），而下面的 `match cli.command` 会按值移走 `command`。在这里用
+    // `as_ref()` 借用、处理完直接返回，避免为了一次 clone 给整个 `Cli` 加派生。
+    if let Some(Command::KanbanHost { project }) = cli.command.as_ref() {
+        return kanban_host::run_kanban_host(&cli, project);
+    }
+
     // 开关的构建类型硬闸读的是本 crate `build.rs` 注入的值；别的 crate 读不到
     // `rustc-env`，所以必须在这里显式注入一次。
     yi_agent_flags::set_build_info(build_info::BUILD_KIND, build_info::VERSION);
@@ -121,6 +131,7 @@ fn main() -> Result<()> {
         Some(Command::Completions { shell }) => print_completion(shell),
         // Dispatched before tracing init; the compiler cannot know that arm is dead.
         Some(Command::Kanban { .. }) => unreachable!("handled before tracing init"),
+        Some(Command::KanbanHost { .. }) => unreachable!("handled before tracing init"),
         Some(Command::Pair { ref action }) => run_pair(action),
         Some(Command::Flags { ref action }) => run_flags(action),
         Some(Command::Resume {
@@ -1818,6 +1829,16 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
     }
 
     let agent_workdir = config.workdir.clone();
+
+    // TUI 存活租约：持有到本函数返回，也就是整个交互会话结束。
+    //
+    // 位置必须在这里而不是 `run_agent`：那是跳板，`let` 绑定会在它调用本函数时
+    // 立刻 drop——TUI 会整场「看起来已经退出」，`kanban-host` 首拍就判
+    // `AllTuisExited` 退出。绑到命名局部（不是 `_`）才会活到函数结束。
+    //
+    // 取不到租约不阻止 TUI 启动：它只影响「无桌面端时看板能否继续跑」，不该
+    // 让终端本身不可用。
+    let _tui_kanban_lease = kanban_host::acquire_tui_kanban_lease(&agent_workdir);
 
     // Load permissions and construct checker for the initial project workspace.
     let checker = load_permission_checker_for_workdir(agent_workdir.clone(), &config)?;
