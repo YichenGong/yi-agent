@@ -89,7 +89,8 @@ pub(crate) use rpc_io::{
 };
 #[allow(unused_imports)]
 pub(crate) use task_bridge::{
-    cancel_thread_children, forward_to_daemon, list_task_summaries, read_task_trace,
+    cancel_thread_children, confirm_cancel, forward_to_daemon, list_task_summaries, preview_cancel,
+    read_task_trace,
 };
 #[allow(unused_imports)]
 pub(crate) use watchers::{

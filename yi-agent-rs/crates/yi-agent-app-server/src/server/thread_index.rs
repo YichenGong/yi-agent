@@ -445,13 +445,13 @@ pub(crate) fn socket_for_thread(
         .map(|handle| handle.socket_path)
 }
 /// The watch's opening frame carries the backlog the client would otherwise miss.
-pub(crate) fn snapshot_for_watch(
+pub(crate) async fn snapshot_for_watch(
     runtimes: &ProjectRuntimes,
     threads: &HashMap<String, ThreadSession>,
     thread_id: &str,
     task_id: &str,
 ) -> Result<(Vec<crate::protocol::AgentTraceRow>, i64), RpcError> {
-    read_task_trace(runtimes, threads, thread_id, task_id)
+    read_task_trace(runtimes, threads, thread_id, task_id).await
 }
 /// 该投递层是否属于「丢了就修不回来」的状态机帧。
 ///

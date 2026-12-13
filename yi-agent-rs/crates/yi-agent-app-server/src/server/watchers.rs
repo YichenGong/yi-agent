@@ -100,23 +100,12 @@ pub(crate) async fn replace_children_watch(
 /// 停掉右侧栏的推送。`UnexpectedEof` / `TruncatedFrame` 同样在写入之后，属
 /// 含糊情形，继续轮询即可。
 ///
-/// 同一判据在别处各有一份（`yi_agent_subagent::attach::is_dead_io`），这里不
-/// 复用是因为那份还带着「据此重启守护进程」的语义，而守望者只该安静退场。
+/// 判据本身住在 [`yi_agent_store::ipc::IpcError::is_transport_gone`]，与
+/// `attach::is_dead_io` 已是同一个「这七种错误」集合；这里只保留名字，因为
+/// 守望者读它要的是「安静退场」而不是「据此重启守护进程」——差异在调用点，
+/// 不在判据。
 fn socket_is_gone(error: &yi_agent_store::ipc::IpcError) -> bool {
-    use std::io::ErrorKind;
-    use yi_agent_store::ipc::IpcError;
-    match error {
-        IpcError::Io(io) => matches!(
-            io.kind(),
-            ErrorKind::NotFound
-                | ErrorKind::ConnectionRefused
-                | ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::BrokenPipe
-                | ErrorKind::NotConnected
-        ),
-        _ => false,
-    }
+    error.is_transport_gone()
 }
 
 /// Push the conversation's child list whenever it changes.
@@ -152,17 +141,27 @@ pub(crate) async fn watch_children(
         } else {
             sleep_first = true;
         }
-        let tasks = match yi_agent_store::ipc::send_request(
-            &socket,
-            yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
-                session_id: None,
-                active_only: false,
-                thread_id: Some(thread_id.clone()),
-            },
-        ) {
-            Ok(yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks }) => tasks,
-            Ok(other) => {
-                tracing::warn!(%thread_id, ?other, "children watch received non-summary response");
+        // 同步 IPC 必须离开 worker：这个看守任务与整个 app-server 共享
+        // runtime，一次慢 daemon 若在这里就地阻塞，全线 RPC、定时器与取消
+        // 都会排在它后面（与 `forward_to_daemon` 同一处缺陷）。
+        let poll_socket = socket.clone();
+        let poll_thread = thread_id.clone();
+        let polled = tokio::task::spawn_blocking(move || {
+            yi_agent_store::ipc::DaemonClient::with_socket(poll_socket).list_tasks(
+                None,
+                false,
+                Some(poll_thread),
+            )
+        })
+        .await;
+        let tasks = match polled {
+            Ok(Ok(tasks)) => tasks,
+            // 非摘要帧 / 非 IPC 层的失败：typed 客户端把它们都归成 `Err`，
+            // 与原来「收到别的帧」同属「这一拍不算数」，继续轮询。
+            Ok(Err(yi_agent_store::ipc::IpcError::Io(io)))
+                if io.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                tracing::warn!(%thread_id, %io, "children watch received non-summary response");
                 continue;
             }
             // 守护进程「连不上」不是一次抖动，而是「它不在了」：会话所在项目
@@ -170,7 +169,7 @@ pub(crate) async fn watch_children(
             // 这种状态不会自行恢复——恢复的路径是重新 attach，而那条路径会建
             // 一个新的守望者——所以继续按轮询周期问下去只是在写日志：2026-11-27
             // 两条孤儿会话一小时打掉 5 万条告警，占当天全部日志的 99%。
-            Err(error) if socket_is_gone(&error) => {
+            Ok(Err(error)) if socket_is_gone(&error) => {
                 tracing::info!(
                     %thread_id,
                     %error,
@@ -180,8 +179,14 @@ pub(crate) async fn watch_children(
             }
             // 其余失败仍按「暂时不可用」处理：读超时只证明守护进程接了连接却
             // 没应答（它正忙），下一轮还应当继续问。
-            Err(error) => {
+            Ok(Err(error)) => {
                 tracing::warn!(%thread_id, %error, "children watch poll failed");
+                continue;
+            }
+            // 看守任务本身被取消 / panic：无法判断 daemon 状态，按「暂时不可用」
+            // 继续，下一轮重建 blocking 任务即可。
+            Err(join_error) => {
+                tracing::warn!(%thread_id, %join_error, "children watch poll task failed");
                 continue;
             }
         };
@@ -255,15 +260,28 @@ pub(crate) async fn stream_trace(
     socket: PathBuf,
     after_id: i64,
 ) {
-    let subscription = match yi_agent_store::ipc::subscribe_trace(
-        &socket,
-        after_id,
-        std::slice::from_ref(&task_id),
-        &[],
-    ) {
-        Ok(subscription) => subscription,
-        Err(error) => {
+    // 订阅是一次同步 `connect` + 写请求（且 `connect` 没有超时），在 async fn
+    // 里就地做会与 `forward_to_daemon` 一样把 worker 停住：daemon 卡住时整条
+    // 推送循环都排在它后面。订阅本身丢给 blocking 池，`set_nonblocking` 是
+    // 纯 setsockopt，留在本任务上即可。
+    let subscribe_socket = socket.clone();
+    let subscribe_task = task_id.clone();
+    let subscribed = tokio::task::spawn_blocking(move || {
+        yi_agent_store::ipc::DaemonClient::with_socket(subscribe_socket).subscribe_trace(
+            after_id,
+            std::slice::from_ref(&subscribe_task),
+            &[],
+        )
+    })
+    .await;
+    let subscription = match subscribed {
+        Ok(Ok(subscription)) => subscription,
+        Ok(Err(error)) => {
             tracing::warn!(%error, %thread_id, %task_id, "trace watch could not subscribe");
+            return;
+        }
+        Err(join_error) => {
+            tracing::warn!(%join_error, %thread_id, %task_id, "trace watch subscribe task failed");
             return;
         }
     };
