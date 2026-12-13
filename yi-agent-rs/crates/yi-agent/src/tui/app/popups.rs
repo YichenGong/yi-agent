@@ -1730,32 +1730,15 @@ pub(crate) fn preview_cancel_info_at(
     task_id: &str,
     recursive: bool,
 ) -> Result<CancelPreviewInfo, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::PreviewCancel {
-            task_id: task_id.to_owned(),
-            recursive,
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    match response {
-        yi_agent_store::ipc::IpcResponse::CancelPreview {
-            confirmation_token,
-            task_ids,
-            unmerged_deliveries,
-            ..
-        } => Ok(CancelPreviewInfo {
-            token: confirmation_token,
-            recursive,
-            affected_tasks: task_ids.len(),
-            unmerged_deliveries: unmerged_deliveries.len(),
-        }),
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => Err(format!(
-            "daemon 拒绝取消预览: {}",
-            format_ipc_error(code, message)
-        )),
-        _ => Err("daemon 返回了非取消预览响应".into()),
-    }
+    let preview = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .preview_cancel(task_id, recursive)
+        .map_err(|error| format!("daemon 拒绝取消预览: {error}"))?;
+    Ok(CancelPreviewInfo {
+        token: preview.confirmation_token,
+        recursive,
+        affected_tasks: preview.task_ids.len(),
+        unmerged_deliveries: preview.unmerged_deliveries.len(),
+    })
 }
 
 /// Keep at most one trace stream open, for whatever the subagent tab shows.

@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use yi_agent_store::ipc::{IpcRequest, send_request, socket_path_for};
+use yi_agent_store::ipc::{DaemonClient, IpcRequest, reply_budget, socket_path_for};
 
 /// How often the readiness and shutdown loops re-probe the socket.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -183,7 +183,14 @@ fn is_running_in(runtime: &Path) -> bool {
         // An unresolvable socket path means there is nothing to talk to.
         return false;
     };
-    send_request(&socket, IpcRequest::Status).is_ok()
+    // The deadline is `reply_budget(Status)`, i.e. the same 30s bound the old
+    // `send_request` imposed. `probe_status` needs it explicitly because it also
+    // covers `UnixStream::connect`, which has no timeout of its own -- a wedged
+    // daemon must not hang the supervisor here.
+    let deadline = yi_agent_store::deadline::Deadline::after(reply_budget(&IpcRequest::Status));
+    DaemonClient::with_socket(socket)
+        .probe_status(&deadline)
+        .is_ok()
 }
 
 /// Ask `project`'s daemon to stop, then wait until its socket goes quiet.
@@ -203,7 +210,7 @@ fn stop_in(runtime: &Path, project: &Path) -> Result<(), String> {
     })?;
 
     if is_running_in(runtime)
-        && let Err(error) = send_request(&socket, IpcRequest::Stop)
+        && let Err(error) = DaemonClient::with_socket(socket).stop()
     {
         // It died between the probe and the send: still a successful stop.
         if !is_running_in(runtime) {
