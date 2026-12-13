@@ -6,7 +6,7 @@ use super::*;
 /// 连不上时直接把 `io` 的错误原样交出。迁移到 [`DaemonClient`] 后两者都是
 /// `IpcError`，若一律加前缀，用户会在"daemon 根本没起来"时读到"daemon 拒绝
 /// 取消请求"——把不可达说成拒绝，指错了要查的方向。所以拒绝加前缀、其它原样。
-fn daemon_rejection(action: &str, error: yi_agent_store::ipc::IpcError) -> String {
+pub(super) fn daemon_rejection(action: &str, error: yi_agent_store::ipc::IpcError) -> String {
     match error {
         yi_agent_store::ipc::IpcError::Remote { .. } => {
             format!("daemon 拒绝{action}: {error}")

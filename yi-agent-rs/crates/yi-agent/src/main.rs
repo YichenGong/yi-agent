@@ -781,6 +781,25 @@ pub(crate) fn wait_for_daemon(
     }
 }
 
+/// 一个 daemon 是否就站在那个 socket 上。
+///
+/// 语义刻意与旧的 `send_request(Status).is_ok()` 逐字一致：**只要读回一帧就算
+/// 在**，哪怕那帧是 `Error`/`UnsupportedProtocol`。这与 `probe_status` 不同，
+/// 后者把这两种帧当成失败（它要的是"能读状态"，不是"有人应答"）。两处探针都
+/// 只需要"有人在"这一层，所以这里不能用 `probe_status`：一个卡在坏仓库上的
+/// daemon 仍会对 `Status` 回 `Error(internal)`，旧代码据此判"已经在跑"并直接
+/// 报错退出；换成 `probe_status` 会判"没在跑"，去拉起第二个 daemon，白等一轮
+/// 锁竞争。总预算仍是 `reply_budget(Status)`（30s），且现在把 `connect` 与
+/// `write` 也一起包住 —— 旧的 `send_request` 只在 `read` 上设了超时。
+fn daemon_answers(socket: &std::path::Path) -> bool {
+    yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .send_bounded(
+            yi_agent_store::ipc::IpcRequest::Status,
+            yi_agent_store::ipc::reply_budget(&yi_agent_store::ipc::IpcRequest::Status),
+        )
+        .is_ok()
+}
+
 pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
     let workdir = config::resolve_workdir(cli)?;
     let runtime_dir = runtime_directory_for(&workdir);
@@ -788,15 +807,7 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
     let database = runtime_database_path(&runtime_dir);
     match action {
         DaemonAction::Start => {
-            // 起之前先探一次：`probe_status` 与旧 `send_request(Status)` 同为
-            // "有应答即视为在跑"，但预算显式，不再依赖 `connect` 之外没有超时的
-            // socket 读。
-            let already_running = yi_agent_store::ipc::DaemonClient::with_socket(runtime.clone())
-                .probe_status(&yi_agent_store::deadline::Deadline::after(
-                    yi_agent_store::ipc::reply_budget(&yi_agent_store::ipc::IpcRequest::Status),
-                ))
-                .is_ok();
-            if already_running {
+            if daemon_answers(&runtime) {
                 anyhow::bail!("runtime daemon is already running")
             }
             // A manually started daemon creates the same project-local state
@@ -810,15 +821,7 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
                 .current_dir(&workdir)
                 .spawn()?;
             match wait_for_daemon(
-                || {
-                    yi_agent_store::ipc::DaemonClient::with_socket(runtime.clone())
-                        .probe_status(&yi_agent_store::deadline::Deadline::after(
-                            yi_agent_store::ipc::reply_budget(
-                                &yi_agent_store::ipc::IpcRequest::Status,
-                            ),
-                        ))
-                        .is_ok()
-                },
+                || daemon_answers(&runtime),
                 || child.try_wait().ok().flatten(),
                 DAEMON_READY_BUDGET,
                 std::thread::sleep,
