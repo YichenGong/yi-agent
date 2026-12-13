@@ -27,6 +27,11 @@ use crate::server::{
 /// 或另一个 `kanban-host`)。调用方必须跳过该项目,而不是只跳过某一个插件——
 /// 「同一项目至多一个宿主问 `driver/next`」是这条锁的全部意义。
 ///
+/// `runtime_dir` 由调用方显式给出,而不是在这里自己解析:生产侧必须用**带环境**的
+/// [`yi_agent_store::scope::runtime_directory`] 以便和其它隔离进程落在同一目录,
+/// 而测试侧必须能钉死到 `tempdir`,不受开发机上 `YI_AGENT_RUNTIME_DIR` 的影响。
+/// 把解析留在调用方,两种需求才能同时满足且互不干扰。
+///
 /// 已持有的锁缓存在 `driver_locks` 里跨拍复用:每拍重新 open+flock 不但浪费,
 /// 还会在两次 tick 之间留出一个锁**无人持有**的窗口,恰好让另一个宿主插进来。
 ///
@@ -34,13 +39,13 @@ use crate::server::{
 /// `contains_key` 看到「这个项目现在不归我」。插入一个假句柄会掩盖真相。
 pub(crate) fn ensure_project_driver_lock(
     project: &Path,
+    runtime_dir: &Path,
     driver_locks: &mut HashMap<PathBuf, yi_agent_store::flock::FileLock>,
 ) -> bool {
     if driver_locks.contains_key(project) {
         return true;
     }
-    let runtime_dir = yi_agent_store::scope::default_runtime_directory(project);
-    let lock_path = yi_agent_store::flock::session_driver_lock_path(&runtime_dir);
+    let lock_path = yi_agent_store::flock::session_driver_lock_path(runtime_dir);
     match yi_agent_store::flock::try_acquire_exclusive(&lock_path) {
         Ok(Some(lock)) => {
             driver_locks.insert(project.to_path_buf(), lock);
@@ -215,7 +220,14 @@ pub(crate) async fn driver_tick_for_projects<F>(
         // 本拍这个项目归不归我驱动。拿不到锁说明另一个宿主正在驱动它(桌面端,
         // 或另一个 `kanban-host`),本拍整段跳过——不是只跳过一个插件。锁被占
         // 是**正常状态**,故不打了 warn 再 continue。
-        if !ensure_project_driver_lock(project, driver_locks) {
+        //
+        // 解析器用**带环境**的那个:`YI_AGENT_RUNTIME_DIR` 是实例隔离开关,本锁
+        // 必须与 TUI 的 `tui-kanban.lease`、`kanban-host` 的宿主锁、监督器起的
+        // daemon 落在同一目录,否则各持各的文件,互斥形同虚设(TUI 侧走
+        // `runtime_directory_for` → `scope::runtime_directory`,监督器也读同一个
+        // 环境变量)。
+        let runtime_dir = yi_agent_store::scope::runtime_directory(project);
+        if !ensure_project_driver_lock(project, &runtime_dir, driver_locks) {
             continue;
         }
         // 「没人可问」必须与「问了、失败了」在日志里分得开:项目已在常驻登记表里,
@@ -424,7 +436,10 @@ mod tests {
     #[test]
     fn driver_lock_skips_project_held_by_another_host_and_takes_over_after_release() {
         let project = tempfile::tempdir().unwrap();
-        let runtime_dir = yi_agent_store::scope::default_runtime_directory(project.path());
+        // 钉死到临时目录:生产侧解析器读 `YI_AGENT_RUNTIME_DIR`,若测试也走它,
+        // 在隔离环境里这条用例可能锁到开发机上真实 daemon 的锁文件。锁的**选择**
+        // 由调用方负责,这条测试只验证锁的**行为**。
+        let runtime_dir = project.path().join("runtime");
         let lock_path = yi_agent_store::flock::session_driver_lock_path(&runtime_dir);
 
         let external = yi_agent_store::flock::try_acquire_exclusive(&lock_path)
@@ -433,14 +448,14 @@ mod tests {
 
         let mut locks = HashMap::new();
         assert!(
-            !ensure_project_driver_lock(project.path(), &mut locks),
+            !ensure_project_driver_lock(project.path(), &runtime_dir, &mut locks),
             "must skip while external host holds session-driver.lock"
         );
         assert!(!locks.contains_key(project.path()));
 
         drop(external);
         assert!(
-            ensure_project_driver_lock(project.path(), &mut locks),
+            ensure_project_driver_lock(project.path(), &runtime_dir, &mut locks),
             "must take over immediately after external host releases lock"
         );
         assert!(locks.contains_key(project.path()));
