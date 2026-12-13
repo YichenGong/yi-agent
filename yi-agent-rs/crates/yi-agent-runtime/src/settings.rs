@@ -800,6 +800,34 @@ impl Settings {
         invalid_keys.dedup();
         (self, invalid_keys)
     }
+
+    /// 按 `FIELDS` 中的点分键名投影当前字段为 JSON 值；未设置或未知键返回 `Value::Null`。
+    pub fn field_value(&self, key: &str) -> serde_json::Value {
+        fn opt<T: Into<serde_json::Value>>(v: Option<T>) -> serde_json::Value {
+            v.map(Into::into).unwrap_or(serde_json::Value::Null)
+        }
+        match key {
+            "agent.max_turns" => opt(self.agent.max_turns),
+            "agent.max_direct_children" => opt(self.agent.max_direct_children),
+            "agent.max_resident_subagents" => opt(self.agent.max_resident_subagents),
+            "agent.system_prompt" => opt(self.agent.system_prompt.as_deref()),
+            "agent.skills_catalog_budget" => opt(self.agent.skills_catalog_budget),
+            PREVENT_IDLE_SLEEP_KEY => opt(self.power.prevent_idle_sleep.as_deref()),
+            "power.idle_grace_minutes" => opt(self.power.idle_grace_minutes),
+            "power.remote_touch_minutes" => opt(self.power.remote_touch_minutes),
+            "compact.ratio" => opt(self.compact.ratio),
+            "compact.user_budget_tokens" => opt(self.compact.user_budget_tokens),
+            "compact.tool_budget_tokens" => opt(self.compact.tool_budget_tokens),
+            "startup.sandbox" => opt(self.startup.sandbox.as_deref()),
+            "tui.notifications" => opt(self.tui.notifications.as_deref()),
+            "tui.notification_method" => opt(self.tui.notification_method.as_deref()),
+            "tui.notification_condition" => opt(self.tui.notification_condition.as_deref()),
+            "tui.terminal_title" => opt(self.tui.terminal_title.as_deref()),
+            "vision.max_history_images" => opt(self.vision.max_history_images),
+            "vision.max_image_dimension" => opt(self.vision.max_image_dimension),
+            _ => serde_json::Value::Null,
+        }
+    }
 }
 
 /// 启动期宽容归一化的结果。
@@ -2056,6 +2084,38 @@ malformed line
             ),
             "touching the inverted pair must be rejected, got {error:?}"
         );
+    }
+
+    #[test]
+    fn field_value_covers_every_declared_field() {
+        let mut s = Settings::default();
+        s.agent.max_turns = Some(42);
+        s.agent.max_direct_children = Some(4);
+        s.agent.max_resident_subagents = Some(2);
+        s.agent.system_prompt = Some("custom".to_string());
+        s.agent.skills_catalog_budget = Some(8192);
+        s.power.prevent_idle_sleep = Some("always".to_string());
+        s.power.idle_grace_minutes = Some(5);
+        s.power.remote_touch_minutes = Some(10);
+        s.compact.ratio = Some(80);
+        s.compact.user_budget_tokens = Some(1000);
+        s.compact.tool_budget_tokens = Some(2000);
+        s.startup.sandbox = Some("read-only".to_string());
+        s.tui.notifications = Some("on".to_string());
+        s.tui.notification_method = Some("osc9".to_string());
+        s.tui.notification_condition = Some("always".to_string());
+        s.tui.terminal_title = Some("on".to_string());
+        s.vision.max_history_images = Some(6);
+        s.vision.max_image_dimension = Some(1024);
+
+        for spec in FIELDS {
+            assert!(
+                !s.field_value(spec.key).is_null(),
+                "Settings::field_value returned null for populated key {}",
+                spec.key
+            );
+        }
+        assert!(s.field_value("unknown.key").is_null());
     }
 }
 

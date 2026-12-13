@@ -12,7 +12,7 @@ use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
 use yi_agent_runtime::live_settings::sources::ValueSource;
 use yi_agent_runtime::settings::document::{ApplyPolicy, apply_policy};
 use yi_agent_runtime::settings::store::PatchMode;
-use yi_agent_runtime::settings::{self, FieldSpec, FieldType, SettingsError};
+use yi_agent_runtime::settings::{self, FieldType, SettingsError};
 
 use crate::protocol::{RpcError, Scope};
 
@@ -31,7 +31,7 @@ pub fn read_value(path: &Path) -> Value {
                 "group": spec.group,
                 "label": spec.label,
                 "type": type_name(spec.field_type),
-                "value": current_value(&current, spec),
+                "value": current.field_value(spec.key),
                 "default": spec.default_display,
                 "description": spec.description,
                 "options": spec.options,
@@ -78,7 +78,7 @@ pub fn read_live_value(binding: &RuntimeSettingsBinding) -> Value {
                 "group": spec.group,
                 "label": spec.label,
                 "type": type_name(spec.field_type),
-                "value": current_value(&snapshot.settings, spec),
+                "value": snapshot.settings.field_value(spec.key),
                 "default": spec.default_display,
                 "description": spec.description,
                 "options": spec.options,
@@ -285,41 +285,6 @@ fn snapshot_origin_name(origin: yi_agent_runtime::live_settings::SnapshotOrigin)
     }
 }
 
-/// 从已加载的 `Settings` 里取某个字段的 JSON 值；`None` → `null`。
-fn current_value(current: &settings::Settings, spec: &FieldSpec) -> Value {
-    match spec.key {
-        "agent.max_turns" => option_to_json(current.agent.max_turns),
-        "agent.max_direct_children" => option_to_json(current.agent.max_direct_children),
-        "agent.max_resident_subagents" => option_to_json(current.agent.max_resident_subagents),
-        "agent.system_prompt" => option_to_json(current.agent.system_prompt.as_deref()),
-        "agent.skills_catalog_budget" => option_to_json(current.agent.skills_catalog_budget),
-        settings::PREVENT_IDLE_SLEEP_KEY => {
-            option_to_json(current.power.prevent_idle_sleep.as_deref())
-        }
-        "power.idle_grace_minutes" => option_to_json(current.power.idle_grace_minutes),
-        "power.remote_touch_minutes" => option_to_json(current.power.remote_touch_minutes),
-        "compact.ratio" => option_to_json(current.compact.ratio),
-        "compact.user_budget_tokens" => option_to_json(current.compact.user_budget_tokens),
-        "compact.tool_budget_tokens" => option_to_json(current.compact.tool_budget_tokens),
-        "startup.sandbox" => option_to_json(current.startup.sandbox.as_deref()),
-        "tui.notifications" => option_to_json(current.tui.notifications.as_deref()),
-        "tui.notification_method" => option_to_json(current.tui.notification_method.as_deref()),
-        "tui.notification_condition" => {
-            option_to_json(current.tui.notification_condition.as_deref())
-        }
-        "tui.terminal_title" => option_to_json(current.tui.terminal_title.as_deref()),
-        "vision.max_history_images" => option_to_json(current.vision.max_history_images),
-        "vision.max_image_dimension" => option_to_json(current.vision.max_image_dimension),
-        // `FIELDS` 与这里的 match 必须同步。漏一个就会静默返回 null，
-        // 故有一条测试遍历 FIELDS 断言每个键都能取到值。
-        _ => Value::Null,
-    }
-}
-
-fn option_to_json<T: Into<Value>>(value: Option<T>) -> Value {
-    value.map(Into::into).unwrap_or(Value::Null)
-}
-
 fn type_name(field_type: FieldType) -> &'static str {
     match field_type {
         FieldType::Number => "number",
@@ -415,7 +380,7 @@ pub fn write_scope() -> Scope {
 mod tests {
     use super::*;
 
-    /// `FIELDS` 与 `current_value` 的 match 必须同步：漏一个键会让它静默
+    /// `FIELDS` 与 `Settings::field_value` 的 match 必须同步：漏一个键会让它静默
     /// 返回 null，前端显示「未设置」而文件里其实有值。
     #[test]
     fn every_field_in_fields_can_be_read_back() {
@@ -436,9 +401,9 @@ mod tests {
         let current = settings::load_from(&path);
         for spec in settings::FIELDS {
             assert_ne!(
-                current_value(&current, spec),
+                current.field_value(spec.key),
                 Value::Null,
-                "{} is in FIELDS but current_value returned null for it",
+                "{} is in FIELDS but Settings::field_value returned null for it",
                 spec.key
             );
         }
@@ -771,7 +736,7 @@ mod tests {
 
     /// `vision.*` 两个键必须与其它键一样能读回真实值，而不是静默 `null`。
     ///
-    /// 破坏方式：`current_value` 的 match 漏掉这两个 arm。此时 `FIELDS` 里有键、
+    /// 破坏方式：`Settings::field_value` 的 match 漏掉这两个 arm。此时 `FIELDS` 里有键、
     /// 文件里有值，读回的却是 `null`，前端只会显示「未设置」，用户刚保存的设置
     /// 看起来凭空消失。
     #[test]
@@ -788,18 +753,9 @@ mod tests {
         .expect("both values are in range");
 
         let current = settings::load_from(&path);
-        let field = |key: &str| {
-            settings::FIELDS
-                .iter()
-                .find(|spec| spec.key == key)
-                .unwrap_or_else(|| panic!("{key} must be in FIELDS"))
-        };
+        assert_eq!(current.field_value("vision.max_history_images"), json!(12));
         assert_eq!(
-            current_value(&current, field("vision.max_history_images")),
-            json!(12)
-        );
-        assert_eq!(
-            current_value(&current, field("vision.max_image_dimension")),
+            current.field_value("vision.max_image_dimension"),
             json!(1024)
         );
     }

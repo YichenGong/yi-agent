@@ -808,7 +808,7 @@ fn log_outcome_handles_every_variant() {
 }
 
 /// 三个 tui 通知键必须能写入并读回非 null。`FIELDS` 驱动 UI，
-/// `current_value` 决定读出的值——漏一个就会静默返回 null，
+/// `Settings::field_value` 决定读出的值——漏一个就会静默返回 null，
 /// 设置页显示空白，用户改完像没生效。
 #[tokio::test(flavor = "multi_thread")]
 async fn every_tui_notification_field_is_writable_and_readable() {
