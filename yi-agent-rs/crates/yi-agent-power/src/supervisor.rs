@@ -150,9 +150,6 @@ mod tests {
         fn wall(&self) -> Option<Stamp> {
             Some(Stamp(*self.wall.lock().unwrap()))
         }
-        fn mono_trusted(&self) -> bool {
-            true
-        }
     }
 
     struct FixedPower(bool);

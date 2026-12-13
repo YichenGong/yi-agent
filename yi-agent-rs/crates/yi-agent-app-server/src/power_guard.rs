@@ -243,9 +243,6 @@ mod tests {
         fn wall(&self) -> Option<Stamp> {
             Some(Stamp::from_duration(*self.elapsed.lock().unwrap()))
         }
-        fn mono_trusted(&self) -> bool {
-            true
-        }
     }
 
     struct Battery;
@@ -605,9 +602,6 @@ mod tests {
         }
         fn wall(&self) -> Option<Stamp> {
             Some(Stamp::from_duration(*self.elapsed.lock().unwrap()))
-        }
-        fn mono_trusted(&self) -> bool {
-            true
         }
     }
 
