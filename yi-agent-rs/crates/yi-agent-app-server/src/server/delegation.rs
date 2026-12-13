@@ -1,7 +1,7 @@
 //! How the app-server reports that a conversation cannot delegate.
 //!
 //! There is one delegation tool set, registered at assembly time by
-//! [`yi_agent_subagent::register_attached_root_tools_in_thread`], and no per-turn
+//! [`yi_agent_subagent::register_application_subagent_tools_in_thread`], and no per-turn
 //! secret to prepare. What is left for this host is the wire shape of a *failure*
 //! on its own `thread/delegationStatus/updated` notification: a stable code the
 //! client branches on, plus a human reason.

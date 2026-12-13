@@ -224,7 +224,7 @@ impl DelegationReattacher {
             self.thread_cfg.sandbox,
             self.thread_cfg.sandbox_promotable,
         );
-        yi_agent_subagent::register_attached_root_tools_in_thread(
+        yi_agent_subagent::register_application_subagent_tools_in_thread(
             registry,
             root,
             controller,

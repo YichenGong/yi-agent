@@ -255,7 +255,7 @@ pub(crate) fn build_runtime_tooling(
     // The conversation marker is bound here, not inferred later: the model that
     // calls `spawn_agent` never sees a thread id, so each thread's tools carry
     // their own so every child they spawn is tagged with this conversation.
-    yi_agent_subagent::register_attached_root_tools_in_thread(
+    yi_agent_subagent::register_application_subagent_tools_in_thread(
         &mut registry,
         Arc::clone(root),
         controller.clone(),
@@ -274,7 +274,7 @@ pub(crate) fn build_runtime_tooling(
         anchor_sha,
     )));
     // 普通会话用它给组长留言。`from_thread_id` 绑在装配期,与
-    // `register_attached_root_tools_in_thread` 的 thread marker 同理由:
+    // `register_application_subagent_tools_in_thread` 的 thread marker 同理由:
     // 模型看不到自己的 thread id,只能由装配期注入。
     //
     // 两类会话**不注册**:

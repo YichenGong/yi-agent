@@ -253,13 +253,14 @@ pub(crate) fn spawn_worker_thread(
     for tool in [
         Arc::new(DaemonSpawnAgentTool {
             root: Arc::clone(&worker_root),
-            sandbox: effective_sandbox,
+            dialect: crate::delegation_tools::DelegationDialect::worker(effective_sandbox),
             // Bound to the worker's own live session below, once the
             // Agent (and any forked session) exists.
             caller: worker_caller.clone(),
         }) as Arc<dyn Tool>,
         Arc::new(DaemonSendMessageTool {
             root: Arc::clone(&worker_root),
+            dialect: crate::delegation_tools::DelegationDialect::worker(effective_sandbox),
         }),
         Arc::new(DaemonWaitAgentTool {
             root: Arc::clone(&worker_root),
