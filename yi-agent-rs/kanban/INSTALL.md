@@ -51,7 +51,7 @@ yi-agent kanban
 错误，这是正常的）：
 
 ```
-yi-agent kanban: usage: yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest> [...]
+yi-agent kanban: usage: yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|deps|archive|purge|list|on|off|workdir|manifest> [...]
 ```
 
 若报 `unrecognized subcommand 'kanban'`，说明 `PATH` 上的 `yi-agent` 是旧版本，
