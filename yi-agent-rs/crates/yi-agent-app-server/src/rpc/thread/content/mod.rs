@@ -8,8 +8,8 @@
 use crate::protocol::{Item, RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    err_response, ok_response, require_known_thread, require_thread_id, store_lookup,
-    thread_summary_json, write_response,
+    ok_response, require_known_thread, require_thread_id, store_lookup, thread_summary_json,
+    write_response,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -204,20 +204,10 @@ pub(crate) async fn handle(
                         .into_iter()
                         .map(|m| thread_summary_json(&m, state.threads))
                         .collect();
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, json!({ "threads": threads })),
-                    )
-                    .await?;
+                    state.ok(id, json!({ "threads": threads })).await?;
                 }
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
             }
         }
@@ -367,7 +357,7 @@ pub(crate) async fn handle(
                 .get(&thread_id)
                 .map(|f| serde_json::to_value(f).unwrap_or(json!(null)))
                 .unwrap_or(json!(null));
-            write_response(state.hub, state.client, ok_response(id, result)).await?;
+            state.ok(id, result).await?;
         }
         "thread/subscribe" => {
             // 整体替换该客户端的订阅集合。**不在 ADMIN_METHODS 内**:
@@ -383,36 +373,25 @@ pub(crate) async fn handle(
                         .collect()
                 });
             let Some(ids) = ids else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing threadIds")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing threadIds"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             if ids.len() > crate::broadcast::MAX_SUBSCRIPTIONS {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         RpcError::invalid_params(format!(
                             "at most {} threadIds",
                             crate::broadcast::MAX_SUBSCRIPTIONS
                         )),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             state.hub.subscribe(state.client, ids.clone());
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, json!({ "subscribed": ids })),
-            )
-            .await?;
+            state.ok(id, json!({ "subscribed": ids })).await?;
         }
         "thread/readItems" => {
             // 只读补齐：读已落盘的 items，**不 resume、不重建 agent、
@@ -461,30 +440,17 @@ pub(crate) async fn handle(
             {
                 Ok(Ok(Some(p))) => p,
                 Ok(Ok(None)) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                     return Ok(Flow::Continue);
                 }
                 Ok(Err(e)) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
                 Err(join_err) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(join_err.to_string())),
-                    )
-                    .await?;
+                    state
+                        .err(id, RpcError::internal(join_err.to_string()))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -531,7 +497,7 @@ pub(crate) async fn handle(
                     None => None,
                 };
             let result = read_items_result(page, subagent_totals);
-            write_response(state.hub, state.client, ok_response(id, result)).await?;
+            state.ok(id, result).await?;
         }
         "thread/readItem" => {
             // `thread/readItems({ compactToolCalls })` 的配对接口：列表里被截断的
@@ -551,12 +517,9 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("missing itemId")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("missing itemId"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
@@ -570,37 +533,26 @@ pub(crate) async fn handle(
             {
                 Ok(Ok(found)) => found,
                 Ok(Err(e)) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
                 Err(join_err) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(join_err.to_string())),
-                    )
-                    .await?;
+                    state
+                        .err(id, RpcError::internal(join_err.to_string()))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
             let reply = match lookup {
-                crate::thread_store::ReadItemLookup::Found(item) => {
-                    ok_response(id, json!({ "item": item }))
-                }
+                crate::thread_store::ReadItemLookup::Found(item) => Ok(json!({ "item": item })),
                 crate::thread_store::ReadItemLookup::UnknownThread => {
-                    err_response(id, RpcError::unknown_thread(&thread_id))
+                    Err(RpcError::unknown_thread(&thread_id))
                 }
-                crate::thread_store::ReadItemLookup::NotFound => err_response(
-                    id,
-                    RpcError::invalid_params(format!("unknown item: {item_id}")),
-                ),
+                crate::thread_store::ReadItemLookup::NotFound => {
+                    Err(RpcError::invalid_params(format!("unknown item: {item_id}")))
+                }
             };
-            write_response(state.hub, state.client, reply).await?;
+            state.respond(id, reply).await?;
         }
         _ => return Ok(Flow::Unknown),
     }

@@ -6,7 +6,7 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    collect_pinned, err_response, ok_response, require_thread_id, store_lookup, write_notification,
+    collect_pinned, ok_response, require_thread_id, store_lookup, write_notification,
     write_response,
 };
 use crate::session::{CompactOutcome, SessionCommand};
@@ -63,19 +63,16 @@ pub(crate) async fn handle(
                 .trim()
                 .to_string();
             if title.is_empty() {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("title must not be empty")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("title must not be empty"))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             match store_lookup(state.threads, state.workspaces, state.cfg, &thread_id)
                 .rename(&thread_id, &title)
             {
                 Ok(true) => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    state.ok(id, json!({})).await?;
                     // 标题改完就广播：客户端已支持 `thread/titleChanged` 的**就地**
                     // 更新，因此另一端（尤其 iOS）不必为一次改名重拉整份列表。
                     // 放在应答之后且忽略单次广播错误，主请求的成功/失败语义不变。
@@ -89,20 +86,10 @@ pub(crate) async fn handle(
                     .await;
                 }
                 Ok(false) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 }
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
             }
         }
@@ -114,12 +101,9 @@ pub(crate) async fn handle(
             };
             // 参数校验先于 thread 存在性:非布尔一律 `-32602`。
             let Some(pinned) = req.params.get("pinned").and_then(|v| v.as_bool()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::invalid_params("pinned must be a boolean")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::invalid_params("pinned must be a boolean"))
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 降序契约:now_millis 是当前最大值 → 新置顶项天然在最顶。
@@ -132,26 +116,16 @@ pub(crate) async fn handle(
                 .set_pin_seq(&thread_id, seq)
             {
                 Ok(true) => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    state.ok(id, json!({})).await?;
                     // 置顶状态与置顶区顺序同时变化、没有比整份列表更小的权威值，
                     // 故只发「该重拉了」的提示；`Delivery::List` 恒推给远端订阅端。
                     let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
                 Ok(false) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 }
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
             }
         }
@@ -172,17 +146,14 @@ pub(crate) async fn handle(
                 serde_json::Value::Null => None,
                 serde_json::Value::String(s) if crate::thread_store::is_valid_tag(&s) => Some(s),
                 other => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params(format!(
                                 "tag must be null or one of the 6 palette ids, got {other}"
                             )),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -190,7 +161,7 @@ pub(crate) async fn handle(
                 .set_tag(&thread_id, tag.as_deref())
             {
                 Ok(true) => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    state.ok(id, json!({})).await?;
                     // 广播给所有客户端（含本端）：列表层恒推，就在地
                     // 更新色点，无需各自重拉 thread/listAll。
                     let _ = write_notification(
@@ -203,31 +174,15 @@ pub(crate) async fn handle(
                     .await;
                 }
                 Ok(false) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 }
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
             }
         }
         "thread/setAvatar" => {
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
@@ -243,26 +198,18 @@ pub(crate) async fn handle(
                 && !v.is_null()
                 && v.as_str().is_none()
             {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         RpcError::invalid_params("avatar must be a string or null"),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             let avatar = match crate::thread_store::normalize_avatar(raw) {
                 Ok(v) => v,
                 Err(message) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::invalid_params(message)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::invalid_params(message)).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -270,7 +217,7 @@ pub(crate) async fn handle(
                 .set_avatar(&thread_id, avatar.as_deref())
             {
                 Ok(true) => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    state.ok(id, json!({})).await?;
                     // 广播给所有客户端（含本端）：列表层恒推（与 TagChanged / TitleChanged
                     // 一致），未订阅该会话的远端连接也能同步刷新侧栏头像。
                     let _ = write_notification(
@@ -283,31 +230,15 @@ pub(crate) async fn handle(
                     .await;
                 }
                 Ok(false) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 }
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
             }
         }
         "thread/markRead" => {
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
@@ -318,12 +249,9 @@ pub(crate) async fn handle(
             let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
             match store.mark_read(&thread_id) {
                 Ok(Some((last_read_at, last_completed_at))) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, json!({ "last_read_at": last_read_at })),
-                    )
-                    .await?;
+                    state
+                        .ok(id, json!({ "last_read_at": last_read_at }))
+                        .await?;
                     // 广播给所有客户端（含本端）：列表层恒推。这正是「手机点开、
                     // 桌面蓝点同时消失」的通道——若归内容层，未订阅该会话的远程
                     // 客户端就收不到，另一端会一直亮着。
@@ -341,20 +269,10 @@ pub(crate) async fn handle(
                     .await;
                 }
                 Ok(None) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 }
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
             }
         }
@@ -362,15 +280,12 @@ pub(crate) async fn handle(
             let arr = match req.params.get("threadIds").and_then(|v| v.as_array()) {
                 Some(a) => a,
                 None => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params("threadIds must be an array of strings"),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -382,15 +297,12 @@ pub(crate) async fn handle(
             {
                 Some(v) => v,
                 None => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             RpcError::invalid_params("threadIds must be an array of strings"),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -402,17 +314,14 @@ pub(crate) async fn handle(
                 && ids.len() == current.len()
                 && ids.iter().all(|i| current.contains(i.as_str()));
             if !valid {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         RpcError::invalid_params(
                             "threadIds must list exactly the pinned threads, no duplicates",
                         ),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             let current_seq: HashMap<String, Option<i64>> = pinned_now
@@ -437,13 +346,13 @@ pub(crate) async fn handle(
             }
             match err {
                 None => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    state.ok(id, json!({})).await?;
                     // 全部写盘成功之后才广播：中途失败时列表只改了一半，那时发
                     // 「重拉」只会让各端看到一份半成品。
                     let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
                 Some(e) => {
-                    write_response(state.hub, state.client, err_response(id, e)).await?;
+                    state.err(id, e).await?;
                 }
             }
         }
@@ -454,22 +363,14 @@ pub(crate) async fn handle(
                 return Ok(Flow::Continue);
             };
             let Some(session) = state.threads.get(&thread_id) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 return Ok(Flow::Continue);
             };
             // 压缩会重写整段历史,turn 进行中不接受。
             if session.active_turn_id.is_some() {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::turn_in_progress(&thread_id)),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::turn_in_progress(&thread_id))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -479,12 +380,9 @@ pub(crate) async fn handle(
                 .await
                 .is_err()
             {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::internal("thread driver is gone")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::internal("thread driver is gone"))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 这段 `await` 会等到 provider 把摘要生成完(线上可达十几秒),**不能**

@@ -6,10 +6,9 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    err_response, linked_extra_roots, notify_delegation_unavailable, ok_response,
-    resolve_thread_cwd, start_thread_core, with_session_extra_roots, with_session_model_ref,
-    with_session_preserve_thinking, with_session_reasoning_effort, write_notification,
-    write_response,
+    linked_extra_roots, notify_delegation_unavailable, resolve_thread_cwd, start_thread_core,
+    with_session_extra_roots, with_session_model_ref, with_session_preserve_thinking,
+    with_session_reasoning_effort, write_notification,
 };
 use serde_json::json;
 use std::path::Path;
@@ -82,7 +81,7 @@ pub(crate) async fn handle(
             // 「无条目且无注入」时 `cfg.model == ""`,所以一个判据覆盖三种情况:
             //   有条目 -> 条目.model;无条目+注入 -> cfg.model;两者都无 -> 空串。
             if let Some(error) = missing_model_error(state, model_ref.as_deref()) {
-                write_response(state.hub, state.client, err_response(id, error)).await?;
+                state.err(id, error).await?;
                 return Ok(Flow::Continue);
             }
 
@@ -105,12 +104,7 @@ pub(crate) async fn handle(
             }) {
                 Ok(a) => a,
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -175,12 +169,7 @@ pub(crate) async fn handle(
             {
                 Ok(delegation_error) => delegation_error,
                 Err(error) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -201,10 +190,8 @@ pub(crate) async fn handle(
             if let Some(reason) = delegation_error {
                 notify_delegation_unavailable(state.hub, &thread_id, reason).await?;
             }
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(
+            state
+                .ok(
                     id,
                     json!({
                         "thread_id": thread_id,
@@ -217,9 +204,8 @@ pub(crate) async fn handle(
                         "reasoning_effort": reasoning_effort,
                         "preserve_thinking": preserve_thinking,
                     }),
-                ),
-            )
-            .await?;
+                )
+                .await?;
         }
         _ => return Ok(Flow::Unknown),
     }

@@ -5,11 +5,11 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, TurnStatus};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay, err_response,
-    interrupt_and_wait_for_persist, notify_delegation_unavailable, ok_response,
-    replace_children_watch, require_thread_id, run_thread_driver, store_lookup, watch_processes,
-    with_session_extra_roots, with_session_model_ref, with_session_preserve_thinking,
-    with_session_reasoning_effort, write_notification, write_notification_await, write_response,
+    BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay,
+    interrupt_and_wait_for_persist, notify_delegation_unavailable, replace_children_watch,
+    require_thread_id, run_thread_driver, store_lookup, watch_processes, with_session_extra_roots,
+    with_session_model_ref, with_session_preserve_thinking, with_session_reasoning_effort,
+    write_notification, write_notification_await,
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
 use serde_json::json;
@@ -44,18 +44,15 @@ pub(crate) async fn handle(
             if let Some(session) = state.threads.get(&thread_id)
                 && !Path::new(&session.cwd).is_dir()
             {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id.clone(),
                         RpcError::invalid_params(format!(
                             "working directory no longer exists: {}",
                             session.cwd
                         )),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 优先用内存中该 thread 的权威 store(与其 driver 共享 lock),
@@ -89,10 +86,8 @@ pub(crate) async fn handle(
                             true,
                         ),
                     };
-                write_response(
-                    state.hub,
-                    state.client,
-                    ok_response(
+                state
+                    .ok(
                         id,
                         json!({
                             "thread_id": existing.thread_id,
@@ -103,9 +98,8 @@ pub(crate) async fn handle(
                             "reasoning_effort": reasoning_effort,
                             "preserve_thinking": preserve_thinking,
                         }),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 若该 thread 仍在内存且有活跃 turn,先请求中断,再等待 driver
@@ -122,7 +116,7 @@ pub(crate) async fn handle(
                 Err(error) => {
                     let mut rpc_error = RpcError::internal(error);
                     rpc_error.data = Some(json!({"retryable":true,"sessionRetained":true}));
-                    write_response(state.hub, state.client, err_response(id, rpc_error)).await?;
+                    state.err(id, rpc_error).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -134,21 +128,11 @@ pub(crate) async fn handle(
             let mut loaded = match thread_store.load_for_activation(&thread_id) {
                 Ok(Some(l)) => l,
                 Ok(None) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::unknown_thread(&thread_id)),
-                    )
-                    .await?;
+                    state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                     return Ok(Flow::Continue);
                 }
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -197,7 +181,7 @@ pub(crate) async fn handle(
             // 的条目,重建 agent 同样不该拿到空模型。
             if let Some(error) = super::missing_model_error(state, loaded.meta.model_ref.as_deref())
             {
-                write_response(state.hub, state.client, err_response(id, error)).await?;
+                state.err(id, error).await?;
                 return Ok(Flow::Continue);
             }
 
@@ -262,12 +246,7 @@ pub(crate) async fn handle(
             }) {
                 Ok(a) => a,
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -394,12 +373,7 @@ pub(crate) async fn handle(
                 match crate::thread_store::acquire_thread_lock(thread_store.root(), &thread_id) {
                     Ok(lock) => Some(lock),
                     Err(crate::thread_store::ThreadLockError::Busy(busy)) => {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(id, RpcError::internal(busy.to_string())),
-                        )
-                        .await?;
+                        state.err(id, RpcError::internal(busy.to_string())).await?;
                         return Ok(Flow::Continue);
                     }
                     Err(e @ crate::thread_store::ThreadLockError::Io(_)) => {
@@ -595,10 +569,8 @@ pub(crate) async fn handle(
                     eprintln!("[app-server] failed to promote recovered turn ({thread_id}): {e}");
                 }
             }
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(
+            state
+                .ok(
                     id,
                     json!({
                         "thread_id": thread_id,
@@ -609,9 +581,8 @@ pub(crate) async fn handle(
                         "reasoning_effort": reasoning_effort,
                         "preserve_thinking": preserve_thinking,
                     }),
-                ),
-            )
-            .await?;
+                )
+                .await?;
         }
         _ => return Ok(Flow::Unknown),
     }

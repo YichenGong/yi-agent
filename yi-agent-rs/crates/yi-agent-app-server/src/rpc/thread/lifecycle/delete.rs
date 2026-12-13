@@ -5,10 +5,9 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope, ThreadStatus};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    PersistWait, ThreadCancelOutcome, cancel_thread_children, detach_unused_runtimes, err_response,
-    interrupt_and_wait_for_persist, interrupt_and_wait_for_persist_within, ok_response,
-    require_thread_id, stop_thread_watches, store_lookup, thread_cwd, worktree_json,
-    write_notification, write_response,
+    PersistWait, ThreadCancelOutcome, cancel_thread_children, detach_unused_runtimes,
+    interrupt_and_wait_for_persist, interrupt_and_wait_for_persist_within, require_thread_id,
+    stop_thread_watches, store_lookup, thread_cwd, worktree_json, write_notification,
 };
 use crate::session::SessionCommand;
 use serde_json::json;
@@ -25,13 +24,7 @@ pub(crate) async fn handle(
         "thread/delete" => {
             // 与 `thread/rename` / `thread/setModel` 同档:Control 起。
             // Observe 是掩码级只读视图,不得删除会话。
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
@@ -73,7 +66,7 @@ pub(crate) async fn handle(
                     if let Some(worktree) = worktree {
                         payload["worktree"] = worktree;
                     }
-                    write_response(state.hub, state.client, ok_response(id, payload)).await?;
+                    state.ok(id, payload).await?;
                 }
                 Ok(DeleteOutcome::Deleted { worktree_failure }) => {
                     // 只有"被承诺会删、且确实没删成"才带字段；普通会话（reclaim=None）、
@@ -86,26 +79,20 @@ pub(crate) async fn handle(
                     state
                         .lead_exchange_guard
                         .reset_thread(&project_key, &thread_id);
-                    write_response(state.hub, state.client, ok_response(id, body)).await?;
+                    state.ok(id, body).await?;
                     // 真正删掉了才广播。被拒绝的删除（scope / 缺 threadId / 未知会话 /
                     // `needs_confirmation` / 中断或删盘失败）都走不到这里。
                     let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
                 Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
+                    state.err(id, error).await?;
                 }
             }
         }
         "thread/fork" => {
             // 与 `thread/rename` / `thread/delete` 同档：Control 本就能
             // `thread/start` + `turn/start`，单开此门不扩大能力面。
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
@@ -118,12 +105,7 @@ pub(crate) async fn handle(
             let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
             let in_memory = state.threads.contains_key(&thread_id);
             if !in_memory && !store.exists(&thread_id) {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 return Ok(Flow::Continue);
             }
 
@@ -136,12 +118,9 @@ pub(crate) async fn handle(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if session.active_turn_id.is_some() || !matches!(status, ThreadStatus::Idle) {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::turn_in_progress(&thread_id)),
-                    )
-                    .await?;
+                    state
+                        .err(id, RpcError::turn_in_progress(&thread_id))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -150,27 +129,19 @@ pub(crate) async fn handle(
             // 才在 resume 阶段失败。口径对齐 `thread/resume` 的同款检查。
             let Some(cwd) = thread_cwd(state.threads, state.workspaces, state.cfg, &thread_id)
             else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 return Ok(Flow::Continue);
             };
             if !cwd.is_dir() {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         RpcError::invalid_params(format!(
                             "working directory no longer exists: {}",
                             cwd.display()
                         )),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
 
@@ -184,12 +155,9 @@ pub(crate) async fn handle(
                         .ok()
                         .flatten()
                         .and_then(|m| m.title);
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, json!({ "thread_id": created, "title": title })),
-                    )
-                    .await?;
+                    state
+                        .ok(id, json!({ "thread_id": created, "title": title }))
+                        .await?;
                     // 新分叉会话以 Idle 落盘、不广播 `thread/started`（它没起
                     // session），故只有这一条提示能让其它端把它拉进列表。
                     let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
@@ -197,12 +165,7 @@ pub(crate) async fn handle(
                 // `WouldBlock` 时 message 已是 `ThreadBusy` 的中文（「会话 X 正被
                 // 另一个 yi-agent 实例使用」），原样上抛，客户端不必再翻译。
                 Err(e) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(e.to_string())),
-                    )
-                    .await?;
+                    state.err(id, RpcError::internal(e.to_string())).await?;
                 }
             }
         }
@@ -213,22 +176,14 @@ pub(crate) async fn handle(
                 return Ok(Flow::Continue);
             };
             let Some(session) = state.threads.get(&thread_id) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                 return Ok(Flow::Continue);
             };
             // 清空跑在半个 turn 上会产出不自洽的历史，直接拒绝。
             if session.active_turn_id.is_some() {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::turn_in_progress(&thread_id)),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::turn_in_progress(&thread_id))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 旁支父屏障:清空会抹掉父历史,正在跑的旁支必须随之销毁,且清空期间
@@ -248,12 +203,9 @@ pub(crate) async fn handle(
                 .await
                 .is_err()
             {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::internal("thread driver is gone")),
-                )
-                .await?;
+                state
+                    .err(id, RpcError::internal("thread driver is gone"))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             match reply_rx.await {
@@ -262,23 +214,13 @@ pub(crate) async fn handle(
                     // Drop 回滚,活跃父表保持原样,父会话仍可开旁支。
                     state.live_side_parents.map(|live| live.remove(&thread_id));
                     side_guard.commit();
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?
+                    state.ok(id, json!({})).await?
                 }
-                Ok(Err(message)) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(message)),
-                    )
-                    .await?
-                }
+                Ok(Err(message)) => state.err(id, RpcError::internal(message)).await?,
                 Err(_) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal("thread driver dropped")),
-                    )
-                    .await?
+                    state
+                        .err(id, RpcError::internal("thread driver dropped"))
+                        .await?
                 }
             }
         }
