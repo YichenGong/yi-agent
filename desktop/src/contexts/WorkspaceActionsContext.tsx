@@ -44,11 +44,16 @@ export interface WorkspaceActions {
   onTogglePin: (id: string, pinned: boolean) => Promise<void> | void;
   onReorderPinned: (orderedIds: string[]) => Promise<void> | void;
   onSetTag: (id: string, tag: TagId | null) => Promise<void> | void;
-  onSetLeadAvatar: (id: string, avatar: string | null) => Promise<void> | void;
-  onBatchDelete: (ids: string[]) => Promise<void> | void;
-  onBatchTogglePin: (ids: string[], pinned: boolean) => Promise<void> | void;
-  onBatchSetTag: (ids: string[], tag: TagId | null) => Promise<void> | void;
-  onBatchFork: (ids: string[]) => Promise<void> | void;
+  /*
+   * 以下 5 项是**能力项**，`?` 是功能契约而不是可选风格：侧栏用
+   * `prop ?? actions?.onX` 取值，取不到时对应用户入口整块不渲染（而不是渲染
+   * 一个点了没反应的按钮）。把某个能力留给宿主不提供，是合法的降级路径。
+   */
+  onSetLeadAvatar?: (id: string, avatar: string | null) => Promise<void> | void;
+  onBatchDelete?: (ids: string[]) => Promise<void> | void;
+  onBatchTogglePin?: (ids: string[], pinned: boolean) => Promise<void> | void;
+  onBatchSetTag?: (ids: string[], tag: TagId | null) => Promise<void> | void;
+  onBatchFork?: (ids: string[]) => Promise<void> | void;
   /** 建组成功返回新组 id（侧栏据此展开新框），`null` = 失败。 */
   onCreateGroup: (
     workspace: string,
@@ -75,16 +80,23 @@ export interface WorkspaceActions {
   /**
    * 打开某个项目的看板。
    *
-   * 在表里是**必填**的：侧栏只在主根菜单里渲染这一项，而「主根是否存在」是
-   * 数据（`groups`）决定的，不是回调是否提供。可选的看板能力（`onAddKanban` /
-   * `onRemoveKanban`）才是「缺省即隐藏菜单项」——见它们的注释。
+   * 也是**能力项**（`?`）：侧栏那一行由数据（`kanbanAdded` 是否包含该项目）
+   * 决定是否出现，回调缺失时该入口整体不渲染。`App` 生产路径恒提供它。
    */
-  onOpenKanban: (cwd: string) => void;
-  onAddKanban: (cwd: string) => Promise<void> | void;
-  onRemoveKanban: (cwd: string) => Promise<void> | void;
+  onOpenKanban?: (cwd: string) => void;
+  /** 看板装配/移除：缺省即隐藏「添加看板」/「移除看板」菜单项（见上方能力项说明）。 */
+  onAddKanban?: (cwd: string) => Promise<void> | void;
+  onRemoveKanban?: (cwd: string) => Promise<void> | void;
   onOpenSettings: () => void;
   onLinkFolder: (parentCwd: string) => Promise<void> | void;
-  onUnlinkFolder: (parentCwd: string, folder: string) => Promise<void> | void;
+  /**
+   * 解除某个附属根与主根的关联。
+   *
+   * 只收**子目录**（`child`）：主根由宿主从菜单项自身的位置知道，不需要再传；
+   * 真实调用点 `ThreadSidebar.tsx` 的 `onUnlinkFolder(g.workspace)` 与 `App.tsx`
+   * 的 `unlinkFolder(child)` 都只给一个参数。
+   */
+  onUnlinkFolder: (child: string) => Promise<void> | void;
 }
 
 const WorkspaceActionsContext = createContext<WorkspaceActions | null>(null);
