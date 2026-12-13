@@ -31,6 +31,7 @@ import {
 import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
 import { useProcessState } from "./hooks/useProcessState";
 import { useSessionState } from "./hooks/useSessionState";
+import { useSubagentRailVersion, useThreadStoreVersion } from "./hooks/useThreadStore";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { I18nProvider, t as translate } from "./lib/i18n";
@@ -295,6 +296,10 @@ export default function App() {
     storeRef.current = new ThreadStore(isRemoteClient() ? "cold" : "active");
   }
   const store = storeRef.current;
+  // 迁移期的双通道：`force` 与 store 订阅并存，保证每一条中间提交都仍能重渲染。
+  // 每删掉一批 `force()` 调用，剩下的渲染就越多地由这两个版本 hook 驱动；Task 8
+  // 删除 `force` 后它们成为唯一的重渲染来源。
+  useThreadStoreVersion(store);
   const [, force] = useState(0);
   // 转录区 boundary 的重试计数：boundary 的 hasError 一旦置位就粘住，
   // 重试必须换 resetKey 才清得掉。用独立的计数器而不是复用一个现有值，
@@ -959,10 +964,15 @@ export default function App() {
     void getContentStore().delete(id).catch(() => {});
   };
 
-  /** Write an error onto the current thread's session (if any). */
+  /**
+   * 往当前会话的 `Session` 写一条错误。
+   *
+   * 走 `store.setSessionError` 而不是裸写 `session.lastError`：后者只有靠 App 的
+   * 全局 `force` 才会被看见，而 `force` 正在被逐批移除。store 的写方法会在写入后
+   * 通知该会话的订阅者，故错误始终能上屏。
+   */
   const setCurrentError = (msg: string) => {
-    const s = store.current()?.session;
-    if (s) s.lastError = msg;
+    if (store.currentId) store.setSessionError(store.currentId, msg);
   };
 
   // 设置关注点（设置页/配对界面开合、首启引导、本机中继地址、主题、重配提示）
@@ -983,7 +993,6 @@ export default function App() {
   const prefs = useSettingsState({
     // 全局偏好只写本机；见 `localRpc`。
     rpc: localRpc,
-    force,
     setCurrentError,
     isMobile,
   });
@@ -1022,6 +1031,11 @@ export default function App() {
     cacheLocal,
     pairingVersion: prefs.pairingVersion,
   });
+
+  // 子 agent 暂留区也有自己的版本流：`useSessionState.refreshSubagents` 与
+  // 通知路由都会往 `railStore` 里写，写后自行广播。挂上它，那些写入就不再需要
+  // App 层的 `force` 才能上屏（`railStore` 是可变实例，读到的永远是当前值）。
+  useSubagentRailVersion(railStore, sess.currentId);
 
   /**
    * 当前会话的遥测快照（实验开关 `inference_telemetry`）。
@@ -1296,7 +1310,6 @@ export default function App() {
   const proc = useProcessState({
     rpc,
     store,
-    force,
     currentId: sess.currentId,
   });
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
