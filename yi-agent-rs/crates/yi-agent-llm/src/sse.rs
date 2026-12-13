@@ -6,12 +6,13 @@
 //! `parse_frame`。
 
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 
-use yi_agent_core::ProviderError;
+use yi_agent_core::{ProviderError, ProviderEvent};
 
 /// 一个已完成的 SSE 帧：其 `data:` 负载（多个 data 行以 `\n` 连接）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +166,95 @@ where
     }
 }
 
+/// Builds the provider-specific parse error for a malformed SSE JSON frame.
+///
+/// Every provider shared the identical `"invalid SSE JSON: {e}; data: {data}"`
+/// text; centralising it keeps the message (and any downstream match on it)
+/// in one place.
+pub fn invalid_sse_json_error(err: &serde_json::Error, data: &str) -> ProviderError {
+    ProviderError::Stream(format!("invalid SSE JSON: {err}; data: {data}"))
+}
+
+/// Provider-specific frame decoder.
+///
+/// The shared [`SseEventStream`] owns the buffering / polling skeleton; a parser
+/// only turns one decoded [`SseFrame`] into zero or more [`ProviderEvent`]s.
+///
+/// **Terminal semantics belong to the parser, not the wrapper.** Returning
+/// `Err` is reported to the caller once, but the wrapper keeps polling the
+/// next frame; a parser that considers a failure final must latch its own
+/// `stopped` flag (as the Anthropic and Responses parsers do) so later frames
+/// are swallowed.
+pub trait FrameParser: Unpin {
+    fn parse_frame(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ProviderError>;
+}
+
+/// A [`Stream`] of provider events over an SSE byte stream.
+///
+/// Wraps the shared [`SseStreamCore`] with a [`FrameParser`]: frames are decoded
+/// one at a time, each yields a batch of events, and the batch is drained in
+/// order across successive polls before fetching the next frame. Naturally
+/// `Unpin` (no pin projection), so the `Stream` impl can use `Pin::new`.
+pub struct SseEventStream<S, P> {
+    core: SseStreamCore<S>,
+    parser: P,
+    pending_events: VecDeque<ProviderEvent>,
+}
+
+impl<S, P> SseEventStream<S, P>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+    P: FrameParser,
+{
+    /// Construct from an inner byte stream and a provider parser.
+    ///
+    /// Named `with_parser` rather than `new` so provider-specific inherent
+    /// `new(inner)` impls (on the type aliases) cannot collide with it.
+    pub fn with_parser(inner: S, parser: P) -> Self {
+        Self {
+            core: SseStreamCore::new(inner),
+            parser,
+            pending_events: VecDeque::new(),
+        }
+    }
+}
+
+impl<S, P> Stream for SseEventStream<S, P>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+    P: FrameParser,
+{
+    type Item = Result<ProviderEvent, ProviderError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // `SseEventStream` holds only `Unpin` fields, so this is sound without
+        // any `unsafe` / `pin-project`.
+        let this = self.get_mut();
+        loop {
+            if let Some(event) = this.pending_events.pop_front() {
+                return Poll::Ready(Some(Ok(event)));
+            }
+
+            match this.core.poll_next_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                Poll::Ready(Some(Ok(frame))) => match this.parser.parse_frame(frame) {
+                    Ok(events) => {
+                        if events.is_empty() {
+                            continue;
+                        }
+                        this.pending_events.extend(events);
+                    }
+                    // Reported once, then polling resumes: the parser decides
+                    // whether an error is terminal via its own `stopped` flag.
+                    Err(e) => return Poll::Ready(Some(Err(e))),
+                },
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +398,97 @@ mod tests {
             other => panic!("expected second frame, got {other:?}"),
         }
         assert!(matches!(core.poll_next_frame(&mut cx), Poll::Ready(None)));
+    }
+
+    // ---- SseEventStream<S, P> ------------------------------------------------
+
+    use std::pin::Pin;
+
+    use futures::stream;
+    use yi_agent_core::ProviderEvent;
+
+    /// Deterministic test parser: `"two"` produces two events, `"bad"` errors,
+    /// `"empty"` produces nothing, anything else echoes as one `TextDelta`.
+    struct TestParser;
+
+    impl FrameParser for TestParser {
+        fn parse_frame(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ProviderError> {
+            match frame.data.as_str() {
+                "two" => Ok(vec![
+                    ProviderEvent::TextDelta("a".into()),
+                    ProviderEvent::TextDelta("b".into()),
+                ]),
+                "bad" => Err(ProviderError::Stream("boom".into())),
+                "empty" => Ok(Vec::new()),
+                other => Ok(vec![ProviderEvent::TextDelta(other.to_string())]),
+            }
+        }
+    }
+
+    fn bytes_stream(
+        body: &'static [u8],
+    ) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin {
+        stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from_static(body))])
+    }
+
+    #[test]
+    fn sse_event_stream_drains_multi_event_vec_in_order() {
+        let mut s = SseEventStream::with_parser(bytes_stream(b"data: two\n\n"), TestParser);
+        let w = std::task::Waker::noop();
+        let mut cx = Context::from_waker(w);
+
+        match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(ProviderEvent::TextDelta(t)))) => assert_eq!(t, "a"),
+            other => panic!("expected first event, got {other:?}"),
+        }
+        match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(ProviderEvent::TextDelta(t)))) => assert_eq!(t, "b"),
+            other => panic!("expected second event, got {other:?}"),
+        }
+        assert!(matches!(
+            Pin::new(&mut s).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn sse_event_stream_continues_after_parse_error_when_parser_not_stopped() {
+        // The wrapper must not treat a `parse_frame` error as the end of the
+        // stream: each parser owns its own `stopped` latch. A non-stopping
+        // parser errors once, then the next frame is still delivered.
+        let mut s =
+            SseEventStream::with_parser(bytes_stream(b"data: bad\n\ndata: ok\n\n"), TestParser);
+        let w = std::task::Waker::noop();
+        let mut cx = Context::from_waker(w);
+
+        match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Err(ProviderError::Stream(msg)))) => assert_eq!(msg, "boom"),
+            other => panic!("expected the parse error, got {other:?}"),
+        }
+        match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(ProviderEvent::TextDelta(t)))) => assert_eq!(t, "ok"),
+            other => panic!("expected the stream to continue, got {other:?}"),
+        }
+        assert!(matches!(
+            Pin::new(&mut s).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn sse_event_stream_skips_empty_event_frames_and_ends_on_eof() {
+        let mut s =
+            SseEventStream::with_parser(bytes_stream(b"data: empty\n\ndata: x\n\n"), TestParser);
+        let w = std::task::Waker::noop();
+        let mut cx = Context::from_waker(w);
+
+        match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(ProviderEvent::TextDelta(t)))) => assert_eq!(t, "x"),
+            other => panic!("expected the empty frame to be skipped, got {other:?}"),
+        }
+        assert!(matches!(
+            Pin::new(&mut s).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }

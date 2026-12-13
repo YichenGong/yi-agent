@@ -4,8 +4,6 @@
 //! Handles the standard SSE wire format: `event: <name>\n` / `data: <json>\n` / `\n` (event boundary).
 
 use std::collections::HashMap;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures::Stream;
@@ -14,17 +12,13 @@ use serde_json::Value;
 use yi_agent_core::provider::TokenUsage;
 use yi_agent_core::{ProviderError, ProviderEvent, ReasoningKind, StopReason};
 
-use crate::sse::{SseFrame, SseStreamCore};
+use crate::sse::{FrameParser, SseEventStream, SseFrame, invalid_sse_json_error};
 
-/// Converts a `Stream<Item = Result<Bytes, reqwest::Error>>` into a
-/// `Stream<Item = Result<ProviderEvent, ProviderError>>`.
-pub struct AnthropicStream<S> {
-    core: SseStreamCore<S>,
+/// Provider-specific decoder for Anthropic SSE frames.
+#[derive(Default)]
+pub struct AnthropicParser {
     /// Maps content block index → tool_use_id (set on content_block_start, read on delta/stop).
     block_ids: HashMap<usize, String>,
-    /// Queued Stop event from a message_delta that carried both usage and stop_reason.
-    /// Emitted on the next `poll_next` call, after the Usage event.
-    pending_stop: Option<StopReason>,
     /// 进行中的 thinking / redacted_thinking 块缓冲：index → 已累积内容。
     /// signature 分段到达，故必须缓冲到 content_block_stop 才能产出完整块。
     thinking_buffers: HashMap<usize, ThinkingBuffer>,
@@ -32,6 +26,18 @@ pub struct AnthropicStream<S> {
     /// final: a later `message_delta`/`message_stop` must never turn a broken
     /// response into a successful `Stop`.
     stopped: bool,
+}
+
+/// Anthropic stream: the shared skeleton with the Anthropic parser.
+pub type AnthropicStream<S> = SseEventStream<S, AnthropicParser>;
+
+impl<S> AnthropicStream<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    pub fn new(inner: S) -> Self {
+        SseEventStream::with_parser(inner, AnthropicParser::default())
+    }
 }
 
 /// 进行中的 thinking 块累积状态。
@@ -43,31 +49,17 @@ struct ThinkingBuffer {
     token: Option<yi_agent_core::ThinkingToken>,
 }
 
-impl<S> AnthropicStream<S>
-where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
-{
-    pub fn new(inner: S) -> Self {
-        Self {
-            core: SseStreamCore::new(inner),
-            block_ids: HashMap::new(),
-            pending_stop: None,
-            thinking_buffers: HashMap::new(),
-            stopped: false,
-        }
-    }
-
-    /// Try to parse one SSE frame into a `ProviderEvent`.
-    /// Returns `Ok(None)` for frames that don't emit an event (ping, message_start, etc).
-    fn parse_frame(&mut self, frame: SseFrame) -> Result<Option<ProviderEvent>, ProviderError> {
+impl AnthropicParser {
+    /// Try to parse one SSE frame into zero or more `ProviderEvent`s.
+    /// Returns an empty vec for frames that emit no event (ping, message_start, etc).
+    fn parse_frame_inner(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ProviderError> {
         // Already terminal: swallow everything that follows, so a stray frame
         // cannot resurrect a failed response.
         if self.stopped {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let data: Value = serde_json::from_str(&frame.data).map_err(|e| {
-            ProviderError::Stream(format!("invalid SSE JSON: {e}; data: {}", frame.data))
-        })?;
+        let data: Value = serde_json::from_str(&frame.data)
+            .map_err(|e| invalid_sse_json_error(&e, &frame.data))?;
 
         let event_type = data.get("type").and_then(Value::as_str).unwrap_or("");
 
@@ -82,7 +74,7 @@ where
                 if block_type == "thinking" {
                     self.thinking_buffers
                         .insert(index, ThinkingBuffer::default());
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 if block_type == "redacted_thinking" {
                     let data = block
@@ -97,7 +89,7 @@ where
                             token: Some(yi_agent_core::ThinkingToken::Redacted(data)),
                         },
                     );
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 if block_type == "tool_use" {
                     let id = block
@@ -111,9 +103,9 @@ where
                         .unwrap_or("")
                         .to_string();
                     self.block_ids.insert(index, id.clone());
-                    return Ok(Some(ProviderEvent::ToolUseStart { id, name }));
+                    return Ok(vec![ProviderEvent::ToolUseStart { id, name }]);
                 }
-                Ok(None)
+                Ok(Vec::new())
             }
             "content_block_delta" => {
                 let index = data.get("index").and_then(Value::as_u64).ok_or_else(|| {
@@ -129,7 +121,7 @@ where
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        Ok(Some(ProviderEvent::TextDelta(text)))
+                        Ok(vec![ProviderEvent::TextDelta(text)])
                     }
                     "input_json_delta" => {
                         let partial_json = delta
@@ -142,7 +134,7 @@ where
                                 "input_json_delta for unknown block index {index}"
                             ))
                         })?;
-                        Ok(Some(ProviderEvent::ToolUseDelta { id, partial_json }))
+                        Ok(vec![ProviderEvent::ToolUseDelta { id, partial_json }])
                     }
                     "thinking_delta" => {
                         let text = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
@@ -150,12 +142,12 @@ where
                             buf.text.push_str(text);
                         }
                         if text.is_empty() {
-                            return Ok(None);
+                            return Ok(Vec::new());
                         }
-                        Ok(Some(ProviderEvent::ReasoningDelta {
+                        Ok(vec![ProviderEvent::ReasoningDelta {
                             text: text.to_string(),
                             kind: ReasoningKind::Summary,
-                        }))
+                        }])
                     }
                     "signature_delta" => {
                         let sig = delta.get("signature").and_then(Value::as_str).unwrap_or("");
@@ -168,9 +160,9 @@ where
                                 s.push_str(sig);
                             }
                         }
-                        Ok(None)
+                        Ok(Vec::new())
                     }
-                    _ => Ok(None),
+                    _ => Ok(Vec::new()),
                 }
             }
             "content_block_stop" => {
@@ -188,17 +180,17 @@ where
                             yi_agent_core::ThinkingToken::Signature(ref s) if s.is_empty()
                         );
                     if meaningful {
-                        return Ok(Some(ProviderEvent::ThinkingBlock {
+                        return Ok(vec![ProviderEvent::ThinkingBlock {
                             text: buf.text,
                             token,
-                        }));
+                        }]);
                     }
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 if let Some(id) = self.block_ids.remove(&index) {
-                    Ok(Some(ProviderEvent::ToolUseEnd { id }))
+                    Ok(vec![ProviderEvent::ToolUseEnd { id }])
                 } else {
-                    Ok(None)
+                    Ok(Vec::new())
                 }
             }
             "message_delta" => {
@@ -220,14 +212,14 @@ where
                             other => StopReason::Other(other.to_string()),
                         });
 
-                // If we have usage, emit Usage first and queue Stop for next poll.
+                // A `message_delta` may carry usage, a stop_reason, or both.
+                // Emit Usage before Stop within this one call; the shared
+                // skeleton drains the vec in order, so no side queue is needed.
+                let mut events = Vec::new();
                 if let Some(u) = usage {
                     let output_tokens =
                         u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    if let Some(reason) = stop_reason {
-                        self.pending_stop = Some(reason);
-                    }
-                    return Ok(Some(ProviderEvent::Usage(TokenUsage {
+                    events.push(ProviderEvent::Usage(TokenUsage {
                         input_tokens: 0,
                         output_tokens,
                         cache_creation_input_tokens: None,
@@ -235,15 +227,12 @@ where
                         reasoning_tokens: None,
                         // Anthropic 原生：`input_tokens` 不含缓存命中。
                         input_tokens_exclude_cache: true,
-                    })));
+                    }));
                 }
-
-                // No usage — just emit Stop if present.
                 if let Some(reason) = stop_reason {
-                    Ok(Some(ProviderEvent::Stop { reason }))
-                } else {
-                    Ok(None)
+                    events.push(ProviderEvent::Stop { reason });
                 }
+                Ok(events)
             }
             "message_start" => {
                 let usage = data
@@ -252,7 +241,7 @@ where
                     .cloned()
                     .unwrap_or(Value::Null);
                 if usage.is_null() {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 let input_tokens = usage
                     .get("input_tokens")
@@ -266,7 +255,7 @@ where
                     .get("cache_read_input_tokens")
                     .and_then(Value::as_u64)
                     .map(|v| v as u32);
-                Ok(Some(ProviderEvent::Usage(TokenUsage {
+                Ok(vec![ProviderEvent::Usage(TokenUsage {
                     input_tokens,
                     output_tokens: 0,
                     cache_creation_input_tokens,
@@ -274,9 +263,9 @@ where
                     reasoning_tokens: None,
                     // Anthropic 原生：`input_tokens` 不含缓存命中。
                     input_tokens_exclude_cache: true,
-                })))
+                })])
             }
-            "message_stop" | "ping" => Ok(None),
+            "message_stop" | "ping" => Ok(Vec::new()),
             "error" => {
                 // The protocol reports failures as `error.type` (`overloaded_error`,
                 // `rate_limit_error`, ...). Mapping them all to `Stream` erased the
@@ -287,36 +276,14 @@ where
                     data.get("error").unwrap_or(&Value::Null),
                 ))
             }
-            _ => Ok(None),
+            _ => Ok(Vec::new()),
         }
     }
 }
 
-impl<S> Stream for AnthropicStream<S>
-where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
-{
-    type Item = Result<ProviderEvent, ProviderError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            // 先发挂起的 Stop（来自同时带 usage + stop_reason 的 message_delta），
-            // 必须早于取帧，才能保证 Stop 排在 Usage 之后。
-            if let Some(reason) = self.pending_stop.take() {
-                return Poll::Ready(Some(Ok(ProviderEvent::Stop { reason })));
-            }
-
-            match self.core.poll_next_frame(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                Poll::Ready(Some(Ok(frame))) => match self.parse_frame(frame) {
-                    Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
-                    Ok(None) => continue,
-                    Err(e) => return Poll::Ready(Some(Err(e))),
-                },
-            }
-        }
+impl FrameParser for AnthropicParser {
+    fn parse_frame(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ProviderError> {
+        self.parse_frame_inner(frame)
     }
 }
 
