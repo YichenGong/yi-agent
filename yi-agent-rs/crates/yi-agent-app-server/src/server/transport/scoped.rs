@@ -20,6 +20,27 @@ use crate::server::{
     read_lines, serve, skills_home_dir, spawn_resident_watch_loop,
 };
 
+/// 退出收尾时等待 stdout 出口泵排空已入队帧的上限。
+/// 正常 EOF 下毫秒级完成；仅当对端 stdout 管道卡死时触发超时强停，防止进程挂死。
+const STDOUT_PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 在有限预算内等待 stdout 出口泵排空并退出。
+///
+/// 返回 `true` 表示泵已正常结束（已入队帧全部写出）；`false` 表示预算内仍未
+/// 结束，已 `abort()` 该任务——对端管道被卡死时不能让它拖住进程退出。
+async fn drain_stdout_pump(mut pump: tokio::task::JoinHandle<()>, timeout: Duration) -> bool {
+    if tokio::time::timeout(timeout, &mut pump).await.is_ok() {
+        true
+    } else {
+        tracing::warn!(
+            timeout_ms = timeout.as_millis() as u64,
+            "stdout pump did not drain within shutdown budget; aborting"
+        );
+        pump.abort();
+        false
+    }
+}
+
 /// app-server 入口:在 stdio(或任意读写流)上跑 JSON-RPC 主循环。
 ///
 /// `cfg` 同时用于 `config/read` 响应与(每个 thread 的)`bootstrap_agent`。
@@ -476,10 +497,12 @@ where
     .await;
     // `serve` 返回(EOF 或传输错误)后主循环不再产出帧。摘除 `local` 客户端会
     // 关闭它的出站 channel;出口泵先把队列里已入队的帧全部写出、再因 channel
-    // 关闭退出,故必须 `await` 它——否则 EOF 前刚入队的最后一个响应会随进程
-    // 退出而丢失(与改造前「写完才结束」的 stdio 语义不符)。
+    // 关闭退出,故必须等它——否则 EOF 前刚入队的最后一个响应会随进程退出而丢失
+    // (与改造前「写完才结束」的 stdio 语义不符)。等待有上限:对端 stdout 管道
+    // 真被卡死时,超过 `STDOUT_PUMP_DRAIN_TIMEOUT` 就 abort 出口泵,保证
+    // `serve_stdio*` 一定能返回,不拖死进程退出。
     hub.unregister(&local);
-    let _ = pump.await;
+    let _ = drain_stdout_pump(pump, STDOUT_PUMP_DRAIN_TIMEOUT).await;
     // 合并模式收尾:stdio EOF(桌面退出)或前端出错后,前端监听任务与中继客户端
     // 都必须停——二者都是 spawn 出的**独立**任务(tokio 在 JoinHandle drop 时不
     // 取消),不显式 abort 就会继续 accept/重连。
@@ -490,4 +513,34 @@ where
         relay_task.abort();
     }
     result
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_stdout_pump_completes_within_timeout() {
+        let pump = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        assert!(
+            drain_stdout_pump(pump, Duration::from_secs(1)).await,
+            "normal stdout pump should finish cleanly within timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_stdout_pump_aborts_stalled_pump_after_timeout() {
+        let pump = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let started = std::time::Instant::now();
+        let drained = drain_stdout_pump(pump, Duration::from_millis(50)).await;
+        assert!(!drained, "stalled stdout pump must time out and be aborted");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "drain_stdout_pump must return promptly after timeout"
+        );
+    }
 }
