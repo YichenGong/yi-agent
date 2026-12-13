@@ -38,6 +38,7 @@ import { useI18n } from "../lib/i18n";
 import {
   COLUMN_ORDER,
   DONE_COLLAPSED_LIMIT,
+  type KanbanCardRelation,
   type KanbanColumn,
   type KanbanMergeBlock,
   boardColumns,
@@ -227,6 +228,29 @@ export function ProjectKanban({
       setDoneExpanded(false);
     }
   }, [filteredColumns.done.length]);
+
+  /**
+   * 选中卡的直接上下游：`upstream` 是它 `dependsOn` 里仍存在的卡，`downstream`
+   * 是 `dependents` 里仍在板面上的卡。
+   *
+   * 只算**直接**邻居：间接上下游若也描边，一张关键路径上的卡会让半块板都亮
+   * 起来，反而看不出「它到底挨着谁」。不在板面上的 id（已归档/已删除）自然
+   * 被过滤掉——那里没有可描边的元素。
+   */
+  const relatedCardIds = useMemo(() => {
+    const relations: Record<string, KanbanCardRelation> = {};
+    if (selectedCard === null) return relations;
+    const visibleIds = new Set(cards.map((card) => card.id));
+    for (const dependencyId of selectedCard.dependsOn ?? []) {
+      if (visibleIds.has(dependencyId)) relations[dependencyId] = "upstream";
+    }
+    for (const dependent of selectedCard.dependents ?? []) {
+      if (visibleIds.has(dependent.id)) relations[dependent.id] = "downstream";
+    }
+    // 自己若同时出现在两端（脏数据），以「不是自己」为准。
+    delete relations[selectedCard.id];
+    return relations;
+  }, [cards, selectedCard]);
 
   // 选中的卡从板面消失（合并后被归档、被删）时，把 id 也一并清掉。
   // 只把 `selectedCard` 算成 `null` 还不够：id 留着的话，同一张卡若在本轮会话
@@ -470,6 +494,7 @@ export function ProjectKanban({
           onClearFilters={clearFilters}
           selectedCardId={selectedCardId}
           onSelectCard={setSelectedCardId}
+          relatedCardIds={relatedCardIds}
           pendingCards={pendingCards}
           mergeBusy={mergeBusy}
           doneExpanded={doneExpanded}
@@ -622,6 +647,7 @@ export function ProjectKanban({
                                 key={card.id}
                                 card={card}
                                 selected={card.id === selectedCardId}
+                                related={relatedCardIds[card.id] ?? null}
                                 pendingAction={pendingCards[card.id]}
                                 mergeBusy={mergeBusy}
                                 onSelect={setSelectedCardId}

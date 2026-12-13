@@ -1149,3 +1149,78 @@ describe("ProjectKanban (mobile)", () => {
     );
   });
 });
+
+describe("ProjectKanban dependency relation highlight", () => {
+  /** 这个 describe 独立于上面的合并工作流桩，故自带一份最小板子返回器。 */
+  const localBoardWith = (cards: unknown[]) =>
+    vi.fn().mockResolvedValue({ state: "ok", board: { cards } });
+
+  const dependencyBoard = () =>
+    localBoardWith([
+      {
+        id: "a",
+        title: "上游卡 A",
+        state: "running",
+        dependents: [{ id: "b", title: "选中卡 B", state: "queued" }],
+      },
+      {
+        id: "b",
+        title: "选中卡 B",
+        state: "queued",
+        depends_on: ["a", "c"],
+        dependency_items: [
+          { id: "a", title: "上游卡 A", state: "running", archived: false, status: "waiting" },
+          { id: "c", title: "上游卡 C", state: "running", archived: false, status: "waiting" },
+        ],
+        blocked_by: [
+          { id: "a", title: "上游卡 A", state: "running", reason: "waiting" },
+          { id: "c", title: "上游卡 C", state: "running", reason: "waiting" },
+        ],
+        dependents: [{ id: "d", title: "下游卡 D", state: "queued" }],
+      },
+      { id: "c", title: "上游卡 C", state: "running" },
+      { id: "d", title: "下游卡 D", state: "queued", depends_on: ["b"] },
+      { id: "e", title: "无关卡 E", state: "running" },
+    ]);
+
+  it("高亮选中卡的直接上游与直接下游，且不误伤间接或无关联的卡", async () => {
+    const call = dependencyBoard();
+    const { container } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+    // 打开选中卡 B 的详情抽屉（点标题）。
+    fireEvent.click(await screen.findByText("选中卡 B"));
+    await screen.findByRole("dialog");
+
+    const relatedOf = (title: string) => {
+      const heading = screen.getAllByText(title)[0];
+      const item = heading.closest("[data-card-id]") as HTMLElement | null;
+      expect(item).not.toBeNull();
+      return item!.getAttribute("data-related");
+    };
+
+    expect(relatedOf("上游卡 A")).toBe("upstream");
+    expect(relatedOf("上游卡 C")).toBe("upstream");
+    expect(relatedOf("下游卡 D")).toBe("downstream");
+    // 无关联的卡（E）与选中卡自身都不加高亮。
+    expect(relatedOf("无关卡 E")).toBeNull();
+    expect(container.querySelectorAll('[data-related="upstream"]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-related="downstream"]')).toHaveLength(1);
+  });
+
+  it("关闭抽屉后关联高亮消失", async () => {
+    const call = dependencyBoard();
+    const { container } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+    fireEvent.click(await screen.findByText("选中卡 B"));
+    const dialog = await screen.findByRole("dialog");
+    expect(container.querySelectorAll("[data-related]").length).toBeGreaterThan(0);
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).toBeNull(),
+    );
+    expect(container.querySelectorAll("[data-related]")).toHaveLength(0);
+  });
+});
