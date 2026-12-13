@@ -1712,6 +1712,10 @@ impl TuiApp {
                             self.env.config.model_injected,
                         );
                     }
+                    // 本帧后面还有几步会写历史（`model_probe` 校验通过后保存模型），
+                    // 而按键的滚动夹取必须按**此刻**的内容算宽度与上界——旧实现就是在
+                    // 每个按键前现算，改成复用一个帧级快照会重新引入「差一列」。
+                    self.refresh_history_bound(&mut frame);
                     // effort 的现算搬到 `TuiApp::handle_key` 里了：它读的就是
                     // `self.session` / `self.models` 的当前值，在这里缓存一份反而
                     // 会漏掉刚被 `/effort`、`/model` 改过的那一版。

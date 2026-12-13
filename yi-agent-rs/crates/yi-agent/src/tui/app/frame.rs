@@ -434,6 +434,22 @@ impl TuiApp {
         frame.layout = layout;
     }
 
+    /// Re-derive the history wrap width and scroll bound from the *current*
+    /// history, keeping the rest of `frame` untouched.
+    ///
+    /// [`TuiApp::replan_frame`] runs right after the frame's agent events, but a
+    /// few later steps in the same frame still write history before the key is
+    /// routed (`model_probe` saving a verified model). The pre-refactor loop
+    /// recomputed `text_width` and `max_scroll_offset` immediately before each
+    /// key, so routing always clamped against the freshest content. Call this in
+    /// the same spot to keep that guarantee without rebuilding the whole plan.
+    pub(crate) fn refresh_history_bound(&self, frame: &mut FramePlan) {
+        let history = self.active_history();
+        frame.history_text_width = history.text_width(frame.history_width, frame.history_height);
+        frame.max_scroll_offset =
+            history.max_scroll_offset(frame.history_text_width, frame.history_height);
+    }
+
     /// Draw one frame from an already-computed [`FramePlan`].
     ///
     /// Every geometry read comes from `frame`, so the mouse hit-testing and key
