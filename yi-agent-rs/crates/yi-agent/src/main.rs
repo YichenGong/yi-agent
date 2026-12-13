@@ -535,13 +535,15 @@ fn daemon_control_error(action: &str, error: yi_agent_store::ipc::IpcError) -> a
 /// Those two commands predate the "run `yi-agent daemon start`" hint and their
 /// transport line never carried it, so they keep one of their own rather than
 /// having the hint appended to output nobody asked to change.
-fn daemon_lifecycle_error(action: &str, error: yi_agent_store::ipc::IpcError) -> anyhow::Error {
-    match &error {
-        yi_agent_store::ipc::IpcError::Remote { .. } => {
-            anyhow::anyhow!("runtime daemon rejected {action}: {error}")
-        }
-        _ => anyhow::anyhow!("runtime daemon is unavailable: {error}"),
-    }
+///
+/// No rejection arm: its only caller sends through
+/// [`DaemonClient::send`](yi_agent_store::ipc::DaemonClient::send), which hands
+/// back an `Error` frame as `Ok(IpcResponse::Error { .. })` rather than
+/// `Err(IpcError::Remote)`. Rejections are therefore recognised and formatted
+/// at that call site, and by the time this is reached the failure can only be a
+/// transport one.
+fn daemon_lifecycle_error(error: yi_agent_store::ipc::IpcError) -> anyhow::Error {
+    anyhow::anyhow!("runtime daemon is unavailable: {error}")
 }
 
 fn control_agent(cli: &Cli, action: AgentAction) -> Result<()> {
@@ -786,9 +788,15 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
     let database = runtime_database_path(&runtime_dir);
     match action {
         DaemonAction::Start => {
-            if yi_agent_store::ipc::send_request(&runtime, yi_agent_store::ipc::IpcRequest::Status)
-                .is_ok()
-            {
+            // 起之前先探一次：`probe_status` 与旧 `send_request(Status)` 同为
+            // "有应答即视为在跑"，但预算显式，不再依赖 `connect` 之外没有超时的
+            // socket 读。
+            let already_running = yi_agent_store::ipc::DaemonClient::with_socket(runtime.clone())
+                .probe_status(&yi_agent_store::deadline::Deadline::after(
+                    yi_agent_store::ipc::reply_budget(&yi_agent_store::ipc::IpcRequest::Status),
+                ))
+                .is_ok();
+            if already_running {
                 anyhow::bail!("runtime daemon is already running")
             }
             // A manually started daemon creates the same project-local state
@@ -803,11 +811,13 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
                 .spawn()?;
             match wait_for_daemon(
                 || {
-                    yi_agent_store::ipc::send_request(
-                        &runtime,
-                        yi_agent_store::ipc::IpcRequest::Status,
-                    )
-                    .is_ok()
+                    yi_agent_store::ipc::DaemonClient::with_socket(runtime.clone())
+                        .probe_status(&yi_agent_store::deadline::Deadline::after(
+                            yi_agent_store::ipc::reply_budget(
+                                &yi_agent_store::ipc::IpcRequest::Status,
+                            ),
+                        ))
+                        .is_ok()
                 },
                 || child.try_wait().ok().flatten(),
                 DAEMON_READY_BUDGET,
@@ -949,7 +959,7 @@ fn ignore_project_local_runtime_state(workdir: &std::path::Path) {
 
 fn control_daemon_client(action: DaemonAction, runtime: &std::path::Path) -> Result<()> {
     let client = yi_agent_store::ipc::DaemonClient::with_socket(runtime.to_path_buf());
-    let reject = |error: yi_agent_store::ipc::IpcError| daemon_lifecycle_error("request", error);
+    let reject = |error: yi_agent_store::ipc::IpcError| daemon_lifecycle_error(error);
     // Raw frames on purpose: a version-skewed daemon answers `UnsupportedProtocol`,
     // which is neither a rejection nor a wrong variant. It has its own sentence
     // ("protocol is incompatible"), and the typed methods would fold it into a

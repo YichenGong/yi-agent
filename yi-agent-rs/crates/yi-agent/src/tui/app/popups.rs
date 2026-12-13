@@ -1732,7 +1732,14 @@ pub(crate) fn preview_cancel_info_at(
 ) -> Result<CancelPreviewInfo, String> {
     let preview = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
         .preview_cancel(task_id, recursive)
-        .map_err(|error| format!("daemon 拒绝取消预览: {error}"))?;
+        // 与 `daemon_ops::daemon_rejection` 同一口径：daemon 明确拒绝才说"拒绝"，
+        // 连不上时把 io 的错误原样交出，免得把不可达说成拒绝。
+        .map_err(|error| match error {
+            yi_agent_store::ipc::IpcError::Remote { .. } => {
+                format!("daemon 拒绝取消预览: {error}")
+            }
+            other => other.to_string(),
+        })?;
     Ok(CancelPreviewInfo {
         token: preview.confirmation_token,
         recursive,

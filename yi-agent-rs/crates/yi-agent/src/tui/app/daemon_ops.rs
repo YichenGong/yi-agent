@@ -1,5 +1,20 @@
 use super::*;
 
+/// 把一次 IPC 失败变成 TUI 读得懂的一句话。
+///
+/// 旧代码有两条路：daemon 明确拒绝时打 `daemon 拒绝<动作>: <code>: <message>`，
+/// 连不上时直接把 `io` 的错误原样交出。迁移到 [`DaemonClient`] 后两者都是
+/// `IpcError`，若一律加前缀，用户会在"daemon 根本没起来"时读到"daemon 拒绝
+/// 取消请求"——把不可达说成拒绝，指错了要查的方向。所以拒绝加前缀、其它原样。
+fn daemon_rejection(action: &str, error: yi_agent_store::ipc::IpcError) -> String {
+    match error {
+        yi_agent_store::ipc::IpcError::Remote { .. } => {
+            format!("daemon 拒绝{action}: {error}")
+        }
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn daemon_agents_summary(
     workdir: &std::path::Path,
     args: Option<&str>,
@@ -221,7 +236,7 @@ pub(crate) fn daemon_cancel_at(
         None => {
             let preview = client
                 .preview_cancel(task_id, recursive)
-                .map_err(|error| format!("daemon 拒绝取消请求: {error}"))?;
+                .map_err(|error| daemon_rejection("取消请求", error))?;
             Ok(format!(
                 "取消预览（{} 个任务）: {}；使用 /cancel {task_id}{} --confirm {} 在 {}s 内确认",
                 preview.task_ids.len(),
@@ -234,7 +249,7 @@ pub(crate) fn daemon_cancel_at(
         Some(confirmation_token) => {
             client
                 .confirm_cancel(task_id, recursive, confirmation_token)
-                .map_err(|error| format!("daemon 拒绝取消请求: {error}"))?;
+                .map_err(|error| daemon_rejection("取消请求", error))?;
             Ok(if recursive {
                 format!("已递归取消任务树: {task_id}")
             } else {
@@ -252,7 +267,7 @@ pub(crate) fn daemon_review(workdir: &std::path::Path, task_id: &str) -> Result<
 pub(crate) fn daemon_review_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
     let diff = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
         .read_diff(task_id)
-        .map_err(|error| format!("daemon 拒绝审查请求: {error}"))?;
+        .map_err(|error| daemon_rejection("审查请求", error))?;
     Ok(format!("Delivery 审查 {task_id}\n{}", diff.delivery_json))
 }
 
@@ -264,7 +279,7 @@ pub(crate) fn daemon_events(workdir: &std::path::Path, task_id: &str) -> Result<
 pub(crate) fn daemon_events_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
     let events = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
         .read_events(task_id, None)
-        .map_err(|error| format!("daemon 拒绝事件请求: {error}"))?;
+        .map_err(|error| daemon_rejection("事件请求", error))?;
     if events.is_empty() {
         return Ok(format!("Events {task_id}: 暂无事件"));
     }
@@ -286,7 +301,7 @@ pub(crate) fn daemon_diff(workdir: &std::path::Path, task_id: &str) -> Result<St
 pub(crate) fn daemon_diff_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
     let diff = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
         .read_diff(task_id)
-        .map_err(|error| format!("daemon 拒绝 diff 请求: {error}"))?;
+        .map_err(|error| daemon_rejection("diff 请求", error))?;
     Ok(format!("Diff {task_id}\n{}", diff.delivery_json))
 }
 
@@ -298,7 +313,7 @@ pub(crate) fn daemon_mailbox(workdir: &std::path::Path, task_id: &str) -> Result
 pub(crate) fn daemon_mailbox_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
     let messages = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
         .read_mailbox(task_id)
-        .map_err(|error| format!("daemon 拒绝 mailbox 请求: {error}"))?;
+        .map_err(|error| daemon_rejection("mailbox 请求", error))?;
     if messages.is_empty() {
         return Ok(format!("Mailbox {task_id}: 暂无消息"));
     }
@@ -315,7 +330,7 @@ pub(crate) fn daemon_mailbox_at(socket: &std::path::Path, task_id: &str) -> Resu
 pub(crate) fn daemon_status_at(socket: &std::path::Path) -> Result<String, String> {
     let status = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
         .status()
-        .map_err(|error| format!("daemon 拒绝请求: {error}"))?;
+        .map_err(|error| daemon_rejection("请求", error))?;
     // 「运行中」回答不了「改完设置是否立刻生效」——那正是用户会来问的
     // 那一半。旧 daemon 不是错误，但不能被描述成会热加载。
     let live = match status.live_apply_version {
@@ -331,7 +346,7 @@ pub(crate) fn daemon_status_at(socket: &std::path::Path) -> Result<String, Strin
 pub(crate) fn daemon_stop_at(socket: &std::path::Path) -> Result<String, String> {
     yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
         .stop()
-        .map_err(|error| format!("daemon 拒绝请求: {error}"))?;
+        .map_err(|error| daemon_rejection("请求", error))?;
     Ok("daemon 正在停止".to_string())
 }
 
@@ -495,4 +510,51 @@ pub(crate) fn format_agents_summary(
         output.push_str(&line);
     }
     output
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    /// A daemon that says "no" must not be reported as a daemon that is gone.
+    ///
+    /// The migration to [`DaemonClient`] collapsed two very different lines
+    /// into one `map_err`: a `Remote` rejection ("the daemon answered and
+    /// refused") and a transport failure ("there is no daemon"). The old code
+    /// prefixed only the first. Prefixing both tells a user whose daemon is not
+    /// running to look for a permission problem, so this pins the split.
+    #[test]
+    fn a_rejection_is_prefixed_but_a_transport_failure_is_not() {
+        let rejection = daemon_rejection(
+            "取消请求",
+            yi_agent_store::ipc::IpcError::Remote {
+                code: yi_agent_store::ipc::IpcErrorCode::InvalidState,
+                message: Some("no such task".into()),
+            },
+        );
+        assert!(
+            rejection.starts_with("daemon 拒绝取消请求: "),
+            "a rejection must name the daemon as the refuser, got: {rejection}"
+        );
+        assert!(
+            rejection.contains("no such task"),
+            "the daemon's own message must survive, got: {rejection}"
+        );
+
+        let transport = daemon_rejection(
+            "取消请求",
+            yi_agent_store::ipc::IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "socket missing",
+            )),
+        );
+        assert!(
+            !transport.contains("拒绝"),
+            "a transport failure must never claim the daemon answered, got: {transport}"
+        );
+        assert!(
+            transport.contains("socket missing"),
+            "the transport cause must survive verbatim, got: {transport}"
+        );
+    }
 }
