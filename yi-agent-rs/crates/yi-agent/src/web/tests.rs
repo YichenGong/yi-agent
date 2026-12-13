@@ -233,7 +233,7 @@ async fn get_config_reports_a_value_for_every_field() {
         assert!(
             !var["value"].is_null(),
             "{} is in FIELDS but field_value returned null for it \
-             (the match arm in yi-agent/src/web/api.rs is missing)",
+             (the match arm in yi-agent-runtime/src/settings.rs is missing)",
             spec.key
         );
     }
