@@ -31,7 +31,7 @@
 - Consumes: Existing `yi-agent-store` module layout and `yi-agent-web` crate dependencies.
 - Produces: Accurate `yi-agent-store` crate doc header; `yi-agent-web` without `yi-agent-store` dependency; `RuntimeRepository::execute_test_scalar` and `execute_test_scalar_text` narrowed to `#[cfg(test)] pub(crate) fn`.
 
-- [ ] **Step 1: Update `yi-agent-store/src/lib.rs` crate doc header**
+- [x] **Step 1: Update `yi-agent-store/src/lib.rs` crate doc header**
 
 Replace lines 1–6 of `yi-agent-rs/crates/yi-agent-store/src/lib.rs` with:
 
@@ -45,18 +45,18 @@ Replace lines 1–6 of `yi-agent-rs/crates/yi-agent-store/src/lib.rs` with:
 //! 属于正交业务域，位于 `yi-agent-app-server::thread_store`。
 ```
 
-- [ ] **Step 2: Remove dead `yi-agent-store` dependency from `yi-agent-web/Cargo.toml`**
+- [x] **Step 2: Remove dead `yi-agent-store` dependency from `yi-agent-web/Cargo.toml`**
 
 Remove the `yi-agent-store = { workspace = true }` line from `[dependencies]` in `yi-agent-rs/crates/yi-agent-web/Cargo.toml`.
 
-- [ ] **Step 3: Narrow `execute_test_scalar` and `execute_test_scalar_text` visibility**
+- [x] **Step 3: Narrow `execute_test_scalar` and `execute_test_scalar_text` visibility**
 
 In `yi-agent-rs/crates/yi-agent-store/src/repository/mod.rs`:
 - Change line 667 `pub fn execute_test_scalar(` to `pub(crate) fn execute_test_scalar(`.
 - Change line 679 `pub fn execute_test_scalar_text(` to `pub(crate) fn execute_test_scalar_text(`.
 Both keep their existing `#[cfg(test)]` attributes (matching `connection_for_test` at line 702).
 
-- [ ] **Step 4: Verify compilation and tests**
+- [x] **Step 4: Verify compilation and tests**
 
 Run:
 ```bash
@@ -64,7 +64,7 @@ cd yi-agent-rs && cargo test --all-features -p yi-agent-web && cargo test --all-
 ```
 Expected: Both test commands pass with 0 errors and 0 warnings. Also verify `grep -n "yi-agent-store" crates/yi-agent-web/Cargo.toml` returns 0 matches.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-store/src/lib.rs yi-agent-rs/crates/yi-agent-web/Cargo.toml yi-agent-rs/crates/yi-agent-store/src/repository/mod.rs
@@ -95,7 +95,7 @@ git commit -m "chore: align yi-agent-store boundary docs and remove dead web dep
   - Functions: `pub(crate) fn lock_unpoisoned`
   - All 65 `pub` + 24 private methods on `RuntimeCoordinator` distributed across 8 domain files.
 
-- [ ] **Step 1: Snapshot baseline test list before splitting**
+- [x] **Step 1: Snapshot baseline test list before splitting**
 
 Run:
 ```bash
@@ -103,7 +103,7 @@ cd yi-agent-rs && cargo test --all-features -p yi-agent-store -- --list | awk '/
 ```
 Expected: Non-zero count written to `/tmp/store_tests_before.txt`.
 
-- [ ] **Step 2: Create `src/runtime/` directory and move domain methods verbatim**
+- [x] **Step 2: Create `src/runtime/` directory and move domain methods verbatim**
 
 Create `yi-agent-rs/crates/yi-agent-store/src/runtime/` with the following exact layout (all child modules `use super::*;` and define `impl RuntimeCoordinator { ... }`):
 
@@ -142,7 +142,7 @@ Create `yi-agent-rs/crates/yi-agent-store/src/runtime/` with the following exact
 
 Then delete `yi-agent-rs/crates/yi-agent-store/src/runtime.rs`.
 
-- [ ] **Step 3: Run `yi-agent-store` tests and verify test conservation**
+- [x] **Step 3: Run `yi-agent-store` tests and verify test conservation**
 
 Run:
 ```bash
@@ -154,7 +154,7 @@ cd yi-agent-rs && cargo test --all-features -p yi-agent-store -- --list | awk '/
 ```
 Expected: All `yi-agent-store` tests pass; `diff -u` prints nothing (exit 0); `test ! -e crates/yi-agent-store/src/runtime.rs` exits 0.
 
-- [ ] **Step 4: Verify downstream compilation**
+- [x] **Step 4: Verify downstream compilation**
 
 Run:
 ```bash
@@ -162,7 +162,7 @@ cd yi-agent-rs && cargo check --all-targets --all-features -p yi-agent-subagent 
 ```
 Expected: Exit 0 with zero errors.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-store/src/runtime yi-agent-rs/crates/yi-agent-store/src/runtime.rs
@@ -183,7 +183,7 @@ git commit -m "refactor(store): split runtime.rs into domain submodules"
 - Consumes: `crate::protocol::Item` in `yi-agent-app-server`.
 - Produces: `pub(crate) fn item_id(item: &Item) -> Option<&str>` in `crate::protocol`; compatibility re-export `pub(crate) use crate::protocol::item_id;` in `server/thread_index.rs`; `thread_db.rs` and `thread_store.rs` with zero references to `crate::server`.
 
-- [ ] **Step 1: Move `item_id` into `protocol.rs` and re-export in `server/thread_index.rs`**
+- [x] **Step 1: Move `item_id` into `protocol.rs` and re-export in `server/thread_index.rs`**
 
 Add to `yi-agent-rs/crates/yi-agent-app-server/src/protocol.rs` (before `#[cfg(test)] mod tests`):
 
@@ -206,7 +206,7 @@ In `yi-agent-rs/crates/yi-agent-app-server/src/server/thread_index.rs:842-851`, 
 pub(crate) use crate::protocol::item_id;
 ```
 
-- [ ] **Step 2: Replace `crate::server::item_id` and `crate::server::saturate_u32` in `thread_db.rs` and `thread_store.rs`**
+- [x] **Step 2: Replace `crate::server::item_id` and `crate::server::saturate_u32` in `thread_db.rs` and `thread_store.rs`**
 
 1. In `yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs:14`:
    Change `use crate::server::item_id;` to `use crate::protocol::item_id;`.
@@ -219,7 +219,7 @@ pub(crate) use crate::protocol::item_id;
      and `input_tokens: sat(totals.input_tokens)`, `output_tokens: sat(totals.output_tokens)`, `cache_creation_input_tokens: sat(totals.cache_creation_input_tokens)`, `cache_read_input_tokens: sat(totals.cache_read_input_tokens)`.
    - Keep `pub fn saturate_u32` in `server/thread_index.rs` and `pub use thread_index::saturate_u32;` in `server.rs` untouched (consumed cross-crate by `yi-agent/src/turn_log.rs`).
 
-- [ ] **Step 3: Verify zero `crate::server` references and run tests**
+- [x] **Step 3: Verify zero `crate::server` references and run tests**
 
 Run:
 ```bash
@@ -228,7 +228,7 @@ cd yi-agent-rs && cargo test --all-features -p yi-agent-app-server --lib thread_
 ```
 Expected: `grep` finds 0 matches (so `! grep` exits 0); both `thread_db` and `thread_store` unit tests pass.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-app-server/src/protocol.rs yi-agent-rs/crates/yi-agent-app-server/src/server/thread_index.rs yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs yi-agent-rs/crates/yi-agent-app-server/src/thread_store.rs
@@ -260,7 +260,7 @@ git commit -m "refactor(app-server): decouple thread_store and thread_db from cr
   - `pub(crate)` functions: `read_optional_text`, `canonical_or_self`, `io_err`, `is_valid_thread_id`, `valid_id`, `assign_pin_seqs`, `write_atomic`, `title_from`
   - All 67 methods on `impl ThreadStore` (including the 4 `test-support`-gated `*_for_test` methods and `#[cfg(test)] set_last_read_at_for_test`).
 
-- [ ] **Step 1: Snapshot baseline test list before splitting**
+- [x] **Step 1: Snapshot baseline test list before splitting**
 
 Run:
 ```bash
@@ -268,7 +268,7 @@ cd yi-agent-rs && cargo test --all-features -p yi-agent-app-server -- --list | a
 ```
 Expected: Non-zero count written to `/tmp/app_server_tests_before.txt`.
 
-- [ ] **Step 2: Create `src/thread_store/` submodules and re-exports**
+- [x] **Step 2: Create `src/thread_store/` submodules and re-exports**
 
 Create `yi-agent-rs/crates/yi-agent-app-server/src/thread_store/` with the exact module split from Spec §3.4:
 
@@ -322,7 +322,7 @@ Create `yi-agent-rs/crates/yi-agent-app-server/src/thread_store/` with the exact
 
 Then delete `yi-agent-rs/crates/yi-agent-app-server/src/thread_store.rs`.
 
-- [ ] **Step 3: Verify zero `crate::server` references, test conservation, and crate tests**
+- [x] **Step 3: Verify zero `crate::server` references, test conservation, and crate tests**
 
 Run:
 ```bash
@@ -336,7 +336,7 @@ cd yi-agent-rs && cargo test --all-features -p yi-agent-app-server -- --list | a
 ```
 Expected: `grep` finds 0 matches; `thread_store.rs` does not exist; all `yi-agent-app-server` tests pass; `diff -u` prints nothing (exit 0).
 
-- [ ] **Step 4: Verify `yi-agent` downstream tests (including `e2e_resume` using `test-support`)**
+- [x] **Step 4: Verify `yi-agent` downstream tests (including `e2e_resume` using `test-support`)**
 
 Run:
 ```bash
@@ -344,7 +344,7 @@ cd yi-agent-rs && cargo check --all-targets --all-features -p yi-agent && cargo 
 ```
 Expected: Exit 0 with all `e2e_resume` tests passing.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-app-server/src/thread_store yi-agent-rs/crates/yi-agent-app-server/src/thread_store.rs
@@ -364,14 +364,14 @@ git commit -m "refactor(app-server): split thread_store.rs into domain submodule
 - Consumes: Final file layout and verified counts from Tasks 1–4.
 - Produces: Synchronized project-management module docs and index counts; full `cargo fmt --all` and `just ci` green pass.
 
-- [ ] **Step 1: Update `docs/project-management/yi-agent-store.md`**
+- [x] **Step 1: Update `docs/project-management/yi-agent-store.md`**
 
 1. Replace the stale `## 模块说明` and `## 范围边界` sections (lines 18–32) to accurately describe `yi-agent-store` as the daemon/subagent runtime state store (`runtime.db`, schema v21), `RuntimeCoordinator`, and local Unix socket IPC, explicitly noting that conversation/thread persistence lives in `yi-agent-app-server::thread_store`.
 2. Change line 46 `- [ ] Session 持久化与恢复 — ...` to `- [-] Session 持久化与恢复 — 已明确划归正交域 yi-agent-app-server::thread_store（threads.db），本 crate 专注 daemon/subagent 运行时状态（runtime.db）`.
 3. Add a completed feature entry:
    `- [x] 持久化边界对齐与 runtime.rs 拆解 — src/runtime.rs 拆为 src/runtime/{mod,session,fork,spawn,worker,control,maintenance,shutdown,tests}.rs（89 方法全覆盖、pub use 零破坏）；src/lib.rs 修正定位；移除 yi-agent-web 对 yi-agent-store 死依赖；execute_test_scalar* 收窄为 #[cfg(test)] pub(crate) fn。判据：test ! -e yi-agent-rs/crates/yi-agent-store/src/runtime.rs && cargo test --all-features -p yi-agent-store`
 
-- [ ] **Step 2: Update `docs/project-management/yi-agent-app-server.md` and `docs/project-management/README.md`**
+- [x] **Step 2: Update `docs/project-management/yi-agent-app-server.md` and `docs/project-management/README.md`**
 
 1. Add a completed feature entry in `docs/project-management/yi-agent-app-server.md`:
    `- [x] thread_store.rs 按子域拆解与 crate::server 逆向依赖清零 — item_id 迁至 src/protocol.rs（server/thread_index.rs 保留 pub(crate) use）；src/thread_store.rs 拆为 src/thread_store/{mod,meta,policy,turns,fork,lock,test_support,tests}.rs，显式分离产品策略层 policy.rs。判据：! grep -rn "crate::server" yi-agent-rs/crates/yi-agent-app-server/src/thread_store/ yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs && cargo test --all-features -p yi-agent-app-server`
@@ -383,7 +383,7 @@ git commit -m "refactor(app-server): split thread_store.rs into domain submodule
    ```
    Update both rows in `docs/project-management/README.md` with the exact numbers and append links to the spec and plan.
 
-- [ ] **Step 3: Format and run full `just ci`**
+- [x] **Step 3: Format and run full `just ci`**
 
 Run:
 ```bash
@@ -391,7 +391,7 @@ cd yi-agent-rs && cargo fmt --all && just ci
 ```
 Expected: All 24 CI gates pass (exit 0).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add docs/project-management/yi-agent-store.md docs/project-management/yi-agent-app-server.md docs/project-management/README.md

@@ -664,7 +664,7 @@ impl RuntimeRepository {
     /// that back through a projection the test is meant to distrust would defeat
     /// the purpose.
     #[cfg(test)]
-    pub fn execute_test_scalar(
+    pub(crate) fn execute_test_scalar(
         &self,
         statement: &str,
         parameter: &str,
@@ -676,7 +676,7 @@ impl RuntimeRepository {
 
     /// The text twin of `execute_test_scalar`, for one optional column.
     #[cfg(test)]
-    pub fn execute_test_scalar_text(
+    pub(crate) fn execute_test_scalar_text(
         &self,
         statement: &str,
         parameter: &str,

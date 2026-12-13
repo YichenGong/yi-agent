@@ -839,16 +839,9 @@ pub(crate) fn image_media_type(format: image::ImageFormat) -> &'static str {
         _ => "application/octet-stream",
     }
 }
-/// 一条 `Item` 的稳定 id（用于 `thread/readItems` 的 `afterItemId` 切片与前端去重）。
-pub(crate) fn item_id(item: &crate::protocol::Item) -> Option<&str> {
-    match item {
-        crate::protocol::Item::UserMessage { id, .. }
-        | crate::protocol::Item::AgentMessage { id, .. }
-        | crate::protocol::Item::ToolCall { id, .. }
-        | crate::protocol::Item::UserInterjection { id, .. }
-        | crate::protocol::Item::Thinking { id, .. } => Some(id),
-    }
-}
+// 定义已下沉到 `crate::protocol`（低层存储不再反向依赖 `crate::server`）；
+// 这里保留 `crate::server::item_id` 兼容路径给 `server/tests/` 与 `rpc/` 使用。
+pub(crate) use crate::protocol::item_id;
 /// 解析 `thread/start` 的目标目录:显式 `params.cwd` 优先,缺省用 `cfg.workdir`。
 ///
 /// 显式 `cwd` canonicalize + 校验是目录;失败写 `-32602` 并返回 `Ok(None)`

@@ -1,5 +1,11 @@
 # yi-agent-app-server（GUI app-server）
 
+## 持久化边界与 thread_store 拆解（spec 2026-12-13-persistence-boundary-cleanup）
+
+设计见 [持久化边界对齐设计](../superpowers/specs/2026-12-13-persistence-boundary-cleanup-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-13-persistence-boundary-cleanup.md)。
+
+- [x] `thread_store.rs` 按子域拆解与 `crate::server` 逆向依赖清零 — `item_id` 迁至 `src/protocol.rs`（`pub(crate) fn item_id`），`server/thread_index.rs` 保留 `pub(crate) use crate::protocol::item_id;` 兼容旧路径，`saturate_u32` 就地内联为 `u32::try_from(..).unwrap_or(u32::MAX)`；`src/thread_store.rs`（6757 行）拆为 `src/thread_store/{mod,meta,policy,turns,fork,lock,test_support,tests}.rs`，其中 `policy.rs` 显式承载产品/展示策略层（`LEAD_ROLE`、`TAG_IDS`、`is_valid_tag`、`normalize_avatar`、`is_lead_meta`、`ThreadMeta::{is_unread,sort_key}`、`title_from`、`first_user_text`、`rebuild_meta`、`assign_pin_seqs`），与持久化层分离；`mod.rs` 用 `pub use` 逐字重导出全部原有 `pub` / `pub(crate)` 符号，下游 crate 零改动。判据：`! grep -rn "crate::server" yi-agent-rs/crates/yi-agent-app-server/src/thread_store/ yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs`；`test ! -e yi-agent-rs/crates/yi-agent-app-server/src/thread_store.rs`；`cargo test --all-features -p yi-agent-app-server`（1604 passed，`thread_store::tests` 168 项与拆前逐一对应）；`cargo test --all-features -p yi-agent --test e2e_resume`（5 passed）。
+
 ## 推理速度可视化：flag 门控的遥测通知（spec 2026-12-09-inference-speed-visualization）
 
 设计见 [推理速度可视化侧栏设计](../superpowers/specs/2026-12-09-inference-speed-visualization-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-09-inference-speed-visualization.md)。
