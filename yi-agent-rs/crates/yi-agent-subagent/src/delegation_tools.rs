@@ -614,8 +614,7 @@ fn subagent_role_names() -> String {
 
 /// `spawn_agent` 面向模型的文案。
 ///
-/// 普通 worker（`DaemonSpawnAgentTool`）与应用级子代理
-/// （`DaemonApplicationSpawnAgentTool`）共用这一份，避免文案漂移。
+/// `DaemonSpawnAgentTool` 的两个 `DelegationDialect` 分支共用这一份，避免文案漂移。
 pub(crate) fn spawn_agent_description() -> &'static str {
     "Create an asynchronously scheduled direct child agent. A 'coding' child needs a git \
      worktree with at least one commit; when the spawn is refused with 'coding_requires_git', \
@@ -628,8 +627,8 @@ pub(crate) fn spawn_agent_description() -> &'static str {
 
 /// `spawn_agent` 的 JSON schema。
 ///
-/// 两个 `Daemon*SpawnAgentTool` 共用；两工具的差异只在 `call()` 里沙箱来源
-/// （`self.sandbox` vs `self.controller.effective()`），与 schema 无关。
+/// `DaemonSpawnAgentTool` 的两个 `DelegationDialect` 分支共用；差异只在 `call()`
+/// 里沙箱来源（`dialect.effective_sandbox()`）与 wire variant，与 schema 无关。
 pub(crate) fn spawn_agent_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -989,19 +988,25 @@ mod tests {
             "coding".into(),
             None,
             None,
-            None,
-            None,
+            Some("workspace-write".into()),
+            Some("fork-1".into()),
             None,
         ) {
             yi_agent_store::ipc::IpcRequest::SpawnChild {
                 parent_task_id,
                 mode,
                 objective,
+                fork_token,
+                sandbox,
                 ..
             } => {
                 assert_eq!(parent_task_id, handle.task_id);
                 assert_eq!(mode.as_deref(), Some("coding"));
                 assert_eq!(objective, "objective");
+                // A non-`None` fork token must survive the dialect switch: it is
+                // the field a merged request builder is most likely to drop.
+                assert_eq!(fork_token.as_deref(), Some("fork-1"));
+                assert_eq!(sandbox.as_deref(), Some("workspace-write"));
             }
             other => panic!("a worker must speak SpawnChild, got {other:?}"),
         }
@@ -1033,7 +1038,7 @@ mod tests {
             Some("small".into()),
             Some("/tmp/ws".into()),
             Some("read-only".into()),
-            None,
+            Some("fork-2".into()),
             Some(yi_agent_core::subagent::SubagentRole::Explore),
         ) {
             yi_agent_store::ipc::IpcRequest::SpawnApplicationChild {
@@ -1042,6 +1047,7 @@ mod tests {
                 model,
                 workdir,
                 sandbox,
+                fork_token,
                 subagent_role,
                 ..
             } => {
@@ -1050,6 +1056,7 @@ mod tests {
                 assert_eq!(model.as_deref(), Some("small"));
                 assert_eq!(workdir.as_deref(), Some("/tmp/ws"));
                 assert_eq!(sandbox.as_deref(), Some("read-only"));
+                assert_eq!(fork_token.as_deref(), Some("fork-2"));
                 assert_eq!(
                     subagent_role,
                     Some(yi_agent_core::subagent::SubagentRole::Explore)
@@ -1073,12 +1080,9 @@ mod tests {
         );
     }
 
-    /// One name, one description, one schema, both dialects.
-    #[test]
-    fn the_model_facing_spawn_contract_is_identical_across_dialects() {
+    fn thread_root() -> Arc<crate::thread_root::ThreadRoot> {
         let handle = handle();
-        let _ = &handle;
-        let root = crate::thread_root::ThreadRoot::from_handle(
+        crate::thread_root::ThreadRoot::from_handle(
             crate::binding::RuntimeBinding::fixed(handle.clone()),
             crate::AttachedRoot {
                 session_id: handle.session_id.clone(),
@@ -1093,7 +1097,99 @@ mod tests {
                     base_commit: String::new(),
                 },
             },
+        )
+    }
+
+    /// `send_message` is the one tool whose model-facing text is deliberately
+    /// *per dialect*; this pins both halves so a future merge cannot quietly
+    /// hand one host the other's prompt.
+    #[test]
+    fn the_send_message_contract_differs_per_dialect() {
+        let root = thread_root();
+        let worker = DaemonSendMessageTool {
+            root: Arc::clone(&root),
+            dialect: DelegationDialect::worker(yi_agent_tools::SandboxMode::ReadOnly),
+        };
+        let application = DaemonSendMessageTool {
+            root,
+            dialect: DelegationDialect::application(controller(), None),
+        };
+
+        assert_eq!(worker.name(), "send_message");
+        assert_eq!(application.name(), "send_message");
+        assert_eq!(
+            worker.description(),
+            "Send a structured message to a direct parent or child task."
         );
+        assert_eq!(
+            application.description(),
+            "Send a direct message to an adjacent agent."
+        );
+
+        let worker_schema = worker.schema();
+        assert_eq!(
+            worker_schema["properties"]["recipient"]["description"],
+            "Direct parent or child task ID."
+        );
+        assert_eq!(
+            worker_schema["properties"]["message"]["description"],
+            "Non-empty message body."
+        );
+        let application_schema = application.schema();
+        assert_eq!(
+            application_schema["properties"]["recipient"]["description"],
+            "Recipient task ID."
+        );
+        assert_eq!(
+            application_schema["properties"]["message"]["description"],
+            "Message body."
+        );
+        // Each dialect keeps its own required set and closed-object stance.
+        for schema in [&worker_schema, &application_schema] {
+            assert_eq!(schema["required"], json!(["recipient", "message"]));
+            assert_eq!(schema["additionalProperties"], json!(false));
+        }
+    }
+
+    /// Only the worker dialect insists the recipient parses as a task UUID;
+    /// it must reject before ever touching the daemon.
+    #[tokio::test]
+    async fn only_the_worker_dialect_rejects_a_non_uuid_recipient() {
+        let root = thread_root();
+        let worker = DaemonSendMessageTool {
+            root: Arc::clone(&root),
+            dialect: DelegationDialect::worker(yi_agent_tools::SandboxMode::ReadOnly),
+        };
+        let rejected = worker
+            .call(json!({ "recipient": "not-a-uuid", "message": "hi" }))
+            .await;
+        assert!(rejected.is_error);
+        assert!(
+            format!("{:?}", rejected.content).contains("recipient must be a task UUID"),
+            "worker must reject a non-UUID recipient, got {:?}",
+            rejected.content
+        );
+
+        // The application dialect does not run that check: with an unreachable
+        // runtime its failure is the daemon connection, never the UUID verdict.
+        let application = DaemonSendMessageTool {
+            root,
+            dialect: DelegationDialect::application(controller(), None),
+        };
+        let attempted = application
+            .call(json!({ "recipient": "not-a-uuid", "message": "hi" }))
+            .await;
+        let rendered = format!("{:?}", attempted.content);
+        assert!(
+            !rendered.contains("recipient must be a task UUID"),
+            "application must not apply the worker UUID rule, got {rendered}"
+        );
+    }
+
+    /// One name, one description, one schema, both dialects.
+    #[test]
+    fn the_model_facing_spawn_contract_is_identical_across_dialects() {
+        let root = thread_root();
         let worker = DaemonSpawnAgentTool {
             root: Arc::clone(&root),
             dialect: DelegationDialect::worker(yi_agent_tools::SandboxMode::ReadOnly),

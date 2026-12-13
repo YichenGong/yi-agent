@@ -323,21 +323,17 @@ impl AgentSupervisor {
             if id == root {
                 continue;
             }
-            // Two-phase borrow: cancel the worker before taking the record, so
-            // the record borrow is the only one live while it is mutated.
-            if let Some(worker) = self
-                .records
-                .get(&id)
-                .and_then(|record| record.worker.as_ref())
-            {
-                worker.cancel();
-            }
+            // A single record borrow keeps `task` and `worker` available
+            // together, so cancellation only happens for a live task.
             let Some(record) = self.records.get_mut(&id) else {
                 continue;
             };
             let task = &mut record.task;
             if classify_terminal(task.state()) != TerminalKind::NonTerminal {
                 continue;
+            }
+            if let Some(worker) = record.worker.as_ref() {
+                worker.cancel();
             }
             let attempt_id = task.active_attempt_id().clone();
             if task
@@ -2373,19 +2369,17 @@ impl AgentSupervisor {
             if id == *task_id {
                 continue;
             }
-            if let Some(worker) = self
-                .records
-                .get(&id)
-                .and_then(|record| record.worker.as_ref())
-            {
-                worker.cancel();
-            }
+            // A single record borrow keeps `task` and `worker` available
+            // together, so cancellation only happens for a live task.
             let Some(record) = self.records.get_mut(&id) else {
                 continue;
             };
             let task = &mut record.task;
             if classify_terminal(task.state()) != TerminalKind::NonTerminal {
                 continue;
+            }
+            if let Some(worker) = record.worker.as_ref() {
+                worker.cancel();
             }
             let attempt_id = task.active_attempt_id().clone();
             let cancel_state = task.state().clone();

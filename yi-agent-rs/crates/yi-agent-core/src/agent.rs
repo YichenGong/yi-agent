@@ -2085,18 +2085,19 @@ async fn think_phase(
             .expect("operation snapshot is built after the first admission");
 
         state.call_seq = state.call_seq.saturating_add(1);
-        let clock = AttemptClock::start(state.call_seq);
+        let call_seq = state.call_seq;
         // Telemetry is dev-only information: it must never be able to cancel a
         // managed run the way a full-queue `try_send` would. The start event is
         // queued before the clock starts, so queue wait never inflates TTFT.
         let _ = ctx
             .tx
             .send(AgentEvent::InferenceCallStarted {
-                call_seq: clock.call_seq,
+                call_seq,
                 model: ctx.config.model.clone(),
                 prefill_est: estimate_prefill_tokens(req),
             })
             .await;
+        let clock = AttemptClock::start(call_seq);
 
         let attempt = match consume_think_stream(ctx, turn, req, provider_turn_lease, clock).await {
             ConsumeOutcome::Drained(attempt, lease) => {
