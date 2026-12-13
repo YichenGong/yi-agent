@@ -1,5 +1,7 @@
 # yi-agent-power
 
+> 2026-12-13 起 `settings_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
+
 防空闲休眠：平台电源断言 + 纯策略状态机。设计见
 `docs/superpowers/specs/2026-11-01-prevent-idle-sleep-design.md`，实现计划见
 `docs/superpowers/plans/2026-11-01-prevent-idle-sleep.md`。

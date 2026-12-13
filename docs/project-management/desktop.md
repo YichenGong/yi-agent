@@ -1,5 +1,7 @@
 # desktop（Tauri GUI）
 
+> 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
+
 ## 前端核心状态架构重构（spec 2026-12-13-desktop-state-architecture-design）
 
 设计见 [Desktop 前端核心状态架构设计](../superpowers/specs/2026-12-13-desktop-state-architecture-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-13-desktop-state-architecture.md)。目标是在不引入任何第三方状态管理依赖的前提下，建立四层分层状态架构：彻底删除 `force()` 手动重渲染补丁（基线 117 处，非测试代码 0 处残留）、给可变外部 Store 加原生订阅、用双稳定引用 Context 收敛 prop drilling、把编排逻辑抽成领域 hooks，最后把 `App.tsx` 瘦身为顶层组装容器。

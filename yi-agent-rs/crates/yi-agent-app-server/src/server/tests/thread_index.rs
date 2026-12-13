@@ -396,7 +396,7 @@ async fn unknown_method_returns_method_not_found() {
         // ---- Mcp(设置页 MCP 面板:项目级 mcp.json + schema 缓存) ----
         ("mcp/list", Domain::Mcp),
         ("mcp/set", Domain::Mcp),
-        // ---- Kanban(会话页看板面板: 只读取数 + 三个 `Control` 写入口) ----
+        // ---- Kanban(会话页看板面板: 3 个只读方法 + 7 个 `Control` 写入口) ----
         ("kanban/board", Domain::Kanban),
         ("kanban/installed", Domain::Kanban),
         ("kanban/add", Domain::Kanban),
@@ -445,7 +445,7 @@ async fn unknown_method_returns_method_not_found() {
         ("thread/start", Domain::Thread),
         ("thread/subscribe", Domain::Thread),
         ("thread/view/read", Domain::Thread),
-        // ---- Side(旁支会话: 开 / 列 / 读 / 发问 / 停止 / 关闭) ----
+        // ---- Side(旁支会话: `open` / `turnStart` / `turnInterrupt` / `close`,四个方法均需 `Control`) ----
         ("side/close", Domain::Side),
         ("side/open", Domain::Side),
         ("side/turnInterrupt", Domain::Side),
