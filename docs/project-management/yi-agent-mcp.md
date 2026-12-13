@@ -52,7 +52,7 @@ yi-agent 的 Model Context Protocol（MCP）客户端 crate。目标是连接 MC
   - 生效时机：下一轮生效（不改 `ToolRegistry` 为 `RwLock`）；返回文案固定写「新工具从下一条消息起可用」
   - **下一轮真能生效的两个前提**（缺任一都表现为「加了 MCP 但模型看不见」，且要重启进程才好）：
     1. driver 每轮开跑前的判定不能只看磁盘指纹——`mcp_reload` 在**本轮内**已经调过 `reload()`，会把 `last_seen` 推进到最新，下一轮 `needs_reload` 必然 false，而 registry 还是旧的。故改为 `needs_reload(..) || needs_registry_refresh(&registry)`，后者直接比对「manager 当前生效工具名集合」与「registry 里 `ToolSource::Mcp` 的名字集合」（`manager.rs::needs_registry_refresh`）。接线：`yi-agent-app-server/src/server/driver/turn_driver.rs`、`yi-agent/src/main.rs`
-    2. 没有 `mcp.json` 时 bootstrap 也必须交出 manager：`yi-agent-runtime/src/bootstrap.rs::build_tool_setup_owned` 在 `Ok(None)`/`Err` 时返回 `McpManager::empty_with_launcher(launcher)` 而非 `None`，否则 `mcp_reload` 拿着一份只有自己知道的一次性 manager，driver 手上是 `None`，第一次加 MCP 永远不生效。受管运行时保留 launcher，避免后续探测绕过 guardian
+    2. 没有 `mcp.json` 时 bootstrap 也必须交出 manager：`yi-agent-runtime/src/bootstrap.rs::build_tool_setup_owned` 在 `Ok(None)`/`Err` 时返回 `McpManager::empty()` 而非 `None`，否则 `mcp_reload` 拿着一份只有自己知道的一次性 manager，driver 手上是 `None`，第一次加 MCP 永远不生效
   - 回归测试：`yi-agent-mcp/src/manager.rs::a_tool_added_in_turn_is_missed_by_needs_reload_but_caught_by_registry_check` 等 6 个 `needs_registry_refresh*`；`yi-agent-runtime/src/bootstrap.rs::mcp_reload_writes_into_the_same_manager_the_driver_gets`（无配置时工具写盘后 driver 的 manager 能看到）；`yi-agent-app-server/src/server/tests/turn.rs::a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn`（真实 driver 跑两轮，断言第 2 轮 provider 收到新工具名；去掉第 1 条判定即失败）
   - 验证：`cargo test -p yi-agent-mcp`（当前 122 个 lib 测试，含 `reload_does_not_reprobe_an_unchanged_server`、`reload_reprobes_a_changed_server_and_reports_the_error`、`reload_removes_a_deleted_server`、`reload_honors_a_server_disabled_on_disk`、`reload_keeps_an_in_memory_switch_when_disk_did_not_change`、`disabling_a_server_after_startup_removes_its_tools`、`enable_after_a_runtime_only_disable_takes_effect`、`config_changed_on_disk_*`、`reload_tool::tests::*`）
 - [x] 工具清单按 24h TTL 自动重探，失败按 5 分钟退避
@@ -67,11 +67,4 @@ yi-agent 的 Model Context Protocol（MCP）客户端 crate。目标是连接 MC
   - 原子写：`McpCache::save` 改为同目录 `tmp + rename`，失败清临时文件
   - 验证：`cargo test -p yi-agent-mcp --lib`（121 个，全绿）；关键回归测试 `reload_refreshes_a_renamed_tool_after_the_ttl`（本 bug）、`a_permanently_dead_server_is_probed_once_per_backoff_window`（10 轮只探 1~2 次）
   - 手工验收：`scripts/verify/mcp-cache-ttl.sh {status|expire|backoff|restore}` + 发一条消息；流程与实测数据见 spec「手工验收流程」。**注意自愈在下一轮对话前触发，启动时不会**（`manager.rs` 的 `load_and_probe` 刻意不校验 TTL）；headless `yi-agent run` 不走这段，只能用 TUI/桌面端验收
-- [x] 可注入的 stdio 启动接缝（`StdioLauncher`） — 原为托管运行时引入的接缝；托管运行时已删除（2026-11-29，remove-managed-runtime Phase 3/4），接缝本身保留为纯测试注入点：生产恒传 `None`（`crates/yi-agent-runtime/src/bootstrap.rs:340` 的 `McpManager::empty_with_launcher(None)`），`StdioLauncher` 唯一实现是测试用的 `RecordingLauncher`。`crates/yi-agent-mcp/src/manager.rs` 的
-  `connect` 不再无条件 `TokioChildProcess::new(cmd)`：`McpManager` 持一个可选
-  `Arc<dyn StdioLauncher>`，有它就**只**用启动器交回的三条管道喂 rmcp 的通用读写 transport
-  （`(R, W)` 满足 `AsyncRead + AsyncWrite + Send + 'static`），无它才保持原直接 spawn。
-  启动失败**不**回退直接 spawn——那正是「探测留下未登记子进程」这个泄漏本身。作用域覆盖启动探测、
-  懒连接与重连（三者走同一个 `connect`）。判据：
-  `cargo test --all-features -p yi-agent-mcp --test managed_stdio_process`（`mcp_probe_and_reconnect_leave_no_unregistered_child`：
-  冷缓存探测必须经启动器恰好一次；启动器拒绝启动时探测失败而**不**本地 spawn）
+- [-] 可注入的 stdio 启动接缝（`StdioLauncher`） — 托管运行时移除后全仓恒传 `None`，已清理为直接 `TokioChildProcess::new(cmd)`（2026-12-13）；接缝本身及其测试替身 `RecordingLauncher` 一并删除

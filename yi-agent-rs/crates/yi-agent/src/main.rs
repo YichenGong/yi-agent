@@ -5,7 +5,6 @@ mod config;
 mod control_commands;
 mod flags_cmd;
 mod kanban_host;
-mod llm_prefix;
 mod onboarding_prompt;
 mod resume;
 mod schedule_intent;

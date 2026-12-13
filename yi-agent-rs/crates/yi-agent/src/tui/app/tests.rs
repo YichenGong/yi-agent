@@ -1441,7 +1441,7 @@ impl EventSource for InterjectionThenCancelEvents {
                 KeyCode::Enter,
                 KeyModifiers::NONE,
             )))),
-            // Queue the pair but do NOT quit in the same frame: `run_loop`
+            // Queue the pair but do NOT quit in the same frame: the loop
             // drains `agent_rx` at the top of an iteration, so the events
             // sent here are only observed on the next one. An inert key
             // gives that frame a chance to happen before the quit below.
@@ -1602,7 +1602,7 @@ fn history_anchor_survives_resize_between_frames() {
         inner: Rc::clone(&backend),
     })
     .unwrap();
-    let (_agent_tx, mut agent_rx) = mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -1620,19 +1620,16 @@ fn history_anchor_survives_resize_between_frames() {
         );
     }
     history.scroll_offset = 16;
-    let mut input = InputLine::new();
+    let input = InputLine::new();
     let source = ResizeThenQuitEvents {
         backend: Rc::clone(&backend),
         top_marker: Rc::new(RefCell::new(None)),
         poll_count: Cell::new(0),
     };
 
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut input,
+    let title = crate::tui::title::TitleHandle::disabled();
+    let run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -1641,24 +1638,22 @@ fn history_anchor_survives_resize_between_frames() {
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        std::env::temp_dir(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .history(history)
+    .input(input)
+    .title(title)
+    .run(&mut terminal, &source)
     .unwrap();
 
     let narrow_area = ratatui::layout::Rect::new(0, 0, 16, 14);
-    let narrow_layout = compute_layout(narrow_area, &input, false, &None, 0);
+    let narrow_layout = compute_layout(narrow_area, &run.input, false, &None, 0);
     let narrow_history_area = narrow_layout.chunks[0];
-    let narrow_text_width =
-        history.text_width(narrow_history_area.width, narrow_history_area.height);
-    let mut before_resize = HistoryState::from_cells(history.cells.clone(), 16);
+    let narrow_text_width = run
+        .history
+        .text_width(narrow_history_area.width, narrow_history_area.height);
+    let mut before_resize = HistoryState::from_cells(run.history.cells.clone(), 16);
     let wide_area = ratatui::layout::Rect::new(0, 0, 32, 14);
     let wide_layout = compute_layout(wide_area, &InputLine::new(), false, &None, 0);
     let wide_history_area = wide_layout.chunks[0];
@@ -1671,7 +1666,7 @@ fn history_anchor_survives_resize_between_frames() {
     let mut expected = before_resize;
     expected.restore_viewport_anchor(anchor, narrow_text_width, narrow_history_area.height);
 
-    assert_eq!(history.scroll_offset, expected.scroll_offset);
+    assert_eq!(run.history.scroll_offset, expected.scroll_offset);
     let top_marker = source.top_marker.borrow().clone().unwrap();
     let resized_backend = backend.borrow();
     let final_row: String = (0..16u16)
@@ -1690,7 +1685,7 @@ fn history_anchor_survives_local_user_insertion_at_scrollbar_width() {
         inner: Rc::clone(&backend),
     })
     .unwrap();
-    let (_agent_tx, mut agent_rx) = mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -1714,12 +1709,9 @@ fn history_anchor_survives_local_user_insertion_at_scrollbar_width() {
         poll_count: Cell::new(0),
     };
 
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut InputLine::new(),
+    let title = crate::tui::title::TitleHandle::disabled();
+    let run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -1728,23 +1720,20 @@ fn history_anchor_survives_local_user_insertion_at_scrollbar_width() {
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        std::env::temp_dir(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .history(history)
+    .title(title)
+    .run(&mut terminal, &source)
     .unwrap();
 
     let area = ratatui::layout::Rect::new(0, 0, 20, 14);
     let layout = compute_layout(area, &InputLine::new(), false, &None, 0);
     let history_area = layout.chunks[0];
     assert_eq!(
-        history.text_width(history_area.width, history_area.height),
+        run.history
+            .text_width(history_area.width, history_area.height),
         history_area.width - 1,
         "the inserted local message is restored with the scrollbar-reserved width"
     );
@@ -1763,7 +1752,7 @@ fn history_anchor_survives_local_user_insertion_at_scrollbar_width() {
 fn returned_interjection_survives_the_turn_end_it_precedes() {
     let backend = TestBackend::new(60, 14);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -1771,19 +1760,16 @@ fn returned_interjection_survives_the_turn_end_it_precedes() {
     let (decision_tx, _decision_rx) =
         tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(true));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
+    let history = HistoryState::new();
+    let input = InputLine::new();
     let source = InterjectionThenCancelEvents {
         agent_tx,
         poll_count: Cell::new(0),
     };
 
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut input,
+    let title = crate::tui::title::TitleHandle::disabled();
+    let run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -1792,16 +1778,13 @@ fn returned_interjection_survives_the_turn_end_it_precedes() {
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        std::env::temp_dir(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .history(history)
+    .input(input)
+    .title(title)
+    .run(&mut terminal, &source)
     .unwrap();
 
     // The core invariant: `InterjectionsReturned` arrives ahead of
@@ -1810,17 +1793,17 @@ fn returned_interjection_survives_the_turn_end_it_precedes() {
     // `apply_interjection_event` wired into the event loop this assertion
     // fails with an empty input box.
     assert_eq!(
-        input.buffer, "mid-turn",
+        run.input.buffer, "mid-turn",
         "the returned text must be restored to the input box"
     );
     assert!(
-        history.cells.iter().any(|c| matches!(
+        run.history.cells.iter().any(|c| matches!(
             c,
             HistoryCell::Separator { label: Some(label) }
                 if label.contains("已退回输入框")
         )),
         "the return must be reported in history: {:?}",
-        history.cells
+        run.history.cells
     );
 }
 
@@ -1828,7 +1811,7 @@ fn returned_interjection_survives_the_turn_end_it_precedes() {
 fn history_anchor_survives_queued_preview_promotion() {
     let backend = TestBackend::new(20, 14);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -1847,18 +1830,15 @@ fn history_anchor_survives_queued_preview_promotion() {
     }
     history.scroll_offset = 30;
     let before_cells = history.cells.clone();
-    let mut input = InputLine::new();
+    let input = InputLine::new();
     let source = QueueThenDoneEvents {
         agent_tx,
         poll_count: Cell::new(0),
     };
 
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut input,
+    let title = crate::tui::title::TitleHandle::disabled();
+    let run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -1867,24 +1847,23 @@ fn history_anchor_survives_queued_preview_promotion() {
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        std::env::temp_dir(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .history(history)
+    .input(input)
+    .title(title)
+    .run(&mut terminal, &source)
     .unwrap();
 
     let area = ratatui::layout::Rect::new(0, 0, 20, 14);
-    let final_layout = compute_layout(area, &input, false, &None, 0);
+    let final_layout = compute_layout(area, &run.input, false, &None, 0);
     let final_history_area = final_layout.chunks[0];
-    let final_text_width = history.text_width(final_history_area.width, final_history_area.height);
+    let final_text_width = run
+        .history
+        .text_width(final_history_area.width, final_history_area.height);
     let pre_drain_layout = compute_layout(area, &InputLine::new(), false, &None, 2);
-    let pre_drain_width = history.text_width(
+    let pre_drain_width = run.history.text_width(
         pre_drain_layout.chunks[0].width,
         pre_drain_layout.chunks[0].height,
     );
@@ -1907,11 +1886,11 @@ fn history_anchor_survives_queued_preview_promotion() {
     let anchor = before
         .capture_viewport_anchor(prior_text_width, prior_layout.chunks[0].height)
         .expect("the initial viewport is scrolled up");
-    let mut expected = HistoryState::from_cells(history.cells.clone(), 0);
+    let mut expected = HistoryState::from_cells(run.history.cells.clone(), 0);
     expected.restore_viewport_anchor(anchor, final_text_width, final_history_area.height);
 
     assert_eq!(
-        history.scroll_offset, expected.scroll_offset,
+        run.history.scroll_offset, expected.scroll_offset,
         "the top history cell must remain anchored when the queued preview is promoted; \
              old_width={prior_text_width}, new_width={final_text_width}, old_height={}, \
              new_height={}",
@@ -1957,7 +1936,7 @@ fn blocking_send_does_not_panic_on_runtime_thread() {
 fn parent_approval_command_mode_does_not_approve_on_enter() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     agent_tx
         .try_send(AgentEvent::PermissionRequest {
             request_id: 7,
@@ -1974,6 +1953,7 @@ fn parent_approval_command_mode_does_not_approve_on_enter() {
     let (decision_tx, mut decision_rx) =
         tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let project = tempfile::TempDir::new().unwrap();
     let events = ScriptedEvents {
         // `poll` pops from the back, so this is delivered in reverse:
         // Ctrl+Q gets the loop out without ever approving.
@@ -1984,14 +1964,10 @@ fn parent_approval_command_mode_does_not_approve_on_enter() {
             Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)),
         ])),
     };
-    let project = tempfile::TempDir::new().unwrap();
-    let mut title = crate::tui::title::TitleHandle::disabled();
+    let title = crate::tui::title::TitleHandle::disabled();
 
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut InputLine::new(),
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -2000,16 +1976,15 @@ fn parent_approval_command_mode_does_not_approve_on_enter() {
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
     assert!(
@@ -2028,7 +2003,7 @@ fn parent_approval_command_mode_does_not_approve_on_enter() {
 fn approval_command_mode_accepts_side_back_and_close() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     agent_tx
         .try_send(AgentEvent::PermissionRequest {
             request_id: 7,
@@ -2050,6 +2025,7 @@ fn approval_command_mode_accepts_side_back_and_close() {
         tokio::sync::mpsc::channel::<crate::side_driver::SideDriverCommand>(8);
     let (_side_evt_tx, side_rx) = tokio::sync::mpsc::channel(8);
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let project = tempfile::TempDir::new().unwrap();
     let events = ScriptedEvents {
         // 逆序投递：先 /back，再 /side-close，最后 Ctrl+Q 退出。
         events: Rc::new(RefCell::new(vec![
@@ -2062,15 +2038,11 @@ fn approval_command_mode_accepts_side_back_and_close() {
             Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)),
         ])),
     };
-    let project = tempfile::TempDir::new().unwrap();
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    let mut history = HistoryState::new();
+    let title = crate::tui::title::TitleHandle::disabled();
+    let history = HistoryState::new();
 
-    run_loop_with_side(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut InputLine::new(),
+    let run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -2079,25 +2051,24 @@ fn approval_command_mode_accepts_side_back_and_close() {
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
-        crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
-        None,
-        TuiSessionSeed::default(),
     )
+    .history(history)
+    .side_runtime(crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx))
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
     // 两条命令都必须真的被**执行**（给出主视图语义的提示），而不是掉进
     // 「不能在审批中使用」的拒绝分支。只看「没批准」不够：拒绝分支同样
     // 不批准，那样测试对白名单缺失毫无分辨力。
-    let labels: Vec<String> = history
+    let labels: Vec<String> = run
+        .history
         .cells
         .iter()
         .filter_map(|cell| match cell {
@@ -2140,7 +2111,7 @@ fn approval_command_mode_accepts_side_back_and_close() {
 fn main_view_back_and_side_close_are_not_unknown_commands() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -2151,6 +2122,7 @@ fn main_view_back_and_side_close_are_not_unknown_commands() {
         tokio::sync::mpsc::channel::<crate::side_driver::SideDriverCommand>(8);
     let (_side_evt_tx, side_rx) = tokio::sync::mpsc::channel(8);
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
     let events = ScriptedEvents {
         events: Rc::new(RefCell::new(vec![
             Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
@@ -2160,15 +2132,11 @@ fn main_view_back_and_side_close_are_not_unknown_commands() {
             Event::Paste("/back".into()),
         ])),
     };
-    let project = tempfile::TempDir::new().unwrap();
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    let mut history = HistoryState::new();
+    let title = crate::tui::title::TitleHandle::disabled();
+    let history = HistoryState::new();
 
-    run_loop_with_side(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut InputLine::new(),
+    let run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -2177,22 +2145,21 @@ fn main_view_back_and_side_close_are_not_unknown_commands() {
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
-        crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
-        None,
-        TuiSessionSeed::default(),
     )
+    .history(history)
+    .side_runtime(crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx))
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
-    let labels: Vec<&str> = history
+    let labels: Vec<&str> = run
+        .history
         .cells
         .iter()
         .filter_map(|cell| match cell {
@@ -2266,7 +2233,7 @@ fn frame_text(terminal: &Terminal<TestBackend>) -> String {
 fn side_command_from_main_view_clears_the_command_popup() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -2277,6 +2244,7 @@ fn side_command_from_main_view_clears_the_command_popup() {
         tokio::sync::mpsc::channel::<crate::side_driver::SideDriverCommand>(8);
     let (_side_tx, side_rx) = tokio::sync::mpsc::channel(16);
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
     let events = ScriptedEvents {
         events: Rc::new(RefCell::new(vec![
             Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
@@ -2284,14 +2252,10 @@ fn side_command_from_main_view_clears_the_command_popup() {
             Event::Paste("/side".into()),
         ])),
     };
-    let project = tempfile::TempDir::new().unwrap();
-    let mut title = crate::tui::title::TitleHandle::disabled();
+    let title = crate::tui::title::TitleHandle::disabled();
 
-    run_loop_with_side(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut InputLine::new(),
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -2300,19 +2264,16 @@ fn side_command_from_main_view_clears_the_command_popup() {
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
-        crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
-        None,
-        TuiSessionSeed::default(),
     )
+    .side_runtime(crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx))
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
     let frame = frame_text(&terminal);
@@ -2339,14 +2300,14 @@ fn side_command_from_main_view_clears_the_command_popup() {
 /// 一旦路由顺序写反，用户只是想在旁支里问一句、顺手敲了个 `1`，父会话
 /// 的工具调用就被批准了——旁支的「只读」承诺当场破掉。
 ///
-/// 用真实 `run_loop_with_side` 跑：先喂一帧旁支状态把视图建起来，再让父
+/// 用真实事件循环(`TuiTestHarness`)跑：先喂一帧旁支状态把视图建起来，再让父
 /// 审批挂起，然后在旁支里敲 `1` + Enter。断言裁决通道收到 **0** 条，且
 /// 这些键确实进了旁支（否则「没批准」可能只是「键被吞了」）。
 #[test]
 fn parent_approval_cannot_be_answered_from_side() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     agent_tx
         .try_send(AgentEvent::PermissionRequest {
             request_id: 7,
@@ -2379,6 +2340,7 @@ fn parent_approval_cannot_be_answered_from_side() {
         })
         .unwrap();
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let project = tempfile::TempDir::new().unwrap();
     let events = ScriptedEvents {
         // `poll` pops from the back, so this runs in reverse: 先让循环把
         // 旁支帧应用掉（`in_side` 在下一轮才生效），再在旁支里敲 `1` + Enter。
@@ -2389,14 +2351,10 @@ fn parent_approval_cannot_be_answered_from_side() {
             Event::FocusGained,
         ])),
     };
-    let project = tempfile::TempDir::new().unwrap();
-    let mut title = crate::tui::title::TitleHandle::disabled();
+    let title = crate::tui::title::TitleHandle::disabled();
 
-    run_loop_with_side(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut InputLine::new(),
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -2405,19 +2363,18 @@ fn parent_approval_cannot_be_answered_from_side() {
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
-        crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx).with_entry_seed("entry-approval"),
-        None,
-        TuiSessionSeed::default(),
     )
+    .side_runtime(
+        crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx).with_entry_seed("entry-approval"),
+    )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
     assert!(
@@ -2843,7 +2800,7 @@ fn side_repair_run_loop_sized(
 ) -> (String, InputLine) {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     for event in parent_agent_events {
         agent_tx.try_send(event).unwrap();
     }
@@ -2853,6 +2810,7 @@ fn side_repair_run_loop_sized(
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
 
     // `poll` 从尾部弹出，所以交付顺序要反过来存。
     let mut events = delivered_in_order;
@@ -2861,16 +2819,12 @@ fn side_repair_run_loop_sized(
         events: Rc::new(RefCell::new(events)),
     };
 
-    let project = tempfile::TempDir::new().unwrap();
     let mut input = InputLine::new();
     input.insert_str(parent_draft);
-    let mut title = crate::tui::title::TitleHandle::disabled();
+    let title = crate::tui::title::TitleHandle::disabled();
 
-    run_loop_with_side(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut input,
+    let run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -2879,23 +2833,24 @@ fn side_repair_run_loop_sized(
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        theme,
-        &mut title,
+    )
+    .theme(theme)
+    .input(input)
+    .side_runtime(
         crate::tui::app::SideRuntime::new(side_cmd_tx, side_events)
             .with_entry_seed(SIDE_REPAIR_ENTRY),
-        None,
-        TuiSessionSeed::default(),
     )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
-    (frame_text(&terminal), input)
+    (frame_text(&terminal), run.input)
 }
 
 /// 循环夹具里那一次进入的标识：脚本帧与 SideRuntime 种子必须一致。
@@ -3113,7 +3068,7 @@ fn run_exit_loop(
 ) -> ExitLoopHarness {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     for event in parent_events {
         agent_tx.try_send(event).unwrap();
     }
@@ -3179,13 +3134,10 @@ fn run_exit_loop(
     };
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(main_running));
     let project = tempfile::TempDir::new().unwrap();
-    let mut title = crate::tui::title::TitleHandle::disabled();
+    let title = crate::tui::title::TitleHandle::disabled();
 
-    run_loop_with_side(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut InputLine::new(),
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -3194,19 +3146,18 @@ fn run_exit_loop(
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
-        crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx).with_entry_seed(seeded_entry),
-        None,
-        TuiSessionSeed::default(),
     )
+    .side_runtime(
+        crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx).with_entry_seed(seeded_entry),
+    )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
     ExitLoopHarness {
@@ -3484,7 +3435,7 @@ fn side_events_never_reach_main_turn_log() {
     // 旁问走了它自己的通道（`ConversationPayload::SideItems`），
     // 这段文本只出现在旁支视图里，从不经过 `TurnLog`。
     let side_only_marker = "SIDE-ONLY-MARKER";
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (side_tx, side_rx) = tokio::sync::mpsc::channel(16);
     let (side_cmd_tx, mut side_cmd_rx) = tokio::sync::mpsc::channel(8);
     side_tx
@@ -3524,13 +3475,10 @@ fn side_events_never_reach_main_turn_log() {
             KeyModifiers::CONTROL,
         ))])),
     };
-    let mut title = crate::tui::title::TitleHandle::disabled();
+    let title = crate::tui::title::TitleHandle::disabled();
 
-    run_loop_with_side(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut InputLine::new(),
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -3539,19 +3487,16 @@ fn side_events_never_reach_main_turn_log() {
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
-        crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
-        None,
-        TuiSessionSeed::default(),
     )
+    .side_runtime(crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx))
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
     // 落盘内容只含主消息。
@@ -3577,7 +3522,7 @@ fn side_events_never_reach_main_turn_log() {
 fn runtime_failure_alert_does_not_swallow_the_dismissing_key() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     agent_tx
         .try_send(AgentEvent::SubagentRuntimeUnavailable {
             stage: "runtime attach".into(),
@@ -3591,6 +3536,7 @@ fn runtime_failure_alert_does_not_swallow_the_dismissing_key() {
     let (decision_tx, _decision_rx) =
         tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
     let events = ScriptedEvents {
         // `ScriptedEvents::poll` pops from the back, so this is the
         // order the keys are delivered in.
@@ -3601,14 +3547,10 @@ fn runtime_failure_alert_does_not_swallow_the_dismissing_key() {
             Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)),
         ])),
     };
-    let project = tempfile::TempDir::new().unwrap();
 
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut InputLine::new(),
+    let title = crate::tui::title::TitleHandle::disabled();
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -3617,16 +3559,15 @@ fn runtime_failure_alert_does_not_swallow_the_dismissing_key() {
             &decision_tx,
         ),
         &is_running,
-        &events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
     .unwrap();
 
     assert_eq!(
@@ -3707,7 +3648,7 @@ fn launch_has_no_runtime_prompt_and_ignores_legacy_preferences_file() {
 
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -3724,14 +3665,11 @@ fn launch_has_no_runtime_prompt_and_ignores_legacy_preferences_file() {
     ]));
     let source = ScriptedEvents { events };
 
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut input,
+    let history = HistoryState::new();
+    let input = InputLine::new();
+    let title = crate::tui::title::TitleHandle::disabled();
+    let _run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -3740,16 +3678,17 @@ fn launch_has_no_runtime_prompt_and_ignores_legacy_preferences_file() {
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .history(history)
+    .input(input)
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &source)
     .unwrap();
 
     // 1. 渲染缓冲区不该出现启动对话框的标题。
@@ -3787,7 +3726,7 @@ fn launch_has_no_runtime_prompt_and_ignores_legacy_preferences_file() {
 fn first_ctrl_c_does_not_quit() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -3804,19 +3743,20 @@ fn first_ctrl_c_does_not_quit() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // After Ctrl+C, the input row should show the confirm message
@@ -3836,7 +3776,7 @@ fn first_ctrl_c_does_not_quit() {
 fn two_ctrl_c_quits() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -3851,19 +3791,21 @@ fn two_ctrl_c_quits() {
     ]));
     let source = ScriptedEvents { events };
 
-    let result = run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    let result = TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
-    );
+    )
+    .run(&mut terminal, &source)
+    .map(|_| ());
     assert!(
         result.is_ok(),
         "two Ctrl+C should quit cleanly, got: {:?}",
@@ -3877,7 +3819,7 @@ fn two_ctrl_c_quits() {
 fn quitting_reports_pending_messages_that_were_dropped() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -3920,12 +3862,8 @@ fn quitting_reports_pending_messages_that_were_dropped() {
         events: Rc::new(RefCell::new(delivery)),
     };
 
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    let dropped = run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut InputLine::new(),
+    let run = TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -3934,20 +3872,14 @@ fn quitting_reports_pending_messages_that_were_dropped() {
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        std::env::temp_dir(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     assert_eq!(
-        dropped, 1,
+        run.dropped, 1,
         "the queued-but-never-sent message must be reported as dropped"
     );
 }
@@ -3983,7 +3915,7 @@ fn report_dropped_pending_writes_the_count_only_when_nonzero() {
 fn repeated_esc_does_not_quit() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -4001,19 +3933,21 @@ fn repeated_esc_does_not_quit() {
     ]));
     let source = ScriptedEvents { events };
 
-    let result = run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    let result = TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
-    );
+    )
+    .run(&mut terminal, &source)
+    .map(|_| ());
     assert!(
         result.is_ok(),
         "Ctrl+Q should terminate the TUI cleanly, got: {:?}",
@@ -4035,7 +3969,7 @@ fn repeated_esc_does_not_quit() {
 fn ctrl_q_quits_directly() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -4050,19 +3984,21 @@ fn ctrl_q_quits_directly() {
     ))]));
     let source = ScriptedEvents { events };
 
-    let result = run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    let result = TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
-    );
+    )
+    .run(&mut terminal, &source)
+    .map(|_| ());
     assert!(
         result.is_ok(),
         "Ctrl+Q should quit directly, got: {:?}",
@@ -4076,7 +4012,7 @@ fn ctrl_q_quits_directly() {
 fn typing_renders_to_screen() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -4095,19 +4031,20 @@ fn typing_renders_to_screen() {
         events: events.clone(),
     };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // No submit happened, so input_tx should be empty
@@ -4137,7 +4074,7 @@ fn typing_renders_to_screen() {
 fn long_input_wraps_to_multiple_lines() {
     let backend = TestBackend::new(20, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -4162,19 +4099,20 @@ fn long_input_wraps_to_multiple_lines() {
     let events = Rc::new(RefCell::new(events));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // Collect all text from the bottom 6 rows of the terminal (the input
@@ -4198,7 +4136,7 @@ fn long_input_wraps_to_multiple_lines() {
 fn long_input_with_cjk_wraps_correctly() {
     let backend = TestBackend::new(20, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -4223,19 +4161,20 @@ fn long_input_with_cjk_wraps_correctly() {
     let events = Rc::new(RefCell::new(events));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let buffer = terminal.backend().buffer();
@@ -4577,7 +4516,7 @@ fn input_scroll_respects_actual_allocated_height() {
 /// a value that was unreadable on a white terminal.
 ///
 /// Per-renderer tests can each pass while one call site still bakes in a raw
-/// color, so this renders the entire frame through the real `run_loop` and
+/// color, so this renders the entire frame through the real loop and
 /// inspects every cell. `Color::White` is banned as a foreground: `sel_fg`
 /// is `Rgb(255,255,255)`, a distinct variant, so a legitimate selection is
 /// not a false positive.
@@ -4585,7 +4524,7 @@ fn input_scroll_respects_actual_allocated_height() {
 fn light_theme_frame_has_no_unreadable_cells() {
     let backend = TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -4620,20 +4559,21 @@ fn light_theme_frame_has_no_unreadable_cells() {
     ))]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events_themed(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::LIGHT,
     )
+    .theme(TuiTheme::LIGHT)
+    .run(&mut terminal, &source)
     .unwrap();
 
     let buffer = terminal.backend().buffer();
@@ -4662,7 +4602,7 @@ fn light_theme_frame_has_no_unreadable_cells() {
 fn agent_events_render_to_history_area() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -4683,19 +4623,20 @@ fn agent_events_render_to_history_area() {
     ))]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // The history area should contain "hello world"
@@ -5487,7 +5428,7 @@ fn kanban_popup_allows_ctrl_q_global_quit() {
     // all the way to Kanban, then Ctrl+Q must still quit.
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -5495,6 +5436,7 @@ fn kanban_popup_allows_ctrl_q_global_quit() {
     let (decision_tx, _decision_rx) =
         tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
     // `poll` pops from the back, so the vec is the delivery order reversed:
     // Ctrl+P, then three Tabs (Bash -> Processes -> Agents -> Kanban),
     // then Ctrl+Q while the kanban tab is open.
@@ -5509,13 +5451,9 @@ fn kanban_popup_allows_ctrl_q_global_quit() {
         events: Rc::new(RefCell::new(events)),
     };
 
-    let project = tempfile::TempDir::new().unwrap();
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut HistoryState::new(),
-        &mut InputLine::new(),
+    let title = crate::tui::title::TitleHandle::disabled();
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -5524,16 +5462,15 @@ fn kanban_popup_allows_ctrl_q_global_quit() {
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &source)
     .expect("Ctrl+Q must quit cleanly while the kanban tab is open");
 
     // Non-vacuous proof the popup really was on the Kanban tab: the loop
@@ -6593,7 +6530,7 @@ fn process_runtime_popup_blocks_text_input() {
 fn bracketed_paste_renders_input_and_opens_slash_popup() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -6608,19 +6545,20 @@ fn bracketed_paste_renders_input_and_opens_slash_popup() {
         ])),
     };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let text = collect_all_text(&terminal);
@@ -6636,7 +6574,7 @@ fn bracketed_paste_renders_input_and_opens_slash_popup() {
 fn slash_popup_appears_on_slash() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -6652,19 +6590,20 @@ fn slash_popup_appears_on_slash() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let text = collect_all_text(&terminal);
@@ -6691,7 +6630,7 @@ fn slash_popup_appears_on_slash() {
 fn slash_popup_filters_on_typing() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -6709,19 +6648,20 @@ fn slash_popup_filters_on_typing() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let text = collect_all_text(&terminal);
@@ -6736,7 +6676,7 @@ fn slash_popup_filters_on_typing() {
 fn slash_popup_tab_completes() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -6755,19 +6695,20 @@ fn slash_popup_tab_completes() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // The input row should contain "/clear" (completed by Tab)
@@ -6789,7 +6730,7 @@ fn slash_popup_tab_completes() {
 fn slash_popup_enter_executes_quit() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -6813,19 +6754,21 @@ fn slash_popup_enter_executes_quit() {
     ]));
     let source = ScriptedEvents { events };
 
-    let result = run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    let result = TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
-    );
+    )
+    .run(&mut terminal, &source)
+    .map(|_| ());
     assert!(
         result.is_ok(),
         "/quit + Enter should quit cleanly, got: {:?}",
@@ -6842,7 +6785,7 @@ fn slash_popup_enter_executes_quit() {
 fn slash_popup_esc_dismisses() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -6859,19 +6802,20 @@ fn slash_popup_esc_dismisses() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // After Esc, popup should be gone. The input row should still have "/"
@@ -6896,7 +6840,7 @@ fn slash_popup_esc_dismisses() {
 fn slash_popup_up_down_navigates() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -6914,19 +6858,20 @@ fn slash_popup_up_down_navigates() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // After Down + Tab, the 2nd command (clear) should be completed into input
@@ -6950,7 +6895,7 @@ fn slash_popup_up_down_navigates() {
 fn slash_popup_scrolls_to_keep_selection_visible() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -6980,19 +6925,20 @@ fn slash_popup_scrolls_to_keep_selection_visible() {
         events: Rc::new(RefCell::new(script)),
     };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let buffer = terminal.backend().buffer();
@@ -7014,7 +6960,7 @@ fn slash_popup_scrolls_to_keep_selection_visible() {
 fn slash_popup_keeps_selection_visible_on_a_short_terminal() {
     let backend = TestBackend::new(80, 14);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7042,19 +6988,20 @@ fn slash_popup_keeps_selection_visible_on_a_short_terminal() {
         events: Rc::new(RefCell::new(script)),
     };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let buffer = terminal.backend().buffer();
@@ -7074,7 +7021,7 @@ fn slash_popup_keeps_selection_visible_on_a_short_terminal() {
 fn unknown_slash_command_shows_error() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7094,19 +7041,20 @@ fn unknown_slash_command_shows_error() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // No message should have been sent to the agent
@@ -7131,7 +7079,7 @@ fn unknown_slash_command_shows_error() {
 fn slash_popup_dismisses_on_space() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7148,19 +7096,20 @@ fn slash_popup_dismisses_on_space() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // After space, popup should be dismissed
@@ -7177,7 +7126,7 @@ fn slash_popup_dismisses_on_space() {
 fn cursor_shown_with_reverse_video() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7197,19 +7146,20 @@ fn cursor_shown_with_reverse_video() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // The cursor is reverse video, not a hardcoded white block: a white
@@ -7234,7 +7184,7 @@ fn cursor_shown_with_reverse_video() {
 fn cursor_visible_on_empty_buffer() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7250,19 +7200,20 @@ fn cursor_visible_on_empty_buffer() {
     ))]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let buffer = terminal.backend().buffer();
@@ -7286,7 +7237,7 @@ fn cursor_visible_on_empty_buffer() {
 fn cursor_in_middle_of_text() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7306,19 +7257,20 @@ fn cursor_in_middle_of_text() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // Input starts at x=2 (after "> " prefix). 'a' at x=2, 'b' at x=3, 'c' at x=4.
@@ -7422,7 +7374,7 @@ impl EventSource for StreamingTokenEvents {
 
 /// A streamed token must re-render only the cell it changed.
 ///
-/// `run_loop` applies events at the width the draw will use, not the raw
+/// The loop applies events at the width the draw will use, not the raw
 /// area width. The history renderer reserves its rightmost column for the
 /// scrollbar, and the cache is keyed by width, so applying events at the
 /// area width used to re-render the whole scrollback once at each width,
@@ -7431,7 +7383,7 @@ impl EventSource for StreamingTokenEvents {
 fn streaming_a_token_re_renders_only_the_changed_cell() {
     let backend = TestBackend::new(80, 6);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7466,12 +7418,9 @@ fn streaming_a_token_re_renders_only_the_changed_cell() {
     };
 
     crate::tui::cell::reset_lines_call_count();
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut InputLine::new(),
+    let title = crate::tui::title::TitleHandle::disabled();
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -7480,16 +7429,12 @@ fn streaming_a_token_re_renders_only_the_changed_cell() {
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        std::env::temp_dir(),
-        yi_agent_mcp::McpManager::empty(),
         &snapshot_for_tests(),
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .history(history)
+    .title(title)
+    .run(&mut terminal, &source)
     .unwrap();
 
     let renders = crate::tui::cell::lines_call_count();
@@ -7521,7 +7466,7 @@ fn resolve_permission_after_delay(
 fn permission_key_1_allows_once() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7543,19 +7488,20 @@ fn permission_key_1_allows_once() {
     ))]));
     let source = ScriptedThenQuitEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let decision = decision_rx.blocking_recv();
@@ -7570,7 +7516,7 @@ fn permission_key_1_allows_once() {
 fn permission_key_2_always_allow_tool() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7590,19 +7536,20 @@ fn permission_key_2_always_allow_tool() {
     ))]));
     let source = ScriptedThenQuitEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let decision = decision_rx.blocking_recv();
@@ -7617,7 +7564,7 @@ fn permission_key_2_always_allow_tool() {
 fn permission_key_3_always_allow_prefix() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7637,19 +7584,20 @@ fn permission_key_3_always_allow_prefix() {
     ))]));
     let source = ScriptedThenQuitEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let decision = decision_rx.blocking_recv();
@@ -7667,7 +7615,7 @@ fn permission_key_3_always_allow_prefix() {
 fn permission_key_4_deny() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7687,19 +7635,20 @@ fn permission_key_4_deny() {
     ))]));
     let source = ScriptedThenQuitEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let decision = decision_rx.blocking_recv();
@@ -7714,7 +7663,7 @@ fn permission_key_4_deny() {
 fn permission_enter_defaults_to_allow_for_normal() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7734,19 +7683,20 @@ fn permission_enter_defaults_to_allow_for_normal() {
     ))]));
     let source = ScriptedThenQuitEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let decision = decision_rx.blocking_recv();
@@ -7761,7 +7711,7 @@ fn permission_enter_defaults_to_allow_for_normal() {
 fn permission_enter_defaults_to_deny_for_blacklisted() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7781,19 +7731,20 @@ fn permission_enter_defaults_to_deny_for_blacklisted() {
     ))]));
     let source = ScriptedThenQuitEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     let decision = decision_rx.blocking_recv();
@@ -7810,7 +7761,7 @@ fn permission_enter_defaults_to_deny_for_blacklisted() {
 fn permission_key_3_when_no_prefix_is_noop() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7833,19 +7784,20 @@ fn permission_key_3_when_no_prefix_is_noop() {
     ]));
     let source = ScriptedThenQuitEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // '3' should have been ignored (no prefix), so no AlwaysAllowPrefix.
@@ -7869,7 +7821,7 @@ fn permission_key_3_when_no_prefix_is_noop() {
 fn permission_other_keys_ignored_while_pending() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -7890,19 +7842,20 @@ fn permission_other_keys_ignored_while_pending() {
     ]));
     let source = ScriptedThenQuitEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // The only decision should be from '1' -> AllowOnce (not from 'a')
@@ -7949,19 +7902,11 @@ fn test_app(
 ) -> TuiApp {
     let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(1);
     let process_manager = yi_agent_tools::ProcessManager::new(workdir.clone());
-    TuiApp::for_test(
-        agent_rx,
-        channels,
-        is_running,
-        process_manager,
-        workdir,
-        mcp,
-        &config,
-        &catalog,
-        TuiTheme::DARK,
-        SideRuntime::disabled(),
-        None,
-    )
+    TuiTestHarness::new(agent_rx, channels, is_running, &config, &catalog)
+        .process_manager(process_manager)
+        .workdir(workdir)
+        .mcp(mcp)
+        .build_app()
 }
 
 /// 一帧几何：只填按键/斜杠路由会读的四个值，其余按同一矩形推导。
@@ -8974,7 +8919,7 @@ fn resolve_effort_state_prefers_the_session_override() {
 }
 
 /// `/effort high` 全链路:下发 `SetReasoningEffort(Some("high"))` 并回报
-/// 已选档位(供 run_loop 维护「当前生效值」)。
+/// 已选档位(供主循环维护「当前生效值」)。
 #[test]
 fn effort_slash_command_sends_the_override_and_reports_it() {
     let catalog = effort_catalog_for_tests();
@@ -9067,7 +9012,7 @@ fn model_command_default_clears_the_override() {
 }
 
 /// `/model <name>` 必须在命令进 channel 的同时回报选中的显示名,
-/// `/model default` 回报 `None` —— run_loop 用这个值维护「← 当前」标记。
+/// `/model default` 回报 `None` —— 主循环用这个值维护「← 当前」标记。
 #[test]
 fn model_command_reports_the_selected_display_name() {
     let catalog = model_catalog_for_tests();
@@ -9842,7 +9787,7 @@ fn mouse_scroll_clears_pending_quit() {
 fn tui_mouse_scroll_up_shifts_history_view() {
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(128);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(128);
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -9872,19 +9817,20 @@ fn tui_mouse_scroll_up_shifts_history_view() {
     ]));
     let source = ScriptedEvents { events };
 
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &is_running,
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
 
     // After scrolling up twice, the bottom of the history view should no
@@ -10004,7 +9950,7 @@ struct TitleScriptEvents {
 }
 
 impl EventSource for TitleScriptEvents {
-    // `run_loop` 每帧的顺序是：draw → title.sync(is_running) → events.poll()。
+    // 主循环每帧的顺序是：draw → title.sync(is_running) → events.poll()。
     // 也就是说第 N 帧的 sync 看到的是「第 N-1 次 poll 写入的值」。所以
     // `is_running` 必须用脚本首帧的值初始化（首帧 sync 才能看到正确状态），
     // 而 poll 里要写入的是**下一帧**该看到的值，即 `script[index + 1]`。
@@ -10027,7 +9973,7 @@ impl EventSource for TitleScriptEvents {
     }
 }
 
-/// 跑 `run_loop` 直到事件源说停，返回记录到的标题写入序列。
+/// 跑完整主循环直到事件源说停，返回记录到的标题写入序列。
 ///
 /// 用 `RecordingSink` 而非真 stdout：`cargo test` 的 stdout 不是 tty，
 /// `StdoutSink` 会短路，写入次数根本看不见。
@@ -10037,7 +9983,7 @@ fn run_loop_for_title(workdir: &std::path::Path, script: Vec<bool>) -> Vec<Strin
         inner: Rc::clone(&backend),
     })
     .unwrap();
-    let (_agent_tx, mut agent_rx) = mpsc::channel::<AgentEvent>(16);
+    let (_agent_tx, agent_rx) = mpsc::channel::<AgentEvent>(16);
     let (input_tx, _input_rx) = mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
@@ -10047,8 +9993,8 @@ fn run_loop_for_title(workdir: &std::path::Path, script: Vec<bool>) -> Vec<Strin
     // 首帧 sync 发生在第一次 poll 之前，故初值必须取脚本首帧。
     let first = script.first().copied().unwrap_or(false);
     let is_running = Arc::new(AtomicBool::new(first));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
+    let history = HistoryState::new();
+    let input = InputLine::new();
     let source = TitleScriptEvents {
         script,
         is_running: Arc::clone(&is_running),
@@ -10057,14 +10003,11 @@ fn run_loop_for_title(workdir: &std::path::Path, script: Vec<bool>) -> Vec<Strin
 
     let sink = crate::tui::title::RecordingSink::default();
     let probe = sink.clone();
-    let mut title = crate::tui::title::TitleHandle::with_sink(true, false, workdir, Box::new(sink));
+    let title = crate::tui::title::TitleHandle::with_sink(true, false, workdir, Box::new(sink));
     let config = snapshot_for_tests();
 
-    run_loop(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut input,
+    TuiTestHarness::new(
+        agent_rx,
         TuiChannels::from_senders(
             &input_tx,
             &interrupt_tx,
@@ -10073,16 +10016,15 @@ fn run_loop_for_title(workdir: &std::path::Path, script: Vec<bool>) -> Vec<Strin
             &decision_tx,
         ),
         &is_running,
-        &source,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        workdir.to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &config,
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        &mut title,
     )
+    .history(history)
+    .input(input)
+    .process_manager(yi_agent_tools::ProcessManager::new(std::env::temp_dir()))
+    .workdir(workdir.to_path_buf())
+    .title(title)
+    .run(&mut terminal, &source)
     .unwrap();
 
     probe.calls()
@@ -10408,7 +10350,7 @@ fn review_empty_default_picker_does_not_write() {
 #[test]
 fn review_picker_paste_never_reaches_chat() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel(16);
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel(16);
     let (input_tx, mut input_rx) = tokio::sync::mpsc::channel(16);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel(8);
@@ -10426,19 +10368,20 @@ fn review_picker_paste_never_reaches_chat() {
     let source = ScriptedEvents {
         events: Rc::new(RefCell::new(events)),
     };
-    run_tui_with_backend_and_events(
-        &mut terminal,
-        &mut agent_rx,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
         &Arc::new(AtomicBool::new(false)),
-        &source,
         &snapshot_for_tests(),
         &catalog_for_tests(),
     )
+    .run(&mut terminal, &source)
     .unwrap();
     assert!(
         input_rx.try_recv().is_err(),
@@ -13426,7 +13369,7 @@ pub(super) fn test_tui_app() -> (TuiApp, TestAppHandles) {
     let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let project = tempfile::TempDir::new().unwrap();
     let config = snapshot_for_tests();
-    let app = TuiApp::for_test(
+    let app = TuiTestHarness::new(
         agent_rx,
         TuiChannels {
             input: input_tx,
@@ -13437,15 +13380,14 @@ pub(super) fn test_tui_app() -> (TuiApp, TestAppHandles) {
             side: Some(side_tx),
         },
         &is_running,
-        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-        project.path().to_path_buf(),
-        yi_agent_mcp::McpManager::empty(),
         &config,
         &catalog_for_tests(),
-        TuiTheme::DARK,
-        SideRuntime::disabled(),
-        None,
-    );
+    )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .build_app();
     let handles = TestAppHandles {
         _agent_tx: agent_tx,
         _project: project,

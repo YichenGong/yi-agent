@@ -1635,7 +1635,7 @@ mod tests {
             crate::tui::cell::reset_lines_call_count();
             reset_rebuild_count();
 
-            // --- one idle frame, mirroring app.rs `run_loop` ---
+            // --- one idle frame, mirroring the app loop ---
             let text_width = state.text_width(80, VIEWPORT_HEIGHT);
             state.reconcile_scroll_offset(text_width, VIEWPORT_HEIGHT);
             state.capture_viewport_anchor(text_width, VIEWPORT_HEIGHT);
@@ -2130,7 +2130,7 @@ mod tests {
 
         // The area is 80 wide; overflowing content reserves one column, so the
         // resolved width is 79. The app applies events at this resolved width
-        // (`run_loop`), which is what keeps the cache from flip-flopping.
+        // (the app loop), which is what keeps the cache from flip-flopping.
         const AREA_WIDTH: u16 = 80;
         const TEXT_WIDTH: u16 = 79;
 

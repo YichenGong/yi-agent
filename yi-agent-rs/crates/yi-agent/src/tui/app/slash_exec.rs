@@ -396,7 +396,7 @@ impl TuiApp {
                 // 只在命令这一刻读。带参切换收在 `handle_model_command`，清单经参数注入，
                 // 测试不碰进程级 HOME。
                 // 子命令与裸命令都要开模态，而模态活在 `PopupStack` 里（本函数看不
-                // 到），所以只回意图信号，由 run_loop 打开。
+                // 到），所以只回意图信号，由主循环打开。
                 //
                 // 裸 `/model`（无参数或全空白）打开 `Session` 统一面板：手输模型名在
                 // 名字较长时既难写又易错，方向键选择才是主入口。`filter(|a| !a.is_empty())`
@@ -447,7 +447,7 @@ impl TuiApp {
                     history,
                     width,
                 ) {
-                    // 回报**本次要写入的档位**（`None` = 清覆盖），供 run_loop 维护
+                    // 回报**本次要写入的档位**（`None` = 清覆盖），供主循环维护
                     // 本地覆盖。与 `/model` 一样，只有命令真的进了 channel 才回报。
                     let requested = match &command {
                         crate::DriverControl::SetReasoningEffort(effort) => effort.clone(),

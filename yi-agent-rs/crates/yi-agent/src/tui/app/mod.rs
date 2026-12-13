@@ -242,89 +242,156 @@ fn catalog_for_tests() -> yi_agent_runtime::models::ModelCatalog {
     yi_agent_runtime::models::ModelCatalog::default()
 }
 
-/// Testable variant: accepts a custom EventSource for injecting fake key events.
-///
-/// Forwards [`TuiTheme::DARK`]: the ~31 existing callers assert the historical
-/// look and must not silently change palette. Tests that need a specific theme
-/// call [`run_tui_with_backend_and_events_themed`].
+/// Everything a whole-loop test observes after the run: the dropped count and
+/// the two values the wrappers used to hand back through `&mut`. The title is
+/// handed in but never read back; tests that inspect title writes pass their
+/// own recording sink.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn run_tui_with_backend_and_events<B: Backend, E: EventSource>(
-    terminal: &mut Terminal<B>,
-    agent_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
-    input_tx: &tokio::sync::mpsc::Sender<String>,
-    interrupt_tx: &tokio::sync::mpsc::Sender<()>,
-    kill_tx: &tokio::sync::mpsc::Sender<String>,
-    control_tx: &tokio::sync::mpsc::Sender<crate::DriverControl>,
-    decision_tx: &tokio::sync::mpsc::Sender<(u64, yi_agent_core::permission::Decision)>,
-    is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    events: &E,
-    config: &TuiConfigSnapshot,
-    catalog: &yi_agent_runtime::models::ModelCatalog,
-) -> std::io::Result<()> {
-    run_tui_with_backend_and_events_themed(
-        terminal,
-        agent_rx,
-        input_tx,
-        interrupt_tx,
-        kill_tx,
-        control_tx,
-        decision_tx,
-        is_running,
-        events,
-        config,
-        catalog,
-        TuiTheme::DARK,
-    )
+pub(crate) struct TuiTestRun {
+    pub(crate) dropped: usize,
+    pub(crate) history: HistoryState,
+    pub(crate) input: InputLine,
 }
 
-/// [`run_tui_with_backend_and_events`] with an explicit palette, so a whole
-/// frame can be rendered for a light terminal and inspected cell by cell.
+/// One bench for every whole-loop TUI test.
+///
+/// Builds a [`TuiApp`] from defaults, lets a test override only what it cares
+/// about, runs the loop, and hands the observable state back. This replaces the
+/// four `#[cfg(test)]` forwarding wrappers whose parameter sets had grown to
+/// mirror every field of the app.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn run_tui_with_backend_and_events_themed<B: Backend, E: EventSource>(
-    terminal: &mut Terminal<B>,
-    agent_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
-    input_tx: &tokio::sync::mpsc::Sender<String>,
-    interrupt_tx: &tokio::sync::mpsc::Sender<()>,
-    kill_tx: &tokio::sync::mpsc::Sender<String>,
-    control_tx: &tokio::sync::mpsc::Sender<crate::DriverControl>,
-    decision_tx: &tokio::sync::mpsc::Sender<(u64, yi_agent_core::permission::Decision)>,
-    is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    events: &E,
-    config: &TuiConfigSnapshot,
-    catalog: &yi_agent_runtime::models::ModelCatalog,
+pub(crate) struct TuiTestHarness<'a> {
+    agent_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+    channels: TuiChannels,
+    is_running: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
+    config: &'a TuiConfigSnapshot,
+    catalog: &'a yi_agent_runtime::models::ModelCatalog,
     theme: TuiTheme,
-) -> std::io::Result<()> {
-    let mut history = HistoryState::with_theme(theme);
-    let mut input = InputLine::new();
-    let channels = TuiChannels {
-        input: input_tx.clone(),
-        interrupt: interrupt_tx.clone(),
-        kill: kill_tx.clone(),
-        control: control_tx.clone(),
-        decision: decision_tx.clone(),
-        side: None,
-    };
-    let mut title = crate::tui::title::TitleHandle::disabled();
-    run_loop(
-        terminal,
-        agent_rx,
-        &mut history,
-        &mut input,
-        channels,
-        is_running,
-        events,
-        "test-model",
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
-        std::env::temp_dir(),
-        yi_agent_mcp::McpManager::empty(),
-        config,
-        catalog,
-        theme,
-        &mut title,
-    )
-    .map(|_dropped| ())
+    history: Option<HistoryState>,
+    input: Option<InputLine>,
+    title: crate::tui::title::TitleHandle,
+    process_manager: Option<std::sync::Arc<yi_agent_tools::ProcessManager>>,
+    workdir: Option<std::path::PathBuf>,
+    mcp: Option<std::sync::Arc<yi_agent_mcp::McpManager>>,
+    side_runtime: SideRuntime,
+}
+
+#[cfg(test)]
+impl<'a> TuiTestHarness<'a> {
+    pub(crate) fn new(
+        agent_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+        channels: TuiChannels,
+        is_running: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
+        config: &'a TuiConfigSnapshot,
+        catalog: &'a yi_agent_runtime::models::ModelCatalog,
+    ) -> Self {
+        Self {
+            agent_rx,
+            channels,
+            is_running,
+            config,
+            catalog,
+            theme: TuiTheme::DARK,
+            history: None,
+            input: None,
+            title: crate::tui::title::TitleHandle::disabled(),
+            process_manager: None,
+            workdir: None,
+            mcp: None,
+            side_runtime: SideRuntime::disabled(),
+        }
+    }
+
+    pub(crate) fn theme(mut self, theme: TuiTheme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub(crate) fn history(mut self, history: HistoryState) -> Self {
+        self.history = Some(history);
+        self
+    }
+
+    pub(crate) fn input(mut self, input: InputLine) -> Self {
+        self.input = Some(input);
+        self
+    }
+
+    pub(crate) fn title(mut self, title: crate::tui::title::TitleHandle) -> Self {
+        self.title = title;
+        self
+    }
+
+    pub(crate) fn process_manager(
+        mut self,
+        process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
+    ) -> Self {
+        self.process_manager = Some(process_manager);
+        self
+    }
+
+    pub(crate) fn workdir(mut self, workdir: std::path::PathBuf) -> Self {
+        self.workdir = Some(workdir);
+        self
+    }
+
+    pub(crate) fn mcp(mut self, mcp: std::sync::Arc<yi_agent_mcp::McpManager>) -> Self {
+        self.mcp = Some(mcp);
+        self
+    }
+
+    pub(crate) fn side_runtime(mut self, side_runtime: SideRuntime) -> Self {
+        self.side_runtime = side_runtime;
+        self
+    }
+
+    /// Build the app without running it, for tests that drive individual
+    /// methods (`plan_frame`, key routing) instead of the whole loop.
+    pub(crate) fn build_app(self) -> TuiApp {
+        let workdir = self.workdir.unwrap_or_else(std::env::temp_dir);
+        let process_manager = self
+            .process_manager
+            .unwrap_or_else(|| yi_agent_tools::ProcessManager::new(workdir.clone()));
+        let mcp = self.mcp.unwrap_or_else(yi_agent_mcp::McpManager::empty);
+        let mut app = TuiApp::build(
+            self.agent_rx,
+            self.channels,
+            std::sync::Arc::clone(self.is_running),
+            "test-model",
+            process_manager,
+            workdir,
+            mcp,
+            self.config,
+            self.catalog,
+            Vec::new(),
+            self.side_runtime,
+            self.theme,
+            self.title,
+            None,
+            &TuiSessionSeed::default(),
+        );
+        if let Some(history) = self.history {
+            app.main_history = history;
+        }
+        if let Some(input) = self.input {
+            app.main_input = input;
+        }
+        app
+    }
+
+    pub(crate) fn run<B: Backend, E: EventSource>(
+        self,
+        terminal: &mut Terminal<B>,
+        events: &E,
+    ) -> std::io::Result<TuiTestRun> {
+        let mut app = self.build_app();
+        let dropped = app.run(terminal, events)?;
+        Ok(TuiTestRun {
+            dropped,
+            history: app.main_history,
+            input: app.main_input,
+        })
+    }
 }
 
 /// 旁支会话在 TUI 里的整套状态。
@@ -958,115 +1025,10 @@ pub struct TuiLaunchParams {
     pub session_seed: TuiSessionSeed,
 }
 
-/// Test-only entry point without side-conversation capability.
-///
-/// Production goes through [`TuiApp::run`]. This shim exists so the ~33 existing
-/// loop tests keep their signatures: it hands the caller's history, input and
-/// title to a [`TuiApp`], runs it, then hands them back. Everything the caller
-/// observes after the call (scrolled history, draft text, title writes) is the
-/// same as when the loop owned those values directly.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn run_loop<B: Backend, E: EventSource>(
-    terminal: &mut Terminal<B>,
-    agent_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
-    history: &mut HistoryState,
-    input: &mut InputLine,
-    channels: TuiChannels,
-    is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    events: &E,
-    model: &str,
-    process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
-    workdir: std::path::PathBuf,
-    mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
-    config: &TuiConfigSnapshot,
-    catalog: &yi_agent_runtime::models::ModelCatalog,
-    theme: TuiTheme,
-    title: &mut crate::tui::title::TitleHandle,
-) -> std::io::Result<usize> {
-    run_loop_with_side(
-        terminal,
-        agent_rx,
-        history,
-        input,
-        channels,
-        is_running,
-        events,
-        model,
-        process_manager,
-        workdir,
-        mcp,
-        config,
-        catalog,
-        theme,
-        title,
-        SideRuntime::disabled(),
-        None,
-        TuiSessionSeed::default(),
-    )
-}
-
-/// [`run_loop`] with the side-conversation and seed parameters spelled out.
-///
-/// Both shims do the same thing; only the parameter set differs. `run_loop`
-/// predates side conversation and stays for the tests that do not need it.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn run_loop_with_side<B: Backend, E: EventSource>(
-    terminal: &mut Terminal<B>,
-    agent_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
-    history: &mut HistoryState,
-    input: &mut InputLine,
-    channels: TuiChannels,
-    is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    events: &E,
-    model: &str,
-    process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
-    workdir: std::path::PathBuf,
-    mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
-    config: &TuiConfigSnapshot,
-    catalog: &yi_agent_runtime::models::ModelCatalog,
-    theme: TuiTheme,
-    title: &mut crate::tui::title::TitleHandle,
-    side_runtime: SideRuntime,
-    context_inspector: Option<&std::sync::Arc<yi_agent_core::ContextInspector>>,
-    session_seed: TuiSessionSeed,
-) -> std::io::Result<usize> {
-    let mut app = TuiApp::for_test(
-        std::mem::replace(agent_rx, tokio::sync::mpsc::channel(1).1),
-        channels,
-        is_running,
-        process_manager,
-        workdir,
-        mcp,
-        config,
-        catalog,
-        theme,
-        side_runtime,
-        context_inspector,
-    );
-    app.main_history = std::mem::take(history);
-    app.main_input = std::mem::take(input);
-    app.session = SessionUi::with_seed(model, &session_seed);
-    // 借进来的标题句柄换进 app，跑完再换回去：测试要看的就是这个 sink 上的
-    // 写入序列，不能换成 app 自己新建的那一份。
-    app.io.title = std::mem::replace(title, crate::tui::title::TitleHandle::disabled());
-
-    let result = app.run(terminal, events);
-
-    *history = std::mem::take(&mut app.main_history);
-    *input = std::mem::take(&mut app.main_input);
-    *title = std::mem::replace(
-        &mut app.io.title,
-        crate::tui::title::TitleHandle::disabled(),
-    );
-    result
-}
-
 /// Everything this session owns, gathered under one owner.
 ///
-/// The fields mirror the old stack of locals in `run_loop_with_side` one for
-/// one: `env` and `io` hold the borrowed session handles, the rest are state.
+/// The fields gather what used to be a long stack of locals: `env` and `io`
+/// hold the session handles, the rest are state.
 pub(crate) struct TuiApp {
     pub(crate) env: AppEnv,
     pub(crate) io: AppIo,
@@ -1147,41 +1109,6 @@ impl TuiApp {
             title,
             context_inspector,
             &session_seed,
-        )
-    }
-
-    /// Test constructor from borrowed handles.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_test(
-        agent_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
-        channels: TuiChannels,
-        is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-        process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
-        workdir: std::path::PathBuf,
-        mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
-        config: &TuiConfigSnapshot,
-        catalog: &yi_agent_runtime::models::ModelCatalog,
-        theme: TuiTheme,
-        side_runtime: SideRuntime,
-        context_inspector: Option<&std::sync::Arc<yi_agent_core::ContextInspector>>,
-    ) -> TuiApp {
-        Self::build(
-            agent_rx,
-            channels,
-            std::sync::Arc::clone(is_running),
-            "test-model",
-            process_manager,
-            workdir,
-            mcp,
-            config,
-            catalog,
-            Vec::new(),
-            side_runtime,
-            theme,
-            crate::tui::title::TitleHandle::disabled(),
-            context_inspector.cloned(),
-            &TuiSessionSeed::default(),
         )
     }
 
@@ -1315,8 +1242,7 @@ impl TuiApp {
         }
     }
 
-    /// The whole main loop: named fields instead of 19 parameters, same
-    /// per-frame order as the old `run_loop_with_side`.
+    /// The whole main loop: named fields instead of 19 parameters.
     pub(crate) fn run<B: Backend, E: EventSource>(
         &mut self,
         terminal: &mut Terminal<B>,

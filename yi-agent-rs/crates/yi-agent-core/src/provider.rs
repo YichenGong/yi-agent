@@ -868,6 +868,41 @@ mod tests {
         assert_eq!(resp.stop_reason, StopReason::MaxTokens);
     }
 
+    /// `complete` is the non-streaming convenience wrapper: it builds a
+    /// text-only request and concatenates every textual block of the response.
+    /// Moved here from the deleted `llm_prefix.rs`, which was its only caller-side
+    /// test; the method itself is still used by `schedule_intent.rs`.
+    #[tokio::test]
+    async fn complete_collects_text_from_the_response() {
+        let provider = MockProvider {
+            events: vec![
+                text_event("hello"),
+                text_event(" world"),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        };
+        let result = provider.complete("model", "prompt").await.unwrap();
+        assert_eq!(result, "hello world");
+    }
+
+    /// A failed stream must surface as an error from `complete`, not an empty
+    /// string — otherwise callers cannot tell "no answer" from "empty answer".
+    #[tokio::test]
+    async fn complete_propagates_a_stream_failure() {
+        let provider = MockProvider {
+            events: vec![ProviderEvent::StreamError(ProviderError::Auth(
+                "bad key".into(),
+            ))],
+        };
+        let result = provider.complete("model", "prompt").await;
+        assert!(
+            result.is_err(),
+            "a failed stream must not look like success"
+        );
+    }
+
     /// A stream that closes without a terminal `Stop` is an *incomplete*
     /// response, not a benign one: it is reported as a typed `Connection`
     /// failure so the agent's retry loop can act on it. Committing half an

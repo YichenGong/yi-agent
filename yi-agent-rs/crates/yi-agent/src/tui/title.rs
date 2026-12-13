@@ -352,10 +352,10 @@ impl TitleWriter {
     }
 }
 
-/// 把 writer、state 与项目名绑在一起，让 `run_loop` 只多一个参数。
+/// 把 writer、state 与项目名绑在一起，让主循环装配只多一个参数。
 ///
-/// `run_loop` 已经有 16 个参数（靠 `#[allow(clippy::too_many_arguments)]`
-/// 压着），不该为标题再涨两个。这个聚合器是纯转发，不含新逻辑。
+/// 会话装配（`TuiApp::build`）的参数已经很长，不该为标题再涨两个。
+/// 这个聚合器是纯转发，不含新逻辑。
 #[derive(Debug)]
 pub struct TitleHandle {
     writer: TitleWriter,
