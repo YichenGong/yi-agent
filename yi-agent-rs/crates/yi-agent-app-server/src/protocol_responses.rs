@@ -17,12 +17,18 @@
 //!   / `pinned` / `etag` / `running_subagents`）→ 加 `skip_serializing_if = "Option::is_none"`；
 //! - `i64` / `u64` / `usize` 一律显式 `#[ts(type = "number")]`（默认会生成 `bigint`）。
 //!
-//! ## 可选性（TS 的 `?`）为什么用 `Option<T>` 而不是 `#[ts(optional)]` on 非 Option
+//! ## 可选性（TS 的 `?`）—— 两种做法，都在本模块出现
 //!
 //! ts-rs 11 的 `#[ts(optional)]` **要求字段类型本身是 `Option<T>`**（宏在编译期对字段类型
-//! 做 `T: IsOption` 断言，否则直接编译失败）。因此「运行时总会发、但 TS 里应当是 `?`」的
-//! 字段，本模块用 `Option<T>` 承载、**在构造时恒为 `Some(..)`** —— serde 对 `Some(x)`
-//! 的序列化与裸 `x` 逐字节相同，从而同时满足「线上字节不变」与「TS 可选」。
+//! 做 `T: IsOption` 断言，否则直接编译失败）。据此本模块用两种手段表达「运行时照常发、
+//! 但 TS 里应当是 `?`」：
+//!
+//! 1. **`Option<T>` 承载，构造时恒为 `Some(..)`**：serde 对 `Some(x)` 的序列化与裸 `x`
+//!    逐字节相同，故既有线上字节又有 TS 可选（`driver_project` / `content_epoch` /
+//!    `last_item_id` 等用它）。
+//! 2. **`#[ts(as = "Option<T>")]` 施加在非 `Option` 字段上**：Rust 字段保持裸类型（运行时
+//!    必然带值），`as` 只影响 TS 侧、渲染成 `?: T`（`permission_mode` / `status` /
+//!    `pinned` / `WorkspaceGroup.groups` 用它，值不会被包一层 `Option`）。
 
 use serde::Serialize;
 use ts_rs::TS;
@@ -415,6 +421,275 @@ impl From<crate::protocol::SubagentTotals> for WireSubagentTotals {
     }
 }
 
+// ===========================================================================
+// 第二层：`yi-agent-core` / `yi-agent-tools` 源类型在 `app-server` 的 `*Wire` 镜像
+// ===========================================================================
+//
+// 这些类型的源头在别的 crate（`ts-rs` 不进 `core` / `tools`），故在此镜像一份供 TS
+// 导出。镜像与原类型之间的**序列化等价**由本文件底部的守卫测试锁定；两个并非
+// serde 镜像的枚举（`RetryCause` / `Decision`）则对齐 `translate.rs` /
+// `thread_index.rs` 的线上映射，而不是对齐源类型自己的 serde。
+
+/// 重试原因（`turn/retry` 通知里的 `cause`）。
+///
+/// **不是** `yi_agent_core::RetryCause` 的 serde 镜像：后者序列化成 PascalCase
+/// （`IdleStall`），而线上值是 snake_case（`idle_stall`），由 `translate.rs` 的
+/// 映射产生。本枚举直接以线上取值为准，`From` 用穷尽 `match` 跟随 core 变体
+/// （core 新增变体时这里编译失败，不会被静默落下）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "RetryCause")]
+#[serde(rename_all = "snake_case")]
+pub enum RetryCauseWire {
+    IdleStall,
+    RequestTimeout,
+    RateLimited,
+    ServerError,
+    NetworkError,
+}
+
+impl From<yi_agent_core::RetryCause> for RetryCauseWire {
+    fn from(cause: yi_agent_core::RetryCause) -> Self {
+        match cause {
+            yi_agent_core::RetryCause::IdleStall => Self::IdleStall,
+            yi_agent_core::RetryCause::RequestTimeout => Self::RequestTimeout,
+            yi_agent_core::RetryCause::RateLimited => Self::RateLimited,
+            yi_agent_core::RetryCause::ServerError => Self::ServerError,
+            yi_agent_core::RetryCause::NetworkError => Self::NetworkError,
+        }
+    }
+}
+
+/// 工具权限的种类（审批反向请求里的 `kind`）。
+///
+/// 是 `yi_agent_core::permission::PermissionKind` 的**真 serde 镜像**：core 侧派生的
+/// `Serialize` 就是外部标记（`"Normal"` / `{"Blacklisted":"x"}`），不加
+/// `rename_all`，因此可与源类型逐字节对比。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "PermissionKind")]
+pub enum PermissionKindWire {
+    Normal,
+    Blacklisted(String),
+}
+
+impl From<yi_agent_core::permission::PermissionKind> for PermissionKindWire {
+    fn from(kind: yi_agent_core::permission::PermissionKind) -> Self {
+        match kind {
+            yi_agent_core::permission::PermissionKind::Normal => Self::Normal,
+            yi_agent_core::permission::PermissionKind::Blacklisted(name) => Self::Blacklisted(name),
+        }
+    }
+}
+
+/// 客户端的权限决定（审批响应 `result`）。
+///
+/// **不是** `yi_agent_core::permission::Decision` 的 serde 镜像：core 侧是外部标记
+/// （`"AllowOnce"` / `{"AlwaysAllowPrefix":"x"}`），而线上是内部标记
+/// （`{"decision":"allow_once"}` / `{"decision":"always_allow_prefix","prefix":"x"}`），
+/// 由 `thread_index.rs` 的 `parse_client_decision` / `decision_label` 定义。本枚举
+/// 以线上形状为准，`From`/`TryFrom` 与 `parse_client_decision` 的语义一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "Decision")]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum DecisionWire {
+    AllowOnce,
+    AlwaysAllowTool,
+    AlwaysAllowPrefix { prefix: String },
+    Deny,
+}
+
+impl From<DecisionWire> for yi_agent_core::permission::Decision {
+    fn from(decision: DecisionWire) -> Self {
+        match decision {
+            DecisionWire::AllowOnce => yi_agent_core::permission::Decision::AllowOnce,
+            DecisionWire::AlwaysAllowTool => yi_agent_core::permission::Decision::AlwaysAllowTool,
+            DecisionWire::AlwaysAllowPrefix { prefix } => {
+                yi_agent_core::permission::Decision::AlwaysAllowPrefix(prefix)
+            }
+            DecisionWire::Deny => yi_agent_core::permission::Decision::Deny,
+        }
+    }
+}
+
+impl From<yi_agent_core::permission::Decision> for DecisionWire {
+    fn from(decision: yi_agent_core::permission::Decision) -> Self {
+        match decision {
+            yi_agent_core::permission::Decision::AllowOnce => Self::AllowOnce,
+            yi_agent_core::permission::Decision::AlwaysAllowTool => Self::AlwaysAllowTool,
+            yi_agent_core::permission::Decision::AlwaysAllowPrefix(prefix) => {
+                Self::AlwaysAllowPrefix { prefix }
+            }
+            yi_agent_core::permission::Decision::Deny => Self::Deny,
+        }
+    }
+}
+
+/// 审批反向请求的 `params`（`item/toolCall/requestApproval`）。
+///
+/// 与 `server/driver/turn_driver.rs` 里 `json!({...})` 的既有输出逐键一致：
+/// 全部 snake_case、无 `rename_all`；`prefix_suggestion` 缺省即发 `null`
+/// （故是裸 `Option`，不带 `skip_serializing_if`）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ApprovalRequestParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    #[ts(type = "number")]
+    pub request_id: u64,
+    pub tool_name: String,
+    #[ts(type = "unknown")]
+    pub tool_input: serde_json::Value,
+    pub prefix_suggestion: Option<String>,
+    pub kind: PermissionKindWire,
+}
+
+/// 前端契约里的进程状态视图（`process/list` / `process/read` 的 `status`）。
+///
+/// **刻意宽松**：旧 `protocol.ts` 把 `ProcessStatus` 写成 `{ state: string; code?;
+/// reason? }`，以便后端将来新增状态时不至于让前端编译失败 —— 前端
+/// `processPresentation()` 对未知状态本就原样回显。本类型专门导出这份**同形视图**
+/// （`state` 是 `string` 而非字面量联合，`code` / `reason` 可选）。
+///
+/// 线的真实形状（内部标记枚举、逐变体收窄）由 [`ProcessStatusWire`] 镜像并做等价
+/// 测试；本视图只负责 TS 契约，且必须与旧 `protocol.ts` 同形。
+#[derive(Debug, Clone, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ProcessStatus")]
+pub struct ProcessStatusView {
+    pub state: String,
+    #[ts(optional = nullable)]
+    pub code: Option<i32>,
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
+/// 受管进程状态的**忠实 serde 镜像**（`yi_agent_tools::ProcessStatus`，内部标记、
+/// 逐变体收窄）。仅用于等价守卫测试与线上序列化锚点：证明其 `to_value` 与工具侧源
+/// 类型逐字节一致。不整体导出 TS —— 前端契约是宽松的 [`ProcessStatusView`]。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProcessStatusWire {
+    Starting,
+    Running,
+    Ready,
+    Exited { code: Option<i32> },
+    Killed,
+    FailedToStart { reason: String },
+}
+
+impl From<&yi_agent_tools::ProcessStatus> for ProcessStatusWire {
+    fn from(status: &yi_agent_tools::ProcessStatus) -> Self {
+        match status {
+            yi_agent_tools::ProcessStatus::Starting => Self::Starting,
+            yi_agent_tools::ProcessStatus::Running => Self::Running,
+            yi_agent_tools::ProcessStatus::Ready => Self::Ready,
+            yi_agent_tools::ProcessStatus::Exited { code } => Self::Exited { code: *code },
+            yi_agent_tools::ProcessStatus::Killed => Self::Killed,
+            yi_agent_tools::ProcessStatus::FailedToStart { reason } => Self::FailedToStart {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+/// `process/list` 的一项。镜像 `yi_agent_tools::ManagedProcessSnapshot`（snake_case，
+/// 无 `rename_all`），逐字段对齐旧 `protocol.ts` 的 `ProcessInfo`。
+///
+/// `status` 的 Rust 类型是忠实镜像 [`ProcessStatusWire`]（保证序列化等价），但 TS
+/// 侧用 `#[ts(as = "ProcessStatusView")]` 换成宽松视图（见该类型文档）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ProcessInfo")]
+pub struct ProcessInfoWire {
+    pub process_id: String,
+    pub name: Option<String>,
+    pub pid: Option<u32>,
+    pub command: String,
+    pub cwd: String,
+    #[ts(as = "ProcessStatusView")]
+    pub status: ProcessStatusWire,
+    pub ready: bool,
+    /// 旧 `protocol.ts` 用字面量联合 `"kill" | "keep"`；`OnExitPolicy` 不导出 TS，故用字面量覆盖。
+    #[ts(type = "\"kill\" | \"keep\"")]
+    pub on_exit: yi_agent_tools::OnExitPolicy,
+    pub exit_code: Option<i32>,
+    pub elapsed_sec: f32,
+    /// 旧 `protocol.ts` 标 `?: boolean`（旧 sidecar 不发，读侧 `?? false`）。
+    /// 运行时恒为 `Some(..)`：`Some(x)` 与裸 `x` 序列化逐字节相同。
+    #[ts(optional)]
+    pub prevent_idle_sleep: Option<bool>,
+    /// 服务端解析出的本机 dev-server 地址；空时整键省略（`process.rs` 的
+    /// `attach_detected_urls` 运行时追加），故可选。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detected_urls: Option<Vec<String>>,
+}
+
+/// `process/list` 的响应体。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ProcessListResult")]
+pub struct ProcessListResultWire {
+    pub processes: Vec<ProcessInfoWire>,
+}
+
+/// `process/read` 的响应体。镜像 `yi_agent_tools::ProcessReadResult`（snake_case）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ProcessReadResult")]
+pub struct ProcessReadResultWire {
+    pub process_id: String,
+    pub name: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    #[ts(type = "number")]
+    pub next_cursor: u64,
+    pub truncated: bool,
+    #[ts(as = "ProcessStatusView")]
+    pub status: ProcessStatusWire,
+    pub ready: bool,
+    /// 同 `ProcessInfoWire`：TS `?: boolean`，运行时恒 `Some(..)`。
+    #[ts(optional)]
+    pub prevent_idle_sleep: Option<bool>,
+}
+
+impl From<&yi_agent_tools::ManagedProcessSnapshot> for ProcessInfoWire {
+    fn from(s: &yi_agent_tools::ManagedProcessSnapshot) -> Self {
+        Self {
+            process_id: s.process_id.clone(),
+            name: s.name.clone(),
+            pid: s.pid,
+            command: s.command.clone(),
+            cwd: s.cwd.clone(),
+            status: ProcessStatusWire::from(&s.status),
+            ready: s.ready,
+            on_exit: s.on_exit,
+            exit_code: s.exit_code,
+            elapsed_sec: s.elapsed_sec,
+            prevent_idle_sleep: Some(s.prevent_idle_sleep),
+            detected_urls: None,
+        }
+    }
+}
+
+impl From<&yi_agent_tools::ProcessReadResult> for ProcessReadResultWire {
+    fn from(r: &yi_agent_tools::ProcessReadResult) -> Self {
+        Self {
+            process_id: r.process_id.clone(),
+            name: r.name.clone(),
+            stdout: r.stdout.clone(),
+            stderr: r.stderr.clone(),
+            next_cursor: r.next_cursor,
+            truncated: r.truncated,
+            status: ProcessStatusWire::from(&r.status),
+            ready: r.ready,
+            prevent_idle_sleep: Some(r.prevent_idle_sleep),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,15 +968,12 @@ mod tests {
 
         // prompt_total_tokens 为 None 时两者都省略该键。
         let usage_none = crate::thread_store::TurnUsage {
+            model: "m".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
             prompt_total_tokens: None,
-            ..crate::thread_store::TurnUsage {
-                model: "m".into(),
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                prompt_total_tokens: None,
-            }
         };
         assert_eq!(
             serde_json::to_value(WireUsage::from(&usage_none)).unwrap(),
@@ -737,5 +1009,202 @@ mod tests {
             serde_json::to_value(ThreadClearResult {}).unwrap(),
             json!({})
         );
+    }
+
+    /// M2: `ThreadMode` 与 `ThreadModeWire` 逐变体相等，防止 TS 字面量联合
+    /// （`"normal" | "yolo"`）与 `thread_store::ThreadMode` 漂移。
+    #[test]
+    fn thread_mode_wire_matches_thread_mode_json() {
+        for mode in [
+            crate::thread_store::ThreadMode::Normal,
+            crate::thread_store::ThreadMode::Yolo,
+        ] {
+            assert_eq!(
+                serde_json::to_value(ThreadModeWire::from(mode)).unwrap(),
+                serde_json::to_value(mode).unwrap(),
+                "ThreadModeWire 必须与 ThreadMode 的既有序列化逐变体相等"
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 第二层镜像：与源类型的序列化等价守卫
+    // ---------------------------------------------------------------------
+
+    /// `RetryCause` 不是 serde 镜像：对齐 `translate.rs` 产出的线上字符串。
+    #[test]
+    fn retry_cause_wire_matches_translate_strings() {
+        use yi_agent_core::RetryCause;
+        let cases = [
+            (RetryCause::IdleStall, "idle_stall"),
+            (RetryCause::RequestTimeout, "request_timeout"),
+            (RetryCause::RateLimited, "rate_limited"),
+            (RetryCause::ServerError, "server_error"),
+            (RetryCause::NetworkError, "network_error"),
+        ];
+        for (core, wire) in cases {
+            assert_eq!(
+                serde_json::to_value(RetryCauseWire::from(core)).unwrap(),
+                json!(wire),
+                "RetryCause 线上字符串必须与 translate.rs 一致"
+            );
+        }
+    }
+
+    /// `PermissionKind` 是真 serde 镜像：逐字节相等（两个变体）。
+    #[test]
+    fn permission_kind_wire_matches_core_json() {
+        use yi_agent_core::permission::PermissionKind;
+        for kind in [
+            PermissionKind::Normal,
+            PermissionKind::Blacklisted("rm".into()),
+        ] {
+            assert_eq!(
+                serde_json::to_value(PermissionKindWire::from(kind.clone())).unwrap(),
+                serde_json::to_value(&kind).unwrap(),
+                "PermissionKindWire 必须与 core 的既有序列化逐字段相等"
+            );
+        }
+    }
+
+    /// `Decision` 不是 serde 镜像：对齐 `parse_client_decision` / `decision_label`
+    /// 的内部标记线上形状，并验证与 core `Decision` 的双向转换语义一致。
+    #[test]
+    fn decision_wire_matches_online_shape_and_round_trips() {
+        let cases = [
+            (DecisionWire::AllowOnce, json!({"decision":"allow_once"})),
+            (
+                DecisionWire::AlwaysAllowTool,
+                json!({"decision":"always_allow_tool"}),
+            ),
+            (
+                DecisionWire::AlwaysAllowPrefix {
+                    prefix: "ls".into(),
+                },
+                json!({"decision":"always_allow_prefix","prefix":"ls"}),
+            ),
+            (DecisionWire::Deny, json!({"decision":"deny"})),
+        ];
+        for (wire, expected) in cases.clone() {
+            assert_eq!(
+                serde_json::to_value(&wire).unwrap(),
+                expected,
+                "Decision 线上形状必须与 parse_client_decision 一致"
+            );
+            // Wire -> core -> Wire 必须回到自身。
+            let core: yi_agent_core::permission::Decision = wire.clone().into();
+            assert_eq!(DecisionWire::from(core), wire);
+        }
+    }
+
+    /// `ProcessStatus` 忠实镜像：逐变体与工具侧源类型序列化相等。
+    #[test]
+    fn process_status_wire_matches_tools_json() {
+        use yi_agent_tools::ProcessStatus;
+        let cases = [
+            ProcessStatus::Starting,
+            ProcessStatus::Running,
+            ProcessStatus::Ready,
+            ProcessStatus::Exited { code: None },
+            ProcessStatus::Exited { code: Some(0) },
+            ProcessStatus::Exited { code: Some(1) },
+            ProcessStatus::Killed,
+            ProcessStatus::FailedToStart {
+                reason: "spawn ENOENT".into(),
+            },
+        ];
+        for status in cases {
+            assert_eq!(
+                serde_json::to_value(ProcessStatusWire::from(&status)).unwrap(),
+                serde_json::to_value(&status).unwrap(),
+                "ProcessStatusWire 必须与工具侧 ProcessStatus 逐变体相等（含 exited 的 code:null）"
+            );
+        }
+    }
+
+    /// `ProcessInfo` / `ProcessReadResult` 忠实镜像：与工具侧源结构体序列化相等。
+    #[test]
+    fn process_info_and_read_results_match_tools_json() {
+        use yi_agent_tools::{
+            ManagedProcessSnapshot, OnExitPolicy, ProcessReadResult, ProcessStatus,
+        };
+
+        let snapshot = ManagedProcessSnapshot {
+            process_id: "p1".into(),
+            name: Some("dev".into()),
+            pid: Some(4242),
+            command: "npm run dev".into(),
+            cwd: "/w".into(),
+            status: ProcessStatus::Running,
+            ready: false,
+            on_exit: OnExitPolicy::Kill,
+            exit_code: None,
+            elapsed_sec: 1.5,
+            prevent_idle_sleep: true,
+        };
+        // `detected_urls` 由 `process.rs` 运行时追加（空则省略）；`prevent_idle_sleep`
+        // 在 TS 侧是 `?: boolean` 故用 `Option` 承载，但运行时恒 `Some(..)`，序列化
+        // 与源类型逐字节相同。直接拿源类型的 `to_value` 对比即可。
+        assert_eq!(
+            serde_json::to_value(ProcessInfoWire::from(&snapshot)).unwrap(),
+            serde_json::to_value(&snapshot).unwrap(),
+            "ProcessInfoWire 必须与 ManagedProcessSnapshot 的既有序列化逐字段相等"
+        );
+
+        let read = ProcessReadResult {
+            process_id: "p1".into(),
+            name: None,
+            stdout: "out".into(),
+            stderr: "err".into(),
+            next_cursor: 7,
+            truncated: true,
+            status: ProcessStatus::Exited { code: Some(0) },
+            ready: true,
+            prevent_idle_sleep: false,
+        };
+        assert_eq!(
+            serde_json::to_value(ProcessReadResultWire::from(&read)).unwrap(),
+            serde_json::to_value(&read).unwrap(),
+            "ProcessReadResultWire 必须与工具侧 ProcessReadResult 的既有序列化逐字段相等"
+        );
+    }
+
+    /// `ApprovalRequestParams` 与 `turn_driver.rs` 的 `json!` 既有输出逐键相等
+    /// （含 `prefix_suggestion: null` 常发）。
+    #[test]
+    fn approval_request_params_matches_turn_driver_json() {
+        let params = ApprovalRequestParams {
+            thread_id: "t".into(),
+            turn_id: "u".into(),
+            request_id: 3,
+            tool_name: "bash".into(),
+            tool_input: json!({"command":"ls"}),
+            prefix_suggestion: None,
+            kind: PermissionKindWire::Normal,
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({
+                "thread_id": "t",
+                "turn_id": "u",
+                "request_id": 3,
+                "tool_name": "bash",
+                "tool_input": {"command": "ls"},
+                "prefix_suggestion": null,
+                "kind": "Normal",
+            })
+        );
+    }
+
+    /// 宽松视图与旧 `protocol.ts` 的 `ProcessStatus` 同形：未知 `state` 也能表示。
+    #[test]
+    fn process_status_view_is_permissive() {
+        let unknown = ProcessStatusView {
+            state: "quantum_flux".into(),
+            code: None,
+            reason: None,
+        };
+        // 仅验证它可以构造（TS 侧 `state: string` + 可选 code/reason）。
+        assert_eq!(unknown.state, "quantum_flux");
     }
 }
