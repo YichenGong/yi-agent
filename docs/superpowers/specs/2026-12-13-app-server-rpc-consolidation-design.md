@@ -29,7 +29,7 @@
 
 4. **路由回归测试与注释漂移**：
    - `src/server/tests/thread_index.rs:328` 的 `unknown_method_returns_method_not_found` 路由守卫表遗漏了后来新增的 `flags/*`、`build/*`、`websearch/*`、`side/*`、`mcp/set`、以及部分 `kanban/*` / `model/*` / `thread/*` 方法。
-   - `src/rpc/mod.rs:276` 注释仍写“32 个字段”（实际为 42 个）；`src/server/transport/mod.rs:729` 注释仍写“16 个臂”（实际为 19 个，拆出 `Settings` 后为 20 个）。
+   - `src/rpc/mod.rs:276` 注释仍写“32 个字段”（实际为 43 个）；`src/server/transport/mod.rs:729` 注释仍写“16 个臂”（实际为 19 个，拆出 `Settings` 后为 20 个）。
 
 ---
 
@@ -197,7 +197,7 @@ impl AppState<'_> {
    - 将 `"settings/read"` 与 `"settings/write"` 的期望从 `Domain::Ui` 更新为 `Domain::Settings`。
    - 补全此前遗漏的域方法断言：
      - `flags/list`、`flags/set`、`build/info` → `Domain::Flags`
-     - `websearch/get`、`websearch/set`、`websearch/test` → `Domain::Websearch`
+     - `websearch/get`、`websearch/set`、`websearch/test` → `Domain::WebSearch`
      - `side/open`、`side/turnStart`、`side/turnInterrupt`、`side/close` → `Domain::Side`
      - `mcp/set` → `Domain::Mcp`
      - `model/probe` → `Domain::Model`
@@ -205,7 +205,7 @@ impl AppState<'_> {
      - `thread/context/read`、`thread/readItem`、`thread/group/create`、`thread/group/update`、`thread/group/setMembers`、`thread/group/delete` → `Domain::Thread`
    - 更新测试上方注释中的方法总数，使其与实际列表一致。
 2. **修正过期注释**：
-   - `src/rpc/mod.rs:276`：`AppState` 字段计数从“32 个字段”更新为准确数量（当前 42 个）。
+   - `src/rpc/mod.rs:276`：`AppState` 字段计数从“32 个字段”更新为准确数量（当前 43 个）。
    - `src/server/transport/mod.rs:729`：domain 分派注释从“16 个臂”更新为“20 个域臂”。
    - 同步更新引用旧文件名 `settings_rpc` 的注释（`src/server/tests/runtime_settings.rs:3`、`src/server/rpc_io.rs:22`、`crates/yi-agent-kanban-runner/src/readiness.rs:362`）。
 
