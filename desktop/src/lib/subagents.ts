@@ -301,14 +301,67 @@ export function openTarget(row: SubagentRow): string {
  *
  * Mutable and keyed by conversation, mirroring `ThreadStore`: notifications
  * arrive for background conversations too, and the rail must be current when
- * the user switches back. Callers re-render after each change.
+ * the user switches back. Each change bumps a version and notifies its
+ * subscribers, so React can re-render through `useSyncExternalStore` (see
+ * `hooks/useThreadStore.ts`) instead of an App-level forced re-render.
  */
 export class SubagentRailStore {
   private byThread = new Map<string, SubagentRow[]>();
 
+  /** Global monotonic version: the snapshot `useSyncExternalStore` polls. */
+  private version = 0;
+  /** Per-thread versions, maintained only for threads that have listeners. */
+  private threadVersions = new Map<string, number>();
+  private listeners = new Set<() => void>();
+  private threadListeners = new Map<string, Set<() => void>>();
+
+  /** Subscribe to changes of any conversation. Returns an unsubscribe function. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Subscribe to one conversation's rail. Returns an unsubscribe function. */
+  subscribeThread(threadId: string, listener: () => void): () => void {
+    let set = this.threadListeners.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.threadListeners.set(threadId, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.threadListeners.get(threadId);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) this.threadListeners.delete(threadId);
+    };
+  }
+
+  getVersion(): number {
+    return this.version;
+  }
+
+  getThreadVersion(threadId: string): number {
+    return this.threadVersions.get(threadId) ?? 0;
+  }
+
+  /** Bump the versions touched by one change and notify the subscribers. */
+  private emit(threadId: string): void {
+    this.version += 1;
+    this.threadVersions.set(threadId, (this.threadVersions.get(threadId) ?? 0) + 1);
+    const set = this.threadListeners.get(threadId);
+    if (set) {
+      for (const fn of [...set]) fn();
+    }
+    for (const fn of [...this.listeners]) fn();
+  }
+
   /** Replace a conversation's list, as a whole-list push or a fresh read does. */
   set(threadId: string, children: AgentChild[]): void {
     this.byThread.set(threadId, applyChildrenUpdated(children));
+    this.emit(threadId);
   }
 
   get(threadId: string): SubagentRow[] {
@@ -322,7 +375,13 @@ export class SubagentRailStore {
   }
 
   drop(threadId: string): void {
-    this.byThread.delete(threadId);
+    // Only a real removal is a change: dropping an unknown thread would
+    // otherwise wake every subscriber for nothing.
+    if (!this.byThread.delete(threadId)) return;
+    // Keep the version monotonic for a still-subscribed thread; otherwise drop
+    // the counter so a removed conversation leaves no bookkeeping behind.
+    if (!this.threadListeners.has(threadId)) this.threadVersions.delete(threadId);
+    this.emit(threadId);
   }
 }
 
