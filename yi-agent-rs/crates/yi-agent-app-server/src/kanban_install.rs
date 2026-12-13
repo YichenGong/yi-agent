@@ -27,7 +27,7 @@ pub(crate) fn added_path(project: &Path) -> PathBuf {
 }
 
 /// 这个项目添加过看板吗。**只看文件在不在**，不解析内容。
-pub(crate) fn is_added(project: &Path) -> bool {
+pub fn is_added(project: &Path) -> bool {
     added_path(project).is_file()
 }
 

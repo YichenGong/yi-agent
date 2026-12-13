@@ -9,6 +9,15 @@ pub mod group_store;
 pub mod image_upload;
 // 「这个项目装过看板」的权威事实：`added.json` 存在即已添加。
 pub(crate) mod kanban_install;
+/// 看板装配/卸载契约的公开出口：桌面端与 TUI 共用同一份实现，不得各写一遍。
+///
+/// 底层模块 `kanban_install` 与 `rpc` 仍是 crate 私有，本模块把其中经过测试的
+/// 那几个函数重新导出为公开路径。这样「怎么装配看板」只有一个实现，TUI 与
+/// 桌面端不可能漂移。
+pub mod kanban_ops {
+    pub use crate::kanban_install::is_added;
+    pub use crate::rpc::kanban::{RemovalPlan, install_project, plan_removal, uninstall_project};
+}
 // 看板面板的宿主侧支撑：部署监督清单 + 经 `plugin.query` 转发看板数据。
 pub(crate) mod kanban_rpc;
 // 看板功能开关门禁（生产读 flags.json，测试可注入闭合句柄）。
