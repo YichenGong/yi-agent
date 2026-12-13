@@ -749,29 +749,16 @@ fn home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
-/// 实例状态根：`YI_AGENT_HOME` 优先，否则 `<home>/.yi-agent`。
+/// 实例状态根：`YI_AGENT_HOME` 优先，否则 `<home>/.yi-agent`；覆盖值若不以
+/// `.yi-agent` 结尾会自动补上，纯空白覆盖视为未设置。
 ///
-/// 与 `yi_agent_store::paths::instance_home_from` 同一套归一化：覆盖值若不以
-/// `.yi-agent` 结尾会自动补上，这样所有消费者都能安全地拼 `.yi-agent/...`，
-/// 不会出现 `<dir>/.yi-agent/.yi-agent/...` 的双重嵌套。桌面壳刻意不依赖
-/// app-server crate，故此处镜像同一规则（sidecar 侧读的是同一个环境变量，
-/// 两侧因此解析到同一个目录）。
+/// 规则由 [`yi_agent_paths`] 提供（全仓唯一实现，sidecar 侧读同一个环境变量，
+/// 两侧因此解析到同一个目录）。这里只保留历史签名，方便调用方传 `Option`。
 fn instance_home_from(
     override_value: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = override_value.filter(|value| !value.is_empty()) {
-        let dir = PathBuf::from(dir);
-        // 纯空白不算有效覆盖：`YI_AGENT_HOME="   "` 多半是启动脚本写错了。
-        if dir.as_os_str().to_string_lossy().trim().is_empty() {
-            // fall through to the default
-        } else if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-            return Some(dir);
-        } else {
-            return Some(dir.join(".yi-agent"));
-        }
-    }
-    home.map(|home| home.join(".yi-agent"))
+    yi_agent_paths::instance_home_from_env(override_value, home)
 }
 
 /// 进程级的实例状态根：`YI_AGENT_HOME` 环境变量 + `dirs::home_dir()`。

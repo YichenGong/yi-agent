@@ -5193,6 +5193,7 @@ dependencies = [
  "yi-agent-flags",
  "yi-agent-kanban-core",
  "yi-agent-mcp",
+ "yi-agent-paths",
  "yi-agent-power",
  "yi-agent-relay",
  "yi-agent-runtime",
@@ -5475,6 +5476,7 @@ dependencies = [
  "wiremock",
  "yi-agent-core",
  "yi-agent-llm",
+ "yi-agent-paths",
  "yi-agent-skills",
  "zip",
 ]

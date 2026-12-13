@@ -51,6 +51,8 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 # 开关判定的唯一真源。本 crate 刻意不依赖 `yi-agent-store`（它带 bundled
 # rusqlite），所以引入它不会把 SQLite 链进桌面二进制。
 yi-agent-flags = { path = "../../yi-agent-rs/crates/yi-agent-flags" }
+# 实例状态根的唯一解析规则（零依赖，仅 std），与 sidecar 侧读同一份实现。
+yi-agent-paths = { path = "../../yi-agent-rs/crates/yi-agent-paths" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # 物理刘海探测与 NSWindow 层级：必须直接持有 AppKit 绑定，Tauri 的

@@ -22,6 +22,8 @@ yi-agent-flags = { workspace = true }
 # 保活策略与平台断言。app-server 是唯一持有断言的进程（见 spec「为什么是单一持有者」）。
 yi-agent-power = { workspace = true }
 yi-agent-store = { workspace = true }
+# 实例状态根的解析规则（零依赖）。`skills_home_from` 不再自带一份副本。
+yi-agent-paths = { workspace = true }
 yi-agent-subagent = { workspace = true }
 # `skill/list` / `skill/read` 枚举与读取三层 skill 根。
 yi-agent-skills = { workspace = true }

@@ -1,0 +1,45 @@
+# yi-agent-paths
+
+## 模块说明
+
+实例状态根（instance home）解析的唯一实现。把 `YI_AGENT_HOME` / `YI_AGENT_INSTANCE_HOME` /
+`$HOME` 到具体目录的规则收敛到一处，供宿主、`yi-agent-store`、`yi-agent-flags`、看板三 crate、
+`yi-agent-tools`、`yi-agent-app-server` 与桌面壳共同转发，消除此前"1 个规范实现 + 7 个独立副本
++ 1 个退化实现"的漂移面。设计见
+[2026-12-13-yi-agent-paths-design.md](../superpowers/specs/2026-12-13-yi-agent-paths-design.md)，
+实现计划见 [2026-12-13-yi-agent-paths.md](../superpowers/plans/2026-12-13-yi-agent-paths.md)。
+
+## 范围边界
+
+**做什么：**
+
+- `lib.rs`：`os_home` / `instance_home` / `instance_home_from_env` / `instance_home_from_values` /
+  `instance_home_for_sockets` / `home_join` 与三个常量（`INSTANCE_DIR_NAME`、`ENV_INSTANCE_HOME`、
+  `ENV_HOME_OVERRIDE`）
+- 空白与 `.yi-agent` 后缀归一化：纯空白覆盖视为未设置；覆盖值末级不是 `.yi-agent` 时补一层
+
+**不做什么：**
+
+- 不解析项目级 runtime 目录（仍在 `yi-agent-store` 的 `runtime_directory`）
+- 不引入 `dirs`：桌面壳的 passwd 回退留在 `desktop/src-tauri/src/bridge.rs` 的 `home_dir()`
+- 不定义任何错误类型：解析不到返回 `Option::None`，调用方自行决定回退
+
+## 功能
+
+本 crate 由 Task 1 建立（`68492539`），Task 2–4 把消费者逐个迁到它上面。判据统一用
+`cargo test -p yi-agent-paths`（8 passed）与 `grep -rn 'fn instance_home'` 两类可执行检查。
+
+- [x] crate 零第三方依赖 — `Cargo.toml` 的 `[dependencies]` 为空段；`ci` 的 `audit-deps-check` 也盯它。判据：`cd desktop/src-tauri && cargo tree -p yi-agent-paths --prefix none` 仅输出 `yi-agent-paths v0.1.21 (…/crates/yi-agent-paths)` 一行
+- [x] 二源解析 `instance_home_from_env` — `src/lib.rs:33`；覆盖值非纯空白时赢，末级为 `.yi-agent` 原样返回，否则 `join(".yi-agent")`；否则 `home.join(".yi-agent")`。判据：`cargo test -p yi-agent-paths --lib instance_home_from_env` 覆盖 `home_only_appends_dot_yi_agent`（`lib.rs:86`）、`override_without_suffix_appends_dot_yi_agent`（`:94`）、`override_with_suffix_is_kept_as_is`（`:102`）
+- [x] 空白覆盖统一语义 — `src/lib.rs:10` 的 `non_blank_os`：UTF-8 值按 `trim()` 判空，非 UTF-8 值只判 `is_empty()`，因此合法非 UTF-8 Unix 路径不被丢弃。判据：`cargo test -p yi-agent-paths --lib empty_or_whitespace_override_falls_back_to_home`（`lib.rs:110`）
+- [x] 三源解析 `instance_home_from_values` — `src/lib.rs:47`；`YI_AGENT_INSTANCE_HOME` 原样（不补后缀）> `YI_AGENT_HOME` > `HOME`。判据：`three_source_instance_home_wins_verbatim_without_suffix`（`:121`）、`three_source_whitespace_instance_home_falls_back_to_override`（`:133`）、`three_source_whitespace_all_falls_back_to_home`（`:145`）
+- [x] 进程环境入口 — `src/lib.rs:58` 的 `instance_home()` 与 `:64` 的 `instance_home_for_sockets()`；`os_home()`（`:28`）读 `HOME` 且过滤纯空白，`home_join()`（`:71`）在实例根下拼相对路径。判据：`cargo test -p yi-agent-paths`（8 passed）；`none_when_no_env_or_home`（`:80`）钉住"两者都缺 → None"
+- [x] `yi-agent-store` 转发（Task 2）— `src/paths.rs:21` 的 `instance_home`、`:12` 的 `os_home`、`:47` 的 `home_join` 均只转调 `yi_agent_paths`；`scope.rs:225` 的 `instance_home_for_sockets`、`:242` 的 `instance_home_from_env` 同样只做转发（公开签名不变）。判据：`cargo test -p yi-agent-store`
+- [x] `yi-agent-flags` 转发（Task 2）— `src/store.rs:50` 的私有 `instance_home` 只剩一行 `yi_agent_paths::instance_home()`，`flags_path`（`:40`）据此拼 `flags.json`。判据：`cargo test -p yi-agent-flags --lib instance_home_matches_the_store_crate`（`store.rs:205`，跨 crate 逐字对照）
+- [x] 看板三 crate 转发（Task 3）— `yi-agent-kanban-core/src/layout.rs:44`、`yi-agent-kanban-ipc/src/daemon_socket.rs:76`（只保留 `Option -> Result` 映射）、`yi-agent-kanban-runner/src/service.rs:484` 均转调本 crate。判据：`cargo test -p yi-agent-kanban-core -p yi-agent-kanban-ipc -p yi-agent-kanban-runner`
+- [x] 修复 `resident::default_dir` 忽略 `YI_AGENT_HOME` 的缺陷（Task 3）— `yi-agent-kanban-runner/src/resident.rs:40` 的 `default_dir_from` 转调 `instance_home_from_env`，与宿主 `yi-agent-store::resident::default_dir` 落到同一目录。判据：`cargo test -p yi-agent-kanban-runner --lib default_dir_respects_yi_agent_home_override`（`resident.rs:225`）
+- [x] `yi-agent-tools` 转发（Task 4）— 私有 `instance_home()` 已删除，`src/web/config.rs:173` 的 `websearch_path()` 直接调 `yi_agent_paths::instance_home()`（`:174`），不可解析时仍回退 `.yi-agent/websearch.json`。判据：`cargo test -p yi-agent-tools --lib web::config`（10 passed）
+- [x] `yi-agent-app-server` 转发（Task 4）— `src/server/watchman.rs:42` 的 `skills_home_from` 保留 `Option<&OsStr> -> PathBuf` 签名，函数体为 `yi_agent_paths::instance_home_from_env(override_home, home.map(Path::new)).unwrap_or_default()`（`:46`）。判据：`cargo test -p yi-agent-app-server --all-features --lib path_semantics`（3 passed）
+- [x] 桌面壳转发（Task 4）— `desktop/src-tauri/src/bridge.rs:757` 的 `instance_home_from` 委托本 crate，`instance_home()`（`:765`）刻意继续传 `dirs::home_dir()` 以保留 passwd 回退；`sidecar_cwd_from` 与 `remote/argv.rs` 未动。判据：`cd yi-agent-rs && just desktop-rust-check -- --skip the_main_window_has_a_policy_at_all --skip the_main_window_embeds_nothing`（214 个 lib 测试含 4 个 `instance_home_*` 全过）
+- [x] 桌面壳依赖树不新增第三方 crate — `desktop/src-tauri/Cargo.lock` 仅新增 `yi-agent-paths` 这个本地包，以及 `desktop`、`yi-agent-flags` 对它的依赖行。判据：`cd desktop/src-tauri && cargo tree --prefix none | sed 's/ v.*//' | sort -u | wc -l` 与迁移前同为 289；`grep -ci rusqlite Cargo.lock` 为 0
+- [x] 全仓只剩单一解析实现 — 本 crate 之外的 `fn instance_home*` 都已退化为一行转发或环境读取壳（`bridge.rs:765` 只读 `YI_AGENT_HOME` 再交给 `instance_home_from`，不含后缀/空白规则）。判据：`grep -rn 'fn instance_home' yi-agent-rs/crates/*/src desktop/src-tauri/src` 的输出中，`yi-agent-paths/src/lib.rs` 是唯一带判定逻辑的位置
