@@ -271,3 +271,123 @@ describe("KanbanCardItem", () => {
     expect(screen.getByText("排队中")).toBeTruthy();
   });
 });
+
+describe("KanbanCardItem dependency visuals", () => {
+  const renderCard = (
+    rawCards: Array<Record<string, unknown>>,
+    index = 0,
+    props: Partial<Parameters<typeof KanbanCardItem>[0]> = {},
+  ) => {
+    const cards = toCards({ cards: rawCards });
+    return render(
+      <ul>
+        <KanbanCardItem
+          card={cards[index]}
+          selected={false}
+          mergeBusy={false}
+          onSelect={vi.fn()}
+          onMergeRequest={vi.fn()}
+          onMergeCancel={vi.fn()}
+          {...props}
+        />
+      </ul>,
+    );
+  };
+
+  it("renders no dependency chrome at all for a plain card", () => {
+    const { container } = renderCard([{ id: "plain", title: "Plain card", state: "queued" }]);
+    expect(container.querySelector("[data-dependency-summary]")).toBeNull();
+    expect(container.querySelector("[data-blocking-count]")).toBeNull();
+    expect(container.querySelector("[data-related]")).toBeNull();
+  });
+
+  it("shows the waiting status label and summary line for a card waiting on a dependency", () => {
+    const { container } = renderCard([
+      {
+        id: "b",
+        title: "Card B",
+        state: "queued",
+        depends_on: ["a"],
+        blocked_by: [
+          { id: "a", title: "Card A", state: "running", reason: "waiting" },
+        ],
+      },
+    ]);
+
+    expect(screen.getByText("等待前置")).toBeTruthy();
+    const summary = container.querySelector("[data-dependency-summary]");
+    expect(summary).not.toBeNull();
+    expect(summary!.textContent).toBe("等「Card A」合并");
+    expect(summary!.getAttribute("data-abnormal")).toBeNull();
+    // 正常等待不进「需关注」，色点仍是中性灰。
+    expect(container.querySelector(".bg-trace-danger")).toBeNull();
+    expect(container.querySelector(".bg-fg-faint")).not.toBeNull();
+  });
+
+  it("marks an abnormal dependency with a danger tone and danger summary", () => {
+    const { container } = renderCard([
+      {
+        id: "b",
+        title: "Card B",
+        state: "queued",
+        depends_on: ["a"],
+        blocked_by: [
+          { id: "a", title: "Card A", state: "failed", reason: "failed" },
+        ],
+      },
+    ]);
+
+    expect(screen.getByText("前置已失败")).toBeTruthy();
+    expect(container.querySelector(".bg-trace-danger")).not.toBeNull();
+    const summary = container.querySelector("[data-dependency-summary]");
+    expect(summary!.textContent).toBe("前置「Card A」已失败");
+    expect(summary!.getAttribute("data-abnormal")).toBe("true");
+    expect(summary!.className).toContain("text-trace-danger");
+  });
+
+  it("shows a downstream blocking badge for an unfinished card with dependents", () => {
+    const { container } = renderCard([
+      {
+        id: "a",
+        title: "Card A",
+        state: "running",
+        dependents: [
+          { id: "b", title: "Card B", state: "queued" },
+          { id: "c", title: "Card C", state: "queued" },
+        ],
+      },
+    ]);
+
+    const badge = container.querySelector("[data-blocking-count]");
+    expect(badge).not.toBeNull();
+    expect(badge!.textContent).toBe("阻塞 2 项");
+    expect(badge!.getAttribute("title")).toContain("Card B");
+    expect(badge!.getAttribute("title")).toContain("Card C");
+  });
+
+  it("hides the blocking badge once the card is done", () => {
+    const { container } = renderCard([
+      {
+        id: "a",
+        title: "Card A",
+        state: "done",
+        dependents: [{ id: "b", title: "Card B", state: "queued" }],
+      },
+    ]);
+    expect(container.querySelector("[data-blocking-count]")).toBeNull();
+  });
+
+  it.each([
+    ["upstream", "border-trace-info/60"],
+    ["downstream", "border-trace-success/60"],
+  ] as const)("soft-highlights a %s neighbour card", (related, expectedClass) => {
+    const { container } = renderCard(
+      [{ id: "a", title: "Card A", state: "queued" }],
+      0,
+      { related },
+    );
+    const item = container.querySelector("[data-related]")!;
+    expect(item.getAttribute("data-related")).toBe(related);
+    expect(item.className).toContain(expectedClass);
+  });
+});

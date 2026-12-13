@@ -1,15 +1,27 @@
 import { useI18n } from "../lib/i18n";
 import {
   type KanbanCard,
+  type KanbanCardRelation,
   type KanbanStatusTone,
+  cardDependencySummary,
   cardPrimaryTimestamp,
   cardStatusMeta,
   formatRelativeTime,
 } from "../lib/kanbanColumns";
 
+/**
+ * 选中的那张卡与当前卡的关系：直接前置（upstream）或直接下游（downstream）。
+ *
+ * 只画柔和描边，不画连线：连线要算布局，而「谁是上下游」这件事一个描边就够
+ * 回答。`null` / 不传即普通卡，视觉上完全不变。
+ */
+export type { KanbanCardRelation };
+
 export interface KanbanCardItemProps {
   card: KanbanCard;
   selected: boolean;
+  /** 与当前选中卡的直接依赖关系；只影响描边，不影响任何行为。 */
+  related?: KanbanCardRelation;
   pendingAction?: "request" | "cancel";
   mergeBusy: boolean;
   onSelect: (cardId: string) => void;
@@ -34,6 +46,18 @@ function toneDotClass(tone: KanbanStatusTone): string {
   }
 }
 
+/** 关联高亮的柔和描边；未选中任何卡时返回空串（卡片外观与改版前一致）。 */
+function relationBorderClass(related: KanbanCardRelation): string {
+  switch (related) {
+    case "upstream":
+      return " border-trace-info/60";
+    case "downstream":
+      return " border-trace-success/60";
+    default:
+      return "";
+  }
+}
+
 /**
  * 桌面端单张看板卡。
  *
@@ -48,6 +72,7 @@ function toneDotClass(tone: KanbanStatusTone): string {
 export function KanbanCardItem({
   card,
   selected,
+  related = null,
   pendingAction,
   mergeBusy,
   onSelect,
@@ -58,6 +83,11 @@ export function KanbanCardItem({
   const { t } = useI18n();
   const meta = cardStatusMeta(card);
   const relativeTime = formatRelativeTime(cardPrimaryTimestamp(card));
+  const dependencySummary = cardDependencySummary(card);
+  // 完成卡不再阻塞任何人：那时下游早已被解锁（或由人工另行处理），角标只会
+  // 在历史卡上留一句过时的话。
+  const blockingCount =
+    card.state !== "done" ? card.dependents.length : 0;
   const canOpenThread = Boolean(card.threadId && onOpenThread);
 
   const renderActions = () => {
@@ -106,10 +136,13 @@ export function KanbanCardItem({
 
   return (
     <li
+      data-card-id={card.id}
+      data-related={related ?? undefined}
       className={`group rounded border px-2 py-1.5 text-xs transition-colors ${
         selected
           ? "border-line-strong bg-raised/50 ring-1 ring-line-strong/60"
-          : "border-line bg-surface hover:border-line-strong hover:bg-raised/25"
+          : "border-line bg-surface hover:border-line-strong hover:bg-raised/25" +
+            relationBorderClass(related)
       }`}
     >
       <div className="flex items-start justify-between gap-1.5">
@@ -163,6 +196,29 @@ export function KanbanCardItem({
           </span>
         )}
       </div>
+
+      {dependencySummary !== null && (
+        <p
+          data-dependency-summary=""
+          data-abnormal={dependencySummary.abnormal ? "true" : undefined}
+          title={dependencySummary.tooltip}
+          className={`mt-1 truncate text-[11px] ${
+            dependencySummary.abnormal ? "text-trace-danger" : "text-fg-subtle"
+          }`}
+        >
+          {dependencySummary.text}
+        </p>
+      )}
+
+      {blockingCount > 0 && (
+        <p
+          data-blocking-count=""
+          title={card.dependents.map((dependent) => dependent.title).join("\n")}
+          className="mt-1 truncate text-[11px] text-fg-subtle"
+        >
+          {t("kanban.deps.blocking", { count: blockingCount })}
+        </p>
+      )}
 
       {card.kind === "merge" && card.source && (
         <p className="mt-1 truncate font-mono text-[11px] text-fg-subtle">

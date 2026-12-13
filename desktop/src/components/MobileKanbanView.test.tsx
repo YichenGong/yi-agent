@@ -314,4 +314,57 @@ describe("MobileKanbanView", () => {
     expect(screen.queryByRole("button", { name: "加入合并队列" })).toBeNull();
     expect(screen.queryByRole("button", { name: "合并" })).toBeNull();
   });
+
+  it("在移动端卡片上渲染依赖摘要、异常高亮、下游角标与关联高亮", () => {
+    const waiting = {
+      id: "waiting",
+      title: "等待卡",
+      state: "queued",
+      depends_on: ["a"],
+      blocked_by: [{ id: "a", title: "前置 A", state: "running", reason: "waiting" }],
+    };
+    const abnormal = {
+      id: "abnormal",
+      title: "异常卡",
+      state: "queued",
+      depends_on: ["x"],
+      blocked_by: [{ id: "x", title: "前置 X", state: "failed", reason: "failed" }],
+      dependents: [
+        { id: "d1", title: "下游一", state: "queued" },
+        { id: "d2", title: "下游二", state: "queued" },
+      ],
+    };
+    const { container } = renderView([waiting, abnormal], {
+      relatedCardIds: { waiting: "upstream", abnormal: "downstream" },
+    });
+
+    expect(screen.getByText("等待前置")).toBeTruthy();
+    expect(screen.getByText("前置已失败")).toBeTruthy();
+
+    const summaries = container.querySelectorAll("[data-dependency-summary]");
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0].textContent).toBe("等「前置 A」合并");
+    expect(summaries[1].textContent).toBe("前置「前置 X」已失败");
+    expect(summaries[1].getAttribute("data-abnormal")).toBe("true");
+
+    const badge = container.querySelector("[data-blocking-count]");
+    expect(badge?.textContent).toBe("阻塞 2 项");
+
+    // 关联高亮：选中卡的上游/下游各一块。
+    expect(
+      container.querySelector('[data-related="upstream"]')?.textContent,
+    ).toContain("等待卡");
+    expect(
+      container.querySelector('[data-related="downstream"]')?.textContent,
+    ).toContain("异常卡");
+    // 普通卡没有任何额外视觉噪音。
+    expect(container.querySelectorAll("[data-dependency-summary]").length).toBe(2);
+  });
+
+  it("无依赖的普通卡不渲染依赖摘要或角标", () => {
+    const { container } = renderView([{ id: "plain", title: "普通卡", state: "queued" }]);
+    expect(container.querySelector("[data-dependency-summary]")).toBeNull();
+    expect(container.querySelector("[data-blocking-count]")).toBeNull();
+    expect(container.querySelector("[data-related]")).toBeNull();
+  });
 });

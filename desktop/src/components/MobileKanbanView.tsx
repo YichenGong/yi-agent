@@ -5,7 +5,9 @@ import {
   COLUMN_ORDER,
   DONE_COLLAPSED_LIMIT,
   type KanbanCard,
+  type KanbanCardRelation,
   type KanbanColumn,
+  cardDependencySummary,
   cardPrimaryTimestamp,
   cardStatusMeta,
   formatRelativeTime,
@@ -40,6 +42,13 @@ export interface MobileKanbanViewProps {
   isFiltered?: boolean;
   /** 清除全部筛选条件。 */
   onClearFilters?: () => void;
+  /**
+   * 卡片 id → 与选中卡的直接依赖关系。
+   *
+   * 用一张表而不是逐卡闭包：卡片列表很长时每个元素都去问一次「我是不是上游」
+   * 既啰嗦又容易两处判据漂移；由调用方一次算好，这里只查表。
+   */
+  relatedCardIds?: Record<string, KanbanCardRelation>;
 }
 
 /** 列头语义色点：只做状态指示，不承担文字对比度。 */
@@ -63,6 +72,18 @@ function toneDotClass(tone: ReturnType<typeof cardStatusMeta>["tone"]): string {
       return "bg-trace-info";
     default:
       return "bg-fg-faint";
+  }
+}
+
+/** 关联高亮的柔和描边；与桌面卡片同一套色，两个视口说法一致。 */
+function relatedBorderClass(related: KanbanCardRelation | undefined): string {
+  switch (related) {
+    case "upstream":
+      return " border-trace-info/60";
+    case "downstream":
+      return " border-trace-success/60";
+    default:
+      return "";
   }
 }
 
@@ -108,6 +129,7 @@ export function MobileKanbanView({
   totalColumns,
   isFiltered = false,
   onClearFilters,
+  relatedCardIds,
 }: MobileKanbanViewProps) {
   const { t } = useI18n();
   const columnTitles = getColumnTitles();
@@ -337,6 +359,11 @@ export function MobileKanbanView({
                         const relativeTime = formatRelativeTime(
                           cardPrimaryTimestamp(card),
                         );
+                        const dependencySummary = cardDependencySummary(card);
+                        const blockingCount =
+                          card.state !== "done" ? card.dependents.length : 0;
+                        const related: KanbanCardRelation =
+                          relatedCardIds?.[card.id] ?? null;
                         // 传了 onSelectCard 就打开抽屉，不再要求卡带会话；
                         // 否则退回旧行为：有会话就点标题直达。
                         const canOpenThread = Boolean(
@@ -351,10 +378,13 @@ export function MobileKanbanView({
                         return (
                           <li
                             key={card.id}
+                            data-card-id={card.id}
+                            data-related={related ?? undefined}
                             className={`rounded-md border p-2.5 ${
                               card.id === selectedCardId
                                 ? "border-line-strong bg-raised/50"
-                                : "border-line bg-surface"
+                                : "border-line bg-surface" +
+                                  relatedBorderClass(related)
                             }`}
                           >
                             {/*
@@ -429,6 +459,35 @@ export function MobileKanbanView({
                                 </span>
                               )}
                             </div>
+
+                            {dependencySummary !== null && (
+                              <p
+                                data-dependency-summary=""
+                                data-abnormal={
+                                  dependencySummary.abnormal ? "true" : undefined
+                                }
+                                title={dependencySummary.tooltip}
+                                className={`mt-1 truncate text-[11px] ${
+                                  dependencySummary.abnormal
+                                    ? "text-trace-danger"
+                                    : "text-fg-subtle"
+                                }`}
+                              >
+                                {dependencySummary.text}
+                              </p>
+                            )}
+
+                            {blockingCount > 0 && (
+                              <p
+                                data-blocking-count=""
+                                title={card.dependents
+                                  .map((dependent) => dependent.title)
+                                  .join("\n")}
+                                className="mt-1 truncate text-[11px] text-fg-subtle"
+                              >
+                                {t("kanban.deps.blocking", { count: blockingCount })}
+                              </p>
+                            )}
 
                             {card.detail && (
                               <p className="mt-1 truncate text-[11px] text-fg-subtle">
