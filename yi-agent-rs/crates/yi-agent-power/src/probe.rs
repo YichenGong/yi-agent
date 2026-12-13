@@ -9,10 +9,6 @@
 //! 局域网有地址而上游断开时允许保活，这是「保任务优先」的显式取舍。
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-pub trait PowerProbe: Send + Sync {
-    fn on_ac(&self) -> bool;
-}
-
 /// 一次 `getifaddrs` 快照里单个接口的聚合视图：同名接口的多条地址节点合并
 /// 成一项，`flags` 取并集。平台层只负责复制，资格判定在这里做纯函数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,12 +35,6 @@ impl NetworkState {
     pub fn eligible(self) -> bool {
         !matches!(self, Self::Offline)
     }
-}
-
-/// 网络资格探针。三态而非布尔：采样失败与「确认离线」是两件事，
-/// 混成一个 `false` 会让一次 FFI 抖动被当成断网。
-pub trait NetProbe: Send + Sync {
-    fn state(&self) -> NetworkState;
 }
 
 pub fn is_on_ac(power_source_type: &str) -> bool {
@@ -113,26 +103,23 @@ impl SystemPowerProbe {
     pub fn new() -> Self {
         Self
     }
-}
-impl Default for SystemPowerProbe {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
-#[cfg(target_os = "macos")]
-impl PowerProbe for SystemPowerProbe {
-    fn on_ac(&self) -> bool {
+    #[cfg(target_os = "macos")]
+    pub fn on_ac(&self) -> bool {
         mac::providing_power_source_type()
             .map(|ty| is_on_ac(&ty))
             .unwrap_or(true)
     }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn on_ac(&self) -> bool {
+        true
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-impl PowerProbe for SystemPowerProbe {
-    fn on_ac(&self) -> bool {
-        true
+impl Default for SystemPowerProbe {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -196,20 +183,19 @@ impl SystemNetProbe {
     pub fn new() -> Self {
         Self
     }
-}
-impl Default for SystemNetProbe {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
-impl NetProbe for SystemNetProbe {
-    fn state(&self) -> NetworkState {
+    pub fn state(&self) -> NetworkState {
         // 采样失败（含无 unix 支持的构建）是 `Unknown`，不是 `Offline`。
         match collect_interfaces() {
             Some(interfaces) => network_state(&interfaces),
             None => NetworkState::Unknown,
         }
+    }
+}
+
+impl Default for SystemNetProbe {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
