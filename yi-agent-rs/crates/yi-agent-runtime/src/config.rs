@@ -76,11 +76,13 @@ pub const MAX_TURNS_DEFAULT: u32 = 5000;
 /// 触发自动压缩的上下文占比（百分数）。
 pub const COMPACT_RATIO_DEFAULT: u32 = 80;
 
-/// 压缩时保留的真实用户输入 token 数。
-pub const COMPACT_USER_BUDGET_DEFAULT: usize = 20_000;
+/// 压缩时保留的真实用户输入 token 数。唯一真源在 `yi_agent_core::compact`。
+pub const COMPACT_USER_BUDGET_DEFAULT: usize =
+    yi_agent_core::compact::DEFAULT_COMPACT_USER_BUDGET_TOKENS;
 
-/// 压缩时保留的完整工具交互 token 数。
-pub const COMPACT_TOOL_BUDGET_DEFAULT: usize = 12_000;
+/// 压缩时保留的完整工具交互 token 数。唯一真源在 `yi_agent_core::compact`。
+pub const COMPACT_TOOL_BUDGET_DEFAULT: usize =
+    yi_agent_core::compact::DEFAULT_COMPACT_TOOL_BUDGET_TOKENS;
 
 /// 注入系统提示词的技能目录字节预算。
 pub const SKILLS_CATALOG_BUDGET_DEFAULT: usize = 8_192;
@@ -91,11 +93,12 @@ pub const MAX_HISTORY_IMAGES_MIN: u32 = 1;
 pub const MAX_HISTORY_IMAGES_MAX: u32 = 1000;
 
 /// 图片最大长边的默认值（`vision.max_image_dimension`）。
-pub const MAX_IMAGE_DIMENSION_DEFAULT: u32 = 2048;
+/// 唯一真源在 `yi_agent_core::agent`。
+pub const MAX_IMAGE_DIMENSION_DEFAULT: u32 = yi_agent_core::agent::DEFAULT_MAX_IMAGE_DIMENSION;
 /// 图片最大长边的合法区间下限（`vision.max_image_dimension`）。
-pub const MAX_IMAGE_DIMENSION_MIN: u32 = 256;
+pub const MAX_IMAGE_DIMENSION_MIN: u32 = yi_agent_core::agent::MIN_CONFIGURABLE_IMAGE_DIMENSION;
 /// 图片最大长边的合法区间上限（`vision.max_image_dimension`）。
-pub const MAX_IMAGE_DIMENSION_MAX: u32 = 6000;
+pub const MAX_IMAGE_DIMENSION_MAX: u32 = yi_agent_core::agent::MAX_CONFIGURABLE_IMAGE_DIMENSION;
 
 /// 合并「用户配置上限」与「模型探测上限」：两者都有取较小值，只有一个就用它，
 /// 都没有则不限（`None`）。

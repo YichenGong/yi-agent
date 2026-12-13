@@ -20,11 +20,12 @@ pub(crate) const MAX_ENCODED_BASE64_BYTES: usize = DEFAULT_BASE64_BUDGET;
 /// 覆盖 `DEFAULT_BASE64_BUDGET` 的环境变量名。
 const MAX_ENCODED_ENV: &str = "YI_AGENT_VIEW_IMAGE_MAX_BASE64_BYTES";
 /// 可配置的图片最大长边默认值（`vision.max_image_dimension` 缺省时使用）。
-pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 2048;
-/// 可配置的最大长边下限：低于它会让图片小到不可读。
-pub const MIN_CONFIGURABLE_IMAGE_DIMENSION: u32 = 256;
-/// 可配置的最大长边上限（与 `detail: original` 同档）。
-pub const MAX_CONFIGURABLE_IMAGE_DIMENSION: u32 = 6000;
+///
+/// 唯一真源在 `yi_agent_core::agent`；这里 re-export 保持既有
+/// `yi_agent_tools::image_prep::DEFAULT_MAX_IMAGE_DIMENSION` 路径不变。
+pub use yi_agent_core::agent::{
+    DEFAULT_MAX_IMAGE_DIMENSION, MAX_CONFIGURABLE_IMAGE_DIMENSION, MIN_CONFIGURABLE_IMAGE_DIMENSION,
+};
 /// Longest-edge cap for `detail: high` when the caller does not override it.
 ///
 /// 生产路径一律经 [`prepare_image_bytes_with_max_dim`] 显式传参，故只有测试
