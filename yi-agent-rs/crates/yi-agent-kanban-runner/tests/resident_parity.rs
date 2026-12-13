@@ -8,15 +8,18 @@
 //! 正式版各一个）时插件把登记写进 `$HOME/.yi-agent`，而宿主去实例根找——登记
 //! 等于没写，看板想拉的 daemon 从来没起来。
 //!
+//! 因此这里调用的是**生产入口** `resident::default_dir()` 本身（而不是它的纯函数
+//! 内核）：环境变量名写错、参数顺序接反这类缺陷只有真跑入口才抓得到。
+//!
 //! # 为什么放在 `tests/`（独立进程）
 //!
 //! 本 crate 的 lib 测试里 `cli.rs` 的用例会临时 `set_var(YI_AGENT_HOME, …)` 再
 //! 复原。放到独立的集成测试二进制里，这里改环境就不会和它们互相干扰。
-//! 本文件内的两个用例**共享一把静态锁**串行执行：其中一个会写这两个环境变量，
-//! 另一个要读它们（宿主的 `default_dir()` 直接读进程环境），不串行就是
+//! 本文件内的两个用例**共享一把静态锁**串行执行：两者都会写这两个环境变量，
+//! 且都要读它们（宿主的 `default_dir()` 直接读进程环境），不串行就是
 //! `getenv`/`setenv` 的数据竞争。
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
@@ -26,13 +29,50 @@ use yi_agent_kanban_runner::resident;
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn env_lock() -> MutexGuard<'static, ()> {
-    // 用例 panic 会让锁中毒；恢复内部值即可， poisoned 状态本身没有额外语义。
+    // 用例 panic 会让锁中毒；恢复内部值即可，poisoned 状态本身没有额外语义。
     ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 插件侧（纯函数）与宿主侧必须得出同一个目录。
+/// 把一个环境变量改成指定值（`None` = 移除），离开作用域时恢复原值。
+///
+/// 用 `Drop` 而不是在手写路径末尾复原：断言失败时 panic 会展开，只有这样才不会
+/// 把改过的环境泄漏给同一二进制里的下一个用例。
+struct EnvVar {
+    key: &'static str,
+    previous: Option<OsString>,
+}
+
+impl EnvVar {
+    /// 调用方必须在整个作用域内持有 [`ENV_LOCK`]，否则 `setenv` 会与其他用例竞争。
+    fn set(key: &'static str, value: Option<&OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        // SAFETY: 调用方持有 ENV_LOCK，进程内没有别的线程并发读写环境变量。
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        // SAFETY: 本结构体比调用方持有的 ENV_LOCK 先析构（锁先声明、后析构），
+        // 因此此刻仍在锁的保护下，进程内没有并发读写环境变量的线程。
+        unsafe {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+/// 覆盖存在时，生产入口必须跟实例根走，且与宿主落在同一个目录。
 #[test]
 fn resident_dir_matches_the_host_under_a_yi_agent_home_override() {
     let _guard = env_lock();
@@ -41,29 +81,11 @@ fn resident_dir_matches_the_host_under_a_yi_agent_home_override() {
     let plain_home = dir.path().join("home");
     std::fs::create_dir_all(&plain_home).unwrap();
 
-    let previous_override = std::env::var_os("YI_AGENT_HOME");
-    let previous_home = std::env::var_os("HOME");
-    // SAFETY: 本文件内的用例都先取 ENV_LOCK，进程内无人并发读写这两个变量；
-    // 且下面立即复原。
-    unsafe {
-        std::env::set_var("YI_AGENT_HOME", &override_home);
-        std::env::set_var("HOME", &plain_home);
-    }
+    let _home = EnvVar::set("HOME", Some(plain_home.as_os_str()));
+    let _instance = EnvVar::set("YI_AGENT_HOME", Some(override_home.as_os_str()));
 
-    let plugin =
-        resident::default_dir_from(Some(override_home.as_os_str()), Some(plain_home.as_path()));
+    let plugin = resident::default_dir();
     let host = yi_agent_store::resident::default_dir();
-
-    unsafe {
-        match previous_override {
-            Some(value) => std::env::set_var("YI_AGENT_HOME", value),
-            None => std::env::remove_var("YI_AGENT_HOME"),
-        }
-        match previous_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-    }
 
     assert_eq!(
         plugin,
@@ -84,27 +106,49 @@ fn resident_dir_falls_back_to_home_for_both_sides() {
     let plain_home = dir.path().join("home");
     std::fs::create_dir_all(&plain_home).unwrap();
 
-    let plugin = resident::default_dir_from(None, Some(plain_home.as_path()));
+    let _instance = EnvVar::set("YI_AGENT_HOME", None);
+    let _home = EnvVar::set("HOME", Some(plain_home.as_os_str()));
+
+    let plugin = resident::default_dir();
+    let host = yi_agent_store::resident::default_dir();
+
     assert_eq!(
         plugin,
         Some(plain_home.join(".yi-agent")),
         "without an override both sides live under $HOME/.yi-agent"
     );
-
-    // 空覆盖与"未设置"同义（宿主同样把空串视作未设置）。
-    let empty = resident::default_dir_from(Some(OsStr::new("")), Some(plain_home.as_path()));
-    assert_eq!(empty, plugin, "an empty override must be treated as unset");
-
-    // 覆盖值已经叫 `.yi-agent` 时不重复追加。
-    let suffixed = resident::default_dir_from(
-        Some(OsStr::new("/tmp/dev-a/.yi-agent")),
-        Some(plain_home.as_path()),
+    assert_eq!(
+        plugin, host,
+        "both sides must fall back to the same $HOME/.yi-agent"
     );
-    assert_eq!(suffixed, Some(PathBuf::from("/tmp/dev-a/.yi-agent")));
+}
 
-    // 解析不出任何来源时返回 `None`，不猜。
-    assert_eq!(resident::default_dir_from(None, None), None);
+/// 覆盖值已经叫 `.yi-agent` 时不重复追加，宿主同样如此。
+///
+/// 空串 / 未设置 / 两者都缺失的纯函数分支由 `src/resident.rs` 的
+/// `default_dir_respects_yi_agent_home_override` 覆盖；这里补的是**生产入口**
+/// 在带后缀覆盖下的落点。
+#[test]
+fn resident_dir_does_not_double_the_suffix_under_an_explicit_instance_dir() {
+    let _guard = env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let override_home = dir.path().join("dev-a").join(".yi-agent");
+    let plain_home = dir.path().join("home");
+    std::fs::create_dir_all(&plain_home).unwrap();
 
-    // 宿主侧同环境下的结果（`HOME` 一定存在，故不会是 `None`）。
-    assert!(yi_agent_store::resident::default_dir().is_some());
+    let _home = EnvVar::set("HOME", Some(plain_home.as_os_str()));
+    let _instance = EnvVar::set("YI_AGENT_HOME", Some(override_home.as_os_str()));
+
+    let plugin = resident::default_dir();
+    let host = yi_agent_store::resident::default_dir();
+
+    assert_eq!(
+        plugin,
+        Some(PathBuf::from(&override_home)),
+        "an override already named .yi-agent must not get a second suffix"
+    );
+    assert_eq!(
+        plugin, host,
+        "both sides must agree on the un-suffixed path"
+    );
 }
