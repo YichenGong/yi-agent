@@ -528,3 +528,131 @@ describe("KanbanCardDrawer dependency section", () => {
     expect(within(section).getByText("没有可添加的前置卡")).toBeTruthy();
   });
 });
+
+describe("KanbanCardDrawer dependency section — card switch while a submit is in flight", () => {
+  /**
+   * 两张都可编辑、各带一条不同前置的卡。
+   *
+   * 判定方式：换卡后在**乙卡**上再提交一次，看发出去的列表里是否还含乙卡
+   * 自己的前置。若甲卡的旧列表串味成乙卡的草稿，乙卡的前置就会丢。
+   */
+  const switchCards = () =>
+    toCards({
+      cards: [
+        {
+          id: "alpha",
+          title: "甲卡",
+          state: "queued",
+          kind: "implementation",
+          depends_on: ["dep-a"],
+          dependency_items: [
+            { id: "dep-a", title: "甲的前置", state: "done", archived: false, status: "satisfied" },
+          ],
+        },
+        { id: "dep-a", title: "甲的前置", state: "done" },
+        {
+          id: "beta",
+          title: "乙卡",
+          state: "queued",
+          kind: "implementation",
+          depends_on: ["dep-b"],
+          dependency_items: [
+            { id: "dep-b", title: "乙的前置", state: "done", archived: false, status: "satisfied" },
+          ],
+        },
+        { id: "dep-b", title: "乙的前置", state: "done" },
+        { id: "spare", title: "备用卡", state: "queued" },
+      ],
+    });
+
+  const drawer = (
+    card: ReturnType<typeof switchCards>[number],
+    onSetDeps: (cardId: string, dependsOn: string[]) => Promise<void>,
+  ) => {
+    const cards = switchCards();
+    return (
+      <KanbanCardDrawer
+        card={cards.find((entry) => entry.id === card.id)!}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={cards}
+        onSelectCard={vi.fn()}
+        onSetDeps={onSetDeps}
+      />
+    );
+  };
+
+  it("换卡后旧请求 resolve：旧卡的列表不能变成新卡的草稿", async () => {
+    const cards = switchCards();
+    const alpha = cards.find((card) => card.id === "alpha")!;
+    const beta = cards.find((card) => card.id === "beta")!;
+    // 用对象容器持有 resolve/reject：`let x: F | null` 会被 TS 的控制流
+    // 收窄成 `never`，取到的句柄就没法调用。
+    const pending: { settle?: () => void } = {};
+    const onSetDeps = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          pending.settle = resolve;
+        }),
+    );
+
+    const { rerender } = render(drawer(alpha, onSetDeps));
+    const firstSection = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(
+      within(firstSection).getByRole("button", { name: "移除前置 甲的前置" }),
+    );
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(1));
+
+    // 提交还在途，把抽屉切到乙卡；甲卡的请求随后才落定。
+    rerender(drawer(beta, onSetDeps));
+    pending.settle?.();
+    const secondSection = screen.getByRole("region", { name: "依赖关系" });
+    await waitFor(() =>
+      expect(within(secondSection).queryByText("提交中…")).toBeNull(),
+    );
+
+    // 在乙卡上添加一个候选：发出去的列表必须以乙卡自己的前置打底。
+    fireEvent.click(within(secondSection).getByRole("button", { name: /备用卡/ }));
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(2));
+    expect(onSetDeps).toHaveBeenLastCalledWith("beta", ["dep-b", "spare"]);
+  });
+
+  it("换卡后旧请求 reject：旧卡的错误不能挂到新卡上", async () => {
+    const cards = switchCards();
+    const alpha = cards.find((card) => card.id === "alpha")!;
+    const beta = cards.find((card) => card.id === "beta")!;
+    const pending: { fail?: (error: Error) => void } = {};
+    const onSetDeps = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          pending.fail = reject;
+        }),
+    );
+
+    const { rerender } = render(drawer(alpha, onSetDeps));
+    const firstSection = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(
+      within(firstSection).getByRole("button", { name: "移除前置 甲的前置" }),
+    );
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(1));
+
+    rerender(drawer(beta, onSetDeps));
+    pending.fail?.(new Error("甲卡的更新被拒"));
+
+    // 先让旧请求的 catch/finally 真正跑完（宏任务），再断言「没挂错人」；
+    // 否则断言只是抢在微任务之前跑，恒真而没有证明力。
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const secondSection = screen.getByRole("region", { name: "依赖关系" });
+    expect(within(secondSection).queryByRole("alert")).toBeNull();
+    expect(within(secondSection).queryByText(/甲卡的更新被拒/)).toBeNull();
+
+    // 而且乙卡要仍然可用：旧请求的 finally 不能把新卡的忙碌态提前收走，
+    // 也不能留下任何挡住下一次编辑的状态。
+    fireEvent.click(within(secondSection).getByRole("button", { name: /备用卡/ }));
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(2));
+    expect(onSetDeps).toHaveBeenLastCalledWith("beta", ["dep-b", "spare"]);
+  });
+});
