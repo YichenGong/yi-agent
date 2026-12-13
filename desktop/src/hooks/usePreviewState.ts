@@ -234,7 +234,12 @@ export function usePreviewState({
     async (step: number | null): Promise<boolean> => {
       const id = threadIdRef.current;
       const c = request();
-      if (!enabledRef.current || id === null || !c) return false;
+      // 关掉开关后仍必须允许「回到 LIVE」（`step === null`）：App 的迁移效应正是
+      // 在开关翻假之后调 `checkout(null)` 把工作区从历史快照还原——若这里一并拦掉，
+      // 文件会永久卡在旧版本且没有入口还原。后端 `checkout` 对关着的开关同样
+      // 「拒倒带、放行 LIVE」，前端必须与之一致。倒带到历史步号才要求开关为真。
+      const wantsRewind = step !== null;
+      if ((wantsRewind && !enabledRef.current) || id === null || !c) return false;
       try {
         const r = await c.request<{
           checkout_step?: number | null;
