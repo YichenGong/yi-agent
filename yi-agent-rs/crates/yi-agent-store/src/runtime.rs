@@ -35,7 +35,7 @@ use yi_agent_core::subagent::trace::TraceFact;
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, StopConfirmation, WorkerError, WorkerHandle, WorkerRecoveryContext,
     WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart, WorkerWatchdogEvent,
-    WorkerWorkspace,
+    WorkerWorkspace, WorkerWorkspaceRegistry,
 };
 
 use crate::repository::{
@@ -1929,6 +1929,42 @@ impl RuntimeCoordinator {
                 }
             })?;
         }
+        // Validate a parent-prepared workdir BEFORE anything is mutated.
+        //
+        // The parent prepares the directory (`git worktree add`) and hands over
+        // its path; the daemon only observes it. A bad path must fail the spawn
+        // rather than defer to worker start, so the parent learns immediately
+        // that its workdir was not usable -- and it must fail here, before the
+        // supervisor spawn and the row INSERT, because a `?` after either of
+        // those leaves an orphan: a supervisor entry nobody committed and a
+        // `queued` row no worker will ever start, which the watchdog later
+        // marks `stalled`. One bad path per spawn would otherwise litter a busy
+        // session with ghost tasks.
+        //
+        // Read-only children are exempt: `prepare_task_workspace` ignores a
+        // read-only task's `workdir` entirely and inherits the nearest
+        // ancestor's position, so validating a directory that will never be used
+        // only manufactures a failure unrelated to what the task does.
+        //
+        // Registration is NOT done here: `register_prepared` records the
+        // workspace as available, which is only true once the row that will use
+        // it exists. It stays at the end, after the writes commit.
+        let observed_workspace: Option<(Arc<dyn WorkerWorkspaceRegistry>, WorkerWorkspace)> =
+            if workspace_mode == ChildWriteMode::Coding
+                && let Some(workdir) = workdir.as_deref()
+            {
+                let registry = self.factory.worker_workspace_registry().ok_or_else(|| {
+                    RuntimeCoordinatorError::Supervisor(
+                        "coding child requires a prepared-workspace registry".into(),
+                    )
+                })?;
+                let observed = registry
+                    .observe_workdir(workdir)
+                    .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
+                Some((registry, observed))
+            } else {
+                None
+            };
         // Resolve the marker before the child row is written so the inherited
         // value lands in the same INSERT as the row: there is no intermediate
         // state in which the task exists but its marker does not.
@@ -2064,26 +2100,13 @@ impl RuntimeCoordinator {
         if !child_extra.is_empty() {
             lock_unpoisoned(&self.repository).set_task_extra_roots(&child, &child_extra)?;
         }
-        // Auto-registration: the parent prepares the directory (`git worktree
-        // add`) and hands over its path; the daemon only records that position.
-        // A bad path fails the spawn rather than deferring to worker start, so
-        // the parent learns immediately that its workdir was not usable.
-        //
-        // Read-only children are exempt: `prepare_task_workspace` ignores a
-        // read-only task's `workdir` entirely and inherits the nearest
-        // ancestor's position, so validating a directory that will never be used
-        // only manufactures a failure unrelated to what the task does.
-        if workspace_mode == ChildWriteMode::Coding
-            && let Some(workdir) = workdir.as_deref()
-        {
-            let registry = self.factory.worker_workspace_registry().ok_or_else(|| {
-                RuntimeCoordinatorError::Supervisor(
-                    "coding child requires a prepared-workspace registry".into(),
-                )
-            })?;
-            let observed = registry
-                .observe_workdir(workdir)
-                .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
+        // Auto-registration, deferred until the row exists: the parent prepares
+        // the directory and hands over its path, and this records that position
+        // for worker start. Observation already happened at the top of the
+        // spawn, so a bad path never reaches here. Read-only children were
+        // exempt there and stay exempt: `prepare_task_workspace` ignores their
+        // `workdir` entirely.
+        if let Some((registry, observed)) = observed_workspace {
             registry.register_prepared(&observed);
         }
         if let Some(model) = model {
