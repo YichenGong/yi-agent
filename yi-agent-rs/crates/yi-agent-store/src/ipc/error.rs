@@ -39,12 +39,29 @@ pub enum IpcError {
     /// category and the message is whatever it chose to disclose; both are
     /// already sanitized at the wire boundary.
     ///
-    /// Rendered as `"{code}: {message}"`, the same shape
-    /// [`RemoteError`](super::RemoteError) prints. Two formats for one fact
-    /// meant a caller that switched from the response to the error silently
-    /// changed what the user read.
-    #[error("{code}: {message}")]
-    Remote { code: IpcErrorCode, message: String },
+    /// `message` stays optional rather than being filled in with the code:
+    /// [`RemoteError`](super::RemoteError) prints a bare `"not_found"` for a
+    /// message-less frame, and substituting the code here would render
+    /// `"not_found: not_found"`. Both types now print one shape, so a caller
+    /// that switches from the response to the error cannot change what the
+    /// user reads.
+    #[error("{code}{}", message_suffix(message))]
+    Remote {
+        code: IpcErrorCode,
+        message: Option<String>,
+    },
+}
+
+/// The `": message"` half of a remote rejection, or nothing when there is no
+/// message to show.
+///
+/// An empty string is treated as absent: printing `"internal: "` leaves a
+/// dangling separator the user reads as truncated output.
+fn message_suffix(message: &Option<String>) -> String {
+    match message.as_deref().filter(|message| !message.is_empty()) {
+        Some(message) => format!(": {message}"),
+        None => String::new(),
+    }
 }
 
 impl IpcError {
@@ -406,7 +423,7 @@ mod tests {
         assert!(
             !IpcError::Remote {
                 code: IpcErrorCode::NotFound,
-                message: "the task is gone".into(),
+                message: Some("the task is gone".into()),
             }
             .is_transport_gone(),
             "a business rejection is an answer, not a dead transport"

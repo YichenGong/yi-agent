@@ -384,8 +384,10 @@ impl DaemonClient {
         )
     }
 
-    /// Follow one task's trace live.
+    /// The daemon's event stream, starting after `after`.
     ///
+    /// Scoped by `filters` rather than by task, which is what distinguishes this
+    /// from [`Self::subscribe_trace`]: an empty filter follows every task.
     /// Returns the subscription by value: it owns its reader, so a caller can
     /// hold it alongside the client instead of borrowing the client mutably.
     pub fn subscribe_events(
@@ -396,6 +398,11 @@ impl DaemonClient {
         subscribe_with_filters(&self.socket, after, filters)
     }
 
+    /// One task's trace, subscribed live.
+    ///
+    /// `tasks` must not be empty: the daemon rejects an unscoped trace rather
+    /// than guessing at "every task", so an empty slice is a caller bug the
+    /// daemon reports instead of an idle stream.
     pub fn subscribe_trace(
         &self,
         after: i64,
@@ -405,6 +412,7 @@ impl DaemonClient {
         subscribe_trace(&self.socket, after, tasks, kinds)
     }
 
+    /// One task's retained trace, plus the cursor to resume from.
     pub fn read_trace(&self, task_id: &str) -> Result<TraceSnapshot, IpcError> {
         read_task_trace(&self.socket, task_id)
     }
@@ -506,6 +514,46 @@ mod tests {
             remote_error(&IpcResponse::Stopping).is_none(),
             "only an error frame is a remote error"
         );
+    }
+
+    /// `IpcError::Remote` and `RemoteError` must print a rejection identically.
+    ///
+    /// They answer the same question from two starting points: one from a raw
+    /// frame, one from a typed call. When `into_result` filled a missing message
+    /// in with the code, the same `Error { code: NotFound, message: None }`
+    /// printed `"not_found: not_found"` as an error and `"not_found"` as a
+    /// `RemoteError` -- so migrating a call site silently changed user-visible
+    /// output. Pinned here because it is invisible until someone reads a
+    /// rejection that happens to carry no message, which the daemon does
+    /// routinely.
+    #[test]
+    fn error_and_remote_error_render_a_rejection_identically() {
+        for (message, expected) in [
+            (None, "not_found"),
+            (Some(String::new()), "not_found"),
+            (
+                Some("the task is gone".to_string()),
+                "not_found: the task is gone",
+            ),
+        ] {
+            let error = into_result(IpcResponse::Error {
+                code: IpcErrorCode::NotFound,
+                message: message.clone(),
+            })
+            .expect_err("an error frame must become Err");
+            assert_eq!(error.to_string(), expected);
+
+            let remote = remote_error(&IpcResponse::Error {
+                code: IpcErrorCode::NotFound,
+                message,
+            })
+            .expect("an error frame is a remote error");
+            assert_eq!(
+                error.to_string(),
+                remote.to_string(),
+                "the two renderers must not disagree about the same frame"
+            );
+        }
     }
 
     /// A typed method must not hand back a business rejection as `Ok(error
