@@ -267,7 +267,6 @@ pub(crate) struct TuiTestHarness<'a> {
     config: &'a TuiConfigSnapshot,
     catalog: &'a yi_agent_runtime::models::ModelCatalog,
     theme: TuiTheme,
-    model: String,
     history: Option<HistoryState>,
     input: Option<InputLine>,
     title: crate::tui::title::TitleHandle,
@@ -275,8 +274,6 @@ pub(crate) struct TuiTestHarness<'a> {
     workdir: Option<std::path::PathBuf>,
     mcp: Option<std::sync::Arc<yi_agent_mcp::McpManager>>,
     side_runtime: SideRuntime,
-    context_inspector: Option<&'a std::sync::Arc<yi_agent_core::ContextInspector>>,
-    session_seed: TuiSessionSeed,
 }
 
 #[cfg(test)]
@@ -295,7 +292,6 @@ impl<'a> TuiTestHarness<'a> {
             config,
             catalog,
             theme: TuiTheme::DARK,
-            model: "test-model".to_string(),
             history: None,
             input: None,
             title: crate::tui::title::TitleHandle::disabled(),
@@ -303,8 +299,6 @@ impl<'a> TuiTestHarness<'a> {
             workdir: None,
             mcp: None,
             side_runtime: SideRuntime::disabled(),
-            context_inspector: None,
-            session_seed: TuiSessionSeed::default(),
         }
     }
 
@@ -363,7 +357,7 @@ impl<'a> TuiTestHarness<'a> {
             self.agent_rx,
             self.channels,
             std::sync::Arc::clone(self.is_running),
-            &self.model,
+            "test-model",
             process_manager,
             workdir,
             mcp,
@@ -373,8 +367,8 @@ impl<'a> TuiTestHarness<'a> {
             self.side_runtime,
             self.theme,
             self.title,
-            self.context_inspector.cloned(),
-            &self.session_seed,
+            None,
+            &TuiSessionSeed::default(),
         );
         if let Some(history) = self.history {
             app.main_history = history;
