@@ -153,6 +153,26 @@ impl DaemonClient {
         into_status(response)
     }
 
+    /// Whether *anything* is answering on this socket, inside `deadline`.
+    ///
+    /// Deliberately weaker than [`Self::probe_status`]: any reply frame counts,
+    /// including `Error` and `UnsupportedProtocol`. That is the contract callers
+    /// had with the old `send_request(Status).is_ok()` probe, and the two
+    /// questions are genuinely different:
+    ///
+    /// - "is a daemon there?" (this) -- a daemon wedged on a broken repository
+    ///   still answers `Status` with `Error(internal)`, and it still owns the
+    ///   socket. Calling that "not running" makes a caller spawn a rival daemon
+    ///   or declare a live process already stopped.
+    /// - "can this daemon serve me?" ([`Self::probe_status`]) -- here an `Error`
+    ///   or a protocol mismatch is a real failure.
+    ///
+    /// Like `probe_status`, the budget covers connect, write and read, so a
+    /// wedged daemon cannot hang the probe past `deadline`.
+    pub fn answers(&self, deadline: &Deadline) -> bool {
+        send_status_until(&self.socket, deadline).is_ok()
+    }
+
     pub fn status(&self) -> Result<DaemonStatus, IpcError> {
         into_status(self.typed(IpcRequest::Status)?)
     }
@@ -649,6 +669,39 @@ mod tests {
     /// Accepts one connection, records the request, and answers with a frame
     /// carrying the *same* request id — the client rejects a mismatched
     /// envelope identity before the method ever sees the body.
+    /// "Is a daemon there?" and "can it serve me?" are different questions.
+    ///
+    /// A daemon wedged on a broken repository still owns its socket and still
+    /// answers `Status` -- with `Error(internal)`. `probe_status` must call that
+    /// a failure, but `answers` must call it a live daemon: a caller that reads
+    /// it as absent spawns a rival daemon or declares a running process already
+    /// stopped. This pins both halves of that split.
+    #[test]
+    fn answers_counts_a_rejecting_frame_as_a_live_daemon_but_probe_status_does_not() {
+        let (fixture, server) = serve_many(vec![
+            IpcResponse::Error {
+                code: IpcErrorCode::Internal,
+                message: Some("the repository is unreadable".into()),
+            },
+            IpcResponse::Error {
+                code: IpcErrorCode::Internal,
+                message: Some("the repository is unreadable".into()),
+            },
+        ]);
+        let deadline = Deadline::after(Duration::from_secs(5));
+
+        assert!(
+            fixture.client.answers(&deadline),
+            "a daemon that answers with a rejection is still a daemon that is there"
+        );
+        assert!(
+            fixture.client.probe_status(&deadline).is_err(),
+            "a wedged daemon must not read as able to serve"
+        );
+
+        server.join().unwrap();
+    }
+
     fn serve_one(response: IpcResponse) -> (Fixture, std::thread::JoinHandle<Vec<IpcRequest>>) {
         serve_many(vec![response])
     }

@@ -183,14 +183,18 @@ fn is_running_in(runtime: &Path) -> bool {
         // An unresolvable socket path means there is nothing to talk to.
         return false;
     };
-    // The deadline is `reply_budget(Status)`, i.e. the same 30s bound the old
-    // `send_request` imposed. `probe_status` needs it explicitly because it also
-    // covers `UnixStream::connect`, which has no timeout of its own -- a wedged
-    // daemon must not hang the supervisor here.
+    // Any reply frame counts as running -- the same rule the old
+    // `send_request(Status).is_ok()` applied, and it must stay that way. A daemon
+    // wedged on a broken repository answers `Status` with `Error(internal)` but
+    // still owns the socket; `probe_status` would read that as absent, so
+    // `ensure_running_for_deadline` would spawn a rival daemon and `stop_in`
+    // would declare a live process already stopped.
+    //
+    // The deadline is `reply_budget(Status)`, the same 30s bound the old call
+    // imposed, now covering connect and write too -- `UnixStream::connect` has
+    // no timeout of its own, so a wedged daemon must not hang the supervisor.
     let deadline = yi_agent_store::deadline::Deadline::after(reply_budget(&IpcRequest::Status));
-    DaemonClient::with_socket(socket)
-        .probe_status(&deadline)
-        .is_ok()
+    DaemonClient::with_socket(socket).answers(&deadline)
 }
 
 /// Ask `project`'s daemon to stop, then wait until its socket goes quiet.
