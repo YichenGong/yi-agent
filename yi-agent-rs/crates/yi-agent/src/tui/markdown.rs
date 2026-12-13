@@ -14,20 +14,6 @@ thread_local! {
     static LIST_CONTEXT_LINE_INSPECTIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Render a markdown string into ratatui Lines, wrapped at `width`.
-///
-/// Colors come from [`TuiTheme::DARK`]. Callers that know the terminal
-/// background must use [`render_markdown_with`] instead: several spans (inline
-/// code, math, links) used raw ANSI slots that are unreadable on a light
-/// background.
-///
-/// Kept as the pre-theming signature (tests call it, and it documents the dark
-/// default); the production path goes through [`render_markdown_with`].
-#[allow(dead_code)]
-pub fn render_markdown(src: &str, width: u16) -> Vec<Line<'static>> {
-    render_markdown_with(src, width, TuiTheme::DARK)
-}
-
 /// Render a markdown string into ratatui Lines with the given theme.
 pub fn render_markdown_with(src: &str, width: u16, theme: TuiTheme) -> Vec<Line<'static>> {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_MATH;
@@ -1325,7 +1311,7 @@ mod tests {
 
     #[test]
     fn plain_text_renders_as_single_line() {
-        let lines = render_markdown("hello world", 80);
+        let lines = render_markdown_with("hello world", 80, TuiTheme::DARK);
         assert_eq!(lines.len(), 1);
         assert_eq!(spans_text(&lines[0]), "hello world");
     }
@@ -1335,7 +1321,7 @@ mod tests {
         let src = format!("{}outside \\(x\\)", "    ```text\n".repeat(128));
         reset_list_context_line_inspections();
 
-        let rendered = render_markdown(&src, 80);
+        let rendered = render_markdown_with(&src, 80, TuiTheme::DARK);
 
         assert!(
             rendered
@@ -1347,7 +1333,7 @@ mod tests {
 
     #[test]
     fn h1_is_bold_underlined() {
-        let lines = render_markdown("# Title", 80);
+        let lines = render_markdown_with("# Title", 80, TuiTheme::DARK);
         assert_eq!(lines.len(), 1);
         let style = lines[0].spans[0].style;
         assert!(style.add_modifier.contains(Modifier::BOLD));
@@ -1373,7 +1359,7 @@ mod tests {
     /// a light background.
     #[test]
     fn inline_code_uses_the_dark_accent_by_default() {
-        let lines = render_markdown("use `foo` here", 80);
+        let lines = render_markdown_with("use `foo` here", 80, TuiTheme::DARK);
         assert_eq!(lines.len(), 1);
         let code_span = lines[0]
             .spans
@@ -1385,14 +1371,14 @@ mod tests {
 
     #[test]
     fn escaped_backticks_do_not_hide_backslash_math() {
-        let rendered = render_markdown(r"\`literal \(\alpha\) `", 80);
+        let rendered = render_markdown_with(r"\`literal \(\alpha\) `", 80, TuiTheme::DARK);
 
         assert!(spans_text(&rendered[0]).contains('α'));
     }
 
     #[test]
     fn escaped_backtick_closes_an_open_code_span() {
-        let rendered = render_markdown(r"`foo \` math \(\alpha\) `", 80);
+        let rendered = render_markdown_with(r"`foo \` math \(\alpha\) `", 80, TuiTheme::DARK);
 
         assert!(spans_text(&rendered[0]).contains('α'));
     }
@@ -1402,7 +1388,7 @@ mod tests {
         let src =
             r"[visible \(\alpha\)](https://example.com/\(path\)) ![alt](https://img.test/\[x\])";
         let normalized = normalize_math_delimiters(src);
-        let rendered = render_markdown(src, 120);
+        let rendered = render_markdown_with(src, 120, TuiTheme::DARK);
         let text: String = rendered.iter().map(spans_text).collect();
 
         assert!(text.contains('α'));
@@ -1414,7 +1400,7 @@ mod tests {
     fn math_delimiters_in_autolinks_and_html_attributes_remain_literal() {
         let src = r#"<https://example.com/\(path\)> <a href="https://example.com/\[path\]">link \(\beta\)</a>"#;
         let normalized = normalize_math_delimiters(src);
-        let rendered = render_markdown(src, 120);
+        let rendered = render_markdown_with(src, 120, TuiTheme::DARK);
         let text: String = rendered.iter().map(spans_text).collect();
 
         assert!(normalized.contains(r"https://example.com/\(path\)"));
@@ -1424,7 +1410,7 @@ mod tests {
 
     #[test]
     fn inline_code_with_spaces_keeps_existing_word_wrapping() {
-        let lines = render_markdown("`two words`", 80);
+        let lines = render_markdown_with("`two words`", 80, TuiTheme::DARK);
         let code_words: Vec<_> = lines[0]
             .spans
             .iter()
@@ -1436,7 +1422,7 @@ mod tests {
 
     #[test]
     fn inline_dollar_math_omits_delimiters_and_uses_accent() {
-        let lines = render_markdown("area is $\\pi r^2$.", 80);
+        let lines = render_markdown_with("area is $\\pi r^2$.", 80, TuiTheme::DARK);
         let formula = lines[0]
             .spans
             .iter()
@@ -1448,25 +1434,26 @@ mod tests {
 
     #[test]
     fn inline_backslash_parenthesis_math_renders_as_inline_math() {
-        let lines = render_markdown(r"mass \(\alpha + \beta\)", 80);
+        let lines = render_markdown_with(r"mass \(\alpha + \beta\)", 80, TuiTheme::DARK);
 
         assert_eq!(spans_text(&lines[0]), "mass α + β");
     }
 
     #[test]
     fn backslash_bracket_math_renders_on_its_own_line() {
-        let rendered: Vec<String> = render_markdown("before\n\n\\[\\sqrt{x}\\]\n\nafter", 80)
-            .iter()
-            .map(spans_text)
-            .collect();
+        let rendered: Vec<String> =
+            render_markdown_with("before\n\n\\[\\sqrt{x}\\]\n\nafter", 80, TuiTheme::DARK)
+                .iter()
+                .map(spans_text)
+                .collect();
 
         assert_eq!(rendered, ["before", "√x", "after"]);
     }
 
     #[test]
     fn backslash_math_delimiters_in_code_are_preserved() {
-        let inline = render_markdown(r"`\(\alpha\)`", 80);
-        let fenced = render_markdown("```text\n\\[\\sqrt{x}\\]\n```", 80);
+        let inline = render_markdown_with(r"`\(\alpha\)`", 80, TuiTheme::DARK);
+        let fenced = render_markdown_with("```text\n\\[\\sqrt{x}\\]\n```", 80, TuiTheme::DARK);
 
         assert_eq!(spans_text(&inline[0]), r"\(\alpha\)");
         assert!(
@@ -1478,38 +1465,19 @@ mod tests {
 
     #[test]
     fn blockquote_fenced_code_preserves_backslash_math_delimiters() {
-        let rendered: Vec<String> = render_markdown("> ```text\n> \\(x\\)", 80)
-            .iter()
-            .map(spans_text)
-            .collect();
+        let rendered: Vec<String> =
+            render_markdown_with("> ```text\n> \\(x\\)", 80, TuiTheme::DARK)
+                .iter()
+                .map(spans_text)
+                .collect();
 
         assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
     }
 
     #[test]
     fn unclosed_blockquote_fence_stops_protection_at_outer_prose() {
-        let rendered: Vec<String> = render_markdown("> ```text\n> code\noutside \\(x\\)", 80)
-            .iter()
-            .map(spans_text)
-            .collect();
-
-        assert!(rendered.iter().any(|line| line.contains("outside x")));
-    }
-
-    #[test]
-    fn list_indented_fenced_code_preserves_backslash_math_delimiters() {
-        let rendered: Vec<String> = render_markdown("- item\n\n    ```text\n    \\(x\\)", 80)
-            .iter()
-            .map(spans_text)
-            .collect();
-
-        assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
-    }
-
-    #[test]
-    fn unclosed_list_fence_stops_protection_at_outer_prose() {
         let rendered: Vec<String> =
-            render_markdown("- item\n\n    ```text\n    code\noutside \\(x\\)", 80)
+            render_markdown_with("> ```text\n> code\noutside \\(x\\)", 80, TuiTheme::DARK)
                 .iter()
                 .map(spans_text)
                 .collect();
@@ -1518,15 +1486,41 @@ mod tests {
     }
 
     #[test]
+    fn list_indented_fenced_code_preserves_backslash_math_delimiters() {
+        let rendered: Vec<String> =
+            render_markdown_with("- item\n\n    ```text\n    \\(x\\)", 80, TuiTheme::DARK)
+                .iter()
+                .map(spans_text)
+                .collect();
+
+        assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
+    }
+
+    #[test]
+    fn unclosed_list_fence_stops_protection_at_outer_prose() {
+        let rendered: Vec<String> = render_markdown_with(
+            "- item\n\n    ```text\n    code\noutside \\(x\\)",
+            80,
+            TuiTheme::DARK,
+        )
+        .iter()
+        .map(spans_text)
+        .collect();
+
+        assert!(rendered.iter().any(|line| line.contains("outside x")));
+    }
+
+    #[test]
     fn single_backtick_code_span_ignores_longer_backtick_runs() {
-        let rendered = render_markdown(r"`triple ``` then \(\alpha\) end`", 80);
+        let rendered =
+            render_markdown_with(r"`triple ``` then \(\alpha\) end`", 80, TuiTheme::DARK);
 
         assert_eq!(spans_text(&rendered[0]), r"triple ``` then \(\alpha\) end");
     }
 
     #[test]
     fn unclosed_fenced_code_preserves_backslash_math_delimiters_to_eof() {
-        let rendered: Vec<String> = render_markdown("```text\n\\(x\\)", 80)
+        let rendered: Vec<String> = render_markdown_with("```text\n\\(x\\)", 80, TuiTheme::DARK)
             .iter()
             .map(spans_text)
             .collect();
@@ -1536,28 +1530,30 @@ mod tests {
 
     #[test]
     fn invalid_fence_closer_does_not_end_code_protection() {
-        let rendered: Vec<String> = render_markdown("```text\n```not-a-close\n\\(x\\)", 80)
-            .iter()
-            .map(spans_text)
-            .collect();
+        let rendered: Vec<String> =
+            render_markdown_with("```text\n```not-a-close\n\\(x\\)", 80, TuiTheme::DARK)
+                .iter()
+                .map(spans_text)
+                .collect();
 
         assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
     }
 
     #[test]
     fn tab_after_fence_run_does_not_end_code_protection() {
-        let rendered: Vec<String> = render_markdown("```text\n```\t\n\\(x\\)", 80)
-            .iter()
-            .map(spans_text)
-            .collect();
+        let rendered: Vec<String> =
+            render_markdown_with("```text\n```\t\n\\(x\\)", 80, TuiTheme::DARK)
+                .iter()
+                .map(spans_text)
+                .collect();
 
         assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
     }
 
     #[test]
     fn unmatched_or_escaped_backslash_math_delimiters_remain_literal() {
-        let unmatched = render_markdown(r"mass \(\alpha", 80);
-        let escaped = render_markdown(r"mass \\(\alpha\\)", 80);
+        let unmatched = render_markdown_with(r"mass \(\alpha", 80, TuiTheme::DARK);
+        let escaped = render_markdown_with(r"mass \\(\alpha\\)", 80, TuiTheme::DARK);
 
         assert!(spans_text(&unmatched[0]).contains(r"\(\alpha"));
         let escaped_text = spans_text(&escaped[0]);
@@ -1567,26 +1563,30 @@ mod tests {
 
     #[test]
     fn inline_math_renders_symbols_scripts_fractions_and_roots() {
-        let rendered = render_markdown("$\\alpha + x^2 + a_{i+1} + \\frac{m}{n} + \\sqrt{z}$", 80);
+        let rendered = render_markdown_with(
+            "$\\alpha + x^2 + a_{i+1} + \\frac{m}{n} + \\sqrt{z}$",
+            80,
+            TuiTheme::DARK,
+        );
         assert_eq!(spans_text(&rendered[0]), "α + x² + aᵢ₊₁ + m⁄n + √z");
     }
 
     #[test]
     fn unsupported_math_command_remains_readable() {
-        let rendered = render_markdown("$\\unknown{x}$", 80);
+        let rendered = render_markdown_with("$\\unknown{x}$", 80, TuiTheme::DARK);
         assert_eq!(spans_text(&rendered[0]), "unknownx");
     }
 
     #[test]
     fn script_command_arguments_remain_readable_without_slashes() {
-        let rendered = render_markdown("$x^\\alpha + a_\\infty$", 80);
+        let rendered = render_markdown_with("$x^\\alpha + a_\\infty$", 80, TuiTheme::DARK);
         assert_eq!(spans_text(&rendered[0]), "xα + a∞");
     }
 
     #[test]
     fn malformed_fraction_commands_remain_readable() {
-        let incomplete = render_markdown("$\\frac{a}$", 80);
-        let bare = render_markdown("$\\frac$", 80);
+        let incomplete = render_markdown_with("$\\frac{a}$", 80, TuiTheme::DARK);
+        let bare = render_markdown_with("$\\frac$", 80, TuiTheme::DARK);
 
         assert_eq!(spans_text(&incomplete[0]), "fraca");
         assert_eq!(spans_text(&bare[0]), "frac");
@@ -1598,14 +1598,14 @@ mod tests {
         let nesting = 33;
         let formula = format!("${}x{}$", "{".repeat(nesting), "}".repeat(nesting));
 
-        let rendered = render_markdown(&formula, 120);
+        let rendered = render_markdown_with(&formula, 120, TuiTheme::DARK);
 
         assert!(spans_text(&rendered[0]).contains("{x}"));
     }
 
     #[test]
     fn formula_moves_to_a_fresh_line_without_splitting() {
-        let lines = render_markdown("word$a b$", 6);
+        let lines = render_markdown_with("word$a b$", 6, TuiTheme::DARK);
         assert_eq!(lines.len(), 2);
         assert_eq!(spans_text(&lines[0]), "word");
         assert_eq!(spans_text(&lines[1]), "a b");
@@ -1615,16 +1615,21 @@ mod tests {
 
     #[test]
     fn display_dollar_math_is_its_own_line() {
-        let rendered: Vec<String> = render_markdown("before\n\n$$\\frac{a}{b}$$\n\nafter", 80)
-            .iter()
-            .map(spans_text)
-            .collect();
+        let rendered: Vec<String> =
+            render_markdown_with("before\n\n$$\\frac{a}{b}$$\n\nafter", 80, TuiTheme::DARK)
+                .iter()
+                .map(spans_text)
+                .collect();
         assert_eq!(rendered, ["before", "a⁄b", "after"]);
     }
 
     #[test]
     fn display_math_wraps_at_requested_width() {
-        let rendered = render_markdown("$$\\alpha + \\beta + \\gamma + \\delta$$", 8);
+        let rendered = render_markdown_with(
+            "$$\\alpha + \\beta + \\gamma + \\delta$$",
+            8,
+            TuiTheme::DARK,
+        );
 
         assert!(
             rendered
@@ -1651,11 +1656,11 @@ mod tests {
         // A single very long code line used to be emitted verbatim and clipped.
         let src = "```rust\nfn main() { println!(\"a very long line of rust code that goes past eighty columns for sure\"); }\n```\n";
         for width in [40u16, 60, 80] {
-            let lines = render_markdown(src, width);
+            let lines = render_markdown_with(src, width, TuiTheme::DARK);
             assert_lines_fit(&lines, width, "code block");
         }
         // Folding must not lose characters: the code text survives intact.
-        let rendered: String = render_markdown(src, 40)
+        let rendered: String = render_markdown_with(src, 40, TuiTheme::DARK)
             .iter()
             .map(spans_text)
             .collect::<Vec<_>>()
@@ -1675,7 +1680,11 @@ mod tests {
     fn indented_code_block_folds_to_width() {
         let src = "Example:\n\n    let x = some_function(argument_one, argument_two, argument_three, argument_four);\n";
         for width in [40u16, 60, 80] {
-            assert_lines_fit(&render_markdown(src, width), width, "indented code");
+            assert_lines_fit(
+                &render_markdown_with(src, width, TuiTheme::DARK),
+                width,
+                "indented code",
+            );
         }
     }
 
@@ -1684,21 +1693,25 @@ mod tests {
         let src =
             "```\n这是一条很长的中文代码注释内容需要按显示宽度折行否则右侧会被截断掉看不见\n```\n";
         for width in [20u16, 40] {
-            assert_lines_fit(&render_markdown(src, width), width, "cjk code block");
+            assert_lines_fit(
+                &render_markdown_with(src, width, TuiTheme::DARK),
+                width,
+                "cjk code block",
+            );
         }
     }
 
     #[test]
     fn code_block_renders_as_separate_lines() {
         let src = "```rust\nfn main() {}\n```\n";
-        let lines = render_markdown(src, 80);
+        let lines = render_markdown_with(src, 80, TuiTheme::DARK);
         let has_code = lines.iter().any(|l| spans_text(l).contains("fn main()"));
         assert!(has_code, "expected code block content");
     }
 
     #[test]
     fn bold_and_italic_toggle() {
-        let lines = render_markdown("**bold** and *italic*", 80);
+        let lines = render_markdown_with("**bold** and *italic*", 80, TuiTheme::DARK);
         assert_eq!(lines.len(), 1);
         let text = spans_text(&lines[0]);
         assert!(text.contains("bold"));
@@ -1707,7 +1720,7 @@ mod tests {
 
     #[test]
     fn paragraph_break_creates_new_line() {
-        let lines = render_markdown("para one\n\npara two", 80);
+        let lines = render_markdown_with("para one\n\npara two", 80, TuiTheme::DARK);
         assert_eq!(lines.len(), 2);
         assert_eq!(spans_text(&lines[0]), "para one");
         assert_eq!(spans_text(&lines[1]), "para two");
@@ -1715,12 +1728,12 @@ mod tests {
 
     #[test]
     fn unordered_list_renders_each_item_on_its_own_line() {
-        let lines = render_markdown("- First item\n- Second item\n", 80);
+        let lines = render_markdown_with("- First item\n- Second item\n", 80, TuiTheme::DARK);
         let rendered: Vec<String> = lines.iter().map(spans_text).collect();
 
         assert_eq!(rendered, ["- First item", "- Second item"]);
 
-        let ordered = render_markdown("1. first\n2. second", 80);
+        let ordered = render_markdown_with("1. first\n2. second", 80, TuiTheme::DARK);
         assert_eq!(
             ordered.iter().map(spans_text).collect::<Vec<_>>(),
             ["1. first", "2. second"]
@@ -1729,14 +1742,14 @@ mod tests {
 
     #[test]
     fn empty_string_returns_empty() {
-        let lines = render_markdown("", 80);
+        let lines = render_markdown_with("", 80, TuiTheme::DARK);
         assert!(lines.is_empty());
     }
 
     #[test]
     fn long_text_wraps_at_width() {
         let src = "this is a very long line that should wrap when the terminal is narrow";
-        let lines = render_markdown(src, 20);
+        let lines = render_markdown_with(src, 20, TuiTheme::DARK);
         assert!(
             lines.len() > 1,
             "expected wrapping, got {} lines",
@@ -1754,7 +1767,7 @@ mod tests {
         // Each CJK char is 2 display columns wide. With width=10, we should
         // fit at most 5 CJK chars per line.
         let src = "一二三四五六七八九十";
-        let lines = render_markdown(src, 10);
+        let lines = render_markdown_with(src, 10, TuiTheme::DARK);
         assert!(
             lines.len() > 1,
             "expected CJK text to wrap at display width 10, got {} lines",
@@ -1781,7 +1794,7 @@ mod tests {
         // Mixed CJK + ASCII: "编写或修改代码" is 14 display cols + "hello" is 5 = 19 cols
         // With width=15, this should wrap.
         let src = "编写或修改代码 hello world";
-        let lines = render_markdown(src, 15);
+        let lines = render_markdown_with(src, 15, TuiTheme::DARK);
         assert!(
             lines.len() > 1,
             "expected mixed CJK/ASCII to wrap at width 15, got {} lines",
@@ -1806,7 +1819,7 @@ mod tests {
     fn emoji_width_counts_as_two() {
         // 📝 has display width 2. With width=5, "📝📝📝" (6 cols) should wrap.
         let src = "📝📝📝";
-        let lines = render_markdown(src, 5);
+        let lines = render_markdown_with(src, 5, TuiTheme::DARK);
         assert!(
             lines.len() > 1,
             "expected emoji to wrap at width 5, got {} lines",
@@ -1820,7 +1833,7 @@ mod tests {
         // The renderer should emit Unicode box drawing characters (┌─┬─┐ etc.)
         // and the cell text, NOT raw markdown pipes.
         let src = "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n";
-        let lines = render_markdown(src, 40);
+        let lines = render_markdown_with(src, 40, TuiTheme::DARK);
         let rendered: Vec<String> = lines
             .iter()
             .map(|l| {
@@ -1860,10 +1873,11 @@ mod tests {
 
     #[test]
     fn table_cell_keeps_inline_math_without_trailing_formula_line() {
-        let rendered: Vec<String> = render_markdown("| Formula |\n| --- |\n| $\\pi$ |\n", 40)
-            .iter()
-            .map(spans_text)
-            .collect();
+        let rendered: Vec<String> =
+            render_markdown_with("| Formula |\n| --- |\n| $\\pi$ |\n", 40, TuiTheme::DARK)
+                .iter()
+                .map(spans_text)
+                .collect();
         let joined = rendered.join("\n");
 
         assert!(joined.contains('π'), "missing table formula: {rendered:?}");
@@ -1878,7 +1892,7 @@ mod tests {
         // Regression guard: table should render with Unicode box drawing,
         // not as raw markdown source with `|` column separators.
         let src = "| h1 | h2 |\n| --- | --- |\n| a | b |\n";
-        let lines = render_markdown(src, 40);
+        let lines = render_markdown_with(src, 40, TuiTheme::DARK);
         let joined: String = lines
             .iter()
             .flat_map(|l| {
@@ -1905,7 +1919,7 @@ mod tests {
         // display width, not char count, so "姓名" (2 chars, 4 cols) and "Alice"
         // (5 chars, 5 cols) both fit in a column sized to the wider one (5 cols).
         let src = "| 姓名 | 年龄 |\n| --- | --- |\n| Alice | 30 |\n";
-        let lines = render_markdown(src, 40);
+        let lines = render_markdown_with(src, 40, TuiTheme::DARK);
         let rendered: Vec<String> = lines
             .iter()
             .map(|l| {
@@ -1939,7 +1953,7 @@ mod tests {
         // bug had table tags silently dropped, which concatenated cells as
         // plain text. This test ensures no cell content is lost.
         let src = "| alpha | beta | gamma |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| x | y | z |\n";
-        let lines = render_markdown(src, 60);
+        let lines = render_markdown_with(src, 60, TuiTheme::DARK);
         let rendered: Vec<String> = lines
             .iter()
             .map(|l| {
@@ -2017,7 +2031,7 @@ mod tests {
         // The natural width of this table is ~96 columns. At any narrower
         // terminal every rendered line must fit, instead of being clipped.
         for width in [40u16, 60, 80] {
-            for line in table_lines(&render_markdown(&wide_table(), width)) {
+            for line in table_lines(&render_markdown_with(&wide_table(), width, TuiTheme::DARK)) {
                 let w = UnicodeWidthStr::width(line.as_str());
                 assert!(
                     w <= width as usize,
@@ -2032,7 +2046,7 @@ mod tests {
         // Wrapping may split a long word across sub-lines, and columns
         // interleave on each physical row, so contiguity is not guaranteed.
         // What must hold is that every source character survives exactly once.
-        let rendered = table_lines(&render_markdown(&wide_table(), 40));
+        let rendered = table_lines(&render_markdown_with(&wide_table(), 40, TuiTheme::DARK));
         let source = source_chars(
             &WIDE_TABLE_HEADER
                 .iter()
@@ -2052,7 +2066,7 @@ mod tests {
         // With one column there is no interleaving, so a word that fits the
         // column must survive the wrap unbroken.
         let src = "| Description |\n| --- |\n| Handles all inbound user authentication |\n";
-        let rendered = table_lines(&render_markdown(src, 40));
+        let rendered = table_lines(&render_markdown_with(src, 40, TuiTheme::DARK));
         let joined: String = rendered.join("");
         for word in ["Handles", "all", "inbound", "user", "authentication"] {
             assert!(joined.contains(word), "lost word {word:?}: {rendered:?}");
@@ -2061,7 +2075,7 @@ mod tests {
 
     #[test]
     fn wrapped_table_rows_keep_aligned_left_and_right_borders() {
-        let rendered = table_lines(&render_markdown(&wide_table(), 40));
+        let rendered = table_lines(&render_markdown_with(&wide_table(), 40, TuiTheme::DARK));
         let widths: Vec<usize> = rendered
             .iter()
             .map(|line| UnicodeWidthStr::width(line.as_str()))
@@ -2093,7 +2107,7 @@ mod tests {
         let src = "| Model | input | output | cache_create | cache_read | calls |\n\
              | --- | ---: | ---: | ---: | ---: | ---: |\n\
              | claude-sonnet-4-5 | 1,000 | 200 | 30 | 40 | 5 |\n";
-        let rendered = table_lines(&render_markdown(src, 20));
+        let rendered = table_lines(&render_markdown_with(src, 20, TuiTheme::DARK));
         for line in &rendered {
             let w = UnicodeWidthStr::width(line.as_str());
             assert!(w <= 20, "vertical record is {w} cols: {line:?}");
@@ -2115,7 +2129,7 @@ mod tests {
     #[test]
     fn table_that_fits_keeps_box_borders_and_column_alignment() {
         let src = "| Name | Age |\n| --- | ---: |\n| Alice | 30 |\n";
-        let rendered = table_lines(&render_markdown(src, 40));
+        let rendered = table_lines(&render_markdown_with(src, 40, TuiTheme::DARK));
         assert!(
             rendered
                 .iter()
@@ -2141,7 +2155,7 @@ mod tests {
             "这是一个很长的中文描述文本用于测试折行",
         ]);
         for width in [16u16, 24] {
-            let rendered = table_lines(&render_markdown(src, width));
+            let rendered = table_lines(&render_markdown_with(src, width, TuiTheme::DARK));
             for line in &rendered {
                 let w = UnicodeWidthStr::width(line.as_str());
                 assert!(
@@ -2164,7 +2178,7 @@ mod tests {
         // must degrade rather than clip.
         let src = "| a | b | c |\n| --- | --- | --- |\n| alpha | bravo | charlie |\n";
         for width in [14u16, 13] {
-            let rendered = table_lines(&render_markdown(src, width));
+            let rendered = table_lines(&render_markdown_with(src, width, TuiTheme::DARK));
             assert!(
                 rendered.iter().any(|line| line.contains('│')),
                 "width {width} should still use a box: {rendered:?}"
@@ -2177,7 +2191,7 @@ mod tests {
             );
         }
         for width in [12u16, 11] {
-            let rendered = table_lines(&render_markdown(src, width));
+            let rendered = table_lines(&render_markdown_with(src, width, TuiTheme::DARK));
             assert!(
                 !rendered.iter().any(|line| line.contains('│')),
                 "width {width} cannot hold a box; expected vertical records: {rendered:?}"
@@ -2197,7 +2211,7 @@ mod tests {
         // not underflow the padding arithmetic.
         let src = "| a |  | c |\n| --- | --- | --- |\n| x | y | z |\n";
         for width in [11u16, 13, 20] {
-            for line in table_lines(&render_markdown(src, width)) {
+            for line in table_lines(&render_markdown_with(src, width, TuiTheme::DARK)) {
                 let w = UnicodeWidthStr::width(line.as_str());
                 assert!(
                     w <= width as usize,
@@ -2211,18 +2225,18 @@ mod tests {
     fn single_column_table_degrades_below_its_minimum_width() {
         // One column needs 4*1+1 = 5 cols, so 5 is the last box width.
         let src = "| H |\n| --- |\n| value |\n";
-        let boxed = table_lines(&render_markdown(src, 5));
+        let boxed = table_lines(&render_markdown_with(src, 5, TuiTheme::DARK));
         assert!(
             boxed.iter().any(|line| line.contains('│')),
             "width 5 should still fit a box: {boxed:?}"
         );
-        let degraded = table_lines(&render_markdown(src, 4));
+        let degraded = table_lines(&render_markdown_with(src, 4, TuiTheme::DARK));
         assert!(
             !degraded.iter().any(|line| line.contains('│')),
             "width 4 cannot hold a box: {degraded:?}"
         );
         for width in [4u16, 5] {
-            let rendered = table_lines(&render_markdown(src, width));
+            let rendered = table_lines(&render_markdown_with(src, width, TuiTheme::DARK));
             for line in &rendered {
                 let w = UnicodeWidthStr::width(line.as_str());
                 assert!(
@@ -2250,7 +2264,7 @@ mod tests {
         /// `syntax-highlight`（syntect），markdown 渲染在此路径下明显变慢。
         #[test]
         fn prop_never_panics(src in "\\PC{0,400}", width in 0u16..120) {
-            let lines = render_markdown(&src, width);
+            let lines = render_markdown_with(&src, width, TuiTheme::DARK);
             prop_assert!(
                 lines.len() <= src.chars().count() + 64,
                 "输出行数 {} 与输入长度 {} 不成比例，疑似死循环或爆炸",

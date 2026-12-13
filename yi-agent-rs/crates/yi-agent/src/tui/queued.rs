@@ -132,15 +132,6 @@ impl Default for DeliveredInterjections {
 
 /// 渲染排队预览区。返回若干行,空队列返回空 Vec。
 ///
-/// 颜色来自 [`TuiTheme::DARK`];知道终端背景的渲染路径应改用
-/// [`render_queued_preview_with`]。
-#[allow(dead_code)] // 保留改造前的签名;`app.rs` 走 `_with`。
-pub fn render_queued_preview(items: &[String], width: u16) -> Vec<Line<'static>> {
-    render_queued_preview_with(items, width, TuiTheme::DARK)
-}
-
-/// 主题感知的 [`render_queued_preview`]。
-///
 /// - 标题行:`⌛ 已送达，待生效 (N)`,dim,N = 总数
 /// - 每条消息:`  ↳ ` 前缀,dim + italic
 /// - 最多显示 3 行,超出显示 `… 还有 X 条` 计数行
@@ -223,7 +214,10 @@ mod tests {
         let long = "这是一条很长的排队消息需要按显示宽度折行否则右侧会被截断掉看不见真的看不见";
         let items = vec![long.to_string(), "short".to_string()];
         for width in [20u16, 40, 80] {
-            for (i, line) in render_queued_preview(&items, width).iter().enumerate() {
+            for (i, line) in render_queued_preview_with(&items, width, TuiTheme::DARK)
+                .iter()
+                .enumerate()
+            {
                 let w: usize = line
                     .spans
                     .iter()
@@ -241,7 +235,7 @@ mod tests {
     fn queued_preview_keeps_full_message_text_when_folding() {
         let long = "这是一条很长的排队消息需要按显示宽度折行否则右侧会被截断掉看不见";
         let items = vec![long.to_string()];
-        let rendered: String = render_queued_preview(&items, 20)
+        let rendered: String = render_queued_preview_with(&items, 20, TuiTheme::DARK)
             .iter()
             .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
             .collect();
@@ -334,7 +328,7 @@ mod tests {
 
     #[test]
     fn header_says_delivered_pending_not_queued() {
-        let lines = render_queued_preview(&["one".to_string()], 40);
+        let lines = render_queued_preview_with(&["one".to_string()], 40, TuiTheme::DARK);
         let header: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(header, "⌛ 已送达，待生效 (1)");
     }
@@ -429,14 +423,14 @@ mod tests {
     #[test]
     fn empty_queue_returns_no_lines() {
         let q: Vec<String> = Vec::new();
-        let lines = render_queued_preview(&q, 80);
+        let lines = render_queued_preview_with(&q, 80, TuiTheme::DARK);
         assert!(lines.is_empty());
     }
 
     #[test]
     fn single_message_has_header_and_one_row() {
         let q = vec!["hello".to_string()];
-        let lines = render_queued_preview(&q, 80);
+        let lines = render_queued_preview_with(&q, 80, TuiTheme::DARK);
         assert_eq!(lines.len(), 2);
         let title: String = lines[0]
             .spans
@@ -449,7 +443,7 @@ mod tests {
     #[test]
     fn three_messages_shows_all_three() {
         let q = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let lines = render_queued_preview(&q, 80);
+        let lines = render_queued_preview_with(&q, 80, TuiTheme::DARK);
         // 1 header + 3 messages
         assert_eq!(lines.len(), 4);
     }
@@ -457,7 +451,7 @@ mod tests {
     #[test]
     fn five_messages_truncates_with_count_line() {
         let q: Vec<String> = (0..5).map(|i| format!("msg{i}")).collect();
-        let lines = render_queued_preview(&q, 80);
+        let lines = render_queued_preview_with(&q, 80, TuiTheme::DARK);
         // 1 header + 3 messages + 1 overflow count
         assert_eq!(lines.len(), 5);
         let last: String = lines[4]
@@ -471,7 +465,7 @@ mod tests {
     #[test]
     fn header_shows_total_not_visible() {
         let q: Vec<String> = (0..10).map(|_| "x".to_string()).collect();
-        let lines = render_queued_preview(&q, 80);
+        let lines = render_queued_preview_with(&q, 80, TuiTheme::DARK);
         let title: String = lines[0]
             .spans
             .iter()

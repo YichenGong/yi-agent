@@ -131,18 +131,8 @@ fn status_color_with(status: &ProcessStatus, theme: TuiTheme) -> Color {
     }
 }
 
-/// Colors come from [`TuiTheme::DARK`]. Render paths that know the terminal
-/// background must use [`render_process_list_popup_with`].
-#[allow(dead_code)] // Kept as the pre-theming signature; `app.rs` uses `_with`.
-pub fn render_process_list_popup<'a>(
-    popup: &'a ProcessListPopup,
-    processes: &'a [ManagedProcessSnapshot],
-    area: Rect,
-) -> Paragraph<'a> {
-    render_process_list_popup_with(popup, processes, area, TuiTheme::DARK)
-}
-
-/// Theme-aware [`render_process_list_popup`]. Also paints the raised surface.
+/// Renders the process list with the given theme. Also paints the raised
+/// surface.
 pub fn render_process_list_popup_with<'a>(
     popup: &'a ProcessListPopup,
     processes: &'a [ManagedProcessSnapshot],
@@ -186,20 +176,8 @@ pub fn render_process_list_popup_with<'a>(
         )
 }
 
-/// Colors come from [`TuiTheme::DARK`]. Render paths that know the terminal
-/// background must use [`render_process_detail_popup_with`].
-#[allow(dead_code)] // Kept as the pre-theming signature; `app.rs` uses `_with`.
-pub fn render_process_detail_popup(
-    popup: &ProcessDetailPopup,
-    process: &ManagedProcessSnapshot,
-    output: Option<&ProcessReadResult>,
-    area: Rect,
-) -> Paragraph<'static> {
-    render_process_detail_popup_with(popup, process, output, area, TuiTheme::DARK)
-}
-
-/// Theme-aware [`render_process_detail_popup`]. The raised surface is painted
-/// under the text so `Clear` leaves a card rather than a hole.
+/// Renders the process detail with the given theme. The raised surface is
+/// painted under the text so `Clear` leaves a card rather than a hole.
 pub fn render_process_detail_popup_with(
     popup: &ProcessDetailPopup,
     process: &ManagedProcessSnapshot,
@@ -358,7 +336,12 @@ mod tests {
     fn render_process_list_includes_name_status_and_pid() {
         let popup = ProcessListPopup::new();
         let processes = vec![snapshot("proc_1", Some("dev"), ProcessStatus::Ready)];
-        let paragraph = render_process_list_popup(&popup, &processes, Rect::new(0, 0, 80, 8));
+        let paragraph = render_process_list_popup_with(
+            &popup,
+            &processes,
+            Rect::new(0, 0, 80, 8),
+            TuiTheme::DARK,
+        );
         let text = format!("{:?}", paragraph);
 
         assert!(text.contains("dev"));

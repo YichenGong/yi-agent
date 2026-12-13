@@ -141,7 +141,7 @@ pub(crate) fn permission_summary(tool_name: &str, input: &serde_json::Value) -> 
 }
 /// A location in the history content, independent of its current wrapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ViewportAnchor {
+pub(crate) struct ViewportAnchor {
     cell_index: usize,
     position: AnchorPosition,
 }

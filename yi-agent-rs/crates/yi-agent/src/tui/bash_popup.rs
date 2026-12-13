@@ -93,21 +93,10 @@ pub struct ConfirmKill {
     pub task_id: String,
 }
 
-/// Render the list-mode popup as a `Paragraph`.
+/// Render the list-mode popup as a `Paragraph` for the given theme.
 ///
-/// Colors come from [`TuiTheme::DARK`]. Render paths that know the terminal
-/// background must use [`render_list_popup_with`].
-#[allow(dead_code)] // Kept as the pre-theming signature; `app.rs` uses `_with`.
-pub fn render_list_popup<'a>(
-    popup: &'a ListPopup,
-    tasks: &'a RunningTaskRegistry,
-    area: Rect,
-) -> Paragraph<'a> {
-    render_list_popup_with(popup, tasks, area, TuiTheme::DARK)
-}
-
-/// Theme-aware [`render_list_popup`]. Also paints the raised surface, so the
-/// card has an edge on a light terminal and `Clear` leaves no ghost.
+/// Also paints the raised surface, so the card has an edge on a light terminal
+/// and `Clear` leaves no ghost.
 pub fn render_list_popup_with<'a>(
     popup: &'a ListPopup,
     tasks: &'a RunningTaskRegistry,
@@ -179,19 +168,8 @@ pub fn render_list_popup_with<'a>(
 
 /// Render the detail-mode popup as a `Paragraph` with header + stdout/stderr.
 ///
-/// Colors come from [`TuiTheme::DARK`]. Render paths that know the terminal
-/// background must use [`render_detail_popup_with`].
-#[allow(dead_code)] // Kept as the pre-theming signature; `app.rs` uses `_with`.
-pub fn render_detail_popup(
-    popup: &DetailPopup,
-    task: &TaskState,
-    area: Rect,
-) -> Paragraph<'static> {
-    render_detail_popup_with(popup, task, area, TuiTheme::DARK)
-}
-
-/// Theme-aware [`render_detail_popup`]. The raised surface is painted under the
-/// text so `Clear` leaves a card rather than a hole in the terminal.
+/// The raised surface is painted under the text so `Clear` leaves a card rather
+/// than a hole in the terminal.
 pub fn render_detail_popup_with(
     popup: &DetailPopup,
     task: &TaskState,
@@ -369,7 +347,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         tasks.on_exit("t1", Some(0));
         let p = ListPopup::new(vec!["t1".into()]);
-        let para = render_list_popup(&p, &tasks, ratatui::layout::Rect::new(0, 0, 60, 5));
+        let para = render_list_popup_with(
+            &p,
+            &tasks,
+            ratatui::layout::Rect::new(0, 0, 60, 5),
+            TuiTheme::DARK,
+        );
         // Pull the text content out of the paragraph's lines.
         // We can't easily introspect Paragraph lines without rendering; just
         // verify the function returns without panic.
@@ -422,7 +405,7 @@ mod tests {
         tasks.on_exit("t1", Some(0));
         let d = DetailPopup::new("t1".into());
         let task = tasks.get("t1").unwrap();
-        let _ = render_detail_popup(&d, task, Rect::new(0, 0, 80, 24));
+        let _ = render_detail_popup_with(&d, task, Rect::new(0, 0, 80, 24), TuiTheme::DARK);
     }
 
     #[test]
@@ -449,7 +432,7 @@ mod tests {
         let task = tasks.get("t1").unwrap();
         let area = Rect::new(0, 0, 16, 20);
         let mut buffer = Buffer::empty(area);
-        render_detail_popup(&detail, task, area).render(area, &mut buffer);
+        render_detail_popup_with(&detail, task, area, TuiTheme::DARK).render(area, &mut buffer);
         let mut rendered = String::new();
         for y in 0..area.height {
             for x in 0..area.width {
