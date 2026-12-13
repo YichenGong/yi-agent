@@ -9,6 +9,8 @@ authors.workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+# instance home resolution; zero-dependency, so no rusqlite in the desktop shell.
+yi-agent-paths = { workspace = true }
 
 [dev-dependencies]
 # 只为「路径解析与 store 逐字一致」的对照测试；不参与运行期依赖，

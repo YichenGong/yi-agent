@@ -2,14 +2,15 @@
 //!
 //! 稳定版与开发版靠 `YI_AGENT_HOME` 切分实例边界；未设置时退化为
 //! `$HOME/.yi-agent`，与历史布局逐字一致。
+//!
+//! `.yi-agent` 后缀规则本身在 [`yi_agent_paths`]，本模块只做转发与派生，
+//! 不再有第二份实现可供漂移。
 
 use std::path::{Path, PathBuf};
 
 /// 真实宿主目录，仅供 launchd 等必须落在真实 HOME 的位置使用。
 pub fn os_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    yi_agent_paths::os_home()
 }
 
 /// 实例状态根。`YI_AGENT_HOME` 优先，否则 `$HOME/.yi-agent`。
@@ -18,16 +19,7 @@ pub fn os_home() -> Option<PathBuf> {
 /// 消费者都能安全地拼 `.yi-agent/...`（例如 `skill_rpc::roots`），不会出现
 /// `<id>/.yi-agent/.yi-agent/skills` 这种双重嵌套。
 pub fn instance_home() -> Option<PathBuf> {
-    let override_value = std::env::var_os("YI_AGENT_HOME").filter(|v| !v.is_empty());
-    instance_home_from(override_value.as_deref(), os_home().as_deref())
-}
-
-fn instance_home_from(
-    override_value: Option<&std::ffi::OsStr>,
-    home: Option<&Path>,
-) -> Option<PathBuf> {
-    // One implementation only: `scope` owns the `.yi-agent` normalisation rule.
-    crate::scope::instance_home_from_env(override_value, home)
+    yi_agent_paths::instance_home()
 }
 
 /// `<instance_home>` 的父目录，即「像一个 HOME 的目录」。
@@ -53,7 +45,7 @@ pub fn trace_dir() -> Option<PathBuf> {
 
 /// `<instance_home>/<relative>`。
 pub fn home_join(instance_relative: &str) -> Option<PathBuf> {
-    instance_home().map(|home| home.join(instance_relative))
+    yi_agent_paths::home_join(instance_relative)
 }
 
 #[cfg(test)]
@@ -65,7 +57,7 @@ mod tests {
         override_value: Option<&S>,
         home: Option<&Path>,
     ) -> Option<PathBuf> {
-        instance_home_from(override_value.map(AsRef::as_ref), home)
+        crate::scope::instance_home_from_env(override_value.map(AsRef::as_ref), home)
     }
 
     #[test]

@@ -5230,6 +5230,7 @@ version = "0.1.21"
 dependencies = [
  "serde_json",
  "tempfile",
+ "yi-agent-paths",
  "yi-agent-store",
 ]
 
@@ -5400,6 +5401,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "yi-agent-core",
+ "yi-agent-paths",
 ]
 
 [[package]]
