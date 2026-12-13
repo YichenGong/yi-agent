@@ -827,6 +827,31 @@ fn spawn_kanban_action(
     })
 }
 
+/// `/kanban start|stop` 的后台执行体。
+///
+/// 生命周期调用自己会轮询看板（启动最多 10 秒、停止最多 3 秒），绝不能跑在
+/// 帧循环线程上。这里用独立 OS 线程而不是 tokio：斜杠命令是阻塞路径，与其
+/// 假设 reactor 存在（测试里往往没有），不如直接起线程。结果经
+/// `LoopBookkeeping::kanban_slash_results` 回到下一帧。
+fn spawn_kanban_lifecycle(
+    tx: std::sync::mpsc::Sender<String>,
+    workdir: std::path::PathBuf,
+    start: bool,
+) {
+    std::thread::spawn(move || {
+        let result = if start {
+            super::kanban_client::start_project_kanban(&workdir)
+        } else {
+            super::kanban_client::stop_project_kanban(&workdir)
+        };
+        let label = match result {
+            Ok(message) => message,
+            Err(error) => error,
+        };
+        let _ = tx.send(label);
+    });
+}
+
 /// 在事件循环里派发一条看板写操作（或立即刷新）。
 ///
 /// 纯 `Refresh` 只是再拉一次快照，不需要写；其它动作成功后由
@@ -889,12 +914,17 @@ fn dispatch_kanban_action(
     action: &KanbanAction,
     workdir: &std::path::Path,
 ) -> Result<String, String> {
-    use super::kanban_client::{cancel_merge, recover_merge, request_merge, set_project_switch};
+    use super::kanban_client::{
+        cancel_merge, recover_merge, request_merge, set_project_switch, start_project_kanban,
+        stop_project_kanban,
+    };
     match action {
         KanbanAction::Refresh => Ok("已刷新看板".to_string()),
         KanbanAction::ToggleSwitch { target_enabled } => {
             set_project_switch(workdir, *target_enabled)
         }
+        KanbanAction::StartProject => start_project_kanban(workdir),
+        KanbanAction::StopProject => stop_project_kanban(workdir),
         KanbanAction::MergeRequest { card_id } => request_merge(workdir, card_id),
         KanbanAction::MergeCancel { card_id } => cancel_merge(workdir, card_id),
         KanbanAction::MergeRecover {
@@ -1568,6 +1598,13 @@ impl TuiApp {
                 if applied && clears_guard {
                     self.loop_bk.kanban.poll_in_flight = false;
                 }
+            }
+            // `/kanban start|stop` 的后台结果：与弹窗无关，直接写进历史。
+            while let Ok(label) = self.loop_bk.kanban_slash_results.try_recv() {
+                self.main_history.push(
+                    HistoryCell::Separator { label: Some(label) },
+                    frame.history_width,
+                );
             }
             // 进入 Kanban 页的第一次拉取与每 3 秒的自动轮询都在这里判定。
             poll_kanban_if_due(

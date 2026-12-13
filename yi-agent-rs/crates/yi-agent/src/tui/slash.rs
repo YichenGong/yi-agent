@@ -136,7 +136,7 @@ impl SlashCommand {
             // `default` 同 `/model` 是保留字（清空本会话覆盖、回落条目默认）。
             SlashCommand::Effort => Some("[none|minimal|low|medium|high|xhigh|max|default]"),
             SlashCommand::Kanban => Some(
-                "[list [--all]|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]",
+                "[list [--all]|start|stop|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]",
             ),
             // 其余变体的 usage 由 `control_spec()` 提供；没有 usage 的返回 `None`。
             _ => None,
@@ -677,7 +677,7 @@ pub fn parse_daemon_args(args: &str) -> Result<DaemonAction, String> {
 }
 
 /// Usage line shared by `/kanban` parse errors.
-pub const KANBAN_USAGE: &str = "用法: /kanban [list [--all]|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]";
+pub const KANBAN_USAGE: &str = "用法: /kanban [list [--all]|start|stop|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]";
 
 /// A parsed `/kanban` action.
 ///
@@ -691,6 +691,10 @@ pub enum KanbanSlashAction {
     List { show_all: bool },
     /// `/kanban on|off`: flip the current project's kanban switch.
     Switch(bool),
+    /// `/kanban start`: install and bring up the current project's board.
+    StartProject,
+    /// `/kanban stop`: stop the current project's board, keeping history.
+    StopProject,
     /// `/kanban merge <id>`: queue the card for merge.
     MergeRequest { card_id: String },
     /// `/kanban merge-cancel <id>`: cancel the card's queued merge.
@@ -714,6 +718,8 @@ pub fn parse_kanban_args(args: &str) -> Result<KanbanSlashAction, String> {
         ["list", "--all"] => Ok(KanbanSlashAction::List { show_all: true }),
         ["on"] => Ok(KanbanSlashAction::Switch(true)),
         ["off"] => Ok(KanbanSlashAction::Switch(false)),
+        ["start"] => Ok(KanbanSlashAction::StartProject),
+        ["stop"] => Ok(KanbanSlashAction::StopProject),
         ["merge", card_id] => Ok(KanbanSlashAction::MergeRequest {
             card_id: (*card_id).into(),
         }),
@@ -1583,7 +1589,7 @@ mod tests {
         assert_eq!(
             SlashCommand::Kanban.argument_usage(),
             Some(
-                "[list [--all]|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]"
+                "[list [--all]|start|stop|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]"
             )
         );
     }
@@ -1604,6 +1610,14 @@ mod tests {
         assert_eq!(
             parse_kanban_args("off"),
             Ok(KanbanSlashAction::Switch(false))
+        );
+        assert_eq!(
+            parse_kanban_args("start"),
+            Ok(KanbanSlashAction::StartProject)
+        );
+        assert_eq!(
+            parse_kanban_args("stop"),
+            Ok(KanbanSlashAction::StopProject)
         );
         assert_eq!(
             parse_kanban_args("merge card-1"),

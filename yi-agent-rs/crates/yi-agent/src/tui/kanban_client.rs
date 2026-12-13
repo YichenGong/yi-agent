@@ -32,6 +32,19 @@ const QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 合并类写操作在服务不可达时的统一提示。
 const OFFLINE_MERGE_ERROR: &str = "看板服务未运行，请先启动项目 daemon 后再试";
 
+/// 启动后等看板 socket 应答的预算。首次装配要建库、解析清单、起 daemon，
+/// 10 秒是冷启动的实际上限；超时只报告「没起来」，不影响已落盘的装配结果。
+const START_ONLINE_BUDGET: Duration = Duration::from_secs(10);
+
+/// 停止后等看板不再应答的预算。宿主退出与 daemon 收尾通常在 1 秒内完成。
+const STOP_OFFLINE_BUDGET: Duration = Duration::from_secs(3);
+
+/// 移除前探测看板是否来得及应答的预算，与桌面端 `kanban/remove` 的 2 秒一致。
+const REMOVAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 轮询看板状态的间隔。
+const BOARD_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// 看板快照的来源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardMode {
@@ -523,6 +536,147 @@ fn card_to_view(card: &Card) -> KanbanCardView {
         merging: false,
         merge_queue_position: None,
         id,
+    }
+}
+
+// -- 生命周期（start / stop） -----------------------------------------------
+
+/// `/kanban start`：安装（若尚未安装）并拉起当前项目看板。
+///
+/// 两种宿主路径：
+/// * 桌面端 app-server 在线（`app-server.lock` 被独占持有）→ 登记常驻请求并
+///   唤醒项目 daemon，由桌面端的驱动循环推进看板；
+/// * 只有 TUI 活着 → 拉起一个脱离进程组的无头宿主（`kanban-host`），TUI 退出
+///   后它仍会把收尾做完。
+///
+/// 同步阻塞：调用方（后台线程或斜杠命令路径）负责不要放在 UI 渲染线程上。
+pub fn start_project_kanban(workdir: &Path) -> Result<String, String> {
+    start_project_kanban_in(
+        workdir,
+        yi_agent_store::paths::instance_home().as_deref(),
+        is_inside_git_work_tree,
+    )
+}
+
+/// [`start_project_kanban`] 的逻辑体：实例根与 git 判定都由调用方给，测试可注入。
+///
+/// 只做「决定 + 调用」；真实拉起进程的分支在测试里不会被走到（那属于端到端
+/// 范畴），可注入的是早期返回的判定。
+fn start_project_kanban_in(
+    workdir: &Path,
+    instance_home: Option<&Path>,
+    is_git_work_tree: impl Fn(&Path) -> bool,
+) -> Result<String, String> {
+    if !is_git_work_tree(workdir) {
+        return Err(format!(
+            "当前目录不是 git 工作树，无法启动项目看板：{}",
+            workdir.display()
+        ));
+    }
+
+    if fetch_board(workdir).mode == BoardMode::Online
+        && yi_agent_app_server::kanban_ops::is_added(workdir)
+    {
+        return Ok("当前项目看板已在运行".to_string());
+    }
+
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("无法定位 yi-agent 可执行文件：{error}"))?;
+    yi_agent_app_server::kanban_ops::install_project(workdir, &exe)?;
+
+    let desktop_online = instance_home
+        .map(|home| {
+            yi_agent_store::flock::is_exclusive_held(&yi_agent_store::flock::app_server_lock_path(
+                home,
+            ))
+            .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    if desktop_online {
+        if let Some(home) = instance_home {
+            // 登记失败不是致命错误：桌面端的驱动循环仍会按需自愈。
+            let _ = yi_agent_store::resident::require(home, workdir, "superpowers-kanban");
+        }
+        yi_agent_supervisors::daemon::ensure_running(workdir)?;
+        return finish_start(workdir, "当前项目看板已启动（由桌面端驱动）");
+    }
+
+    crate::kanban_host::spawn_kanban_host_detached(workdir)?;
+    finish_start(workdir, "当前项目看板已启动")
+}
+
+/// 启动的最后一步：等看板 socket 应答，成功返回提示，超时给出可诊断的错误。
+fn finish_start(workdir: &Path, message: &str) -> Result<String, String> {
+    if wait_until_online(workdir, START_ONLINE_BUDGET) {
+        return Ok(message.to_string());
+    }
+    Err(format!(
+        "看板在 {} 秒内没有就绪：装配已完成，但 socket 仍未应答。请稍后按 r 刷新，或查看项目下的看板日志。",
+        START_ONLINE_BUDGET.as_secs()
+    ))
+}
+
+/// `/kanban stop`：停止当前项目看板，保留 `board.json` 与历史卡片。
+pub fn stop_project_kanban(workdir: &Path) -> Result<String, String> {
+    stop_project_kanban_in(workdir, yi_agent_store::paths::instance_home().as_deref())
+}
+
+/// [`stop_project_kanban`] 的逻辑体：实例根由调用方给，测试可注入。
+fn stop_project_kanban_in(workdir: &Path, instance_home: Option<&Path>) -> Result<String, String> {
+    use yi_agent_app_server::kanban_ops::{RemovalPlan, plan_removal, uninstall_project};
+
+    match plan_removal(workdir, REMOVAL_PROBE_TIMEOUT) {
+        RemovalPlan::RefuseNotAdded => return Err("当前项目尚未启动看板".to_string()),
+        RemovalPlan::RefuseBusy(reason) => {
+            return Err(format!("看板当前正忙，无法安全停止：{reason}"));
+        }
+        RemovalPlan::Remove { board } => uninstall_project(workdir, board.as_ref())?,
+    }
+
+    if let Some(home) = instance_home {
+        let _ = yi_agent_store::resident::release(home, workdir, "superpowers-kanban");
+    }
+
+    // 宿主在自己的驱动循环里看到「已移除」就会退出并停掉 daemon；这里等的是
+    // 那个收尾真正完成。等不到不是错误：清单已删，`added.json` 已清，下一次
+    // `kanban/board` 的按需自愈不会再拉起它。
+    wait_until_offline(workdir, STOP_OFFLINE_BUDGET);
+    Ok("当前项目看板已停止（历史数据已保留）".to_string())
+}
+
+/// `workdir` 是否在 git 工作树里。用 `git` 而不是 `.git` 探测：worktree、
+/// 子模块目录里 `.git` 是文件不是目录，裸目录探测会误判。
+fn is_inside_git_work_tree(workdir: &Path) -> bool {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(workdir)
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+        })
+}
+
+/// 轮询到看板在线，超出预算返回 `false`。
+fn wait_until_online(workdir: &Path, budget: Duration) -> bool {
+    poll_board_mode(workdir, budget, |mode| *mode == BoardMode::Online)
+}
+
+/// 轮询到看板不再在线，超出预算返回 `false`。
+fn wait_until_offline(workdir: &Path, budget: Duration) -> bool {
+    poll_board_mode(workdir, budget, |mode| *mode != BoardMode::Online)
+}
+
+fn poll_board_mode(workdir: &Path, budget: Duration, done: impl Fn(&BoardMode) -> bool) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if done(&fetch_board(workdir).mode) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(BOARD_POLL_INTERVAL);
     }
 }
 
@@ -1110,5 +1264,87 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&prefs).expect("read prefs"))
                 .expect("prefs json");
         assert_eq!(value["superpowers_kanban"], json!(false));
+    }
+
+    /// 启动的前置条件：不是 git 工作树就直接拒绝，绝不装配清单、绝不拉进程。
+    #[test]
+    fn start_project_kanban_rejects_non_git_workdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 注入一个恒假的 git 判定：钉死「拒绝发生装配之前」，同时不依赖
+        // tempdir 是否恰好落在某个 git 仓库里。
+        let error = start_project_kanban_in(dir.path(), None, |_| false).expect_err("must reject");
+        assert!(
+            error.contains("不是 git 工作树"),
+            "unexpected error: {error}"
+        );
+        // 拒绝必须发生在装配之前：不留任何 `added.json` / 监督清单。
+        assert!(!yi_agent_app_server::kanban_ops::is_added(dir.path()));
+    }
+
+    /// 已经在跑（在线 + 已添加）时启动是幂等的：直接返回「已在运行」，
+    /// 不重新安装、不拉任何进程。
+    #[test]
+    fn start_project_kanban_reports_already_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::write(state_dir.join("added.json"), r#"{"switch_at_add":true}"#)
+            .expect("added.json");
+        // 在线由假服务端应答 `board/list` / `board/readSwitch` 决定。
+        // 两次 `fetch_board`（本测试断言一次 + 函数内部一次），每次两条查询。
+        let _ = serve(&state_dir, 4, |method, _params| match method {
+            "board/list" => json!({"cards": []}),
+            "board/readSwitch" => json!({"on": true, "source": "project"}),
+            other => panic!("unexpected method: {other}"),
+        });
+        assert_eq!(fetch_board(workdir).mode, BoardMode::Online);
+        assert!(yi_agent_app_server::kanban_ops::is_added(workdir));
+
+        // git 判定恒真：这条测试要的是「在线 + 已添加」的提前返回分支。
+        let message = start_project_kanban_in(workdir, None, |_| true).expect("already running");
+        assert_eq!(message, "当前项目看板已在运行");
+
+        // 幂等：没有把 `added.json` 覆盖成别的、也没有留下未决状态。
+        assert!(yi_agent_app_server::kanban_ops::is_added(workdir));
+    }
+
+    /// `stop`：没添加过看板时给出明确提示，不删任何东西。
+    #[test]
+    fn stop_project_kanban_refuses_when_not_added() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let error =
+            stop_project_kanban_in(dir.path(), None).expect_err("must refuse when not added");
+        assert_eq!(error, "当前项目尚未启动看板");
+    }
+
+    /// `stop`：已添加但看板没在跑（`NotRunning`）时正常移除记录，并释放登记。
+    #[test]
+    fn stop_project_kanban_uninstalls_and_releases_residency() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let state_dir = state_dir_for(&project);
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::write(state_dir.join("added.json"), r#"{"switch_at_add":true}"#)
+            .expect("added.json");
+        assert!(yi_agent_app_server::kanban_ops::is_added(&project));
+        yi_agent_store::resident::require(&home, &project, "superpowers-kanban").expect("require");
+        assert!(
+            yi_agent_store::resident::list(&home).contains(&project),
+            "residency must be registered before the stop"
+        );
+
+        let message = stop_project_kanban_in(&project, Some(&home)).expect("stop");
+        assert_eq!(message, "当前项目看板已停止（历史数据已保留）");
+        assert!(
+            !yi_agent_app_server::kanban_ops::is_added(&project),
+            "added.json must be removed"
+        );
+        assert!(
+            !yi_agent_store::resident::list(&home).contains(&project),
+            "residency must be released"
+        );
     }
 }

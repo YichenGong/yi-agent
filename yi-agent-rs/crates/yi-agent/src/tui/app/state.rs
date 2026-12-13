@@ -377,6 +377,10 @@ pub(crate) struct LoopBookkeeping {
     pub(crate) notifier: crate::tui::notify::Notifier,
     /// 看板弹窗的异步结果通道、代号与轮询计时。
     pub(crate) kanban: KanbanLoopState,
+    /// `/kanban start|stop` 的后台结果。斜杠命令本身不能阻塞主循环，所以
+    /// 生命周期调用丢到独立线程，结果在这里排队，由帧循环写进历史。
+    pub(crate) kanban_slash_results: std::sync::mpsc::Receiver<String>,
+    pub(crate) kanban_slash_tx: std::sync::mpsc::Sender<String>,
 }
 
 impl LoopBookkeeping {
@@ -384,6 +388,7 @@ impl LoopBookkeeping {
         process_manager: &yi_agent_tools::ProcessManager,
         notifier: crate::tui::notify::Notifier,
     ) -> Self {
+        let (kanban_slash_tx_owned, kanban_slash_rx) = std::sync::mpsc::channel();
         Self {
             pending_quit: false,
             approval_mode: crate::tui::side::ApprovalInputMode::Decision,
@@ -397,6 +402,8 @@ impl LoopBookkeeping {
             notifications: NotificationState::new(),
             notifier,
             kanban: KanbanLoopState::new(),
+            kanban_slash_results: kanban_slash_rx,
+            kanban_slash_tx: kanban_slash_tx_owned,
         }
     }
 }

@@ -25,6 +25,10 @@ pub enum KanbanAction {
     Refresh,
     /// 把当前项目看板开关切到目标值。
     ToggleSwitch { target_enabled: bool },
+    /// 启动（必要时先安装）当前项目看板。
+    StartProject,
+    /// 停止当前项目看板，保留历史数据。
+    StopProject,
     /// 请求合并一张卡。
     MergeRequest { card_id: String },
     /// 取消一张卡的合并排队。
@@ -68,6 +72,7 @@ pub(crate) enum PendingConfirm {
     MergeRequest { card_id: String },
     MergeCancel { card_id: String },
     MergeRecover { card_id: String, action_id: String },
+    StopProject,
 }
 
 /// 看板弹窗的全部内存状态。
@@ -253,6 +258,18 @@ impl KanbanPopup {
                 }
                 KanbanKeyResult::Handled
             }
+            PendingConfirm::StopProject => {
+                if cancel {
+                    self.confirm = None;
+                    return KanbanKeyResult::Handled;
+                }
+                if matches!(key.code, KeyCode::Char('y')) {
+                    self.confirm = None;
+                    self.status = Some("正在停止当前项目看板...".to_string());
+                    return KanbanKeyResult::Action(KanbanAction::StopProject);
+                }
+                KanbanKeyResult::Handled
+            }
         }
     }
 
@@ -285,6 +302,8 @@ impl KanbanPopup {
             }
             KeyCode::Char('r') => KanbanKeyResult::Action(KanbanAction::Refresh),
             KeyCode::Char('t') => self.toggle_switch(),
+            KeyCode::Char('s') => self.request_start(),
+            KeyCode::Char('X') => self.request_stop(),
             KeyCode::Char('m') => self.request_merge_for_selection(),
             KeyCode::Char('R') => self.request_recover(),
             KeyCode::Char('a') => {
@@ -350,6 +369,33 @@ impl KanbanPopup {
                 KanbanKeyResult::Handled
             }
         }
+    }
+
+    /// `s`：仅在无看板 / 离线只读时可用。在线时按 `s` 无事发生，
+    /// 以免重复启动一个已经在跑的看板。
+    fn request_start(&mut self) -> KanbanKeyResult {
+        let startable = matches!(
+            self.snapshot.as_ref().map(|snapshot| &snapshot.mode),
+            Some(BoardMode::EmptyNoBoard | BoardMode::OfflineReadOnly { .. })
+        );
+        if !startable {
+            return KanbanKeyResult::Handled;
+        }
+        self.status = Some("正在启动当前项目看板...".to_string());
+        KanbanKeyResult::Action(KanbanAction::StartProject)
+    }
+
+    /// `X`：仅在线时可用，且必须先确认。
+    fn request_stop(&mut self) -> KanbanKeyResult {
+        let online = matches!(
+            self.snapshot.as_ref().map(|snapshot| &snapshot.mode),
+            Some(BoardMode::Online)
+        );
+        if !online {
+            return KanbanKeyResult::Handled;
+        }
+        self.confirm = Some(PendingConfirm::StopProject);
+        KanbanKeyResult::Handled
     }
 
     fn request_merge_for_selection(&mut self) -> KanbanKeyResult {
@@ -944,6 +990,7 @@ fn render_footer(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiT
             PendingConfirm::MergeRecover { card_id, .. } => {
                 format!("确认恢复合并锁 {card_id}？[y=done / 1=done / 2=needs_you / n=取消]")
             }
+            PendingConfirm::StopProject => "确认停止当前项目看板？(保留历史数据) [y/N]".to_string(),
         };
         (text, theme.warn)
     } else if let Some(status) = popup.status.as_ref() {
@@ -954,10 +1001,16 @@ fn render_footer(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiT
             theme.fg_faint,
         )
     } else {
-        (
-            "←/→ 切列  ↑/↓ 选择  Enter 详情  m 合并  t 开关  r 刷新  Tab 切页  q 关闭".to_string(),
-            theme.fg_faint,
-        )
+        let hint = match popup.snapshot.as_ref().map(|snapshot| &snapshot.mode) {
+            Some(BoardMode::Online) => {
+                "←/→ 切列  ↑/↓ 选择  Enter 详情  m 合并  t 开关  X 停止看板  r 刷新  Tab 切页  q 关闭"
+            }
+            Some(BoardMode::EmptyNoBoard | BoardMode::OfflineReadOnly { .. }) => {
+                "←/→ 切列  ↑/↓ 选择  Enter 详情  s 启动看板  r 刷新  Tab 切页  q 关闭"
+            }
+            None => "←/→ 切列  ↑/↓ 选择  Enter 详情  m 合并  t 开关  r 刷新  Tab 切页  q 关闭",
+        };
+        (hint.to_string(), theme.fg_faint)
     };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(text, Style::new().fg(color)))),
@@ -1552,5 +1605,95 @@ mod tests {
         let text = render(&popup, 120, 30);
         assert!(text.contains("第一行"), "first line:\n{text}");
         assert!(text.contains("第二行"), "second line:\n{text}");
+    }
+
+    #[test]
+    fn s_key_triggers_start_project_when_empty_or_offline() {
+        // 无看板：`s` 应请求启动，并给出进程内反馈。
+        let mut empty = popup_with(Vec::new(), BoardMode::EmptyNoBoard, None);
+        assert_eq!(
+            empty.handle_key(key(KeyCode::Char('s'))),
+            KanbanKeyResult::Action(KanbanAction::StartProject)
+        );
+        assert_eq!(empty.status.as_deref(), Some("正在启动当前项目看板..."));
+
+        // 离线只读：同样允许启动（用户此时正需要把看板拉起来）。
+        let mut offline = popup_with(
+            Vec::new(),
+            BoardMode::OfflineReadOnly {
+                reason: "socket 不可达".to_string(),
+            },
+            None,
+        );
+        assert_eq!(
+            offline.handle_key(key(KeyCode::Char('s'))),
+            KanbanKeyResult::Action(KanbanAction::StartProject)
+        );
+
+        // 在线时 `s` 不是启动键：应当什么都不做，避免重复启动。
+        let mut online = popup_with(vec![], BoardMode::Online, None);
+        assert_eq!(
+            online.handle_key(key(KeyCode::Char('s'))),
+            KanbanKeyResult::Handled
+        );
+    }
+
+    #[test]
+    fn shift_x_confirms_before_stopping_online_kanban() {
+        let mut popup = popup_with(vec![], BoardMode::Online, None);
+
+        // 第一下 `X` 只进入确认态，不直接执行。
+        assert_eq!(
+            popup.handle_key(key(KeyCode::Char('X'))),
+            KanbanKeyResult::Handled
+        );
+        let text = render(&popup, 120, 30);
+        assert!(
+            text.contains("确认停止当前项目看板？(保留历史数据) [y/N]"),
+            "confirm prompt:\n{text}"
+        );
+
+        // `n` 取消：不产生动作。
+        assert_eq!(
+            popup.handle_key(key(KeyCode::Char('n'))),
+            KanbanKeyResult::Handled
+        );
+        assert_eq!(
+            popup.handle_key(key(KeyCode::Char('X'))),
+            KanbanKeyResult::Handled
+        );
+
+        // `y` 确认：返回停止意图并给出反馈。
+        assert_eq!(
+            popup.handle_key(key(KeyCode::Char('y'))),
+            KanbanKeyResult::Action(KanbanAction::StopProject)
+        );
+        assert_eq!(popup.status.as_deref(), Some("正在停止当前项目看板..."));
+
+        // 离线时 `X` 不生效。
+        let mut offline = popup_with(Vec::new(), BoardMode::EmptyNoBoard, None);
+        assert_eq!(
+            offline.handle_key(key(KeyCode::Char('X'))),
+            KanbanKeyResult::Handled
+        );
+    }
+
+    #[test]
+    fn footer_advertises_start_when_offline_and_stop_when_online() {
+        let empty = popup_with(Vec::new(), BoardMode::EmptyNoBoard, None);
+        let text = render(&empty, 120, 30);
+        assert!(text.contains("s 启动看板"), "offline footer:\n{text}");
+        assert!(
+            !text.contains("X 停止看板"),
+            "offline must not advertise stop:\n{text}"
+        );
+
+        let online = popup_with(Vec::new(), BoardMode::Online, None);
+        let text = render(&online, 120, 30);
+        assert!(text.contains("X 停止看板"), "online footer:\n{text}");
+        assert!(
+            !text.contains("s 启动看板"),
+            "online must not advertise start:\n{text}"
+        );
     }
 }
