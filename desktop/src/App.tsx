@@ -6,12 +6,9 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { ReactNode } from "react";
 import { isIos, isRemoteClient } from "./lib/platform";
-import { type StorageLike, storedRemoteConfig } from "./lib/remoteConfig";
+import { storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
-import { SearchBar } from "./components/SearchBar";
-import { SessionErrorBanner } from "./components/SessionErrorBanner";
 import {
   useTranscriptSearch,
   SEARCH_DEBOUNCE_MS,
@@ -31,56 +28,29 @@ import { useSubagentRailVersion, useThreadStoreVersion } from "./hooks/useThread
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useThreadSelection } from "./hooks/useThreadSelection";
 import { useThreadMutations } from "./hooks/useThreadMutations";
-import {
-  isCompactBlockedByTurn,
-  useComposerActions,
-} from "./hooks/useComposerActions";
+import { useComposerActions } from "./hooks/useComposerActions";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { I18nProvider, t as translate } from "./lib/i18n";
 import {
-  EMPTY_INFERENCE_SNAPSHOT,
   InferenceTelemetryStore,
   INFERENCE_TELEMETRY_FLAG,
   type ThreadTelemetrySnapshot,
 } from "./lib/inferenceTelemetry";
 import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
-import { defaultRedeem } from "./pairing";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
 import { parseSideCapability, SideCapabilityRegistry } from "./lib/sideCapability";
-import { describeCloseReason, type SideCommand } from "./lib/sideCommands";
+import { describeCloseReason } from "./lib/sideCommands";
 import { LOCAL_SLOT, type Slot } from "./lib/slots";
 import type { ApprovalRequest as ApprovalRequest_ } from "./lib/protocol";
 
 import { transportFactory } from "./transportFactory";
-import { ChatView } from "./components/ChatView";
-import { ProjectKanban } from "./components/ProjectKanban";
-import { KanbanGuideModal } from "./components/KanbanGuideModal";
 import {
   hasSeenKanbanGuide,
   markKanbanGuideSeen,
 } from "./lib/kanbanGuide";
-import { SideBackBar } from "./components/SideBackBar";
-import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
-import { ErrorBoundary } from "./ui/ErrorBoundary";
-import { CacheNotice } from "./components/CacheNotice";
-import { MessageInput } from "./components/MessageInput";
-import { ModelPicker } from "./components/ModelPicker";
-import { StatusBar } from "./components/StatusBar";
-import { ApprovalDialog } from "./components/ApprovalDialog";
-import { ApprovalBanner } from "./components/ApprovalBanner";
-import { ThreadSidebar } from "./components/ThreadSidebar";
-import {
-  EnvironmentSwitcher,
-  type EnvironmentServer,
-  type StatusEventPayload,
-} from "./components/EnvironmentSwitcher";
-import { RemoteDirPicker } from "./components/RemoteDirPicker";
-import { ThreadDetailPanel } from "./components/ThreadDetailPanel";
-import type { Tab as ThreadDetailTab } from "./components/ThreadDetailPanel";
-import { HomeHero } from "./components/HomeHero";
 import type {
   ThreadStatus,
   ThreadSummary,
@@ -88,43 +58,30 @@ import type {
   WorkspaceGroup,
 } from "./lib/protocol";
 import {
-  NO_SUBAGENTS,
   wireTotalsToTotals,
   wireUsageToUsage,
 } from "./lib/protocol";
 import {
   activeSubagentCount,
-  childrenOf,
-  parentOf,
   SubagentRailStore,
 } from "./lib/subagents";
 import { activeProcessCount, aggregateProcessStatus } from "./lib/processes";
-import { traceTargetKey } from "./lib/subagentTraceSubscription";
 import { resolveTagNames, type TagId } from "./lib/threadTags";
 import { SubscriptionWindow } from "./lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "./lib/transcriptEviction";
 import type { UsageTotals } from "./lib/protocol";
 import type { CurrentConversation } from "./lib/currentConversation";
+import type { Tab as ThreadDetailTab } from "./components/ThreadDetailPanel";
 import type { ImageReadCall } from "./lib/useImageData";
 import type { ViewAnchor } from "./lib/viewAnchor";
-import { sideItemsForChat } from "./lib/sideItems";
 import type { Watchdog } from "./lib/syncWatchdog";
 import { ConnectionError } from "./lib/connectionError";
 import { formatError } from "./lib/errorMessage";
 import type { PendingAttachment } from "./lib/attachmentLimits";
 import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
-import { projectPaths } from "./lib/projectPaths";
-import { writeDynamicIsland } from "./lib/dynamicIsland";
-import { collectIslandInputs } from "./lib/islandBridge";
-import { buildIslandModel, type IslandModel } from "./lib/island/model";
-import { islandModelsEqual } from "./lib/island/report";
 import type { ThreadMode } from "./lib/threadPermissionMode";
-import {
-  SettingsDialog,
-  type SettingsTabId,
-} from "./components/SettingsDialog";
-import { PairingScreen, needsPairing } from "./components/PairingScreen";
-import { OnboardingWizard } from "./components/OnboardingWizard";
+import type { SettingsTabId } from "./components/SettingsDialog";
+import { needsPairing } from "./components/PairingScreen";
 import { readListCache, DESKTOP_THREAD_LIST_CACHE_KEY } from "./lib/sessionCache";
 import type { Session } from "./lib/session";
 import { resetCacheScope } from "./lib/cacheScope";
@@ -154,17 +111,19 @@ import {
   AppServicesProvider,
   type AppServices,
 } from "./contexts/AppServicesContext";
-import {
-  WorkspaceActionsProvider,
-  type WorkspaceActions,
-} from "./contexts/WorkspaceActionsContext";
 import { defaultHostInvoke } from "./RemoteSettings";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
-import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
-import { SubagentStatusIcon } from "./components/SubagentStatusIcon";
-import { ProcessStatusIcon } from "./components/ProcessStatusIcon";
+import { useRemoteEnvironments } from "./hooks/useRemoteEnvironments";
+import { useWorkspaceActions } from "./hooks/useWorkspaceActions";
+import { useDynamicIsland } from "./hooks/useDynamicIsland";
+import { useSlotSwitching } from "./hooks/useSlotSwitching";
+import { useSideCommands } from "./hooks/useSideCommands";
 import { subscribeDragDrop } from "./lib/dragDropSubscribe";
 import { insertDroppedPaths } from "./lib/droppedPaths";
+import { PairingShell } from "./components/PairingShell";
+import { evictIdleTranscripts as evictIdleTranscriptsImpl } from "./lib/evictIdleTranscripts";
+import { adoptReadItems } from "./lib/adoptReadItems";
+import { MainLayout, type MainLayoutModel } from "./components/MainLayout";
 
 /**
  * Read the persisted permission mode for a thread from the `thread/listAll`
@@ -204,13 +163,6 @@ async function restartSidecar() {
     // 见上：失败不阻塞。
   }
 }
-
-/** 读不到全局 storage 时的空实现（隐私模式等），与 `lib/platform.ts` 同形。 */
-const emptyStorageLike: StorageLike = {
-  getItem: () => null,
-  setItem: () => {},
-  removeItem: () => {},
-};
 
 // 文案本体移进 `lib/repairCopy.ts`（hook 也要用，留在这里会形成环）；此处
 // 保留同名 re-export，既有 import 点与测试断言都不用改。
@@ -364,33 +316,22 @@ export default function App() {
   const pendingApprovalsRef = useRef<Record<Slot, ApprovalRequest_[]>>({});
   pendingApprovalsRef.current = pendingApprovalsBySlot;
   /**
-   * 环境切换器的数据源：`remote_list` 的服务器清单与 `remote_status` 的状态。
+   * 环境切换器的数据源（`remote_list` + `remote_status` + 状态事件订阅）。
    *
-   * 只在远端闸门开着时加载；闸门关着时两者都为空，切换器整块不渲染（本地会话的
-   * 侧栏逐像素不变）。
+   * 整簇逻辑与它的两个「保住引用稳定」比较器都搬进 hook：它们只服务
+   * `EnvironmentSwitcher`，与 App 其余状态没有交集。
    */
-  const [environmentServers, setEnvironmentServers] = useState<EnvironmentServer[]>(
-    [],
-  );
-  const [environmentStatuses, setEnvironmentStatuses] = useState<
-    Record<string, string>
-  >({});
+  const remoteEnvironments = useRemoteEnvironments();
+  // 闸门未读到（`null`）与「关着」在界面上等价：都不渲染环境 UI。
+  const remoteEnabled = remoteEnvironments.enabled === true;
+  const environmentServers = remoteEnvironments.servers;
+  const environmentStatuses = remoteEnvironments.statuses;
+  const refreshRemoteEnvironments = remoteEnvironments.refresh;
   /**
    * 远端目录选择器的开合。远端槽位下「打开项目」不能弹本机对话框，改由服务端
    * `fs/listDir` 浏览（那台机器上的路径本机根本不存在）。
    */
   const [remotePickerOpen, setRemotePickerOpen] = useState(false);
-  /**
-   * 远端闸门是否开着。闸门关着时整块环境 UI 不渲染，本地会话的界面逐像素不变。
-   */
-  const [remoteEnabled, setRemoteEnabled] = useState(false);
-  /**
-   * 远端槽位的连接状态（`remote_status` + `app-server://status/<slot>` 事件）。
-   *
-   * 键是**服务器 id**，与 `activeSlot` 同一命名空间。值只用 `connected` /
-   * `installing` / `connecting` / `disconnected` / `error` 这一小撮串，与
-   * `EnvironmentSwitcher` 的分档一一对应。
-   */
   // Set once the effect wires up; `RpcClient` calls it to re-handshake the current
   // client after the relay bridge restarts (see `RpcClient.request`). A ref, not
   // a closure over `clientRef`, so the client created inside the effect captures
@@ -1785,108 +1726,38 @@ export default function App() {
   } | null>(null);
   const revealNonce = useRef(0);
 
+
   /**
-   * 把一次尾部/差量读的结果装进视图的分页、用量与总量槽位。
-   *
-   * 两条路径共用它：握手的**首屏预取**（`applyPrefetchedTail`，`listAll` 还扣着
-   * 时就要把内容画上去）与 `selectThread` 的冷开 `readonly_tail`。抄两份注释和
-   * 判据迟早会漂，而这里每一条都是踩过的坑（差量不该重建分页、总量只从服务端
-   * 来、`hasOlder` 缺省要降级）。
+   * `adoptReadItems` 的绑定版：把 `store` 固定住，接口与原先的内联函数一致，
+   * `useThreadSelection` 因此不必知道 store 从哪来。
    */
-  const adoptReadItems = (
+  const adoptReadItemsForStore = (
     id: string,
     v: ThreadView_,
     mode: "tail" | "after",
     r: ReadItemsResponse,
-  ): void => {
-    v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
-    // 冷开不会有 live 用量通知（不 resume）：不垫上服务端回传的上一轮快照，
-    // `/usage` 就永远显示「没有用量」。
-    v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-    v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-    if (mode === "after") {
-      // 差量补齐命中时服务端只回增量，分页状态不动（与 `silentTopUp` 同口径）；
-      // 只有它明确退化成了尾部窗口才重建。
-      if (r.hasOlder === true) {
-        const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-        store.mutateThread(id, (view) => {
-          view.hasOlder = pg.hasOlder;
-          view.oldestItemId = pg.oldestItemId;
-        });
-      } else {
-        // 正文与用量已就地写进 `v`，仍要通知一次：否则首屏预取的内容画不出来。
-        store.mutateThread(id, () => {});
-      }
-      return;
-    }
-    const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-    store.mutateThread(id, (view) => {
-      view.hasOlder = pg.hasOlder;
-      view.oldestItemId = pg.oldestItemId;
-    });
-  };
+  ): void => adoptReadItems(store, id, v, mode, r);
 
   /**
    * 把超出预算的空闲会话正文从内存里脱水。
    *
-   * 只清正文与分页锚点，`ThreadView` 的元数据（草稿、未读、权限模式、用量、
-   * 状态……）与 `Session` 的会话级字段全部保留；下次切回按冷开路径从缓存预填、
-   * 再由 resume/readItems 补齐，与冷启动打开该会话完全一致。
-   *
-   * `keepIds` 是显式豁免：当前会话与**刚切走的**会话。后者必须豁免——它可能还有
-   * 在途的 `flushContent` 未落盘，早一步清掉会让下次切回少一份瞬显快照。
+   * 判据与副作用全部在 `lib/evictIdleTranscripts.ts`：这里只把 App 持有的几份
+   * 在途记账与 store 交给它，保持引用透传（不改语义）。
    */
-  const evictIdleTranscripts = (keepIds: readonly string[]): void => {
-    const residentIds: string[] = [];
-    const protectedIds = new Set<string>(keepIds);
-    if (store.currentId !== null) protectedIds.add(store.currentId);
-    for (const id of store.ids()) {
-      const v = store.peek(id);
-      if (!v) continue;
-      if (v.session.items.length > 0) residentIds.push(id);
-      // 运行中 / 待审批 / 回合未收尾 / 正在压缩：正文此刻仍在被写入或读取。
-      if (
-        v.status === "running" ||
-        v.status === "awaiting_approval" ||
-        v.session.turnActive ||
-        v.compacting
-      ) {
-        protectedIds.add(id);
-      }
-    }
-    // 全量回放进行中的会话：清掉正文会让随后到达的回放帧拼出半截对话。
-    for (const id of inFlightResume.current) protectedIds.add(id);
-    // 远端：订阅窗口内的会话仍在接收内容帧，淘汰了会留下半截消息流。
-    if (isRemoteClient()) {
-      for (const id of subWindow.current.current()) protectedIds.add(id);
-    }
-
-    for (const victimId of residencyRef.current.selectEvictions({ residentIds, protectedIds })) {
-      const v = store.peek(victimId);
-      if (!v) {
-        residencyRef.current.forget(victimId);
-        continue;
-      }
-      // 返回 false 说明正文本来就是空的（只剩游标/回放位），没有「被清空」可言：
-      // 此时记标记会让它谎称有内容被回收，且只能靠后续一次读来消退。
-      if (!v.session.evictTranscript()) continue;
-      // `confirmedHistory` 的语义是「权威已对过账，迟到的磁盘读不该再注入」。
-      // 正文被清空后这个结论不再成立：内存里什么都没有，而盘上还有一份完整快照。
-      // 不摘掉它，`prefillFromCache` 会在下面的冷开判据处直接早退，「瞬显快照」
-      // 就永远回不来——用户切回被回收的会话会先白屏等一次完整回放。
-      confirmedHistory.current.delete(v.session);
-      // 远端 plan 判 `none` 时会把缓存游标当续读起点发差量读。锚点之前的历史已经
-      // 不在内存里了，这一条差量补不上缺口；记下「刚被回收」，让下次选择退化成
-      // 完整尾部读。
-      evictedTranscripts.current.add(victimId);
-      // 内存里已经没有消息，旧游标指向一段不再存在的历史。
-      store.resetPagination(victimId);
-      // 移出 warm：下次切回必须走冷开，重新预填 + 对账。
-      warm.current.delete(victimId);
-      toppedUp.current.delete(victimId);
-      residencyRef.current.forget(victimId);
-    }
-  };
+  const evictIdleTranscripts = (keepIds: readonly string[]): void =>
+    evictIdleTranscriptsImpl(
+      {
+        store,
+        residency: residencyRef.current,
+        inFlightResume,
+        subWindow,
+        confirmedHistory,
+        evictedTranscripts,
+        warm,
+        toppedUp,
+      },
+      keepIds,
+    );
 
   // 会话选择、历史分页、尾部补齐与运行环境激活已抽到 `useThreadSelection`：
   // 它们共用 `warm` / `selectionRevision` / `pendingResumes` / `syncWatchdogs`
@@ -1900,7 +1771,6 @@ export default function App() {
     resetSelectionState,
   } = useThreadSelection({
     activeSlotRef,
-    adoptReadItems,
     bumpNavRev,
     cacheMetaRef,
     cachedAt,
@@ -1908,6 +1778,7 @@ export default function App() {
     clientRef,
     confirmedHistory,
     diff,
+    adoptReadItems: adoptReadItemsForStore,
     evictIdleTranscripts,
     evictedTranscripts,
     failSync,
@@ -2046,54 +1917,6 @@ export default function App() {
     tr,
   });
 
-  /**
-   * 重新拉一次环境清单与各槽位状态。
-   *
-   * 两个来源：`remote_list`（配置里的服务器）与 `remote_status`（内存里的真实
-   * 连接状态）。**失败一律保留旧值**：设置页短暂读不到不该把切换器清空，那会
-   * 让用户正在看的服务器凭空消失一次。闸门关着时两者都归零——切换器整块消失
-   * 才是「远端没开」的正确表达。
-   */
-  const refreshRemoteEnvironments = useCallback(async () => {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const on = await invoke<boolean>("remote_enabled");
-      setRemoteEnabled(on);
-      if (!on) {
-        // 同样要保引用：`[]` / `{}` 每次都是新对象，而这个函数会被下面那个以
-        // `environmentServers` 为依赖的订阅 effect 调用——无条件换新引用就是
-        // 「刷新 → 依赖变 → 再刷新」的自激循环。
-        setEnvironmentServers((prev) => (prev.length === 0 ? prev : []));
-        setEnvironmentStatuses((prev) =>
-          Object.keys(prev).length === 0 ? prev : {},
-        );
-        return;
-      }
-      const listed = await invoke<{
-        enabled: boolean;
-        servers: EnvironmentServer[];
-      }>("remote_list");
-      // **只在内容真的变了才换新数组**。这份清单是下面那个订阅 effect 的依赖：
-      // 每次刷新都 `set([...])` 一个新引用，effect 就会「重跑 → 再刷新 → 再换
-      // 引用」无限循环（表现为某个等 promise 的用例永不落定、整个文件超时）。
-      // 按 id+label+host 比较，语义上「服务器配置没变」就保持引用稳定。
-      const nextServers = listed.servers ?? [];
-      setEnvironmentServers((prev) =>
-        sameServers(prev, nextServers) ? prev : nextServers,
-      );
-      const state = await invoke<{
-        slots: Record<string, { status: string; errorCode?: string }>;
-      }>("remote_status");
-      const next: Record<string, string> = {};
-      for (const [id, row] of Object.entries(state.slots ?? {})) {
-        next[id] = toneOfStatusRow(row);
-      }
-      setEnvironmentStatuses((prev) => (sameStatuses(prev, next) ? prev : next));
-    } catch {
-      // `remote_list` 在闸门关时也返回 `{enabled:false}`，走到这里说明是宿主
-      // 层面的失败（IPC 断了）。保留旧值。
-    }
-  }, []);
 
 
 
@@ -2230,7 +2053,7 @@ export default function App() {
         // （列表缓存为空、或那条缓存里没有它），而预取的内容正是要画出来的东西。
         // 与 `selectThread` 冷开分支同一做法，随后 `store.seed` 只补元信息。
         const v = store.view(threadId);
-        adoptReadItems(threadId, v, mode, res);
+        adoptReadItems(store, threadId, v, mode, res);
         store.setSyncState(threadId, "synced");
         cachedAt.current.delete(threadId);
       },
@@ -2495,37 +2318,6 @@ export default function App() {
   });
 
 
-  /**
-   * 切换灵动岛。不做乐观更新：写盘成功才改本地状态并让壳建/销毁浮窗，
-   * 失败时开关保持原状并把原因摆到主界面——静默会让人以为已经生效。
-   *
-   * 顺序不能反：先标记已触碰，再发写入。此刻若还有一趟 `ui/settings/read`
-   * 在途（重启重放的握手），它回来时必须让位给用户这次选择。
-   */
-  const onToggleDynamicIsland = async (next: boolean) => {
-    islandTouchedRef.current = true;
-    try {
-      await writeDynamicIsland(hostCall, next);
-    } catch (e) {
-      // `setCurrentError` 现在经 `store.setSessionError` 写入并广播，红条会自己出现。
-      setCurrentError(formatError(e));
-      return;
-    }
-    setIslandEnabled(next);
-    // 立即建/销毁浮窗（设计文档「改完立即生效」）。只改 state 的话用户拨完
-    // 界面毫无变化——窗口不会自己出现，关掉后旧窗口也不会自己消失。
-    // `ensure_window` / `destroy_window` 都是幂等的；浏览器与手机端没有这条
-    // 命令，静默跳过。
-    void (async () => {
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("island_set_enabled", { enabled: next });
-      } catch {
-        // 浏览器环境（vitest / 纯 web）没有这条命令，静默跳过。
-      }
-    })();
-  };
-
   // Sidebar badges: server-authoritative status per thread + unread marker for
   // threads that finished a turn while the user was looking elsewhere.
   const statuses = new Map<string, ThreadStatus>();
@@ -2548,184 +2340,81 @@ export default function App() {
     .pendingApprovalsElsewhere()
     .filter((r) => !dismissedApprovals.current.has(r.id));
 
-  // 浮窗的跳转监听只注册一次，但 selectThread 每轮重绘都是新函数。
-  // 用 ref 转发，避免监听器捕获第一帧的旧实现。
-  const selectThreadRef = useRef(selectThread);
-  useEffect(() => {
-    selectThreadRef.current = selectThread;
-  }, [selectThread]);
-
   /**
-   * 浮窗上报：模型变了才发。
-   *
-   * **刻意不写依赖数组。** 这不是漏写：`status` / `unread` / `lastCompletedAt`
-   * 全挂在 `ThreadStore` 这个可变对象上，React 看不见它们的写入（store 的订阅是
-   * 通过 `useThreadStoreVersion` 订阅**版本号**，不是这些字段的引用）。
-   * `turn/completed` 只改 store 并通知订阅者，而 `groups` / `pinned` 两个数组的
-   * 引用**不会变**。所以写成 `useEffect(..., [sess.groups, sess.pinned])` 会让
-   * 「任务跑完」这个核心事件永远不进 effect——岛不再报告完成。要加依赖就必须先
-   * 把 store 的变更提升成 state，那是另一个量级的改动，不在本期。
-   *
-   * 每帧的代价已经量过：`collectIslandInputs` 是一次 `Map` 构建 + N 次
-   * `store.peek`（O(N)，N = 会话条数，量级几十到几百），微秒级。真正贵的是
-   * IPC，而 IPC 由下面的 `islandModelsEqual` 挡掉了（设计文档 §7.3）。
-   * 所以这里接受「每帧算一遍、变了才发」，不要再用 `useMemo` 包一层——
-   * 包了反而会因为依赖不全而漏掉完成事件。
+   * 灵动岛的三段桥接（切换开关 / 模型上报 / 跳转订阅）已整体搬进
+   * `hooks/useDynamicIsland.ts`：它们只通过 `islandEnabled` 与 `selectThread`
+   * 与主流程相连。第二段依赖 `selectThread` 的最新实现，hook 内部用 ref 转发。
    */
-  const islandModelRef = useRef<IslandModel | null>(null);
-  useEffect(() => {
-    // 开关没开就不上报：甚至不该让 Rust 侧多做一次比较。
-    // 手机端同样不上报：它可能连着已开灵动岛的桌面主机（那里 read 回来 `true`），
-    // 但浮窗在主机上，手机没有任何 IPC 可发——每帧白试一次 `island_report`。
-    if (isMobile || islandEnabled !== true) {
-      islandModelRef.current = null;
-      return;
-    }
-    const next = buildIslandModel(
-      // 侧栏列表描述的是**当前活动槽位**的会话（非活动槽位的帧不写视图，见
-      // `ownsThreadView`），故每一条都带当前槽位。浮窗跳转据此先切回来。
-      collectIslandInputs(sess.groups, sess.pinned, store, activeSlotRef.current),
-      sess.currentId,
-      activeSlotRef.current,
-    );
-    if (islandModelsEqual(islandModelRef.current, next)) return;
-    // 先认下这一版再发：发不出去时下一帧会重算同一个模型，若这里不回退就会
-    // 判定「没变」而永不重试。所以 catch 里把它清空（等价于「没发成功」）。
-    islandModelRef.current = next;
-    void (async () => {
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("island_report", { model: next });
-      } catch {
-        // 上报失败不该影响对话：浮窗是附属视图，下次模型变化会再试。
-        if (islandModelRef.current === next) islandModelRef.current = null;
-      }
-    })();
+  // 浮窗跳转要调 `switchSlot`，而它声明在下面（依赖一批 ref）。用 ref 转发：
+  // 监听器只注册一次，必须读到最新实现而不是首帧闭包。
+  const switchSlotForIslandRef = useRef<(slot: Slot) => Promise<void>>(
+    async () => {},
+  );
+  const { onToggleDynamicIsland } = useDynamicIsland({
+    islandEnabled,
+    setIslandEnabled,
+    islandTouchedRef,
+    hostCall,
+    setCurrentError,
+    isMobile,
+    store,
+    groups: sess.groups,
+    pinned: sess.pinned,
+    currentId: sess.currentId,
+    activeSlotRef,
+    switchSlotRef: switchSlotForIslandRef,
+    selectThread,
   });
 
-  /**
-   * 浮窗要求打开某条会话。
-   *
-   * 复用 `selectThread` 而不是自己拼：它负责 markRead、按 running/warm/cold
-   * 选 readItems 或 resume、清旁支视图。漏任何一步都会让用户看到旧内容
-   * （设计文档 §5）。
-   */
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    void (async () => {
-      try {
-        const { listen } = await import("@tauri-apps/api/event");
-        // payload 有两种形状：新的 `{ slot, threadId }`（远端行必须带槽位，
-        // 否则在那台机器上找不到这条会话），以及旧的裸字符串（兼容已发布的
-        // 浮窗）。字符串一律按「当前槽位」处理——旧浮窗只会报本机会话。
-        const stop = await listen<unknown>("island://open-thread", (event) => {
-          const raw = event.payload;
-          let slot: string | null = null;
-          let threadId: string | null = null;
-          if (typeof raw === "string") {
-            threadId = raw;
-          } else if (raw !== null && typeof raw === "object") {
-            const p = raw as { slot?: unknown; threadId?: unknown };
-            if (typeof p.slot === "string" && p.slot.length > 0) slot = p.slot;
-            if (typeof p.threadId === "string" && p.threadId.length > 0)
-              threadId = p.threadId;
-          }
-          if (threadId === null) return;
-          const id = threadId;
-          void (async () => {
-            // 跨槽位：先切过去再选会话。顺序反了 `selectThread` 会用当前槽位的
-            // 客户端去读一个属于另一台机器的 thread id。
-            if (slot !== null && slot !== activeSlotRef.current) {
-              await switchSlotRef.current(slot);
-            }
-            await selectThreadRef.current(id, { reveal: true });
-          })();
+  const shell = (
+    <PairingShell
+      repairing={prefs.repairing}
+      repairNotice={prefs.repairNotice}
+      onPaired={() => {
+        void resetCacheScope().catch(() => {
+          /* 清理失败：scope 键保持旧值，下次启动会重试。
+             不能让配对本身失败——否则用户卡在配对界面连不上。 */
         });
-        if (disposed) stop();
-        else unlisten = stop;
-      } catch {
-        // 浏览器环境（vitest / 纯 web）没有 Tauri 事件，静默跳过。
-      }
-    })();
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-    // selectThread 每轮重建，但监听只注册一次：用 ref 读最新实现，
-    // 否则每次通知都会重装监听器。
-  }, []);
-
-  // 首启的 iOS 没有远端配置时先配对：此时 transportFactory 会退回
-  // tauriTransport()，而 iOS 上根本没有 Tauri IPC——继续往下渲染就是死路。
-  // 桌面永远不会进这个分支（isIos 为 false）。
-  //
-  // **不用早退 `return`**：这个组件下方还有 hook（环境订阅、`switchSlot`），
-  // 早退会让两次渲染经历的 hook 数不同（React 报 "Rendered more hooks than
-  // during the previous render"）。改成先算出 `shell`，最后统一挑视图。
-  const shell = (needsPairing(isIos()) ? (
-      <PairingScreen
-        // PairingScreen 保证这个回调发生在 saveRemoteConfig 之后，所以此刻
-        // 存储里已经有 {url, token}；版本号让上面的 effect 重跑，这一次
-        // transportFactory 选中的是 ws。
-        onPaired={() => {
-          void resetCacheScope().catch(() => {
-            /* 清理失败：scope 键保持旧值，下次启动会重试。
-               不能让配对本身失败——否则用户卡在配对界面连不上。 */
-          });
-          prefs.setPairingVersion((v) => v + 1);
-        }}
-        redeem={defaultRedeem}
-      />
-    ) : prefs.repairing ? (
-      <PairingScreen
-        // 预填当前已存地址（用户可改可重扫）；读不到时留空，不影响提交。
-        initialUrl={
-          storedRemoteConfig(
-            (globalThis.localStorage as StorageLike | undefined) ??
-              emptyStorageLike,
-          )?.url
-        }
-        notice={prefs.repairNotice ?? undefined}
-        onCancel={() => {
-          prefs.setRepairing(false);
-          prefs.setRepairNotice(null);
-          // 记住"用户已经答过"：退避重连再撞 4401 也不得把他弹回来。
-          prefs.repairDismissedRef.current = true;
-        }}
-        onPaired={() => {
-          // 已配对过时 `inited.current` 仍是 true，单靠版本号会被守卫挡掉；
-          // 必须先放开守卫，让旧 effect 走 cleanup、新 effect 真正建连。
-          inited.current = false;
-          // 内存层的串数据必须一起清：resetCacheScope 只清存储，不清 store/warm。
-          //
-          // 不能写 `storeRef.current = new ThreadStore()`：`store` 是
-          // `storeRef.current` 的一次性快照，已经作为参数传给了 useSessionState /
-          // useProcessState，换 ref 不会让它们换实例——旧会话仍在 `sess`/`proc`
-          // 手里。必须就地清空同一个实例。
-          store.reset();
-          residencyRef.current.clear();
-          evictedTranscripts.current.clear();
-          // 「在途回放」那几份记账（warm / inFlightResume / pendingResumes /
-          // selectionRevision / 看门狗）归 `useThreadSelection` 管，交给它一起清：
-          // 看门狗必须 stop 再清，否则 15s 后它们会对着已重置的 store 报失败。
-          resetSelectionState();
-          cacheMetaRef.current.clear();
-          cachedAt.current.clear();
-          syncPlanRef.current.clear();
-          persistTimers.current.clear();
-          toppedUp.current.clear();
-          persistedFp.current.clear();
-          // SubscriptionWindow 没有 clear()，整体换新（与该重连路径保持一致）。
-          subWindow.current = new SubscriptionWindow();
-          void resetCacheScope().catch(() => {});
-          prefs.setRepairing(false);
-          prefs.setRepairNotice(null);
-          prefs.setPairingVersion((v) => v + 1);
-        }}
-        redeem={defaultRedeem}
-      />
-    ) : null);
+        prefs.setPairingVersion((v) => v + 1);
+      }}
+      onCancelRepair={() => {
+        prefs.setRepairing(false);
+        prefs.setRepairNotice(null);
+        // 记住"用户已经答过"：退避重连再撞 4401 也不得把他弹回来。
+        prefs.repairDismissedRef.current = true;
+      }}
+      onRepaired={() => {
+        // 已配对过时 `inited.current` 仍是 true，单靠版本号会被守卫挡掉；
+        // 必须先放开守卫，让旧 effect 走 cleanup、新 effect 真正建连。
+        inited.current = false;
+        // 内存层的串数据必须一起清：resetCacheScope 只清存储，不清 store/warm。
+        //
+        // 不能写 `storeRef.current = new ThreadStore()`：`store` 是
+        // `storeRef.current` 的一次性快照，已经作为参数传给了 useSessionState /
+        // useProcessState，换 ref 不会让它们换实例——旧会话仍在 `sess`/`proc`
+        // 手里。必须就地清空同一个实例。
+        store.reset();
+        residencyRef.current.clear();
+        evictedTranscripts.current.clear();
+        // 「在途回放」那几份记账（warm / inFlightResume / pendingResumes /
+        // selectionRevision / 看门狗）归 `useThreadSelection` 管，交给它一起清：
+        // 看门狗必须 stop 再清，否则 15s 后它们会对着已重置的 store 报失败。
+        resetSelectionState();
+        cacheMetaRef.current.clear();
+        cachedAt.current.clear();
+        syncPlanRef.current.clear();
+        persistTimers.current.clear();
+        toppedUp.current.clear();
+        persistedFp.current.clear();
+        // SubscriptionWindow 没有 clear()，整体换新（与该重连路径保持一致）。
+        subWindow.current = new SubscriptionWindow();
+        void resetCacheScope().catch(() => {});
+        prefs.setRepairing(false);
+        prefs.setRepairNotice(null);
+        prefs.setPairingVersion((v) => v + 1);
+      }}
+    />
+  );
 
   /** 当前活旁问；`null` 表示主视图。 */
   const activeSide = sideSession.active;
@@ -2888,245 +2577,16 @@ export default function App() {
   };
 
   /**
-   * 打开当前连接上的旁问（可带首问）。
-   *
-   * `parentId` 由 hook 自己按「发起那一刻」捕获，迟到回包由 `navRev` 比对丢弃，
-   * 所以这里不需要再定格一次。
+   * 旁问的命令与开关动作（打开 / 关闭 / `/help` `/config` `/usage` / `/back`）
+   * 整簇搬进 `hooks/useSideCommands.ts`：它们只操作旁问会话与提示文案。
    */
-  const openSide = async (question: string): Promise<boolean> => {
-    const ok = await sideSessionRef.current.open(question);
-    // open 阶段失败时 hook 把原因记在自己的 `error` 上，它在渲染期即被读到；
-    // 无需额外的全局 tick。
-    return ok;
-  };
+  const { runSideCommand } = useSideCommands({
+    sideSessionRef,
+    setSideNotice,
+    setCurrentError,
+    tr,
+  });
 
-  /**
-   * 旁支作用域内的状态命令。
-   *
-   * 两条都不读父会话：`/usage` 只算旁支自己那一份；`/config` 在新契约里没有
-   * 独立读取入口（旁问固定用创建时的配置），只给一句说明。读父的实现会让用户
-   * 以为父的模型/费用就是旁支的。
-   */
-  const runSideScopedSlash = (name: string, args: string | null): void => {
-    const a = sideSessionRef.current.active;
-    if (a === null) return;
-    if (name === "help") {
-      // 文案必须把**后果**写在前面：`/back` 与 `/side-close` 都会停止回答并
-      // 丢弃本次旁问（spec §6.1），没有「返回但保留」这条路。
-      setSideNotice(
-        tr("app.side.help") +
-          (args ? tr("app.side.helpArgSuffix", { command: args }) : ""),
-      );
-      return;
-    }
-    if (name === "config") {
-      setSideNotice(tr("app.side.config"));
-      return;
-    }
-    if (name === "usage") {
-      const totals = a.usage.total;
-      setSideNotice(
-        tr("app.side.usage", {
-          input: totals.input,
-          output: totals.output,
-          cacheCreation: totals.cache_creation,
-          cacheRead: totals.cache_read,
-          reasoning: totals.reasoning,
-        }) +
-          (a.usage.complete
-            ? tr("app.side.usageComplete")
-            : tr("app.side.usageInProgress")),
-      );
-    }
-  };
-
-  /**
-   * 关闭旁问（`/side-close` 与返回按钮共用）。
-   *
-   * 单活模型里关闭就是退出即销毁：`closeSide()` 立刻退回主视图并异步发
-   * `side/close`，不设重入屏障。主视图也能关后台旁问。
-   */
-  const beginSideClose = (): void => {
-    if (sideSessionRef.current.active === null) {
-      setSideNotice(tr("app.side.noneOpen"));
-      return;
-    }
-    sideSessionRef.current.closeSide("command");
-  };
-
-  /**
-   * 执行一条旁支命令。
-   *
-   * 返回 `false` 表示「没执行」（能力不足、没有连接等），输入框据此保留草稿。
-   * **所有分支都在这里落地**，`MessageInput` 只管把决定交过来——它不该知道
-   * 旁支怎么开、怎么关。
-   */
-  const runSideCommand = async (command: SideCommand): Promise<boolean> => {
-    switch (command.kind) {
-      case "invalid":
-        setCurrentError(command.message);
-        return false;
-      case "command":
-        // help/config/usage：走旁支作用域的实现，绝不溜回父会话的
-        // `onSlashCommand`（那会读到父的配置与父的用量）。
-        runSideScopedSlash(command.name, command.args);
-        return true;
-      case "back":
-        // 主视图里 `/back` 是空操作，但**必须说一句**：否则用户敲了之后既没
-        // 换视图也没有反馈，会以为没生效。
-        if (sideSessionRef.current.active === null) {
-          setSideNotice(tr("app.side.alreadyMain"));
-        } else {
-          sideSessionRef.current.closeSide("back");
-        }
-        return true;
-      case "close":
-        beginSideClose();
-        return true;
-      case "open":
-        return await openSide(command.question);
-    }
-  };
-
-  /**
-   * 切到另一个环境（本机 ↔ 某台 SSH 服务器）的**唯一**入口。
-   *
-   * 为什么必须收口成一个函数：槽位是「这一屏所有内容属于哪台机器」这个前提，
-   * 它牵动的不只是一个 ref——活动客户端、diff 归属、审批归属、记住的会话、
-   * 侧栏列表、模型清单，任何一处漏改，用户就会在一台机器上看到另一台的会话。
-   * 分散在几个点击处理里改，漏一处不会有编译错误，只会有「切过去看到别人的
-   * 对话」。所以这里按依赖顺序一次做完。
-   *
-   * 幂等：target 已经是活动槽位时直接返回（点一下自己不该清 diff、不该重拉）。
-   */
-  const switchSlot = useCallback(
-    async (target: Slot): Promise<void> => {
-      if (target === activeSlotRef.current) return;
-      const previous = activeSlotRef.current;
-      // 本次切换的序号。建连/握手都要 `await`（远端可能等安装），期间用户完全
-      // 可能又切到第三个槽位。没有这个序号的话，先发起的那一次会在 await 之后
-      // **照旧**执行第 3~7 步：`syncActiveClient` 读的是「现在的」ref，于是把
-      // clientRef 指向新槽位的连接，却又去恢复旧目标槽位记住的会话——结果是
-      // 拿 B 的连接去打开 A 的 thread id。这正是这个函数存在的意义（防止在
-      // 一台机器上看到另一台机器的会话）要挡的事，所以每一步之后都要核对。
-      const run = ++switchRunRef.current;
-
-      // 1) 先记下旧槽位正看着哪条会话，再把 ref/state/注册表一起改成新槽位。
-      //    顺序：先写 ref 再写 state——`state` 只是渲染影子，逻辑判据一律读 ref，
-      //    这样即使中间有 await，后面的判定也已经看到新槽位。
-      slotThreadMemory.current.set(previous, sess.currentIdRef.current);
-      activeSlotRef.current = target;
-      setActiveSlot(target);
-      registryRef.current.setActive(target);
-      // 运行中的 subagent 数属于旧环境：切走的瞬间归零，新环境的快照由
-      // 第 3 步之后的 `refreshThreads()`（`thread/listAll`）带回来，避免在
-      // 新槽位上先闪一眼旧环境的计数。
-      sess.setRunningSubagents(0);
-
-      // 2) 目标槽位还没有客户端就建一条并握手。远端要先让宿主把 ssh 通道拉起来
-      //    （`remote_connect` 负责安装/上传/监管），否则建出来的 client 发什么
-      //    都落空。连不上不该把用户卡在一条死连接上：错误进 banner，槽位切过去，
-      //    连接由既有退避（握手失败路径）继续重试。
-      if (registryRef.current.get(target) === undefined) {
-        try {
-          if (target !== LOCAL_SLOT) {
-            const { invoke } = await import("@tauri-apps/api/core");
-            await invoke("remote_connect", { serverId: target });
-          }
-          // 期间用户可能又切走了：那这次建连属于一个已经离开的槽位，仍要建
-          // （它自己的连接），但**不能**让它把 clientRef 抢回去。
-          const client = connectSlotRef.current(target);
-          await handshakeRef.current(client);
-        } catch (e) {
-          setCurrentError(formatError(e));
-        }
-      }
-
-      // 建连属于「用户点过的那一次」，即使他已经切走也照建（那是它自己的连接，
-      // 下次切回来直接可用）；但**视图相关**的收尾动作只归最后一次切换。
-      if (run !== switchRunRef.current) return;
-
-      // 3) 活动客户端指向新槽位。必须在刷新列表**之前**：`refreshWorkspaces` /
-      //    `refreshThreads` / `model/list` 都经 `rpc()` 读 `clientRef`。
-      syncActiveClientRef.current();
-      // 4) diff 是有主的（槽位 + 会话）：切槽位即清空，否则新槽位会先闪一眼旧
-      //    槽位的 diff。
-      diff.resetThreadDiff();
-      //    正文 LRU 与回收标记同样有主：旧槽位的 id 在新槽位上是**另一条**会话
-      //    （甚至不存在），留着旧槽位的顺序或标记只会错裁新槽位的正文或误降级读路径。
-      residencyRef.current.clear();
-      evictedTranscripts.current.clear();
-      // 5) 恢复目标槽位记住的会话。目标槽位没有记忆就置空——绝不保留旧槽位那条
-      //    会话：它的 id 在新机器上可能是**另一条**对话。
-      const remembered = slotThreadMemory.current.get(target) ?? null;
-      if (remembered !== null) {
-        store.select(remembered);
-        sess.setCurrentId(remembered);
-      } else {
-        // `ThreadStore` 没有「取消选中」的 API（`reset()` 会连内容一起清，太狠）。
-        // 新建一条空会话视图再 `select` 它，等价于「当前无会话」：视图为空、没有
-        // 任何 id 对应的真实 thread，界面走空态，也不会误把旧槽位的会话画出来。
-        const emptyId = `::empty-slot::${target}`;
-        store.select(emptyId);
-        sess.setCurrentId(null);
-      }
-      // 6) 刷新目标槽位的三份列表：最近目录、会话列表、模型清单。都吞错——
-      //    它们失败不该让切换本身失败（切换已经生效了）。
-      await Promise.all([
-        sess.refreshWorkspaces(),
-        sess.refreshThreads(),
-        (async () => {
-          const c = registryRef.current.get(target);
-          if (!c) return;
-          try {
-            const listed = await c.request<{ models?: unknown[] }>(
-              "model/list",
-              {},
-            );
-            // 空清单 = 那台机器还没配过模型：切过去后请一次引导（文案指向
-            // 服务器，不复制本机密钥）。本机槽位不走这条分支。
-            if (run !== switchRunRef.current) return;
-            if (Array.isArray(listed?.models) && listed.models.length === 0) {
-              setRemoteNeedsModels(true);
-            } else {
-              // 这台机器配好了模型：清掉上一次远端留下的「待引导」。不清的话，
-              // 换到另一台已配好的服务器时会平白弹出一次向导。
-              setRemoteNeedsModels(false);
-            }
-          } catch (e) {
-            if (run !== switchRunRef.current) return;
-            // `-32027 model_not_configured` 也是「没配」：同样请出引导。
-            if (formatError(e).includes("-32027")) setRemoteNeedsModels(true);
-            // 其余失败不影响切换；输入区的下拉会按空清单降级。
-          }
-        })(),
-      ]);
-      // 本机槽位没有「远端模型未配置」这回事：切回来时清掉，别让标记跨槽位残留。
-      if (target === LOCAL_SLOT) setRemoteNeedsModels(false);
-
-      // 7) 目标槽位若有后台审批，切过来后把队首弹出来。先移除再 `setApproval`：
-      //    留在队列里会让切换器一直亮红点。从 live ref + 函数式 updater 取队首，
-      //    避免 `await` 期间新入队的审批被旧闭包快照覆盖丢失。
-      let popped: ApprovalRequest_ | null = null;
-      const latestQueue = pendingApprovalsRef.current[target];
-      if (latestQueue && latestQueue.length > 0) {
-        popped = latestQueue[0];
-        const poppedId = popped.id;
-        setPendingApprovalsBySlot((prev) => {
-          const cur = prev[target];
-          if (!cur || cur.length === 0) return prev;
-          const rest = cur.filter((item) => item.id !== poppedId);
-          const next = { ...prev };
-          if (rest.length > 0) next[target] = rest;
-          else delete next[target];
-          pendingApprovalsRef.current = next;
-          return next;
-        });
-        store.setApproval(popped);
-      }
-    },
-    [diff, sess, store],
-  );
   /**
    * 切换器红点要的是「条数」，而队列存的是「请求」。派生在这里，不在渲染处
    * 每次 `.length`——那样切换器一重绘就得遍历整个队列。
@@ -3160,108 +2620,45 @@ export default function App() {
    */
   const [remoteNeedsModels, setRemoteNeedsModels] = useState(false);
 
-  /**
-   * 状态点分档的唯一判据：宿主报告的 `errorCode` 存在时就按「连接失败」画。
-   *
-   * 为什么不能只看 `status`：主机指纹变更、ssh 认证失败这类错误，宿主会先发
-   * `disconnected` 再带一个 `errorCode`（见 `bridge.rs` 的 `status_payload`）。
-   * 只读 `status` 的话，一台**连不上**的服务器会被画成「已断开」的灰点，用户
-   * 看不出必须去点「信任主机」——这正是验收标准里「不谎报绿灯」的另一面：
-   * 也不能把失败画得像正常离线。
-   */
-  const toneOfStatusRow = (row: {
-    status: string;
-    errorCode?: string;
-  }): string => (row.errorCode ? "error" : row.status);
-
-  /**
-   * 清单/状态的「内容相同」判定：为的是**保住引用稳定**。
-   *
-   * 两者都是 `useEffect` 的依赖（订阅 effect 依赖 `environmentServers`），而且
-   * 刷新由挂载时触发。如果每次刷新都无条件换新对象，effect 会自己把自己重新
-   * 触发一遍，形成无限刷新——单看界面还正常，代价是测试里任何「等一个 promise
-   * 落定」的断言永远等不到。比较用业务字段而非 `===`：服务端返回的是新对象。
-   */
-  function sameServers(a: EnvironmentServer[], b: EnvironmentServer[]): boolean {
-    if (a.length !== b.length) return false;
-    return a.every((x, i) => x.id === b[i].id && x.label === b[i].label && x.host === b[i].host);
-  }
-
-  function sameStatuses(
-    a: Record<string, string>,
-    b: Record<string, string>,
-  ): boolean {
-    const keys = Object.keys(a);
-    if (keys.length !== Object.keys(b).length) return false;
-    return keys.every((k) => a[k] === b[k]);
-  }
-
-  /**
-   * 环境清单与连接状态的订阅。
-   *
-   * 三件事：
-   * 1. 挂载时拉一次 `remote_list` + `remote_status`（切换器要有初始数据）；
-   * 2. 订阅每台服务器的 `app-server://status/<id>`，把真实状态（含安装阶段、
-   *    SSH 报错）写进 `environmentStatuses`——不订阅就只能显示「上次拉取时」的
-   *    快照，用户点「连接」之后状态永远停在旧值；
-   * 3. `remote_ssh` 开关变化时重拉/清空。
-   *
-   * 监听器只为**当前已配置的服务器**注册：不按 id 建通配监听（Tauri 的事件名
-   * 必须逐条 listen），也不为不存在的服务器留监听。
-   */
-  useEffect(() => {
-    let disposed = false;
-    let stops: Array<() => void> = [];
-    void (async () => {
-      await refreshRemoteEnvironments();
-      if (disposed) return;
-      try {
-        const { listen } = await import("@tauri-apps/api/event");
-        const registered: Array<() => void> = [];
-        for (const server of environmentServers) {
-          const stop = await listen<StatusEventPayload>(
-            `app-server://status/${server.id}`,
-            (event: { payload?: StatusEventPayload }) => {
-              const payload = event.payload;
-              const state = payload?.state;
-              if (typeof state !== "string") return;
-              setEnvironmentStatuses((prev) => ({
-                ...prev,
-                [server.id]: toneOfStatusRow({
-                  status: state,
-                  errorCode: payload?.errorCode,
-                }),
-              }));
-            },
-          );
-          if (disposed) {
-            stop();
-            return;
-          }
-          registered.push(stop);
-        }
-        stops = registered;
-      } catch {
-        // 纯 web / vitest 环境没有 Tauri 事件：状态保持上次拉取的快照即可。
-      }
-    })();
-    return () => {
-      disposed = true;
-      for (const stop of stops) stop();
-    };
-  }, [refreshRemoteEnvironments, environmentServers]);
 
   // 生命周期闭包在 effect 里现建（见 `createConnectionLifecycle` 的说明），而
   // `switchSlot` 要在任意时刻调用它们。用 ref 转发，避免 `useCallback` 依赖一个
   // 每轮 effect 都换新身份的对象。
-  const switchSlotRef = useRef<(slot: Slot) => Promise<void>>(async () => {});
-  switchSlotRef.current = switchSlot;
-  // 生命周期闭包的转发 ref：见 effect 里 `scheduleReconnectRef` 的同一说明。
   const connectSlotRef = useRef<(slot: Slot) => RpcClient>(() => {
     throw new Error("connection lifecycle not ready");
   });
   const syncActiveClientRef = useRef<() => void>(() => {});
   const handshakeRef = useRef<(client: RpcClient) => Promise<void>>(async () => {});
+
+  /**
+   * 切到另一个环境（本机 ↔ 某台 SSH 服务器）的**唯一**入口。
+   *
+   * 整段「按依赖顺序切换外部资源」的逻辑搬进 `hooks/useSlotSwitching.ts`：
+   * 它不持有渲染状态，所有记账都是本组件持有的 ref。
+   */
+  const switchSlot = useSlotSwitching({
+    activeSlotRef,
+    setActiveSlot,
+    slotThreadMemory,
+    switchRunRef,
+    registryRef,
+    connectSlotRef,
+    handshakeRef,
+    syncActiveClientRef,
+    sess,
+    store,
+    diff,
+    residencyRef,
+    evictedTranscripts,
+    pendingApprovalsRef,
+    setPendingApprovalsBySlot,
+    setRemoteNeedsModels,
+    setCurrentError,
+  });
+
+  const switchSlotRef = useRef<(slot: Slot) => Promise<void>>(async () => {});
+  switchSlotRef.current = switchSlot;
+  switchSlotForIslandRef.current = switchSlot;
 
   /**
    * 主视图正文的同步态：**一份**计算同时喂 `ChatView` 与首页判定。
@@ -3302,1054 +2699,184 @@ export default function App() {
     !(sess.currentId !== null && offline && cachedAt.current.has(sess.currentId)) &&
     approval === null;
 
-  /*
-   * 右侧详情栏（子 agent + Git Diff）的**常驻**入口：收起动作够不着的地方必须
-   * 留一条回去的路，否则收起就成了单向操作。常驻图标在收起后仍在，故栏的开合
-   * 可逆（面板的「关闭」是另一条路，两者都走 panelOpen）。手机端栏是抽屉、由
-   * 媒体查询收口，入口不适用（与侧栏一致）。标签用「会话详情面板」而非
-   * 「收起/展开…」，以免与控件内文案的无障碍名撞车（两个同名控件会让人/测试都
-   * 选不准）。
-   *
-   * 它挂在主区顶部拖拽条的右端（`[data-main-topbar]`），不再占用状态栏：
-   * 状态栏是窗口级信息，面板开关属于会话区。
-   */
-  const detailPanelToggleButton: ReactNode =
-    sess.currentId && !isMobile ? (
-      <button
-        type="button"
-        aria-label={tr("app.aria.detailPanelToggle")}
-        aria-expanded={sess.panelOpen}
-        title={sess.panelOpen ? tr("app.detail.collapse") : tr("app.detail.expand")}
-        onClick={() => {
-          sess.setPanelOpen((v) => !v);
-          // 每次打开都拿一份当前 diff：面板可能开着很久，快照会过期。
-          if (!sess.panelOpen)
-            void diff.loadThreadDiff(sess.currentId!, diff.diffBase);
-        }}
-        className={`flex items-center gap-1 rounded p-1 hover:bg-raised/50 hover:text-fg ${
-          panelRailRows.length > 0 || proc.processes.length > 0
-            ? "text-fg-muted"
-            : "text-fg-subtle"
-        } ${sess.panelOpen ? "bg-raised/40" : ""}`}
-      >
-        <svg
-          viewBox="0 0 16 16"
-          className="size-4"
-          fill="currentColor"
-          aria-hidden="true"
-        >
-          <path d="M1.5 3.5h5.2v9H1.5v-9Zm1.2 1.2v6.6h2.8V4.7H2.7Z" />
-          <path d="M9.1 5.8 11.3 8 9.1 10.2V5.8Z" />
-          <path d="M12.2 5.8 14.4 8l-2.2 2.2V5.8Z" />
-        </svg>
-        {/*
-          收起时也要能看出后台有东西在跑：有活跃的就在图标旁放一个迷你
-          状态图标 + `活跃/总数`，全部结束只剩总数（spec §4.1）。
-        */}
-        {panelActiveChildren > 0 ? (
-          <>
-            <SubagentStatusIcon state="running" size="sm" />
-            <span className="text-xs tabular-nums">
-              {panelActiveChildren}/{panelRailRows.length}
-            </span>
-          </>
-        ) : panelRailRows.length > 0 ? (
-          <span className="text-xs tabular-nums">{panelRailRows.length}</span>
-        ) : null}
-        {/*
-          后台进程这一段（spec §4.2）：子 agent 也在跑时，进程只报活跃
-          条数（``2/3 · 1``）——两个分子分母并排会读成四个数字；只有
-          进程时它才带自己的分母，因为此时它是唯一的信息源。
-        */}
-        {panelActiveProcesses > 0 ? (
-          <>
-            {panelRailRows.length > 0 && (
-              <span aria-hidden="true" className="text-fg-faint">
-                ·
-              </span>
-            )}
-            <ProcessStatusIcon status={panelProcessStatus} size="sm" />
-            <span className="text-xs tabular-nums">
-              {panelActiveChildren > 0
-                ? panelActiveProcesses
-                : `${panelActiveProcesses}/${proc.processes.length}`}
-            </span>
-          </>
-        ) : panelRailRows.length === 0 && proc.processes.length > 0 ? (
-          // 两者都没活跃：沿用原有行为，退回到「有多少条历史」。
-          <span className="text-xs tabular-nums">{proc.processes.length}</span>
-        ) : null}
-      </button>
-    ) : null;
-
   /**
-   * 会话内查找条。
+   * 侧栏动作表：**只放回调，不放数据**（整簇装配搬进 `useWorkspaceActions`）。
    *
-   * 提到外层变量是因为两套主布局都要挂它（空会话也能开查找——既有行为如此），
-   * 而它的 props 不该写两遍。同时只有一支真正渲染，DOM 里不会有第二个实例。
+   * Context value 的身份由 hook 内的 ref 转发固定在首帧，语义永远是本帧实现：
+   * 这些回调有的闭包了会变的渲染态（`selectThread` 读 `kanbanProject`），直接
+   * 塞进 `useMemo(..., [])` 会被冻在首帧闭包里。
    */
-  const searchBar: ReactNode =
-    searchOpen && conversation.kind === "main" ? (
-      <SearchBar
-        value={searchInput}
-        total={search.total}
-        active={search.active}
-        onChange={setSearchInput}
-        onNext={search.next}
-        onPrev={search.prev}
-        onClose={closeSearch}
-      />
-    ) : null;
-
-  /**
-   * 输入区（反馈行 + 错误条 + 输入卡 + 会话级提示）。
-   *
-   * 两种主布局共用同一份 JSX：`MessageInput` 的 props 近百行，复制一份就意味着
-   * 以后每加一个输入相关的能力都要记得改两处。形态差异只由 `variant` 承担。
-   */
-  const composerSection = (
-    <>
-      {/*
-       旁支/失效目标的反馈行。
-       - 被拒（policy 或服务端）与失败都按**来源会话**显示在这里；
-         不写进父的 `lastError`（那会把 A 的失败说成 B 的）。
-       - `uncertain` 是「发送结果待确认」：既不重发也不清稿。
-       - 只是提示（`/config` 输出、没有可关闭的旁问）时同样占这一行。
-       无事件时整行不渲染，不占固定高度（spec §4.1）。
-      */}
-      {composerFeedback !== null && (
-        <p
-          role="status"
-          className={`flex items-center gap-2 pt-2 text-xs ${
-            composerFeedback.tone === "error"
-              ? "text-red-500"
-              : composerFeedback.tone === "warn"
-                ? "text-amber-600"
-                : "text-fg-muted"
-          }`}
-        >
-          <span>{composerFeedback.text}</span>
-        </p>
-      )}
-      {/*
-       会话错误提示条：固定停靠在输入卡片正上方，而不是混在聊天记录最底端。
-       无论当前处于顶部还是正在翻阅历史，错误都立刻可见，且支持复制与手动关闭。
-      */}
-      <SessionErrorBanner
-        message={
-          conversation.kind === "side"
-            ? conversation.view.error !== null
-              ? conversation.view.error.message ||
-                conversation.view.error.reason ||
-                tr("app.side.turnFailed")
-              : null
-            : (current?.session.lastError ?? null)
-        }
-        onDismiss={
-          conversation.kind === "side" && conversation.view.error !== null
-            ? () => sideSessionRef.current.dismissError()
-            : conversation.kind === "main" && current?.session.lastError
-              ? () => {
-                  // `current` 就是当前会话的视图；id 取「此刻选中谁」。
-                  if (sess.currentId) store.setSessionError(sess.currentId, null);
-                }
-              : undefined
-        }
-      />
-      <MessageInput
-        // 空会话首页用无明显底栏的 home 形态；对话态保持停靠底部。
-        variant={isHomeEmpty ? "home" : "chat"}
-        // 侧栏里「这一轮在跑」指**当前显示的那条**会话在跑。
-        turnActive={
-          conversation.kind === "side"
-            ? conversation.view.running
-            : (current?.session.turnActive ?? false)
-        }
-        onSend={send}
-        onInterrupt={
-          conversation.kind === "side"
-            ? () => void sideSessionRef.current.stop()
-            : stopTurn
-        }
-        // 模式属于父会话的权限设置。旁支只读、没有自己的权限模式，
-        // 传 `null` 让 chip 自身置灰（不是「继承父的 YOLO」）。
-        mode={conversation.kind === "side" ? null : (current?.mode ?? null)}
-        onModeChange={setThreadMode}
-        onSlashCommand={onSlashCommand}
-        // 主视图也要接旁支命令：`/btw`、`/side`、`/back`、
-        // `/side-close` 必须能与 Enter/Send/按钮走同一条策略。
-        // 不接的话它们会被当成普通文本发给模型（"模型收到 /btw"）。
-        onSideCommand={runSideCommand}
-        // 旁支正文由单活 hook 受理：受理成功才清稿，运行中提交保留
-        // 草稿并提示，不经父 `send` 的「true 就清稿」分支。
-        onSubmitSide={
-          conversation.kind === "side"
-            ? (text) => sideSessionRef.current.submit(text)
-            : null
-        }
-        conversationKey={composerConversationKey}
-        conversation={composerConversation}
-        // 正文身份与输入身份来自同一份投影：旁支读它自己的草稿，
-        // 主会话读父的。失效目标保留空白且不可发送。
-        value={
-          conversation.kind === "side"
-            ? conversation.view.draft
-            : (current?.draft ?? "")
-        }
-        onDraftChange={
-          conversation.kind === "side"
-            ? (text) => sideSessionRef.current.setDraft(text)
-            : changeDraft
-        }
-        cardRef={composerCardRef}
-        // 拖放落点判定的是父输入卡片的矩形；旁支没有附件入口，
-        // 因此不在旁支里高亮（也不接 drop）。
-        dropActive={conversation.kind === "main" && dragDrop.active}
-        caretSeek={caretSeek}
-        onCaretChange={(caret) => {
-          composerCaret.current = caret;
-        }}
-        // 待发附件按会话取：切会话时 chip 行随当前会话变，绝不会串。
-        // 旁支**不显示任何附件**（spec §4.2），父的保持原位。
-        attachments={
-          conversation.kind === "side"
-            ? []
-            : sess.currentId
-              ? (pending[sess.currentId] ?? [])
-              : []
-        }
-        onPickAttachments={() => void pickAttachments()}
-        onRemoveAttachment={removePendingAttachment}
-        threadId={conversation.kind === "side" ? null : sess.currentId}
-        // 稳定的 `imageCall`（见上）：待发图片 chip 的缩略图也经它读取，
-        // 内联箭头会让每张缩略图每次渲染都重拉。
-        call={imageCall}
-        disabled={conversation.kind === "main" && current === null}
-        isMobile={isMobile}
-        // 本会话压缩中时把 Send 切成「压缩中…」并拦提交；旁支没有压缩，
-        // 恒为 false（否则旁支里会借父会话的锁把自己锁住）。
-        compacting={
-          conversation.kind === "main"
-            ? (current?.compacting ?? false)
-            : false
-        }
-        // 模型切换改的是父会话的落盘配置，旁支里不提供（spec §4.2）。
-        modelPicker={
-          conversation.kind === "main" &&
-          current !== null &&
-          sess.currentId !== null ? (
-            <ModelPicker
-              call={modelCall}
-              threadId={sess.currentId}
-              currentRef={current.info?.model_ref ?? null}
-              currentModel={current.info?.model ?? null}
-              currentEffort={current.reasoningEffort}
-              onChanged={(id, ref, model) =>
-                changeThreadModel(id, ref, model)
-              }
-              onEffortChanged={(id, effort) =>
-                changeThreadEffort(id, effort)
-              }
-            />
-          ) : null
-        }
-      />
-      {/*
-        会话级提示：只说「这条会话」的事，因此随会话分支一起卸载。
-        它曾经跟在三元之外，于是一个后台会话的委派降级横幅会悬在
-        项目看板页底部，让用户以为是看板在报错。
-      */}
-      <DelegationWarningNotice warning={current?.delegationWarning ?? null} />
-    </>
-  );
-
-  /**
-   * 侧栏动作表：**只放回调，不放数据**。
-   *
-   * `groups` / `currentId` / `statuses` 这类高频变化的数据仍是 props——它们每次
-   * 列表刷新都换身份，塞进 Context 会让整棵订阅子树跟着重渲染，正是这次重构要
-   * 消除的模式。这里只收「用户意图」回调。
-   *
-   * **为什么保留一层 ref 转发**：这些回调有的闭包了会变的渲染态（最典型的是
-   * `selectThread` 读 `kanbanProject`：点会话要顺手关看板）。若把回调本身塞进
-   * `useMemo(..., [])`，value 的身份是稳了，但其中每个函数都被冻在**首帧**的
-   * 闭包里，之后 `kanbanProject` 再变它也读不到——表现为「打开看板后点会话，
-   * 看板不关」。故每帧把最新实现写进 ref，稳定代理只做转发：身份恒定
-   * （不级联重渲染），语义又永远是最新的（不读陈旧闭包）。
-   *
-   * 代理不再逐字段手抄：那曾是一份与 `WorkspaceActions` 接口同步维护的重复清单，
-   * 新增一个动作要改两处、漏一处就是「点了没反应」。现在 ref 里放的是**本帧**
-   * 的动作表，代理按 key 转发；`onSetLeadAvatar` 等可选字段由 `?.` 兜住。
-   */
-  const workspaceActionsImpl: WorkspaceActions = {
-    onSelect: selectThread,
-    onRename: renameThread,
-    onDelete: deleteThread,
-    onFork: (id) => void forkThread(id),
-    onTogglePin,
-    onReorderPinned,
-    onSetTag,
-    onSetLeadAvatar: handleSetLeadAvatar,
-    onBatchDelete: batchDeleteThreads,
-    onBatchFork: (ids) => void batchForkThreads(ids),
-    onBatchTogglePin: batchTogglePin,
-    onBatchSetTag: batchSetTag,
-    onCreateGroup: sess.createGroup,
-    onUpdateGroup: sess.updateGroup,
-    onSetGroupMembers: sess.setGroupMembers,
-    onDeleteGroup: sess.deleteGroup,
-    onError: setCurrentError,
-    onNew,
-    onRemoveWorkspace: removeWorkspace,
-    onBrowse,
-    // 右键项目 →「打开看板」：看板是项目级特性，入口就该在项目上。首次打开也
-    // 要弹一次引导：用户可能先「添加看板」但没当场看，也可能是从旧版本升上来。
-    onOpenKanban: (cwd: string) => {
-      setKanbanProject(cwd);
-      if (isMobile) sess.setSidebarOpen(false);
-      if (!hasSeenKanbanGuide()) setKanbanGuideOpen(true);
+  const workspaceActions = useWorkspaceActions({
+    sess,
+    mutations: {
+      newThread,
+      deleteThread,
+      renameThread,
+      forkThread,
+      onTogglePin,
+      onReorderPinned,
+      onSetTag,
+      handleSetLeadAvatar,
+      batchDeleteThreads,
+      batchForkThreads,
+      batchTogglePin,
+      batchSetTag,
+      removeWorkspace,
+      browseWorkspace: onBrowse,
+      onNew,
+      linkFolder,
+      unlinkFolder,
     },
-    onAddKanban: addKanban,
-    onRemoveKanban: removeKanban,
-    onOpenSettings: () => prefs.setSettingsOpen(true),
-    onLinkFolder: linkFolder,
-    onUnlinkFolder: unlinkFolder,
+    selection: { selectThread },
+    prefs,
+    setCurrentError,
+    setKanbanProject,
+    setKanbanGuideOpen,
+    hasSeenKanbanGuide,
+    addKanban,
+    removeKanban,
+    isMobile,
+  });
+
+  // 主界面（Layer 4 视图层）已整体搬到 `components/MainLayout.tsx`：这里只把它
+  // 需要的当帧快照与 intent 回调按关注点分组传进去。分组刻意做粗——90 个标量
+  // props 的组件边界，与原来那个 684 行的 `const body` 在认知上没区别。
+  //
+  // 注意 `composerSection` / `detailPanelToggleButton` / `searchBar` 这三个中间
+  // 常量也一并搬走了：它们原是为「两套主布局共用同一段 JSX」而提到外层的，现在
+  // 整个 `body` 都是同一个组件，没必要再在 App 里先算一遍。
+  const layoutModel: MainLayoutModel = {
+    sess,
+    prefs,
+    proc,
+    diff,
+    trace,
+    search,
+    telemetrySnapshot,
+    selection: { selectThread, loadOlderItems },
+    mutations: {
+      newThread,
+      browseWorkspace: onBrowse,
+      saveTagName,
+      changeThreadModel,
+      changeThreadEffort,
+      setThreadMode,
+    },
+    seams: { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem },
+    composer: {
+      send,
+      onSlashCommand,
+      handleRetryCompact,
+      pickAttachments,
+      removePendingAttachment,
+      installSuperpowers,
+      stopTurn,
+    },
+    live: {
+      status,
+      statuses,
+      unread,
+      offline,
+      syncStale,
+      mainSyncing,
+      mainSyncError,
+      isHomeEmpty,
+      approval,
+      bannerItems,
+      dismissedApprovals,
+      setBannerTick,
+      conversation,
+    },
+    environments: {
+      remoteEnabled,
+      activeSlot,
+      activeRemoteEnvironment,
+      environmentServers,
+      environmentStatuses,
+      pendingApprovalCounts,
+      pendingApprovalsBySlot,
+      remoteNeedsModels,
+      setRemoteNeedsModels,
+      remotePickerOpen,
+      setRemotePickerOpen,
+      switchSlot,
+      refreshKanbanAdded,
+    },
+    kanban: {
+      project: kanbanProject,
+      setProject: setKanbanProject,
+      added: kanbanAdded,
+      guideOpen: kanbanGuideOpen,
+      setGuideOpen: setKanbanGuideOpen,
+      closeKanbanGuide,
+      settingsInitialTab,
+      setSettingsInitialTab,
+    },
+    inference: {
+      enabled: inferenceTelemetryEnabled,
+      demoMode: inferenceDemoMode,
+      setDemoMode: setInferenceDemoMode,
+      openInferenceTab,
+    },
+    rail: {
+      store: railStore,
+      panelRailRows,
+      panelActiveChildren,
+      panelActiveProcesses,
+      panelProcessStatus,
+      changeDetailTab,
+      closeSubagentPanel,
+      openSubagentTask,
+      leaveSubagentTask,
+    },
+    composerView: {
+      current,
+      activeSide,
+      composerConversation,
+      composerConversationKey,
+      composerFeedback,
+      runSideCommand,
+      changeDraft,
+      pending,
+      caretSeek,
+      composerCaret,
+      composerCardRef,
+      dragDrop,
+      transcriptEpoch,
+      setTranscriptEpoch,
+      transcriptRef,
+      transcriptWindowRef,
+      captureTranscriptRef,
+      sideSessionRef,
+      sideAnchors,
+      sideStructuralVersion,
+      sideParentTitle,
+      statusConversationLabel,
+      sideUsageTotals,
+    },
+    searchbar: { open: searchOpen, input: searchInput, setInput: setSearchInput, query: searchQuery, close: closeSearch },
+    sidebar: { revealRequest, tagNames, leadAgentEnabled },
+    workspaceActions,
+    misc: {
+      tr,
+      isMobile,
+      activeSlotRef,
+      registryRef,
+      clientRef,
+      store,
+      cachedAt,
+      rejectImageRead,
+      islandEnabled,
+      onToggleDynamicIsland,
+      buildKind,
+      restartSidecar,
+    },
   };
-  // 每帧刷新「最新实现」；赋值发生在 render 期是刻意的：子组件的 effect 里第一次
-  // 调它时（挂载后立刻点会话）必须已经指向本帧实现，用 `useEffect` 会晚一帧。
-  const workspaceActionsRef = useRef(workspaceActionsImpl);
-  workspaceActionsRef.current = workspaceActionsImpl;
+  // 刻意用对象字面量而不是 `useMemo`：模型里的字段本来就随 state 变，缓存它
+  // 只会把陈旧值的窗口拉长一帧。子组件是纯展示层，多一次对象分配远低于它
+  // 要做的 DOM diff。
 
-  // 逐字段包装，只为让 Context value 的身份稳定在首帧；读值一律走 ref。
-  const workspaceActions = useMemo<WorkspaceActions>(
-    () => ({
-      onSelect: (id) => workspaceActionsRef.current.onSelect(id),
-      onRename: (id, title) => workspaceActionsRef.current.onRename(id, title),
-      onDelete: (id) => workspaceActionsRef.current.onDelete(id),
-      onFork: (id) => workspaceActionsRef.current.onFork(id),
-      onTogglePin: (id, pinned) =>
-        workspaceActionsRef.current.onTogglePin(id, pinned),
-      onReorderPinned: (orderedIds) =>
-        workspaceActionsRef.current.onReorderPinned(orderedIds),
-      onSetTag: (id, tag) => workspaceActionsRef.current.onSetTag(id, tag),
-      onSetLeadAvatar: (id, avatar) =>
-        workspaceActionsRef.current.onSetLeadAvatar?.(id, avatar),
-      onBatchDelete: (ids) => workspaceActionsRef.current.onBatchDelete?.(ids),
-      onBatchTogglePin: (ids, pinned) =>
-        workspaceActionsRef.current.onBatchTogglePin?.(ids, pinned),
-      onBatchSetTag: (ids, tag) =>
-        workspaceActionsRef.current.onBatchSetTag?.(ids, tag),
-      onBatchFork: (ids) => workspaceActionsRef.current.onBatchFork?.(ids),
-      onCreateGroup: (workspace, name, description, threadIds) =>
-        workspaceActionsRef.current.onCreateGroup(
-          workspace,
-          name,
-          description,
-          threadIds,
-        ),
-      onUpdateGroup: (workspace, groupId, patch) =>
-        workspaceActionsRef.current.onUpdateGroup(workspace, groupId, patch),
-      onSetGroupMembers: (workspace, groupId, threadIds) =>
-        workspaceActionsRef.current.onSetGroupMembers(
-          workspace,
-          groupId,
-          threadIds,
-        ),
-      onDeleteGroup: (workspace, groupId) =>
-        workspaceActionsRef.current.onDeleteGroup(workspace, groupId),
-      onError: (msg) => workspaceActionsRef.current.onError(msg),
-      onNew: (cwd) => workspaceActionsRef.current.onNew(cwd),
-      onRemoveWorkspace: (cwd) =>
-        workspaceActionsRef.current.onRemoveWorkspace(cwd),
-      onBrowse: () => workspaceActionsRef.current.onBrowse(),
-      onOpenKanban: (cwd) => workspaceActionsRef.current.onOpenKanban?.(cwd),
-      onAddKanban: (cwd) => workspaceActionsRef.current.onAddKanban?.(cwd),
-      onRemoveKanban: (cwd) => workspaceActionsRef.current.onRemoveKanban?.(cwd),
-      onOpenSettings: () => workspaceActionsRef.current.onOpenSettings(),
-      onLinkFolder: (primary) =>
-        workspaceActionsRef.current.onLinkFolder(primary),
-      onUnlinkFolder: (child) =>
-        workspaceActionsRef.current.onUnlinkFolder(child),
-    }),
-    [],
-  );
-
-  const body = (
-    <>
-      {/*
-       * 远端目录选择器：只在远端槽位下由 `onBrowse` 打开。`client` 传活动槽位
-       * 的连接——`null`（刚断开）时组件自己内联提示，不崩。
-       */}
-      <RemoteDirPicker
-        open={remotePickerOpen}
-        serverLabel={activeRemoteEnvironment?.label ?? activeSlot}
-        client={registryRef.current.get(activeSlot) ?? null}
-        onSelect={async (path) => {
-          // 与本地 `onBrowse` 同一条路：先加进该机器的最近目录，再在那里新建。
-          // 两个动作都经该槽位的连接（`clientRef` 此刻已指向它）。
-          await clientRef.current?.request("workspace/add", { path });
-          await newThread(path);
-          await sess.refreshWorkspaces();
-          setRemotePickerOpen(false);
-        }}
-        onClose={() => setRemotePickerOpen(false)}
-      />
-      {prefs.onboarding.needed && (
-        <OnboardingWizard
-          reasons={prefs.onboarding.reasons}
-          call={(m, p) => (clientRef.current as RpcClient).request(m, p)}
-          onDone={() => {
-            prefs.setOnboarding({ needed: false, reasons: [] });
-            // 新配置要重启侧车才生效（cfg/清单在启动时读入）。宿主重启后会经
-            // 既有 exited → 重新握手路径刷回来；顺带尽力刷一次模型清单。
-            void restartSidecar();
-            void modelCall("model/list", {}).catch(() => {});
-          }}
-        />
-      )}
-      {/*
-       * 远端槽位缺模型配置：同一套引导，但 `targetServer` 让文案指向那台服务器
-       * 的 `~/.yi-agent/models.json`。**不能** `restartSidecar()`——那重启的是
-       * 本机侧车，远端那份清单根本不会重读，用户还会看到本机会话被踢下线。
-       */}
-      {remoteNeedsModels && activeRemoteEnvironment !== null && (
-        <OnboardingWizard
-          targetServer={activeRemoteEnvironment}
-          reasons={["model"]}
-          call={(m, p) => (clientRef.current as RpcClient).request(m, p)}
-          onDone={() => {
-            setRemoteNeedsModels(false);
-            // 远端侧车在每次新会话时读清单，无需重启；刷一次下拉即可。
-            void modelCall("model/list", {}).catch(() => {});
-          }}
-        />
-      )}
-      <div className="app-shell flex h-screen flex-col bg-surface text-fg">
-        <div className="flex min-h-0 flex-1 flex-row">
-          {isMobile && sess.sidebarOpen && (
-            <div
-              className="app-sidebar-backdrop"
-              aria-hidden="true"
-              onClick={() => sess.setSidebarOpen(false)}
-            />
-          )}
-          {/*
-           * 包裹层必须自己也是 flex 容器并带 `min-h-0`。它无条件存在（桌面端只是
-           * 没有手机类名），而 `ThreadSidebar` 的 `aside` 是 flex item：若包裹层是
-           * 块级容器，`aside` 会按内容取高并溢出这一行，行内随之长高、撑大整个文档，
-           * 于是内层 `flex-1 overflow-y-auto` 永远不溢出（不滚动），页面本身却能上下
-           * 滑动。`shrink-0` 锁住既有宽度（原先 `flex-basis:auto` 也不收缩），故桌面
-           * 与手机布局逐像素不变，仅去掉溢出。
-           */}
-          <div
-            className={
-              isMobile
-                ? `app-sidebar flex min-h-0 shrink-0${sess.sidebarOpen ? " sidebar-open" : ""}`
-                : "flex min-h-0 shrink-0"
-            }
-          >
-            <WorkspaceActionsProvider value={workspaceActions}>
-              <ThreadSidebar
-                // 只传数据 / UI 状态；26 个动作回调由 Context 提供（见上）。
-                groups={sess.groups}
-                workspaces={sess.workspaces}
-                currentId={sess.currentId}
-                revealRequest={revealRequest}
-                pinned={sess.pinned}
-                statuses={statuses}
-                runningSubagents={sess.runningSubagents}
-                unread={unread}
-                tagNames={tagNames}
-                // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
-                kanbanAdded={kanbanAdded}
-                // 侧栏那行要能标出「当前看的就是这个项目的板」。
-                activeKanbanProject={kanbanProject}
-                isMobile={isMobile}
-                statusStale={offline || syncStale}
-                leadAgentEnabled={leadAgentEnabled === true}
-                // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
-                environmentSwitcher={
-                  remoteEnabled ? (
-                    <EnvironmentSwitcher
-                      servers={environmentServers}
-                      statuses={environmentStatuses}
-                      activeSlot={activeSlot}
-                      pendingApprovalsBySlot={pendingApprovalCounts}
-                      onSelectSlot={(slot) => void switchSlot(slot)}
-                      onManageServers={() => prefs.setSettingsOpen(true)}
-                    />
-                  ) : null
-                }
-              />
-            </WorkspaceActionsProvider>
-          </div>
-          <div className="app-main relative flex min-w-0 flex-1 flex-col">
-            {/*
-              通顶壳层的主区拖拽条：`titleBarStyle: "Overlay"` 下窗口没有系统标题栏，
-              可拖拽区只能自绘。高度与左侧栏那条对齐（h-9），无底边框，融进
-              `bg-surface`。右端是详情面板开关：Tauri 只在拖拽区空白处起拖，按钮
-              自身仍可点击。
-
-              移动端由 `[data-mobile="true"] .app-titlebar { display: none }` 收掉，
-              与侧栏那条同时隐藏；`.app-main` 的 48px 上内边距仍为抽屉按钮让位。
-            */}
-            <div
-              data-main-topbar=""
-              data-tauri-drag-region
-              className="app-titlebar relative flex h-9 shrink-0 items-center justify-end px-3"
-            >
-              {detailPanelToggleButton}
-            </div>
-            {isMobile && (
-              <button
-                type="button"
-                aria-label={tr("app.aria.threadList")}
-                aria-expanded={sess.sidebarOpen}
-                onClick={() => {
-                  sess.setSidebarOpen(true);
-                  // 打开列表等于用户说「我要看最新的列表」：已连接就顺手对账一次，
-                  // 兜住其它端改过列表而本端没收到（或漏收）通知的情况。离线时不发
-                  // ——`refreshThreads` 走 `rpc()`，没有客户端时只会安静地返回 null。
-                  if (clientRef.current !== null && status === "connected") {
-                    void sess.refreshThreads();
-                    void refreshKanbanAdded();
-                  }
-                }}
-                // 手机上的唯一会话入口：44px 触控目标（Apple HIG），浮在主列左上角，
-                // 不再占一条常驻的左侧竖条——抽屉本身是 fixed 离屏的，收起时聊天区
-                // 因此能拿满整宽。顶部让位内边距由 .app-main 提供（见 index.css），
-                // 免得按钮压住首条消息或看板顶栏。
-                className="absolute left-1 top-1 z-10 flex size-11 items-center justify-center rounded-md text-fg-muted hover:text-fg"
-              >
-                <svg
-                  viewBox="0 0 16 16"
-                  className="size-5"
-                  fill="currentColor"
-                  aria-hidden="true"
-                >
-                  <path d="M2 4h12v1.5H2V4Zm0 3.25h12v1.5H2v-1.5ZM2 10.5h12V12H2v-1.5Z" />
-                </svg>
-              </button>
-            )}
-            {/*
-             项目看板：用户从侧栏点名打开时占满主区域。这是桌面端**唯一**的看板视图
-             （会话页里那条折叠看板栏已于 2026-11-26 删除）。放在这里而不是塞进会话
-             正文下方，是因为看板属于**项目**：一个项目的板不该跟着某条会话的滚动位置
-             走，也不该在没开会话时无处可看。
-
-             点击任意会话即离开看板（见 `selectThread` 开头）：用户点了会话就是想看
-             会话。板头的「关闭看板」按钮用于"不切会话、只想退出看板"的情形。
-            */}
-            {kanbanProject !== null ? (
-              // 看板顶栏（项目名、筛选、刷新、关闭）由 `ProjectKanban` 内部的
-              // `KanbanHeader` 负责，这里不再套一层「项目名 + 关闭看板」。
-              <ProjectKanban
-                enabled
-                isMobile={isMobile}
-                project={kanbanProject}
-                call={kanbanCall}
-                onOpenThread={(threadId) => {
-                  setKanbanProject(null);
-                  void selectThread(threadId, { reveal: true });
-                }}
-                // 「使用说明」是用户主动重看引导的入口，与「首次自动弹出」
-                // 无关：看过一次之后，自动弹窗不会再出现，只能从这里回来。
-                // 「并发设置」：一步进到设置的「看板」页，比让人自己找分类快。
-                onOpenSettings={() => {
-                  setSettingsInitialTab("kanban");
-                  prefs.setSettingsOpen(true);
-                }}
-                onOpenGuide={() => setKanbanGuideOpen(true)}
-                onClose={() => setKanbanProject(null)}
-              />
-            ) : (
-              /*
-                两套主布局共用同一个容器，只换类名：
-                - 空会话首页：竖排居中（hero + 限宽输入卡）。
-                - 对话态：`flex-1` 的转录区在上，输入区停靠底部。
-                输入区（`composerSection`）在两条分支下都是同一个带 key 的子节点，
-                React 因此复用同一份 DOM：切布局不会重挂 `MessageInput`，已输入的
-                文字、光标、输入法组合态与焦点都不会丢。
-              */
-              <div
-                className={
-                  isHomeEmpty
-                    ? "relative flex min-h-0 flex-1 flex-col items-center justify-center px-6 pb-12"
-                    : "relative flex min-h-0 min-w-0 flex-1 flex-col"
-                }
-              >
-                {isHomeEmpty ? (
-                  /*
-                   * 空主会话首页：hero，加上（仅在 Cmd+F 后出现的）搜索栏与输入卡。
-                   * 没有历史可显示，故不渲染转录容器；`isHomeEmpty` 已含
-                   * `approval === null`，审批弹窗也不必进来。hero 只活在这一支里，
-                   * 主壳内因此只有一个 `<h1>`。
-                   */
-                  <HomeHero />
-                ) : (
-                  <>
-                    {sess.currentId !== null &&
-                      ((offline && cachedAt.current.has(sess.currentId)) ||
-                        mainSyncing ||
-                        mainSyncError !== null) && (
-                        <CacheNotice
-                          savedAt={cachedAt.current.get(sess.currentId) ?? null}
-                          // 不再要求 !offline：冷启动时 offline 为真只是因为握手还没
-                          // 走完（status 尚未置 connected），而 syncState 是更强的证据。
-                          syncing={mainSyncing}
-                          failed={mainSyncError !== null}
-                        />
-                      )}
-                    {/*
-                    转录区是审批弹窗的定位作用域：弹窗只盖住历史内容，不盖输入卡片。
-                    它曾经挂在 `.app-main`（整个主列）下，`absolute inset-0` 于是连
-                    Stop 一起涂黑——一个正在等审批的 turn 在用户眼里变成「点不动」，
-                    只能先答审批才能打断。作用域收到这一层后，弹窗的 `inset-0` 只覆盖
-                    `flex-1` 的转录列，输入区仍在它下面可用。
-                  */}
-                    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-                      {/*
-                       旁支的返回出口。此前只有 `/back` 一条路，而提示只写在
-                       placeholder 与状态栏里——placeholder 一被打字遮住，GUI 上就
-                       等于没有出口（用户报的「没有返回按钮」）。
-
-                       放在转录区**之上**而不是给它自己的整行：返回条与消息列共享
-                       同一条垂直流，标题栏不让会话内容整体下移一个系统栏的高度。
-                       返回是纯本地动作，不停旁支也不发 RPC（spec §1 第 7 条）。
-                      */}
-                      {conversation.kind === "side" && (
-                        <SideBackBar
-                          parentTitle={sideParentTitle}
-                          onBack={() => sideSessionRef.current.closeSide("back")}
-                        />
-                      )}
-                      <ErrorBoundary
-                        // 切会话必须清掉错误位，否则切到好会话仍是错误页。
-                        // 用 resetKey 而不是 key：key 会连 ChatView 一起重挂，
-                        // 每次切会话丢滚动位置与展开的 reasoning 块。
-                        resetKey={`${sess.currentId ?? "none"}:${transcriptEpoch}`}
-                        onError={(e) => console.error("transcript render failed", e)}
-                        fallback={
-                          <TranscriptPlaceholder
-                            kind="crashed"
-                            reason={tr("app.transcriptUnrenderable")}
-                            // 换 resetKey 才能真的清掉 hasError；只 force 重渲染
-                            // 的话 boundary 会一直停在 fallback 上。
-                            onRetry={() => setTranscriptEpoch((n) => n + 1)}
-                          />
-                        }
-                      >
-                        {conversation.kind === "side" ? (
-                          <ChatView
-                            // 旁支的正文是服务端的只读快照，**剥掉**图片与附件：
-                            // 旁支不能调 `image/read`，也不该把父的字节流进来。
-                            items={sideItemsForChat(conversation.view.items)}
-                            // 只放**这一轮**的失败（服务端在帧里给的）；UI 展示已统一
-                            // 停靠在输入框上方（SessionErrorBanner），此处不再在转录流末尾重复渲染。
-                            error={null}
-                            // 旁支没有「重试」语义：它的正文来自快照，失败只说明
-                            // 这一轮没答完，没有可以重放的请求。
-                            retrying={null}
-                            // 合成一个稳定 id：`ChatView` 用它做滚动采集的归属判定，
-                            // 而旁支根本不是一条 thread。旁支的媒体已被剥离，所以
-                            // 这个 id 不会被当成宿主去读图。
-                            threadId={`side:${conversation.view.sideId}`}
-                            // 稳定的**拒绝**函数：绝不传父 `imageCall`。
-                            call={rejectImageRead}
-                            structuralVersion={
-                              sideStructuralVersion.current.get(composerConversationKey) ?? 0
-                            }
-                            // 搜索只覆盖父会话的转录（旁支正文不在搜索索引里）。
-                            query=""
-                            anchor={sideAnchors.current.get(composerConversationKey)}
-                            onRememberView={(_owner, next) => {
-                              // 只存内存、不落盘（spec §5.1）。
-                              if (next === null) sideAnchors.current.delete(composerConversationKey);
-                              else sideAnchors.current.set(composerConversationKey, next);
-                            }}
-                            syncing={false}
-                            syncError={null}
-                            isRemote={isRemoteClient()}
-                            scrollerRef={transcriptRef}
-                            captureViewRef={captureTranscriptRef}
-                          />
-                        ) : (
-                          <ChatView
-                            items={current?.session.items ?? []}
-                            error={null}
-                            retrying={current?.session.retrying ?? null}
-                            threadId={sess.currentId}
-                            // 稳定的 `imageCall`（见上），别在这里内联箭头：它会进
-                            // `useImageData` 的依赖数组，换身份即等于每次渲染重拉图片。
-                            call={imageCall}
-                            // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
-                            // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
-                            onLoadFullItem={loadFullToolItem}
-                            structuralVersion={current?.session.structuralVersion ?? 0}
-                            // 折叠态 CoT 走马灯只驱动「仍在流式思考」的那一块：只有尾部
-                            // 且 id 命中 activeReasoningId 的块会拿到 streaming=true，
-                            // 历史块恒为 false，保持 HistoryWindow 冻结不重绘。
-                            activeReasoningId={current?.session.activeReasoningId ?? null}
-                            // 纯文本增长（流式 delta / CoT 摘要）不会动结构版本，但
-                            // 跟随贴底必须知道它：回答被 CoT 块或工具卡顶到非尾部时，
-                            // 「尾部文本」信号恒为空，视口会冻住（真机可复现）。
-                            textVersion={current?.session.textVersion ?? 0}
-                            query={searchQuery}
-                            windowApiRef={transcriptWindowRef}
-                            activeHit={search.activeHit}
-                            anchor={
-                              sess.currentId
-                                ? sess.anchorFor(sess.currentId)
-                                : undefined
-                            }
-                            // 内容是否仍在从服务端补齐：冷会话回放分帧到达，恢复要能分清
-                            // "还没到"（继续等）与"真的没了"（回退到底部）。
-                            // 向上翻页入口（spec §3.4）：仅主视图透传；旁支快照没有分页。
-                            hasOlder={current?.hasOlder}
-                            loadingOlder={current?.loadingOlder}
-                            olderError={current?.olderError}
-                            onLoadOlder={() => {
-                              const id = sess.currentId;
-                              if (id) void loadOlderItems(id);
-                            }}
-                            // 与 `isHomeEmpty` 同源（见上）：两处各写一遍同一段 `store.peek`
-                            // 就会漂移——表现为「会话还在同步，却先闪了一下空首页」。
-                            syncing={mainSyncing}
-                            // 失败原因：非 null 即失败态。有内容时不渲染占位（ChatView 内判）。
-                            syncError={mainSyncError}
-                            onRetrySync={() => {
-                              const id = sess.currentId;
-                              // `forceResume` 跳过 selectThread 的全部早退，是唯一可靠的
-                              // 强制重同步路径（设计 §4.3）。
-                              if (id) void selectThread(id, { forceResume: true });
-                            }}
-                            // 只有远端才渲染骨架屏：桌面端不加任何新视觉元素（设计 §6.1）。
-                            isRemote={isRemoteClient()}
-                            // 每次采集都按**当时屏幕上那条**会话归属（见 ChatView 的属性
-                            // 注释），所以直接透传，不在闭包里另读 currentId。
-                            onRememberView={sess.rememberView}
-                            // 失败卡上的「重试」：按当前会话原地重跑同一条 `runCompact`。
-                            onRetryCompact={handleRetryCompact}
-                            // 用与 `runCompact` 内部那道门**完全一致**的判据禁用重试：只要它会拒绝，
-                            // 按钮就必须变灰，避免留下点了毫无反馈的死按钮。
-                            compactRetryDisabled={Boolean(
-                              current && (current.compacting || isCompactBlockedByTurn(current)),
-                            )}
-                            scrollerRef={transcriptRef}
-                            captureViewRef={captureTranscriptRef}
-                          />
-                        )}
-                      </ErrorBoundary>
-                      {/*
-                       会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
-                       （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里
-                       还显示一条父的搜索栏会让用户以为在搜旁支。
-                      */}
-                      {searchBar}
-                      {/*
-                       父审批的**操作 UI 只在父视图**（spec §4.1）。旁支里显示它
-                       会让一次批准落到错误的线程上——approval id 属于父会话。
-                       父等待审批这件事由状态栏那句简述提示，详情只能回父看。
-                      */}
-                      {approval && conversation.kind === "main" && (
-                        <ApprovalDialog
-                          key={approval.id}
-                          request={approval}
-                          onDecide={async (decision) => {
-                            try {
-                              // 审批响应必须回到**发出它的那条连接**：审批 id 只在
-                              // 那个 app-server 里有意义。发到别的槽位是一个必然被拒
-                              // 的请求。`sourceSlot` 由路由在收到时盖上；老路径（没有
-                              // 来源戳）按当前活动槽位兜底。
-                              const target =
-                                registryRef.current.get(
-                                  approval.sourceSlot ?? activeSlotRef.current,
-                                ) ?? clientRef.current;
-                              await target?.respond(approval.id, decision);
-                            } catch (e) {
-                              store.setSessionError(
-                                approval.params.thread_id,
-                                formatError(e),
-                              );
-                            } finally {
-                              store.clearApproval(approval.params.thread_id);
-                            }
-                          }}
-                        />
-                      )}
-                    </div>
-                  </>
-                )}
-                {isHomeEmpty ? searchBar : null}
-                <div
-                  key="composer"
-                  className={isHomeEmpty ? "w-full max-w-3xl" : "w-full px-4"}
-                >
-                  <div
-                    data-composer-inner=""
-                    className={isHomeEmpty ? "w-full" : "mx-auto w-full max-w-3xl"}
-                  >
-                    {composerSection}
-                  </div>
-                </div>
-              </div>
-            )}
-            <ApprovalBanner
-              items={bannerItems}
-              onJump={(id) => void selectThread(id, { reveal: true })}
-              onDismiss={() => {
-                for (const r of bannerItems)
-                  dismissedApprovals.current.add(r.id);
-                // 被划掉的是 ref 里的集合；下一帧的 `bannerItems` 计算已能读到它。
-                setBannerTick((n) => n + 1);
-              }}
-            />
-            {/* StatusBar 保持无条件渲染：看板只覆盖会话区，状态栏是窗口级的。 */}
-            <StatusBar
-              cwd={current?.info?.cwd ?? null}
-              status={status}
-              // 远端槽位上常驻一句「你在哪台机器」：会话区与本地一模一样，
-              // 不标出来用户会把发往远端的指令当成在本机跑。
-              remoteEnvironment={activeRemoteEnvironment}
-              // 手机端离线时给出重连的出路：状态栏此刻必然在屏上，与状态显示同源。
-              onRepair={
-                offline
-                  ? () => {
-                      // 手动进入不带自动路径的原因文案（那是另一条路的事）。
-                      prefs.setRepairNotice(null);
-                      prefs.setRepairing(true);
-                    }
-                  : undefined
-              }
-              // 旁支没有「自己的标题栏」，当前会话只能借这个已有文本位表达。
-              conversationLabel={statusConversationLabel}
-              // 累计值是主体；`usage` 快照只作老服务端的兜底。
-              // 旁支有它**自己**的一份用量，绝不与父相加（spec §5.1）。
-              totals={sideUsageTotals ?? current?.session.usageTotals ?? null}
-              subagentTotals={
-                activeSide !== null
-                  ? NO_SUBAGENTS
-                  : (current?.session.subagentTotals ?? NO_SUBAGENTS)
-              }
-              subagentCount={activeSide !== null ? 0 : sess.railRows.length}
-              // 旁支没有「最后一轮快照」这个概念，也不该拿父的去兜底。
-              fallbackUsage={activeSide !== null ? null : (current?.session.usage ?? null)}
-              // 切换会话（含旁支换代）时数字直接跳终值，不从上一个会话滚过来。
-              usageId={activeSide !== null ? composerConversationKey : sess.currentId}
-              // 推理速率徽章：实验开关打开、且不在旁支视图里才给（旁支没有
-              // 自己的遥测，拿父会话的读数会指认错对象）。
-              // `tokPerSec` 取本会话展示用的 Decode 速率（跨回合保留上次测出的值）；
-              // 从未测出有效速率时为 null，徽章整体不渲染，状态栏不会出现 `-- tok/s`。
-              inferenceBadge={
-                inferenceTelemetryEnabled && activeSide === null
-                  ? {
-                      tokPerSec: telemetrySnapshot?.decodeTokPerSec ?? null,
-                      active:
-                        (telemetrySnapshot?.liveTokPerSec ?? null) !== null &&
-                        telemetrySnapshot?.phase !== "idle",
-                      onClick: openInferenceTab,
-                    }
-                  : null
-              }
-            />
-          </div>
-          {/*
-          右侧详情栏：`[子 agent | Git Diff]`，与左侧会话侧栏同级的独立列。
-          它取代了此前的两处——底部的详情面板、以及独立的子 agent 栏；子 agent 的
-          卡片列表与轨迹详情都收在这个栏的「子 agent」Tab 内。
-          可见性由主区顶部拖拽条右端那颗图标管（`panelOpen`）；手机端不渲染（窄屏
-          上它会挤没聊天区，与侧栏同一理由）。
-        */}
-          {sess.currentId && sess.panelOpen && !isMobile && (
-            <ThreadDetailPanel
-              tab={sess.detailTab}
-              onTabChange={changeDetailTab}
-              onClose={() => closeSubagentPanel()}
-              // 实验开关与演示态都在这里一次性交给面板：面板本身不持有开关，
-              // 也不决定何时可用——门控只有一个来源。
-              inferenceTelemetryEnabled={inferenceTelemetryEnabled}
-              inferenceProps={
-                inferenceTelemetryEnabled && activeSide === null
-                  ? {
-                      // 旁支没有自己的遥测：快照是主会话的，旁支视图下同样
-                      // 不给（与状态栏徽章同一判据，两处不能各说一套）。
-                      // `telemetrySnapshot` 在开关刚开、快照还没到时可能为
-                      // null：空快照让面板渲染 `--` 空态，而不是崩溃。
-                      snapshot: telemetrySnapshot ?? EMPTY_INFERENCE_SNAPSHOT,
-                      demoMode: inferenceDemoMode,
-                      onToggleDemoMode: () => setInferenceDemoMode((v) => !v),
-                    }
-                  : undefined
-              }
-              railRows={panelRailRows}
-              activeCount={panelActiveChildren}
-              selectedTaskId={trace.view.selected?.taskId ?? null}
-              onOpenTask={(taskId) => openSubagentTask(sess.currentId!, taskId)}
-              traceProps={
-                trace.view.selected !== null && trace.view.actions !== null
-                  ? {
-                      // 身份键带槽位与服务端绑定代际：换机器后即使 taskId 相同，
-                      // 也是另一个视图（折叠状态、滚动窗都重来）。
-                      identityKey: traceTargetKey(trace.view.selected),
-                      taskId: trace.view.selected.taskId,
-                      row:
-                        railStore
-                          .get(trace.view.selected.threadId)
-                          .find((r) => r.taskId === trace.view.selected!.taskId) ?? null,
-                      parent: parentOf(railStore.get(trace.view.selected.threadId), trace.view.selected.taskId),
-                      children: childrenOf(
-                        railStore.get(trace.view.selected.threadId),
-                        trace.view.selected.taskId,
-                      ),
-                      subscription: trace.view.subscription,
-                      actions: trace.view.actions,
-                      onDrill: (taskId: string) =>
-                        openSubagentTask(trace.view.selected!.threadId, taskId),
-                      onBack: leaveSubagentTask,
-                      onRetry: () => trace.controller.retry(),
-                      // 动作一律传**捕获的**目标：回调里的 `trace.view.selected`
-                      // 可能已经是下一次选择了，拿它去写就是把消息发给别人。
-                      onDraftChange: (text: string) =>
-                        trace.controller.setDraft(trace.view.selected!, text),
-                      onSend: () => trace.controller.send(trace.view.selected!),
-                      onPreview: () => trace.controller.preview(trace.view.selected!),
-                      onConfirm: () => trace.controller.confirm(trace.view.selected!),
-                      onDismiss: () => trace.controller.dismiss(trace.view.selected!),
-                    }
-                  : null
-              }
-              diffProps={{
-                // 只为**本会话**持有的快照发画面（`diffOwnerRef` 是判据，不是
-                // `currentId` 的影子）。在途响应回来时人可能已经切走，届时即使
-                // state 里还留着上一条，也不许它冒充当前会话的 diff。
-                diff:
-                  diff.diffOwnerRef.current === sess.currentId
-                    ? diff.threadDiff
-                    : null,
-                loading: diff.diffLoading,
-                // 错误是**具名**的：服务端文案里没有会话标识，错了会话谁都不知道，
-                // 故与快照同门——非本会话的错误宁可不显示。
-                error:
-                  diff.diffOwnerRef.current === sess.currentId
-                    ? diff.diffError
-                    : null,
-                activeCommit: diff.activeCommit,
-                note: diff.diffNote,
-                // 帧与快照同门：非本会话的帧不许冒充当前视图（`viewOwnerRef` 是判据）。
-                frame:
-                  diff.viewOwnerRef.current === sess.currentId
-                    ? diff.viewFrame
-                    : null,
-                onRefresh: () => {
-                  // 刷新要两样都重取：帧重跑模型那条命令，快照重算 commits/files。
-                  void diff.loadViewFrame(sess.currentId!, true);
-                  void diff.loadThreadDiff(sess.currentId!, diff.diffBase);
-                },
-                onOpenCommit: (sha) =>
-                  void diff.openCommit(sess.currentId!, sha),
-                onCloseCommit: () => diff.setActiveCommit(null),
-                // D1 单文件懒加载：正文缺席时按 path 取一次正文并并进快照。
-                onLoadFile: (path) => void diff.loadFile(sess.currentId!, path),
-              }}
-              processProps={{
-                processes: proc.processes,
-                selectedProcessId: proc.openProcessId,
-                onOpenProcess: (processId) => {
-                  proc.setOpenProcessId(processId);
-                  proc.setProcessOutput(null);
-                },
-                onCloseProcess: () => {
-                  proc.setOpenProcessId(null);
-                  proc.setProcessOutput(null);
-                },
-                output: proc.processOutput,
-                onKill: async () => {
-                  try {
-                    await clientRef.current?.request("process/kill", {
-                      thread_id: sess.currentId,
-                      process_id: proc.openProcessId,
-                    });
-                  } finally {
-                    // 无论成败都重拉:失败时列表会保持原状态,不留下假象。
-                    await proc.refreshProcesses(sess.currentId!);
-                  }
-                },
-              }}
-              isMobile={isMobile}
-            />
-          )}
-        </div>
-      </div>
-      {/*
-        新手引导弹窗与设置页同级挂在顶层：它是全屏遮罩，必须盖住主区域的看板
-        与会话，挂在看板内部会被布局裁掉。`open` 控制显隐，关闭时组件不渲染。
-      */}
-      <KanbanGuideModal
-        open={kanbanGuideOpen}
-        // 检测 superpowers 时问的是「这个项目下装了哪些 skill」：项目级与用户级
-        // 根都要算，所以带上当前看板项目（没有看板时回落到当前会话的 cwd）。
-        project={kanbanProject ?? current?.info?.cwd ?? null}
-        skillsCall={skillsCall}
-        onClose={closeKanbanGuide}
-        onInstallSuperpowers={installSuperpowers}
-      />
-      <SettingsDialog
-        open={prefs.settingsOpen}
-        // 「切换到此服务器」：面板自己切不了槽位（牵动活动客户端、diff、
-        // 审批归属与三份列表），交回唯一的 `switchSlot`，并顺手关掉对话框
-        // ——用户要的是去那台机器上工作，不是继续看设置。
-        onSwitchSlot={(slot) => {
-          // 这也是关闭设置的一条路径：不清掉的话，下次普通打开会莫名落到「看板」页。
-          setSettingsInitialTab(undefined);
-          prefs.setSettingsOpen(false);
-          void switchSlot(slot);
-        }}
-        // 手机端把设置改成全屏页（见 index.css 的 [data-mobile="true"] .settings-shell）。
-        // 复用上面已有的 `isMobile`，不在这里新探测。
-        isMobile={isMobile}
-        theme={prefs.theme}
-        onThemeChange={prefs.changeTheme}
-        fontScale={prefs.fontScale}
-        onFontScaleChange={prefs.changeFontScale}
-        // 界面语言（三态偏好）：`prefs` 负责落盘与回滚，这里只接线。
-        language={prefs.language}
-        onLanguageChange={prefs.changeLanguage}
-        // 「特色功能」页的灵动岛开关。**手机端整节不传**：浮窗是桌面上的东西，
-        // 手机上既看不到也拨不动（子组件同样按 isMobile 收成空状态，两处防呆）。
-        dynamicIslandEnabled={isMobile ? undefined : islandEnabled === true}
-        onToggleDynamicIsland={isMobile ? undefined : onToggleDynamicIsland}
-        // 看板顶栏来时落到「看板」页；关闭时清掉，下次普通打开仍回通用页。
-        initialTab={settingsInitialTab}
-        onClose={() => {
-          setSettingsInitialTab(undefined);
-          prefs.setSettingsOpen(false);
-        }}
-        // 远端槽位下告诉「模型」Tab 当前读写的是哪台服务器的 models.json。
-        modelsTargetServer={activeRemoteEnvironment}
-        // 技能三层根同样按项目解析（`<项目>/.yi-agent/skills`），候选与默认值直接
-        // 复用同一份项目列表——两者指的都是「项目目录下的 .yi-agent」，来源分叉会让
-        // 用户在两个面板里看到不同的项目列表。
-        skillsProjects={projectPaths(sess.workspaces)}
-        skillsDefaultProject={current?.info?.cwd}
-        // MCP 的配置也是项目级文件（<项目>/.yi-agent/mcp.json），候选与默认值直接
-        // 复用技能那份——两者指的都是「项目目录下的 .yi-agent」，来源分叉会让
-        // 用户在两个面板里看到不同的项目列表。
-        mcpProjects={projectPaths(sess.workspaces)}
-        mcpDefaultProject={current?.info?.cwd}
-        // 写盘后立刻让**当前会话**重载工具集：不点名的话，服务端只写盘，
-        // 用户会以为开关没生效（这一轮仍用旧工具集，直到重启）。
-        mcpThreadId={sess.currentId ?? undefined}
-        mcpThreadProject={current?.info?.cwd}
-        relayUrl={prefs.relayUrl}
-        // 桌面（当前 transport 有侧车及其宿主）才给保存接缝；iOS 是个 ws 客户端。
-        saveRelayUrl={isRemoteClient() ? undefined : prefs.saveRelayUrl}
-        tagNames={tagNames}
-        saveTagName={saveTagName}
-        // `null`（尚未读到）按 undefined 传：Tab 不出现，读回来是 dev 才出现。
-        buildKind={buildKind ?? undefined}
-      />
-    </>
-  );
+  const body = <MainLayout model={layoutModel} />;
 
   // 早退分支（配对/重配）必须在**所有** hook 之后才能返回。App 里最后一批
   // hook（环境切换器的订阅、`switchSlot`）就写在这块之前，若让早退先返回，两次
