@@ -247,7 +247,7 @@ pub(crate) struct DriverState {
 /// 执行动作的副作用。真实现复用 `start_thread_core` / `prepare_turn_core` 的
 /// 无响应帧路径；测试用替身驱动纯逻辑。
 pub(crate) trait SessionLauncher {
-    /// 执行一个动作。`plugin` 是给出该动作的插件名——闸门要按它判权限，
+    /// 执行一个动作。`plugin` 是给出该动作的插件名——用于日志与来源标注，
     /// 而它**不能**从动作内容推断：动作里没有插件名，且凭内容猜等于让插件
     /// 自报身份。
     async fn launch(&mut self, plugin: &str, action: &DriverAction) -> anyhow::Result<String>;

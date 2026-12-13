@@ -16,8 +16,7 @@ fn entered_unknown(previous: Option<NetworkState>, next: NetworkState) -> bool {
 /// 一拍的全部外部输入。
 ///
 /// 探针采样由**调用方**（`PowerGuard` 的线程）完成，`Supervisor` 只拿值做决策：
-/// 这样它不再持有 `Box<dyn PowerProbe>` / `Box<dyn NetProbe>` 两个无状态探针字段，
-/// 测试也不必为每个场景造替身类型。
+/// 这样它不再持有探针 trait 对象字段，测试也不必为每个场景造替身类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickInput {
     pub busy: bool,
