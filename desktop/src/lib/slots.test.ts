@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import contract from "../../bridge-events.json";
-import { LOCAL_SLOT, eventName } from "./slots";
+import { LOCAL_SLOT, eventName, type EventKind } from "./slots";
 
 /**
  * 共享事件契约的**双向往返校验**。
@@ -24,6 +24,18 @@ describe("bridge-events.json contract", () => {
   it("kinds match the slots.ts EventKind union in order", () => {
     // 若 JSON 与 EventKind 联合类型不同步，这条断言会红。
     expect(contract.kinds).toEqual(["message", "request", "status"]);
+  });
+
+  it("EventKind stays in lockstep with the JSON both ways", () => {
+    // 显式穷举 EventKind 的每个成员：给 slots.ts 的 EventKind 增删成员而忘了
+    // 改这里会直接编译失败（Record<EventKind, true> 必须列出全部键）。
+    const exhaustive: Record<EventKind, true> = {
+      message: true,
+      request: true,
+      status: true,
+    };
+    // 运行时再钉一次：JSON 的 kinds 必须恰好等于 EventKind 的全体键（顺序无关）。
+    expect([...contract.kinds].sort()).toEqual(Object.keys(exhaustive).sort());
   });
 
   it("eventName composes scheme + kind + slot", () => {
