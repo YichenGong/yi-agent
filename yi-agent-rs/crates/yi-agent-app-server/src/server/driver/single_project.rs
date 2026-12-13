@@ -167,11 +167,14 @@ pub async fn serve_single_project_driver(
     );
 
     // 驱动拍:3s。首个 tick 推到 3s 之后(与 `serve()` 一致),避免启动瞬间就做
-    // 一轮阻塞式插件 I/O。生命周期拍:1s,首拍立即就绪——但那只是「探一次」,
-    // 启动时若桌面不在线、TUI 在,它只会得到 `Continue`,不会误退。
+    // 一轮阻塞式插件 I/O。生命周期拍:1s,首拍同样推到 1s 之后——不是「探一次
+    // 无所谓」:宿主是由 TUI 在拿到 `tui-kanban.lease` 之后才拉起的,两者若在
+    // 同一瞬间竞争,宿主可能先看到「没有 TUI」,立刻以 `AllTuisExited` 退出,
+    // 用户看到的就是 `/kanban start` 毫无反应。推迟一拍给租约留出落地时间。
     let mut driver_ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + DRIVER_TICK, DRIVER_TICK);
-    let mut lifecycle_ticker = tokio::time::interval(LIFECYCLE_TICK);
+    let mut lifecycle_ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + LIFECYCLE_TICK, LIFECYCLE_TICK);
 
     // 桌面端接管时进入排空:从此不再调 `driver_tick_for_projects`(不接新卡),
     // 只等活跃 turn 归零。
@@ -210,7 +213,13 @@ pub async fn serve_single_project_driver(
                 };
 
                 match evaluate_lifecycle(probe) {
-                    LifecycleDecision::Continue => {}
+                    LifecycleDecision::Continue => {
+                        // 桌面端在排空途中又下线了(启动失败、崩溃、用户退出):必须
+                        // 解除排空,否则本宿主永远不会再调 `driver_tick_for_projects`,
+                        // 看板从此静默停摆——而 TUI 还在,用户完全无从察觉。
+                        // 排空是对「桌面端现在接管」的临时让步,不是一次性开关。
+                        draining = false;
+                    }
                     LifecycleDecision::DrainForDesktop { first_transition } => {
                         draining = true;
                         if first_transition
