@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -43,6 +43,16 @@ use yi_agent_store::schedule::{RetryDecision, RetryFailure, evaluate_retry};
 use yi_agent_store::terminal::text_completion_report;
 
 const DEFAULT_PROVIDER_RETRY_LIMIT: u16 = 3;
+
+/// How often an in-flight tool call refreshes the worker's idle clock.
+///
+/// A single healthy long-running tool (a cold `cargo test` in a fresh worktree
+/// easily exceeds a minute) emits no `ToolResult`, so without a heartbeat the
+/// 300s idle watchdog kills the worker as `stalled`. Kept comfortably below
+/// `WatchdogLimits::default().max_idle_time_secs` at a low write frequency, and
+/// it is *only* armed while at least one tool call is outstanding: generated
+/// text must never refresh the clock.
+const DEFAULT_IN_FLIGHT_TOOL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Names a tool result whose originating tool call was not seen. The trace
 /// schema requires a name, and this is never a plausible tool name.
@@ -229,6 +239,10 @@ pub struct DaemonAgentWorkerFactory {
     /// 装了它，worker 启动前会把本次实际解析出的模型名回填到 `tasks.model`。
     /// 未装时行为与历史逐字一致（不回填）。
     task_model_recorder: Option<Arc<dyn TaskModelRecorder>>,
+    /// Periodic idle-clock refresh while a tool call is in flight. Production
+    /// default is [`DEFAULT_IN_FLIGHT_TOOL_HEARTBEAT_INTERVAL`]; a field (not a
+    /// global) so parallel tests can shorten it without racing each other.
+    tool_heartbeat_interval: Duration,
 }
 
 /// Writes the model name a worker actually resolved onto its task row.
@@ -306,6 +320,7 @@ impl DaemonAgentWorkerFactory {
             live_settings: None,
             live_static: None,
             task_model_recorder: None,
+            tool_heartbeat_interval: DEFAULT_IN_FLIGHT_TOOL_HEARTBEAT_INTERVAL,
         }
     }
 
@@ -374,6 +389,14 @@ impl DaemonAgentWorkerFactory {
     /// read, byte-for-byte today's behaviour.
     pub fn with_task_model_recorder(mut self, recorder: Arc<dyn TaskModelRecorder>) -> Self {
         self.task_model_recorder = Some(recorder);
+        self
+    }
+
+    /// Test seam: shorten the in-flight tool heartbeat so a unit test can watch
+    /// several ticks without waiting a production interval.
+    #[cfg(test)]
+    fn with_tool_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.tool_heartbeat_interval = interval;
         self
     }
 
@@ -1035,6 +1058,7 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
             config.system_prompt = Some(prompt);
         }
         let runtime_socket = self.runtime_socket.clone();
+        let tool_heartbeat_interval = self.tool_heartbeat_interval;
         let cancellation = request.cancellation.clone();
         let objective = request.objective;
         let initial_user_messages = request.initial_user_messages;
@@ -1199,6 +1223,17 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
                             let mut message_prompt = None;
                             let mut assistant_report = String::new();
                             trace_tool_results.clear();
+                            // Created per stream pass: `'run` restarts after a
+                            // provider retry or a follow-up prompt, and each pass
+                            // begins with no tool in flight.
+                            let mut tool_heartbeat =
+                                tokio::time::interval(tool_heartbeat_interval);
+                            tool_heartbeat
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            // `interval` fires immediately on its first tick.
+                            // Consume it so the first heartbeat lands one full
+                            // interval after a tool actually starts.
+                            tool_heartbeat.tick().await;
                             loop {
                                 // A silent stretch must still release buffered
                                 // text, so the window is checked every pass.
@@ -1233,6 +1268,13 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
                                     _ = pause.requested(), if !pause_forwarded => {
                                         agent_cancellation.cancel();
                                         pause_forwarded = true;
+                                    },
+                                    // Armed only while a tool is outstanding: a
+                                    // long healthy call must refresh the idle
+                                    // clock, but generated text and streamed
+                                    // stdout alone never may.
+                                    _ = tool_heartbeat.tick(), if !trace_tool_results.is_empty() => {
+                                        reporter.report_meaningful_progress();
                                     },
                                     event = stream.next() => match event {
                                         Some(AgentEvent::Usage { usage, .. }) => {
@@ -1426,6 +1468,12 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
                                             break 'run;
                                         }
                                         Some(AgentEvent::ToolCall { id, name, input }) => {
+                                            // First tool of this pass: restart the
+                                            // heartbeat clock so the first tick is a
+                                            // full interval away.
+                                            if trace_tool_results.is_empty() {
+                                                tool_heartbeat.reset();
+                                            }
                                             trace_tool_results.insert(id, name.clone());
                                             let facts = aggregator.push_tool_call(
                                                 &name,
@@ -1435,6 +1483,11 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
                                             for fact in facts {
                                                 reporter.report_trace(fact);
                                             }
+                                            // Starting a tool call is an external
+                                            // action, not generated text: this also
+                                            // covers a non-fatal tool error followed
+                                            // by a follow-up call.
+                                            reporter.report_meaningful_progress();
                                         }
                                         Some(_) => {}
                                     }
@@ -6513,6 +6566,288 @@ mod attached_root_debug_tests {
         assert!(
             rendered.contains("task-1"),
             "redaction must not cost the fields that make the message useful: {rendered}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod watchdog_heartbeat_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use futures::StreamExt;
+    use futures::stream::BoxStream;
+    use tempfile::TempDir;
+    use yi_agent_core::subagent::task::{
+        AttemptId, ChildWriteMode, RootSessionId, TaskId, WorkspaceLeaseId,
+    };
+    use yi_agent_core::subagent::worker::{
+        AgentWorkerFactory, WorkerEvent, WorkerStart, WorkerWatchdogEvent, WorkerWorkspace,
+    };
+    use yi_agent_core::{
+        AgentConfig, Provider, ProviderError, ProviderEvent, ProviderRequest, Tool, ToolRegistry,
+        ToolResult,
+    };
+
+    use super::DaemonAgentWorkerFactory;
+
+    /// Short enough to observe several ticks in a test, far below the 300s
+    /// production idle budget.
+    const TEST_HEARTBEAT: Duration = Duration::from_millis(30);
+
+    fn test_workspace(directory: &std::path::Path) -> WorkerWorkspace {
+        WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: directory.to_path_buf(),
+            path: directory.to_path_buf(),
+            branch: "feat/yi-agent-test-root".into(),
+            parent_branch: "main".into(),
+            base_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+        }
+    }
+
+    /// Emits one tool call on its first turn and a plain text answer afterwards,
+    /// so a worker driven by it performs exactly one tool step.
+    struct OneToolCallProvider {
+        tool_name: &'static str,
+        turns: Mutex<usize>,
+    }
+
+    impl OneToolCallProvider {
+        fn new(tool_name: &'static str) -> Self {
+            Self {
+                tool_name,
+                turns: Mutex::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for OneToolCallProvider {
+        async fn call_stream(
+            &self,
+            _request: ProviderRequest,
+        ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+            let turn = {
+                let mut turns = self.turns.lock().unwrap();
+                *turns += 1;
+                *turns
+            };
+            let events = if turn == 1 {
+                vec![
+                    ProviderEvent::ToolUseStart {
+                        id: "tool-1".into(),
+                        name: self.tool_name.into(),
+                    },
+                    ProviderEvent::ToolUseDelta {
+                        id: "tool-1".into(),
+                        partial_json: "{}".into(),
+                    },
+                    ProviderEvent::ToolUseEnd {
+                        id: "tool-1".into(),
+                    },
+                    ProviderEvent::Stop {
+                        reason: yi_agent_core::StopReason::EndTurn,
+                    },
+                ]
+            } else {
+                vec![
+                    ProviderEvent::TextDelta("answering after the tool".into()),
+                    ProviderEvent::Stop {
+                        reason: yi_agent_core::StopReason::EndTurn,
+                    },
+                ]
+            };
+            Ok(futures::stream::iter(events).boxed())
+        }
+    }
+
+    /// Streams text in slow chunks and never issues a tool call.
+    struct SlowTextProvider {
+        chunks: usize,
+        chunk_delay: Duration,
+    }
+
+    #[async_trait]
+    impl Provider for SlowTextProvider {
+        async fn call_stream(
+            &self,
+            _request: ProviderRequest,
+        ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+            let mut events = (0..self.chunks)
+                .map(|index| {
+                    (
+                        self.chunk_delay,
+                        ProviderEvent::TextDelta(format!("chunk {index} ")),
+                    )
+                })
+                .collect::<Vec<_>>();
+            events.push((
+                Duration::ZERO,
+                ProviderEvent::Stop {
+                    reason: yi_agent_core::StopReason::EndTurn,
+                },
+            ));
+            Ok(futures::stream::iter(events)
+                .then(|(delay, event)| async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    event
+                })
+                .boxed())
+        }
+    }
+
+    /// Sleeps before answering, standing in for a healthy but slow tool.
+    struct SlowTool {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+
+        fn description(&self) -> &str {
+            "Sleeps before answering."
+        }
+
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            tokio::time::sleep(self.delay).await;
+            ToolResult::text("ok")
+        }
+    }
+
+    /// Runs the worker until it reports a terminal `WorkerEvent`, then drains
+    /// every watchdog event it emitted. Watching for the terminal event makes
+    /// the drain deterministic: the worker cannot report progress after it.
+    async fn watchdog_events_until_terminal(
+        handle: &yi_agent_core::subagent::worker::WorkerHandle,
+    ) -> Vec<WorkerWatchdogEvent> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let events = handle.take_events();
+                let terminal = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        WorkerEvent::Completed { .. }
+                            | WorkerEvent::CompletedWithoutDelivery
+                            | WorkerEvent::BudgetExhausted { .. }
+                            | WorkerEvent::Failed(_)
+                            | WorkerEvent::Cancelled
+                    )
+                });
+                if terminal {
+                    // One last drain: the terminal report and any heartbeat that
+                    // preceded it share the same reporter, so this is complete.
+                    return handle.take_watchdog_events();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker should reach a terminal outcome")
+    }
+
+    fn meaningful_progress(events: &[WorkerWatchdogEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, WorkerWatchdogEvent::MeaningfulProgress))
+            .count()
+    }
+
+    /// A tool call is real work; a failed tool result is not on its own, and
+    /// generated text never is. Exactly one `MeaningfulProgress` must come out
+    /// of that sequence.
+    #[tokio::test]
+    async fn tool_call_reports_meaningful_progress_and_failed_tool_result_does_not() {
+        let directory = TempDir::new().unwrap();
+        // No tools registered: the agent answers the call with an error result
+        // (`tool not found`), which must not add a second progress signal.
+        let factory = DaemonAgentWorkerFactory::new(
+            Arc::new(OneToolCallProvider::new("missing_tool")),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            directory.path().join("runtime.sock"),
+        )
+        .with_tool_heartbeat_interval(TEST_HEARTBEAT);
+        let request = WorkerStart::new(TaskId::new(), AttemptId::new(), RootSessionId::new())
+            .with_objective("Call the missing tool once.")
+            .with_workspace(test_workspace(directory.path()))
+            .with_workspace_mode(ChildWriteMode::ReadOnly);
+        let handle = factory.start(request).await.unwrap();
+
+        let events = watchdog_events_until_terminal(&handle).await;
+        assert_eq!(
+            meaningful_progress(&events),
+            1,
+            "exactly the tool call start is progress: {events:?}"
+        );
+    }
+
+    /// A single healthy long call must keep refreshing the idle clock, and the
+    /// refreshes must stop once its result arrives.
+    #[tokio::test]
+    async fn in_flight_long_tool_emits_periodic_meaningful_progress_heartbeat() {
+        let directory = TempDir::new().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(SlowTool {
+            delay: Duration::from_millis(110),
+        }));
+        let factory = DaemonAgentWorkerFactory::new(
+            Arc::new(OneToolCallProvider::new("slow")),
+            Arc::new(tools),
+            AgentConfig::default(),
+            directory.path().join("runtime.sock"),
+        )
+        .with_tool_heartbeat_interval(TEST_HEARTBEAT);
+        let request = WorkerStart::new(TaskId::new(), AttemptId::new(), RootSessionId::new())
+            .with_objective("Run the slow tool once.")
+            .with_workspace(test_workspace(directory.path()))
+            .with_workspace_mode(ChildWriteMode::ReadOnly);
+        let handle = factory.start(request).await.unwrap();
+
+        let events = watchdog_events_until_terminal(&handle).await;
+        let progress = meaningful_progress(&events);
+        assert!(
+            progress >= 3,
+            "a 110ms tool under a 30ms heartbeat must tick repeatedly: got {progress} in {events:?}"
+        );
+    }
+
+    /// Anti-spin: slow assistant text with nothing in flight must never look
+    /// like progress, even across many heartbeat intervals.
+    #[tokio::test]
+    async fn assistant_text_without_in_flight_tool_emits_no_heartbeat() {
+        let directory = TempDir::new().unwrap();
+        let factory = DaemonAgentWorkerFactory::new(
+            Arc::new(SlowTextProvider {
+                chunks: 5,
+                chunk_delay: Duration::from_millis(20),
+            }),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            directory.path().join("runtime.sock"),
+        )
+        .with_tool_heartbeat_interval(TEST_HEARTBEAT);
+        let request = WorkerStart::new(TaskId::new(), AttemptId::new(), RootSessionId::new())
+            .with_objective("Answer in slow streaming text only.")
+            .with_workspace(test_workspace(directory.path()))
+            .with_workspace_mode(ChildWriteMode::ReadOnly);
+        let handle = factory.start(request).await.unwrap();
+
+        let events = watchdog_events_until_terminal(&handle).await;
+        assert_eq!(
+            meaningful_progress(&events),
+            0,
+            "generated text is never progress, even with a heartbeat armed: {events:?}"
         );
     }
 }
