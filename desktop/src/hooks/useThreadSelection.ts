@@ -347,8 +347,13 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
           // 而不是首条 item——那段可能正是本地伪项。README:在 adoptEpoch 之后取，
           // 这样 `lastServerItemId` 已经是缓存锚点。
           if (cached.trimmed) {
-            view.hasOlder = true;
-            view.oldestItemId = view.session.firstServerItemId();
+            // 走 `mutateThread` 而不是裸写：重新选中**同一条**已热会话时，
+            // 上面的 `store.select` 会因为 id 没变而一条通知都不发，裸写就永远
+            // 画不到屏上。这里本来就需要一次通知。
+            store.mutateThread(id, (v2) => {
+              v2.hasOlder = true;
+              v2.oldestItemId = v2.session.firstServerItemId();
+            });
           }
         } else {
           // full：按世代作废。epoch 取服务端的权威值（0 仅表示"未知"，用于触发作废）。
@@ -681,8 +686,10 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     const localPreparation = !isRemoteClient() && usesLocalPaths(slot);
     const coldView = store.view(id);
     // 原语义：重置激活错误；只有它本来就非空时才顺带清 `lastError`（业务错误
-    // 与激活失败无关，不能被这次冷开顺手抹掉）。
-    if (coldView.activationError !== null) {
+    // 与激活失败无关，不能被这次冷开顺手抹掉）。注意这里必须用真值判断：
+    // `ThreadStore.create()` 不初始化 `activationError`，新会话上它是
+    // `undefined`，写成 `!== null` 会让每次冷开都误清一条无关的业务错误。
+    if (coldView.activationError) {
       store.mutateThread(id, (view) => {
         view.session.lastError = null;
         view.activationError = null;
@@ -950,9 +957,13 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     });
     if (clientRef.current !== client || store.peek(id) !== v || v.session !== target) return;
     const items = Array.isArray(r.items) ? r.items : [];
-    const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
     store.mutateThread(id, (view) => {
       view.session.upsertItems(items);
+      // 分页游标必须在这批条目落进 `session` **之后**再算：服务端省略
+      // `oldestItemId` 时会回落到 `firstServerItemId()`，而这个回落值正是刚从
+      // 本次回包 upsert 进来的第一条——先算就会拿到 null 或上一次的陈旧 id，
+      // 让 `loadOlderItems` 再也发不出请求。
+      const pg = derivePaginationFromRead(r, view.session.firstServerItemId());
       view.hasOlder = pg.hasOlder;
       view.oldestItemId = pg.oldestItemId;
     });
@@ -976,9 +987,10 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     if (!existingView) return false;
     if (existingView.runtimeState === "active") return true;
     // 正在跑/待审批的会话，服务端必然已持有 agent（否则无从运行）；顺手记成
-    // active，后续调用直接命中上面的快速路径。
+    // active，后续调用直接命中上面的快速路径。走 `setRuntimeState` 而不是裸写：
+    // 裸写不会通知订阅者，按钮/横幅就地停在旧状态。
     if (existingView.status === "running" || existingView.status === "awaiting_approval") {
-      existingView.runtimeState = "active";
+      store.setRuntimeState(id, "active");
       return true;
     }
     // 已有一次在途激活（可能是另一个调用点发起的）：复用同一个结果，不重发。

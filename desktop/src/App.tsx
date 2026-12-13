@@ -2207,20 +2207,27 @@ export default function App() {
         reasoning_effort?: string | null;
       }>("thread/start", threadStartParams(cwd));
       warm.current.add(t.thread_id);
-      // 新建即已建出运行环境 ⇒ 免激活（spec §3.5 触发点清单）。
-      store.view(t.thread_id).runtimeState = "active";
-      store.view(t.thread_id).info = {
-        cwd: t.cwd,
-        model: t.model,
-        model_ref: null,
-      };
-      // 新会话无覆盖 ⇒ 回包报的是实际**生效值**（解析出的条目默认，或条目/配置都没有
-      // 时的 null）。与 resume 同款：值本身分不出「覆盖」与「条目默认」，交给控件按
-      // 清单条目默认比对折回覆盖。
-      store.view(t.thread_id).reasoningEffort =
-        typeof t.reasoning_effort === "string" ? t.reasoning_effort : null;
-      // 新会话恒 normal，但以响应字段为准（服务端是权威），缺失时回退 normal。
-      store.view(t.thread_id).mode = permissionModeFromResponse(t) ?? "normal";
+      // 新建即已建出运行环境 ⇒ 免激活（spec §3.5 触发点清单）。四个字段一次
+      // `batch` 落地：这本来就是一次「新会话就绪」的原子状态，分开写会白白多
+      // 通知几轮。
+      const permissionMode = permissionModeFromResponse(t) ?? "normal";
+      store.batch(() => {
+        const fresh = store.view(t.thread_id);
+        fresh.runtimeState = "active";
+        fresh.info = {
+          cwd: t.cwd,
+          model: t.model,
+          model_ref: null,
+        };
+        // 新会话无覆盖 ⇒ 回包报的是实际**生效值**（解析出的条目默认，或条目/配置都没有
+        // 时的 null）。与 resume 同款：值本身分不出「覆盖」与「条目默认」，交给控件按
+        // 清单条目默认比对折回覆盖。
+        fresh.reasoningEffort =
+          typeof t.reasoning_effort === "string" ? t.reasoning_effort : null;
+        // 新会话恒 normal，但以响应字段为准（服务端是权威），缺失时回退 normal。
+        fresh.mode = permissionMode;
+        store.mutateThread(t.thread_id, () => {});
+      });
       captureTranscriptRef.current?.();
       store.select(t.thread_id);
       sess.setCurrentId(t.thread_id);
@@ -2927,8 +2934,6 @@ export default function App() {
         // `view()` 而不是 `peek()`：冷启首屏这一刻 store 里可能还没有这条会话
         // （列表缓存为空、或那条缓存里没有它），而预取的内容正是要画出来的东西。
         // 与 `selectThread` 冷开分支同一做法，随后 `store.seed` 只补元信息。
-        // `view()` 而不是 `peek()`：冷启首屏这一刻 store 里可能还没有这条会话
-        // （列表缓存为空、或那条缓存里没有它），而预取的内容正是要画出来的东西。
         const v = store.view(threadId);
         adoptReadItems(threadId, v, mode, res);
         store.setSyncState(threadId, "synced");
@@ -3254,7 +3259,9 @@ export default function App() {
       } finally {
         // 解锁放到最后，且**不**在这里清稿：草稿已在上面的受理点按提交时正文
         // 精确清过一次，收尾再清会误伤压缩期间新敲的内容。
-        store.setCompacting(id, false);
+        // 先 `peek` 再写：压缩期间会话可能已被删（`store.drop`），`setCompacting`
+        // 内部走 `view()` 会把一条幽灵视图重新建出来。
+        if (store.peek(id)) store.setCompacting(id, false);
       }
       return true;
     },
@@ -3489,7 +3496,10 @@ export default function App() {
     // running 的会话 `runtimeState` 已是 active（冷开分支与快速路径都保证），
     // 不会走到这里。
     if (isRemoteClient() && store.peek(id)?.runtimeState === "cold") {
-      store.view(id).activationError = null;
+      // 清 `activationError` 必须走会通知的写法：`ensureRuntimeActive` 可能在上
+      // 面的快速路径里直接返回（会话已在跑），那时没人再补一次通知。
+      const cold = store.peek(id);
+      if (cold) store.setRuntimeState(id, cold.runtimeState, null);
       void ensureRuntimeActive(id);
     }
     const activationError = store.peek(id)?.activationError;
@@ -3693,10 +3703,14 @@ export default function App() {
         if (hasFiles || code === null) break;
         // Adopt the server's view so the next send (and the button) is right.
         method = method === "turn/interject" ? "turn/start" : "turn/interject";
-        session.turnActive = method === "turn/interject";
-        const view = store.peek(id);
-        if (view)
-          view.status = method === "turn/interject" ? "running" : "idle";
+        // 这两个写入必须通知订阅者：只靠 `setPending` 换引用让 App 重渲染，是
+        // 恰好管用，但按 thread 订阅视图的地方（`useThreadVersion`）看不到这个
+        // 翻转，按钮会停在旧状态。放进一次 `batch`，只通知一次。
+        const adoptedActive = method === "turn/interject";
+        store.batch(() => {
+          store.mutateSession(id, (s) => { s.turnActive = adoptedActive; });
+          store.setStatus(id, adoptedActive ? "running" : "idle");
+        });
       }
     }
     store.setSessionError(id, formatError(lastError));
