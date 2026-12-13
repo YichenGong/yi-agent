@@ -4,9 +4,7 @@
 //! `data:` 负载。区别在于 responses 流同时下发 `event:` 行——那些行一律忽略，
 //! 分派只看 JSON 里的 `type` 字段。
 
-use std::collections::{HashMap, VecDeque};
-use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::collections::HashMap;
 
 use bytes::Bytes;
 use futures::Stream;
@@ -15,11 +13,11 @@ use serde_json::Value;
 use yi_agent_core::provider::TokenUsage;
 use yi_agent_core::{ProviderError, ProviderEvent, ReasoningKind, StopReason};
 
-use crate::sse::{SseFrame, SseStreamCore};
+use crate::sse::{FrameParser, SseEventStream, SseFrame, invalid_sse_json_error};
 
-pub struct ResponsesStream<S> {
-    core: SseStreamCore<S>,
-    pending_events: VecDeque<ProviderEvent>,
+/// Provider-specific decoder for `/v1/responses` SSE frames.
+#[derive(Default)]
+pub struct ResponsesParser {
     /// `output_item.added` 记录的 item id → call id。
     ///
     /// `function_call_arguments.delta` 只带 `item_id`，靠它还原成对外稳定的
@@ -29,31 +27,33 @@ pub struct ResponsesStream<S> {
     stopped: bool,
 }
 
+/// OpenAI Responses stream: the shared skeleton with the Responses parser.
+pub type ResponsesStream<S> = SseEventStream<S, ResponsesParser>;
+
 impl<S> ResponsesStream<S>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
 {
     pub fn new(inner: S) -> Self {
-        Self {
-            core: SseStreamCore::new(inner),
-            pending_events: VecDeque::new(),
-            call_ids: HashMap::new(),
-            stopped: false,
-        }
+        SseEventStream::with_parser(inner, ResponsesParser::default())
     }
+}
 
+impl FrameParser for ResponsesParser {
     fn parse_frame(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ProviderError> {
         let data: Value = serde_json::from_str(&frame.data).map_err(|e| {
             // A malformed frame used to be dropped silently. That turns a broken
             // stream into "ended without stop", losing both the cause and any
             // chance of a classified retry.
             self.stopped = true;
-            ProviderError::Stream(format!("invalid SSE JSON: {e}; data: {}", frame.data))
+            invalid_sse_json_error(&e, &frame.data)
         })?;
 
         Ok(self.map_data(&data))
     }
+}
 
+impl ResponsesParser {
     /// 按 `data.type` 分派一帧。未知类型一律忽略（协议演进时保持宽容）。
     fn map_data(&mut self, data: &Value) -> Vec<ProviderEvent> {
         // Once the stream reached a terminal state, nothing later may be
@@ -329,36 +329,6 @@ fn usage_from(usage: &Value) -> TokenUsage {
         reasoning_tokens,
         // OpenAI 的 `input_tokens` 已包含缓存命中，不是相加关系。
         input_tokens_exclude_cache: false,
-    }
-}
-
-impl<S> Stream for ResponsesStream<S>
-where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
-{
-    type Item = Result<ProviderEvent, ProviderError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            if let Some(event) = self.pending_events.pop_front() {
-                return Poll::Ready(Some(Ok(event)));
-            }
-
-            match self.core.poll_next_frame(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                Poll::Ready(Some(Ok(frame))) => match self.parse_frame(frame) {
-                    Ok(events) => {
-                        if events.is_empty() {
-                            continue;
-                        }
-                        self.pending_events.extend(events);
-                    }
-                    Err(e) => return Poll::Ready(Some(Err(e))),
-                },
-            }
-        }
     }
 }
 
