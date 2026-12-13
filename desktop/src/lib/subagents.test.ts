@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   activeSubagentCount,
   applyChildrenUpdated,
@@ -393,3 +393,55 @@ describe("subagents (en)", () => {
   });
 });
 
+
+describe("SubagentRailStore reactivity", () => {
+  it("bumps versions and notifies only the affected thread", () => {
+    const store = new SubagentRailStore();
+    const globalSpy = vi.fn();
+    const t1Spy = vi.fn();
+    const t2Spy = vi.fn();
+    const unsubGlobal = store.subscribe(globalSpy);
+    const unsubT1 = store.subscribeThread("thread-1", t1Spy);
+    const unsubT2 = store.subscribeThread("thread-2", t2Spy);
+
+    const v0 = store.getVersion();
+    const t1v0 = store.getThreadVersion("thread-1");
+
+    store.set("thread-1", [child("a", "running")]);
+    expect(store.getVersion()).toBe(v0 + 1);
+    expect(store.getThreadVersion("thread-1")).toBe(t1v0 + 1);
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+    expect(t2Spy).toHaveBeenCalledTimes(0);
+
+    store.applyNotification("thread-1", [child("a", "completed")]);
+    expect(store.getVersion()).toBe(v0 + 2);
+    expect(t1Spy).toHaveBeenCalledTimes(2);
+    expect(t2Spy).toHaveBeenCalledTimes(0);
+
+    unsubGlobal();
+    unsubT1();
+    unsubT2();
+    store.set("thread-1", [child("b", "running")]);
+    expect(globalSpy).toHaveBeenCalledTimes(2);
+    expect(t1Spy).toHaveBeenCalledTimes(2);
+    expect(store.getVersion()).toBe(v0 + 3);
+  });
+
+  it("notifies on drop only when the thread actually existed", () => {
+    const store = new SubagentRailStore();
+    store.set("thread-1", [child("a", "running")]);
+    const globalSpy = vi.fn();
+    const t1Spy = vi.fn();
+    store.subscribe(globalSpy);
+    store.subscribeThread("thread-1", t1Spy);
+
+    store.drop("thread-2");
+    expect(globalSpy).toHaveBeenCalledTimes(0);
+    expect(t1Spy).toHaveBeenCalledTimes(0);
+
+    store.drop("thread-1");
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+  });
+});

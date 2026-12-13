@@ -3,6 +3,47 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { SettingsDialog } from "./SettingsDialog";
 import { I18nProvider, setActiveLocale } from "../lib/i18n";
+import {
+  AppServicesProvider,
+  useAppServices,
+  type AppServices,
+} from "../contexts/AppServicesContext";
+import { useState } from "react";
+import { ClientRegistry } from "../lib/clientRegistry";
+import type { RpcClient } from "../lib/rpc";
+import { SubagentRailStore } from "../lib/subagents";
+import { ThreadStore } from "../lib/threadStore";
+
+/**
+ * 只满足 `AppServices` 类型、行为无意义的替身。
+ *
+ * 本组用例只验证「Context 提供的能力接缝能否被面板取到」，与其它接缝真正做什么
+ * 无关；`kanbanSettingsCall` 由调用方覆盖成可断言的 spy。
+ */
+function makeServices(overrides: Partial<AppServices> = {}): AppServices {
+  return {
+    store: new ThreadStore(),
+    railStore: new SubagentRailStore(),
+    registry: new ClientRegistry<RpcClient>(),
+    rpc: () => null,
+    localRpc: () => null,
+    remoteCall: async () => ({}),
+    hostInvoke: async () => {
+      throw new Error("hostInvoke stub: not exercised in this test");
+    },
+    modelCall: async () => ({}),
+    skillsCall: async () => ({}),
+    mcpCall: async () => ({}),
+    websearchCall: async () => ({}),
+    runtimeSettingsCall: async () => ({}),
+    runtimeSettingsSubscribe: () => () => {},
+    kanbanSettingsCall: async () => ({}),
+    flagsCall: async () => ({}),
+    imageCall: async () => ({}),
+    loadFullToolItem: async () => {},
+    ...overrides,
+  };
+}
 
 afterEach(() => {
   cleanup();
@@ -830,5 +871,98 @@ describe("SettingsDialog kanban settings tab", () => {
     expect(
       screen.getByRole("tab", { name: "通用" }).getAttribute("aria-selected"),
     ).toBe("true");
+  });
+});
+
+describe("SettingsDialog AppServicesContext wiring", () => {
+  it("reads a capability seam from the context when no prop is passed", async () => {
+    // 没有 `kanbanSettingsCall` prop：若 Context 回退生效，「看板」Tab 应当出现，
+    // 并走 Context 里的接缝读到设置。反之该 Tab 会整块缺席——这正是要防的回归。
+    const kanbanSettingsCall = vi.fn(async () => ({
+      default_max_tasks: 3,
+      windows: [],
+      effective_limit: 3,
+      running_sessions: 0,
+    }));
+    render(
+      <AppServicesProvider value={makeServices({ kanbanSettingsCall })}>
+        <SettingsDialog
+          open
+          theme="dark"
+          onThemeChange={() => {}}
+          onClose={() => {}}
+          initialTab="kanban"
+        />
+      </AppServicesProvider>,
+    );
+
+    expect(
+      screen.queryByRole("tab", { name: "看板" }),
+    ).not.toBeNull();
+    expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
+    expect(kanbanSettingsCall).toHaveBeenCalledWith("kanban/settingsRead", {});
+  });
+
+  it("lets an explicit prop win over the context seam", async () => {
+    // props 优先是既有单测与「面板脱离 App 单独渲染」的前提：Context 里那份只在
+    // 宿主没显式给的时候兜底，绝不该悄悄覆盖调用方的显式注入。
+    const fromContext = vi.fn(async () => ({
+      default_max_tasks: 3,
+      windows: [],
+      effective_limit: 3,
+      running_sessions: 0,
+    }));
+    const fromProp = vi.fn(async () => ({
+      default_max_tasks: 3,
+      windows: [],
+      effective_limit: 7,
+      running_sessions: 0,
+    }));
+    render(
+      <AppServicesProvider value={makeServices({ kanbanSettingsCall: fromContext })}>
+        <SettingsDialog
+          open
+          theme="dark"
+          onThemeChange={() => {}}
+          onClose={() => {}}
+          initialTab="kanban"
+          kanbanSettingsCall={fromProp}
+        />
+      </AppServicesProvider>,
+    );
+
+    expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
+    expect(fromProp).toHaveBeenCalledWith("kanban/settingsRead", {});
+    expect(fromContext).not.toHaveBeenCalled();
+  });
+});
+
+describe("AppServices value stability", () => {
+  it("hands consumers the identical value object across parent re-renders", () => {
+    // 这是整次重构的立论：宿主用 `useMemo(..., [])` 构造一次值，消费方在任何
+    // 无关重渲染里都拿到**同一个对象**。若值每次渲染换身份，订阅它的组件会跟着
+    // 级联重渲染，Context 就等于白做——所以这条身份断言必须存在。
+    const services = makeServices();
+    const seen: AppServices[] = [];
+    function Capture() {
+      seen.push(useAppServices());
+      return null;
+    }
+    function Host() {
+      const [tick, setTick] = useState(0);
+      return (
+        <>
+          <button onClick={() => setTick((n) => n + 1)}>bump{tick}</button>
+          <AppServicesProvider value={services}>
+            <Capture />
+          </AppServicesProvider>
+        </>
+      );
+    }
+    render(<Host />);
+    fireEvent.click(screen.getByRole("button", { name: /bump/ }));
+    fireEvent.click(screen.getByRole("button", { name: /bump/ }));
+    expect(seen.length).toBeGreaterThan(1);
+    for (const value of seen) expect(value).toBe(services);
   });
 });

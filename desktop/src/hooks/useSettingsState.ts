@@ -35,9 +35,10 @@ import type { RpcClient } from "../lib/rpc";
  * 乐观更新，写入失败必须自己回退到已确认的基线，静默放弃会把界面留在服务端并
  * 不认可的主题上（故与 diff/进程那套「读不到就静默」的语义不同）。
  *
- * `force`/`setCurrentError` 不是本关注点的状态，而是 `changeTheme` 写失败时落回
- * App 层的那两笔写入（对话里的红字、强制重渲染 tick），故由调用方注入，与
- * `useSessionState`/`useProcessState` 同一口径。`saveRelayUrl` 的两条守卫
+ * `setCurrentError` 不是本关注点的状态，而是 `changeTheme` 写失败时落回 App 层的
+ * 那笔写入（对话里的红字），故由调用方注入。它现在经 `ThreadStore.setSessionError`
+ * 落盘，写入即通知订阅者，故失败回退**不需要**额外的强制重渲染 tick——原先跟在
+ * 每处 `setCurrentError(...)` 后面的手动重渲染 tick 已随之删除。`saveRelayUrl` 的两条守卫
  * （`isRemoteClient()` 与动态 `invoke`）逐字保留：只有桌面构建有侧车与那条 Tauri
  * 命令，iOS 是纯 ws 客户端，接缝传 undefined 让保存按钮不可用。
  *
@@ -50,14 +51,11 @@ import type { RpcClient } from "../lib/rpc";
  */
 export function useSettingsState({
   rpc,
-  force,
   setCurrentError,
   isMobile,
 }: {
   /** 取当前的 RPC 客户端；未连接即 null（`changeTheme` 据此把写入整段跳过）。 */
   rpc: () => RpcClient | null;
-  /** App 的强制重渲染 tick（主题写失败回退后要它把界面刷新）。 */
-  force: (updater: (v: number) => number) => void;
   /** 往当前会话的 session 上写一条错误（主题写失败的那条红字）。 */
   setCurrentError: (msg: string) => void;
   /**
@@ -185,7 +183,6 @@ export function useSettingsState({
       (e) => {
         setFontScale(confirmedFontScaleRef.current);
         setCurrentError(formatError(e));
-        force((v) => v + 1);
       },
     );
   };
@@ -226,7 +223,6 @@ export function useSettingsState({
       (e) => {
         setLanguage(confirmedLanguageRef.current);
         setCurrentError(formatError(e));
-        force((v) => v + 1);
       },
     );
   };
@@ -245,7 +241,6 @@ export function useSettingsState({
         // 并发写时后者会退回到中间态（例如先浅后深都失败，却停在深）。
         setTheme(confirmedThemeRef.current);
         setCurrentError(formatError(e));
-        force((v) => v + 1);
       },
     );
   };

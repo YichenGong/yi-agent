@@ -16,7 +16,6 @@ const mount = () =>
     useSessionState({
       rpc: () => null,
       store: new ThreadStore(),
-      force: vi.fn(),
       setCurrentError: vi.fn(),
       railStore: new SubagentRailStore(),
       initialListCache: null,
@@ -30,7 +29,7 @@ describe("useSessionState view anchors", () => {
     let resolve!: (value: unknown) => void;
     let client = { request: () => new Promise((done) => { resolve = done; }) } as unknown as RpcClient;
     const { result } = renderHook(() => useSessionState({
-      rpc: () => client, store: new ThreadStore(), force: vi.fn(), setCurrentError: vi.fn(),
+      rpc: () => client, store: new ThreadStore(), setCurrentError: vi.fn(),
       railStore: new SubagentRailStore(), initialListCache: null, pairingVersion: 0,
       cacheLocal: () => true,
     }));
@@ -88,7 +87,6 @@ describe("useSessionState view anchors", () => {
       useSessionState({
         rpc: () => client,
         store: new ThreadStore(),
-        force: vi.fn(),
         setCurrentError: vi.fn(),
         railStore: new SubagentRailStore(),
         initialListCache: null,
@@ -153,7 +151,6 @@ describe("useSessionState listAll ETag", () => {
       useSessionState({
         rpc: () => client,
         store,
-        force: vi.fn(),
         setCurrentError: vi.fn(),
         railStore: new SubagentRailStore(),
         initialListCache: null,
@@ -195,7 +192,6 @@ describe("useSessionState listAll ETag", () => {
         useSessionState({
           rpc: () => client,
           store: new ThreadStore(),
-          force: vi.fn(),
           setCurrentError: vi.fn(),
           railStore: new SubagentRailStore(),
           initialListCache: {
@@ -233,7 +229,6 @@ describe("useSessionState listAll ETag", () => {
       useSessionState({
         rpc: () => client,
         store: new ThreadStore(),
-        force: vi.fn(),
         setCurrentError: vi.fn(),
         railStore: new SubagentRailStore(),
         initialListCache: {

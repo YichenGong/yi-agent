@@ -135,11 +135,30 @@ export interface ThreadView {
  * 按 thread 隔离的客户端状态机。通知按 `params.thread_id` 路由到各自的
  * `Session`，因此后台 thread 的流式输出照常累积，切回去即最新。
  *
- * 可变实例：调用方在每次变更后自行触发重渲染（沿用 `App.tsx` 的 `force` 模式）。
+ * 可变实例，但自带订阅：每次变更由 `emit()` 递增版本号并同步通知订阅者，
+ * React 侧通过 `useSyncExternalStore` 读取版本号驱动重渲染（见
+ * `hooks/useThreadStore.ts`）。`batch()` 可把一连串变更合并成一次通知。
  */
 export class ThreadStore {
   private views = new Map<string, ThreadView>();
   private readonly defaultRuntimeState: RuntimeState;
+
+  /** 全局单调递增版本号：`useThreadStoreVersion` 的快照。 */
+  private version = 0;
+  /**
+   * 按 thread 的版本号：`useThreadVersion` 的快照。
+   *
+   * 只为**有订阅者**的 thread 维护计数（`emit`/`flushNotifications` 遍历
+   * `threadListeners` 而非全部视图），否则一份万级列表每次变更都要写一万条。
+   */
+  private threadVersions = new Map<string, number>();
+  private listeners = new Set<() => void>();
+  private threadListeners = new Map<string, Set<() => void>>();
+  /** 嵌套 `batch` 的深度；最外层归零时统一派发。 */
+  private batchDepth = 0;
+  private pendingGlobalNotify = false;
+  private pendingThreadNotifies = new Set<string>();
+  private pendingAllThreadsNotify = false;
   /**
    * Which source last wrote each thread's `status`: `"live"` for the
    * `thread/status/updated` push stream (authoritative), `"snapshot"` for a
@@ -152,6 +171,122 @@ export class ThreadStore {
 
   constructor(defaultRuntimeState: RuntimeState = "active") {
     this.defaultRuntimeState = defaultRuntimeState;
+  }
+
+  /** 订阅任意会话变更（全局版本）。返回取消订阅函数。 */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** 订阅单个会话的变更。返回取消订阅函数。 */
+  subscribeThread(id: string, listener: () => void): () => void {
+    let set = this.threadListeners.get(id);
+    if (!set) {
+      set = new Set();
+      this.threadListeners.set(id, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.threadListeners.get(id);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) this.threadListeners.delete(id);
+    };
+  }
+
+  /** 全局版本号；`useSyncExternalStore` 的快照函数。 */
+  getVersion(): number {
+    return this.version;
+  }
+
+  /** 某会话的版本号（无订阅者时恒为 0）；`useSyncExternalStore` 的快照函数。 */
+  getThreadVersion(id: string): number {
+    return this.threadVersions.get(id) ?? 0;
+  }
+
+  /**
+   * 把 `fn` 内的一连串变更合并成一次通知。
+   *
+   * 支持嵌套：只有最外层退出时才递增版本并派发，故内部可以放心调用同样带
+   * `batch` 的写方法。返回值与异常原样透传。
+   */
+  batch<T>(fn: () => T): T {
+    this.batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.batchDepth -= 1;
+      if (this.batchDepth === 0) {
+        this.flushNotifications();
+      }
+    }
+  }
+
+  /**
+   * 登记一次变更并（不在 `batch` 中时）立即派发。
+   *
+   * 传 `threadId` 表示「只影响这一条会话」；不传表示「影响整份列表/全部会话」，
+   * 此时所有订阅者都会被通知，且每个被订阅的 thread 版本号都递增——订阅者无法
+   * 区分「全局变了」和「我变了」，递增是唯一安全的信号。
+   */
+  private emit(threadId?: string): void {
+    if (this.batchDepth > 0) {
+      this.pendingGlobalNotify = true;
+      if (threadId !== undefined) {
+        this.pendingThreadNotifies.add(threadId);
+      } else {
+        this.pendingAllThreadsNotify = true;
+      }
+      return;
+    }
+    this.version += 1;
+    if (threadId !== undefined) {
+      this.threadVersions.set(threadId, (this.threadVersions.get(threadId) ?? 0) + 1);
+      const set = this.threadListeners.get(threadId);
+      if (set) {
+        for (const fn of [...set]) fn();
+      }
+    } else {
+      for (const id of this.threadListeners.keys()) {
+        this.threadVersions.set(id, (this.threadVersions.get(id) ?? 0) + 1);
+      }
+      for (const set of [...this.threadListeners.values()]) {
+        for (const fn of [...set]) fn();
+      }
+    }
+    for (const fn of [...this.listeners]) fn();
+  }
+
+  /** 最外层 `batch` 退出时的一次性派发：全局一次 + 受影响的 thread 各一次。 */
+  private flushNotifications(): void {
+    if (!this.pendingGlobalNotify) return;
+    const notifyAll = this.pendingAllThreadsNotify;
+    const ids = [...this.pendingThreadNotifies];
+    this.pendingGlobalNotify = false;
+    this.pendingAllThreadsNotify = false;
+    this.pendingThreadNotifies.clear();
+
+    this.version += 1;
+    if (notifyAll) {
+      for (const id of this.threadListeners.keys()) {
+        this.threadVersions.set(id, (this.threadVersions.get(id) ?? 0) + 1);
+      }
+      for (const set of [...this.threadListeners.values()]) {
+        for (const fn of [...set]) fn();
+      }
+    } else {
+      for (const id of ids) {
+        this.threadVersions.set(id, (this.threadVersions.get(id) ?? 0) + 1);
+        const set = this.threadListeners.get(id);
+        if (set) {
+          for (const fn of [...set]) fn();
+        }
+      }
+    }
+    for (const fn of [...this.listeners]) fn();
   }
 
   private create(): ThreadView {
@@ -201,12 +336,26 @@ export class ThreadStore {
 
   /** 切到某 thread 并立即清除其未读（服务端水位由调用方另行上报）。 */
   select(id: string): void {
+    const prev = this.currentId;
     this.currentId = id;
     const v = this.view(id);
     // 本地立刻清点，保留「打开即清」的手感；App 随后发 `thread/markRead`
     // 让服务端水位跟上——否则重连后 `seed` 会按旧水位把蓝点算回来。
+    const hadUnread = v.unread;
     v.unread = false;
     v.lastReadAt = Math.max(v.lastReadAt, v.lastCompletedAt);
+    // 只有真正发生了什么才通知：重复点同一条已读会话不该引发一次重渲染。
+    if (prev !== id || hadUnread) {
+      if (prev !== null && prev !== id) {
+        // 两条会话都受影响（旧的失去选中态，新的获得），合并成一次通知。
+        this.batch(() => {
+          this.emit(prev);
+          this.emit(id);
+        });
+      } else {
+        this.emit(id);
+      }
+    }
   }
 
   /** 返回当前 thread 的 id 列表（供侧栏派生状态用）。 */
@@ -236,25 +385,29 @@ export class ThreadStore {
    * responses stay the higher authority.
    */
   seed(threads: ThreadSummary[]): void {
-    for (const t of threads) {
-      const v = this.view(t.thread_id);
-      if (this.statusSource.get(t.thread_id) !== "live") {
-        v.status = t.status ?? "idle";
-        this.statusSource.set(t.thread_id, "snapshot");
+    if (threads.length === 0) return;
+    this.batch(() => {
+      for (const t of threads) {
+        const v = this.view(t.thread_id);
+        if (this.statusSource.get(t.thread_id) !== "live") {
+          v.status = t.status ?? "idle";
+          this.statusSource.set(t.thread_id, "snapshot");
+        }
+        v.info = { cwd: t.cwd, model: t.model, model_ref: t.model_ref ?? null };
+        // 已读/完成水位按 max 合入：快照是**点读**，可能比推送晚到（一次旧的
+        // listAll 回来时水位更小），按 max 合入才不会被回滚——与 `statusSource`
+        // 护住 live 状态同一个道理。缺字段（旧服务端）按 0 处理。
+        //
+        // 这一步是「离线期间跑完的回合」唯一的复活路径：那时没人在听推送，
+        // 只有落盘的 `last_completed_at` 记得它跑完了。
+        this.mergeWatermarks(t.thread_id, t.last_read_at ?? 0, t.last_completed_at ?? 0);
+        // 权限模式同样从快照补：只补「未知」，绝不把已确定的值打回 null（`8ef49300`
+        // 修的正是后者）。清单里缺该字段（旧服务端/该会话不在快照中）⇒ 保持未知，
+        // 交给 resume 回包或 `thread/permissionModeChanged` 推送定案。
+        if (t.permission_mode !== undefined) v.mode = t.permission_mode;
+        this.emit(t.thread_id);
       }
-      v.info = { cwd: t.cwd, model: t.model, model_ref: t.model_ref ?? null };
-      // 已读/完成水位按 max 合入：快照是**点读**，可能比推送晚到（一次旧的
-      // listAll 回来时水位更小），按 max 合入才不会被回滚——与 `statusSource`
-      // 护住 live 状态同一个道理。缺字段（旧服务端）按 0 处理。
-      //
-      // 这一步是「离线期间跑完的回合」唯一的复活路径：那时没人在听推送，
-      // 只有落盘的 `last_completed_at` 记得它跑完了。
-      this.mergeWatermarks(t.thread_id, t.last_read_at ?? 0, t.last_completed_at ?? 0);
-      // 权限模式同样从快照补：只补「未知」，绝不把已确定的值打回 null（`8ef49300`
-      // 修的正是后者）。清单里缺该字段（旧服务端/该会话不在快照中）⇒ 保持未知，
-      // 交给 resume 回包或 `thread/permissionModeChanged` 推送定案。
-      if (t.permission_mode !== undefined) v.mode = t.permission_mode;
-    }
+    });
   }
 
   /**
@@ -325,6 +478,7 @@ export class ThreadStore {
         v.approval = null;
         v.awaitingSince = null;
       }
+      this.emit(n.params.thread_id);
       return true;
     }
     if (n.method === "thread/delegationStatus/updated") {
@@ -332,6 +486,7 @@ export class ThreadStore {
       // 每次通知都覆盖，包括 `ready: true` 的清除：粘住旧警告会让用户看着
       // 一条已经消失的问题。
       v.delegationWarning = delegationWarningFor(n.params.ready, n.params.failure ?? null);
+      this.emit(n.params.thread_id);
       return true;
     }
     if (n.method === "thread/modelChanged") {
@@ -340,6 +495,7 @@ export class ThreadStore {
       // （`model_ref`）由本客户端的下拉写入成功后自行落笔，这里不能替它猜。
       const v = this.view(n.params.thread_id);
       if (v.info) v.info = { ...v.info, model: n.params.model };
+      this.emit(n.params.thread_id);
       return true;
     }
     if (n.method === "thread/reasoningEffortChanged") {
@@ -347,6 +503,7 @@ export class ThreadStore {
       // `null`（或缺失）= 已清除覆盖，回落条目默认——按「无覆盖」记录，别当作
       // 「未设置」：控件要显示的是本会话可能正跑着的条目默认档。
       this.view(n.params.thread_id).reasoningEffort = n.params.effort ?? null;
+      this.emit(n.params.thread_id);
       return true;
     }
     if (n.method === "thread/readStateChanged") {
@@ -359,6 +516,7 @@ export class ThreadStore {
         n.params.last_read_at,
         n.params.last_completed_at,
       );
+      this.emit(n.params.thread_id);
       return true;
     }
     if (n.method === "thread/permissionModeChanged") {
@@ -367,6 +525,7 @@ export class ThreadStore {
       // 这条通道，手机上的 chip 只能靠打开会话那一刻的 listAll 快照，桌面之后改
       // 的 YOLO 就永远同步不过来。
       this.view(n.params.thread_id).mode = n.params.mode;
+      this.emit(n.params.thread_id);
       return true;
     }
     if (n.method === "model/capabilitiesChanged") {
@@ -389,7 +548,9 @@ export class ThreadStore {
     }
     if (n.method === "error") {
       // 无 thread 归属的全局错误归当前 thread。
-      return this.current()?.session.apply(n) ?? false;
+      const changed = this.current()?.session.apply(n) ?? false;
+      if (changed) this.emit(this.currentId ?? undefined);
+      return changed;
     }
     if (
       n.method === "side/itemUpdated" ||
@@ -422,9 +583,129 @@ export class ThreadStore {
       v.lastCompletedAt = Math.max(v.lastCompletedAt, completedAt);
       // 用户正看着的那个会话不算未读；后台跑完的才算。
       v.unread = id !== this.currentId && v.lastCompletedAt > v.lastReadAt;
+      this.emit(id);
       return true;
     }
+    if (changed) this.emit(id);
     return changed;
+  }
+
+  /**
+   * 对账状态（`syncing` / `synced` / `failed`）与失败原因。
+   *
+   * 两笔一起写：`syncError` 的契约是「只在 `failed` 时被读取」，分开写会留下
+   * 「状态已恢复正常、错误文案还挂着」的中间态。`error` 省略表示「保持现状」，
+   * 显式传 `null` 才是「清空」。
+   */
+  setSyncState(id: string, state: ThreadView["syncState"], error?: string | null): void {
+    const v = this.view(id);
+    v.syncState = state;
+    if (error !== undefined) v.syncError = error;
+    this.emit(id);
+  }
+
+  /** 运行环境激活状态；`activationError` 省略表示保持现状。 */
+  setRuntimeState(id: string, state: RuntimeState, activationError?: string | null): void {
+    const v = this.view(id);
+    v.runtimeState = state;
+    if (activationError !== undefined) v.activationError = activationError;
+    this.emit(id);
+  }
+
+  /** `/compact` 在途标志。值没变就不通知——它是长任务的守卫位，重写不携带新信息。 */
+  setCompacting(id: string, compacting: boolean): void {
+    const v = this.view(id);
+    if (v.compacting === compacting) return;
+    v.compacting = compacting;
+    this.emit(id);
+  }
+
+  /** 会话身份（cwd / model / model_ref）。 */
+  setInfo(id: string, info: ThreadView["info"]): void {
+    this.view(id).info = info;
+    this.emit(id);
+  }
+
+  /** 服务端权威权限模式。值没变就不通知。 */
+  setMode(id: string, mode: ThreadMode | null): void {
+    const v = this.view(id);
+    if (v.mode === mode) return;
+    v.mode = mode;
+    this.emit(id);
+  }
+
+  /** 本会话的 reasoning effort（见 `ThreadView.reasoningEffort` 的语义）。 */
+  setReasoningEffort(id: string, effort: string | null): void {
+    const v = this.view(id);
+    if (v.reasoningEffort === effort) return;
+    v.reasoningEffort = effort;
+    this.emit(id);
+  }
+
+  /** 「本会话不能派活」的原因。 */
+  setDelegationWarning(id: string, warning: DelegationWarning | null): void {
+    this.view(id).delegationWarning = warning;
+    this.emit(id);
+  }
+
+  /** 会话运行状态徽标。 */
+  setStatus(id: string, status: ThreadStatus): void {
+    const v = this.view(id);
+    v.status = status;
+    this.emit(id);
+  }
+
+  /** 向上翻页失败的原因；`null` 表示清除。 */
+  setOlderError(id: string, error: string | null): void {
+    this.view(id).olderError = error;
+    this.emit(id);
+  }
+
+  /**
+   * 往某会话的 `Session` 上写一条错误（`null` 清除）。
+   *
+   * 供 `setCurrentError` 使用：它原先直接裸写 `session.lastError`，靠 App 的
+   * `force` 才被看见；现在写入即通知该会话的订阅者。
+   */
+  setSessionError(id: string, msg: string | null): void {
+    this.view(id).session.lastError = msg;
+    this.emit(id);
+  }
+
+  /**
+   * 遍历全部会话，按 `clearFn` 清理连接类错误；有实际清理才通知一次。
+   *
+   * 返回「是否清掉了至少一条」。走 `batch`：断线重连时通常一次清掉多条，
+   * 订阅者只该被惊动一次。
+   */
+  clearConnectionErrors(clearFn: (session: Session) => boolean): boolean {
+    let cleared = false;
+    this.batch(() => {
+      for (const [id, v] of this.views) {
+        if (clearFn(v.session)) {
+          cleared = true;
+          this.emit(id);
+        }
+      }
+    });
+    return cleared;
+  }
+
+  /**
+   * 组合写入的统一入口：把 `fn` 里的多处字段改动当一次变更通知。
+   *
+   * `fn` 返回 `false` 表示「其实什么都没变」，此时不通知。返回 `void` 或 `true`
+   * 都视为已变更——绝大多数调用点不需要显式 `return true`。
+   */
+  mutateThread(id: string, fn: (view: ThreadView) => boolean | void): void {
+    const res = fn(this.view(id));
+    if (res !== false) this.emit(id);
+  }
+
+  /** `Session` 写操作（`apply` / `reset` / `clearTurn` / `prependOlder` …）的统一入口。 */
+  mutateSession(id: string, fn: (session: Session) => boolean | void): void {
+    const res = fn(this.view(id).session);
+    if (res !== false) this.emit(id);
   }
 
   setApproval(r: ApprovalRequest): void {
@@ -432,26 +713,31 @@ export class ThreadStore {
     v.approval = r;
     // 同一请求重复推送不重置计时：否则岛上的排序会在每次重推时跳动。
     if (v.awaitingSince === null) v.awaitingSince = Date.now();
+    this.emit(r.params.thread_id);
   }
 
   /**
    * 记下某 thread 输入框里未发送的草稿。
    *
    * 每次击键都写：这是「切走时草稿留在原处」的唯一真相来源，而不是在切走那一刻
-   * 去猜上一屏的文本（此刻输入框已换成新 thread 的 value）。写入方随后自行触发
-   * 重渲染（沿用 App 的 `force` 模式）；文本框本身由视图的 `draft` 驱动，所以
-   * 这里不必额外 setState。
+   * 去猜上一屏的文本（此刻输入框已换成新 thread 的 value）。写入即通知该会话的
+   * 订阅者；文本框本身由视图的 `draft` 驱动，值没变就不必打扰任何人。
    */
   setDraft(id: string, draft: string): void {
-    this.view(id).draft = draft;
+    const v = this.view(id);
+    if (v.draft === draft) return;
+    v.draft = draft;
+    this.emit(id);
   }
 
   clearApproval(threadId: string): void {
     const v = this.views.get(threadId);
-    if (v) {
-      v.approval = null;
-      v.awaitingSince = null;
-    }
+    if (!v) return;
+    // 已经空着就没有变化可通知：这个方法是「清空待审批」，不是「刷新」。
+    if (v.approval === null && v.awaitingSince === null) return;
+    v.approval = null;
+    v.awaitingSince = null;
+    this.emit(threadId);
   }
 
   /**
@@ -470,6 +756,7 @@ export class ThreadStore {
     v.oldestItemId = null;
     v.loadingOlder = false;
     v.olderError = null;
+    this.emit(id);
   }
 
   /**
@@ -485,10 +772,16 @@ export class ThreadStore {
    * 的后台静默预热被永久短路（预热只对无失败记录的冷态会话发起），故随重置一并清空。
    */
   resetAllRuntimeStates(state: RuntimeState): void {
-    for (const v of this.views.values()) {
-      v.runtimeState = state;
-      v.activationError = null;
-    }
+    // 只为真有变化的会话发通知：本来就在目标态且没有失败记录的会话不产生
+    // 任何变更，不该惊动它的订阅者。`batch` 把整批合并成一次通知。
+    this.batch(() => {
+      for (const [id, v] of this.views) {
+        if (v.runtimeState === state && v.activationError === null) continue;
+        v.runtimeState = state;
+        v.activationError = null;
+        this.emit(id);
+      }
+    });
   }
 
   /** 待确认、且不是当前查看的 thread（供全局横幅）。 */
@@ -505,6 +798,11 @@ export class ThreadStore {
     this.views.delete(id);
     this.statusSource.delete(id);
     if (this.currentId === id) this.currentId = null;
+    // 版本号只在还有订阅者时才有意义：没有订阅者就一并清掉，避免为已删除的
+    // 会话永久留一条计数；有订阅者时保留（版本必须单调，否则订阅方会看到
+    // 版本倒退而不重渲染）。
+    if (!this.threadListeners.has(id)) this.threadVersions.delete(id);
+    this.emit(id);
   }
 
   /**
@@ -519,6 +817,7 @@ export class ThreadStore {
     this.views.clear();
     this.statusSource.clear();
     this.currentId = null;
+    this.emit();
   }
 
   /**
@@ -552,5 +851,6 @@ export class ThreadStore {
       v.approval = null;
       v.awaitingSince = null;
     }
+    this.emit();
   }
 }

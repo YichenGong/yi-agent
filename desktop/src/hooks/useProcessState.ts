@@ -16,10 +16,13 @@ import type { ThreadStore } from "../lib/threadStore";
  * 是附属视图，断线读不到不该在对话里留一条红字，更不该漏出一个没人 catch 的
  * rejection（故不学 `hostCall` 那套 `Promise.reject` 接缝）。
  *
- * `store` 与 `force` 都是「回包归属」的判据，不是本 hook 的状态：后台 thread 的
+ * `store` 是「回包归属」的判据，不是本 hook 的状态：后台 thread 的
  * `process/updated` 通知也会打到这里，只有 `store.currentId === threadId` 的回包
- * 才允许落盘（否则会改到用户正在看的那一列），而列表一变就得 `force` 一下让
- * store 视图重读。二者都是 App 层的东西，故由调用方注入。
+ * 才允许落盘（否则会改到用户正在看的那一列）。`store` 是 App 层的东西，故由调用
+ * 方注入。
+ *
+ * 列表本身是 `useState`，setter 自己就会触发重渲染——原先跟在后面的那次
+ * 手动强制重渲染是冗余的（列表并不存在 store 里）。
  *
  * 详情 Tab 的开合（`detailTab`）与「切走进程 Tab 即关详情」不属于进程本身：前者
  * 是会话关注点的状态，由 `App.tsx` 在切 Tab 的现场自行收起详情（见那几处调用点）。
@@ -27,15 +30,12 @@ import type { ThreadStore } from "../lib/threadStore";
 export function useProcessState({
   rpc,
   store,
-  force,
   currentId,
 }: {
   /** 取当前的 RPC 客户端；未连接即 null（各动作据此静默返回）。 */
   rpc: () => RpcClient | null;
   /** 会话存储：`refreshProcesses` 用它判断回包是否属于当前对话。 */
   store: ThreadStore;
-  /** App 的强制重渲染 tick（进程列表变化后 store 视图需重读）。 */
-  force: (updater: (v: number) => number) => void;
   /** 当前会话 id：详情轮询与列表刷新都以它为参数。 */
   currentId: string | null;
 }) {
@@ -104,7 +104,6 @@ export function useProcessState({
       // 只写当前对话:后台 thread 的状态通知不应改到用户正在看的这一列。
       if (store.currentId === threadId) {
         setProcesses(r.processes);
-        force((v) => v + 1);
       }
     } catch {
       // 附属视图:读失败不改动已有内容。

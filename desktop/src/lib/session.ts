@@ -891,12 +891,13 @@ export class Session {
   /**
    * Fold one notification into this session.
    *
-   * Returns whether it changed anything the UI can show. Callers own the
-   * re-render (`force()`), so they must not re-render the world for frames with
-   * no visible effect: bash emits an `item/delta` per 4 KiB of output, and the
-   * baseline UI discards tool-output deltas. Those frames used to force a
-   * whole-tree re-render each — on a long build they are the difference between
-   * a responsive composer and an app that will not take a Stop click.
+   * Returns whether it changed anything the UI can show. `ThreadStore.applyNotification`
+   * uses that return value to decide whether to notify subscribers, so frames with
+   * no visible effect must not re-render the world: bash emits an `item/delta` per
+   * 4 KiB of output, and the baseline UI discards tool-output deltas. Those frames
+   * used to force a whole-tree re-render each — on a long build they are the
+   * difference between a responsive composer and an app that will not take a
+   * Stop click.
    */
   apply(notification: Notification): boolean {
     let visible = false;

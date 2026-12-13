@@ -31,7 +31,6 @@ const mount = (opts: { isMobile?: boolean; rpc?: ReturnType<typeof okRpc> } = {}
   renderHook(() =>
     useSettingsState({
       rpc: (opts.rpc ?? okRpc()).rpc,
-      force: vi.fn(),
       setCurrentError: vi.fn(),
       isMobile: opts.isMobile ?? false,
     }),
@@ -91,7 +90,6 @@ describe("useSettingsState font scale", () => {
     const hook = renderHook(() =>
       useSettingsState({
         rpc: () => failing as never,
-        force: vi.fn(),
         setCurrentError,
         isMobile: true,
       }),
@@ -255,7 +253,6 @@ describe("useSettingsState language", () => {
     const hook = renderHook(() =>
       useSettingsState({
         rpc: () => failing as never,
-        force: vi.fn(),
         setCurrentError,
         isMobile: false,
       }),
@@ -274,7 +271,6 @@ describe("useSettingsState language", () => {
     const hook = renderHook(() =>
       useSettingsState({
         rpc: () => null,
-        force: vi.fn(),
         setCurrentError: vi.fn(),
         isMobile: false,
       }),
