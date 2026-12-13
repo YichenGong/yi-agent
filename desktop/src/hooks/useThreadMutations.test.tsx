@@ -1,0 +1,286 @@
+/** @vitest-environment jsdom */
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { RpcClient } from "../lib/rpc";
+import type { Slot } from "../lib/slots";
+import type { ThreadSummary } from "../lib/protocol";
+import { ThreadStore } from "../lib/threadStore";
+import { TranscriptResidencyTracker } from "../lib/transcriptEviction";
+import { ClientRegistry } from "../lib/clientRegistry";
+import { SubscriptionWindow } from "../lib/subscriptionWindow";
+import { useThreadMutations, type ThreadMutationsDeps } from "./useThreadMutations";
+
+/**
+ * `useThreadMutations` 的四条契约（brief 里的 1–4）。
+ *
+ * 与 `useThreadSelection.test.tsx` 同口径：跑**真** `ThreadStore`，只把
+ * `RpcClient.request` 换成记录器。语义都在 store 的写入、列表刷新与错误位上，
+ * 假 store 只会把断言变成「我调用了我自己」。
+ */
+
+function makeDeps(
+  overrides: Partial<ThreadMutationsDeps> & { store?: ThreadStore } = {},
+): ThreadMutationsDeps {
+  const store = overrides.store ?? new ThreadStore();
+  const request = vi.fn();
+  const client = { request } as unknown as RpcClient;
+  const deps: ThreadMutationsDeps = {
+    activeSlotRef: { current: "local" as Slot },
+    bumpNavRev: vi.fn(),
+    cachedAt: { current: new Map<string, number>() },
+    captureTranscriptRef: { current: null },
+    clientRef: { current: client },
+    deleteCachedContent: vi.fn(),
+    diff: { resetThreadDiff: vi.fn() },
+    dismissedApprovals: { current: new Set<string>() },
+    evictedTranscripts: { current: new Set<string>() },
+    modeForThread: () => null,
+    offline: false,
+    listSyncedRef: { current: true },
+    ensureRuntimeActive: vi.fn(async () => true),
+    persistTimers: { current: new Map<string, number>() },
+    registryRef: { current: new ClientRegistry<RpcClient>() },
+    revealNonce: { current: 0 },
+    residencyRef: { current: new TranscriptResidencyTracker() },
+    sess: {
+      currentId: null,
+      groupsRef: { current: [] },
+      pinnedRef: { current: [] },
+      pinned: [],
+      setCurrentId: vi.fn(),
+      setGroups: vi.fn(),
+      setPinned: vi.fn(),
+      setPanelOpen: vi.fn(),
+      refreshThreads: vi.fn(async () => null),
+      refreshWorkspaces: vi.fn(async () => undefined),
+      refreshSubagents: vi.fn(async () => undefined),
+      forgetView: vi.fn(),
+    },
+    serverBindingGeneration: () => 0,
+    setCurrentError: vi.fn(),
+    setKanbanProject: vi.fn(),
+    setRemotePickerOpen: vi.fn(),
+    setRevealRequest: vi.fn(),
+    sideSession: { closeSide: vi.fn() },
+    store,
+    subWindow: { current: new SubscriptionWindow() },
+    syncWatchdogs: { current: new Map() },
+    tr: (key) => String(key),
+    trace: { controller: { close: vi.fn(), dropThread: vi.fn() } },
+    warm: { current: new Set<string>() },
+    ...overrides,
+  };
+  return deps;
+}
+
+/** 最小可用的 `ThreadSummary`（`seed` 要的是完整行，不是只有 id）。 */
+function summary(threadId: string): ThreadSummary {
+  return {
+    thread_id: threadId,
+    cwd: "/tmp",
+    model: "gpt-5",
+    title: threadId,
+    created_at: 1767225600,
+    updated_at: 1767225600,
+  };
+}
+
+function requestSpy(deps: ThreadMutationsDeps): ReturnType<typeof vi.fn> {
+  return (deps.clientRef.current as unknown as { request: ReturnType<typeof vi.fn> })
+    .request;
+}
+
+afterEach(() => {
+  localStorage.clear();
+});
+
+describe("useThreadMutations", () => {
+  it("newThread 发起 thread/start 后写入 store 并选中新会话", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    const listener = vi.fn();
+    store.subscribe(listener);
+    requestSpy(deps).mockResolvedValueOnce({
+      thread_id: "t-new",
+      cwd: "/tmp/p",
+      model: "gpt-5",
+      permission_mode: "yolo",
+      reasoning_effort: "high",
+    });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    let id: string | null = null;
+    await act(async () => {
+      id = await result.current.newThread("/tmp/p");
+    });
+
+    expect(id).toBe("t-new");
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "thread/start",
+      expect.objectContaining({ cwd: "/tmp/p" }),
+    );
+    // 视图必须落地：运行环境免激活、模型/permission/effort 以回包为准。
+    const view = store.peek("t-new");
+    expect(view?.runtimeState).toBe("active");
+    expect(view?.info?.model).toBe("gpt-5");
+    expect(view?.mode).toBe("yolo");
+    expect(view?.reasoningEffort).toBe("high");
+    // 选中 + 通知 + 记住选中项，缺一不可（否则重连或冷启会回到旧会话）。
+    expect(store.currentId).toBe("t-new");
+    expect(deps.sess.setCurrentId).toHaveBeenCalledWith("t-new");
+    expect(listener).toHaveBeenCalled();
+    expect(localStorage.getItem("yi-agent.selectedThread")).toBe("t-new");
+    // 新建也是导航：看板让位、侧栏揭示新行。
+    expect(deps.setKanbanProject).toHaveBeenCalledWith(null);
+    expect(deps.setRevealRequest).toHaveBeenCalled();
+  });
+
+  it("newThread 请求失败时写错误位并返回 null", async () => {
+    const deps = makeDeps();
+    requestSpy(deps).mockRejectedValueOnce(new Error("boom"));
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    let id: string | null = "sentinel";
+    await act(async () => {
+      id = await result.current.newThread("/tmp/p");
+    });
+
+    expect(id).toBeNull();
+    expect(deps.setCurrentError).toHaveBeenCalledWith("boom");
+  });
+
+  it("setThreadMode 成功后写入 store.setMode，失败时只报错不改本地状态", async () => {
+    const store = new ThreadStore();
+    store.seed([summary("t1")]);
+    store.select("t1");
+    const deps = makeDeps({ store });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    requestSpy(deps).mockResolvedValueOnce({});
+    await act(async () => {
+      await result.current.setThreadMode("normal");
+    });
+    expect(store.peek("t1")?.mode).toBe("normal");
+    expect(deps.setCurrentError).not.toHaveBeenCalled();
+
+    requestSpy(deps).mockRejectedValueOnce(new Error("denied"));
+    await act(async () => {
+      await result.current.setThreadMode("yolo");
+    });
+    // 服务端拒绝就不该把本地切过去——否则 UI 会显示成"已生效"。
+    expect(store.peek("t1")?.mode).toBe("normal");
+    expect(deps.setCurrentError).toHaveBeenCalledWith("denied");
+  });
+
+  it("onTogglePin 成功后重拉列表，失败时报错并同样重拉", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    requestSpy(deps).mockResolvedValueOnce({});
+    await act(async () => {
+      await result.current.onTogglePin("t1", true);
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/setPinned", {
+      threadId: "t1",
+      pinned: true,
+    });
+    expect(deps.sess.refreshThreads).toHaveBeenCalled();
+
+    vi.mocked(deps.sess.refreshThreads).mockClear();
+    requestSpy(deps).mockRejectedValueOnce(new Error("nope"));
+    await act(async () => {
+      await result.current.onTogglePin("t1", false);
+    });
+    expect(deps.setCurrentError).toHaveBeenCalledWith("nope");
+    // 本地不做乐观更新，失败也必须靠重拉把「看起来置顶了」纠正回来。
+    expect(deps.sess.refreshThreads).toHaveBeenCalled();
+  });
+
+  it("handleSetLeadAvatar 乐观写入，RPC 失败时回滚到点击前的快照", async () => {
+    const prevGroups = [
+      { workspace: "/w", threads: [{ thread_id: "t1", avatar: "🦊" }] },
+    ] as never;
+    const prevPinned: never[] = [];
+    const deps = makeDeps({
+      sess: {
+        ...makeDeps().sess,
+        groupsRef: { current: prevGroups },
+        pinnedRef: { current: prevPinned },
+      },
+    });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    requestSpy(deps).mockRejectedValueOnce(new Error("bad avatar"));
+    await act(async () => {
+      await result.current.handleSetLeadAvatar("t1", "🐼");
+    });
+
+    // 先乐观改掉，再回滚成同一份旧快照（不是"改回旧头像"：这期间别处可能已改）。
+    expect(deps.sess.setGroups).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({}),
+    );
+    expect(deps.sess.setGroups).toHaveBeenLastCalledWith(prevGroups);
+    expect(deps.sess.setPinned).toHaveBeenLastCalledWith(prevPinned);
+    // 提示文案走 i18n（`app.avatarFailed`），错误原文作为插值进去；测试里的
+    // `tr` 是恒等桩，所以只断言"有报错"与回滚，不去匹配具体语种文案。
+    expect(deps.setCurrentError).toHaveBeenCalledTimes(1);
+  });
+
+  it("deleteThread 成功后 drop 视图并刷新列表", async () => {
+    const store = new ThreadStore();
+    store.seed([summary("t1")]);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.deleteThread("t1");
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/delete", {
+      threadId: "t1",
+    });
+    expect(store.peek("t1")).toBeUndefined();
+    expect(deps.sess.refreshThreads).toHaveBeenCalled();
+    // 本地清理必须走完：看门狗、warm 集、内容缓存登记、轨迹记录。
+    expect(deps.warm.current.has("t1")).toBe(false);
+    expect(deps.cachedAt.current.has("t1")).toBe(false);
+    expect(deps.persistTimers.current.has("t1")).toBe(false);
+    expect(deps.deleteCachedContent).toHaveBeenCalledWith("t1");
+    expect(deps.trace.controller.dropThread).toHaveBeenCalled();
+  });
+
+  it("deleteThread 在确认框上取消时什么都不删", async () => {
+    const store = new ThreadStore();
+    store.seed([summary("t1")]);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({
+      status: "needs_confirmation",
+      active_children: 2,
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.deleteThread("t1");
+    });
+
+    expect(confirm).toHaveBeenCalled();
+    expect(store.peek("t1")).toBeDefined();
+    expect(deps.sess.refreshThreads).not.toHaveBeenCalled();
+    confirm.mockRestore();
+  });
+
+  it("maybePrewarmRuntime 只在远端冷会话且连接就绪时触发激活", async () => {
+    const store = new ThreadStore();
+    store.seed([summary("cold")]);
+    const deps = makeDeps({ store });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    // 本地模式（非远端）永远不动手：激活只对远端冷会话有意义。
+    result.current.maybePrewarmRuntime("cold");
+    expect(deps.ensureRuntimeActive).not.toHaveBeenCalled();
+  });
+});

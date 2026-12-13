@@ -31,6 +31,7 @@ import { useSessionState } from "./hooks/useSessionState";
 import { useSubagentRailVersion, useThreadStoreVersion } from "./hooks/useThreadStore";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useThreadSelection } from "./hooks/useThreadSelection";
+import { useThreadMutations } from "./hooks/useThreadMutations";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { I18nProvider, t as translate } from "./lib/i18n";
 import {
@@ -112,7 +113,6 @@ import { sideItemsForChat } from "./lib/sideItems";
 import { SYNC_IDLE_TIMEOUT_MS, type Watchdog } from "./lib/syncWatchdog";
 import { ConnectionError } from "./lib/connectionError";
 import { formatError } from "./lib/errorMessage";
-import { applyAvatarChange } from "./lib/threadListUpdate";
 import {
   ATTACHMENT_EXTENSIONS,
   attachmentProblem,
@@ -123,7 +123,6 @@ import {
   pendingKindFromPath,
   type PendingAttachment,
 } from "./lib/attachmentLimits";
-import { writeSelectedThread } from "./lib/selectedThread";
 import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
 import { uploadImage, isHeic } from "./lib/imageUpload";
 import { pickImageFiles } from "./lib/imagePicker";
@@ -132,12 +131,7 @@ import { writeDynamicIsland } from "./lib/dynamicIsland";
 import { collectIslandInputs } from "./lib/islandBridge";
 import { buildIslandModel, type IslandModel } from "./lib/island/model";
 import { islandModelsEqual } from "./lib/island/report";
-import { threadStartParams, usesLocalPaths } from "./lib/threadStart";
-import {
-  permissionModeFromResponse,
-  setPermissionModeParams,
-  type ThreadMode,
-} from "./lib/threadPermissionMode";
+import type { ThreadMode } from "./lib/threadPermissionMode";
 import { configReadParams } from "./lib/configRequest";
 import { buildUsageReport } from "./lib/usageCommand";
 import {
@@ -2164,167 +2158,67 @@ export default function App() {
   // 建好了闭包，靠这个 ref 桥接到最新实现（原赋值点就在这几行之后）。
   ensureRuntimeActiveRef.current = ensureRuntimeActive;
 
-
-  /**
-   * 后台静默预热冷态远端会话（仅在开始输入非空草稿或选图后调用）。
-   *
-   * 护栏：
-   * - 仅远端在线且列表已对账时触发；
-   * - 只针对 `runtimeState === "cold"` 且无上次失败记录（`activationError == null`）的会话，
-   *   避免预热失败后在每次击键上形成重试风暴；
-   * - 运行中/待审批或正文尚在加载/加载失败的会话不预热。
-   */
-  const maybePrewarmRuntime = (id: string): void => {
-    if (!isRemoteClient()) return;
-    if (offline || !listSyncedRef.current || !clientRef.current) return;
-    const view = store.peek(id);
-    if (!view) return;
-    if (view.runtimeState !== "cold") return;
-    if (view.activationError) return;
-    if (view.status === "running" || view.status === "awaiting_approval") return;
-    if (view.syncState === "syncing" || view.syncState === "failed") return;
-    void ensureRuntimeActive(id);
-  };
-
-  /**
-   * 新建会话。`cwd` 只在**本地**槽位下发送（见 `threadStartParams`）：远端
-   * 模式下本机路径在远端机器上不存在，送过去只会让 `canonicalize` 失败。
-   *
-   * 返回新会话 id（失败或未连接为 `null`）。返回值是给「一键安装 Superpowers」
-   * 用的：那条路径必须拿到**这一条**新会话的 id 才能把安装指令发进去，光靠
-   * React state 追赶不上 `refreshThreads()` 的异步窗口。既有调用点全部忽略
-   * 返回值，所以这次改签名对它们零影响。
-   */
-  const newThread = async (cwd?: string): Promise<string | null> => {
-    const c = clientRef.current;
-    if (!c) return null;
-    try {
-      const t = await c.request<{
-        thread_id: string;
-        cwd: string;
-        model: string;
-        permission_mode?: ThreadMode;
-        reasoning_effort?: string | null;
-      }>("thread/start", threadStartParams(cwd));
-      warm.current.add(t.thread_id);
-      // 新建即已建出运行环境 ⇒ 免激活（spec §3.5 触发点清单）。四个字段一次
-      // `batch` 落地：这本来就是一次「新会话就绪」的原子状态，分开写会白白多
-      // 通知几轮。
-      const permissionMode = permissionModeFromResponse(t) ?? "normal";
-      store.batch(() => {
-        const fresh = store.view(t.thread_id);
-        fresh.runtimeState = "active";
-        fresh.info = {
-          cwd: t.cwd,
-          model: t.model,
-          model_ref: null,
-        };
-        // 新会话无覆盖 ⇒ 回包报的是实际**生效值**（解析出的条目默认，或条目/配置都没有
-        // 时的 null）。与 resume 同款：值本身分不出「覆盖」与「条目默认」，交给控件按
-        // 清单条目默认比对折回覆盖。
-        fresh.reasoningEffort =
-          typeof t.reasoning_effort === "string" ? t.reasoning_effort : null;
-        // 新会话恒 normal，但以响应字段为准（服务端是权威），缺失时回退 normal。
-        fresh.mode = permissionMode;
-        store.mutateThread(t.thread_id, () => {});
-      });
-      captureTranscriptRef.current?.();
-      store.select(t.thread_id);
-      sess.setCurrentId(t.thread_id);
-      writeSelectedThread(localStorage, t.thread_id);
-      // 新会话同样是「当前会话变了」：旧 diff 与旧轨迹都必须退场。
-      trace.controller.close();
-      sess.setPanelOpen(false);
-      diff.resetThreadDiff();
-      // 新建会话也是导航：用户要看到的是新会话，而不是仍占满主区域的看板。
-      // `newThread` 与 `deleteThread` 都不经过 `selectThread`（那里是清看板的
-      // 唯一入口），所以这两条路径必须各自显式退出看板。
-      setKanbanProject(null);
-      // Remote-only (S2): register the fresh thread in the subscription window
-      // *now*. It picks a new id (not previously warm) and gets `warm` below, so
-      // selectThread would skip it — yet without a subscription its content
-      // notifications would be filtered out and the turn would appear to crawl
-      // in from `thread/listAll` reads alone.
-      if (isRemoteClient()) {
-        const win = subWindow.current.touch(t.thread_id);
-        void clientRef.current
-          ?.request("thread/subscribe", { threadIds: win })
-          .catch(() => {});
-      }
-      // 新会话的子 agent 列表：这条路径从不经过 `selectThread`，不在这里拉一次，
-      // 新会话里派出的子 agent 要等到下一次列表变化才会由推送带出来（服务端在
-      // `thread/start` 里已建好守望者，推送只在变化时发）。
-      void sess.refreshSubagents(t.thread_id);
-      const gs = await sess.refreshThreads();
-      if (gs !== null) {
-        const v = store.view(t.thread_id);
-        store.setMode(t.thread_id, modeForThread(gs, sess.pinned, t.thread_id) ?? v.mode);
-      }
-      // 新建会话后揭示该行：若所属工作区处于收起态，自动展开并计入持久化状态，
-      // 避免用户新建后在侧栏看不到刚创建的会话。必须在 refreshThreads 之后发出，
-      // 这样侧栏才能在最新 groups 里定位到新会话的所属工作区。
-      revealNonce.current += 1;
-      setRevealRequest({ threadId: t.thread_id, nonce: revealNonce.current });
-      return t.thread_id;
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return null;
-    }
-  };
-
-  /** 打开原生文件夹选择器,返回选中的绝对路径(取消则 null)。 */
-  const pickDirectory = async (): Promise<string | null> => {
-    // 远程(iOS)构建没有 Tauri dialog 插件:不动态 import,直接当作取消。
-    if (isRemoteClient()) return null;
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({ directory: true, multiple: false });
-    return typeof picked === "string" ? picked : null;
-  };
-
-  const addWorkspace = async (path: string): Promise<boolean> => {
-    try {
-      await clientRef.current?.request("workspace/add", { path });
-      return true;
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return false;
-    }
-  };
-
-  /**
-   * 打开目录选择器 → 加入最近目录 → 在该目录新建对话。
-   *
-   * 远端槽位**不能**弹本机对话框：它列的是这台机器的磁盘，选出的绝对路径在
-   * SSH 那台机器上并不存在，用户看到的是「新建会话失败」。所以远端改开
-   * `RemoteDirPicker`，由服务端 `fs/listDir` 浏览它自己的目录。
-   */
-  const onBrowse = async () => {
-    if (!usesLocalPaths(activeSlotRef.current)) {
-      setRemotePickerOpen(true);
-      return;
-    }
-    try {
-      const dir = await pickDirectory();
-      if (!dir) return;
-      // add 失败(-32602 等)时不再建对话,错误已写入 lastError。
-      if (!(await addWorkspace(dir))) return;
-      await newThread(dir);
-      await sess.refreshWorkspaces();
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-  };
-
-  /** 侧栏入口:带 cwd 直接在该目录新建;无 cwd 时退化为弹原生选择器。 */
-  const onNew = async (cwd?: string) => {
-    if (cwd) {
-      await newThread(cwd);
-      // thread/start 会顺带把该目录写入最近目录索引。
-      await sess.refreshWorkspaces();
-    } else {
-      await onBrowse();
-    }
-  };
+  // 会话 / 工作区变更（新建、删除、重命名、复制、置顶、标签、权限模式、工作区
+  // 增删与文件夹关联）已抽到 `useThreadMutations`：它们共用乐观更新与回滚、
+  // 确认框、内容缓存与看门狗清理这一整套语义，散在组件体里最容易改漏。
+  // 依赖仍是 App 的闭包与 ref，行为逐字不变。
+  const {
+    newThread,
+    deleteThread,
+    renameThread,
+    forkThread,
+    onTogglePin,
+    onReorderPinned,
+    onSetTag,
+    handleSetLeadAvatar,
+    saveTagName,
+    batchDeleteThreads,
+    batchTogglePin,
+    batchSetTag,
+    batchForkThreads,
+    setThreadMode,
+    changeThreadModel,
+    changeThreadEffort,
+    removeWorkspace,
+    browseWorkspace: onBrowse,
+    onNew,
+    linkFolder,
+    unlinkFolder,
+    maybePrewarmRuntime,
+  } = useThreadMutations({
+    activeSlotRef,
+    bumpNavRev,
+    cachedAt,
+    captureTranscriptRef,
+    clientRef,
+    deleteCachedContent,
+    diff,
+    dismissedApprovals,
+    evictedTranscripts,
+    modeForThread,
+    offline,
+    listSyncedRef,
+    ensureRuntimeActive,
+    persistTimers,
+    registryRef,
+    revealNonce,
+    residencyRef,
+    // `sess` 自带渲染时的 `pinned` 快照（不是 ref）：搬移前 `newThread` 与
+    // `onReorderPinned` 读的就是当次渲染的绑定值。
+    sess,
+    setRemotePickerOpen,
+    setCurrentError,
+    setKanbanProject,
+    setRevealRequest,
+    sideSession: sideSessionRef.current,
+    store,
+    subWindow,
+    syncWatchdogs,
+    trace,
+    tr,
+    warm,
+    serverBindingGeneration,
+  });
 
   /**
    * 重新拉一次环境清单与各槽位状态。
@@ -2375,432 +2269,7 @@ export default function App() {
     }
   }, []);
 
-  /**
-   * 侧栏「移除项目」。
-   *
-   * 两个槽位都走 `workspace/remove`，但**发给不同的服务端**：本机槽位发给本机
-   * 侧车，远端槽位发给那台服务器上的侧车（`registry.get(activeSlot)` 即该槽位
-   * 的连接）。v2 里槽位就是服务器，一台服务器可以挂任意多个项目目录，所以
-   * 「移除这个分组」绝不能翻译成删掉服务器配置——那会把该机器的其它项目一起
-   * 带走，是不可撤销的数据丢失。
-   */
-  const removeWorkspace = async (path: string) => {
-    if (!usesLocalPaths(activeSlotRef.current)) {
-      try {
-        await registryRef.current
-          .get(activeSlotRef.current)
-          ?.request("workspace/remove", { path });
-      } catch (e) {
-        setCurrentError(formatError(e));
-      }
-      // 远端侧栏的两个列表都在那台机器上，刷新也要经该槽位的连接。
-      await sess.refreshWorkspaces();
-      await sess.refreshThreads();
-      return;
-    }
-    try {
-      await clientRef.current?.request("workspace/remove", { path });
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-    // 「移除」只是视图操作,不删数据:目录离开索引后 thread/listAll 不再扫描它,
-    // 分组随之从侧栏消失,但 <dir>/.yi-agent/ 下的对话文件仍然保留。
-    // 失败时也刷新,保证 UI 与服务端状态一致。
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
-  };
 
-  /**
-   * 关联文件夹：原生选目录 → `workspace/link` → 刷新分组与最近目录。
-   *
-   * 关联只在**新建会话时**快照进 `ThreadMeta.extra_roots`，所以这里不需要碰任何
-   * 已在跑的会话：它们的根集在设计上就固定了（改关联只影响之后新建的会话）。
-   */
-  const linkFolder = async (primary: string) => {
-    let child: string | null = null;
-    try {
-      child = await pickDirectory();
-      if (!child) return;
-      await clientRef.current?.request("workspace/link", { primary, child });
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return;
-    }
-    // 成功后刷新：附属根要从顶层分组挪进主根的嵌套小节，两份数据都得重新拉。
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
-  };
-
-  /** 解除关联。失败也刷新，保证 UI 与服务端一致（与 removeWorkspace 同口径）。 */
-  const unlinkFolder = async (child: string) => {
-    try {
-      await clientRef.current?.request("workspace/unlink", { child });
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
-  };
-
-  const renameThread = async (id: string, title: string) => {
-    const c = clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("thread/rename", { threadId: id, title });
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-    await sess.refreshThreads();
-  };
-
-  /**
-   * 复制一份会话，源会话不动。
-   *
-   * **刻意不切会话**：从侧栏复制一个会话，用户的注意力不该被抢走。新条目靠
-   * `(fork)` 标题 + 更新时间出现在列表顶部，这本身就是反馈（桌面端没有 toast）。
-   */
-  const forkThread = async (id: string) => {
-    const c = clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("thread/fork", { threadId: id });
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return;
-    }
-    await sess.refreshThreads();
-  };
-
-  /**
-   * 删除一条会话的完整流程，**不发刷新、不重渲染**。
-   *
-   * 单条删除与批量删除共用它：拆出来是为了让批量路径也拿到确认流程、worktree
-   * 残留在 `window.alert` 里的告知、本地清理与 `currentId` 复位这一整套语义。
-   * 刷新与 `force` 交给调用方——批量只该在整批落定后各做一次。
-   *
-   * `cancelled` 只表示用户在确认框上拒绝了：什么都没删，调用方不得据此刷新。
-   */
-  const deleteThreadInternal = async (
-    id: string,
-  ): Promise<{ status: "deleted" | "cancelled" } | { status: "error"; message: string }> => {
-    const c = clientRef.current;
-    if (!c) return { status: "cancelled" };
-    // 删除成功后若 worktree 回收失败，会话本身已经没了、无法在应用内再删一次；
-    // 若不在这里弹给用户，残留在磁盘上的那个目录就成了他永远看不见的孤儿。
-    // 于是把「删除失败」的成功响应记下来，等确认流程走完再统一告知。
-    let failed: { path: string; reason: string } | null = null;
-    try {
-      // 删除是不可逆的，而这个会话可能还有子代理在跑、或挂着一张卡片 worktree。
-      // 服务端在未 force 时只回答「还有几个子代理 / worktree 将删还是留」，不动
-      // 任何东西；据此问一句，用户同意后才带 force 重发。子代理活在项目 daemon
-      // 里，worktree 是不可逆的磁盘目录，都不能不问自删。
-      const first = await c.request<{
-        status?: string;
-        active_children?: number;
-        worktree?: {
-          path: string;
-          action: "remove" | "keep";
-          reason: string;
-          removed?: boolean;
-        };
-      }>("thread/delete", { threadId: id });
-      if (first?.worktree?.removed === false) {
-        failed = { path: first.worktree.path, reason: first.worktree.reason };
-      }
-      if (first?.status === "needs_confirmation") {
-        const count = first.active_children ?? 0;
-        const lines: string[] = [];
-        if (count > 0) {
-          lines.push(tr("app.delete.childrenRunning", { count }));
-        }
-        if (first.worktree) {
-          lines.push(
-            first.worktree.action === "remove"
-              ? tr("app.delete.worktreeRemove", {
-                  path: first.worktree.path,
-                  reason: first.worktree.reason,
-                })
-              : tr("app.delete.worktreeKeep", { reason: first.worktree.reason }),
-          );
-        }
-        // 兜底：后端返回了需要确认、却没给出任何可读原因时，绝不弹空框。
-        if (lines.length === 0) lines.push(tr("app.delete.irreversible"));
-        lines.push(tr("app.delete.continue"));
-        const ok = window.confirm(lines.join("\n"));
-        if (!ok) return { status: "cancelled" };
-        const forced = await c.request<{
-          worktree?: {
-            path: string;
-            action: "remove" | "keep";
-            reason: string;
-            removed?: boolean;
-          };
-        }>("thread/delete", { threadId: id, force: true });
-        if (forced?.worktree?.removed === false) {
-          failed = {
-            path: forced.worktree.path,
-            reason: forced.worktree.reason,
-          };
-        }
-      }
-    } catch (e) {
-      return { status: "error", message: formatError(e) };
-    }
-    if (failed) {
-      // 会话已删除，应用内无法重删；这里把残留的 worktree 路径与 git 报错原样
-      // 告诉用户，让他能自己去处理，而不是让目录无声地留在磁盘上。
-      window.alert(
-        tr("app.delete.worktreeLeft", {
-          path: failed.path,
-          reason: failed.reason,
-        }),
-      );
-    }
-    // dismissedApprovals 以 approval id 为键;删除 thread 前先摘掉它名下那条
-    // 审批,否则按 thread id delete 是 no-op 且会留下永不过期的条目。
-    const v = store.peek(id);
-    if (v?.approval) dismissedApprovals.current.delete(v.approval.id);
-    store.drop(id);
-    residencyRef.current.forget(id);
-    evictedTranscripts.current.delete(id);
-    // 删除会话：先停掉可能仍在计时的回放看门狗（设计 §6 不变量 5）。
-    syncWatchdogs.current.get(id)?.stop();
-    syncWatchdogs.current.delete(id);
-    warm.current.delete(id);
-    sess.forgetView(id);
-    // 这条会话不存在了：它的轨迹记录（含草稿与令牌）一并丢弃。按槽位 + 绑定
-    // 代际定点删除，别的绑定上同名的 thread id 不受影响。
-    trace.controller.dropThread(
-      activeSlotRef.current,
-      serverBindingGeneration(activeSlotRef.current),
-      id,
-    );
-    // 会话已删:内容缓存与在途的落盘/预填登记一并清掉,否则下次冷启会把一个
-    // 服务端已经没有的会话画回侧栏里。
-    deleteCachedContent(id);
-    persistTimers.current.delete(id);
-    cachedAt.current.delete(id);
-    if (id === sess.currentId) {
-      bumpNavRev();
-      sideSession.closeSide();
-      sess.setCurrentId(null);
-      // 记住值也一并清掉：否则下次冷启动会去找一个已经不存在的会话。
-      writeSelectedThread(localStorage, null);
-      // 没有当前会话了，面板与它的 diff 也必须退场：留着就是一片无主的旧内容。
-      trace.controller.close();
-      sess.setPanelOpen(false);
-      diff.resetThreadDiff();
-      // 删掉当前会话也是导航：主区域若还占着项目看板，用户会以为删除没生效。
-      // 与 `newThread` 同理，这条路径不经过 `selectThread`。
-      setKanbanProject(null);
-    }
-    return { status: "deleted" };
-  };
-
-  /** 单条删除：保持既有外部行为——出错写错误位并重渲染，取消则什么都不做。 */
-  const deleteThread = async (id: string) => {
-    const result = await deleteThreadInternal(id);
-    if (result.status === "error") {
-      setCurrentError(result.message);
-      return;
-    }
-    if (result.status === "cancelled") return;
-    // 删除已从 store 里摘掉视图（`store.drop` 会通知），这里只需重拉列表。
-    await sess.refreshThreads();
-  };
-
-  /** 置顶 / 取消置顶；成功后重拉列表，以服务端顺序为权威。 */
-  const onTogglePin = async (id: string, next: boolean) => {
-    const c = clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("thread/setPinned", { threadId: id, pinned: next });
-      await sess.refreshThreads();
-    } catch (e) {
-      setCurrentError(formatError(e));
-      // 失败也要重拉：本地不做乐观更新，UI 不能停在"看起来置顶了"的状态。
-      await sess.refreshThreads();
-    }
-  };
-
-  /**
-   * 设置 / 恢复组长头像（`null` = 恢复默认）。
-   *
-   * 与置顶/标签不同，这里做**乐观更新**：头像切换要求即时反馈，等一次 RPC 往返
-   * 就会「点了没反应」。先把本地 `groups`/`pinned` 里该会话的 `avatar` 改掉，
-   * 失败再回滚到旧值并提示错误。服务端随后广播 `thread/avatarChanged`，届时
-   * 通知路由会用权威值再落一次笔（幂等）。
-   */
-  const handleSetLeadAvatar = async (id: string, avatar: string | null) => {
-    const c = clientRef.current;
-    if (!c) return;
-    const prevGroups = sess.groupsRef.current;
-    const prevPinned = sess.pinnedRef.current;
-    const optimistic = applyAvatarChange(prevGroups, prevPinned, id, avatar);
-    // 两个 `useState` setter 各自驱动重渲染，无需额外的 `force`。
-    sess.setGroups(optimistic.groups);
-    sess.setPinned(optimistic.pinned);
-    try {
-      await c.request("thread/setAvatar", { threadId: id, avatar });
-    } catch (e) {
-      // 回滚到点击前的快照（不是「再改回旧头像」：这期间别处可能已改动列表）。
-      sess.setGroups(prevGroups);
-      sess.setPinned(prevPinned);
-      setCurrentError(tr("app.avatarFailed", { error: formatError(e) }));
-    }
-  };
-
-  /** 设置 / 清除某会话的颜色标签；成功后重拉列表，以服务端为权威。 */
-  const onSetTag = async (id: string, tag: TagId | null) => {
-    const c = clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("thread/setTag", { threadId: id, tag });
-      await sess.refreshThreads();
-    } catch (e) {
-      setCurrentError(formatError(e));
-      // 失败也要重拉：本地不做乐观更新，UI 不能停在「看起来打上了」的状态。
-      await sess.refreshThreads();
-    }
-  };
-
-  /**
-   * 批量动作的失败汇总：全批只有一条失败时原样说，否则报「几项里失败几项」。
-   *
-   * 逐条弹窗会让一批 10 条的错误糊满屏幕，只报最后一条又会让用户以为前面的
-   * 都成功了。首条错误足以让用户判断原因（同一批往往是同一个原因，如会话正
-   * 在跑），其余由「N/M」给出规模。
-   */
-  const summarizeBatchErrors = (errors: string[], total: number): string =>
-    errors.length === 1 && total === 1
-      ? errors[0]
-      : tr("app.batchErrors", { failed: errors.length, total, first: errors[0] });
-
-  /**
-   * 批量删除：**串行**逐条走完整删除流程。
-   *
-   * 不能并行——每条都可能弹一个阻塞确认框，多个 `window.confirm` 叠在一起
-   * 用户根本分不清回答的是哪一条。串行也让每条的处理顺序与服务端所见一致。
-   * 整批结束后只刷一次列表、只重渲染一次：逐条刷会让侧栏闪动 N 次。
-   */
-  const batchDeleteThreads = async (ids: string[]) => {
-    if (ids.length === 0) return;
-    const errors: string[] = [];
-    let touched = false;
-    for (const id of ids) {
-      const result = await deleteThreadInternal(id);
-      if (result.status === "error") {
-        errors.push(result.message);
-        touched = true;
-      } else if (result.status === "deleted") {
-        touched = true;
-      }
-      // `cancelled` 什么都没删：不刷新，也不影响其余条目。
-    }
-    if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
-    if (!touched) return;
-    await sess.refreshThreads();
-  };
-
-  /**
-   * 批量 fork / 置顶 / 打标签：三者都是彼此独立的幂等写，可以并行。
-   *
-   * 用 `allSettled` 而不是 `all`：一条失败不该把其余已成功的回包丢掉——它们
-   * 在服务端已经生效，列表刷新会把结果带回来。失败的只汇总成一条错误。
-   */
-  const runBatchWrites = async (
-    ids: string[],
-    write: (id: string) => Promise<unknown>,
-  ): Promise<void> => {
-    if (ids.length === 0) return;
-    const results = await Promise.allSettled(ids.map(write));
-    const errors = results
-      .filter((r): r is PromiseRejectedResult => r.status === "rejected")
-      .map((r) => formatError(r.reason));
-    if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
-    await sess.refreshThreads();
-  };
-
-  const batchForkThreads = (ids: string[]) => {
-    const c = clientRef.current;
-    if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/fork", { threadId: id }),
-    );
-  };
-
-  const batchTogglePin = (ids: string[], next: boolean) => {
-    const c = clientRef.current;
-    if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/setPinned", { threadId: id, pinned: next }),
-    );
-  };
-
-  const batchSetTag = (ids: string[], tag: TagId | null) => {
-    const c = clientRef.current;
-    if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/setTag", { threadId: id, tag }),
-    );
-  };
-
-  /**
-   * 保存单个颜色标签的显示名。
-   *
-   * 只提交改动的那一个键（服务端按键合并），成功后用**服务端**读回的覆盖项重建
-   * 本地映射——服务端是权威，本端不自行猜测合并结果。广播随后到达，两端一致。
-   */
-  const saveTagName = async (tagId: TagId, name: string) => {
-    // 全局设置一律写**本机**槽位（CONTRACTS「Frontend slot semantics」）：
-    // 用户在这里改的是本机的标签显示名，不是某台服务器的。
-    const c = registryRef.current.get(LOCAL_SLOT) ?? clientRef.current;
-    if (!c) return;
-    try {
-      await c.request("ui/settings/write", { tag_names: { [tagId]: name } });
-      // 服务端随后广播 `ui/tagNames/updated`，由路由里的 `setTagOverrides` 落笔并
-      // 触发重渲染；这里不再本地兜底。
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-  };
-
-  /** 置顶分区内拖拽排序落盘；乐观更新 + 失败回滚重拉。 */
-  const onReorderPinned = async (orderedIds: string[]) => {
-    const c = clientRef.current;
-    if (!c) return;
-    const prev = sess.pinned;
-    const byId = new Map(prev.map((t) => [t.thread_id, t]));
-    // 乐观：先按落点顺序重排，`pin_seq` 的权威值仍由服务端在重拉时给出。
-    sess.setPinned(
-      orderedIds
-        .map((id) => byId.get(id))
-        .filter((t): t is ThreadSummary => !!t),
-    );
-    try {
-      await c.request("thread/reorderPinned", { threadIds: orderedIds });
-    } catch (e) {
-      setCurrentError(formatError(e));
-      sess.setPinned(prev);
-      await sess.refreshThreads();
-    }
-  };
-
-  /** 切换当前 thread 的权限模式;仅当 RPC 成功后才更新本地状态。 */
-  const setThreadMode = async (next: ThreadMode) => {
-    const c = clientRef.current;
-    const id = store.currentId;
-    if (!c || !id) return;
-    try {
-      await c.request(
-        "thread/setPermissionMode",
-        setPermissionModeParams(id, next),
-      );
-      store.setMode(id, next);
-    } catch (e) {
-      setCurrentError(formatError(e));
-    }
-  };
 
   useEffect(() => {
     // iOS 首启还没配对：这一步不能建客户端。`transportFactory` 此时只可能落到
@@ -3994,41 +3463,6 @@ export default function App() {
     onDrop: dropPathsIntoDraft,
   });
 
-  /**
-   * 记下某会话下拉写入成功后的模型结果。
-   *
-   * 只更新**那个**会话的 `info.model_ref` / `info.model`：写的是哪个会话，就更新
-   * 哪个——切换会话的瞬间下拉可能已不指向当前会话，按 id 落笔才不会把结果写到
-   * 别人头上。写入方（ModelPicker）已确认 RPC 成功，这里不做乐观更新。
-   */
-  const changeThreadModel = (
-    id: string,
-    ref: string | null,
-    model: string | null,
-  ) => {
-    const view = store.peek(id);
-    if (!view) return;
-    if (view.info) {
-      const prevInfo = view.info;
-      store.setInfo(id, {
-        ...prevInfo,
-        model_ref: ref,
-        model: model ?? prevInfo.model,
-      });
-    }
-  };
-
-  /**
-   * 记下某会话 effort 控件写入成功后的**已应用**档位（`null` = 已清除覆盖）。
-   *
-   * 与 `changeThreadModel` 同理：只更新被点名的那条会话，写入在途时用户可能已切走，
-   * 按 id 落笔才不会落到别人头上。写入方（ModelPicker）已确认 RPC 成功、并以服务端
-   * 回包为准，这里不再乐观推断。跨客户端改的走 `thread/reasoningEffortChanged`。
-   */
-  const changeThreadEffort = (id: string, effort: string | null) => {
-    if (!store.peek(id)) return;
-    store.setReasoningEffort(id, effort);
-  };
 
   /**
    * 切换灵动岛。不做乐观更新：写盘成功才改本地状态并让壳建/销毁浮窗，
