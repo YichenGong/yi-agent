@@ -28,6 +28,7 @@ import type { SkillsCall } from "../lib/skills";
 import { SettingsTagsTab } from "./SettingsTagsTab";
 import { SettingsFlagsTab, type FlagsCall } from "./SettingsFlagsTab";
 import { getDefaultTagNames, type TagId } from "../lib/threadTags";
+import { useOptionalAppServices } from "../contexts/AppServicesContext";
 import type { Language } from "../lib/language";
 import { useI18n, type MessageKey } from "../lib/i18n";
 
@@ -74,18 +75,18 @@ export function SettingsDialog({
   dynamicIslandEnabled,
   onToggleDynamicIsland,
   onClose,
-  remoteCall,
-  hostInvoke,
+  remoteCall: remoteCallProp,
+  hostInvoke: hostInvokeProp,
   onSwitchSlot,
-  modelCall,
+  modelCall: modelCallProp,
   modelsTargetServer,
-  skillsCall,
+  skillsCall: skillsCallProp,
   skillsProjects,
   skillsDefaultProject,
-  mcpCall,
-  websearchCall,
-  runtimeSettingsCall,
-  runtimeSettingsSubscribe,
+  mcpCall: mcpCallProp,
+  websearchCall: websearchCallProp,
+  runtimeSettingsCall: runtimeSettingsCallProp,
+  runtimeSettingsSubscribe: runtimeSettingsSubscribeProp,
   mcpProjects,
   mcpDefaultProject,
   mcpThreadId,
@@ -95,9 +96,9 @@ export function SettingsDialog({
   tagNames,
   saveTagName,
   buildKind,
-  flagsCall,
+  flagsCall: flagsCallProp,
   initialTab,
-  kanbanSettingsCall,
+  kanbanSettingsCall: kanbanSettingsCallProp,
 }: {
   open: boolean;
   /**
@@ -206,6 +207,28 @@ export function SettingsDialog({
 }) {
   // 译函数叫 `tr` 而非 `t`：Tab 循环里的局部变量也叫 `t`（Tab 项），同名会遮蔽。
   const { t: tr } = useI18n();
+  /**
+   * 宿主能力接缝：显式 prop 优先，缺省回落到 `AppServicesContext`。
+   *
+   * 两条路都必须留着。prop 是「面板可脱离 App 单独渲染」的保证（既有单测、将来的
+   * 面板故事书都直传它）；Context 是生产路径的唯一来源（`App` 不再把这 10 个
+   * 手脚架 prop 逐个透传）。`prop ?? services?.xxx` 的次序不能反：Context 若盖过
+   * 显式注入，调用方就失去了覆盖能力，而这正是「prop 优先」要守的契约。
+   */
+  const services = useOptionalAppServices();
+  const remoteCall = remoteCallProp ?? services?.remoteCall;
+  const hostInvoke = hostInvokeProp ?? services?.hostInvoke;
+  const modelCall = modelCallProp ?? services?.modelCall;
+  const skillsCall = skillsCallProp ?? services?.skillsCall;
+  const mcpCall = mcpCallProp ?? services?.mcpCall;
+  const websearchCall = websearchCallProp ?? services?.websearchCall;
+  const runtimeSettingsCall =
+    runtimeSettingsCallProp ?? services?.runtimeSettingsCall;
+  const runtimeSettingsSubscribe =
+    runtimeSettingsSubscribeProp ?? services?.runtimeSettingsSubscribe;
+  const flagsCall = flagsCallProp ?? services?.flagsCall;
+  const kanbanSettingsCall =
+    kanbanSettingsCallProp ?? services?.kanbanSettingsCall;
   /**
    * 手机端的两级导航位置。桌面端恒为 `"panel"`（从不渲染分类列表）。
    *

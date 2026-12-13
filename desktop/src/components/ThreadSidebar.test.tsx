@@ -4,6 +4,11 @@ import { render, fireEvent, createEvent, cleanup, screen, act, waitFor } from "@
 import type { ComponentProps } from "react";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { LONG_PRESS_MS } from "../lib/useLongPress";
+import {
+  WorkspaceActionsProvider,
+  useOptionalWorkspaceActions,
+  type WorkspaceActions,
+} from "../contexts/WorkspaceActionsContext";
 import { DEFAULT_TAG_NAMES, resolveTagNames } from "../lib/threadTags";
 import type { ThreadStatus, ThreadSummary, Workspace, WorkspaceGroup } from "../lib/protocol";
 import {
@@ -3413,3 +3418,118 @@ describe("ThreadSidebar workspace collapse default and persistence", () => {
     ]);
   });
 });
+
+describe("ThreadSidebar WorkspaceActionsContext wiring", () => {
+  it("takes every action from the provider when no action prop is passed", async () => {
+    // 全部动作都由 Provider 提供：一个动作 prop 都不传。生产者不再逐层透传 26 个
+    // 回调之后，这就是生产路径的真实形态，故它必须能独立工作。
+    const onSelect = vi.fn();
+    const onNew = vi.fn();
+    const onOpenSettings = vi.fn();
+    const actions: WorkspaceActions = {
+      onSelect,
+      onRename: vi.fn(),
+      onDelete: vi.fn(),
+      onFork: vi.fn(),
+      onTogglePin: vi.fn(),
+      onReorderPinned: vi.fn(),
+      onSetTag: vi.fn(),
+      onCreateGroup: vi.fn().mockResolvedValue(null),
+      onUpdateGroup: vi.fn().mockResolvedValue(true),
+      onSetGroupMembers: vi.fn().mockResolvedValue(true),
+      onDeleteGroup: vi.fn().mockResolvedValue(true),
+      onError: vi.fn(),
+      onNew,
+      onRemoveWorkspace: vi.fn(),
+      onBrowse: vi.fn(),
+      onOpenSettings,
+      onLinkFolder: vi.fn(),
+      onUnlinkFolder: vi.fn(),
+    };
+    seedAllExpanded(groups);
+    render(
+      // 只给数据/UI props，一个动作回调都不传。
+      <WorkspaceActionsProvider value={actions}>
+        <ThreadSidebar
+          groups={groups}
+          workspaces={[]}
+          currentId={null}
+          pinned={[]}
+          statuses={new Map()}
+          unread={new Map()}
+          tagNames={DEFAULT_TAG_NAMES}
+        />
+      </WorkspaceActionsProvider>,
+    );
+
+    fireEvent.click(screen.getByText("alpha-thread"));
+    expect(onSelect).toHaveBeenCalledWith("1");
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(onOpenSettings).toHaveBeenCalled();
+  });
+
+  it("keeps a capability entry hidden when neither prop nor provider supplies it", () => {
+    // 能力项（这里是「移除看板」）缺失时必须表现为**入口不渲染**，而不是渲染一个
+    // 点了没反应的按钮：Provider 里没有 `onRemoveKanban`、props 也没传，整项就该
+    // 消失。这条守住 `{added && onRemoveKanban && (...)}` 这个渲染闸门。
+    const kanbanGroups: WorkspaceGroup[] = [
+      { workspace: "/work/projA", exists: true, threads: [] },
+    ];
+    const props = sidebarProps({ groups: kanbanGroups, workspaces: [], kanbanAdded: ["/work/projA"] });
+    const { container } = render(<ThreadSidebar {...props} />);
+    fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-ws-header="/work/projA"]')!);
+    // 「打开看板」在（该项目已添加），但没有「移除看板」。
+    expect(screen.queryByText("打开看板")).not.toBeNull();
+    expect(screen.queryByText("移除看板")).toBeNull();
+  });
+});
+
+describe("WorkspaceActions value stability", () => {
+  it("hands consumers the identical value object across parent re-renders", () => {
+    // 与 AppServices 同一条立论：value 身份恒定，无关重渲染才不会级联整棵侧栏。
+    const actions: WorkspaceActions = sidebarActions();
+    const seen: Array<WorkspaceActions | null> = [];
+    function Probe() {
+      seen.push(useOptionalWorkspaceActions());
+      return null;
+    }
+    const { rerender } = render(
+      <WorkspaceActionsProvider value={actions}>
+        <Probe />
+      </WorkspaceActionsProvider>,
+    );
+    rerender(
+      <WorkspaceActionsProvider value={actions}>
+        <Probe />
+      </WorkspaceActionsProvider>,
+    );
+    expect(seen.length).toBeGreaterThan(1);
+    for (const value of seen) expect(value).toBe(actions);
+  });
+});
+
+/** 一份全字段的动作表，仅供稳定性用例使用。 */
+function sidebarActions(): WorkspaceActions {
+  const fn = (): void => {};
+  return {
+    onSelect: fn,
+    onRename: fn,
+    onDelete: fn,
+    onFork: fn,
+    onTogglePin: fn,
+    onReorderPinned: fn,
+    onSetTag: fn,
+    onCreateGroup: async () => null,
+    onUpdateGroup: async () => true,
+    onSetGroupMembers: async () => true,
+    onDeleteGroup: async () => true,
+    onError: fn,
+    onNew: fn,
+    onRemoveWorkspace: fn,
+    onBrowse: fn,
+    onOpenSettings: fn,
+    onLinkFolder: fn,
+    onUnlinkFolder: fn,
+  };
+}
