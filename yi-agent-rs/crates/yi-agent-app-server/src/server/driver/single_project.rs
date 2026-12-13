@@ -33,6 +33,14 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 /// 又不至于把「每拍三次 flock + 一次 stat」变成可测量的开销。
 const LIFECYCLE_TICK: Duration = Duration::from_secs(1);
 
+/// 退出前等待在途 turn 收尾的上限。
+///
+/// 一轮对话可能跑几分钟(工具调用、长生成),但无头宿主在最后一个 TUI 关掉之后
+/// 没有任何人能观察它:等得越久,「用户以为已经停了、其实还有进程在跑」的窗口
+/// 就越大。10s 足够收完一次刚被 interrupt 的 provider 流(实测通常 <1s),
+/// 又不至于把一次卡死的调用变成永久挂起。
+const DRAIN_BUDGET: Duration = Duration::from_secs(10);
+
 /// 本宿主为什么退出驱动循环。
 ///
 /// 调用方(CLI 的 `kanban-host`)据此决定后续动作,因此每一种都必须是**可分辨的
@@ -182,6 +190,10 @@ pub async fn serve_single_project_driver(
     // 「已登记 resident」与「已排空让位」都需要把项目写进 resident 表恰好一次。
     let mut resident_registered = false;
 
+    // 由循环体内的唯一 `break` 赋值:退出原因必须在排空之后才知道(见循环后的
+    // 收尾),故不能像原来那样在分支里直接 `return`。
+    let exit_reason: SingleProjectExitReason;
+
     loop {
         tokio::select! {
             _ = lifecycle_ticker.tick() => {
@@ -270,7 +282,8 @@ pub async fn serve_single_project_driver(
                                 let _ = session.interrupt_tx.try_send(turn_id);
                             }
                         }
-                        return reason;
+                        exit_reason = reason;
+                        break;
                     }
                 }
             }
@@ -382,6 +395,53 @@ pub async fn serve_single_project_driver(
             }
         }
     }
+
+    // ---- 收尾:把在途 turn 落到盘上再走 ----
+    //
+    // spec §3.3 场景 2(line 124)与 §3.4(line 142)都要求「通知活跃会话取消并落盘」
+    // 之后再停 daemon / 退出。`evaluate_lifecycle` 只看「现在还有几个 running」,
+    // 它给出退出裁决的那一刻,最后一次 `driver_tick` 起的 turn 可能还没收完;
+    // 直接返回会让 `persist_and_finish_turn` 永远等不到 `TurnEvent::Finished`,
+    // 用户看到的是「卡在运行中」的会话和一份缺最后一轮的 `.jsonl`。
+    //
+    // 所以这里继续泵 `TurnEvent`,直到归零或超时。超时不是「再等等」:一个卡死的
+    // provider 调用不该把 TUI 全关之后的无头进程永久挂住——宁可丢最后半轮,
+    // 也不能留一个没人能看见的宿主进程。
+    let drained = tokio::time::timeout(DRAIN_BUDGET, async {
+        while crate::session_driver::running_sessions(&threads) > 0 {
+            match turn_rx.recv().await {
+                Some(TurnEvent::Finished { thread_id, turn_id }) => {
+                    crate::server::transport::complete_session_turn_async(
+                        &mut threads,
+                        &hub,
+                        &thread_id,
+                        &turn_id,
+                    )
+                    .await;
+                }
+                // 补开一轮的请求在被放弃的收尾阶段不再有意义:回一个提示就够,
+                // 起新 turn 只会让本阶段的归零判据重新变正。
+                Some(TurnEvent::FallbackPrompt { thread_id, .. }) => {
+                    tracing::info!(
+                        thread_id = %thread_id,
+                        "fallback prompt dropped: driver is shutting down"
+                    );
+                }
+                None => break,
+            }
+        }
+    })
+    .await;
+
+    if drained.is_err() {
+        tracing::warn!(
+            project = %project.display(),
+            budget_secs = DRAIN_BUDGET.as_secs(),
+            "gave up draining active turns before exit"
+        );
+    }
+
+    exit_reason
 }
 
 #[cfg(test)]
