@@ -344,7 +344,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
             );
           }
           // `railStore.applyNotification` 自己会广播该 thread 的新版本，App 挂着
-          // `useSubagentRailVersion` 即可重渲染，故无需 `force`。
+          // `useSubagentRailVersion` 即可重渲染，故无需手动重渲染。
           return;
         }
         if (n.method === "ui/settings/updated") {
@@ -483,7 +483,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // 按 thread_id 路由:后台 thread 的流式输出照常累积,切回去即最新。
         //
         // `ThreadStore.applyNotification` 自己在**真有可见变化**时 `emit`，故这里
-        // 不再手动 `force`。这一点尤其重要：bash 每 4 KiB 输出就推一帧
+        // 不再手动触发整树重渲染。这一点尤其重要：bash 每 4 KiB 输出就推一帧
         // `item/delta`，而基线 UI 不渲染工具流式输出——若无变化也逐帧重渲染，长
         // 命令（构建日志、`cat` 大文件）会把整棵树持续重绘，主线程被占住时连
         // Stop 都点不下去。

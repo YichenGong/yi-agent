@@ -52,7 +52,7 @@ export function buildListAllParams(
  * `setCurrentError`/`railStore` 都不是本关注点的状态，而是 `refreshSubagents`
  * 落回 App 层的那几笔写入（对话里的红字、子 agent 暂留区），故由调用方注入，
  * 不在这里另起影子。二者现在都会自行广播（`store.setSessionError` 与
- * `railStore.set`），故不再需要 App 的 `force` 跟着刷新。`initialListCache` 同理：
+ * `railStore.set`），故不再需要 App 层再补一次手动刷新。`initialListCache` 同理：
  * 它是首屏缓存，本 hook 只拿它给 `groups`/`pinned` 播种（`useRef(...).current`
  * 仍在 App，因为它同时喂给那个跨关注点的预填 effect）。
  *
@@ -282,7 +282,7 @@ export function useSessionState({
         threadId,
       });
       // `railStore.set` 自己会广播该 thread 的新版本，App 挂着
-      // `useSubagentRailVersion` 即可重渲染，故这里不需要 `force`。
+      // `useSubagentRailVersion` 即可重渲染，故这里不需要手动重渲染。
       railStore.set(threadId, r.children);
     } catch {
       // 附属视图:读失败不改动已有内容。
@@ -304,7 +304,7 @@ export function useSessionState({
       await c.request(method, params);
       return true;
     } catch (e) {
-      // `setCurrentError` 经 `store.setSessionError` 写入并广播，无需 `force`。
+      // `setCurrentError` 经 `store.setSessionError` 写入并广播，无需手动重渲染。
       setCurrentError(formatError(e));
       return false;
     }
@@ -332,7 +332,7 @@ export function useSessionState({
       });
       return r.group?.id ?? null;
     } catch (e) {
-      // `setCurrentError` 经 `store.setSessionError` 写入并广播，无需 `force`。
+      // `setCurrentError` 经 `store.setSessionError` 写入并广播，无需手动重渲染。
       setCurrentError(formatError(e));
       return null;
     }

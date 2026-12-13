@@ -38,7 +38,7 @@ import type { RpcClient } from "../lib/rpc";
  * `setCurrentError` 不是本关注点的状态，而是 `changeTheme` 写失败时落回 App 层的
  * 那笔写入（对话里的红字），故由调用方注入。它现在经 `ThreadStore.setSessionError`
  * 落盘，写入即通知订阅者，故失败回退**不需要**额外的强制重渲染 tick——原先跟在
- * 每处 `setCurrentError(...)` 后面的 `force()` 已随之删除。`saveRelayUrl` 的两条守卫
+ * 每处 `setCurrentError(...)` 后面的手动重渲染 tick 已随之删除。`saveRelayUrl` 的两条守卫
  * （`isRemoteClient()` 与动态 `invoke`）逐字保留：只有桌面构建有侧车与那条 Tauri
  * 命令，iOS 是纯 ws 客户端，接缝传 undefined 让保存按钮不可用。
  *

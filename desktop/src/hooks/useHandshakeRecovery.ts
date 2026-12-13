@@ -339,7 +339,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // 会让人以为问题还在、还在等。只收连接类文案——服务端拒绝、参数错误那类
       // 与连接无关，仍要让人看见。
       // 遍历与「是否真有清理」的判断收进 store：只有真的清掉才通知一次
-      // （`clearConnectionErrors` 内部走 `batch`），故这里不再需要 `force`。
+      // （`clearConnectionErrors` 内部走 `batch`），故这里不再需要手动重渲染。
       store.clearConnectionErrors(clearConnectionErrorFrom);
       // 真的连上了：重新武装"凭据被移除"的自动提示。此前用户可能已点过返回
       // （那次拒绝的对象是旧凭据）；此后凭据若再失效，是一件新事，该再提示一次。

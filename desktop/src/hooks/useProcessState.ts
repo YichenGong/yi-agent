@@ -22,7 +22,7 @@ import type { ThreadStore } from "../lib/threadStore";
  * 方注入。
  *
  * 列表本身是 `useState`，setter 自己就会触发重渲染——原先跟在后面的那次
- * `force()` 是冗余的（列表并不存在 store 里）。
+ * 手动强制重渲染是冗余的（列表并不存在 store 里）。
  *
  * 详情 Tab 的开合（`detailTab`）与「切走进程 Tab 即关详情」不属于进程本身：前者
  * 是会话关注点的状态，由 `App.tsx` 在切 Tab 的现场自行收起详情（见那几处调用点）。
