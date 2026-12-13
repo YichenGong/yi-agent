@@ -3,18 +3,15 @@
 //! Reads raw bytes from a `reqwest` response stream and emits `ProviderEvent`s.
 //! Handles SSE wire format: `data: <json>\n\n` with `data: [DONE]` terminator.
 
-use std::collections::{HashMap, VecDeque};
-use std::pin::Pin;
-use std::task::{Context, Poll};
-
 use bytes::Bytes;
 use futures::Stream;
 use serde_json::Value;
+use std::collections::HashMap;
 
 use yi_agent_core::provider::TokenUsage;
 use yi_agent_core::{ProviderError, ProviderEvent, ReasoningKind, StopReason};
 
-use crate::sse::{SseFrame, SseStreamCore};
+use crate::sse::{FrameParser, SseEventStream, SseFrame, invalid_sse_json_error};
 
 /// A tool call being assembled from streamed deltas.
 ///
@@ -31,9 +28,12 @@ struct PendingToolCall {
     started: bool,
 }
 
-pub struct OpenaiStream<S> {
-    core: SseStreamCore<S>,
-    pending_events: VecDeque<ProviderEvent>,
+/// Provider-specific decoder for OpenAI Chat Completions SSE frames.
+///
+/// Owns every piece of per-response state the old `OpenaiStream` carried; the
+/// shared [`SseEventStream`] handles buffering, polling and event draining.
+#[derive(Default)]
+pub struct OpenaiParser {
     pending_tool_calls: HashMap<usize, PendingToolCall>,
     /// Whether a Stop event has already been emitted (from finish_reason or [DONE]).
     stopped: bool,
@@ -41,20 +41,19 @@ pub struct OpenaiStream<S> {
     reasoning_buffer: String,
 }
 
+/// OpenAI Chat stream: the shared skeleton with the Chat parser.
+pub type OpenaiStream<S> = SseEventStream<S, OpenaiParser>;
+
 impl<S> OpenaiStream<S>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
 {
     pub fn new(inner: S) -> Self {
-        Self {
-            core: SseStreamCore::new(inner),
-            pending_events: VecDeque::new(),
-            pending_tool_calls: HashMap::new(),
-            stopped: false,
-            reasoning_buffer: String::new(),
-        }
+        SseEventStream::with_parser(inner, OpenaiParser::default())
     }
+}
 
+impl OpenaiParser {
     /// Absorb one streamed `tool_calls` delta for `index`.
     ///
     /// Emits `ToolUseStart` only once the call has both a non-empty id and a
@@ -140,7 +139,9 @@ where
             }
         }
     }
+}
 
+impl FrameParser for OpenaiParser {
     fn parse_frame(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ProviderError> {
         if frame.data == "[DONE]" {
             if self.stopped {
@@ -160,9 +161,8 @@ where
             return Ok(events);
         }
 
-        let data: Value = serde_json::from_str(&frame.data).map_err(|e| {
-            ProviderError::Stream(format!("invalid SSE JSON: {e}; data: {}", frame.data))
-        })?;
+        let data: Value = serde_json::from_str(&frame.data)
+            .map_err(|e| invalid_sse_json_error(&e, &frame.data))?;
 
         // An error frame is terminal. Ignoring it let the stream continue and
         // report a later success Stop, hiding the failure entirely.
@@ -319,36 +319,6 @@ where
         }
 
         Ok(events)
-    }
-}
-
-impl<S> Stream for OpenaiStream<S>
-where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
-{
-    type Item = Result<ProviderEvent, ProviderError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            if let Some(event) = self.pending_events.pop_front() {
-                return Poll::Ready(Some(Ok(event)));
-            }
-
-            match self.core.poll_next_frame(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                Poll::Ready(Some(Ok(frame))) => match self.parse_frame(frame) {
-                    Ok(events) => {
-                        if events.is_empty() {
-                            continue;
-                        }
-                        self.pending_events.extend(events);
-                    }
-                    Err(e) => return Poll::Ready(Some(Err(e))),
-                },
-            }
-        }
     }
 }
 

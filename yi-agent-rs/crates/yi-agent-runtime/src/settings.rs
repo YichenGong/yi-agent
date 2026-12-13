@@ -800,6 +800,57 @@ impl Settings {
         invalid_keys.dedup();
         (self, invalid_keys)
     }
+
+    /// 按 [`FIELDS`] 键名投影单个**已设置**字段；未设置或未知键返回 `None`。
+    ///
+    /// 这是 `Settings` → JSON 的唯一真源：`yi-agent-web` 的配置读取与
+    /// `yi-agent-app-server` 的 `settings/read` 都委派到这里，运行期
+    /// `live_settings` 也用它区分「settings 有值」与「回落默认」。
+    ///
+    /// **必须保留 `Option` 语义。** 未设置返回 `None`，绝不折成字段默认值：
+    /// 否则调用方无法区分「用户显式设成默认值」与「没设」，`source` 会被
+    /// 误报成 `local`，运行期快照也会把默认值错认成 settings 覆盖。
+    ///
+    /// 与 [`document::raw_field_value`] 不是一回事：那个读的是**未反序列化**的
+    /// 原始 JSON 点路径，本方法读的是类型化结构体。
+    pub fn field_value(&self, key: &str) -> Option<serde_json::Value> {
+        use serde_json::Value;
+
+        // `usize` 字段统一按 `u64` 投影：JSON 数字无平台宽度，且在 64 位与
+        // 32 位平台上的显示一致（与 `sources::settings_value` 口径相同）。
+        match key {
+            "agent.max_turns" => self.agent.max_turns.map(Value::from),
+            "agent.max_direct_children" => self.agent.max_direct_children.map(Value::from),
+            "agent.max_resident_subagents" => self.agent.max_resident_subagents.map(Value::from),
+            "agent.system_prompt" => self.agent.system_prompt.clone().map(Value::String),
+            "agent.skills_catalog_budget" => self
+                .agent
+                .skills_catalog_budget
+                .map(|v| Value::from(v as u64)),
+            "compact.ratio" => self.compact.ratio.map(Value::from),
+            "compact.user_budget_tokens" => self
+                .compact
+                .user_budget_tokens
+                .map(|v| Value::from(v as u64)),
+            "compact.tool_budget_tokens" => self
+                .compact
+                .tool_budget_tokens
+                .map(|v| Value::from(v as u64)),
+            "startup.sandbox" => self.startup.sandbox.clone().map(Value::String),
+            "tui.notifications" => self.tui.notifications.clone().map(Value::String),
+            "tui.terminal_title" => self.tui.terminal_title.clone().map(Value::String),
+            "tui.notification_method" => self.tui.notification_method.clone().map(Value::String),
+            "tui.notification_condition" => {
+                self.tui.notification_condition.clone().map(Value::String)
+            }
+            PREVENT_IDLE_SLEEP_KEY => self.power.prevent_idle_sleep.clone().map(Value::String),
+            "power.idle_grace_minutes" => self.power.idle_grace_minutes.map(Value::from),
+            "power.remote_touch_minutes" => self.power.remote_touch_minutes.map(Value::from),
+            "vision.max_history_images" => self.vision.max_history_images.map(Value::from),
+            "vision.max_image_dimension" => self.vision.max_image_dimension.map(Value::from),
+            _ => None,
+        }
+    }
 }
 
 /// 启动期宽容归一化的结果。
@@ -2223,6 +2274,54 @@ mod vision_settings_tests {
         assert!(
             error.to_string().contains("vision"),
             "the error must name the broken group, got {error}"
+        );
+    }
+
+    /// `field_value` 必须覆盖 `FIELDS` 里的每一个键，且不把「未设置」折成默认值。
+    ///
+    /// 这是 `web/api.rs` 与 `app-server/settings_rpc.rs` 两处投影的唯一真源：
+    /// 漏一个键会让设置页静默读到 `null`，多出来的键则说明真源与 `FIELDS` 漂移。
+    #[test]
+    fn field_value_covers_every_field_in_fields() {
+        let unset = Settings::default();
+        for spec in FIELDS {
+            assert!(
+                unset.field_value(spec.key).is_none(),
+                "unset field {} must project to None, not a default",
+                spec.key
+            );
+        }
+
+        let mut all = Settings::default();
+        all.agent.max_turns = Some(5000);
+        all.agent.max_direct_children = Some(8);
+        all.agent.max_resident_subagents = Some(64);
+        all.agent.system_prompt = Some("you are helpful".to_string());
+        all.agent.skills_catalog_budget = Some(8192);
+        all.compact.ratio = Some(80);
+        all.compact.user_budget_tokens = Some(20_000);
+        all.compact.tool_budget_tokens = Some(12_000);
+        all.startup.sandbox = Some("workspace-write".to_string());
+        all.tui.notifications = Some("true".to_string());
+        all.tui.terminal_title = Some("false".to_string());
+        all.tui.notification_method = Some("osc9".to_string());
+        all.tui.notification_condition = Some("unfocused".to_string());
+        all.power.prevent_idle_sleep = Some("true".to_string());
+        all.power.idle_grace_minutes = Some(15);
+        all.power.remote_touch_minutes = Some(5);
+        all.vision.max_history_images = Some(100);
+        all.vision.max_image_dimension = Some(2048);
+
+        for spec in FIELDS {
+            assert!(
+                all.field_value(spec.key).is_some(),
+                "every field in FIELDS must project: {} is missing",
+                spec.key
+            );
+        }
+        assert!(
+            all.field_value("unknown.key").is_none(),
+            "an unknown key must project to None"
         );
     }
 }

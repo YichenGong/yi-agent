@@ -40,6 +40,7 @@ yi-agent 的 Web 配置管理界面。通过 axum Web 服务器提供内嵌 HTML
   - 判据：`cargo test -p yi-agent-web --test api_test the_real_llm_test_routes_are_gone`
 - [x] 垂直标签页 + 可折叠分区 UI — `assets/` 内嵌 HTML 实现 — [设计](../plans/2026-07-25-web-config-ui-restructure-design.md)
 - [x] 字段带 `label`（中文显示名）— `api.rs::get_config` 输出 `spec.label`，与桌面端 `settings_rpc.rs` 同源
+- [x] `get_config` 字段投影委派给 `Settings::field_value` — `api.rs::field_value`（`crates/yi-agent-web/src/api.rs:104`）的 18 臂 match 与 `opt` 闭包删除，改为 `current.field_value(spec.key).unwrap_or(Value::Null)`，全工作区唯一投影源在 `yi-agent-runtime`；「未设置 → `null`」表示层留在本处。判据：`cargo nextest run --all-features -p yi-agent-web` → 全绿（含 `get_config_reports_a_value_for_every_field`）— [spec](../superpowers/specs/2026-12-13-rust-internal-contracts-design.md) §3.1 · [plan](../superpowers/plans/2026-12-13-rust-internal-contracts.md) Task 1
   - 判据：`cargo test -p yi-agent-web --test api_test get_config_reports_a_label_for_every_field`
 - [x] `FIELDS` 里每个键都能读回非 null 值 — `api.rs::field_value` 的 match 覆盖全部 16 个键，漏一个键会红
   - 判据：`cargo test -p yi-agent-web --test api_test get_config_reports_a_value_for_every_field`

@@ -100,11 +100,13 @@ pub async fn probe_effort(
         .json(&body);
     builder = match target.channel {
         ProbeChannel::Chat | ProbeChannel::Responses => {
-            builder.header("Authorization", format!("Bearer {}", target.api_key))
+            crate::auth::openai_bearer(builder, target.api_key)
         }
-        ProbeChannel::Anthropic => builder
-            .header("x-api-key", target.api_key)
-            .header("anthropic-version", "2023-06-01"),
+        ProbeChannel::Anthropic => crate::auth::anthropic_headers(
+            builder,
+            target.api_key,
+            crate::anthropic::client::DEFAULT_API_VERSION,
+        ),
     };
 
     let resp = match builder.send().await {
@@ -319,11 +321,13 @@ pub async fn probe_image_count(
         .json(&body);
     builder = match target.channel {
         ProbeChannel::Chat | ProbeChannel::Responses => {
-            builder.header("Authorization", format!("Bearer {}", target.api_key))
+            crate::auth::openai_bearer(builder, target.api_key)
         }
-        ProbeChannel::Anthropic => builder
-            .header("x-api-key", target.api_key)
-            .header("anthropic-version", "2023-06-01"),
+        ProbeChannel::Anthropic => crate::auth::anthropic_headers(
+            builder,
+            target.api_key,
+            crate::anthropic::client::DEFAULT_API_VERSION,
+        ),
     };
 
     let resp = match builder.send().await {
@@ -503,9 +507,7 @@ pub async fn detect_openai_channel(
         probe_request(model, None),
     ))
     .unwrap_or_default();
-    let resp = client
-        .post(format!("{base}/responses"))
-        .header("Authorization", format!("Bearer {api_key}"))
+    let resp = crate::auth::openai_bearer(client.post(format!("{base}/responses")), api_key)
         .header("content-type", "application/json")
         .json(&body)
         .send()

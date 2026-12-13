@@ -38,8 +38,9 @@ pub(crate) fn request_project_scope(
 /// 512 KiB 的原始块约 683 KiB,连同其它字段仍在单帧之内。
 pub(crate) const IMAGE_READ_CHUNK_BYTES: u64 = 512 * 1024;
 /// `image/read` 允许服务的最大文件字节数。分片只是传输形态,不代表可以无上限地
-/// 服务任意大文件;与 `image_prep::MAX_IMAGE_BYTES` 同值(20 MiB)。
-pub(crate) const IMAGE_READ_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// 服务任意大文件;此处直接复用 `image_prep::MAX_IMAGE_BYTES`(20 MiB),
+/// 不再手写同值字面量。
+pub(crate) use yi_agent_tools::image_prep::MAX_IMAGE_BYTES as IMAGE_READ_MAX_BYTES;
 /// Snapshot all connections authenticated as a device.
 #[cfg(test)]
 pub(crate) fn ws_clients_for_device(device_id: &str) -> Vec<crate::broadcast::ClientId> {
