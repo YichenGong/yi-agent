@@ -1345,22 +1345,17 @@ impl BoardService {
             // a) 会话名额。拿不到就整拍不推进——名额是全机共享的,换一张卡也
             //    一样拿不到,继续试只是白烧 CPU。
             //
-            //    已经在跑的卡（绑定变了、或模型早写了一轮）不该再领第二份:
+            // 已经在跑的卡（绑定变了、或模型早写了一轮）不该再领第二份:
             //    `reconcile_leases` 已经按活会话给它记过一份。
             let already_leased = {
                 let inner = self.lock();
                 inner.leases.contains_key(&card.id)
             };
-            // 名额拿不到就整拍不推进（换一张卡也一样拿不到）。用 `then` +
-            // `?` 表达，而不是 `let...else`：后者在 `Option` 返回里会被
-            // Clippy 要求改成 `?`，但 `?` 只能直接返回 `None`，包不进 `Some`。
+            // 名额拿不到就整拍不推进（换一张卡也一样拿不到）。
             let lease = if already_leased {
                 None
             } else {
-                let lease = (!already_leased)
-                    .then(|| lease::acquire_in(&leases_dir, limit as usize))
-                    .flatten()?;
-                Some(lease)
+                Some(lease::acquire_in(&leases_dir, limit as usize)?)
             };
             // b) 合并锁。拿不到说明别的进程刚抢到:把本次新领的名额放回,换下一张。
             let gate = match crate::merge_lock::acquire_with_holder(&self.state_dir, &card.id.0) {
@@ -1574,9 +1569,9 @@ impl BoardService {
                 Err((gate, lease))
             } else {
                 inner.merge_gate = Some(gate);
-                if let Some(lease) = lease {
-                    inner.leases.insert(card.id.clone(), lease);
-                }
+                // 被替换的旧租约留到锁外 drop：`Lease` 的 drop 会走 `flock`
+                // 释放，持 `Inner` 做这件事正是本分支要消灭的违约。
+                let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
                 inner.pending_actions.insert(
                     ledger.action_id.clone(),
                     PendingAction {
@@ -1585,28 +1580,32 @@ impl BoardService {
                         resume: Some(ledger.clone()),
                     },
                 );
-                Ok(())
+                Ok(replaced)
             }
         };
-        if let Err((gate, lease)) = committed {
-            eprintln!(
-                "yi-agent kanban: merge gate already occupied while committing {}",
-                card.id
-            );
-            let _ = crate::merge_attempt::clear_if_matches(
-                &self.state_dir,
-                &card.id.0,
-                &ledger.action_id,
-            );
-            let _ = crate::merge_lock::clear_holder_if_matches(
-                &self.state_dir,
-                &card.id.0,
-                std::process::id(),
-            );
-            drop(gate);
-            drop(lease);
-            return None;
-        }
+        let replaced = match committed {
+            Ok(replaced) => replaced,
+            Err((gate, lease)) => {
+                eprintln!(
+                    "yi-agent kanban: merge gate already occupied while committing {}",
+                    card.id
+                );
+                let _ = crate::merge_attempt::clear_if_matches(
+                    &self.state_dir,
+                    &card.id.0,
+                    &ledger.action_id,
+                );
+                let _ = crate::merge_lock::clear_holder_if_matches(
+                    &self.state_dir,
+                    &card.id.0,
+                    std::process::id(),
+                );
+                drop(gate);
+                drop(lease);
+                return None;
+            }
+        };
+        drop(replaced);
         let source = merge_source(card);
         Some(DriverAction::ResumeAppend {
             action_id: ledger.action_id.clone(),
@@ -1703,9 +1702,8 @@ impl BoardService {
                 Err((gate, lease))
             } else {
                 inner.merge_gate = Some(gate);
-                if let Some(lease) = lease {
-                    inner.leases.insert(card.id.clone(), lease);
-                }
+                // 同 `dispatch_resume`：被替换的旧租约留到锁外 drop。
+                let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
                 inner.pending_actions.insert(
                     action_id.to_string(),
                     PendingAction {
@@ -1714,24 +1712,29 @@ impl BoardService {
                         resume: None,
                     },
                 );
-                Ok(())
+                Ok(replaced)
             }
         };
-        if let Err((gate, lease)) = committed {
-            eprintln!(
-                "yi-agent kanban: merge gate already occupied while committing {}",
-                card.id
-            );
-            let _ = crate::merge_attempt::clear_if_matches(&self.state_dir, &card.id.0, action_id);
-            let _ = crate::merge_lock::clear_holder_if_matches(
-                &self.state_dir,
-                &card.id.0,
-                std::process::id(),
-            );
-            drop(gate);
-            drop(lease);
-            return None;
-        }
+        let replaced = match committed {
+            Ok(replaced) => replaced,
+            Err((gate, lease)) => {
+                eprintln!(
+                    "yi-agent kanban: merge gate already occupied while committing {}",
+                    card.id
+                );
+                let _ =
+                    crate::merge_attempt::clear_if_matches(&self.state_dir, &card.id.0, action_id);
+                let _ = crate::merge_lock::clear_holder_if_matches(
+                    &self.state_dir,
+                    &card.id.0,
+                    std::process::id(),
+                );
+                drop(gate);
+                drop(lease);
+                return None;
+            }
+        };
+        drop(replaced);
         Some(DriverAction::Launch {
             action_id: action_id.to_string(),
             driver_project: self.project_root.to_string_lossy().into_owned(),
@@ -3189,10 +3192,16 @@ impl BoardService {
                 match crate::merge_lock::acquire_with_holder(&self.state_dir, &record.card_id) {
                     Ok(crate::merge_lock::MergeAttempt::Granted(lock))
                     | Ok(crate::merge_lock::MergeAttempt::Reclaimed(lock)) => {
-                        let mut inner = self.lock();
-                        inner.merge_gate = Some(lock);
-                        // 见函数注释：新进程的第一拍是 1，严格晚于它。
-                        inner.merge_accepted_on_tick = Some(0);
+                        // 被替换的 gate 留到锁外 drop：它的 drop 会走 `flock`
+                        // 释放，持 `Inner` 做这件事是违约。
+                        let replaced = {
+                            let mut inner = self.lock();
+                            let replaced = inner.merge_gate.replace(lock);
+                            // 见函数注释：新进程的第一拍是 1，严格晚于它。
+                            inner.merge_accepted_on_tick = Some(0);
+                            replaced
+                        };
+                        drop(replaced);
                         Ok(Some(format!(
                             "adopted in-flight accepted merge attempt for {} (action {}); \
                              waiting for the session to finish and become idle",
