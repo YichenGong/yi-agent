@@ -8,7 +8,10 @@
 
 use crate::protocol::{RequestEnvelope, RequestId, RpcError, Scope};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, write_response};
+
+pub(crate) mod ops;
+
+pub(crate) use ops::ProbeRegistry;
 
 /// 处理本域的一个 RPC 请求。
 ///
@@ -25,19 +28,13 @@ pub(crate) async fn handle(
         // 与 `ui/settings/*` 同类。`model/list` 只需 `Observe`（回掩码，
         // 永不含明文 key）；写操作与既有写路径同档，需 `Control`。
         "model/list" => {
-            match crate::model_rpc::handle_model_request_at(
+            let result = ops::handle_model_request_at(
                 state.models_path,
                 req.method.as_str(),
                 &req.params,
                 state.cfg,
-            ) {
-                Ok(value) => {
-                    write_response(state.hub, state.client, ok_response(id, value)).await?
-                }
-                Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?
-                }
-            }
+            );
+            state.respond(id, result).await?;
         }
         "model/upsert"
         | "model/delete"
@@ -45,13 +42,7 @@ pub(crate) async fn handle(
         | "model/setSubagent"
         | "model/setSubagentRole"
         | "model/importEnv" => {
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             // upsert 可能让旧能力失效（连接字段变了 → 清空），需要在**写之前**
@@ -59,33 +50,25 @@ pub(crate) async fn handle(
             let is_upsert = req.method == "model/upsert";
             let before =
                 is_upsert.then(|| yi_agent_runtime::models::load_catalog_from(state.models_path));
-            match crate::model_rpc::handle_model_request_at(
+            match ops::handle_model_request_at(
                 state.models_path,
                 req.method.as_str(),
                 &req.params,
                 state.cfg,
             ) {
                 Ok(value) => {
-                    write_response(state.hub, state.client, ok_response(id, value)).await?;
+                    state.ok(id, value).await?;
                     if let Some(before) = before {
                         maybe_probe_after_upsert(state, &req.params, &before);
                     }
                 }
-                Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?
-                }
+                Err(error) => state.err(id, error).await?,
             }
         }
         // 能力探测：后台跑（一轮最长 30s），先回 `started` 再广播结果。
         // 与 `model/test` 同档（触及密钥，需 `Control`），因 async 而单独开分支。
         "model/probe" => {
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let name = req
@@ -106,17 +89,14 @@ pub(crate) async fn handle(
                 } else {
                     RpcError::model_not_found(&name)
                 };
-                write_response(state.hub, state.client, err_response(id, err)).await?;
+                state.err(id, err).await?;
                 return Ok(Flow::Continue);
             };
             // 已在探测中：直接回 false，不打第二轮请求。
             if !state.probes.try_begin(&name) {
-                write_response(
-                    state.hub,
-                    state.client,
-                    ok_response(id, serde_json::json!({ "started": false })),
-                )
-                .await?;
+                state
+                    .ok(id, serde_json::json!({ "started": false }))
+                    .await?;
                 return Ok(Flow::Continue);
             }
             spawn_probe(
@@ -127,39 +107,27 @@ pub(crate) async fn handle(
                 entry.clone(),
                 live_index(state),
             );
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, serde_json::json!({ "started": true })),
-            )
-            .await?;
+            state.ok(id, serde_json::json!({ "started": true })).await?;
         }
         // 探测只发一次最小请求、**不落盘**：与 `onboarding/test` 同档
         // （触及密钥，需 Control），且因探测是 async 而单独开分支。
         "model/test" => {
-            if state.client_scope < Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
-                )
-                .await?;
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
-            let settings =
-                match crate::model_rpc::resolve_test_settings(state.models_path, &req.params) {
-                    Ok(s) => s,
-                    Err(error) => {
-                        write_response(state.hub, state.client, err_response(id, error)).await?;
-                        return Ok(Flow::Continue);
-                    }
-                };
+            let settings = match ops::resolve_test_settings(state.models_path, &req.params) {
+                Ok(s) => s,
+                Err(error) => {
+                    state.err(id, error).await?;
+                    return Ok(Flow::Continue);
+                }
+            };
             let outcome = yi_agent_runtime::onboarding::test_connection(&settings).await;
             let value = serde_json::json!({
                 "ok": outcome.ok,
                 "reason": outcome.reason,
             });
-            write_response(state.hub, state.client, ok_response(id, value)).await?;
+            state.ok(id, value).await?;
         }
         // 域内兜底:本模块只实现上面列出的方法。若 `domain_for` 把别的同前缀
         // 方法也划给本域,交回 `serve()` 原始 dispatch,而不是在这里自行编造响应。
@@ -179,7 +147,7 @@ pub(crate) async fn handle(
 /// clone 仍指向同一张表。
 pub(crate) fn spawn_probe(
     hub: &std::sync::Arc<crate::broadcast::Broadcaster>,
-    probes: &crate::model_rpc::ProbeRegistry,
+    probes: &ProbeRegistry,
     path: &std::path::Path,
     name: String,
     entry: yi_agent_runtime::models::ModelEntry,
@@ -188,7 +156,7 @@ pub(crate) fn spawn_probe(
     let hub = std::sync::Arc::clone(hub);
     let probes = probes.clone();
     let path = path.to_path_buf();
-    let fingerprint = crate::model_rpc::entry_fingerprint(&entry);
+    let fingerprint = ops::entry_fingerprint(&entry);
     tokio::spawn(async move {
         let outcome = yi_agent_runtime::reasoning_probe::probe_entry(
             entry.provider,
@@ -198,7 +166,7 @@ pub(crate) fn spawn_probe(
             entry.api_style.as_deref(),
         )
         .await;
-        let applied = crate::model_rpc::apply_probe_result(&path, &name, &fingerprint, outcome);
+        let applied = ops::apply_probe_result(&path, &name, &fingerprint, outcome);
         probes.finish(&name);
         if !applied {
             // 条目删了、或探测期间连接字段被改：旧结果作废，不广播。
@@ -335,9 +303,7 @@ fn maybe_probe_after_upsert(
         return;
     };
     let fingerprint_changed = match before.models.iter().find(|m| m.name == name) {
-        Some(old) => {
-            crate::model_rpc::entry_fingerprint(old) != crate::model_rpc::entry_fingerprint(entry)
-        }
+        Some(old) => ops::entry_fingerprint(old) != ops::entry_fingerprint(entry),
         None => true,
     };
     let no_capabilities = entry.reasoning_capabilities.is_none();

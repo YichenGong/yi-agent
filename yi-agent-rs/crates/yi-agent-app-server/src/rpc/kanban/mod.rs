@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use crate::protocol::{RequestEnvelope, RequestId};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, write_response};
+
+pub(crate) mod ops;
 
 /// 读看板的超时。短是刻意的：调用方是桌面面板的一次刷新，等太久不如先显示
 /// 「不可用」——那是一个正常状态，不是失败。
@@ -28,67 +29,47 @@ pub(crate) async fn handle(
         // 哪些项目装了看板。纯只读盘，不碰进程、不碰清单。
         "kanban/installed" => {
             let installed = crate::kanban_install::installed_among(&projects_param(&req.params));
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, serde_json::json!({ "installed": installed })),
-            )
-            .await?;
+            state
+                .ok(id, serde_json::json!({ "installed": installed }))
+                .await?;
         }
         // 给单个项目装配看板。写操作，需要 Control。
         //
         // 看板是默认功能：dev 与 release 构建都开放。看板二进制就是当前
         // `yi-agent`（`resolve_kanban_binary`），不存在「release 包里没有它」。
         "kanban/add" => {
-            if state.client_scope < crate::protocol::Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::insufficient_scope(
-                            crate::protocol::Scope::Control,
-                        ),
-                    ),
-                )
-                .await?;
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Control)
+                .await?
+            {
                 return Ok(Flow::Continue);
             }
             let Some(project) = req.params.get("project").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         crate::protocol::RpcError::invalid_params("`project` is required"),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             };
             // 只认已登记项目：一个拼错的路径不该在那里凭空长出一个 .yi-agent。
             if !state.workspaces.list().iter().any(|known| known == project) {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
-            let Some(bin) = crate::kanban_rpc::resolve_kanban_binary() else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+            let Some(bin) = ops::resolve_kanban_binary() else {
+                state
+                    .err(
                         id,
                         crate::protocol::RpcError::internal("找不到看板二进制，无法装配看板"),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             };
             match install_project(Path::new(project), &bin) {
@@ -120,20 +101,12 @@ pub(crate) async fn handle(
                             }
                         }
                     });
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, serde_json::json!({ "ok": true })),
-                    )
-                    .await?
+                    state.ok(id, serde_json::json!({ "ok": true })).await?
                 }
                 Err(error) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, crate::protocol::RpcError::internal(error)),
-                    )
-                    .await?
+                    state
+                        .err(id, crate::protocol::RpcError::internal(error))
+                        .await?
                 }
             }
         }
@@ -143,74 +116,47 @@ pub(crate) async fn handle(
         // 有卡在跑就拒绝：中断正在干活的会话是用户不想要的结果，宁可让他先处理完。
         // 卡片数据、`board.json`、`inbox/` 一律不动，只删记录与清单。
         "kanban/remove" => {
-            if state.client_scope < crate::protocol::Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::insufficient_scope(
-                            crate::protocol::Scope::Control,
-                        ),
-                    ),
-                )
-                .await?;
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Control)
+                .await?
+            {
                 return Ok(Flow::Continue);
             }
             let Some(project) = req.params.get("project").and_then(|v| v.as_str()) else {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         crate::protocol::RpcError::invalid_params("`project` is required"),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             };
             let board = match plan_removal(Path::new(project), BOARD_TIMEOUT) {
                 RemovalPlan::Remove { board } => board,
                 RemovalPlan::RefuseNotAdded => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
+                    state
+                        .err(
                             id,
                             crate::protocol::RpcError::invalid_params(format!(
                                 "该项目没有添加过看板：{project}"
                             )),
-                        ),
-                    )
-                    .await?;
+                        )
+                        .await?;
                     return Ok(Flow::Continue);
                 }
                 RemovalPlan::RefuseBusy(detail) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, crate::protocol::RpcError::internal(detail)),
-                    )
-                    .await?;
+                    state
+                        .err(id, crate::protocol::RpcError::internal(detail))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
             match uninstall_project(Path::new(project), board.as_ref()) {
-                Ok(()) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        ok_response(id, serde_json::json!({ "ok": true })),
-                    )
-                    .await?
-                }
+                Ok(()) => state.ok(id, serde_json::json!({ "ok": true })).await?,
                 Err(error) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, crate::protocol::RpcError::internal(error)),
-                    )
-                    .await?
+                    state
+                        .err(id, crate::protocol::RpcError::internal(error))
+                        .await?
                 }
             }
         }
@@ -222,29 +168,18 @@ pub(crate) async fn handle(
         // 「找到那个项目的 socket、转发、把应答交回去」。在这里复制一份业务判断，
         // 就等于两份规则迟早不一致。
         "kanban/mergeRequest" | "kanban/mergeCancel" => {
-            if state.client_scope < crate::protocol::Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::insufficient_scope(
-                            crate::protocol::Scope::Control,
-                        ),
-                    ),
-                )
-                .await?;
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Control)
+                .await?
+            {
                 return Ok(Flow::Continue);
             }
             let (project, card_id) = match parse_card_command_params(&req.params) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, crate::protocol::RpcError::invalid_params(error)),
-                    )
-                    .await?;
+                    state
+                        .err(id, crate::protocol::RpcError::invalid_params(error))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -255,15 +190,12 @@ pub(crate) async fn handle(
                 .iter()
                 .any(|known| known == &project)
             {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // RPC 名是宿主的对外契约，看板方法名是内部的；两层名字在这里对齐。
@@ -275,7 +207,7 @@ pub(crate) async fn handle(
             let switch_on = (state.kanban_gate)();
             // socket 一问是同步阻塞的，不能放在主 RPC 循环上。
             let outcome = tokio::task::spawn_blocking(move || {
-                crate::kanban_rpc::query_project_command(
+                ops::query_project_command(
                     Path::new(&project),
                     switch_on,
                     kanban_method,
@@ -287,40 +219,27 @@ pub(crate) async fn handle(
             // 两个方法（`mergeRequest` / `mergeCancel`）共用这一臂，文案不能
             // 只提「合并」——取消合并失败时那句话是错的。
             .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
-            let response = match outcome {
-                Ok(value) => ok_response(id, value),
-                Err(error) => err_response(id, crate::protocol::RpcError::internal(error)),
-            };
-            write_response(state.hub, state.client, response).await?;
+            state
+                .respond(id, outcome.map_err(crate::protocol::RpcError::internal))
+                .await?;
         }
         // 在线恢复一条不确定的合并（spec §3.3 B）。与 `mergeRequest` 同一套
         // Control 权限、已登记项目校验与转发模式；真正的四条拒绝理由（必须是
         // uncertain、卡号/动作号对上、主仓库 git 干净、Running 卡必须给结论）
         // 都在看板侧，这里只转发。
         "kanban/mergeRecover" => {
-            if state.client_scope < crate::protocol::Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::insufficient_scope(
-                            crate::protocol::Scope::Control,
-                        ),
-                    ),
-                )
-                .await?;
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Control)
+                .await?
+            {
                 return Ok(Flow::Continue);
             }
             let parsed = match parse_merge_recover_params(&req.params) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, crate::protocol::RpcError::invalid_params(error)),
-                    )
-                    .await?;
+                    state
+                        .err(id, crate::protocol::RpcError::invalid_params(error))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -331,15 +250,12 @@ pub(crate) async fn handle(
                 .any(|known| known == &parsed.project)
             {
                 let project = &parsed.project;
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             // 看板方法的入参是 snake_case；`target_state` 缺失时**整条不写**，
@@ -354,7 +270,7 @@ pub(crate) async fn handle(
             let project = parsed.project;
             let switch_on = (state.kanban_gate)();
             let outcome = tokio::task::spawn_blocking(move || {
-                crate::kanban_rpc::query_project_command(
+                ops::query_project_command(
                     Path::new(&project),
                     switch_on,
                     "merge_recover",
@@ -364,11 +280,9 @@ pub(crate) async fn handle(
             })
             .await
             .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
-            let response = match outcome {
-                Ok(value) => ok_response(id, value),
-                Err(error) => err_response(id, crate::protocol::RpcError::internal(error)),
-            };
-            write_response(state.hub, state.client, response).await?;
+            state
+                .respond(id, outcome.map_err(crate::protocol::RpcError::internal))
+                .await?;
         }
         // 设置一张卡的前置依赖（spec §3.4）。与 `mergeRequest` 同一套模式：
         // Control 权限 → 参数形状 → 已登记项目 → 整表转发给项目看板的 `card.deps`。
@@ -377,29 +291,18 @@ pub(crate) async fn handle(
         // 而「最后写入者赢」的整表语义在看板的文件锁里是原子的。环、自依赖、
         // 卡片是否还 `queued` 全由看板判断，宿主只做搬运。
         "kanban/setDeps" => {
-            if state.client_scope < crate::protocol::Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::insufficient_scope(
-                            crate::protocol::Scope::Control,
-                        ),
-                    ),
-                )
-                .await?;
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Control)
+                .await?
+            {
                 return Ok(Flow::Continue);
             }
             let parsed = match parse_set_deps_params(&req.params) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, crate::protocol::RpcError::invalid_params(error)),
-                    )
-                    .await?;
+                    state
+                        .err(id, crate::protocol::RpcError::invalid_params(error))
+                        .await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -411,15 +314,12 @@ pub(crate) async fn handle(
                 .any(|known| known == &parsed.project)
             {
                 let project = &parsed.project;
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
+                state
+                    .err(
                         id,
                         crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
-                    ),
-                )
-                .await?;
+                    )
+                    .await?;
                 return Ok(Flow::Continue);
             }
             let project = parsed.project;
@@ -431,7 +331,7 @@ pub(crate) async fn handle(
             let switch_on = (state.kanban_gate)();
             // socket 一问是同步阻塞的，不能放在主 RPC 循环上。
             let outcome = tokio::task::spawn_blocking(move || {
-                crate::kanban_rpc::query_project_command(
+                ops::query_project_command(
                     Path::new(&project),
                     switch_on,
                     "card.deps",
@@ -441,11 +341,9 @@ pub(crate) async fn handle(
             })
             .await
             .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
-            let response = match outcome {
-                Ok(value) => ok_response(id, value),
-                Err(error) => err_response(id, crate::protocol::RpcError::internal(error)),
-            };
-            write_response(state.hub, state.client, response).await?;
+            state
+                .respond(id, outcome.map_err(crate::protocol::RpcError::internal))
+                .await?;
         }
         // 看板：一次取全部卡片，列映射交给前端。
         //
@@ -466,7 +364,7 @@ pub(crate) async fn handle(
             let workdir = state.theme_handle.workdir().to_path_buf();
             let project_for_probe = project.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                crate::kanban_rpc::board_outcome_for(
+                ops::board_outcome_for(
                     &workdir,
                     project_for_probe.as_deref(),
                     switch_on,
@@ -474,19 +372,19 @@ pub(crate) async fn handle(
                 )
             })
             .await
-            .unwrap_or_else(|error| crate::kanban_rpc::BoardOutcome::Unavailable {
-                reason: crate::kanban_rpc::UnavailableReason::Error,
+            .unwrap_or_else(|error| ops::BoardOutcome::Unavailable {
+                reason: ops::UnavailableReason::Error,
                 detail: format!("kanban board probe task failed: {error}"),
             });
 
             let payload = match outcome {
-                crate::kanban_rpc::BoardOutcome::Ok(board) => {
+                ops::BoardOutcome::Ok(board) => {
                     if let Some(proj) = project.as_deref() {
                         state.kanban_wakes.reset(proj);
                     }
                     serde_json::json!({ "state": "ok", "board": board })
                 }
-                crate::kanban_rpc::BoardOutcome::Unavailable { reason, detail } => {
+                ops::BoardOutcome::Unavailable { reason, detail } => {
                     if let Some(proj) = project.as_deref()
                         && should_auto_wake(
                             *state.client == crate::broadcast::ClientId::local(),
@@ -526,16 +424,10 @@ pub(crate) async fn handle(
                                         }
                                     }
                                 });
-                                crate::kanban_rpc::unavailable_payload(
-                                    crate::kanban_rpc::UnavailableReason::Starting,
-                                    detail,
-                                )
+                                ops::unavailable_payload(ops::UnavailableReason::Starting, detail)
                             }
                             crate::kanban_wake::ClaimOutcome::AlreadyInFlight => {
-                                crate::kanban_rpc::unavailable_payload(
-                                    crate::kanban_rpc::UnavailableReason::Starting,
-                                    detail,
-                                )
+                                ops::unavailable_payload(ops::UnavailableReason::Starting, detail)
                             }
                             crate::kanban_wake::ClaimOutcome::CoolingDown { last_error } => {
                                 let combined = match last_error {
@@ -544,18 +436,18 @@ pub(crate) async fn handle(
                                     }
                                     _ => detail,
                                 };
-                                crate::kanban_rpc::unavailable_payload(
-                                    crate::kanban_rpc::UnavailableReason::NotRunning,
+                                ops::unavailable_payload(
+                                    ops::UnavailableReason::NotRunning,
                                     combined,
                                 )
                             }
                         }
                     } else {
-                        crate::kanban_rpc::unavailable_payload(reason, detail)
+                        ops::unavailable_payload(reason, detail)
                     }
                 }
             };
-            write_response(state.hub, state.client, ok_response(id, payload)).await?;
+            state.ok(id, payload).await?;
         }
         // 全机并发设置：读是纯文件事实，与 `kanban/installed` 同档（Observe）。
         // 直接读 `~/.yi-agent` 下的全局日历，不经项目 daemon——没装看板或
@@ -564,36 +456,25 @@ pub(crate) async fn handle(
             let home = current_home_dir();
             let running = crate::session_driver::running_sessions(state.threads);
             let payload = read_global_settings_in(home.as_deref(), chrono::Local::now(), running);
-            write_response(state.hub, state.client, ok_response(id, payload)).await?;
+            state.ok(id, payload).await?;
         }
         // 写操作，与 `kanban/add` 同档要求 Control。
         "kanban/settingsWrite" => {
-            if state.client_scope < crate::protocol::Scope::Control {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::insufficient_scope(
-                            crate::protocol::Scope::Control,
-                        ),
-                    ),
-                )
-                .await?;
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Control)
+                .await?
+            {
                 return Ok(Flow::Continue);
             }
             let home = current_home_dir();
             let running = crate::session_driver::running_sessions(state.threads);
-            let response = match write_global_settings_in(
+            let result = write_global_settings_in(
                 home.as_deref(),
                 &req.params,
                 chrono::Local::now(),
                 running,
-            ) {
-                Ok(payload) => ok_response(id, payload),
-                Err(error) => err_response(id, error),
-            };
-            write_response(state.hub, state.client, response).await?;
+            );
+            state.respond(id, result).await?;
         }
         _ => return Ok(Flow::Unknown),
     }
@@ -677,7 +558,7 @@ pub fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), String> 
             kanban_bin.display()
         ));
     }
-    crate::kanban_rpc::ensure_supervisor_manifest(project, kanban_bin)?;
+    ops::ensure_supervisor_manifest(project, kanban_bin)?;
     crate::kanban_install::mark_added(project, kanban_switch_on())
 }
 
@@ -702,7 +583,7 @@ pub(crate) fn should_auto_wake(
     project_exists: bool,
     kanban_added: bool,
     switch_on: bool,
-    reason: crate::kanban_rpc::UnavailableReason,
+    reason: ops::UnavailableReason,
 ) -> bool {
     local_client
         && client_scope >= crate::protocol::Scope::Control
@@ -710,7 +591,7 @@ pub(crate) fn should_auto_wake(
         && project_exists
         && kanban_added
         && switch_on
-        && reason == crate::kanban_rpc::UnavailableReason::NotRunning
+        && reason == ops::UnavailableReason::NotRunning
 }
 
 /// [`wake_project_daemon_within`]：内嵌模式的预算可注入版本。
@@ -810,12 +691,10 @@ pub fn plan_removal(project: &Path, timeout: std::time::Duration) -> RemovalPlan
     if !crate::kanban_install::is_added(project) {
         return RemovalPlan::RefuseNotAdded;
     }
-    match crate::kanban_rpc::probe_board(project, timeout) {
-        crate::kanban_rpc::BoardProbe::Answered(board) => {
-            RemovalPlan::Remove { board: Some(board) }
-        }
-        crate::kanban_rpc::BoardProbe::NotRunning => RemovalPlan::Remove { board: None },
-        crate::kanban_rpc::BoardProbe::Busy(detail) => RemovalPlan::RefuseBusy(format!(
+    match ops::probe_board(project, timeout) {
+        ops::BoardProbe::Answered(board) => RemovalPlan::Remove { board: Some(board) },
+        ops::BoardProbe::NotRunning => RemovalPlan::Remove { board: None },
+        ops::BoardProbe::Busy(detail) => RemovalPlan::RefuseBusy(format!(
             "看板正忙，暂时无法确认有没有卡在运行，请稍后再试（{detail}）"
         )),
     }
@@ -836,7 +715,7 @@ pub fn uninstall_project(project: &Path, board: Option<&serde_json::Value>) -> R
             ));
         }
     }
-    crate::kanban_rpc::remove_supervisor_manifest(project)?;
+    ops::remove_supervisor_manifest(project)?;
     crate::kanban_install::unmark_added(project)
 }
 
@@ -1000,8 +879,7 @@ mod tests {
     #[test]
     fn an_unregistered_board_answers_unavailable_not_an_error() {
         let workdir = tempfile::tempdir().unwrap();
-        let payload =
-            crate::kanban_rpc::board_payload(workdir.path(), std::time::Duration::from_millis(100));
+        let payload = ops::board_payload(workdir.path(), std::time::Duration::from_millis(100));
         assert_eq!(payload["state"], "unavailable");
     }
 
@@ -1496,8 +1374,8 @@ mod tests {
     /// 按需自愈的门禁：任一条件不满足都返回 false，全部满足才返回 true。
     #[test]
     fn auto_wake_gate_checks_all_six_conditions() {
-        use crate::kanban_rpc::UnavailableReason;
         use crate::protocol::Scope;
+        use crate::rpc::kanban::ops::UnavailableReason;
 
         // 全部满足 -> true
         assert!(should_auto_wake(

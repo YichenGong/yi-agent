@@ -34,7 +34,7 @@ pub(crate) async fn handle(
             };
             // `effort: null`(或缺失)= 清覆盖;字符串必须在七档白名单内,
             // 否则 `-32602`;其余 JSON 类型同样 `-32602`,不静默当作清覆盖。
-            // 白名单与 `model_rpc::upsert` 的条目校验逐字一致。
+            // 白名单与 `rpc::model::ops::upsert` 的条目校验逐字一致。
             let effort = match req.params.get("effort") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(serde_json::Value::String(s)) => {

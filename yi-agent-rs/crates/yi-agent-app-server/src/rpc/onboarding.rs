@@ -1,7 +1,7 @@
 //! `onboarding/*` 域：RPC 分派与首次安装引导同处一文件。路径可注入，测试不碰
 //! 真实 HOME。
 //!
-//! 与 `model_rpc.rs` 同类：把 `method` + `params` 翻成对 runtime 引导模块的调用。
+//! 与 `rpc::model` 同类：把 `method` + `params` 翻成对 runtime 引导模块的调用。
 
 use serde_json::{Value, json};
 use std::path::Path;

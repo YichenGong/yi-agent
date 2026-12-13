@@ -13,7 +13,8 @@
 
 use std::sync::Arc;
 
-/// 看板开关的名字。与 `kanban_rpc::SWITCH_KEY`、看板清单的 `switch_key` 同源，
+/// 看板开关的名字。与 `rpc::kanban::ops` 的 `SWITCH_KEY`、看板清单的
+/// `switch_key` 同源，
 /// 由 `kanban_is_no_longer_an_experimental_flag` 钉住（用于兼容旧清单）。
 pub const KANBAN_FLAG: &str = "superpowers_kanban";
 
@@ -43,8 +44,8 @@ mod tests {
         );
         assert_eq!(
             KANBAN_FLAG,
-            crate::kanban_rpc::switch_key(),
-            "the gate and `kanban_rpc` keep the same key name for legacy manifests"
+            crate::rpc::kanban::ops::switch_key(),
+            "the gate and `rpc::kanban::ops` keep the same key name for legacy manifests"
         );
     }
 

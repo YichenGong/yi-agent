@@ -252,7 +252,7 @@ where
 
     // 进程级探测去重表：整个主循环共用一份，`model/probe` 与 `model/upsert`
     // 的后台探测都从这里 `try_begin`。只活在内存里，重启即清空。
-    let probes = crate::model_rpc::ProbeRegistry::default();
+    let probes = crate::rpc::model::ProbeRegistry::default();
     let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
     // driver task 会 clone 该 sender 上报 turn 完成事件;主循环持有它,
     // 保证 `turn_rx` 不会提前关闭。
@@ -457,11 +457,11 @@ where
     //
     // 放在进入请求循环之前：`workspaces` 此刻已就绪，且一次启动只跑一次。清单
     // 的删除**不做原子性或重试**——它是幂等的，下次启动再扫一遍即可。
-    let orphan_projects = crate::kanban_rpc::sweep_targets(
+    let orphan_projects = crate::rpc::kanban::ops::sweep_targets(
         workspaces.list().into_iter().map(std::path::PathBuf::from),
         &cfg.workdir,
     );
-    let swept = crate::kanban_rpc::sweep_orphan_manifests(&orphan_projects);
+    let swept = crate::rpc::kanban::ops::sweep_orphan_manifests(&orphan_projects);
     if !swept.is_empty() {
         tracing::info!(
             count = swept.len(),
@@ -477,8 +477,9 @@ where
     // 到 upgrade 这一步时，`added.json` 在的项目才是用户真的添加过看板的项目。
     //
     // 升级失败不致命：清单会停在旧格式，下次启动再试；它不影响启动本身。
-    if let Some(kanban_bin) = crate::kanban_rpc::resolve_kanban_binary() {
-        let upgraded = crate::kanban_rpc::upgrade_added_manifests(&orphan_projects, &kanban_bin);
+    if let Some(kanban_bin) = crate::rpc::kanban::ops::resolve_kanban_binary() {
+        let upgraded =
+            crate::rpc::kanban::ops::upgrade_added_manifests(&orphan_projects, &kanban_bin);
         if !upgraded.is_empty() {
             tracing::info!(
                 count = upgraded.len(),

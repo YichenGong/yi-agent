@@ -18,8 +18,6 @@ pub mod kanban_ops {
     pub use crate::kanban_install::is_added;
     pub use crate::rpc::kanban::{RemovalPlan, install_project, plan_removal, uninstall_project};
 }
-// 看板面板的宿主侧支撑：部署监督清单 + 经 `plugin.query` 转发看板数据。
-pub(crate) mod kanban_rpc;
 // 看板功能开关门禁（生产读 flags.json，测试可注入闭合句柄）。
 pub mod kanban_gate;
 // 项目看板按需自愈的去重与指数退避登记表。
@@ -34,7 +32,6 @@ pub(crate) mod lead_index;
 pub mod lead_memory;
 pub(crate) mod legacy_compat;
 pub mod live_sessions;
-pub mod model_rpc;
 pub mod pair_uri;
 pub mod pairing;
 /// 插件被自己的 flag 关掉的判定。与 `lead_gate` 同一手法：构造点算一次。
