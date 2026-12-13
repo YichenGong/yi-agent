@@ -5232,3 +5232,93 @@ async fn the_resolved_model_is_recorded_and_listed() {
         .expect("the child is listed");
     assert_eq!(summary.model.as_deref(), Some("claude-sonnet-4.5"));
 }
+
+/// A prepared-workspace lookup that exists only to refuse: `observe_workdir`
+/// rejects every path, modelling a parent that named a directory the daemon
+/// cannot accept. Everything before it (the git precondition included) still
+/// passes, so a failure isolates the observation step.
+struct RefusingWorkspaceRegistry;
+
+impl WorkerWorkspaceRegistry for RefusingWorkspaceRegistry {
+    fn register_prepared(&self, _workspace: &WorkerWorkspace) {}
+
+    fn prepared_workspace_for_workdir(
+        &self,
+        _workdir: &std::path::Path,
+    ) -> Option<WorkerWorkspace> {
+        None
+    }
+
+    fn observe_workdir(&self, _workdir: &std::path::Path) -> Result<WorkerWorkspace, WorkerError> {
+        Err(WorkerError::Startup("workdir does not exist".into()))
+    }
+}
+
+#[tokio::test]
+async fn invalid_coding_workdir_leaves_no_orphan_task_in_supervisor_or_store() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let project_root = directory.path().join("project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    initialize_git_repository(&project_root);
+    // The workdir exists and is a healthy git checkout, so the `is_dir()`-filtered
+    // git precondition is satisfied and the registry's refusal is the only thing
+    // that can fail. A missing directory would be caught earlier by that check
+    // and would prove nothing about the observation step.
+    let refused = directory.path().join("refused-child");
+    std::fs::create_dir_all(&refused).unwrap();
+    initialize_git_repository(&refused);
+    let factory = Arc::new(MessageRecordingFactory {
+        workspace_registry: Some(
+            Arc::new(RefusingWorkspaceRegistry) as Arc<dyn WorkerWorkspaceRegistry>
+        ),
+        ..Default::default()
+    });
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &root).await.unwrap();
+
+    let result = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "implement".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(refused.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "a workdir the registry refuses must fail the spawn"
+    );
+
+    // No child may survive in the supervisor: a refused spawn must not register
+    // work that the model can enumerate or that the watchdog can later stall.
+    let children = coordinator.direct_children(&session, &root).await.unwrap();
+    assert!(
+        children.is_empty(),
+        "a refused spawn left {children:?} in the supervisor"
+    );
+
+    // And no row may survive in SQLite, read back through a fresh connection so
+    // the assertion sees committed state rather than a live lock.
+    let repository = RuntimeRepository::open(&database).unwrap();
+    assert_eq!(
+        repository.queued_task_count().unwrap(),
+        0,
+        "a refused spawn left a queued child row"
+    );
+    let snapshots = repository.task_snapshots().unwrap();
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "only the root task may exist, found {snapshots:?}"
+    );
+    assert_eq!(snapshots[0].task_id, root.to_string());
+}
