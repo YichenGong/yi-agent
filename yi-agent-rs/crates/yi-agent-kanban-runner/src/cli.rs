@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::client::BoardDaemon;
+use crate::dispatch::validate_delivery_deps;
 use crate::service::BoardService;
 use yi_agent_kanban_core::calendar::ConcurrencyCalendar;
 use yi_agent_kanban_core::card_id::card_id_for;
@@ -927,33 +928,6 @@ fn command_add(
     ))
 }
 
-/// 投递前的依赖预检：看板 + 同 tick 待消费投递。
-///
-/// 必须在写 inbox **之前**跑：被拒的投递一旦留下文件，runner 会替调用方排进
-/// 一张注定被回滚的卡，错误也就从「命令行立刻可见」退化成一 tick 之后的归档。
-/// 去重后的结果写进投递，消费端再校验时与这里一致。
-fn validate_delivery_deps(
-    state_dir: &std::path::Path,
-    card_id: &str,
-    deps: &[String],
-) -> Result<Vec<String>, String> {
-    if deps.is_empty() {
-        return Ok(Vec::new());
-    }
-    let board = crate::persist::load_board(&state_dir.join("board.json"));
-    let pending = yi_agent_kanban_core::inbox::pending_non_prequeued_ids(state_dir);
-    let id = yi_agent_kanban_core::card::CardId::new(card_id);
-    let requested: Vec<yi_agent_kanban_core::card::CardId> = deps
-        .iter()
-        .cloned()
-        .map(yi_agent_kanban_core::card::CardId::new)
-        .collect();
-    let validated = board
-        .validate_depends_on(&id, &requested, &pending)
-        .map_err(|error| error.to_string())?;
-    Ok(validated.into_iter().map(|dep| dep.0).collect())
-}
-
 /// `add-prequeued`：只给标题，投递一张预排队卡，id 在这里定死。
 ///
 /// 会话内的 agent 经 bash 调用本命令时，宿主已在装配期把当前 thread id 注入
@@ -1058,6 +1032,26 @@ fn command_add_merge(
     ))
 }
 
+/// 卡片状态的规范文本：与 `board.json`、IPC 和桌面端一致的下划线风格。
+///
+/// 不能用 `format!("{state:?}").to_lowercase()`——多词变体会拼成
+/// `awaitingmerge`，而所有其它入口都用 `awaiting_merge`。穷尽匹配让新增变体
+/// 变成编译错误，而不是悄悄印出一个错词。
+fn card_state_label(state: yi_agent_kanban_core::card::CardState) -> &'static str {
+    use yi_agent_kanban_core::card::CardState;
+    match state {
+        CardState::PreQueued => "pre_queued",
+        CardState::Queued => "queued",
+        CardState::Running => "running",
+        CardState::NeedsYou => "needs_you",
+        CardState::AwaitingMerge => "awaiting_merge",
+        CardState::MergeQueued => "merge_queued",
+        CardState::Failed => "failed",
+        CardState::Done => "done",
+        CardState::Cancelled => "cancelled",
+    }
+}
+
 /// `list`：先落盘的队列，再列出尚未被 runner 消费的投递。
 /// 刚 `add` 完立刻 `list` 必须能看见东西，否则调用方会以为入队失败。
 /// 一张 `Queued` 卡的阻塞摘要；就绪时为空串（不给普通排队加噪音）。
@@ -1082,7 +1076,7 @@ fn blocked_summary(
         .iter()
         .map(|entry| {
             let state = match entry.state {
-                Some(state) => format!("{state:?}").to_lowercase(),
+                Some(state) => card_state_label(state).to_string(),
                 None => "gone".to_string(),
             };
             let reason = match entry.reason {
@@ -1320,7 +1314,7 @@ fn render_dependencies(state_dir: &std::path::Path, card_id: &str) -> Result<Str
     )];
     for item in board.dependency_items(card) {
         let state = match item.state {
-            Some(state) => format!("{state:?}").to_lowercase(),
+            Some(state) => card_state_label(state).to_string(),
             None => "gone".to_string(),
         };
         let archived = if item.archived { ", archived" } else { "" };
@@ -1343,7 +1337,7 @@ fn render_dependencies(state_dir: &std::path::Path, card_id: &str) -> Result<Str
             lines.push(format!(
                 "  {} ({})",
                 entry.id.0,
-                format!("{:?}", entry.state).to_lowercase()
+                card_state_label(entry.state)
             ));
         }
     }
@@ -2085,12 +2079,12 @@ fn run_daemon(args: Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        DepsOp, Duration, RecoverArgs, STATE_DIR_ENV, Subcommand, command_add, command_add_merge,
-        command_archive, command_deps, command_done, command_list, command_manifest,
-        command_merge_recover, command_merge_request, command_prequeued, command_promote,
-        command_purge, command_set_switch, command_state, decode_query_reply, default_state_dir,
-        effective_interval, manifest_json, parse_subcommand, resolve_default_state_dir,
-        sweep_one_socket, sweep_stale_sockets,
+        DepsOp, Duration, RecoverArgs, STATE_DIR_ENV, Subcommand, card_state_label, command_add,
+        command_add_merge, command_archive, command_deps, command_done, command_list,
+        command_manifest, command_merge_recover, command_merge_request, command_prequeued,
+        command_promote, command_purge, command_set_switch, command_state, decode_query_reply,
+        default_state_dir, effective_interval, manifest_json, parse_subcommand,
+        resolve_default_state_dir, sweep_one_socket, sweep_stale_sockets,
     };
     use std::path::PathBuf;
 
@@ -2316,7 +2310,7 @@ mod tests {
         let board = crate::persist::load_board(&state_dir.join("board.json"));
         let id = yi_agent_kanban_core::card::CardId::new(card_id);
         let card = board.get(&id).unwrap();
-        format!("{:?}", card.state).to_lowercase()
+        card_state_label(card.state).to_string()
     }
 
     #[test]
@@ -3984,6 +3978,119 @@ mod tests {
         );
     }
 
+    /// 状态文本必须是 `board.json` 用的 snake_case；`Debug` + `to_lowercase`
+    /// 会把多词状态拼成 `awaitingmerge`（用户可见的错词）。
+    #[test]
+    fn card_state_labels_are_the_serde_names() {
+        use yi_agent_kanban_core::card::CardState;
+        let pairs = [
+            (CardState::PreQueued, "pre_queued"),
+            (CardState::Queued, "queued"),
+            (CardState::Running, "running"),
+            (CardState::NeedsYou, "needs_you"),
+            (CardState::AwaitingMerge, "awaiting_merge"),
+            (CardState::MergeQueued, "merge_queued"),
+            (CardState::Failed, "failed"),
+            (CardState::Done, "done"),
+            (CardState::Cancelled, "cancelled"),
+        ];
+        for (state, expected) in pairs {
+            assert_eq!(card_state_label(state), expected);
+            // 与 serde 的对外名字保持一致——它们是同一份契约。
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::Value::String(expected.to_string()),
+                "{state:?} disagrees with its serialized name"
+            );
+        }
+    }
+
+    /// 只读渲染要覆盖三条易被静默回退的分支：已归档的 `Done` 前置、被 `purge`
+    /// 掉（只剩 id）的前置、以及本卡的下游列表。三者都是「不丢行」的承诺，
+    /// 一旦渲染回退成「只看 cards[]」，这里会立刻抓到。
+    #[test]
+    fn deps_read_only_renders_archived_missing_and_dependents() {
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::{CardId, CardState};
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::new();
+        let now = chrono::Local::now();
+        for id in [
+            "child",
+            "archived-parent",
+            "gone-parent",
+            "merge-parent",
+            "waiter-a",
+            "waiter-b",
+        ] {
+            board.enqueue(
+                CardId::new(id),
+                format!("{id}.spec.md").into(),
+                format!("{id}.plan.md").into(),
+                now,
+            );
+        }
+        // 子卡同时声明两个前置：一个已归档 Done，一个稍后被 purge。
+        board
+            .set_depends_on(
+                &CardId::new("child"),
+                vec![
+                    CardId::new("archived-parent"),
+                    CardId::new("gone-parent"),
+                    // 多词状态：旧实现会印成 `awaitingmerge`。
+                    CardId::new("merge-parent"),
+                ],
+            )
+            .unwrap();
+        board
+            .transition(&CardId::new("merge-parent"), CardState::AwaitingMerge)
+            .unwrap();
+        // 两个下游卡等 `child`，验证 dependents 段的 `blocking N card(s):`。
+        for waiter in ["waiter-a", "waiter-b"] {
+            board
+                .set_depends_on(&CardId::new(waiter), vec![CardId::new("child")])
+                .unwrap();
+        }
+        // archived-parent：Done 后归档——满足，但不再出现在 `visible()` 里。
+        board
+            .transition(&CardId::new("archived-parent"), CardState::Done)
+            .unwrap();
+        board.archive(&CardId::new("archived-parent")).unwrap();
+        // gone-parent：Done → 归档 → purge，`cards[]` 里只剩 child.depends_on 的 id。
+        board
+            .transition(&CardId::new("gone-parent"), CardState::Done)
+            .unwrap();
+        board.archive(&CardId::new("gone-parent")).unwrap();
+        board.purge(&CardId::new("gone-parent")).unwrap();
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let out = command_deps(dir.path(), "child", DepsOp::Show).unwrap();
+        assert!(
+            out.contains("archived-parent (done, archived) - satisfied"),
+            "archived Done dependency must stay visible and satisfied: {out}"
+        );
+        assert!(
+            out.contains("merge-parent (awaiting_merge) - not satisfied"),
+            "multi-word states must use snake_case, not `awaitingmerge`: {out}"
+        );
+        assert!(
+            out.contains("gone-parent (gone) - not satisfied"),
+            "a purged dependency must show as gone, never silently drop: {out}"
+        );
+        assert!(
+            out.contains("blocking 2 card(s):")
+                && out.contains("waiter-a")
+                && out.contains("waiter-b"),
+            "dependents must be listed: {out}"
+        );
+        // 本卡自己没被 purge，就一定是 unknown-card 而不是空输出。
+        assert!(
+            command_deps(dir.path(), "ghost", DepsOp::Show)
+                .expect_err("an unknown card must be an error")
+                .contains("unknown card: ghost")
+        );
+    }
+
     /// 四种写操作对离线 board.json 都生效，且 `--clear` 是幂等的空操作。
     #[test]
     fn deps_add_remove_set_and_clear_rewrite_the_whole_list() {
@@ -4145,7 +4252,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut board = Board::new();
         let now = chrono::Local::now();
-        for id in ["waiter", "blocked", "running-parent", "failed-parent"] {
+        // `ready` 是真就绪的 Queued 卡：没有依赖，必须不带任何摘要。
+        for id in [
+            "waiter",
+            "blocked",
+            "running-parent",
+            "failed-parent",
+            "ready",
+        ] {
             board.enqueue(
                 CardId::new(id),
                 format!("{id}.spec.md").into(),
@@ -4181,12 +4295,17 @@ mod tests {
             blocked_line.contains("[blocked: failed-parent (failed)]"),
             "{blocked_line}"
         );
-        // 就绪的卡不加摘要。
+        // 就绪的 Queued 卡不加摘要。必须找 `ready` 自己的行：之前的写法找到的是
+        // `blocked` 行（它含 `[blocked:` 且 `failed-parent` 是 Failed，不是 Queued），
+        // 断言永远成立——这是一条抓不到回归的空断言。
         let ready_line = out
             .lines()
-            .find(|line| line.contains("failed-parent"))
-            .unwrap();
-        assert!(!ready_line.contains("[waiting:"), "{ready_line}");
+            .find(|line| line.contains(" ready "))
+            .unwrap_or_else(|| panic!("no line for the ready card: {out}"));
+        assert!(
+            !ready_line.contains("[waiting:") && !ready_line.contains("[blocked:"),
+            "a ready card must carry no blocker summary: {ready_line}"
+        );
     }
 
     /// `promote --depends-on`：非法前置不写投递，合法前置进 JSON。

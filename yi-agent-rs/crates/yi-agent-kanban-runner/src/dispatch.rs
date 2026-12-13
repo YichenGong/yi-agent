@@ -76,11 +76,15 @@ fn optional_depends_on(params: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// 投递前校验依赖：`pending_valid_ids` 补上「同 tick 的前置还没进板」这一窗口。
+/// 投递前的依赖预检：看板 + 同 tick 待消费投递。
 ///
-/// 失败必须发生在落盘之前——被拒的投递一旦留下文件，runner 会替调用方排进一张
-/// 注定失败的卡。
-fn validate_delivery_deps(
+/// `pending_non_prequeued_ids` 补上「同 tick 的前置还没进板」这一窗口。
+///
+/// 必须在写 inbox **之前**跑：被拒的投递一旦留下文件，runner 会替调用方排进
+/// 一张注定被回滚的卡，错误也就从「命令行立刻可见」退化成一 tick 之后的归档。
+/// 去重后的结果写进投递，消费端再校验时与这里一致。CLI 与 IPC 两条投递路径
+/// 共用本函数，避免校验规则被复制成两套。
+pub(crate) fn validate_delivery_deps(
     state_dir: &Path,
     card_id: &str,
     deps: &[String],
