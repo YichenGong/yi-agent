@@ -795,6 +795,15 @@ pub enum Notification {
         #[ts(type = "number")]
         duration_ms: u64,
     },
+    /// 实时预览台：本会话新增了一个文件落盘快照节点（spec §3.3）。
+    ///
+    /// 只在 `live_preview` 开启且某次 `write` / `edit` 成功落盘后才发；开关关着
+    /// 时这条通道永不产生帧，前端也就不该为它注册任何监听。
+    #[serde(rename = "preview/snapshotAdded")]
+    PreviewSnapshotAdded {
+        thread_id: String,
+        step: PreviewStepWire,
+    },
     #[serde(rename = "error")]
     Error { message: String },
 }
@@ -833,7 +842,8 @@ impl Notification {
             | Notification::InferenceStarted { thread_id, .. }
             | Notification::InferenceDecodeDelta { thread_id, .. }
             | Notification::InferenceCompleted { thread_id, .. }
-            | Notification::InferenceToolTiming { thread_id, .. } => Some(thread_id),
+            | Notification::InferenceToolTiming { thread_id, .. }
+            | Notification::PreviewSnapshotAdded { thread_id, .. } => Some(thread_id),
             // Side notifications are **directed** (`hub.reply` to the owner), so
             // their thread key is never consulted by a broadcast filter. Reporting
             // the parent here keeps the frame categorised as content if it ever
@@ -1500,6 +1510,57 @@ pub enum ToolStatus {
     Running,
     Completed,
     Failed,
+}
+
+/// 时间轴上的一个快照节点（spec §3.3）。字段名与顺序是与桌面端的线上契约。
+///
+/// 与 `preview_snapshot::PreviewStepRecord` 同形，这里单独镜像一份：协议层是
+/// ts-rs 的导出根，快照模块是内部状态机，两者刻意不耦合，避免内部结构改动
+/// （如新增记账字段）溢出到前端类型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct PreviewStepWire {
+    pub step: u32,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    /// epoch 毫秒。与 `RequestId::Num` / `ReadStateChanged` 同一口径：`u64` 显式
+    /// 标注为 `number`，否则 ts-rs 会生成 `bigint`，而前端比较的是普通 number。
+    #[ts(type = "number")]
+    pub timestamp_ms: u64,
+    pub files: Vec<String>,
+    pub summary: String,
+    pub skipped: bool,
+}
+
+impl From<crate::preview_snapshot::PreviewStepRecord> for PreviewStepWire {
+    fn from(record: crate::preview_snapshot::PreviewStepRecord) -> Self {
+        Self {
+            step: record.step,
+            turn_id: record.turn_id,
+            timestamp_ms: record.timestamp_ms,
+            files: record.files,
+            summary: record.summary,
+            skipped: record.skipped,
+        }
+    }
+}
+
+/// `preview/timeline` 的响应：全部步骤 + 当前检出点（`null` = LIVE）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct PreviewTimelineResult {
+    pub steps: Vec<PreviewStepWire>,
+    #[serde(default)]
+    pub checkout_step: Option<u32>,
+}
+
+/// `preview/checkout` 的响应：检出落点 + 本次被写入/删除的文件（工作区相对路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct PreviewCheckoutResult {
+    #[serde(default)]
+    pub checkout_step: Option<u32>,
+    pub restored_files: Vec<String>,
 }
 
 #[cfg(test)]

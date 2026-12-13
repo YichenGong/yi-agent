@@ -22,6 +22,7 @@ pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod onboarding;
 pub(crate) mod pair;
+pub(crate) mod preview;
 pub(crate) mod process;
 pub(crate) mod resident;
 pub(crate) mod side;
@@ -223,6 +224,8 @@ pub(crate) enum Domain {
     Agent,
     /// `fs/*`(只读文件系统枚举:`fs/listDir`,供远端槽位浏览服务器目录)。
     Fs,
+    /// `preview/*`(实时预览台:读时间轴、检出倒带/LIVE、标记跳过;实验开关门控)。
+    Preview,
     /// 未搬移者:只剩 `initialize` 与未识别前缀(全部域都已搬走)。
     Unknown,
 }
@@ -254,6 +257,7 @@ pub(crate) fn domain_for(method: &str) -> Domain {
         Some("side") => Domain::Side,
         Some("agent") => Domain::Agent,
         Some("fs") => Domain::Fs,
+        Some("preview") => Domain::Preview,
         _ => Domain::Unknown,
     }
 }

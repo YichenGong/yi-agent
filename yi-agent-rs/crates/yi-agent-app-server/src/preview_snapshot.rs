@@ -27,11 +27,6 @@
 //! `step_absent`（步号 → 路径列表），回放时据此删除，而不是错误地向前沿用
 //! 更早的版本。
 
-// 本模块先于消费方落地：`preview/*` RPC 与工具钩子在 Task 4 接线，在那之前
-// 类型与常量的“未使用”是预期的，不是死代码。CI 的 lint 是 `-D warnings`，
-// 故在此显式豁免；Task 4 接入后应复查是否还能删掉这行。
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;

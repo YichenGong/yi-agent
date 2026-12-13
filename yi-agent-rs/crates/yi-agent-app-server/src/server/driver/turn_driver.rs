@@ -656,6 +656,15 @@ pub(crate) async fn run_thread_driver(
         // 本轮未能消费的降级插话文本，待 `persist_and_finish_turn` 发出 `Finished`
         // 之后统一以 `TurnEvent::FallbackPrompt` 交回主循环开新轮。
         let mut pending_fallbacks: Vec<String> = Vec::new();
+        // 实时预览台：本轮内按 tool-call id 暂存「待记步」的文件（工作区相对路径）。
+        //
+        // 在 `ToolCall` 到达时把基线 precedes-mutation 地抓好并记下路径；`ToolResult`
+        // 成功时再 `record_step`。`ToolCall` 先于执行、`ToolResult` 在其后，故用同一
+        // 个 batched 工具事件流即可确定「改前 / 改后」，无需另开通道。
+        let mut preview_pending: HashMap<String, std::path::PathBuf> = HashMap::new();
+        // 开关每轮现读一次；关着时整段钩子短路，零磁盘副作用。
+        let preview_active = store.preview_enabled();
+        let preview_storage_root = crate::server::instance_home_dir();
 
         loop {
             tokio::select! {
@@ -774,6 +783,64 @@ pub(crate) async fn run_thread_driver(
 
                             if let Some(tx) = &decision_tx {
                                 let _ = tx.send((request_id, decision)).await;
+                            }
+                        }
+                        // 实时预览台：`write` / `edit` 即将执行——先抓「改前」基线。
+                        //
+                        // 这条臂先于 `ToolResult` 命中同一次工具调用。基线必须在
+                        // 落盘前抓，否则「会话首次改动」的原始内容就被这一次写入
+                        // 覆盖了。开关关闭时完全不进入。
+                        Some(yi_agent_core::AgentEvent::ToolCall { id, name, input })
+                            if preview_active && matches!(name.as_str(), "write" | "edit") =>
+                        {
+                            if let Some(path) = input.get("path").and_then(|v| v.as_str()) {
+                                let rel = std::path::PathBuf::from(path);
+                                let store_handle =
+                                    store.preview_store(&thread_id, &preview_storage_root);
+                                if let Err(err) = store_handle.capture_baseline_if_needed(&rel) {
+                                    tracing::warn!(
+                                        %thread_id,
+                                        %err,
+                                        "preview baseline capture failed"
+                                    );
+                                }
+                                preview_pending.insert(id, rel);
+                            }
+                        }
+                        // 实时预览台：`write` / `edit` 已成功落盘——记一步并广播。
+                        //
+                        // `ToolResult` 携带的 `result.is_error` 区分成功/失败；失败的
+                        // 工具（例如路径越界被拒）没有改动磁盘，不该产生时间轴节点。
+                        Some(yi_agent_core::AgentEvent::ToolResult { id, result })
+                            if preview_active && !result.is_error =>
+                        {
+                            if let Some(rel) = preview_pending.remove(&id) {
+                                let store_handle =
+                                    store.preview_store(&thread_id, &preview_storage_root);
+                                let summary = preview_summary_for(&rel);
+                                match store_handle.record_step(
+                                    Some(turn_id.clone()),
+                                    std::slice::from_ref(&rel),
+                                    summary,
+                                ) {
+                                    Ok(record) => {
+                                        let _ = write_notification(
+                                            &hub,
+                                            &Notification::PreviewSnapshotAdded {
+                                                thread_id: thread_id.clone(),
+                                                step: record.into(),
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            %thread_id,
+                                            %err,
+                                            "preview record_step failed"
+                                        );
+                                    }
+                                }
                             }
                         }
                         Some(e) => {
@@ -1293,6 +1360,11 @@ impl Drop for CountedInFlight<'_> {
 /// A thread that opened normally keeps its root in `pending_activation`, so every
 /// turn passes `Some(root)` until `activation_attempted` turns `true`. A degraded
 /// thread that recovered via `DelegationReattacher` has `None` in
+/// 实时预览台：为一次落盘生成一句人读摘要（`更新 src/scene/Stadium.ts`）。
+fn preview_summary_for(rel: &std::path::Path) -> String {
+    format!("更新 {}", rel.to_string_lossy().replace('\\', "/"))
+}
+
 /// `pending_activation`, so after the first turn stores the reattached root in
 /// `foreground_root`, later turns receive `activate = None`. Falling back to
 /// `foreground_root` keeps activation retries working for both paths alike.
