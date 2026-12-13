@@ -177,6 +177,13 @@ function harness(
       },
       ids: () => [],
       view: () => ({ session: {} }),
+      // 真实 store 的 `clearConnectionErrors` 会遍历并在真有清理时通知一次；
+      // 此处的替身只要求「可调用且返回 boolean」，清理本身由 store 单测覆盖。
+      clearConnectionErrors: (clearFn: (session: unknown) => boolean) => {
+        let cleared = false;
+        if (clearFn({})) cleared = true;
+        return cleared;
+      },
     } as never,
     isMobile: false,
     setStatus: (status: string) => events.push(`status:${status}`),
@@ -187,7 +194,6 @@ function harness(
     setInferenceTelemetryEnabled: (v: boolean) => events.push(`inference:${v}`),
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
     islandTouchedRef: { current: options.islandTouched ?? false },
-    force: () => {},
     selectThread:
       options.selectThread ??
       (async () => {

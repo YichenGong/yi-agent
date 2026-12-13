@@ -1024,7 +1024,6 @@ export default function App() {
   const sess = useSessionState({
     rpc,
     store,
-    force,
     setCurrentError,
     railStore,
     initialListCache,
@@ -3667,7 +3666,6 @@ export default function App() {
       setInferenceTelemetryEnabled,
       setIslandEnabled,
       islandTouchedRef,
-      force,
       selectThread,
       /**
        * 首屏预取的裁决输入；返回 `null` = 这条会话这一步不需要补读。
