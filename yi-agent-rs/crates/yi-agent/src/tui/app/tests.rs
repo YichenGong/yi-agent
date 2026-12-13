@@ -1791,7 +1791,7 @@ fn returned_interjection_survives_the_turn_end_it_precedes() {
     // `Cancelled`, and the TUI hands the text back rather than losing it
     // when the turn ends in the very next frame. Without
     // `apply_interjection_event` wired into the event loop this assertion
-    // fails with an empty run.input box.
+    // fails with an empty input box.
     assert_eq!(
         run.input.buffer, "mid-turn",
         "the returned text must be restored to the input box"
@@ -3491,6 +3491,10 @@ fn side_events_never_reach_main_turn_log() {
         &catalog_for_tests(),
     )
     .side_runtime(crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx))
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
     .title(title)
     .run(&mut terminal, &events)
     .unwrap();
@@ -3679,6 +3683,10 @@ fn launch_has_no_runtime_prompt_and_ignores_legacy_preferences_file() {
     )
     .history(history)
     .input(input)
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
     .title(title)
     .run(&mut terminal, &source)
     .unwrap();
@@ -10013,6 +10021,8 @@ fn run_loop_for_title(workdir: &std::path::Path, script: Vec<bool>) -> Vec<Strin
     )
     .history(history)
     .input(input)
+    .process_manager(yi_agent_tools::ProcessManager::new(std::env::temp_dir()))
+    .workdir(workdir.to_path_buf())
     .title(title)
     .run(&mut terminal, &source)
     .unwrap();
