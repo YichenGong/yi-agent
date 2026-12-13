@@ -222,7 +222,7 @@ pub(crate) async fn driver_tick_for_projects<F>(
         // 却拿不出任何声明 `session_driver` 的插件(清单目录缺失,或里面每份清单都
         // 损坏被 `load_manifests` 丢掉)。若只在这里静默 `continue`,一个健康的 daemon
         // 就会永远不被问起而无一行日志——那正是「注册过了却什么都没发生」的现场。
-        let plugins = crate::session_driver::driver_plugins(&project);
+        let plugins = crate::session_driver::driver_plugins(project);
         if plugins.is_empty() {
             eprintln!(
                 "[app-server] driver tick: {} is registered as resident but has no \
@@ -314,12 +314,12 @@ pub(crate) async fn driver_tick_for_projects<F>(
             let log_plugin = plugin.clone();
             let last_answer: StdMutex<Option<serde_json::Value>> = StdMutex::new(None);
             let socket_for_this_plugin = yi_agent_supervisors::manifest::load_manifests(
-                &yi_agent_supervisors::supervisor::Layout::for_workdir(&project).manifests_dir(),
+                &yi_agent_supervisors::supervisor::Layout::for_workdir(project).manifests_dir(),
             )
             .into_iter()
             .find(|manifest| manifest.name == plugin)
             .and_then(|manifest| {
-                let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(&project);
+                let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(project);
                 let state_dir = layout.state_dir(&manifest.name);
                 manifest
                     .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)

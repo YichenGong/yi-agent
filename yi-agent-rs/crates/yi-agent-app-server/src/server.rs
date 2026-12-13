@@ -161,6 +161,9 @@ pub(crate) use driver::{
     POWER_TICK, PartialTurnInput, ServeLauncher, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes,
     project_root_of, resolve_lead_target, run_thread_driver,
 };
+// `lib.rs` 以 `pub use` 把它们交给 CLI 的 `kanban-host`,这条链必须一路 `pub`。
+#[allow(unused_imports)]
+pub use driver::{SingleProjectDriverConfig, SingleProjectExitReason, serve_single_project_driver};
 
 #[allow(unused_imports)]
 pub(crate) use turn::{

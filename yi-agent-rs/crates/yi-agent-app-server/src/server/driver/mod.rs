@@ -18,12 +18,18 @@ use crate::server::{
 pub(crate) mod launcher;
 pub(crate) mod lead;
 pub(crate) mod lead_actions;
+pub(crate) mod single_project;
 pub(crate) mod tick;
 pub(crate) mod turn_driver;
 
 pub(crate) use launcher::{DeltaCoalescer, PartialTurnInput, ServeLauncher};
 pub(crate) use lead::{LeadTarget, project_root_of, resolve_lead_target};
 pub(crate) use lead_actions::LeadActionCtx;
+// 单项目无头宿主的公开契约:CLI 的 `kanban-host` 以 `yi_agent_app_server::` 路径
+// 消费,故这几个名字必须一路 `pub` 到 crate 根。
+pub use single_project::{
+    SingleProjectDriverConfig, SingleProjectExitReason, serve_single_project_driver,
+};
 pub(crate) use tick::driver_tick;
 pub(crate) use turn_driver::run_thread_driver;
 
