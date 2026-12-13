@@ -384,7 +384,7 @@ pub(crate) async fn delete_thread_core(
     let children = if force {
         None
     } else {
-        match cancel_thread_children(ctx.runtimes, ctx.threads, thread_id, false) {
+        match cancel_thread_children(ctx.runtimes, ctx.threads, thread_id, false).await {
             Ok(ThreadCancelOutcome::NeedsConfirmation(count)) => Some(count),
             // 无事可取消时按 0 处理，交给 worktree 判定决定是否确认。
             Ok(ThreadCancelOutcome::Cancelled(_)) => Some(0),
@@ -419,7 +419,7 @@ pub(crate) async fn delete_thread_core(
         .await;
     if force {
         // force 下真的回收子代理（既有语义）。
-        match cancel_thread_children(ctx.runtimes, ctx.threads, thread_id, true) {
+        match cancel_thread_children(ctx.runtimes, ctx.threads, thread_id, true).await {
             Ok(ThreadCancelOutcome::Cancelled(cancelled)) if cancelled > 0 => {
                 eprintln!("[app-server] cancelled {cancelled} subagent task(s) for {thread_id}");
             }

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use yi_agent_store::ipc::{IpcRequest, IpcResponse, send_request};
+use yi_agent_store::ipc::{DaemonClient, IpcRequest, IpcResponse};
 
 use crate::AttachedRoot;
 use crate::binding::{RuntimeBinding, RuntimeHandle, is_liveness_error, is_stale_root_response};
@@ -318,6 +318,8 @@ impl ThreadRoot {
     ///
     /// 这是委派工具通往 wire 的唯一入口。`handle()` 只解析句柄、不处理失效，
     /// 七个工具过去各自 `handle()` + 裸 `send_request`，结果是**没人**处理失效。
+    /// 底层的 `send` 已改走 `DaemonClient`，但「修好再发」的策略仍留在这里：
+    /// 客户端只管一次请求，重试矩阵是调用方的事。
     ///
     /// 三条分支：
     /// 1. 传输层失败（`is_liveness_error`）：`Idempotent` 修好运行时后重发一次；
@@ -340,7 +342,7 @@ impl ThreadRoot {
         F: Fn(&RuntimeHandle) -> IpcRequest,
     {
         let handle = self.handle()?;
-        match send_request(&handle.socket_path, build(&handle)) {
+        match DaemonClient::with_socket(handle.socket_path.clone()).send(build(&handle)) {
             Ok(response) if is_stale_root_response(&response) => {
                 // 先丢弃归属旧 runtime 的 root：无论接下来能否修好运行时，
                 // 这个 root 都已经不能再用。
@@ -354,7 +356,9 @@ impl ThreadRoot {
                 // 缓存已被清空，`handle()` 会先 `attach()` 再取句柄：重挂到
                 // 修好后的 runtime 上。这里只重发一次，没有递归。
                 let handle = self.handle()?;
-                send_request(&handle.socket_path, build(&handle)).map_err(|e| e.to_string())
+                DaemonClient::with_socket(handle.socket_path.clone())
+                    .send(build(&handle))
+                    .map_err(|e| e.to_string())
             }
             Ok(response) => Ok(response),
             Err(error) if is_liveness_error(&error) => {
@@ -379,7 +383,9 @@ impl ThreadRoot {
                     return Err(ambiguous_delivery_hint().to_string());
                 }
                 let handle = self.handle()?;
-                send_request(&handle.socket_path, build(&handle)).map_err(|e| e.to_string())
+                DaemonClient::with_socket(handle.socket_path.clone())
+                    .send(build(&handle))
+                    .map_err(|e| e.to_string())
             }
             Err(error) => Err(error.to_string()),
         }
@@ -440,14 +446,9 @@ impl ThreadRoot {
         let Ok(handle) = self.binding.current() else {
             return;
         };
-        if let Err(error) = send_request(
-            &handle.socket_path,
-            IpcRequest::DetachApplicationRoot {
-                session_id: root.session_id.clone(),
-                root_task_id: root.task_id.clone(),
-                capability: root.capability.clone(),
-            },
-        ) {
+        if let Err(error) = DaemonClient::with_socket(handle.socket_path.clone())
+            .detach_root(&crate::attach::as_ipc_root(&root))
+        {
             tracing::warn!(%error, "could not detach the conversation root");
         }
         *self.lock_cached() = None;

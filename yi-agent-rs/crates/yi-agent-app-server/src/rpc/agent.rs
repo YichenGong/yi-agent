@@ -16,9 +16,10 @@ use serde_json::json;
 use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    TraceWatch, children_for_thread, ensure_children_watch, err_response, forward_to_daemon,
-    list_task_summaries, ok_response, read_task_trace, require_known_thread, require_thread_id,
-    snapshot_for_watch, socket_for_thread, stop_trace_watch, stream_trace, write_response,
+    TraceWatch, children_for_thread, confirm_cancel, ensure_children_watch, err_response,
+    forward_to_daemon, list_task_summaries, ok_response, preview_cancel, read_task_trace,
+    require_known_thread, require_thread_id, snapshot_for_watch, socket_for_thread,
+    stop_trace_watch, stream_trace, write_response,
 };
 /// 处理本域的一个 RPC 请求。
 ///
@@ -50,7 +51,7 @@ pub(crate) async fn handle(
             }
             // 列表是尽力而为的只读视图:attach 未就绪或 daemon 不可达时返回空表,
             // 而不是报错。桌面端的暂留区因此永远能渲染,turn 也照常跑。
-            let snapshot = list_task_summaries(state.runtimes, state.threads, &thread_id);
+            let snapshot = list_task_summaries(state.runtimes, state.threads, &thread_id).await;
             let children = children_for_thread(&snapshot.unwrap_or_default(), &thread_id);
             // 守望者借此建立(已有则复用)。会话就绪的另外两个入口——`thread/resume`
             // 与 `thread/start`——也会自己建一次，所以这里不再是唯一的机会：
@@ -101,7 +102,7 @@ pub(crate) async fn handle(
                 .await?;
                 return Ok(Flow::Continue);
             };
-            match read_task_trace(state.runtimes, state.threads, &thread_id, &task_id) {
+            match read_task_trace(state.runtimes, state.threads, &thread_id, &task_id).await {
                 Ok((rows, high_water_id)) => {
                     write_response(
                         state.hub,
@@ -151,7 +152,7 @@ pub(crate) async fn handle(
             if let Some(previous) = state.trace_watches.remove(&thread_id) {
                 previous.stop().await;
             }
-            match snapshot_for_watch(state.runtimes, state.threads, &thread_id, &task_id) {
+            match snapshot_for_watch(state.runtimes, state.threads, &thread_id, &task_id).await {
                 Ok((rows, high_water_id)) => {
                     let handle = tokio::spawn(stream_trace(
                         Arc::clone(state.hub),
@@ -220,7 +221,9 @@ pub(crate) async fn handle(
                     task_id: task_id.clone(),
                     message,
                 },
-            ) {
+            )
+            .await
+            {
                 Ok(_) => {
                     write_response(
                         state.hub,
@@ -267,44 +270,18 @@ pub(crate) async fn handle(
             };
             // 取消必须两步:预览拿 token,确认才真取消。这里只做第一步,
             // 绝不代客户端跳过确认。
-            match forward_to_daemon(
-                state.runtimes,
-                state.threads,
-                &thread_id,
-                yi_agent_store::ipc::IpcRequest::PreviewCancel {
-                    task_id: task_id.clone(),
-                    recursive: false,
-                },
-            ) {
-                Ok(yi_agent_store::ipc::IpcResponse::CancelPreview {
-                    confirmation_token,
-                    task_ids,
-                    expires_in_secs,
-                    ..
-                }) => {
+            match preview_cancel(state.runtimes, state.threads, &thread_id, &task_id, false).await {
+                Ok(preview) => {
                     write_response(
                         state.hub,
                         state.client,
                         ok_response(
                             id,
                             json!({
-                                "confirmationToken": confirmation_token,
-                                "taskIds": task_ids,
-                                "expiresInSecs": expires_in_secs,
+                                "confirmationToken": preview.confirmation_token,
+                                "taskIds": preview.task_ids,
+                                "expiresInSecs": preview.expires_in_secs,
                             }),
-                        ),
-                    )
-                    .await?;
-                }
-                Ok(other) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(
-                            id,
-                            RpcError::internal(format!(
-                                "daemon returned a non-preview response: {other:?}"
-                            )),
                         ),
                     )
                     .await?;
@@ -355,17 +332,17 @@ pub(crate) async fn handle(
                 .await?;
                 return Ok(Flow::Continue);
             };
-            match forward_to_daemon(
+            match confirm_cancel(
                 state.runtimes,
                 state.threads,
                 &thread_id,
-                yi_agent_store::ipc::IpcRequest::ConfirmCancel {
-                    task_id: task_id.clone(),
-                    recursive: false,
-                    confirmation_token,
-                },
-            ) {
-                Ok(_) => {
+                &task_id,
+                false,
+                &confirmation_token,
+            )
+            .await
+            {
+                Ok(()) => {
                     write_response(
                         state.hub,
                         state.client,

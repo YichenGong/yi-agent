@@ -129,7 +129,7 @@ impl TraceSubscription {
         if let IpcResponse::Error { code, message } = &envelope.result {
             return Err(IpcError::Remote {
                 code: *code,
-                message: message.clone().unwrap_or_else(|| code.to_string()),
+                message: message.clone(),
             });
         }
         Ok(envelope)

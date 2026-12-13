@@ -508,22 +508,13 @@ pub(crate) async fn handle(
                 match crate::server::socket_for_thread(state.runtimes, state.threads, &thread_id) {
                     Some(socket) => {
                         let tid = thread_id.clone();
-                        tokio::task::spawn_blocking(
-                            move || match yi_agent_store::ipc::send_request(
-                                &socket,
-                                yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
-                                    session_id: None,
-                                    active_only: false,
-                                    thread_id: Some(tid.clone()),
-                                },
-                            ) {
-                                Ok(yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks }) => {
-                                    let children = crate::server::children_for_thread(&tasks, &tid);
-                                    Some(crate::server::subagent_totals(&children))
-                                }
-                                _ => None,
-                            },
-                        )
+                        tokio::task::spawn_blocking(move || {
+                            let tasks = yi_agent_store::ipc::DaemonClient::with_socket(socket)
+                                .list_tasks(None, false, Some(tid.clone()))
+                                .ok()?;
+                            let children = crate::server::children_for_thread(&tasks, &tid);
+                            Some(crate::server::subagent_totals(&children))
+                        })
                         .await
                         .ok()
                         .flatten()

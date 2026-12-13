@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use yi_agent_runtime::config::RuntimeConfig;
-use yi_agent_store::ipc::{IpcError, IpcRequest, IpcResponse, send_request};
+use yi_agent_store::ipc::{DaemonClient, IpcError, IpcRequest, IpcResponse};
 
 use crate::attach::{self, AttachedProjectRuntime};
 
@@ -362,11 +362,14 @@ impl RuntimeBinding {
         F: Fn(&RuntimeHandle) -> IpcRequest,
     {
         let (handle, generation) = self.current_with_generation();
-        match send_request(&handle.socket_path, build(&handle)) {
+        // The raw frame, not a typed method: the caller relays it and decides
+        // what each variant means, which a typed `Result` would have to guess.
+        match DaemonClient::with_socket(handle.socket_path.clone()).send(build(&handle)) {
             Ok(response) => Ok((response, generation)),
             Err(error) if is_liveness_error(&error) => {
                 let (handle, generation) = self.repair_with_generation()?;
-                send_request(&handle.socket_path, build(&handle))
+                DaemonClient::with_socket(handle.socket_path.clone())
+                    .send(build(&handle))
                     .map(|response| (response, generation))
                     .map_err(|e| e.to_string())
             }
@@ -395,8 +398,12 @@ impl RuntimeBinding {
         let Ok(handle) = self.current() else {
             return;
         };
-        if let Err(error) = send_request(
-            &handle.socket_path,
+        // The raw frame, not `detach_root`: the typed method wants a whole
+        // `AttachedRoot`, and a `RuntimeHandle` only knows the workspace root,
+        // not the lease and branch the type carries. Inventing one to satisfy
+        // the signature would put fiction on the wire; the detach frame itself
+        // names only the triple below.
+        if let Err(error) = DaemonClient::with_socket(handle.socket_path.clone()).send(
             IpcRequest::DetachApplicationRoot {
                 session_id: handle.session_id.clone(),
                 root_task_id: handle.task_id.clone(),
@@ -412,26 +419,29 @@ impl RuntimeBinding {
 /// class worth repairing. Business rejections (a frame too large, a validation
 /// error) arrive as `Ok(Error { .. })` or as transport-adjacent errors and must
 /// not trigger a takeover.
+///
+/// This is [`IpcError::is_transport_gone`] **plus** two things that helper
+/// deliberately leaves out, because they answer a different question:
+///
+/// - A read deadline (`TimedOut` on Linux, `EAGAIN`/`WouldBlock` on macOS) proves
+///   the peer accepted the connection and then stayed quiet. For *liveness* that
+///   is still "worth repairing": a wedged daemon that never replies must be
+///   replaced, or the self-heal path never runs. But it must never be read as
+///   "the socket is gone" -- `attach::is_dead_io` and the transport-gone check
+///   correctly exclude it, since answering "dead" there starts a rival daemon
+///   beside a busy one.
+/// - A truncated frame means bytes did come back, so the peer is not absent; yet
+///   the request's fate is unknown and a repair-and-retry is the only recovery.
+///
+/// Keeping the extra conditions here, at the one caller that needs them, is why
+/// the shared helper can stay narrow.
 pub fn is_liveness_error(error: &IpcError) -> bool {
-    match error {
-        IpcError::Io(io) => matches!(
+    error.is_transport_gone()
+        || matches!(error, IpcError::Io(io) if matches!(
             io.kind(),
-            std::io::ErrorKind::NotFound
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::UnexpectedEof
-                // A read deadline is the peer saying "no reply yet". macOS
-                // reports it as `EAGAIN`, Linux as `TimedOut`; without both the
-                // self-heal path never ran for a timeout on macOS.
-                | std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::WouldBlock
-        ),
-        IpcError::TruncatedFrame { .. } => true,
-        _ => false,
-    }
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ))
+        || matches!(error, IpcError::TruncatedFrame { .. })
 }
 
 /// 这个应答是否在说「你手里的 root 我不认识」。

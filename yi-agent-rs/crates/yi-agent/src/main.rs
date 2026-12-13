@@ -33,13 +33,6 @@ use crate::config::{
     AgentAction, Cli, Command, DaemonAction, FlagsAction, PairAction, ScheduleAction,
 };
 
-fn format_ipc_error(code: yi_agent_store::ipc::IpcErrorCode, message: Option<String>) -> String {
-    match message {
-        Some(message) => format!("{code}: {message}"),
-        None => code.to_string(),
-    }
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -535,89 +528,60 @@ fn control_agents(cli: &Cli, project: Option<std::path::PathBuf>, all: bool) -> 
     Ok(())
 }
 
+/// Maps an IPC failure onto the CLI's diagnostic.
+///
+/// Kept as two arms on purpose: a transport failure means the daemon is not
+/// there, while a rejection means it answered and said no. Reporting the second
+/// as "unavailable" would tell the user to restart a healthy daemon.
+fn daemon_control_error(action: &str, error: yi_agent_store::ipc::IpcError) -> anyhow::Error {
+    match &error {
+        yi_agent_store::ipc::IpcError::Remote { .. } => {
+            anyhow::anyhow!("runtime daemon rejected {action}: {error}")
+        }
+        _ => anyhow::anyhow!("runtime daemon is unavailable; run `yi-agent daemon start`: {error}"),
+    }
+}
+
+/// [`daemon_control_error`] for `yi-agent daemon status|stop`.
+///
+/// Those two commands predate the "run `yi-agent daemon start`" hint and their
+/// transport line never carried it, so they keep one of their own rather than
+/// having the hint appended to output nobody asked to change.
+///
+/// No rejection arm: its only caller sends through
+/// [`DaemonClient::send`](yi_agent_store::ipc::DaemonClient::send), which hands
+/// back an `Error` frame as `Ok(IpcResponse::Error { .. })` rather than
+/// `Err(IpcError::Remote)`. Rejections are therefore recognised and formatted
+/// at that call site, and by the time this is reached the failure can only be a
+/// transport one.
+fn daemon_lifecycle_error(error: yi_agent_store::ipc::IpcError) -> anyhow::Error {
+    anyhow::anyhow!("runtime daemon is unavailable: {error}")
+}
+
 fn control_agent(cli: &Cli, action: AgentAction) -> Result<()> {
     let workdir = config::resolve_workdir(cli)?;
     let socket = yi_agent_store::ipc::socket_path_for(&runtime_directory_for(&workdir))?;
-    let request = match action {
-        AgentAction::Show { task_id } => yi_agent_store::ipc::IpcRequest::InspectTask { task_id },
-        AgentAction::Events { task_id, follow } => {
-            if follow {
-                return follow_task_events(&socket, task_id);
-            }
-            yi_agent_store::ipc::IpcRequest::ReadTaskEvents {
-                task_id,
-                after_event_id: None,
-            }
-        }
-        AgentAction::Mailbox { task_id } => {
-            yi_agent_store::ipc::IpcRequest::ReadTaskMailbox { task_id }
-        }
-        AgentAction::Diff { task_id } => yi_agent_store::ipc::IpcRequest::ReadTaskDiff { task_id },
-        AgentAction::Message { task_id, text, .. } => {
-            yi_agent_store::ipc::IpcRequest::SendUserMessage {
-                task_id,
-                message: text,
-            }
-        }
-        AgentAction::Cancel {
-            task_id,
-            recursive,
-            yes,
-            confirmation,
-        } => {
-            if !yes {
-                return show_cancel_preview(&socket, task_id, recursive);
-            }
-            let confirmation_token = confirmation.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "cancel confirmation token is required; rerun without --yes to create a preview"
-                )
-            })?;
-            yi_agent_store::ipc::IpcRequest::ConfirmCancel {
-                task_id,
-                recursive,
-                confirmation_token,
-            }
-        }
-        AgentAction::Pause { task_id } => {
-            let session_id = inspect_session(&socket, &task_id)?;
-            yi_agent_store::ipc::IpcRequest::PauseTask {
-                session_id,
-                task_id,
-            }
-        }
-        AgentAction::Resume { task_id } => {
-            let session_id = inspect_session(&socket, &task_id)?;
-            yi_agent_store::ipc::IpcRequest::ResumeTask {
-                session_id,
-                task_id,
-            }
-        }
-        AgentAction::Retry { task_id } => {
-            let session_id = inspect_session(&socket, &task_id)?;
-            yi_agent_store::ipc::IpcRequest::RetryTask {
-                session_id,
-                task_id,
-            }
-        }
-        other => {
-            anyhow::bail!("agent control `{other:?}` is not yet supported by this daemon version")
-        }
-    };
-    match yi_agent_store::ipc::send_request(&socket, request).map_err(|error| {
-        anyhow::anyhow!("runtime daemon is unavailable; run `yi-agent daemon start`: {error}")
-    })? {
-        yi_agent_store::ipc::IpcResponse::TaskDetail(detail) => {
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket);
+    let reject_request =
+        |error: yi_agent_store::ipc::IpcError| daemon_control_error("request", error);
+    match action {
+        AgentAction::Show { task_id } => {
+            let detail = client.inspect_task(&task_id).map_err(reject_request)?;
             println!("{} {}", detail.task_id, detail.state);
             Ok(())
         }
-        yi_agent_store::ipc::IpcResponse::TaskEvents { events } => {
+        AgentAction::Events { task_id, follow } => {
+            if follow {
+                return follow_task_events(&client, task_id);
+            }
+            let events = client.read_events(&task_id, None).map_err(reject_request)?;
             for event in events {
                 println!("{}", task_event_line(&event));
             }
             Ok(())
         }
-        yi_agent_store::ipc::IpcResponse::TaskMailbox { messages } => {
+        AgentAction::Mailbox { task_id } => {
+            let messages = client.read_mailbox(&task_id).map_err(reject_request)?;
             for message in messages {
                 println!(
                     "{} {} {} {}",
@@ -626,70 +590,70 @@ fn control_agent(cli: &Cli, action: AgentAction) -> Result<()> {
             }
             Ok(())
         }
-        yi_agent_store::ipc::IpcResponse::TaskDiff {
-            task_id,
-            delivery_json,
-            diff,
-        } => {
-            println!("{task_id} {delivery_json}");
-            if let Some(diff) = diff {
+        AgentAction::Diff { task_id } => {
+            let diff = client.read_diff(&task_id).map_err(reject_request)?;
+            println!("{} {}", diff.task_id, diff.delivery_json);
+            if let Some(diff) = diff.diff {
                 println!("{diff}");
             }
             Ok(())
         }
-        yi_agent_store::ipc::IpcResponse::TaskCancelled
-        | yi_agent_store::ipc::IpcResponse::TaskPaused
-        | yi_agent_store::ipc::IpcResponse::TaskResumed
-        | yi_agent_store::ipc::IpcResponse::TaskRetried
-        | yi_agent_store::ipc::IpcResponse::MessageQueued => Ok(()),
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => anyhow::bail!(
-            "runtime daemon rejected request: {}",
-            format_ipc_error(code, message)
-        ),
-        other => anyhow::bail!("unexpected runtime daemon response: {other:?}"),
-    }
-}
-
-fn show_cancel_preview(socket: &std::path::Path, task_id: String, recursive: bool) -> Result<()> {
-    match yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::PreviewCancel { task_id, recursive },
-    )
-    .map_err(|error| {
-        anyhow::anyhow!("runtime daemon is unavailable; run `yi-agent daemon start`: {error}")
-    })? {
-        yi_agent_store::ipc::IpcResponse::CancelPreview {
-            confirmation_token,
-            task_ids,
-            expires_in_secs,
-            ..
+        AgentAction::Message { task_id, text, .. } => client
+            .send_user_message(&task_id, &text)
+            .map_err(reject_request),
+        AgentAction::Cancel {
+            task_id,
+            recursive,
+            yes,
+            confirmation,
         } => {
-            println!("affected tasks: {}", task_ids.join(", "));
-            println!(
-                "rerun with --yes --confirmation {confirmation_token} within {expires_in_secs}s"
-            );
-            Ok(())
+            if !yes {
+                return show_cancel_preview(&client, task_id, recursive);
+            }
+            let confirmation_token = confirmation.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cancel confirmation token is required; rerun without --yes to create a preview"
+                )
+            })?;
+            client
+                .confirm_cancel(&task_id, recursive, &confirmation_token)
+                .map_err(reject_request)
         }
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => anyhow::bail!(
-            "runtime daemon rejected cancel preview: {}",
-            format_ipc_error(code, message)
-        ),
-        other => anyhow::bail!("unexpected runtime cancel preview response: {other:?}"),
+        AgentAction::Pause { task_id } => client.pause_task(&task_id).map_err(reject_request),
+        AgentAction::Resume { task_id } => client.resume_task(&task_id).map_err(reject_request),
+        AgentAction::Retry { task_id } => client.retry_task(&task_id).map_err(reject_request),
+        other => {
+            anyhow::bail!("agent control `{other:?}` is not yet supported by this daemon version")
+        }
     }
 }
 
-fn follow_task_events(socket: &std::path::Path, task_id: String) -> Result<()> {
-    let mut subscription = yi_agent_store::ipc::subscribe_with_filters(
-        socket,
-        0,
-        yi_agent_store::ipc::SubscriptionFilters {
-            task_ids: vec![task_id],
-            kinds: Vec::new(),
-        },
-    )
-    .map_err(|error| {
-        anyhow::anyhow!("runtime daemon is unavailable; run `yi-agent daemon start`: {error}")
-    })?;
+fn show_cancel_preview(
+    client: &yi_agent_store::ipc::DaemonClient,
+    task_id: String,
+    recursive: bool,
+) -> Result<()> {
+    let preview = client
+        .preview_cancel(&task_id, recursive)
+        .map_err(|error| daemon_control_error("cancel preview", error))?;
+    println!("affected tasks: {}", preview.task_ids.join(", "));
+    println!(
+        "rerun with --yes --confirmation {} within {}s",
+        preview.confirmation_token, preview.expires_in_secs
+    );
+    Ok(())
+}
+
+fn follow_task_events(client: &yi_agent_store::ipc::DaemonClient, task_id: String) -> Result<()> {
+    let mut subscription = client
+        .subscribe_events(
+            0,
+            yi_agent_store::ipc::SubscriptionFilters {
+                task_ids: vec![task_id],
+                kinds: Vec::new(),
+            },
+        )
+        .map_err(|error| daemon_control_error("event subscription", error))?;
 
     loop {
         match subscription.next_response()? {
@@ -706,37 +670,18 @@ fn follow_task_events(socket: &std::path::Path, task_id: String) -> Result<()> {
                     "daemon event stream requires resync; rerun `yi-agent agent events --follow`"
                 )
             }
-            yi_agent_store::ipc::IpcResponse::Error { code, message } => {
-                anyhow::bail!(
-                    "runtime daemon rejected event subscription: {}",
-                    format_ipc_error(code, message)
-                )
+            other => {
+                if let Some(rejection) = yi_agent_store::ipc::remote_error(&other) {
+                    anyhow::bail!("runtime daemon rejected event subscription: {rejection}");
+                }
+                anyhow::bail!("unexpected runtime event subscription response: {other:?}")
             }
-            other => anyhow::bail!("unexpected runtime event subscription response: {other:?}"),
         }
     }
 }
 
 fn task_event_line(event: &yi_agent_store::ipc::IpcEvent) -> String {
     format!("{} {} {}", event.event_id, event.kind, event.payload_json)
-}
-
-fn inspect_session(socket: &std::path::Path, task_id: &str) -> Result<String> {
-    match yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::InspectTask {
-            task_id: task_id.into(),
-        },
-    )? {
-        yi_agent_store::ipc::IpcResponse::TaskDetail(detail) => Ok(detail.session_id),
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => {
-            anyhow::bail!(
-                "runtime daemon rejected request: {}",
-                format_ipc_error(code, message)
-            )
-        }
-        other => anyhow::bail!("unexpected runtime daemon response: {other:?}"),
-    }
 }
 
 fn control_schedule(cli: &Cli, action: &ScheduleAction) -> Result<()> {
@@ -766,23 +711,25 @@ fn control_schedule(cli: &Cli, action: &ScheduleAction) -> Result<()> {
         return Ok(());
     }
     let socket = yi_agent_store::ipc::socket_path_for(&runtime_directory_for(&config.workdir))?;
-    match yi_agent_store::ipc::send_request(
-        &socket,
-        yi_agent_store::ipc::IpcRequest::CreateSchedule {
-            cron: preview.definition.cron,
-            objective: preview.definition.objective,
-        },
-    )? {
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket);
+    // `CreateSchedule` has no typed method on `DaemonClient`: it is the CLI's
+    // only caller, so a dedicated one would be a one-use wrapper. It still goes
+    // through `send` on the client, which keeps `reply_budget`, and the
+    // rejection is read with the same `remote_error` the typed methods use.
+    let response = client.send(yi_agent_store::ipc::IpcRequest::CreateSchedule {
+        cron: preview.definition.cron,
+        objective: preview.definition.objective,
+    })?;
+    match response {
         yi_agent_store::ipc::IpcResponse::ScheduleCreated { schedule_id } => {
-            println!("schedule created: {schedule_id}")
+            println!("schedule created: {schedule_id}");
         }
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => {
-            anyhow::bail!(
-                "runtime daemon rejected schedule: {}",
-                format_ipc_error(code, message)
-            )
+        other => {
+            if let Some(rejection) = yi_agent_store::ipc::remote_error(&other) {
+                anyhow::bail!("runtime daemon rejected schedule: {rejection}");
+            }
+            anyhow::bail!("unexpected runtime daemon response: {other:?}");
         }
-        other => anyhow::bail!("unexpected runtime daemon response: {other:?}"),
     }
     Ok(())
 }
@@ -846,6 +793,26 @@ pub(crate) fn wait_for_daemon(
     }
 }
 
+/// 一个 daemon 是否就站在那个 socket 上。
+///
+/// 语义刻意与旧的 `send_request(Status).is_ok()` 逐字一致：**只要读回一帧就算
+/// 在**，哪怕那帧是 `Error`/`UnsupportedProtocol`。这正是
+/// [`DaemonClient::answers`] 的契约，与 `probe_status` 不同：后者把这两种帧当
+/// 成失败（它问的是"能读状态吗"，不是"有人应答吗"）。两处探针都只需要"有人
+/// 在"这一层：一个卡在坏仓库上的 daemon 仍会对 `Status` 回 `Error(internal)`，
+/// 旧代码据此判"已经在跑"并直接报错退出；若改用 `probe_status` 会判"没在跑"，
+/// 去拉起第二个 daemon，白等一轮锁竞争。
+///
+/// 预算仍是 `reply_budget(Status)`（30s），并覆盖 connect / write / read ——
+/// 旧的 `send_request` 只在 `read` 上设了超时。
+fn daemon_answers(socket: &std::path::Path) -> bool {
+    yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf()).answers(
+        &yi_agent_store::deadline::Deadline::after(yi_agent_store::ipc::reply_budget(
+            &yi_agent_store::ipc::IpcRequest::Status,
+        )),
+    )
+}
+
 pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
     let workdir = config::resolve_workdir(cli)?;
     let runtime_dir = runtime_directory_for(&workdir);
@@ -853,9 +820,7 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
     let database = runtime_database_path(&runtime_dir);
     match action {
         DaemonAction::Start => {
-            if yi_agent_store::ipc::send_request(&runtime, yi_agent_store::ipc::IpcRequest::Status)
-                .is_ok()
-            {
+            if daemon_answers(&runtime) {
                 anyhow::bail!("runtime daemon is already running")
             }
             // A manually started daemon creates the same project-local state
@@ -869,13 +834,7 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
                 .current_dir(&workdir)
                 .spawn()?;
             match wait_for_daemon(
-                || {
-                    yi_agent_store::ipc::send_request(
-                        &runtime,
-                        yi_agent_store::ipc::IpcRequest::Status,
-                    )
-                    .is_ok()
-                },
+                || daemon_answers(&runtime),
                 || child.try_wait().ok().flatten(),
                 DAEMON_READY_BUDGET,
                 std::thread::sleep,
@@ -1015,6 +974,12 @@ fn ignore_project_local_runtime_state(workdir: &std::path::Path) {
 }
 
 fn control_daemon_client(action: DaemonAction, runtime: &std::path::Path) -> Result<()> {
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(runtime.to_path_buf());
+    let reject = |error: yi_agent_store::ipc::IpcError| daemon_lifecycle_error(error);
+    // Raw frames on purpose: a version-skewed daemon answers `UnsupportedProtocol`,
+    // which is neither a rejection nor a wrong variant. It has its own sentence
+    // ("protocol is incompatible"), and the typed methods would fold it into a
+    // generic unexpected-response error. `send` still keeps `reply_budget`.
     let request = match action {
         DaemonAction::Status => yi_agent_store::ipc::IpcRequest::Status,
         DaemonAction::Stop => yi_agent_store::ipc::IpcRequest::Stop,
@@ -1022,8 +987,7 @@ fn control_daemon_client(action: DaemonAction, runtime: &std::path::Path) -> Res
             unreachable!("handled by its own arm")
         }
     };
-    let response = yi_agent_store::ipc::send_request(runtime, request)
-        .map_err(|error| anyhow::anyhow!("runtime daemon is unavailable: {error}"))?;
+    let response = client.send(request).map_err(reject)?;
     match response {
         yi_agent_store::ipc::IpcResponse::Status {
             high_water_event_id,
@@ -1046,13 +1010,12 @@ fn control_daemon_client(action: DaemonAction, runtime: &std::path::Path) -> Res
         yi_agent_store::ipc::IpcResponse::UnsupportedProtocol { .. } => {
             anyhow::bail!("runtime daemon protocol is incompatible")
         }
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => {
-            anyhow::bail!(
-                "runtime daemon rejected request: {}",
-                format_ipc_error(code, message)
-            )
+        other => {
+            if let Some(rejection) = yi_agent_store::ipc::remote_error(&other) {
+                anyhow::bail!("runtime daemon rejected request: {rejection}");
+            }
+            anyhow::bail!("unexpected runtime daemon response: {other:?}")
         }
-        other => anyhow::bail!("unexpected runtime daemon response: {other:?}"),
     }
     Ok(())
 }
@@ -1151,40 +1114,48 @@ fn attach_headless_runtime(
         Err(yi_agent_store::ipc::IpcError::AlreadyRunning { .. }) => None,
         Err(error) => anyhow::bail!("could not start subagent runtime: {error}"),
     };
-    let response = yi_agent_store::ipc::send_request(
-        &socket_path,
-        attach_application_root_request(
-            // The root *is* this conversation's container, so it is keyed the same
-            // way: a `run` that delegates must attach the container its turn will
-            // write as, not a second, process-specific root. A retry or a resumed
-            // thread therefore adopts the same container instead of minting one.
-            conversation.map(yi_agent_subagent::thread_root::application_root_key),
-            format!(
-                "headless:{}:{}:{}",
-                std::process::id(),
-                config.workdir.display(),
-                uuid::Uuid::new_v4()
-            ),
-            config.workdir.clone(),
-        ),
-    )
-    .map_err(|error| anyhow::anyhow!("could not attach headless subagent runtime: {error}"))?;
-    let yi_agent_store::ipc::IpcResponse::ApplicationRootAttached {
-        session_id,
-        root_task_id,
-        message_capability,
+    let yi_agent_store::ipc::IpcRequest::AttachApplicationRoot {
+        idempotency_key,
         workspace,
-    } = response
+        extra_roots,
+        client_run_id,
+    } = attach_application_root_request(
+        // The root *is* this conversation's container, so it is keyed the same
+        // way: a `run` that delegates must attach the container its turn will
+        // write as, not a second, process-specific root. A retry or a resumed
+        // thread therefore adopts the same container instead of minting one.
+        conversation.map(yi_agent_subagent::thread_root::application_root_key),
+        format!(
+            "headless:{}:{}:{}",
+            std::process::id(),
+            config.workdir.display(),
+            uuid::Uuid::new_v4()
+        ),
+        config.workdir.clone(),
+    )
     else {
-        anyhow::bail!("{}", runtime_attached_root_rejection(&response));
+        unreachable!("attach_application_root_request only builds an attach request")
+    };
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket_path.clone());
+    let attached = match client.attach_root(idempotency_key, workspace, extra_roots, client_run_id)
+    {
+        Ok(attached) => attached,
+        Err(error @ yi_agent_store::ipc::IpcError::Remote { .. }) => {
+            anyhow::bail!("{}", runtime_attached_root_rejection(&error))
+        }
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "could not attach headless subagent runtime: {error}"
+            ));
+        }
     };
     Ok(HeadlessRuntimeSession {
         socket_path,
         attached_root: crate::tui::subagents::AttachedRoot {
-            session_id,
-            task_id: root_task_id,
-            capability: message_capability,
-            workspace,
+            session_id: attached.session_id,
+            task_id: attached.root_task_id,
+            capability: attached.message_capability,
+            workspace: attached.workspace,
         },
         embedded_daemon,
     })
@@ -1302,24 +1273,14 @@ fn worker_factory_unavailable_reason(error: &anyhow::Error) -> String {
 /// checkout) behind `Error { code: InvalidState, message: Some(...) }`, which
 /// reads like an internal admission fault rather than a local git state
 /// problem the user can fix.
-fn runtime_attached_root_rejection(response: &yi_agent_store::ipc::IpcResponse) -> String {
-    match response {
-        yi_agent_store::ipc::IpcResponse::Error {
-            code,
-            message: Some(message),
-        } => format!(
-            "daemon rejected the runtime attachment: {code}: {message}; \
-             subagent delegation is disabled for this session"
-        ),
-        yi_agent_store::ipc::IpcResponse::Error {
-            code,
-            message: None,
-        } => format!(
-            "daemon rejected the runtime attachment: {code}; \
-             subagent delegation is disabled for this session"
-        ),
-        other => format!("daemon rejected the runtime attachment: {other:?}"),
-    }
+fn runtime_attached_root_rejection(error: &yi_agent_store::ipc::IpcError) -> String {
+    // `IpcError::Remote` prints `code: message` when there is a message and a
+    // bare `code` when there is not, which is exactly what the two old arms
+    // rendered by hand.
+    format!(
+        "daemon rejected the runtime attachment: {error}; \
+         subagent delegation is disabled for this session"
+    )
 }
 
 /// Retires a *wedged* local daemon so the caller can replace it.
@@ -1441,39 +1402,41 @@ fn attach_tui_runtime(
         config.workdir.display(),
         uuid::Uuid::new_v4()
     );
-    let response = match yi_agent_store::ipc::send_request(
-        &socket_path,
-        attach_application_root_request(
-            conversation.map(yi_agent_subagent::thread_root::application_root_key),
-            idempotency_key,
-            config.workdir.clone(),
-        ),
-    ) {
-        Ok(response) => response,
+    let yi_agent_store::ipc::IpcRequest::AttachApplicationRoot {
+        idempotency_key,
+        workspace,
+        extra_roots,
+        client_run_id,
+    } = attach_application_root_request(
+        conversation.map(yi_agent_subagent::thread_root::application_root_key),
+        idempotency_key,
+        config.workdir.clone(),
+    )
+    else {
+        unreachable!("attach_application_root_request only builds an attach request")
+    };
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket_path.clone());
+    let attached = match client.attach_root(idempotency_key, workspace, extra_roots, client_run_id)
+    {
+        Ok(attached) => attached,
+        Err(error @ yi_agent_store::ipc::IpcError::Remote { .. }) => {
+            let reason = runtime_attached_root_rejection(&error);
+            tracing::warn!(error = %error, "{reason}");
+            return TuiRuntimeSession::unavailable(reason);
+        }
         Err(error) => {
             let reason = format!("could not reach the runtime socket: {error}");
             tracing::warn!(error = %error, "{reason}");
             return TuiRuntimeSession::unavailable(reason);
         }
     };
-    let yi_agent_store::ipc::IpcResponse::ApplicationRootAttached {
-        session_id,
-        root_task_id,
-        message_capability,
-        workspace,
-    } = response
-    else {
-        let reason = runtime_attached_root_rejection(&response);
-        tracing::warn!(response = ?response, "{reason}");
-        return TuiRuntimeSession::unavailable(reason);
-    };
     TuiRuntimeSession::Attached(Box::new(AttachedTuiRuntime {
         socket_path,
         attached_root: crate::tui::subagents::AttachedRoot {
-            session_id,
-            task_id: root_task_id,
-            capability: message_capability,
-            workspace,
+            session_id: attached.session_id,
+            task_id: attached.root_task_id,
+            capability: attached.message_capability,
+            workspace: attached.workspace,
         },
         embedded_daemon,
         supervisor: yi_agent_runtime::supervise::for_daemon_ownership(
@@ -6952,12 +6915,12 @@ mod tests {
 
     #[test]
     fn attach_rejection_reason_surfaces_the_daemon_message_not_a_debug_dump() {
-        let response = yi_agent_store::ipc::IpcResponse::Error {
+        let error = yi_agent_store::ipc::IpcError::Remote {
             code: yi_agent_store::ipc::IpcErrorCode::InvalidState,
             message: Some("worker startup failed: Git workspace error: parent worktree is dirty: /tmp/p — a coding root needs a clean checkout; commit or stash the changes first".into()),
         };
 
-        let reason = runtime_attached_root_rejection(&response);
+        let reason = runtime_attached_root_rejection(&error);
 
         assert!(
             reason.contains("parent worktree is dirty"),
@@ -6975,12 +6938,12 @@ mod tests {
 
     #[test]
     fn attach_rejection_reason_degrades_gracefully_without_a_message() {
-        let response = yi_agent_store::ipc::IpcResponse::Error {
+        let error = yi_agent_store::ipc::IpcError::Remote {
             code: yi_agent_store::ipc::IpcErrorCode::Internal,
             message: None,
         };
 
-        let reason = runtime_attached_root_rejection(&response);
+        let reason = runtime_attached_root_rejection(&error);
 
         assert!(reason.contains("internal"), "got: {reason}");
         assert!(reason.contains("delegation is disabled"), "got: {reason}");

@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use yi_agent_store::ipc::{IpcRequest, send_request, socket_path_for};
+use yi_agent_store::ipc::{DaemonClient, IpcRequest, reply_budget, socket_path_for};
 
 /// How often the readiness and shutdown loops re-probe the socket.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -183,7 +183,18 @@ fn is_running_in(runtime: &Path) -> bool {
         // An unresolvable socket path means there is nothing to talk to.
         return false;
     };
-    send_request(&socket, IpcRequest::Status).is_ok()
+    // Any reply frame counts as running -- the same rule the old
+    // `send_request(Status).is_ok()` applied, and it must stay that way. A daemon
+    // wedged on a broken repository answers `Status` with `Error(internal)` but
+    // still owns the socket; `probe_status` would read that as absent, so
+    // `ensure_running_for_deadline` would spawn a rival daemon and `stop_in`
+    // would declare a live process already stopped.
+    //
+    // The deadline is `reply_budget(Status)`, the same 30s bound the old call
+    // imposed, now covering connect and write too -- `UnixStream::connect` has
+    // no timeout of its own, so a wedged daemon must not hang the supervisor.
+    let deadline = yi_agent_store::deadline::Deadline::after(reply_budget(&IpcRequest::Status));
+    DaemonClient::with_socket(socket).answers(&deadline)
 }
 
 /// Ask `project`'s daemon to stop, then wait until its socket goes quiet.
@@ -203,7 +214,7 @@ fn stop_in(runtime: &Path, project: &Path) -> Result<(), String> {
     })?;
 
     if is_running_in(runtime)
-        && let Err(error) = send_request(&socket, IpcRequest::Stop)
+        && let Err(error) = DaemonClient::with_socket(socket).stop()
     {
         // It died between the probe and the send: still a successful stop.
         if !is_running_in(runtime) {

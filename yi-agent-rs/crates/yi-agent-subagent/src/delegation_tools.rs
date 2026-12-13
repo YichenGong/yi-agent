@@ -359,8 +359,8 @@ fn abort_fork_upload(transport: &mut ForkTransport<'_>, token: &str) {
 ///
 /// Every failure after `BeginForkUpload` succeeds aborts the upload before
 /// returning. A chunk rejected by the daemon arrives as
-/// `Ok(IpcResponse::Error { .. })` -- `send_request` hands back whatever frame
-/// the daemon sent and only transport faults become `Err` -- so the `Ok(other)`
+/// `Ok(IpcResponse::Error { .. })` -- [`yi_agent_store::ipc::DaemonClient::send`] hands back whatever
+/// frame the daemon sent and only transport faults become `Err` -- so the `Ok(other)`
 /// arm is the normal rejection channel (bad base64, a seq gap, an over-length
 /// chunk, an unknown token), not an exotic one. The store keeps abandoned
 /// uploads until process exit with no TTL and no eviction, so a token dropped
@@ -437,7 +437,13 @@ fn upload_forked_context(
     };
     let payload = serde_json::to_vec(&messages)
         .map_err(|error| ToolResult::error(format!("could not encode forked context: {error}")))?;
-    let mut transport = |request| yi_agent_store::ipc::send_request(socket, request);
+    // The raw channel, not a typed method: `drive_fork_upload` reads a chunk
+    // rejection off the *frame* (`Ok(IpcResponse::Error { .. })`), so it needs
+    // the `Ok(error frame)` / `Err(transport)` split this client hands back
+    // verbatim. A typed method would fold the two into one `Err` and erase the
+    // distinction the upload's abort handling is built on.
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf());
+    let mut transport = |request| client.send(request);
     drive_fork_upload(
         &mut transport,
         handle.session_id.clone(),
@@ -457,8 +463,7 @@ fn upload_forked_context(
 /// means the call did not fork, and there is nothing to clean up.
 fn abort_unconsumed_fork(socket: &Path, fork_token: &Option<String>) {
     if let Some(token) = fork_token {
-        let _ = yi_agent_store::ipc::send_request(
-            socket,
+        let _ = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf()).send(
             yi_agent_store::ipc::IpcRequest::AbortForkUpload {
                 fork_token: token.clone(),
             },
@@ -726,16 +731,17 @@ impl Tool for DaemonInspectAgentTool {
             // inspect 已经走通（root 已被证明可用），重新取一次句柄即可；若取不
             // 到就不附 diff，与过去「diff 请求失败就不附」的处理一致。
             let hop = self.root.handle();
-            let diff = hop.map(|handle| {
-                yi_agent_store::ipc::send_request(
-                    &handle.socket_path,
-                    yi_agent_store::ipc::IpcRequest::ReadTaskDiff {
-                        task_id: task_id.clone(),
-                    },
-                )
+            let diff = hop.ok().and_then(|handle| {
+                yi_agent_store::ipc::DaemonClient::with_socket(handle.socket_path)
+                    .read_diff(&task_id)
+                    .ok()
             });
-            if let Ok(Ok(yi_agent_store::ipc::IpcResponse::TaskDiff { diff, .. })) = diff {
-                payload["diff"] = json!(diff);
+            // `IpcTaskDiff.diff` is `Option<String>` just like the frame's field
+            // was, so assigning it whole keeps the old rendering: a task that
+            // delivered but produced no diff still carries `"diff": null`
+            // rather than losing the key.
+            if let Some(diff) = diff {
+                payload["diff"] = json!(diff.diff);
             }
         }
         ToolResult::text(payload.to_string())

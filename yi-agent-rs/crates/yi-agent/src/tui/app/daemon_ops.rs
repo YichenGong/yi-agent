@@ -1,12 +1,17 @@
 use super::*;
 
-pub(crate) fn format_ipc_error(
-    code: yi_agent_store::ipc::IpcErrorCode,
-    message: Option<String>,
-) -> String {
-    match message {
-        Some(message) => format!("{code}: {message}"),
-        None => code.to_string(),
+/// 把一次 IPC 失败变成 TUI 读得懂的一句话。
+///
+/// 旧代码有两条路：daemon 明确拒绝时打 `daemon 拒绝<动作>: <code>: <message>`，
+/// 连不上时直接把 `io` 的错误原样交出。迁移到 [`DaemonClient`] 后两者都是
+/// `IpcError`，若一律加前缀，用户会在"daemon 根本没起来"时读到"daemon 拒绝
+/// 取消请求"——把不可达说成拒绝，指错了要查的方向。所以拒绝加前缀、其它原样。
+pub(super) fn daemon_rejection(action: &str, error: yi_agent_store::ipc::IpcError) -> String {
+    match error {
+        yi_agent_store::ipc::IpcError::Remote { .. } => {
+            format!("daemon 拒绝{action}: {error}")
+        }
+        other => other.to_string(),
     }
 }
 
@@ -23,16 +28,9 @@ pub(crate) fn daemon_agent_detail_at(
     socket: &std::path::Path,
     task_id: &str,
 ) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::InspectTask {
-            task_id: task_id.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    let yi_agent_store::ipc::IpcResponse::TaskDetail(detail) = response else {
-        return Err("daemon 返回了非任务详情响应".into());
-    };
+    let detail = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .inspect_task(task_id)
+        .map_err(|error| error.to_string())?;
     Ok(format!(
         "Agent {}\nsession: {}\nparent: {}\ndepth: {}\nstate: {}\ndelivery: {}",
         detail.task_id,
@@ -121,65 +119,48 @@ pub(crate) fn daemon_user_message_at(
     task_id: &str,
     message: &str,
 ) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::SendUserMessage {
-            task_id: task_id.to_owned(),
-            message: message.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    if !matches!(response, yi_agent_store::ipc::IpcResponse::MessageQueued) {
-        return Err("daemon 返回了非消息响应".into());
-    }
+    yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .send_user_message(task_id, message)
+        .map_err(|error| error.to_string())?;
     Ok(format!("已排队用户指令至任务: {task_id}"))
-}
-
-pub(crate) fn daemon_task_session_at(
-    socket: &std::path::Path,
-    task_id: &str,
-) -> Result<String, String> {
-    match yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::InspectTask {
-            task_id: task_id.into(),
-        },
-    )
-    .map_err(|error| error.to_string())?
-    {
-        yi_agent_store::ipc::IpcResponse::TaskDetail(detail) => Ok(detail.session_id),
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => {
-            Err(format_ipc_error(code, message))
-        }
-        _ => Err("daemon 返回了非任务详情响应".into()),
-    }
 }
 
 pub(crate) fn daemon_retry(workdir: &std::path::Path, task_id: &str) -> Result<String, String> {
     let socket = crate::runtime_socket_for(workdir).map_err(|error| error.to_string())?;
-    let session_id = daemon_task_session_at(&socket, task_id)?;
-    daemon_retry_at(&socket, &session_id, task_id)
+    // The client resolves the `session_id` hop itself; the `_at` form stays only
+    // because tests drive it with an explicit session.
+    yi_agent_store::ipc::DaemonClient::with_socket(socket)
+        .retry_task(task_id)
+        .map_err(|error| error.to_string())?;
+    Ok(format!("已请求重试任务: {task_id}"))
 }
 
 pub(crate) fn daemon_pause(workdir: &std::path::Path, task_id: &str) -> Result<String, String> {
     let socket = crate::runtime_socket_for(workdir).map_err(|error| error.to_string())?;
-    let session_id = daemon_task_session_at(&socket, task_id)?;
-    daemon_pause_at(&socket, &session_id, task_id)
+    yi_agent_store::ipc::DaemonClient::with_socket(socket)
+        .pause_task(task_id)
+        .map_err(|error| error.to_string())?;
+    Ok(format!("已请求暂停任务: {task_id}"))
 }
 
+/// Test-facing form of [`daemon_pause`]: the caller already holds the session.
+///
+/// Kept rather than deleted because `tui/app/tests.rs` asserts the Chinese
+/// result line through it. It still sends a raw control frame — the typed
+/// `pause_task` would re-resolve a `session_id` this caller just supplied.
+#[cfg(test)]
 pub(crate) fn daemon_pause_at(
     socket: &std::path::Path,
     session_id: &str,
     task_id: &str,
 ) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::PauseTask {
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf());
+    let response = client
+        .send(yi_agent_store::ipc::IpcRequest::PauseTask {
             session_id: session_id.to_owned(),
             task_id: task_id.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
+        })
+        .map_err(|error| error.to_string())?;
     if !matches!(response, yi_agent_store::ipc::IpcResponse::TaskPaused) {
         return Err("daemon 返回了非暂停响应".into());
     }
@@ -188,42 +169,46 @@ pub(crate) fn daemon_pause_at(
 
 pub(crate) fn daemon_resume(workdir: &std::path::Path, task_id: &str) -> Result<String, String> {
     let socket = crate::runtime_socket_for(workdir).map_err(|error| error.to_string())?;
-    let session_id = daemon_task_session_at(&socket, task_id)?;
-    daemon_resume_at(&socket, &session_id, task_id)
+    yi_agent_store::ipc::DaemonClient::with_socket(socket)
+        .resume_task(task_id)
+        .map_err(|error| error.to_string())?;
+    Ok(format!("已请求恢复任务: {task_id}"))
 }
 
+/// Test-facing form of [`daemon_resume`]; see [`daemon_pause_at`].
+#[cfg(test)]
 pub(crate) fn daemon_resume_at(
     socket: &std::path::Path,
     session_id: &str,
     task_id: &str,
 ) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::ResumeTask {
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf());
+    let response = client
+        .send(yi_agent_store::ipc::IpcRequest::ResumeTask {
             session_id: session_id.to_owned(),
             task_id: task_id.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
+        })
+        .map_err(|error| error.to_string())?;
     if !matches!(response, yi_agent_store::ipc::IpcResponse::TaskResumed) {
         return Err("daemon 返回了非恢复响应".into());
     }
     Ok(format!("已请求恢复任务: {task_id}"))
 }
 
+/// Test-facing form of [`daemon_retry`]; see [`daemon_pause_at`].
+#[cfg(test)]
 pub(crate) fn daemon_retry_at(
     socket: &std::path::Path,
     session_id: &str,
     task_id: &str,
 ) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::RetryTask {
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf());
+    let response = client
+        .send(yi_agent_store::ipc::IpcRequest::RetryTask {
             session_id: session_id.to_owned(),
             task_id: task_id.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
+        })
+        .map_err(|error| error.to_string())?;
     if !matches!(response, yi_agent_store::ipc::IpcResponse::TaskRetried) {
         return Err("daemon 返回了非重试响应".into());
     }
@@ -246,41 +231,31 @@ pub(crate) fn daemon_cancel_at(
     recursive: bool,
     confirmation: Option<&str>,
 ) -> Result<String, String> {
-    let request = match confirmation {
-        Some(confirmation_token) => yi_agent_store::ipc::IpcRequest::ConfirmCancel {
-            task_id: task_id.to_owned(),
-            recursive,
-            confirmation_token: confirmation_token.to_owned(),
-        },
-        None => yi_agent_store::ipc::IpcRequest::PreviewCancel {
-            task_id: task_id.to_owned(),
-            recursive,
-        },
-    };
-    let response =
-        yi_agent_store::ipc::send_request(socket, request).map_err(|error| error.to_string())?;
-    match response {
-        yi_agent_store::ipc::IpcResponse::CancelPreview {
-            confirmation_token,
-            task_ids,
-            expires_in_secs,
-            ..
-        } => Ok(format!(
-            "取消预览（{} 个任务）: {}；使用 /cancel {task_id}{} --confirm {confirmation_token} 在 {expires_in_secs}s 内确认",
-            task_ids.len(),
-            task_ids.join(", "),
-            if recursive { " --recursive" } else { "" },
-        )),
-        yi_agent_store::ipc::IpcResponse::TaskCancelled => Ok(if recursive {
-            format!("已递归取消任务树: {task_id}")
-        } else {
-            format!("已取消任务: {task_id}")
-        }),
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => Err(format!(
-            "daemon 拒绝取消请求: {}",
-            format_ipc_error(code, message)
-        )),
-        _ => Err("daemon 返回了非取消响应".into()),
+    let client = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf());
+    match confirmation {
+        None => {
+            let preview = client
+                .preview_cancel(task_id, recursive)
+                .map_err(|error| daemon_rejection("取消请求", error))?;
+            Ok(format!(
+                "取消预览（{} 个任务）: {}；使用 /cancel {task_id}{} --confirm {} 在 {}s 内确认",
+                preview.task_ids.len(),
+                preview.task_ids.join(", "),
+                if recursive { " --recursive" } else { "" },
+                preview.confirmation_token,
+                preview.expires_in_secs,
+            ))
+        }
+        Some(confirmation_token) => {
+            client
+                .confirm_cancel(task_id, recursive, confirmation_token)
+                .map_err(|error| daemon_rejection("取消请求", error))?;
+            Ok(if recursive {
+                format!("已递归取消任务树: {task_id}")
+            } else {
+                format!("已取消任务: {task_id}")
+            })
+        }
     }
 }
 
@@ -290,23 +265,10 @@ pub(crate) fn daemon_review(workdir: &std::path::Path, task_id: &str) -> Result<
 }
 
 pub(crate) fn daemon_review_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::ReadTaskDiff {
-            task_id: task_id.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    match response {
-        yi_agent_store::ipc::IpcResponse::TaskDiff { delivery_json, .. } => {
-            Ok(format!("Delivery 审查 {task_id}\n{delivery_json}"))
-        }
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => Err(format!(
-            "daemon 拒绝审查请求: {}",
-            format_ipc_error(code, message)
-        )),
-        _ => Err("daemon 返回了非审查响应".into()),
-    }
+    let diff = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .read_diff(task_id)
+        .map_err(|error| daemon_rejection("审查请求", error))?;
+    Ok(format!("Delivery 审查 {task_id}\n{}", diff.delivery_json))
 }
 
 pub(crate) fn daemon_events(workdir: &std::path::Path, task_id: &str) -> Result<String, String> {
@@ -315,34 +277,20 @@ pub(crate) fn daemon_events(workdir: &std::path::Path, task_id: &str) -> Result<
 }
 
 pub(crate) fn daemon_events_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::ReadTaskEvents {
-            task_id: task_id.to_owned(),
-            after_event_id: None,
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    match response {
-        yi_agent_store::ipc::IpcResponse::TaskEvents { events } if events.is_empty() => {
-            Ok(format!("Events {task_id}: 暂无事件"))
-        }
-        yi_agent_store::ipc::IpcResponse::TaskEvents { events } => {
-            let mut output = format!("Events {}（{} 条）", task_id, events.len());
-            for event in events {
-                output.push_str(&format!(
-                    "\n{} {} {}",
-                    event.event_id, event.kind, event.payload_json
-                ));
-            }
-            Ok(output)
-        }
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => Err(format!(
-            "daemon 拒绝事件请求: {}",
-            format_ipc_error(code, message)
-        )),
-        _ => Err("daemon 返回了非事件响应".into()),
+    let events = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .read_events(task_id, None)
+        .map_err(|error| daemon_rejection("事件请求", error))?;
+    if events.is_empty() {
+        return Ok(format!("Events {task_id}: 暂无事件"));
     }
+    let mut output = format!("Events {}（{} 条）", task_id, events.len());
+    for event in events {
+        output.push_str(&format!(
+            "\n{} {} {}",
+            event.event_id, event.kind, event.payload_json
+        ));
+    }
+    Ok(output)
 }
 
 pub(crate) fn daemon_diff(workdir: &std::path::Path, task_id: &str) -> Result<String, String> {
@@ -351,23 +299,10 @@ pub(crate) fn daemon_diff(workdir: &std::path::Path, task_id: &str) -> Result<St
 }
 
 pub(crate) fn daemon_diff_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::ReadTaskDiff {
-            task_id: task_id.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    match response {
-        yi_agent_store::ipc::IpcResponse::TaskDiff { delivery_json, .. } => {
-            Ok(format!("Diff {task_id}\n{delivery_json}"))
-        }
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => Err(format!(
-            "daemon 拒绝 diff 请求: {}",
-            format_ipc_error(code, message)
-        )),
-        _ => Err("daemon 返回了非 diff 响应".into()),
-    }
+    let diff = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .read_diff(task_id)
+        .map_err(|error| daemon_rejection("diff 请求", error))?;
+    Ok(format!("Diff {task_id}\n{}", diff.delivery_json))
 }
 
 pub(crate) fn daemon_mailbox(workdir: &std::path::Path, task_id: &str) -> Result<String, String> {
@@ -376,71 +311,43 @@ pub(crate) fn daemon_mailbox(workdir: &std::path::Path, task_id: &str) -> Result
 }
 
 pub(crate) fn daemon_mailbox_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::ReadTaskMailbox {
-            task_id: task_id.to_owned(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    match response {
-        yi_agent_store::ipc::IpcResponse::TaskMailbox { messages } if messages.is_empty() => {
-            Ok(format!("Mailbox {task_id}: 暂无消息"))
-        }
-        yi_agent_store::ipc::IpcResponse::TaskMailbox { messages } => {
-            let mut output = format!("Mailbox {}（{} 条）", task_id, messages.len());
-            for message in messages {
-                output.push_str(&format!(
-                    "\n{} {} priority={} {}",
-                    message.message_id, message.kind, message.priority, message.payload_json
-                ));
-            }
-            Ok(output)
-        }
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => Err(format!(
-            "daemon 拒绝 mailbox 请求: {}",
-            format_ipc_error(code, message)
-        )),
-        _ => Err("daemon 返回了非 mailbox 响应".into()),
+    let messages = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .read_mailbox(task_id)
+        .map_err(|error| daemon_rejection("mailbox 请求", error))?;
+    if messages.is_empty() {
+        return Ok(format!("Mailbox {task_id}: 暂无消息"));
     }
+    let mut output = format!("Mailbox {}（{} 条）", task_id, messages.len());
+    for message in messages {
+        output.push_str(&format!(
+            "\n{} {} priority={} {}",
+            message.message_id, message.kind, message.priority, message.payload_json
+        ));
+    }
+    Ok(output)
 }
 
 pub(crate) fn daemon_status_at(socket: &std::path::Path) -> Result<String, String> {
-    let response =
-        yi_agent_store::ipc::send_request(socket, yi_agent_store::ipc::IpcRequest::Status)
-            .map_err(|error| error.to_string())?;
-    match response {
-        yi_agent_store::ipc::IpcResponse::Status {
-            high_water_event_id,
-            live_apply_version,
-        } => {
-            // 「运行中」回答不了「改完设置是否立刻生效」——那正是用户会来问的
-            // 那一半。旧 daemon 不是错误，但不能被描述成会热加载。
-            let live = match live_apply_version {
-                Some(version) => format!("设置热生效: 支持（版本 {version}）"),
-                None => "设置热生效: 不支持（旧 daemon，只影响尚未开始的工作）".to_string(),
-            };
-            Ok(format!(
-                "daemon 运行中（event high-water: {high_water_event_id}）；{live}"
-            ))
-        }
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => {
-            Err(format!("daemon 拒绝请求: {code:?} {message:?}"))
-        }
-        other => Err(format!("daemon 返回了非预期响应: {other:?}")),
-    }
+    let status = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .status()
+        .map_err(|error| daemon_rejection("请求", error))?;
+    // 「运行中」回答不了「改完设置是否立刻生效」——那正是用户会来问的
+    // 那一半。旧 daemon 不是错误，但不能被描述成会热加载。
+    let live = match status.live_apply_version {
+        Some(version) => format!("设置热生效: 支持（版本 {version}）"),
+        None => "设置热生效: 不支持（旧 daemon，只影响尚未开始的工作）".to_string(),
+    };
+    Ok(format!(
+        "daemon 运行中（event high-water: {}）；{live}",
+        status.high_water_event_id
+    ))
 }
 
 pub(crate) fn daemon_stop_at(socket: &std::path::Path) -> Result<String, String> {
-    let response = yi_agent_store::ipc::send_request(socket, yi_agent_store::ipc::IpcRequest::Stop)
-        .map_err(|error| error.to_string())?;
-    match response {
-        yi_agent_store::ipc::IpcResponse::Stopping => Ok("daemon 正在停止".to_string()),
-        yi_agent_store::ipc::IpcResponse::Error { code, message } => {
-            Err(format!("daemon 拒绝请求: {code:?} {message:?}"))
-        }
-        other => Err(format!("daemon 返回了非预期响应: {other:?}")),
-    }
+    yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .stop()
+        .map_err(|error| daemon_rejection("请求", error))?;
+    Ok("daemon 正在停止".to_string())
 }
 
 pub(crate) fn daemon_agents_summary_at(
@@ -466,18 +373,9 @@ pub(crate) fn daemon_agents_summary_at(
             Some("--active") => (None, true, "Active agents", None, "暂无任务"),
             Some(_) => return Err("用法: /agents [--all|--active]".into()),
         };
-    let response = yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
-            session_id,
-            active_only,
-            thread_id: None,
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    let yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks } = response else {
-        return Err("daemon 返回了非任务摘要响应".into());
-    };
+    let tasks = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .list_tasks(session_id, active_only, None)
+        .map_err(|error| error.to_string())?;
     Ok(format_agents_summary(
         title,
         tasks,
@@ -497,19 +395,11 @@ pub(crate) fn subagent_children_at(socket: &std::path::Path) -> SubagentListStat
     let Some(root) = crate::tui::subagents::current_attached_root() else {
         return SubagentListState::default();
     };
-    let response = match yi_agent_store::ipc::send_request(
-        socket,
-        yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
-            session_id: Some(root.session_id),
-            active_only: false,
-            thread_id: None,
-        },
-    ) {
-        Ok(response) => response,
+    let tasks = match yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
+        .list_tasks(Some(root.session_id), false, None)
+    {
+        Ok(tasks) => tasks,
         Err(error) => return SubagentListState::from_error(error.to_string()),
-    };
-    let yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks } = response else {
-        return SubagentListState::from_error("daemon 返回了非任务摘要响应");
     };
     let items = tasks
         .into_iter()
@@ -620,4 +510,51 @@ pub(crate) fn format_agents_summary(
         output.push_str(&line);
     }
     output
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    /// A daemon that says "no" must not be reported as a daemon that is gone.
+    ///
+    /// The migration to [`DaemonClient`] collapsed two very different lines
+    /// into one `map_err`: a `Remote` rejection ("the daemon answered and
+    /// refused") and a transport failure ("there is no daemon"). The old code
+    /// prefixed only the first. Prefixing both tells a user whose daemon is not
+    /// running to look for a permission problem, so this pins the split.
+    #[test]
+    fn a_rejection_is_prefixed_but_a_transport_failure_is_not() {
+        let rejection = daemon_rejection(
+            "取消请求",
+            yi_agent_store::ipc::IpcError::Remote {
+                code: yi_agent_store::ipc::IpcErrorCode::InvalidState,
+                message: Some("no such task".into()),
+            },
+        );
+        assert!(
+            rejection.starts_with("daemon 拒绝取消请求: "),
+            "a rejection must name the daemon as the refuser, got: {rejection}"
+        );
+        assert!(
+            rejection.contains("no such task"),
+            "the daemon's own message must survive, got: {rejection}"
+        );
+
+        let transport = daemon_rejection(
+            "取消请求",
+            yi_agent_store::ipc::IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "socket missing",
+            )),
+        );
+        assert!(
+            !transport.contains("拒绝"),
+            "a transport failure must never claim the daemon answered, got: {transport}"
+        );
+        assert!(
+            transport.contains("socket missing"),
+            "the transport cause must survive verbatim, got: {transport}"
+        );
+    }
 }

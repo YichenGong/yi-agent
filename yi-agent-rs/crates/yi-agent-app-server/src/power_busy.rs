@@ -182,16 +182,18 @@ pub(crate) fn daemon_sample(runtimes: &ProjectRuntimes) -> DaemonSample {
         if !seen_sockets.insert(handle.socket_path.clone()) {
             continue;
         }
-        let response = yi_agent_store::ipc::send_request_with_version_timeout(
-            &handle.socket_path,
-            yi_agent_store::ipc::PROTOCOL_VERSION,
-            yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
-                session_id: None,
-                active_only: true,
-                thread_id: None,
-            },
-            DAEMON_PROBE_TIMEOUT,
-        );
+        // `send_bounded` 而不是 `list_tasks`：`list_tasks` 走 `reply_budget`
+        // （默认 30s），会把每个项目的探测从 500ms 拖成几十秒。探测必须保留
+        // 自己的 500ms 上界，所以用带显式预算的原始发送。
+        let response = yi_agent_store::ipc::DaemonClient::with_socket(handle.socket_path.clone())
+            .send_bounded(
+                yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
+                    session_id: None,
+                    active_only: true,
+                    thread_id: None,
+                },
+                DAEMON_PROBE_TIMEOUT,
+            );
         if let Ok(yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks }) = response {
             // `active_only: true` 的 SQL 口径比我们需要的宽：它只排除
             // completed/completed_no_changes/failed/cancelled，仍会返回

@@ -153,13 +153,15 @@ pub fn send_request_with_version_timeout(
 /// `send_request` deliberately hands back whatever frame the daemon sent. The
 /// trace helpers below cannot: their whole contract is "a snapshot or nothing",
 /// so an error frame must not reach a caller that would then read an empty
-/// trace as a healthy task.
-pub(crate) fn into_result(response: IpcResponse) -> Result<IpcResponse, IpcError> {
+/// trace as a healthy task. [`DaemonClient`](super::DaemonClient) uses the same
+/// conversion for every typed method, which is why this is public.
+///
+/// The message is carried through as-is. Filling a missing one in with the code
+/// would make `IpcError::Remote` print `"not_found: not_found"` while
+/// [`RemoteError`](super::RemoteError) prints `"not_found"` for the same frame.
+pub fn into_result(response: IpcResponse) -> Result<IpcResponse, IpcError> {
     match response {
-        IpcResponse::Error { code, message } => Err(IpcError::Remote {
-            code,
-            message: message.unwrap_or_else(|| code.to_string()),
-        }),
+        IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
         result => Ok(result),
     }
 }

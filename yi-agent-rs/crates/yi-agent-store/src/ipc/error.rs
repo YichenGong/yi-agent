@@ -38,8 +38,60 @@ pub enum IpcError {
     /// The daemon answered with an error frame. The code is its stable
     /// category and the message is whatever it chose to disclose; both are
     /// already sanitized at the wire boundary.
-    #[error("daemon returned {code}: {message}")]
-    Remote { code: IpcErrorCode, message: String },
+    ///
+    /// `message` stays optional rather than being filled in with the code:
+    /// [`RemoteError`](super::RemoteError) prints a bare `"not_found"` for a
+    /// message-less frame, and substituting the code here would render
+    /// `"not_found: not_found"`. Both types now print one shape, so a caller
+    /// that switches from the response to the error cannot change what the
+    /// user reads.
+    #[error("{code}{}", message_suffix(message))]
+    Remote {
+        code: IpcErrorCode,
+        message: Option<String>,
+    },
+}
+
+/// The `": message"` half of a remote rejection, or nothing when there is no
+/// message to show.
+///
+/// An empty string is treated as absent: printing `"internal: "` leaves a
+/// dangling separator the user reads as truncated output.
+fn message_suffix(message: &Option<String>) -> String {
+    match message.as_deref().filter(|message| !message.is_empty()) {
+        Some(message) => format!(": {message}"),
+        None => String::new(),
+    }
+}
+
+impl IpcError {
+    /// Whether this failure means the daemon's socket is gone: absent, refused,
+    /// or closed under us.
+    ///
+    /// Deliberately narrower than "something went wrong". Timeouts are excluded
+    /// because they prove the peer *accepted* the connection and stayed quiet —
+    /// a busy daemon, not a dead one — and answering "dead" there is what made
+    /// a slow query tear down a runtime that was still working. A truncated
+    /// frame is excluded for the same reason: bytes did come back.
+    ///
+    /// Call sites that also treat a timeout as fatal keep that extra condition
+    /// next to themselves (`binding::is_liveness_error`), so the divergence is
+    /// named at one place instead of hidden inside a shared helper.
+    pub fn is_transport_gone(&self) -> bool {
+        match self {
+            IpcError::Io(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::UnexpectedEof
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn request_id_from_frame(frame: &[u8]) -> String {
@@ -329,6 +381,52 @@ mod tests {
             ipc_error_code(&error),
             IpcErrorCode::InvalidState,
             "a depth refusal is an invalid-state answer, not internal: {message}"
+        );
+    }
+
+    /// One predicate for "the socket is gone", so the three copies of it stop
+    /// drifting. Each of them had a different opinion about timeouts, which is
+    /// why the extras stay at their own call sites and only this core moves.
+    ///
+    /// `TimedOut` / `WouldBlock` are deliberately absent: they prove the peer
+    /// *accepted* the connection and is merely busy, and treating that as death
+    /// made a slow daemon look like a missing one. `TruncatedFrame` is absent
+    /// for the same reason — bytes did come back.
+    #[test]
+    fn ipc_error_is_transport_gone_matches_all_dead_io_kinds() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+        ] {
+            let error = IpcError::Io(std::io::Error::from(kind));
+            assert!(error.is_transport_gone(), "{kind:?} means nobody is there");
+        }
+
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let error = IpcError::Io(std::io::Error::from(kind));
+            assert!(
+                !error.is_transport_gone(),
+                "{kind:?} means the peer accepted and then went quiet: it is busy, not gone"
+            );
+        }
+
+        assert!(
+            !IpcError::TruncatedFrame { received: 3 }.is_transport_gone(),
+            "a truncated frame means bytes came back, so a peer is there"
+        );
+        assert!(
+            !IpcError::Remote {
+                code: IpcErrorCode::NotFound,
+                message: Some("the task is gone".into()),
+            }
+            .is_transport_gone(),
+            "a business rejection is an answer, not a dead transport"
         );
     }
 
