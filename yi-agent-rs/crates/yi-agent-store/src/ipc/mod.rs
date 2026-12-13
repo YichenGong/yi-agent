@@ -41,6 +41,7 @@ mod error;
 mod protocol;
 mod subscription;
 mod trace;
+mod typed_client;
 
 // Internal re-exports so sibling submodules can reach each other's helpers
 // through their own `use super::*`. Public consumers only see the curated
@@ -53,7 +54,7 @@ pub(crate) use subscription::*;
 pub(crate) use trace::*;
 
 pub use client::{
-    MAX_SOCKET_PATH_BYTES, reply_budget, send_request, send_request_with_version,
+    MAX_SOCKET_PATH_BYTES, into_result, reply_budget, send_request, send_request_with_version,
     send_request_with_version_timeout, send_status_until, socket_path_for, subscribe,
     subscribe_with_filters,
 };
@@ -68,3 +69,6 @@ pub use protocol::{
 };
 pub use subscription::Subscription;
 pub use trace::{TraceSubscription, read_task_trace, subscribe_trace};
+pub use typed_client::{
+    AttachedRoot, CancelPreview, DaemonClient, DaemonStatus, IpcTaskDiff, RemoteError, remote_error,
+};

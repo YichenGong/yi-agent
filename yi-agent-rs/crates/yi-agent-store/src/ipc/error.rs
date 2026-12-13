@@ -38,8 +38,43 @@ pub enum IpcError {
     /// The daemon answered with an error frame. The code is its stable
     /// category and the message is whatever it chose to disclose; both are
     /// already sanitized at the wire boundary.
-    #[error("daemon returned {code}: {message}")]
+    ///
+    /// Rendered as `"{code}: {message}"`, the same shape
+    /// [`RemoteError`](super::RemoteError) prints. Two formats for one fact
+    /// meant a caller that switched from the response to the error silently
+    /// changed what the user read.
+    #[error("{code}: {message}")]
     Remote { code: IpcErrorCode, message: String },
+}
+
+impl IpcError {
+    /// Whether this failure means the daemon's socket is gone: absent, refused,
+    /// or closed under us.
+    ///
+    /// Deliberately narrower than "something went wrong". Timeouts are excluded
+    /// because they prove the peer *accepted* the connection and stayed quiet —
+    /// a busy daemon, not a dead one — and answering "dead" there is what made
+    /// a slow query tear down a runtime that was still working. A truncated
+    /// frame is excluded for the same reason: bytes did come back.
+    ///
+    /// Call sites that also treat a timeout as fatal keep that extra condition
+    /// next to themselves (`binding::is_liveness_error`), so the divergence is
+    /// named at one place instead of hidden inside a shared helper.
+    pub fn is_transport_gone(&self) -> bool {
+        match self {
+            IpcError::Io(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::UnexpectedEof
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn request_id_from_frame(frame: &[u8]) -> String {
@@ -329,6 +364,52 @@ mod tests {
             ipc_error_code(&error),
             IpcErrorCode::InvalidState,
             "a depth refusal is an invalid-state answer, not internal: {message}"
+        );
+    }
+
+    /// One predicate for "the socket is gone", so the three copies of it stop
+    /// drifting. Each of them had a different opinion about timeouts, which is
+    /// why the extras stay at their own call sites and only this core moves.
+    ///
+    /// `TimedOut` / `WouldBlock` are deliberately absent: they prove the peer
+    /// *accepted* the connection and is merely busy, and treating that as death
+    /// made a slow daemon look like a missing one. `TruncatedFrame` is absent
+    /// for the same reason — bytes did come back.
+    #[test]
+    fn ipc_error_is_transport_gone_matches_all_dead_io_kinds() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+        ] {
+            let error = IpcError::Io(std::io::Error::from(kind));
+            assert!(error.is_transport_gone(), "{kind:?} means nobody is there");
+        }
+
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let error = IpcError::Io(std::io::Error::from(kind));
+            assert!(
+                !error.is_transport_gone(),
+                "{kind:?} means the peer accepted and then went quiet: it is busy, not gone"
+            );
+        }
+
+        assert!(
+            !IpcError::TruncatedFrame { received: 3 }.is_transport_gone(),
+            "a truncated frame means bytes came back, so a peer is there"
+        );
+        assert!(
+            !IpcError::Remote {
+                code: IpcErrorCode::NotFound,
+                message: "the task is gone".into(),
+            }
+            .is_transport_gone(),
+            "a business rejection is an answer, not a dead transport"
         );
     }
 
