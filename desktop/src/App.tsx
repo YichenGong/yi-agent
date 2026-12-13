@@ -176,6 +176,11 @@ import {
   type ReadItemsResponse,
 } from "./lib/remoteHistory";
 import type { SelectPath } from "./lib/handshakePerf";
+import {
+  AppServicesProvider,
+  type AppServices,
+} from "./contexts/AppServicesContext";
+import { defaultHostInvoke } from "./RemoteSettings";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
 import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
 import { SubagentStatusIcon } from "./components/SubagentStatusIcon";
@@ -1680,6 +1685,48 @@ export default function App() {
       });
     },
     [currentIdRef, store],
+  );
+
+  /**
+   * 「远程访问」Tab 的宿主接缝。理由同 `modelCall`：只闭合 `clientRef`，空依赖
+   * 即稳定。此前它是在 `<SettingsDialog>` 的 JSX 里内联的箭头函数——每次渲染
+   * 一个新身份，面板的读取 effect 跟着重跑；接进 Context 后必须挪出来。
+   */
+  const remoteCall = useCallback(
+    (method: string, params: unknown): Promise<unknown> => {
+      const c = clientRef.current;
+      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
+      return c.request(method, params);
+    },
+    [],
+  );
+
+  // Context 里的「宿主能力」表：只放稳定引用（store / registry / 已稳定的接缝）。
+  // 依赖数组故意为空——store 与 registry 是 ref 里的可变实例、各接缝都是空依赖的
+  // `useCallback`，身份本来就恒定；若把 `sess` 之类每渲染换新的对象放进来，value
+  // 每次渲染都会变身份，全部消费方跟着级联重渲染，正是这次重构要消除的模式。
+  const appServices = useMemo<AppServices>(
+    () => ({
+      store,
+      railStore,
+      registry: registryRef.current,
+      rpc,
+      localRpc,
+      remoteCall,
+      hostInvoke: defaultHostInvoke,
+      modelCall,
+      skillsCall,
+      mcpCall,
+      websearchCall,
+      runtimeSettingsCall,
+      runtimeSettingsSubscribe,
+      kanbanSettingsCall,
+      flagsCall,
+      imageCall,
+      loadFullToolItem,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 见上：引用恒定
+    [],
   );
 
   const current = sess.currentId ? store.view(sess.currentId) : null;
@@ -6557,34 +6604,20 @@ export default function App() {
         onToggleDynamicIsland={isMobile ? undefined : onToggleDynamicIsland}
         // 看板顶栏来时落到「看板」页；关闭时清掉，下次普通打开仍回通用页。
         initialTab={settingsInitialTab}
-        kanbanSettingsCall={kanbanSettingsCall}
         onClose={() => {
           setSettingsInitialTab(undefined);
           prefs.setSettingsOpen(false);
         }}
-        // 远程访问 Tab 走**当前 transport**（桌面 stdio = Admin），所以能调
-        // pair/create、device/revoke；网络客户端会拿到 -32014，Tab 会提示权限。
-        remoteCall={(method, params) =>
-          (clientRef.current as RpcClient).request(method, params)
-        }
-        // 模型 Tab 同样走当前 transport（桌面 stdio = Admin），能调 model/*。
-        // 用稳定的 `modelCall`（见上），别在这里内联箭头。
-        modelCall={modelCall}
         // 远端槽位下告诉「模型」Tab 当前读写的是哪台服务器的 models.json。
         modelsTargetServer={activeRemoteEnvironment}
         // 技能三层根同样按项目解析（`<项目>/.yi-agent/skills`），候选与默认值直接
         // 复用同一份项目列表——两者指的都是「项目目录下的 .yi-agent」，来源分叉会让
         // 用户在两个面板里看到不同的项目列表。
-        skillsCall={skillsCall}
         skillsProjects={projectPaths(sess.workspaces)}
         skillsDefaultProject={current?.info?.cwd}
         // MCP 的配置也是项目级文件（<项目>/.yi-agent/mcp.json），候选与默认值直接
         // 复用技能那份——两者指的都是「项目目录下的 .yi-agent」，来源分叉会让
         // 用户在两个面板里看到不同的项目列表。
-        mcpCall={mcpCall}
-        websearchCall={websearchCall}
-        runtimeSettingsCall={runtimeSettingsCall}
-        runtimeSettingsSubscribe={runtimeSettingsSubscribe}
         mcpProjects={projectPaths(sess.workspaces)}
         mcpDefaultProject={current?.info?.cwd}
         // 写盘后立刻让**当前会话**重载工具集：不点名的话，服务端只写盘，
@@ -6598,7 +6631,6 @@ export default function App() {
         saveTagName={saveTagName}
         // `null`（尚未读到）按 undefined 传：Tab 不出现，读回来是 dev 才出现。
         buildKind={buildKind ?? undefined}
-        flagsCall={flagsCall}
       />
     </>
   );
@@ -6612,7 +6644,13 @@ export default function App() {
   // 包裹放在最后统一挑视图处，而不是分别包两层——早退分支就不再需要各写一遍。
   return (
     <I18nProvider language={prefs.language}>
-      {needsPairing(isIos()) || prefs.repairing ? shell : body}
+      {/*
+        宿主能力表包在**两层视图的外面**：`shell`（配对/重配）与 `body`（主界面）
+        都要能读设置页，也得让 App 自己的子树统一走 Context 取接缝，不必逐层透传。
+      */}
+      <AppServicesProvider value={appServices}>
+        {needsPairing(isIos()) || prefs.repairing ? shell : body}
+      </AppServicesProvider>
     </I18nProvider>
   );
 }
