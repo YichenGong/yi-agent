@@ -21,6 +21,60 @@ use crate::server::{
     BuiltAgent, ProcessWatch, ProjectRuntimes, ServeLauncher, ThreadRoots, TurnEvent,
 };
 
+/// 确保本宿主持有 `project` 的 `session-driver.lock`，没有就去拿。
+///
+/// 返回 `false` 表示本拍这个项目**不该驱动**:锁正在另一个宿主手里(桌面端,
+/// 或另一个 `kanban-host`)。调用方必须跳过该项目,而不是只跳过某一个插件——
+/// 「同一项目至多一个宿主问 `driver/next`」是这条锁的全部意义。
+///
+/// `runtime_dir` 由调用方显式给出,而不是在这里自己解析:生产侧必须用**带环境**的
+/// [`yi_agent_store::scope::runtime_directory`] 以便和其它隔离进程落在同一目录,
+/// 而测试侧必须能钉死到 `tempdir`,不受开发机上 `YI_AGENT_RUNTIME_DIR` 的影响。
+/// 把解析留在调用方,两种需求才能同时满足且互不干扰。
+///
+/// 已持有的锁缓存在 `driver_locks` 里跨拍复用:每拍重新 open+flock 不但浪费,
+/// 还会在两次 tick 之间留出一个锁**无人持有**的窗口,恰好让另一个宿主插进来。
+///
+/// 拿不到锁时**不 insert**:失败即 `false`,调用方(以及测试)才能靠
+/// `contains_key` 看到「这个项目现在不归我」。插入一个假句柄会掩盖真相。
+pub(crate) fn ensure_project_driver_lock(
+    project: &Path,
+    runtime_dir: &Path,
+    driver_locks: &mut HashMap<PathBuf, yi_agent_store::flock::FileLock>,
+) -> bool {
+    if driver_locks.contains_key(project) {
+        return true;
+    }
+    let lock_path = yi_agent_store::flock::session_driver_lock_path(runtime_dir);
+    match yi_agent_store::flock::try_acquire_exclusive(&lock_path) {
+        Ok(Some(lock)) => {
+            driver_locks.insert(project.to_path_buf(), lock);
+            true
+        }
+        // 被别的宿主持有:正常状态,不是错误,本拍跳过即可。
+        Ok(None) => false,
+        Err(error) => {
+            // 磁盘/权限问题不是「别人在驱动」,必须留一行日志,否则它会表现成
+            // 「这个项目永远不被驱动」而没有任何线索。
+            tracing::warn!(
+                project = %project.display(),
+                error = %error,
+                "cannot acquire session-driver.lock; skipping driver tick for project"
+            );
+            false
+        }
+    }
+}
+
+/// 只保留仍在活跃列表里的项目的锁；其余条目被丢弃，`FileLock` 的 Drop 随即
+/// 释放内核锁，别的宿主的下一拍就能接手。
+pub(crate) fn retain_project_driver_locks(
+    driver_locks: &mut HashMap<PathBuf, yi_agent_store::flock::FileLock>,
+    active_projects: &[PathBuf],
+) {
+    driver_locks.retain(|project, _| active_projects.iter().any(|active| active == project));
+}
+
 /// 通用会话驱动的一轮:对每个「需要常驻 daemon」的项目、每个声明了
 /// `session_driver` 的插件,拉一拍(`driver_step`)。
 ///
@@ -43,6 +97,7 @@ use crate::server::{
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn driver_tick<F>(
     resident_dir: &Path,
+    driver_locks: &mut HashMap<PathBuf, yi_agent_store::flock::FileLock>,
     drivers: &mut HashMap<(PathBuf, String), DriverState>,
     threads: &mut HashMap<String, ThreadSession>,
     pending_activation: &mut HashMap<String, Option<Arc<ThreadRoot>>>,
@@ -81,12 +136,105 @@ pub(crate) async fn driver_tick<F>(
         crate::thread_store::ThreadMode,
     ) -> anyhow::Result<BuiltAgent>,
 {
-    for project in yi_agent_store::resident::list(resident_dir) {
+    let projects = yi_agent_store::resident::list(resident_dir);
+    driver_tick_for_projects(
+        &projects,
+        driver_locks,
+        drivers,
+        threads,
+        pending_activation,
+        process_watches,
+        children_watches,
+        uploads,
+        runtimes,
+        thread_roots,
+        models_path,
+        cfg,
+        hub,
+        turn_tx,
+        pending,
+        permission_timeout,
+        perm_seq,
+        theme,
+        git_diff,
+        workspaces,
+        build_agent,
+        live_settings,
+        lead_inbox,
+        lead_action_inbox,
+        lead_gate,
+        live_side_parents,
+        live_sessions,
+    )
+    .await;
+}
+
+/// [`driver_tick`] 的本体:对**给定**的项目列表各拉一拍。
+///
+/// 抽出来是为了让单项目无头宿主(见 `single_project.rs`)也能复用同一条驱动路径,
+/// 而不必伪造一份 `resident-daemons.json` 再让 `driver_tick` 去扫描全机。
+///
+/// 每个项目在干活前必须先拿到它的 `session-driver.lock`(见
+/// [`ensure_project_driver_lock`]):同一项目在同一时刻至多一个宿主调用
+/// `driver/next`,否则两个宿主会抢同一张卡、起两个会话。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn driver_tick_for_projects<F>(
+    projects: &[PathBuf],
+    driver_locks: &mut HashMap<PathBuf, yi_agent_store::flock::FileLock>,
+    drivers: &mut HashMap<(PathBuf, String), DriverState>,
+    threads: &mut HashMap<String, ThreadSession>,
+    pending_activation: &mut HashMap<String, Option<Arc<ThreadRoot>>>,
+    process_watches: &mut HashMap<String, ProcessWatch>,
+    children_watches: &mut HashMap<String, crate::server::ChildrenWatch>,
+    uploads: &mut crate::image_upload::UploadRegistry,
+    runtimes: &ProjectRuntimes,
+    thread_roots: &ThreadRoots,
+    models_path: &Path,
+    cfg: &RuntimeConfig,
+    hub: &Arc<crate::broadcast::Broadcaster>,
+    turn_tx: &mpsc::Sender<TurnEvent>,
+    pending: &Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    permission_timeout: Duration,
+    perm_seq: &Arc<AtomicU64>,
+    theme: &crate::theme_tool::ThemeHandle,
+    git_diff: &crate::git_diff_tool::GitDiffHandle,
+    workspaces: &Arc<WorkspaceIndex>,
+    build_agent: &F,
+    live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    lead_inbox: &crate::lead::LeadInbox,
+    lead_action_inbox: &crate::lead::LeadActionInbox,
+    lead_gate: &crate::lead_gate::LeadGate,
+    live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
+    live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+) where
+    F: Fn(
+        Option<yi_agent_core::Session>,
+        &Path,
+        crate::thread_store::ThreadMode,
+    ) -> anyhow::Result<BuiltAgent>,
+{
+    // 项目离开活跃列表就必须交出它的锁:锁句柄 Drop 时内核释放 flock,另一个
+    // 宿主(例如刚上线的桌面端)才能进来。
+    retain_project_driver_locks(driver_locks, projects);
+    for project in projects {
+        // 本拍这个项目归不归我驱动。拿不到锁说明另一个宿主正在驱动它(桌面端,
+        // 或另一个 `kanban-host`),本拍整段跳过——不是只跳过一个插件。锁被占
+        // 是**正常状态**,故不打了 warn 再 continue。
+        //
+        // 解析器用**带环境**的那个:`YI_AGENT_RUNTIME_DIR` 是实例隔离开关,本锁
+        // 必须与 TUI 的 `tui-kanban.lease`、`kanban-host` 的宿主锁、监督器起的
+        // daemon 落在同一目录,否则各持各的文件,互斥形同虚设(TUI 侧走
+        // `runtime_directory_for` → `scope::runtime_directory`,监督器也读同一个
+        // 环境变量)。
+        let runtime_dir = yi_agent_store::scope::runtime_directory(project);
+        if !ensure_project_driver_lock(project, &runtime_dir, driver_locks) {
+            continue;
+        }
         // 「没人可问」必须与「问了、失败了」在日志里分得开:项目已在常驻登记表里,
         // 却拿不出任何声明 `session_driver` 的插件(清单目录缺失,或里面每份清单都
         // 损坏被 `load_manifests` 丢掉)。若只在这里静默 `continue`,一个健康的 daemon
         // 就会永远不被问起而无一行日志——那正是「注册过了却什么都没发生」的现场。
-        let plugins = crate::session_driver::driver_plugins(&project);
+        let plugins = crate::session_driver::driver_plugins(project);
         if plugins.is_empty() {
             eprintln!(
                 "[app-server] driver tick: {} is registered as resident but has no \
@@ -178,12 +326,12 @@ pub(crate) async fn driver_tick<F>(
             let log_plugin = plugin.clone();
             let last_answer: StdMutex<Option<serde_json::Value>> = StdMutex::new(None);
             let socket_for_this_plugin = yi_agent_supervisors::manifest::load_manifests(
-                &yi_agent_supervisors::supervisor::Layout::for_workdir(&project).manifests_dir(),
+                &yi_agent_supervisors::supervisor::Layout::for_workdir(project).manifests_dir(),
             )
             .into_iter()
             .find(|manifest| manifest.name == plugin)
             .and_then(|manifest| {
-                let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(&project);
+                let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(project);
                 let state_dir = layout.state_dir(&manifest.name);
                 manifest
                     .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
@@ -278,5 +426,46 @@ pub(crate) async fn driver_tick<F>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_lock_skips_project_held_by_another_host_and_takes_over_after_release() {
+        let project = tempfile::tempdir().unwrap();
+        // 钉死到临时目录:生产侧解析器读 `YI_AGENT_RUNTIME_DIR`,若测试也走它,
+        // 在隔离环境里这条用例可能锁到开发机上真实 daemon 的锁文件。锁的**选择**
+        // 由调用方负责,这条测试只验证锁的**行为**。
+        let runtime_dir = project.path().join("runtime");
+        let lock_path = yi_agent_store::flock::session_driver_lock_path(&runtime_dir);
+
+        let external = yi_agent_store::flock::try_acquire_exclusive(&lock_path)
+            .unwrap()
+            .expect("external host holds lock");
+
+        let mut locks = HashMap::new();
+        assert!(
+            !ensure_project_driver_lock(project.path(), &runtime_dir, &mut locks),
+            "must skip while external host holds session-driver.lock"
+        );
+        assert!(!locks.contains_key(project.path()));
+
+        drop(external);
+        assert!(
+            ensure_project_driver_lock(project.path(), &runtime_dir, &mut locks),
+            "must take over immediately after external host releases lock"
+        );
+        assert!(locks.contains_key(project.path()));
+
+        retain_project_driver_locks(&mut locks, &[]);
+        assert!(
+            yi_agent_store::flock::try_acquire_exclusive(&lock_path)
+                .unwrap()
+                .is_some(),
+            "retaining empty project list must release cached lock"
+        );
     }
 }

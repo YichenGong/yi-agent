@@ -5665,6 +5665,8 @@ fn kanban_dispatch_clears_the_poll_guard_when_no_runtime_is_available() {
             action_id: "act-1".into(),
             target_state: Some("done".into()),
         },
+        KanbanAction::StartProject,
+        KanbanAction::StopProject,
     ] {
         let mut state = KanbanLoopState::new();
         dispatch_kanban_action_async(&mut state, dir.path(), action.clone());

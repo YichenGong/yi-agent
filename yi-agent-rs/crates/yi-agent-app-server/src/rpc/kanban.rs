@@ -670,7 +670,7 @@ fn write_global_settings_in(
 ///
 /// **不**校验项目是否在 `workspaces.list()` 里——校验放在 RPC 臂，便于本函数
 /// 在测试里直接对临时目录调用。
-pub(crate) fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), String> {
+pub fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), String> {
     if !kanban_bin.is_file() {
         return Err(format!(
             "看板二进制不存在：{}。请重新安装 yi-agent。",
@@ -784,7 +784,7 @@ pub(crate) fn running_card_titles(board: &serde_json::Value) -> Vec<String> {
 /// `kanban/remove` 的判定结果。把「该不该删」从「怎么回包」里拆出来，
 /// 好让这段决定能被直接测到，而不必搭一套 RPC 会话装置。
 #[derive(Debug)]
-pub(crate) enum RemovalPlan {
+pub enum RemovalPlan {
     /// 可以移除。`board` 为 `None` 表示确认没有卡在跑（进程根本不在）。
     Remove { board: Option<serde_json::Value> },
     /// 这个项目从来没添加过看板（含路径拼错）。什么都不做。
@@ -806,7 +806,7 @@ pub(crate) enum RemovalPlan {
 /// - **问了没答上**（超时、对端提前关闭、应答不可读）：进程多半正忙着。这里若
 ///   像只读面板那样一律当成「没有卡在跑」，就会停掉一个正在干活的看板，正好
 ///   打断用户要保住的产出。超时又恰恰更容易发生在看板忙的时候，所以必须拒绝。
-pub(crate) fn plan_removal(project: &Path, timeout: std::time::Duration) -> RemovalPlan {
+pub fn plan_removal(project: &Path, timeout: std::time::Duration) -> RemovalPlan {
     if !crate::kanban_install::is_added(project) {
         return RemovalPlan::RefuseNotAdded;
     }
@@ -825,10 +825,7 @@ pub(crate) fn plan_removal(project: &Path, timeout: std::time::Duration) -> Remo
 ///
 /// 有 `Running` 卡时**拒绝**并返回点名它们的错误，不落任何盘；否则删清单、
 /// 删记录，**不碰** `board.json` 与卡片。
-pub(crate) fn uninstall_project(
-    project: &Path,
-    board: Option<&serde_json::Value>,
-) -> Result<(), String> {
+pub fn uninstall_project(project: &Path, board: Option<&serde_json::Value>) -> Result<(), String> {
     if let Some(board) = board {
         let running = running_card_titles(board);
         if !running.is_empty() {

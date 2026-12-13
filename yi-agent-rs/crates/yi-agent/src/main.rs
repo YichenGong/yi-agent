@@ -4,6 +4,7 @@ mod build_info;
 mod config;
 mod control_commands;
 mod flags_cmd;
+mod kanban_host;
 mod llm_prefix;
 mod onboarding_prompt;
 mod resume;
@@ -79,6 +80,18 @@ fn main() -> Result<()> {
         Some(tracing_init::init(cli.debug))
     };
 
+    // `kanban-host` 在这里分派，**在** `set_build_info` 与 tracing 初始化之后。
+    // 两点都不能省：它跑的是与桌面端同一套驱动引擎，开关的构建类型必须一致
+    // （否则 dev 构建里被门控的功能会在后台静默关闭）；它的 stdout/stderr 已被
+    // `spawn_kanban_host_detached` 接到 /dev/null，文件日志是它**唯一**的诊断
+    // 出口，少了 tracing 初始化和后面那些 `tracing::warn!` 就全是空操作。
+    //
+    // 位置也受所有权约束：这里必须用 `as_ref()` 借用 `project`，因为下面的
+    // `match cli.command` 会按值移走 `command`，而 `Cli` 没有实现 `Clone`。
+    if let Some(Command::KanbanHost { project }) = cli.command.as_ref() {
+        return kanban_host::run_kanban_host(&cli, project);
+    }
+
     match cli.command {
         Some(Command::Web { ref host, ref port }) => {
             let rt = tokio::runtime::Runtime::new()?;
@@ -121,6 +134,7 @@ fn main() -> Result<()> {
         Some(Command::Completions { shell }) => print_completion(shell),
         // Dispatched before tracing init; the compiler cannot know that arm is dead.
         Some(Command::Kanban { .. }) => unreachable!("handled before tracing init"),
+        Some(Command::KanbanHost { .. }) => unreachable!("handled above, after tracing init"),
         Some(Command::Pair { ref action }) => run_pair(action),
         Some(Command::Flags { ref action }) => run_flags(action),
         Some(Command::Resume {
@@ -1818,6 +1832,16 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
     }
 
     let agent_workdir = config.workdir.clone();
+
+    // TUI 存活租约：持有到本函数返回，也就是整个交互会话结束。
+    //
+    // 位置必须在这里而不是 `run_agent`：那是跳板，`let` 绑定会在它调用本函数时
+    // 立刻 drop——TUI 会整场「看起来已经退出」，`kanban-host` 首拍就判
+    // `AllTuisExited` 退出。绑到命名局部（不是 `_`）才会活到函数结束。
+    //
+    // 取不到租约不阻止 TUI 启动：它只影响「无桌面端时看板能否继续跑」，不该
+    // 让终端本身不可用。
+    let _tui_kanban_lease = kanban_host::acquire_tui_kanban_lease(&agent_workdir);
 
     // Load permissions and construct checker for the initial project workspace.
     let checker = load_permission_checker_for_workdir(agent_workdir.clone(), &config)?;

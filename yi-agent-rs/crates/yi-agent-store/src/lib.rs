@@ -7,6 +7,7 @@
 //! 属于正交业务域，位于 `yi-agent-app-server::thread_store`。
 
 pub mod deadline;
+pub mod flock;
 pub mod ipc;
 pub mod paths;
 pub mod repository;

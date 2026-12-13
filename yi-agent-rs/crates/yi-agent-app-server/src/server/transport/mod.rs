@@ -164,6 +164,41 @@ where
     // 往这里登记一个只读句柄。空表是正常状态(还没开会话),探测会因此找不到
     // 任何目标,不影响其它行为。
     let live_sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
+    // 桌面端在线标识：本进程活着的整段时间持有 `<instance_home>/app-server.lock`
+    // 的排他锁。TUI 与 `kanban-host` 只非阻塞探测它，从不读别的信号——
+    // 「谁在线」由内核回答，进程崩溃即释放，没有心跳、没有僵尸清理。
+    //
+    // 拿不到锁**不阻止** serve 启动：第二个 app-server 并用同一实例目录本来就是
+    // 异常运行方式，但让它因此拒绝服务会把两件事捆在一起（标识失败 vs 服务失败）。
+    // 锁是标识，不是闸门。
+    //
+    // `resident_dir` 为空是测试里「无磁盘」的哨兵（多处 `RuntimeAttachments` 夹具
+    // 传 `PathBuf::new()`）。对它求路径会得到相对路径 `app-server.lock`,并在
+    // 进程 cwd(即 crate 目录)里真建出这个文件——`FileLock` 不在 Drop 时 unlink,
+    // 于是每跑一次测试就脏一个目录,并发测试还会争同一把锁。空目录即「没有实例
+    // 目录可标识」,跳过获取而非退化到 cwd。
+    let _app_server_lock = if resident_dir.as_os_str().is_empty() {
+        None
+    } else {
+        match yi_agent_store::flock::try_acquire_exclusive(
+            &yi_agent_store::flock::app_server_lock_path(&resident_dir),
+        ) {
+            Ok(lock) => lock,
+            Err(error) => {
+                // 与 `ensure_project_driver_lock` 同口径:磁盘/权限问题不能静默,
+                // 否则「桌面端在线标识」会无声消失,而没人知道为什么。
+                tracing::warn!(
+                    resident_dir = %resident_dir.display(),
+                    error = %error,
+                    "cannot acquire app-server.lock; serving without an online marker"
+                );
+                None
+            }
+        }
+    };
+    // 每个项目一把 `session-driver.lock`，跨拍缓存：同一项目同一时刻至多一个宿主
+    // 问 `driver/next`。与 `drivers` 一样只被主循环的 tick 分支读写。
+    let mut driver_locks: HashMap<PathBuf, yi_agent_store::flock::FileLock> = HashMap::new();
     // 旁支桥接:一个进程一份。注入的那份(测试)已经带好替身 resolver;生产在这里
     // 自建,resolver 走「活父优先,否则按 threadId 定位 store 后严格冷读」。
     let side_bridge = side_bridge.unwrap_or_else(|| {
@@ -1017,6 +1052,7 @@ where
                 // 并发,故 `threads` 无需改成共享状态——也**不得**另起任务去碰它。
                 driver_tick(
                     &resident_dir,
+                    &mut driver_locks,
                     &mut drivers,
                     &mut threads,
                     &mut pending_activation,

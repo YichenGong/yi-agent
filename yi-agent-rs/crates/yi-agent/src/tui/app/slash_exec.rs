@@ -290,6 +290,37 @@ impl TuiApp {
                         history.push(HistoryCell::Separator { label: Some(label) }, width);
                         KeyOutcome::None
                     }
+                    // 生命周期是慢操作（`start` 最多等 10 秒看板就绪）。丢到
+                    // 独立线程，先给一条即时提示，结果由帧循环写回历史，主循环
+                    // 一秒都不阻塞。
+                    Ok(KanbanSlashAction::StartProject) => {
+                        spawn_kanban_lifecycle(
+                            self.loop_bk.kanban_slash_tx.clone(),
+                            workdir.to_path_buf(),
+                            true,
+                        );
+                        history.push(
+                            HistoryCell::Separator {
+                                label: Some("正在启动当前项目看板...".to_string()),
+                            },
+                            width,
+                        );
+                        KeyOutcome::None
+                    }
+                    Ok(KanbanSlashAction::StopProject) => {
+                        spawn_kanban_lifecycle(
+                            self.loop_bk.kanban_slash_tx.clone(),
+                            workdir.to_path_buf(),
+                            false,
+                        );
+                        history.push(
+                            HistoryCell::Separator {
+                                label: Some("正在停止当前项目看板...".to_string()),
+                            },
+                            width,
+                        );
+                        KeyOutcome::None
+                    }
                     Ok(KanbanSlashAction::MergeRequest { card_id }) => {
                         let label =
                             match crate::tui::kanban_client::request_merge(workdir, &card_id) {
