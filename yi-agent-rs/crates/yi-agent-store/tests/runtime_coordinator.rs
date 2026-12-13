@@ -5258,13 +5258,11 @@ impl WorkerWorkspaceRegistry for RefusingWorkspaceRegistry {
 async fn invalid_coding_workdir_leaves_no_orphan_task_in_supervisor_or_store() {
     let directory = TempDir::new().unwrap();
     let database = directory.path().join("runtime.sqlite");
-    let project_root = directory.path().join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    initialize_git_repository(&project_root);
-    // The workdir exists and is a healthy git checkout, so the `is_dir()`-filtered
-    // git precondition is satisfied and the registry's refusal is the only thing
-    // that can fail. A missing directory would be caught earlier by that check
-    // and would prove nothing about the observation step.
+    // `coding_git_precondition` skips paths that are not directories, so the
+    // refused workdir must be a real, healthy git checkout for the registry's
+    // refusal to be the only thing that can fail. A missing directory would be
+    // rejected by `observe_workdir`'s own `is_dir()` check instead, which is a
+    // different gate and would prove nothing about this ordering.
     let refused = directory.path().join("refused-child");
     std::fs::create_dir_all(&refused).unwrap();
     initialize_git_repository(&refused);

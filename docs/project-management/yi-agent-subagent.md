@@ -156,3 +156,7 @@ non_git_read_only_child` / `non_git_coding_child_is_refused_without_a_queued_row
 需在可 bind Unix socket 的环境运行）
 - [-] 前台驱动被 `authority_denied` 拒绝时丢弃缓存授权（2026-11-27）— **已随前台驱动层整体消失（2026-11-29，Task 4/5）**：`refused_the_cached_authority` 与 `bind_foreground_driver` 一起删除（`bind_foreground_driver` 是它唯一的调用点）。判据：`grep -rn "refused_the_cached_authority\|bind_foreground_driver" yi-agent-rs/crates --include=*.rs` 零命中
 
+
+## subagent stall 根因修复（2026-12-13）
+
+- [x] 长工具调用期间保持 worker 存活（看门狗误判 stall） — `DaemonAgentWorkerFactory` 新增每实例 `tool_heartbeat_interval`（默认 `DEFAULT_IN_FLIGHT_TOOL_HEARTBEAT_INTERVAL = 60s`，`src/lib.rs:55`），每个 stream pass 建一个 `tokio::time::interval`（`MissedTickBehavior::Delay`，首拍立即消费），`select!` 里仅在 `!trace_tool_results.is_empty()` 时放行心跳并 `reporter.report_meaningful_progress()`；首次从空变为非空时 `reset()`，避免重叠工具调用饿死计时器。反自旋不变：`AssistantText` 与 `ToolResult { is_error: true }` 都不发 `MeaningfulProgress`。判据：`cargo nextest run --all-features -p yi-agent-subagent -E 'test(tool_call_reports_meaningful_progress_and_failed_tool_result_does_not) | test(in_flight_long_tool_emits_periodic_meaningful_progress_heartbeat) | test(assistant_text_without_in_flight_tool_emits_no_heartbeat)'`（3 passed；去掉心跳分支即超时红）。

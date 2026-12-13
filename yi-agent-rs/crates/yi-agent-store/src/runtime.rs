@@ -1946,9 +1946,11 @@ impl RuntimeCoordinator {
         // ancestor's position, so validating a directory that will never be used
         // only manufactures a failure unrelated to what the task does.
         //
-        // Registration is NOT done here: `register_prepared` records the
-        // workspace as available, which is only true once the row that will use
-        // it exists. It stays at the end, after the writes commit.
+        // `register_prepared` is deferred until after the writes commit, so the
+        // workspace is only recorded as prepared once the row that will use it
+        // exists. (Note `observe_workdir` itself may already cache the
+        // observation; that cache entry is never the thing a later failure
+        // depends on, and it is not an orphan task.)
         let observed_workspace: Option<(Arc<dyn WorkerWorkspaceRegistry>, WorkerWorkspace)> =
             if workspace_mode == ChildWriteMode::Coding
                 && let Some(workdir) = workdir.as_deref()
@@ -4593,8 +4595,9 @@ impl ProviderTurnAdmissions {
             (grant, cursor)
         };
         // A granted request is no longer in `self.queued` but is not yet in
-        // `self.assigned`, so this is the one window where another actor can
-        // neither see nor cancel it.
+        // `self.assigned`; `self.in_flight` above is the only record of it
+        // during this window, which is what lets `cancel_task` see and cancel a
+        // grant whose persistence has not landed yet.
         before_persist(&grant.task_id);
         // Persist after dropping `self.resources` and `self.queued` so this
         // never nests `resources -> repository` (which deadlocks against any
@@ -4883,8 +4886,10 @@ mod provider_turn_admission_tests {
         );
         lock_unpoisoned(&coordinator.resource_coordinator).set_capacity("llm:test", 1);
         // `child_b`'s admission draws the permit on `child_a`'s behalf, parking
-        // it in `assigned` with nothing in the caller's hands to drop. This is
-        // exactly the state a live subagent is in while it runs a turn.
+        // it in `assigned` with nothing in the caller's hands to drop. A running
+        // turn holds a `ProviderTurnLease` instead (whose `Drop` releases the
+        // slot), so this parked grant is precisely the shape that leaks: it is
+        // durable only until a waiter wakes to claim it.
         assert!(
             admissions
                 .acquire_now(
