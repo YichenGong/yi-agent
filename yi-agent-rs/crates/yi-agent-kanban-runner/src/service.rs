@@ -8409,6 +8409,214 @@ mod tests {
             other => panic!("expected Launch, got {other:?}"),
         }
     }
+
+    /// 只搭一个**可派活**的服务：不预埋卡片，其余布置与 `service_with_card` 一致
+    /// （隔离 home、钉住实例根、把声明的上游技能装齐）。
+    ///
+    /// 为什么要钉实例根：`BoardService::new` 会从环境解析它，而测试绝不能读到
+    /// 开发机上的真实实例——否则 `launch_blocked_reason` 的结论随机器状态变化。
+    fn bare_service(dir: &std::path::Path) -> BoardService {
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let project_root = dir.join("repo");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let instance_home = dir.join("home/.yi-agent");
+        make_ready(&instance_home);
+        BoardService::new(state_dir, project_root, Some(dir.join("home")))
+            .with_instance_home(Some(instance_home))
+    }
+
+    /// 锁纪律回归：`next_launch` 卡在 `board.lock` 上时，`Inner` 与活动登记必须
+    /// 仍然可用。
+    ///
+    /// 这是两阶段认领的核心不变量：若 `next_launch` 在持 `board.lock` 期间去抢
+    /// `Inner`（或反过来），CLI 的每一次写入都会把整个 daemon 拖住一拍。
+    #[test]
+    fn next_launch_waiting_on_board_lock_does_not_block_inner() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(bare_service(dir.path()));
+        let state_dir = service.state_dir.clone();
+
+        // 预先占住 board.lock，迫使 next_launch 阻塞在阶段 1 的 with_board 上。
+        let board_lock =
+            crate::file_lock::FileLock::lock_blocking(&state_dir.join("board.lock")).unwrap();
+
+        let service_bg = std::sync::Arc::clone(&service);
+        let launch_thread =
+            std::thread::spawn(move || service_bg.next_launch(1, chrono::Local::now()));
+
+        // 给后台线程一点时间走到 board.lock。
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // 它不可能已经返回：返回唯一的路是拿到 board.lock，而锁在我们手里。
+        assert!(
+            !launch_thread.is_finished(),
+            "next_launch must still be waiting on board.lock"
+        );
+
+        // 主线程此时调用依赖 Inner 和 activity 的方法，必须在短时间内完成。
+        let start = std::time::Instant::now();
+        let id1 = service.mint_action_id();
+        let id2 = service.mint_action_id();
+        assert_ne!(id1, id2);
+        service.publish_activity(1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "Inner / activity must not stall while next_launch waits on board.lock"
+        );
+
+        drop(board_lock);
+        let outcome = launch_thread.join().unwrap().unwrap();
+        assert!(outcome.is_none(), "empty board should return Ok(None)");
+    }
+
+    /// 锁纪律回归：活动登记与 `Inner` 是两把互不嵌套的叶子锁，两位写者并发
+    /// 各推 30 轮不得死锁、不得互相拖住。
+    #[test]
+    fn publish_activity_and_inner_operations_run_concurrently_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(bare_service(dir.path()));
+
+        let s1 = std::sync::Arc::clone(&service);
+        let t1 = std::thread::spawn(move || {
+            for i in 0..30 {
+                s1.publish_activity(i % 4);
+            }
+        });
+        let s2 = std::sync::Arc::clone(&service);
+        let t2 = std::thread::spawn(move || {
+            for i in 0..30 {
+                let action_id = s2.mint_action_id();
+                let card_id = CardId::new(format!("card-{i}"));
+                s2.remember_pending(&action_id, &card_id, PendingKind::Launch);
+                assert!(s2.take_pending(&action_id).is_some());
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    /// 两阶段回滚回归：阶段 2（建 worktree）失败后，卡片必须落盘为 `Failed`、
+    /// 租约必须还回池子、`Inner` 不得留下残留。
+    ///
+    /// 三件事少任何一件都会让这张卡和这个槽位永久卡死：不落盘 `Failed` 它就
+    /// 停在 `Running` 不再被认领；不还租约名额就永远少一个。
+    #[test]
+    fn next_launch_rolls_back_state_and_lease_when_worktree_creation_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        // 不是 git 仓库：阶段 2 ensure_worktree 必定失败。
+        let project_root = dir.path().join("not-a-git-repo");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let instance_home = dir.path().join("home/.yi-agent");
+        make_ready(&instance_home);
+
+        let service = BoardService::new(
+            state_dir.clone(),
+            project_root,
+            Some(dir.path().join("home")),
+        )
+        .with_instance_home(Some(instance_home));
+        service.enqueue_card_for_test("card-fail");
+
+        // `LaunchClaim` 未实现 `Debug`，用 match 而不是 `expect_err`。
+        let error = match service.next_launch(1, chrono::Local::now()) {
+            Err(error) => error,
+            Ok(_) => panic!("non-git project_root must fail worktree creation"),
+        };
+        assert!(error.contains("worktree for card-fail failed"), "{error}");
+
+        // 看板中该卡已落盘为 Failed 且附带原因。
+        let board = persist::read_board(&state_dir);
+        let card = board.get(&CardId::new("card-fail")).unwrap();
+        assert_eq!(card.state, CardState::Failed);
+        assert!(
+            card.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("worktree for card-fail failed"))
+        );
+
+        // Inner 无残留：失败路径在锁外 drop 了租约，没把它塞进 `leases`。
+        assert!(service.lock().leases.is_empty());
+
+        // 租约已归还：limit=1 时可再次拿到槽位。`flock` 的释放经内核异步完成，
+        // 故有界轮询（同 `lease` / `merge_lock` 自己的用例）。
+        let leases_dir = service.leases_dir.as_ref().unwrap().clone();
+        assert!(
+            wait_until(|| crate::lease::acquire_in(&leases_dir, 1).is_some()),
+            "lease slot must be released after stage-2 worktree failure"
+        );
+    }
+
+    /// 锁纪律回归：`release_dispatch_resources` 与 `merge_finish` 都必须在
+    /// `Inner` 之外放 gate / lease，并清掉 holder 记录。
+    ///
+    /// bd298fd 把 drop 顺序改成「短锁摘出 → 锁外清 holder → 锁外 drop」，这里
+    /// 钉住结果：返回时 gate 与 lease 都已真正释放（可被重新领取）。
+    #[test]
+    fn merge_finish_and_release_dispatch_resources_clear_holder_and_release_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = bare_service(dir.path());
+        let state_dir = service.state_dir.clone();
+        let leases_dir = service.leases_dir.as_ref().unwrap().clone();
+
+        let gate = match crate::merge_lock::acquire_with_holder(&state_dir, "card-m1").unwrap() {
+            crate::merge_lock::MergeAttempt::Granted(lock) => lock,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        let lease = crate::lease::acquire_in(&leases_dir, 1).unwrap();
+        {
+            let mut inner = service.lock();
+            inner.merge_gate = Some(gate);
+            inner.leases.insert(CardId::new("card-m1"), lease);
+        }
+
+        service.release_dispatch_resources("card-m1", "act-1");
+        assert!(service.lock().merge_gate.is_none());
+        assert!(service.lock().leases.is_empty());
+        assert!(crate::merge_lock::read_holder(&state_dir).is_none());
+        assert!(
+            wait_until(|| crate::lease::acquire_in(&leases_dir, 1).is_some()),
+            "the lease slot must be free after release_dispatch_resources"
+        );
+
+        // 再测试 merge_finish 的 Released 路径。gate 的释放经内核异步完成，
+        // 有界轮询直到真的拿到（不把「还没释放」当成通过）。
+        let gate2 = wait_until_merge_gate(&state_dir, "card-m2");
+        service.lock().merge_gate = Some(gate2);
+        assert_eq!(
+            service.merge_finish("card-m2").unwrap(),
+            MergeFinish::Released
+        );
+        assert!(service.lock().merge_gate.is_none());
+        assert!(crate::merge_lock::read_holder(&state_dir).is_none());
+        assert!(
+            wait_until(|| crate::merge_lock::acquire(&state_dir).is_some()),
+            "the merge gate must be free after merge_finish released it"
+        );
+    }
+
+    /// 有界轮询直到拿到合并闸（`drop` 后的 `flock` 释放是异步的）。
+    fn wait_until_merge_gate(
+        state_dir: &std::path::Path,
+        card_id: &str,
+    ) -> crate::merge_lock::MergeLock {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match crate::merge_lock::acquire_with_holder(state_dir, card_id).unwrap() {
+                crate::merge_lock::MergeAttempt::Granted(lock) => return lock,
+                crate::merge_lock::MergeAttempt::Reclaimed(lock) => return lock,
+                crate::merge_lock::MergeAttempt::Busy { .. } => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the merge gate was never released for {card_id}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
