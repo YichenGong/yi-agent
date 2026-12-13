@@ -15,10 +15,10 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use yi_agent_power::Supervisor;
 use yi_agent_power::assertion::platform_assertion;
 use yi_agent_power::clock::{Clock, SystemClock};
-use yi_agent_power::probe::{SystemNetProbe, SystemPowerProbe};
+use yi_agent_power::probe::{NetworkState, SystemNetProbe, SystemPowerProbe};
+use yi_agent_power::supervisor::{Supervisor, TickInput};
 
 /// 断言显示给用户的文案。`pmset -g assertions` 里能看到它，是排查的第一现场。
 const ASSERTION_LABEL: &str = "yi-agent: keeping the machine awake for work";
@@ -76,16 +76,15 @@ impl PowerGuard {
         Self::spawn_with_factory(
             initial,
             move || {
-                // 时钟在线程里建：`SystemClock` 自己持有「单调钟是否可信」的状态，
-                // 每拍读一次就是它的全部用途，跨线程共享没有意义。
+                // 时钟与探针都在线程里建：`SystemClock` 自己持有「单调钟是否可信」
+                // 的状态，探针是无状态的本地 FFI 读取，跨线程共享没有意义。
                 let clock = Arc::new(SystemClock::new()) as Arc<dyn Clock>;
-                Supervisor::new(
-                    clock,
-                    Box::new(SystemPowerProbe::new()),
-                    Box::new(SystemNetProbe::new()),
-                    platform_assertion(ASSERTION_LABEL),
-                    enabled,
-                )
+                let supervisor =
+                    Supervisor::new(clock, platform_assertion(ASSERTION_LABEL), enabled);
+                let power = SystemPowerProbe::new();
+                let net = SystemNetProbe::new();
+                let sample_env = move || (power.on_ac(), net.state());
+                (supervisor, sample_env)
             },
             |_| {},
         )
@@ -99,9 +98,14 @@ impl PowerGuard {
     /// 回调收到**这一拍实际采用的输入**。只发一个「跑完了」的无内容信号不够：
     /// 信号相对 `update` 是异步的，测试排空通道之后仍可能收到上一拍的迟到信号，
     /// 于是把「旧拍跑完」误当成「新拍跑完」。带上输入就必须逐字段匹配。
-    pub(crate) fn spawn_with_factory<F, A>(initial: GuardInputs, factory: F, after_tick: A) -> Self
+    pub(crate) fn spawn_with_factory<F, S, A>(
+        initial: GuardInputs,
+        factory: F,
+        after_tick: A,
+    ) -> Self
     where
-        F: FnOnce() -> Supervisor + Send + 'static,
+        F: FnOnce() -> (Supervisor, S) + Send + 'static,
+        S: FnMut() -> (bool, NetworkState) + 'static,
         A: FnMut(GuardInputs) + Send + 'static,
     {
         let shared: SharedInputs = Arc::new((Mutex::new(initial), Condvar::new()));
@@ -172,12 +176,13 @@ impl Drop for PowerGuard {
 ///
 /// `after_tick` 在**真实 tick 结束之后**调用，并带上该拍采用的输入；测试用它
 /// 确认「首拍已结束」以及「哪一拍结束」，从而不会把上一拍的迟到信号当成新拍。
-fn run_worker<F, A>(shared: SharedInputs, make_supervisor: F, mut after_tick: A)
+fn run_worker<F, S, A>(shared: SharedInputs, make_supervisor: F, mut after_tick: A)
 where
-    F: FnOnce() -> Supervisor,
+    F: FnOnce() -> (Supervisor, S),
+    S: FnMut() -> (bool, NetworkState),
     A: FnMut(GuardInputs),
 {
-    let mut supervisor = make_supervisor();
+    let (mut supervisor, mut sample_env) = make_supervisor();
     let (lock, cv) = &*shared;
     loop {
         let snapshot = *lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -186,7 +191,24 @@ where
         }
         let grace = Duration::from_secs(snapshot.grace_secs);
         supervisor.set_windows(grace, slack_for(grace));
-        supervisor.tick(snapshot.busy, snapshot.enabled);
+        // 停用时不采样：与旧的 `Supervisor::tick` 早退一致，不发任何 OS FFI。
+        let input = if snapshot.enabled {
+            let (on_ac, network) = sample_env();
+            TickInput {
+                busy: snapshot.busy,
+                enabled: true,
+                on_ac,
+                network,
+            }
+        } else {
+            TickInput {
+                busy: snapshot.busy,
+                enabled: false,
+                on_ac: true,
+                network: NetworkState::Unknown,
+            }
+        };
+        supervisor.tick(input);
         after_tick(snapshot);
 
         let inputs = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -213,7 +235,7 @@ mod tests {
     use std::sync::mpsc;
     use yi_agent_power::assertion::Assertion;
     use yi_agent_power::clock::Stamp;
-    use yi_agent_power::probe::{NetProbe, NetworkState, PowerProbe};
+    use yi_agent_power::probe::NetworkState;
 
     /// 假时钟：每次采样推进 1 秒。真实线程里的策略需要时间前进才会做决策。
     struct SteppingClock {
@@ -242,20 +264,6 @@ mod tests {
         }
         fn wall(&self) -> Option<Stamp> {
             Some(Stamp::from_duration(*self.elapsed.lock().unwrap()))
-        }
-    }
-
-    struct Battery;
-    impl PowerProbe for Battery {
-        fn on_ac(&self) -> bool {
-            false
-        }
-    }
-
-    struct AlwaysOnline;
-    impl NetProbe for AlwaysOnline {
-        fn state(&self) -> NetworkState {
-            NetworkState::Online
         }
     }
 
@@ -300,33 +308,17 @@ mod tests {
         }
     }
 
-    /// 可阻塞一次的探针：用于「tick 进行中 Drop」。
-    struct BlockingPower {
-        entered: Option<mpsc::Sender<()>>,
-        release: Arc<std::sync::Barrier>,
-    }
-
-    impl PowerProbe for BlockingPower {
-        fn on_ac(&self) -> bool {
-            if let Some(entered) = &self.entered {
-                let _ = entered.send(());
-            }
-            self.release.wait();
-            false
-        }
-    }
-
+    /// 电池 + 始终在线：环境采样固定为 `(on_ac=false, Online)`。
+    ///
+    /// 返回 `(Supervisor, sample_env)`：探针不再作为 trait 对象注入，而由
+    /// 采样闭包每拍给出值，`PowerGuard::spawn_with_factory` 直接消费这个元组。
     fn battery_online_supervisor(
         clock: Arc<SteppingClock>,
         assertion: &CountingAssertion,
-    ) -> Supervisor {
-        Supervisor::new(
-            clock,
-            Box::new(Battery),
-            Box::new(AlwaysOnline),
-            assertion.handle(),
-            true,
-        )
+    ) -> (Supervisor, fn() -> (bool, NetworkState)) {
+        let supervisor = Supervisor::new(clock, assertion.handle(), true);
+        // 非捕获闭包退化成 `fn` 指针，于是返回值不借用入参。
+        (supervisor, || (false, NetworkState::Online))
     }
 
     #[test]
@@ -457,16 +449,16 @@ mod tests {
                 stop: false,
             },
             move || {
-                Supervisor::new(
-                    factory_clock,
-                    Box::new(BlockingPower {
-                        entered: Some(entered_tx),
-                        release: factory_barrier,
-                    }),
-                    Box::new(AlwaysOnline),
-                    factory_assertion.handle(),
-                    true,
-                )
+                let mut entered = Some(entered_tx);
+                let supervisor = Supervisor::new(factory_clock, factory_assertion.handle(), true);
+                let sample_env = move || {
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                        factory_barrier.wait();
+                    }
+                    (true, NetworkState::Online)
+                };
+                (supervisor, sample_env)
             },
             move |_| {
                 factory_ticks.fetch_add(1, Ordering::SeqCst);
@@ -630,15 +622,14 @@ mod tests {
                     stop: false,
                 },
                 move || {
-                    Supervisor::new(
+                    let supervisor = Supervisor::new(
                         Arc::new(EditableClock {
                             elapsed: factory_elapsed,
                         }),
-                        Box::new(Battery),
-                        Box::new(AlwaysOnline),
                         factory_assertion.handle(),
                         true,
-                    )
+                    );
+                    (supervisor, || (false, NetworkState::Online))
                 },
                 move |inputs| {
                     let _ = tick_tx.send(inputs);
@@ -751,6 +742,61 @@ mod tests {
             fixture.released(),
             1,
             "shortening the window must release at the save, counting from when work stopped"
+        );
+    }
+
+    /// 停用的一拍绝不采样：旧 `Supervisor::tick` 在 `enabled=false` 时早退，
+    /// 根本不碰探针；现在采样搬到 `run_worker` 的分支里，这条把它钉住。
+    ///
+    /// 判据是采样计数：关掉之后提交的每一次 update 都会跑一拍，但
+    /// `sample_env` 一次都不许被调用（真实平台上它要读 getifaddrs / IOKit）。
+    #[test]
+    fn a_disabled_tick_never_calls_the_environment_sampler() {
+        let samples = Arc::new(AtomicUsize::new(0));
+        let (tick_tx, tick_rx) = mpsc::channel();
+        let clock = SteppingClock::new();
+        // 断言不被触发也没关系：本测试只数采样次数。
+        let assertion = CountingAssertion::new(mpsc::channel().0, Arc::new(AtomicUsize::new(0)));
+        let factory_assertion = assertion.clone();
+        let factory_samples = Arc::clone(&samples);
+
+        let guard = PowerGuard::spawn_with_factory(
+            GuardInputs {
+                busy: false,
+                enabled: false,
+                grace_secs: 900,
+                stop: false,
+            },
+            move || {
+                let supervisor = Supervisor::new(clock, factory_assertion.handle(), false);
+                let sample_env = move || {
+                    factory_samples.fetch_add(1, Ordering::SeqCst);
+                    (false, NetworkState::Online)
+                };
+                (supervisor, sample_env)
+            },
+            move |inputs| {
+                let _ = tick_tx.send(inputs);
+            },
+        );
+        tick_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the disabled guard still runs a tick");
+        // 再多推两次输入变化，确保每一拍都走的是禁用分支。
+        guard.update(true, false, 900);
+        tick_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("a changed input must wake the worker");
+        guard.update(false, false, 3600);
+        tick_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("a grace change must wake the worker");
+        drop(guard);
+
+        assert_eq!(
+            samples.load(Ordering::SeqCst),
+            0,
+            "a disabled tick must not sample the environment at all"
         );
     }
 
