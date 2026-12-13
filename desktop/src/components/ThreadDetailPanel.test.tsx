@@ -447,6 +447,197 @@ describe("ThreadDetailPanel", () => {
     });
   });
 
+  /*
+   * 实时预览 Tab（实验特性 `live_preview`）。
+   *
+   * 与「推理速度」同一门控：开关关闭时连 Tab 按钮都不渲染；开启时若同会话内
+   * 切走 Tab，iframe 只隐藏不卸载（保活），换会话则由 `threadId` 的 key 重建。
+   */
+  describe("实时预览 Tab", () => {
+    const previewState = {
+      url: "http://localhost:5173",
+      setUrl: () => {},
+      detectedUrls: [],
+      reloadNonce: 0,
+      reload: () => {},
+      viewport: "auto" as const,
+      setViewport: () => {},
+      demoWide: false,
+      toggleDemoWide: () => {},
+      steps: [],
+      checkoutStep: null,
+      playing: false,
+      play: () => {},
+      pause: () => {},
+      intervalMs: 1500 as const,
+      setIntervalMs: () => {},
+      hotReloadToast: null,
+      refreshTimeline: async () => {},
+      checkout: async () => {},
+      toggleSkipped: async () => {},
+      onSnapshotAdded: () => {},
+      loading: false,
+      error: null,
+    };
+
+    const previewProps = {
+      threadId: "t1",
+      state: previewState,
+      processes: [],
+      onJumpToDiff: () => {},
+    };
+
+    const sectionWidth = (container: HTMLElement) =>
+      (container.querySelector('[aria-label="会话详情"]') as HTMLElement).style.width;
+
+    it("hides the preview tab unless the flag is on", () => {
+      render(<ThreadDetailPanel {...baseProps} tab="subagents" />);
+      expect(screen.queryByRole("tab", { name: "实时预览" })).toBeNull();
+
+      cleanup();
+      render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="subagents"
+          livePreviewEnabled={false}
+          previewProps={previewProps}
+        />,
+      );
+      expect(screen.queryByRole("tab", { name: "实时预览" })).toBeNull();
+    });
+
+    it("renders the preview tab and keeps the frame mounted when the flag is on", () => {
+      render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={previewProps}
+        />,
+      );
+      expect(screen.getByRole("tab", { name: "实时预览" })).toBeTruthy();
+      expect(screen.getByTestId("preview-frame")).toBeTruthy();
+    });
+
+    it("switches to the preview tab on click", () => {
+      const onTabChange = vi.fn();
+      render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="subagents"
+          onTabChange={onTabChange}
+          livePreviewEnabled
+          previewProps={previewProps}
+        />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: "实时预览" }));
+      expect(onTabChange).toHaveBeenCalledWith("preview");
+    });
+
+    it("keeps the iframe mounted but hidden while on another tab (same thread)", () => {
+      const { rerender } = render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={previewProps}
+        />,
+      );
+      expect(screen.getByTestId("preview-frame")).toBeTruthy();
+
+      rerender(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="diff"
+          livePreviewEnabled
+          previewProps={previewProps}
+        />,
+      );
+      // 仍在 DOM 里（保活），但整块被 `hidden` 包住。
+      const frame = screen.getByTestId("preview-frame");
+      expect(frame.closest(".hidden")).not.toBeNull();
+    });
+
+    it("remounts the iframe on thread change", () => {
+      const { rerender } = render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={previewProps}
+        />,
+      );
+      expect(screen.getByTestId("preview-frame")).toBeTruthy();
+
+      rerender(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={{ ...previewProps, threadId: "t2" }}
+        />,
+      );
+      // 新会话的 key 重建子树：画面仍渲染，但这是重新挂载的一份。
+      expect(screen.getByTestId("preview-frame")).toBeTruthy();
+    });
+
+    it("widens to 640px only in preview demo mode and never persists it", () => {
+      localStorage.removeItem(PANEL_WIDTH_STORAGE_KEY);
+      const { container, rerender } = render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={previewProps}
+        />,
+      );
+      expect(sectionWidth(container)).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+
+      rerender(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={{ ...previewProps, state: { ...previewState, demoWide: true } }}
+        />,
+      );
+      // 640px 仍受视口安全上限约束（jsdom 视口 1024 → 60% = 614）。
+      const capped = Math.min(
+        640,
+        Math.max(320, Math.floor(window.innerWidth * 0.6)),
+        window.innerWidth,
+      );
+      expect(sectionWidth(container)).toBe(`${capped}px`);
+      expect(capped).toBeGreaterThan(DEFAULT_PANEL_WIDTH);
+      expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+
+      // 切走预览 Tab：临时宽度只属于预览，立刻还原。
+      rerender(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="diff"
+          livePreviewEnabled
+          previewProps={{ ...previewProps, state: { ...previewState, demoWide: true } }}
+        />,
+      );
+      expect(sectionWidth(container)).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+      expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+    });
+
+    it("never widens preview on mobile", () => {
+      const { container } = render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          isMobile
+          livePreviewEnabled
+          previewProps={{ ...previewProps, state: { ...previewState, demoWide: true } }}
+        />,
+      );
+      expect(sectionWidth(container)).toBe("");
+    });
+  });
+
   it("closes through the panel header", () => {
     const onClose = vi.fn();
     render(<ThreadDetailPanel {...baseProps} tab="subagents" onClose={onClose} />);

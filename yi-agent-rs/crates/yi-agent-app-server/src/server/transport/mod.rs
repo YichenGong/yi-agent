@@ -723,6 +723,7 @@ where
                     crate::rpc::Domain::WebSearch => dispatch_domain!(crate::rpc::websearch::handle),
                     crate::rpc::Domain::Thread => dispatch_domain!(crate::rpc::thread::handle),
                     crate::rpc::Domain::Side => dispatch_domain!(crate::rpc::side::handle),
+                    crate::rpc::Domain::Preview => dispatch_domain!(crate::rpc::preview::handle),
                     // 所有域都已有自己的模块:只有 `Domain::Unknown`(即 `initialize`
                     // 与未识别前缀)会落到这里,再走原始 dispatch。
                     // `Domain` 已是穷尽匹配,这里必须显式写出唯一剩下的变体 —— 用

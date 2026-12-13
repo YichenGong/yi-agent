@@ -130,6 +130,48 @@ export const zhShell = {
   "app.detail.tab.processes": "后台进程",
   "app.detail.tab.diff": "Git Diff", // [both-en]
   "app.detail.tab.inference": "推理速度",
+  "app.detail.tab.preview": "实时预览",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // app.preview.* —— 实时预览台（实验特性 `live_preview`，默认关闭）
+  // ══════════════════════════════════════════════════════════════════════════
+  "app.preview.status.live": "LIVE",
+  "app.preview.status.replay": "回放",
+  "app.preview.status.disconnected": "未连接",
+  "app.preview.urlPlaceholder": "http://localhost:5173",
+  "app.preview.urlAria": "预览地址",
+  "app.preview.urlInvalid": "只支持本机 http 地址（localhost / 127.0.0.1）",
+  "app.preview.detectedFrom": "检测到 · 来自进程 {name}",
+  "app.preview.detectedLabel": "检测到的地址",
+  "app.preview.refresh": "刷新预览",
+  "app.preview.viewport.auto": "自适应",
+  "app.preview.viewport.desktop": "桌面",
+  "app.preview.viewport.tablet": "平板",
+  "app.preview.viewport.mobile": "手机",
+  "app.preview.viewportAria": "视口宽度",
+  "app.preview.demoWidth": "演示加宽",
+  "app.preview.openExternal": "在外部浏览器打开",
+  "app.preview.play": "自动回放",
+  "app.preview.pause": "暂停回放",
+  "app.preview.speedSlow": "慢 2.5s",
+  "app.preview.speedMedium": "中 1.5s",
+  "app.preview.speedFast": "快 0.8s",
+  "app.preview.speedAria": "回放步进间隔",
+  "app.preview.progressAria": "回放进度",
+  "app.preview.backToLive": "回到 LIVE",
+  "app.preview.stepCount": "{current} / {total}",
+  "app.preview.stepLabel": "第 {step} 步 · {summary}",
+  "app.preview.stepFallback": "第 {step} 步",
+  "app.preview.hotReload": "Hot Reload",
+  "app.preview.skipStep": "跳过此步",
+  "app.preview.unskipStep": "恢复此步",
+  "app.preview.jumpToDiff": "在 Git Diff 中查看 {file}",
+  "app.preview.noUrl": "尚未连接预览地址",
+  "app.preview.waiting": "等待本地 dev server…",
+  "app.preview.startHint": "启动一个本地 dev server，或在地址栏手动填写本机地址。",
+  "app.preview.runningProcesses": "正在运行的后台进程",
+  "app.preview.noProcesses": "当前会话还没有后台进程。",
+  "app.preview.frameTitle": "实时预览画面",
 
   // ══════════════════════════════════════════════════════════════════════════
   // inference.* —— 推理速度遥测面板（实验特性，默认关闭）

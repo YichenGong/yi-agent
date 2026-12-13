@@ -16,12 +16,33 @@ import { parseTheme } from "../lib/theme";
 import { parseLanguage } from "../lib/language";
 import { notifyModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { notifyRuntimeSettingsInvalidated } from "../lib/runtimeSettingsBus";
+import { notifyPreviewSnapshotAdded } from "../lib/previewBus";
+import type { PreviewStep } from "../lib/preview";
 import type { ReasoningCapabilities } from "../lib/models";
 import { applyAvatarChange, applyTagChange, applyTitleChange } from "../lib/threadListUpdate";
 import { isRemoteClient } from "../lib/platform";
 import { repairRemovedText } from "../lib/repairCopy";
 import type { SubagentTraceController } from "./useSubagentTrace";
 import type { InferenceTelemetryStore } from "../lib/inferenceTelemetry";
+
+/**
+ * 结构化地认一个 `PreviewStepWire`。
+ *
+ * 路由收到的是**未类型化**的 params（见上面的结构读取）：一个旧宿主、一个被
+ * 截断的帧都可能让它缺字段。宁可丢掉这一帧，也不要把半截对象塞进时间轴——
+ * 那会让胶囊条渲染出 `undefined` 步号。
+ */
+function isPreviewStep(v: unknown): v is PreviewStep {
+  if (typeof v !== "object" || v === null) return false;
+  const s = v as Record<string, unknown>;
+  return (
+    typeof s.step === "number" &&
+    typeof s.timestamp_ms === "number" &&
+    Array.isArray(s.files) &&
+    typeof s.summary === "string" &&
+    typeof s.skipped === "boolean"
+  );
+}
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
@@ -212,6 +233,34 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           if (typeof params?.thread_id === "string") {
             notifySyncActivity(params.thread_id);
           }
+        }
+        // ── 实时预览台（实验开关 `live_preview`）──────────────────────────────
+        //
+        // `preview/snapshotAdded` 表示「这条会话又落盘了一个可回放节点」。它是
+        // 预览专属帧：既不是对话内容，也不该喂给 `store.applyNotification`（那样
+        // 只会被当成未知帧，还可能顺手排一次无意义的内容落盘），故处理完立刻
+        // return。
+        //
+        // 按**结构**读取 method 而不是直接比较 `n.method`：生成的 `Notification`
+        // 联合由 ts-rs 产出，本帧在 Task 4 落地前可能还不在其中，直接比较会因
+        // 「类型不重叠」被 tsc 拒绝。这与路由容忍未知新帧的姿态一致——收到不认得
+        // 的帧就当没发生，绝不让类型滞后把整条路由卡死。
+        //
+        // 不改用 deps 回调：预览状态是**每会话一份**、随面板开合生灭的，塞进路由
+        // 依赖等于让路由知道预览挂在哪。`previewBus` 只广播事实
+        // `{ thread_id, step }`，`usePreviewState` 自己按会话过滤（与
+        // `modelCapabilitiesBus` / `runtimeSettingsBus` 同一形态）。
+        if ((n as { method: string }).method === "preview/snapshotAdded") {
+          const params = (
+            n as unknown as { params?: { thread_id?: unknown; step?: unknown } }
+          ).params;
+          if (typeof params?.thread_id === "string" && isPreviewStep(params.step)) {
+            notifyPreviewSnapshotAdded({
+              threadId: params.thread_id,
+              step: params.step,
+            });
+          }
+          return;
         }
         // ── 推理遥测（实验开关 `inference_telemetry`）────────────────────────
         //

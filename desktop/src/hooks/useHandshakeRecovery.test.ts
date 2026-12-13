@@ -185,6 +185,7 @@ function harness(
     setBuildKind: () => {},
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
     setInferenceTelemetryEnabled: (v: boolean) => events.push(`inference:${v}`),
+    setLivePreviewEnabled: (v: boolean) => events.push(`livePreview:${v}`),
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
     islandTouchedRef: { current: options.islandTouched ?? false },
     force: () => {},

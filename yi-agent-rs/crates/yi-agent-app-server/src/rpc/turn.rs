@@ -74,6 +74,29 @@ pub(crate) async fn handle(
                 .get("threadId")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            // 实时预览台防丢代码护栏（spec §3.2 / §6）：若该会话正停在历史快照上，
+            // 先还原工作区到 LIVE 最新态，再启动这一轮——确保 AI 永远基于最新代码
+            // 继续开发，不会在旧快照上覆盖最新成果。
+            //
+            // 放在 `start_turn_core` 之前（它才会投递 prompt、真正开跑）；开关关着
+            // 时不做（此时也不存在由录制钩子产生的回放态）。失败只记警告、不阻断
+            // 这一轮：还原失败不该把用户的对话挡在门外。
+            if let Some(thread_id) = &user_turn_thread {
+                let store = store_lookup(state.threads, state.workspaces, state.cfg, thread_id);
+                if store.preview_enabled() {
+                    let storage_root = crate::server::instance_home_dir();
+                    if let Err(err) = store
+                        .preview_store(thread_id, &storage_root)
+                        .ensure_live_head()
+                    {
+                        tracing::warn!(
+                            thread_id = %thread_id,
+                            %err,
+                            "preview ensure_live_head before turn failed"
+                        );
+                    }
+                }
+            }
             if start_turn_core(
                 state.threads,
                 state.pending_activation,

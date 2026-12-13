@@ -23,6 +23,9 @@ pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 /// 推理速度可视化遥测开关。dev-only：release 构建下恒关。
 pub const INFERENCE_TELEMETRY_FLAG: &str = "inference_telemetry";
 
+/// 实时热重载预览台实验开关。dev-only：release 构建下恒关。
+pub const LIVE_PREVIEW_FLAG: &str = "live_preview";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -41,6 +44,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: INFERENCE_TELEMETRY_FLAG,
         summary: "推理速度可视化：服务端精确采集 TTFT/解码耗时并转发流式代码解码，在右侧栏提供实时 tok/s 遥测仪与演示模式",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: LIVE_PREVIEW_FLAG,
+        summary: "实时预览台：在右侧详情栏提供本地 dev server 热重载预览、多文件落盘节点记录与历史快照倒带回放",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -85,6 +95,18 @@ mod tests {
             !def.owner.is_empty(),
             "an expired flag needs someone to ask"
         );
+    }
+
+    #[test]
+    fn the_live_preview_flag_is_registered() {
+        let def = find("live_preview").expect("live_preview must be registered");
+        assert!(
+            !def.default,
+            "live_preview must default to off: it is experimental"
+        );
+        assert_eq!(def.name, LIVE_PREVIEW_FLAG);
+        assert!(!def.summary.trim().is_empty());
+        assert!(!def.owner.trim().is_empty());
     }
 
     #[test]

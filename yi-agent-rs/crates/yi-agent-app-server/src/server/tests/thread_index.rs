@@ -432,6 +432,10 @@ async fn unknown_method_returns_method_not_found() {
         ("agent/trace/read", Domain::Agent),
         ("agent/trace/unwatch", Domain::Agent),
         ("agent/trace/watch", Domain::Agent),
+        // ---- Preview(实时预览台:时间轴 / 检出 / 跳过;实验开关门控) ----
+        ("preview/checkout", Domain::Preview),
+        ("preview/setStepSkipped", Domain::Preview),
+        ("preview/timeline", Domain::Preview),
     ] {
         assert_eq!(
             domain_for(method),

@@ -438,6 +438,20 @@ pub struct ThreadStore {
     /// 已经检查/完成过迁移的 thread id。热路径只锁它 + `contains`,**不**做任何
     /// 文件 stat 或 SQL——这是 `ensure_migrated` 的开销上限。
     migrated_checked: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// 实时预览台开关。每请求/每事件现调一次（与 `lead_gate` 同形），故用户在
+    /// 运行中拨开关立即生效。挂在 store 上而不是 `AppState`/`ThreadSession`：store
+    /// 的 `Arc` 同时被 driver（工具录制钩子、`turn/start` 自动回正）与 RPC 层
+    /// （`preview/*`）持有，是唯一一处两条路径都能零参数触达的共享状态。
+    preview_gate: crate::preview_gate::PreviewGate,
+    /// 每个 thread 一份、跨 RPC 与 driver **共享**的快照仓库（内部已串行化）。
+    ///
+    /// 必须共享同一实例：旧流程里 RPC 与 driver 各 `new` 一个，两个 `Mutex`
+    /// 各守一张 manifest，于是「录制步号」与「checkout 读取」会各看各的缓存、
+    /// 互相丢更新。这里按 thread id 缓存成 `Arc`，让两条路径拿到同一把锁。
+    /// 仅在 `preview_gate` 为真时才会真正落盘（`PreviewSnapshotStore::new` 不建目录）。
+    preview_stores: std::sync::Mutex<
+        std::collections::HashMap<String, Arc<crate::preview_snapshot::PreviewSnapshotStore>>,
+    >,
 }
 
 /// 取 `items` 的**最后** `n` 条(按显示顺序保留尾部)。
@@ -539,7 +553,51 @@ impl ThreadStore {
             meta_lock: std::sync::Mutex::new(()),
             migrate_lock: std::sync::Mutex::new(()),
             migrated_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
+            // 生产入口读真实 `flags.json` + 构建类型硬闸（`release` 恒关）。
+            preview_gate: crate::preview_gate::from_process_environment(),
+            preview_stores: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// 替换实时预览台的开关判定（测试注入，或将来做运行期热切换入口）。
+    ///
+    /// 生产不调它——`new` 已装好 `from_process_environment`。测试用它把开关钉成
+    /// 固定值，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
+    #[must_use]
+    pub fn with_preview_gate(mut self, gate: crate::preview_gate::PreviewGate) -> Self {
+        self.preview_gate = gate;
+        self
+    }
+
+    /// 实时预览开关此刻是否开启。
+    pub(crate) fn preview_enabled(&self) -> bool {
+        (self.preview_gate)()
+    }
+
+    /// 本 thread 的快照仓库（同一 store 内按 thread id 缓存，故 RPC 与 driver
+    /// 拿到同一 `Arc`）。`storage_root` 为实验数据根（`~/.yi-agent`）。
+    ///
+    /// 构造 `PreviewSnapshotStore` 不建目录：只有真正 `record_step` / `checkout`
+    /// 时才落盘，开关关闭时磁盘上不会多出空快照目录。
+    pub(crate) fn preview_store(
+        &self,
+        thread_id: &str,
+        storage_root: &Path,
+    ) -> Arc<crate::preview_snapshot::PreviewSnapshotStore> {
+        let mut map = self
+            .preview_stores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(store) = map.get(thread_id) {
+            return Arc::clone(store);
+        }
+        let store = Arc::new(crate::preview_snapshot::PreviewSnapshotStore::new(
+            storage_root.join("preview-snapshots"),
+            thread_id,
+            self.workdir().to_path_buf(),
+        ));
+        map.insert(thread_id.to_string(), Arc::clone(&store));
+        store
     }
 
     /// 存储根(`<cwd>/.yi-agent/threads`)。
