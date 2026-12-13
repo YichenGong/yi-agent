@@ -1,5 +1,12 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { toCards } from "../lib/kanbanColumns";
@@ -237,5 +244,415 @@ describe("KanbanCardDrawer", () => {
     expect(
       screen.getByRole("dialog").querySelector("div.py-2.border-b.border-line"),
     ).toBeNull();
+  });
+});
+
+describe("KanbanCardDrawer dependency section", () => {
+  /** 四张前置（等待/已归档已完成/失败/已删除）+ 一张下游，覆盖抽屉的每一档。 */
+  const dependencyCards = () =>
+    toCards({
+      cards: [
+        {
+          id: "target",
+          title: "目标卡",
+          state: "queued",
+          kind: "implementation",
+          depends_on: ["waiter", "archived", "failed-dep", "gone"],
+          dependency_items: [
+            { id: "waiter", title: "等待中的前置", state: "running", archived: false, status: "waiting" },
+            { id: "archived", title: "已归档前置", state: "done", archived: true, status: "satisfied" },
+            { id: "failed-dep", title: "失败的前置", state: "failed", archived: false, status: "failed" },
+            { id: "gone", title: "被删的前置", state: null, archived: false, status: "missing" },
+          ],
+          blocked_by: [
+            { id: "waiter", title: "等待中的前置", state: "running", reason: "waiting" },
+            { id: "failed-dep", title: "失败的前置", state: "failed", reason: "failed" },
+            { id: "gone", title: "被删的前置", state: null, reason: "missing" },
+          ],
+          dependents: [{ id: "child", title: "下游卡", state: "queued" }],
+        },
+        { id: "waiter", title: "等待中的前置", state: "running" },
+        { id: "failed-dep", title: "失败的前置", state: "failed" },
+        { id: "child", title: "下游卡", state: "queued", depends_on: ["target"] },
+        { id: "candidate", title: "可选的无关卡", state: "queued" },
+        { id: "idea", title: "未排期的想法", state: "pre_queued" },
+      ],
+    });
+
+  it("逐条展示前置（含已归档、失败、已删除）与下游，且给出状态徽章", () => {
+    const cards = dependencyCards();
+    const target = cards.find((card) => card.id === "target")!;
+    render(
+      <KanbanCardDrawer
+        card={target}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={cards}
+        onSelectCard={vi.fn()}
+      />,
+    );
+
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    expect(within(section).getByText("等待中的前置")).toBeTruthy();
+    expect(within(section).getByText("已归档前置")).toBeTruthy();
+    expect(within(section).getByText("失败的前置")).toBeTruthy();
+    expect(within(section).getByText("被删的前置")).toBeTruthy();
+    expect(within(section).getByText("下游卡")).toBeTruthy();
+
+    // 语义状态徽章：已满足 / 进行中 / 已失败 / 已删除。
+    expect(within(section).getByText("已完成")).toBeTruthy();
+    expect(within(section).getByText("执行中")).toBeTruthy();
+    expect(within(section).getByText("失败")).toBeTruthy();
+    expect(within(section).getAllByText("已删除").length).toBeGreaterThan(0);
+
+    // 归档项与板面上不存在的项要显式标注，不能让人以为漏了。
+    expect(within(section).getByText("已归档")).toBeTruthy();
+  });
+
+  it("点击板面上存在的前置/下游会切换抽屉，归档与已删除项不可跳转", () => {
+    const cards = dependencyCards();
+    const target = cards.find((card) => card.id === "target")!;
+    const onSelectCard = vi.fn();
+    render(
+      <KanbanCardDrawer
+        card={target}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={cards}
+        onSelectCard={onSelectCard}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /等待中的前置/ }));
+    expect(onSelectCard).toHaveBeenLastCalledWith("waiter");
+    fireEvent.click(screen.getByRole("button", { name: /下游卡/ }));
+    expect(onSelectCard).toHaveBeenLastCalledWith("child");
+
+    // 已归档 / 已删除：不在板面上，没有可跳转的按钮。
+    expect(screen.queryByRole("button", { name: /已归档前置/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /被删的前置/ })).toBeNull();
+  });
+
+  it("queued + implementation：可移除前置、可从候选里添加，提交整份列表", async () => {
+    const cards = dependencyCards();
+    const target = cards.find((card) => card.id === "target")!;
+    const onSetDeps = vi.fn().mockResolvedValue(undefined);
+    render(
+      <KanbanCardDrawer
+        card={target}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={cards}
+        onSelectCard={vi.fn()}
+        onSetDeps={onSetDeps}
+      />,
+    );
+
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(
+      within(section).getByRole("button", { name: "移除前置 等待中的前置" }),
+    );
+    expect(onSetDeps).toHaveBeenLastCalledWith("target", [
+      "archived",
+      "failed-dep",
+      "gone",
+    ]);
+    // 提交在途时控件禁用（防重复点击），等它落定再继续下一次编辑。
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(1));
+
+    // 候选列表：只有板面上存在、非 pre_queued、未被引用、不成环的卡。
+    fireEvent.change(
+      within(section).getByRole("searchbox", { name: "搜索前置依赖" }),
+      { target: { value: "可选" } },
+    );
+    fireEvent.click(within(section).getByRole("button", { name: /可选的无关卡/ }));
+    // 第二次编辑必须基于「刚移除 waiter 之后」的列表：宿主的快照还没刷新，
+    // 若仍拿旧 `dependsOn` 拼，被移除的 waiter 会悄悄回魂。
+    expect(onSetDeps).toHaveBeenLastCalledWith("target", [
+      "archived",
+      "failed-dep",
+      "gone",
+      "candidate",
+    ]);
+    expect(within(section).queryByText("未排期的想法")).toBeNull();
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(2));
+  });
+
+  it("提交失败时在区块内就地展示错误，且不吞掉异常", async () => {
+    const cards = dependencyCards();
+    const target = cards.find((card) => card.id === "target")!;
+    const onSetDeps = vi.fn().mockRejectedValue(new Error("card is no longer queued"));
+    render(
+      <KanbanCardDrawer
+        card={target}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={cards}
+        onSelectCard={vi.fn()}
+        onSetDeps={onSetDeps}
+      />,
+    );
+
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(
+      within(section).getByRole("button", { name: "移除前置 等待中的前置" }),
+    );
+    expect(await within(section).findByRole("alert")).toBeTruthy();
+    expect(within(section).getByText(/card is no longer queued/)).toBeTruthy();
+  });
+
+  it("非 queued 或合并卡：只读，不出现添加/移除控件", () => {
+    const [running] = toCards({
+      cards: [
+        {
+          id: "run",
+          title: "执行中的卡",
+          state: "running",
+          kind: "implementation",
+          depends_on: ["dep"],
+          dependency_items: [
+            { id: "dep", title: "前置卡", state: "done", archived: false, status: "satisfied" },
+          ],
+        },
+        { id: "dep", title: "前置卡", state: "done" },
+      ],
+    });
+    const { unmount } = render(
+      <KanbanCardDrawer
+        card={running}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={[running]}
+        onSelectCard={vi.fn()}
+        onSetDeps={vi.fn()}
+      />,
+    );
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    // 前置清单仍保留，供追溯。
+    expect(within(section).getByText("前置卡")).toBeTruthy();
+    expect(within(section).queryByRole("button", { name: /移除前置/ })).toBeNull();
+    expect(within(section).queryByRole("searchbox")).toBeNull();
+    unmount();
+
+    // 合并卡同样只读（`kind === "merge"`）。
+    const [merge] = toCards({
+      cards: [
+        {
+          id: "mrg",
+          title: "合并卡",
+          state: "queued",
+          kind: "merge",
+          depends_on: ["dep"],
+          dependency_items: [
+            { id: "dep", title: "前置卡", state: "done", archived: false, status: "satisfied" },
+          ],
+        },
+      ],
+    });
+    render(
+      <KanbanCardDrawer
+        card={merge}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={[merge]}
+        onSelectCard={vi.fn()}
+        onSetDeps={vi.fn()}
+      />,
+    );
+    const mergeSection = screen.getByRole("region", { name: "依赖关系" });
+    expect(within(mergeSection).queryByRole("button", { name: /移除前置/ })).toBeNull();
+    expect(within(mergeSection).queryByRole("searchbox")).toBeNull();
+  });
+
+  it("只读态且没有任何依赖时隐藏整个依赖区块", () => {
+    const [plain] = toCards({
+      cards: [{ id: "plain", title: "没有依赖的卡", state: "done", kind: "implementation" }],
+    });
+    render(
+      <KanbanCardDrawer
+        card={plain}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={[plain]}
+        onSelectCard={vi.fn()}
+        onSetDeps={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("region", { name: "依赖关系" })).toBeNull();
+  });
+
+  it("可编辑但没有候选时给出空候选提示", () => {
+    const cards = toCards({
+      cards: [
+        {
+          id: "solo",
+          title: "孤卡",
+          state: "queued",
+          kind: "implementation",
+          depends_on: ["idea"],
+          dependency_items: [
+            { id: "idea", title: "想法卡", state: "pre_queued", archived: false, status: "waiting" },
+          ],
+        },
+        { id: "idea", title: "想法卡", state: "pre_queued" },
+      ],
+    });
+    const editable = cards.find((card) => card.id === "solo")!;
+    render(
+      <KanbanCardDrawer
+        card={editable}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={cards}
+        onSelectCard={vi.fn()}
+        onSetDeps={vi.fn()}
+      />,
+    );
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    expect(within(section).getByText("没有可添加的前置卡")).toBeTruthy();
+  });
+});
+
+describe("KanbanCardDrawer dependency section — card switch while a submit is in flight", () => {
+  /**
+   * 两张都可编辑、各带一条不同前置的卡。
+   *
+   * 判定方式：换卡后在**乙卡**上再提交一次，看发出去的列表里是否还含乙卡
+   * 自己的前置。若甲卡的旧列表串味成乙卡的草稿，乙卡的前置就会丢。
+   */
+  const switchCards = () =>
+    toCards({
+      cards: [
+        {
+          id: "alpha",
+          title: "甲卡",
+          state: "queued",
+          kind: "implementation",
+          depends_on: ["dep-a"],
+          dependency_items: [
+            { id: "dep-a", title: "甲的前置", state: "done", archived: false, status: "satisfied" },
+          ],
+        },
+        { id: "dep-a", title: "甲的前置", state: "done" },
+        {
+          id: "beta",
+          title: "乙卡",
+          state: "queued",
+          kind: "implementation",
+          depends_on: ["dep-b"],
+          dependency_items: [
+            { id: "dep-b", title: "乙的前置", state: "done", archived: false, status: "satisfied" },
+          ],
+        },
+        { id: "dep-b", title: "乙的前置", state: "done" },
+        { id: "spare", title: "备用卡", state: "queued" },
+      ],
+    });
+
+  const drawer = (
+    card: ReturnType<typeof switchCards>[number],
+    onSetDeps: (cardId: string, dependsOn: string[]) => Promise<void>,
+  ) => {
+    const cards = switchCards();
+    return (
+      <KanbanCardDrawer
+        card={cards.find((entry) => entry.id === card.id)!}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        allCards={cards}
+        onSelectCard={vi.fn()}
+        onSetDeps={onSetDeps}
+      />
+    );
+  };
+
+  it("换卡后旧请求 resolve：旧卡的列表不能变成新卡的草稿", async () => {
+    const cards = switchCards();
+    const alpha = cards.find((card) => card.id === "alpha")!;
+    const beta = cards.find((card) => card.id === "beta")!;
+    // 用对象容器持有 resolve/reject：`let x: F | null` 会被 TS 的控制流
+    // 收窄成 `never`，取到的句柄就没法调用。
+    const pending: { settle?: () => void } = {};
+    const onSetDeps = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          pending.settle = resolve;
+        }),
+    );
+
+    const { rerender } = render(drawer(alpha, onSetDeps));
+    const firstSection = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(
+      within(firstSection).getByRole("button", { name: "移除前置 甲的前置" }),
+    );
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(1));
+
+    // 提交还在途，把抽屉切到乙卡；甲卡的请求随后才落定。
+    rerender(drawer(beta, onSetDeps));
+    pending.settle?.();
+    const secondSection = screen.getByRole("region", { name: "依赖关系" });
+    await waitFor(() =>
+      expect(within(secondSection).queryByText("提交中…")).toBeNull(),
+    );
+
+    // 在乙卡上添加一个候选：发出去的列表必须以乙卡自己的前置打底。
+    fireEvent.click(within(secondSection).getByRole("button", { name: /备用卡/ }));
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(2));
+    expect(onSetDeps).toHaveBeenLastCalledWith("beta", ["dep-b", "spare"]);
+  });
+
+  it("换卡后旧请求 reject：旧卡的错误不能挂到新卡上", async () => {
+    const cards = switchCards();
+    const alpha = cards.find((card) => card.id === "alpha")!;
+    const beta = cards.find((card) => card.id === "beta")!;
+    const pending: { fail?: (error: Error) => void } = {};
+    const onSetDeps = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          pending.fail = reject;
+        }),
+    );
+
+    const { rerender } = render(drawer(alpha, onSetDeps));
+    const firstSection = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(
+      within(firstSection).getByRole("button", { name: "移除前置 甲的前置" }),
+    );
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(1));
+
+    rerender(drawer(beta, onSetDeps));
+    pending.fail?.(new Error("甲卡的更新被拒"));
+
+    // 先让旧请求的 catch/finally 真正跑完（宏任务），再断言「没挂错人」；
+    // 否则断言只是抢在微任务之前跑，恒真而没有证明力。
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const secondSection = screen.getByRole("region", { name: "依赖关系" });
+    expect(within(secondSection).queryByRole("alert")).toBeNull();
+    expect(within(secondSection).queryByText(/甲卡的更新被拒/)).toBeNull();
+
+    // 而且乙卡要仍然可用：旧请求的 finally 不能把新卡的忙碌态提前收走，
+    // 也不能留下任何挡住下一次编辑的状态。
+    fireEvent.click(within(secondSection).getByRole("button", { name: /备用卡/ }));
+    await waitFor(() => expect(onSetDeps).toHaveBeenCalledTimes(2));
+    expect(onSetDeps).toHaveBeenLastCalledWith("beta", ["dep-b", "spare"]);
   });
 });

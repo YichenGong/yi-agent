@@ -9,9 +9,13 @@ import {
   cardPrimaryTimestamp,
   cardStatusLabel,
   cardStatusMeta,
+  cardDependencySummary,
+  dependencyStateLabel,
+  eligibleDependencyCandidates,
   filterCards,
   formatRelativeTime,
   isCardAttention,
+  isWaitingOnDependencies,
   parseBoardMeta,
   parseMergeBlock,
   toCards,
@@ -378,6 +382,10 @@ describe("cardStatusLabel", () => {
     kind: "implementation",
     stale: false,
     merging: false,
+    dependsOn: [],
+    dependencyItems: [],
+    blockedBy: [],
+    dependents: [],
     ...overrides,
   });
 
@@ -551,6 +559,10 @@ describe("localization", () => {
         kind: "implementation",
         stale: false,
         merging: false,
+        dependsOn: [],
+        dependencyItems: [],
+        blockedBy: [],
+        dependents: [],
         ...patch,
       });
       expect(cardStatusLabel(cardOf({ state: "running", merging: true }))).toBe("Merging");
@@ -569,5 +581,352 @@ describe("localization", () => {
     } finally {
       setActiveLocale("zh-CN");
     }
+  });
+});
+
+describe("card dependencies", () => {
+  it("toCards parses depends_on, dependency_items, blocked_by and dependents", () => {
+    const [card] = toCards({
+      cards: [
+        {
+          id: "b",
+          title: "Card B",
+          state: "queued",
+          depends_on: ["a", "gone"],
+          dependency_items: [
+            {
+              id: "a",
+              title: "Card A",
+              state: "done",
+              archived: true,
+              status: "satisfied",
+            },
+            {
+              id: "gone",
+              title: "",
+              state: null,
+              archived: false,
+              status: "missing",
+            },
+          ],
+          blocked_by: [
+            { id: "gone", title: "", state: null, reason: "missing" },
+          ],
+          dependents: [{ id: "c", title: "Card C", state: "queued" }],
+        },
+      ],
+    });
+    expect(card.dependsOn).toEqual(["a", "gone"]);
+    expect(card.dependencyItems).toEqual([
+      {
+        id: "a",
+        title: "Card A",
+        state: "done",
+        archived: true,
+        status: "satisfied",
+      },
+      {
+        id: "gone",
+        title: "",
+        state: null,
+        archived: false,
+        status: "missing",
+      },
+    ]);
+    expect(card.blockedBy).toEqual([
+      { id: "gone", title: "", state: null, reason: "missing" },
+    ]);
+    expect(card.dependents).toEqual([
+      { id: "c", title: "Card C", state: "queued" },
+    ]);
+  });
+
+  it("toCards defaults every dependency field to [] when the daemon omits them", () => {
+    const [card] = toCards({ cards: [{ id: "a", state: "queued" }] });
+    expect(card.dependsOn).toEqual([]);
+    expect(card.dependencyItems).toEqual([]);
+    expect(card.blockedBy).toEqual([]);
+    expect(card.dependents).toEqual([]);
+  });
+
+  it("drops malformed dependency entries instead of inventing values", () => {
+    const [card] = toCards({
+      cards: [
+        {
+          id: "a",
+          state: "queued",
+          depends_on: ["ok", 7, ""],
+          blocked_by: [
+            { id: "ok", title: "Ok", state: "running", reason: "waiting" },
+            { id: "bad", reason: "not-a-status" },
+            null,
+          ],
+          dependents: [{ id: "d", title: "D", state: "queued" }, {}],
+        },
+      ],
+    });
+    expect(card.dependsOn).toEqual(["ok"]);
+    expect(card.blockedBy).toEqual([
+      { id: "ok", title: "Ok", state: "running", reason: "waiting" },
+    ]);
+    expect(card.dependents).toEqual([{ id: "d", title: "D", state: "queued" }]);
+  });
+
+  const cardOf = (patch: Partial<KanbanCard>): KanbanCard => ({
+    id: "c",
+    title: "t",
+    state: "queued",
+    column: "queued",
+    kind: "implementation",
+    stale: false,
+    merging: false,
+    dependsOn: [],
+    dependencyItems: [],
+    blockedBy: [],
+    dependents: [],
+    ...patch,
+  });
+
+  it("distinguishes ready, waiting and abnormal queued sub-states", () => {
+    // 就绪：没有未满足前置，维持「排队中」+ 中性色。
+    expect(cardStatusMeta(cardOf({}))).toEqual({
+      label: "排队中",
+      tone: "neutral",
+      needsAttention: false,
+    });
+
+    // 等待前置：全为 waiting，文案改为「等待前置」，仍是 neutral、不打扰用户。
+    expect(
+      cardStatusMeta(
+        cardOf({
+          blockedBy: [
+            { id: "a", title: "A", state: "running", reason: "waiting" },
+          ],
+        }),
+      ),
+    ).toEqual({ label: "等待前置", tone: "neutral", needsAttention: false });
+
+    // 单一异常原因精确提示，红色，需要关注。
+    expect(
+      cardStatusMeta(
+        cardOf({
+          blockedBy: [
+            { id: "a", title: "A", state: "failed", reason: "failed" },
+          ],
+        }),
+      ),
+    ).toEqual({ label: "前置已失败", tone: "danger", needsAttention: true });
+    expect(
+      cardStatusMeta(
+        cardOf({
+          blockedBy: [
+            { id: "a", title: "A", state: "cancelled", reason: "cancelled" },
+          ],
+        }),
+      ).label,
+    ).toBe("前置已取消");
+    expect(
+      cardStatusMeta(
+        cardOf({
+          blockedBy: [
+            { id: "a", title: "A", state: null, reason: "missing" },
+          ],
+        }),
+      ),
+    ).toEqual({ label: "前置已删除", tone: "danger", needsAttention: true });
+
+    // 异常优先于等待：混合时统一说「前置异常」。
+    expect(
+      cardStatusMeta(
+        cardOf({
+          blockedBy: [
+            { id: "a", title: "A", state: "running", reason: "waiting" },
+            { id: "b", title: "B", state: "failed", reason: "failed" },
+          ],
+        }),
+      ),
+    ).toEqual({ label: "前置异常", tone: "danger", needsAttention: true });
+    expect(
+      cardStatusMeta(
+        cardOf({
+          blockedBy: [
+            { id: "a", title: "A", state: "failed", reason: "failed" },
+            { id: "b", title: "B", state: "cancelled", reason: "cancelled" },
+          ],
+        }),
+      ).label,
+    ).toBe("前置异常");
+
+    // 两条都 `failed`：异常原因只有一种，精确措辞不必退化成「前置异常」。
+    expect(
+      cardStatusMeta(
+        cardOf({
+          blockedBy: [
+            { id: "a", title: "A", state: "failed", reason: "failed" },
+            { id: "b", title: "B", state: "failed", reason: "failed" },
+          ],
+        }),
+      ),
+    ).toEqual({ label: "前置已失败", tone: "danger", needsAttention: true });
+  });
+
+  it("keeps non-queued states unaffected by blocked_by", () => {
+    const blocked = [
+      { id: "a", title: "A", state: "failed" as const, reason: "failed" as const },
+    ];
+    expect(cardStatusMeta(cardOf({ state: "running", column: "doing", blockedBy: blocked }))).toEqual({
+      label: "执行中",
+      tone: "info",
+      needsAttention: false,
+    });
+  });
+
+  it("summarises waiting dependencies with the spec copy patterns", () => {
+    expect(cardDependencySummary(cardOf({}))).toBeNull();
+
+    const one = cardDependencySummary(
+      cardOf({
+        blockedBy: [
+          { id: "a", title: "Card A", state: "running", reason: "waiting" },
+        ],
+      }),
+    );
+    expect(one).toEqual({
+      text: "等「Card A」合并",
+      tooltip: "Card A：执行中",
+      abnormal: false,
+    });
+
+    const many = cardDependencySummary(
+      cardOf({
+        blockedBy: [
+          { id: "a", title: "Card A", state: "running", reason: "waiting" },
+          { id: "b", title: "Card B", state: "queued", reason: "waiting" },
+          { id: "c", title: "Card C", state: "awaiting_merge", reason: "waiting" },
+        ],
+      }),
+    );
+    // 规格 §4.1.2：N 是未满足前置的**总数**（3 项），不是「除首项外还有几项」。
+    expect(many?.text).toBe("等「Card A」等 3 项合并");
+    expect(many?.abnormal).toBe(false);
+    expect(many?.tooltip).toContain("Card A：执行中");
+    expect(many?.tooltip).toContain("Card B：排队中");
+    expect(many?.tooltip).toContain("Card C：待合并");
+  });
+
+  it("summarises abnormal dependencies with the abnormal entry first", () => {
+    const mixed = cardDependencySummary(
+      cardOf({
+        blockedBy: [
+          { id: "a", title: "Card A", state: "running", reason: "waiting" },
+          { id: "b", title: "Card B", state: "failed", reason: "failed" },
+        ],
+      }),
+    );
+    expect(mixed).toEqual({
+      text: "前置「Card B」已失败，另等 1 项",
+      tooltip: "Card B：失败\nCard A：执行中",
+      abnormal: true,
+    });
+
+    const single = cardDependencySummary(
+      cardOf({
+        blockedBy: [
+          { id: "c", title: "Card C", state: null, reason: "missing" },
+        ],
+      }),
+    );
+    expect(single?.text).toBe("前置「Card C」已删除");
+    expect(single?.abnormal).toBe(true);
+  });
+
+  it("offers only legal dependency candidates", () => {
+    const cards = toCards({
+      cards: [
+        { id: "a", title: "A", state: "queued" },
+        { id: "b", title: "B", state: "queued", depends_on: ["a"] },
+        {
+          id: "c",
+          title: "C",
+          state: "queued",
+          depends_on: ["b"],
+        },
+        { id: "idea", title: "Idea", state: "pre_queued" },
+        { id: "done", title: "Done", state: "done" },
+        { id: "free", title: "Free", state: "queued" },
+      ],
+    });
+    const byId = (id: string) => cards.find((card) => card.id === id)!;
+
+    // 编辑 A：B→A、C→B 会让传递闭包成环，B、C 都必须被排除；`free` 没有出边，
+    // 仍是合法候选（成环只取决于候选能否走回本卡）。
+    expect(
+      eligibleDependencyCandidates(byId("a"), cards).map((card) => card.id),
+    ).toEqual(["done", "free"]);
+
+    // 编辑 C：A 可加为前置；B 已在 C 的 dependsOn 里，自身与 pre_queued 被排除。
+    expect(
+      eligibleDependencyCandidates(byId("c"), cards).map((card) => card.id),
+    ).toEqual(["a", "done", "free"]);
+
+    // 已有依赖不重复出现在候选里：A 已在前置中，C 会成环，只剩 done 与 free。
+    expect(
+      eligibleDependencyCandidates(byId("b"), cards).map((card) => card.id),
+    ).toEqual(["done", "free"]);
+  });
+});
+
+describe("isWaitingOnDependencies", () => {
+  it("只有 queued 卡才算「等待前置」：非 queued 即使带着陈旧的 blockedBy 也不算", () => {
+    const [queued, running, merging] = toCards({
+      cards: [
+        {
+          id: "q",
+          title: "排队等前置",
+          state: "queued",
+          blocked_by: [{ id: "a", title: "A", state: "running", reason: "waiting" }],
+        },
+        {
+          id: "r",
+          title: "执行中",
+          state: "running",
+          blocked_by: [{ id: "a", title: "A", state: "running", reason: "waiting" }],
+        },
+        {
+          id: "m",
+          title: "合并中",
+          state: "running",
+          merging: true,
+          blocked_by: [{ id: "a", title: "A", state: "running", reason: "waiting" }],
+        },
+      ],
+    });
+
+    expect(isWaitingOnDependencies(queued)).toBe(true);
+    // 状态行说「执行中 / 合并中」时，旁边挂一个等前置的链条图标自相矛盾。
+    expect(isWaitingOnDependencies(running)).toBe(false);
+    expect(isWaitingOnDependencies(merging)).toBe(false);
+  });
+});
+
+describe("dependencyStateLabel", () => {
+  it("下游卡片即使是终态也说出真实状态，而不是一律「等待前置」", () => {
+    setActiveLocale("zh-CN");
+    // 下游行传 status: "waiting"，但终态卡的 state 必须优先于这个占位原因；
+    // 否则一张已完成的卡会被说成「等待前置」，读起来像它还卡着别人。
+    expect(dependencyStateLabel({ state: "done", status: "waiting" })).toBe("已完成");
+    expect(dependencyStateLabel({ state: "failed", status: "waiting" })).toBe("失败");
+    expect(dependencyStateLabel({ state: "cancelled", status: "waiting" })).toBe("已取消");
+    // 进行中的状态照旧。
+    expect(dependencyStateLabel({ state: "running", status: "waiting" })).toBe("执行中");
+    // 未知 state 才回落到通用文案。
+    expect(dependencyStateLabel({ state: "mystery", status: "waiting" })).toBe("等待前置");
+  });
+
+  it("派生原因优先于卡片状态", () => {
+    setActiveLocale("zh-CN");
+    expect(dependencyStateLabel({ state: "done", status: "satisfied" })).toBe("已完成");
+    expect(dependencyStateLabel({ state: "running", status: "failed" })).toBe("失败");
+    expect(dependencyStateLabel({ state: null, status: "missing" })).toBe("已删除");
   });
 });

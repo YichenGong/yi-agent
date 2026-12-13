@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::{Value, json};
 use yi_agent_kanban_core::card_id::card_id_for;
 use yi_agent_kanban_core::inbox::{
-    deliver_card, deliver_merge_card, deliver_prequeued_card, deliver_promote_card,
+    deliver_card_with_deps, deliver_merge_card, deliver_prequeued_card,
+    deliver_promote_card_with_deps,
 };
 use yi_agent_kanban_core::layout::project_preferences_path;
 use yi_agent_kanban_core::promotion::validate_promotion;
@@ -50,6 +51,60 @@ fn service_for(state_dir: &Path) -> Arc<BoardService> {
 /// 查板那步就挡住了；IPC 必须显式挡一次，才与 CLI 对同一输入一致。
 fn valid_promote_id(id: &str) -> bool {
     !id.is_empty() && id != "." && id != ".." && !id.contains('/') && !id.contains('\\')
+}
+
+/// 解析投递类方法（`enqueue` / `promote`）的可选 `depends_on`。
+///
+/// 缺字段 = 没有依赖（这两个方法的口径与 `card.deps` 相反：后者必须显式给出
+/// 空数组才叫清空，因为「漏参」在那里等于一次静默删依赖；而建卡/提升不带依赖
+/// 本来就是常态，要求调用方每次都写 `[]` 只会让旧调用方集体报错）。
+/// 字段存在时必须是**非空字符串**组成的数组：`""` 会拼进投递 id，`1` 这类
+/// 非字符串则是调用方 bug，都不能被悄悄当成「没有依赖」。
+fn optional_depends_on(params: &Value) -> Result<Vec<String>, String> {
+    let Some(raw) = params.get("depends_on") else {
+        return Ok(Vec::new());
+    };
+    raw.as_array()
+        .ok_or_else(|| "`depends_on` must be an array of card ids".to_string())?
+        .iter()
+        .map(|dep| {
+            dep.as_str()
+                .filter(|dep| !dep.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| "`depends_on` only accepts non-empty card ids".to_string())
+        })
+        .collect()
+}
+
+/// 投递前的依赖预检：看板 + 同 tick 待消费投递。
+///
+/// `pending_non_prequeued_ids` 补上「同 tick 的前置还没进板」这一窗口。
+///
+/// 必须在写 inbox **之前**跑：被拒的投递一旦留下文件，runner 会替调用方排进
+/// 一张注定被回滚的卡，错误也就从「命令行立刻可见」退化成一 tick 之后的归档。
+/// 去重后的结果写进投递，消费端再校验时与这里一致。CLI 与 IPC 两条投递路径
+/// 共用本函数，避免校验规则被复制成两套。
+pub(crate) fn validate_delivery_deps(
+    state_dir: &Path,
+    card_id: &str,
+    deps: &[String],
+) -> Result<Vec<String>, String> {
+    if deps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let board = crate::persist::load_board(&state_dir.join("board.json"));
+    let pending = yi_agent_kanban_core::inbox::pending_non_prequeued_ids(state_dir);
+    let card = yi_agent_kanban_core::card::CardId::new(card_id);
+    let requested: Vec<yi_agent_kanban_core::card::CardId> = deps
+        .iter()
+        .cloned()
+        .map(yi_agent_kanban_core::card::CardId::new)
+        .collect();
+    let validated = board
+        .validate_depends_on(&card, &requested, &pending)
+        .map_err(|error| error.to_string())?;
+    // 回来的是去重后的 id：投递文件写这一份，消费端再校验也不会与这里不一致。
+    Ok(validated.into_iter().map(|dep| dep.0).collect())
 }
 
 /// 处理一条查询。`global` 是全局层开关（由调用方读好传入，测试因此不必碰 `HOME`）。
@@ -148,6 +203,7 @@ fn bare_method(method: &str) -> &str {
         "board/storePrefs" => "settings.write",
         "board/startLifecycle" => "lifecycle/create",
         "board/stopLifecycle" => "lifecycle/remove",
+        "board/setDeps" => "card.deps",
         "board/operation" => "board.operation",
         other => other,
     }
@@ -220,6 +276,7 @@ fn is_write(method: &str) -> bool {
             | "merge_recover"
             | "merge_cancel"
             | "card.state"
+            | "card.deps"
             | "lifecycle/create"
             | "lifecycle/remove"
             | "settings.write"
@@ -251,7 +308,9 @@ fn dispatch_in(
             validate_promotion(Path::new(spec), Path::new(plan))
                 .map_err(|error| error.to_string())?;
             let id = card_id_for(spec, plan);
-            deliver_card(state_dir, &id, spec, plan)
+            let depends_on = optional_depends_on(params)?;
+            let depends_on = validate_delivery_deps(state_dir, &id, &depends_on)?;
+            deliver_card_with_deps(state_dir, &id, spec, plan, &depends_on)
                 .map_err(|error| format!("could not deliver the card: {error}"))?;
             Ok(json!({ "id": id }))
         }
@@ -307,7 +366,11 @@ fn dispatch_in(
                 Some(_) => {}
             }
             let title = params.get("title").and_then(Value::as_str);
-            deliver_promote_card(state_dir, card_id, spec, plan, title)
+            // 依赖校验同样在任何落盘之前。提升的目标卡此刻仍是 `PreQueued`，
+            // 但 `validate_depends_on` 校验的是**它的前置**，不是它自己。
+            let depends_on = optional_depends_on(params)?;
+            let depends_on = validate_delivery_deps(state_dir, card_id, &depends_on)?;
+            deliver_promote_card_with_deps(state_dir, card_id, spec, plan, title, &depends_on)
                 .map_err(|error| format!("could not deliver the promote: {error}"))?;
             Ok(json!({ "id": card_id }))
         }
@@ -554,6 +617,37 @@ fn dispatch_in(
             service.set_state(card_id, parsed, detail)?;
             Ok(json!({ "ok": true }))
         }
+        // 整表替换依赖。之所以是整表而不是增删：并发编辑下「加一条」会与别人的
+        // 「减一条」互相覆盖，整表写入天然收敛到最后一个意图（spec §3.4）。
+        //
+        // 参数键是 `id`——app-server 的 `kanban/setDeps` 原样转发 `{id, depends_on}`。
+        // `depends_on` 必须显式给出（可以是空数组表示清空）：缺字段与「清空」
+        // 是两种意图，替调用方猜一种会让一次漏参变成一次静默删依赖。
+        "card.deps" => {
+            let card_id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "card.deps needs an `id`".to_string())?;
+            let depends_on = params
+                .get("depends_on")
+                .ok_or_else(|| "card.deps needs a `depends_on` array".to_string())?;
+            let depends_on = depends_on
+                .as_array()
+                .ok_or_else(|| "card.deps needs a `depends_on` array".to_string())?
+                .iter()
+                .map(|dep| {
+                    dep.as_str()
+                        .filter(|dep| !dep.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            "card.deps only accepts non-empty dependency ids".to_string()
+                        })
+                })
+                .collect::<Result<Vec<String>, String>>()?;
+            let saved = service.set_deps(card_id, depends_on)?;
+            Ok(json!({ "id": card_id, "depends_on": saved }))
+        }
         "lifecycle/create" => {
             let project = params
                 .get("project")
@@ -754,6 +848,410 @@ mod tests {
             .expect("enqueue must return an id");
         let delivered = yi_agent_kanban_core::inbox::enqueue_path(dir.path(), id);
         assert!(delivered.is_file(), "expected a delivery at {delivered:?}");
+        // 不带 `depends_on` 时投递必须与旧版逐字节同形：不能多出一个空数组键。
+        let text = std::fs::read_to_string(&delivered).unwrap();
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            body.get("depends_on").is_none(),
+            "a dependency-free delivery must not carry a `depends_on` key: {text}"
+        );
+    }
+
+    /// 落一张 `Queued` 实现卡进 `board.json`，供依赖校验当合法前置。
+    fn queued_dependency(dir: &Path, id: &str) {
+        let path = dir.join("board.json");
+        let mut board = crate::persist::load_board(&path);
+        board.enqueue(
+            yi_agent_kanban_core::card::CardId::new(id),
+            PathBuf::from(format!("{id}.spec.md")),
+            PathBuf::from(format!("{id}.plan.md")),
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&path, &board).unwrap();
+    }
+
+    /// `enqueue` 的可选 `depends_on` 必须真的进投递文件——校验通过不等于写进去。
+    #[test]
+    fn enqueue_carries_depends_on_into_the_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, plan) = write_pair(dir.path());
+        queued_dependency(dir.path(), "base-card");
+
+        let result = dispatch_with_global(
+            dir.path(),
+            None,
+            "enqueue",
+            &json!({
+                "spec_path": spec,
+                "plan_path": plan,
+                "depends_on": ["base-card"],
+            }),
+        )
+        .unwrap();
+        let id = result["id"].as_str().unwrap();
+        let delivered = yi_agent_kanban_core::inbox::enqueue_path(dir.path(), id);
+        let body: Value =
+            serde_json::from_str(&std::fs::read_to_string(&delivered).unwrap()).unwrap();
+        assert_eq!(body["depends_on"], json!(["base-card"]));
+    }
+
+    /// 同 tick 的投递凭据算数：前置还没进板、但已躺在 `inbox/` 里时必须放行。
+    #[test]
+    fn enqueue_accepts_a_parent_that_is_only_pending_in_the_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        // 先投一张普通的、尚未消费的卡（文件名排在新卡之前也无关，凭据只看内容）。
+        yi_agent_kanban_core::inbox::deliver_card(
+            dir.path(),
+            "pending-parent",
+            "p.spec.md",
+            "p.plan.md",
+        )
+        .unwrap();
+        // 板上没有它。
+        assert!(!dir.path().join("board.json").exists());
+
+        let (spec, plan) = write_pair(dir.path());
+        let result = dispatch_with_global(
+            dir.path(),
+            None,
+            "enqueue",
+            &json!({
+                "spec_path": spec,
+                "plan_path": plan,
+                "depends_on": ["pending-parent"],
+            }),
+        )
+        .unwrap();
+        // 放行还不够：依赖必须真的写进投递，否则消费端无从知道它前置了谁。
+        let id = result["id"].as_str().unwrap();
+        let delivered = yi_agent_kanban_core::inbox::enqueue_path(dir.path(), id);
+        let body: Value =
+            serde_json::from_str(&std::fs::read_to_string(&delivered).unwrap()).unwrap();
+        assert_eq!(body["depends_on"], json!(["pending-parent"]));
+    }
+
+    /// 依赖不存在时必须一个字节都不落盘——否则 runner 会替调用方排进一张
+    /// 注定失败的卡。
+    #[test]
+    fn enqueue_rejects_an_unknown_dependency_without_writing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, plan) = write_pair(dir.path());
+
+        let error = dispatch_with_global(
+            dir.path(),
+            None,
+            "enqueue",
+            &json!({
+                "spec_path": spec,
+                "plan_path": plan,
+                "depends_on": ["ghost"],
+            }),
+        )
+        .unwrap_err();
+        assert!(error.contains("unknown dependency: ghost"), "{error}");
+        assert!(
+            !yi_agent_kanban_core::inbox::inbox_dir(dir.path()).exists(),
+            "a rejected dependency must not leave a delivery behind"
+        );
+    }
+
+    /// `PreQueued` 卡不能当合法前置：它的名分就是「还没到能排期的状态」。
+    #[test]
+    fn enqueue_rejects_a_pre_queued_dependency_that_is_not_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, plan) = write_pair(dir.path());
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        board.enqueue_prequeued(
+            yi_agent_kanban_core::card::CardId::new("idea"),
+            "标题".to_string(),
+            None,
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let error = dispatch_with_global(
+            dir.path(),
+            None,
+            "enqueue",
+            &json!({
+                "spec_path": spec,
+                "plan_path": plan,
+                "depends_on": ["idea"],
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("pre-queued and cannot be depended on"),
+            "{error}"
+        );
+        // 看板上的预排队卡仍在，只是投递没落盘。
+        let stored = crate::persist::load_board_strict(&dir.path().join("board.json")).unwrap();
+        assert!(
+            stored
+                .get(&yi_agent_kanban_core::card::CardId::new("idea"))
+                .is_some()
+        );
+        let inbox = yi_agent_kanban_core::inbox::inbox_dir(dir.path());
+        let deliveries = std::fs::read_dir(&inbox)
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(deliveries, 0, "a rejected dependency must not deliver");
+    }
+
+    /// 坏形状的 `depends_on` 是调用方错误，不是「没有依赖」。
+    #[test]
+    fn enqueue_rejects_a_malformed_depends_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, plan) = write_pair(dir.path());
+        for bad in [json!("base"), json!([""]), json!([1])] {
+            let error = dispatch_with_global(
+                dir.path(),
+                None,
+                "enqueue",
+                &json!({
+                    "spec_path": spec,
+                    "plan_path": plan,
+                    "depends_on": bad,
+                }),
+            )
+            .unwrap_err();
+            assert!(error.contains("depends_on"), "for {bad}: {error}");
+        }
+        assert!(!yi_agent_kanban_core::inbox::inbox_dir(dir.path()).exists());
+    }
+
+    /// 提升投递同样带可选 `depends_on`：校验先做，然后整份写进投递文件。
+    #[test]
+    fn promote_carries_depends_on_into_the_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, plan) = write_pair(dir.path());
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        board.enqueue_prequeued(
+            yi_agent_kanban_core::card::CardId::new("idea"),
+            "旧标题".to_string(),
+            None,
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+        queued_dependency(dir.path(), "base-card");
+
+        dispatch_with_global(
+            dir.path(),
+            None,
+            "promote",
+            &json!({
+                "id": "idea",
+                "spec_path": spec,
+                "plan_path": plan,
+                "depends_on": ["base-card"],
+            }),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.path().join("inbox/idea.promote.json")).unwrap();
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["kind"], "promote");
+        assert_eq!(body["depends_on"], json!(["base-card"]));
+    }
+
+    /// 提升带非法依赖：投递不落盘，预排队卡保持原状。
+    #[test]
+    fn promote_rejects_an_unknown_dependency_without_writing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, plan) = write_pair(dir.path());
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        board.enqueue_prequeued(
+            yi_agent_kanban_core::card::CardId::new("idea"),
+            "旧标题".to_string(),
+            None,
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let error = dispatch_with_global(
+            dir.path(),
+            None,
+            "promote",
+            &json!({
+                "id": "idea",
+                "spec_path": spec,
+                "plan_path": plan,
+                "depends_on": ["ghost"],
+            }),
+        )
+        .unwrap_err();
+        assert!(error.contains("unknown dependency: ghost"), "{error}");
+        assert!(
+            !dir.path().join("inbox").exists(),
+            "a rejected promote dependency must not deliver"
+        );
+        let stored = crate::persist::load_board_strict(&dir.path().join("board.json")).unwrap();
+        assert_eq!(
+            stored
+                .get(&yi_agent_kanban_core::card::CardId::new("idea"))
+                .unwrap()
+                .state,
+            yi_agent_kanban_core::card::CardState::PreQueued,
+        );
+    }
+
+    /// `card.deps` 是整表替换：写什么就是什么，返回落盘后的值。
+    #[test]
+    fn card_deps_replaces_the_whole_list_on_a_queued_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        board.enqueue(
+            yi_agent_kanban_core::card::CardId::new("card-1"),
+            PathBuf::from("a.spec.md"),
+            PathBuf::from("a.plan.md"),
+            chrono::Local::now(),
+        );
+        board.enqueue(
+            yi_agent_kanban_core::card::CardId::new("card-2"),
+            PathBuf::from("b.spec.md"),
+            PathBuf::from("b.plan.md"),
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let result = dispatch_with_global(
+            dir.path(),
+            None,
+            "card.deps",
+            &json!({ "id": "card-2", "depends_on": ["card-1"] }),
+        )
+        .unwrap();
+        assert_eq!(result, json!({ "id": "card-2", "depends_on": ["card-1"] }));
+        // 结果必须来自磁盘，不是内存里的回声。
+        let stored = crate::persist::load_board_strict(&dir.path().join("board.json")).unwrap();
+        assert_eq!(
+            stored
+                .get(&yi_agent_kanban_core::card::CardId::new("card-2"))
+                .unwrap()
+                .depends_on
+                .len(),
+            1
+        );
+    }
+
+    /// 清单名 `board/setDeps` 必须接到同一个分支上。
+    #[test]
+    fn the_declared_set_deps_name_reaches_the_same_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        for id in ["card-1", "card-2"] {
+            board.enqueue(
+                yi_agent_kanban_core::card::CardId::new(id),
+                PathBuf::from(format!("{id}.spec.md")),
+                PathBuf::from(format!("{id}.plan.md")),
+                chrono::Local::now(),
+            );
+        }
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let params = json!({ "id": "card-2", "depends_on": ["card-1"] });
+        let declared = dispatch_with_global(dir.path(), None, "board/setDeps", &params).unwrap();
+        let bare = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap();
+        assert_eq!(declared, bare);
+    }
+
+    /// 带 `request_id` 的整表写按账本幂等：重放不再写一次，只回同一个结果。
+    #[test]
+    fn card_deps_replays_from_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        for id in ["card-1", "card-2"] {
+            board.enqueue(
+                yi_agent_kanban_core::card::CardId::new(id),
+                PathBuf::from(format!("{id}.spec.md")),
+                PathBuf::from(format!("{id}.plan.md")),
+                chrono::Local::now(),
+            );
+        }
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let params = json!({
+            "id": "card-2", "depends_on": ["card-1"], "request_id": "req-1"
+        });
+        let first = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap();
+        // 走账本重放：同一个 request id 不再执行第二遍。
+        let replay = dispatch_with_global(dir.path(), None, "board/setDeps", &params).unwrap();
+        assert_eq!(first, replay);
+    }
+
+    /// 缺 `id` 或 `depends_on` 时必须拒绝，而不是猜一个空表写进去。
+    #[test]
+    fn card_deps_rejects_missing_params() {
+        let dir = tempfile::tempdir().unwrap();
+        for params in [json!({ "depends_on": [] }), json!({ "id": "card-1" })] {
+            let error = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap_err();
+            assert!(
+                error.contains("card.deps needs"),
+                "expected a param error for {params}: {error}"
+            );
+        }
+    }
+
+    /// 已经开跑的卡不能再改依赖：并发竞争下这一步必须在锁内挡。
+    #[test]
+    fn card_deps_rejects_a_card_that_left_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        for id in ["card-1", "card-2"] {
+            board.enqueue(
+                yi_agent_kanban_core::card::CardId::new(id),
+                PathBuf::from(format!("{id}.spec.md")),
+                PathBuf::from(format!("{id}.plan.md")),
+                chrono::Local::now(),
+            );
+        }
+        board
+            .transition(
+                &yi_agent_kanban_core::card::CardId::new("card-2"),
+                yi_agent_kanban_core::card::CardState::Running,
+            )
+            .unwrap();
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let error = dispatch_with_global(
+            dir.path(),
+            None,
+            "card.deps",
+            &json!({ "id": "card-2", "depends_on": ["card-1"] }),
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot declare dependencies"), "{error}");
+    }
+
+    /// 成环必须在 IPC 层被同一份校验挡住，且错误带环路径。
+    #[test]
+    fn card_deps_rejects_a_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        for id in ["card-1", "card-2"] {
+            board.enqueue(
+                yi_agent_kanban_core::card::CardId::new(id),
+                PathBuf::from(format!("{id}.spec.md")),
+                PathBuf::from(format!("{id}.plan.md")),
+                chrono::Local::now(),
+            );
+        }
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        dispatch_with_global(
+            dir.path(),
+            None,
+            "card.deps",
+            &json!({ "id": "card-2", "depends_on": ["card-1"] }),
+        )
+        .unwrap();
+        let error = dispatch_with_global(
+            dir.path(),
+            None,
+            "card.deps",
+            &json!({ "id": "card-1", "depends_on": ["card-2"] }),
+        )
+        .unwrap_err();
+        assert!(error.contains("cycle detected"), "{error}");
     }
 
     #[test]
@@ -2419,6 +2917,7 @@ max_tasks = 5
             "board/storePrefs",
             "board/startLifecycle",
             "board/stopLifecycle",
+            "board/setDeps",
         ];
         for name in known {
             assert!(

@@ -767,23 +767,94 @@ fn card_line(
     theme: TuiTheme,
 ) -> Line<'static> {
     let (badge, badge_color) = card_badge(card, theme);
-    let badge_width = UnicodeWidthStr::width(badge.as_str());
-    let available = width.saturating_sub(badge_width + 1);
+    // 下游角标紧跟在状态标记后：它回答「这张卡还卡着谁」，和状态是同一层信息。
+    let downstream = downstream_badge(card, theme);
+    let mut used = UnicodeWidthStr::width(badge.as_str());
+    if let Some((text, _)) = downstream.as_ref() {
+        used += UnicodeWidthStr::width(text.as_str()) + 1;
+    }
+    let available = width.saturating_sub(used + 1);
     let title = truncate_to_width(&card.title, available);
     let title_style = if selected {
         Style::new().fg(theme.sel_fg)
     } else {
         Style::new().fg(theme.fg)
     };
-    let mut line = Line::from(vec![
-        Span::styled(badge, Style::new().fg(badge_color)),
-        Span::raw(" "),
-        Span::styled(title, title_style),
-    ]);
+    let mut spans = vec![Span::styled(badge, Style::new().fg(badge_color))];
+    if let Some((text, color)) = downstream {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(text, Style::new().fg(color)));
+    }
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(title, title_style));
+    let mut line = Line::from(spans);
     if selected {
         line = line.style(Style::new().bg(theme.sel_bg).add_modifier(Modifier::BOLD));
     }
     line
+}
+
+/// `queued` 卡的依赖子态（spec §4.3）。
+///
+/// - 没有被未满足的前置：返回 `None`，调用方维持原有的 `[排队]`——零视觉噪音；
+/// - 全部未满足原因都是 `waiting`：`[等前置]`，中性色。那是正常排队，不是要人
+///   介入的告警，否则「需处理」会被队列噪声淹没；
+/// - 出现 `failed` / `cancelled` / `missing`：`[前置异常]`，红色。这张卡不会
+///   自己开跑了，必须有人处理。
+fn queued_badge(card: &KanbanCardView, theme: TuiTheme) -> Option<(String, ratatui::style::Color)> {
+    if card.blocked_by.is_empty() {
+        return None;
+    }
+    if card
+        .blocked_by
+        .iter()
+        .all(|entry| entry.reason == "waiting")
+    {
+        return Some(("[等前置]".to_string(), theme.fg_muted));
+    }
+    Some(("[前置异常]".to_string(), theme.danger))
+}
+
+/// 未完成卡自带的未归档下游数量角标。`done` 卡不再阻塞任何人，不挂角标。
+fn downstream_badge(
+    card: &KanbanCardView,
+    theme: TuiTheme,
+) -> Option<(String, ratatui::style::Color)> {
+    if card.state == "done" || card.dependents.is_empty() {
+        return None;
+    }
+    Some((format!("[下游 {}]", card.dependents.len()), theme.fg_muted))
+}
+
+/// 卡片状态串 → 人话。依赖清单与下游清单共用，避免两处措辞漂移。
+fn card_state_label(state: &str) -> &'static str {
+    match state {
+        "pre_queued" => "预排队",
+        "queued" => "排队中",
+        "running" => "进行中",
+        "needs_you" => "待处理",
+        "awaiting_merge" => "待合并",
+        "merge_queued" => "合并中",
+        "done" => "已完成",
+        "failed" => "已失败",
+        "cancelled" => "已取消",
+        _ => "未知状态",
+    }
+}
+
+/// 前置条目的状态文案：与桌面端 `dependencyStateLabel` 同一套说法。
+///
+/// 派生状态优先于卡片状态：已归档的 `Done` 前置卡要说「已满足」，被 `purge`
+/// 掉的前置卡只能说「已删除」——它已经没有状态可读了。`waiting` 才回落到
+/// 「它现在卡在哪一步」，那是人真正想知道的。
+fn dependency_state_label(state: Option<&str>, status: &str) -> &'static str {
+    match status {
+        "satisfied" => "已满足",
+        "failed" => "已失败",
+        "cancelled" => "已取消",
+        "missing" => "已删除",
+        _ => state.map(card_state_label).unwrap_or("等待中"),
+    }
 }
 
 fn card_badge(card: &KanbanCardView, theme: TuiTheme) -> (String, ratatui::style::Color) {
@@ -795,7 +866,10 @@ fn card_badge(card: &KanbanCardView, theme: TuiTheme) -> (String, ratatui::style
     }
     match card.state.as_str() {
         "pre_queued" => ("[预排队]".to_string(), theme.fg_muted),
-        "queued" => ("[排队]".to_string(), theme.fg_muted),
+        "queued" => match queued_badge(card, theme) {
+            Some(badge) => badge,
+            None => ("[排队]".to_string(), theme.fg_muted),
+        },
         "running" => ("[进行中]".to_string(), theme.accent),
         "merge_queued" => match card.merge_queue_position {
             Some(position) => (format!("[合并#{position}]"), theme.warn),
@@ -851,37 +925,16 @@ fn detail_lines(card: &KanbanCardView, theme: TuiTheme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     // 值里可能带换行（例如失败原因），拆成多行，避免在详情页里只显示第一行或
     // 被右边界裁掉；首行带标签，后续行只显示内容。
-    let mut push = |label: &'static str, value: String| {
-        let mut segments = value.lines();
-        match segments.next() {
-            Some(first) => {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{label}: "), Style::new().fg(theme.fg_faint)),
-                    Span::styled(first.to_string(), Style::new().fg(theme.fg)),
-                ]));
-            }
-            None => {
-                lines.push(Line::from(Span::styled(
-                    format!("{label}: "),
-                    Style::new().fg(theme.fg_faint),
-                )));
-            }
-        }
-        for segment in segments {
-            lines.push(Line::from(Span::styled(
-                segment.to_string(),
-                Style::new().fg(theme.fg),
-            )));
-        }
-    };
 
-    push("Card ID", card.id.clone());
-    push("标题", card.title.clone());
-    push("类型", card.kind.clone());
-    push("状态", card.state.clone());
-    push("列", card.column.title().to_string());
+    push_field(&mut lines, theme, "Card ID", card.id.clone());
+    push_field(&mut lines, theme, "标题", card.title.clone());
+    push_field(&mut lines, theme, "类型", card.kind.clone());
+    push_field(&mut lines, theme, "状态", card.state.clone());
+    push_field(&mut lines, theme, "列", card.column.title().to_string());
     if card.source_ref.is_some() || card.base_ref.is_some() {
-        push(
+        push_field(
+            &mut lines,
+            theme,
             "分支",
             format!(
                 "{} -> {}",
@@ -890,33 +943,77 @@ fn detail_lines(card: &KanbanCardView, theme: TuiTheme) -> Vec<Line<'static>> {
             ),
         );
     }
-    push(
+    push_field(
+        &mut lines,
+        theme,
         "Spec",
         card.spec_path.clone().unwrap_or_else(|| "-".to_string()),
     );
-    push(
+    push_field(
+        &mut lines,
+        theme,
         "Plan",
         card.plan_path.clone().unwrap_or_else(|| "-".to_string()),
     );
-    push(
+    push_field(
+        &mut lines,
+        theme,
         "Worktree",
         card.workdir.clone().unwrap_or_else(|| "-".to_string()),
     );
-    push(
+    push_field(
+        &mut lines,
+        theme,
         "Thread ID",
         card.thread_id.clone().unwrap_or_else(|| "-".to_string()),
     );
-    push(
+    push_field(
+        &mut lines,
+        theme,
         "Origin Thread ID",
         card.origin_thread_id
             .clone()
             .unwrap_or_else(|| "-".to_string()),
     );
     if let Some(origin) = card.origin_card.as_ref() {
-        push("来源卡片", origin.clone());
+        push_field(&mut lines, theme, "来源卡片", origin.clone());
     }
     if let Some(detail) = card.detail.as_ref() {
-        push("详情", detail.clone());
+        push_field(&mut lines, theme, "详情", detail.clone());
+    }
+    if !card.dependency_items.is_empty() {
+        // 段落标题自成一行：终端里没有折叠控件，标题必须一眼可扫。
+        lines.push(Line::from(Span::styled(
+            format!("前置依赖 ({})", card.dependency_items.len()),
+            Style::new().fg(theme.fg_faint),
+        )));
+        for item in &card.dependency_items {
+            // 归档只在「已满足」时不言自明地需要补一句：它已不在板面上。
+            // `missing` 的状态文案本身就是「已删除」，不再重复标注。
+            let archived_tag = item.archived.then_some("[已归档]");
+            lines.push(dependency_line(
+                item.id.as_str(),
+                item.title.as_str(),
+                dependency_state_label(item.state.as_deref(), item.status.as_str()),
+                archived_tag,
+                theme,
+            ));
+        }
+    }
+    if !card.dependents.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("下游卡片 ({})", card.dependents.len()),
+            Style::new().fg(theme.fg_faint),
+        )));
+        for entry in &card.dependents {
+            lines.push(dependency_line(
+                entry.id.as_str(),
+                entry.title.as_str(),
+                card_state_label(entry.state.as_str()),
+                None,
+                theme,
+            ));
+        }
     }
     for (label, value) in [
         ("入队时间", &card.enqueued_at),
@@ -926,10 +1023,61 @@ fn detail_lines(card: &KanbanCardView, theme: TuiTheme) -> Vec<Line<'static>> {
         ("最后存活", &card.last_alive_at),
     ] {
         if let Some(value) = value {
-            push(label, value.clone());
+            push_field(&mut lines, theme, label, value.clone());
         }
     }
     lines
+}
+
+/// 一条「标签: 值」行。值里的换行拆成多行，首行带标签，避免详情页只显示第一行
+/// 或被右边界裁掉。
+fn push_field(lines: &mut Vec<Line<'static>>, theme: TuiTheme, label: &'static str, value: String) {
+    let mut segments = value.lines();
+    match segments.next() {
+        Some(first) => {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{label}: "), Style::new().fg(theme.fg_faint)),
+                Span::styled(first.to_string(), Style::new().fg(theme.fg)),
+            ]));
+        }
+        None => {
+            lines.push(Line::from(Span::styled(
+                format!("{label}: "),
+                Style::new().fg(theme.fg_faint),
+            )));
+        }
+    }
+    for segment in segments {
+        lines.push(Line::from(Span::styled(
+            segment.to_string(),
+            Style::new().fg(theme.fg),
+        )));
+    }
+}
+
+/// 依赖清单里的一行：`ID · 标题 · 状态`，归档项追加一个静态标注。
+///
+/// 终端的行宽有限，所以不复刻桌面端的按钮与跳转，只把「它是谁、现在在哪」讲清。
+fn dependency_line(
+    id: &str,
+    title: &str,
+    state: &str,
+    tag: Option<&'static str>,
+    theme: TuiTheme,
+) -> Line<'static> {
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(format!("{id} "), Style::new().fg(theme.fg_faint)),
+        Span::styled(title.to_string(), Style::new().fg(theme.fg)),
+        Span::styled(format!(" · {state}"), Style::new().fg(theme.fg_muted)),
+    ];
+    if let Some(tag) = tag {
+        spans.push(Span::styled(
+            format!(" {tag}"),
+            Style::new().fg(theme.fg_faint),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn render_footer(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiTheme) {
@@ -991,7 +1139,9 @@ fn truncate_to_width(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::kanban_client::MergeBlockInfo;
+    use crate::tui::kanban_client::{
+        BlockedByEntryView, DependencyItemView, DependentEntryView, MergeBlockInfo,
+    };
 
     fn card(id: &str, title: &str, state: &str) -> KanbanCardView {
         KanbanCardView {
@@ -1017,6 +1167,10 @@ mod tests {
             stale: false,
             merging: false,
             merge_queue_position: None,
+            depends_on: Vec::new(),
+            dependency_items: Vec::new(),
+            blocked_by: Vec::new(),
+            dependents: Vec::new(),
         }
     }
 
@@ -1552,5 +1706,175 @@ mod tests {
         let text = render(&popup, 120, 30);
         assert!(text.contains("第一行"), "first line:\n{text}");
         assert!(text.contains("第二行"), "second line:\n{text}");
+    }
+
+    // -- 依赖展示（spec §4.3） --------------------------------------------
+
+    fn dep_item(
+        id: &str,
+        title: &str,
+        state: Option<&str>,
+        archived: bool,
+        status: &str,
+    ) -> DependencyItemView {
+        DependencyItemView {
+            id: id.to_string(),
+            title: title.to_string(),
+            state: state.map(str::to_string),
+            archived,
+            status: status.to_string(),
+        }
+    }
+
+    fn blocked(id: &str, title: &str, state: Option<&str>, reason: &str) -> BlockedByEntryView {
+        BlockedByEntryView {
+            id: id.to_string(),
+            title: title.to_string(),
+            state: state.map(str::to_string),
+            reason: reason.to_string(),
+        }
+    }
+
+    fn dependent(id: &str, title: &str, state: &str) -> DependentEntryView {
+        DependentEntryView {
+            id: id.to_string(),
+            title: title.to_string(),
+            state: state.to_string(),
+        }
+    }
+
+    /// 只有全部未满足原因都是正常等待时才是 `[等前置]`（中性色）。
+    /// 没有任何未满足依赖的卡完全不挂新标记，与改版前逐字一致。
+    #[test]
+    fn board_list_marks_waiting_and_abnormal_dependencies() {
+        let mut waiting = card("w1", "Wait card", "queued");
+        waiting.blocked_by = vec![
+            blocked("a", "A", Some("running"), "waiting"),
+            blocked("b", "B", Some("awaiting_merge"), "waiting"),
+        ];
+        let mut abnormal = card("x1", "Abnormal card", "queued");
+        abnormal.blocked_by = vec![
+            blocked("a", "A", Some("failed"), "failed"),
+            blocked("b", "B", Some("running"), "waiting"),
+        ];
+        let plain = card("q1", "Plain card", "queued");
+
+        let popup = popup_with(vec![waiting, abnormal, plain], BoardMode::Online, None);
+        let text = render(&popup, 120, 30);
+
+        assert_eq!(
+            card_badge(
+                popup.snapshot.as_ref().unwrap().find_card("w1").unwrap(),
+                TuiTheme::DARK
+            ),
+            ("[等前置]".to_string(), TuiTheme::DARK.fg_muted),
+            "normal waiting must stay neutral"
+        );
+        assert_eq!(
+            card_badge(
+                popup.snapshot.as_ref().unwrap().find_card("x1").unwrap(),
+                TuiTheme::DARK
+            ),
+            ("[前置异常]".to_string(), TuiTheme::DARK.danger),
+        );
+        assert_eq!(
+            card_badge(
+                popup.snapshot.as_ref().unwrap().find_card("q1").unwrap(),
+                TuiTheme::DARK
+            ),
+            ("[排队]".to_string(), TuiTheme::DARK.fg_muted),
+            "a card with no unmet dependency renders exactly as before"
+        );
+        assert!(text.contains("[等前置]"), "{text}");
+        assert!(text.contains("[前置异常]"), "{text}");
+    }
+
+    /// 标记只看「未满足」，不看状态串之外的东西：非 `queued` 卡即使脏数据里带
+    /// 着 `blocked_by` 也不挂标记（生产快照里它们的 `blocked_by` 就是空的）。
+    #[test]
+    fn dependency_markers_require_queued_state() {
+        let mut running = card("r1", "Running card", "running");
+        running.blocked_by = vec![blocked("a", "A", Some("failed"), "failed")];
+        assert_eq!(card_badge(&running, TuiTheme::DARK).0, "[进行中]");
+
+        let mut merging = card("m1", "Merging card", "running");
+        merging.merging = true;
+        merging.blocked_by = vec![blocked("a", "A", Some("running"), "waiting")];
+        assert_eq!(card_badge(&merging, TuiTheme::DARK).0, "[合并中]");
+
+        // stale 优先级同样高于依赖标记。
+        let mut stale = card("s1", "Stale card", "queued");
+        stale.stale = true;
+        stale.blocked_by = vec![blocked("a", "A", Some("running"), "waiting")];
+        assert_eq!(card_badge(&stale, TuiTheme::DARK).0, "[失联]");
+    }
+
+    /// 未完成卡自带未归档下游时标注数量；`done` 卡不再阻塞任何人，不标注。
+    #[test]
+    fn board_list_marks_downstream_count_on_unfinished_cards() {
+        let mut upstream = card("u1", "Upstream", "running");
+        upstream.dependents = vec![
+            dependent("d1", "Down one", "queued"),
+            dependent("d2", "Down two", "queued"),
+        ];
+        let mut done = card("e1", "Finished", "done");
+        done.dependents = vec![dependent("d3", "Down three", "queued")];
+
+        let popup = popup_with(vec![upstream, done], BoardMode::Online, None);
+        let text = render(&popup, 120, 30);
+        assert!(text.contains("[下游 2]"), "upstream count:\n{text}");
+        assert!(
+            !text.contains("[下游 1]"),
+            "done card must not mark:\n{text}"
+        );
+    }
+
+    /// 详情页两组段落：逐行 ID / 标题 / 状态，归档与删除各自标注。
+    #[test]
+    fn detail_renders_upstream_and_downstream_sections() {
+        let mut target = card("target", "Target card", "queued");
+        target.depends_on = vec!["dep-a".into(), "dep-b".into(), "dep-gone".into()];
+        target.dependency_items = vec![
+            dep_item("dep-a", "前置 A", Some("running"), false, "waiting"),
+            dep_item("dep-b", "前置 B", Some("done"), true, "satisfied"),
+            dep_item("dep-gone", "dep-gone", None, false, "missing"),
+        ];
+        target.blocked_by = vec![blocked("dep-a", "前置 A", Some("running"), "waiting")];
+        target.dependents = vec![dependent("down-1", "下游一", "queued")];
+
+        let mut popup = popup_with(vec![target], BoardMode::Online, None);
+        popup.handle_key(key(KeyCode::Enter));
+        assert!(popup.is_detail_open());
+        let text = render(&popup, 120, 40);
+
+        for needle in [
+            "前置依赖 (3)",
+            "dep-a",
+            "前置 A",
+            "进行中",
+            "dep-b",
+            "已归档",
+            "dep-gone",
+            "已删除",
+            "下游卡片 (1)",
+            "down-1",
+            "下游一",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+    }
+
+    /// 没有依赖关系时详情页不多出任何段落标题：老 daemon 的快照与改版前一致。
+    #[test]
+    fn detail_without_dependencies_adds_no_sections() {
+        let mut popup = popup_with(
+            vec![card("q1", "Plain card", "queued")],
+            BoardMode::Online,
+            None,
+        );
+        popup.handle_key(key(KeyCode::Enter));
+        let text = render(&popup, 120, 40);
+        assert!(!text.contains("前置依赖"), "{text}");
+        assert!(!text.contains("下游卡片"), "{text}");
     }
 }

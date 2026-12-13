@@ -38,6 +38,7 @@ import { useI18n } from "../lib/i18n";
 import {
   COLUMN_ORDER,
   DONE_COLLAPSED_LIMIT,
+  type KanbanCardRelation,
   type KanbanColumn,
   type KanbanMergeBlock,
   boardColumns,
@@ -228,6 +229,29 @@ export function ProjectKanban({
     }
   }, [filteredColumns.done.length]);
 
+  /**
+   * 选中卡的直接上下游：`upstream` 是它 `dependsOn` 里仍存在的卡，`downstream`
+   * 是 `dependents` 里仍在板面上的卡。
+   *
+   * 只算**直接**邻居：间接上下游若也描边，一张关键路径上的卡会让半块板都亮
+   * 起来，反而看不出「它到底挨着谁」。不在板面上的 id（已归档/已删除）自然
+   * 被过滤掉——那里没有可描边的元素。
+   */
+  const relatedCardIds = useMemo(() => {
+    const relations: Record<string, KanbanCardRelation> = {};
+    if (selectedCard === null) return relations;
+    const visibleIds = new Set(cards.map((card) => card.id));
+    for (const dependencyId of selectedCard.dependsOn ?? []) {
+      if (visibleIds.has(dependencyId)) relations[dependencyId] = "upstream";
+    }
+    for (const dependent of selectedCard.dependents ?? []) {
+      if (visibleIds.has(dependent.id)) relations[dependent.id] = "downstream";
+    }
+    // 自己若同时出现在两端（脏数据），以「不是自己」为准。
+    delete relations[selectedCard.id];
+    return relations;
+  }, [cards, selectedCard]);
+
   // 选中的卡从板面消失（合并后被归档、被删）时，把 id 也一并清掉。
   // 只把 `selectedCard` 算成 `null` 还不够：id 留着的话，同一张卡若在本轮会话
   // 里又回到板面上（重读、重新入队），抽屉会自己莫名其妙地又弹开。
@@ -312,6 +336,34 @@ export function ProjectKanban({
       void runAction(cardId, "cancel", "kanban/mergeCancel", t("kanban.merge.cancelFailed"));
     },
     [runAction, t],
+  );
+
+  /**
+   * 提交某张卡的整份依赖列表。
+   *
+   * 失败时**抛回给抽屉**，由它在依赖区块里就地展示原话：错误属于那一次点击，
+   * 不是「这一屏读不出来了」。无论成败都重读板面——被拒的典型原因是卡片恰好
+   * 已被调度器认领为 `running`，此时板面已经比界面新。
+   */
+  const handleSetDeps = useCallback(
+    async (cardId: string, dependsOn: string[]) => {
+      const boundProject = project;
+      try {
+        await call("kanban/setDeps", {
+          project: boundProject,
+          card_id: cardId,
+          depends_on: dependsOn,
+        });
+      } catch (error) {
+        if (mountedRef.current && projectRef.current === boundProject) {
+          refresh();
+        }
+        throw error;
+      }
+      if (!mountedRef.current || projectRef.current !== boundProject) return;
+      refresh();
+    },
+    [call, project, refresh],
   );
 
   /** 顶层的「合并被卡住」视图：`uncertain` 可在线解锁，`corrupt` 只能解释。 */
@@ -470,6 +522,7 @@ export function ProjectKanban({
           onClearFilters={clearFilters}
           selectedCardId={selectedCardId}
           onSelectCard={setSelectedCardId}
+          relatedCardIds={relatedCardIds}
           pendingCards={pendingCards}
           mergeBusy={mergeBusy}
           doneExpanded={doneExpanded}
@@ -622,6 +675,7 @@ export function ProjectKanban({
                                 key={card.id}
                                 card={card}
                                 selected={card.id === selectedCardId}
+                                related={relatedCardIds[card.id] ?? null}
                                 pendingAction={pendingCards[card.id]}
                                 mergeBusy={mergeBusy}
                                 onSelect={setSelectedCardId}
@@ -659,6 +713,9 @@ export function ProjectKanban({
         pendingAction={selectedCard ? pendingCards[selectedCard.id] : undefined}
         mergeBusy={mergeBusy}
         isMobile={isMobile}
+        allCards={cards}
+        onSelectCard={setSelectedCardId}
+        onSetDeps={handleSetDeps}
         onClose={() => setSelectedCardId(null)}
         onOpenThread={onOpenThread}
         onMergeRequest={handleMergeRequest}

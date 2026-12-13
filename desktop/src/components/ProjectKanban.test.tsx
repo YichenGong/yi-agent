@@ -1149,3 +1149,181 @@ describe("ProjectKanban (mobile)", () => {
     );
   });
 });
+
+describe("ProjectKanban dependency relation highlight", () => {
+  /** 这个 describe 独立于上面的合并工作流桩，故自带一份最小板子返回器。 */
+  const localBoardWith = (cards: unknown[]) =>
+    vi.fn().mockResolvedValue({ state: "ok", board: { cards } });
+
+  const dependencyBoard = () =>
+    localBoardWith([
+      {
+        id: "a",
+        title: "上游卡 A",
+        state: "running",
+        dependents: [{ id: "b", title: "选中卡 B", state: "queued" }],
+      },
+      {
+        id: "b",
+        title: "选中卡 B",
+        state: "queued",
+        depends_on: ["a", "c"],
+        dependency_items: [
+          { id: "a", title: "上游卡 A", state: "running", archived: false, status: "waiting" },
+          { id: "c", title: "上游卡 C", state: "running", archived: false, status: "waiting" },
+        ],
+        blocked_by: [
+          { id: "a", title: "上游卡 A", state: "running", reason: "waiting" },
+          { id: "c", title: "上游卡 C", state: "running", reason: "waiting" },
+        ],
+        dependents: [{ id: "d", title: "下游卡 D", state: "queued" }],
+      },
+      { id: "c", title: "上游卡 C", state: "running" },
+      { id: "d", title: "下游卡 D", state: "queued", depends_on: ["b"] },
+      { id: "e", title: "无关卡 E", state: "running" },
+    ]);
+
+  it("高亮选中卡的直接上游与直接下游，且不误伤间接或无关联的卡", async () => {
+    const call = dependencyBoard();
+    const { container } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+    // 打开选中卡 B 的详情抽屉（点标题）。
+    fireEvent.click(await screen.findByText("选中卡 B"));
+    await screen.findByRole("dialog");
+
+    const relatedOf = (title: string) => {
+      const heading = screen.getAllByText(title)[0];
+      const item = heading.closest("[data-card-id]") as HTMLElement | null;
+      expect(item).not.toBeNull();
+      return item!.getAttribute("data-related");
+    };
+
+    expect(relatedOf("上游卡 A")).toBe("upstream");
+    expect(relatedOf("上游卡 C")).toBe("upstream");
+    expect(relatedOf("下游卡 D")).toBe("downstream");
+    // 无关联的卡（E）与选中卡自身都不加高亮。
+    expect(relatedOf("无关卡 E")).toBeNull();
+    expect(container.querySelectorAll('[data-related="upstream"]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-related="downstream"]')).toHaveLength(1);
+  });
+
+  it("关闭抽屉后关联高亮消失", async () => {
+    const call = dependencyBoard();
+    const { container } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+    fireEvent.click(await screen.findByText("选中卡 B"));
+    const dialog = await screen.findByRole("dialog");
+    expect(container.querySelectorAll("[data-related]").length).toBeGreaterThan(0);
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).toBeNull(),
+    );
+    expect(container.querySelectorAll("[data-related]")).toHaveLength(0);
+  });
+});
+
+describe("ProjectKanban dependency editing", () => {
+  const editableBoard = () =>
+    vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/setDeps") {
+        return { state: "ok", id: "target", depends_on: ["candidate"] };
+      }
+      return {
+        state: "ok",
+        board: {
+          cards: [
+            {
+              id: "target",
+              title: "目标卡",
+              state: "queued",
+              kind: "implementation",
+              depends_on: ["waiter"],
+              dependency_items: [
+                { id: "waiter", title: "等待中的前置", state: "running", archived: false, status: "waiting" },
+              ],
+              blocked_by: [
+                { id: "waiter", title: "等待中的前置", state: "running", reason: "waiting" },
+              ],
+            },
+            { id: "waiter", title: "等待中的前置", state: "running" },
+            { id: "candidate", title: "可选的无关卡", state: "queued" },
+          ],
+        },
+      };
+    });
+
+  const openTargetDrawer = async () => {
+    fireEvent.click(await screen.findByText("目标卡"));
+    return screen.findByRole("dialog");
+  };
+
+  it("添加前置时调用 kanban/setDeps 并带上项目与整份列表，随后重读板面", async () => {
+    const call = editableBoard();
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+    await openTargetDrawer();
+
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(within(section).getByRole("button", { name: /可选的无关卡/ }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/setDeps", {
+        project: "/proj/a",
+        card_id: "target",
+        depends_on: ["waiter", "candidate"],
+      }),
+    );
+    // 成功后必须重读板面，否则抽屉里还挂着旧依赖。
+    await waitFor(() => {
+      const boardReads = call.mock.calls.filter(
+        ([method]) => method !== "kanban/setDeps",
+      );
+      expect(boardReads.length).toBeGreaterThan(1);
+    });
+  });
+
+  it("setDeps 被拒时把错误留在抽屉里，并重读板面", async () => {
+    const call = vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/setDeps") {
+        throw new Error("card target is no longer queued (state: running)");
+      }
+      return {
+        state: "ok",
+        board: {
+          cards: [
+            {
+              id: "target",
+              title: "目标卡",
+              state: "queued",
+              kind: "implementation",
+              depends_on: ["waiter"],
+              dependency_items: [
+                { id: "waiter", title: "等待中的前置", state: "running", archived: false, status: "waiting" },
+              ],
+            },
+            { id: "waiter", title: "等待中的前置", state: "running" },
+            { id: "candidate", title: "可选的无关卡", state: "queued" },
+          ],
+        },
+      };
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+    await openTargetDrawer();
+
+    const section = screen.getByRole("region", { name: "依赖关系" });
+    fireEvent.click(within(section).getByRole("button", { name: /可选的无关卡/ }));
+
+    expect(await within(section).findByRole("alert")).toBeTruthy();
+    expect(
+      within(section).getByText(/no longer queued/),
+    ).toBeTruthy();
+    await waitFor(() => {
+      const boardReads = call.mock.calls.filter(
+        ([method]) => method !== "kanban/setDeps",
+      );
+      expect(boardReads.length).toBeGreaterThan(1);
+    });
+  });
+});

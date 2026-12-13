@@ -128,6 +128,15 @@ pub struct Card {
     /// 旧状态文件没有此字段 → `None`。
     #[serde(default)]
     pub merge_queued_at: Option<DateTime<Local>>,
+    /// 本卡启动前必须已进入 `Done`（开发完成并合入）的同项目前置卡片 ID 列表。
+    ///
+    /// 顺序稳定且无重复；阻塞态一律从它**实时派生**，不新增 `CardState` 枚举值——
+    /// 多一个状态就多一处要级联更新的地方，而「在等谁」本来就能从这张表算出来。
+    ///
+    /// 空表不落盘：绝大多数卡没有依赖，`skip_serializing_if` 让旧形状完全不变。
+    /// 旧版 board.json 缺失此字段时反序列化为空数组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<CardId>,
 }
 
 impl Card {
@@ -294,5 +303,22 @@ mod tests {
         assert!(!CardState::MergeQueued.is_terminal());
         assert!(CardState::AwaitingMerge.can_transition_to(CardState::MergeQueued));
         assert!(CardState::MergeQueued.can_transition_to(CardState::AwaitingMerge));
+    }
+    #[test]
+    fn old_card_without_depends_on_deserializes_to_empty() {
+        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
+        let card: Card = serde_json::from_str(json).unwrap();
+        assert!(card.depends_on.is_empty());
+        let serialized = serde_json::to_string(&card).unwrap();
+        assert!(!serialized.contains("depends_on"));
+    }
+
+    #[test]
+    fn depends_on_survives_round_trip() {
+        let json = r#"{"id":"b","spec_path":"b.spec.md","plan_path":"b.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":1,"depends_on":["a"]}"#;
+        let card: Card = serde_json::from_str(json).unwrap();
+        assert_eq!(card.depends_on, vec![CardId::new("a")]);
+        let back: Card = serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
+        assert_eq!(back.depends_on, vec![CardId::new("a")]);
     }
 }

@@ -2934,6 +2934,24 @@ impl BoardService {
         })
     }
 
+    /// 整表替换一张卡的依赖，返回落盘后的列表（已去重、保持调用方给的顺序）。
+    ///
+    /// 走 `persist::with_board`：文件锁 + 严格读 + 原子写。这一层不再重复校验
+    /// 环与合法性——`set_depends_on` 是唯一判据，多一份判断就多一处会漂移的地方。
+    ///
+    /// 锁内二次检查状态是刻意的：桌面端点击保存的瞬间，调度器可能刚把这张卡认领
+    /// 成 `Running`。只在门外检查会写进一张已经开跑的卡（spec §5 风险 2）。
+    pub fn set_deps(&self, card_id: &str, depends_on: Vec<String>) -> Result<Vec<String>, String> {
+        let id = CardId::new(card_id);
+        let deps: Vec<CardId> = depends_on.into_iter().map(CardId::new).collect();
+        persist::with_board(&self.state_dir, |board| {
+            board
+                .set_depends_on(&id, deps)
+                .map(|saved| saved.into_iter().map(|dep| dep.0).collect())
+                .map_err(|error| error.to_string())
+        })
+    }
+
     /// 看板快照。控制面读的就是这个形状。
     pub fn list(&self) -> Value {
         let board = persist::read_board(&self.state_dir);
@@ -3000,6 +3018,13 @@ impl BoardService {
                 "state": card.state,
                 "spec_path": card.spec_path,
                 "plan_path": card.plan_path,
+                // 依赖：`depends_on` 是持久化事实，后三个是**实时派生**的投影。
+                // 已归档的前置卡不在 `cards[]` 里，所以必须在这里解析好标题与
+                // 「是否满足」，前端抽屉无权也无从自己拼（spec §3.3）。
+                "depends_on": card.depends_on.iter().map(|id| id.0.clone()).collect::<Vec<_>>(),
+                "dependency_items": board.dependency_items(card),
+                "blocked_by": board.blocked_by(card),
+                "dependents": board.dependents(&card.id),
                 "workdir": card.workdir,
                 "thread_id": card.thread_id,
                 "origin_thread_id": card.origin_thread_id,
@@ -3528,6 +3553,95 @@ mod tests {
             service.list()["cards"].as_array().unwrap().len(),
             0,
             "归档卡不出现在 list（宿主/桌面随之不显示）"
+        );
+    }
+
+    /// `list` 必须把依赖**解析好**再给前端：已归档的前置卡不在 `cards[]` 里，
+    /// 前端无从自己拼出它的标题与「已满足」状态（spec §3.3）。
+    #[test]
+    fn list_exposes_resolved_dependencies_including_an_archived_satisfied_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        // card-1 先跑完并归档——它既不在 `cards[]` 里，又要作为前置被解析出来。
+        service.set_state("card-1", CardState::Done, None).unwrap();
+        service.enqueue_card_for_test("card-2");
+        service
+            .set_deps("card-2", vec!["card-1".to_string()])
+            .unwrap();
+        service.archive_due(chrono::Local::now() + chrono::Duration::days(3));
+
+        let cards = service.list()["cards"].as_array().unwrap().clone();
+        assert_eq!(
+            cards.len(),
+            1,
+            "the archived parent must stay out of `cards[]`: {cards:?}"
+        );
+        let card = &cards[0];
+        assert_eq!(card["id"], "card-2");
+        assert_eq!(card["depends_on"], json!(["card-1"]));
+        assert_eq!(
+            card["dependency_items"],
+            json!([{
+                "id": "card-1",
+                "title": "a.spec.md",
+                "state": "done",
+                "archived": true,
+                "status": "satisfied",
+            }]),
+            "an archived Done parent must resolve with its title and archived flag"
+        );
+        assert_eq!(
+            card["blocked_by"],
+            json!([]),
+            "a satisfied dependency is not blocking"
+        );
+        assert_eq!(card["dependents"], json!([]));
+    }
+
+    /// 阻塞明细与下游关系都从同一份实时状态派生：前置一失败，`blocked_by`
+    /// 立刻改口，且不再出现在「满足」里。
+    #[test]
+    fn list_reports_blocked_by_with_the_reason_and_the_downstream_dependents() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        service
+            .set_deps("card-2", vec!["card-1".to_string()])
+            .unwrap();
+        service
+            .set_state("card-1", CardState::Failed, Some("boom"))
+            .unwrap();
+
+        let cards = service.list()["cards"].as_array().unwrap().clone();
+        let card = |id: &str| {
+            cards
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .unwrap_or_else(|| panic!("card {id} missing from list"))
+                .clone()
+        };
+
+        assert_eq!(
+            card("card-2")["blocked_by"],
+            json!([{
+                "id": "card-1",
+                "title": "a.spec.md",
+                "state": "failed",
+                "reason": "failed",
+            }]),
+            "a failed parent must be reported as an abnormal block"
+        );
+        // 反向关系：正在失败的那张卡要被告诉「谁在等它」。
+        assert_eq!(
+            card("card-1")["dependents"],
+            json!([{ "id": "card-2", "title": "card-2.spec.md", "state": "queued" }])
+        );
+        assert_eq!(
+            card("card-1")["blocked_by"],
+            json!([]),
+            "the parent is not itself blocked"
         );
     }
 
@@ -7657,6 +7771,118 @@ mod tests {
                 .set_state("nope", CardState::Done, None)
                 .unwrap_err()
                 .contains("unknown card")
+        );
+    }
+
+    /// 依赖整表写入必须真的落盘：`list` 读的是磁盘，只改内存等于没改。
+    #[test]
+    fn set_deps_persists_the_whole_list_on_a_queued_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        service.enqueue_card_for_test("card-3");
+
+        let saved = service
+            .set_deps("card-3", vec!["card-1".to_string(), "card-2".to_string()])
+            .unwrap();
+        assert_eq!(saved, vec!["card-1", "card-2"]);
+
+        // 直读 board.json：`with_board` 的落盘是这条写入唯一的证据。
+        let board = crate::persist::load_board_strict(
+            &dir.path().join(".yi-agent/superpowers-kanban/board.json"),
+        )
+        .unwrap();
+        let card = board
+            .get(&CardId::new("card-3"))
+            .expect("card-3 stays on the board");
+        assert_eq!(
+            card.depends_on,
+            vec![CardId::new("card-1"), CardId::new("card-2")]
+        );
+
+        // 整表替换语义：再写一次就把旧值换掉，而不是追加。
+        let saved = service
+            .set_deps("card-3", vec!["card-2".to_string()])
+            .unwrap();
+        assert_eq!(saved, vec!["card-2"]);
+        assert_eq!(
+            service.list()["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["id"] == "card-3")
+                .unwrap()["depends_on"],
+            json!(["card-2"])
+        );
+    }
+
+    /// 离开 `Queued` 就锁定只读：卡可能已经开跑，改依赖等于改一份已提交的排期。
+    #[test]
+    fn set_deps_refuses_a_card_that_left_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        service
+            .set_state("card-2", CardState::Running, None)
+            .unwrap();
+
+        let error = service
+            .set_deps("card-2", vec!["card-1".to_string()])
+            .unwrap_err();
+        assert!(
+            error.contains("cannot declare dependencies"),
+            "the refusal must say why: {error}"
+        );
+        // `DependencyError` 用 `Debug` 渲染状态：`Running` 而不是 `running`。
+        assert!(
+            error.contains("Running"),
+            "the refusal must name the state: {error}"
+        );
+        // 拒绝不落半截：磁盘上仍是空表。
+        let card = &service.list()["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|card| card["id"] == "card-2")
+            .unwrap()
+            .clone();
+        assert_eq!(card["depends_on"], json!([]));
+    }
+
+    /// 成环必须被拒，且错误里带完整环路径——只写「非法」操作者无从下手。
+    #[test]
+    fn set_deps_refuses_a_cycle_and_reports_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        // card-2 等 card-1；再让 card-1 等 card-2 就成环。
+        service
+            .set_deps("card-2", vec!["card-1".to_string()])
+            .unwrap();
+
+        let error = service
+            .set_deps("card-1", vec!["card-2".to_string()])
+            .unwrap_err();
+        assert!(
+            error.contains("cycle detected"),
+            "the refusal must name the cycle: {error}"
+        );
+        assert!(
+            error.contains("card-1") && error.contains("card-2"),
+            "the path must be spelled out: {error}"
+        );
+        // 被拒的写入不留痕。
+        assert_eq!(
+            service.list()["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["id"] == "card-1")
+                .unwrap()["depends_on"],
+            json!([])
         );
     }
 

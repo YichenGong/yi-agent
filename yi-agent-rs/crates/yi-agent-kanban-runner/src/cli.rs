@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::client::BoardDaemon;
+use crate::dispatch::validate_delivery_deps;
 use crate::service::BoardService;
 use yi_agent_kanban_core::calendar::ConcurrencyCalendar;
 use yi_agent_kanban_core::card_id::card_id_for;
@@ -161,6 +162,26 @@ fn parse_args_from(tokens: impl IntoIterator<Item = String>) -> Result<Subcomman
     parse_subcommand(tokens)
 }
 
+/// `deps` 的一次调用要做的整表操作。
+///
+/// 全部省略（[`DepsOp::Show`]）是只读查看；其余四种是整表写入的不同入口。
+/// 放在这里而不是四个布尔开关，是因为「同时给了 `--add` 和 `--clear`」在类型上
+/// 就不该存在——解析期拒绝比运行期挑一个赢家安全。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DepsOp {
+    Show,
+    Add(Vec<String>),
+    Remove(Vec<String>),
+    Set(Vec<String>),
+    Clear,
+}
+
+impl DepsOp {
+    fn is_write(&self) -> bool {
+        !matches!(self, DepsOp::Show)
+    }
+}
+
 #[derive(Debug)]
 enum Subcommand {
     Run(Args),
@@ -168,6 +189,7 @@ enum Subcommand {
         state_dir: PathBuf,
         spec: String,
         plan: String,
+        depends_on: Vec<String>,
     },
     AddPrequeued {
         state_dir: PathBuf,
@@ -179,6 +201,13 @@ enum Subcommand {
         spec: String,
         plan: String,
         title: Option<String>,
+        depends_on: Vec<String>,
+    },
+    /// 查看或整表改写一张卡的前置依赖。
+    Deps {
+        state_dir: PathBuf,
+        card_id: String,
+        op: DepsOp,
     },
     List {
         state_dir: PathBuf,
@@ -245,11 +274,11 @@ enum Subcommand {
 }
 
 const USAGE: &str =
-    "usage: yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest> [...]
+    "usage: yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|deps|archive|purge|list|on|off|workdir|manifest> [...]
   run            --runtime-dir <d> --state-dir <d> [--project-root <d>] [--interval-secs N]
-  add            <spec> <plan> [--state-dir <d>]
+  add            <spec> <plan> [--depends-on <id>]... [--state-dir <d>]
   add-prequeued  <title> [--state-dir <d>]
-  promote        <card-id> <spec> <plan> [--title <t>] [--state-dir <d>]
+  promote        <card-id> <spec> <plan> [--title <t>] [--depends-on <id>]... [--state-dir <d>]
   add-merge      <source> [--base <ref>] [--state-dir <d>]
   merge-request <card-id> [--state-dir <d>]
   merge-finish  <card-id> [--state-dir <d>]
@@ -257,6 +286,7 @@ const USAGE: &str =
   merge-cancel  <card-id> [--state-dir <d>]
   done          <card-id> [--state-dir <d>]
   state         <card-id> <state> [--detail <t>] | --self <state> [--detail <t>] [--state-dir <d>]
+  deps          <card-id> [--add <id>...|--remove <id>...|--set <id>...|--clear] [--state-dir <d>]
   archive       <card-id>|--all-terminal [--state-dir <d>]
   purge         <card-id>|--all-archived [--state-dir <d>]
   list          [--all] [--state-dir <d>]
@@ -293,6 +323,7 @@ where
         Some("run") => Ok(Subcommand::Run(parse_run_args(args)?)),
         Some("add") => {
             let (state_dir, rest) = parse_state_dir(args)?;
+            let (depends_on, rest) = parse_depends_on_flags(rest)?;
             let mut rest = rest.into_iter();
             let spec = rest
                 .next()
@@ -309,6 +340,7 @@ where
                 state_dir,
                 spec,
                 plan,
+                depends_on,
             })
         }
         Some("add-prequeued") => {
@@ -337,14 +369,20 @@ where
                 .next()
                 .ok_or_else(|| format!("promote needs a plan path\n{USAGE}"))?;
             let mut title = None;
+            let mut depends_on = Vec::new();
             while let Some(token) = rest.next() {
-                if token == "--title" {
-                    title = Some(
+                match token.as_str() {
+                    "--title" => {
+                        title = Some(
+                            rest.next()
+                                .ok_or_else(|| "--title needs a value".to_string())?,
+                        );
+                    }
+                    "--depends-on" => depends_on.push(
                         rest.next()
-                            .ok_or_else(|| "--title needs a value".to_string())?,
-                    );
-                } else {
-                    return Err(format!("unexpected argument: {token}"));
+                            .ok_or_else(|| "--depends-on needs a card id".to_string())?,
+                    ),
+                    other => return Err(format!("unexpected argument: {other}")),
                 }
             }
             Ok(Subcommand::Promote {
@@ -353,6 +391,7 @@ where
                 spec,
                 plan,
                 title,
+                depends_on,
             })
         }
         Some("add-merge") => {
@@ -441,6 +480,105 @@ where
                 card_id,
                 state,
                 detail,
+            })
+        }
+        Some("deps") => {
+            // `--state-dir` 必须先摘掉：否则它会被当成 `--add` 的值列表的边界
+            // 之外的普通 token，混进依赖 id。
+            let (state_dir, rest) = parse_state_dir(args)?;
+            let mut card_id: Option<String> = None;
+            // 操作只认一个：看到第二个就报错，而不是让后一个悄悄覆盖前一个。
+            let mut op: Option<DepsOp> = None;
+            // 用「自带一个前瞻槽」的迭代器：值列表遇到下一个 `--flag` 必须把它
+            // 留给最外层循环，否则 `--add a --add b` 会把第二个 `--add` 吃掉。
+            let mut pending: Option<String> = None;
+            let mut tokens = rest.into_iter().peekable();
+            while let Some(token) = pending.take().or_else(|| tokens.next()) {
+                let (flag, takes_values) = match token.as_str() {
+                    "--add" => (Some(DepsOp::Add(Vec::new())), true),
+                    "--remove" => (Some(DepsOp::Remove(Vec::new())), true),
+                    "--set" => (Some(DepsOp::Set(Vec::new())), true),
+                    "--clear" => (Some(DepsOp::Clear), false),
+                    other if other.starts_with("--") => {
+                        return Err(format!("unexpected flag: {other}\n{USAGE}"));
+                    }
+                    other => {
+                        if card_id.is_some() {
+                            return Err(format!("deps takes one card id, got an extra: {other}"));
+                        }
+                        card_id = Some(other.to_string());
+                        continue;
+                    }
+                };
+                let flag = flag.expect("only flags reach here");
+                if !takes_values {
+                    // `--clear` 没有值，重复写它是两种意图（清两次？）——拒绝，
+                    // 而不是替调用方挑一个。
+                    if op.is_some() {
+                        return Err(format!(
+                            "deps takes at most one of --add/--remove/--set/--clear, got another: {token}"
+                        ));
+                    }
+                    op = Some(flag);
+                    continue;
+                }
+                // `--add`/`--remove`/`--set` 可以重复：`--add a --add b` 就是
+                // 「追加 a 和 b」，与 `--add a b` 等价。只有**换了**操作才冲突。
+                let same_kind = matches!(
+                    (&op, &flag),
+                    (Some(DepsOp::Add(_)), DepsOp::Add(_))
+                        | (Some(DepsOp::Remove(_)), DepsOp::Remove(_))
+                        | (Some(DepsOp::Set(_)), DepsOp::Set(_))
+                );
+                if op.is_some() && !same_kind {
+                    return Err(format!(
+                        "deps takes at most one of --add/--remove/--set/--clear, got another: {token}"
+                    ));
+                }
+                let mut values = Vec::new();
+                // 消费紧随其后的位置参数，直到下一个 flag（把它放回前瞻槽）。
+                for value in tokens.by_ref() {
+                    if value.starts_with("--") {
+                        pending = Some(value);
+                        break;
+                    }
+                    values.push(value);
+                }
+                if values.is_empty() {
+                    // 上一次的 flag 也许是空的（`--add --add b`），这里不合并空表。
+                    return Err(format!("{token} needs at least one card id"));
+                }
+                op = Some(match flag {
+                    DepsOp::Add(_) => match op.take() {
+                        Some(DepsOp::Add(mut existing)) => {
+                            existing.extend(values);
+                            DepsOp::Add(existing)
+                        }
+                        _ => DepsOp::Add(values),
+                    },
+                    DepsOp::Remove(_) => match op.take() {
+                        Some(DepsOp::Remove(mut existing)) => {
+                            existing.extend(values);
+                            DepsOp::Remove(existing)
+                        }
+                        _ => DepsOp::Remove(values),
+                    },
+                    DepsOp::Set(_) => match op.take() {
+                        Some(DepsOp::Set(mut existing)) => {
+                            existing.extend(values);
+                            DepsOp::Set(existing)
+                        }
+                        _ => DepsOp::Set(values),
+                    },
+                    other => other,
+                });
+            }
+            // `--state-dir` 已被摘掉，所以值列表的循环可以放心吃到末尾。
+            let card_id = card_id.ok_or_else(|| format!("deps needs a card id\n{USAGE}"))?;
+            Ok(Subcommand::Deps {
+                state_dir,
+                card_id,
+                op: op.unwrap_or(DepsOp::Show),
             })
         }
         Some(verb @ ("merge-request" | "merge-finish" | "merge-cancel")) => {
@@ -580,6 +718,28 @@ where
         Some(dir) => Ok((dir, rest)),
         None => Ok((default_state_dir()?, rest)),
     }
+}
+
+/// 摘出可重复的 `--depends-on <id>`，把其余 token 原样交回。
+///
+/// 与 `--state-dir` 的区别是不能「边扫描边丢」：它带值，必须成对消费，否则
+/// `--depends-on x` 里的 `x` 会被当成位置参数混进 spec/plan。
+fn parse_depends_on_flags(rest: Vec<String>) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut depends_on = Vec::new();
+    let mut kept = Vec::new();
+    let mut tokens = rest.into_iter();
+    while let Some(token) = tokens.next() {
+        if token == "--depends-on" {
+            depends_on.push(
+                tokens
+                    .next()
+                    .ok_or_else(|| "--depends-on needs a card id".to_string())?,
+            );
+        } else {
+            kept.push(token);
+        }
+    }
+    Ok((depends_on, kept))
 }
 
 /// `archive`/`purge` 共用：要么一个 card id，要么那个 `--all-*` 开关，互斥。
@@ -745,14 +905,25 @@ fn command_manifest() -> Result<String, String> {
 
 /// `add`：先校验成对（存在且互不相同），再投递。校验在这一步做，是为了让调用方
 /// 立刻拿到错误，而不是等 runner tick 之后卡片出现在 `inbox/rejected/` 里。
-fn command_add(state_dir: &std::path::Path, spec: &str, plan: &str) -> Result<String, String> {
+fn command_add(
+    state_dir: &std::path::Path,
+    spec: &str,
+    plan: &str,
+    depends_on: &[String],
+) -> Result<String, String> {
     validate_promotion(std::path::Path::new(spec), std::path::Path::new(plan))
         .map_err(|error| error.to_string())?;
     let id = card_id_for(spec, plan);
-    yi_agent_kanban_core::inbox::deliver_card(state_dir, &id, spec, plan)
+    let depends_on = validate_delivery_deps(state_dir, &id, depends_on)?;
+    yi_agent_kanban_core::inbox::deliver_card_with_deps(state_dir, &id, spec, plan, &depends_on)
         .map_err(|error| format!("could not deliver the card: {error}"))?;
+    let suffix = if depends_on.is_empty() {
+        String::new()
+    } else {
+        format!("\ndepends on: {}", depends_on.join(", "))
+    };
     Ok(format!(
-        "delivered {id} to {}\n{spec}\n{plan}",
+        "delivered {id} to {}\n{spec}\n{plan}{suffix}",
         yi_agent_kanban_core::inbox::inbox_dir(state_dir).display()
     ))
 }
@@ -797,6 +968,7 @@ fn command_promote(
     spec: &str,
     plan: &str,
     title: Option<&str>,
+    depends_on: &[String],
 ) -> Result<String, String> {
     validate_promotion(std::path::Path::new(spec), std::path::Path::new(plan))
         .map_err(|error| error.to_string())?;
@@ -812,10 +984,23 @@ fn command_promote(
         }
         Some(_) => {}
     }
-    yi_agent_kanban_core::inbox::deliver_promote_card(state_dir, card_id, spec, plan, title)
-        .map_err(|error| format!("could not deliver the promote: {error}"))?;
+    let depends_on = validate_delivery_deps(state_dir, card_id, depends_on)?;
+    yi_agent_kanban_core::inbox::deliver_promote_card_with_deps(
+        state_dir,
+        card_id,
+        spec,
+        plan,
+        title,
+        &depends_on,
+    )
+    .map_err(|error| format!("could not deliver the promote: {error}"))?;
+    let suffix = if depends_on.is_empty() {
+        String::new()
+    } else {
+        format!("\ndepends on: {}", depends_on.join(", "))
+    };
     Ok(format!(
-        "delivered promote for {card_id} to {}\n{spec}\n{plan}",
+        "delivered promote for {card_id} to {}\n{spec}\n{plan}{suffix}",
         yi_agent_kanban_core::inbox::inbox_dir(state_dir).display()
     ))
 }
@@ -847,8 +1032,63 @@ fn command_add_merge(
     ))
 }
 
+/// 卡片状态的规范文本：与 `board.json`、IPC 和桌面端一致的下划线风格。
+///
+/// 不能用 `format!("{state:?}").to_lowercase()`——多词变体会拼成
+/// `awaitingmerge`，而所有其它入口都用 `awaiting_merge`。穷尽匹配让新增变体
+/// 变成编译错误，而不是悄悄印出一个错词。
+fn card_state_label(state: yi_agent_kanban_core::card::CardState) -> &'static str {
+    use yi_agent_kanban_core::card::CardState;
+    match state {
+        CardState::PreQueued => "pre_queued",
+        CardState::Queued => "queued",
+        CardState::Running => "running",
+        CardState::NeedsYou => "needs_you",
+        CardState::AwaitingMerge => "awaiting_merge",
+        CardState::MergeQueued => "merge_queued",
+        CardState::Failed => "failed",
+        CardState::Done => "done",
+        CardState::Cancelled => "cancelled",
+    }
+}
+
 /// `list`：先落盘的队列，再列出尚未被 runner 消费的投递。
 /// 刚 `add` 完立刻 `list` 必须能看见东西，否则调用方会以为入队失败。
+/// 一张 `Queued` 卡的阻塞摘要；就绪时为空串（不给普通排队加噪音）。
+///
+/// 全部是 `waiting` 说成 `[waiting: ...]`（正常等待，会自己好）；只要有异常项
+/// 就说 `[blocked: ...]`（需要人处理，不会自己好）。两种措辞是给人分的岔路，
+/// 不是同一件事的两种写法。
+fn blocked_summary(
+    board: &yi_agent_kanban_core::board::Board,
+    id: &yi_agent_kanban_core::card::CardId,
+) -> String {
+    let Some(card) = board.get(id) else {
+        return String::new();
+    };
+    let blocked = board.blocked_by(card);
+    if blocked.is_empty() {
+        return String::new();
+    }
+    let abnormal = blocked.iter().any(|entry| entry.reason.needs_attention());
+    let label = if abnormal { "blocked" } else { "waiting" };
+    let detail: Vec<String> = blocked
+        .iter()
+        .map(|entry| {
+            let state = match entry.state {
+                Some(state) => card_state_label(state).to_string(),
+                None => "gone".to_string(),
+            };
+            let reason = match entry.reason {
+                yi_agent_kanban_core::board::DependencyStatus::Waiting => state.clone(),
+                other => format!("{:?}", other).to_lowercase(),
+            };
+            format!("{} ({reason})", entry.id.0)
+        })
+        .collect();
+    format!(" [{label}: {}]", detail.join(", "))
+}
+
 fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String> {
     let board = crate::persist::load_board(&state_dir.join("board.json"));
     let mut lines = Vec::new();
@@ -867,7 +1107,10 @@ fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String
         lines.push("no cards on the board".to_string());
     }
     for (position, id) in queued.iter().enumerate() {
-        lines.push(format!("{}. {} queued", position + 1, id.0));
+        // 被前置挡住的队列卡要当场说清「在等谁、为什么」，否则用户只看到
+        // 一张排在队首却一直不动、也不报错的卡。
+        let blocked = blocked_summary(&board, id);
+        lines.push(format!("{}. {} queued{blocked}", position + 1, id.0));
     }
     // 非 queued 的卡片（running / done / failed）也列出来，按 id 排序保证稳定。
     let mut others: Vec<_> = visible
@@ -968,6 +1211,134 @@ fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String
                 .map(|stem| stem.to_string_lossy().to_string())
                 .unwrap_or_default();
             lines.push(format!("{id} pending (waiting for the next tick)"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// `deps`：查看或整表改写一张卡的前置依赖。
+///
+/// 写路径与 `state` 同构：daemon 在听就走 IPC `card.deps`（它持有权威看板，
+/// 且在文件锁内二次确认状态）；没人听才在 `persist::with_board` 的文件锁里
+/// 自己校验并写盘。两条路径都用 `Board::set_depends_on` 做判决，因此规则只有一份。
+fn command_deps(state_dir: &std::path::Path, card_id: &str, op: DepsOp) -> Result<String, String> {
+    if !op.is_write() {
+        return render_dependencies(state_dir, card_id);
+    }
+    let card = yi_agent_kanban_core::card::CardId::new(card_id);
+    if op == DepsOp::Clear {
+        return write_dependencies(state_dir, card_id, Vec::new());
+    }
+    // 增删改都要先拿到「现在这张卡上是什么」：整表写入是唯一收敛的语义。
+    let board = crate::persist::load_board(&state_dir.join("board.json"));
+    let current = board
+        .get(&card)
+        .ok_or_else(|| format!("unknown card: {card_id}"))?
+        .depends_on
+        .iter()
+        .map(|dep| dep.0.clone())
+        .collect::<Vec<_>>();
+    let target = match op {
+        DepsOp::Add(added) => {
+            let mut target = current;
+            for dep in added {
+                if !target.contains(&dep) {
+                    target.push(dep);
+                }
+            }
+            target
+        }
+        DepsOp::Remove(removed) => current
+            .into_iter()
+            .filter(|dep| !removed.contains(dep))
+            .collect(),
+        DepsOp::Set(replaced) => replaced,
+        DepsOp::Clear | DepsOp::Show => unreachable!("handled above"),
+    };
+    write_dependencies(state_dir, card_id, target)
+}
+
+/// 整表写入：在线优先，离线退回文件锁。成功时打印持久化后的列表。
+fn write_dependencies(
+    state_dir: &std::path::Path,
+    card_id: &str,
+    depends_on: Vec<String>,
+) -> Result<String, String> {
+    let params = serde_json::json!({ "id": card_id, "depends_on": depends_on });
+    let saved = match query_live_daemon(state_dir, "card.deps", &params) {
+        Some(Ok(value)) => value
+            .get("depends_on")
+            .and_then(serde_json::Value::as_array)
+            .map(|deps| {
+                deps.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+        // 连上了却失败：结论明确（没写），原样上报，绝不能改走离线再写一次。
+        Some(Err(error)) => return Err(error),
+        None => {
+            let id = yi_agent_kanban_core::card::CardId::new(card_id);
+            let requested: Vec<yi_agent_kanban_core::card::CardId> = depends_on
+                .iter()
+                .cloned()
+                .map(yi_agent_kanban_core::card::CardId::new)
+                .collect();
+            crate::persist::with_board(state_dir, |board| {
+                board
+                    .set_depends_on(&id, requested)
+                    .map(|saved| saved.into_iter().map(|dep| dep.0).collect::<Vec<_>>())
+                    .map_err(|error| error.to_string())
+            })?
+        }
+    };
+    if saved.is_empty() {
+        return Ok(format!("{card_id} has no dependencies"));
+    }
+    Ok(format!("{card_id} depends on {}", saved.join(", ")))
+}
+
+/// 只读渲染：每个前置的当前状态与是否满足，以及正在等本卡的下游。
+///
+/// 已归档/已删除的前置**不丢行**：它的 id 正是用户要拿去处理的线索。
+fn render_dependencies(state_dir: &std::path::Path, card_id: &str) -> Result<String, String> {
+    let board = crate::persist::load_board(&state_dir.join("board.json"));
+    let id = yi_agent_kanban_core::card::CardId::new(card_id);
+    let card = board
+        .get(&id)
+        .ok_or_else(|| format!("unknown card: {card_id}"))?;
+    let mut lines = vec![format!(
+        "{card_id} depends on {} card(s):",
+        card.depends_on.len()
+    )];
+    for item in board.dependency_items(card) {
+        let state = match item.state {
+            Some(state) => card_state_label(state).to_string(),
+            None => "gone".to_string(),
+        };
+        let archived = if item.archived { ", archived" } else { "" };
+        lines.push(format!(
+            "  {} ({state}{archived}) - {}",
+            item.id.0,
+            if item.status.is_satisfied() {
+                "satisfied"
+            } else {
+                "not satisfied"
+            }
+        ));
+    }
+    let dependents = board.dependents(&id);
+    if dependents.is_empty() {
+        lines.push("no cards are waiting on this one".to_string());
+    } else {
+        lines.push(format!("blocking {} card(s):", dependents.len()));
+        for entry in dependents {
+            lines.push(format!(
+                "  {} ({})",
+                entry.id.0,
+                card_state_label(entry.state)
+            ));
         }
     }
     Ok(lines.join("\n"))
@@ -1387,7 +1758,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             state_dir,
             spec,
             plan,
-        } => command_add(&state_dir, &spec, &plan),
+            depends_on,
+        } => command_add(&state_dir, &spec, &plan, &depends_on),
         Subcommand::AddPrequeued { state_dir, title } => command_prequeued(&state_dir, &title),
         Subcommand::Promote {
             state_dir,
@@ -1395,7 +1767,20 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             spec,
             plan,
             title,
-        } => command_promote(&state_dir, &card_id, &spec, &plan, title.as_deref()),
+            depends_on,
+        } => command_promote(
+            &state_dir,
+            &card_id,
+            &spec,
+            &plan,
+            title.as_deref(),
+            &depends_on,
+        ),
+        Subcommand::Deps {
+            state_dir,
+            card_id,
+            op,
+        } => command_deps(&state_dir, &card_id, op),
         Subcommand::AddMerge {
             state_dir,
             source,
@@ -1694,12 +2079,12 @@ fn run_daemon(args: Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, RecoverArgs, STATE_DIR_ENV, Subcommand, command_add, command_add_merge,
-        command_archive, command_done, command_list, command_manifest, command_merge_recover,
-        command_merge_request, command_prequeued, command_promote, command_purge,
-        command_set_switch, command_state, decode_query_reply, default_state_dir,
-        effective_interval, manifest_json, parse_subcommand, resolve_default_state_dir,
-        sweep_one_socket, sweep_stale_sockets,
+        DepsOp, Duration, RecoverArgs, STATE_DIR_ENV, Subcommand, card_state_label, command_add,
+        command_add_merge, command_archive, command_deps, command_done, command_list,
+        command_manifest, command_merge_recover, command_merge_request, command_prequeued,
+        command_promote, command_purge, command_set_switch, command_state, decode_query_reply,
+        default_state_dir, effective_interval, manifest_json, parse_subcommand,
+        resolve_default_state_dir, sweep_one_socket, sweep_stale_sockets,
     };
     use std::path::PathBuf;
 
@@ -1757,6 +2142,7 @@ mod tests {
                 state_dir,
                 spec,
                 plan,
+                ..
             }) => {
                 assert_eq!(state_dir.to_string_lossy(), "/s");
                 assert_eq!(spec, "a.spec.md");
@@ -1860,8 +2246,13 @@ mod tests {
         std::fs::write(&plan, "# plan").unwrap();
         let spec = dir.path().join("a.spec.md");
 
-        let error = command_add(dir.path(), &spec.to_string_lossy(), &plan.to_string_lossy())
-            .expect_err("a missing spec must be refused here, not by the runner later");
+        let error = command_add(
+            dir.path(),
+            &spec.to_string_lossy(),
+            &plan.to_string_lossy(),
+            &[],
+        )
+        .expect_err("a missing spec must be refused here, not by the runner later");
         assert!(
             error.contains("a.spec.md"),
             "the error must name the file: {error}"
@@ -1919,7 +2310,7 @@ mod tests {
         let board = crate::persist::load_board(&state_dir.join("board.json"));
         let id = yi_agent_kanban_core::card::CardId::new(card_id);
         let card = board.get(&id).unwrap();
-        format!("{:?}", card.state).to_lowercase()
+        card_state_label(card.state).to_string()
     }
 
     #[test]
@@ -2207,8 +2598,13 @@ mod tests {
         std::fs::write(&spec, "# spec").unwrap();
         std::fs::write(&plan, "# plan").unwrap();
 
-        let message = command_add(dir.path(), &spec.to_string_lossy(), &plan.to_string_lossy())
-            .expect("a valid pair must be delivered");
+        let message = command_add(
+            dir.path(),
+            &spec.to_string_lossy(),
+            &plan.to_string_lossy(),
+            &[],
+        )
+        .expect("a valid pair must be delivered");
         assert!(message.contains("delivered"), "{message}");
 
         // 刚投递、尚未 tick：list 必须报告 pending，否则调用方会以为入队失败。
@@ -2892,6 +3288,7 @@ mod tests {
             &spec.to_string_lossy(),
             &plan.to_string_lossy(),
             Some("新标题"),
+            &[],
         )
         .unwrap();
         assert!(message.contains("delivered promote for idea"), "{message}");
@@ -2933,6 +3330,7 @@ mod tests {
             &spec.to_string_lossy(),
             &plan.to_string_lossy(),
             None,
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("not pre-queued"), "{error}");
@@ -2953,6 +3351,7 @@ mod tests {
             &spec.to_string_lossy(),
             &plan.to_string_lossy(),
             None,
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("a.spec.md"), "{error}");
@@ -3528,5 +3927,540 @@ mod tests {
             yi_agent_kanban_core::card::CardState::Running,
             "card state must remain Running after rejected subagent call"
         );
+    }
+    // ---- depends_on: execution ------------------------------------------------
+
+    /// 一张 `Queued` 实现卡 + 一张指定的前置卡，落在临时 `board.json` 上。
+    fn board_with_queued_card_and_parent(state_dir: &std::path::Path, card: &str, parent: &str) {
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::{CardId, CardState};
+        let mut board = Board::new();
+        let now = chrono::Local::now();
+        for id in [parent, card] {
+            board.enqueue(
+                CardId::new(id),
+                format!("{id}.spec.md").into(),
+                format!("{id}.plan.md").into(),
+                now,
+            );
+        }
+        // 前置已经跑起来了：它就不再是「可被调度」的候选，状态变化也证明依赖不追着改。
+        board
+            .transition(&CardId::new(parent), CardState::Running)
+            .unwrap();
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+    }
+
+    fn deps_of(state_dir: &std::path::Path, card: &str) -> Vec<String> {
+        let board = crate::persist::load_board(&state_dir.join("board.json"));
+        board
+            .get(&yi_agent_kanban_core::card::CardId::new(card))
+            .unwrap()
+            .depends_on
+            .iter()
+            .map(|dep| dep.0.clone())
+            .collect()
+    }
+
+    /// 只读查看：打印每个前置的状态与满足与否，以及下游列表。
+    #[test]
+    fn deps_read_only_lists_each_dependency_with_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        board_with_queued_card_and_parent(dir.path(), "child", "parent");
+        command_deps(dir.path(), "child", DepsOp::Add(vec!["parent".into()])).unwrap();
+
+        let out = command_deps(dir.path(), "child", DepsOp::Show).unwrap();
+        assert!(out.contains("parent"), "{out}");
+        assert!(out.contains("running"), "status must be shown: {out}");
+        assert!(
+            out.contains("not satisfied") && !out.contains("- satisfied"),
+            "a running parent must be reported unsatisfied: {out}"
+        );
+    }
+
+    /// 状态文本必须是 `board.json` 用的 snake_case；`Debug` + `to_lowercase`
+    /// 会把多词状态拼成 `awaitingmerge`（用户可见的错词）。
+    #[test]
+    fn card_state_labels_are_the_serde_names() {
+        use yi_agent_kanban_core::card::CardState;
+        let pairs = [
+            (CardState::PreQueued, "pre_queued"),
+            (CardState::Queued, "queued"),
+            (CardState::Running, "running"),
+            (CardState::NeedsYou, "needs_you"),
+            (CardState::AwaitingMerge, "awaiting_merge"),
+            (CardState::MergeQueued, "merge_queued"),
+            (CardState::Failed, "failed"),
+            (CardState::Done, "done"),
+            (CardState::Cancelled, "cancelled"),
+        ];
+        for (state, expected) in pairs {
+            assert_eq!(card_state_label(state), expected);
+            // 与 serde 的对外名字保持一致——它们是同一份契约。
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::Value::String(expected.to_string()),
+                "{state:?} disagrees with its serialized name"
+            );
+        }
+    }
+
+    /// 只读渲染要覆盖三条易被静默回退的分支：已归档的 `Done` 前置、被 `purge`
+    /// 掉（只剩 id）的前置、以及本卡的下游列表。三者都是「不丢行」的承诺，
+    /// 一旦渲染回退成「只看 cards[]」，这里会立刻抓到。
+    #[test]
+    fn deps_read_only_renders_archived_missing_and_dependents() {
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::{CardId, CardState};
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::new();
+        let now = chrono::Local::now();
+        for id in [
+            "child",
+            "archived-parent",
+            "gone-parent",
+            "merge-parent",
+            "waiter-a",
+            "waiter-b",
+        ] {
+            board.enqueue(
+                CardId::new(id),
+                format!("{id}.spec.md").into(),
+                format!("{id}.plan.md").into(),
+                now,
+            );
+        }
+        // 子卡同时声明两个前置：一个已归档 Done，一个稍后被 purge。
+        board
+            .set_depends_on(
+                &CardId::new("child"),
+                vec![
+                    CardId::new("archived-parent"),
+                    CardId::new("gone-parent"),
+                    // 多词状态：旧实现会印成 `awaitingmerge`。
+                    CardId::new("merge-parent"),
+                ],
+            )
+            .unwrap();
+        board
+            .transition(&CardId::new("merge-parent"), CardState::AwaitingMerge)
+            .unwrap();
+        // 两个下游卡等 `child`，验证 dependents 段的 `blocking N card(s):`。
+        for waiter in ["waiter-a", "waiter-b"] {
+            board
+                .set_depends_on(&CardId::new(waiter), vec![CardId::new("child")])
+                .unwrap();
+        }
+        // archived-parent：Done 后归档——满足，但不再出现在 `visible()` 里。
+        board
+            .transition(&CardId::new("archived-parent"), CardState::Done)
+            .unwrap();
+        board.archive(&CardId::new("archived-parent")).unwrap();
+        // gone-parent：Done → 归档 → purge，`cards[]` 里只剩 child.depends_on 的 id。
+        board
+            .transition(&CardId::new("gone-parent"), CardState::Done)
+            .unwrap();
+        board.archive(&CardId::new("gone-parent")).unwrap();
+        board.purge(&CardId::new("gone-parent")).unwrap();
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let out = command_deps(dir.path(), "child", DepsOp::Show).unwrap();
+        assert!(
+            out.contains("archived-parent (done, archived) - satisfied"),
+            "archived Done dependency must stay visible and satisfied: {out}"
+        );
+        assert!(
+            out.contains("merge-parent (awaiting_merge) - not satisfied"),
+            "multi-word states must use snake_case, not `awaitingmerge`: {out}"
+        );
+        assert!(
+            out.contains("gone-parent (gone) - not satisfied"),
+            "a purged dependency must show as gone, never silently drop: {out}"
+        );
+        assert!(
+            out.contains("blocking 2 card(s):")
+                && out.contains("waiter-a")
+                && out.contains("waiter-b"),
+            "dependents must be listed: {out}"
+        );
+        // 本卡自己没被 purge，就一定是 unknown-card 而不是空输出。
+        assert!(
+            command_deps(dir.path(), "ghost", DepsOp::Show)
+                .expect_err("an unknown card must be an error")
+                .contains("unknown card: ghost")
+        );
+    }
+
+    /// 四种写操作对离线 board.json 都生效，且 `--clear` 是幂等的空操作。
+    #[test]
+    fn deps_add_remove_set_and_clear_rewrite_the_whole_list() {
+        let dir = tempfile::tempdir().unwrap();
+        board_with_queued_card_and_parent(dir.path(), "child", "parent");
+        let mut extra = crate::persist::load_board(&dir.path().join("board.json"));
+        extra.enqueue(
+            yi_agent_kanban_core::card::CardId::new("other"),
+            "other.spec.md".into(),
+            "other.plan.md".into(),
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&dir.path().join("board.json"), &extra).unwrap();
+
+        command_deps(dir.path(), "child", DepsOp::Add(vec!["parent".into()])).unwrap();
+        assert_eq!(deps_of(dir.path(), "child"), vec!["parent"]);
+        // 重复添加不重复写入：整表校验会去重。
+        command_deps(dir.path(), "child", DepsOp::Add(vec!["parent".into()])).unwrap();
+        assert_eq!(deps_of(dir.path(), "child"), vec!["parent"]);
+
+        command_deps(dir.path(), "child", DepsOp::Add(vec!["other".into()])).unwrap();
+        assert_eq!(deps_of(dir.path(), "child"), vec!["parent", "other"]);
+
+        command_deps(dir.path(), "child", DepsOp::Remove(vec!["parent".into()])).unwrap();
+        assert_eq!(deps_of(dir.path(), "child"), vec!["other"]);
+
+        command_deps(dir.path(), "child", DepsOp::Set(vec!["parent".into()])).unwrap();
+        assert_eq!(deps_of(dir.path(), "child"), vec!["parent"]);
+
+        command_deps(dir.path(), "child", DepsOp::Clear).unwrap();
+        assert!(deps_of(dir.path(), "child").is_empty());
+        // 已经空了再 clear：仍然成功。
+        command_deps(dir.path(), "child", DepsOp::Clear).unwrap();
+        assert!(deps_of(dir.path(), "child").is_empty());
+    }
+
+    /// 写入被拒时不落盘：未知前置、自身、以及离开 `Queued` 的卡。
+    #[test]
+    fn deps_rejections_leave_the_board_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        board_with_queued_card_and_parent(dir.path(), "child", "parent");
+
+        let error = command_deps(dir.path(), "child", DepsOp::Add(vec!["ghost".into()]))
+            .expect_err("an unknown dependency must be refused");
+        assert!(error.contains("ghost"), "{error}");
+        assert!(deps_of(dir.path(), "child").is_empty());
+
+        let error = command_deps(dir.path(), "child", DepsOp::Add(vec!["child".into()]))
+            .expect_err("a card cannot depend on itself");
+        assert!(error.contains("itself"), "{error}");
+        assert!(deps_of(dir.path(), "child").is_empty());
+
+        // 前置卡已 Running：只读，改不了。
+        let error = command_deps(dir.path(), "parent", DepsOp::Add(vec!["child".into()]))
+            .expect_err("a card that left Queued is read-only");
+        assert!(error.contains("cannot declare dependencies"), "{error}");
+        assert!(deps_of(dir.path(), "parent").is_empty());
+
+        let error = command_deps(dir.path(), "ghost", DepsOp::Clear)
+            .expect_err("an unknown card must be refused");
+        assert!(error.contains("ghost"), "{error}");
+    }
+
+    /// daemon 在听时必须走 IPC `card.deps`，而不是离线改盘。
+    #[test]
+    fn deps_write_queries_the_live_daemon_when_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        board_with_queued_card_and_parent(dir.path(), "child", "parent");
+        let (_socket, requests) = serve_one_reply(
+            dir.path(),
+            serde_json::json!({
+                "type": "plugin.result",
+                "value": { "id": "child", "depends_on": ["parent"] },
+            }),
+        );
+        let out = command_deps(dir.path(), "child", DepsOp::Add(vec!["parent".into()])).unwrap();
+        assert!(out.contains("child"), "{out}");
+
+        let line = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(request["method"], "card.deps");
+        assert_eq!(request["params"]["id"], "child");
+        assert_eq!(
+            request["params"]["depends_on"],
+            serde_json::json!(["parent"])
+        );
+        // 在线路径不改本地盘：daemon 才是权威。
+        assert!(deps_of(dir.path(), "child").is_empty());
+    }
+
+    /// `add --depends-on` 合法时投递 JSON 带着依赖；不合法时一个文件都不写。
+    #[test]
+    fn add_with_depends_on_delivers_only_when_the_parent_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        board_with_queued_card_and_parent(dir.path(), "child", "parent");
+        let spec = dir.path().join("new.spec.md");
+        let plan = dir.path().join("new.plan.md");
+        std::fs::write(&spec, "# spec").unwrap();
+        std::fs::write(&plan, "# plan").unwrap();
+
+        let error = command_add(
+            dir.path(),
+            &spec.to_string_lossy(),
+            &plan.to_string_lossy(),
+            &["ghost".to_string()],
+        )
+        .expect_err("an unknown dependency must be refused before touching the inbox");
+        assert!(error.contains("ghost"), "{error}");
+        assert!(!dir.path().join("inbox").exists(), "nothing may be written");
+
+        command_add(
+            dir.path(),
+            &spec.to_string_lossy(),
+            &plan.to_string_lossy(),
+            &["parent".to_string()],
+        )
+        .unwrap();
+        let delivered = std::fs::read_dir(dir.path().join("inbox"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+            .expect("one delivery");
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(delivered).unwrap()).unwrap();
+        assert_eq!(body["depends_on"], serde_json::json!(["parent"]));
+    }
+
+    /// 同 tick 窗口：前置只是一条待消费投递时也算合法。
+    #[test]
+    fn add_accepts_a_parent_that_is_only_pending_in_the_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("new.spec.md");
+        let plan = dir.path().join("new.plan.md");
+        std::fs::write(&spec, "# spec").unwrap();
+        std::fs::write(&plan, "# plan").unwrap();
+        yi_agent_kanban_core::inbox::deliver_card(
+            dir.path(),
+            "pending-parent",
+            "p.spec.md",
+            "p.plan.md",
+        )
+        .unwrap();
+
+        command_add(
+            dir.path(),
+            &spec.to_string_lossy(),
+            &plan.to_string_lossy(),
+            &["pending-parent".to_string()],
+        )
+        .unwrap();
+    }
+
+    /// `list` 给被阻塞的 Queued 卡加摘要：等待前置 vs 前置异常。
+    #[test]
+    fn list_summarises_waiting_and_abnormal_blockers() {
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::{CardId, CardState};
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::new();
+        let now = chrono::Local::now();
+        // `ready` 是真就绪的 Queued 卡：没有依赖，必须不带任何摘要。
+        for id in [
+            "waiter",
+            "blocked",
+            "running-parent",
+            "failed-parent",
+            "ready",
+        ] {
+            board.enqueue(
+                CardId::new(id),
+                format!("{id}.spec.md").into(),
+                format!("{id}.plan.md").into(),
+                now,
+            );
+        }
+        board
+            .transition(&CardId::new("running-parent"), CardState::Running)
+            .unwrap();
+        board
+            .transition(&CardId::new("failed-parent"), CardState::Running)
+            .unwrap();
+        board
+            .transition(&CardId::new("failed-parent"), CardState::Failed)
+            .unwrap();
+        board
+            .set_depends_on(&CardId::new("waiter"), vec![CardId::new("running-parent")])
+            .unwrap();
+        board
+            .set_depends_on(&CardId::new("blocked"), vec![CardId::new("failed-parent")])
+            .unwrap();
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        let out = command_list(dir.path(), false).unwrap();
+        let waiter_line = out.lines().find(|line| line.contains("waiter")).unwrap();
+        assert!(
+            waiter_line.contains("[waiting: running-parent (running)]"),
+            "{waiter_line}"
+        );
+        let blocked_line = out.lines().find(|line| line.contains("blocked")).unwrap();
+        assert!(
+            blocked_line.contains("[blocked: failed-parent (failed)]"),
+            "{blocked_line}"
+        );
+        // 就绪的 Queued 卡不加摘要。必须找 `ready` 自己的行：之前的写法找到的是
+        // `blocked` 行（它含 `[blocked:` 且 `failed-parent` 是 Failed，不是 Queued），
+        // 断言永远成立——这是一条抓不到回归的空断言。
+        let ready_line = out
+            .lines()
+            .find(|line| line.contains(" ready "))
+            .unwrap_or_else(|| panic!("no line for the ready card: {out}"));
+        assert!(
+            !ready_line.contains("[waiting:") && !ready_line.contains("[blocked:"),
+            "a ready card must carry no blocker summary: {ready_line}"
+        );
+    }
+
+    /// `promote --depends-on`：非法前置不写投递，合法前置进 JSON。
+    #[test]
+    fn promote_with_depends_on_validates_before_delivering() {
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::CardId;
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::new();
+        let now = chrono::Local::now();
+        board.enqueue(
+            CardId::new("parent"),
+            "parent.spec.md".into(),
+            "parent.plan.md".into(),
+            now,
+        );
+        board.enqueue_prequeued(CardId::new("idea"), "an idea".into(), None, now);
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+        let spec = dir.path().join("idea.spec.md");
+        let plan = dir.path().join("idea.plan.md");
+        std::fs::write(&spec, "# spec").unwrap();
+        std::fs::write(&plan, "# plan").unwrap();
+
+        let error = command_promote(
+            dir.path(),
+            "idea",
+            &spec.to_string_lossy(),
+            &plan.to_string_lossy(),
+            None,
+            &["ghost".to_string()],
+        )
+        .expect_err("an unknown dependency must be refused");
+        assert!(error.contains("ghost"), "{error}");
+        assert!(!dir.path().join("inbox").exists(), "nothing may be written");
+
+        command_promote(
+            dir.path(),
+            "idea",
+            &spec.to_string_lossy(),
+            &plan.to_string_lossy(),
+            None,
+            &["parent".to_string()],
+        )
+        .unwrap();
+        let delivered = std::fs::read_dir(dir.path().join("inbox"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .next()
+            .expect("one promote delivery");
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(delivered).unwrap()).unwrap();
+        assert_eq!(body["depends_on"], serde_json::json!(["parent"]));
+    }
+
+    // ---- depends_on: parsing --------------------------------------------------
+
+    /// `add` / `promote` 接受可重复的 `--depends-on`，原样保留调用方顺序。
+    #[test]
+    fn add_and_promote_parse_repeated_depends_on() {
+        match parse(&[
+            "add",
+            "a.spec.md",
+            "a.plan.md",
+            "--depends-on",
+            "x",
+            "--depends-on",
+            "y",
+            "--state-dir",
+            "/s",
+        ]) {
+            Ok(Subcommand::Add { depends_on, .. }) => assert_eq!(depends_on, vec!["x", "y"]),
+            other => panic!("expected add with deps, got {other:?}"),
+        }
+        match parse(&[
+            "promote",
+            "p",
+            "a.spec.md",
+            "a.plan.md",
+            "--depends-on",
+            "x",
+            "--state-dir",
+            "/s",
+        ]) {
+            Ok(Subcommand::Promote { depends_on, .. }) => assert_eq!(depends_on, vec!["x"]),
+            other => panic!("expected promote with deps, got {other:?}"),
+        }
+        // 不带该选项时为空表，且老规则的错误照旧。
+        match parse(&["add", "a.spec.md", "a.plan.md", "--state-dir", "/s"]) {
+            Ok(Subcommand::Add { depends_on, .. }) => assert!(depends_on.is_empty()),
+            other => panic!("expected add, got {other:?}"),
+        }
+        assert!(
+            parse(&["add", "a.spec.md", "a.plan.md", "--depends-on"]).is_err(),
+            "--depends-on needs a value"
+        );
+    }
+
+    /// `deps` 五种形态与互斥规则。全部省略 = 只读查看。
+    #[test]
+    fn deps_parses_each_operation_and_rejects_conflicts() {
+        match parse(&["deps", "c", "--state-dir", "/s"]) {
+            Ok(Subcommand::Deps { card_id, op, .. }) => {
+                assert_eq!(card_id, "c");
+                assert_eq!(op, DepsOp::Show);
+            }
+            other => panic!("expected a read-only deps, got {other:?}"),
+        }
+        match parse(&["deps", "c", "--add", "a", "--add", "b", "--state-dir", "/s"]) {
+            Ok(Subcommand::Deps { op, .. }) => {
+                assert_eq!(op, DepsOp::Add(vec!["a".into(), "b".into()]))
+            }
+            other => panic!("expected --add, got {other:?}"),
+        }
+        match parse(&["deps", "c", "--remove", "a", "--state-dir", "/s"]) {
+            Ok(Subcommand::Deps { op, .. }) => assert_eq!(op, DepsOp::Remove(vec!["a".into()])),
+            other => panic!("expected --remove, got {other:?}"),
+        }
+        match parse(&["deps", "c", "--set", "a", "b", "--state-dir", "/s"]) {
+            Ok(Subcommand::Deps { op, .. }) => {
+                assert_eq!(op, DepsOp::Set(vec!["a".into(), "b".into()]))
+            }
+            other => panic!("expected --set, got {other:?}"),
+        }
+        match parse(&["deps", "c", "--clear", "--state-dir", "/s"]) {
+            Ok(Subcommand::Deps { op, .. }) => assert_eq!(op, DepsOp::Clear),
+            other => panic!("expected --clear, got {other:?}"),
+        }
+
+        // 互斥：一次只能选一个操作。
+        assert!(parse(&["deps", "c", "--add", "a", "--clear", "--state-dir", "/s"]).is_err());
+        assert!(
+            parse(&[
+                "deps",
+                "c",
+                "--set",
+                "a",
+                "--remove",
+                "b",
+                "--state-dir",
+                "/s"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&["deps", "c", "--clear", "--state-dir", "/s", "--clear"]).is_err(),
+            "repeating an operation flag is ambiguous"
+        );
+        // `--clear` 不带值；`--add`/`--remove`/`--set` 至少要一个值。
+        assert!(parse(&["deps", "c", "--add", "--state-dir", "/s"]).is_err());
+        assert!(
+            parse(&["deps", "--add", "a", "--state-dir", "/s"]).is_err(),
+            "needs a card id"
+        );
+        assert!(parse(&["deps", "c", "extra", "--state-dir", "/s"]).is_err());
+        assert!(parse(&["deps", "c", "--oops", "--state-dir", "/s"]).is_err());
     }
 }
