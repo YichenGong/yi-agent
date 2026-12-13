@@ -8,13 +8,14 @@
 //! PID 文件做不到——PID 会被回收，一个死插件留下的 PID 会被当成不相干的
 //! 进程，锁就永久占死了。
 
-use std::fs::{File, OpenOptions};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[derive(Debug)]
 pub struct InstanceLock {
-    /// 关闭这个描述符就是全部释放协议，所以它从不被读——只为把锁按住而保活。
-    _file: File,
+    /// 持有 `plugin.lock` 的排他锁；drop 关闭描述符即释放。
+    _lock: crate::file_lock::FileLock,
     path: PathBuf,
 }
 
@@ -24,24 +25,20 @@ impl InstanceLock {
     }
 }
 
-/// 取 `<state_dir>/plugin.lock` 上的独占锁；已被占用返回 `None`。
+/// 取 `<state_dir>/plugin.lock` 上的独占锁；已被占用或系统调用出错返回 `None`。
+///
+/// 调用方只关心「我是不是唯一的推进者」，所以竞争与真实 I/O 错误在这里不加
+/// 区分地映射为 `None`：拿不到锁就不推进，把原因留给上层日志。
 ///
 /// 锁随 fd 关闭由内核释放（含 `SIGKILL`），所以**不在 drop 时 unlink**：删除
 /// 文件会让另一个进程在旧 inode 上持锁、在新 inode 上再取到锁，等于没锁。
 pub fn acquire(state_dir: &Path) -> Option<InstanceLock> {
-    std::fs::create_dir_all(state_dir).ok()?;
     let path = state_dir.join("plugin.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .ok()?;
-    let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if outcome == 0 {
-        Some(InstanceLock { _file: file, path })
-    } else {
-        None
+    match crate::file_lock::FileLock::try_lock(&path) {
+        Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+            Some(InstanceLock { _lock: lock, path })
+        }
+        Ok(crate::file_lock::TryLockOutcome::Contended) | Err(_) => None,
     }
 }
 
@@ -50,16 +47,12 @@ pub fn acquire(state_dir: &Path) -> Option<InstanceLock> {
 /// `budget` 为 0 表示只试一次、立即让位。用轮询而非阻塞 `flock`：调用方需要
 /// 在超时后打印一行原因并退出，阻塞式 `flock` 拿不到这个「放弃」的时机。
 pub fn acquire_within(state_dir: &Path, budget: std::time::Duration) -> Option<InstanceLock> {
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        if let Some(lock) = acquire(state_dir) {
-            return Some(lock);
+    let path = state_dir.join("plugin.lock");
+    match crate::file_lock::FileLock::try_lock_within(&path, budget, POLL_INTERVAL) {
+        Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+            Some(InstanceLock { _lock: lock, path })
         }
-        if std::time::Instant::now() >= deadline {
-            return None;
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(200)));
+        Ok(crate::file_lock::TryLockOutcome::Contended) | Err(_) => None,
     }
 }
 
