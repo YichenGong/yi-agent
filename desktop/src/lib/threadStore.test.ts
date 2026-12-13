@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { ThreadStore } from "./threadStore";
 import type { ApprovalRequest, Notification, ThreadSummary } from "./protocol";
 
@@ -603,5 +603,91 @@ describe("applyNotification: list-level notifications without a thread_id", () =
     // 出现在 `ids()` 里，App 的列表/切会话逻辑就会面对一个 id 为 undefined 的
     // 幽灵行。返回值 false 两种实现都满足，故必须断言这一点才抓得住漏写。
     expect(s.ids()).toEqual(["t1"]);
+  });
+});
+
+describe("ThreadStore reactivity", () => {
+  it("increments global and per-thread versions on mutations", () => {
+    const store = new ThreadStore();
+    const globalSpy = vi.fn();
+    const t1Spy = vi.fn();
+    const t2Spy = vi.fn();
+
+    const unsubGlobal = store.subscribe(globalSpy);
+    const unsubT1 = store.subscribeThread("t1", t1Spy);
+    const unsubT2 = store.subscribeThread("t2", t2Spy);
+
+    const v0 = store.getVersion();
+    const t1v0 = store.getThreadVersion("t1");
+
+    store.setDraft("t1", "hello");
+    expect(store.getVersion()).toBe(v0 + 1);
+    expect(store.getThreadVersion("t1")).toBe(t1v0 + 1);
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+    expect(t2Spy).toHaveBeenCalledTimes(0);
+
+    unsubGlobal();
+    unsubT1();
+    unsubT2();
+    store.setDraft("t1", "world");
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("coalesces notifications inside nested batch()", () => {
+    const store = new ThreadStore();
+    const globalSpy = vi.fn();
+    const t1Spy = vi.fn();
+    store.subscribe(globalSpy);
+    store.subscribeThread("t1", t1Spy);
+
+    const ret = store.batch(() => {
+      store.setDraft("t1", "a");
+      store.batch(() => {
+        store.setDraft("t1", "b");
+        store.setDraft("t2", "c");
+      });
+      expect(globalSpy).toHaveBeenCalledTimes(0);
+      expect(t1Spy).toHaveBeenCalledTimes(0);
+      return 42;
+    });
+
+    expect(ret).toBe(42);
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies global and thread listeners on select, seed, drop, reset", () => {
+    const store = new ThreadStore();
+    const globalSpy = vi.fn();
+    const t1Spy = vi.fn();
+    store.subscribe(globalSpy);
+    store.subscribeThread("t1", t1Spy);
+
+    store.seed([
+      {
+        thread_id: "t1",
+        cwd: "/tmp",
+        model: "m",
+        title: "T1",
+        created_at: 1,
+        updated_at: 1,
+        status: "idle",
+      } as never,
+    ]);
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+
+    store.select("t1");
+    expect(globalSpy).toHaveBeenCalledTimes(2);
+    expect(t1Spy).toHaveBeenCalledTimes(2);
+
+    store.drop("t1");
+    expect(globalSpy).toHaveBeenCalledTimes(3);
+    expect(t1Spy).toHaveBeenCalledTimes(3);
+
+    store.reset();
+    expect(globalSpy).toHaveBeenCalledTimes(4);
   });
 });
