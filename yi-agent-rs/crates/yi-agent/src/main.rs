@@ -14,6 +14,7 @@ mod side_driver;
 mod tracing_init;
 mod tui;
 mod turn_log;
+mod web;
 
 #[cfg(test)]
 mod control_commands_tests;
@@ -111,7 +112,7 @@ fn main() -> Result<()> {
                     &yi_agent_tools::websearch_path(),
                 );
                 yi_agent_runtime::migrate::log_env_settings_outcome(&outcome, &env_path);
-                yi_agent_web::serve(host, *port, yi_agent_runtime::settings::settings_path()).await
+                web::serve(host, *port, yi_agent_runtime::settings::settings_path()).await
             })
         }
         Some(Command::Run {
@@ -4790,7 +4791,7 @@ mod tests {
         );
     }
 
-    /// `web` 入口也必须在 `yi_agent_web::serve` 之前迁移，否则 web 端读到的
+    /// `web` 入口也必须在 `web::serve` 之前迁移，否则 web 端读到的
     /// 仍是 `.env` 里的旧口径。
     #[test]
     fn the_web_entry_migrates_before_serving() {
@@ -4807,9 +4808,7 @@ mod tests {
         let migration_at = body
             .find("migrate::migrate_env_settings(")
             .expect("the web branch must migrate .env settings");
-        let serve_at = body
-            .find("yi_agent_web::serve(")
-            .expect("the web branch must serve");
+        let serve_at = body.find("web::serve(").expect("the web branch must serve");
         assert!(
             migration_at < serve_at,
             "the web branch must migrate before serving"

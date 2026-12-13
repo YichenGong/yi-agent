@@ -5113,6 +5113,7 @@ version = "0.1.21"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -5121,6 +5122,7 @@ dependencies = [
  "dirs",
  "flate2",
  "futures",
+ "http-body-util",
  "libc",
  "proptest",
  "pulldown-cmark",
@@ -5137,6 +5139,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tower",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -5157,7 +5160,6 @@ dependencies = [
  "yi-agent-subagent",
  "yi-agent-supervisors",
  "yi-agent-tools",
- "yi-agent-web",
 ]
 
 [[package]]
@@ -5467,21 +5469,6 @@ dependencies = [
  "yi-agent-llm",
  "yi-agent-skills",
  "zip",
-]
-
-[[package]]
-name = "yi-agent-web"
-version = "0.1.21"
-dependencies = [
- "anyhow",
- "axum",
- "http-body-util",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
- "yi-agent-runtime",
 ]
 
 [[package]]

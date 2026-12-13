@@ -15,7 +15,7 @@ pass() { printf 'ok: %s\n' "$*"; }
 n=0
 
 # 固定成员列表，避免测试依赖真实 workspace 内容。
-export WORKSPACE_CRATES="yi-agent-core yi-agent-flags yi-agent-web"
+export WORKSPACE_CRATES="yi-agent-core yi-agent-flags yi-agent-store"
 
 map() { printf '%s\n' "$@" | "$SCRIPT" map; }
 
@@ -27,8 +27,8 @@ out="$(map 'yi-agent-rs/crates/yi-agent-flags/tests/b.rs')"
 grep -qx 'MAPPED: yi-agent-flags' <<<"$out" || fail "tests/ path not mapped"
 n=$((n + 1)); pass "maps crates/<name>/tests to <name>"
 
-out="$(map 'yi-agent-rs/crates/yi-agent-web/Cargo.toml')"
-grep -qx 'MAPPED: yi-agent-web' <<<"$out" || fail "manifest path not mapped"
+out="$(map 'yi-agent-rs/crates/yi-agent-store/Cargo.toml')"
+grep -qx 'MAPPED: yi-agent-store' <<<"$out" || fail "manifest path not mapped"
 n=$((n + 1)); pass "maps crates/<name>/Cargo.toml to <name>"
 
 # 去重 + 保持出现顺序

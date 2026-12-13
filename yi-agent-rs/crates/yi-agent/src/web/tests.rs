@@ -9,7 +9,7 @@ async fn body_json(response: axum::response::Response) -> serde_json::Value {
 }
 
 fn app(settings_path: std::path::PathBuf) -> axum::Router {
-    yi_agent_web::router(settings_path)
+    super::router(settings_path)
 }
 
 #[tokio::test]
@@ -233,7 +233,7 @@ async fn get_config_reports_a_value_for_every_field() {
         assert!(
             !var["value"].is_null(),
             "{} is in FIELDS but field_value returned null for it \
-             (the match arm in yi-agent-web/src/api.rs is missing)",
+             (the match arm in yi-agent/src/web/api.rs is missing)",
             spec.key
         );
     }
