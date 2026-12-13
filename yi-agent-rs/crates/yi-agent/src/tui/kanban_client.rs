@@ -598,9 +598,11 @@ fn start_project_kanban_in(
             // 登记失败不是致命错误：桌面端的驱动循环仍会按需自愈。但**不能静默**：
             // `resident-daemons.json` 损坏或不可写时桌面端就一直不知道要驱动这个
             // 项目，用户只看到「已启动」却永远没有卡片被推进——留一条日志才有线索。
-            if let Err(error) =
-                yi_agent_store::resident::require(home, workdir, "superpowers-kanban")
-            {
+            if let Err(error) = yi_agent_store::resident::require(
+                home,
+                &resident_key(workdir),
+                "superpowers-kanban",
+            ) {
                 tracing::warn!(
                     project = %workdir.display(),
                     error = %error,
@@ -647,7 +649,9 @@ fn stop_project_kanban_in(workdir: &Path, instance_home: Option<&Path>) -> Resul
     if let Some(home) = instance_home {
         // 与启动侧同理：释放失败不翻转结果（清单已删、`added.json` 已清），但要
         // 留痕，否则「resident 表里永远残留这个项目」将无从排查。
-        if let Err(error) = yi_agent_store::resident::release(home, workdir, "superpowers-kanban") {
+        if let Err(error) =
+            yi_agent_store::resident::release(home, &resident_key(workdir), "superpowers-kanban")
+        {
             tracing::warn!(
                 project = %workdir.display(),
                 error = %error,
@@ -661,6 +665,22 @@ fn stop_project_kanban_in(workdir: &Path, instance_home: Option<&Path>) -> Resul
     // `kanban/board` 的按需自愈不会再拉起它。
     wait_until_offline(workdir, STOP_OFFLINE_BUDGET);
     Ok("当前项目看板已停止（历史数据已保留）".to_string())
+}
+
+/// `resident-daemons.json` 里项目键的规范形态。
+///
+/// `resident::release` 用 `PathBuf` 精确相等匹配条目（`resident.rs:80`），而
+/// `kanban-host` 写进去的是 `canonicalize()` 之后的路径。TUI 这一侧若原样传
+/// `workdir`（`resolve_workdir` 不规范化，相对路径、符号链接都会保留原形），
+/// 同一项目就会有两个键：写进去的删不掉（`/kanban stop` 静默失败，项目永久
+/// 残留在常驻表里），桌面端也可能拿到一个相对路径、按它自己的 cwd 去解析。
+///
+/// 规范化失败（路径不存在等）时退回原值：宁可留下一个不一致的键，也不该让
+/// 「启动/停止看板」整体失败。
+fn resident_key(workdir: &Path) -> PathBuf {
+    workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf())
 }
 
 /// `workdir` 是否在 git 工作树里。用 `git` 而不是 `.git` 探测：worktree、
@@ -1348,9 +1368,14 @@ mod tests {
         std::fs::write(state_dir.join("added.json"), r#"{"switch_at_add":true}"#)
             .expect("added.json");
         assert!(yi_agent_app_server::kanban_ops::is_added(&project));
-        yi_agent_store::resident::require(&home, &project, "superpowers-kanban").expect("require");
+        // 登记用规范路径:这正是 `kanban-host` 写进 resident 表的形态,也是
+        // `stop` 现在用来匹配的那个键(macOS 上 tempdir 的 `/var` 会规范成
+        // `/private/var`,拿原样路径登记就等于造出一个删不掉的陈旧条目)。
+        let registered = project.canonicalize().expect("canonicalize");
+        yi_agent_store::resident::require(&home, &registered, "superpowers-kanban")
+            .expect("require");
         assert!(
-            yi_agent_store::resident::list(&home).contains(&project),
+            yi_agent_store::resident::list(&home).contains(&registered),
             "residency must be registered before the stop"
         );
 
@@ -1361,8 +1386,48 @@ mod tests {
             "added.json must be removed"
         );
         assert!(
-            !yi_agent_store::resident::list(&home).contains(&project),
+            !yi_agent_store::resident::list(&home).contains(&registered),
             "residency must be released"
+        );
+    }
+
+    /// 回归:`stop` 用符号链接指向已登记项目时,必须能删掉那条登记。
+    ///
+    /// `kanban-host` 写进 `resident-daemons.json` 的是 `canonicalize()` 之后的
+    /// 路径,而 `resolve_workdir` 不做规范化。若 `stop` 原样传 `workdir`,
+    /// `resident::release` 的 `PathBuf` 精确比较就永远匹配不上——条目永久残留,
+    /// 桌面端以后每次扫描都以为这个项目仍被需要。macOS 上 `/tmp -> /private/tmp`
+    /// 本身就构成这种情形。
+    #[test]
+    fn stop_project_kanban_releases_residency_through_a_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let state_dir = state_dir_for(&project);
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::write(state_dir.join("added.json"), r#"{"switch_at_add":true}"#)
+            .expect("added.json");
+
+        // 宿主登记的是规范化路径。
+        let canonical = project.canonicalize().expect("canonicalize");
+        yi_agent_store::resident::require(&home, &canonical, "superpowers-kanban")
+            .expect("require");
+
+        // 用户是经由符号链接进到这个项目的。
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&project, &link).expect("symlink");
+        assert_ne!(
+            link.as_path(),
+            canonical.as_path(),
+            "the symlink must differ from the canonical path for this test to mean anything"
+        );
+
+        let message = stop_project_kanban_in(&link, Some(&home)).expect("stop");
+        assert_eq!(message, "当前项目看板已停止（历史数据已保留）");
+        assert!(
+            !yi_agent_store::resident::list(&home).contains(&canonical),
+            "residency must be released even when stop is given a symlinked path"
         );
     }
 }

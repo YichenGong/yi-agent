@@ -48,10 +48,6 @@ pub(crate) fn acquire_tui_kanban_lease(workdir: &Path) -> Option<FileLock> {
 /// `setsid()` 是关键:TUI 退出时会给自己所在的进程组发信号,宿主若还在组里就会被
 /// 一起带走,排空与让位都来不及做。新会话(以及随之脱离的进程组)让宿主活到它自己
 /// 决定退出为止。
-// 唯一的调用方是 TUI 的 `/kanban start`(下一个任务接线)。在那之前它没有调用者,
-// 但删掉就等于把宿主永远拉不起来;保留并显式说明,胜过让 dead-code 警告逼出
-// 一个假的调用点。
-#[allow(dead_code)]
 pub(crate) fn spawn_kanban_host_detached(project: &Path) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("无法定位 yi-agent 可执行文件：{error}"))?;

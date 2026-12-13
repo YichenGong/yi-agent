@@ -134,7 +134,7 @@ fn main() -> Result<()> {
         Some(Command::Completions { shell }) => print_completion(shell),
         // Dispatched before tracing init; the compiler cannot know that arm is dead.
         Some(Command::Kanban { .. }) => unreachable!("handled before tracing init"),
-        Some(Command::KanbanHost { .. }) => unreachable!("handled before tracing init"),
+        Some(Command::KanbanHost { .. }) => unreachable!("handled above, after tracing init"),
         Some(Command::Pair { ref action }) => run_pair(action),
         Some(Command::Flags { ref action }) => run_flags(action),
         Some(Command::Resume {
