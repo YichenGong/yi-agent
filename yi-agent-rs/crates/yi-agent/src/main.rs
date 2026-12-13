@@ -3985,27 +3985,30 @@ fn run_tui_agent(
 
         // Run TUI on a dedicated blocking thread (it uses sync crossterm polling)
         let tui_handle = tokio::task::spawn_blocking(move || {
-            crate::tui::app::run_tui(
+            crate::tui::app::run_tui(crate::tui::app::TuiLaunchParams {
                 agent_rx,
-                input_tx,
-                interrupt_tx,
-                kill_tx,
-                control_tx,
-                decision_tx,
+                channels: crate::tui::app::TuiChannels {
+                    input: input_tx,
+                    interrupt: interrupt_tx,
+                    kill: kill_tx,
+                    control: control_tx,
+                    decision: decision_tx,
+                    side: None,
+                },
                 is_running,
-                tui_model_name,
+                model: tui_model_name,
                 process_manager,
-                workdir.clone(),
+                workdir: workdir.clone(),
                 mcp,
-                tui_config,
+                config: tui_config,
                 // 读一次模型清单供 TUI 的 `/model` 显示（机器级全局文件）；
                 // 无文件即空清单，行为与今天一致。
-                yi_agent_runtime::models::load_catalog(),
+                catalog: yi_agent_runtime::models::load_catalog(),
                 replay_cells,
                 side_runtime,
-                Some(Arc::clone(&context_inspector)),
-                initial_seed,
-            )
+                context_inspector: Some(Arc::clone(&context_inspector)),
+                session_seed: initial_seed,
+            })
         });
 
         let result = match tui_handle.await {

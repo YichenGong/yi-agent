@@ -52,11 +52,13 @@ use super::trace::{
 };
 
 mod daemon_ops;
+mod frame;
 mod popups;
 mod side_flow;
 mod state;
 
 use daemon_ops::*;
+use frame::*;
 use popups::*;
 use side_flow::*;
 use state::*;
@@ -119,30 +121,7 @@ where
 /// - `input_tx`: sends user-submitted input strings to the agent driver
 /// - `interrupt_tx`: signals to interrupt the current agent run
 /// - `is_running`: shared flag indicating if agent is currently running
-#[allow(clippy::too_many_arguments)]
-pub fn run_tui(
-    mut agent_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
-    input_tx: tokio::sync::mpsc::Sender<String>,
-    interrupt_tx: tokio::sync::mpsc::Sender<()>,
-    kill_tx: tokio::sync::mpsc::Sender<String>,
-    control_tx: tokio::sync::mpsc::Sender<crate::DriverControl>,
-    decision_tx: tokio::sync::mpsc::Sender<(u64, yi_agent_core::permission::Decision)>,
-    is_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    model: String,
-    process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
-    workdir: std::path::PathBuf,
-    mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
-    mut config: TuiConfigSnapshot,
-    catalog: yi_agent_runtime::models::ModelCatalog,
-    // resume 时的历史回放。空 vec 等价于全新会话。
-    replay_cells: Vec<crate::tui::cell::HistoryCell>,
-    side_runtime: SideRuntime,
-    // `/context` 的只读快照句柄，由 `main.rs` 与 driver 共享同一实例。
-    context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
-    // resume 带回来的会话初始状态（模型选择 / effort 覆盖 / 状态栏 token）。
-    // 全新会话传 `TuiSessionSeed::default()`。
-    session_seed: TuiSessionSeed,
-) -> std::io::Result<()> {
+pub fn run_tui(params: TuiLaunchParams) -> std::io::Result<()> {
     enable_raw_mode()?;
     // Detect the terminal background BEFORE the alternate screen takes over:
     // the query needs raw mode, and any stray output must land in the normal
@@ -166,55 +145,28 @@ pub fn run_tui(
             }
         }
     };
+    let mut config = params.config;
     config.focus_degraded = focus_degraded;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut history = HistoryState::with_theme(theme);
-    // resume 时把历史摊平成 cells。不注入的话上下文是对的但屏幕是空的，
-    // 用户会以为历史丢了。裁剪交给既有 `push` 里的 `enforce_history_cap`，
-    // 不新写裁剪逻辑。
-    for cell in replay_cells {
-        history.push(cell, terminal.size()?.width);
-    }
-    let mut input = InputLine::new();
-
-    let channels = TuiChannels {
-        input: input_tx,
-        interrupt: interrupt_tx,
-        kill: kill_tx,
-        control: control_tx,
-        decision: decision_tx,
-        side: side_runtime.commands.clone(),
-    };
-
-    // 标题：必须在 `workdir` 被 move 进 `run_loop` 之前取项目名。
-    let mut title = crate::tui::title::TitleHandle::new(
+    // 标题：必须在 `workdir` 被 move 进 app 之前取项目名。
+    let mut cleanup_title = crate::tui::title::TitleHandle::new(
         config.terminal_title,
         crate::tui::notify::is_multiplexed(&crate::tui::notify::TerminalEnv::from_process()),
-        &workdir,
+        &params.workdir,
+    );
+    // 会话自己持有一份句柄：标题跟随 `/title` 之类的开关，退出时清理仍用
+    // 上面那一份，避免从 `TuiApp` 里取回所有权再交还。
+    let owned_title = crate::tui::title::TitleHandle::new(
+        config.terminal_title,
+        crate::tui::notify::is_multiplexed(&crate::tui::notify::TerminalEnv::from_process()),
+        &params.workdir,
     );
 
-    let result = run_loop_with_side(
-        &mut terminal,
-        &mut agent_rx,
-        &mut history,
-        &mut input,
-        channels,
-        &is_running,
-        &CrosstermEventSource,
-        &model,
-        process_manager,
-        workdir,
-        mcp,
-        &config,
-        &catalog,
-        theme,
-        &mut title,
-        side_runtime,
-        context_inspector.as_ref(),
-        session_seed,
-    );
+    let mut app = TuiApp::new(TuiLaunchParams { config, ..params }, theme, owned_title);
+
+    let result = app.run(&mut terminal, &CrosstermEventSource);
 
     // Try every cleanup step so a failed write cannot leave the terminal in another mode.
     let cleanup_error = run_cleanup_with(
@@ -224,7 +176,7 @@ pub fn run_tui(
             "disable_raw_mode" => disable_raw_mode(),
             _ => execute!(terminal.backend_mut(), LeaveAlternateScreen),
         },
-        &mut title,
+        &mut cleanup_title,
     );
 
     // Report the dropped count only after the alternate screen is gone;
@@ -421,7 +373,7 @@ pub fn run_tui_with_backend_and_events_themed<B: Backend, E: EventSource>(
 /// 与主视图**完全分开**地持有 `HistoryState` / `InputLine`:两份视图各有自己的
 /// 转录、草稿、滚动位置与折行缓存。渲染器是共用的（`HistoryView`），所以
 /// 主题、resize、CJK 换行、缓存上限对两份视图一致，不需要第二套实现。
-struct SideSession {
+pub(crate) struct SideSession {
     /// 主/旁视图切换与每份视图的运行态。
     views: TuiSideViews,
     /// 旁支自己的转录。
@@ -754,7 +706,7 @@ impl KanbanAsyncEvent {
 /// 代号（`generation`）是丢弃过期结果的唯一依据：每次打开/关闭/切走看板
 /// 弹窗都会自增，迟到的结果携带旧代号，与当前值不等即被丢弃。这样既不会
 /// 把上一份快照糊到新弹窗上，也不会在弹窗关闭后又被异步结果「复活」。
-struct KanbanLoopState {
+pub(crate) struct KanbanLoopState {
     tx: tokio::sync::mpsc::UnboundedSender<KanbanAsyncEvent>,
     rx: tokio::sync::mpsc::UnboundedReceiver<KanbanAsyncEvent>,
     generation: u64,
@@ -999,10 +951,36 @@ fn dispatch_kanban_action(
     }
 }
 
-/// 无旁支能力的测试入口。
+/// Everything `run_tui` needs to launch a session.
 ///
-/// 生产代码一律走 [`run_loop_with_side`]:旁支是 TUI 的一等能力,只有
-/// 「这个宿主持不支持旁支」的区别,没有「另一条主循环」的区别。
+/// Replaces the 17 positional parameters `run_tui` used to take: adding a
+/// capability no longer shifts every argument at the call site.
+pub struct TuiLaunchParams {
+    pub agent_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+    pub channels: TuiChannels,
+    pub is_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub model: String,
+    pub process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
+    pub workdir: std::path::PathBuf,
+    pub mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
+    pub config: TuiConfigSnapshot,
+    pub catalog: yi_agent_runtime::models::ModelCatalog,
+    /// resume 时的历史回放。空 vec 等价于全新会话。
+    pub replay_cells: Vec<HistoryCell>,
+    pub side_runtime: SideRuntime,
+    /// `/context` 的只读快照句柄，由 `main.rs` 与 driver 共享同一实例。
+    pub context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
+    /// resume 带回来的会话初始状态（模型选择 / effort 覆盖 / 状态栏 token）。
+    pub session_seed: TuiSessionSeed,
+}
+
+/// Test-only entry point without side-conversation capability.
+///
+/// Production goes through [`TuiApp::run`]. This shim exists so the ~33 existing
+/// loop tests keep their signatures: it hands the caller's history, input and
+/// title to a [`TuiApp`], runs it, then hands them back. Everything the caller
+/// observes after the call (scrolled history, draft text, title writes) is the
+/// same as when the loop owned those values directly.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_loop<B: Backend, E: EventSource>(
@@ -1022,8 +1000,6 @@ fn run_loop<B: Backend, E: EventSource>(
     theme: TuiTheme,
     title: &mut crate::tui::title::TitleHandle,
 ) -> std::io::Result<usize> {
-    // 默认入口没有旁支能力:测试与不支持旁支的宿主走这条路径。真正的生产入口
-    // 用 `run_loop_with_side` 注入通道,这样不必给 16 处测试调用点各加一个参数。
     run_loop_with_side(
         terminal,
         agent_rx,
@@ -1046,6 +1022,11 @@ fn run_loop<B: Backend, E: EventSource>(
     )
 }
 
+/// [`run_loop`] with the side-conversation and seed parameters spelled out.
+///
+/// Both shims do the same thing; only the parameter set differs. `run_loop`
+/// predates side conversation and stays for the tests that do not need it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_loop_with_side<B: Backend, E: EventSource>(
     terminal: &mut Terminal<B>,
@@ -1064,795 +1045,920 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     theme: TuiTheme,
     title: &mut crate::tui::title::TitleHandle,
     side_runtime: SideRuntime,
-    // `/context` 的只读快照句柄。`None` 表示宿主没装配（测试、或没有会话）。
     context_inspector: Option<&std::sync::Arc<yi_agent_core::ContextInspector>>,
-    // resume 带回来的会话初始状态。测试包装器与全新会话传 default。
     session_seed: TuiSessionSeed,
 ) -> std::io::Result<usize> {
-    let SideRuntime {
-        commands: side_commands,
-        events: mut side_events,
-        entry_seed,
-    } = side_runtime;
-    // 旁支命令通道挂在 `TuiChannels.side` 上,于是所有按键/斜杠入口都能从
-    // 同一处取到它,不必再往下传一个参数。`None` 表示本会话没有旁支能力。
-    let mut channels = channels;
-    channels.side = side_commands;
-    // 三组状态各自打包：会话/模型选择、浮层、循环记账。它们的共同点是
-    // 「活到下一帧、任何时刻可读可写」，没有 D1 那种「必须在此之前释放」
-    // 的时序约束，散在那里只是让 538 行的循环更难读。
-    let mut session_ui = SessionUi::with_seed(model, &session_seed);
-    let mut side_session = SideSession::new(theme);
-    side_session.entry_id = entry_seed;
-    let mut popup_stack = PopupStack::new();
-    // 清单状态：以启动快照播种，路径只解析一次（`models_path()` 读环境变量，
-    // 每帧调一次既慢又可能在会话中途被改）。写入后 `reload()`。
-    let mut model_state = ModelState::new(catalog.clone(), yi_agent_runtime::models::models_path());
-    // 三个终端行为开关的可变镜像。`config` 是启动快照，保存后它不会变，
-    // 所以渲染与事件路径必须读这里。`live_controls` 的 `None` 表示宿主没有
-    // 运行期设置源（旧行为）：镜像就冻结在启动值上。
-    let mut controls = crate::tui::slash::TuiLiveControls::from_config(config);
-    let focused = std::sync::atomic::AtomicBool::new(true);
-    let notifier = {
-        let method = crate::tui::notify::Method::parse(&config.notification_method)
-            .unwrap_or(crate::tui::notify::Method::Auto);
-        let condition = crate::tui::notify::Condition::parse(&config.notification_condition)
-            .unwrap_or(crate::tui::notify::Condition::Unfocused);
-        // 终端拒绝了焦点事件时 `unfocused` 无从判定，按 always 处理：
-        // 宁可多弹一次，也不要静默到用户以为功能坏了。
-        let condition = if config.focus_degraded {
-            crate::tui::notify::Condition::Always
-        } else {
-            condition
-        };
-        crate::tui::notify::Notifier::new(
-            method,
-            condition,
-            &crate::tui::notify::TerminalEnv::from_process(),
+    let mut app = TuiApp::for_test(
+        std::mem::replace(agent_rx, tokio::sync::mpsc::channel(1).1),
+        channels,
+        is_running,
+        process_manager,
+        workdir,
+        mcp,
+        config,
+        catalog,
+        theme,
+        side_runtime,
+        context_inspector,
+    );
+    app.main_history = std::mem::take(history);
+    app.main_input = std::mem::take(input);
+    app.session = SessionUi::with_seed(model, &session_seed);
+    // 借进来的标题句柄换进 app，跑完再换回去：测试要看的就是这个 sink 上的
+    // 写入序列，不能换成 app 自己新建的那一份。
+    app.io.title = std::mem::replace(title, crate::tui::title::TitleHandle::disabled());
+
+    let result = app.run(terminal, events);
+
+    *history = std::mem::take(&mut app.main_history);
+    *input = std::mem::take(&mut app.main_input);
+    *title = std::mem::replace(
+        &mut app.io.title,
+        crate::tui::title::TitleHandle::disabled(),
+    );
+    result
+}
+
+/// Everything this session owns, gathered under one owner.
+///
+/// The fields mirror the old stack of locals in `run_loop_with_side` one for
+/// one: `env` and `io` hold the borrowed session handles, the rest are state.
+pub(crate) struct TuiApp {
+    pub(crate) env: AppEnv,
+    pub(crate) io: AppIo,
+    pub(crate) main_history: HistoryState,
+    pub(crate) main_input: InputLine,
+    /// resume 的 cells，等 `run` 拿到真实终端宽度后再入 history。
+    pub(crate) pending_replay: Vec<HistoryCell>,
+    pub(crate) side: SideSession,
+    pub(crate) session: SessionUi,
+    pub(crate) models: ModelState,
+    pub(crate) popups: PopupStack,
+    pub(crate) controls: crate::tui::slash::TuiLiveControls,
+    pub(crate) focused: std::sync::atomic::AtomicBool,
+    pub(crate) loop_bk: LoopBookkeeping,
+}
+
+/// Session-lifetime handles and the startup config snapshot.
+pub(crate) struct AppEnv {
+    pub(crate) channels: TuiChannels,
+    pub(crate) is_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
+    pub(crate) workdir: std::path::PathBuf,
+    pub(crate) mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
+    pub(crate) config: TuiConfigSnapshot,
+    pub(crate) theme: TuiTheme,
+    pub(crate) context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
+}
+
+/// Input receiver, the settings-observer lease, and the terminal title handle.
+///
+/// `settings_lease` lives here on purpose: held for the whole run, it is the
+/// existing invariant that the observing thread covers the entire session.
+pub(crate) struct AppIo {
+    pub(crate) agent_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+    pub(crate) side_events:
+        Option<tokio::sync::mpsc::Receiver<crate::tui::side::ConversationEvent>>,
+    pub(crate) settings_lease:
+        Option<yi_agent_runtime::live_settings::observer::SettingsObservationLease>,
+    pub(crate) settings_wake: Option<tokio::sync::watch::Receiver<u64>>,
+    pub(crate) title: crate::tui::title::TitleHandle,
+}
+
+impl TuiApp {
+    /// Production constructor from the launch bundle.
+    pub(crate) fn new(
+        params: TuiLaunchParams,
+        theme: TuiTheme,
+        title: crate::tui::title::TitleHandle,
+    ) -> Self {
+        let TuiLaunchParams {
+            agent_rx,
+            channels,
+            is_running,
+            model,
+            process_manager,
+            workdir,
+            mcp,
+            config,
+            catalog,
+            replay_cells,
+            side_runtime,
+            context_inspector,
+            session_seed,
+        } = params;
+        Self::build(
+            agent_rx,
+            channels,
+            is_running,
+            &model,
+            process_manager,
+            workdir,
+            mcp,
+            &config,
+            &catalog,
+            replay_cells,
+            side_runtime,
+            theme,
+            title,
+            context_inspector,
+            &session_seed,
         )
-    };
-    let mut loop_bk = LoopBookkeeping::new(&process_manager, notifier);
-    // 观察线程的租约必须活到本循环结束：`Drop` 即停线程，挂在某个帧或某次
-    // 请求上会让「别的进程改了设置」在本进程里永远看不到。
-    let mut settings_lease = config.live.as_ref().map(|live| live.start_observing());
-    let mut settings_wake = config.live.as_ref().map(|live| live.subscribe());
-    if let Some(receiver) = settings_wake.as_mut() {
-        // 启动时先清掉可能已经积压的序号：启动快照已经读过了，重放一次没有意义。
-        receiver.borrow_and_update();
     }
 
-    loop {
-        // 设置失效 → 重算三个终端行为开关。放在帧首、绘制之前，这样本帧
-        // 画出来的就是新值；通知候选也在同一步清掉（见下面 `NotificationState`）。
-        if let Some(receiver) = settings_wake.as_mut()
-            && receiver.has_changed().unwrap_or(false)
-        {
+    /// Test constructor from borrowed handles.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_test(
+        agent_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+        channels: TuiChannels,
+        is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
+        workdir: std::path::PathBuf,
+        mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
+        config: &TuiConfigSnapshot,
+        catalog: &yi_agent_runtime::models::ModelCatalog,
+        theme: TuiTheme,
+        side_runtime: SideRuntime,
+        context_inspector: Option<&std::sync::Arc<yi_agent_core::ContextInspector>>,
+    ) -> TuiApp {
+        Self::build(
+            agent_rx,
+            channels,
+            std::sync::Arc::clone(is_running),
+            "test-model",
+            process_manager,
+            workdir,
+            mcp,
+            config,
+            catalog,
+            Vec::new(),
+            side_runtime,
+            theme,
+            crate::tui::title::TitleHandle::disabled(),
+            context_inspector.cloned(),
+            &TuiSessionSeed::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        agent_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+        mut channels: TuiChannels,
+        is_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        model: &str,
+        process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
+        workdir: std::path::PathBuf,
+        mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
+        config: &TuiConfigSnapshot,
+        catalog: &yi_agent_runtime::models::ModelCatalog,
+        replay_cells: Vec<HistoryCell>,
+        side_runtime: SideRuntime,
+        theme: TuiTheme,
+        title: crate::tui::title::TitleHandle,
+        context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
+        session_seed: &TuiSessionSeed,
+    ) -> TuiApp {
+        let SideRuntime {
+            commands: side_commands,
+            events: side_events,
+            entry_seed,
+        } = side_runtime;
+        // 旁支命令通道挂在 `TuiChannels.side` 上,于是所有按键/斜杠入口都能从
+        // 同一处取到它,不必再往下传一个参数。`None` 表示本会话没有旁支能力。
+        channels.side = side_commands;
+
+        // resume 回放要按真实终端宽度折行，构造期还不知道终端多宽，所以在
+        // `run` 的第一帧之前统一入账（见 `pending_replay`）。
+        let main_history = HistoryState::with_theme(theme);
+
+        let mut side = SideSession::new(theme);
+        side.entry_id = entry_seed;
+
+        let notifier = {
+            let method = crate::tui::notify::Method::parse(&config.notification_method)
+                .unwrap_or(crate::tui::notify::Method::Auto);
+            let condition = crate::tui::notify::Condition::parse(&config.notification_condition)
+                .unwrap_or(crate::tui::notify::Condition::Unfocused);
+            // 终端拒绝了焦点事件时 `unfocused` 无从判定，按 always 处理：
+            // 宁可多弹一次，也不要静默到用户以为功能坏了。
+            let condition = if config.focus_degraded {
+                crate::tui::notify::Condition::Always
+            } else {
+                condition
+            };
+            crate::tui::notify::Notifier::new(
+                method,
+                condition,
+                &crate::tui::notify::TerminalEnv::from_process(),
+            )
+        };
+
+        // 观察线程的租约必须活到本循环结束：`Drop` 即停线程，挂在某个帧或某次
+        // 请求上会让「别的进程改了设置」在本进程里永远看不到。
+        let mut settings_wake = config.live.as_ref().map(|live| live.subscribe());
+        if let Some(receiver) = settings_wake.as_mut() {
+            // 启动时先清掉可能已经积压的序号：启动快照已经读过了。
             receiver.borrow_and_update();
-            if let Some(live) = config.live.as_ref() {
-                let next = live.refresh_controls();
-                apply_live_controls(&mut controls, next, &mut loop_bk, title);
-            }
         }
 
-        // 当前可见的是哪一份视图。每帧重算:back/打开旁支只改状态,不重启循环。
-        let in_side = side_session.in_side();
-        // 旁支能力只看通道是否在:旁问已是默认功能,不再有实验开关需要每帧判读。
-        let side_capable = channels.side.is_some();
+        TuiApp {
+            session: SessionUi::with_seed(model, session_seed),
+            models: ModelState::new(catalog.clone(), yi_agent_runtime::models::models_path()),
+            popups: PopupStack::new(),
+            controls: crate::tui::slash::TuiLiveControls::from_config(config),
+            focused: std::sync::atomic::AtomicBool::new(true),
+            loop_bk: LoopBookkeeping::new(&process_manager, notifier),
+            env: AppEnv {
+                channels,
+                is_running,
+                process_manager,
+                workdir,
+                mcp,
+                config: config.clone(),
+                theme,
+                context_inspector,
+            },
+            io: AppIo {
+                agent_rx,
+                side_events,
+                // 观察线程的租约必须活到本循环结束：`Drop` 即停线程。
+                settings_lease: config.live.as_ref().map(|live| live.start_observing()),
+                settings_wake,
+                title,
+            },
+            main_history,
+            main_input: InputLine::new(),
+            pending_replay: replay_cells,
+            side,
+        }
+    }
 
-        let size = terminal.size()?;
-        let width = size.width;
-        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-        let initial_queued_lines =
-            crate::tui::queued::render_queued_preview_with(loop_bk.queued.items(), width, theme);
-        let initial_layout = compute_layout(
-            area,
-            if in_side { &side_session.input } else { input },
-            loop_bk.pending_quit,
-            &popup_stack.popup,
-            initial_queued_lines.len() as u16,
-        );
-        let initial_history_area = initial_layout.chunks[0];
-        // 当前可见的是哪一份视图:主视图或旁支。两份各有自己的转录与滚动位置,
-        // 渲染器共用,所以这里只切换「读谁」。
-        let active_history: &mut HistoryState = if in_side {
-            &mut side_session.history
+    pub(crate) fn in_side(&self) -> bool {
+        self.side.in_side()
+    }
+
+    pub(crate) fn active_history(&self) -> &HistoryState {
+        if self.side.in_side() {
+            &self.side.history
         } else {
-            history
-        };
-        let initial_text_width =
-            active_history.text_width(initial_history_area.width, initial_history_area.height);
-        active_history.reconcile_scroll_offset(initial_text_width, initial_history_area.height);
-        let viewport_anchor = match loop_bk.previous_viewport.take() {
-            Some((anchor, previous_width, previous_height))
-                if previous_width != initial_text_width
-                    || previous_height != initial_history_area.height =>
-            {
-                Some(anchor)
-            }
-            _ => active_history
-                .capture_viewport_anchor(initial_text_width, initial_history_area.height),
-        };
-        let mut pending_events = Vec::new();
-        while let Ok(event) = agent_rx.try_recv() {
-            pending_events.push(event);
+            &self.main_history
         }
-        // 旁支事件走独立通道。它们**只**写旁支视图,所以这里的顺序无关紧要,
-        // 正是「父后台输出不改旁支、旁支不改父」的实现点。
-        let mut pending_side_events = Vec::new();
-        if let Some(rx) = side_events.as_mut() {
-            while let Ok(event) = rx.try_recv() {
-                pending_side_events.push(event);
+    }
+
+    pub(crate) fn active_history_mut(&mut self) -> &mut HistoryState {
+        if self.side.in_side() {
+            &mut self.side.history
+        } else {
+            &mut self.main_history
+        }
+    }
+
+    pub(crate) fn active_input(&self) -> &InputLine {
+        if self.side.in_side() {
+            &self.side.input
+        } else {
+            &self.main_input
+        }
+    }
+
+    #[allow(dead_code)] // used by the key/paste routing moved in Task 6
+    pub(crate) fn active_input_mut(&mut self) -> &mut InputLine {
+        if self.side.in_side() {
+            &mut self.side.input
+        } else {
+            &mut self.main_input
+        }
+    }
+
+    /// The whole main loop: named fields instead of 19 parameters, same
+    /// per-frame order as the old `run_loop_with_side`.
+    pub(crate) fn run<B: Backend, E: EventSource>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        events: &E,
+    ) -> std::io::Result<usize> {
+        // 首次入账 resume 历史：`push` 的折行缓存按宽度分桶，必须等终端
+        // 尺寸可知再压入，否则回放会按 0 宽折行。
+        if !self.pending_replay.is_empty() {
+            let replay_width = terminal.size()?.width;
+            for cell in std::mem::take(&mut self.pending_replay) {
+                self.main_history.push(cell, replay_width);
             }
         }
 
-        // A completed turn promotes one queued item into history and sends it.
-        // Determine the resulting layout before applying those history mutations.
-        let promotion_count = pending_events
-            .iter()
-            .filter(|event| {
-                matches!(
+        loop {
+            // 设置失效 → 重算三个终端行为开关。放在帧首、绘制之前，这样本帧
+            // 画出来的就是新值；通知候选也在同一步清掉（见下面 `NotificationState`）。
+            if let Some(receiver) = self.io.settings_wake.as_mut()
+                && receiver.has_changed().unwrap_or(false)
+            {
+                receiver.borrow_and_update();
+                if let Some(live) = self.env.config.live.as_ref() {
+                    let next = live.refresh_controls();
+                    apply_live_controls(
+                        &mut self.controls,
+                        next,
+                        &mut self.loop_bk,
+                        &mut self.io.title,
+                    );
+                }
+            }
+
+            // 旁支能力只看通道是否在:旁问已是默认功能,不再有实验开关需要每帧判读。
+            let side_capable = self.env.channels.side.is_some();
+
+            let size = terminal.size()?;
+            let width = size.width;
+            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+
+            let mut pending_events = Vec::new();
+            while let Ok(event) = self.io.agent_rx.try_recv() {
+                pending_events.push(event);
+            }
+            // 旁支事件走独立通道。它们**只**写旁支视图,所以这里的顺序无关紧要,
+            // 正是「父后台输出不改旁支、旁支不改父」的实现点。
+            let mut pending_side_events = Vec::new();
+            if let Some(rx) = self.io.side_events.as_mut() {
+                while let Ok(event) = rx.try_recv() {
+                    pending_side_events.push(event);
+                }
+            }
+
+            // 本帧会「转正」的队列条目：回合结束时排在最前的一条立刻下发并写进
+            // 历史。队列预览因此要按转正**之后**的样子量高度,否则本帧压入的
+            // 每一条都会按错的高度折行。
+            let promotion_count = pending_events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        AgentEvent::Done { .. } | AgentEvent::Cancelled | AgentEvent::Error(_)
+                    )
+                })
+                .count()
+                .min(self.loop_bk.queued.len());
+            let queued_lines = crate::tui::queued::render_queued_preview_with(
+                &self.loop_bk.queued.items()[promotion_count..],
+                width,
+                self.env.theme,
+            );
+
+            // 本帧几何只算这一次。之后的事件折算宽度、视口锚点迁移、鼠标命中
+            // 测试、绘制全部读同一份 `FramePlan`,不会各算一套。
+            let mut frame = self.plan_frame(area, queued_lines);
+
+            // 视口锚点必须按「本帧事件写入之前」的滚动位置取:只有在内容增长
+            // 前看过顶部,才知道要不要把它钉住。
+            let viewport_anchor = match self.loop_bk.previous_viewport.take() {
+                Some((anchor, previous_width, previous_height))
+                    if previous_width != frame.history_text_width
+                        || previous_height != frame.history_height =>
+                {
+                    Some(anchor)
+                }
+                _ => self
+                    .active_history()
+                    .capture_viewport_anchor(frame.history_text_width, frame.history_height),
+            };
+
+            let draw_text_width = frame.history_text_width;
+
+            for event in &pending_side_events {
+                self.side.apply_event(event, draw_text_width);
+            }
+
+            for event in pending_events {
+                // 主事件必须被旁支视图明确拒绝,而不是「碰巧没人发过来」。
+                // 每帧都过一遍路由,零成本（变体不带载荷）,并且一旦有人把主事件
+                // 塞进旁支路径,这里立刻能看出来。
+                let _ = self.side.apply_main_frame();
+                let is_turn_end = matches!(
                     event,
                     AgentEvent::Done { .. } | AgentEvent::Cancelled | AgentEvent::Error(_)
-                )
-            })
-            .count()
-            .min(loop_bk.queued.len());
-        let final_queued_lines = crate::tui::queued::render_queued_preview_with(
-            &loop_bk.queued.items()[promotion_count..],
-            width,
-            theme,
-        );
-        let final_layout = compute_layout(
-            area,
-            if in_side { &side_session.input } else { input },
-            loop_bk.pending_quit,
-            &popup_stack.popup,
-            final_queued_lines.len() as u16,
-        );
-        let final_history_area = final_layout.chunks[0];
-
-        // The width the draw will actually use, not the raw area width. The
-        // history renderer reserves its rightmost column for the scrollbar, and
-        // the cache is keyed by width, so applying events at the area width
-        // would re-render the whole scrollback at one width and then again at
-        // the other -- once per streamed token.
-        let draw_text_width =
-            active_history.text_width(final_history_area.width, final_history_area.height);
-
-        for event in &pending_side_events {
-            side_session.apply_event(event, draw_text_width);
-        }
-
-        for event in pending_events {
-            // 主事件必须被旁支视图明确拒绝,而不是「碰巧没人发过来」。
-            // 每帧都过一遍路由,零成本（变体不带载荷）,并且一旦有人把主事件
-            // 塞进旁支路径,这里立刻能看出来。
-            let _ = side_session.apply_main_frame();
-            let is_turn_end = matches!(
-                event,
-                AgentEvent::Done { .. } | AgentEvent::Cancelled | AgentEvent::Error(_)
-            );
-            if let AgentEvent::SubagentRuntimeUnavailable { stage, cause } = &event {
-                // The raw stage/cause pair is logged by the emitter; the user
-                // only needs the remedy, which never varies. See
-                // `runtime_restart_notice`.
-                tracing::warn!(
-                    stage = %stage,
-                    cause = %cause,
-                    "subagent runtime unavailable for this session"
                 );
-                popup_stack.runtime_notice_popup =
-                    Some(crate::tui::subagents::runtime_restart_notice_text());
-            }
-            route_event(
-                &mut loop_bk.task_registry,
-                &mut session_ui.statusbar_state,
-                &mut session_ui.cost_tracker,
-                &event,
-            );
-            // 先应用收据/回推，再处理回合结束。核心保证 `InterjectionsReturned`
-            // 排在 `Cancelled`/`Done` 之前；放在回合结束分支之后虽然通常也能生效
-            // （二者是相邻的两帧），但那样就依赖事件循环的批处理边界，一旦将来
-            // 把一帧内的多个事件合并处理，退回的文本就会被回合结束分支抢先消费。
-            // 顺序固定下来后，两种情形都安全。
-            apply_interjection_event(&event, &mut loop_bk.queued, input, history, draw_text_width);
-            if let AgentEvent::ModelChanged { model: new_model } = &event {
-                session_ui.current_model = new_model.clone();
-            }
-            // 必须在 `push_event` 之前：`Done` 不带正文，只能从 history 反查，
-            // 而 `push_event` 会立刻压一条 `Separator`。
-            loop_bk
-                .notifications
-                .observe(&event, history, controls.notifications);
-            history.push_event(event, draw_text_width);
-            // 回合结束:弹出下一条待发消息,立即发送并「转正」进 history。
-            // 发送与转正是同一个动作,不再依赖 driver 是否取走。
-            if is_turn_end && let Some(text) = loop_bk.queued.on_turn_end() {
-                let _ = channels.input.try_send(text.clone());
-                history.push(HistoryCell::UserMessage { text }, draw_text_width);
-            }
-        }
-
-        let final_text_width = {
-            let active_history: &mut HistoryState = if side_session.in_side() {
-                &mut side_session.history
-            } else {
-                history
-            };
-            active_history.text_width(final_history_area.width, final_history_area.height)
-        };
-        let viewport_anchor = viewport_anchor.or_else(|| {
-            let active_history: &HistoryState = if side_session.in_side() {
-                &side_session.history
-            } else {
-                history
-            };
-            active_history.capture_viewport_anchor(final_text_width, final_history_area.height)
-        });
-        if let Some(anchor) = viewport_anchor {
-            let active_history: &mut HistoryState = if side_session.in_side() {
-                &mut side_session.history
-            } else {
-                history
-            };
-            active_history.restore_viewport_anchor(
-                anchor,
-                final_text_width,
-                final_history_area.height,
-            );
-        } else {
-            let active_history: &mut HistoryState = if side_session.in_side() {
-                &mut side_session.history
-            } else {
-                history
-            };
-            active_history.reconcile_scroll_offset(final_text_width, final_history_area.height);
-        }
-        loop_bk.previous_viewport = {
-            let active_history: &HistoryState = if side_session.in_side() {
-                &side_session.history
-            } else {
-                history
-            };
-            active_history
-                .capture_viewport_anchor(final_text_width, final_history_area.height)
-                .map(|anchor| (anchor, final_text_width, final_history_area.height))
-        };
-
-        let queued_lines =
-            crate::tui::queued::render_queued_preview_with(loop_bk.queued.items(), width, theme);
-        let queued_height = queued_lines.len() as u16;
-        // Advance status bar interpolation + spinner (~30hz).
-        session_ui.statusbar_state.tick();
-        if loop_bk.process_events.try_recv().is_ok() {
-            refresh_process_snapshots(
-                &process_manager,
-                &mut loop_bk.process_snapshots,
-                &mut loop_bk.process_outputs,
-            );
-            while loop_bk.process_events.try_recv().is_ok() {}
-        }
-
-        // Pre-compute layout so mouse hit-testing uses the same chunk rects
-        // as the draw closure below.
-        let size = terminal.size()?;
-        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-        let layout = compute_layout(
-            area,
-            input,
-            loop_bk.pending_quit,
-            &popup_stack.popup,
-            queued_height,
-        );
-
-        let active_process_count = loop_bk
-            .process_snapshots
-            .iter()
-            .filter(|snapshot| is_active_managed_process(&snapshot.status))
-            .count();
-        // Read the dropped-cell count *outside* the draw closure: the closure
-        // already borrows `history` immutably, so this keeps that borrow simple
-        // and the count is a plain copy.
-        // 在绘制之前同步轨迹流与后台回包：首帧打开详情时快照已经就位，
-        // 不再先闪一帧「暂无轨迹」。先启动轮询器再设置开关，否则首帧的
-        // 「弹窗已打开」会因为没有句柄而被丢掉。
-        popup_stack.trace_runtime.ensure_poller(&workdir);
-        popup_stack
-            .trace_runtime
-            .set_popup_open(!popup_stack.runtime_popup.is_none());
-        sync_trace_streams(
-            &mut popup_stack.trace_streams,
-            &mut popup_stack.trace_runtime,
-            &mut popup_stack.runtime_popup,
-            &mut popup_stack.subagent_children,
-            &workdir,
-            layout.chunks[0].width,
-        );
-
-        let trimmed_history = history.dropped_cells();
-        terminal.draw(|f| {
-            let chunks = layout.chunks.clone();
-
-            // 渲染器共用:旁支只换 state 与顶部提示条,主题/折行/缓存上限一致。
-            // 旁支身份与按需通知都进**既有状态栏**，不再占用转录首行。
-            //
-            // 旧实现在 history 区域顶上盖一行 header 并 `Clear`：旁支第一条
-            // 正文正好在那一行，开旁支就先丢掉第一句回答（spec §7）。状态栏
-            // 本来就每帧都画、且已有宽度预算，把身份放进去不新增布局行。
-            let visible_history: &HistoryState = if in_side {
-                &side_session.history
-            } else {
-                history
-            };
-            let side_label = side_status_label(
-                in_side,
-                SideParentState {
-                    running: is_running.load(std::sync::atomic::Ordering::SeqCst),
-                    awaiting_approval: history.pending_permission_info().is_some(),
-                },
-                &side_session,
-            );
-            let history_view = HistoryView {
-                state: visible_history,
-                width: chunks[0].width,
-                theme,
-            };
-            f.render_widget(history_view, chunks[0]);
-
-            // Render popup if active
-            if let Some(p) = &popup_stack.popup {
-                let popup_area = chunks[1];
-                if popup_area.height > 0 {
-                    f.render_widget(build_popup_with(p, popup_area.height, theme), popup_area);
-                }
-            }
-
-            // Status bar.
-            let statusbar_line = render_statusbar_with_side_activity(
-                &session_ui.statusbar_state,
-                &loop_bk.task_registry,
-                active_process_count,
-                trimmed_history,
-                &session_ui.current_model,
-                chunks[2].width,
-                theme,
-                side_label.as_ref(),
-                popup_stack.subagent_children.activity(),
-            );
-            f.render_widget(statusbar_line, chunks[2]);
-
-            // Render queued messages preview
-            if queued_height > 0 {
-                f.render_widget(Paragraph::new(queued_lines.clone()), chunks[3]);
-            }
-
-            let input_line = build_input_line_with(
-                if in_side { &side_session.input } else { input },
-                loop_bk.pending_quit,
-                chunks[INPUT_CHUNK].width,
-                chunks[INPUT_CHUNK].height,
-                theme,
-            );
-            f.render_widget(input_line, chunks[INPUT_CHUNK]);
-
-            if let Some(text) = &popup_stack.runtime_notice_popup {
-                render_runtime_notice_popup(f, text, chunks[0]);
-            }
-
-            if let Some(picker) = &popup_stack.model_picker {
-                render_model_picker(f, picker, chunks[0], theme);
-            }
-
-            // 向导画在 runtime popup 之上：它是最高优先级的模态。
-            if let Some(wizard) = &popup_stack.model_wizard {
-                crate::tui::model_wizard::render_model_wizard(
-                    f,
-                    wizard,
-                    model_state.catalog(),
-                    chunks[0],
-                    theme,
-                );
-            }
-
-            render_runtime_popup(
-                f,
-                &popup_stack.runtime_popup,
-                &loop_bk.task_registry,
-                &loop_bk.process_snapshots,
-                &loop_bk.process_outputs,
-                chunks[0],
-                theme,
-            );
-        })?;
-
-        // 通知只在两帧之间发：插在帧中间会把 ANSI 序列切断，留下渲染残影。
-        //
-        // 发送前再读一次镜像，而不是复用入队时的值：候选可能攒了几帧，期间
-        // 用户刚把通知关掉，此时发出去就是「关了以后还弹」。
-        if let Some(pending) = loop_bk.notifications.take() {
-            let is_focused = focused.load(std::sync::atomic::Ordering::Relaxed);
-            if controls.notifications && should_notify(loop_bk.notifier.condition(), is_focused) {
-                let _ = loop_bk.notifier.notify(&pending.text);
-            }
-        }
-
-        // 标题跟随运行态。值没变就不写（`TitleHandle` 内部 diff），所以每帧
-        // 调用是安全的：一次会话只在状态翻转点真正写字节。
-        title.sync(is_running.load(std::sync::atomic::Ordering::SeqCst));
-
-        // 探测结果只在帧边界收：`test_connection` 自带 15 秒上限，绝不能
-        // 在渲染线程上 `block_on`（那会让界面冻结最多 15 秒）。
-        let probe_outcome = popup_stack
-            .model_probe
-            .as_mut()
-            .and_then(|probe| probe.rx.try_recv().ok());
-        if let Some(outcome) = probe_outcome {
-            popup_stack.model_probe = None;
-            let mut saved = false;
-            if let Some(wizard) = popup_stack.model_wizard.as_mut() {
-                wizard.apply_probe_result(&outcome);
-                if outcome.ok {
-                    // 测试通过即保存：这是「验证后才落盘」的一次性流程，
-                    // 没有「测过了但先不存」这个中间态。
-                    let action = crate::tui::model_wizard::WizardAction::Save(wizard.settings());
-                    let command = handle_wizard_action(
-                        action,
-                        model_state.catalog(),
-                        model_state.path(),
-                        &mut popup_stack.model_probe,
-                        history,
-                        layout.chunks[0].width,
+                if let AgentEvent::SubagentRuntimeUnavailable { stage, cause } = &event {
+                    // The raw stage/cause pair is logged by the emitter; the user
+                    // only needs the remedy, which never varies. See
+                    // `runtime_restart_notice`.
+                    tracing::warn!(
+                        stage = %stage,
+                        cause = %cause,
+                        "subagent runtime unavailable for this session"
                     );
-                    if let Some(command) = command {
-                        dispatch_saved_model(
-                            command,
-                            &channels.control,
-                            &mut session_ui,
-                            history,
-                            layout.chunks[0].width,
-                        );
-                    }
-                    saved = true;
+                    self.popups.runtime_notice_popup =
+                        Some(crate::tui::subagents::runtime_restart_notice_text());
+                }
+                route_event(
+                    &mut self.loop_bk.task_registry,
+                    &mut self.session.statusbar_state,
+                    &mut self.session.cost_tracker,
+                    &event,
+                );
+                // 先应用收据/回推，再处理回合结束。核心保证 `InterjectionsReturned`
+                // 排在 `Cancelled`/`Done` 之前；放在回合结束分支之后虽然通常也能生效
+                // （二者是相邻的两帧），但那样就依赖事件循环的批处理边界，一旦将来
+                // 把一帧内的多个事件合并处理，退回的文本就会被回合结束分支抢先消费。
+                // 顺序固定下来后，两种情形都安全。
+                apply_interjection_event(
+                    &event,
+                    &mut self.loop_bk.queued,
+                    &mut self.main_input,
+                    &mut self.main_history,
+                    draw_text_width,
+                );
+                if let AgentEvent::ModelChanged { model: new_model } = &event {
+                    self.session.current_model = new_model.clone();
+                }
+                // 必须在 `push_event` 之前：`Done` 不带正文，只能从 self.main_history 反查，
+                // 而 `push_event` 会立刻压一条 `Separator`。
+                self.loop_bk.notifications.observe(
+                    &event,
+                    &self.main_history,
+                    self.controls.notifications,
+                );
+                self.main_history.push_event(event, draw_text_width);
+                // 回合结束:弹出下一条待发消息,立即发送并「转正」进 self.main_history。
+                // 发送与转正是同一个动作,不再依赖 driver 是否取走。
+                if is_turn_end && let Some(text) = self.loop_bk.queued.on_turn_end() {
+                    let _ = self.env.channels.input.try_send(text.clone());
+                    self.main_history
+                        .push(HistoryCell::UserMessage { text }, draw_text_width);
                 }
             }
-            if saved {
-                // 写入后立刻重读：下一帧的 `/model` 列表必须能看到它。
-                model_state.reload();
-                popup_stack.model_wizard = None;
-            }
-        }
 
-        // 看板异步结果：每帧排空。只采纳当前代号、且弹窗仍在 Kanban 页的
-        // 结果；迟到的（弹窗已关/已切走/代号已作废）一律丢弃。
-        while let Ok(event) = loop_bk.kanban.rx.try_recv() {
-            let clears_guard = event.clears_poll_guard();
-            let applied = apply_kanban_event(
-                &mut popup_stack.runtime_popup,
-                loop_bk.kanban.generation,
-                event,
+            // 事件已经写完历史：视口锚点按内容增长后的宽度重新判定。
+            // 宽度只可能因为「滚动条要不要占一列」而变,所以这里只重算一次。
+            let final_text_width = {
+                let history = self.active_history();
+                history.text_width(frame.history_width, frame.history_height)
+            };
+            let viewport_anchor = viewport_anchor.or_else(|| {
+                self.active_history()
+                    .capture_viewport_anchor(final_text_width, frame.history_height)
+            });
+            if let Some(anchor) = viewport_anchor {
+                self.active_history_mut().restore_viewport_anchor(
+                    anchor,
+                    final_text_width,
+                    frame.history_height,
+                );
+            } else {
+                self.active_history_mut()
+                    .reconcile_scroll_offset(final_text_width, frame.history_height);
+            }
+            self.loop_bk.previous_viewport = self
+                .active_history()
+                .capture_viewport_anchor(final_text_width, frame.history_height)
+                .map(|anchor| (anchor, final_text_width, frame.history_height));
+
+            // 本帧滚动上界要跟着刚写入的内容走：键路由读的就是它。
+            frame.refresh_scroll_bound(self.active_history());
+
+            // Advance status bar interpolation + spinner (~30hz).
+            self.session.statusbar_state.tick();
+            if self.loop_bk.process_events.try_recv().is_ok() {
+                refresh_process_snapshots(
+                    &self.env.process_manager,
+                    &mut self.loop_bk.process_snapshots,
+                    &mut self.loop_bk.process_outputs,
+                );
+                while self.loop_bk.process_events.try_recv().is_ok() {}
+            }
+
+            // 在绘制之前同步轨迹流与后台回包：首帧打开详情时快照已经就位，
+            // 不再先闪一帧「暂无轨迹」。先启动轮询器再设置开关，否则首帧的
+            // 「弹窗已打开」会因为没有句柄而被丢掉。
+            self.popups.trace_runtime.ensure_poller(&self.env.workdir);
+            self.popups
+                .trace_runtime
+                .set_popup_open(!self.popups.runtime_popup.is_none());
+            sync_trace_streams(
+                &mut self.popups.trace_streams,
+                &mut self.popups.trace_runtime,
+                &mut self.popups.runtime_popup,
+                &mut self.popups.subagent_children,
+                &self.env.workdir,
+                frame.history_width,
             );
-            if applied && clears_guard {
-                loop_bk.kanban.poll_in_flight = false;
-            }
-        }
-        // 进入 Kanban 页的第一次拉取与每 3 秒的自动轮询都在这里判定。
-        poll_kanban_if_due(&mut loop_bk.kanban, &popup_stack.runtime_popup, &workdir);
 
-        // Poll for events with timeout (33ms → ~30hz refresh)
-        match events.poll(Duration::from_millis(33))? {
-            Some(event @ (Event::FocusGained | Event::FocusLost)) => {
-                apply_focus_event(&event, &focused);
+            self.draw_frame(terminal, &frame)?;
+
+            // 通知只在两帧之间发：插在帧中间会把 ANSI 序列切断，留下渲染残影。
+            //
+            // 发送前再读一次镜像，而不是复用入队时的值：候选可能攒了几帧，期间
+            // 用户刚把通知关掉，此时发出去就是「关了以后还弹」。
+            if let Some(pending) = self.loop_bk.notifications.take() {
+                let is_focused = self.focused.load(std::sync::atomic::Ordering::Relaxed);
+                if self.controls.notifications
+                    && should_notify(self.loop_bk.notifier.condition(), is_focused)
+                {
+                    let _ = self.loop_bk.notifier.notify(&pending.text);
+                }
             }
-            Some(Event::Key(key)) => {
-                // 退出优先于一切：runtime popup、父审批、旁支补全都不能吞掉
-                // Ctrl+Q / Ctrl+C。判定放在 intercept 之前，是因为 intercept
-                // 一遇到打开的 popup 就整键消费。
-                let visible_target =
-                    visible_side_target(&side_session).unwrap_or(ConversationTarget::Main);
-                match decide_exit_key(key, &mut loop_bk.pending_quit) {
-                    ExitKeyVerdict::Quit => break,
-                    ExitKeyVerdict::ArmConfirm => {
-                        // 第一次 Ctrl+C：确认态已置位，并且只停**可见**会话。
-                        // 真正的停止在这里发，因为 `decide_exit_key` 是纯函数，
-                        // 不碰通道。
-                        stop_visible_conversation(
-                            &visible_target,
-                            is_running.load(std::sync::atomic::Ordering::SeqCst),
-                            &mut side_session,
-                            &channels,
+
+            // 标题跟随运行态。值没变就不写（`TitleHandle` 内部 diff），所以每帧
+            // 调用是安全的：一次会话只在状态翻转点真正写字节。
+            self.io.title.sync(
+                self.env
+                    .is_running
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            );
+
+            // 探测结果只在帧边界收：`test_connection` 自带 15 秒上限，绝不能
+            // 在渲染线程上 `block_on`（那会让界面冻结最多 15 秒）。
+            let probe_outcome = self
+                .popups
+                .model_probe
+                .as_mut()
+                .and_then(|probe| probe.rx.try_recv().ok());
+            if let Some(outcome) = probe_outcome {
+                self.popups.model_probe = None;
+                let mut saved = false;
+                if let Some(wizard) = self.popups.model_wizard.as_mut() {
+                    wizard.apply_probe_result(&outcome);
+                    if outcome.ok {
+                        // 测试通过即保存：这是「验证后才落盘」的一次性流程，
+                        // 没有「测过了但先不存」这个中间态。
+                        let action =
+                            crate::tui::model_wizard::WizardAction::Save(wizard.settings());
+                        let command = handle_wizard_action(
+                            action,
+                            self.models.catalog(),
+                            self.models.path(),
+                            &mut self.popups.model_probe,
+                            &mut self.main_history,
+                            frame.history_width,
                         );
-                        // 视觉上立刻反映「已确认」：输入行会换成确认提示，等
-                        // 下一帧才刷会让用户以为第一下没生效。
-                        continue;
-                    }
-                    ExitKeyVerdict::PassThrough => {
-                        // 普通键解除「再按一次退出」的确认态。主视图里
-                        // `handle_key` 本来就会做这件事，但旁支的按键路径不经过
-                        // 它——两边各留一份就会出现「在旁支里按过 Ctrl+C，之后
-                        // 随便敲什么都不会解除确认」。Esc 例外：它在主视图里
-                        // 表示「取消当前轮」，不会解除确认。
-                        if key.code != KeyCode::Esc {
-                            loop_bk.pending_quit = false;
-                        }
-                    }
-                }
-                if handle_key_intercepts(
-                    key,
-                    &mut InterceptContext {
-                        popup_stack: &mut popup_stack,
-                        loop_bk: &mut loop_bk,
-                        history,
-                        workdir: &workdir,
-                        process_manager: &process_manager,
-                        channels: &channels,
-                        layout: &layout,
-                        model_state: &mut model_state,
-                        session_ui: &mut session_ui,
-                    },
-                ) {
-                    continue;
-                }
-                // 路由顺序是硬约束:先应用级退出/弹窗,再**可见视图**,最后才是
-                // 父审批。旁支视图绝不经过主视图的 pending_permission 分支,
-                // 否则在旁支里按 Enter 会替父会话批准一次工具调用。
-                // 用**此刻**的可见视图判断，而不是本帧开头算出的 `in_side`
-                // 快照：旁支帧是在本帧中途才应用的，拿快照路由会让「刚进入
-                // 旁支」后的第一个键落进父输入行。spec §6.1 要求按键与粘贴
-                // 统一选择当前可见的 InputLine。
-                if side_session.in_side() {
-                    match handle_side_key(
-                        key,
-                        &mut side_session,
-                        &channels,
-                        &mut popup_stack.popup,
-                        layout.chunks[INPUT_CHUNK].width,
-                    ) {
-                        KeyOutcome::Quit => break,
-                        _ => {
-                            sync_popup(
-                                &mut popup_stack.popup,
-                                &side_session.input.buffer,
-                                PopupScope::Side,
+                        if let Some(command) = command {
+                            dispatch_saved_model(
+                                command,
+                                &self.env.channels.control,
+                                &mut self.session,
+                                &mut self.main_history,
+                                frame.history_width,
                             );
+                        }
+                        saved = true;
+                    }
+                }
+                if saved {
+                    // 写入后立刻重读：下一帧的 `/model` 列表必须能看到它。
+                    self.models.reload();
+                    self.popups.model_wizard = None;
+                }
+            }
+
+            // 看板异步结果：每帧排空。只采纳当前代号、且弹窗仍在 Kanban 页的
+            // 结果；迟到的（弹窗已关/已切走/代号已作废）一律丢弃。
+            while let Ok(event) = self.loop_bk.kanban.rx.try_recv() {
+                let clears_guard = event.clears_poll_guard();
+                let applied = apply_kanban_event(
+                    &mut self.popups.runtime_popup,
+                    self.loop_bk.kanban.generation,
+                    event,
+                );
+                if applied && clears_guard {
+                    self.loop_bk.kanban.poll_in_flight = false;
+                }
+            }
+            // 进入 Kanban 页的第一次拉取与每 3 秒的自动轮询都在这里判定。
+            poll_kanban_if_due(
+                &mut self.loop_bk.kanban,
+                &self.popups.runtime_popup,
+                &self.env.workdir,
+            );
+
+            // Poll for events with timeout (33ms → ~30hz refresh)
+            match events.poll(Duration::from_millis(33))? {
+                Some(event @ (Event::FocusGained | Event::FocusLost)) => {
+                    apply_focus_event(&event, &self.focused);
+                }
+                Some(Event::Key(key)) => {
+                    // 退出优先于一切：runtime popup、父审批、旁支补全都不能吞掉
+                    // Ctrl+Q / Ctrl+C。判定放在 intercept 之前，是因为 intercept
+                    // 一遇到打开的 popup 就整键消费。
+                    let visible_target =
+                        visible_side_target(&self.side).unwrap_or(ConversationTarget::Main);
+                    match decide_exit_key(key, &mut self.loop_bk.pending_quit) {
+                        ExitKeyVerdict::Quit => break,
+                        ExitKeyVerdict::ArmConfirm => {
+                            // 第一次 Ctrl+C：确认态已置位，并且只停**可见**会话。
+                            // 真正的停止在这里发，因为 `decide_exit_key` 是纯函数，
+                            // 不碰通道。
+                            stop_visible_conversation(
+                                &visible_target,
+                                self.env
+                                    .is_running
+                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                &mut self.side,
+                                &self.env.channels,
+                            );
+                            // 视觉上立刻反映「已确认」：输入行会换成确认提示，等
+                            // 下一帧才刷会让用户以为第一下没生效。
                             continue;
                         }
-                    }
-                }
-                let history_area = layout.chunks[0];
-                let history_text_width =
-                    history.text_width(history_area.width, history_area.height);
-                if !side_session.in_side()
-                    && history.pending_permission_info().is_none()
-                    && intercept_side_command(
-                        key,
-                        input,
-                        history,
-                        history_text_width,
-                        &channels,
-                        &mut side_session,
-                        side_capable,
-                    )
-                {
-                    // 拦截分支会 `continue`,从而跳过循环末尾那次 `sync_popup`。
-                    // 弹窗是按输入缓冲算的:缓冲刚被 `input.clear()` 清空,
-                    // 不在这里同步一次,补全面板就会一直挂在屏幕上,看起来
-                    // 像命令没执行。旁支命令同样要遵守「弹窗跟随输入」。
-                    sync_popup(&mut popup_stack.popup, &input.buffer, PopupScope::Main);
-                    continue;
-                }
-                // 父审批提示显示时，先走「裁决 vs 命令」模式路由。这必须在
-                // `handle_key` 之前：那里对 Enter 的处理是「默认批准」，而命令
-                // 模式下的 Enter 只执行命令，两者绝不能共用一条分支。
-                if history.pending_permission_info().is_some() {
-                    match route_parent_approval_key(
-                        key,
-                        &mut loop_bk.approval_mode,
-                        &mut loop_bk.saved_approval_draft,
-                        input,
-                        history,
-                        history_text_width,
-                        &mut side_session,
-                        &channels,
-                        side_capable,
-                    ) {
-                        ApprovalRoute::Handled(KeyOutcome::Quit) => break,
-                        ApprovalRoute::Handled(_) => continue,
-                        ApprovalRoute::PassThrough => {}
-                    }
-                } else {
-                    // 审批消失后模式必须复位，否则下一次审批会凭空处于命令模式。
-                    loop_bk.approval_mode = crate::tui::side::ApprovalInputMode::Decision;
-                    loop_bk.saved_approval_draft = None;
-                }
-                // `/model` 的列表要反映盘上现状：桌面端或另一个 shell 可能
-                // 刚加了一条。只在真的触发 `/model`（直接敲 `/model` 或在命令补全
-                // 弹窗里选中了 `model` 并按 Enter）时重读，别的按键不付这个代价
-                // （重读要 stat + parse 一个文件）。
-                if should_reload_models_for_enter(
-                    side_session.in_side(),
-                    key,
-                    &input.buffer,
-                    popup_stack.popup.as_ref(),
-                ) {
-                    model_state.reload_for_session(
-                        &mut session_ui.current_model_ref,
-                        config.model_injected,
-                    );
-                }
-                let max_offset = history.max_scroll_offset(history_text_width, history_area.height);
-                // 每次按键现算:覆盖刚被 `/effort` 改过,清单也可能被 `/model`
-                // 选中新条目——两者都不该缓存住。
-                let (current_effort, effort_source) = resolve_effort_state(
-                    session_ui.effort_override.as_deref(),
-                    model_state.catalog(),
-                    session_ui.current_model_ref.as_deref(),
-                    config.model_injected,
-                );
-                match handle_key(
-                    key,
-                    &mut KeyContext {
-                        view: ViewContext {
-                            input,
-                            history,
-                            popup: &mut popup_stack.popup,
-                            max_scroll_offset: max_offset,
-                            history_width: history_text_width,
-                            history_height: history_area.height,
-                            input_width: layout.chunks[INPUT_CHUNK].width,
-                            cost_tracker: &session_ui.cost_tracker,
-                        },
-                        runtime: RuntimeContext {
-                            channels: &channels,
-                            is_running,
-                            queued: &mut loop_bk.queued,
-                            pending_quit: &mut loop_bk.pending_quit,
-                            workdir: &workdir,
-                            mcp: &mcp,
-                            config,
-                            context_inspector,
-                        },
-                        model: ModelContext {
-                            model: &session_ui.current_model,
-                            current_model_ref: session_ui.current_model_ref.as_deref(),
-                            catalog: model_state.catalog(),
-                            current_effort: current_effort.as_deref(),
-                            effort_source,
-                        },
-                    },
-                ) {
-                    KeyOutcome::Quit => break,
-                    KeyOutcome::Submit(_) => {
-                        loop_bk.pending_quit = false;
-                    }
-                    KeyOutcome::ModelSelected(selection) => {
-                        // `/model <name>` 已下发:记下用户选中的显示名,供清单
-                        // 「← 当前」标记使用;`/model default` 清空(跟随
-                        // default_model)。只有命令真的进了 channel 才更新。
-                        session_ui.current_model_ref = selection;
-                    }
-                    KeyOutcome::EffortChanged(effort) => {
-                        // `/effort <tier>` 已下发:记下本会话覆盖。driver 收到的
-                        // 就是这个值,故 TUI 侧不需要回读;下发失败的档位会被
-                        // driver 以 `Notice` 告知(渲染在状态行)。
-                        session_ui.effort_override = effort;
-                    }
-                    KeyOutcome::OpenModelPicker(kind) => {
-                        popup_stack.model_picker = Some(match kind {
-                            ModelPickerKind::Session => ModelPicker::new_session(
-                                model_state.catalog(),
-                                session_ui.current_model_ref.as_deref(),
-                            ),
-                            ModelPickerKind::Default
-                            | ModelPickerKind::Subagent
-                            | ModelPickerKind::SubagentRole(_) => {
-                                ModelPicker::new(kind, model_state.catalog())
+                        ExitKeyVerdict::PassThrough => {
+                            // 普通键解除「再按一次退出」的确认态。主视图里
+                            // `handle_key` 本来就会做这件事，但旁支的按键路径不经过
+                            // 它——两边各留一份就会出现「在旁支里按过 Ctrl+C，之后
+                            // 随便敲什么都不会解除确认」。Esc 例外：它在主视图里
+                            // 表示「取消当前轮」，不会解除确认。
+                            if key.code != KeyCode::Esc {
+                                self.loop_bk.pending_quit = false;
                             }
-                            ModelPickerKind::SubagentRoles => {
-                                ModelPicker::new_subagent_roles(model_state.catalog(), true)
-                            }
-                        });
-                    }
-                    KeyOutcome::OpenModelWizard => {
-                        popup_stack.model_wizard = Some(
-                            crate::tui::model_wizard::ModelWizard::new(model_state.catalog()),
-                        );
-                        popup_stack.model_probe = None;
-                    }
-                    KeyOutcome::OpenAgentDetail(task_id) => {
-                        if let Ok(socket) = crate::runtime_socket_for(&workdir) {
-                            popup_stack.subagent_children = subagent_children_at(&socket);
                         }
-                        open_agent_detail(
-                            &mut popup_stack.runtime_popup,
-                            &popup_stack.subagent_children,
-                            task_id,
-                        );
-                        reconcile_open_agents(&mut popup_stack);
                     }
-                    KeyOutcome::OpenKanban => {
-                        popup_stack.runtime_popup =
-                            RuntimePopup::Kanban(Box::new(KanbanPopup::new_loading()));
-                        loop_bk.kanban.open();
-                        // 复用定时轮询那条路径：`open()` 已把 `last_poll` 置空，
-                        // 这里立刻判定就会派发第一次拉取。手写一份重复的
-                        // 「置标志 / 记时刻 / 起任务」逻辑只会和它悄悄走散。
-                        poll_kanban_if_due(
-                            &mut loop_bk.kanban,
-                            &popup_stack.runtime_popup,
-                            &workdir,
+                    if handle_key_intercepts(
+                        key,
+                        &mut InterceptContext {
+                            popup_stack: &mut self.popups,
+                            loop_bk: &mut self.loop_bk,
+                            history: &mut self.main_history,
+                            workdir: &self.env.workdir,
+                            process_manager: &self.env.process_manager,
+                            channels: &self.env.channels,
+                            layout: &frame.layout,
+                            model_state: &mut self.models,
+                            session_ui: &mut self.session,
+                        },
+                    ) {
+                        continue;
+                    }
+                    // 路由顺序是硬约束:先应用级退出/弹窗,再**可见视图**,最后才是
+                    // 父审批。旁支视图绝不经过主视图的 pending_permission 分支,
+                    // 否则在旁支里按 Enter 会替父会话批准一次工具调用。
+                    // 用**此刻**的可见视图判断，而不是本帧开头算出的 `in_side`
+                    // 快照：旁支帧是在本帧中途才应用的，拿快照路由会让「刚进入
+                    // 旁支」后的第一个键落进父输入行。spec §6.1 要求按键与粘贴
+                    // 统一选择当前可见的 InputLine。
+                    if self.side.in_side() {
+                        match handle_side_key(
+                            key,
+                            &mut self.side,
+                            &self.env.channels,
+                            &mut self.popups.popup,
+                            frame.input_width,
+                        ) {
+                            KeyOutcome::Quit => break,
+                            _ => {
+                                sync_popup(
+                                    &mut self.popups.popup,
+                                    &self.side.input.buffer,
+                                    PopupScope::Side,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let history_area =
+                        ratatui::layout::Rect::new(0, 0, frame.history_width, frame.history_height);
+                    let history_text_width = self
+                        .main_history
+                        .text_width(history_area.width, history_area.height);
+                    if !self.side.in_side()
+                        && self.main_history.pending_permission_info().is_none()
+                        && intercept_side_command(
+                            key,
+                            &mut self.main_input,
+                            &mut self.main_history,
+                            history_text_width,
+                            &self.env.channels,
+                            &mut self.side,
+                            side_capable,
+                        )
+                    {
+                        // 拦截分支会 `continue`,从而跳过循环末尾那次 `sync_popup`。
+                        // 弹窗是按输入缓冲算的:缓冲刚被 `self.main_input.clear()` 清空,
+                        // 不在这里同步一次,补全面板就会一直挂在屏幕上,看起来
+                        // 像命令没执行。旁支命令同样要遵守「弹窗跟随输入」。
+                        sync_popup(
+                            &mut self.popups.popup,
+                            &self.main_input.buffer,
+                            PopupScope::Main,
+                        );
+                        continue;
+                    }
+                    // 父审批提示显示时，先走「裁决 vs 命令」模式路由。这必须在
+                    // `handle_key` 之前：那里对 Enter 的处理是「默认批准」，而命令
+                    // 模式下的 Enter 只执行命令，两者绝不能共用一条分支。
+                    if self.main_history.pending_permission_info().is_some() {
+                        match route_parent_approval_key(
+                            key,
+                            &mut self.loop_bk.approval_mode,
+                            &mut self.loop_bk.saved_approval_draft,
+                            &mut self.main_input,
+                            &mut self.main_history,
+                            history_text_width,
+                            &mut self.side,
+                            &self.env.channels,
+                            side_capable,
+                        ) {
+                            ApprovalRoute::Handled(KeyOutcome::Quit) => break,
+                            ApprovalRoute::Handled(_) => continue,
+                            ApprovalRoute::PassThrough => {}
+                        }
+                    } else {
+                        // 审批消失后模式必须复位，否则下一次审批会凭空处于命令模式。
+                        self.loop_bk.approval_mode = crate::tui::side::ApprovalInputMode::Decision;
+                        self.loop_bk.saved_approval_draft = None;
+                    }
+                    // `/model` 的列表要反映盘上现状：桌面端或另一个 shell 可能
+                    // 刚加了一条。只在真的触发 `/model`（直接敲 `/model` 或在命令补全
+                    // 弹窗里选中了 `model` 并按 Enter）时重读，别的按键不付这个代价
+                    // （重读要 stat + parse 一个文件）。
+                    if should_reload_models_for_enter(
+                        self.side.in_side(),
+                        key,
+                        &self.main_input.buffer,
+                        self.popups.popup.as_ref(),
+                    ) {
+                        self.models.reload_for_session(
+                            &mut self.session.current_model_ref,
+                            self.env.config.model_injected,
                         );
                     }
-                    KeyOutcome::None => {}
-                }
-                // After any key, sync popup state with the (possibly modified) buffer
-                sync_popup(&mut popup_stack.popup, &input.buffer, PopupScope::Main);
-            }
-            Some(Event::Paste(text)) => {
-                // 向导开着时粘贴落进它当前那一步的编辑器，绝不进提示符。
-                if let Some(wizard) = popup_stack.model_wizard.as_mut() {
-                    wizard.insert_paste(&text);
-                    continue;
-                }
-                if popup_stack.model_picker.is_some() {
-                    // 选择器没有编辑器；粘贴不能在取消后变成待发送的聊天草稿。
-                    continue;
-                }
-                // Typing a message into an open subagent detail owns the paste:
-                // it must land in the detail's compose field, never the main
-                // prompt, or the user's bytes would leak into the wrong view.
-                // Checked after the modals above: a picker/wizard overlay sits
-                // on top of a hidden detail and must absorb the paste first.
-                if popup_stack.runtime_popup.route_agents_compose_paste(&text) {
-                    continue;
-                }
-                // 粘贴也必须按**可见会话**路由（spec §6.1）。旁支里把字节写进
-                // 父 input 是「粘贴一条 /back 结果父草稿变了」的直接原因；而走
-                // 父 `handle_paste` 还会被父的待审批守卫整条挡掉——旁支的粘贴
-                // 与父审批无关，用户的字节不该因为别处的审批消失。
-                if side_session.in_side() {
-                    handle_side_paste(text, &mut side_session, &mut popup_stack.popup);
-                } else {
-                    handle_paste(
-                        text,
-                        input,
-                        history,
-                        &popup_stack.runtime_popup,
-                        &mut loop_bk.pending_quit,
-                        &mut popup_stack.popup,
-                        loop_bk.approval_mode,
+                    let max_offset = self
+                        .main_history
+                        .max_scroll_offset(history_text_width, history_area.height);
+                    // 每次按键现算:覆盖刚被 `/effort` 改过,清单也可能被 `/model`
+                    // 选中新条目——两者都不该缓存住。
+                    let (current_effort, effort_source) = resolve_effort_state(
+                        self.session.effort_override.as_deref(),
+                        self.models.catalog(),
+                        self.session.current_model_ref.as_deref(),
+                        self.env.config.model_injected,
+                    );
+                    match handle_key(
+                        key,
+                        &mut KeyContext {
+                            view: ViewContext {
+                                input: &mut self.main_input,
+                                history: &mut self.main_history,
+                                popup: &mut self.popups.popup,
+                                max_scroll_offset: max_offset,
+                                history_width: history_text_width,
+                                history_height: history_area.height,
+                                input_width: frame.input_width,
+                                cost_tracker: &self.session.cost_tracker,
+                            },
+                            runtime: RuntimeContext {
+                                channels: &self.env.channels,
+                                is_running: &self.env.is_running,
+                                queued: &mut self.loop_bk.queued,
+                                pending_quit: &mut self.loop_bk.pending_quit,
+                                workdir: &self.env.workdir,
+                                mcp: &self.env.mcp,
+                                config: &self.env.config,
+                                context_inspector: self.env.context_inspector.as_ref(),
+                            },
+                            model: ModelContext {
+                                model: &self.session.current_model,
+                                current_model_ref: self.session.current_model_ref.as_deref(),
+                                catalog: self.models.catalog(),
+                                current_effort: current_effort.as_deref(),
+                                effort_source,
+                            },
+                        },
+                    ) {
+                        KeyOutcome::Quit => break,
+                        KeyOutcome::Submit(_) => {
+                            self.loop_bk.pending_quit = false;
+                        }
+                        KeyOutcome::ModelSelected(selection) => {
+                            // `/model <name>` 已下发:记下用户选中的显示名,供清单
+                            // 「← 当前」标记使用;`/model default` 清空(跟随
+                            // default_model)。只有命令真的进了 channel 才更新。
+                            self.session.current_model_ref = selection;
+                        }
+                        KeyOutcome::EffortChanged(effort) => {
+                            // `/effort <tier>` 已下发:记下本会话覆盖。driver 收到的
+                            // 就是这个值,故 TUI 侧不需要回读;下发失败的档位会被
+                            // driver 以 `Notice` 告知(渲染在状态行)。
+                            self.session.effort_override = effort;
+                        }
+                        KeyOutcome::OpenModelPicker(kind) => {
+                            self.popups.model_picker = Some(match kind {
+                                ModelPickerKind::Session => ModelPicker::new_session(
+                                    self.models.catalog(),
+                                    self.session.current_model_ref.as_deref(),
+                                ),
+                                ModelPickerKind::Default
+                                | ModelPickerKind::Subagent
+                                | ModelPickerKind::SubagentRole(_) => {
+                                    ModelPicker::new(kind, self.models.catalog())
+                                }
+                                ModelPickerKind::SubagentRoles => {
+                                    ModelPicker::new_subagent_roles(self.models.catalog(), true)
+                                }
+                            });
+                        }
+                        KeyOutcome::OpenModelWizard => {
+                            self.popups.model_wizard = Some(
+                                crate::tui::model_wizard::ModelWizard::new(self.models.catalog()),
+                            );
+                            self.popups.model_probe = None;
+                        }
+                        KeyOutcome::OpenAgentDetail(task_id) => {
+                            if let Ok(socket) = crate::runtime_socket_for(&self.env.workdir) {
+                                self.popups.subagent_children = subagent_children_at(&socket);
+                            }
+                            open_agent_detail(
+                                &mut self.popups.runtime_popup,
+                                &self.popups.subagent_children,
+                                task_id,
+                            );
+                            reconcile_open_agents(&mut self.popups);
+                        }
+                        KeyOutcome::OpenKanban => {
+                            self.popups.runtime_popup =
+                                RuntimePopup::Kanban(Box::new(KanbanPopup::new_loading()));
+                            self.loop_bk.kanban.open();
+                            // 复用定时轮询那条路径：`open()` 已把 `last_poll` 置空，
+                            // 这里立刻判定就会派发第一次拉取。手写一份重复的
+                            // 「置标志 / 记时刻 / 起任务」逻辑只会和它悄悄走散。
+                            poll_kanban_if_due(
+                                &mut self.loop_bk.kanban,
+                                &self.popups.runtime_popup,
+                                &self.env.workdir,
+                            );
+                        }
+                        KeyOutcome::None => {}
+                    }
+                    // After any key, sync popup state with the (possibly modified) buffer
+                    sync_popup(
+                        &mut self.popups.popup,
+                        &self.main_input.buffer,
+                        PopupScope::Main,
                     );
                 }
+                Some(Event::Paste(text)) => {
+                    // 向导开着时粘贴落进它当前那一步的编辑器，绝不进提示符。
+                    if let Some(wizard) = self.popups.model_wizard.as_mut() {
+                        wizard.insert_paste(&text);
+                        continue;
+                    }
+                    if self.popups.model_picker.is_some() {
+                        // 选择器没有编辑器；粘贴不能在取消后变成待发送的聊天草稿。
+                        continue;
+                    }
+                    // Typing a message into an open subagent detail owns the paste:
+                    // it must land in the detail's compose field, never the main
+                    // prompt, or the user's bytes would leak into the wrong view.
+                    // Checked after the modals above: a picker/wizard overlay sits
+                    // on top of a hidden detail and must absorb the paste first.
+                    if self.popups.runtime_popup.route_agents_compose_paste(&text) {
+                        continue;
+                    }
+                    // 粘贴也必须按**可见会话**路由（spec §6.1）。旁支里把字节写进
+                    // 父 self.main_input 是「粘贴一条 /back 结果父草稿变了」的直接原因；而走
+                    // 父 `handle_paste` 还会被父的待审批守卫整条挡掉——旁支的粘贴
+                    // 与父审批无关，用户的字节不该因为别处的审批消失。
+                    if self.side.in_side() {
+                        handle_side_paste(text, &mut self.side, &mut self.popups.popup);
+                    } else {
+                        handle_paste(
+                            text,
+                            &mut self.main_input,
+                            &mut self.main_history,
+                            &self.popups.runtime_popup,
+                            &mut self.loop_bk.pending_quit,
+                            &mut self.popups.popup,
+                            self.loop_bk.approval_mode,
+                        );
+                    }
+                }
+                Some(Event::Mouse(mouse)) => {
+                    handle_mouse(
+                        mouse,
+                        &frame.layout,
+                        &mut self.popups.runtime_popup,
+                        &mut self.main_history,
+                        &self.loop_bk.task_registry,
+                        &self.loop_bk.process_snapshots,
+                        &self.loop_bk.process_outputs,
+                        &mut self.loop_bk.pending_quit,
+                    );
+                }
+                _ => {}
             }
-            Some(Event::Mouse(mouse)) => {
-                handle_mouse(
-                    mouse,
-                    &layout,
-                    &mut popup_stack.runtime_popup,
-                    history,
-                    &loop_bk.task_registry,
-                    &loop_bk.process_snapshots,
-                    &loop_bk.process_outputs,
-                    &mut loop_bk.pending_quit,
-                );
-            }
-            _ => {}
         }
-    }
 
-    // 观察线程随事件循环结束一起收掉。用阻塞版：本函数就在阻塞线程上跑
-    // （`run_tui` 由 `spawn_blocking` 承载），没有 reactor 可供 spawn_blocking。
-    // 只 `drop` 也能让线程退出，但那就把「线程真的停了」变成退出路径上的猜测。
-    if let Some(lease) = settings_lease.take() {
-        lease.shutdown_blocking();
-    }
-    // The snapshot poller must not outlive the view it feeds. It checks its stop
-    // flag between blocking IPC calls, so this returns promptly without joining.
-    popup_stack.trace_runtime.stop_background();
+        // 观察线程随事件循环结束一起收掉。用阻塞版：本函数就在阻塞线程上跑
+        // （`run_tui` 由 `spawn_blocking` 承载），没有 reactor 可供 spawn_blocking。
+        // 只 `drop` 也能让线程退出，但那就把「线程真的停了」变成退出路径上的猜测。
+        if let Some(lease) = self.io.settings_lease.take() {
+            lease.shutdown_blocking();
+        }
+        // The snapshot poller must not outlive the view it feeds. It checks its stop
+        // flag between blocking IPC calls, so this returns promptly without joining.
+        self.popups.trace_runtime.stop_background();
 
-    // Messages submitted during the last turn never got their chance to run.
-    // Return the count so the caller can report the loss after the terminal is
-    // restored (anything printed while the alternate screen is up is erased).
-    Ok(loop_bk.queued.len())
+        // Messages submitted during the last turn never got their chance to run.
+        // Return the count so the caller can report the loss after the terminal is
+        // restored (anything printed while the alternate screen is up is erased).
+        Ok(self.loop_bk.queued.len())
+    }
 }
 
 /// Top-level runtime popup: a Bash-tasks tab and a managed-processes tab,
@@ -3733,297 +3839,6 @@ fn execute_slash_command(
 /// asked for. Only the windowed commands are drawn; the renderer clips the
 /// rest, so rendering the whole list would hide the highlighted row once the
 /// selection scrolls past the visible rows.
-fn build_popup_with<'a>(popup: &'a CommandPopup, height: u16, theme: TuiTheme) -> Paragraph<'a> {
-    let content_height = height.saturating_sub(2) as usize;
-    let window = popup.visible(content_height);
-    let window_start = popup.window_start(content_height);
-    let lines: Vec<Line<'a>> = window
-        .iter()
-        .enumerate()
-        .map(|(i, cmd)| {
-            let arguments = SlashCommand::from_name(cmd.name())
-                .and_then(|resolved| resolved.argument_usage())
-                .map(|usage| format!(" {usage}"))
-                .unwrap_or_default();
-            let name = format!("/{}{}", cmd.name(), arguments);
-            let desc = cmd.description();
-            let is_selected = window_start + i == popup.selected_index();
-            let style = if is_selected {
-                Style::new().bg(theme.sel_bg).fg(theme.sel_fg)
-            } else {
-                Style::new()
-            };
-            Line::styled(format!("  {:<12} {}", name, desc), style)
-        })
-        .collect();
-
-    Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title("命令"))
-}
-
-/// The input card, painted for `theme`.
-///
-/// The card is a contiguous band of `input_bg` three or more rows tall: one
-/// blank padding row, the input itself (one or more rows), and one blank
-/// padding row. The padding rows carry no characters, so selecting only the
-/// middle row with the terminal's native selection copies clean text.
-///
-/// The foreground is explicit because `input_bg` is a fixed gray in both
-/// themes: leaving text at the terminal default would be unreadable when a
-/// dark terminal is forced to `YI_AGENT_THEME=light` and vice versa.
-fn build_input_line_with(
-    input: &InputLine,
-    pending_quit: bool,
-    area_width: u16,
-    area_height: u16,
-    theme: TuiTheme,
-) -> Paragraph<'static> {
-    let prefix = Span::styled(
-        "> ",
-        Style::new().add_modifier(Modifier::BOLD | Modifier::DIM),
-    );
-    if pending_quit {
-        // Ride the same three-row card: collapsing to one row would make the
-        // whole frame jump on Ctrl+C.
-        return Paragraph::new(Text::from(vec![
-            Line::from(""),
-            Line::from(vec![
-                prefix,
-                Span::styled("再按 Ctrl+C 退出", Style::new().fg(theme.warn)),
-            ]),
-            Line::from(""),
-        ]))
-        .style(Style::new().bg(theme.input_bg).fg(theme.fg));
-    }
-    let (lines, cursor_row) =
-        wrap_input_buffer_with_cursor(&input.buffer, input.cursor, &prefix, area_width);
-    let visible_rows = area_height.saturating_sub(INPUT_CARD_PADDING * 2).max(1) as usize;
-    let window = visible_input_window(&lines, cursor_row, visible_rows);
-    let mut padded = Vec::with_capacity(window.len() + 2);
-    padded.push(Line::from(""));
-    padded.extend(window.iter().cloned());
-    padded.push(Line::from(""));
-    Paragraph::new(Text::from(padded)).style(Style::new().bg(theme.input_bg).fg(theme.fg))
-}
-
-/// Slice `lines` to at most `visible_rows` so the row holding `cursor_row` is
-/// always inside the rendered window.
-///
-/// When the wrapped input exceeds the card's text viewport, anchoring the
-/// window to `cursor_row` scrolls earlier lines off the top as the user types
-/// at the bottom, and scrolls back up when the cursor moves toward the start.
-fn visible_input_window<'a>(
-    lines: &'a [Line<'static>],
-    cursor_row: usize,
-    visible_rows: usize,
-) -> &'a [Line<'static>] {
-    if lines.len() <= visible_rows || visible_rows == 0 {
-        return lines;
-    }
-    let clamped_cursor = cursor_row.min(lines.len().saturating_sub(1));
-    let start = (clamped_cursor + 1).saturating_sub(visible_rows);
-    let end = (start + visible_rows).min(lines.len());
-    &lines[start..end]
-}
-
-/// Number of terminal lines the input card occupies, including its two padding
-/// rows.
-fn compute_input_height(input: &InputLine, pending_quit: bool, area_width: u16) -> u16 {
-    if pending_quit {
-        return INPUT_CARD_PADDING * 2 + 1;
-    }
-    // Derive the height from the exact same wrapping the renderer uses. A
-    // `div_ceil(width)` estimate was wrong for explicit newlines and for
-    // per-character wrapping, and a too-small height silently hides the
-    // overflow rows (the terminal only reserves `height` rows for the input).
-    let prefix = Span::raw("> ");
-    let lines = wrap_input_buffer(&input.buffer, input.cursor, &prefix, area_width).len() as u16;
-    lines + INPUT_CARD_PADDING * 2
-}
-
-/// Pre-computed screen layout, shared between the draw closure and the mouse
-/// handler so hit-testing uses the exact same chunk rects that were rendered.
-#[derive(Clone, Debug)]
-struct LayoutInfo {
-    /// Vertical chunks: [0]=history, [1]=popup, [2]=status, [3]=queued,
-    /// [4]=input card.
-    ///
-    /// The input card carries its own padding rows, so there is no separate
-    /// blank gap above it any more.
-    chunks: Vec<ratatui::layout::Rect>,
-}
-
-/// Index of the input card chunk in [`LayoutInfo::chunks`].
-const INPUT_CHUNK: usize = 4;
-
-/// Compute the screen layout from the current terminal size and widget state.
-fn compute_layout(
-    area: ratatui::layout::Rect,
-    input: &InputLine,
-    pending_quit: bool,
-    popup: &Option<CommandPopup>,
-    queued_height: u16,
-) -> LayoutInfo {
-    let input_width = area.width;
-    // Cap the text rows, not the card: the two padding rows are always present
-    // so the card keeps its shape once the input starts wrapping a lot.
-    let max_height = INPUT_MAX_TEXT_LINES + INPUT_CARD_PADDING * 2;
-    let input_height = compute_input_height(input, pending_quit, input_width).min(max_height);
-    let popup_height = popup
-        .as_ref()
-        .map(|p| p.height(area.height) as u16)
-        .unwrap_or(0);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(3),                // history
-            Constraint::Length(popup_height),  // popup (0 when none)
-            Constraint::Length(1),             // status bar
-            Constraint::Length(queued_height), // queued preview
-            Constraint::Length(input_height),  // input card (padding included)
-        ])
-        .split(area);
-
-    LayoutInfo {
-        chunks: chunks.to_vec(),
-    }
-}
-
-/// Blank padding rows above and below the input text inside the input card.
-///
-/// The card is deliberately more than one row tall so it reads as a card rather
-/// than a stripe. The padding carries no characters, so terminal-native
-/// selection over just the middle row copies clean text.
-const INPUT_CARD_PADDING: u16 = 1;
-
-/// Maximum number of text rows the input card shows before it stops growing.
-const INPUT_MAX_TEXT_LINES: u16 = 6;
-
-/// Width of the `"> "` prefix on the first input row.
-const INPUT_PREFIX_WIDTH: usize = 2;
-
-/// Wrap the input buffer into multiple `Line`s so all typed text is visible.
-///
-/// Only the first line carries the `"> "` prefix. Continuation lines start at
-/// column 0 with **no** indent: the two-space indent used to align the cursor
-/// column, but it leaked into every copied line as leading whitespace, and
-/// terminals do not trim leading spaces on copy. The ragged left edge is the
-/// price of clean copy.
-///
-/// Wrapping is character-based using unicode display width (so CJK / wide chars
-/// work). Because the first line is narrower by the prefix, the two row kinds
-/// have different capacities.
-///
-/// The character at `cursor` (byte offset) is rendered with reverse video so
-/// the user can see the cursor.
-fn wrap_input_buffer(
-    buffer: &str,
-    cursor: usize,
-    prefix: &Span<'static>,
-    area_width: u16,
-) -> Vec<Line<'static>> {
-    wrap_input_buffer_with_cursor(buffer, cursor, prefix, area_width).0
-}
-
-/// Like [`wrap_input_buffer`], also returning the 0-based wrapped row index
-/// containing `cursor` so the input card can scroll its viewport to keep the
-/// cursor visible.
-fn wrap_input_buffer_with_cursor(
-    buffer: &str,
-    cursor: usize,
-    prefix: &Span<'static>,
-    area_width: u16,
-) -> (Vec<Line<'static>>, usize) {
-    // Reverse video instead of a hardcoded white block: REVERSED is resolved by
-    // the terminal against its own background, so the cursor stays visible on
-    // both light and dark themes. A fixed `bg(White)` is 1.00:1 on a white
-    // terminal — literally invisible.
-    let cursor_style = Style::new().add_modifier(Modifier::REVERSED);
-
-    // Helper to build spans for a chunk of text, applying cursor_style to the
-    // character at the cursor byte offset if it falls within this chunk.
-    // Returns `(spans, contains_cursor)` (without prefix — caller adds prefix).
-    //
-    // `is_segment_end` distinguishes a soft-wrapped chunk from the last chunk
-    // of a newline-delimited segment: when `cursor == chunk_start + text.len()`
-    // at a soft wrap boundary, the cursor belongs to the first char of the
-    // *next* wrapped row rather than rendering a duplicate cursor at the end of
-    // this row.
-    let build_spans =
-        |text: &str, chunk_start: usize, is_segment_end: bool| -> (Vec<Span<'static>>, bool) {
-            // Note: an empty chunk still needs the cursor render below, so a blank
-            // line (or the position after a trailing '\n') can show it.
-            // Cursor byte offset relative to chunk start
-            let cursor_rel = cursor.checked_sub(chunk_start);
-            match cursor_rel {
-                Some(rel) if rel < text.len() || (is_segment_end && rel == text.len()) => {
-                    // Cursor is at or after chunk start, within or (at segment end)
-                    // right after text.
-                    let before = &text[..rel];
-                    let after = &text[rel..];
-                    if after.is_empty() {
-                        // Cursor at end of text: render text normally, then a
-                        // cursor-styled space to show the cursor position.
-                        (
-                            vec![
-                                Span::raw(before.to_string()),
-                                Span::styled(" ", cursor_style),
-                            ],
-                            true,
-                        )
-                    } else {
-                        // Cursor is on the first char of `after`
-                        let (cursor_char, rest) = after
-                            .char_indices()
-                            .next()
-                            .map(|(i, c)| (&after[..i + c.len_utf8()], &after[i + c.len_utf8()..]))
-                            .unwrap_or(("", after));
-                        (
-                            vec![
-                                Span::raw(before.to_string()),
-                                Span::styled(cursor_char.to_string(), cursor_style),
-                                Span::raw(rest.to_string()),
-                            ],
-                            true,
-                        )
-                    }
-                }
-                _ => {
-                    // Cursor not in this chunk
-                    (vec![Span::raw(text.to_string())], false)
-                }
-            }
-        };
-
-    // Row breaks come from the same `layout_input_rows` the input editor uses
-    // for visual Up/Down movement, so what the renderer draws and where the
-    // cursor thinks a row is can never drift apart (CJK double-width, the
-    // two-column `"> "` prefix, explicit newlines, soft-wrap boundaries).
-    let rows = crate::tui::input::layout_input_rows(buffer, area_width, INPUT_PREFIX_WIDTH);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows.len());
-    let mut cursor_row: Option<usize> = None;
-
-    for (idx, row) in rows.iter().enumerate() {
-        let text = &buffer[row.start..row.end];
-        let (spans, has_cursor) = build_spans(text, row.start, row.is_segment_end);
-        if has_cursor {
-            cursor_row = Some(idx);
-        }
-        let mut all_spans = if idx == 0 {
-            vec![prefix.clone()]
-        } else {
-            Vec::new()
-        };
-        all_spans.extend(spans);
-        lines.push(Line::from(all_spans));
-    }
-
-    // An empty buffer yields one zero-width segment-end row, whose cursor render
-    // produces the styled space above, so `lines` is never empty here. Keep the
-    // fallback anyway so `cursor_row` is always a valid index.
-    let resolved_cursor_row = cursor_row.unwrap_or_else(|| lines.len().saturating_sub(1));
-    (lines, resolved_cursor_row)
-}
 
 #[cfg(test)]
 mod tests;

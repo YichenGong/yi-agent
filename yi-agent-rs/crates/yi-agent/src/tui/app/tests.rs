@@ -14010,3 +14010,146 @@ mod notification_tests {
         assert!(focused.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
+
+/// Build a `TuiApp` with every handle wired to a live-but-unread channel, so a
+/// test that only cares about state can ignore them.
+///
+/// The senders are returned so the caller can keep them alive: dropping a
+/// sender would close the channel and change what the loop observes.
+pub(super) fn test_tui_app() -> (TuiApp, TestAppHandles) {
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let (side_tx, _side_rx) =
+        tokio::sync::mpsc::channel::<crate::side_driver::SideDriverCommand>(8);
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(8);
+    let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
+    let config = snapshot_for_tests();
+    let app = TuiApp::for_test(
+        agent_rx,
+        TuiChannels {
+            input: input_tx,
+            interrupt: interrupt_tx,
+            kill: kill_tx,
+            control: control_tx,
+            decision: decision_tx,
+            side: Some(side_tx),
+        },
+        &is_running,
+        yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
+        project.path().to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        &config,
+        &catalog_for_tests(),
+        TuiTheme::DARK,
+        SideRuntime::disabled(),
+        None,
+    );
+    let handles = TestAppHandles {
+        _agent_tx: agent_tx,
+        _project: project,
+        _is_running: is_running,
+        _config: config,
+    };
+    (app, handles)
+}
+
+/// Keeps everything [`test_tui_app`] builds alive for the test's duration.
+pub(super) struct TestAppHandles {
+    _agent_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+    _project: tempfile::TempDir,
+    _is_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _config: TuiConfigSnapshot,
+}
+
+#[test]
+fn frame_plan_captures_consistent_geometry_for_main_view() {
+    let area = ratatui::layout::Rect::new(0, 0, 100, 30);
+    let (app, _handles) = test_tui_app();
+    let plan = app.plan_frame(area, Vec::new());
+
+    assert_eq!(plan.area, area);
+    assert_eq!(plan.history_width, plan.layout.chunks[HISTORY_CHUNK].width);
+    assert_eq!(
+        plan.history_height,
+        plan.layout.chunks[HISTORY_CHUNK].height
+    );
+    assert_eq!(plan.input_width, plan.layout.chunks[INPUT_CHUNK].width);
+    // Every geometry field must describe the same plan; a frame that measured
+    // its history at one width and its input at another is the bug this exists
+    // to prevent.
+    assert_eq!(plan.history_text_width, 100);
+}
+
+#[test]
+fn frame_plan_scroll_bound_follows_the_content_it_is_refreshed_against() {
+    let area = ratatui::layout::Rect::new(0, 0, 40, 12);
+    let (mut app, _handles) = test_tui_app();
+    let mut plan = app.plan_frame(area, Vec::new());
+    assert_eq!(
+        plan.max_scroll_offset, 0,
+        "an empty history cannot scroll at all"
+    );
+
+    for index in 0..40 {
+        app.main_history.push(
+            HistoryCell::AssistantMessage {
+                markdown: format!("line {index}"),
+            },
+            plan.history_text_width,
+        );
+    }
+    plan.refresh_scroll_bound(app.active_history());
+    assert!(
+        plan.max_scroll_offset > 0,
+        "content taller than the viewport must report a real scroll bound"
+    );
+    assert_eq!(
+        plan.max_scroll_offset,
+        app.active_history()
+            .max_scroll_offset(plan.history_text_width, plan.history_height),
+    );
+}
+
+#[test]
+fn active_view_accessors_route_by_in_side_state() {
+    let (mut app, _handles) = test_tui_app();
+    assert!(!app.in_side());
+    app.active_input_mut().insert_str("main-draft");
+    assert_eq!(app.main_input.buffer, "main-draft");
+    assert_eq!(app.side.input.buffer, "");
+
+    app.active_history_mut().push(
+        HistoryCell::AssistantMessage {
+            markdown: "main-history".into(),
+        },
+        40,
+    );
+    assert_eq!(app.active_history().cells.len(), 1);
+    assert_eq!(app.side.history.cells.len(), 0);
+
+    app.side.views.open("side-1".into(), 1);
+    assert!(app.in_side());
+    app.active_input_mut().insert_str("side-draft");
+    assert_eq!(app.side.input.buffer, "side-draft");
+    assert_eq!(
+        app.main_input.buffer, "main-draft",
+        "a side draft must never leak into the parent prompt"
+    );
+    app.active_history_mut().push(
+        HistoryCell::AssistantMessage {
+            markdown: "side-history".into(),
+        },
+        40,
+    );
+    assert_eq!(app.side.history.cells.len(), 1);
+    assert_eq!(
+        app.main_history.cells.len(),
+        1,
+        "a side write must never leak into the parent transcript"
+    );
+}
