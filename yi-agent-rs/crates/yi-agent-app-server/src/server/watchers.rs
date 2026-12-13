@@ -100,12 +100,17 @@ pub(crate) async fn replace_children_watch(
 /// 停掉右侧栏的推送。`UnexpectedEof` / `TruncatedFrame` 同样在写入之后，属
 /// 含糊情形，继续轮询即可。
 ///
-/// 判据本身住在 [`yi_agent_store::ipc::IpcError::is_transport_gone`]，与
-/// `attach::is_dead_io` 已是同一个「这七种错误」集合；这里只保留名字，因为
-/// 守望者读它要的是「安静退场」而不是「据此重启守护进程」——差异在调用点，
-/// 不在判据。
+/// 判据本身住在 [`yi_agent_store::ipc::IpcError::is_transport_gone`]，但与它
+/// 并不完全相同：那边有七种（含 `UnexpectedEof`），这里只有六种。差的那一种
+/// 正是本函数存活的意义——守望者退出是一次性的，判错就没有下一轮来纠正；而
+/// `attach::is_dead_io` 判错最多多重试一次。所以差异留在调用点，不改判据。
 fn socket_is_gone(error: &yi_agent_store::ipc::IpcError) -> bool {
     error.is_transport_gone()
+        && !matches!(
+            error,
+            yi_agent_store::ipc::IpcError::Io(io)
+                if io.kind() == std::io::ErrorKind::UnexpectedEof
+        )
 }
 
 /// Push the conversation's child list whenever it changes.
@@ -738,6 +743,26 @@ mod tests {
         assert!(
             !socket_is_gone(&IpcError::TruncatedFrame { received: 3 }),
             "a truncated frame happened after the request was written; the next poll decides"
+        );
+    }
+
+    /// `UnexpectedEof` 与共享判据的差：这里不算「不在」。
+    ///
+    /// 共享的 `is_transport_gone` 把它算作消失，因为委派工具判错最多多重试一次；
+    /// 守望者判错就永久停掉右侧栏推送。EOF 说明对端接过连接、写了一半才关，
+    /// 下一轮轮询可能就恢复了，所以这里必须留给下一轮。
+    #[test]
+    fn an_eof_after_a_partial_frame_keeps_the_watch_alive() {
+        use std::io::{Error, ErrorKind};
+        use yi_agent_store::ipc::IpcError;
+
+        assert!(
+            !socket_is_gone(&IpcError::Io(Error::from(ErrorKind::UnexpectedEof))),
+            "an EOF means bytes did come back: poll again instead of stopping forever"
+        );
+        assert!(
+            IpcError::Io(Error::from(ErrorKind::UnexpectedEof)).is_transport_gone(),
+            "the shared predicate still calls it gone; the watcher is the deliberate exception"
         );
     }
 

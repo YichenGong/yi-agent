@@ -141,10 +141,19 @@ pub(crate) async fn forward_to_daemon(
 /// forwarding used: a rejection is the daemon's answer, anything else means we
 /// could not reach it. Collapsing the two into one prefix would tell the user
 /// "unavailable" for a request the daemon explicitly refused.
+///
+/// A wrong-variant frame is a third case, not "unavailable": the daemon did
+/// answer, it just answered the wrong question. `DaemonClient` reports that as
+/// `Io(InvalidData)` carrying its own sentence, so it must be passed through
+/// verbatim rather than prefixed -- the user does not need to be told the
+/// daemon is unreachable when it plainly is reachable.
 fn daemon_error(error: yi_agent_store::ipc::IpcError) -> RpcError {
     match error {
         yi_agent_store::ipc::IpcError::Remote { .. } => {
             RpcError::internal(format!("daemon rejected the request: {error}"))
+        }
+        yi_agent_store::ipc::IpcError::Io(io) if io.kind() == std::io::ErrorKind::InvalidData => {
+            RpcError::internal(io.to_string())
         }
         other => RpcError::internal(format!("daemon is unavailable: {other}")),
     }
