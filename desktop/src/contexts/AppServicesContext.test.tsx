@@ -14,7 +14,11 @@ import {
   type AppServices,
 } from "./AppServicesContext";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // 断言失败时，inline 的 spy.mockRestore() 会被跳过，导致 console.error 泄漏到后续用例
+  vi.restoreAllMocks();
+});
 
 /**
  * 一份只满足类型、行为无意义的替身。
