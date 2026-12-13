@@ -2260,8 +2260,8 @@ mod tests {
         /// 不用「不产生零宽行」这类性质：空输入渲染出的就是 1 个空行（宽度 0），
         /// 那是合理行为，写成必须非零会对正确实现报假失败。
         ///
-        /// case 数取 64（而非 256）：`just test` 用 `--all-features` 会打开
-        /// `syntax-highlight`（syntect），markdown 渲染在此路径下明显变慢。
+        /// case 数取 64（而非 256）：`just test` 跑全量 6000+ 测试，
+        /// 每条 proptest 用例的渲染开销会线性叠加到总时长上。
         #[test]
         fn prop_never_panics(src in "\\PC{0,400}", width in 0u16..120) {
             let lines = render_markdown_with(&src, width, TuiTheme::DARK);

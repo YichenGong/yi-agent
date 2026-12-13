@@ -15,7 +15,7 @@ pub struct AppState {
 
 /// GET / — 返回内嵌 HTML 页面
 pub async fn index_html() -> Html<&'static str> {
-    Html(include_str!("assets/index.html"))
+    Html(include_str!("index.html"))
 }
 
 /// GET /api/config — 返回所有字段的元数据 + 当前值。
@@ -99,7 +99,7 @@ pub async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
 ///
 /// 投影本体是 [`settings::Settings::field_value`]，全工作区唯一一份；这里只补
 /// 「未设置渲染成 `null`」这一层表示。守卫仍是
-/// `yi-agent-web/tests/api_test.rs::get_config_reports_a_value_for_every_field`：
+/// `web::tests::get_config_reports_a_value_for_every_field`：
 /// 它遍历 `FIELDS` 断言每个键都能读回非 null 值，漏键会红。
 fn field_value(current: &settings::Settings, spec: &settings::FieldSpec) -> Value {
     current

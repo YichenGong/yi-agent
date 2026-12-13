@@ -10,6 +10,3 @@ authors.workspace = true
 [dependencies]
 # `clock_gettime(CLOCK_MONOTONIC_RAW)` / `getifaddrs(3)` / `sysctl` 相关的裸调用。
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"

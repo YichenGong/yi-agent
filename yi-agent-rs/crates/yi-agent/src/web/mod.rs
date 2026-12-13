@@ -34,3 +34,6 @@ pub async fn serve(host: &str, port: u16, settings_path: PathBuf) -> Result<()> 
     axum::serve(listener, app).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

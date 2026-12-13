@@ -82,27 +82,14 @@ pub fn pick_last(store: &ThreadStore, workdir: &Path) -> Option<ThreadMeta> {
     })
 }
 
-/// `updated_at` 是 Unix 毫秒。项目里没有既有的时间格式化函数，这里给一个最小
-/// 的本地时间渲染。
-///
-/// 走 `libc::localtime_r` 而不是引入 `chrono`：`libc` 已是本 crate 的依赖
-/// （TUI 的 OSC 11 探测在用），不必为一个展示用时间戳新增依赖。
+/// `updated_at` 是 Unix 毫秒，按本地时区渲染为 `YYYY-MM-DD HH:MM`。
 pub fn format_millis_local(ms: i64) -> String {
-    let secs = ms / 1000;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let time: libc::time_t = secs as libc::time_t;
-    let ok = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
-    if !ok {
-        return format!("{secs}");
-    }
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
+    let Some(utc) = chrono::DateTime::from_timestamp_millis(ms) else {
+        return format!("{}", ms / 1000);
+    };
+    utc.with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 #[cfg(test)]

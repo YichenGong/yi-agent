@@ -803,7 +803,7 @@ impl Settings {
 
     /// 按 [`FIELDS`] 键名投影单个**已设置**字段；未设置或未知键返回 `None`。
     ///
-    /// 这是 `Settings` → JSON 的唯一真源：`yi-agent-web` 的配置读取与
+    /// 这是 `Settings` → JSON 的唯一真源：`yi-agent::web` 的配置读取与
     /// `yi-agent-app-server` 的 `settings/read` 都委派到这里，运行期
     /// `live_settings` 也用它区分「settings 有值」与「回落默认」。
     ///

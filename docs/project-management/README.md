@@ -16,7 +16,7 @@
 | yi-agent-tui | 63 / 67 | [详情](./yi-agent-tui.md) · [旁问瘦身 spec](../superpowers/specs/2026-11-30-side-conversation-simplification-design.md) · [plan](../superpowers/plans/2026-11-30-side-conversation-simplification.md) · [旁问修复 spec](../superpowers/specs/2026-11-05-side-conversation-repair-design.md) · [按角色分配 Subagent 模型 spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md) |
 | yi-agent-run | 10 / 12 | [详情](./yi-agent-run.md) |
 | yi-agent-cli | 9 / 11 | [详情](./yi-agent-cli.md) |
-| yi-agent-web | 13 / 13 | [详情](./yi-agent-web.md) |
+| yi-agent-web | 13 / 13 | [详情](./yi-agent-web.md) · 已并入 `yi-agent/src/web/` |
 | yi-agent-relay | 2 / 2 | [详情](./yi-agent-relay.md) |
 | yi-agent-mcp | 6 / 6 | [详情](./yi-agent-mcp.md) |
 | yi-agent-store | 23 / 25 | [详情](./yi-agent-store.md) · [会话 spawn 常驻 spec](../superpowers/specs/2026-11-22-session-spawn-always-available-design.md) · [plan](../superpowers/plans/2026-11-22-session-spawn-always-available-impl.md) · [按角色分配 Subagent 模型 spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md) · [subagent stall 根因 spec](../superpowers/specs/2026-12-13-subagent-stall-root-causes-design.md) · [plan](../superpowers/plans/2026-12-13-subagent-stall-root-causes.md) · [持久化边界 spec](../superpowers/specs/2026-12-13-persistence-boundary-cleanup-design.md) · [plan](../superpowers/plans/2026-12-13-persistence-boundary-cleanup.md) |

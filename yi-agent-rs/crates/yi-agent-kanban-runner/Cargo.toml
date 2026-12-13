@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
 yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
+clap = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true

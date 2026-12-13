@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use clap::Parser;
+
 use crate::client::BoardDaemon;
 use crate::dispatch::validate_delivery_deps;
 use crate::service::BoardService;
@@ -304,518 +306,415 @@ const USAGE: &str =
 /// through the whole parser.
 const VERB_NAMESPACE: &str = "kanban:";
 
+/// `clap` command tree for `yi-agent kanban`.
+///
+/// `USAGE` remains the single source of truth for the verb list (the skill and the
+/// release docs are checked against it), so the clap tree is not allowed to drift
+/// from it: `clap_subcommands_match_usage_verbs` compares the two.
+///
+/// `--state-dir` is `global` on purpose: it may appear anywhere after the verb —
+/// after positional arguments and after `--depends-on` values included. Verbs that
+/// do not need a state dir fall back to [`default_state_dir`]; `run` must be told
+/// explicitly (see [`KanbanVerb::Run`]) and `manifest` rejects it outright.
+#[derive(Debug, clap::Parser)]
+#[command(name = "yi-agent kanban", disable_help_subcommand = true)]
+struct KanbanCli {
+    #[arg(long = "state-dir", global = true)]
+    state_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    verb: KanbanVerb,
+}
+
+/// The clap form of the verbs listed in `USAGE`.
+#[derive(Debug, clap::Subcommand)]
+enum KanbanVerb {
+    /// 常驻推进循环（supervisor 按清单拉起）。
+    ///
+    /// `--state-dir` 在这里是**必填**选项而不是全局可选项：`run` 是唯一没有
+    /// `default_state_dir()` 兜底的动词，猜错目录会让插件推进另一块看板。
+    Run {
+        /// supervisor 清单仍传它，所以必须接受；插件已不再用它建会话。
+        #[arg(long = "runtime-dir")]
+        runtime_dir: PathBuf,
+        #[arg(long = "state-dir")]
+        state_dir: PathBuf,
+        /// 预建 worktree 的落点，缺省为当前目录。
+        #[arg(long = "project-root")]
+        project_root: Option<PathBuf>,
+        /// 显式覆盖 tick 间隔；缺省时每 tick 从插件设置读取。
+        #[arg(long = "interval-secs")]
+        interval_secs: Option<u64>,
+    },
+    /// 把一对 spec/plan 投进 `inbox`。
+    Add {
+        spec: String,
+        plan: String,
+        /// 可重复：`--depends-on x --depends-on y`。
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+    },
+    /// 只记一个想法的标题，不要求 spec/plan。
+    AddPrequeued { title: String },
+    /// 给一张 `PreQueued` 卡补上 spec/plan 并投递。
+    Promote {
+        card_id: String,
+        spec: String,
+        plan: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+    },
+    /// 投递一张合并卡。
+    AddMerge {
+        source: String,
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// 申请把一张 `AwaitingMerge` 的卡送进合并队列。
+    MergeRequest { card_id: String },
+    /// 结算一次合并。`--recover` 是人工恢复分支，三个开关只对它有意义。
+    MergeFinish {
+        card_id: String,
+        #[arg(long)]
+        recover: bool,
+        #[arg(long)]
+        attempt: Option<String>,
+        #[arg(long = "ack-stopped")]
+        ack_stopped: bool,
+        #[arg(long, value_parser = ["done", "needs_you"])]
+        state: Option<String>,
+    },
+    /// 退出合并队列（只在 `merge_queued` 上成立）。
+    MergeCancel { card_id: String },
+    /// 标记一张卡完成并核对分支是否已合并。
+    Done { card_id: String },
+    /// 模型声明一张卡的状态：`<card-id> <state>` 或 `--self <state>`。
+    State {
+        #[arg(value_name = "card-id")]
+        card_id: Option<String>,
+        #[arg(value_name = "state")]
+        state: Option<String>,
+        /// 取会话自己的卡（`SUPERPOWERS_KANBAN_CARD`）。
+        #[arg(long = "self")]
+        self_card: bool,
+        #[arg(long)]
+        detail: Option<String>,
+    },
+    /// 只读查看（无 flag）或整表改写一张卡的前置依赖。
+    #[command(group(
+        clap::ArgGroup::new("deps_op")
+            .args(["add", "remove", "set", "clear"])
+            .multiple(false)
+    ))]
+    Deps {
+        card_id: String,
+        #[arg(long, num_args = 1.., action = clap::ArgAction::Append)]
+        add: Vec<String>,
+        #[arg(long, num_args = 1.., action = clap::ArgAction::Append)]
+        remove: Vec<String>,
+        #[arg(long, num_args = 1.., action = clap::ArgAction::Append)]
+        set: Vec<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// 归档：一张卡或全部真终止态卡，二选一。
+    #[command(group(
+        clap::ArgGroup::new("archive_target")
+            .args(["card_id", "all_terminal"])
+            .required(true)
+            .multiple(false)
+    ))]
+    Archive {
+        card_id: Option<String>,
+        #[arg(long = "all-terminal")]
+        all_terminal: bool,
+    },
+    /// 清除：一张卡或全部已归档卡，二选一。
+    #[command(group(
+        clap::ArgGroup::new("purge_target")
+            .args(["card_id", "all_archived"])
+            .required(true)
+            .multiple(false)
+    ))]
+    Purge {
+        card_id: Option<String>,
+        #[arg(long = "all-archived")]
+        all_archived: bool,
+    },
+    /// 打印队列与待消费的投递。
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// 打开本项目看板。
+    On,
+    /// 关闭本项目看板。
+    Off,
+    /// 打印该状态目录对应的项目根（skill 用）。
+    Workdir,
+    /// 打印 supervisor 清单（宿主 `plugin/install` 用，不依赖任何参数）。
+    Manifest,
+}
+
+/// 预处理原始 token，再交给 `clap`：空参/帮助与 `kanban:` 前缀在这里收口。
+///
+/// 两件事必须发生在 clap 之前：
+/// 1. 空参、`-h`/`--help`/`help` 打印的是看板自己的 `USAGE`（退出码 2），
+///    不能让 clap 抢走并换成它自己的帮助。
+/// 2. 清单里的动词带 `kanban:` 前缀（schema 要求命名空间、且不允许连字符），
+///    而 skill 与既有调用用裸名——只剥离**动词位**上的一次前缀，别的位置出现
+///    `kanban:` 仍是普通参数。
+fn normalize_args(raw: Vec<String>) -> Result<Vec<String>, String> {
+    if raw.is_empty() || matches!(raw[0].as_str(), "-h" | "--help" | "help") {
+        return Err(USAGE.to_string());
+    }
+    let mut normalized = raw;
+    // 动词位 = 首个既不是 `--state-dir` 也不是它的值的 token。
+    let mut index = 0;
+    while index < normalized.len() {
+        let token = normalized[index].as_str();
+        if token == "--state-dir" {
+            index += 2;
+        } else if token.starts_with("--state-dir=") {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if let Some(token) = normalized.get_mut(index)
+        && let Some(stripped) = token.strip_prefix(VERB_NAMESPACE)
+    {
+        *token = stripped.to_string();
+    }
+    let mut args = Vec::with_capacity(normalized.len() + 1);
+    args.push("yi-agent kanban".to_string());
+    args.extend(normalized);
+    Ok(args)
+}
+
 /// Parsed from an explicit iterator so tests can drive it without a process.
 ///
 /// The verb is mandatory: `run` used to be the implicit default, which left no
-/// room for the queue-management verbs next to it.
+/// room for the queue-management verbs next to it. Parsing itself lives in the
+/// `clap` tree above; this function only maps the parsed verb onto [`Subcommand`]
+/// and applies the cross-flag rules clap cannot express.
 fn parse_subcommand<I>(tokens: I) -> Result<Subcommand, String>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut args = tokens.into_iter();
-    let first = args
-        .next()
-        .map(|verb| match verb.strip_prefix(VERB_NAMESPACE) {
-            Some(stripped) => stripped.to_string(),
-            None => verb,
-        });
-    match first.as_deref() {
-        Some("run") => Ok(Subcommand::Run(parse_run_args(args)?)),
-        Some("add") => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            let (depends_on, rest) = parse_depends_on_flags(rest)?;
-            let mut rest = rest.into_iter();
-            let spec = rest
-                .next()
-                .ok_or_else(|| format!("add needs a spec path\n{USAGE}"))?;
-            let plan = rest
-                .next()
-                .ok_or_else(|| format!("add needs a plan path\n{USAGE}"))?;
-            if let Some(extra) = rest.next() {
-                return Err(format!(
-                    "add takes exactly two paths, got an extra: {extra}"
-                ));
-            }
-            Ok(Subcommand::Add {
-                state_dir,
-                spec,
-                plan,
-                depends_on,
-            })
+    let cli = match KanbanCli::try_parse_from(normalize_args(tokens.into_iter().collect())?) {
+        Ok(cli) => cli,
+        Err(error) => {
+            return Err(match error.kind() {
+                // 帮助文本不算解析失败，但对外契约仍是「打印看板 USAGE、退出 2」。
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
+                    USAGE.to_string()
+                }
+                _ => error.to_string(),
+            });
         }
-        Some("add-prequeued") => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            let mut rest = rest.into_iter();
-            let title = rest
-                .next()
-                .ok_or_else(|| format!("add-prequeued needs a title\n{USAGE}"))?;
-            if let Some(extra) = rest.next() {
-                return Err(format!(
-                    "add-prequeued takes one title, got an extra: {extra}"
-                ));
-            }
-            Ok(Subcommand::AddPrequeued { state_dir, title })
-        }
-        Some("promote") => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            let mut rest = rest.into_iter();
-            let card_id = rest
-                .next()
-                .ok_or_else(|| format!("promote needs a card id\n{USAGE}"))?;
-            let spec = rest
-                .next()
-                .ok_or_else(|| format!("promote needs a spec path\n{USAGE}"))?;
-            let plan = rest
-                .next()
-                .ok_or_else(|| format!("promote needs a plan path\n{USAGE}"))?;
-            let mut title = None;
-            let mut depends_on = Vec::new();
-            while let Some(token) = rest.next() {
-                match token.as_str() {
-                    "--title" => {
-                        title = Some(
-                            rest.next()
-                                .ok_or_else(|| "--title needs a value".to_string())?,
-                        );
-                    }
-                    "--depends-on" => depends_on.push(
-                        rest.next()
-                            .ok_or_else(|| "--depends-on needs a card id".to_string())?,
-                    ),
-                    other => return Err(format!("unexpected argument: {other}")),
-                }
-            }
-            Ok(Subcommand::Promote {
-                state_dir,
-                card_id,
-                spec,
-                plan,
-                title,
-                depends_on,
-            })
-        }
-        Some("add-merge") => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            let mut rest = rest.into_iter();
-            let source = rest
-                .next()
-                .ok_or_else(|| format!("add-merge needs a source branch\n{USAGE}"))?;
-            let mut base = None;
-            while let Some(token) = rest.next() {
-                if token == "--base" {
-                    base = Some(
-                        rest.next()
-                            .ok_or_else(|| "--base needs a value".to_string())?,
-                    );
-                } else {
-                    return Err(format!("unexpected argument: {token}"));
-                }
-            }
-            Ok(Subcommand::AddMerge {
-                state_dir,
-                source,
-                base,
-            })
-        }
-        Some("list") => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            let all = match rest.as_slice() {
-                [] => false,
-                [flag] if flag == "--all" => true,
-                [extra] => return Err(format!("unexpected argument: {extra}")),
-                _ => return Err(format!("list takes at most one --all\n{USAGE}")),
-            };
-            Ok(Subcommand::List { state_dir, all })
-        }
-        Some("done") => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            let mut rest = rest.into_iter();
-            let card_id = rest
-                .next()
-                .ok_or_else(|| format!("done needs a card id\n{USAGE}"))?;
-            if let Some(extra) = rest.next() {
-                return Err(format!("done takes one card id, got an extra: {extra}"));
-            }
-            Ok(Subcommand::Done { state_dir, card_id })
-        }
-        Some("state") => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            let mut positional: Vec<String> = Vec::new();
-            let mut detail: Option<String> = None;
-            let mut self_card = false;
-            let mut tokens = rest.into_iter();
-            while let Some(token) = tokens.next() {
-                match token.as_str() {
-                    "--self" => self_card = true,
-                    "--detail" => {
-                        detail = Some(
-                            tokens
-                                .next()
-                                .ok_or_else(|| "--detail needs a value".to_string())?,
-                        );
-                    }
-                    other if other.starts_with("--") => {
-                        return Err(format!("unexpected flag: {other}"));
-                    }
-                    other => positional.push(other.to_string()),
-                }
-            }
-            // `--self` 只带状态名；否则要「卡号 + 状态名」。
-            let (card_id, state) = match (self_card, positional.as_slice()) {
-                (true, [state]) => (None, state.clone()),
-                (true, _) => {
-                    return Err(format!(
-                        "state --self takes exactly one state name\n{USAGE}"
-                    ));
-                }
-                (false, [card, state]) => (Some(card.clone()), state.clone()),
-                (false, _) => {
-                    return Err(format!(
-                        "state needs a card id and a state (or --self)\n{USAGE}"
-                    ));
-                }
-            };
-            Ok(Subcommand::State {
-                state_dir,
-                card_id,
-                state,
-                detail,
-            })
-        }
-        Some("deps") => {
-            // `--state-dir` 必须先摘掉：否则它会被当成 `--add` 的值列表的边界
-            // 之外的普通 token，混进依赖 id。
-            let (state_dir, rest) = parse_state_dir(args)?;
-            let mut card_id: Option<String> = None;
-            // 操作只认一个：看到第二个就报错，而不是让后一个悄悄覆盖前一个。
-            let mut op: Option<DepsOp> = None;
-            // 用「自带一个前瞻槽」的迭代器：值列表遇到下一个 `--flag` 必须把它
-            // 留给最外层循环，否则 `--add a --add b` 会把第二个 `--add` 吃掉。
-            let mut pending: Option<String> = None;
-            let mut tokens = rest.into_iter().peekable();
-            while let Some(token) = pending.take().or_else(|| tokens.next()) {
-                let (flag, takes_values) = match token.as_str() {
-                    "--add" => (Some(DepsOp::Add(Vec::new())), true),
-                    "--remove" => (Some(DepsOp::Remove(Vec::new())), true),
-                    "--set" => (Some(DepsOp::Set(Vec::new())), true),
-                    "--clear" => (Some(DepsOp::Clear), false),
-                    other if other.starts_with("--") => {
-                        return Err(format!("unexpected flag: {other}\n{USAGE}"));
-                    }
-                    other => {
-                        if card_id.is_some() {
-                            return Err(format!("deps takes one card id, got an extra: {other}"));
-                        }
-                        card_id = Some(other.to_string());
-                        continue;
-                    }
-                };
-                let flag = flag.expect("only flags reach here");
-                if !takes_values {
-                    // `--clear` 没有值，重复写它是两种意图（清两次？）——拒绝，
-                    // 而不是替调用方挑一个。
-                    if op.is_some() {
-                        return Err(format!(
-                            "deps takes at most one of --add/--remove/--set/--clear, got another: {token}"
-                        ));
-                    }
-                    op = Some(flag);
-                    continue;
-                }
-                // `--add`/`--remove`/`--set` 可以重复：`--add a --add b` 就是
-                // 「追加 a 和 b」，与 `--add a b` 等价。只有**换了**操作才冲突。
-                let same_kind = matches!(
-                    (&op, &flag),
-                    (Some(DepsOp::Add(_)), DepsOp::Add(_))
-                        | (Some(DepsOp::Remove(_)), DepsOp::Remove(_))
-                        | (Some(DepsOp::Set(_)), DepsOp::Set(_))
-                );
-                if op.is_some() && !same_kind {
-                    return Err(format!(
-                        "deps takes at most one of --add/--remove/--set/--clear, got another: {token}"
-                    ));
-                }
-                let mut values = Vec::new();
-                // 消费紧随其后的位置参数，直到下一个 flag（把它放回前瞻槽）。
-                for value in tokens.by_ref() {
-                    if value.starts_with("--") {
-                        pending = Some(value);
-                        break;
-                    }
-                    values.push(value);
-                }
-                if values.is_empty() {
-                    // 上一次的 flag 也许是空的（`--add --add b`），这里不合并空表。
-                    return Err(format!("{token} needs at least one card id"));
-                }
-                op = Some(match flag {
-                    DepsOp::Add(_) => match op.take() {
-                        Some(DepsOp::Add(mut existing)) => {
-                            existing.extend(values);
-                            DepsOp::Add(existing)
-                        }
-                        _ => DepsOp::Add(values),
-                    },
-                    DepsOp::Remove(_) => match op.take() {
-                        Some(DepsOp::Remove(mut existing)) => {
-                            existing.extend(values);
-                            DepsOp::Remove(existing)
-                        }
-                        _ => DepsOp::Remove(values),
-                    },
-                    DepsOp::Set(_) => match op.take() {
-                        Some(DepsOp::Set(mut existing)) => {
-                            existing.extend(values);
-                            DepsOp::Set(existing)
-                        }
-                        _ => DepsOp::Set(values),
-                    },
-                    other => other,
-                });
-            }
-            // `--state-dir` 已被摘掉，所以值列表的循环可以放心吃到末尾。
-            let card_id = card_id.ok_or_else(|| format!("deps needs a card id\n{USAGE}"))?;
-            Ok(Subcommand::Deps {
-                state_dir,
-                card_id,
-                op: op.unwrap_or(DepsOp::Show),
-            })
-        }
-        Some(verb @ ("merge-request" | "merge-finish" | "merge-cancel")) => {
-            let (state_dir, mut rest) = parse_state_dir(args)?;
-            // 恢复用的三个开关只对 `merge-finish` 有意义。先摘出来，剩下的
-            // 必须仍是一个卡号——这样"混进普通命令"会在解析期就被拒绝。
-            let mut recover = false;
-            let mut attempt = None;
-            let mut ack_stopped = false;
-            let mut target_state = None;
-            if verb == "merge-finish" {
-                let mut kept = Vec::new();
-                let mut tokens = rest.into_iter();
-                while let Some(token) = tokens.next() {
-                    match token.as_str() {
-                        "--recover" => recover = true,
-                        "--ack-stopped" => ack_stopped = true,
-                        "--attempt" => {
-                            let value = tokens
-                                .next()
-                                .ok_or_else(|| "--attempt needs an action id".to_string())?;
-                            attempt = Some(value);
-                        }
-                        "--state" => {
-                            let value = tokens
-                                .next()
-                                .ok_or_else(|| "--state needs `done` or `needs_you`".to_string())?;
-                            if !matches!(value.as_str(), "done" | "needs_you") {
-                                return Err(format!(
-                                    "--state only accepts `done` or `needs_you`, got {value}"
-                                ));
-                            }
-                            target_state = Some(value);
-                        }
-                        _ => kept.push(token),
-                    }
-                }
-                rest = kept;
-            }
-            let mut rest = rest.into_iter();
-            let card_id = rest
-                .next()
-                .ok_or_else(|| format!("{verb} needs a card id\n{USAGE}"))?;
-            if let Some(extra) = rest.next() {
-                return Err(format!("{verb} takes one card id, got an extra: {extra}"));
-            }
-            if !recover && (attempt.is_some() || ack_stopped || target_state.is_some()) {
+    };
+    let explicit_state_dir = cli.state_dir;
+    // 显式 `--state-dir` 永远最高优先；只有非 `run`/`manifest` 的动词才回退默认值。
+    let state_dir = || match explicit_state_dir.clone() {
+        Some(dir) => Ok(dir),
+        None => default_state_dir(),
+    };
+    match cli.verb {
+        KanbanVerb::Run {
+            runtime_dir,
+            state_dir,
+            project_root,
+            interval_secs,
+        } => Ok(Subcommand::Run(Args {
+            runtime_dir,
+            state_dir,
+            project_root: match project_root {
+                Some(root) => root,
+                None => std::env::current_dir()
+                    .map_err(|error| format!("could not read the current directory: {error}"))?,
+            },
+            interval: interval_secs.map(Duration::from_secs),
+        })),
+        KanbanVerb::Add {
+            spec,
+            plan,
+            depends_on,
+        } => Ok(Subcommand::Add {
+            state_dir: state_dir()?,
+            spec,
+            plan,
+            depends_on,
+        }),
+        KanbanVerb::AddPrequeued { title } => Ok(Subcommand::AddPrequeued {
+            state_dir: state_dir()?,
+            title,
+        }),
+        KanbanVerb::Promote {
+            card_id,
+            spec,
+            plan,
+            title,
+            depends_on,
+        } => Ok(Subcommand::Promote {
+            state_dir: state_dir()?,
+            card_id,
+            spec,
+            plan,
+            title,
+            depends_on,
+        }),
+        KanbanVerb::AddMerge { source, base } => Ok(Subcommand::AddMerge {
+            state_dir: state_dir()?,
+            source,
+            base,
+        }),
+        KanbanVerb::MergeRequest { card_id } => Ok(Subcommand::MergeRequest {
+            state_dir: state_dir()?,
+            card_id,
+        }),
+        KanbanVerb::MergeFinish {
+            card_id,
+            recover,
+            attempt,
+            ack_stopped,
+            state,
+        } => {
+            // 恢复语义只在 `--recover` 下成立；别的组合是调用方搞错了意图，
+            // 解析期就拒绝，绝不替它挑一个赢家。
+            if !recover && (attempt.is_some() || ack_stopped || state.is_some()) {
                 return Err(
-                    "--attempt, --ack-stopped and --state are only meaningful with --recover"
+                    "--attempt, --ack-stopped, and --state are only meaningful with --recover"
                         .to_string(),
                 );
             }
             let recover = if recover {
                 let action_id = attempt.ok_or_else(|| {
-                    "merge-finish --recover needs --attempt <action-id>".to_string()
+                    "merge-finish --recover requires --attempt <action-id>".to_string()
                 })?;
                 Some(RecoverArgs {
                     action_id,
-                    // `--ack-stopped` 缺省为 false，由离线恢复函数再拒一次（双保险）。
+                    // 缺省为 false，由离线恢复函数再拒一次（双保险）。
                     ack_stopped,
-                    target_state,
+                    target_state: state,
                 })
             } else {
                 None
             };
-            Ok(match verb {
-                "merge-request" => Subcommand::MergeRequest { state_dir, card_id },
-                "merge-finish" => Subcommand::MergeFinish {
-                    state_dir,
-                    card_id,
-                    recover,
-                },
-                _ => Subcommand::MergeCancel { state_dir, card_id },
-            })
-        }
-        Some("archive") => {
-            let (state_dir, card_id, all_terminal) = parse_single_or_all(args, "--all-terminal")?;
-            Ok(Subcommand::Archive {
-                state_dir,
+            Ok(Subcommand::MergeFinish {
+                state_dir: state_dir()?,
                 card_id,
-                all_terminal,
+                recover,
             })
         }
-        Some("purge") => {
-            let (state_dir, card_id, all_archived) = parse_single_or_all(args, "--all-archived")?;
-            Ok(Subcommand::Purge {
-                state_dir,
+        KanbanVerb::MergeCancel { card_id } => Ok(Subcommand::MergeCancel {
+            state_dir: state_dir()?,
+            card_id,
+        }),
+        KanbanVerb::Done { card_id } => Ok(Subcommand::Done {
+            state_dir: state_dir()?,
+            card_id,
+        }),
+        KanbanVerb::State {
+            card_id,
+            state,
+            self_card,
+            detail,
+        } => {
+            // `--self` 只带状态名；否则要「卡号 + 状态名」。
+            let (card_id, state) = if self_card {
+                match (card_id, state) {
+                    (Some(state), None) => (None, state),
+                    _ => {
+                        return Err(format!(
+                            "state --self takes exactly one state name\n{USAGE}"
+                        ));
+                    }
+                }
+            } else {
+                match (card_id, state) {
+                    (Some(card_id), Some(state)) => (Some(card_id), state),
+                    _ => {
+                        return Err(format!(
+                            "state needs a card id and a state (or --self)\n{USAGE}"
+                        ));
+                    }
+                }
+            };
+            Ok(Subcommand::State {
+                state_dir: state_dir()?,
                 card_id,
-                all_archived,
+                state,
+                detail,
             })
         }
-        Some("workdir") => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            ensure_no_leftovers(&rest)?;
-            Ok(Subcommand::Workdir { state_dir })
-        }
-        Some(verb @ ("on" | "off")) => {
-            let (state_dir, rest) = parse_state_dir(args)?;
-            ensure_no_leftovers(&rest)?;
-            Ok(Subcommand::Switch {
-                state_dir,
-                value: if verb == "on" {
-                    SwitchValue::Enabled
-                } else {
-                    SwitchValue::Disabled
-                },
+        KanbanVerb::Deps {
+            card_id,
+            add,
+            remove,
+            set,
+            clear,
+        } => {
+            // clap 的 ArgGroup 只保证「四个操作里最多一个被用到」；没用到任何
+            // 一个就是只读查看，重复 `--add` 由 Append 合并成一张值表。
+            let op = if !add.is_empty() {
+                DepsOp::Add(add)
+            } else if !remove.is_empty() {
+                DepsOp::Remove(remove)
+            } else if !set.is_empty() {
+                DepsOp::Set(set)
+            } else if clear {
+                DepsOp::Clear
+            } else {
+                DepsOp::Show
+            };
+            Ok(Subcommand::Deps {
+                state_dir: state_dir()?,
+                card_id,
+                op,
             })
         }
-        Some("manifest") => {
-            ensure_no_leftovers(&args.collect::<Vec<_>>())?;
+        KanbanVerb::Archive {
+            card_id,
+            all_terminal,
+        } => Ok(Subcommand::Archive {
+            state_dir: state_dir()?,
+            card_id,
+            all_terminal,
+        }),
+        KanbanVerb::Purge {
+            card_id,
+            all_archived,
+        } => Ok(Subcommand::Purge {
+            state_dir: state_dir()?,
+            card_id,
+            all_archived,
+        }),
+        KanbanVerb::List { all } => Ok(Subcommand::List {
+            state_dir: state_dir()?,
+            all,
+        }),
+        KanbanVerb::On => Ok(Subcommand::Switch {
+            state_dir: state_dir()?,
+            value: SwitchValue::Enabled,
+        }),
+        KanbanVerb::Off => Ok(Subcommand::Switch {
+            state_dir: state_dir()?,
+            value: SwitchValue::Disabled,
+        }),
+        KanbanVerb::Workdir => Ok(Subcommand::Workdir {
+            state_dir: state_dir()?,
+        }),
+        KanbanVerb::Manifest => {
+            // 清单里除 `command` 外都不依赖运行环境；接受 `--state-dir` 会暗示
+            // 它依赖，所以明确拒绝。
+            if explicit_state_dir.is_some() {
+                return Err("manifest takes no arguments".to_string());
+            }
             Ok(Subcommand::Manifest)
         }
-        Some(other) => Err(format!("unknown subcommand: {other}\n{USAGE}")),
-        None => Err(USAGE.to_string()),
     }
-}
-
-/// 抽出可选的 `--state-dir`，把其余 token 原样交回。
-fn parse_state_dir<I>(tokens: I) -> Result<(PathBuf, Vec<String>), String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut state_dir = None;
-    let mut rest = Vec::new();
-    let mut args = tokens.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == "--state-dir" {
-            let value = args
-                .next()
-                .ok_or_else(|| "--state-dir needs a value".to_string())?;
-            state_dir = Some(PathBuf::from(value));
-        } else {
-            rest.push(arg);
-        }
-    }
-    match state_dir {
-        Some(dir) => Ok((dir, rest)),
-        None => Ok((default_state_dir()?, rest)),
-    }
-}
-
-/// 摘出可重复的 `--depends-on <id>`，把其余 token 原样交回。
-///
-/// 与 `--state-dir` 的区别是不能「边扫描边丢」：它带值，必须成对消费，否则
-/// `--depends-on x` 里的 `x` 会被当成位置参数混进 spec/plan。
-fn parse_depends_on_flags(rest: Vec<String>) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut depends_on = Vec::new();
-    let mut kept = Vec::new();
-    let mut tokens = rest.into_iter();
-    while let Some(token) = tokens.next() {
-        if token == "--depends-on" {
-            depends_on.push(
-                tokens
-                    .next()
-                    .ok_or_else(|| "--depends-on needs a card id".to_string())?,
-            );
-        } else {
-            kept.push(token);
-        }
-    }
-    Ok((depends_on, kept))
-}
-
-/// `archive`/`purge` 共用：要么一个 card id，要么那个 `--all-*` 开关，互斥。
-fn parse_single_or_all<I>(
-    tokens: I,
-    all_flag: &str,
-) -> Result<(PathBuf, Option<String>, bool), String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let (state_dir, rest) = parse_state_dir(tokens)?;
-    let mut card_id = None;
-    let mut all = false;
-    for token in rest {
-        if token == all_flag {
-            all = true;
-        } else if token.starts_with("--") || card_id.is_some() {
-            // 两种情形给出同一条结论：这个位置只能有一个 card id，多出来的
-            // 位置要么是第二个 id，要么是一个没人认识的选项。
-            return Err(format!("unexpected argument: {token}"));
-        } else {
-            card_id = Some(token);
-        }
-    }
-    if card_id.is_some() && all {
-        return Err(format!("take either a card id or {all_flag}, not both"));
-    }
-    if card_id.is_none() && !all {
-        return Err(format!("needs a card id or {all_flag}\n{USAGE}"));
-    }
-    Ok((state_dir, card_id, all))
-}
-
-fn ensure_no_leftovers(rest: &[String]) -> Result<(), String> {
-    match rest.first() {
-        Some(extra) => Err(format!("unexpected argument: {extra}")),
-        None => Ok(()),
-    }
-}
-
-fn parse_run_args<I>(args: I) -> Result<Args, String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut runtime_dir = None;
-    let mut state_dir = None;
-    let mut project_root = None;
-    let mut interval: Option<Duration> = None;
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--runtime-dir" => runtime_dir = args.next().map(PathBuf::from),
-            "--state-dir" => state_dir = args.next().map(PathBuf::from),
-            "--project-root" => project_root = args.next().map(PathBuf::from),
-            "--interval-secs" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--interval-secs needs a value".to_string())?;
-                let secs = value
-                    .parse()
-                    .map_err(|error| format!("invalid --interval-secs: {error}"))?;
-                interval = Some(Duration::from_secs(secs));
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-    Ok(Args {
-        runtime_dir: runtime_dir.ok_or_else(|| "--runtime-dir is required".to_string())?,
-        state_dir: state_dir.ok_or_else(|| "--state-dir is required".to_string())?,
-        project_root: match project_root {
-            Some(root) => root,
-            None => std::env::current_dir()
-                .map_err(|error| format!("could not read the current directory: {error}"))?,
-        },
-        interval,
-    })
 }
 
 /// Reads the preference layers and resolves the switch.
@@ -2079,8 +1978,8 @@ fn run_daemon(args: Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        DepsOp, Duration, RecoverArgs, STATE_DIR_ENV, Subcommand, card_state_label, command_add,
-        command_add_merge, command_archive, command_deps, command_done, command_list,
+        DepsOp, Duration, KanbanCli, RecoverArgs, STATE_DIR_ENV, Subcommand, card_state_label,
+        command_add, command_add_merge, command_archive, command_deps, command_done, command_list,
         command_manifest, command_merge_recover, command_merge_request, command_prequeued,
         command_promote, command_purge, command_set_switch, command_state, decode_query_reply,
         default_state_dir, effective_interval, manifest_json, parse_subcommand,
@@ -4462,5 +4361,24 @@ mod tests {
         );
         assert!(parse(&["deps", "c", "extra", "--state-dir", "/s"]).is_err());
         assert!(parse(&["deps", "c", "--oops", "--state-dir", "/s"]).is_err());
+    }
+
+    /// clap 的动词表必须与 `USAGE` 逐字一致：`USAGE` 是文档与 `usage_verbs()` 的
+    /// 唯一真相，clap 是解析的唯一真相。两边各写一份，迟早一边加了动词另一边没跟上，
+    /// 结果就是「帮助里写着、敲下去 unknown subcommand」。
+    #[test]
+    fn clap_subcommands_match_usage_verbs() {
+        use clap::CommandFactory;
+        let mut clap_verbs: Vec<String> = KanbanCli::command()
+            .get_subcommands()
+            .map(|command| command.get_name().to_string())
+            .collect();
+        clap_verbs.sort();
+        let mut usage: Vec<String> = usage_verbs();
+        usage.sort();
+        assert_eq!(
+            clap_verbs, usage,
+            "KanbanCli subcommands drifted from USAGE"
+        );
     }
 }

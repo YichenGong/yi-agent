@@ -18,7 +18,6 @@ yi-agent-tools = { workspace = true }
 yi-agent-mcp = { workspace = true }
 yi-agent-store = { workspace = true }
 yi-agent-flags = { workspace = true }
-yi-agent-web = { workspace = true }
 yi-agent-runtime = { workspace = true }
 yi-agent-app-server = { workspace = true }
 yi-agent-relay = { workspace = true }
@@ -35,7 +34,6 @@ yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
 yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
 
 tokio = { workspace = true }
-tokio-util = { version = "0.7", features = ["rt"] }
 url = { workspace = true }
 anyhow = { workspace = true }
 futures = { workspace = true }
@@ -46,20 +44,19 @@ clap = { workspace = true }
 clap_complete = { workspace = true }
 crossterm = { workspace = true }
 qrcode = "0.14"
-
-dirs = "5"
+axum = { workspace = true }
 
 ratatui = { workspace = true }
 unicode-width = { workspace = true }
 unicode-segmentation = { workspace = true }
 pulldown-cmark = { workspace = true }
-syntect = { workspace = true, optional = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 
 uuid = { workspace = true }
+chrono = { workspace = true }
 
 async-trait = "0.1"
 
@@ -73,23 +70,9 @@ libc = "0.2"
 # 以保证生产 release 二进制不带入测试钩子。
 yi-agent-app-server = { workspace = true, features = ["test-support"] }
 tempfile = "3"
-# 集成测试现场打一个签名包：清单与元数据的编码规则复用生产实现，
-# 不在这里手抄一份（两份规则分叉正是签名验证被绕过的形状）。
-tar = "0.4"
-flate2 = "1"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 sha2 = "0.10"
-base64 = "0.22"
-serde_json = { workspace = true }
-libc = "0.2"
 proptest = { workspace = true }
 toml = "0.8"
 regex = "1"
-# Migrated from `yi-agent-kanban-runner/tests/`: the daemon liveness suite drives
-# the real `yi-agent kanban run` process, so it needs the board crates' state,
-# socket and status-stub helpers. `yi-agent-kanban-core` and
-# `yi-agent-kanban-ipc` moved to `[dependencies]` for the TUI kanban client.
-chrono = { workspace = true }
-
-[features]
-default = []
-syntax-highlight = ["dep:syntect"]
