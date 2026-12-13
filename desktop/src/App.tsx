@@ -180,6 +180,10 @@ import {
   AppServicesProvider,
   type AppServices,
 } from "./contexts/AppServicesContext";
+import {
+  WorkspaceActionsProvider,
+  type WorkspaceActions,
+} from "./contexts/WorkspaceActionsContext";
 import { defaultHostInvoke } from "./RemoteSettings";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
 import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
@@ -5921,6 +5925,99 @@ export default function App() {
     </>
   );
 
+  /**
+   * 侧栏动作表：**只放回调，不放数据**。
+   *
+   * `groups` / `currentId` / `statuses` 这类高频变化的数据仍是 props——它们每次
+   * 列表刷新都换身份，塞进 Context 会让整棵订阅子树跟着重渲染，正是这次重构要
+   * 消除的模式。这里只收「用户意图」回调。
+   *
+   * **为什么还要一层 ref 转发**：这些回调有的闭包了会变的渲染态（最典型的是
+   * `selectThread` 读 `kanbanProject`：点会话要顺手关看板）。若把回调本身塞进
+   * `useMemo(..., [])`，value 的身份是稳了，但其中每个函数都被冻在**首帧**的
+   * 闭包里，之后 `kanbanProject` 再变它也读不到——表现为「打开看板后点会话，
+   * 看板不关」。故这里每帧把最新实现写进 ref，稳定代理只做转发：身份恒定
+   * （不级联重渲染），语义又永远是最新的（不读陈旧闭包）。
+   */
+  const workspaceActionsImpl: WorkspaceActions = {
+    onSelect: selectThread,
+    onRename: renameThread,
+    onDelete: deleteThread,
+    onFork: (id) => void forkThread(id),
+    onTogglePin,
+    onReorderPinned,
+    onSetTag,
+    onSetLeadAvatar: handleSetLeadAvatar,
+    onBatchDelete: batchDeleteThreads,
+    onBatchFork: (ids) => void batchForkThreads(ids),
+    onBatchTogglePin: batchTogglePin,
+    onBatchSetTag: batchSetTag,
+    onCreateGroup: sess.createGroup,
+    onUpdateGroup: sess.updateGroup,
+    onSetGroupMembers: sess.setGroupMembers,
+    onDeleteGroup: sess.deleteGroup,
+    onError: setCurrentError,
+    onNew,
+    onRemoveWorkspace: removeWorkspace,
+    onBrowse,
+    // 右键项目 →「打开看板」：看板是项目级特性，入口就该在项目上。首次打开也
+    // 要弹一次引导：用户可能先「添加看板」但没当场看，也可能是从旧版本升上来。
+    onOpenKanban: (cwd: string) => {
+      setKanbanProject(cwd);
+      if (isMobile) sess.setSidebarOpen(false);
+      if (!hasSeenKanbanGuide()) setKanbanGuideOpen(true);
+    },
+    onAddKanban: addKanban,
+    onRemoveKanban: removeKanban,
+    onOpenSettings: () => prefs.setSettingsOpen(true),
+    onLinkFolder: linkFolder,
+    onUnlinkFolder: unlinkFolder,
+  };
+  // 每帧刷新「最新实现」；赋值发生在 render 期是刻意的：子组件的 effect 里第一次
+  // 调它时（挂载后立刻点会话）必须已经指向本帧实现，用 `useEffect` 会晚一帧。
+  const workspaceActionsRef = useRef(workspaceActionsImpl);
+  workspaceActionsRef.current = workspaceActionsImpl;
+
+  const workspaceActions = useMemo<WorkspaceActions>(
+    () => ({
+      onSelect: (id) => workspaceActionsRef.current.onSelect(id),
+      onRename: (id, title) => workspaceActionsRef.current.onRename(id, title),
+      onDelete: (id) => workspaceActionsRef.current.onDelete(id),
+      onFork: (id) => workspaceActionsRef.current.onFork(id),
+      onTogglePin: (id, pinned) => workspaceActionsRef.current.onTogglePin(id, pinned),
+      onReorderPinned: (orderedIds) =>
+        workspaceActionsRef.current.onReorderPinned(orderedIds),
+      onSetTag: (id, tag) => workspaceActionsRef.current.onSetTag(id, tag),
+      onSetLeadAvatar: (id, avatar) =>
+        workspaceActionsRef.current.onSetLeadAvatar?.(id, avatar),
+      onBatchDelete: (ids) => workspaceActionsRef.current.onBatchDelete?.(ids),
+      onBatchTogglePin: (ids, pinned) =>
+        workspaceActionsRef.current.onBatchTogglePin?.(ids, pinned),
+      onBatchSetTag: (ids, tag) =>
+        workspaceActionsRef.current.onBatchSetTag?.(ids, tag),
+      onBatchFork: (ids) => workspaceActionsRef.current.onBatchFork?.(ids),
+      onCreateGroup: (workspace, name, description, threadIds) =>
+        workspaceActionsRef.current.onCreateGroup(workspace, name, description, threadIds),
+      onUpdateGroup: (workspace, groupId, patch) =>
+        workspaceActionsRef.current.onUpdateGroup(workspace, groupId, patch),
+      onSetGroupMembers: (workspace, groupId, threadIds) =>
+        workspaceActionsRef.current.onSetGroupMembers(workspace, groupId, threadIds),
+      onDeleteGroup: (workspace, groupId) =>
+        workspaceActionsRef.current.onDeleteGroup(workspace, groupId),
+      onError: (msg) => workspaceActionsRef.current.onError(msg),
+      onNew: (cwd) => workspaceActionsRef.current.onNew(cwd),
+      onRemoveWorkspace: (cwd) => workspaceActionsRef.current.onRemoveWorkspace(cwd),
+      onBrowse: () => workspaceActionsRef.current.onBrowse(),
+      onOpenKanban: (cwd) => workspaceActionsRef.current.onOpenKanban?.(cwd),
+      onAddKanban: (cwd) => workspaceActionsRef.current.onAddKanban?.(cwd),
+      onRemoveKanban: (cwd) => workspaceActionsRef.current.onRemoveKanban?.(cwd),
+      onOpenSettings: () => workspaceActionsRef.current.onOpenSettings(),
+      onLinkFolder: (primary) => workspaceActionsRef.current.onLinkFolder(primary),
+      onUnlinkFolder: (child) => workspaceActionsRef.current.onUnlinkFolder(child),
+    }),
+    [],
+  );
+
   const body = (
     <>
       {/*
@@ -5995,77 +6092,40 @@ export default function App() {
                 : "flex min-h-0 shrink-0"
             }
           >
-            <ThreadSidebar
-              groups={sess.groups}
-              workspaces={sess.workspaces}
-              currentId={sess.currentId}
-              revealRequest={revealRequest}
-              pinned={sess.pinned}
-              statuses={statuses}
-              runningSubagents={sess.runningSubagents}
-              unread={unread}
-              onSelect={selectThread}
-              onRename={renameThread}
-              onDelete={deleteThread}
-              onFork={(id) => void forkThread(id)}
-              onTogglePin={onTogglePin}
-              onSetTag={onSetTag}
-              onSetLeadAvatar={handleSetLeadAvatar}
-              onBatchDelete={batchDeleteThreads}
-              onBatchFork={(ids) => void batchForkThreads(ids)}
-              onBatchTogglePin={batchTogglePin}
-              onBatchSetTag={batchSetTag}
-              onCreateGroup={sess.createGroup}
-              onUpdateGroup={sess.updateGroup}
-              onSetGroupMembers={sess.setGroupMembers}
-              onDeleteGroup={sess.deleteGroup}
-              onError={setCurrentError}
-              tagNames={tagNames}
-              onReorderPinned={onReorderPinned}
-              onNew={onNew}
-              onRemoveWorkspace={removeWorkspace}
-              onBrowse={onBrowse}
-              // 右键项目 →「打开看板」：看板是项目级特性，入口就该在项目上。
-              //
-              // 首次打开看板也要弹一次：有用户是先「添加看板」但没当场看，
-              // 也可能是从旧版本升上来、项目早已添加。两个入口各自判断一次
-              // `hasSeenKanbanGuide()` 才是真正的「首次」——任一路径看过之后，
-              // 另一条也就不再打扰。
-              onOpenKanban={(cwd: string) => {
-                setKanbanProject(cwd);
-                if (isMobile) sess.setSidebarOpen(false);
-                if (!hasSeenKanbanGuide()) setKanbanGuideOpen(true);
-              }}
-              // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
-              //
-              // 看板已转正为默认功能：入口对 release 与 dev 一律可见，不再由
-              // `superpowers_kanban` 开关门控。未添加的项目给「添加看板」，
-              // 已添加的给「打开看板」与「移除看板」。
-              kanbanAdded={kanbanAdded}
-              onAddKanban={addKanban}
-              onRemoveKanban={removeKanban}
-              // 侧栏那行要能标出「当前看的就是这个项目的板」。
-              activeKanbanProject={kanbanProject}
-              isMobile={isMobile}
-              statusStale={offline || syncStale}
-              onOpenSettings={() => prefs.setSettingsOpen(true)}
-              onLinkFolder={linkFolder}
-              onUnlinkFolder={unlinkFolder}
-              leadAgentEnabled={leadAgentEnabled === true}
-              // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
-              environmentSwitcher={
-                remoteEnabled ? (
-                  <EnvironmentSwitcher
-                    servers={environmentServers}
-                    statuses={environmentStatuses}
-                    activeSlot={activeSlot}
-                    pendingApprovalsBySlot={pendingApprovalCounts}
-                    onSelectSlot={(slot) => void switchSlot(slot)}
-                    onManageServers={() => prefs.setSettingsOpen(true)}
-                  />
-                ) : null
-              }
-            />
+            <WorkspaceActionsProvider value={workspaceActions}>
+              <ThreadSidebar
+                // 只传数据 / UI 状态；26 个动作回调由 Context 提供（见上）。
+                groups={sess.groups}
+                workspaces={sess.workspaces}
+                currentId={sess.currentId}
+                revealRequest={revealRequest}
+                pinned={sess.pinned}
+                statuses={statuses}
+                runningSubagents={sess.runningSubagents}
+                unread={unread}
+                tagNames={tagNames}
+                // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
+                kanbanAdded={kanbanAdded}
+                // 侧栏那行要能标出「当前看的就是这个项目的板」。
+                activeKanbanProject={kanbanProject}
+                isMobile={isMobile}
+                statusStale={offline || syncStale}
+                leadAgentEnabled={leadAgentEnabled === true}
+                // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
+                environmentSwitcher={
+                  remoteEnabled ? (
+                    <EnvironmentSwitcher
+                      servers={environmentServers}
+                      statuses={environmentStatuses}
+                      activeSlot={activeSlot}
+                      pendingApprovalsBySlot={pendingApprovalCounts}
+                      onSelectSlot={(slot) => void switchSlot(slot)}
+                      onManageServers={() => prefs.setSettingsOpen(true)}
+                    />
+                  ) : null
+                }
+              />
+            </WorkspaceActionsProvider>
           </div>
           <div className="app-main relative flex min-w-0 flex-1 flex-col">
             {/*

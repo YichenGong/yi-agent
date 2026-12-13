@@ -52,6 +52,7 @@ import { Popover } from "../ui/Popover";
 import { LeadAvatar } from "./LeadAvatar";
 import { LeadAvatarPicker } from "./LeadAvatarPicker";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
+import { useOptionalWorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadContextMenu";
 import { useI18n } from "../lib/i18n";
 import { t as translate } from "../lib/i18n";
@@ -294,35 +295,35 @@ export function ThreadSidebar({
   pinned,
   statuses,
   unread,
-  onSelect,
-  onRename,
-  onDelete,
-  onFork,
-  onTogglePin,
-  onReorderPinned,
-  onSetTag,
-  onSetLeadAvatar,
-  onBatchDelete,
-  onBatchTogglePin,
-  onBatchSetTag,
-  onBatchFork,
-  onCreateGroup,
-  onUpdateGroup,
-  onSetGroupMembers,
-  onDeleteGroup,
-  onError,
+  onSelect: onSelectProp,
+  onRename: onRenameProp,
+  onDelete: onDeleteProp,
+  onFork: onForkProp,
+  onTogglePin: onTogglePinProp,
+  onReorderPinned: onReorderPinnedProp,
+  onSetTag: onSetTagProp,
+  onSetLeadAvatar: onSetLeadAvatarProp,
+  onBatchDelete: onBatchDeleteProp,
+  onBatchTogglePin: onBatchTogglePinProp,
+  onBatchSetTag: onBatchSetTagProp,
+  onBatchFork: onBatchForkProp,
+  onCreateGroup: onCreateGroupProp,
+  onUpdateGroup: onUpdateGroupProp,
+  onSetGroupMembers: onSetGroupMembersProp,
+  onDeleteGroup: onDeleteGroupProp,
+  onError: onErrorProp,
   tagNames,
-  onNew,
-  onRemoveWorkspace,
-  onBrowse,
-  onOpenKanban,
+  onNew: onNewProp,
+  onRemoveWorkspace: onRemoveWorkspaceProp,
+  onBrowse: onBrowseProp,
+  onOpenKanban: onOpenKanbanProp,
   kanbanAdded = [],
-  onAddKanban,
-  onRemoveKanban,
+  onAddKanban: onAddKanbanProp,
+  onRemoveKanban: onRemoveKanbanProp,
   activeKanbanProject = null,
-  onOpenSettings,
-  onLinkFolder,
-  onUnlinkFolder,
+  onOpenSettings: onOpenSettingsProp,
+  onLinkFolder: onLinkFolderProp,
+  onUnlinkFolder: onUnlinkFolderProp,
   isMobile = false,
   statusStale = false,
   runningSubagents = 0,
@@ -339,15 +340,15 @@ export function ThreadSidebar({
   statuses: Map<string, ThreadStatus>;
   /** thread_id → 最近一轮结束状态；含 key 即有未读点。 */
   unread: Map<string, TurnStatus>;
-  onSelect: (id: string) => void;
-  onRename: (id: string, title: string) => void;
-  onDelete: (id: string) => void;
-  onFork: (id: string) => void;
-  onTogglePin: (id: string, pinned: boolean) => void;
+  onSelect?: (id: string) => void;
+  onRename?: (id: string, title: string) => void;
+  onDelete?: (id: string) => void;
+  onFork?: (id: string) => void;
+  onTogglePin?: (id: string, pinned: boolean) => void;
   /** 置顶分区拖拽落点：新的从顶到底顺序。 */
-  onReorderPinned: (orderedIds: string[]) => void;
+  onReorderPinned?: (orderedIds: string[]) => void;
   /** 给会话打 / 清颜色标签（`TagId` 或 null=清除）。 */
-  onSetTag: (id: string, tag: TagId | null) => void;
+  onSetTag?: (id: string, tag: TagId | null) => void;
   /**
    * 设置 / 恢复组长头像（`null` = 恢复默认）。缺省时不渲染头像选择浮层，
    * 头像仍是只读图标——宿主尚未接上 RPC 时侧栏依然可用。
@@ -362,29 +363,29 @@ export function ThreadSidebar({
   onBatchSetTag?: (ids: string[], tag: TagId | null) => void | Promise<void>;
   onBatchFork?: (ids: string[]) => void | Promise<void>;
   /** 用选中的会话建组。成功返回新组 id，null 表示失败（保留编辑器）。 */
-  onCreateGroup: (
+  onCreateGroup?: (
     workspace: string,
     name: string,
     description: string,
     threadIds: string[],
   ) => Promise<string | null>;
   /** 改组名 / 描述。`patch` 只带要改的字段。 */
-  onUpdateGroup: (
+  onUpdateGroup?: (
     workspace: string,
     groupId: string,
     patch: { name?: string; description?: string },
   ) => Promise<boolean>;
-  onSetGroupMembers: (workspace: string, groupId: string, threadIds: string[]) => Promise<boolean>;
-  onDeleteGroup: (workspace: string, groupId: string) => Promise<boolean>;
+  onSetGroupMembers?: (workspace: string, groupId: string, threadIds: string[]) => Promise<boolean>;
+  onDeleteGroup?: (workspace: string, groupId: string) => Promise<boolean>;
   /** 侧栏自身的动作错误（如跨目录建组），落进会话错误区。 */
-  onError: (message: string) => void;
+  onError?: (message: string) => void;
   /** 已解析的标签显示名（6 键齐全，由 App 经 `resolveTagNames` 得到）。 */
   tagNames: Record<TagId, string>;
   /** No cwd → App opens the picker; with cwd → create in that dir. */
-  onNew: (cwd?: string) => void;
-  onRemoveWorkspace: (cwd: string) => void;
+  onNew?: (cwd?: string) => void;
+  onRemoveWorkspace?: (cwd: string) => void;
   /** Open the native folder picker (App adds the dir + creates a thread). */
-  onBrowse: () => void;
+  onBrowse?: () => void;
   /**
    * 打开某个项目的看板。
    *
@@ -406,11 +407,11 @@ export function ThreadSidebar({
    * 一眼可辨：主区域整页换成看板之后，侧栏是唯一的定位参照。
    */
   activeKanbanProject?: string | null;
-  onOpenSettings: () => void;
+  onOpenSettings?: () => void;
   /** 把某个主根与用户选中的目录关联（由 App 弹原生目录选择器）。 */
-  onLinkFolder: (primary: string) => void;
+  onLinkFolder?: (primary: string) => void;
   /** 解除某个附属根的关联。 */
-  onUnlinkFolder: (child: string) => void;
+  onUnlinkFolder?: (child: string) => void;
   /** 手机端才挂长按（= 右键）；桌面端保持现状，不装监听、不渲染会话菜单。 */
   isMobile?: boolean;
   /** 内容来自缓存、尚未与服务器对齐时置 true：徽标降透明并标注"可能过期"。
@@ -446,6 +447,56 @@ export function ThreadSidebar({
    */
   environmentSwitcher?: ReactNode;
 }) {
+  /**
+   * 动作表的来源次序：显式 prop 优先，缺省回落到 `WorkspaceActionsContext`。
+   *
+   * 两条路都要留。prop 让侧栏可以脱离 App 单独渲染（既有大量单测直传 props）；
+   * Context 是生产路径的唯一来源（`App` 不再逐个透传 26 个回调）。次序不能反：
+   * Context 若盖过显式注入，调用方就失去了覆盖能力。
+   *
+   * **能力项**（`onSetLeadAvatar` / `onBatch*` / `onOpenKanban` / `onAddKanban` /
+   * `onRemoveKanban`）刻意**不给** `?? NOOP` 兜底：它们缺失时的语义是「入口整块
+   * 不渲染」（见各自的 `{cond && onX && (...)}` 闸门），补一个空函数会把「没有
+   * 这个能力」变成「有个点了没反应的按钮」。
+   */
+  const ctxActions = useOptionalWorkspaceActions();
+  /**
+   * 必填动作的兜底空实现。
+   *
+   * props 改成可选之后，类型上不再保证它们存在，但**语义上它们仍是必填**：`App`
+   * 与既有单测恒提供。这里兜一个空函数只为类型收敛，不改变既有行为——既没有
+   * Provider 也没传 prop 时，本来也无动作可做。能力项（下面那几个不带 `NOOP`
+   * 的）刻意不兜：它们缺失要表现为「入口不渲染」。
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const NOOP = ((..._args: any[]): void => {}) as any;
+  const onSelect = onSelectProp ?? ctxActions?.onSelect ?? NOOP;
+  const onRename = onRenameProp ?? ctxActions?.onRename ?? NOOP;
+  const onDelete = onDeleteProp ?? ctxActions?.onDelete ?? NOOP;
+  const onFork = onForkProp ?? ctxActions?.onFork ?? NOOP;
+  const onTogglePin = onTogglePinProp ?? ctxActions?.onTogglePin ?? NOOP;
+  const onReorderPinned = onReorderPinnedProp ?? ctxActions?.onReorderPinned ?? NOOP;
+  const onSetTag = onSetTagProp ?? ctxActions?.onSetTag ?? NOOP;
+  const onSetLeadAvatar = onSetLeadAvatarProp ?? ctxActions?.onSetLeadAvatar;
+  const onBatchDelete = onBatchDeleteProp ?? ctxActions?.onBatchDelete;
+  const onBatchTogglePin = onBatchTogglePinProp ?? ctxActions?.onBatchTogglePin;
+  const onBatchSetTag = onBatchSetTagProp ?? ctxActions?.onBatchSetTag;
+  const onBatchFork = onBatchForkProp ?? ctxActions?.onBatchFork;
+  const onCreateGroup = onCreateGroupProp ?? ctxActions?.onCreateGroup ?? NOOP;
+  const onUpdateGroup = onUpdateGroupProp ?? ctxActions?.onUpdateGroup ?? NOOP;
+  const onSetGroupMembers = onSetGroupMembersProp ?? ctxActions?.onSetGroupMembers ?? NOOP;
+  const onDeleteGroup = onDeleteGroupProp ?? ctxActions?.onDeleteGroup ?? NOOP;
+  const onError = onErrorProp ?? ctxActions?.onError ?? NOOP;
+  const onNew = onNewProp ?? ctxActions?.onNew ?? NOOP;
+  const onRemoveWorkspace =
+    onRemoveWorkspaceProp ?? ctxActions?.onRemoveWorkspace ?? NOOP;
+  const onBrowse = onBrowseProp ?? ctxActions?.onBrowse ?? NOOP;
+  const onOpenKanban = onOpenKanbanProp ?? ctxActions?.onOpenKanban;
+  const onAddKanban = onAddKanbanProp ?? ctxActions?.onAddKanban;
+  const onRemoveKanban = onRemoveKanbanProp ?? ctxActions?.onRemoveKanban;
+  const onOpenSettings = onOpenSettingsProp ?? ctxActions?.onOpenSettings ?? NOOP;
+  const onLinkFolder = onLinkFolderProp ?? ctxActions?.onLinkFolder ?? NOOP;
+  const onUnlinkFolder = onUnlinkFolderProp ?? ctxActions?.onUnlinkFolder ?? NOOP;
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const { t } = useI18n();
