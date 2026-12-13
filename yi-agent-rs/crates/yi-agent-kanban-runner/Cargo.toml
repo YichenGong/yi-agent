@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+# `.yi-agent` 后缀规则的单源实现（零第三方依赖）。
+yi-agent-paths.workspace = true
 yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
 yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
 chrono = { workspace = true, features = ["serde"] }
@@ -16,4 +18,7 @@ libc = "0.2"
 sha2 = "0.10"
 
 [dev-dependencies]
+# 只为「resident 落点与宿主逐字一致」的对照测试（tests/resident_parity.rs）。
+# 不参与运行期依赖：插件运行时仍只依赖零依赖的 yi-agent-paths。
+yi-agent-store = { workspace = true }
 tempfile = "3"

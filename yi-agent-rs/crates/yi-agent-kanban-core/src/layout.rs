@@ -33,29 +33,15 @@ pub fn project_root(state_dir: &Path) -> PathBuf {
 /// 实例根：`$YI_AGENT_HOME/.yi-agent`（末级不是 `.yi-agent` 就补一层），
 /// 未设置则 `$HOME/.yi-agent`。
 ///
-/// 与 `yi_agent_flags::store`、`yi_agent_store::paths::instance_home` **逐字一致**。
-/// 看板刻意不依赖那两个 crate（它要保持通用、可独立测），所以这条规则在这里
-/// 手写一份，由测试钉住。
+/// 规则本身只有一份实现，在零依赖的 [`yi_agent_paths`]；这里只做转发，不再有
+/// 第二份可以漂移的副本。宿主、`yi-agent-flags`、socket 解析全都调同一个函数。
 ///
 /// **为什么全局层偏好必须跟着它走**：`YI_AGENT_HOME` 是"这是哪个实例"的唯一
 /// 答案。多实例并存时（开发版与正式版各一个）若全局层仍然读 `$HOME`，两个实例
 /// 会共用同一份偏好，一个实例的开关会悄悄改变另一个实例的行为——这正是
 /// 打包独立 app 时踩过的坑。跟随实例根，副作用就只落在自己那份上。
 pub fn instance_home() -> Option<PathBuf> {
-    let override_value = std::env::var_os("YI_AGENT_HOME").filter(|value| !value.is_empty());
-    if let Some(dir) = override_value {
-        let dir = PathBuf::from(dir);
-        if dir.as_os_str().is_empty() {
-            // 与 `yi_agent_flags` 一致：空值视作未设置，落到 HOME 分支。
-        } else if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-            return Some(dir);
-        } else {
-            return Some(dir.join(".yi-agent"));
-        }
-    }
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".yi-agent"))
+    yi_agent_paths::instance_home()
 }
 
 /// 全局层偏好路径：`<实例根>/preferences.json`。解析不出实例根时返回 `None`。

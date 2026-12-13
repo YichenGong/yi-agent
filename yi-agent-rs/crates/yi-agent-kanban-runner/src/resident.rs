@@ -15,18 +15,32 @@
 //! 与宿主同一口径，否则一份读到一半的坏文件会被下一次写入抹掉，登记就此
 //! 消失。
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// 宿主通用目录：`$HOME/.yi-agent`。`HOME` 缺失返回 `None`。
+/// 宿主通用目录：`<实例根>`（`YI_AGENT_HOME` 优先，否则 `$HOME/.yi-agent`）。
 ///
-/// 与 `yi_agent_store::resident::default_dir` 同义：这个目录是所有项目共享的
-/// 宿主级状态目录，登记文件只是它里面的一个文件。
+/// 与 `yi_agent_store::resident::default_dir` **同一个函数**：两者都转发到
+/// [`yi_agent_paths::instance_home`]。这个目录是所有项目共享的宿主级状态目录，
+/// 登记文件只是它里面的一个文件；两侧必须逐字一致，否则插件写下的登记落在宿主
+/// 从不读取的地方——多实例（开发版 + 正式版）并存时登记等于没写。
 pub fn default_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".yi-agent"))
+    default_dir_from(
+        std::env::var_os("YI_AGENT_HOME").as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )
+}
+
+/// [`default_dir`] 的纯函数内核：传入值而不是读进程环境，测试才没有竞态。
+///
+/// `#[doc(hidden)] pub` 而不是私有：跨 crate 的落点对照测试（`tests/resident_parity.rs`）
+/// 必须在**独立进程**里比较宿主与插件的结果——本 crate 的 lib 测试里
+/// `cli.rs` 会改 `YI_AGENT_HOME` 再复原，同进程内比较会读到那个中间值。
+#[doc(hidden)]
+pub fn default_dir_from(override_value: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    yi_agent_paths::instance_home_from_env(override_value, home)
 }
 
 /// 登记文件路径：`<dir>/resident-daemons.json`。
@@ -201,6 +215,46 @@ mod tests {
             std::fs::read_to_string(registry_path(dir.path())).unwrap(),
             "{ not json"
         );
+    }
+
+    /// 回归：`YI_AGENT_HOME` 必须生效（多实例并存时落点跟实例走）。
+    ///
+    /// 修复前 `default_dir()` 只读 `HOME`，于是插件把 `resident-daemons.json`
+    /// 写在 `$HOME/.yi-agent`，而宿主（`yi_agent_store::resident::default_dir()`）
+    /// 读的是实例根——两边指向不同文件，登记等于没写。这里断言**纯函数**，不碰
+    /// 进程环境，所以与并行测试无竞态。
+    #[test]
+    fn default_dir_respects_yi_agent_home_override() {
+        // 契约：覆盖值不带 `.yi-agent` 时补一层；它必须压过 `HOME`。
+        assert_eq!(
+            default_dir_from(
+                Some(OsStr::new("/tmp/isolated")),
+                Some(Path::new("/Users/me"))
+            ),
+            Some(PathBuf::from("/tmp/isolated/.yi-agent")),
+            "YI_AGENT_HOME must win over HOME, not be silently ignored"
+        );
+
+        // 已经叫 `.yi-agent` 时不重复追加（否则会落到 `…/.yi-agent/.yi-agent`）。
+        assert_eq!(
+            default_dir_from(
+                Some(OsStr::new("/tmp/isolated/.yi-agent")),
+                Some(Path::new("/Users/me"))
+            ),
+            Some(PathBuf::from("/tmp/isolated/.yi-agent"))
+        );
+
+        // 未设置或空串才回退到 `HOME`；空串与宿主同样视作未设置。
+        for unset in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                default_dir_from(unset, Some(Path::new("/Users/me"))),
+                Some(PathBuf::from("/Users/me/.yi-agent")),
+                "an unset override must fall back to HOME: {unset:?}"
+            );
+        }
+
+        // 三级来源都不可用时不猜一个目录。
+        assert_eq!(default_dir_from(None, None), None);
     }
 
     #[test]

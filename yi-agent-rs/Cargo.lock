@@ -5243,6 +5243,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "yi-agent-paths",
 ]
 
 [[package]]
@@ -5254,6 +5255,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "yi-agent-paths",
 ]
 
 [[package]]
@@ -5269,6 +5271,8 @@ dependencies = [
  "toml",
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
+ "yi-agent-paths",
+ "yi-agent-store",
 ]
 
 [[package]]
