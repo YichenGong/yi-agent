@@ -842,12 +842,11 @@ impl BoardService {
         // 3) 合并队列：用户确认过的卡在这里排到队。放在启动之前——合并优先，
         //    且它一拍最多开一个、开完即返回，本拍不会再起新会话。
         //    余量为 0 时不动队：合并回合一样要跑一次真实的模型回合。
-        if budget > 0 && !settled_merge {
-            let mut inner = self.lock();
-            if let Some(action) = self.promote_merge_queue(&mut inner, limit, capabilities, threads)
-            {
-                return Ok(Some(action));
-            }
+        if budget > 0
+            && !settled_merge
+            && let Some(action) = self.promote_merge_queue(limit, capabilities, threads)
+        {
+            return Ok(Some(action));
         }
         // 4) 启动：队首、有名额、日历放行 → 交出 `launch`。
         let cards = self.locked_cards();
@@ -1270,7 +1269,6 @@ impl BoardService {
     /// 等额度,期间本项目所有合并都被堵住,而它们本可以排在后面等着。
     fn promote_merge_queue(
         &self,
-        inner: &mut Inner,
         limit: u16,
         capabilities: &DriverCapabilities,
         threads: &[ThreadFacts],
@@ -1349,7 +1347,10 @@ impl BoardService {
             //
             //    已经在跑的卡（绑定变了、或模型早写了一轮）不该再领第二份:
             //    `reconcile_leases` 已经按活会话给它记过一份。
-            let already_leased = inner.leases.contains_key(&card.id);
+            let already_leased = {
+                let inner = self.lock();
+                inner.leases.contains_key(&card.id)
+            };
             // 名额拿不到就整拍不推进（换一张卡也一样拿不到）。用 `then` +
             // `?` 表达，而不是 `let...else`：后者在 `Option` 返回里会被
             // Clippy 要求改成 `?`，但 `?` 只能直接返回 `None`，包不进 `Some`。
@@ -1380,20 +1381,18 @@ impl BoardService {
                 }
             };
             // c) 目标树与 objective。
-            let action_id = self.next_action_id(inner);
+            let action_id = self.mint_action_id();
             match resume {
                 Some(mut ledger) => {
                     ledger.action_id = action_id.clone();
-                    if let Some(action) = self.dispatch_resume(inner, &card, &ledger, gate, lease) {
+                    if let Some(action) = self.dispatch_resume(&card, &ledger, gate, lease) {
                         return Some(action);
                     }
                     // 落盘失败:安全门与名额都留着,本拍不再派别的。下一拍重来。
                     return None;
                 }
                 None => {
-                    if let Some(action) =
-                        self.dispatch_standalone(inner, &card, &action_id, gate, lease)
-                    {
+                    if let Some(action) = self.dispatch_standalone(&card, &action_id, gate, lease) {
                         return Some(action);
                     }
                     return None;
@@ -1465,7 +1464,6 @@ impl BoardService {
     /// 再写 `Running`,两步都成功才把动作交出去。
     fn dispatch_resume(
         &self,
-        inner: &mut Inner,
         card: &Card,
         ledger: &ResumeLedger,
         gate: crate::merge_lock::MergeLock,
@@ -1473,6 +1471,8 @@ impl BoardService {
     ) -> Option<DriverAction> {
         // 目标树要在写记录**之前**准备好:准备失败就不该留下任何安全记录。
         // 合并在这棵树里做,而开发树只用来定位原会话。
+        //
+        // `base` 只算一次:派发失败时要 CAS 清掉安全记录,而 objective 也要用它。
         let base = card
             .base_ref
             .clone()
@@ -1530,6 +1530,12 @@ impl BoardService {
             board
                 .transition(&card.id, CardState::Running)
                 .map_err(|error| error.to_string())?;
+            // 退队标记与 `Running` 在**同一次提交**里落地:两次 `with_board` 会留下
+            // 一个「已 Running、还带着 merge_queued_at」的中间窗口,那一拍里这张
+            // 卡既不该再排队、又看起来像刚排进来的。
+            if let Some(live) = board.get_mut(&card.id) {
+                live.clear_merge_queued();
+            }
             crate::merge_attempt::save(&self.state_dir, &record)
                 .map_err(|error| format!("could not record the merge attempt: {error}"))
         });
@@ -1558,34 +1564,50 @@ impl BoardService {
             return None;
         }
         // 记录与 `Running` 都已落盘,现在才把动作交出去。
-        if let Err(error) = persist::with_board(&self.state_dir, |board| {
-            if let Some(live) = board.get_mut(&card.id) {
-                live.clear_merge_queued();
+        //
+        // 防御:提交内存态前重验合并门仍空着。`promote_merge_queue` 全程不持锁,
+        // 同一进程的另一拍理论上可能已经拿到门;此时**不能**覆盖它。按 CAS 清掉
+        // 本次刚写的记录与 holder,把门和名额丢在锁外,返回 `None`。
+        let committed = {
+            let mut inner = self.lock();
+            if inner.merge_gate.is_some() {
+                Err((gate, lease))
+            } else {
+                inner.merge_gate = Some(gate);
+                if let Some(lease) = lease {
+                    inner.leases.insert(card.id.clone(), lease);
+                }
+                inner.pending_actions.insert(
+                    ledger.action_id.clone(),
+                    PendingAction {
+                        card_id: card.id.clone(),
+                        kind: PendingKind::ResumeForMerge,
+                        resume: Some(ledger.clone()),
+                    },
+                );
+                Ok(())
             }
-            Ok(())
-        }) {
+        };
+        if let Err((gate, lease)) = committed {
             eprintln!(
-                "yi-agent kanban: could not clear the queue mark for {}: {error}",
+                "yi-agent kanban: merge gate already occupied while committing {}",
                 card.id
             );
+            let _ = crate::merge_attempt::clear_if_matches(
+                &self.state_dir,
+                &card.id.0,
+                &ledger.action_id,
+            );
+            let _ = crate::merge_lock::clear_holder_if_matches(
+                &self.state_dir,
+                &card.id.0,
+                std::process::id(),
+            );
+            drop(gate);
+            drop(lease);
+            return None;
         }
-        inner.merge_gate = Some(gate);
-        if let Some(lease) = lease {
-            inner.leases.insert(card.id.clone(), lease);
-        }
-        inner.pending_actions.insert(
-            ledger.action_id.clone(),
-            PendingAction {
-                card_id: card.id.clone(),
-                kind: PendingKind::ResumeForMerge,
-                resume: Some(ledger.clone()),
-            },
-        );
         let source = merge_source(card);
-        let base = card
-            .base_ref
-            .clone()
-            .unwrap_or_else(|| crate::merge::default_branch(&self.project_root));
         Some(DriverAction::ResumeAppend {
             action_id: ledger.action_id.clone(),
             card_id: card.id.0.clone(),
@@ -1606,7 +1628,6 @@ impl BoardService {
     /// 独立合并卡:沿用既有 `Launch` 路径（spec §6.8）。
     fn dispatch_standalone(
         &self,
-        inner: &mut Inner,
         card: &Card,
         action_id: &str,
         gate: crate::merge_lock::MergeLock,
@@ -1674,18 +1695,43 @@ impl BoardService {
             drop(lease);
             return None;
         }
-        inner.merge_gate = Some(gate);
-        if let Some(lease) = lease {
-            inner.leases.insert(card.id.clone(), lease);
+        // 与 `dispatch_resume` 同一防御:提交内存态前重验合并门仍空着。已有门
+        // 说明另一拍抢先,不能覆盖;按 CAS 清掉本次记录与 holder,锁外释放。
+        let committed = {
+            let mut inner = self.lock();
+            if inner.merge_gate.is_some() {
+                Err((gate, lease))
+            } else {
+                inner.merge_gate = Some(gate);
+                if let Some(lease) = lease {
+                    inner.leases.insert(card.id.clone(), lease);
+                }
+                inner.pending_actions.insert(
+                    action_id.to_string(),
+                    PendingAction {
+                        card_id: card.id.clone(),
+                        kind: PendingKind::LaunchForMerge,
+                        resume: None,
+                    },
+                );
+                Ok(())
+            }
+        };
+        if let Err((gate, lease)) = committed {
+            eprintln!(
+                "yi-agent kanban: merge gate already occupied while committing {}",
+                card.id
+            );
+            let _ = crate::merge_attempt::clear_if_matches(&self.state_dir, &card.id.0, action_id);
+            let _ = crate::merge_lock::clear_holder_if_matches(
+                &self.state_dir,
+                &card.id.0,
+                std::process::id(),
+            );
+            drop(gate);
+            drop(lease);
+            return None;
         }
-        inner.pending_actions.insert(
-            action_id.to_string(),
-            PendingAction {
-                card_id: card.id.clone(),
-                kind: PendingKind::LaunchForMerge,
-                resume: None,
-            },
-        );
         Some(DriverAction::Launch {
             action_id: action_id.to_string(),
             driver_project: self.project_root.to_string_lossy().into_owned(),
@@ -1719,12 +1765,6 @@ impl BoardService {
                 .set_detail(card_id, Some(reason.to_string()))
                 .map_err(|error| error.to_string())
         })
-    }
-
-    /// 取下一个动作 id。就地递增,避免在已持有 `inner` 的地方再锁一次。
-    fn next_action_id(&self, inner: &mut Inner) -> String {
-        inner.next_action_seq += 1;
-        format!("act-{}-{}", inner.action_nonce, inner.next_action_seq)
     }
 
     /// 合并视图配置：并发字段来自注入的 home（`None` 时回退真实 `$HOME`）。
