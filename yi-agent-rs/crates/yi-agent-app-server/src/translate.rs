@@ -137,6 +137,16 @@ pub struct Translator {
     /// 值更晚，另一端收到广播就 markRead 时写下的已读水位便盖不住它，重连后
     /// 蓝点复活。回合未结束时为 0。
     completed_at: i64,
+    /// 本次 driver 启动前已落盘的最后一轮展示快照。
+    ///
+    /// **只用于展示**：在尚未产生本轮新 provider 用量时，`usage_notification`
+    /// 用它填充通知里的单轮字段（`model` / `input_tokens` / `prompt_total_tokens` 等），
+    /// 避免空闲态或刚恢复时的 subagent 用量推送把客户端的 `model` / `promptTotal`
+    /// 冲成空或 0。
+    ///
+    /// 它**绝不**参与 `totals()` / `turn_totals()` / `committed` / `turn` 的累加，
+    /// 否则每次推送都会把上一轮用量重复计入累计值。
+    persisted_usage: Option<crate::thread_store::TurnUsage>,
 }
 
 impl Translator {
@@ -160,6 +170,7 @@ impl Translator {
             }),
             active_call_seq: 0,
             completed_at: 0,
+            persisted_usage: None,
         }
     }
 
@@ -169,6 +180,14 @@ impl Translator {
         gate: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
         self.inference_telemetry_gate = gate;
+        self
+    }
+
+    /// 注入会话恢复时已落盘的最后一轮快照。
+    ///
+    /// 见 `persisted_usage` 字段文档：仅供展示，不参与任何累计。
+    pub fn with_persisted_usage(mut self, usage: Option<crate::thread_store::TurnUsage>) -> Self {
+        self.persisted_usage = usage;
         self
     }
 
@@ -234,26 +253,54 @@ impl Translator {
         // subagent 累计一并归零：`/clear` 之后整段对话的历史都不存在了，
         // 留着旧子任务数字会让用户以为清空没生效。
         self.subagent = crate::protocol::SubagentTotals::default();
+        // 上一轮的展示快照同样作废：`/clear` 之后没有「上一轮」可展示了，
+        // 留着重启前的 model 会让归零通知继续带着旧模型名。
+        self.persisted_usage = None;
         vec![self.usage_notification()]
     }
 
     fn usage_notification(&self) -> Notification {
         let totals = self.totals();
+        // 单轮快照优先取实时数据；本回合还没有产生任何 provider 用量时，
+        // 回退到恢复时的落盘快照——只为显示，`total_*` 仍只由 `totals()` 决定。
+        let (model, input_tokens, output_tokens, cache_creation, cache_read, prompt_total) =
+            if !self.usage.is_empty() {
+                let prompt = if self.usage.input_tokens_exclude_cache {
+                    self.usage
+                        .input_tokens
+                        .saturating_add(self.usage.cache_read_input_tokens)
+                        .saturating_add(self.usage.cache_creation_input_tokens)
+                } else {
+                    self.usage.input_tokens
+                };
+                (
+                    self.usage.model.clone(),
+                    self.usage.input_tokens,
+                    self.usage.output_tokens,
+                    self.usage.cache_creation_input_tokens,
+                    self.usage.cache_read_input_tokens,
+                    prompt,
+                )
+            } else if let Some(u) = &self.persisted_usage {
+                (
+                    u.model.clone(),
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.cache_creation_input_tokens,
+                    u.cache_read_input_tokens,
+                    u.prompt_total_tokens.unwrap_or(u.input_tokens),
+                )
+            } else {
+                (String::new(), 0, 0, 0, 0, 0)
+            };
         Notification::TokenUsage {
             thread_id: self.thread_id.clone(),
-            model: self.usage.model.clone(),
-            input_tokens: self.usage.input_tokens,
-            output_tokens: self.usage.output_tokens,
-            cache_creation_input_tokens: self.usage.cache_creation_input_tokens,
-            cache_read_input_tokens: self.usage.cache_read_input_tokens,
-            prompt_total_tokens: if self.usage.input_tokens_exclude_cache {
-                self.usage
-                    .input_tokens
-                    .saturating_add(self.usage.cache_read_input_tokens)
-                    .saturating_add(self.usage.cache_creation_input_tokens)
-            } else {
-                self.usage.input_tokens
-            },
+            model,
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens: cache_creation,
+            cache_read_input_tokens: cache_read,
+            prompt_total_tokens: prompt_total,
             total_input_tokens: totals.input_tokens,
             total_output_tokens: totals.output_tokens,
             total_cache_creation_input_tokens: totals.cache_creation_input_tokens,
@@ -533,6 +580,9 @@ impl Translator {
                     self.settle_snapshot();
                 }
                 self.usage.merge(&model, &usage);
+                // 本进程已经产生了实时快照：之后一律以它为准，恢复时的落盘
+                // 快照作废（否则它会在下一次空闲推送里盖掉新数据）。
+                self.persisted_usage = None;
                 out.push(self.usage_notification());
             }
             AgentEvent::Done { reason } => {
@@ -1834,6 +1884,113 @@ mod tests {
                 assert_eq!(subagent_input_tokens, 500);
                 assert_eq!(subagent_output_tokens, 60);
                 assert_eq!(subagent_cache_read_tokens, 4000);
+            }
+            other => panic!("expected TokenUsage, got {other:?}"),
+        }
+    }
+
+    /// 会话恢复后、本回合尚未产生新调用时，driver 仍会推送 subagent 用量。
+    /// 那条 `TokenUsage` 必须沿用已落盘最后一轮的单轮快照（model / promptTotal），
+    /// 否则客户端的 model 与 promptTotal 会被冲成空 / 0；但这份快照是**展示用**的，
+    /// 绝不能并入 `total_*`，否则每次推送都会把累计值重复累加。
+    #[test]
+    fn set_subagent_totals_preserves_persisted_usage_without_double_counting() {
+        let baseline = UsageTotals {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_creation_input_tokens: 50,
+            cache_read_input_tokens: 300,
+        };
+        let persisted = crate::thread_store::TurnUsage {
+            model: "claude-sonnet-4".to_string(),
+            input_tokens: 400,
+            output_tokens: 80,
+            cache_creation_input_tokens: 10,
+            cache_read_input_tokens: 100,
+            prompt_total_tokens: Some(510),
+        };
+        let mut t =
+            Translator::new("t1".to_string(), baseline).with_persisted_usage(Some(persisted));
+
+        let n = t.set_subagent_totals(crate::protocol::SubagentTotals {
+            input: 600,
+            output: 90,
+            cache_read: 40,
+        });
+        match n {
+            Notification::TokenUsage {
+                model,
+                input_tokens,
+                output_tokens,
+                prompt_total_tokens,
+                total_input_tokens,
+                total_output_tokens,
+                subagent_input_tokens,
+                subagent_output_tokens,
+                subagent_cache_read_tokens,
+                ..
+            } => {
+                assert_eq!(model, "claude-sonnet-4");
+                assert_eq!(input_tokens, 400);
+                assert_eq!(output_tokens, 80);
+                assert_eq!(prompt_total_tokens, 510);
+                assert_eq!(
+                    total_input_tokens, 1000,
+                    "must not double-count persisted usage"
+                );
+                assert_eq!(total_output_tokens, 200);
+                assert_eq!(subagent_input_tokens, 600);
+                assert_eq!(subagent_output_tokens, 90);
+                assert_eq!(subagent_cache_read_tokens, 40);
+            }
+            other => panic!("expected TokenUsage, got {other:?}"),
+        }
+
+        // Starting a new turn and receiving a live usage event must not settle persisted_usage.
+        t.set_turn("turn-2".to_string());
+        let events = t.on_event(AgentEvent::Usage {
+            model: "claude-sonnet-4".to_string(),
+            usage: TokenUsage {
+                input_tokens: 50,
+                output_tokens: 10,
+                ..Default::default()
+            },
+        });
+        let last = events.last().expect("must emit TokenUsage");
+        match last {
+            Notification::TokenUsage {
+                total_input_tokens,
+                total_output_tokens,
+                ..
+            } => {
+                assert_eq!(*total_input_tokens, 1050);
+                assert_eq!(*total_output_tokens, 210);
+            }
+            other => panic!("expected TokenUsage, got {other:?}"),
+        }
+
+        // `/clear` must drop persisted_usage as well.
+        let mut t2 = Translator::new("t1".to_string(), baseline).with_persisted_usage(Some(
+            crate::thread_store::TurnUsage {
+                model: "claude-sonnet-4".to_string(),
+                input_tokens: 400,
+                output_tokens: 80,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                prompt_total_tokens: Some(400),
+            },
+        ));
+        let cleared = t2.reset_totals();
+        match &cleared[0] {
+            Notification::TokenUsage {
+                model,
+                input_tokens,
+                total_input_tokens,
+                ..
+            } => {
+                assert_eq!(model, "");
+                assert_eq!(input_tokens, &0);
+                assert_eq!(total_input_tokens, &0);
             }
             other => panic!("expected TokenUsage, got {other:?}"),
         }

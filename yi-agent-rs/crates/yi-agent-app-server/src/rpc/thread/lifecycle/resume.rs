@@ -5,11 +5,11 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, TurnStatus};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay, ensure_children_watch,
-    err_response, interrupt_and_wait_for_persist, notify_delegation_unavailable, ok_response,
-    require_thread_id, run_thread_driver, store_lookup, watch_processes, with_session_extra_roots,
-    with_session_model_ref, with_session_preserve_thinking, with_session_reasoning_effort,
-    write_notification, write_notification_await, write_response,
+    BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay, err_response,
+    interrupt_and_wait_for_persist, notify_delegation_unavailable, ok_response,
+    replace_children_watch, require_thread_id, run_thread_driver, store_lookup, watch_processes,
+    with_session_extra_roots, with_session_model_ref, with_session_preserve_thinking,
+    with_session_reasoning_effort, write_notification, write_notification_await, write_response,
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
 use serde_json::json;
@@ -510,14 +510,15 @@ pub(crate) async fn handle(
             // 所以第一轮轮询拿到真表时**应当**推出去(见 `watch_children` 首帧跳过
             // 的前提)。顺带避开一次阻塞式 IPC —— resume 是热路径,daemon 卡住时
             // 那次同步读会把它拖到 30 秒超时。
-            ensure_children_watch(
+            replace_children_watch(
                 state.hub,
                 state.runtimes,
                 state.threads,
                 &thread_id,
                 Vec::new(),
                 state.children_watches,
-            );
+            )
+            .await;
 
             let driver_hub = Arc::clone(state.hub);
             let driver_client = state.client.clone();

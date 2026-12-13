@@ -274,6 +274,30 @@ export function wireTotalsToTotals(t: WireTotals | null | undefined): UsageTotal
   };
 }
 
+/** `thread/readItems` 回包里的 subagent 汇总（线形状，可选）。 */
+export interface WireSubagentTotals {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+}
+
+/**
+ * 线形状 → 客户端形状。
+ *
+ * 老服务端不发这个字段，`undefined`/`null` 一律返回 `null`：调用方据此跳过
+ * 垫底，而不是写进一个全零值把后续判断搅乱。
+ */
+export function wireSubagentTotalsToTotals(
+  w: WireSubagentTotals | null | undefined,
+): SubagentTotals | null {
+  if (!w) return null;
+  return {
+    input: w.input_tokens ?? 0,
+    output: w.output_tokens ?? 0,
+    cacheRead: w.cache_read_tokens ?? 0,
+  };
+}
+
 /** 线形状 → 客户端形状。缺失 cache 字段按 0 处理（与通知路径同一口径）。 */
 export function wireUsageToUsage(u: WireUsage | null | undefined): Usage | null {
   if (!u) return null;

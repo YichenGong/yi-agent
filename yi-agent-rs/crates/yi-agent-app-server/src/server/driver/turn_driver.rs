@@ -109,13 +109,15 @@ pub(crate) async fn run_thread_driver(
     // 故即便 resume 后计数器归 1,新 item 也不会与回放的历史 id 冲突。
     // 累计基线：本 thread 已落盘轮次之和。读失败按 0 处理——最坏是首次打开时
     // 累计偏小，绝不能让 driver 起不来。
-    let baseline = store
+    let (baseline, persisted_usage) = store
         .load(&thread_id)
         .ok()
         .flatten()
-        .map(|loaded| loaded.totals)
+        .map(|loaded| (loaded.totals, loaded.usage))
         .unwrap_or_default();
-    let mut translator = Translator::new(thread_id.clone(), baseline);
+    // `persisted_usage` 只用于填充空闲态推送里的单轮展示字段，不参与累计。
+    let mut translator =
+        Translator::new(thread_id.clone(), baseline).with_persisted_usage(persisted_usage);
     // `/clear` 之前已经烧掉的 subagent 用量。daemon 的 task 记录不会随 clear 删除，
     // 故必须靠基线把旧量扣掉，否则清零后旧数字会被下一次推送带回来。
     let mut subagent_baseline = SubagentTotals::default();

@@ -89,12 +89,14 @@ import type {
   ThreadCompactResult,
   ThreadSummary,
   TurnStatus,
+  WireSubagentTotals,
   WireTotals,
   WireUsage,
   WorkspaceGroup,
 } from "./lib/protocol";
 import {
   NO_SUBAGENTS,
+  wireSubagentTotalsToTotals,
   wireTotalsToTotals,
   wireUsageToUsage,
 } from "./lib/protocol";
@@ -2020,6 +2022,11 @@ export default function App() {
     // `/usage` 就永远显示「没有用量」。
     v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
     v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+    // 只读路径不会有 live subagent 用量通知：用回包里的汇总垫底；
+    // 已收到 live 值时 `Session` 会自行拒绝覆盖。
+    v.session.adoptPersistedSubagentTotals(
+      wireSubagentTotalsToTotals(r.subagentTotals),
+    );
     if (mode === "after") {
       // 差量补齐命中时服务端只回增量，分页状态不动（与 `silentTopUp` 同口径）；
       // 只有它明确退化成了尾部窗口才重建。
@@ -2372,6 +2379,11 @@ export default function App() {
                 v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
                 // 累计值同理：它是会话历史之和，只从服务端来，本地无从推导。
                 v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+                // 只读路径不会有 live subagent 用量通知：用回包里的汇总垫底；
+                // 已收到 live 值时 `Session` 会自行拒绝覆盖。
+                v.session.adoptPersistedSubagentTotals(
+                  wireSubagentTotalsToTotals(r.subagentTotals),
+                );
                 force((n) => n + 1);
               }
             } catch (e) {
@@ -2555,6 +2567,7 @@ export default function App() {
               items: Item[];
               usage?: WireUsage | null;
               totals?: WireTotals | null;
+              subagentTotals?: WireSubagentTotals | null;
             }>(
               "thread/readItems",
               after ? { threadId: id, afterItemId: after } : { threadId: id },
@@ -2574,6 +2587,11 @@ export default function App() {
               // 同远端分支：这是运行中会话唯一的数据来源。
               v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
               v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+              // 只读路径不会有 live subagent 用量通知：用回包里的汇总垫底；
+              // 已收到 live 值时 `Session` 会自行拒绝覆盖。
+              v.session.adoptPersistedSubagentTotals(
+                wireSubagentTotalsToTotals(r.subagentTotals),
+              );
               force((n) => n + 1);
             }
           } catch {
@@ -3895,6 +3913,11 @@ export default function App() {
             }
             v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
             v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+            // 只读路径不会有 live subagent 用量通知：用回包里的汇总垫底；
+            // 已收到 live 值时 `Session` 会自行拒绝覆盖。
+            v.session.adoptPersistedSubagentTotals(
+              wireSubagentTotalsToTotals(r.subagentTotals),
+            );
             force((n) => n + 1);
           } catch {
             // 静默：补齐是附加能力，读失败就保留已有内容。
