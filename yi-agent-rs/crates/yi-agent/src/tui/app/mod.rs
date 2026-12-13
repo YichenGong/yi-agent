@@ -657,11 +657,6 @@ impl SideSession {
     }
 }
 
-/// 把 runtime 的转录项映射成既有 `HistoryCell`，复用现成的渲染与折行。
-///
-/// 刻意不把旁支 item 转成 `AgentEvent` 再喂 `TurnLog`:那条路径会写父会话的
-/// 落盘与用量，而旁支一个字节都不该进父文件。
-
 /// 看板异步结果：事件循环从不直接做 socket/文件 I/O，而是把它丢进
 /// `spawn_blocking`，结果从这条通道回到下一帧。
 #[derive(Debug)]
@@ -1869,7 +1864,7 @@ impl TuiApp {
                         handle_paste(
                             text,
                             &mut self.main_input,
-                            &mut self.main_history,
+                            &self.main_history,
                             &self.popups.runtime_popup,
                             &mut self.loop_bk.pending_quit,
                             &mut self.popups.popup,
@@ -1898,17 +1893,6 @@ impl TuiApp {
         Ok(self.loop_bk.queued.len())
     }
 }
-
-/// Top-level runtime popup: a Bash-tasks tab and a managed-processes tab,
-/// switched with Tab. Wraps the per-tab popup state machines.
-/// Pick the tab Ctrl+P lands on, given what is actually running.
-///
-/// Bash work outranks managed processes, which outrank subagents: the first
-/// tab with a live count wins, and an empty board still opens Bash so Ctrl+P is
-/// never a no-op. Subagents only take the landing when they are the *only*
-/// thing running (e.g. the root is waiting on its children and nothing else is
-/// in flight). This pins `(0,0,2) -> Agents`, `(1,0,2) -> BashTasks`,
-/// `(0,1,2) -> Processes`, and the all-empty case to BashTasks.
 
 /// 应用两条追加生命周期事件（收据 / 回推）。
 ///
@@ -2025,22 +2009,6 @@ fn dispatch_session_model_switch(
         ),
     }
 }
-
-/// 把一条选择器条目渲染成一行显示文本。
-///
-/// 纯函数：`render_model_picker` 用它，测试也直接用它，避免「测试断言的字面量」
-/// 与「渲染真正输出的字面量」两处各写一遍而悄悄漂移。
-///
-/// 标记用方括号 `[当前]`/`[默认]`/`[子 agent]`——这是选择器唯一的模型清单画法，
-/// 不要再引入第二套词汇。
-
-/// Build the popup widget for rendering.
-///
-/// `height` is the popup's row budget, borders included -- the area the layout
-/// actually gave us, which a squeezed terminal can make smaller than the popup
-/// asked for. Only the windowed commands are drawn; the renderer clips the
-/// rest, so rendering the whole list would hide the highlighted row once the
-/// selection scrolls past the visible rows.
 
 #[cfg(test)]
 mod tests;

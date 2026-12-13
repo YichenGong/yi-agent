@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// 构造用于渲染的弹窗 widget。
+///
+/// `height` 是弹窗的行预算（含边框）——布局实际给出的区域，终端被挤压时
+/// 可能比弹窗请求的更小。只有窗口内的命令会被画出；渲染器会裁掉其余部分，
+/// 所以整表都画会让高亮行在选中项滚出可见区后消失。
 pub(crate) fn build_popup_with<'a>(
     popup: &'a CommandPopup,
     height: u16,

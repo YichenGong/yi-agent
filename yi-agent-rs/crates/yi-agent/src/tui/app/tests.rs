@@ -3655,34 +3655,28 @@ fn hidden_commands_explain_themselves_instead_of_unknown() {
         (SlashCommand::Budget, "暂不支持"),
         (SlashCommand::Priority, "暂不支持"),
     ] {
-        let mut history = HistoryState::new();
         let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
         let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
         let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
         let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(1);
-        let mut queued = crate::tui::queued::DeliveredInterjections::new();
-        let _ = execute_slash_command(
-            command,
-            None,
-            &mut history,
-            80,
-            &CostTracker::default(),
-            &input_tx,
-            &interrupt_tx,
-            &kill_tx,
-            &control_tx,
-            &std::env::temp_dir(),
-            &mut queued,
-            &yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            "test-model",
-            None,
-            &catalog_for_tests(),
-            None,
-            EffortSource::Unset,
-            None,
+        let (decision_tx, _decision_rx) =
+            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
+        let mut app = test_app(
+            TuiChannels::from_senders(
+                &input_tx,
+                &interrupt_tx,
+                &kill_tx,
+                &control_tx,
+                &decision_tx,
+            ),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::env::temp_dir(),
+            yi_agent_mcp::McpManager::empty(),
+            snapshot_for_tests(),
+            catalog_for_tests(),
         );
-        let labels = separator_labels(&history);
+        let _ = app.execute_slash_command(command, None, &test_frame(0, 80, 24, 80));
+        let labels = separator_labels(&app.main_history);
         assert!(
             labels
                 .iter()
@@ -5364,34 +5358,32 @@ fn kanban_offline_project() -> tempfile::TempDir {
 
 /// Run one `/kanban` invocation through the real dispatch path.
 fn run_kanban_slash(args: Option<&str>, workdir: &std::path::Path) -> (KeyOutcome, HistoryState) {
-    let mut history = HistoryState::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(1);
-    let outcome = execute_slash_command(
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        workdir.to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    let outcome = app.execute_slash_command(
         SlashCommand::Kanban,
         args.map(str::to_string),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        workdir,
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
-    (outcome, history)
+    (outcome, app.main_history)
 }
 
 fn markdown_text(history: &HistoryState) -> String {
@@ -7941,6 +7933,53 @@ fn make_key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, mods)
 }
 
+/// 测试夹具：把老的分组上下文换成真实 `TuiApp`。参数与旧上下文一一对应，
+/// 让迁移只改调用形态，不改被测语义。
+#[allow(clippy::too_many_arguments)]
+fn test_app(
+    channels: TuiChannels,
+    is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    workdir: std::path::PathBuf,
+    mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
+    config: TuiConfigSnapshot,
+    catalog: yi_agent_runtime::models::ModelCatalog,
+) -> TuiApp {
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(1);
+    let process_manager = yi_agent_tools::ProcessManager::new(workdir.clone());
+    TuiApp::for_test(
+        agent_rx,
+        channels,
+        is_running,
+        process_manager,
+        workdir,
+        mcp,
+        &config,
+        &catalog,
+        TuiTheme::DARK,
+        SideRuntime::disabled(),
+        None,
+    )
+}
+
+/// 一帧几何：只填按键/斜杠路由会读的四个值，其余按同一矩形推导。
+fn test_frame(
+    max_scroll_offset: usize,
+    history_width: u16,
+    history_height: u16,
+    input_width: u16,
+) -> FramePlan {
+    FramePlan {
+        area: ratatui::layout::Rect::new(0, 0, history_width.max(input_width), history_height + 4),
+        layout: LayoutInfo { chunks: Vec::new() },
+        history_width,
+        history_height,
+        input_width,
+        history_text_width: history_width,
+        max_scroll_offset,
+        queued_lines: Vec::new(),
+    }
+}
+
 #[test]
 fn normal_navigation_keys_route_to_history_without_affecting_shift_selection() {
     let (input_tx, _input_rx) = mpsc::channel::<String>(16);
@@ -7950,16 +7989,26 @@ fn normal_navigation_keys_route_to_history_without_affecting_shift_selection() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
     for _ in 0..120 {
-        history.push(HistoryCell::Separator { label: None }, 80);
+        app.main_history
+            .push(HistoryCell::Separator { label: None }, 80);
     }
-    history.scroll_offset = 5;
+    app.main_history.scroll_offset = 5;
 
     for (key, expected_offset) in [
         (KeyCode::Up, 6),
@@ -7969,90 +8018,25 @@ fn normal_navigation_keys_route_to_history_without_affecting_shift_selection() {
         (KeyCode::Home, 100),
         (KeyCode::End, 0),
     ] {
-        let outcome = handle_key(
+        let outcome = app.handle_key(
             make_key(key, KeyModifiers::NONE),
-            &mut KeyContext {
-                view: ViewContext {
-                    input: &mut input,
-                    history: &mut history,
-                    popup: &mut popup,
-                    max_scroll_offset: 100,
-                    history_width: 80,
-                    history_height: 20,
-                    cost_tracker: &CostTracker::default(),
-                    input_width: 80,
-                },
-                runtime: RuntimeContext {
-                    channels: &TuiChannels::from_senders(
-                        &input_tx,
-                        &interrupt_tx,
-                        &kill_tx,
-                        &control_tx,
-                        &decision_tx,
-                    ),
-                    is_running: &is_running,
-                    queued: &mut queued,
-                    pending_quit: &mut pending_quit,
-                    workdir: &std::env::temp_dir(),
-                    mcp: &yi_agent_mcp::McpManager::empty(),
-                    config: &snapshot_for_tests(),
-                    context_inspector: None,
-                },
-                model: ModelContext {
-                    model: "test-model",
-                    current_model_ref: None,
-                    catalog: &catalog_for_tests(),
-                    current_effort: None,
-                    effort_source: EffortSource::Unset,
-                },
-            },
+            &test_frame(100, 80, 20, 80),
         );
         assert_eq!(outcome, KeyOutcome::None);
-        assert_eq!(history.scroll_offset, expected_offset, "key {key:?}");
+        assert_eq!(
+            app.main_history.scroll_offset, expected_offset,
+            "key {key:?}"
+        );
     }
 
-    history.selected = Some(5);
-    let _ = handle_key(
+    app.main_history.selected = Some(5);
+    let _ = app.handle_key(
         make_key(KeyCode::Up, KeyModifiers::SHIFT),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 100,
-                history_width: 80,
-                history_height: 20,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(100, 80, 20, 80),
     );
-    assert_eq!(history.selected, Some(4));
+    assert_eq!(app.main_history.selected, Some(4));
     assert_eq!(
-        history.scroll_offset, 0,
+        app.main_history.scroll_offset, 0,
         "Shift+Up keeps selection behavior"
     );
 }
@@ -8066,52 +8050,27 @@ fn esc_interrupts_active_agent_without_arming_quit() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(true));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
-    let result = handle_key(
+    let result = app.handle_key(
         make_key(KeyCode::Esc, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
     assert_eq!(result, KeyOutcome::None);
-    assert!(!pending_quit, "Esc must not arm process exit");
+    assert!(!app.loop_bk.pending_quit, "Esc must not arm process exit");
     assert!(
         interrupt_rx.try_recv().is_ok(),
         "interrupt should be sent when agent running"
@@ -8127,52 +8086,30 @@ fn esc_when_idle_does_nothing() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
-    let result = handle_key(
+    let result = app.handle_key(
         make_key(KeyCode::Esc, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
     assert_eq!(result, KeyOutcome::None);
-    assert!(!pending_quit, "idle Esc must not arm process exit");
+    assert!(
+        !app.loop_bk.pending_quit,
+        "idle Esc must not arm process exit"
+    );
     assert!(
         interrupt_rx.try_recv().is_err(),
         "interrupt should NOT be sent when idle"
@@ -8188,52 +8125,27 @@ fn ctrl_c_when_running_sends_interrupt() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(true));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
-    let result = handle_key(
+    let result = app.handle_key(
         make_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
     assert_eq!(result, KeyOutcome::None);
-    assert!(pending_quit);
+    assert!(app.loop_bk.pending_quit);
     assert!(interrupt_rx.try_recv().is_ok());
 }
 
@@ -8246,87 +8158,28 @@ fn repeated_esc_does_not_quit_from_handle_key() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(true));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
-
-    let _ = handle_key(
-        make_key(KeyCode::Esc, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
     );
-    let result = handle_key(
+
+    let _ = app.handle_key(
         make_key(KeyCode::Esc, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
+    );
+    let result = app.handle_key(
+        make_key(KeyCode::Esc, KeyModifiers::NONE),
+        &test_frame(1000, 80, 24, 80),
     );
     assert_eq!(result, KeyOutcome::None);
 }
@@ -8342,59 +8195,34 @@ fn submit_multi_segment_absolute_path_sends_to_agent() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
     let path = "/Users/name/project explain this";
 
-    input.buffer = path.to_string();
-    input.cursor = input.buffer.len();
+    app.main_input.buffer = path.to_string();
+    app.main_input.cursor = app.main_input.buffer.len();
 
-    let result = handle_key(
+    let result = app.handle_key(
         make_key(KeyCode::Enter, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
 
     assert_eq!(result, KeyOutcome::Submit(path.to_string()));
     assert_eq!(input_rx.try_recv().unwrap(), path);
     assert!(matches!(
-        history.cells.as_slice(),
+        app.main_history.cells.as_slice(),
         [HistoryCell::UserMessage { text }] if text == path
     ));
 }
@@ -8408,58 +8236,33 @@ fn submit_single_segment_absolute_path_shows_unknown_command() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
-    input.buffer = "/tmp".to_string();
-    input.cursor = input.buffer.len();
+    app.main_input.buffer = "/tmp".to_string();
+    app.main_input.cursor = app.main_input.buffer.len();
 
-    let result = handle_key(
+    let result = app.handle_key(
         make_key(KeyCode::Enter, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
 
     assert_eq!(result, KeyOutcome::None);
     assert!(input_rx.try_recv().is_err());
     assert!(matches!(
-        history.cells.as_slice(),
+        app.main_history.cells.as_slice(),
         [HistoryCell::Separator { label: Some(label) }] if label == "未知命令: /tmp"
     ));
 }
@@ -8473,99 +8276,40 @@ fn submit_while_running_is_delivered_not_held_in_history() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(true));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
     // Establish an in-flight turn: the queue's own `in_flight` flag is the
     // authority for "is a turn running", not `is_running` (see the spec:
     // is_running is still true at Done time, so keying sends off it would
     // deadlock the TUI against the driver).
-    input.buffer = "inflight msg".to_string();
-    input.cursor = input.buffer.len();
-    let _ = handle_key(
+    app.main_input.buffer = "inflight msg".to_string();
+    app.main_input.cursor = app.main_input.buffer.len();
+    let _ = app.handle_key(
         make_key(KeyCode::Enter, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
     assert_eq!(input_rx.try_recv().unwrap(), "inflight msg");
-    let history_len_before = history.cells.len();
+    let history_len_before = app.main_history.cells.len();
 
-    input.buffer = "mid-turn msg".to_string();
-    input.cursor = input.buffer.len();
+    app.main_input.buffer = "mid-turn msg".to_string();
+    app.main_input.cursor = app.main_input.buffer.len();
 
-    let result = handle_key(
+    let result = app.handle_key(
         make_key(KeyCode::Enter, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
     match result {
         KeyOutcome::Submit(text) => {
@@ -8579,10 +8323,10 @@ fn submit_while_running_is_delivered_not_held_in_history() {
                 "a mid-turn submit must be delivered, not held back"
             );
             // Accounting only: it stays in the preview until core confirms.
-            assert_eq!(queued.len(), 1);
-            assert_eq!(queued.items(), ["mid-turn msg".to_string()]);
+            assert_eq!(app.loop_bk.queued.len(), 1);
+            assert_eq!(app.loop_bk.queued.items(), ["mid-turn msg".to_string()]);
             assert_eq!(
-                history.cells.len(),
+                app.main_history.cells.len(),
                 history_len_before,
                 "a mid-turn message must not be added to history as a new turn"
             );
@@ -8601,58 +8345,36 @@ fn busy_submit_reaches_the_agent_channel() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
     // Establish an in-flight turn and take the opening message off the
     // channel, so the next submit is a mid-turn delivery.
-    assert_eq!(queued.submit("opening".into()), SubmitOutcome::Sent);
+    assert_eq!(
+        app.loop_bk.queued.submit("opening".into()),
+        SubmitOutcome::Sent
+    );
     let _ = input_tx.try_send("opening".into());
     let _ = input_rx.try_recv();
 
-    input.buffer = "follow-up".to_string();
-    input.cursor = input.buffer.len();
+    app.main_input.buffer = "follow-up".to_string();
+    app.main_input.cursor = app.main_input.buffer.len();
 
-    let _ = handle_key(
+    let _ = app.handle_key(
         make_key(KeyCode::Enter, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
 
     assert_eq!(
@@ -8660,7 +8382,7 @@ fn busy_submit_reaches_the_agent_channel() {
         Some("follow-up".to_string()),
         "a busy submit must be delivered, not merely previewed"
     );
-    assert_eq!(queued.items(), ["follow-up".to_string()]);
+    assert_eq!(app.loop_bk.queued.items(), ["follow-up".to_string()]);
 }
 
 #[test]
@@ -8792,59 +8514,34 @@ fn submit_while_idle_goes_to_history_not_queue() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
-    input.buffer = "idle msg".to_string();
-    input.cursor = input.buffer.len();
+    app.main_input.buffer = "idle msg".to_string();
+    app.main_input.cursor = app.main_input.buffer.len();
 
-    let result = handle_key(
+    let result = app.handle_key(
         make_key(KeyCode::Enter, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
     match result {
         KeyOutcome::Submit(text) => {
             assert_eq!(text, "idle msg");
-            assert!(queued.is_empty());
-            assert_eq!(history.cells.len(), 1);
-            match &history.cells[0] {
+            assert!(app.loop_bk.queued.is_empty());
+            assert_eq!(app.main_history.cells.len(), 1);
+            match &app.main_history.cells[0] {
                 HistoryCell::UserMessage { text } => assert_eq!(text, "idle msg"),
                 _ => panic!("expected UserMessage"),
             }
@@ -8862,100 +8559,41 @@ fn full_queue_rejects_and_restores_input_without_blocking() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(true));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
     // Establish an in-flight turn (the first submit is always Sent).
-    input.buffer = "inflight".to_string();
-    input.cursor = input.buffer.len();
-    let _ = handle_key(
+    app.main_input.buffer = "inflight".to_string();
+    app.main_input.cursor = app.main_input.buffer.len();
+    let _ = app.handle_key(
         make_key(KeyCode::Enter, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
     assert_eq!(input_rx.try_recv().unwrap(), "inflight");
 
     // Fill the queue to capacity.
     for i in 0..crate::tui::queued::DeliveredInterjections::CAPACITY {
-        input.buffer = format!("msg{i}");
-        input.cursor = input.buffer.len();
-        let _ = handle_key(
+        app.main_input.buffer = format!("msg{i}");
+        app.main_input.cursor = app.main_input.buffer.len();
+        let _ = app.handle_key(
             make_key(KeyCode::Enter, KeyModifiers::NONE),
-            &mut KeyContext {
-                view: ViewContext {
-                    input: &mut input,
-                    history: &mut history,
-                    popup: &mut popup,
-                    max_scroll_offset: 1000,
-                    history_width: 80,
-                    history_height: 24,
-                    cost_tracker: &CostTracker::default(),
-                    input_width: 80,
-                },
-                runtime: RuntimeContext {
-                    channels: &TuiChannels::from_senders(
-                        &input_tx,
-                        &interrupt_tx,
-                        &kill_tx,
-                        &control_tx,
-                        &decision_tx,
-                    ),
-                    is_running: &is_running,
-                    queued: &mut queued,
-                    pending_quit: &mut pending_quit,
-                    workdir: &std::env::temp_dir(),
-                    mcp: &yi_agent_mcp::McpManager::empty(),
-                    config: &snapshot_for_tests(),
-                    context_inspector: None,
-                },
-                model: ModelContext {
-                    model: "test-model",
-                    current_model_ref: None,
-                    catalog: &catalog_for_tests(),
-                    current_effort: None,
-                    effort_source: EffortSource::Unset,
-                },
-            },
+            &test_frame(1000, 80, 24, 80),
         );
     }
     assert_eq!(
-        queued.len(),
+        app.loop_bk.queued.len(),
         crate::tui::queued::DeliveredInterjections::CAPACITY
     );
     // Every one of those submits was delivered, not buffered locally, so the
@@ -8968,61 +8606,27 @@ fn full_queue_rejects_and_restores_input_without_blocking() {
         input_rx.try_recv().is_err(),
         "channel should now be drained"
     );
-    let history_len_before = history.cells.len();
+    let history_len_before = app.main_history.cells.len();
 
     // The overflow submit must not block and must not be accepted.
-    input.buffer = "overflow".to_string();
-    input.cursor = input.buffer.len();
-    let _ = handle_key(
+    app.main_input.buffer = "overflow".to_string();
+    app.main_input.cursor = app.main_input.buffer.len();
+    let _ = app.handle_key(
         make_key(KeyCode::Enter, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 1000,
-                history_width: 80,
-                history_height: 24,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(1000, 80, 24, 80),
     );
 
     assert_eq!(
-        queued.len(),
+        app.loop_bk.queued.len(),
         crate::tui::queued::DeliveredInterjections::CAPACITY,
         "the queue must stay at capacity"
     );
     assert_eq!(
-        input.buffer, "overflow",
+        app.main_input.buffer, "overflow",
         "the rejected text must be restored to the input line"
     );
     assert!(
-        history.cells.len() > history_len_before,
+        app.main_history.cells.len() > history_len_before,
         "the rejection must be visible in history"
     );
     assert!(
@@ -9039,55 +8643,29 @@ fn delivered_messages_are_not_re_held_until_turn_end() {
     let (control_tx, _control_rx) = mpsc::channel::<crate::DriverControl>(8);
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let is_running = Arc::new(AtomicBool::new(true));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
-    // First submit: idle -> sent. Second: queued.
+    // First submit: idle -> sent. Second: app.loop_bk.queued.
     for text in ["first", "second"] {
-        input.buffer = text.to_string();
-        input.cursor = input.buffer.len();
-        let _ = handle_key(
+        app.main_input.buffer = text.to_string();
+        app.main_input.cursor = app.main_input.buffer.len();
+        let _ = app.handle_key(
             make_key(KeyCode::Enter, KeyModifiers::NONE),
-            &mut KeyContext {
-                view: ViewContext {
-                    input: &mut input,
-                    history: &mut history,
-                    popup: &mut popup,
-                    max_scroll_offset: 1000,
-                    history_width: 80,
-                    history_height: 24,
-                    cost_tracker: &CostTracker::default(),
-                    input_width: 80,
-                },
-                runtime: RuntimeContext {
-                    channels: &TuiChannels::from_senders(
-                        &input_tx,
-                        &interrupt_tx,
-                        &kill_tx,
-                        &control_tx,
-                        &decision_tx,
-                    ),
-                    // The driver has NOT yet cleared this flag: this mirrors the
-                    // real ordering, where Done is emitted before is_running=false.
-                    is_running: &Arc::new(AtomicBool::new(true)),
-                    queued: &mut queued,
-                    pending_quit: &mut pending_quit,
-                    workdir: &std::env::temp_dir(),
-                    mcp: &yi_agent_mcp::McpManager::empty(),
-                    config: &snapshot_for_tests(),
-                    context_inspector: None,
-                },
-                model: ModelContext {
-                    model: "test-model",
-                    current_model_ref: None,
-                    catalog: &catalog_for_tests(),
-                    current_effort: None,
-                    effort_source: EffortSource::Unset,
-                },
-            },
+            &test_frame(1000, 80, 24, 80),
         );
     }
     // Both reached the driver already: the first opened the turn, the second
@@ -9098,14 +8676,14 @@ fn delivered_messages_are_not_re_held_until_turn_end() {
     // `is_running` is still true here, mirroring the real ordering where
     // Done is emitted before the driver clears the flag; delivery must not
     // have depended on it either way.
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued.items(), ["second".to_string()]);
+    assert_eq!(app.loop_bk.queued.len(), 1);
+    assert_eq!(app.loop_bk.queued.items(), ["second".to_string()]);
 
     // Turn end reconciles: core accepted it, so the receipt retires it and
     // the fallback promotion finds nothing left to send.
-    queued.on_receipt();
-    assert!(queued.is_empty());
-    assert_eq!(queued.on_turn_end(), None);
+    app.loop_bk.queued.on_receipt();
+    assert!(app.loop_bk.queued.is_empty());
+    assert_eq!(app.loop_bk.queued.on_turn_end(), None);
 }
 
 // ----- /cost slash command tests -----
@@ -9116,41 +8694,38 @@ fn clear_command_drops_pending_queue_and_resets_in_flight() {
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-    let mut history = HistoryState::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
     // One in flight plus two waiting.
     use crate::tui::queued::SubmitOutcome;
-    assert_eq!(queued.submit("a".into()), SubmitOutcome::Sent);
-    assert_eq!(queued.submit("b".into()), SubmitOutcome::Queued);
-    assert_eq!(queued.submit("c".into()), SubmitOutcome::Queued);
+    assert_eq!(app.loop_bk.queued.submit("a".into()), SubmitOutcome::Sent);
+    assert_eq!(app.loop_bk.queued.submit("b".into()), SubmitOutcome::Queued);
+    assert_eq!(app.loop_bk.queued.submit("c".into()), SubmitOutcome::Queued);
 
-    let outcome = execute_slash_command(
-        SlashCommand::Clear,
-        None,
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
-    );
+    let outcome = app.execute_slash_command(SlashCommand::Clear, None, &test_frame(0, 80, 24, 80));
 
     assert_eq!(outcome, KeyOutcome::None);
-    assert!(queued.is_empty(), "/clear must drop waiting messages");
+    assert!(
+        app.loop_bk.queued.is_empty(),
+        "/clear must drop waiting messages"
+    );
     // in_flight reset: a later submit sends immediately again.
-    assert_eq!(queued.submit("d".into()), SubmitOutcome::Sent);
+    assert_eq!(app.loop_bk.queued.submit("d".into()), SubmitOutcome::Sent);
     assert!(matches!(
         control_rx.try_recv(),
         Ok(crate::DriverControl::Clear)
@@ -9400,33 +8975,31 @@ fn resolve_effort_state_prefers_the_session_override() {
 #[test]
 fn effort_slash_command_sends_the_override_and_reports_it() {
     let catalog = effort_catalog_for_tests();
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
 
-    let outcome = execute_slash_command(
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog,
+    );
+    let outcome = app.execute_slash_command(
         SlashCommand::Effort,
         Some("high".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog,
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
     assert_eq!(outcome, KeyOutcome::EffortChanged(Some("high".into())));
     assert_eq!(
@@ -9437,27 +9010,8 @@ fn effort_slash_command_sends_the_override_and_reports_it() {
     );
 
     // `/effort` 无参:只打印,不发命令。
-    let outcome = execute_slash_command(
-        SlashCommand::Effort,
-        None,
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog,
-        Some("high"),
-        EffortSource::Session,
-        None,
-    );
+    app.session.effort_override = Some("high".to_string());
+    let outcome = app.execute_slash_command(SlashCommand::Effort, None, &test_frame(0, 80, 24, 80));
     assert_eq!(outcome, KeyOutcome::None);
     assert!(control_rx.try_recv().is_err(), "status must send nothing");
 }
@@ -9514,33 +9068,31 @@ fn model_command_default_clears_the_override() {
 #[test]
 fn model_command_reports_the_selected_display_name() {
     let catalog = model_catalog_for_tests();
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
 
-    let outcome = execute_slash_command(
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog,
+    );
+    let outcome = app.execute_slash_command(
         SlashCommand::Model,
         Some("B".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog,
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
     assert_eq!(
         outcome,
@@ -9553,26 +9105,11 @@ fn model_command_reports_the_selected_display_name() {
     );
 
     // `/model default` → 清空标记,跟随 default_model。
-    let outcome = execute_slash_command(
+    app.session.current_model_ref = Some("B".to_string());
+    let outcome = app.execute_slash_command(
         SlashCommand::Model,
         Some("default".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        Some("B"),
-        &catalog,
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
     assert_eq!(outcome, KeyOutcome::ModelSelected(None));
     assert_eq!(
@@ -9583,36 +9120,34 @@ fn model_command_reports_the_selected_display_name() {
 
 #[test]
 fn daemon_command_reports_unavailable_runtime() {
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(1);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
     let dir = tempfile::tempdir().unwrap();
-    let outcome = execute_slash_command(
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dir.path().to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    let outcome = app.execute_slash_command(
         SlashCommand::Daemon,
         Some("status".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        dir.path(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
     assert_eq!(outcome, KeyOutcome::None);
-    let labels = separator_labels(&history);
+    let labels = separator_labels(&app.main_history);
     assert!(
         labels
             .iter()
@@ -9623,34 +9158,32 @@ fn daemon_command_reports_unavailable_runtime() {
 
 #[test]
 fn daemon_command_rejects_unknown_subcommand() {
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(1);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let _ = execute_slash_command(
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    let _ = app.execute_slash_command(
         SlashCommand::Daemon,
         Some("start".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
-    let labels = separator_labels(&history);
+    let labels = separator_labels(&app.main_history);
     assert!(
         labels
             .iter()
@@ -9661,7 +9194,6 @@ fn daemon_command_rejects_unknown_subcommand() {
 #[test]
 fn cost_command_renders_tracker() {
     use yi_agent_core::TokenUsage;
-    let mut history = HistoryState::new();
     let mut cost = CostTracker::default();
     cost.record(
         "claude-sonnet-4-5",
@@ -9675,30 +9207,26 @@ fn cost_command_renders_tracker() {
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(1);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let outcome = execute_slash_command(
-        SlashCommand::Cost,
-        None,
-        &mut history,
-        80,
-        &cost,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
     );
+    app.session.cost_tracker = cost.clone();
+    let outcome = app.execute_slash_command(SlashCommand::Cost, None, &test_frame(0, 80, 24, 80));
     assert_eq!(outcome, KeyOutcome::None);
-    let cell = history.cells.last().unwrap();
+    let cell = app.main_history.cells.last().unwrap();
     match cell {
         crate::tui::cell::HistoryCell::Markdown { text } => {
             assert!(
@@ -9716,36 +9244,31 @@ fn cost_command_renders_tracker() {
 
 #[test]
 fn config_command_renders_snapshot() {
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(1);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
     let snapshot = snapshot_for_tests();
-    let outcome = execute_slash_command(
-        SlashCommand::Config,
-        None,
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot,
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot,
+        catalog_for_tests(),
     );
+    let outcome = app.execute_slash_command(SlashCommand::Config, None, &test_frame(0, 80, 24, 80));
     assert_eq!(outcome, KeyOutcome::None);
-    let rendered: String = history
+    let rendered: String = app
+        .main_history
         .cells
         .iter()
         .filter_map(|c| match c {
@@ -9760,36 +9283,31 @@ fn config_command_renders_snapshot() {
 
 #[test]
 fn cost_command_empty_shows_no_data() {
-    let mut history = HistoryState::new();
     let cost = CostTracker::default();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(1);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let outcome = execute_slash_command(
-        SlashCommand::Cost,
-        None,
-        &mut history,
-        80,
-        &cost,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
     );
+    app.session.cost_tracker = cost.clone();
+    let outcome = app.execute_slash_command(SlashCommand::Cost, None, &test_frame(0, 80, 24, 80));
     assert_eq!(outcome, KeyOutcome::None);
-    let cell = history.cells.last().unwrap();
+    let cell = app.main_history.cells.last().unwrap();
     match cell {
         crate::tui::cell::HistoryCell::Markdown { text } => {
             assert!(
@@ -9825,39 +9343,35 @@ fn context_inspector_for_tests() -> std::sync::Arc<yi_agent_core::ContextInspect
 
 #[test]
 fn context_command_renders_markdown_while_running() {
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
     let inspector = context_inspector_for_tests();
 
     // 只读命令：turn 运行中也必须立即出结果。
-    let outcome = execute_slash_command(
-        SlashCommand::Context,
-        None,
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        Some(&inspector),
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
     );
+    app.env.context_inspector = Some(std::sync::Arc::clone(&inspector));
+    let outcome =
+        app.execute_slash_command(SlashCommand::Context, None, &test_frame(0, 80, 24, 80));
 
     assert_eq!(outcome, KeyOutcome::None);
-    match history.cells.last().unwrap() {
+    match app.main_history.cells.last().unwrap() {
         crate::tui::cell::HistoryCell::Markdown { text } => {
             assert!(text.contains("上下文状态"), "missing title: {text}");
             assert!(text.contains("test-model"), "missing model policy: {text}");
@@ -9868,38 +9382,37 @@ fn context_command_renders_markdown_while_running() {
 
 #[test]
 fn context_command_with_args_prints_usage() {
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
     let inspector = context_inspector_for_tests();
 
-    let outcome = execute_slash_command(
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    app.env.context_inspector = Some(std::sync::Arc::clone(&inspector));
+    let outcome = app.execute_slash_command(
         SlashCommand::Context,
         Some("extra".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        Some(&inspector),
+        &test_frame(0, 80, 24, 80),
     );
 
     assert_eq!(outcome, KeyOutcome::None);
-    match history.cells.last().unwrap() {
+    match app.main_history.cells.last().unwrap() {
         crate::tui::cell::HistoryCell::Separator { label } => {
             assert_eq!(label.as_deref(), Some("用法: /context"));
         }
@@ -9911,35 +9424,33 @@ fn context_command_with_args_prints_usage() {
 
 #[test]
 fn mcp_on_sets_master_and_sends_refresh() {
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
     let mcp = yi_agent_mcp::McpManager::empty();
     assert!(!mcp.master(), "empty manager starts with master off");
 
-    let outcome = execute_slash_command(
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        std::sync::Arc::clone(&mcp),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    let outcome = app.execute_slash_command(
         SlashCommand::Mcp,
         Some("on".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &mcp,
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
     assert_eq!(outcome, KeyOutcome::None);
     assert!(mcp.master(), "/mcp on must set the master switch");
@@ -9952,38 +9463,36 @@ fn mcp_on_sets_master_and_sends_refresh() {
 
 #[test]
 fn mcp_disable_unknown_server_reports_error_without_refresh() {
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
     let mcp = yi_agent_mcp::McpManager::empty();
 
-    let outcome = execute_slash_command(
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        mcp,
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    let outcome = app.execute_slash_command(
         SlashCommand::Mcp,
         Some("disable nope".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &mcp,
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
     assert_eq!(outcome, KeyOutcome::None);
     // The unknown server must be reported, not silently ignored...
-    match history.cells.last().unwrap() {
+    match app.main_history.cells.last().unwrap() {
         HistoryCell::Separator { label: Some(label) } => {
             assert!(
                 label.contains("nope"),
@@ -10001,37 +9510,31 @@ fn mcp_disable_unknown_server_reports_error_without_refresh() {
 
 #[test]
 fn mcp_status_on_empty_manager_says_unconfigured() {
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
     let mcp = yi_agent_mcp::McpManager::empty();
 
-    let outcome = execute_slash_command(
-        SlashCommand::Mcp,
-        None,
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &mcp,
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog_for_tests(),
-        None,
-        EffortSource::Unset,
-        None,
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        mcp,
+        snapshot_for_tests(),
+        catalog_for_tests(),
     );
+    let outcome = app.execute_slash_command(SlashCommand::Mcp, None, &test_frame(0, 80, 24, 80));
     assert_eq!(outcome, KeyOutcome::None);
-    match history.cells.last().unwrap() {
+    match app.main_history.cells.last().unwrap() {
         HistoryCell::Markdown { text } => {
             assert!(
                 text.contains("未配置 MCP server"),
@@ -10412,58 +9915,34 @@ fn permission_key_e_toggles_expanded() {
     let (decision_tx, mut decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
-    history.push_event(make_permission_request_normal(1), 80);
+    app.main_history
+        .push_event(make_permission_request_normal(1), 80);
 
-    let outcome = handle_key(
+    let outcome = app.handle_key(
         make_key(KeyCode::Char('e'), KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 0,
-                history_width: 80,
-                history_height: 20,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(0, 80, 20, 80),
     );
     assert!(matches!(outcome, KeyOutcome::None));
     assert!(
         decision_rx.try_recv().is_err(),
         "'e' must not resolve the permission"
     );
-    match &history.cells[0] {
+    match &app.main_history.cells[0] {
         HistoryCell::PermissionRequest { expanded, .. } => {
             assert!(*expanded, "'e' should expand the pending request")
         }
@@ -10480,59 +9959,36 @@ fn scroll_keys_work_while_permission_pending() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
-    let mut input = InputLine::new();
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
 
     for _ in 0..120 {
-        history.push(HistoryCell::Separator { label: None }, 80);
+        app.main_history
+            .push(HistoryCell::Separator { label: None }, 80);
     }
-    history.push_event(make_permission_request_normal(1), 80);
-    history.scroll_offset = 0;
+    app.main_history
+        .push_event(make_permission_request_normal(1), 80);
+    app.main_history.scroll_offset = 0;
 
-    let outcome = handle_key(
+    let outcome = app.handle_key(
         make_key(KeyCode::Up, KeyModifiers::NONE),
-        &mut KeyContext {
-            view: ViewContext {
-                input: &mut input,
-                history: &mut history,
-                popup: &mut popup,
-                max_scroll_offset: 100,
-                history_width: 80,
-                history_height: 20,
-                cost_tracker: &CostTracker::default(),
-                input_width: 80,
-            },
-            runtime: RuntimeContext {
-                channels: &TuiChannels::from_senders(
-                    &input_tx,
-                    &interrupt_tx,
-                    &kill_tx,
-                    &control_tx,
-                    &decision_tx,
-                ),
-                is_running: &is_running,
-                queued: &mut queued,
-                pending_quit: &mut pending_quit,
-                workdir: &std::env::temp_dir(),
-                mcp: &yi_agent_mcp::McpManager::empty(),
-                config: &snapshot_for_tests(),
-                context_inspector: None,
-            },
-            model: ModelContext {
-                model: "test-model",
-                current_model_ref: None,
-                catalog: &catalog_for_tests(),
-                current_effort: None,
-                effort_source: EffortSource::Unset,
-            },
-        },
+        &test_frame(100, 80, 20, 80),
     );
     assert!(matches!(outcome, KeyOutcome::None));
     assert_eq!(
-        history.scroll_offset, 1,
+        app.main_history.scroll_offset, 1,
         "Up should scroll history while a permission is pending"
     );
 }
@@ -10920,19 +10376,17 @@ fn review_empty_default_picker_does_not_write() {
     let layout = LayoutInfo {
         chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
     };
-    assert!(handle_key_intercepts(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &mut InterceptContext {
-            popup_stack: &mut stack,
-            loop_bk: &mut bookkeeping,
-            history: &mut history,
-            workdir: dir.path(),
-            process_manager: &manager,
-            channels: &channels,
-            layout: &layout,
-            model_state: &mut state,
-            session_ui: &mut session_ui,
-        },
+    assert!(press_key(
+        KeyCode::Enter,
+        &mut stack,
+        &mut bookkeeping,
+        &mut history,
+        dir.path(),
+        &manager,
+        &channels,
+        &layout,
+        &mut state,
+        &mut session_ui,
     ));
     assert!(!path.exists(), "无可选项不应创建或清空配置文件");
     assert!(
@@ -11027,33 +10481,31 @@ fn review_saving_with_stale_empty_snapshot_does_not_switch_session() {
 #[test]
 fn model_add_opens_the_wizard_and_never_submits() {
     let catalog = model_catalog_for_tests();
-    let mut history = HistoryState::new();
     let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
 
-    let outcome = execute_slash_command(
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog,
+    );
+    let outcome = app.execute_slash_command(
         SlashCommand::Model,
         Some("add".into()),
-        &mut history,
-        80,
-        &CostTracker::default(),
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &std::env::temp_dir(),
-        &mut queued,
-        &yi_agent_mcp::McpManager::empty(),
-        &snapshot_for_tests(),
-        "test-model",
-        None,
-        &catalog,
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
 
     assert_eq!(outcome, KeyOutcome::OpenModelWizard);
@@ -11071,34 +10523,32 @@ fn model_add_opens_the_wizard_and_never_submits() {
 #[test]
 fn model_subcommands_are_not_mistaken_for_model_names() {
     let catalog = model_catalog_for_tests();
-    let mut history = HistoryState::new();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
 
     for sub in ["add", "set-default", "set-subagent"] {
-        let outcome = execute_slash_command(
+        let mut app = test_app(
+            TuiChannels::from_senders(
+                &input_tx,
+                &interrupt_tx,
+                &kill_tx,
+                &control_tx,
+                &decision_tx,
+            ),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::env::temp_dir(),
+            yi_agent_mcp::McpManager::empty(),
+            snapshot_for_tests(),
+            catalog.clone(),
+        );
+        let outcome = app.execute_slash_command(
             SlashCommand::Model,
             Some(sub.into()),
-            &mut history,
-            80,
-            &CostTracker::default(),
-            &input_tx,
-            &interrupt_tx,
-            &kill_tx,
-            &control_tx,
-            &std::env::temp_dir(),
-            &mut queued,
-            &yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            "test-model",
-            None,
-            &catalog,
-            None,
-            EffortSource::Unset,
-            None,
+            &test_frame(0, 80, 24, 80),
         );
         // 三个子命令都不是清单里的名字：既不该被当成 SetModel(None)
         // （那是 `default` 的语义），也不该当成模型名去查。
@@ -11492,8 +10942,10 @@ fn picker_movement_clamps_at_both_ends() {
 
 /// 把一次按键喂给拦截链。
 ///
-/// `InterceptContext` 的十个字段在每个断言前后都要重新借一遍；收在这里
-/// 才能让测试读起来是一串「按键 → 断言」，而不是一堵构造样板。
+/// 调用方各自持有一份本地状态（弹窗栈、循环记账、历史、模型、会话），
+/// 断言也直接读它们。这里把这份状态搬进一个真实 `TuiApp`，调用生产路径
+/// `TuiApp::handle_key_intercepts`，再搬回去——既不必重写十多个调用点，
+/// 被测的也不是替身实现。
 #[allow(clippy::too_many_arguments)]
 fn press_key(
     code: KeyCode,
@@ -11507,87 +10959,94 @@ fn press_key(
     state: &mut ModelState,
     session_ui: &mut SessionUi,
 ) -> bool {
-    handle_key_intercepts(
-        KeyEvent::new(code, KeyModifiers::NONE),
-        &mut InterceptContext {
-            popup_stack: stack,
-            loop_bk: bookkeeping,
-            history,
-            workdir: dir,
-            process_manager: manager,
-            channels,
-            layout,
-            model_state: state,
-            session_ui,
-        },
-    )
+    let notifier = crate::tui::notify::Notifier::new(
+        crate::tui::notify::Method::Bel,
+        crate::tui::notify::Condition::Unfocused,
+        &crate::tui::notify::TerminalEnv::from_process(),
+    );
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &channels.input,
+            &channels.interrupt,
+            &channels.kill,
+            &channels.control,
+            &channels.decision,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dir.to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    app.popups = std::mem::replace(stack, PopupStack::new());
+    app.loop_bk = std::mem::replace(bookkeeping, LoopBookkeeping::new(manager, notifier));
+    app.main_history = std::mem::take(history);
+    app.models = std::mem::replace(
+        state,
+        ModelState::new(Default::default(), dir.join("models.json")),
+    );
+    app.session = std::mem::replace(session_ui, SessionUi::new("test-model"));
+
+    let mut frame = test_frame(0, 80, 24, 80);
+    frame.layout = layout.clone();
+    let consumed = app.handle_key_intercepts(KeyEvent::new(code, KeyModifiers::NONE), &frame);
+
+    // 搬回去：调用方的断言读的仍是它们自己那几个变量。
+    *stack = app.popups;
+    *bookkeeping = app.loop_bk;
+    *history = app.main_history;
+    *state = app.models;
+    *session_ui = app.session;
+    consumed
 }
 
 /// 裸敲 `/model` 打开 `Session` 统一选择器，不再向历史区倾倒纯文本清单。
 #[test]
 fn bare_model_command_opens_session_picker() {
     let catalog = model_catalog_for_tests();
-    let mut history = HistoryState::new();
     let cost = CostTracker::default();
     let (input_tx, _input_rx) = tokio::sync::mpsc::channel(1);
     let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel(1);
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel(1);
     let (control_tx, _control_rx) = tokio::sync::mpsc::channel(4);
-    let mut queued = crate::tui::queued::DeliveredInterjections::default();
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
     let mcp = yi_agent_mcp::McpManager::empty();
     let config = snapshot_for_tests();
 
-    let outcome = execute_slash_command(
-        SlashCommand::Model,
-        None,
-        &mut history,
-        80,
-        &cost,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        std::path::Path::new("."),
-        &mut queued,
-        &mcp,
-        &config,
-        "model-a",
-        None,
-        &catalog,
-        None,
-        EffortSource::Unset,
-        None,
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::path::Path::new(".").to_path_buf(),
+        mcp,
+        config,
+        catalog,
     );
+    app.session.cost_tracker = cost.clone();
+    app.session.current_model = "model-a".to_string();
+    let outcome = app.execute_slash_command(SlashCommand::Model, None, &test_frame(0, 80, 24, 80));
     assert!(matches!(
         outcome,
         KeyOutcome::OpenModelPicker(ModelPickerKind::Session)
     ));
     assert!(
-        history.cells.is_empty(),
+        app.main_history.cells.is_empty(),
         "裸 /model 不再往历史区写纯文本清单"
     );
 
     // 纯空白参数与无参数同义：都该打开面板而不是当作模型名。
-    let outcome_blank = execute_slash_command(
+    app.session.cost_tracker = cost.clone();
+    app.session.current_model = "model-a".to_string();
+    let outcome_blank = app.execute_slash_command(
         SlashCommand::Model,
         Some("   ".to_string()),
-        &mut history,
-        80,
-        &cost,
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        std::path::Path::new("."),
-        &mut queued,
-        &mcp,
-        &config,
-        "model-a",
-        None,
-        &catalog,
-        None,
-        EffortSource::Unset,
-        None,
+        &test_frame(0, 80, 24, 80),
     );
     assert!(matches!(
         outcome_blank,
@@ -12030,165 +11489,96 @@ fn up_down_moves_multiline_input_cursor_before_scrolling_history() {
     let (decision_tx, _decision_rx) =
         mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     let is_running = Arc::new(AtomicBool::new(false));
-    let mut history = HistoryState::new();
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+
     // Enough history to scroll: 30 one-line cells, viewport height 10.
     for i in 0..30 {
-        history.push(
+        app.main_history.push(
             HistoryCell::UserMessage {
                 text: format!("msg {i}"),
             },
             80,
         );
     }
-    let mut input = InputLine::new();
-    input.buffer = "first line\nsecond line".into();
-    input.cursor = input.buffer.len(); // row 1 (last row)
-    let mut queued = crate::tui::queued::DeliveredInterjections::new();
-    let mut pending_quit = false;
-    let mut popup = None;
+    app.main_input.buffer = "first line\nsecond line".into();
+    app.main_input.cursor = app.main_input.buffer.len(); // row 1 (last row)
 
-    let channels = TuiChannels::from_senders(
-        &input_tx,
-        &interrupt_tx,
-        &kill_tx,
-        &control_tx,
-        &decision_tx,
-    );
-    let config = snapshot_for_tests();
-    let catalog = catalog_for_tests();
-    let workdir = std::env::temp_dir();
-    let mcp = yi_agent_mcp::McpManager::empty();
-    let cost_tracker = CostTracker::default();
-
-    let dispatch = |key: KeyEvent,
-                    input: &mut InputLine,
-                    history: &mut HistoryState,
-                    popup: &mut Option<CommandPopup>,
-                    queued: &mut crate::tui::queued::DeliveredInterjections,
-                    pending_quit: &mut bool| {
-        handle_key(
-            key,
-            &mut KeyContext {
-                view: ViewContext {
-                    input,
-                    history,
-                    popup,
-                    max_scroll_offset: 20,
-                    history_width: 80,
-                    history_height: 10,
-                    input_width: 40,
-                    cost_tracker: &cost_tracker,
-                },
-                runtime: RuntimeContext {
-                    channels: &channels,
-                    is_running: &is_running,
-                    queued,
-                    pending_quit,
-                    workdir: &workdir,
-                    mcp: &mcp,
-                    config: &config,
-                    context_inspector: None,
-                },
-                model: ModelContext {
-                    model: "test-model",
-                    current_model_ref: None,
-                    catalog: &catalog,
-                    current_effort: None,
-                    effort_source: EffortSource::Unset,
-                },
-            },
-        );
+    // Viewport geometry: scroll height 20, history width 80 / height 10,
+    // input width 40 (so the 2-col prefix leaves 38 visible columns).
+    let frame = test_frame(20, 80, 10, 40);
+    let dispatch = |app: &mut TuiApp, code: KeyCode| {
+        app.handle_key(make_key(code, KeyModifiers::NONE), &frame)
     };
 
     // Press Up: moves cursor from row 1 to row 0, history does NOT scroll.
-    dispatch(
-        make_key(KeyCode::Up, KeyModifiers::NONE),
-        &mut input,
-        &mut history,
-        &mut popup,
-        &mut queued,
-        &mut pending_quit,
-    );
+    dispatch(&mut app, KeyCode::Up);
     assert!(
-        input.cursor <= "first line".len(),
+        app.main_input.cursor <= "first line".len(),
         "cursor moved to row 0, got {}",
-        input.cursor
+        app.main_input.cursor
     );
-    assert_eq!(history.scroll_offset, 0, "history did not scroll");
+    assert_eq!(app.main_history.scroll_offset, 0, "history did not scroll");
 
     // Press Up again at row 0: falls back to scrolling history up.
-    let row0_cursor = input.cursor;
-    dispatch(
-        make_key(KeyCode::Up, KeyModifiers::NONE),
-        &mut input,
-        &mut history,
-        &mut popup,
-        &mut queued,
-        &mut pending_quit,
+    let row0_cursor = app.main_input.cursor;
+    dispatch(&mut app, KeyCode::Up);
+    assert_eq!(app.main_input.cursor, row0_cursor, "cursor stays on row 0");
+    assert_eq!(
+        app.main_history.scroll_offset, 1,
+        "history scrolled up by 1"
     );
-    assert_eq!(input.cursor, row0_cursor, "cursor stays on row 0");
-    assert_eq!(history.scroll_offset, 1, "history scrolled up by 1");
 
     // Press Down: moves cursor from row 0 to row 1, history stays at 1.
-    dispatch(
-        make_key(KeyCode::Down, KeyModifiers::NONE),
-        &mut input,
-        &mut history,
-        &mut popup,
-        &mut queued,
-        &mut pending_quit,
-    );
+    dispatch(&mut app, KeyCode::Down);
     assert!(
-        input.cursor > "first line".len(),
+        app.main_input.cursor > "first line".len(),
         "cursor moved back to row 1, got {}",
-        input.cursor
+        app.main_input.cursor
     );
-    assert_eq!(history.scroll_offset, 1, "history did not scroll down yet");
+    assert_eq!(
+        app.main_history.scroll_offset, 1,
+        "history did not scroll down yet"
+    );
 
     // Press Down again at last row: falls back to scrolling history down.
-    dispatch(
-        make_key(KeyCode::Down, KeyModifiers::NONE),
-        &mut input,
-        &mut history,
-        &mut popup,
-        &mut queued,
-        &mut pending_quit,
+    dispatch(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.main_history.scroll_offset, 0,
+        "history scrolled down to 0"
     );
-    assert_eq!(history.scroll_offset, 0, "history scrolled down to 0");
 
     // Soft-wrapped multi-row input (no '\n'): width 40, prefix 2 => row 0
     // holds 38 chars, so 50 chars wrap into 2 visual rows.
-    input.set_text("a".repeat(50));
-    dispatch(
-        make_key(KeyCode::Up, KeyModifiers::NONE),
-        &mut input,
-        &mut history,
-        &mut popup,
-        &mut queued,
-        &mut pending_quit,
-    );
+    app.main_input.set_text("a".repeat(50));
+    dispatch(&mut app, KeyCode::Up);
     assert!(
-        input.cursor < 38,
+        app.main_input.cursor < 38,
         "soft-wrapped Up moves cursor onto row 0, got {}",
-        input.cursor
+        app.main_input.cursor
     );
     assert_eq!(
-        history.scroll_offset, 0,
+        app.main_history.scroll_offset, 0,
         "soft-wrapped Up does not scroll history"
     );
 
     // Empty input: Up scrolls history immediately.
-    input.clear();
-    dispatch(
-        make_key(KeyCode::Up, KeyModifiers::NONE),
-        &mut input,
-        &mut history,
-        &mut popup,
-        &mut queued,
-        &mut pending_quit,
-    );
+    app.main_input.clear();
+    dispatch(&mut app, KeyCode::Up);
     assert_eq!(
-        history.scroll_offset, 1,
+        app.main_history.scroll_offset, 1,
         "empty input scrolls history on Up"
     );
 }

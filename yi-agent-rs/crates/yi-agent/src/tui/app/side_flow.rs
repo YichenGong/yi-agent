@@ -1,5 +1,9 @@
 use super::*;
 
+/// 把 runtime 的转录项映射成既有 `HistoryCell`，复用现成的渲染与折行。
+///
+/// 刻意不把旁支 item 转成 `AgentEvent` 再喂 `TurnLog`:那条路径会写父会话的
+/// 落盘与用量，而旁支一个字节都不该进父文件。
 pub(crate) fn side_items_to_cells(
     items: &[std::sync::Arc<yi_agent_runtime::side_conversation::SideItem>],
 ) -> Vec<HistoryCell> {

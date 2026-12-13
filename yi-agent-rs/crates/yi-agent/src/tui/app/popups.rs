@@ -432,6 +432,13 @@ pub(crate) fn handle_wizard_action(
         }
     }
 }
+/// 选 Ctrl+P 第一次落在哪个标签页，取决于此刻真的有什么在跑。
+///
+/// Bash 优先于受管进程，受管进程优先于子 agent：第一个有活跃计数的标签页获胜，
+/// 全空时仍打开 Bash，让 Ctrl+P 永不成为空操作。子 agent 只有在它是**唯一**
+/// 在跑的东西时（例如根 agent 在等子 agent、别的都没有）才作为落点。这条规则
+/// 钉住 `(0,0,2) -> Agents`、`(1,0,2) -> BashTasks`、`(0,1,2) -> Processes`
+/// 以及全空落 BashTasks。
 pub(crate) fn choose_initial_runtime_tab(
     bash_count: usize,
     process_count: usize,
@@ -448,6 +455,8 @@ pub(crate) fn choose_initial_runtime_tab(
     }
 }
 
+/// 顶层 runtime 弹窗：Bash 任务页 + 受管进程页，Tab 切换。
+/// 各自包住每页自己的状态机。
 #[derive(Debug)]
 pub(crate) enum RuntimePopup {
     None,
@@ -1997,6 +2006,13 @@ pub(crate) fn handle_bash_popup_key(
         BashPopup::None => {}
     }
 }
+/// 把一条选择器条目渲染成一行显示文本。
+///
+/// 纯函数：`render_model_picker` 用它，测试也直接用它，避免「测试断言的字面量」
+/// 与「渲染真正输出的字面量」两处各写一遍而悄悄漂移。
+///
+/// 标记用方括号 `[当前]`/`[默认]`/`[子 agent]`——这是选择器唯一的模型清单画法，
+/// 不要再引入第二套词汇。
 pub(crate) fn format_picker_item(kind: ModelPickerKind, item: &PickerItem) -> String {
     match item {
         PickerItem::FollowGlobal => {
