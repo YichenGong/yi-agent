@@ -42,7 +42,7 @@
 - Consumes: existing `AgentTask`, `ChildWriteMode`, `InheritedSandbox`, `Mailbox`, `WorkerHandle`, `Message`, `TaskId`.
 - Produces: private `struct TaskRecord` inside `supervisor.rs` and `records: HashMap<TaskId, TaskRecord>` on `AgentSupervisor`. All existing public method signatures remain unchanged in this task.
 
-- [ ] **Step 1: Add a unit test locking per-task record lifecycle consistency**
+- [x] **Step 1: Add a unit test locking per-task record lifecycle consistency**
 
 In `yi-agent-rs/crates/yi-agent-core/src/subagent/supervisor.rs` inside `#[cfg(test)] mod tests`, add a test verifying that spawning a child and setting model/workdir/fork_messages/extra_roots/completion_report keeps all getters consistent and clears `fork_messages` on `take_fork_messages`:
 
@@ -76,7 +76,7 @@ fn task_record_keeps_all_per_task_attributes_in_sync() {
 }
 ```
 
-- [ ] **Step 2: Run the new test to confirm baseline passes before refactor**
+- [x] **Step 2: Run the new test to confirm baseline passes before refactor**
 
 Run:
 ```bash
@@ -84,7 +84,7 @@ cd yi-agent-rs && cargo test -p yi-agent-core --lib task_record_keeps_all_per_ta
 ```
 Expected: PASS (establishes baseline behavior).
 
-- [ ] **Step 3: Introduce `TaskRecord` and replace the 13 `HashMap<TaskId, _>` fields**
+- [x] **Step 3: Introduce `TaskRecord` and replace the 13 `HashMap<TaskId, _>` fields**
 
 Define `struct TaskRecord` above `AgentSupervisor`:
 
@@ -132,7 +132,7 @@ Replace the 13 maps in `AgentSupervisor` with `records: HashMap<TaskId, TaskReco
 - Note `workdir` preserves the 3-state semantics: `None` (unset), `Some(None)` (explicitly cleared), `Some(Some(path))` (set).
 - Note `set_model` / `set_fork_messages` / `set_extra_roots` / `set_inherited_sandbox` / `set_worker_message_capability`: if `self.records.get_mut(task_id)` is `Some(rec)`, update the field directly (check whether any existing caller sets an attribute before `tasks.insert` — if none, update `rec`; if hydration inserts, ensure `records.entry(...)` creates/updates cleanly).
 
-- [ ] **Step 4: Run `yi-agent-core` tests**
+- [x] **Step 4: Run `yi-agent-core` tests**
 
 Run:
 ```bash
@@ -140,7 +140,7 @@ cd yi-agent-rs && cargo test -p yi-agent-core --lib subagent::supervisor
 ```
 Expected: All `subagent::supervisor` unit tests PASS with zero warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-core/src/subagent/supervisor.rs
@@ -159,7 +159,7 @@ git commit -m "refactor(core): consolidate AgentSupervisor parallel maps into Ta
 - Produces: `pub enum SupervisorError` exported from `yi_agent_core::subagent::supervisor`.
 - Consumes: `thiserror::Error` (already in `yi-agent-core/Cargo.toml`).
 
-- [ ] **Step 1: Add unit test asserting structured `SupervisorError` variants**
+- [x] **Step 1: Add unit test asserting structured `SupervisorError` variants**
 
 In `supervisor.rs` tests, add:
 
@@ -178,7 +178,7 @@ fn supervisor_error_distinguishes_unknown_task_and_validation() {
 }
 ```
 
-- [ ] **Step 2: Run test to verify it fails (type does not exist yet)**
+- [x] **Step 2: Run test to verify it fails (type does not exist yet)**
 
 Run:
 ```bash
@@ -186,7 +186,7 @@ cd yi-agent-rs && cargo test -p yi-agent-core --lib supervisor_error_distinguish
 ```
 Expected: FAIL with `cannot find type SupervisorError`.
 
-- [ ] **Step 3: Define `SupervisorError` and migrate all 29 `Result<_, String>` methods**
+- [x] **Step 3: Define `SupervisorError` and migrate all 29 `Result<_, String>` methods**
 
 In `supervisor.rs`, define:
 
@@ -213,7 +213,7 @@ Update every `Result<_, String>` signature in `supervisor.rs` (29 pub methods + 
 
 In `yi-agent-store/src/runtime.rs`, update call sites that previously mapped `String` errors into `RuntimeError` (typically `.map_err(|e| RuntimeError::...(e.to_string()))` or `impl From<SupervisorError> for RuntimeError` where appropriate).
 
-- [ ] **Step 4: Run tests across `yi-agent-core` and `yi-agent-store`**
+- [x] **Step 4: Run tests across `yi-agent-core` and `yi-agent-store`**
 
 Run:
 ```bash
@@ -221,7 +221,7 @@ cd yi-agent-rs && cargo test -p yi-agent-core && cargo test -p yi-agent-store --
 ```
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-core/src/subagent/supervisor.rs yi-agent-rs/crates/yi-agent-store/src/runtime.rs
@@ -242,7 +242,7 @@ git commit -m "refactor(core): replace Result<_, String> with typed SupervisorEr
 - Produces: `pub trait WorkerWorkspaceService: Send + Sync` and `pub struct UnavailableWorkspaceService` in `yi_agent_core::subagent::worker`.
 - Removes: `WorkerWorkspaceProvider`, `WorkerWorkspaceRegistry`, `UnavailableWorkspaceProvider`.
 
-- [ ] **Step 1: Define unified `WorkerWorkspaceService` and `UnavailableWorkspaceService` in `worker.rs`**
+- [x] **Step 1: Define unified `WorkerWorkspaceService` and `UnavailableWorkspaceService` in `worker.rs`**
 
 In `yi-agent-rs/crates/yi-agent-core/src/subagent/worker.rs`:
 
@@ -326,15 +326,15 @@ impl WorkerWorkspaceService for UnavailableWorkspaceService {
 }
 ```
 
-- [ ] **Step 2: Merge `DaemonWorkspaceService` impls in `yi-agent-subagent/src/lib.rs`**
+- [x] **Step 2: Merge `DaemonWorkspaceService` impls in `yi-agent-subagent/src/lib.rs`**
 
 Combine `impl WorkerWorkspaceProvider for DaemonWorkspaceService` and `impl WorkerWorkspaceRegistry for DaemonWorkspaceService` into a single `impl WorkerWorkspaceService for DaemonWorkspaceService`.
 
-- [ ] **Step 3: Update `yi-agent-store/src/runtime.rs` and its 7 integration tests**
+- [x] **Step 3: Update `yi-agent-store/src/runtime.rs` and its 7 integration tests**
 
 In `runtime.rs`, replace `Arc<dyn WorkerWorkspaceProvider>` and `Arc<dyn WorkerWorkspaceRegistry>` fields/accessors with `Arc<dyn WorkerWorkspaceService>` (removing the redundant `workspace_registry_for` / `workspace_provider_for` split). Update all 7 test files in `yi-agent-store/tests/`.
 
-- [ ] **Step 4: Verify no old trait references remain and run tests**
+- [x] **Step 4: Verify no old trait references remain and run tests**
 
 Run:
 ```bash
@@ -342,7 +342,7 @@ cd yi-agent-rs && ! rg "WorkerWorkspace(Provider|Registry)|UnavailableWorkspaceP
 ```
 Expected: `rg` returns no matches; all tests PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-core/src/subagent/worker.rs \
@@ -362,7 +362,7 @@ git commit -m "refactor(core): merge WorkerWorkspaceProvider and WorkerWorkspace
 - Consumes: `AgentConfig` (unchanged public fields).
 - Produces: private `struct RetryPolicy`, `struct RequestBudget`, `struct RunContext<'a>`, `struct TurnState`, and 4 private helper functions (`acquire_provider_turn`, `prepare_think_request`, `consume_think_stream`, `handle_think_retry`).
 
-- [ ] **Step 1: Run existing invariant regression tests before touching `agent.rs`**
+- [x] **Step 1: Run existing invariant regression tests before touching `agent.rs`**
 
 Run the existing unit & integration tests that pin all three `think_phase` invariants (lease release before retry backoff, single request snapshot after first admission, shared stall/provider-error retry budget):
 
@@ -371,7 +371,7 @@ cd yi-agent-rs && cargo test -p yi-agent-core --test live_agent_settings && carg
 ```
 Expected: All tests PASS (establishes green baseline for all three invariants).
 
-- [ ] **Step 2: Add `RetryPolicy`/`RequestBudget` views, `RunContext`/`TurnState`, and decompose `think_phase`**
+- [x] **Step 2: Add `RetryPolicy`/`RequestBudget` views, `RunContext`/`TurnState`, and decompose `think_phase`**
 
 In `yi-agent-rs/crates/yi-agent-core/src/agent.rs`:
 1. Add private read-only policy views on `AgentConfig`:
@@ -428,7 +428,7 @@ In `yi-agent-rs/crates/yi-agent-core/src/agent.rs`:
    - `handle_think_retry(ctx, failure, &mut stall_retries)`
 5. Keep `think_phase` body under 150 lines, with explicit `drop(provider_turn_lease);` immediately before any backoff sleep.
 
-- [ ] **Step 3: Run all `yi-agent-core` tests (unit + integration)**
+- [x] **Step 3: Run all `yi-agent-core` tests (unit + integration)**
 
 Run:
 ```bash
@@ -436,7 +436,7 @@ cd yi-agent-rs && cargo test -p yi-agent-core
 ```
 Expected: All unit tests and integration tests (`live_agent_settings`, `live_compact_settings`, `agent_tool_stream`, etc.) PASS.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-core/src/agent.rs
@@ -455,7 +455,7 @@ git commit -m "refactor(core): introduce RunContext/TurnState and decompose thin
 - Produces: `pub(crate) struct WorkerLaunchPlan`, `pub(crate) fn resolve_worker_plan(...) -> Result<WorkerLaunchPlan, WorkerError>`, `pub(crate) fn spawn_worker_thread(plan: WorkerLaunchPlan, provider_turn_gate: Option<Arc<dyn ProviderTurnGate>>) -> Result<WorkerHandle, WorkerError>`.
 - Consumes: `DaemonAgentWorkerFactory`, `WorkerStart`, `WorkerHandle`, `WorkerError`, `ProviderTurnGate`.
 
-- [ ] **Step 1: Create `worker_launch.rs` with `resolve_worker_plan` and unit test**
+- [x] **Step 1: Create `worker_launch.rs` with `resolve_worker_plan` and unit test**
 
 Create `yi-agent-rs/crates/yi-agent-subagent/src/worker_launch.rs`:
 - Move the pure preparation slice of `start_with_provider_turn_gate` (`lib.rs:957-1080`) into `resolve_worker_plan(factory: &DaemonAgentWorkerFactory, request: WorkerStart) -> Result<WorkerLaunchPlan, WorkerError>`.
@@ -464,7 +464,7 @@ Create `yi-agent-rs/crates/yi-agent-subagent/src/worker_launch.rs`:
   - Returns `Err(WorkerError::Startup("worker workspace assignment is required"))` when `request.workspace` is `None`.
   - Forces `SandboxMode::ReadOnly` when `request.workspace_mode == ChildWriteMode::ReadOnly` even if factory sandbox is permissive.
 
-- [ ] **Step 2: Wire `mod worker_launch;` into `yi-agent-subagent/src/lib.rs`**
+- [x] **Step 2: Wire `mod worker_launch;` into `yi-agent-subagent/src/lib.rs`**
 
 In `lib.rs`, replace the 510-line body of `start_with_provider_turn_gate` with:
 
@@ -483,7 +483,7 @@ fn start_with_provider_turn_gate(
 }
 ```
 
-- [ ] **Step 3: Run `yi-agent-subagent` tests**
+- [x] **Step 3: Run `yi-agent-subagent` tests**
 
 Run:
 ```bash
@@ -491,7 +491,7 @@ cd yi-agent-rs && cargo test -p yi-agent-subagent
 ```
 Expected: All existing and new `worker_launch` tests PASS.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-subagent/src/worker_launch.rs \
@@ -515,7 +515,7 @@ git commit -m "refactor(subagent): extract worker_launch module from start_with_
 - Produces: `pub(crate) enum DelegationDialect`, `pub(crate) struct DaemonSendMessageTool`, `pub(crate) struct DaemonSpawnAgentTool` (plus `DaemonInspectAgentTool`, `DaemonCancelAgentTool`, `DaemonWaitAgentTool`) in `delegation_tools.rs`.
 - Removes: `DaemonApplicationSendMessageTool`, `DaemonApplicationSpawnAgentTool`, and the forwarding alias `pub fn register_attached_root_tools_in_thread`.
 
-- [ ] **Step 1: Create `delegation_tools.rs` with `DelegationDialect` and unit tests**
+- [x] **Step 1: Create `delegation_tools.rs` with `DelegationDialect` and unit tests**
 
 Create `yi-agent-rs/crates/yi-agent-subagent/src/delegation_tools.rs`:
 
@@ -567,14 +567,14 @@ Similarly implement `build_spawn_request` on `DelegationDialect` returning `IpcR
 
 Add unit tests in `delegation_tools.rs` verifying both `Worker` and `Application` dialects produce the exact expected `IpcRequest` variants with `capability` and `thread_id` populated only for `Application`.
 
-- [ ] **Step 2: Wire `delegation_tools` in `lib.rs` and remove `register_attached_root_tools_in_thread`**
+- [x] **Step 2: Wire `delegation_tools` in `lib.rs` and remove `register_attached_root_tools_in_thread`**
 
 - Move `DaemonInspectAgentTool`, `DaemonCancelAgentTool`, `DaemonWaitAgentTool`, `DaemonSendMessageTool`, `DaemonSpawnAgentTool`, and their shared parsers (`spawn_mode`, `spawn_workdir`, `spawn_model`, `spawn_role`, `spawn_sandbox`, `spawn_fork_token`, `spawn_outcome`) into `delegation_tools.rs`.
 - Update `register_application_subagent_tools_in_thread` and worker tool registration to instantiate `DaemonSendMessageTool` / `DaemonSpawnAgentTool` with `DelegationDialect::Application { .. }` or `DelegationDialect::Worker { .. }`.
 - Delete `register_attached_root_tools_in_thread` from `lib.rs`.
 - Replace the 2 calls and 4 comments in `yi-agent-app-server/src/server/` with `register_application_subagent_tools_in_thread`.
 
-- [ ] **Step 3: Run full verification (`fmt`, `test-affected`, `ci`)**
+- [x] **Step 3: Run full verification (`fmt`, `test-affected`, `ci`)**
 
 Run:
 ```bash
@@ -582,7 +582,7 @@ cd yi-agent-rs && cargo fmt --all && cargo test -p yi-agent-subagent -p yi-agent
 ```
 Expected: `just ci` exits 0 (all 24 gates green).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-subagent/ \
