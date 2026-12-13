@@ -139,13 +139,12 @@ impl QuotaDomain {
 ///
 /// `Drop` 关闭描述符即释放 `flock`，别的实例下一轮就看不到这一行。
 pub struct ActivityClaim {
-    _lock: crate::file_lock::FileLock,
-    path: PathBuf,
+    lock: crate::file_lock::FileLock,
 }
 
 impl ActivityClaim {
     pub fn path(&self) -> &Path {
-        &self.path
+        self.lock.path()
     }
 }
 
@@ -181,7 +180,7 @@ impl LocalActivity {
             // `Err` / `Contended`，两者都不能当成"拿到了"。
             match crate::file_lock::FileLock::try_lock(&path) {
                 Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
-                    self.claim = Some(ActivityClaim { _lock: lock, path });
+                    self.claim = Some(ActivityClaim { lock });
                 }
                 Ok(crate::file_lock::TryLockOutcome::Contended) => {
                     // 同名登记被别人占着：说明同名 owner 还活着。这不是常见路径
@@ -203,8 +202,8 @@ impl LocalActivity {
         let claim = self.claim.as_ref().expect("just established");
         // 计数写在锁内：读到旧值的唯一可能是"上一个持有者已死"，那种情况下
         // 我们的锁已经拿到了，因此这里的写入必然是最新的。
-        std::fs::write(&claim.path, self.sessions.to_string())
-            .map_err(|error| format!("could not write {}: {error}", claim.path.display()))
+        std::fs::write(claim.path(), self.sessions.to_string())
+            .map_err(|error| format!("could not write {}: {error}", claim.path().display()))
     }
 
     /// 本实例最后一次发布的会话数。

@@ -9,9 +9,6 @@
 //! 3. `Drop` 关闭底层文件描述符即释放锁；
 //! 4. **永不 unlink 锁文件**（删文件会导致旧 inode 与新 inode 同时被两个进程持有）。
 
-// 本模块先于各领域锁迁移落地，在后续任务接入调用方之前没有使用点。
-#![allow(dead_code)]
-
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
