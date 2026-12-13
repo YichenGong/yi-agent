@@ -337,19 +337,21 @@ async fn unknown_method_returns_method_not_found() {
     // 每个域模块实现了的方法都必须路由到它自己的域。这是 `domain_for` 那张
     // 手维护表的回归网:漏掉一个前缀不会编译报错、也不会让任何测试失败,只会
     // 把一个**本来能工作**的 RPC 静默降级成 `method_not_found`(`device/*`
-    // 在重构期间就是这么坏的)。共 77 行,覆盖除 `initialize`(由 `serve()`
-    // 自己处理)之外的全部域方法。新增域方法时必须同步加一行。
+    // 在重构期间就是这么坏的)。共 103 行,覆盖除 `initialize`(由 `serve()`
+    // 自己处理)之外的全部域方法,分组顺序与 `Domain` 枚举一致。新增域方法时
+    // 必须同步加一行。
     for (method, expected) in [
         // ---- Ui(`ui/*`,外加并入的 `config/read`) ----
         ("config/read", Domain::Ui),
         ("ui/settings/read", Domain::Ui),
         ("ui/settings/write", Domain::Ui),
-        // ---- Settings ----
+        // ---- Settings(`settings/*`, 运行期全局设置的读写与热生效) ----
         ("settings/read", Domain::Settings),
         ("settings/write", Domain::Settings),
         // ---- Model ----
         ("model/list", Domain::Model),
         ("model/test", Domain::Model),
+        ("model/probe", Domain::Model),
         ("model/upsert", Domain::Model),
         ("model/delete", Domain::Model),
         ("model/setDefault", Domain::Model),
@@ -393,22 +395,42 @@ async fn unknown_method_returns_method_not_found() {
         ("skill/read", Domain::Skill),
         // ---- Mcp(设置页 MCP 面板:项目级 mcp.json + schema 缓存) ----
         ("mcp/list", Domain::Mcp),
-        // ---- Kanban(会话页看板面板:只读取数) ----
+        ("mcp/set", Domain::Mcp),
+        // ---- Kanban(会话页看板面板: 只读取数 + 三个 `Control` 写入口) ----
         ("kanban/board", Domain::Kanban),
         ("kanban/installed", Domain::Kanban),
+        ("kanban/add", Domain::Kanban),
+        ("kanban/remove", Domain::Kanban),
+        ("kanban/setDeps", Domain::Kanban),
+        ("kanban/settingsRead", Domain::Kanban),
+        ("kanban/settingsWrite", Domain::Kanban),
         ("kanban/mergeCancel", Domain::Kanban),
         ("kanban/mergeRecover", Domain::Kanban),
         ("kanban/mergeRequest", Domain::Kanban),
+        // ---- WebSearch(网页搜索面板: 机器级 websearch.json 读写 + 连通性测试) ----
+        ("websearch/get", Domain::WebSearch),
+        ("websearch/set", Domain::WebSearch),
+        ("websearch/test", Domain::WebSearch),
+        // ---- Flags(功能开关面板 + 构建类型查询; `build/*` 与 `flags/*` 同域) ----
+        ("build/info", Domain::Flags),
+        ("flags/list", Domain::Flags),
+        ("flags/set", Domain::Flags),
         // ---- Thread ----
         ("thread/clear", Domain::Thread),
         ("thread/compact", Domain::Thread),
+        ("thread/context/read", Domain::Thread),
         ("thread/delete", Domain::Thread),
         ("thread/diff/read", Domain::Thread),
         ("thread/fork", Domain::Thread),
+        ("thread/group/create", Domain::Thread),
+        ("thread/group/delete", Domain::Thread),
+        ("thread/group/setMembers", Domain::Thread),
+        ("thread/group/update", Domain::Thread),
         ("thread/lead", Domain::Thread),
         ("thread/list", Domain::Thread),
         ("thread/listAll", Domain::Thread),
         ("thread/markRead", Domain::Thread),
+        ("thread/readItem", Domain::Thread),
         ("thread/readItems", Domain::Thread),
         ("thread/rename", Domain::Thread),
         ("thread/reorderPinned", Domain::Thread),
@@ -423,8 +445,11 @@ async fn unknown_method_returns_method_not_found() {
         ("thread/start", Domain::Thread),
         ("thread/subscribe", Domain::Thread),
         ("thread/view/read", Domain::Thread),
-        // ---- Fs(只读文件系统枚举,供远端槽位浏览服务器目录) ----
-        ("fs/listDir", Domain::Fs),
+        // ---- Side(旁支会话: 开 / 列 / 读 / 发问 / 停止 / 关闭) ----
+        ("side/close", Domain::Side),
+        ("side/open", Domain::Side),
+        ("side/turnInterrupt", Domain::Side),
+        ("side/turnStart", Domain::Side),
         // ---- Agent ----
         ("agent/cancel", Domain::Agent),
         ("agent/cancel/preview", Domain::Agent),
@@ -433,6 +458,8 @@ async fn unknown_method_returns_method_not_found() {
         ("agent/trace/read", Domain::Agent),
         ("agent/trace/unwatch", Domain::Agent),
         ("agent/trace/watch", Domain::Agent),
+        // ---- Fs(只读文件系统枚举,供远端槽位浏览服务器目录) ----
+        ("fs/listDir", Domain::Fs),
         // ---- Preview(实时预览台:时间轴 / 检出 / 跳过;实验开关门控) ----
         ("preview/checkout", Domain::Preview),
         ("preview/setStepSkipped", Domain::Preview),
