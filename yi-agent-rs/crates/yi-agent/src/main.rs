@@ -67,15 +67,6 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    // `kanban-host` 同样早退，但理由不同：它是后台进程，stdout/stderr 已被
-    // `spawn_kanban_host_detached` 接到 /dev/null。走到 tracing 初始化与
-    // managed-context 安装只会多做无用功；更重要的是它需要 `&cli`（`Cli` 不可
-    // 复制），而下面的 `match cli.command` 会按值移走 `command`。在这里用
-    // `as_ref()` 借用、处理完直接返回，避免为了一次 clone 给整个 `Cli` 加派生。
-    if let Some(Command::KanbanHost { project }) = cli.command.as_ref() {
-        return kanban_host::run_kanban_host(&cli, project);
-    }
-
     // 开关的构建类型硬闸读的是本 crate `build.rs` 注入的值；别的 crate 读不到
     // `rustc-env`，所以必须在这里显式注入一次。
     yi_agent_flags::set_build_info(build_info::BUILD_KIND, build_info::VERSION);
@@ -88,6 +79,18 @@ fn main() -> Result<()> {
     } else {
         Some(tracing_init::init(cli.debug))
     };
+
+    // `kanban-host` 在这里分派，**在** `set_build_info` 与 tracing 初始化之后。
+    // 两点都不能省：它跑的是与桌面端同一套驱动引擎，开关的构建类型必须一致
+    // （否则 dev 构建里被门控的功能会在后台静默关闭）；它的 stdout/stderr 已被
+    // `spawn_kanban_host_detached` 接到 /dev/null，文件日志是它**唯一**的诊断
+    // 出口，少了 tracing 初始化和后面那些 `tracing::warn!` 就全是空操作。
+    //
+    // 位置也受所有权约束：这里必须用 `as_ref()` 借用 `project`，因为下面的
+    // `match cli.command` 会按值移走 `command`，而 `Cli` 没有实现 `Clone`。
+    if let Some(Command::KanbanHost { project }) = cli.command.as_ref() {
+        return kanban_host::run_kanban_host(&cli, project);
+    }
 
     match cli.command {
         Some(Command::Web { ref host, ref port }) => {

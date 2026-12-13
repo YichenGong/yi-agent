@@ -161,9 +161,23 @@ pub(crate) fn run_kanban_host(cli: &Cli, project: &Path) -> anyhow::Result<()> {
         SingleProjectExitReason::Uninstalled | SingleProjectExitReason::AllTuisExited => {
             // 只有确认桌面端不在线才停 daemon。桌面端在线时它可能正在用同一个
             // daemon 服务别的窗口,甚至已经接手了这个项目——停掉就是打断用户的活。
-            let desktop_online =
-                flock::is_exclusive_held(&flock::app_server_lock_path(&instance_home))
-                    .unwrap_or(false);
+            //
+            // 探测**出错**时按「在线」处理(即不停):探不出来不等于不在线,而误停
+            // 一个与桌面端共用的 daemon 会打断用户正在跑的任务,代价远大于留下一个
+            // 本可收敛的进程(监督循环会按自身策略收尾)。
+            let desktop_online = match flock::is_exclusive_held(&flock::app_server_lock_path(
+                &instance_home,
+            )) {
+                Ok(held) => held,
+                Err(error) => {
+                    tracing::warn!(
+                        instance_home = %instance_home.display(),
+                        error = %error,
+                        "cannot probe app-server.lock; assuming desktop online and leaving the daemon alone"
+                    );
+                    true
+                }
+            };
             if !desktop_online && let Err(error) = yi_agent_supervisors::daemon::stop(&project) {
                 // 停不下来是收尾瑕疵,不该翻转退出码:用户要的结果(看板不再跑)
                 // 已经达成,daemon 会由监督循环按自身策略收敛。
