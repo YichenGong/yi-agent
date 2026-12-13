@@ -930,9 +930,6 @@ mod tests {
         fn wall(&self) -> Option<Stamp> {
             Some(Stamp::from_duration(Duration::ZERO))
         }
-        fn mono_trusted(&self) -> bool {
-            true
-        }
     }
 
     #[test]

@@ -102,7 +102,6 @@ pub trait Clock: Send + Sync {
     fn since(&self, stamp: Stamp) -> Duration;
     /// 墙钟读数。只用于看门狗度量「扛了多久」。
     fn wall(&self) -> Option<Stamp>;
-    fn mono_trusted(&self) -> bool;
 
     /// 一拍所需的双时钟读数。任一取不到即返回 `None`（调用方据此放弃保活）。
     fn sample(&self) -> Option<crate::policy::Sample> {
@@ -195,10 +194,6 @@ impl Clock for SystemClock {
     }
     fn wall(&self) -> Option<Stamp> {
         wall_now().map(Stamp)
-    }
-    fn mono_trusted(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.platform_ok && state.guard.trusted()
     }
 }
 
