@@ -14,6 +14,7 @@ import {
   filterCards,
   formatRelativeTime,
   isCardAttention,
+  isWaitingOnDependencies,
   parseBoardMeta,
   parseMergeBlock,
   toCards,
@@ -871,5 +872,38 @@ describe("card dependencies", () => {
     expect(
       eligibleDependencyCandidates(byId("b"), cards).map((card) => card.id),
     ).toEqual(["done", "free"]);
+  });
+});
+
+describe("isWaitingOnDependencies", () => {
+  it("只有 queued 卡才算「等待前置」：非 queued 即使带着陈旧的 blockedBy 也不算", () => {
+    const [queued, running, merging] = toCards({
+      cards: [
+        {
+          id: "q",
+          title: "排队等前置",
+          state: "queued",
+          blocked_by: [{ id: "a", title: "A", state: "running", reason: "waiting" }],
+        },
+        {
+          id: "r",
+          title: "执行中",
+          state: "running",
+          blocked_by: [{ id: "a", title: "A", state: "running", reason: "waiting" }],
+        },
+        {
+          id: "m",
+          title: "合并中",
+          state: "running",
+          merging: true,
+          blocked_by: [{ id: "a", title: "A", state: "running", reason: "waiting" }],
+        },
+      ],
+    });
+
+    expect(isWaitingOnDependencies(queued)).toBe(true);
+    // 状态行说「执行中 / 合并中」时，旁边挂一个等前置的链条图标自相矛盾。
+    expect(isWaitingOnDependencies(running)).toBe(false);
+    expect(isWaitingOnDependencies(merging)).toBe(false);
   });
 });

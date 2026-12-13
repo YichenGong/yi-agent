@@ -22,6 +22,7 @@ import {
   cardStatusMeta,
   formatRelativeTime,
 } from "../lib/kanbanColumns";
+import { KanbanCardDependencySection } from "./KanbanCardDependencySection";
 
 export interface KanbanCardDrawerProps {
   /** 当前选中的卡；`null` 表示抽屉关闭。 */
@@ -31,6 +32,22 @@ export interface KanbanCardDrawerProps {
   /** 整块板是否已有卡在合并 / 排队：决定按钮说「合并」还是「加入合并队列」。 */
   mergeBusy: boolean;
   isMobile?: boolean;
+  /**
+   * 整块板上的卡。
+   *
+   * 依赖区块需要它回答两件事：某张前置卡此刻是否还在板面上（在才可跳转），
+   * 以及候选前置里哪些会成环。不传时依赖区块退化为只读清单——不猜、不报错。
+   */
+  allCards?: KanbanCard[];
+  /** 点前置/下游行时把抽屉切到那张卡。目标不在 `allCards` 时不会触发。 */
+  onSelectCard?: (cardId: string) => void;
+  /**
+   * 提交依赖整份列表。
+   *
+   * 传了才允许编辑（且只有 `queued` 的实现卡）；返回的 Promise 被拒时抽屉
+   * 就地展示错误，不吞掉异常。
+   */
+  onSetDeps?: (cardId: string, dependsOn: string[]) => Promise<void>;
   onClose: () => void;
   onOpenThread?: (threadId: string) => void;
   onMergeRequest: (cardId: string) => void;
@@ -87,6 +104,9 @@ export function KanbanCardDrawer({
   pendingAction,
   mergeBusy,
   isMobile = false,
+  allCards,
+  onSelectCard,
+  onSetDeps,
   onClose,
   onOpenThread,
   onMergeRequest,
@@ -411,6 +431,13 @@ export function KanbanCardDrawer({
               ))}
             </section>
           )}
+
+          <KanbanCardDependencySection
+            card={card}
+            allCards={allCards}
+            onSelectCard={onSelectCard}
+            onSetDeps={onSetDeps}
+          />
 
           {paths.length > 0 && (
             <section className="space-y-1.5">
