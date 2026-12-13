@@ -2,16 +2,18 @@
 //!
 //! 与 `plugin.lock` 同理由：flock 由内核在持有进程退出（含 SIGKILL）时释放，
 //! PID 文件做不到。锁文件在释放时**不 unlink**，否则会出现两个 inode 各持锁。
+//! 锁本身统一走 [`crate::file_lock`]——crate 内唯一调用 `flock` 的地方，它负责
+//! 打开方式与「永不 unlink」这两条硬不变量。
 
-use std::fs::{File, OpenOptions};
-use std::os::unix::io::AsRawFd;
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 pub struct MergeLock {
     /// 关闭这个描述符就是全部释放协议，所以它从不被读——只为把锁按住而保活。
-    _file: File,
+    _lock: crate::file_lock::FileLock,
     path: PathBuf,
 }
 
@@ -88,12 +90,26 @@ pub fn read_holder_strict(state_dir: &Path) -> Result<Option<Holder>, String> {
     Ok(Some(holder))
 }
 
-fn write_holder(state_dir: &Path, holder: &Holder) -> std::io::Result<()> {
-    let text = serde_json::to_string(holder).map_err(std::io::Error::other)?;
+/// 原子地发布 holder 记录：写临时文件、`sync_all`、再 rename。
+///
+/// `sync_all` 与 `persist.rs` / `operations.rs` / `merge_attempt.rs` 对齐：没有
+/// 它，rename 可能先于内容落盘被别的进程看到——记录存在但内容为空/半截，
+/// 严格读法会把它判成「写坏了」，等于让一场正在进行的合并报错。
+fn write_holder(state_dir: &Path, holder: &Holder) -> Result<(), String> {
     let path = holder_path(state_dir);
     let tmp = path.with_extension("holder.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(tmp, path)
+    let bytes = serde_json::to_vec_pretty(holder)
+        .map_err(|error| format!("could not serialize merge lock holder: {error}"))?;
+    {
+        let mut file = File::create(&tmp)
+            .map_err(|error| format!("could not create {}: {error}", tmp.display()))?;
+        file.write_all(&bytes)
+            .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("could not sync {}: {error}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path)
+        .map_err(|error| format!("could not publish {}: {error}", path.display()))
 }
 
 /// 只有当记录**确实是这张卡、且 pid 是本进程**时才删。
@@ -186,20 +202,14 @@ pub fn acquire_with_holder(state_dir: &Path, card_id: &str) -> Result<MergeAttem
 ///
 /// 锁随 fd 关闭由内核释放（含 `SIGKILL`），所以**不在 drop 时 unlink**：删除
 /// 文件会让另一个进程在旧 inode 上持锁、在新 inode 上再取到锁，等于没锁。
+/// 父目录由 [`crate::file_lock::FileLock::try_lock`] 负责创建。
 pub fn acquire(state_dir: &Path) -> Option<MergeLock> {
-    std::fs::create_dir_all(state_dir).ok()?;
     let path = state_dir.join("merge.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .ok()?;
-    let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if outcome == 0 {
-        Some(MergeLock { _file: file, path })
-    } else {
-        None
+    match crate::file_lock::FileLock::try_lock(&path) {
+        Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+            Some(MergeLock { _lock: lock, path })
+        }
+        Ok(crate::file_lock::TryLockOutcome::Contended) | Err(_) => None,
     }
 }
 
