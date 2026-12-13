@@ -445,41 +445,11 @@ fn is_model_or_credential_key(key: &str) -> bool {
 }
 
 /// settings 快照里的规范值；`None` = 该键未设置。
+///
+/// 直接委派 [`Settings::field_value`]：FIELDS 投影只有那里一份，本函数只保留
+/// 「必须区分 `Some`/`None`」这一层语义（`ValueSource::Settings` vs `Default`）。
 fn settings_value(settings: &Settings, key: &str) -> Option<Value> {
-    match key {
-        "agent.max_turns" => settings.agent.max_turns.map(Value::from),
-        "agent.max_direct_children" => settings.agent.max_direct_children.map(Value::from),
-        "agent.max_resident_subagents" => settings.agent.max_resident_subagents.map(Value::from),
-        "agent.system_prompt" => settings.agent.system_prompt.clone().map(Value::String),
-        "agent.skills_catalog_budget" => settings
-            .agent
-            .skills_catalog_budget
-            .map(|v| Value::from(v as u64)),
-        "compact.ratio" => settings.compact.ratio.map(Value::from),
-        "compact.user_budget_tokens" => settings
-            .compact
-            .user_budget_tokens
-            .map(|v| Value::from(v as u64)),
-        "compact.tool_budget_tokens" => settings
-            .compact
-            .tool_budget_tokens
-            .map(|v| Value::from(v as u64)),
-        "startup.sandbox" => settings.startup.sandbox.clone().map(Value::String),
-        "tui.notifications" => settings.tui.notifications.clone().map(Value::String),
-        "tui.terminal_title" => settings.tui.terminal_title.clone().map(Value::String),
-        "tui.notification_method" => settings.tui.notification_method.clone().map(Value::String),
-        "tui.notification_condition" => settings
-            .tui
-            .notification_condition
-            .clone()
-            .map(Value::String),
-        "power.prevent_idle_sleep" => settings.power.prevent_idle_sleep.clone().map(Value::String),
-        "power.idle_grace_minutes" => settings.power.idle_grace_minutes.map(Value::from),
-        "power.remote_touch_minutes" => settings.power.remote_touch_minutes.map(Value::from),
-        "vision.max_history_images" => settings.vision.max_history_images.map(Value::from),
-        "vision.max_image_dimension" => settings.vision.max_image_dimension.map(Value::from),
-        _ => None,
-    }
+    settings.field_value(key)
 }
 
 /// 字段默认值的 JSON 形状：数字是 number，布尔选项仍是字符串，

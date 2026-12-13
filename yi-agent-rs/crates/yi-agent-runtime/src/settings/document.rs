@@ -92,7 +92,7 @@ pub fn validate_document(raw: Value) -> Result<ValidatedSettingsDocument, Settin
         if !group_value.is_object() {
             continue;
         }
-        let Some(current) = field_value(&normalized, field).cloned() else {
+        let Some(current) = raw_field_value(&normalized, field).cloned() else {
             continue;
         };
         match super::validate_value(field, &current) {
@@ -191,8 +191,11 @@ fn canonicalize_legacy_alias(value: &mut Value) {
     }
 }
 
-/// 读取一个字段的原始值；分组或字段缺失都表示「未设置」。
-fn field_value<'a>(normalized: &'a Value, field: &FieldSpec) -> Option<&'a Value> {
+/// 读取一个字段在**未反序列化原始 JSON** 里的值；分组或字段缺失都表示「未设置」。
+///
+/// 与 [`crate::settings::Settings::field_value`] 不同：那个投影类型化结构体，
+/// 这个只按点路径读原始 `Value`，供文档级校验使用。
+fn raw_field_value<'a>(normalized: &'a Value, field: &FieldSpec) -> Option<&'a Value> {
     let (group, name) = field.key.split_once('.')?;
     normalized.get(group)?.get(name)
 }
@@ -201,7 +204,7 @@ fn field_value<'a>(normalized: &'a Value, field: &FieldSpec) -> Option<&'a Value
 ///
 /// 只在完整字段校验成功后调用。
 fn canonical_value(normalized: &Value, field: &FieldSpec) -> Value {
-    field_value(normalized, field)
+    raw_field_value(normalized, field)
         .cloned()
         .unwrap_or(Value::Null)
 }
@@ -209,10 +212,10 @@ fn canonical_value(normalized: &Value, field: &FieldSpec) -> Value {
 /// 跨字段：远端有效窗口不得长于保活宽限，否则「没活就放睡」的宽限在电池
 /// 场景下形同虚设。未设置的一侧按默认值参与比较，与写入侧口径一致。
 fn check_cross_field(normalized: &Value) -> Result<(), SettingsError> {
-    let grace = field_value(normalized, spec("power.idle_grace_minutes"))
+    let grace = raw_field_value(normalized, spec("power.idle_grace_minutes"))
         .and_then(Value::as_u64)
         .unwrap_or(crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT);
-    let remote = field_value(normalized, spec("power.remote_touch_minutes"))
+    let remote = raw_field_value(normalized, spec("power.remote_touch_minutes"))
         .and_then(Value::as_u64)
         .unwrap_or(crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT);
     if remote > grace {
