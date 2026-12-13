@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use yi_agent_core::{ContentBlock, Message, Role};
 
-use super::*;
+use super::{ThreadMeta, ThreadMode, now_millis};
 
 /// 组长角色的 `ThreadMeta.role` 取值。一个项目目录至多一个。
 pub const LEAD_ROLE: &str = "lead";
