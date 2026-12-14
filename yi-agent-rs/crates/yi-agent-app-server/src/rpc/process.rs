@@ -16,8 +16,24 @@ use crate::rpc::{AppState, Flow};
 /// 把一个进程快照的 JSON 值补上 `detected_urls`（从输出里解析出的本机 dev
 /// server 地址）。空则整个键省略：旧客户端不认识它，省略比塞一个空数组更贴近
 /// 「本进程没有可预览地址」的实情。
-fn attach_detected_urls(mut value: serde_json::Value, combined_output: &str) -> serde_json::Value {
-    let urls = crate::preview_urls::extract_local_urls(combined_output);
+///
+/// 输入有两路，缺一不可：
+/// - `cached`：`watch_processes` 增量探测攒下的地址。启动横幅只打印一次，日志
+///   一多就被挤出下面那次尾读的 64KB 窗口，那时它是唯一的来源。
+/// - `combined_output`：**当前**尾部输出。覆盖「URL 刚打印、watcher 还没来得及
+///   追赶」的窗口期。
+///
+/// 两路都按「最新在前」，合并后当前尾部的地址排在缓存之前。
+fn attach_detected_urls(
+    mut value: serde_json::Value,
+    cached: Vec<String>,
+    combined_output: &str,
+) -> serde_json::Value {
+    let mut urls = cached;
+    crate::preview_urls::merge_detected_urls(
+        &mut urls,
+        crate::preview_urls::extract_local_urls(combined_output),
+    );
     if let (false, Some(object)) = (urls.is_empty(), value.as_object_mut()) {
         object.insert(
             "detected_urls".to_string(),
@@ -62,15 +78,14 @@ pub(crate) async fn handle(
             // 未知 thread 返回空表而非错误:切走再切回、thread 已删除
             // 都是正常路径,报错只会弹一条无意义的红条。
             //
-            // 先克隆进程管理器的 `Arc` 再 await:遍历时每个进程要 `read` 一次输出
-            // 缓冲(非破坏性快照),若直接持有 `state.threads` 的借用会跨 await,
-            // 与 `&mut AppState` 冲突。
-            let manager = state
-                .threads
-                .get(&thread_id)
-                .map(|s| Arc::clone(&s.process_manager));
-            let processes = match &manager {
-                Some(manager) => {
+            // 先克隆进程管理器与 URL 缓存的 `Arc` 再 await:遍历时每个进程要 `read`
+            // 一次输出缓冲(非破坏性快照),若直接持有 `state.threads` 的借用会跨
+            // await,与 `&mut AppState` 冲突。
+            let session = state.threads.get(&thread_id);
+            let manager = session.map(|s| Arc::clone(&s.process_manager));
+            let detected_urls = session.map(|s| Arc::clone(&s.detected_urls));
+            let processes = match (&manager, &detected_urls) {
+                (Some(manager), Some(detected_urls)) => {
                     let mut decorated = Vec::new();
                     for snapshot in manager.list() {
                         let value = match serde_json::to_value(&snapshot) {
@@ -90,11 +105,19 @@ pub(crate) async fn handle(
                             Ok(result) => format!("{}\n{}", result.stdout, result.stderr),
                             Err(_) => String::new(),
                         };
-                        decorated.push(attach_detected_urls(value, &combined));
+                        // 启动横幅可能早已被刷出上面那次尾读的窗口，只能靠 watcher
+                        // 增量攒下的缓存补回来。取完立刻放锁：循环里还要 await。
+                        let cached = detected_urls
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .get(&snapshot.process_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        decorated.push(attach_detected_urls(value, cached, &combined));
                     }
                     decorated
                 }
-                None => Vec::new(),
+                _ => Vec::new(),
             };
             state.ok(id, json!({ "processes": processes })).await?;
         }
@@ -214,7 +237,8 @@ mod tests {
     #[test]
     fn attaches_detected_urls_when_present() {
         let value = json!({ "process_id": "p1", "status": "running" });
-        let decorated = attach_detected_urls(value, "VITE ready http://0.0.0.0:5173/\n");
+        let decorated =
+            attach_detected_urls(value, Vec::new(), "VITE ready http://0.0.0.0:5173/\n");
         assert_eq!(
             decorated["detected_urls"],
             json!(["http://localhost:5173/"])
@@ -226,7 +250,37 @@ mod tests {
     #[test]
     fn omits_detected_urls_when_absent() {
         let value = json!({ "process_id": "p1" });
-        let decorated = attach_detected_urls(value, "no server here");
+        let decorated = attach_detected_urls(value, Vec::new(), "no server here");
         assert!(decorated.get("detected_urls").is_none());
+    }
+
+    /// 长日志把启动横幅刷出尾部 64KB 之后，缓存里的 URL 仍要出现在
+    /// `process/list` 里——它已经不在尾部输出中，只能来自增量探测缓存。
+    #[test]
+    fn merges_cached_urls_even_when_tail_output_lost_banner() {
+        let value = json!({ "process_id": "p1", "status": "running" });
+        let cached = vec!["http://localhost:5173/".to_string()];
+        let decorated = attach_detected_urls(value, cached, "GET / 200\nGET /main.ts 200\n");
+        assert_eq!(
+            decorated["detected_urls"],
+            json!(["http://localhost:5173/"]),
+            "启动横幅 URL 只能来自缓存"
+        );
+    }
+
+    /// 缓存与当前尾部都有地址时合并去重，且当前尾部的（更新的）排在前面。
+    #[test]
+    fn puts_the_fresher_tail_urls_before_the_cached_ones() {
+        let value = json!({ "process_id": "p1" });
+        let cached = vec!["http://localhost:5173/".to_string()];
+        let decorated = attach_detected_urls(
+            value,
+            cached,
+            "restarted on http://localhost:5174/\nold http://localhost:5173/\n",
+        );
+        assert_eq!(
+            decorated["detected_urls"],
+            json!(["http://localhost:5174/", "http://localhost:5173/"])
+        );
     }
 }

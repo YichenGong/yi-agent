@@ -217,26 +217,85 @@ pub(crate) async fn watch_children(
 }
 /// 把 manager 的状态广播转成 `process/updated` 通知。
 ///
-/// 只在状态变化时推送(`Output` 丢弃):高频输出走 `process/read` 按需拉取。
+/// 状态变化一律转发；`Output` 只做**增量 URL 探测**：读该进程自上次游标以来的
+/// 新输出，提取本机 dev server 地址并写入会话缓存，只有在真的发现此前未见过的
+/// 地址时才推一条 `process/updated { state: "running" }`（前端收到即重拉
+/// `process/list`）。这条闸门是必须的：高频日志若每行都转发，前端会被迫不停
+/// 重拉列表；而完全不转发，dev server 打印 URL 时前端又永远不知道。
+///
+/// 缓存与 `process/list` 共用同一份 `Arc`（见
+/// [`crate::session::ThreadSession::detected_urls`]），因此启动横幅被后续日志挤出
+/// 64KB 尾部窗口后，地址依然能从这里读到。
+///
 /// 关闭 thread 时由调用方 abort。
 pub(crate) async fn watch_processes(
     hub: Arc<crate::broadcast::Broadcaster>,
     thread_id: String,
     manager: Arc<yi_agent_tools::ProcessManager>,
     mut rx: tokio::sync::broadcast::Receiver<yi_agent_tools::ProcessEvent>,
+    detected_urls: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
 ) {
-    use yi_agent_tools::ProcessEvent;
+    use yi_agent_tools::{ProcessEvent, ProcessSelector};
+    // 每个进程的增量读游标。只在 `Output` 上推进；进程退出时移除，避免条目
+    // 随进程数无限增长（缓存里的 URL 不随之清空，那是给 `process/list` 读的）。
+    let mut cursors: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     loop {
         match rx.recv().await {
             Ok(event) => {
+                if let ProcessEvent::Output { process_id } = event {
+                    let cursor = cursors.get(&process_id).copied().unwrap_or(0);
+                    let read = manager
+                        .read(
+                            ProcessSelector::Id(process_id.clone()),
+                            Some(cursor),
+                            64 * 1024,
+                        )
+                        .await;
+                    // 读失败（进程刚退出等）只意味着这一拍没有可解析的输出：留着
+                    // 旧游标，下一拍或终态事件会收拾。
+                    let Ok(result) = read else { continue };
+                    cursors.insert(process_id.clone(), result.next_cursor);
+                    let newly_found = crate::preview_urls::extract_local_urls(&format!(
+                        "{}\n{}",
+                        result.stdout, result.stderr
+                    ));
+                    if newly_found.is_empty() {
+                        continue;
+                    }
+                    let discovered = {
+                        let mut cache = detected_urls
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        crate::preview_urls::merge_detected_urls(
+                            cache.entry(process_id.clone()).or_default(),
+                            newly_found,
+                        )
+                    };
+                    if !discovered {
+                        // 同一批地址又出现一次（热重载、心跳、启动横幅重复打印）：
+                        // 前端已经知道它们，不需要再拉一次列表。
+                        continue;
+                    }
+                    let _ = write_notification(
+                        &hub,
+                        &Notification::ProcessUpdated {
+                            thread_id: thread_id.clone(),
+                            process_id,
+                            state: "running".to_string(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
                 let (process_id, state) = match event {
                     ProcessEvent::Started { process_id } => (process_id, "starting"),
                     ProcessEvent::Ready { process_id } => (process_id, "ready"),
                     ProcessEvent::Exited { process_id, .. } => (process_id, "exited"),
                     ProcessEvent::Killed { process_id } => (process_id, "killed"),
-                    // 输出是高频流:不转发,详情页自己按需增量拉。
+                    // 上面已单独处理（含 `continue`），这里不可能命中。
                     ProcessEvent::Output { .. } => continue,
                 };
+                cursors.remove(&process_id);
                 let _ = manager.list(); // 保证条目仍在(仅作存在性自检,结果丢弃)
                 let _ = write_notification(
                     &hub,
@@ -420,6 +479,12 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
 
+    type DetectedUrls = Arc<StdMutex<HashMap<String, Vec<String>>>>;
+
+    fn empty_detected_urls() -> DetectedUrls {
+        Arc::new(StdMutex::new(HashMap::new()))
+    }
+
     fn empty_runtimes() -> crate::server::ProjectRuntimes {
         Arc::new(StdMutex::new(HashMap::new()))
     }
@@ -436,6 +501,7 @@ mod tests {
             active_turn_id: None,
             side_source: None,
             yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+            detected_urls: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             prompt_tx,
             interrupt_tx,
@@ -1025,5 +1091,72 @@ mod tests {
         );
         task.abort();
         drop(server);
+    }
+
+    /// dev server 一打印地址，watcher 就必须把它记进会话缓存并推一条
+    /// `process/updated { state: "running" }`。
+    ///
+    /// 这是 P1 #4 的根因回归：旧实现直接 `continue` 丢掉 `Output`，前端因此
+    /// 永远等不到「URL 出现了」这个信号。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_output_event_caches_the_detected_url_and_notifies_once() {
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+        let client = crate::broadcast::ClientId::local();
+        let mut frames = hub.register_reliable(client.clone());
+        hub.subscribe(&client, vec!["thread-a".to_string()]);
+
+        let manager: Arc<yi_agent_tools::ProcessManager> =
+            yi_agent_tools::ProcessManager::new(std::env::temp_dir());
+        let detected = empty_detected_urls();
+        let task = tokio::spawn(watch_processes(
+            Arc::clone(&hub),
+            "thread-a".to_string(),
+            Arc::clone(&manager),
+            manager.subscribe(),
+            Arc::clone(&detected),
+        ));
+
+        let started = manager
+            .start(yi_agent_tools::ProcessStartOptions {
+                command: "printf 'Server ready at http://localhost:5173/\\n'; sleep 30".into(),
+                name: Some("vite".into()),
+                cwd: None,
+                env: Default::default(),
+                on_exit: Default::default(),
+                ready_pattern: None,
+                ready_timeout_sec: None,
+                prevent_idle_sleep: false,
+            })
+            .await
+            .expect("the fake dev server starts");
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let frame = frames.recv().await.expect("the client stays registered");
+                if frame.get("method").and_then(|m| m.as_str()) == Some("process/updated")
+                    && frame["params"]["state"] == serde_json::json!("running")
+                {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("a newly detected URL must notify the client");
+        assert_eq!(frame["params"]["process_id"], started.process_id);
+        assert_eq!(
+            detected
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&started.process_id)
+                .cloned(),
+            Some(vec!["http://localhost:5173/".to_string()]),
+            "the URL must be cached for process/list to read after the banner scrolls out"
+        );
+
+        let _ = manager
+            .kill(yi_agent_tools::ProcessSelector::Id(started.process_id))
+            .await;
+        task.abort();
+        let _ = manager.shutdown().await;
     }
 }

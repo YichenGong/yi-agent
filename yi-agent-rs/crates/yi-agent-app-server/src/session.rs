@@ -213,6 +213,18 @@ pub struct ThreadSession {
     pub yolo: yi_agent_core::autonomy::YoloSwitch,
     /// 该 thread 生效的进程管理器(与它的工具集同行),供 `process/*` 查询。
     pub process_manager: Arc<yi_agent_tools::ProcessManager>,
+    /// 每个后台进程已探测到的本机 dev server URL（`process_id` → URL 列表，最新在前）。
+    ///
+    /// 两处共享同一份 `Arc`：`watch_processes` 增量读输出、发现新地址时写入，
+    /// `process/list` 读出并合并到响应里。挂在会话上而不是 `ProcessManager` 上，
+    /// 是为了让 `yi-agent-tools` 保持与 preview 无关（URL 规则只属于 app-server）。
+    ///
+    /// 存在的理由是启动横幅会被刷走：`process/list` 只读尾部 64KB，日志一多，
+    /// 那次启动打印的 URL 就再也读不出来了。缓存一旦写入不会被后续输出顶掉。
+    ///
+    /// 进程退出时条目保留（地址仍是该进程曾监听的端口，重新 `process/list` 时
+    /// 用户还能看到），只有 `watch_processes` 的增量游标会清掉。
+    pub detected_urls: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     /// 向该 thread 的 driver task 投递 turn。
     pub(crate) prompt_tx: mpsc::Sender<TurnPrompt>,
     /// 请求中断当前 turn(携带目标 turn id,driver 据此丢弃残留信号)。

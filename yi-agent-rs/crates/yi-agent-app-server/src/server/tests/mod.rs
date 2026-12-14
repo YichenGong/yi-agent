@@ -2243,6 +2243,7 @@ fn tick_test_session(project: &Path, thread_id: &str, status: ThreadStatus) -> T
         active_turn_id: None,
         side_source: None,
         yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+        detected_urls: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         prompt_tx,
         interrupt_tx,
