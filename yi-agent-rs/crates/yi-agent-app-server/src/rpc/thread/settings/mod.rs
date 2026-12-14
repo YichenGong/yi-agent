@@ -396,19 +396,40 @@ pub(crate) async fn handle(
             tokio::spawn(async move {
                 // compact 要调一次 provider 生成摘要,属于长请求;不设短超时。
                 let result = match reply_rx.await {
-                    Ok(CompactOutcome::Compacted(stats)) => json!({
-                        "status": "compacted",
-                        "beforeMessages": stats.before_messages,
-                        "afterMessages": stats.after_messages,
-                        "beforeTokens": stats.before_tokens,
-                        "afterTokens": stats.after_tokens,
-                    }),
-                    Ok(CompactOutcome::NotReduced) => json!({"status": "not_reduced"}),
-                    Ok(CompactOutcome::Failed(message)) => {
-                        json!({"status": "failed", "error": message})
-                    }
-                    Err(_) => json!({"status": "failed", "error": "thread driver dropped"}),
+                    Ok(CompactOutcome::Compacted(stats)) => crate::protocol::ThreadCompactResult {
+                        status: crate::protocol::ThreadCompactStatus::Compacted,
+                        error: None,
+                        before_messages: Some(stats.before_messages as u64),
+                        after_messages: Some(stats.after_messages as u64),
+                        before_tokens: Some(stats.before_tokens as u64),
+                        after_tokens: Some(stats.after_tokens as u64),
+                    },
+                    Ok(CompactOutcome::NotReduced) => crate::protocol::ThreadCompactResult {
+                        status: crate::protocol::ThreadCompactStatus::NotReduced,
+                        error: None,
+                        before_messages: None,
+                        after_messages: None,
+                        before_tokens: None,
+                        after_tokens: None,
+                    },
+                    Ok(CompactOutcome::Failed(message)) => crate::protocol::ThreadCompactResult {
+                        status: crate::protocol::ThreadCompactStatus::Failed,
+                        error: Some(message),
+                        before_messages: None,
+                        after_messages: None,
+                        before_tokens: None,
+                        after_tokens: None,
+                    },
+                    Err(_) => crate::protocol::ThreadCompactResult {
+                        status: crate::protocol::ThreadCompactStatus::Failed,
+                        error: Some("thread driver dropped".to_string()),
+                        before_messages: None,
+                        after_messages: None,
+                        before_tokens: None,
+                        after_tokens: None,
+                    },
                 };
+                let result = serde_json::to_value(result).unwrap_or(serde_json::Value::Null);
                 // 回包失败只影响这一次请求(那条连接自己的问题):这里没有主循环
                 // 的 `?` 可传播,写不进就记一行,别让 detached task 掀翻进程。
                 if let Err(error) = write_response(&hub, &client, ok_response(id, result)).await {

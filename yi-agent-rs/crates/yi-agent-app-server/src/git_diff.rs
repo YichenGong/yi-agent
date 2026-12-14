@@ -23,28 +23,35 @@ pub const MAX_UNTRACKED_FILE_BYTES: u64 = 1024 * 1024;
 /// 只读且应当很快；挂住比失败更糟（面板会一直转）。
 pub const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[serde(rename_all = "camelCase")]
 pub struct CommitInfo {
     pub sha: String,
     pub short: String,
     pub subject: String,
     pub author: String,
+    #[ts(type = "number")]
     pub timestamp: i64,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[serde(rename_all = "camelCase")]
 pub struct FileStat {
     pub path: String,
     /// 单字母状态：A 新增 / M 修改 / D 删除 / R 重命名。
     pub status: String,
+    #[ts(type = "number")]
     pub additions: u64,
+    #[ts(type = "number")]
     pub deletions: u64,
     pub binary: bool,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ThreadDiffResult")]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadDiff {
     /// 参与比较的 ref；`None` = 无基准（仅工作区）。

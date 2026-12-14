@@ -694,43 +694,11 @@ pub(crate) fn thread_summary_json_with_status(
     m: &crate::thread_store::ThreadMeta,
     status: ThreadStatus,
 ) -> serde_json::Value {
-    let mut value = json!({
-        "thread_id": m.thread_id,
-        "cwd": m.cwd,
-        "model": m.model,
-        "model_ref": m.model_ref,
-        "created_at": m.created_at,
-        "updated_at": m.updated_at,
-        // 侧栏排序键（用户最后一次输入时间）。客户端据此把相对时间显示与
-        // 服务端顺序对齐；`0` = 旧 meta，客户端须回落 `updated_at`。
-        "last_input_at": m.last_input_at,
-        "title": m.title,
-        "permission_mode": m.permission_mode,
-        "pinned": m.pin_seq.is_some(),
-        "driver_project": m.driver_project,
-        "driver_ref": m.driver_ref,
-        "tag": m.tag,
-        "status": status,
-        "content_epoch": m.content_epoch,
-        "last_item_id": m.last_item_id,
-        // 共享已读水位：客户端据此重算未读（`completed > read`）。断线重连后
-        // 这是唯一能补回「离线期间跑完的回合」的来源——推送当时没人在听。
-        "last_read_at": m.last_read_at,
-        "last_completed_at": m.last_completed_at,
-    });
-    // 只在**合法**组长时发送该 key:普通会话多一个 `"role": null` 会让旧客户端
-    // 的字节比对与快照测试失效,而我们只需要一个新值。卡片 worktree 里的
-    // `role:"lead"` 是误落盘的假组长(那个目录不是项目),绝不能经这条 wire 暴露,
-    // 否则侧栏会为它渲染出一条「组长」行。
-    if crate::thread_store::is_lead_meta(m) {
-        value["role"] = json!("lead");
-    }
-    // 头像同理：只在**已设置**时下发。普通会话多一个 `"avatar": null` 会让旧
-    // 客户端的字节比对与快照测试失效，而我们只需要一个新值。
-    if let Some(avatar) = m.avatar.as_deref() {
-        value["avatar"] = json!(avatar);
-    }
-    value
+    // 形状的唯一源头是 `crate::protocol::ThreadSummary`（含 `role` / `avatar`
+    // 的「有才发」语义与全部常发键）。`serde_json::Value::Object` 是 BTreeMap，
+    // 与旧 `json!` 的键序一致，故 ETag 与快照测试均不受影响。
+    serde_json::to_value(crate::protocol::ThreadSummary::from_meta(m, status))
+        .unwrap_or(serde_json::Value::Null)
 }
 /// wire 上的决定标签,与 `parse_client_decision` 接受的取值互逆。
 ///

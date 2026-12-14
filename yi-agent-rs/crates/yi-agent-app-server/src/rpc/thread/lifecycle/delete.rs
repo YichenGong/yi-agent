@@ -214,7 +214,13 @@ pub(crate) async fn handle(
                     // Drop 回滚,活跃父表保持原样,父会话仍可开旁支。
                     state.live_side_parents.map(|live| live.remove(&thread_id));
                     side_guard.commit();
-                    state.ok(id, json!({})).await?
+                    state
+                        .ok(
+                            id,
+                            serde_json::to_value(crate::protocol::ThreadClearResult {})
+                                .unwrap_or(serde_json::Value::Null),
+                        )
+                        .await?
                 }
                 Ok(Err(message)) => state.err(id, RpcError::internal(message)).await?,
                 Err(_) => {

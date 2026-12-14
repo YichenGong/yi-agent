@@ -63,7 +63,13 @@ pub(crate) async fn handle(
                 children.clone(),
                 state.children_watches,
             );
-            state.ok(id, json!({ "children": children })).await?;
+            state
+                .ok(
+                    id,
+                    serde_json::to_value(crate::protocol::AgentChildrenListResult { children })
+                        .unwrap_or(serde_json::Value::Null),
+                )
+                .await?;
         }
         "agent/trace/read" => {
             let Some(thread_id) =
@@ -96,7 +102,14 @@ pub(crate) async fn handle(
             match read_task_trace(state.runtimes, state.threads, &thread_id, &task_id).await {
                 Ok((rows, high_water_id)) => {
                     state
-                        .ok(id, json!({ "rows": rows, "highWaterId": high_water_id }))
+                        .ok(
+                            id,
+                            serde_json::to_value(crate::protocol::AgentTraceSnapshotResult {
+                                rows,
+                                high_water_id,
+                            })
+                            .unwrap_or(serde_json::Value::Null),
+                        )
                         .await?;
                 }
                 Err(error) => {
@@ -151,7 +164,14 @@ pub(crate) async fn handle(
                         .trace_watches
                         .insert(thread_id.clone(), TraceWatch { task: handle });
                     state
-                        .ok(id, json!({ "rows": rows, "highWaterId": high_water_id }))
+                        .ok(
+                            id,
+                            serde_json::to_value(crate::protocol::AgentTraceSnapshotResult {
+                                rows,
+                                high_water_id,
+                            })
+                            .unwrap_or(serde_json::Value::Null),
+                        )
                         .await?;
                 }
                 Err(error) => {
@@ -246,11 +266,12 @@ pub(crate) async fn handle(
                     state
                         .ok(
                             id,
-                            json!({
-                                "confirmationToken": preview.confirmation_token,
-                                "taskIds": preview.task_ids,
-                                "expiresInSecs": preview.expires_in_secs,
-                            }),
+                            serde_json::to_value(crate::protocol::AgentCancelPreviewResult {
+                                confirmation_token: preview.confirmation_token,
+                                task_ids: preview.task_ids,
+                                expires_in_secs: preview.expires_in_secs,
+                            })
+                            .unwrap_or(serde_json::Value::Null),
                         )
                         .await?;
                 }

@@ -1,0 +1,5 @@
+{
+  "scheme": "app-server://",
+  "localSlot": "local",
+  "kinds": ["message", "request", "status"]
+}

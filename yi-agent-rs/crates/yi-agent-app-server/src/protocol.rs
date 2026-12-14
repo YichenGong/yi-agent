@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+/// 第一层 RPC 应答 / 参数结构（原先以裸 `serde_json::json!` 拼装）。
+///
+/// 文件位于 `src/protocol_responses.rs`（与 `protocol.rs` 同级，故用 `#[path]`）。
+/// 本模块重新导出，使调用方仍写 `crate::protocol::Xxx`。
+#[path = "protocol_responses.rs"]
+mod protocol_responses;
+pub use protocol_responses::*;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const JSONRPC_VERSION: &str = "2.0";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;

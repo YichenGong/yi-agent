@@ -1,0 +1,1210 @@
+//! 第一层响应类型：`app-server` 自有、原先以裸 `serde_json::json!` 拼装的应答体。
+//!
+//! 本模块只做两件事：
+//! 1. 给这些线上形状一个强类型**源头**（字段名 / casing / 可选语义写在这里）。
+//! 2. `#[derive(TS)]` 导出到 `desktop/src/lib/generated/`，由 `just bindings-check` 保护。
+//!
+//! ## 与既有 `protocol.rs` 的分工
+//!
+//! `protocol.rs` 是 JSON-RPC 信封、通知与请求参数的家；本模块是「RPC 应答 / 参数结构」
+//! 的家，由 `protocol.rs` 统一 `pub use`，调用方仍写 `crate::protocol::Xxx`。
+//!
+//! ## 线格式零破坏性变更（本模块的最高约束）
+//!
+//! 每个字段的 serde 标注都对应既有 `json!` 输出的**逐字节**形状：
+//! - 服务端**总是**发出的键（哪怕值是 `null`）→ 不加 `skip_serializing_if`；
+//! - 服务端**仅在存在时**发出的键（`role` / `avatar` / `error` / 压缩统计 / `prompt_total_tokens`
+//!   / `pinned` / `etag` / `running_subagents`）→ 加 `skip_serializing_if = "Option::is_none"`；
+//! - `i64` / `u64` / `usize` 一律显式 `#[ts(type = "number")]`（默认会生成 `bigint`）。
+//!
+//! ## 可选性（TS 的 `?`）—— 两种做法，都在本模块出现
+//!
+//! ts-rs 11 的 `#[ts(optional)]` **要求字段类型本身是 `Option<T>`**（宏在编译期对字段类型
+//! 做 `T: IsOption` 断言，否则直接编译失败）。据此本模块用两种手段表达「运行时照常发、
+//! 但 TS 里应当是 `?`」：
+//!
+//! 1. **`Option<T>` 承载，构造时恒为 `Some(..)`**：serde 对 `Some(x)` 的序列化与裸 `x`
+//!    逐字节相同，故既有线上字节又有 TS 可选（`driver_project` / `content_epoch` /
+//!    `last_item_id` 等用它）。
+//! 2. **`#[ts(as = "Option<T>")]` 施加在非 `Option` 字段上**：Rust 字段保持裸类型（运行时
+//!    必然带值），`as` 只影响 TS 侧、渲染成 `?: T`（`permission_mode` / `status` /
+//!    `pinned` / `WorkspaceGroup.groups` 用它，值不会被包一层 `Option`）。
+
+use serde::Serialize;
+use ts_rs::TS;
+
+use crate::protocol::{AgentChild, AgentTraceRow, ThreadStatus};
+
+/// `thread/status` 里 `permission_mode` 的线上取值。
+///
+/// 镜像 `crate::thread_store::ThreadMode`（lowercase enum）但显式实现 `TS`，供
+/// `ThreadSummary::permission_mode` 以 `#[ts(inline)]` 内联成字面量联合
+/// `"normal" | "yolo"`（与 `desktop/src/lib/threadPermissionMode.ts` 的 `ThreadMode` 同形）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadModeWire {
+    Normal,
+    Yolo,
+}
+
+impl From<crate::thread_store::ThreadMode> for ThreadModeWire {
+    fn from(mode: crate::thread_store::ThreadMode) -> Self {
+        match mode {
+            crate::thread_store::ThreadMode::Normal => Self::Normal,
+            crate::thread_store::ThreadMode::Yolo => Self::Yolo,
+        }
+    }
+}
+
+/// 一条持久化的会话摘要（`thread/list` / `thread/listAll` 的成员项）。
+///
+/// 必须与 `server/thread_index.rs::thread_summary_json_with_status` 的既有输出逐键一致：
+/// 除 `role` / `avatar` 外每个键都常发（缺失值为 `null`）。字段的可选性（TS `?`）对齐
+/// 既有 `desktop/src/lib/protocol.ts` 的 `ThreadSummary`。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub cwd: String,
+    pub model: String,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+    // 必填且可空：`title: string | null`。
+    pub title: Option<String>,
+    // 常发；`?` 只为对齐旧客户端「缺省按 normal 读」。内联成字面量联合。
+    #[ts(as = "Option<ThreadModeWire>")]
+    #[ts(optional)]
+    #[ts(inline)]
+    pub permission_mode: crate::thread_store::ThreadMode,
+    #[ts(as = "Option<ThreadStatus>")]
+    #[ts(optional)]
+    pub status: ThreadStatus,
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub pinned: bool,
+    // 常发（缺失即 null），TS 侧 `?`。值为 String 时可选；null 原样发出。
+    #[ts(optional)]
+    pub driver_project: Option<String>,
+    #[ts(optional)]
+    pub driver_ref: Option<String>,
+    #[ts(optional = nullable)]
+    pub model_ref: Option<String>,
+    #[ts(optional = nullable)]
+    pub tag: Option<String>,
+    // 常发数字；TS 侧 `?: number | null`。
+    #[ts(optional)]
+    #[ts(type = "number | null")]
+    pub content_epoch: Option<u64>,
+    #[ts(optional = nullable)]
+    pub last_item_id: Option<String>,
+    #[ts(optional)]
+    #[ts(type = "number | null")]
+    pub last_read_at: Option<i64>,
+    #[ts(optional)]
+    #[ts(type = "number | null")]
+    pub last_completed_at: Option<i64>,
+    #[ts(optional)]
+    #[ts(type = "number | null")]
+    pub last_input_at: Option<i64>,
+    // 仅合法组长发送该键。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<String>,
+    // 仅已设置头像时发送该键。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub avatar: Option<String>,
+}
+
+impl ThreadSummary {
+    /// 从盘上 meta 构造线上摘要。与旧 `thread_summary_json_with_status` 同源：
+    /// 状态由调用方给（`thread/listAll` 用快照，`thread/list` 用实时表）。
+    pub(crate) fn from_meta(m: &crate::thread_store::ThreadMeta, status: ThreadStatus) -> Self {
+        Self {
+            thread_id: m.thread_id.clone(),
+            cwd: m.cwd.clone(),
+            model: m.model.clone(),
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            title: m.title.clone(),
+            permission_mode: m.permission_mode,
+            status,
+            pinned: m.pin_seq.is_some(),
+            driver_project: m.driver_project.clone(),
+            driver_ref: m.driver_ref.clone(),
+            model_ref: m.model_ref.clone(),
+            tag: m.tag.clone(),
+            content_epoch: Some(m.content_epoch),
+            last_item_id: m.last_item_id.clone(),
+            last_read_at: Some(m.last_read_at),
+            last_completed_at: Some(m.last_completed_at),
+            last_input_at: Some(m.last_input_at),
+            // 与旧实现一致：只有**合法**组长才发该键（排除卡片 worktree 里的假组长）。
+            role: crate::thread_store::is_lead_meta(m).then(|| "lead".to_string()),
+            avatar: m.avatar.clone(),
+        }
+    }
+}
+
+/// `thread/listAll` 的一个目录分组。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGroup {
+    pub workspace: String,
+    pub exists: bool,
+    pub threads: Vec<ThreadSummary>,
+    // 常发（数组）；`?` 只为对齐旧服务端「缺省视为无分组」。
+    #[ts(as = "Option<Vec<SessionGroup>>")]
+    #[ts(optional)]
+    pub groups: Vec<SessionGroup>,
+}
+
+/// 一个 workspace 内的会话分组（纯视图层）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGroup {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub thread_ids: Vec<String>,
+}
+
+/// `thread/listAll` 命中 `ifNoneMatch` 时的分支：只回 `unchanged: true`。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ListAllUnchanged {
+    #[ts(type = "true")]
+    pub unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub etag: Option<String>,
+}
+
+/// `thread/listAll` 的完整列表分支（`unchanged` 缺省或 false）。
+///
+/// 运行时仍由 `list_all.rs` 以 `serde_json::Value` 组装并据此计算 ETag（见 spec §3.1：
+/// 强制走本结构有 ETag 漂移风险，故仅作为导出的契约形状 + 等价测试锚点）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ListAllFull {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "false")]
+    pub unchanged: Option<bool>,
+    pub groups: Vec<WorkspaceGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pinned: Option<Vec<ThreadSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub running_subagents: Option<usize>,
+}
+
+/// `thread/listAll` 的应答体：命中条件请求 → `unchanged`，否则 → 全量。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(untagged)]
+pub enum ListAllResponse {
+    Unchanged(ListAllUnchanged),
+    Full(ListAllFull),
+}
+
+/// `workspace/list` 的单项。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct Workspace {
+    pub path: String,
+    pub exists: bool,
+    /// 该目录被关联到的主根（canonical 绝对路径）；`null` / 缺省 = 顶层目录。
+    #[ts(optional = nullable)]
+    pub linked_to: Option<String>,
+}
+
+/// `thread/clear` 的参数（camelCase 请求参数）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadClearParams {
+    pub thread_id: String,
+}
+
+/// `thread/clear` 的结果：空对象 `{}`。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadClearResult {}
+
+/// `thread/compact` 的参数（camelCase 请求参数）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCompactParams {
+    pub thread_id: String,
+}
+
+/// `thread/compact` 的状态三态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadCompactStatus {
+    Compacted,
+    NotReduced,
+    Failed,
+}
+
+/// `thread/compact` 的应答体。
+///
+/// 四个统计字段是**增量**的：只有 `compacted` 且服务端较新时才有，故全部
+/// `skip_serializing_if` + 可选。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCompactResult {
+    #[ts(inline)]
+    pub status: ThreadCompactStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub before_messages: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub after_messages: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub before_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub after_tokens: Option<u64>,
+}
+
+/// `thread/diff/read` 的 `commit` / `path` 分支应答体。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct DiffTextResult {
+    pub unified_diff: String,
+    pub truncated: bool,
+}
+
+/// `agent/children/list` 的应答体。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct AgentChildrenListResult {
+    pub children: Vec<AgentChild>,
+}
+
+/// `agent/trace/read` 与 `agent/trace/watch` 的应答体。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTraceSnapshotResult {
+    pub rows: Vec<AgentTraceRow>,
+    // 与 `read_task_trace` 的 `i64` 返回值同型：不引入任何数值转换，字节不变。
+    #[ts(type = "number")]
+    pub high_water_id: i64,
+}
+
+/// `agent/cancel/preview` 的应答体：确认取消所需的 token 与它的有效期。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCancelPreviewResult {
+    pub confirmation_token: String,
+    pub task_ids: Vec<String>,
+    #[ts(type = "number")]
+    pub expires_in_secs: u64,
+}
+
+/// 一轮落盘用量（`thread/readItems` / `thread/resume` 的 `usage` 字段）。
+///
+/// 镜像 `thread_store::turns::TurnUsage`（snake_case）。`cache_*` 缺省按 0；
+/// `prompt_total_tokens` 缺失即省略。运行期 `read_items_result` 仍直接序列化
+/// `TurnUsage`；本结构是导出的契约形状，二者由等价测试锁定（附录 A4）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct WireUsage {
+    pub model: String,
+    // 常发且 protocol.ts 标为必填。
+    #[ts(type = "number")]
+    pub input_tokens: u32,
+    #[ts(type = "number")]
+    pub output_tokens: u32,
+    // 常发但 protocol.ts 标 `?`（旧数据可缺，读侧按 0）。
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub cache_creation_input_tokens: Option<u32>,
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub cache_read_input_tokens: Option<u32>,
+    // 缺失即省略，protocol.ts 标 `?`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub prompt_total_tokens: Option<u32>,
+}
+
+impl From<&crate::thread_store::TurnUsage> for WireUsage {
+    fn from(u: &crate::thread_store::TurnUsage) -> Self {
+        Self {
+            model: u.model.clone(),
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            cache_creation_input_tokens: Some(u.cache_creation_input_tokens),
+            cache_read_input_tokens: Some(u.cache_read_input_tokens),
+            prompt_total_tokens: u.prompt_total_tokens,
+        }
+    }
+}
+
+/// 会话累计用量（线形状，snake_case）。镜像 `thread_store::turns::UsageTotals`。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct WireTotals {
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    // 常发（缺失即 0）；`?` 仅供旧数据「只发前两项」时仍能读。
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub cache_creation_input_tokens: Option<u64>,
+}
+
+impl From<&crate::thread_store::UsageTotals> for WireTotals {
+    fn from(t: &crate::thread_store::UsageTotals) -> Self {
+        Self {
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            cache_read_input_tokens: Some(t.cache_read_input_tokens),
+            cache_creation_input_tokens: Some(t.cache_creation_input_tokens),
+        }
+    }
+}
+
+/// 会话内所有 subagent 的累计用量（线形状，snake_case）。
+///
+/// 注意键名是 `cache_read_tokens`（不是 `cache_read_input_tokens`），与
+/// `read_items_result` 的既有输出一致。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct WireSubagentTotals {
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    #[ts(type = "number")]
+    pub cache_read_tokens: u64,
+}
+
+impl From<crate::protocol::SubagentTotals> for WireSubagentTotals {
+    fn from(t: crate::protocol::SubagentTotals) -> Self {
+        Self {
+            input_tokens: t.input,
+            output_tokens: t.output,
+            cache_read_tokens: t.cache_read,
+        }
+    }
+}
+
+// ===========================================================================
+// 第二层：`yi-agent-core` / `yi-agent-tools` 源类型在 `app-server` 的 `*Wire` 镜像
+// ===========================================================================
+//
+// 这些类型的源头在别的 crate（`ts-rs` 不进 `core` / `tools`），故在此镜像一份供 TS
+// 导出。镜像与原类型之间的**序列化等价**由本文件底部的守卫测试锁定；两个并非
+// serde 镜像的枚举（`RetryCause` / `Decision`）则对齐 `translate.rs` /
+// `thread_index.rs` 的线上映射，而不是对齐源类型自己的 serde。
+
+/// 重试原因（`turn/retry` 通知里的 `cause`）。
+///
+/// **不是** `yi_agent_core::RetryCause` 的 serde 镜像：后者序列化成 PascalCase
+/// （`IdleStall`），而线上值是 snake_case（`idle_stall`），由 `translate.rs` 的
+/// 映射产生。本枚举直接以线上取值为准，`From` 用穷尽 `match` 跟随 core 变体
+/// （core 新增变体时这里编译失败，不会被静默落下）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "RetryCause")]
+#[serde(rename_all = "snake_case")]
+pub enum RetryCauseWire {
+    IdleStall,
+    RequestTimeout,
+    RateLimited,
+    ServerError,
+    NetworkError,
+}
+
+impl From<yi_agent_core::RetryCause> for RetryCauseWire {
+    fn from(cause: yi_agent_core::RetryCause) -> Self {
+        match cause {
+            yi_agent_core::RetryCause::IdleStall => Self::IdleStall,
+            yi_agent_core::RetryCause::RequestTimeout => Self::RequestTimeout,
+            yi_agent_core::RetryCause::RateLimited => Self::RateLimited,
+            yi_agent_core::RetryCause::ServerError => Self::ServerError,
+            yi_agent_core::RetryCause::NetworkError => Self::NetworkError,
+        }
+    }
+}
+
+/// 工具权限的种类（审批反向请求里的 `kind`）。
+///
+/// 是 `yi_agent_core::permission::PermissionKind` 的**真 serde 镜像**：core 侧派生的
+/// `Serialize` 就是外部标记（`"Normal"` / `{"Blacklisted":"x"}`），不加
+/// `rename_all`，因此可与源类型逐字节对比。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "PermissionKind")]
+pub enum PermissionKindWire {
+    Normal,
+    Blacklisted(String),
+}
+
+impl From<yi_agent_core::permission::PermissionKind> for PermissionKindWire {
+    fn from(kind: yi_agent_core::permission::PermissionKind) -> Self {
+        match kind {
+            yi_agent_core::permission::PermissionKind::Normal => Self::Normal,
+            yi_agent_core::permission::PermissionKind::Blacklisted(name) => Self::Blacklisted(name),
+        }
+    }
+}
+
+/// 客户端的权限决定（审批响应 `result`）。
+///
+/// **不是** `yi_agent_core::permission::Decision` 的 serde 镜像：core 侧是外部标记
+/// （`"AllowOnce"` / `{"AlwaysAllowPrefix":"x"}`），而线上是内部标记
+/// （`{"decision":"allow_once"}` / `{"decision":"always_allow_prefix","prefix":"x"}`），
+/// 由 `thread_index.rs` 的 `parse_client_decision` / `decision_label` 定义。本枚举
+/// 以线上形状为准，`From`/`TryFrom` 与 `parse_client_decision` 的语义一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "Decision")]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum DecisionWire {
+    AllowOnce,
+    AlwaysAllowTool,
+    AlwaysAllowPrefix { prefix: String },
+    Deny,
+}
+
+impl From<DecisionWire> for yi_agent_core::permission::Decision {
+    fn from(decision: DecisionWire) -> Self {
+        match decision {
+            DecisionWire::AllowOnce => yi_agent_core::permission::Decision::AllowOnce,
+            DecisionWire::AlwaysAllowTool => yi_agent_core::permission::Decision::AlwaysAllowTool,
+            DecisionWire::AlwaysAllowPrefix { prefix } => {
+                yi_agent_core::permission::Decision::AlwaysAllowPrefix(prefix)
+            }
+            DecisionWire::Deny => yi_agent_core::permission::Decision::Deny,
+        }
+    }
+}
+
+impl From<yi_agent_core::permission::Decision> for DecisionWire {
+    fn from(decision: yi_agent_core::permission::Decision) -> Self {
+        match decision {
+            yi_agent_core::permission::Decision::AllowOnce => Self::AllowOnce,
+            yi_agent_core::permission::Decision::AlwaysAllowTool => Self::AlwaysAllowTool,
+            yi_agent_core::permission::Decision::AlwaysAllowPrefix(prefix) => {
+                Self::AlwaysAllowPrefix { prefix }
+            }
+            yi_agent_core::permission::Decision::Deny => Self::Deny,
+        }
+    }
+}
+
+/// 审批反向请求的 `params`（`item/toolCall/requestApproval`）。
+///
+/// 与 `server/driver/turn_driver.rs` 里 `json!({...})` 的既有输出逐键一致：
+/// 全部 snake_case、无 `rename_all`；`prefix_suggestion` 缺省即发 `null`
+/// （故是裸 `Option`，不带 `skip_serializing_if`）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ApprovalRequestParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    #[ts(type = "number")]
+    pub request_id: u64,
+    pub tool_name: String,
+    #[ts(type = "unknown")]
+    pub tool_input: serde_json::Value,
+    pub prefix_suggestion: Option<String>,
+    pub kind: PermissionKindWire,
+}
+
+/// 前端契约里的进程状态视图（`process/list` / `process/read` 的 `status`）。
+///
+/// **刻意宽松**：旧 `protocol.ts` 把 `ProcessStatus` 写成 `{ state: string; code?;
+/// reason? }`，以便后端将来新增状态时不至于让前端编译失败 —— 前端
+/// `processPresentation()` 对未知状态本就原样回显。本类型专门导出这份**同形视图**
+/// （`state` 是 `string` 而非字面量联合，`code` / `reason` 可选）。
+///
+/// 线的真实形状（内部标记枚举、逐变体收窄）由 [`ProcessStatusWire`] 镜像并做等价
+/// 测试；本视图只负责 TS 契约，且必须与旧 `protocol.ts` 同形。
+#[derive(Debug, Clone, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ProcessStatus")]
+pub struct ProcessStatusView {
+    pub state: String,
+    #[ts(optional = nullable)]
+    pub code: Option<i32>,
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
+/// 受管进程状态的**忠实 serde 镜像**（`yi_agent_tools::ProcessStatus`，内部标记、
+/// 逐变体收窄）。仅用于等价守卫测试与线上序列化锚点：证明其 `to_value` 与工具侧源
+/// 类型逐字节一致。不整体导出 TS —— 前端契约是宽松的 [`ProcessStatusView`]。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProcessStatusWire {
+    Starting,
+    Running,
+    Ready,
+    Exited { code: Option<i32> },
+    Killed,
+    FailedToStart { reason: String },
+}
+
+impl From<&yi_agent_tools::ProcessStatus> for ProcessStatusWire {
+    fn from(status: &yi_agent_tools::ProcessStatus) -> Self {
+        match status {
+            yi_agent_tools::ProcessStatus::Starting => Self::Starting,
+            yi_agent_tools::ProcessStatus::Running => Self::Running,
+            yi_agent_tools::ProcessStatus::Ready => Self::Ready,
+            yi_agent_tools::ProcessStatus::Exited { code } => Self::Exited { code: *code },
+            yi_agent_tools::ProcessStatus::Killed => Self::Killed,
+            yi_agent_tools::ProcessStatus::FailedToStart { reason } => Self::FailedToStart {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+/// `process/list` 的一项。镜像 `yi_agent_tools::ManagedProcessSnapshot`（snake_case，
+/// 无 `rename_all`），逐字段对齐旧 `protocol.ts` 的 `ProcessInfo`。
+///
+/// `status` 的 Rust 类型是忠实镜像 [`ProcessStatusWire`]（保证序列化等价），但 TS
+/// 侧用 `#[ts(as = "ProcessStatusView")]` 换成宽松视图（见该类型文档）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ProcessInfo")]
+pub struct ProcessInfoWire {
+    pub process_id: String,
+    pub name: Option<String>,
+    pub pid: Option<u32>,
+    pub command: String,
+    pub cwd: String,
+    #[ts(as = "ProcessStatusView")]
+    pub status: ProcessStatusWire,
+    pub ready: bool,
+    /// 旧 `protocol.ts` 用字面量联合 `"kill" | "keep"`；`OnExitPolicy` 不导出 TS，故用字面量覆盖。
+    #[ts(type = "\"kill\" | \"keep\"")]
+    pub on_exit: yi_agent_tools::OnExitPolicy,
+    pub exit_code: Option<i32>,
+    pub elapsed_sec: f32,
+    /// 旧 `protocol.ts` 标 `?: boolean`（旧 sidecar 不发，读侧 `?? false`）。
+    /// 运行时恒为 `Some(..)`：`Some(x)` 与裸 `x` 序列化逐字节相同。
+    #[ts(optional)]
+    pub prevent_idle_sleep: Option<bool>,
+    /// 服务端解析出的本机 dev-server 地址；空时整键省略（`process.rs` 的
+    /// `attach_detected_urls` 运行时追加），故可选。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detected_urls: Option<Vec<String>>,
+}
+
+/// `process/list` 的响应体。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ProcessListResult")]
+pub struct ProcessListResultWire {
+    pub processes: Vec<ProcessInfoWire>,
+}
+
+/// `process/read` 的响应体。镜像 `yi_agent_tools::ProcessReadResult`（snake_case）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ProcessReadResult")]
+pub struct ProcessReadResultWire {
+    pub process_id: String,
+    pub name: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    #[ts(type = "number")]
+    pub next_cursor: u64,
+    pub truncated: bool,
+    #[ts(as = "ProcessStatusView")]
+    pub status: ProcessStatusWire,
+    pub ready: bool,
+    /// 同 `ProcessInfoWire`：TS `?: boolean`，运行时恒 `Some(..)`。
+    #[ts(optional)]
+    pub prevent_idle_sleep: Option<bool>,
+}
+
+impl From<&yi_agent_tools::ManagedProcessSnapshot> for ProcessInfoWire {
+    fn from(s: &yi_agent_tools::ManagedProcessSnapshot) -> Self {
+        Self {
+            process_id: s.process_id.clone(),
+            name: s.name.clone(),
+            pid: s.pid,
+            command: s.command.clone(),
+            cwd: s.cwd.clone(),
+            status: ProcessStatusWire::from(&s.status),
+            ready: s.ready,
+            on_exit: s.on_exit,
+            exit_code: s.exit_code,
+            elapsed_sec: s.elapsed_sec,
+            prevent_idle_sleep: Some(s.prevent_idle_sleep),
+            detected_urls: None,
+        }
+    }
+}
+
+impl From<&yi_agent_tools::ProcessReadResult> for ProcessReadResultWire {
+    fn from(r: &yi_agent_tools::ProcessReadResult) -> Self {
+        Self {
+            process_id: r.process_id.clone(),
+            name: r.name.clone(),
+            stdout: r.stdout.clone(),
+            stderr: r.stderr.clone(),
+            next_cursor: r.next_cursor,
+            truncated: r.truncated,
+            status: ProcessStatusWire::from(&r.status),
+            ready: r.ready,
+            prevent_idle_sleep: Some(r.prevent_idle_sleep),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn meta(id: &str) -> crate::thread_store::ThreadMeta {
+        crate::thread_store::ThreadMeta {
+            thread_id: id.to_string(),
+            cwd: "/w".into(),
+            model: "m".into(),
+            created_at: 1,
+            updated_at: 2,
+            title: Some("t".into()),
+            permission_mode: crate::thread_store::ThreadMode::Yolo,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            avatar: None,
+            preserve_thinking: true,
+            extra_roots: Vec::new(),
+            role: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+        }
+    }
+
+    /// 普通会话：`role` / `avatar` 两个键不出现，其余键全部出现（缺失为 null）。
+    #[test]
+    fn thread_summary_plain_matches_legacy_shape() {
+        let m = meta("t1");
+        let v = serde_json::to_value(ThreadSummary::from_meta(&m, ThreadStatus::Idle)).unwrap();
+        assert!(v.get("role").is_none(), "普通会话不得发 role");
+        assert!(v.get("avatar").is_none(), "未设头像不得发 avatar");
+        for key in [
+            "thread_id",
+            "cwd",
+            "model",
+            "created_at",
+            "updated_at",
+            "title",
+            "permission_mode",
+            "status",
+            "pinned",
+            "driver_project",
+            "driver_ref",
+            "model_ref",
+            "tag",
+            "content_epoch",
+            "last_item_id",
+            "last_read_at",
+            "last_completed_at",
+            "last_input_at",
+        ] {
+            assert!(v.get(key).is_some(), "缺关键键: {key}");
+        }
+        assert_eq!(v["permission_mode"], json!("yolo"));
+        assert_eq!(v["status"], json!("idle"));
+        assert_eq!(v["pinned"], json!(false));
+        assert_eq!(v["content_epoch"], json!(0));
+        assert_eq!(v["title"], json!("t"));
+        assert_eq!(v["model_ref"], json!(null));
+    }
+
+    /// **线格式快照守卫**：普通会话的完整 JSON 必须逐键等于旧
+    /// `thread_summary_json_with_status` 的字面输出（含键序——它决定 ETag）。
+    #[test]
+    fn thread_summary_plain_full_wire_snapshot() {
+        let m = meta("t1");
+        let typed = serde_json::to_value(ThreadSummary::from_meta(&m, ThreadStatus::Idle)).unwrap();
+        let legacy = json!({
+            "thread_id": "t1",
+            "cwd": "/w",
+            "model": "m",
+            "model_ref": null,
+            "created_at": 1,
+            "updated_at": 2,
+            "last_input_at": 0,
+            "title": "t",
+            "permission_mode": "yolo",
+            "pinned": false,
+            "driver_project": null,
+            "driver_ref": null,
+            "tag": null,
+            "status": "idle",
+            "content_epoch": 0,
+            "last_item_id": null,
+            "last_read_at": 0,
+            "last_completed_at": 0,
+        });
+        assert_eq!(typed, legacy);
+        // ETag 的输入就是 `serde_json::to_vec(payload)`：字节必须完全一致。
+        assert_eq!(
+            serde_json::to_vec(&typed).unwrap(),
+            serde_json::to_vec(&legacy).unwrap(),
+            "ETag 输入字节必须不变"
+        );
+    }
+
+    /// 组长 + 头像变体：两个键出现。
+    #[test]
+    fn thread_summary_lead_and_avatar_emit_optional_keys() {
+        let mut m = meta("lead");
+        m.role = Some("lead".into());
+        m.avatar = Some("🧭".into());
+        let v = serde_json::to_value(ThreadSummary::from_meta(&m, ThreadStatus::Running)).unwrap();
+        assert_eq!(v["role"], json!("lead"));
+        assert_eq!(v["avatar"], json!("🧭"));
+    }
+
+    #[test]
+    fn session_group_uses_camel_case_thread_ids() {
+        let g = SessionGroup {
+            id: "g".into(),
+            name: "n".into(),
+            description: "d".into(),
+            thread_ids: vec!["a".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&g).unwrap(),
+            json!({"id":"g","name":"n","description":"d","threadIds":["a"]})
+        );
+    }
+
+    #[test]
+    fn workspace_emits_linked_to_null_when_absent() {
+        let w = Workspace {
+            path: "/p".into(),
+            exists: true,
+            linked_to: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&w).unwrap(),
+            json!({"path":"/p","exists":true,"linked_to":null})
+        );
+    }
+
+    #[test]
+    fn list_all_unchanged_branch() {
+        let r = ListAllResponse::Unchanged(ListAllUnchanged {
+            unchanged: true,
+            etag: Some("v1:abc".into()),
+        });
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({"unchanged":true,"etag":"v1:abc"})
+        );
+    }
+
+    #[test]
+    fn list_all_full_branch_matches_json_shape() {
+        let full = ListAllFull {
+            unchanged: None,
+            groups: vec![WorkspaceGroup {
+                workspace: "/w".into(),
+                exists: true,
+                threads: vec![],
+                groups: vec![],
+            }],
+            pinned: Some(vec![]),
+            etag: Some("v1:abc".into()),
+            running_subagents: Some(2),
+        };
+        let v = serde_json::to_value(ListAllResponse::Full(full)).unwrap();
+        assert_eq!(
+            v,
+            json!({"groups":[{"workspace":"/w","exists":true,"threads":[],"groups":[]}],"pinned":[],"etag":"v1:abc","running_subagents":2})
+        );
+        assert!(v.get("unchanged").is_none(), "full 分支不得发 unchanged");
+    }
+
+    #[test]
+    fn thread_compact_variants() {
+        let compacted = ThreadCompactResult {
+            status: ThreadCompactStatus::Compacted,
+            error: None,
+            before_messages: Some(6),
+            after_messages: Some(2),
+            before_tokens: Some(600),
+            after_tokens: Some(200),
+        };
+        assert_eq!(
+            serde_json::to_value(&compacted).unwrap(),
+            json!({"status":"compacted","beforeMessages":6,"afterMessages":2,"beforeTokens":600,"afterTokens":200})
+        );
+
+        let not_reduced = ThreadCompactResult {
+            status: ThreadCompactStatus::NotReduced,
+            error: None,
+            before_messages: None,
+            after_messages: None,
+            before_tokens: None,
+            after_tokens: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&not_reduced).unwrap(),
+            json!({"status":"not_reduced"})
+        );
+
+        let failed = ThreadCompactResult {
+            status: ThreadCompactStatus::Failed,
+            error: Some("boom".into()),
+            before_messages: None,
+            after_messages: None,
+            before_tokens: None,
+            after_tokens: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            json!({"status":"failed","error":"boom"})
+        );
+    }
+
+    #[test]
+    fn diff_text_result_uses_camel_case() {
+        let d = DiffTextResult {
+            unified_diff: "x".into(),
+            truncated: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&d).unwrap(),
+            json!({"unifiedDiff":"x","truncated":false})
+        );
+    }
+
+    #[test]
+    fn agent_results_match_wire_keys() {
+        let trace = AgentTraceSnapshotResult {
+            rows: vec![],
+            high_water_id: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&trace).unwrap(),
+            json!({"rows":[],"highWaterId":7})
+        );
+        let cancel = AgentCancelPreviewResult {
+            confirmation_token: "tok".into(),
+            task_ids: vec!["a".into()],
+            expires_in_secs: 60,
+        };
+        assert_eq!(
+            serde_json::to_value(&cancel).unwrap(),
+            json!({"confirmationToken":"tok","taskIds":["a"],"expiresInSecs":60})
+        );
+        let children = AgentChildrenListResult { children: vec![] };
+        assert_eq!(
+            serde_json::to_value(&children).unwrap(),
+            json!({"children":[]})
+        );
+    }
+
+    /// `WireUsage` / `WireTotals` 与 store 侧的既有序列化逐字段相等（附录 A4）。
+    #[test]
+    fn wire_usage_and_totals_match_store_json() {
+        let usage = crate::thread_store::TurnUsage {
+            model: "m".into(),
+            input_tokens: 1,
+            output_tokens: 2,
+            cache_creation_input_tokens: 3,
+            cache_read_input_tokens: 4,
+            prompt_total_tokens: Some(10),
+        };
+        assert_eq!(
+            serde_json::to_value(WireUsage::from(&usage)).unwrap(),
+            serde_json::to_value(&usage).unwrap(),
+            "WireUsage 必须与 TurnUsage 的既有序列化逐字段相等"
+        );
+
+        // prompt_total_tokens 为 None 时两者都省略该键。
+        let usage_none = crate::thread_store::TurnUsage {
+            model: "m".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
+        };
+        assert_eq!(
+            serde_json::to_value(WireUsage::from(&usage_none)).unwrap(),
+            serde_json::to_value(&usage_none).unwrap()
+        );
+
+        let totals = crate::thread_store::UsageTotals {
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_creation_input_tokens: 30,
+            cache_read_input_tokens: 40,
+        };
+        assert_eq!(
+            serde_json::to_value(WireTotals::from(&totals)).unwrap(),
+            serde_json::to_value(totals).unwrap(),
+            "WireTotals 必须与 UsageTotals 的既有序列化逐字段相等"
+        );
+
+        let sub = crate::protocol::SubagentTotals {
+            input: 1,
+            output: 2,
+            cache_read: 3,
+        };
+        assert_eq!(
+            serde_json::to_value(WireSubagentTotals::from(sub)).unwrap(),
+            json!({"input_tokens":1,"output_tokens":2,"cache_read_tokens":3})
+        );
+    }
+
+    #[test]
+    fn thread_clear_result_is_empty_object() {
+        assert_eq!(
+            serde_json::to_value(ThreadClearResult {}).unwrap(),
+            json!({})
+        );
+    }
+
+    /// M2: `ThreadMode` 与 `ThreadModeWire` 逐变体相等，防止 TS 字面量联合
+    /// （`"normal" | "yolo"`）与 `thread_store::ThreadMode` 漂移。
+    #[test]
+    fn thread_mode_wire_matches_thread_mode_json() {
+        for mode in [
+            crate::thread_store::ThreadMode::Normal,
+            crate::thread_store::ThreadMode::Yolo,
+        ] {
+            assert_eq!(
+                serde_json::to_value(ThreadModeWire::from(mode)).unwrap(),
+                serde_json::to_value(mode).unwrap(),
+                "ThreadModeWire 必须与 ThreadMode 的既有序列化逐变体相等"
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 第二层镜像：与源类型的序列化等价守卫
+    // ---------------------------------------------------------------------
+
+    /// `RetryCause` 不是 serde 镜像：对齐 `translate.rs` 产出的线上字符串。
+    #[test]
+    fn retry_cause_wire_matches_translate_strings() {
+        use yi_agent_core::RetryCause;
+        let cases = [
+            (RetryCause::IdleStall, "idle_stall"),
+            (RetryCause::RequestTimeout, "request_timeout"),
+            (RetryCause::RateLimited, "rate_limited"),
+            (RetryCause::ServerError, "server_error"),
+            (RetryCause::NetworkError, "network_error"),
+        ];
+        for (core, wire) in cases {
+            assert_eq!(
+                serde_json::to_value(RetryCauseWire::from(core)).unwrap(),
+                json!(wire),
+                "RetryCause 线上字符串必须与 translate.rs 一致"
+            );
+        }
+    }
+
+    /// `PermissionKind` 是真 serde 镜像：逐字节相等（两个变体）。
+    #[test]
+    fn permission_kind_wire_matches_core_json() {
+        use yi_agent_core::permission::PermissionKind;
+        for kind in [
+            PermissionKind::Normal,
+            PermissionKind::Blacklisted("rm".into()),
+        ] {
+            assert_eq!(
+                serde_json::to_value(PermissionKindWire::from(kind.clone())).unwrap(),
+                serde_json::to_value(&kind).unwrap(),
+                "PermissionKindWire 必须与 core 的既有序列化逐字段相等"
+            );
+        }
+    }
+
+    /// `Decision` 不是 serde 镜像：对齐 `parse_client_decision` / `decision_label`
+    /// 的内部标记线上形状，并验证与 core `Decision` 的双向转换语义一致。
+    #[test]
+    fn decision_wire_matches_online_shape_and_round_trips() {
+        let cases = [
+            (DecisionWire::AllowOnce, json!({"decision":"allow_once"})),
+            (
+                DecisionWire::AlwaysAllowTool,
+                json!({"decision":"always_allow_tool"}),
+            ),
+            (
+                DecisionWire::AlwaysAllowPrefix {
+                    prefix: "ls".into(),
+                },
+                json!({"decision":"always_allow_prefix","prefix":"ls"}),
+            ),
+            (DecisionWire::Deny, json!({"decision":"deny"})),
+        ];
+        for (wire, expected) in cases.clone() {
+            assert_eq!(
+                serde_json::to_value(&wire).unwrap(),
+                expected,
+                "Decision 线上形状必须与 parse_client_decision 一致"
+            );
+            // Wire -> core -> Wire 必须回到自身。
+            let core: yi_agent_core::permission::Decision = wire.clone().into();
+            assert_eq!(DecisionWire::from(core), wire);
+        }
+    }
+
+    /// `ProcessStatus` 忠实镜像：逐变体与工具侧源类型序列化相等。
+    #[test]
+    fn process_status_wire_matches_tools_json() {
+        use yi_agent_tools::ProcessStatus;
+        let cases = [
+            ProcessStatus::Starting,
+            ProcessStatus::Running,
+            ProcessStatus::Ready,
+            ProcessStatus::Exited { code: None },
+            ProcessStatus::Exited { code: Some(0) },
+            ProcessStatus::Exited { code: Some(1) },
+            ProcessStatus::Killed,
+            ProcessStatus::FailedToStart {
+                reason: "spawn ENOENT".into(),
+            },
+        ];
+        for status in cases {
+            assert_eq!(
+                serde_json::to_value(ProcessStatusWire::from(&status)).unwrap(),
+                serde_json::to_value(&status).unwrap(),
+                "ProcessStatusWire 必须与工具侧 ProcessStatus 逐变体相等（含 exited 的 code:null）"
+            );
+        }
+    }
+
+    /// `ProcessInfo` / `ProcessReadResult` 忠实镜像：与工具侧源结构体序列化相等。
+    #[test]
+    fn process_info_and_read_results_match_tools_json() {
+        use yi_agent_tools::{
+            ManagedProcessSnapshot, OnExitPolicy, ProcessReadResult, ProcessStatus,
+        };
+
+        let snapshot = ManagedProcessSnapshot {
+            process_id: "p1".into(),
+            name: Some("dev".into()),
+            pid: Some(4242),
+            command: "npm run dev".into(),
+            cwd: "/w".into(),
+            status: ProcessStatus::Running,
+            ready: false,
+            on_exit: OnExitPolicy::Kill,
+            exit_code: None,
+            elapsed_sec: 1.5,
+            prevent_idle_sleep: true,
+        };
+        // `detected_urls` 由 `process.rs` 运行时追加（空则省略）；`prevent_idle_sleep`
+        // 在 TS 侧是 `?: boolean` 故用 `Option` 承载，但运行时恒 `Some(..)`，序列化
+        // 与源类型逐字节相同。直接拿源类型的 `to_value` 对比即可。
+        assert_eq!(
+            serde_json::to_value(ProcessInfoWire::from(&snapshot)).unwrap(),
+            serde_json::to_value(&snapshot).unwrap(),
+            "ProcessInfoWire 必须与 ManagedProcessSnapshot 的既有序列化逐字段相等"
+        );
+
+        let read = ProcessReadResult {
+            process_id: "p1".into(),
+            name: None,
+            stdout: "out".into(),
+            stderr: "err".into(),
+            next_cursor: 7,
+            truncated: true,
+            status: ProcessStatus::Exited { code: Some(0) },
+            ready: true,
+            prevent_idle_sleep: false,
+        };
+        assert_eq!(
+            serde_json::to_value(ProcessReadResultWire::from(&read)).unwrap(),
+            serde_json::to_value(&read).unwrap(),
+            "ProcessReadResultWire 必须与工具侧 ProcessReadResult 的既有序列化逐字段相等"
+        );
+    }
+
+    /// `ApprovalRequestParams` 与 `turn_driver.rs` 的 `json!` 既有输出逐键相等
+    /// （含 `prefix_suggestion: null` 常发）。
+    #[test]
+    fn approval_request_params_matches_turn_driver_json() {
+        let params = ApprovalRequestParams {
+            thread_id: "t".into(),
+            turn_id: "u".into(),
+            request_id: 3,
+            tool_name: "bash".into(),
+            tool_input: json!({"command":"ls"}),
+            prefix_suggestion: None,
+            kind: PermissionKindWire::Normal,
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({
+                "thread_id": "t",
+                "turn_id": "u",
+                "request_id": 3,
+                "tool_name": "bash",
+                "tool_input": {"command": "ls"},
+                "prefix_suggestion": null,
+                "kind": "Normal",
+            })
+        );
+    }
+
+    /// 宽松视图与旧 `protocol.ts` 的 `ProcessStatus` 同形：未知 `state` 也能表示。
+    #[test]
+    fn process_status_view_is_permissive() {
+        let unknown = ProcessStatusView {
+            state: "quantum_flux".into(),
+            code: None,
+            reason: None,
+        };
+        // 仅验证它可以构造（TS 侧 `state: string` + 可选 code/reason）。
+        assert_eq!(unknown.state, "quantum_flux");
+    }
+}
