@@ -7612,11 +7612,15 @@ mod tests {
         let claim = service.next_launch(1, at()).unwrap().unwrap();
         service.mark_running(&claim.card_id, "thread-1").unwrap();
         service
-            .driver_step(&[facts("thread-1", true, true)], &[], Some(1), &no_caps())
+            .driver_step(&[facts("thread-1", false, true)], &[], Some(1), &no_caps())
             .unwrap();
         let observations_before =
             std::fs::read(service.state_dir.join("observations.json")).unwrap();
         let leases_before = service.lock().leases.len();
+        assert_eq!(
+            leases_before, 1,
+            "前置条件：这一拍的卡必须真的占着名额，否则后面的「租约不得变动」是空断言"
+        );
         let tick_before = service.lock().driver_tick_seq;
         service.remember_pending(
             "act-2",
