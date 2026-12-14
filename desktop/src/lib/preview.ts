@@ -127,6 +127,11 @@ export function validatePreviewUrl(raw: string): PreviewUrlResult {
  * `reloadNonce <= 0` 表示「不刷新」，原样返回（首次挂载就是这种情形，避免给
  * 地址栏凭空多出一个参数）。`searchParams.set` 会**替换**同名参数，故反复刷新
  * 不会让 `_yi_reload` 无限累积；其它查询参数与 `#` 片段的位置都不变。
+ *
+ * **只用于给 `<iframe src>` 拼地址，不要把返回值再交给 `validatePreviewUrl`。**
+ * `URL.toString()` 走 WHATWG 序列化：裸源会补上尾斜杠，显式写出的 `:80`
+ * 会被当作 http 默认端口抹掉。两者对实际请求完全等价（CSP 的 `http://localhost:*`
+ * 也照样匹配 80），但 `validatePreviewUrl` 要求显式端口，回灌会被判成 `invalid_url`。
  */
 export function buildIframeSrc(baseUrl: string, reloadNonce: number): string {
   if (!(reloadNonce > 0)) return baseUrl;
