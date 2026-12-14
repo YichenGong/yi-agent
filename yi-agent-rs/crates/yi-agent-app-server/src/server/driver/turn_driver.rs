@@ -658,12 +658,12 @@ pub(crate) async fn run_thread_driver(
         // 本轮未能消费的降级插话文本，待 `persist_and_finish_turn` 发出 `Finished`
         // 之后统一以 `TurnEvent::FallbackPrompt` 交回主循环开新轮。
         let mut pending_fallbacks: Vec<String> = Vec::new();
-        // 实时预览台：本轮内按 tool-call id 暂存「待记步」的文件（工作区相对路径）。
+        // 实时预览台：本轮内暂存「待记步」状态，turn 结束随作用域自然丢弃。
         //
-        // 在 `ToolCall` 到达时把基线 precedes-mutation 地抓好并记下路径；`ToolResult`
-        // 成功时再 `record_step`。`ToolCall` 先于执行、`ToolResult` 在其后，故用同一
-        // 个 batched 工具事件流即可确定「改前 / 改后」，无需另开通道。
-        let mut preview_pending: HashMap<String, std::path::PathBuf> = HashMap::new();
+        // 在 `ToolCall` 到达时把基线 precedes-mutation 地抓好并记下；`ToolResult`
+        // 成功时再落盘。`ToolCall` 先于执行、`ToolResult` 在其后，故用同一个
+        // batched 工具事件流即可确定「改前 / 改后」，无需另开通道。
+        let mut preview_pending = PreviewPending::default();
         // 开关每轮现读一次；关着时整段钩子短路，零磁盘副作用。
         let preview_active = store.preview_enabled();
         let preview_storage_root = crate::server::instance_home_dir();
@@ -1141,6 +1141,12 @@ pub(crate) async fn run_thread_driver(
         )
         .await;
 
+        // 本轮已落盘：预览暂存表随之清空。表在 driver 生命周期内跨轮复用，若某次
+        // `ToolCall` 没有等到 `ToolResult`（取消 / 断连），残留的 bash 前快照会被
+        // 下一轮的 diff 误用，所以必须在轮末显式丢弃，而不能只依赖单条 `remove`。
+        preview_pending.write_edit.clear();
+        preview_pending.bash.clear();
+
         // 此刻本轮已经保存。凡未在 stream 事件里结算的受计数插话到此终结：
         // 正常路径下 `InterjectionAccepted` / `InterjectionsReturned` 已把它们
         // 移出，这里通常为空；流异常中断时它兜住剩余 tag，保证计数不泄漏。
@@ -1338,15 +1344,31 @@ fn preview_summary_for(rel: &std::path::Path) -> String {
     format!("更新 {}", rel.to_string_lossy().replace('\\', "/"))
 }
 
+/// 本轮内待记步的预览状态。
+///
+/// `write`/`edit` 在 `ToolCall` 时就知道自己要改哪个文件，所以只存一个路径；
+/// `bash` 事先不知道会改什么，只能在执行前扫一遍工作区元数据（外加预算内的
+/// 基线内容预缓存），执行后再扫一遍做 diff。两张表都以 tool-call id 为键，
+/// 在对应 `ToolResult` 到达时取出。
+#[derive(Default)]
+struct PreviewPending {
+    /// `write`/`edit`：`ToolCall` 时登记的工作区相对路径。
+    write_edit: HashMap<String, std::path::PathBuf>,
+    /// `bash`：`ToolCall` 时抓的「执行前」工作区快照。
+    bash: HashMap<String, crate::preview_snapshot::BashScanBefore>,
+}
+
 /// 实时预览台旁观钩子：只借用 `&AgentEvent`，绝不消费或截断事件流。
 ///
 /// - `ToolCall`（`write`/`edit`）：在落盘前抓「改前」基线并登记 `preview_pending`；
-/// - `ToolResult`：无论成功还是失败都先移除 `preview_pending` 中的 `id`；
-///   仅在 `!result.is_error` 时调用 `record_step` 并广播 `PreviewSnapshotAdded`；
+/// - `ToolCall`（`bash`）：执行前扫一遍工作区，登记为 `preview_pending.bash`；
+/// - `ToolResult`：两条路径各自结算——`write`/`edit` 无论成败都先移除待记项，
+///   仅在 `!result.is_error` 时 `record_step`；`bash` 同样先移除快照，失败则
+///   不录制，成功则 diff 后补录一步。两段互不影响，任一方未命中都不早退；
 /// - 其它事件：no-op。
 async fn observe_preview_event(
     event: &yi_agent_core::AgentEvent,
-    preview_pending: &mut HashMap<String, std::path::PathBuf>,
+    preview_pending: &mut PreviewPending,
     store: &crate::thread_store::ThreadStore,
     thread_id: &str,
     turn_id: &str,
@@ -1363,40 +1385,137 @@ async fn observe_preview_event(
                 if let Err(err) = store_handle.capture_baseline_if_needed(&rel) {
                     tracing::warn!(%thread_id, %err, "preview baseline capture failed");
                 }
-                preview_pending.insert(id.clone(), rel);
+                preview_pending.write_edit.insert(id.clone(), rel);
+            }
+        }
+        yi_agent_core::AgentEvent::ToolCall { id, name, .. } if name == "bash" => {
+            let store_handle = store.preview_store(thread_id, preview_storage_root);
+            let workspace_root = store_handle.workspace_root().to_path_buf();
+            // 已入账的文件已有基线，扫描器不必再预缓存它们的内容。
+            let tracked = store_handle.tracked_files().unwrap_or_default();
+            match tokio::task::spawn_blocking(move || {
+                crate::preview_snapshot::scan_workspace_before(&workspace_root, &tracked)
+            })
+            .await
+            {
+                Ok(crate::preview_snapshot::ScanOutcome::Ready(before)) => {
+                    preview_pending.bash.insert(id.clone(), before);
+                }
+                Ok(crate::preview_snapshot::ScanOutcome::Truncated) => {
+                    tracing::debug!(
+                        %thread_id,
+                        "preview bash scan skipped: workspace exceeds file limit"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(%thread_id, %err, "preview bash before-scan task failed");
+                }
             }
         }
         yi_agent_core::AgentEvent::ToolResult { id, result } => {
-            // 失败也要清掉 pending，避免本轮内无用条目堆积。
-            let Some(rel) = preview_pending.remove(id) else {
-                return;
-            };
-            if result.is_error {
-                return;
-            }
-            let store_handle = store.preview_store(thread_id, preview_storage_root);
-            let summary = preview_summary_for(&rel);
-            match store_handle.record_step(
-                Some(turn_id.to_string()),
-                std::slice::from_ref(&rel),
-                summary,
-            ) {
-                Ok(record) => {
-                    let _ = write_notification(
-                        hub,
-                        &Notification::PreviewSnapshotAdded {
-                            thread_id: thread_id.to_string(),
-                            step: record.into(),
-                        },
-                    )
-                    .await;
+            // write/edit 与 bash 各自独立结算：一边没命中不能挡住另一边。
+            // 失败也要清掉待记项，避免本轮内无用条目堆积。
+            if let Some(rel) = preview_pending.write_edit.remove(id)
+                && !result.is_error
+            {
+                let store_handle = store.preview_store(thread_id, preview_storage_root);
+                let summary = preview_summary_for(&rel);
+                match store_handle.record_step(
+                    Some(turn_id.to_string()),
+                    std::slice::from_ref(&rel),
+                    summary,
+                ) {
+                    Ok(record) => {
+                        let _ = write_notification(
+                            hub,
+                            &Notification::PreviewSnapshotAdded {
+                                thread_id: thread_id.to_string(),
+                                step: record.into(),
+                            },
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%thread_id, %err, "preview record_step failed");
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(%thread_id, %err, "preview record_step failed");
+            }
+
+            if let Some(before) = preview_pending.bash.remove(id) {
+                // 命令失败时磁盘可能已被改了一半；既然结果不可信，就不进时间轴。
+                if !result.is_error {
+                    record_bash_step(store, thread_id, turn_id, preview_storage_root, before, hub)
+                        .await;
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// 把一次成功的 `bash` 调用前后差异记成一步。
+///
+/// 所有跳过条件都只 `debug!` 并安静返回：预览是旁观功能，永远不该让 turn 失败。
+async fn record_bash_step(
+    store: &crate::thread_store::ThreadStore,
+    thread_id: &str,
+    turn_id: &str,
+    preview_storage_root: &std::path::Path,
+    before: crate::preview_snapshot::BashScanBefore,
+    hub: &Arc<crate::broadcast::Broadcaster>,
+) {
+    let store_handle = store.preview_store(thread_id, preview_storage_root);
+    let workspace_root = store_handle.workspace_root().to_path_buf();
+    let diff = match tokio::task::spawn_blocking(move || {
+        crate::preview_snapshot::diff_workspace_after(&workspace_root, &before)
+    })
+    .await
+    {
+        Ok(crate::preview_snapshot::ScanOutcome::Ready(diff)) => diff,
+        Ok(crate::preview_snapshot::ScanOutcome::Truncated) => {
+            tracing::debug!(
+                %thread_id,
+                "preview bash step skipped: after-scan exceeds file limit"
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(%thread_id, %err, "preview bash after-scan task failed");
+            return;
+        }
+    };
+    if diff.changed.is_empty() {
+        tracing::debug!(%thread_id, "preview bash step skipped: no workspace change");
+        return;
+    }
+    if diff.changed.len() > crate::preview_snapshot::MAX_BASH_STEP_FILES {
+        tracing::debug!(
+            %thread_id,
+            changed = diff.changed.len(),
+            "preview bash step skipped: too many changed files"
+        );
+        return;
+    }
+    let summary = crate::preview_snapshot::summarize_bash_changes(&diff.changed);
+    match store_handle.record_step_with_hints(
+        Some(turn_id.to_string()),
+        &diff.changed,
+        &diff.hints,
+        summary,
+    ) {
+        Ok(record) => {
+            let _ = write_notification(
+                hub,
+                &Notification::PreviewSnapshotAdded {
+                    thread_id: thread_id.to_string(),
+                    step: record.into(),
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            tracing::warn!(%thread_id, %err, "preview bash record_step failed");
+        }
     }
 }
 

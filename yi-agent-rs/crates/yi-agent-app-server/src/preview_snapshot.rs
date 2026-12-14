@@ -42,31 +42,22 @@ const BASELINE_DIR: &str = "baseline";
 const STEPS_DIR: &str = "steps";
 const LIVE_HEAD_DIR: &str = "live_head";
 
-// Task 4（调用方）尚未接线；本模块是 crate 私有，这些新增项在非测试构建里暂时
-// 没有使用者。接线后应删掉本组 allow。
 /// 单个 bash 步骤最多带多少个文件进入快照。超过时调用方应放弃录制该步，
 /// 而不是写一个体积无上限的步骤目录。
-#[allow(dead_code)]
 pub const MAX_BASH_STEP_FILES: usize = 64;
 /// 超过 2 MiB 的文件不参与扫描，也不预缓存内容。
-#[allow(dead_code)]
 const MAX_TRACKED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// 单次扫描最多记录多少个普通文件；超出即视为工作区过大，放弃 diff。
-#[allow(dead_code)]
 const MAX_SCAN_FILES: usize = 4_000;
 /// 只有文件总数不超过该值才预缓存内容，避免大仓库为一次 diff 做无谓 I/O。
-#[allow(dead_code)]
 const PRECACHE_MAX_FILES: usize = 200;
 /// 单个文件可预缓存内容的上限。
-#[allow(dead_code)]
 const PRECACHE_MAX_FILE_BYTES: u64 = 256 * 1024;
 /// 全部预缓存内容的累计上限；达到后停止读盘。
-#[allow(dead_code)]
 const PRECACHE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// 扫描时整棵剪掉的目录名。取**精确目录名匹配**，不做子串匹配：`dist` 会命中
 /// `dist/`，但不会误伤 `src/distance.ts`。
-#[allow(dead_code)]
 const IGNORED_DIRS: &[&str] = &[
     ".git",
     ".yi-agent",
@@ -90,7 +81,6 @@ const IGNORED_DIRS: &[&str] = &[
 ];
 
 /// 供调用方在落盘后补录步骤时，提供该文件在本次改动前的基线线索。
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaselineHint {
     /// `None` 表示改动前文件不存在；`Some(bytes)` 表示改动前的原始内容。
@@ -98,7 +88,6 @@ pub struct BaselineHint {
 }
 
 /// 扫描到的文件元数据。`modified` 缺失（文件系统不提供）时退化为只看长度。
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
@@ -106,7 +95,6 @@ pub struct FileStamp {
 }
 
 /// bash 执行**前**的工作区快照。
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct BashScanBefore {
     pub files: BTreeMap<PathBuf, FileStamp>,
@@ -115,7 +103,6 @@ pub struct BashScanBefore {
 }
 
 /// bash 执行**后**的差异：变更路径（升序）与对应的基线提示（仅预缓存命中时给出）。
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BashDiff {
     pub changed: Vec<PathBuf>,
@@ -123,7 +110,6 @@ pub struct BashDiff {
 }
 
 /// 扫描结果。`Truncated` 表示工作区超出预算，调用方应放弃录制该步。
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanOutcome<T> {
     Ready(T),
@@ -232,15 +218,11 @@ impl PreviewSnapshotStore {
     }
 
     /// 工作区根目录。扫描器与调用方据此拼绝对路径。
-    // Task 4（调用方）尚未接线；crate 私有模块里这些新增项在非测试构建中暂时无使用者。
-    #[allow(dead_code)]
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
 
     /// 当前已入账（已有基线）的文件集合，路径为 `/` 分隔的工作区相对形式。
-    // Task 4（调用方）尚未接线；crate 私有模块里这些新增项在非测试构建中暂时无使用者。
-    #[allow(dead_code)]
     pub fn tracked_files(&self) -> anyhow::Result<BTreeSet<String>> {
         let _guard = self.lock();
         let manifest = self.load_manifest()?;
@@ -718,8 +700,6 @@ fn now_ms() -> u64 {
 // ---- 轻量工作区扫描 ----
 
 /// bash 执行前：记录工作区文件元数据，并在预算内预缓存尚未入账文件的内容。
-// Task 4（调用方）尚未接线；crate 私有模块里本项在非测试构建中暂时无使用者。
-#[allow(dead_code)]
 pub fn scan_workspace_before(
     workspace_root: &Path,
     tracked_files: &BTreeSet<String>,
@@ -728,8 +708,6 @@ pub fn scan_workspace_before(
 }
 
 /// 与 [`scan_workspace_before`] 相同，但可指定文件数上限（测试与调用方按需收缩）。
-// Task 4（调用方）尚未接线；crate 私有模块里本项在非测试构建中暂时无使用者。
-#[allow(dead_code)]
 pub(crate) fn scan_workspace_with_limit(
     workspace_root: &Path,
     tracked_files: &BTreeSet<String>,
@@ -747,8 +725,6 @@ pub(crate) fn scan_workspace_with_limit(
 }
 
 /// bash 执行后：与 `before` 对比，给出变更路径与可用的改动前内容。
-// Task 4（调用方）尚未接线；crate 私有模块里本项在非测试构建中暂时无使用者。
-#[allow(dead_code)]
 pub fn diff_workspace_after(
     workspace_root: &Path,
     before: &BashScanBefore,
@@ -809,8 +785,6 @@ pub fn diff_workspace_after(
 }
 
 /// 变更摘要：单个文件直呼其名，多个文件给出首个与总数。
-// Task 4（调用方）尚未接线；crate 私有模块里本项在非测试构建中暂时无使用者。
-#[allow(dead_code)]
 pub fn summarize_bash_changes(paths: &[PathBuf]) -> String {
     match paths.split_first() {
         None => "更新 0 个文件".to_string(),
@@ -824,8 +798,6 @@ pub fn summarize_bash_changes(paths: &[PathBuf]) -> String {
 /// 每个条目先 `symlink_metadata` 判断类型：符号链接整条跳过（不跟随，也不
 /// 记录），否则一个指向工作区外的链接会让扫描越界。单个条目读不出来时跳过
 /// 该项而不是整体失败——签名没有错误通道，且预览快照宁可少记也不该中断会话。
-// Task 4（调用方）尚未接线；crate 私有模块里本项在非测试构建中暂时无使用者。
-#[allow(dead_code)]
 fn scan_files(root: &Path, limit: usize) -> ScanOutcome<BTreeMap<PathBuf, FileStamp>> {
     let mut files = BTreeMap::new();
     // (绝对目录, 相对目录)；根目录的相对路径为空。
@@ -883,8 +855,6 @@ fn scan_files(root: &Path, limit: usize) -> ScanOutcome<BTreeMap<PathBuf, FileSt
 ///
 /// 三层预算：文件总数（超过就不值得为一次 diff 全读）、单文件体积、累计体积。
 /// 任一命中即停手，宁可少一份基线线索，也不要让一次 bash 拖慢会话。
-// Task 4（调用方）尚未接线；crate 私有模块里本项在非测试构建中暂时无使用者。
-#[allow(dead_code)]
 fn precache_baselines(
     root: &Path,
     files: &BTreeMap<PathBuf, FileStamp>,
