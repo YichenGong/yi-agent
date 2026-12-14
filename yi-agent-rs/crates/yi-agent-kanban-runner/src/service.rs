@@ -2,12 +2,14 @@
 //!
 //! 分工是这次改造的全部要点：**daemon 只写它亲手做过的事**——排队、启动成功、
 //! 启动失败、以及「会话还活着」的观测；**判断类状态一律由模型自己声明**
-//! （`set_state`，CLI 的 `state` 动词）。daemon 不再看 git、不再拿 idle 推断、
-//! 不再自动合并，也不再从任务状态推导卡片状态。
+//! （`set_state`，CLI 的 `state` 动词）。daemon 不再看 git、不再拿 idle 推断卡片
+//! 状态、不再自动合并，也不再从任务状态推导卡片状态。
 //!
-//! 并发槽位与卡片状态**解耦**：一张卡被标了 `done` 但会话还开着，它仍然占名额，
-//! 因为它确实还在烧 token。租约按「活会话」持有（见 `reconcile_leases`），
-//! 释放的唯一依据是观测到的会话死亡，而不是卡片的某个状态字。
+//! 并发槽位与卡片状态**解耦**：一张卡被标了 `done` 但会话还在跑回合，它仍然占
+//! 名额，因为它确实还在烧 token。租约只按「正在跑回合的活会话」持有（见
+//! `reconcile_leases` 与 `Observation::holds_lease`）：会话仅仅还留在宿主内存
+//! 热表里（`loaded` 但已 `idle`）不算在跑，名额要立刻还回去；卡片状态字本身
+//! 从不参与判断。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -827,12 +829,17 @@ impl BoardService {
         // 两者都是真实的模型回合，吃的是同一份额度。
         //
         // 扣减基准是宿主下发的全机计数，不是本看板自己的卡片状态：看板内那几张卡
-        // 也在全机计数里，再减一次就是双重扣减；反过来，一张标了 `done` 但会话还
-        // 开着的卡不算「在跑」也是对的——名额由租约按活会话记，状态只描述进展。
+        // 也在全机计数里，再减一次就是双重扣减；反过来，一张标了 `done` 但会话
+        // 仍在跑回合的卡在租约里照样占着一个名额——状态只描述进展，不描述流量。
         let limit = self.calendar().limit_at(chrono::Local::now());
         // 先把本进程此刻的会话数**发布**到整机活动表，再算余量。顺序不能反：
         // 反了的话本拍读到的是上一拍的自己，刚起的会话会少算一个名额。
         self.publish_activity(sessions_running.unwrap_or(0));
+        // 先把租约池与本拍观测对齐：已空闲/已退出的旧会话立即还槽（即便开关关闭或
+        // 余量为 0 也不把槽位留给僵尸记录；重启后正在跑的会话也能在 budget=0 时
+        // 补领）。必须早于 `promote_merge_queue` 与 `next_launch`——否则旧卡占着
+        // 名额时，合并队列连 `acquire_in` 都拿不到刚该被释放的槽位。
+        self.reconcile_leases(limit);
         let budget = self.launch_budget(sessions_running);
         // 开关关闭：观测与回报已经落完账（上面几步），到此为止——不派发、不合并。
         // 这不是"失败"，宿主会拿到 `{"action": null}`，正是契约里"正常空闲"的形状。
@@ -1983,7 +1990,8 @@ impl BoardService {
     /// 认领下一张排队卡：先补账本进程已占的槽位，再领新租约、建 worktree。
     ///
     /// 名额的判据只有一条：**全局租约池还有空位**。卡片状态不参与——一张标了
-    /// `done` 但会话还开着的卡仍然占着它的租约（见 `reconcile_leases`）。
+    /// `done` 但会话仍在跑回合的卡仍然占着它的租约；反过来，仅加载但已空闲的
+    /// 会话不占槽（见 `reconcile_leases` 与 `Observation::holds_lease`）。
     pub fn next_launch(
         &self,
         budget: usize,
@@ -2117,21 +2125,24 @@ impl BoardService {
         }))
     }
 
-    /// 把本进程持有的租约与「观测到的活会话」对齐。
+    /// 把本进程持有的租约与「正在跑回合的活会话」对齐。
     ///
-    /// 判据只有一个：**这张卡还有没有活会话**。卡片的 `state` 完全不参与——一张
-    /// 被模型标成 `done` 但会话还在跑的卡仍然烧 token，名额就该继续占着。这正是
-    /// 用户裁决的「并发只看是否在运行」。
+    /// 判据只有一条：**这张卡的会话此刻是否还在跑回合**（`Observation::holds_lease`
+    /// == `alive && idle != Some(true)`）。卡片的 `state` 完全不参与——一张被模型
+    /// 标成 `done` 但回合还在跑的卡仍然烧 token，名额就该继续占着；反过来，会话
+    /// 虽然还留在宿主内存热表里（`loaded`）却已经空闲，就不该再占全局并发位。
+    /// 把这两件事混为一谈，正是「7 张 `done` 卡的僵尸会话永久锁死名额池」那次
+    /// 线上事故的根因。这正是用户裁决的「并发只看是否在运行」。
     ///
     /// 两个方向都要补：
     ///
-    /// - **放**：租约对应的会话已经不在观测里（或已不活）——名额还回去；
-    /// - **领**：board.json 里有 `running` 卡、观测说它的会话还活着，而本进程手里
+    /// - **放**：租约对应的会话已经不在观测里、已不活，或已明确空闲——名额还回去；
+    /// - **领**：board.json 里有 `running` 卡、观测说它的会话还在跑，而本进程手里
     ///   没有它的租约——daemon 重启后的常态，不补领的话别的项目会把名额抢走。
     ///
     /// 三类卡**永远**保留租约：
     ///
-    /// 1. 会话观测为活；
+    /// 1. 会话观测为正在跑回合（`alive && !idle`）；
     /// 2. 会话还没被观测过（daemon 刚起、宿主还没上报）——缺证据不是死亡的证据，
     ///    凭它放名额会直接超限；
     /// 3. 刚认领、`thread_id` 还没回来的卡（它有一个在飞的 `launch` 动作）——
@@ -2183,7 +2194,7 @@ impl BoardService {
                 .filter(
                     |card| match card.thread_id.as_deref().filter(|id| !id.is_empty()) {
                         Some(thread) => match observations.threads.get(thread) {
-                            Some(observation) => observation.alive,
+                            Some(observation) => observation.holds_lease(),
                             // **没观测到**：对已交付的卡按「不活」算，其余按「活」算。
                             //
                             // 保守地把「缺证据」当「还活着」是为了不超发并发位——
@@ -2203,6 +2214,11 @@ impl BoardService {
                             // 是「会话还活着但报了失败」（见 `release` 的契约与用例
                             // `a_released_card_keeps_its_slot_while_its_session_is_alive`），
                             // 那种情况名额必须继续算它头上。
+                            //
+                            // 有记录时就只看 `holds_lease()`：`alive` 只说明「会话还
+                            // 在宿主热表里」，不代表它在跑回合。仅加载但已 `idle` 的
+                            // 会话（典型是旧 `done` 卡）必须靠这一条立刻还槽，否则
+                            // 名额会被它永久占死——这正是本次要修的 bug。
                             None => !matches!(card.state, CardState::Done | CardState::Cancelled),
                         },
                         None => {
@@ -3452,8 +3468,19 @@ mod tests {
         }
     }
 
-    /// 一拍「宿主给了完整热表快照」的输入。
+    /// 一拍「宿主给了完整热表快照」的输入，其中列出的会话都已**空闲**：
+    /// 还在宿主热表里，但没有活跃回合——它们不占全局槽位。
     fn loaded_input(ids: &[&str]) -> crate::driver_observation::ObservationInput {
+        loaded_snapshot(ids, true)
+    }
+
+    /// 同 [`loaded_input`]，但列出的会话都**正在跑回合**（`idle: false`）：
+    /// 它们必须继续占着全局槽位，直到回合停下。
+    fn loaded_busy_input(ids: &[&str]) -> crate::driver_observation::ObservationInput {
+        loaded_snapshot(ids, false)
+    }
+
+    fn loaded_snapshot(ids: &[&str], idle: bool) -> crate::driver_observation::ObservationInput {
         crate::driver_observation::ObservationInput {
             legacy: Vec::new(),
             reported_alive: Default::default(),
@@ -3461,7 +3488,7 @@ mod tests {
                 ids.iter()
                     .map(|id| crate::driver_observation::LoadedThreadFacts {
                         thread_id: (*id).to_string(),
-                        idle: true,
+                        idle,
                     })
                     .collect(),
             ),
@@ -7377,7 +7404,7 @@ mod tests {
         let claim = service.next_launch(1, at()).unwrap().unwrap();
         service.mark_running(&claim.card_id, "thread-1").unwrap();
         service
-            .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(1), &no_caps())
+            .driver_step_with_loaded(&loaded_busy_input(&["thread-1"]), &[], Some(1), &no_caps())
             .unwrap();
         assert_eq!(service.lock().leases.len(), 1, "the launch holds one slot");
 
@@ -7404,7 +7431,7 @@ mod tests {
 
         // 它这一拍仍然被宿主报告为已加载 → 名额必须留着。
         service
-            .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(1), &no_caps())
+            .driver_step_with_loaded(&loaded_busy_input(&["thread-1"]), &[], Some(1), &no_caps())
             .unwrap();
         assert!(
             crate::observation::load(&service.state_dir)
@@ -7506,7 +7533,7 @@ mod tests {
 
         // 全机已跑满（limit=1，sessions_running=1）→ 余量 0。
         let action = service
-            .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(1), &no_caps())
+            .driver_step_with_loaded(&loaded_busy_input(&["thread-1"]), &[], Some(1), &no_caps())
             .unwrap();
         assert!(action.is_none(), "budget 0 must not dispatch anything");
         assert_eq!(
@@ -7518,7 +7545,12 @@ mod tests {
         // 再拍两次都仍是已加载：绝不允许补出第二份。
         for _ in 0..2 {
             service
-                .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(1), &no_caps())
+                .driver_step_with_loaded(
+                    &loaded_busy_input(&["thread-1"]),
+                    &[],
+                    Some(1),
+                    &no_caps(),
+                )
                 .unwrap();
             assert_eq!(
                 service.lock().leases.len(),
@@ -7541,7 +7573,7 @@ mod tests {
         let claim = service.next_launch(1, at()).unwrap().unwrap();
         service.mark_running(&claim.card_id, "thread-1").unwrap();
         service
-            .driver_step(&[facts("thread-1", true, true)], &[], Some(1), &no_caps())
+            .driver_step(&[facts("thread-1", false, true)], &[], Some(1), &no_caps())
             .unwrap();
         assert_eq!(service.lock().leases.len(), 1);
         std::fs::write(
@@ -7551,7 +7583,7 @@ mod tests {
         .unwrap();
         let before = std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap();
         let error = service
-            .driver_step(&[facts("thread-1", true, true)], &[], Some(1), &no_caps())
+            .driver_step(&[facts("thread-1", false, true)], &[], Some(1), &no_caps())
             .unwrap_err();
         assert!(error.contains("corrupt"), "{error}");
         assert_eq!(
@@ -7728,6 +7760,140 @@ mod tests {
                 ))),
             "the slot frees for card-2"
         );
+    }
+
+    /// 本次 bug 的核心回归：卡片已经 `done`，会话仍留在宿主热表里
+    /// （`session_observation == "loaded"`），但早已空闲——它不得再占全局槽位，
+    /// 排队卡本拍就该拿到唯一的名额。
+    ///
+    /// 关键是「展示态」与「并发口径」解耦：`loaded` 照旧展示，租约却要还。
+    #[test]
+    fn done_card_with_loaded_idle_session_releases_its_slot_for_queued_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        one_slot_only(&service);
+
+        let claim = service.next_launch(1, at()).unwrap().unwrap();
+        assert_eq!(claim.card_id, "card-1");
+        service.mark_running(&claim.card_id, "thread-1").unwrap();
+        service.set_state("card-1", CardState::Done, None).unwrap();
+        assert_eq!(service.lock().leases.len(), 1, "the launch holds the slot");
+
+        // 宿主仍在热表里带着这个会话，但它已空闲（没有活跃回合）。
+        let action = service
+            .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(0), &no_caps())
+            .unwrap();
+
+        assert_eq!(
+            crate::observation::load(&service.state_dir).threads["thread-1"].presentation(),
+            crate::observation::SessionObservation::Loaded,
+            "the idle session is still recorded as loaded; the slot release is separate"
+        );
+        assert!(
+            matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-2"),
+            "the released slot must let the queued card start in the same tick: {action:?}"
+        );
+    }
+
+    /// 安全不变量：卡片已 `done`，但会话还在跑回合（`idle: false`）——名额必须
+    /// 继续算在它头上，直到下一拍观测到它空闲。否则同一时刻会超发一个并发位。
+    #[test]
+    fn done_card_with_loaded_busy_session_still_keeps_its_slot_until_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        one_slot_only(&service);
+
+        let claim = service.next_launch(1, at()).unwrap().unwrap();
+        service.mark_running(&claim.card_id, "thread-1").unwrap();
+        service.set_state("card-1", CardState::Done, None).unwrap();
+
+        // 会话仍在烧 token：唯一名额还是它的，card-2 起不来。
+        let action = service
+            .driver_step_with_loaded(&loaded_busy_input(&["thread-1"]), &[], Some(1), &no_caps())
+            .unwrap();
+        assert!(
+            action.is_none(),
+            "a busy session must keep the slot even though the card is done: {action:?}"
+        );
+        assert_eq!(service.lock().leases.len(), 1);
+        assert_eq!(state_of(&service, "card-2"), "queued");
+
+        // 下一拍会话空闲：名额归还，card-2 立即启动。
+        let action = service
+            .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(0), &no_caps())
+            .unwrap();
+        assert!(
+            matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-2"),
+            "once the session is idle the slot frees for card-2: {action:?}"
+        );
+    }
+
+    /// 合并队列不得被「已空闲的旧卡」挡住：`promote_merge_queue` 之前必须先
+    /// 对账租约，否则旧卡占着唯一名额时，合并候选连 `acquire_in` 都过不去。
+    #[test]
+    fn idle_done_card_does_not_block_merge_queue_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        one_slot_only(&service);
+
+        // card-1：已合并收尾，但会话仍加载且已空闲（本次要修的那类僵尸记录）。
+        // 先用一次观测把它的租约领回来，模拟「旧版本留下的占用」。
+        assert_eq!(state_of(&service, "card-1"), "awaiting_merge");
+        service.set_state("card-1", CardState::Done, None).unwrap();
+        service
+            .driver_step_with_loaded(&loaded_busy_input(&["thread-1"]), &[], Some(1), &no_caps())
+            .unwrap();
+        assert_eq!(
+            service.lock().leases.len(),
+            1,
+            "the done card's busy session holds the only slot"
+        );
+
+        // card-2：一张已授权、已绑定真实工作树的合并卡，排在合并队列里。
+        service.enqueue_card_for_test("card-2");
+        let id = CardId::new("card-2");
+        let development = crate::worktree::ensure_worktree(&project, &id, "kanban/card-2").unwrap();
+        persist::with_board(&service.state_dir, |board| {
+            board
+                .set_thread_id(&id, "thread-2".to_string())
+                .map_err(|error| error.to_string())?;
+            board
+                .set_workdir(&id, development)
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        service
+            .set_state("card-2", CardState::AwaitingMerge, None)
+            .unwrap();
+        service.merge_request("card-2").unwrap();
+        assert_eq!(state_of(&service, "card-2"), "merge_queued");
+
+        // 这一拍：card-1 的会话已空闲（仍在热表里），card-2 的会话空闲可用。
+        // 对账先放掉 card-1 的槽，本拍就该推进 card-2 的合并续跑。
+        let action = service
+            .driver_step_with_loaded(
+                &loaded_input(&["thread-1", "thread-2"]),
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+
+        assert!(
+            matches!(
+                action,
+                Some(DriverAction::ResumeAppend { ref card_id, ref thread_id, .. })
+                    if card_id == "card-2" && thread_id == "thread-2"
+            ),
+            "an idle done card must not block the merge queue: {action:?}"
+        );
+        assert_eq!(state_of(&service, "card-2"), "running");
     }
 
     /// 模型可以设任意非终态，但终态不可复活。
