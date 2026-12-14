@@ -4219,3 +4219,53 @@ fn child_tries_thread_lock() {
         Err(e) => eprintln!("LOCK_BUSY {e}"),
     }
 }
+
+/// 删除会话时快照必须一起消失（spec §3.10）。
+///
+/// 只删会话文件而把 `<storage_root>/preview-snapshots/<id>` 留在磁盘上，会让
+/// 同 id 新建的会话带着上一份 manifest 开局（旧基线与旧步号），而内存缓存里的
+/// 旧 `Arc` 还会继续被 RPC 与 driver 复用。
+#[test]
+fn purge_preview_store_removes_cache_and_snapshot_dir() {
+    let workdir = tempfile::TempDir::new().unwrap();
+    let storage = tempfile::TempDir::new().unwrap();
+    let s = ThreadStore::new(workdir.path()).with_preview_gate(crate::preview_gate::constant(true));
+
+    // 先记一步，让 `<storage>/preview-snapshots/<id>` 真正落盘。
+    std::fs::write(workdir.path().join("a.txt"), "v0").unwrap();
+    let snapshot = s.preview_store("thread-purge", storage.path());
+    snapshot
+        .capture_baseline_if_needed(Path::new("a.txt"))
+        .unwrap();
+    std::fs::write(workdir.path().join("a.txt"), "v1").unwrap();
+    snapshot
+        .record_step(
+            Some("turn-1".into()),
+            &[std::path::PathBuf::from("a.txt")],
+            "更新 a.txt".into(),
+        )
+        .unwrap();
+
+    let snapshot_dir = storage
+        .path()
+        .join("preview-snapshots")
+        .join("thread-purge");
+    assert!(
+        snapshot_dir.is_dir(),
+        "recording a step must create the snapshot directory: {}",
+        snapshot_dir.display()
+    );
+
+    s.purge_preview_store("thread-purge", storage.path());
+
+    assert!(
+        !snapshot_dir.exists(),
+        "purge must remove the on-disk snapshot directory: {}",
+        snapshot_dir.display()
+    );
+    let fresh = s.preview_store("thread-purge", storage.path());
+    assert!(
+        !Arc::ptr_eq(&snapshot, &fresh),
+        "purge must drop the cached store so a re-created thread starts clean"
+    );
+}

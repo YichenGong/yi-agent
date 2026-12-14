@@ -43,3 +43,45 @@ export function notifyPreviewSnapshotAdded(event: PreviewSnapshotEvent): void {
 export function resetPreviewSnapshotListeners(): void {
   listeners.clear();
 }
+
+/**
+ * `turn/started` 的进程内广播：本会话又开始了新一轮。
+ *
+ * 为什么预览需要知道「起轮」：轮次运行期间后端拒绝倒带（`cannot rewind preview
+ * while a turn is running`）。若前端仍停在历史步号并继续自动回放，就会撞上一串
+ * `invalid_params`，画面却一动不动。收到这条事实后，状态机主动退回 LIVE。
+ *
+ * 与 `preview/snapshotAdded` 同一形态：只广播事实（哪条会话起轮了），由
+ * `usePreviewState` 按会话过滤。路由不需要知道预览挂在哪。
+ */
+export interface PreviewTurnStartedEvent {
+  threadId: string;
+}
+
+type TurnStartedListener = (event: PreviewTurnStartedEvent) => void;
+
+const turnStartedListeners = new Set<TurnStartedListener>();
+
+/** 订阅「起轮」；返回取消订阅函数。 */
+export function onPreviewTurnStarted(listener: TurnStartedListener): () => void {
+  turnStartedListeners.add(listener);
+  return () => {
+    turnStartedListeners.delete(listener);
+  };
+}
+
+/** 通知所有订阅方。路由收到 `turn/started` 就调一次。 */
+export function notifyPreviewTurnStarted(event: PreviewTurnStartedEvent): void {
+  for (const listener of [...turnStartedListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // 一个订阅方抛错不该掐断其它人：这只是一次「起轮了」的提示。
+    }
+  }
+}
+
+/** 测试用：清空订阅，避免用例之间互相串台。 */
+export function resetPreviewTurnStartedListeners(): void {
+  turnStartedListeners.clear();
+}

@@ -724,6 +724,7 @@ async fn thread_cwd_prefers_memory_then_the_index() {
             active_turn_id: None,
             side_source: None,
             yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+            detected_urls: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             prompt_tx,
             interrupt_tx,

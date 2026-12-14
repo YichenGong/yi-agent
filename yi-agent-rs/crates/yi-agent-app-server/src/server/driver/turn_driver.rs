@@ -1386,8 +1386,21 @@ async fn observe_preview_event(
             if let Some(path) = input.get("path").and_then(|v| v.as_str()) {
                 let rel = std::path::PathBuf::from(path);
                 let store_handle = store.preview_store(thread_id, preview_storage_root);
-                if let Err(err) = store_handle.capture_baseline_if_needed(&rel) {
-                    tracing::warn!(%thread_id, %err, "preview baseline capture failed");
+                // 抓基线要读原文件并原子写 manifest，是同步磁盘 I/O；放在 async
+                // worker 上会卡住整轮事件流（spec §3.7）。
+                let rel_for_capture = rel.clone();
+                match tokio::task::spawn_blocking(move || {
+                    store_handle.capture_baseline_if_needed(&rel_for_capture)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(%thread_id, %err, "preview baseline capture failed");
+                    }
+                    Err(err) => {
+                        tracing::warn!(%thread_id, %err, "preview baseline capture task failed");
+                    }
                 }
                 preview_pending.write_edit.insert(id.clone(), rel);
             }
@@ -1426,13 +1439,24 @@ async fn observe_preview_event(
                 && !result.is_error
             {
                 let store_handle = store.preview_store(thread_id, preview_storage_root);
-                let summary = preview_summary_for(&rel);
-                match store_handle.record_step(
-                    Some(turn_id.to_string()),
-                    std::slice::from_ref(&rel),
-                    summary,
-                ) {
-                    Ok(record) => {
+                // 摘要统一用工作区相对路径：工具入参常是绝对路径，直接落进
+                // `更新 /abs/path/...` 会与 bash 摘要风格割裂（spec §3.9）。
+                // 相对化与落盘都要读/写 manifest，故连同摘要一起在阻塞线程里算。
+                let turn_id_owned = turn_id.to_string();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let display = store_handle.display_rel_path(&rel);
+                    let summary = preview_summary_for(std::path::Path::new(&display));
+                    store_handle.record_step(
+                        Some(turn_id_owned),
+                        std::slice::from_ref(&rel),
+                        summary,
+                    )
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(record)) => {
+                        // 通知必须在 await 之后发：闭包里没有 `hub` 的所有权，
+                        // 也不该在阻塞线程里做 async 写。
                         let _ = write_notification(
                             hub,
                             &Notification::PreviewSnapshotAdded {
@@ -1442,8 +1466,11 @@ async fn observe_preview_event(
                         )
                         .await;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tracing::warn!(%thread_id, %err, "preview record_step failed");
+                    }
+                    Err(err) => {
+                        tracing::warn!(%thread_id, %err, "preview record_step task failed");
                     }
                 }
             }
@@ -1518,8 +1545,15 @@ async fn record_bash_step(
     let record_turn_id = turn_id.to_string();
     let changed = diff.changed;
     let hints = diff.hints;
+    let unavailable = diff.unprecached_modified;
     let recorded = tokio::task::spawn_blocking(move || {
-        record_store.record_step_with_hints(Some(record_turn_id), &changed, &hints, summary)
+        record_store.record_step_with_hints(
+            Some(record_turn_id),
+            &changed,
+            &hints,
+            &unavailable,
+            summary,
+        )
     })
     .await;
     let record = match recorded {

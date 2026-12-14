@@ -79,6 +79,25 @@ pub(crate) async fn handle(
                     state
                         .lead_exchange_guard
                         .reset_thread(&project_key, &thread_id);
+                    // 快照缓存与磁盘目录一起清（spec §3.10）：留着它们会让同 id 新建
+                    // 的会话带着上一份 manifest 开局。必须在回响应**之前**做完——
+                    // 客户端看到「删除成功」就该意味着磁盘上真的没有残留了。
+                    // 删除是同步 `remove_dir_all`，故走阻塞线程池；失败只在
+                    // `purge_preview_store` 内部告警，不影响已成功的会话删除。
+                    let storage_root = crate::server::instance_home_dir();
+                    let store = Arc::clone(&store);
+                    let tid = thread_id.clone();
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        store.purge_preview_store(&tid, &storage_root);
+                    })
+                    .await
+                    {
+                        tracing::warn!(
+                            thread_id = %thread_id,
+                            %error,
+                            "preview purge task failed"
+                        );
+                    }
                     state.ok(id, body).await?;
                     // 真正删掉了才广播。被拒绝的删除（scope / 缺 threadId / 未知会话 /
                     // `needs_confirmation` / 中断或删盘失败）都走不到这里。

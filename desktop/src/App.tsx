@@ -1219,6 +1219,17 @@ export default function App() {
     currentId: sess.currentId,
   });
   /**
+   * 实时预览是否**真正**可用：开关打开、不是远端客户端、且活动槽位是本地。
+   *
+   * 预览的 `<iframe>` 加载的是**本机** dev server，`preview/*` 操作的也是本地
+   * 工作区——远端槽位下的预览没有意义（画面会是一张永远连不上的空白）。三处
+   * 使用点（`usePreviewState` 的 `enabled`、开关「开→关」的收拾 effect、
+   * `ThreadDetailPanel` 的预览 props）必须读同一个派生值，否则会出现「开关开、
+   * 面板在、但既拉不到也不还原」的半开状态。
+   */
+  const effectiveLivePreviewEnabled =
+    livePreviewEnabled && !isRemoteClient() && activeSlot === LOCAL_SLOT;
+  /**
    * 实时预览台的会话级状态（实验特性 `live_preview`）。
    *
    * 与进程状态并列创建：探测地址直接派生自 `proc.processes`，两者本来就同源。
@@ -1229,7 +1240,7 @@ export default function App() {
     request: rpc,
     threadId: sess.currentId,
     processes: proc.processes,
-    enabled: livePreviewEnabled,
+    enabled: effectiveLivePreviewEnabled,
   });
   /**
    * 预览状态的 ref 影子。
@@ -1252,14 +1263,29 @@ export default function App() {
    * 用 ref 记住上一帧而不是把副作用塞进 setter：开关可能被握手路径（非用户
    * 操作）改掉，只认 setter 会漏掉那条路。
    */
-  const prevLivePreviewEnabledRef = useRef(livePreviewEnabled);
+  const prevLivePreviewEnabledRef = useRef(effectiveLivePreviewEnabled);
+  /**
+   * 上一个帧的 `livePreviewEnabled` 原始开关值。
+   *
+   * 用途单一：判断这次变假**是不是因为切走了本地槽位**。`effectiveLivePreviewEnabled`
+   * 由「开关 ∧ 非远端 ∧ 本地槽位」三者合成，只看它变假无法区分是用户关了开关
+   * （该立刻 `checkout(null)` 还原本地工作区），还是只是切到了远端槽位（本地工作区
+   * 此刻不在这个连接上，且 `activeSlotRef` 在 `switchSlot` 第一步就已指向新槽位，
+   * 发出去只会打到远端 sidecar）。
+   */
+  const prevRawLivePreviewEnabledRef = useRef(livePreviewEnabled);
   useEffect(() => {
     const prev = prevLivePreviewEnabledRef.current;
-    prevLivePreviewEnabledRef.current = livePreviewEnabled;
-    if (!prev || livePreviewEnabled) return;
-    previewRef.current.checkout(null);
+    const prevRaw = prevRawLivePreviewEnabledRef.current;
+    prevLivePreviewEnabledRef.current = effectiveLivePreviewEnabled;
+    prevRawLivePreviewEnabledRef.current = livePreviewEnabled;
+    if (!prev || effectiveLivePreviewEnabled) return;
+    // 还原 LIVE 只在「用户确实关掉了开关」时做：工作区若停在历史快照上，文件会
+    // 永久卡在旧版本，而用户连回到 LIVE 的按钮都没有了。纯粹切走槽位不还原——
+    // 下一次本地槽位的 `turn/start` 会由 `ensure_live_head()` 兜住。
+    if (!livePreviewEnabled && prevRaw) previewRef.current.checkout(null);
     if (detailTabRef.current === "preview") changeDetailTabRef.current("subagents");
-  }, [livePreviewEnabled]);
+  }, [effectiveLivePreviewEnabled, livePreviewEnabled]);
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
   // 见 `hooks/useDiffState.ts`。面板开合不在这里：它属会话关注点，由下面几处
   // 调用点在重置 diff 的同一现场自己收起。
@@ -2891,9 +2917,9 @@ export default function App() {
       openInferenceTab,
     },
     preview: {
-      enabled: livePreviewEnabled,
+      enabled: effectiveLivePreviewEnabled,
       props:
-        livePreviewEnabled && sess.currentId !== null
+        effectiveLivePreviewEnabled && sess.currentId !== null
           ? {
               threadId: sess.currentId,
               state: preview,

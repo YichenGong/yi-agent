@@ -16,7 +16,7 @@ import { parseTheme } from "../lib/theme";
 import { parseLanguage } from "../lib/language";
 import { notifyModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { notifyRuntimeSettingsInvalidated } from "../lib/runtimeSettingsBus";
-import { notifyPreviewSnapshotAdded } from "../lib/previewBus";
+import { notifyPreviewSnapshotAdded, notifyPreviewTurnStarted } from "../lib/previewBus";
 import type { PreviewStep } from "../lib/preview";
 import type { ReasoningCapabilities } from "../lib/models";
 import { applyAvatarChange, applyTagChange, applyTitleChange } from "../lib/threadListUpdate";
@@ -37,8 +37,15 @@ function isPreviewStep(v: unknown): v is PreviewStep {
   const s = v as Record<string, unknown>;
   return (
     typeof s.step === "number" &&
+    // `turn_id` 在「不归属任何 turn」时是 null；缺字段（旧宿主）则是 undefined。
+    // 两者都合法，其余类型说明这帧不是我们认识的形状。
+    (s.turn_id === null ||
+      s.turn_id === undefined ||
+      typeof s.turn_id === "string") &&
     typeof s.timestamp_ms === "number" &&
     Array.isArray(s.files) &&
+    // 只认字符串元素：数字/null 混进来会让下游按路径渲染时炸掉。
+    s.files.every((f) => typeof f === "string") &&
     typeof s.summary === "string" &&
     typeof s.skipped === "boolean"
   );
@@ -333,6 +340,24 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
               break;
             default:
               break;
+          }
+        }
+        // ── 起轮：让预览状态机退回 LIVE ────────────────────────────────────
+        //
+        // 后端在轮次运行期间拒绝倒带（`cannot rewind preview while a turn is
+        // running`）。若前端仍停在历史步号并继续自动回放，只会撞上一串
+        // `invalid_params`，画面一动不动。故这里把「起轮」作为事实广播出去，
+        // 由 `usePreviewState` 按会话过滤后主动退回 LIVE。
+        //
+        // 刻意放在 `inferenceTelemetry` 分支**之外**：预览与遥测开关无关，
+        // 遥测关着时也必须广播。
+        //
+        // 刻意**不提前 return**：本帧后面还要交给 `store.applyNotification`
+        // 写入状态并重渲染（与 `thread/started` 的处理方式一致）。
+        if ((n as { method: string }).method === "turn/started") {
+          const params = (n as unknown as { params?: { thread_id?: unknown } }).params;
+          if (typeof params?.thread_id === "string") {
+            notifyPreviewTurnStarted({ threadId: params.thread_id });
           }
         }
         if (n.method === "thread/historyReady") {

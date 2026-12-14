@@ -424,6 +424,10 @@ pub(crate) async fn handle(
                 ),
             ));
 
+            // dev server URL 缓存：watcher 增量写入、`process/list` 读取，两处必须共享
+            // 同一份 `Arc`，否则后端缓存与 RPC 响应各说各话。
+            let detected_urls = crate::session::DetectedUrls::default();
+
             let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
             state.threads.insert(
@@ -434,6 +438,7 @@ pub(crate) async fn handle(
                     model: model.clone(),
                     active_turn_id: None,
                     yolo,
+                    detected_urls: Arc::clone(&detected_urls),
                     process_manager: Arc::clone(&process_manager),
                     prompt_tx,
                     interrupt_tx,
@@ -467,6 +472,7 @@ pub(crate) async fn handle(
                 thread_id.clone(),
                 Arc::clone(&process_manager),
                 rx,
+                Arc::clone(&detected_urls),
             ));
             state
                 .process_watches

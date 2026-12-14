@@ -16,6 +16,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { isRemoteClient, openExternalLink } from "../lib/platform";
 import {
+  buildIframeSrc,
   validatePreviewUrl,
   VIEWPORT_PRESETS,
   type ViewportId,
@@ -364,11 +365,13 @@ export function LivePreviewPanel({
             className="relative mx-auto flex min-h-0 w-full flex-1 justify-center"
             style={preset.width !== null ? { maxWidth: `${preset.width}px` } : undefined}
           >
+            {/* 刷新只改 `src`，绝不换 `key`：换 `key` 会让 React 销毁并
+                重建整个 `<iframe>`，画面白屏后从零加载，滚动位置与页面里的
+                登录态全丢。`buildIframeSrc` 只是给地址加一个 cache-buster。 */}
             <iframe
-              key={state.reloadNonce}
               data-testid="preview-frame"
               title={t("app.preview.frameTitle")}
-              src={liveUrl}
+              src={buildIframeSrc(liveUrl, state.reloadNonce)}
               className="h-full w-full border-0 bg-surface"
             />
             {state.hotReloadToast !== null && (

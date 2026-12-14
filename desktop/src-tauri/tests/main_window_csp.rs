@@ -60,11 +60,26 @@ fn the_main_window_has_a_policy_at_all() {
         "`csp` is null/empty again; the main window \
          would both run without a policy"
     );
-    assert!(
-        !csp.contains('*'),
-        "the CSP contains a wildcard source, which would widen the \
-         view boundary: {csp}"
-    );
+    // 通配符按**指令粒度**检查：只有 `frame-src` 里那两个精确的 loopback
+    // 端口通配是允许的（Live Preview 的 `<iframe>` 要加载任意端口的本机 dev
+    // server）。其它任何指令出现 `*` 都意味着有人把边界整体放宽了。
+    let map = directives(&csp);
+    for (directive, sources) in &map {
+        for source in sources {
+            if !source.contains('*') {
+                continue;
+            }
+            let allowed_loopback_port_wildcard = directive == "frame-src"
+                && matches!(
+                    source.as_str(),
+                    "http://localhost:*" | "http://127.0.0.1:*"
+                );
+            assert!(
+                allowed_loopback_port_wildcard,
+                "unexpected wildcard source `{source}` in directive `{directive}`: {csp}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -114,11 +129,20 @@ fn the_remote_transports_still_connect() {
 }
 
 #[test]
-fn the_main_window_embeds_nothing() {
+fn the_main_window_only_embeds_loopback_http() {
     let map = directives(&configured_csp());
-    assert!(
-        allows(&map, "frame-src", "'none'"),
-        "nothing is embedded in the main window any more"
+    let mut frame_sources = map
+        .get("frame-src")
+        .cloned()
+        .expect("frame-src must be declared");
+    frame_sources.sort();
+    assert_eq!(
+        frame_sources,
+        vec![
+            "http://127.0.0.1:*".to_string(),
+            "http://localhost:*".to_string(),
+        ],
+        "frame-src must only allow local HTTP dev servers"
     );
     assert!(
         allows(&map, "frame-ancestors", "'none'"),
@@ -135,8 +159,9 @@ fn the_policy_blocks_the_implicit_exfiltration_routes() {
     assert!(allows(&map, "form-action", "'none'"));
     assert!(allows(&map, "base-uri", "'self'"));
     assert!(allows(&map, "worker-src", "'none'"));
+    assert!(allows(&map, "media-src", "'none'"));
     // `frame-src` 必须显式给值：缺失时落到 default-src 'self'，
-    // 而那会允许同源嵌入，与「主窗口不嵌入任何东西」相反。
+    // 而那会允许同源嵌入，也在 Live Preview 之外悄悄放宽了嵌入边界。
     assert!(!map.get("frame-src").map(Vec::is_empty).unwrap_or(true));
 }
 

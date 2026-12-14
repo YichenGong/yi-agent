@@ -57,15 +57,46 @@ pub(crate) async fn handle(
 
     let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
     let storage_root = crate::server::instance_home_dir();
-    let enabled = store.preview_enabled();
+    // 运行中的 turn 正在写工作区，倒带会与它互相覆盖（spec §3.2）——只认内存里
+    // 的权威会话表；冷会话没有在跑的轮，自然放行。
+    let turn_running = state
+        .threads
+        .get(&thread_id)
+        .is_some_and(|session| session.active_turn_id.is_some());
 
-    let outcome = match req.method.as_str() {
-        "preview/timeline" => timeline(&store, &thread_id, &storage_root, enabled),
-        "preview/checkout" => checkout(&store, &thread_id, &storage_root, enabled, &req.params),
-        "preview/setStepSkipped" => {
-            set_step_skipped(&store, &thread_id, &storage_root, enabled, &req.params)
+    // 三个方法的决策体都要读 manifest 或还原文件，是同步磁盘 I/O：整段移进
+    // 阻塞线程池，别让一次 checkout 卡住 async worker（spec §3.7）。开关判定
+    // (`preview_enabled`) 自己也要读一次 `flags.json`，故一并放进去。自由函数
+    // 保持同步且不依赖 `AppState`，仍可直接单测。
+    let method = req.method.clone();
+    let params = req.params.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let store = store.as_ref();
+        let thread_id = thread_id.as_str();
+        let storage_root = storage_root.as_path();
+        let enabled = store.preview_enabled();
+        match method.as_str() {
+            "preview/timeline" => timeline(store, thread_id, storage_root, enabled),
+            "preview/checkout" => checkout(
+                store,
+                thread_id,
+                storage_root,
+                enabled,
+                turn_running,
+                &params,
+            ),
+            "preview/setStepSkipped" => {
+                set_step_skipped(store, thread_id, storage_root, enabled, &params)
+            }
+            _ => unreachable!("method filtered above"),
         }
-        _ => unreachable!("method filtered above"),
+    })
+    .await;
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(err) => Err(RpcError::internal(format!(
+            "preview disk task failed: {err}"
+        ))),
     };
 
     state.respond(id, outcome).await?;
@@ -101,14 +132,23 @@ pub(crate) fn timeline(
 
 /// `preview/checkout`：解析 `step` 并执行。开关关闭时只放行 `step == None`
 /// （回到 LIVE），倒带（写操作）被拒绝。
+///
+/// `turn_running` 为真时同样只放行 LIVE：倒带要覆盖工作区文件，而运行中的一轮
+/// 正在写同一批文件，两者互相踩踏（spec §3.2）。
 pub(crate) fn checkout(
     store: &crate::thread_store::ThreadStore,
     thread_id: &str,
     storage_root: &std::path::Path,
     enabled: bool,
+    turn_running: bool,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let step = parse_optional_step(params.get("step")).map_err(RpcError::invalid_params)?;
+    if turn_running && step.is_some() {
+        return Err(RpcError::invalid_params(
+            "cannot rewind preview while a turn is running",
+        ));
+    }
     // 开关关闭只放行「回到 LIVE」；倒带是写操作，拒绝。
     if !enabled && step.is_some() {
         return Err(RpcError::invalid_params(
@@ -241,6 +281,7 @@ mod tests {
             "thread-1",
             &storage,
             store.preview_enabled(),
+            false,
             &serde_json::json!({ "step": 2 }),
         );
         assert!(
@@ -253,9 +294,55 @@ mod tests {
             "thread-1",
             &storage,
             store.preview_enabled(),
+            false,
             &serde_json::json!({ "step": null }),
         )
         .expect("returning to LIVE must be allowed even when off");
+        assert_eq!(live["checkout_step"], serde_json::Value::Null);
+    }
+
+    /// 运行中的 turn 禁止倒带（spec §3.2）：回放会覆盖正在被写入的工作区。
+    ///
+    /// 「回到 LIVE」不受限：它只把工作区还原到最新态，正是运行中该有的形态。
+    #[test]
+    fn checkout_rejects_rewind_while_turn_is_running_but_allows_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path().join("ws");
+        let storage = tmp.path().join("home");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let store = store_with_gate(&workdir, true);
+
+        let rewind = checkout(
+            &store,
+            "thread-1",
+            &storage,
+            store.preview_enabled(),
+            /*turn_running=*/ true,
+            &serde_json::json!({ "step": 1 }),
+        )
+        .expect_err("rewinding must be rejected while a turn is running");
+        assert_eq!(
+            rewind.code,
+            crate::protocol::RpcError::invalid_params("x").code,
+            "rewind-during-turn must be invalid_params: {rewind:?}"
+        );
+        assert!(
+            rewind
+                .message
+                .contains("cannot rewind preview while a turn is running"),
+            "unexpected message: {}",
+            rewind.message
+        );
+
+        let live = checkout(
+            &store,
+            "thread-1",
+            &storage,
+            store.preview_enabled(),
+            /*turn_running=*/ true,
+            &serde_json::json!({ "step": null }),
+        )
+        .expect("returning to LIVE must stay allowed while a turn is running");
         assert_eq!(live["checkout_step"], serde_json::Value::Null);
     }
 
@@ -297,6 +384,7 @@ mod tests {
             "thread-1",
             &storage,
             store.preview_enabled(),
+            false,
             &serde_json::json!({ "step": 1 }),
         )
         .unwrap();
@@ -308,6 +396,7 @@ mod tests {
             "thread-1",
             &storage,
             store.preview_enabled(),
+            false,
             &serde_json::json!({ "step": null }),
         )
         .unwrap();

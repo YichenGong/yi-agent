@@ -364,6 +364,10 @@ where
             crate::server::turn::command::build_context_metadata(&effective_for_context, &agent),
         ));
 
+        // dev server URL 缓存：watcher 增量写入、`process/list` 读取，两处必须共享
+        // 同一份 `Arc`，否则后端缓存与 RPC 响应各说各话。
+        let detected_urls = crate::session::DetectedUrls::default();
+
         let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         self.threads.insert(
@@ -374,6 +378,7 @@ where
                 model,
                 active_turn_id: None,
                 yolo,
+                detected_urls: Arc::clone(&detected_urls),
                 process_manager: Arc::clone(&process_manager),
                 prompt_tx,
                 interrupt_tx,
@@ -405,6 +410,7 @@ where
             thread_id.to_string(),
             Arc::clone(&process_manager),
             rx,
+            Arc::clone(&detected_urls),
         ));
         self.process_watches
             .insert(thread_id.to_string(), ProcessWatch { task: handle });

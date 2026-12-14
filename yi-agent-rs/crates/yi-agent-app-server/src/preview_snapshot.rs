@@ -55,6 +55,9 @@ const PRECACHE_MAX_FILES: usize = 200;
 const PRECACHE_MAX_FILE_BYTES: u64 = 256 * 1024;
 /// 全部预缓存内容的累计上限；达到后停止读盘。
 const PRECACHE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// 允许按内容哈希判定的单个文件上限（1 MiB）。超过它只在预缓存命中时才能
+/// 识别「仅改 mtime」，否则一律按时间戳判定，避免为一次 diff 读入大文件。
+const CONTENT_HASH_MAX_BYTES: u64 = 1_048_576;
 
 /// 扫描时整棵剪掉的目录名。取**精确目录名匹配**，不做子串匹配：`dist` 会命中
 /// `dist/`，但不会误伤 `src/distance.ts`。
@@ -88,10 +91,16 @@ pub struct BaselineHint {
 }
 
 /// 扫描到的文件元数据。`modified` 缺失（文件系统不提供）时退化为只看长度。
+///
+/// `content_hash` 对**所有**体积不超过 [`CONTENT_HASH_MAX_BYTES`] 的文件计算，
+/// 与是否预缓存无关（`scan_files` 看不到预缓存预算，只按体积决定）：`touch`（或
+/// 构建工具重写同内容）只改 mtime 时，靠它把「看起来变了」判回「没变」，避免
+/// 误记一步。预缓存文件另有逐字节比对，哈希对它们只是冗余而非必要。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
     pub modified: Option<SystemTime>,
+    pub content_hash: Option<u64>,
 }
 
 /// bash 执行**前**的工作区快照。
@@ -107,6 +116,13 @@ pub struct BashScanBefore {
 pub struct BashDiff {
     pub changed: Vec<PathBuf>,
     pub hints: BTreeMap<PathBuf, BaselineHint>,
+    /// 「改动前存在、被修改、但内容未进预缓存」的路径（升序）。
+    ///
+    /// 这类文件在录制时无从得知改动前的原始内容：此刻磁盘上已经是改后版本，
+    /// 再调用基线捕获只会把改后内容误存成基线。调用方应把它们交给
+    /// [`PreviewSnapshotStore::record_step_with_hints`] 的 `unavailable` 参数，
+    /// 由 store 记入 `baseline_unavailable`，回放时对这些文件保持不动。
+    pub unprecached_modified: Vec<PathBuf>,
 }
 
 /// 扫描结果。`Truncated` 表示工作区超出预算，调用方应放弃录制该步。
@@ -157,6 +173,13 @@ struct Manifest {
     /// 步号（十进制字符串，JSON 的 map 键只能是字符串）→ 该步记录时已不存在的文件。
     #[serde(default)]
     step_absent: BTreeMap<String, Vec<String>>,
+    /// 因超出预缓存预算、首次被修改前未能捕获原始基线的相对路径。
+    ///
+    /// 这些文件**不**写 `baseline_exists`：我们根本不知道它们改动前长什么样。
+    /// 回放时若目标步之前没有快照覆盖，就跳过不动，而不是误删或还原成错误的
+    /// 版本（`baseline_exists` 缺席代表「当时不存在」，语义完全不同）。
+    #[serde(default)]
+    baseline_unavailable: BTreeSet<String>,
 }
 
 impl Manifest {
@@ -169,6 +192,7 @@ impl Manifest {
             baseline_exists: BTreeMap::new(),
             live_head_exists: BTreeMap::new(),
             step_absent: BTreeMap::new(),
+            baseline_unavailable: BTreeSet::new(),
         }
     }
 
@@ -236,7 +260,7 @@ impl PreviewSnapshotStore {
         rel_paths: &[PathBuf],
         summary: String,
     ) -> anyhow::Result<PreviewStepRecord> {
-        self.record_step_with_hints(turn_id, rel_paths, &BTreeMap::new(), summary)
+        self.record_step_with_hints(turn_id, rel_paths, &BTreeMap::new(), &[], summary)
     }
 
     /// 同 [`Self::record_step`]，但允许调用方为「工具落盘后才发现」的文件补上
@@ -244,11 +268,17 @@ impl PreviewSnapshotStore {
     ///
     /// 提示只在首次入账时生效：文件一旦有基线，后续提示一律忽略，绝不覆盖
     /// 会话最早的原始内容。
+    ///
+    /// `unavailable` 是「改动前存在、被修改、但内容没来得及预缓存」的路径
+    /// （见 [`BashDiff::unprecached_modified`]）。对它们**不**捕获基线：此刻
+    /// 磁盘上已是改后内容，抄下来只会把错误内容当成原始版本。改记入
+    /// `manifest.baseline_unavailable`，回放时跳过不动。
     pub fn record_step_with_hints(
         &self,
         turn_id: Option<String>,
         rel_paths: &[PathBuf],
         hints: &BTreeMap<PathBuf, BaselineHint>,
+        unavailable: &[PathBuf],
         summary: String,
     ) -> anyhow::Result<PreviewStepRecord> {
         // 先把所有路径校验完再动手，避免半截写入。
@@ -264,10 +294,25 @@ impl PreviewSnapshotStore {
             .iter()
             .map(|(path, hint)| Ok((self.resolve(path)?, hint)))
             .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+        let unavailable = unavailable
+            .iter()
+            .map(|p| self.resolve(p))
+            .collect::<anyhow::Result<BTreeSet<_>>>()?;
 
         let _guard = self.lock();
         let mut manifest = self.load_manifest()?;
         for rel in &rel_paths {
+            let wire = path_to_wire(rel);
+            // 已有基线：任何提示或不可得标记都不能覆盖会话最早的原始内容。
+            if manifest.baseline_exists.contains_key(&wire) {
+                continue;
+            }
+            // 无从得知改动前内容的文件：只登记「不可回放」，不抄当前内容当基线。
+            if unavailable.contains(rel) {
+                manifest.baseline_unavailable.insert(wire.clone());
+                manifest.track(&wire);
+                continue;
+            }
             match hints.get(rel) {
                 Some(hint) => {
                     self.apply_baseline_hint_locked(&mut manifest, rel, hint)?;
@@ -372,7 +417,13 @@ impl PreviewSnapshotStore {
     }
 
     /// 回放态下自动回到 LIVE：恢复 `live_head/` 并清空回放锁。返回是否发生过恢复。
+    ///
+    /// 无 `manifest.json` 时是一次零副作用探测（连空目录都不建）：`turn/start`
+    /// 会无条件调用它，开关关闭且从未使用过的会话绝不能因此多出一个目录。
     pub fn ensure_live_head(&self) -> anyhow::Result<bool> {
+        if !self.manifest_path().exists() {
+            return Ok(false);
+        }
         let _guard = self.lock();
         let mut manifest = self.load_manifest()?;
         if manifest.checkout_step.is_none() {
@@ -457,14 +508,33 @@ impl PreviewSnapshotStore {
                 rel_path.display()
             );
         }
+        // 词法归一挡不住「工作区内的符号链接指向工作区外」：按词法看它仍在
+        // workspace 内，实际读写却落到别处。这里再校验一次真实路径。
+        ensure_no_escaping_symlink(&self.workspace_root, &relative)
+            .with_context(|| format!("文件路径 {} 越出 workspace", rel_path.display()))?;
         Ok(relative)
+    }
+
+    /// 把路径显示成工作区相对形式（供步骤摘要使用）。
+    ///
+    /// 解析失败（越界、空路径）时回退到原样显示：摘要是给人看的旁注，不该
+    /// 因为一个坏路径把整步录制搞失败。
+    pub(crate) fn display_rel_path(&self, path: &Path) -> String {
+        match self.resolve(path) {
+            Ok(rel) => path_to_wire(&rel),
+            Err(_) => path.to_string_lossy().into_owned(),
+        }
     }
 
     // ---- 基线 ----
 
     fn capture_baseline_locked(&self, manifest: &mut Manifest, rel: &Path) -> anyhow::Result<bool> {
         let wire = path_to_wire(rel);
-        if manifest.baseline_exists.contains_key(&wire) {
+        // 已有基线，或已被判定「基线不可得」：两者都表示会话最早的原始内容
+        // 已无从获取，绝不补记当前（多半已改后）的内容。
+        if manifest.baseline_exists.contains_key(&wire)
+            || manifest.baseline_unavailable.contains(&wire)
+        {
             return Ok(false);
         }
         let destination = self.root.join(BASELINE_DIR).join(rel);
@@ -495,7 +565,11 @@ impl PreviewSnapshotStore {
         hint: &BaselineHint,
     ) -> anyhow::Result<bool> {
         let wire = path_to_wire(rel);
-        if manifest.baseline_exists.contains_key(&wire) {
+        // 与 `capture_baseline_locked` 同一互斥前提：已有基线或已判定不可得时，
+        // 提示也不能改写台账（两个集合必须保持互斥）。
+        if manifest.baseline_exists.contains_key(&wire)
+            || manifest.baseline_unavailable.contains(&wire)
+        {
             return Ok(false);
         }
         let destination = self.root.join(BASELINE_DIR).join(rel);
@@ -593,6 +667,12 @@ impl PreviewSnapshotStore {
                 }
             }
             if !applied {
+                // 该步之前从未被改过：若原始基线根本不可得（超预算首次修改），
+                // 我们对它改动前的内容一无所知——保持现状，既不删也不覆写。
+                // 必须排在 baseline_exists 判定之前：它俩是互斥信号。
+                if manifest.baseline_unavailable.contains(wire) {
+                    continue;
+                }
                 // 该步之前从未被改过 → 基线；基线缺席表示当时不存在，删掉。
                 if manifest.baseline_exists.get(wire).copied().unwrap_or(false) {
                     let bytes = fs::read(self.root.join(BASELINE_DIR).join(rel))
@@ -611,6 +691,56 @@ impl PreviewSnapshotStore {
 /// 文件系统路径 → 线上/清单里的斜杠分隔相对路径。
 fn path_to_wire(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// 拒绝「工作区内路径经符号链接落到工作区外」。
+///
+/// 词法归一只能看字符串，看不见符号链接：`workspace/link -> /etc` 在词法上仍是
+/// `workspace/link/passwd`，实际读写却在 `/etc`。这里用 `canonicalize` 校验两处：
+///
+/// 1. 目标自身是符号链接时，解引用后必须仍在工作区内（含悬空链接：解不出来就拒绝）。
+/// 2. 目标最近一个已存在的祖先目录，解引用后必须仍在工作区内——这条覆盖
+///    「父目录是符号链接」的穿越（`workspace/link/passwd` 的祖先 `link` 指向外部）。
+///
+/// 普通新建文件不受影响：目标尚不存在、父目录在工作区内，两条校验都通过。
+fn ensure_no_escaping_symlink(workspace_root: &Path, relative: &Path) -> anyhow::Result<()> {
+    // workspace 还不存在（例如首次录制前）时没有可比对的基准，直接放行。
+    let Ok(canonical_root) = fs::canonicalize(workspace_root) else {
+        return Ok(());
+    };
+    let target = workspace_root.join(relative);
+
+    // (1) 目标自身是符号链接。
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        let canonical = fs::canonicalize(&target)
+            .with_context(|| format!("符号链接 {} 无法解析", target.display()))?;
+        if !canonical.starts_with(&canonical_root) {
+            bail!("符号链接 {} 越出 workspace", target.display());
+        }
+    }
+
+    // (2) 最近一个已存在的祖先目录（目标自身不存在时从父目录向上找）。
+    let mut ancestor = target.as_path();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(_) => match ancestor.parent() {
+                Some(parent) => ancestor = parent,
+                None => return Ok(()),
+            },
+        }
+    }
+    // 祖先用 `symlink_metadata` 看是「存在」的，但这不代表能解析：祖先可能是
+    // **悬空**符号链接（`workspace/link -> /outside/nonexistent`），此时
+    // `canonicalize` 会失败。绝不能吞掉这个错误——吞掉就等于把越界路径放行。
+    let canonical = fs::canonicalize(ancestor)
+        .with_context(|| format!("路径祖先 {} 无法解析", ancestor.display()))?;
+    if !canonical.starts_with(&canonical_root) {
+        bail!("路径祖先 {} 经符号链接越出 workspace", ancestor.display());
+    }
+    Ok(())
 }
 
 /// 词法归一（不解引用符号链接）：消掉 `.` / `..` 与重复分隔符。
@@ -737,6 +867,7 @@ pub fn diff_workspace_after(
 
     let mut changed = Vec::new();
     let mut hints = BTreeMap::new();
+    let mut unprecached_modified = Vec::new();
     for (rel, after_stamp) in &after {
         match before.files.get(rel) {
             // 新建：改动前不存在。
@@ -753,14 +884,30 @@ pub fn diff_workspace_after(
                 }) {
                     continue;
                 }
+                // 未预缓存的文件靠内容哈希兜底：长度相同、只有 mtime 变化，但
+                // 两侧哈希都存在且相等 → 内容其实没变（`touch` 或构建工具重写
+                // 同内容）。任一侧缺哈希时退回按时间戳判定，宁可多记也不少记。
+                if before_stamp.len == after_stamp.len
+                    && before_stamp.modified != after_stamp.modified
+                    && matches!(
+                        (before_stamp.content_hash, after_stamp.content_hash),
+                        (Some(before_hash), Some(after_hash)) if before_hash == after_hash
+                    )
+                {
+                    continue;
+                }
                 changed.push(rel.clone());
-                if let Some(bytes) = precached {
-                    hints.insert(
-                        rel.clone(),
-                        BaselineHint {
-                            pre_content: Some(bytes.clone()),
-                        },
-                    );
+                match precached {
+                    Some(bytes) => {
+                        hints.insert(
+                            rel.clone(),
+                            BaselineHint {
+                                pre_content: Some(bytes.clone()),
+                            },
+                        );
+                    }
+                    // 改动前的内容没进预缓存：此刻磁盘已是改后版本，无从还原。
+                    None => unprecached_modified.push(rel.clone()),
                 }
             }
             Some(_) => {}
@@ -781,7 +928,12 @@ pub fn diff_workspace_after(
         }
     }
     changed.sort();
-    ScanOutcome::Ready(BashDiff { changed, hints })
+    unprecached_modified.sort();
+    ScanOutcome::Ready(BashDiff {
+        changed,
+        hints,
+        unprecached_modified,
+    })
 }
 
 /// 变更摘要：单个文件直呼其名，多个文件给出首个与总数。
@@ -791,6 +943,30 @@ pub fn summarize_bash_changes(paths: &[PathBuf]) -> String {
         Some((first, [])) => format!("更新 {}", path_to_wire(first)),
         Some((first, rest)) => format!("更新 {} 等 {} 个文件", path_to_wire(first), rest.len() + 1),
     }
+}
+
+/// 未预缓存文件的轻量内容指纹（64 位 FNV-1a）。
+///
+/// 只用于抹掉「仅 mtime 变化」的假阳性，不承担任何安全职责：同等长度下撞哈希
+/// 最坏只是少记一次 `touch`，不会误判成「内容变了」。超过
+/// [`CONTENT_HASH_MAX_BYTES`] 的文件返回 `None`——为一次 diff 读大文件不划算，
+/// 这类文件仍按时间戳判定。
+fn content_hash_for(path: &Path, len: u64) -> Option<u64> {
+    if len > CONTENT_HASH_MAX_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(fnv1a_64(&bytes))
+}
+
+/// 64 位 FNV-1a（offset basis `0xcbf29ce484222325`，prime `0x100000001b3`）。
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// 迭代式目录遍历（显式栈，不用递归，深目录不会撑爆调用栈）。
@@ -844,6 +1020,7 @@ fn scan_files(root: &Path, limit: usize) -> ScanOutcome<BTreeMap<PathBuf, FileSt
                 FileStamp {
                     len: meta.len(),
                     modified: meta.modified().ok(),
+                    content_hash: content_hash_for(&entry.path(), meta.len()),
                 },
             );
         }
@@ -1372,6 +1549,7 @@ mod tests {
                 Some("t1".into()),
                 std::slice::from_ref(&new_js),
                 &hints,
+                &[],
                 "bash creates new.js".into(),
             )
             .unwrap();
@@ -1417,6 +1595,7 @@ mod tests {
                 None,
                 std::slice::from_ref(&new_js2),
                 &hints2,
+                &[],
                 "bash creates new.js".into(),
             )
             .unwrap();
@@ -1445,6 +1624,7 @@ mod tests {
                 None,
                 std::slice::from_ref(&page),
                 &hints,
+                &[],
                 "bash edits app.js".into(),
             )
             .unwrap();
@@ -1463,6 +1643,7 @@ mod tests {
                 None,
                 std::slice::from_ref(&page),
                 &wrong,
+                &[],
                 "bash edits app.js again".into(),
             )
             .unwrap();
@@ -1631,6 +1812,262 @@ mod tests {
             !before.files.contains_key(Path::new("src/link.js")),
             "符号链接本身不应进入扫描结果"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escaping_workspace_is_rejected_by_resolve_and_capture() {
+        let fx = Fixture::new();
+        let outside = fx.tmp.path().join("outside.txt");
+        fs::write(&outside, "secret-outside").expect("outside file");
+        std::os::unix::fs::symlink(&outside, fx.workspace.join("leak.txt")).expect("symlink");
+
+        let store = fx.store();
+        let leak = fx.rel("leak.txt");
+        assert!(
+            store.capture_baseline_if_needed(&leak).is_err(),
+            "指向工作区外的符号链接必须被拒绝"
+        );
+        assert!(
+            store
+                .record_step(None, std::slice::from_ref(&leak), "leak".into())
+                .is_err(),
+            "录制同样必须拒绝越界符号链接"
+        );
+        assert!(
+            !fx.store_dir().join("baseline").join("leak.txt").exists(),
+            "工作区外文件内容不得进入快照目录"
+        );
+        assert!(!fx.store_dir().exists(), "被拒绝的路径不应创建任何快照目录");
+    }
+
+    /// 父目录本身是指向工作区外的符号链接时，穿过它的路径同样必须被拒绝。
+    ///
+    /// 这是 `ensure_no_escaping_symlink` 的第 2 条分支：目标自身可能是一个**存在**
+    /// 的正常文件（`link/passwd`），只有解析祖先 `link` 才能发现它其实在外部。
+    #[test]
+    fn symlink_ancestor_directory_escaping_workspace_is_rejected() {
+        let fx = Fixture::new();
+        let outside_dir = fx.tmp.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).expect("outside dir");
+        fs::write(outside_dir.join("passwd"), "secret-outside").expect("outside file");
+        std::os::unix::fs::symlink(&outside_dir, fx.workspace.join("link")).expect("symlink");
+
+        let store = fx.store();
+        let leak = fx.rel("link/passwd");
+        assert!(
+            store.capture_baseline_if_needed(&leak).is_err(),
+            "祖先目录越界的路径必须被拒绝"
+        );
+        assert!(
+            store
+                .record_step(None, std::slice::from_ref(&leak), "leak".into())
+                .is_err(),
+            "录制同样必须拒绝祖先目录越界的路径"
+        );
+        assert!(
+            !fx.store_dir()
+                .join("baseline")
+                .join("link")
+                .join("passwd")
+                .exists(),
+            "工作区外文件内容不得进入快照目录"
+        );
+    }
+
+    /// 祖先目录是指向工作区外的**悬空**符号链接时，同样必须被拒绝。
+    ///
+    /// 这是 `ensure_no_escaping_symlink` 的第 2 条分支最容易漏掉的一种：祖先用
+    /// `symlink_metadata` 看是存在的（lstat 不解引用），但 `canonicalize` 会因目标
+    /// 不存在而失败。若把该错误吞掉，越界路径会被放行。
+    #[test]
+    fn dangling_ancestor_symlink_is_rejected() {
+        let fx = Fixture::new();
+        let outside = fx.tmp.path().join("does-not-exist");
+        std::os::unix::fs::symlink(&outside, fx.workspace.join("link")).expect("symlink");
+
+        let store = fx.store();
+        let leak = fx.rel("link/file.txt");
+        assert!(
+            store.capture_baseline_if_needed(&leak).is_err(),
+            "悬空祖先符号链接必须被拒绝"
+        );
+        assert!(!fx.store_dir().exists(), "被拒绝的路径不应创建任何快照目录");
+    }
+
+    /// `baseline_unavailable` 与 `baseline_exists` 必须互斥：因超预算而无法得知
+    /// 改动前内容的文件，即便之后又被 `write`/`edit` 触碰，也绝不能把「改后内容」
+    /// 补记成基线——那会让回放还原出错误版本。
+    #[test]
+    fn baseline_unavailable_is_never_promoted_to_baseline_exists() {
+        let fx = Fixture::new();
+        fx.write("a.txt", "v1");
+        let store = fx.store();
+        let a = fx.rel("a.txt");
+
+        // bash 首改：没有预缓存线索 → 只登记「基线不可得」。
+        store
+            .record_step_with_hints(
+                None,
+                std::slice::from_ref(&a),
+                &BTreeMap::new(),
+                std::slice::from_ref(&a),
+                "bash".into(),
+            )
+            .unwrap();
+        assert!(
+            !fx.store_dir().join("baseline").join("a.txt").exists(),
+            "超预算首改不得把内容写进 baseline/"
+        );
+
+        // 之后的 write 不应把它提升为正式基线。
+        fx.write("a.txt", "v2");
+        store.capture_baseline_if_needed(&a).unwrap();
+        assert!(
+            !fx.store_dir().join("baseline").join("a.txt").exists(),
+            "记为 baseline_unavailable 的文件不得补记改后内容为基线"
+        );
+    }
+
+    #[test]
+    fn display_rel_path_normalizes_absolute_path_inside_workspace() {
+        let fx = Fixture::new();
+        let store = fx.store();
+        let absolute = fx.workspace.join("src/App.tsx");
+        assert_eq!(store.display_rel_path(&absolute), "src/App.tsx");
+        // 相对路径走同一条归一逻辑。
+        assert_eq!(
+            store.display_rel_path(Path::new("src/App.tsx")),
+            "src/App.tsx"
+        );
+    }
+
+    #[test]
+    fn ensure_live_head_returns_false_without_creating_dir_when_no_manifest() {
+        let fx = Fixture::new();
+        let store = fx.store();
+
+        assert!(!store.ensure_live_head().unwrap());
+        assert!(!fx.store_dir().exists(), "无 manifest 时不得创建快照目录");
+
+        fx.write("app.ts", "v1");
+        let app = fx.rel("app.ts");
+        store.capture_baseline_if_needed(&app).unwrap();
+        fx.write("app.ts", "v2");
+        store
+            .record_step(None, std::slice::from_ref(&app), "edit".into())
+            .unwrap();
+        store.checkout(Some(1)).unwrap();
+
+        assert!(
+            store.ensure_live_head().unwrap(),
+            "回放态应还原 LIVE 并报 true"
+        );
+        assert!(!store.ensure_live_head().unwrap(), "已在 LIVE 应报 false");
+    }
+
+    #[test]
+    fn unprecached_modified_file_does_not_corrupt_baseline() {
+        let fx = Fixture::new();
+        // 文件数超过 `PRECACHE_MAX_FILES`：整仓预缓存被预算否决。
+        for i in 0..205 {
+            fx.write(&format!("src/f{i:03}.txt"), &format!("old-{i}"));
+        }
+        let target = "src/f204.txt";
+        let ScanOutcome::Ready(before) = scan_workspace_before(&fx.workspace, &BTreeSet::new())
+        else {
+            panic!("205 个文件不应截断");
+        };
+        assert!(
+            before.precached_baselines.is_empty(),
+            "超过 PRECACHE_MAX_FILES 时不应预缓存任何内容"
+        );
+
+        // 模拟 bash 修改：此时磁盘上已是改后内容。
+        fx.write(target, "new-content");
+        let ScanOutcome::Ready(diff) = diff_workspace_after(&fx.workspace, &before) else {
+            panic!("205 个文件不应截断");
+        };
+        assert_eq!(diff.changed, vec![PathBuf::from(target)]);
+        assert!(diff.hints.is_empty(), "未预缓存的文件没有基线提示");
+        assert_eq!(diff.unprecached_modified, vec![PathBuf::from(target)]);
+
+        let store = fx.store();
+        // 先记一步“别的文件”，让目标文件在第 1 步没有被快照覆盖。
+        let other = fx.rel("src/f000.txt");
+        store.capture_baseline_if_needed(&other).unwrap();
+        store
+            .record_step(None, std::slice::from_ref(&other), "other".into())
+            .unwrap();
+
+        store
+            .record_step_with_hints(
+                None,
+                &diff.changed,
+                &diff.hints,
+                &diff.unprecached_modified,
+                "edited".into(),
+            )
+            .unwrap();
+
+        let manifest = store.load_manifest().unwrap();
+        assert!(
+            manifest.baseline_unavailable.contains(target),
+            "超预算修改必须记入 baseline_unavailable: {:?}",
+            manifest.baseline_unavailable
+        );
+        assert!(
+            !fx.store_dir().join("baseline").join(target).exists(),
+            "不得把改后内容写进 baseline/"
+        );
+        assert!(
+            !manifest.baseline_exists.contains_key(target),
+            "baseline_unavailable 不应与 baseline_exists 混用"
+        );
+
+        // 回放到第 1 步：目标文件无快照覆盖且在 baseline_unavailable 中 → 跳过不动。
+        store.checkout(Some(1)).unwrap();
+        assert!(fx.exists(target), "回放不应删除无从还原的文件");
+        assert_eq!(fx.read(target), "new-content");
+    }
+
+    #[test]
+    fn unprecached_mtime_only_touch_is_filtered_by_content_hash() {
+        let fx = Fixture::new();
+        for i in 0..205 {
+            fx.write(&format!("src/f{i:03}.txt"), &format!("same-{i}"));
+        }
+        let target = "src/f204.txt";
+        let ScanOutcome::Ready(before) = scan_workspace_before(&fx.workspace, &BTreeSet::new())
+        else {
+            panic!("205 个文件不应截断");
+        };
+        assert!(
+            before.precached_baselines.is_empty(),
+            "超过 PRECACHE_MAX_FILES 时不应预缓存任何内容"
+        );
+
+        // 只推后 mtime，内容一个字节都不改（等价于 `touch`）。
+        let path = fx.workspace.join(target);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(30))
+            .unwrap();
+        drop(file);
+        assert_ne!(
+            before.files[Path::new(target)].modified,
+            fs::metadata(&path).unwrap().modified().ok(),
+            "测试前提：mtime 必须真的变了"
+        );
+
+        let ScanOutcome::Ready(diff) = diff_workspace_after(&fx.workspace, &before) else {
+            panic!("205 个文件不应截断");
+        };
+        assert!(
+            !diff.changed.contains(&PathBuf::from(target)),
+            "仅改 mtime、内容哈希一致 → 不算改动: {:?}",
+            diff.changed
+        );
+        assert!(diff.unprecached_modified.is_empty());
     }
 
     #[test]
