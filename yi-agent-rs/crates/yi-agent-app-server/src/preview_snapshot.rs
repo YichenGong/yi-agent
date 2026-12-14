@@ -92,9 +92,10 @@ pub struct BaselineHint {
 
 /// 扫描到的文件元数据。`modified` 缺失（文件系统不提供）时退化为只看长度。
 ///
-/// `content_hash` 只在未预缓存、且体积不超过 [`CONTENT_HASH_MAX_BYTES`] 的文件上
-/// 计算：`touch`（或构建工具重写同内容）只改 mtime 时，靠它把「看起来变了」判回
-/// 「没变」，避免误记一步。预缓存文件本身已有逐字节比对，无需再算。
+/// `content_hash` 对**所有**体积不超过 [`CONTENT_HASH_MAX_BYTES`] 的文件计算，
+/// 与是否预缓存无关（`scan_files` 看不到预缓存预算，只按体积决定）：`touch`（或
+/// 构建工具重写同内容）只改 mtime 时，靠它把「看起来变了」判回「没变」，避免
+/// 误记一步。预缓存文件另有逐字节比对，哈希对它们只是冗余而非必要。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
@@ -529,7 +530,11 @@ impl PreviewSnapshotStore {
 
     fn capture_baseline_locked(&self, manifest: &mut Manifest, rel: &Path) -> anyhow::Result<bool> {
         let wire = path_to_wire(rel);
-        if manifest.baseline_exists.contains_key(&wire) {
+        // 已有基线，或已被判定「基线不可得」：两者都表示会话最早的原始内容
+        // 已无从获取，绝不补记当前（多半已改后）的内容。
+        if manifest.baseline_exists.contains_key(&wire)
+            || manifest.baseline_unavailable.contains(&wire)
+        {
             return Ok(false);
         }
         let destination = self.root.join(BASELINE_DIR).join(rel);
@@ -560,7 +565,11 @@ impl PreviewSnapshotStore {
         hint: &BaselineHint,
     ) -> anyhow::Result<bool> {
         let wire = path_to_wire(rel);
-        if manifest.baseline_exists.contains_key(&wire) {
+        // 与 `capture_baseline_locked` 同一互斥前提：已有基线或已判定不可得时，
+        // 提示也不能改写台账（两个集合必须保持互斥）。
+        if manifest.baseline_exists.contains_key(&wire)
+            || manifest.baseline_unavailable.contains(&wire)
+        {
             return Ok(false);
         }
         let destination = self.root.join(BASELINE_DIR).join(rel);
@@ -723,9 +732,12 @@ fn ensure_no_escaping_symlink(workspace_root: &Path, relative: &Path) -> anyhow:
             },
         }
     }
-    if let Ok(canonical) = fs::canonicalize(ancestor)
-        && !canonical.starts_with(&canonical_root)
-    {
+    // 祖先用 `symlink_metadata` 看是「存在」的，但这不代表能解析：祖先可能是
+    // **悬空**符号链接（`workspace/link -> /outside/nonexistent`），此时
+    // `canonicalize` 会失败。绝不能吞掉这个错误——吞掉就等于把越界路径放行。
+    let canonical = fs::canonicalize(ancestor)
+        .with_context(|| format!("路径祖先 {} 无法解析", ancestor.display()))?;
+    if !canonical.starts_with(&canonical_root) {
         bail!("路径祖先 {} 经符号链接越出 workspace", ancestor.display());
     }
     Ok(())
@@ -1827,6 +1839,94 @@ mod tests {
             "工作区外文件内容不得进入快照目录"
         );
         assert!(!fx.store_dir().exists(), "被拒绝的路径不应创建任何快照目录");
+    }
+
+    /// 父目录本身是指向工作区外的符号链接时，穿过它的路径同样必须被拒绝。
+    ///
+    /// 这是 `ensure_no_escaping_symlink` 的第 2 条分支：目标自身可能是一个**存在**
+    /// 的正常文件（`link/passwd`），只有解析祖先 `link` 才能发现它其实在外部。
+    #[test]
+    fn symlink_ancestor_directory_escaping_workspace_is_rejected() {
+        let fx = Fixture::new();
+        let outside_dir = fx.tmp.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).expect("outside dir");
+        fs::write(outside_dir.join("passwd"), "secret-outside").expect("outside file");
+        std::os::unix::fs::symlink(&outside_dir, fx.workspace.join("link")).expect("symlink");
+
+        let store = fx.store();
+        let leak = fx.rel("link/passwd");
+        assert!(
+            store.capture_baseline_if_needed(&leak).is_err(),
+            "祖先目录越界的路径必须被拒绝"
+        );
+        assert!(
+            store
+                .record_step(None, std::slice::from_ref(&leak), "leak".into())
+                .is_err(),
+            "录制同样必须拒绝祖先目录越界的路径"
+        );
+        assert!(
+            !fx.store_dir()
+                .join("baseline")
+                .join("link")
+                .join("passwd")
+                .exists(),
+            "工作区外文件内容不得进入快照目录"
+        );
+    }
+
+    /// 祖先目录是指向工作区外的**悬空**符号链接时，同样必须被拒绝。
+    ///
+    /// 这是 `ensure_no_escaping_symlink` 的第 2 条分支最容易漏掉的一种：祖先用
+    /// `symlink_metadata` 看是存在的（lstat 不解引用），但 `canonicalize` 会因目标
+    /// 不存在而失败。若把该错误吞掉，越界路径会被放行。
+    #[test]
+    fn dangling_ancestor_symlink_is_rejected() {
+        let fx = Fixture::new();
+        let outside = fx.tmp.path().join("does-not-exist");
+        std::os::unix::fs::symlink(&outside, fx.workspace.join("link")).expect("symlink");
+
+        let store = fx.store();
+        let leak = fx.rel("link/file.txt");
+        assert!(
+            store.capture_baseline_if_needed(&leak).is_err(),
+            "悬空祖先符号链接必须被拒绝"
+        );
+        assert!(!fx.store_dir().exists(), "被拒绝的路径不应创建任何快照目录");
+    }
+
+    /// `baseline_unavailable` 与 `baseline_exists` 必须互斥：因超预算而无法得知
+    /// 改动前内容的文件，即便之后又被 `write`/`edit` 触碰，也绝不能把「改后内容」
+    /// 补记成基线——那会让回放还原出错误版本。
+    #[test]
+    fn baseline_unavailable_is_never_promoted_to_baseline_exists() {
+        let fx = Fixture::new();
+        fx.write("a.txt", "v1");
+        let store = fx.store();
+        let a = fx.rel("a.txt");
+
+        // bash 首改：没有预缓存线索 → 只登记「基线不可得」。
+        store
+            .record_step_with_hints(
+                None,
+                std::slice::from_ref(&a),
+                &BTreeMap::new(),
+                std::slice::from_ref(&a),
+                "bash".into(),
+            )
+            .unwrap();
+        assert!(
+            !fx.store_dir().join("baseline").join("a.txt").exists(),
+            "超预算首改不得把内容写进 baseline/"
+        );
+
+        // 之后的 write 不应把它提升为正式基线。
+        fx.write("a.txt", "v2");
+        store.capture_baseline_if_needed(&a).unwrap();
+        assert!(
+            !fx.store_dir().join("baseline").join("a.txt").exists(),
+            "记为 baseline_unavailable 的文件不得补记改后内容为基线"
+        );
     }
 
     #[test]
