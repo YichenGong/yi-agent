@@ -96,12 +96,6 @@ pub fn position_for_notch(screen_width: f64, window_width: f64) -> (f64, f64) {
     (x, 0.0)
 }
 
-/// 旧签名保留（`ensure_window` / `island_resize` / 测试仍在用）。
-/// `screen_height` 不参与计算：纵向恒贴顶边。
-pub fn centered_at_top(screen_width: f64, _screen_height: f64, island_width: f64) -> (f64, f64) {
-    position_for_notch(screen_width, island_width)
-}
-
 /// 最近一次探测到的主屏刘海几何，用于在屏幕变化（外接屏插拔/切主屏）时推送。
 pub struct IslandScreenSnapshot(std::sync::Mutex<crate::island_macos::ScreenNotchInfo>);
 
@@ -890,7 +884,7 @@ mod tests {
     // （菜单栏层级已由 `configure_notch_window` 抬到菜单栏之上，不再靠留白）。
     #[test]
     fn centres_horizontally_at_the_top_edge() {
-        let (x, y) = super::centered_at_top(1440.0, 900.0, 320.0);
+        let (x, y) = super::position_for_notch(1440.0, 320.0);
         assert_eq!(x, 560.0);
         assert_eq!(y, 0.0);
     }
@@ -898,7 +892,7 @@ mod tests {
     // 岛比屏幕还宽时（窄屏），x 不能是负数 —— 那会把窗口推到屏幕外。
     #[test]
     fn clamps_to_zero_when_wider_than_the_screen() {
-        let (x, _) = super::centered_at_top(200.0, 900.0, 320.0);
+        let (x, _) = super::position_for_notch(200.0, 320.0);
         assert_eq!(x, 0.0);
     }
 

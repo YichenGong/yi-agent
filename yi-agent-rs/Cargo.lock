@@ -5074,7 +5074,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "toml",
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
  "yi-agent-paths",

@@ -7,7 +7,7 @@ import {
   matchMediaFor,
   runScriptSource,
   scriptDecision,
-} from "./antiFlashTestHarness";
+} from "../test/antiFlashTestHarness";
 
 /**
  * 首帧防闪。设计验收项「给定 localStorage 值，<head> 脚本据此设置 data-theme」

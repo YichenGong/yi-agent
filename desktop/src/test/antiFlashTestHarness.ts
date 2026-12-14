@@ -1,4 +1,4 @@
-import { SYSTEM_LIGHT_QUERY } from "./theme";
+import { SYSTEM_LIGHT_QUERY } from "../lib/theme";
 
 /**
  * 首帧防闪测试的共享工具。

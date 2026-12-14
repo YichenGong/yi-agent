@@ -10,11 +10,6 @@
 //! still contain a self-reference, a cycle, or an orphan whose parent was
 //! pruned; none of those may hang the renderer or list a task twice.
 
-// The exports below are consumed by `trace.rs` and `app.rs` in later tasks of
-// this feature. This crate is a binary, so `pub` alone would still be flagged
-// as dead code until those call sites land.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 
 use ratatui::style::Color;
