@@ -40,11 +40,16 @@ fn strip_ansi(input: &str) -> String {
 fn candidate_end(url: &str) -> usize {
     let mut index = SCHEME_LEN;
     if url[index..].starts_with('[') {
-        index += match url[index..].find(']') {
-            Some(close) => close + 1,
-            // 没有闭合方括号：整段都可能是地址，交给端口校验去否决。
-            None => return url.len(),
-        };
+        // 只跳过**真正的**方括号字面量（`[::1]`、`[fe80::1]`）。方括号内部若含
+        // 空白或换行，它就不是地址的一部分——日志里 `http://[` 换行后紧跟一行
+        // `http://localhost:5173` 时，若一路找到下一行的 `]`，会把那行真地址
+        // 连带吞掉。此时退回普通分隔符扫描。
+        if let Some(close) = url[index..].find(']') {
+            let inner = &url[index + 1..index + close];
+            if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
+                index += close + 1;
+            }
+        }
     }
     url[index..]
         .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
@@ -88,6 +93,10 @@ pub fn extract_local_urls(text: &str) -> Vec<String> {
                 None => host_port.split_once(':'),
             };
             if let Some((host, port)) = host_and_port
+                // 先要求纯十进制数字：`parse::<u16>()` 会接受前导 `+`
+                // （`+5173`），而日志里那不是端口，是某种拼接噪音。
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
                 && port.parse::<u16>().is_ok_and(|port| port > 0)
                 && matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]")
             {
@@ -271,6 +280,30 @@ mod tests {
         assert!(
             !merge_detected_urls(&mut cached, Vec::new()),
             "没有新增时不得报告新发现"
+        );
+    }
+
+    /// 端口必须是纯十进制数字：`parse::<u16>()` 会接受前导 `+`，但 `+5173`
+    /// 不是端口，是拼接噪音，放行会在预览台里塞一条打不开的候选。
+    #[test]
+    fn rejects_signed_ports() {
+        assert!(extract_local_urls("http://localhost:+5173").is_empty());
+        assert!(extract_local_urls("http://localhost:-5173").is_empty());
+        assert_eq!(
+            extract_local_urls("http://localhost:5173"),
+            vec!["http://localhost:5173"]
+        );
+    }
+
+    /// 残缺的 `http://[`（没有闭合方括号，或方括号里是空白）不得把扫描器带过
+    /// 下一行：日志跨行时它后面那行真地址必须照样被提取出来。
+    #[test]
+    fn unclosed_ipv6_bracket_does_not_swallow_the_next_line() {
+        let log = "truncated http://[\nready at http://localhost:5173\n";
+        assert_eq!(
+            extract_local_urls(log),
+            vec!["http://localhost:5173"],
+            "残缺方括号不得吞掉后续行的真地址"
         );
     }
 }

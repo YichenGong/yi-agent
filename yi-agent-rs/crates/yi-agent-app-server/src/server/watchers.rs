@@ -295,7 +295,11 @@ pub(crate) async fn watch_processes(
                     // 上面已单独处理（含 `continue`），这里不可能命中。
                     ProcessEvent::Output { .. } => continue,
                 };
-                cursors.remove(&process_id);
+                // 只在**终态**丢弃游标：`Started`/`Ready` 之后还会有输出，此时若把
+                // 游标清零，下一拍会重读已扫过的 64KB（去重后不重复通知，但白读）。
+                if matches!(state, "exited" | "killed") {
+                    cursors.remove(&process_id);
+                }
                 let _ = manager.list(); // 保证条目仍在(仅作存在性自检,结果丢弃)
                 let _ = write_notification(
                     &hub,
