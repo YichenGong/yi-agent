@@ -787,65 +787,22 @@ pub(crate) async fn run_thread_driver(
                                 let _ = tx.send((request_id, decision)).await;
                             }
                         }
-                        // 实时预览台：`write` / `edit` 即将执行——先抓「改前」基线。
-                        //
-                        // 这条臂先于 `ToolResult` 命中同一次工具调用。基线必须在
-                        // 落盘前抓，否则「会话首次改动」的原始内容就被这一次写入
-                        // 覆盖了。开关关闭时完全不进入。
-                        Some(yi_agent_core::AgentEvent::ToolCall { id, name, input })
-                            if preview_active && matches!(name.as_str(), "write" | "edit") =>
-                        {
-                            if let Some(path) = input.get("path").and_then(|v| v.as_str()) {
-                                let rel = std::path::PathBuf::from(path);
-                                let store_handle =
-                                    store.preview_store(&thread_id, &preview_storage_root);
-                                if let Err(err) = store_handle.capture_baseline_if_needed(&rel) {
-                                    tracing::warn!(
-                                        %thread_id,
-                                        %err,
-                                        "preview baseline capture failed"
-                                    );
-                                }
-                                preview_pending.insert(id, rel);
-                            }
-                        }
-                        // 实时预览台：`write` / `edit` 已成功落盘——记一步并广播。
-                        //
-                        // `ToolResult` 携带的 `result.is_error` 区分成功/失败；失败的
-                        // 工具（例如路径越界被拒）没有改动磁盘，不该产生时间轴节点。
-                        Some(yi_agent_core::AgentEvent::ToolResult { id, result })
-                            if preview_active && !result.is_error =>
-                        {
-                            if let Some(rel) = preview_pending.remove(&id) {
-                                let store_handle =
-                                    store.preview_store(&thread_id, &preview_storage_root);
-                                let summary = preview_summary_for(&rel);
-                                match store_handle.record_step(
-                                    Some(turn_id.clone()),
-                                    std::slice::from_ref(&rel),
-                                    summary,
-                                ) {
-                                    Ok(record) => {
-                                        let _ = write_notification(
-                                            &hub,
-                                            &Notification::PreviewSnapshotAdded {
-                                                thread_id: thread_id.clone(),
-                                                step: record.into(),
-                                            },
-                                        )
-                                        .await;
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            %thread_id,
-                                            %err,
-                                            "preview record_step failed"
-                                        );
-                                    }
-                                }
-                            }
-                        }
                         Some(e) => {
+                            // 实时预览台：只做旁观，绝不消费事件。顺序上必须先于
+                            // translator —— `ToolCall` 时文件尚未落盘，基线仍是「改前」。
+                            if preview_active {
+                                observe_preview_event(
+                                    &e,
+                                    &mut preview_pending,
+                                    &store,
+                                    &thread_id,
+                                    &turn_id,
+                                    &preview_storage_root,
+                                    &hub,
+                                )
+                                .await;
+                            }
+
                             // 竞态点 C（spec §3.3）：这批插话事件既决定计数归还，
                             // 也决定未消费的组长插话要不要降级新开。必须在交给
                             // translator 之前分流，否则用户会看到本不该有的
@@ -1362,11 +1319,6 @@ impl Drop for CountedInFlight<'_> {
 /// A thread that opened normally keeps its root in `pending_activation`, so every
 /// turn passes `Some(root)` until `activation_attempted` turns `true`. A degraded
 /// thread that recovered via `DelegationReattacher` has `None` in
-/// 实时预览台：为一次落盘生成一句人读摘要（`更新 src/scene/Stadium.ts`）。
-fn preview_summary_for(rel: &std::path::Path) -> String {
-    format!("更新 {}", rel.to_string_lossy().replace('\\', "/"))
-}
-
 /// `pending_activation`, so after the first turn stores the reattached root in
 /// `foreground_root`, later turns receive `activate = None`. Falling back to
 /// `foreground_root` keeps activation retries working for both paths alike.
@@ -1379,6 +1331,73 @@ fn pending_activation_target(
         return None;
     }
     activate.or_else(|| foreground_root.cloned())
+}
+
+/// 实时预览台：为一次落盘生成一句人读摘要（`更新 src/scene/Stadium.ts`）。
+fn preview_summary_for(rel: &std::path::Path) -> String {
+    format!("更新 {}", rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// 实时预览台旁观钩子：只借用 `&AgentEvent`，绝不消费或截断事件流。
+///
+/// - `ToolCall`（`write`/`edit`）：在落盘前抓「改前」基线并登记 `preview_pending`；
+/// - `ToolResult`：无论成功还是失败都先移除 `preview_pending` 中的 `id`；
+///   仅在 `!result.is_error` 时调用 `record_step` 并广播 `PreviewSnapshotAdded`；
+/// - 其它事件：no-op。
+async fn observe_preview_event(
+    event: &yi_agent_core::AgentEvent,
+    preview_pending: &mut HashMap<String, std::path::PathBuf>,
+    store: &crate::thread_store::ThreadStore,
+    thread_id: &str,
+    turn_id: &str,
+    preview_storage_root: &std::path::Path,
+    hub: &Arc<crate::broadcast::Broadcaster>,
+) {
+    match event {
+        yi_agent_core::AgentEvent::ToolCall { id, name, input }
+            if matches!(name.as_str(), "write" | "edit") =>
+        {
+            if let Some(path) = input.get("path").and_then(|v| v.as_str()) {
+                let rel = std::path::PathBuf::from(path);
+                let store_handle = store.preview_store(thread_id, preview_storage_root);
+                if let Err(err) = store_handle.capture_baseline_if_needed(&rel) {
+                    tracing::warn!(%thread_id, %err, "preview baseline capture failed");
+                }
+                preview_pending.insert(id.clone(), rel);
+            }
+        }
+        yi_agent_core::AgentEvent::ToolResult { id, result } => {
+            // 失败也要清掉 pending，避免本轮内无用条目堆积。
+            let Some(rel) = preview_pending.remove(id) else {
+                return;
+            };
+            if result.is_error {
+                return;
+            }
+            let store_handle = store.preview_store(thread_id, preview_storage_root);
+            let summary = preview_summary_for(&rel);
+            match store_handle.record_step(
+                Some(turn_id.to_string()),
+                std::slice::from_ref(&rel),
+                summary,
+            ) {
+                Ok(record) => {
+                    let _ = write_notification(
+                        hub,
+                        &Notification::PreviewSnapshotAdded {
+                            thread_id: thread_id.to_string(),
+                            step: record.into(),
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    tracing::warn!(%thread_id, %err, "preview record_step failed");
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
