@@ -1141,9 +1141,13 @@ pub(crate) async fn run_thread_driver(
         )
         .await;
 
-        // 本轮已落盘：预览暂存表随之清空。表在 driver 生命周期内跨轮复用，若某次
-        // `ToolCall` 没有等到 `ToolResult`（取消 / 断连），残留的 bash 前快照会被
-        // 下一轮的 diff 误用，所以必须在轮末显式丢弃，而不能只依赖单条 `remove`。
+        // 本轮已落盘：预览暂存表随之清空。
+        //
+        // 注意表的真实作用域就是**本轮**（在本轮循环体内声明，turn 结束即随作用域
+        // 丢弃），所以下面两行是防御性重置，而不是跨轮清理：取消 / 断连 / 提前
+        // `return` 这几条路径不会走到各自的逐条 `remove`，若将来这张表被挪到
+        // 跨轮存活，残留的 bash 前快照就会被下一轮的 diff 误用。显式清空把这一
+        // 隐患钉死，成本为零。
         preview_pending.write_edit.clear();
         preview_pending.bash.clear();
 
@@ -1390,10 +1394,13 @@ async fn observe_preview_event(
         }
         yi_agent_core::AgentEvent::ToolCall { id, name, .. } if name == "bash" => {
             let store_handle = store.preview_store(thread_id, preview_storage_root);
-            let workspace_root = store_handle.workspace_root().to_path_buf();
-            // 已入账的文件已有基线，扫描器不必再预缓存它们的内容。
-            let tracked = store_handle.tracked_files().unwrap_or_default();
+            // 读 manifest 同样走互斥锁 + 磁盘，必须和扫描一起留在阻塞线程里：
+            // `workspace_root()` 只是取字段，但 `tracked_files()` 会加载
+            // `manifest.json`，在 async worker 上同步做就是又一次卡线程。
             match tokio::task::spawn_blocking(move || {
+                let workspace_root = store_handle.workspace_root().to_path_buf();
+                // 已入账的文件已有基线，扫描器不必再预缓存它们的内容。
+                let tracked = store_handle.tracked_files().unwrap_or_default();
                 crate::preview_snapshot::scan_workspace_before(&workspace_root, &tracked)
             })
             .await
@@ -1446,6 +1453,12 @@ async fn observe_preview_event(
                 if !result.is_error {
                     record_bash_step(store, thread_id, turn_id, preview_storage_root, before, hub)
                         .await;
+                } else {
+                    tracing::debug!(
+                        %thread_id,
+                        call_id = %id,
+                        "preview bash step skipped: command failed"
+                    );
                 }
             }
         }
@@ -1497,26 +1510,37 @@ async fn record_bash_step(
         return;
     }
     let summary = crate::preview_snapshot::summarize_bash_changes(&diff.changed);
-    match store_handle.record_step_with_hints(
-        Some(turn_id.to_string()),
-        &diff.changed,
-        &diff.hints,
-        summary,
-    ) {
-        Ok(record) => {
-            let _ = write_notification(
-                hub,
-                &Notification::PreviewSnapshotAdded {
-                    thread_id: thread_id.to_string(),
-                    step: record.into(),
-                },
-            )
-            .await;
+    // 录制本身就是一串同步磁盘 I/O：抢互斥锁、读写 `manifest.json`、落基线文件、
+    // 清空 `steps/<n>/`，再读入最多 `MAX_BASH_STEP_FILES` 个文件（单个上限
+    // 2 MiB）。和上面的 diff 一样必须离开 async worker，否则会连带拖住共享
+    // 同一个 runtime 的其它任务。
+    let record_store = Arc::clone(&store_handle);
+    let record_turn_id = turn_id.to_string();
+    let changed = diff.changed;
+    let hints = diff.hints;
+    let recorded = tokio::task::spawn_blocking(move || {
+        record_store.record_step_with_hints(Some(record_turn_id), &changed, &hints, summary)
+    })
+    .await;
+    let record = match recorded {
+        Ok(Ok(record)) => record,
+        Ok(Err(err)) => {
+            tracing::warn!(%thread_id, %err, "preview bash record_step failed");
+            return;
         }
         Err(err) => {
-            tracing::warn!(%thread_id, %err, "preview bash record_step failed");
+            tracing::warn!(%thread_id, %err, "preview bash record_step task failed");
+            return;
         }
-    }
+    };
+    let _ = write_notification(
+        hub,
+        &Notification::PreviewSnapshotAdded {
+            thread_id: thread_id.to_string(),
+            step: record.into(),
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]
