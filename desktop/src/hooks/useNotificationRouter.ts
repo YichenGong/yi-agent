@@ -37,8 +37,15 @@ function isPreviewStep(v: unknown): v is PreviewStep {
   const s = v as Record<string, unknown>;
   return (
     typeof s.step === "number" &&
+    // `turn_id` 在「不归属任何 turn」时是 null；缺字段（旧宿主）则是 undefined。
+    // 两者都合法，其余类型说明这帧不是我们认识的形状。
+    (s.turn_id === null ||
+      s.turn_id === undefined ||
+      typeof s.turn_id === "string") &&
     typeof s.timestamp_ms === "number" &&
     Array.isArray(s.files) &&
+    // 只认字符串元素：数字/null 混进来会让下游按路径渲染时炸掉。
+    s.files.every((f) => typeof f === "string") &&
     typeof s.summary === "string" &&
     typeof s.skipped === "boolean"
   );

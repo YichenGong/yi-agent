@@ -3,6 +3,7 @@ import {
   LIVE_PREVIEW_FLAG,
   VIEWPORT_PRESETS,
   activeSteps,
+  buildIframeSrc,
   nextPlayableStep,
   validatePreviewUrl,
   type PreviewStep,
@@ -115,6 +116,75 @@ describe("validatePreviewUrl", () => {
       ok: false,
       reason: "invalid_url",
     });
+  });
+
+  // 端口是地址的一部分：没有端口的本地地址无法确定 dev server 监听在哪，
+  // 放行后只会在预览台里塞一条永远打不开的候选。`http://localhost` 被 `new URL`
+  // 解析成「默认 80 端口」，故必须显式拒绝而不是靠解析失败兜底。
+  it("rejects local URLs that carry no explicit port", () => {
+    for (const raw of [
+      "http://localhost",
+      "localhost",
+      "http://127.0.0.1",
+      "127.0.0.1",
+    ]) {
+      expect(validatePreviewUrl(raw)).toEqual({
+        ok: false,
+        reason: "invalid_url",
+      });
+    }
+  });
+
+  // 主机名大小写不敏感，但路径/查询串/片段大小写有意义：只把主机名归一化为
+  // 小写，其余部分逐字保留（包括「没有尾斜杠」这一既有约定）。
+  it("lowercases the hostname while preserving path case and trailing-slash shape", () => {
+    expect(validatePreviewUrl("http://LOCALHOST:5173/App")).toEqual({
+      ok: true,
+      url: "http://localhost:5173/App",
+    });
+    expect(validatePreviewUrl("HTTP://127.0.0.1:3000/Game?Level=2")).toEqual({
+      ok: true,
+      url: "http://127.0.0.1:3000/Game?Level=2",
+    });
+  });
+
+  // 显式写出的 80 端口在 `new URL` 里会被当成默认端口抹掉，但它仍是用户
+  // 明确给出的真实端口，不能因此被判成「没有端口」。
+  it("accepts an explicitly written default port", () => {
+    expect(validatePreviewUrl("http://localhost:80")).toEqual({
+      ok: true,
+      url: "http://localhost:80",
+    });
+  });
+});
+
+describe("buildIframeSrc", () => {
+  it("returns the base URL unchanged when there is no reload nonce", () => {
+    expect(buildIframeSrc("http://localhost:5173/", 0)).toBe(
+      "http://localhost:5173/",
+    );
+    expect(buildIframeSrc("http://localhost:5173", -1)).toBe(
+      "http://localhost:5173",
+    );
+  });
+
+  it("appends the nonce while preserving other query params and the hash", () => {
+    expect(buildIframeSrc("http://localhost:5173/game?level=2#top", 3)).toBe(
+      "http://localhost:5173/game?level=2&_yi_reload=3#top",
+    );
+  });
+
+  // 每次刷新都换 nonce：必须**替换**旧值而不是再追加一个同名参数，否则地址会
+  // 随刷新次数无限变长，且服务端读到的可能是第一个值。
+  it("replaces an existing nonce instead of appending a duplicate", () => {
+    const once = buildIframeSrc("http://localhost:5173/game?level=2#top", 3);
+    const twice = buildIframeSrc(once, 4);
+    expect(twice).toBe("http://localhost:5173/game?level=2&_yi_reload=4#top");
+    expect(twice.match(/_yi_reload/g)).toHaveLength(1);
+  });
+
+  it("leaves an unparsable base URL alone", () => {
+    expect(buildIframeSrc("not a url", 3)).toBe("not a url");
   });
 });
 

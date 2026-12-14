@@ -50,7 +50,13 @@ const BARE_LOCAL = /^(localhost|127\.0\.0\.1)(?::\d+)?(?:[/?#].*)?$/i;
  * - 非 http 协议（https / file / javascript / data…）→ `disallowed_origin`
  * - 带 userinfo（`user:pass@` / `host@`）→ `disallowed_origin`
  * - http 但主机不是 localhost / 127.0.0.1 → `disallowed_origin`
+ * - 没有显式端口，或端口不在 `1..=65535` → `invalid_url`
  * - 结构上无法解析 → `invalid_url`
+ *
+ * 返回的 URL 会**把主机名归一化为小写**，其余部分（路径、查询串、片段）逐字
+ * 保留——它们对大小写敏感，且现有调用方依赖「输入没有尾斜杠，输出也没有」
+ * 这一形状。因此这里不能用 `parsed.href`（它会补尾斜杠，并把显式写出的 `:80`
+ * 当成默认端口抹掉）。
  */
 export function validatePreviewUrl(raw: string): PreviewUrlResult {
   const trimmed = raw.trim();
@@ -80,7 +86,58 @@ export function validatePreviewUrl(raw: string): PreviewUrlResult {
     return { ok: false, reason: "disallowed_origin" };
   }
 
-  return { ok: true, url: candidate };
+  // 端口从**原始串**的 authority 里取，而不是 `parsed.port`：`new URL` 会把
+  // `:80` 当成 http 的默认端口抹成空串，但用户确实写出了端口，不能反过来说
+  // 「没有端口」。userinfo 已在上面被拒，故 authority 里不会有 `@`。
+  let portText = "";
+  let tail = "";
+  const schemeEnd = candidate.indexOf("://");
+  if (schemeEnd >= 0) {
+    const rest = candidate.slice(schemeEnd + 3);
+    const authorityEnd = rest.search(/[/?#]/);
+    const splitAt = authorityEnd === -1 ? rest.length : authorityEnd;
+    const authority = rest.slice(0, splitAt);
+    tail = rest.slice(splitAt);
+    const colon = authority.indexOf(":");
+    portText = colon === -1 ? "" : authority.slice(colon + 1);
+  }
+
+  // 没有端口无法定位 dev server；端口必须是十进制且落在 1..=65535。
+  if (portText === "" || !/^[0-9]+$/.test(portText)) {
+    return { ok: false, reason: "invalid_url" };
+  }
+  const portNum = Number(portText);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return { ok: false, reason: "invalid_url" };
+  }
+
+  // `parsed.hostname` 已由 URL 规范化为小写（且已确认在允许集合内）。
+  return {
+    ok: true,
+    url: `http://${parsed.hostname}:${portText}${tail}`,
+  };
+}
+
+/**
+ * 给 `<iframe src>` 拼上一个刷新用的缓存破坏参数。
+ *
+ * 为什么不是换 `key`：换 `key` 会让 React 销毁并重建整个 `<iframe>`，页面白屏
+ * 后从零加载，滚动位置与已登录状态全丢。只改 `src` 则是一次真正的导航式刷新。
+ *
+ * `reloadNonce <= 0` 表示「不刷新」，原样返回（首次挂载就是这种情形，避免给
+ * 地址栏凭空多出一个参数）。`searchParams.set` 会**替换**同名参数，故反复刷新
+ * 不会让 `_yi_reload` 无限累积；其它查询参数与 `#` 片段的位置都不变。
+ */
+export function buildIframeSrc(baseUrl: string, reloadNonce: number): string {
+  if (!(reloadNonce > 0)) return baseUrl;
+  try {
+    const parsed = new URL(baseUrl);
+    parsed.searchParams.set("_yi_reload", String(reloadNonce));
+    return parsed.toString();
+  } catch {
+    // 非法地址交给调用方原样展示；这里不制造第二个错误来源。
+    return baseUrl;
+  }
 }
 
 /** 未被标记跳过的节点，按 `step` 升序。自动回放与进度条都以它为准。 */
