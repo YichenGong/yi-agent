@@ -464,6 +464,8 @@ describe("ThreadDetailPanel", () => {
       setViewport: () => {},
       demoWide: false,
       toggleDemoWide: () => {},
+      autoReload: false,
+      toggleAutoReload: vi.fn(),
       steps: [],
       checkoutStep: null,
       playing: false,

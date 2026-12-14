@@ -48,6 +48,8 @@ function makeState(over: Partial<PreviewState> = {}): PreviewState {
     setViewport: vi.fn(),
     demoWide: false,
     toggleDemoWide: vi.fn(),
+    autoReload: true,
+    toggleAutoReload: vi.fn(),
     steps: [],
     checkoutStep: null,
     playing: false,
@@ -123,6 +125,24 @@ describe("LivePreviewPanel", () => {
 
     fireEvent.click(screen.getByTestId("preview-demo-width"));
     expect(state.toggleDemoWide).toHaveBeenCalled();
+  });
+
+  it("renders the auto-reload toggle and forwards clicks", () => {
+    const on = makeState();
+    renderPanel(on);
+    const toggle = screen.getByTestId("preview-auto-reload");
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(toggle.getAttribute("title")).toBe(
+      "文件落盘后自动刷新预览画面（使用自带 HMR 的服务可关闭）",
+    );
+    fireEvent.click(toggle);
+    expect(on.toggleAutoReload).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    renderPanel(makeState({ autoReload: false }));
+    expect(screen.getByTestId("preview-auto-reload").getAttribute("aria-pressed")).toBe(
+      "false",
+    );
   });
 
   it("lists detected URLs with their source process in the dropdown", () => {

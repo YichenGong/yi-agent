@@ -131,6 +131,9 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.preview.viewport.mobile": "Mobile",
   "app.preview.viewportAria": "Viewport width",
   "app.preview.demoWidth": "Demo width",
+  "app.preview.autoReload": "Auto reload",
+  "app.preview.autoReloadTitle":
+    "Automatically reload preview after file changes (turn off for HMR dev servers)",
   "app.preview.openExternal": "Open in external browser",
   "app.preview.play": "Auto replay",
   "app.preview.pause": "Pause replay",
