@@ -6136,8 +6136,10 @@ mod tests {
             action.is_some(),
             "an already-leased card must still merge: {action:?}"
         );
-        // 复用而不是重领:峰值 1 时再 `acquire_in` 必然拿不到,一旦实现退化成
-        // "每次都领新名额",这里会看到 0 份而不是 1 份。
+        // 复用而不是重领:峰值 1,手动那份已经占满,所以实现一旦退化成"每次都
+        // 领新名额",`acquire_in` 拿不到名额、这张卡被跳过,先在上面
+        // `action.is_some()` 处失败;下面两条再钉住"那份名额还在、还归 card-1",
+        // 挡住"悄悄换掉/多领一份"的退化。
         let inner = service.lock();
         assert_eq!(inner.leases.len(), 1, "复用已有名额:不得再领第二份");
         assert!(
