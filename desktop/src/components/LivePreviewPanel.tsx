@@ -198,19 +198,35 @@ export function LivePreviewPanel({
               );
             })}
           </div>
-          <button
-            type="button"
-            data-testid="preview-demo-width"
-            aria-pressed={state.demoWide}
-            onClick={state.toggleDemoWide}
-            className={`ml-auto rounded px-1 py-0.5 text-[10px] ${
-              state.demoWide
-                ? "bg-raised text-fg"
-                : "text-fg-subtle hover:text-fg-muted"
-            }`}
-          >
-            {t("app.preview.demoWidth")}
-          </button>
+          <div className="ml-auto flex items-center gap-1">
+            <button
+              type="button"
+              data-testid="preview-auto-reload"
+              aria-pressed={state.autoReload}
+              title={t("app.preview.autoReloadTitle")}
+              onClick={state.toggleAutoReload}
+              className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+                state.autoReload
+                  ? "bg-raised text-fg"
+                  : "text-fg-subtle hover:text-fg-muted"
+              }`}
+            >
+              {t("app.preview.autoReload")}
+            </button>
+            <button
+              type="button"
+              data-testid="preview-demo-width"
+              aria-pressed={state.demoWide}
+              onClick={state.toggleDemoWide}
+              className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+                state.demoWide
+                  ? "bg-raised text-fg"
+                  : "text-fg-subtle hover:text-fg-muted"
+              }`}
+            >
+              {t("app.preview.demoWidth")}
+            </button>
+          </div>
         </div>
       </div>
 

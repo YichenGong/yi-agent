@@ -5099,3 +5099,379 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
 
     let _ = std::fs::remove_dir_all(&snapshot_dir);
 }
+
+/// Regression: a `bash` call that mutates the workspace must be recorded as one
+/// preview step covering exactly the user-visible files it touched.
+///
+/// The two hard cases this pins down:
+///
+/// * the `ToolResult` arm used to `return` as soon as the id was not in the
+///   write/edit map, so a `bash` result never reached any recording branch;
+/// * the snapshot has to be diff-based: `node_modules/` noise must not enter the
+///   step, a read-only command must record nothing, and a failed command must
+///   record nothing while still dropping its pending before-scan.
+///
+/// The preview snapshot root is `instance_home_dir()`, so this test pre-cleans and
+/// post-cleans that one thread's snapshot directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn driver_records_preview_snapshot_for_bash_file_changes() {
+    use yi_agent_core::provider::{ProviderEvent, StopReason};
+
+    /// One `bash` call per step, then a text step that ends the turn.
+    ///
+    /// The calls must be sequential. `yi_agent_core` races every call in one ACT
+    /// batch concurrently, so a shared workspace plus three parallel commands would
+    /// interleave their before/after scans and make "which command changed what"
+    /// unanswerable — a step's diff would pick up a sibling's writes.
+    struct BashPreviewTestProvider {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl yi_agent_core::Provider for BashPreviewTestProvider {
+        async fn call_stream(
+            &self,
+            _req: yi_agent_core::provider::ProviderRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, ProviderEvent>,
+            yi_agent_core::provider::ProviderError,
+        > {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            let (id, command) = match n {
+                0 => ("call-bash-readonly", "readonly"),
+                1 => ("call-bash-mutate", "mutate"),
+                2 => ("call-bash-fail", "fail"),
+                _ => {
+                    return Ok(futures::stream::iter(vec![
+                        ProviderEvent::TextDelta("all done".into()),
+                        ProviderEvent::Stop {
+                            reason: StopReason::EndTurn,
+                        },
+                    ])
+                    .boxed());
+                }
+            };
+            let events = vec![
+                ProviderEvent::ToolUseStart {
+                    id: id.into(),
+                    name: "bash".into(),
+                },
+                ProviderEvent::ToolUseDelta {
+                    id: id.into(),
+                    partial_json: serde_json::json!({ "command": command }).to_string(),
+                },
+                ProviderEvent::ToolUseEnd { id: id.into() },
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ];
+            Ok(futures::stream::iter(events).boxed())
+        }
+    }
+
+    /// A fake shell. The three `command` values are the whole script: a read-only
+    /// run, a run that mutates two real files plus one ignored path, and a run that
+    /// writes a file and then reports failure.
+    struct FakeBashTool {
+        workspace: std::path::PathBuf,
+        /// The same store the driver records into (the store caches by thread id).
+        /// `fail` polls it to sequence itself after `mutate`'s step rather than
+        /// after a wall-clock guess.
+        preview: Arc<crate::preview_snapshot::PreviewSnapshotStore>,
+    }
+
+    #[async_trait]
+    impl yi_agent_core::Tool for FakeBashTool {
+        fn name(&self) -> &str {
+            "bash"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn description(&self) -> &str {
+            "fake bash"
+        }
+        async fn call(&self, args: serde_json::Value) -> yi_agent_core::ToolResult {
+            match args["command"].as_str().unwrap_or_default() {
+                "readonly" => yi_agent_core::ToolResult::text("ok"),
+                "mutate" => {
+                    // The observer scans the workspace on `ToolCall`, from a
+                    // `spawn_blocking` task the driver runs; the tool executes in
+                    // parallel on the agent side with no handshake. A real bash
+                    // call pays subprocess start-up first, so this fake yields the
+                    // same window before touching the disk.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    std::fs::write(self.workspace.join("existing.js"), "v1").unwrap();
+                    std::fs::write(self.workspace.join("created.js"), "new").unwrap();
+                    std::fs::create_dir_all(self.workspace.join("node_modules")).unwrap();
+                    std::fs::write(self.workspace.join("node_modules/ignored.js"), "noise")
+                        .unwrap();
+                    yi_agent_core::ToolResult::text("mutated")
+                }
+                "fail" => {
+                    // A finished turn does not wait for the driver: the agent pushes
+                    // its events and immediately starts the next step, so this write
+                    // would otherwise land inside `mutate`'s after-scan. Poll for
+                    // `mutate`'s recorded step instead of guessing a delay; the
+                    // deadline only bounds a regression, it is never hit when the
+                    // wiring works.
+                    for _ in 0..200 {
+                        let recorded = self
+                            .preview
+                            .timeline()
+                            .is_ok_and(|timeline| !timeline.steps.is_empty());
+                        if recorded {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    std::fs::write(self.workspace.join("should_not_record.js"), "nope").unwrap();
+                    yi_agent_core::ToolResult::error("exit 1")
+                }
+                other => panic!("unexpected bash command {other:?}"),
+            }
+        }
+    }
+
+    let workspace = tempfile::TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("existing.js"), "v0").unwrap();
+
+    let thread_id = "thread-preview-bash-capture".to_string();
+    // The driver records snapshots under `instance_home_dir()`; clear this thread's
+    // slice first so a previous run's manifest cannot influence this one.
+    let preview_root = crate::server::instance_home_dir();
+    let snapshot_dir = preview_root.join("preview-snapshots").join(&thread_id);
+    let _ = std::fs::remove_dir_all(&snapshot_dir);
+
+    let store = Arc::new(
+        crate::thread_store::ThreadStore::new(workspace.path())
+            .with_preview_gate(crate::preview_gate::constant(true)),
+    );
+    let now = crate::thread_store::now_millis();
+    store
+        .create(&crate::thread_store::ThreadMeta {
+            thread_id: thread_id.clone(),
+            cwd: workspace.path().to_string_lossy().to_string(),
+            model: crate::test_support::TEST_MODEL.to_string(),
+            created_at: now,
+            updated_at: now,
+            // A non-`None` title makes `store.touch()` return `false`, so the driver
+            // does not spawn title generation (an extra provider call that would
+            // shift the scripted step counter).
+            title: Some("preview".to_string()),
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            preserve_thinking: true,
+            avatar: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+            role: None,
+            tag: None,
+            extra_roots: Vec::new(),
+        })
+        .expect("thread meta must persist");
+
+    let mut registry = yi_agent_core::ToolRegistry::new();
+    // Cache the store now so the fake shell and the assertions share one instance.
+    let preview = store.preview_store(&thread_id, &preview_root);
+    registry.register(Arc::new(FakeBashTool {
+        workspace: workspace.path().to_path_buf(),
+        preview: Arc::clone(&preview),
+    }));
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(BashPreviewTestProvider {
+        step: AtomicUsize::new(0),
+    });
+    let config = yi_agent_core::AgentConfig {
+        model: crate::test_support::TEST_MODEL.to_string(),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let agent = yi_agent_core::Agent::new(provider.clone(), Arc::new(registry), config.clone());
+
+    let (prompt_tx, prompt_rx) = mpsc::channel::<TurnPrompt>(8);
+    let (_interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
+    let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(16);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let (_session_tx, session_rx) = mpsc::channel::<SessionCommand>(8);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let (hub, client) = test_hub(server_w);
+
+    let handle = tokio::spawn(run_thread_driver(
+        thread_id.clone(),
+        agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        Arc::new(AtomicUsize::new(0)),
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(60),
+        Arc::new(AtomicU64::new(1)),
+        None,
+        store.clone(),
+        ThreadSession::new_status(),
+        provider,
+        config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        workspace.path().to_path_buf(),
+        None,
+        None,
+        crate::session::empty_context_inspector(),
+    ));
+
+    prompt_tx
+        .send(TurnPrompt {
+            turn_id: "turn-1".into(),
+            prompt: "run bash".into(),
+            activate: None,
+            attachments: Vec::new(),
+            image_blocks: Vec::new(),
+            image_refs: Vec::new(),
+            display_text: "run bash".into(),
+        })
+        .await
+        .unwrap();
+
+    let mut client_r = BufReader::new(client_r);
+    let mut started_calls: Vec<String> = Vec::new();
+    let mut completed_calls: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut preview_snapshot_files: Vec<Vec<String>> = Vec::new();
+    let mut turn_status = None;
+
+    for _ in 0..64 {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(EVENT_WAIT, client_r.read_line(&mut buf))
+            .await
+            .expect("timed out waiting for notification")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+        match v["method"].as_str() {
+            Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
+                started_calls.push(v["params"]["item"]["call_id"].as_str().unwrap().to_string());
+            }
+            Some("item/completed") if v["params"]["item"]["type"] == "toolCall" => {
+                let item = &v["params"]["item"];
+                completed_calls.insert(
+                    item["call_id"].as_str().unwrap().to_string(),
+                    (
+                        item["status"].as_str().unwrap().to_string(),
+                        item["result"].as_str().map(str::to_string),
+                    ),
+                );
+            }
+            Some("preview/snapshotAdded") => {
+                let files = v["params"]["step"]["files"]
+                    .as_array()
+                    .expect("a snapshot step must carry a files array")
+                    .iter()
+                    .map(|f| f.as_str().expect("file path must be a string").to_string())
+                    .collect();
+                preview_snapshot_files.push(files);
+            }
+            Some("turn/completed") => {
+                turn_status = v["params"]["status"].as_str().map(str::to_string);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // `turn/completed` is broadcast before persistence; `Finished` is sent only
+    // after `append_turn` returns, so draining it makes the store read safe.
+    let ev = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+        .await
+        .expect("timed out waiting for TurnEvent::Finished")
+        .unwrap();
+    assert!(
+        matches!(ev, TurnEvent::Finished { .. }),
+        "the first driver event after the turn must be TurnEvent::Finished"
+    );
+    drop(prompt_tx);
+    let _ = handle.await;
+
+    assert_eq!(
+        turn_status.as_deref(),
+        Some("completed"),
+        "the turn itself must complete normally"
+    );
+
+    // Every `bash` call still surfaces as a normal tool card: observing must never
+    // swallow the event that produces it.
+    assert_eq!(
+        started_calls,
+        vec!["call-bash-readonly", "call-bash-mutate", "call-bash-fail"],
+        "live_preview must not swallow bash ToolCall events, and must preserve batch order"
+    );
+    assert_eq!(
+        completed_calls.len(),
+        3,
+        "every bash call must close exactly once: {completed_calls:?}"
+    );
+    for id in ["call-bash-readonly", "call-bash-mutate"] {
+        let card = completed_calls.get(id).expect("successful bash must close");
+        assert_eq!(
+            card.0, "completed",
+            "{id} must close as completed: {card:?}"
+        );
+    }
+    let failed = completed_calls
+        .get("call-bash-fail")
+        .expect("the failing bash must receive a failed card");
+    assert_eq!(failed.0, "failed", "a failing bash must close as failed");
+    assert!(
+        failed.1.as_deref().is_some_and(|r| r.contains("exit 1")),
+        "a failing bash must still surface its real error result: {failed:?}"
+    );
+
+    // Exactly one step, from `mutate`: read-only changed nothing, `fail` errored.
+    assert_eq!(
+        preview_snapshot_files,
+        vec![vec!["created.js".to_string(), "existing.js".to_string()]],
+        "only the successful mutation may record a step, with sorted user files and no \
+         node_modules noise"
+    );
+
+    // A later LIVE edit, then rewind: the step must restore what `mutate` left.
+    std::fs::write(workspace.path().join("existing.js"), "v2").unwrap();
+    preview.checkout(Some(1)).expect("checkout must succeed");
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("existing.js")).unwrap(),
+        "v1",
+        "checkout(1) must restore the post-bash content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("created.js")).unwrap(),
+        "new",
+        "checkout(1) must restore the file bash created"
+    );
+
+    // Baseline semantics, with the files themselves as evidence.
+    assert_eq!(
+        std::fs::read_to_string(snapshot_dir.join("baseline/existing.js")).unwrap(),
+        "v0",
+        "the baseline must be the pre-bash content, recovered from the before-scan hint"
+    );
+    assert!(
+        !snapshot_dir.join("baseline/created.js").exists(),
+        "a file created by bash did not exist before it, so its baseline is absent"
+    );
+
+    let _ = std::fs::remove_dir_all(&snapshot_dir);
+}

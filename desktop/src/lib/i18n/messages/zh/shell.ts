@@ -150,6 +150,9 @@ export const zhShell = {
   "app.preview.viewport.mobile": "手机",
   "app.preview.viewportAria": "视口宽度",
   "app.preview.demoWidth": "演示加宽",
+  "app.preview.autoReload": "自动刷新",
+  "app.preview.autoReloadTitle":
+    "文件落盘后自动刷新预览画面（使用自带 HMR 的服务可关闭）",
   "app.preview.openExternal": "在外部浏览器打开",
   "app.preview.play": "自动回放",
   "app.preview.pause": "暂停回放",

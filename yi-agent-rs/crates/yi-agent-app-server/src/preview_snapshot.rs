@@ -42,6 +42,80 @@ const BASELINE_DIR: &str = "baseline";
 const STEPS_DIR: &str = "steps";
 const LIVE_HEAD_DIR: &str = "live_head";
 
+/// 单个 bash 步骤最多带多少个文件进入快照。超过时调用方应放弃录制该步，
+/// 而不是写一个体积无上限的步骤目录。
+pub const MAX_BASH_STEP_FILES: usize = 64;
+/// 超过 2 MiB 的文件不参与扫描，也不预缓存内容。
+const MAX_TRACKED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// 单次扫描最多记录多少个普通文件；超出即视为工作区过大，放弃 diff。
+const MAX_SCAN_FILES: usize = 4_000;
+/// 只有文件总数不超过该值才预缓存内容，避免大仓库为一次 diff 做无谓 I/O。
+const PRECACHE_MAX_FILES: usize = 200;
+/// 单个文件可预缓存内容的上限。
+const PRECACHE_MAX_FILE_BYTES: u64 = 256 * 1024;
+/// 全部预缓存内容的累计上限；达到后停止读盘。
+const PRECACHE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// 扫描时整棵剪掉的目录名。取**精确目录名匹配**，不做子串匹配：`dist` 会命中
+/// `dist/`，但不会误伤 `src/distance.ts`。
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".yi-agent",
+    ".worktrees",
+    ".qa",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".cache",
+    ".vite",
+    ".parcel-cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "vendor",
+];
+
+/// 供调用方在落盘后补录步骤时，提供该文件在本次改动前的基线线索。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaselineHint {
+    /// `None` 表示改动前文件不存在；`Some(bytes)` 表示改动前的原始内容。
+    pub pre_content: Option<Vec<u8>>,
+}
+
+/// 扫描到的文件元数据。`modified` 缺失（文件系统不提供）时退化为只看长度。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// bash 执行**前**的工作区快照。
+#[derive(Clone, Debug)]
+pub struct BashScanBefore {
+    pub files: BTreeMap<PathBuf, FileStamp>,
+    /// 仅在体积预算内缓存「改动前尚未入账」的已有文件内容，供首次 bash 修改准确抓基线。
+    pub precached_baselines: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+/// bash 执行**后**的差异：变更路径（升序）与对应的基线提示（仅预缓存命中时给出）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BashDiff {
+    pub changed: Vec<PathBuf>,
+    pub hints: BTreeMap<PathBuf, BaselineHint>,
+}
+
+/// 扫描结果。`Truncated` 表示工作区超出预算，调用方应放弃录制该步。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanOutcome<T> {
+    Ready(T),
+    Truncated,
+}
+
 /// 时间轴上的一个步骤。字段名与顺序是与桌面端的线上契约，Task 4 会据此
 /// `#[ts(export)]`，不要改动。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,11 +217,38 @@ impl PreviewSnapshotStore {
         Ok(())
     }
 
+    /// 工作区根目录。扫描器与调用方据此拼绝对路径。
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// 当前已入账（已有基线）的文件集合，路径为 `/` 分隔的工作区相对形式。
+    pub fn tracked_files(&self) -> anyhow::Result<BTreeSet<String>> {
+        let _guard = self.lock();
+        let manifest = self.load_manifest()?;
+        Ok(manifest.tracked_files.into_iter().collect())
+    }
+
     /// 记录一步：先补齐基线，再把每个文件“落盘后”的内容存入 `steps/<n>/`。
     pub fn record_step(
         &self,
         turn_id: Option<String>,
         rel_paths: &[PathBuf],
+        summary: String,
+    ) -> anyhow::Result<PreviewStepRecord> {
+        self.record_step_with_hints(turn_id, rel_paths, &BTreeMap::new(), summary)
+    }
+
+    /// 同 [`Self::record_step`]，但允许调用方为「工具落盘后才发现」的文件补上
+    /// 改动前的基线线索（典型场景：bash 一次性改了多个文件，事后才知道改了谁）。
+    ///
+    /// 提示只在首次入账时生效：文件一旦有基线，后续提示一律忽略，绝不覆盖
+    /// 会话最早的原始内容。
+    pub fn record_step_with_hints(
+        &self,
+        turn_id: Option<String>,
+        rel_paths: &[PathBuf],
+        hints: &BTreeMap<PathBuf, BaselineHint>,
         summary: String,
     ) -> anyhow::Result<PreviewStepRecord> {
         // 先把所有路径校验完再动手，避免半截写入。
@@ -158,11 +259,23 @@ impl PreviewSnapshotStore {
         if rel_paths.is_empty() {
             bail!("record_step 需要至少一个文件路径");
         }
+        // 提示的键同样归一化，才能与上面解析出的相对路径精确对上。
+        let hints = hints
+            .iter()
+            .map(|(path, hint)| Ok((self.resolve(path)?, hint)))
+            .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
 
         let _guard = self.lock();
         let mut manifest = self.load_manifest()?;
         for rel in &rel_paths {
-            self.capture_baseline_locked(&mut manifest, rel)?;
+            match hints.get(rel) {
+                Some(hint) => {
+                    self.apply_baseline_hint_locked(&mut manifest, rel, hint)?;
+                }
+                None => {
+                    self.capture_baseline_locked(&mut manifest, rel)?;
+                }
+            }
         }
 
         let step = manifest.steps.last().map_or(1, |s| s.step + 1);
@@ -373,6 +486,30 @@ impl PreviewSnapshotStore {
         Ok(true)
     }
 
+    /// 用调用方给的线索建立基线。与 [`Self::capture_baseline_locked`] 共享同一个
+    /// 幂等前提：已入账的文件直接返回 `Ok(false)`，提示再错也不会污染首次基线。
+    fn apply_baseline_hint_locked(
+        &self,
+        manifest: &mut Manifest,
+        rel: &Path,
+        hint: &BaselineHint,
+    ) -> anyhow::Result<bool> {
+        let wire = path_to_wire(rel);
+        if manifest.baseline_exists.contains_key(&wire) {
+            return Ok(false);
+        }
+        let destination = self.root.join(BASELINE_DIR).join(rel);
+        match &hint.pre_content {
+            Some(bytes) => write_atomic(&destination, bytes)?,
+            None => remove_file_if_exists(&destination)?,
+        }
+        manifest
+            .baseline_exists
+            .insert(wire.clone(), hint.pre_content.is_some());
+        manifest.track(&wire);
+        Ok(true)
+    }
+
     // ---- LIVE 备份 / 还原 ----
 
     /// 从 LIVE 进入回放前的备份。每次进入都整份重建 `live_head/`，避免残留。
@@ -558,6 +695,197 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_default()
+}
+
+// ---- 轻量工作区扫描 ----
+
+/// bash 执行前：记录工作区文件元数据，并在预算内预缓存尚未入账文件的内容。
+pub fn scan_workspace_before(
+    workspace_root: &Path,
+    tracked_files: &BTreeSet<String>,
+) -> ScanOutcome<BashScanBefore> {
+    scan_workspace_with_limit(workspace_root, tracked_files, MAX_SCAN_FILES)
+}
+
+/// 与 [`scan_workspace_before`] 相同，但可指定文件数上限（测试与调用方按需收缩）。
+pub(crate) fn scan_workspace_with_limit(
+    workspace_root: &Path,
+    tracked_files: &BTreeSet<String>,
+    limit: usize,
+) -> ScanOutcome<BashScanBefore> {
+    let files = match scan_files(workspace_root, limit) {
+        ScanOutcome::Ready(files) => files,
+        ScanOutcome::Truncated => return ScanOutcome::Truncated,
+    };
+    let precached_baselines = precache_baselines(workspace_root, &files, tracked_files);
+    ScanOutcome::Ready(BashScanBefore {
+        files,
+        precached_baselines,
+    })
+}
+
+/// bash 执行后：与 `before` 对比，给出变更路径与可用的改动前内容。
+pub fn diff_workspace_after(
+    workspace_root: &Path,
+    before: &BashScanBefore,
+) -> ScanOutcome<BashDiff> {
+    // 后扫描不需要预缓存内容：预算只服务于「改动前」那一侧。
+    let after = match scan_files(workspace_root, MAX_SCAN_FILES) {
+        ScanOutcome::Ready(files) => files,
+        ScanOutcome::Truncated => return ScanOutcome::Truncated,
+    };
+
+    let mut changed = Vec::new();
+    let mut hints = BTreeMap::new();
+    for (rel, after_stamp) in &after {
+        match before.files.get(rel) {
+            // 新建：改动前不存在。
+            None => {
+                changed.push(rel.clone());
+                hints.insert(rel.clone(), BaselineHint { pre_content: None });
+            }
+            Some(before_stamp) if before_stamp != after_stamp => {
+                let precached = before.precached_baselines.get(rel);
+                // 只动了 mtime（典型是 `touch`）：磁盘内容与预缓存逐字节一致，
+                // 视作无变更，既不进 changed 也不给提示。
+                if precached.is_some_and(|bytes| {
+                    fs::read(workspace_root.join(rel)).is_ok_and(|current| &current == bytes)
+                }) {
+                    continue;
+                }
+                changed.push(rel.clone());
+                if let Some(bytes) = precached {
+                    hints.insert(
+                        rel.clone(),
+                        BaselineHint {
+                            pre_content: Some(bytes.clone()),
+                        },
+                    );
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    // 删除：改动前存在、现在没了。遍历 before 的剩余项。
+    for rel in before.files.keys() {
+        if !after.contains_key(rel) {
+            changed.push(rel.clone());
+            if let Some(bytes) = before.precached_baselines.get(rel) {
+                hints.insert(
+                    rel.clone(),
+                    BaselineHint {
+                        pre_content: Some(bytes.clone()),
+                    },
+                );
+            }
+        }
+    }
+    changed.sort();
+    ScanOutcome::Ready(BashDiff { changed, hints })
+}
+
+/// 变更摘要：单个文件直呼其名，多个文件给出首个与总数。
+pub fn summarize_bash_changes(paths: &[PathBuf]) -> String {
+    match paths.split_first() {
+        None => "更新 0 个文件".to_string(),
+        Some((first, [])) => format!("更新 {}", path_to_wire(first)),
+        Some((first, rest)) => format!("更新 {} 等 {} 个文件", path_to_wire(first), rest.len() + 1),
+    }
+}
+
+/// 迭代式目录遍历（显式栈，不用递归，深目录不会撑爆调用栈）。
+///
+/// 每个条目先 `symlink_metadata` 判断类型：符号链接整条跳过（不跟随，也不
+/// 记录），否则一个指向工作区外的链接会让扫描越界。单个条目读不出来时跳过
+/// 该项而不是整体失败——签名没有错误通道，且预览快照宁可少记也不该中断会话。
+fn scan_files(root: &Path, limit: usize) -> ScanOutcome<BTreeMap<PathBuf, FileStamp>> {
+    let mut files = BTreeMap::new();
+    // (绝对目录, 相对目录)；根目录的相对路径为空。
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::new())];
+
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            // manifest 的键是 UTF-8 线上路径；非 UTF-8 名称无法表示，跳过。
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let meta = match fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            let rel = rel_dir.join(name);
+            if file_type.is_dir() {
+                if IGNORED_DIRS.contains(&name) {
+                    continue;
+                }
+                stack.push((entry.path(), rel));
+                continue;
+            }
+            if !file_type.is_file() || name == ".DS_Store" {
+                continue;
+            }
+            if meta.len() > MAX_TRACKED_FILE_BYTES {
+                continue;
+            }
+            if files.len() >= limit {
+                return ScanOutcome::Truncated;
+            }
+            files.insert(
+                rel,
+                FileStamp {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                },
+            );
+        }
+    }
+    ScanOutcome::Ready(files)
+}
+
+/// 在预算内预缓存「尚未入账」的已有文件内容。
+///
+/// 三层预算：文件总数（超过就不值得为一次 diff 全读）、单文件体积、累计体积。
+/// 任一命中即停手，宁可少一份基线线索，也不要让一次 bash 拖慢会话。
+fn precache_baselines(
+    root: &Path,
+    files: &BTreeMap<PathBuf, FileStamp>,
+    tracked_files: &BTreeSet<String>,
+) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut precached = BTreeMap::new();
+    if files.len() > PRECACHE_MAX_FILES {
+        return precached;
+    }
+    let mut total = 0usize;
+    for (rel, stamp) in files {
+        if tracked_files.contains(&path_to_wire(rel)) {
+            continue;
+        }
+        if stamp.len > PRECACHE_MAX_FILE_BYTES {
+            continue;
+        }
+        // 用读取后的真实长度判断预算：元数据长度在读取间隙可能已变。
+        let Ok(bytes) = fs::read(root.join(rel)) else {
+            continue;
+        };
+        if bytes.len() as u64 > PRECACHE_MAX_FILE_BYTES {
+            continue;
+        }
+        if total + bytes.len() > PRECACHE_MAX_TOTAL_BYTES {
+            break;
+        }
+        total += bytes.len();
+        precached.insert(rel.clone(), bytes);
+    }
+    precached
 }
 
 #[cfg(test)]
@@ -1012,5 +1340,313 @@ mod tests {
             absent.is_empty(),
             "没有删除的步骤不应留下空数组: {manifest}"
         );
+    }
+
+    // ---- Task 3: 基线提示 + 轻量工作区扫描器 ----
+
+    fn add_hint(
+        hints: &mut BTreeMap<PathBuf, BaselineHint>,
+        rel: &Path,
+        pre_content: Option<&[u8]>,
+    ) {
+        hints.insert(
+            rel.to_path_buf(),
+            BaselineHint {
+                pre_content: pre_content.map(<[u8]>::to_vec),
+            },
+        );
+    }
+
+    #[test]
+    fn record_step_with_hints_marks_newly_created_files_absent_in_baseline() {
+        // 场景一：第一次记录就该文件，提示说明它此前不存在。
+        let fx = Fixture::new();
+        let store = fx.store();
+        let new_js = fx.rel("src/new.js");
+        fx.write("src/new.js", "new-v1");
+        let mut hints = BTreeMap::new();
+        add_hint(&mut hints, &new_js, None);
+
+        let step1 = store
+            .record_step_with_hints(
+                Some("t1".into()),
+                std::slice::from_ref(&new_js),
+                &hints,
+                "bash creates new.js".into(),
+            )
+            .unwrap();
+        assert_eq!(step1.step, 1);
+        assert_eq!(step1.files, vec!["src/new.js".to_string()]);
+
+        let a = fx.rel("src/a.js");
+        fx.write("src/a.js", "a-v1");
+        store
+            .record_step(Some("t1".into()), std::slice::from_ref(&a), "edit a".into())
+            .unwrap();
+
+        // 基线记为「不存在」，但第 1 步自身写了它，所以回放到第 1 步仍在。
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fx.store_dir().join("manifest.json")).expect("manifest"),
+        )
+        .expect("manifest json");
+        assert_eq!(
+            manifest["baseline_exists"]["src/new.js"],
+            serde_json::json!(false),
+            "提示 pre_content: None 应把基线记为缺席: {manifest}"
+        );
+        store.checkout(Some(1)).unwrap();
+        assert!(fx.exists("src/new.js"));
+        assert_eq!(fx.read("src/new.js"), "new-v1");
+
+        // 场景二：第 1 步时还不存在，第 2 步由 bash 新建。
+        let fx2 = Fixture::new();
+        let store2 = fx2.store();
+        let a2 = fx2.rel("src/a.js");
+        fx2.write("src/a.js", "a-v1");
+        store2.capture_baseline_if_needed(&a2).unwrap();
+        store2
+            .record_step(None, std::slice::from_ref(&a2), "edit a".into())
+            .unwrap();
+
+        let new_js2 = fx2.rel("src/new.js");
+        fx2.write("src/new.js", "created-by-bash");
+        let mut hints2 = BTreeMap::new();
+        add_hint(&mut hints2, &new_js2, None);
+        store2
+            .record_step_with_hints(
+                None,
+                std::slice::from_ref(&new_js2),
+                &hints2,
+                "bash creates new.js".into(),
+            )
+            .unwrap();
+
+        // 回到第 1 步：该文件当时不存在 → 删除。
+        store2.checkout(Some(1)).unwrap();
+        assert!(!fx2.exists("src/new.js"));
+        // 回到 LIVE：LIVE 备份里存在 → 恢复。
+        store2.checkout(None).unwrap();
+        assert_eq!(fx2.read("src/new.js"), "created-by-bash");
+    }
+
+    #[test]
+    fn record_step_with_hints_uses_pre_content_for_untracked_existing_file_and_never_overwrites_existing_baseline()
+     {
+        let fx = Fixture::new();
+        let store = fx.store();
+        let page = fx.rel("src/app.js");
+
+        // 文件原有 v0，bash 在录制前已改成 v1。
+        fx.write("src/app.js", "v1");
+        let mut hints = BTreeMap::new();
+        add_hint(&mut hints, &page, Some(b"v0"));
+        store
+            .record_step_with_hints(
+                None,
+                std::slice::from_ref(&page),
+                &hints,
+                "bash edits app.js".into(),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(fx.store_dir().join("baseline/src/app.js")).expect("baseline"),
+            "v0",
+            "未入账文件的基线应来自提示的 pre_content"
+        );
+
+        // 第二次提示给出错误内容：已有基线绝不能被覆盖。
+        fx.write("src/app.js", "v2");
+        let mut wrong = BTreeMap::new();
+        add_hint(&mut wrong, &page, Some(b"WRONG"));
+        store
+            .record_step_with_hints(
+                None,
+                std::slice::from_ref(&page),
+                &wrong,
+                "bash edits app.js again".into(),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(fx.store_dir().join("baseline/src/app.js")).expect("baseline"),
+            "v0",
+            "基线只记录首次改动前的版本，后续提示不得覆盖它"
+        );
+
+        assert!(store.tracked_files().unwrap().contains("src/app.js"));
+        store.checkout(Some(1)).unwrap();
+        assert_eq!(fx.read("src/app.js"), "v1");
+    }
+
+    #[test]
+    fn workspace_scanner_detects_create_modify_delete_and_ignores_noise() {
+        let fx = Fixture::new();
+        fx.write("src/a.js", "a-original");
+        fx.write("src/del.js", "del-original");
+        fx.write("node_modules/pkg/index.js", "nm-v1");
+        fx.write("dist/bundle.js", "dist-v1");
+        fx.write(".git/HEAD", "ref: main");
+        fx.write(".DS_Store", "junk");
+
+        let tracked = BTreeSet::new();
+        let ScanOutcome::Ready(before) = scan_workspace_before(&fx.workspace, &tracked) else {
+            panic!("小工作区不应截断");
+        };
+        assert!(before.files.contains_key(Path::new("src/a.js")));
+        assert!(before.files.contains_key(Path::new("src/del.js")));
+        for ignored in ["node_modules", "dist", ".git", ".DS_Store"] {
+            assert!(
+                !before
+                    .files
+                    .keys()
+                    .any(|rel| rel.starts_with(ignored) || rel == Path::new(ignored)),
+                "{ignored} 不应进入扫描结果: {:?}",
+                before.files.keys().collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            before
+                .precached_baselines
+                .contains_key(Path::new("src/a.js"))
+        );
+
+        // 模拟 bash：改一个、删一个、建一个，并改噪声目录里的文件。
+        fx.write("src/a.js", "a-modified-longer");
+        fs::remove_file(fx.workspace.join("src/del.js")).unwrap();
+        fx.write("src/new.js", "created-by-bash");
+        fx.write("node_modules/pkg/index.js", "nm-v2");
+        fx.write("dist/bundle.js", "dist-v2");
+
+        let ScanOutcome::Ready(diff) = diff_workspace_after(&fx.workspace, &before) else {
+            panic!("小工作区不应截断");
+        };
+        assert_eq!(
+            diff.changed,
+            vec![
+                PathBuf::from("src/a.js"),
+                PathBuf::from("src/del.js"),
+                PathBuf::from("src/new.js"),
+            ],
+            "changed 应恰好是被创建/修改/删除的已跟踪文件"
+        );
+        assert_eq!(diff.hints[Path::new("src/new.js")].pre_content, None);
+        assert_eq!(
+            diff.hints[Path::new("src/a.js")].pre_content,
+            Some(b"a-original".to_vec()),
+            "修改的文件应带上改动前的预缓存内容"
+        );
+        assert_eq!(
+            diff.hints[Path::new("src/del.js")].pre_content,
+            Some(b"del-original".to_vec()),
+            "删除的文件应带上最后一版预缓存内容"
+        );
+    }
+
+    #[test]
+    fn workspace_scanner_filters_mtime_only_noop_when_precached() {
+        let fx = Fixture::new();
+        fx.write("src/a.js", "unchanged-bytes");
+        let tracked = BTreeSet::new();
+        let ScanOutcome::Ready(before) = scan_workspace_before(&fx.workspace, &tracked) else {
+            panic!("小工作区不应截断");
+        };
+        assert!(
+            before
+                .precached_baselines
+                .contains_key(Path::new("src/a.js")),
+            "未入账的小文件应被预缓存"
+        );
+
+        // 只推后 mtime，内容一个字节都不改（等价于 `touch`）。
+        let path = fx.workspace.join("src/a.js");
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(30))
+            .unwrap();
+        drop(file);
+        assert_ne!(
+            before.files[Path::new("src/a.js")].modified,
+            fs::metadata(&path).unwrap().modified().ok(),
+            "测试前提：mtime 必须真的变了"
+        );
+
+        let ScanOutcome::Ready(diff) = diff_workspace_after(&fx.workspace, &before) else {
+            panic!("小工作区不应截断");
+        };
+        assert!(
+            diff.changed.is_empty(),
+            "仅 mtime 变化且内容与预缓存一致 → 不算改动: {:?}",
+            diff.changed
+        );
+        assert!(diff.hints.is_empty());
+    }
+
+    #[test]
+    fn workspace_scanner_truncates_when_file_count_exceeds_limit() {
+        let fx = Fixture::new();
+        for i in 0..6 {
+            fx.write(&format!("src/f{i}.js"), "x");
+        }
+        let outcome = scan_workspace_with_limit(&fx.workspace, &BTreeSet::new(), 5);
+        assert!(
+            matches!(outcome, ScanOutcome::Truncated),
+            "超过上限必须立即返回 Truncated"
+        );
+
+        // 恰好达到上限不算截断。
+        let fx2 = Fixture::new();
+        for i in 0..5 {
+            fx2.write(&format!("src/f{i}.js"), "x");
+        }
+        let ScanOutcome::Ready(scan) =
+            scan_workspace_with_limit(&fx2.workspace, &BTreeSet::new(), 5)
+        else {
+            panic!("恰好上限个文件不应截断");
+        };
+        assert_eq!(scan.files.len(), 5);
+    }
+
+    #[test]
+    fn workspace_scanner_skips_symlinks_and_large_files() {
+        let fx = Fixture::new();
+        fx.write("src/real.js", "real");
+        let large = vec![b'x'; MAX_TRACKED_FILE_BYTES as usize + 1];
+        fs::write(fx.workspace.join("src/large.bin"), &large).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            fx.workspace.join("src/real.js"),
+            fx.workspace.join("src/link.js"),
+        )
+        .unwrap();
+
+        let ScanOutcome::Ready(before) = scan_workspace_before(&fx.workspace, &BTreeSet::new())
+        else {
+            panic!("小工作区不应截断");
+        };
+        assert!(before.files.contains_key(Path::new("src/real.js")));
+        assert!(
+            !before.files.contains_key(Path::new("src/large.bin")),
+            "超过 MAX_TRACKED_FILE_BYTES 的文件应被跳过"
+        );
+        #[cfg(unix)]
+        assert!(
+            !before.files.contains_key(Path::new("src/link.js")),
+            "符号链接本身不应进入扫描结果"
+        );
+    }
+
+    #[test]
+    fn summarize_bash_changes_formats_single_and_multiple_files() {
+        assert_eq!(
+            summarize_bash_changes(&[PathBuf::from("src/a.js")]),
+            "更新 src/a.js"
+        );
+        assert_eq!(
+            summarize_bash_changes(&[
+                PathBuf::from("src/a.js"),
+                PathBuf::from("src/b.js"),
+                PathBuf::from("src/c.js"),
+            ]),
+            "更新 src/a.js 等 3 个文件"
+        );
+        assert_eq!(summarize_bash_changes(&[]), "更新 0 个文件");
     }
 }
