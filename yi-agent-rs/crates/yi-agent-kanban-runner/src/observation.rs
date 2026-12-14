@@ -149,6 +149,11 @@ impl ObservationFile {
                 idle: None,
             });
         entry.alive = alive;
+        // `observe` 只知道死活、不知道有没有在跑回合，所以旧值一旦是
+        // `Some(true)` 必须清成「未知」——否则一个刚被看到活着的会话会带着
+        // 上一次的「空闲」标签，`holds_lease()` 会把该占的槽位错误地放掉。
+        // 「未知」在 `holds_lease()` 里按保守方向（占槽）处理。
+        entry.idle = None;
         // 走到这里的调用方拿到的都是宿主**明确**给出的布尔值，所以它可以同时
         // 写展示态与观测时间（采集侧不经此函数，见 `driver_observation::normalize`）。
         entry.session_observation = Some(
@@ -585,6 +590,26 @@ mod tests {
             idle: Some(false),
         };
         assert!(!gone.holds_lease(), "an unloaded session holds nothing");
+    }
+
+    /// 升级瞬间的兼容性：旧 `observations.json` 里没有 `idle` 字段。整条记录必须
+    /// 仍然可反序列化，`idle` 落成 `None`，并在 `alive: true` 时继续占槽——否则
+    /// 升级后的第一拍会把该占的名额全放掉，直接超发并发。
+    #[test]
+    fn legacy_observation_without_idle_field_still_holds_its_lease() {
+        let file: ObservationFile = serde_json::from_value(serde_json::json!({"threads":{
+            "thread-1":{"alive":true,"session_observation":"loaded"}
+        }}))
+        .unwrap();
+        let entry = &file.threads["thread-1"];
+        assert_eq!(
+            entry.idle, None,
+            "a missing idle field must deserialize to None"
+        );
+        assert!(
+            entry.holds_lease(),
+            "an upgraded legacy record must conservatively keep its slot"
+        );
     }
 
     /// 坏 `idle` 字段只降级它自己：整条记录仍可反序列化，且同一份文件里别的

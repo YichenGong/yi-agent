@@ -2142,7 +2142,7 @@ impl BoardService {
     ///
     /// 三类卡**永远**保留租约：
     ///
-    /// 1. 会话观测为正在跑回合（`alive && !idle`）；
+    /// 1. 会话观测为正在跑回合或旧格式缺省（`alive && idle != Some(true)`）；
     /// 2. 会话还没被观测过（daemon 刚起、宿主还没上报）——缺证据不是死亡的证据，
     ///    凭它放名额会直接超限；
     /// 3. 刚认领、`thread_id` 还没回来的卡（它有一个在飞的 `launch` 动作）——
@@ -6112,7 +6112,18 @@ mod tests {
         let (service, _source) = service_with_merge_bound_card(&project);
         peak_of(&service, 1);
         service.merge_request("card-1").unwrap();
-        // 峰值 1,而这张卡自己的会话已经在跑并占着那一份。
+        // 峰值 1,这张卡自己的会话手握着那一份名额。
+        //
+        // 这一拍**完全不报告** `thread-1`（传空事实 + 空结果）:观测里没有它的
+        // 记录，`reconcile_leases` 走「缺证据」的保守分支（卡不是终态就继续占），
+        // 手动记的那份租约因此活到 `promote_merge_queue` 看见它。
+        //
+        // 为什么不用 `facts("thread-1", true, true)`：那是 `idle: true`，本拍开头
+        // 新增的 `reconcile_leases` 会先把这份租约放掉，`already_leased` 变成
+        // false，测试就退化成「重新领一份」而不是它名字说的「复用已有的一份」。
+        // 也不能用 `idle: false`：`merge_binding` 把「活着且不空闲」判为会话正忙，
+        // 这一拍直接 `Skip` 合并，同样测不到复用。
+        //
         // 先取租约再进锁:同一个表达式里锁两次就是自锁。
         let leases_dir = service.leases_dir.clone().unwrap();
         let own_lease = crate::lease::acquire_in(&leases_dir, 1).expect("the card's own lease");
@@ -6120,10 +6131,18 @@ mod tests {
             .lock()
             .leases
             .insert(CardId::new("card-1"), own_lease);
-        let action = resume_action(&service, &[facts("thread-1", true, true)]);
+        let action = resume_action(&service, &[]);
         assert!(
             action.is_some(),
             "an already-leased card must still merge: {action:?}"
+        );
+        // 复用而不是重领:峰值 1 时再 `acquire_in` 必然拿不到,一旦实现退化成
+        // "每次都领新名额",这里会看到 0 份而不是 1 份。
+        let inner = service.lock();
+        assert_eq!(inner.leases.len(), 1, "复用已有名额:不得再领第二份");
+        assert!(
+            inner.leases.contains_key(&CardId::new("card-1")),
+            "复用后那份名额必须仍归 card-1"
         );
     }
 
