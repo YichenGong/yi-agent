@@ -1426,7 +1426,10 @@ async fn observe_preview_event(
                 && !result.is_error
             {
                 let store_handle = store.preview_store(thread_id, preview_storage_root);
-                let summary = preview_summary_for(&rel);
+                // 摘要统一用工作区相对路径：工具入参常是绝对路径，直接落进
+                // `更新 /abs/path/...` 会与 bash 摘要风格割裂（spec §3.9）。
+                let display = store_handle.display_rel_path(&rel);
+                let summary = preview_summary_for(std::path::Path::new(&display));
                 match store_handle.record_step(
                     Some(turn_id.to_string()),
                     std::slice::from_ref(&rel),
@@ -1518,8 +1521,15 @@ async fn record_bash_step(
     let record_turn_id = turn_id.to_string();
     let changed = diff.changed;
     let hints = diff.hints;
+    let unavailable = diff.unprecached_modified;
     let recorded = tokio::task::spawn_blocking(move || {
-        record_store.record_step_with_hints(Some(record_turn_id), &changed, &hints, summary)
+        record_store.record_step_with_hints(
+            Some(record_turn_id),
+            &changed,
+            &hints,
+            &unavailable,
+            summary,
+        )
     })
     .await;
     let record = match recorded {
