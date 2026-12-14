@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ProcessInfo } from "../lib/protocol";
 import type { RpcClient } from "../lib/rpc";
 import {
+  activeSteps,
   nextPlayableStep,
   validatePreviewUrl,
   type PreviewStep,
@@ -48,6 +49,9 @@ export interface PreviewState {
   /** 手动刷新：每次自增，面板据此给 iframe 换一个 cache-buster。 */
   reloadNonce: number;
   reload: () => void;
+  /** LIVE 态收到新快照后是否自动刷新 iframe（回放 checkout 始终刷新）。 */
+  autoReload: boolean;
+  toggleAutoReload: () => void;
   viewport: ViewportId;
   setViewport: (next: ViewportId) => void;
   /** 演示加宽（由 `ThreadDetailPanel` 换算成 640px 的临时栏宽）。 */
@@ -70,6 +74,9 @@ export interface PreviewState {
 }
 
 const STORAGE_PREFIX = "yi-agent.preview.url.";
+const AUTO_RELOAD_STORAGE_PREFIX = "yi-agent.preview.autoReload.";
+/** 落盘/还原后等待本地打包器重新产物的防抖延迟（ms）。 */
+const AUTO_RELOAD_DELAY_MS = 180;
 
 function readStoredUrl(threadId: string | null): string {
   if (threadId === null) return "";
@@ -88,6 +95,37 @@ function writeStoredUrl(threadId: string | null, url: string): void {
     else globalThis.sessionStorage?.setItem(STORAGE_PREFIX + threadId, url);
   } catch {
     // 同上：写不进去只是记不住，不该让预览台报错。
+  }
+}
+
+/**
+ * 每条会话的自动刷新偏好。缺省为开：预览台的核心价值就是「改完就看到」，
+ * 默认关等于把实验特性的一半能力藏起来。
+ */
+function readStoredAutoReload(threadId: string | null): boolean {
+  if (threadId === null) return true;
+  try {
+    const raw = globalThis.sessionStorage?.getItem(
+      AUTO_RELOAD_STORAGE_PREFIX + threadId,
+    );
+    if (raw === "0") return false;
+    if (raw === "1") return true;
+    return true;
+  } catch {
+    // 隐私模式 / 无 sessionStorage：按默认开启处理，功能本身不受影响。
+    return true;
+  }
+}
+
+function writeStoredAutoReload(threadId: string | null, enabled: boolean): void {
+  if (threadId === null) return;
+  try {
+    globalThis.sessionStorage?.setItem(
+      AUTO_RELOAD_STORAGE_PREFIX + threadId,
+      enabled ? "1" : "0",
+    );
+  } catch {
+    // 同上：记不住偏好只是降级，不该让预览台报错。
   }
 }
 
@@ -147,6 +185,9 @@ export function usePreviewState({
   const [checkoutStep, setCheckoutStep] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [intervalMs, setIntervalMs] = useState<PreviewIntervalMs>(1500);
+  const [autoReload, setAutoReload] = useState<boolean>(() =>
+    readStoredAutoReload(threadId),
+  );
   const [hotReloadToast, setHotReloadToast] = useState<PreviewHotReloadToast | null>(
     null,
   );
@@ -165,18 +206,60 @@ export function usePreviewState({
   checkoutRef.current = checkoutStep;
   const intervalRef = useRef(intervalMs);
   intervalRef.current = intervalMs;
+  const autoReloadRef = useRef(autoReload);
+  autoReloadRef.current = autoReload;
+  /** 待触发的防抖刷新计时器；同一时刻最多一个。 */
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** `play()` 在尾部按下时置真：下一次 tick 从第一步（而非当前步）重放。 */
+  const restartFromStartRef = useRef(false);
+
+  const clearScheduledReload = useCallback(() => {
+    if (reloadTimerRef.current !== null) {
+      clearTimeout(reloadTimerRef.current);
+      reloadTimerRef.current = null;
+    }
+  }, []);
+
+  /**
+   * 排一次「等打包器出新产物」后的 iframe 刷新。
+   *
+   * 不立刻换 cache-buster：checkout 刚写完文件，dev server 的 watch 还没重建完，
+   * 立刻刷新拿到的仍是旧 bundle。180ms 内连续触发（回放连走两步、快照密集到达）
+   * 只保留最后一次，避免刷新风暴。
+   */
+  const scheduleReload = useCallback(() => {
+    clearScheduledReload();
+    reloadTimerRef.current = setTimeout(() => {
+      reloadTimerRef.current = null;
+      setReloadNonce((n) => n + 1);
+    }, AUTO_RELOAD_DELAY_MS);
+  }, [clearScheduledReload]);
+
+  const toggleAutoReload = useCallback(() => {
+    // 立即回写 ref：同一批事件里连点两下时，第二次不能读到渲染前的旧值。
+    const next = !autoReloadRef.current;
+    autoReloadRef.current = next;
+    writeStoredAutoReload(threadIdRef.current, next);
+    setAutoReload(next);
+  }, []);
+
+  // 卸载时掐掉未触发的刷新，避免卸载后 setState。
+  useEffect(() => clearScheduledReload, [clearScheduledReload]);
 
   const detectedUrls = useMemo(() => detectedPreviewUrls(processes), [processes]);
 
   // ── 会话切换：地址按会话记忆，时间轴/回放/提示一律清空 ───────────────────
   useEffect(() => {
     setUrlState(readStoredUrl(threadId));
+    setAutoReload(readStoredAutoReload(threadId));
     setSteps([]);
     setCheckoutStep(null);
     setPlaying(false);
     setHotReloadToast(null);
     setError(null);
-  }, [threadId]);
+    clearScheduledReload();
+    restartFromStartRef.current = false;
+  }, [threadId, clearScheduledReload]);
 
   const setUrl = useCallback((next: string) => {
     setUrlState(next);
@@ -245,8 +328,11 @@ export function usePreviewState({
           checkout_step?: number | null;
         }>("preview/checkout", { thread_id: id, step });
         if (threadIdRef.current !== id) return false;
-        setCheckoutStep(r.checkout_step ?? step);
+        const landed = r.checkout_step ?? step;
+        setCheckoutStep(landed);
+        checkoutRef.current = landed;
         setError(null);
+        scheduleReload();
         // 工作区文件被整体改写 → 本地 dev server 必然热重载：用同一颗提示胶囊
         // 把「文件变了」与「画面刷新了」在视觉上锚在一起（spec §4.1）。
         const files =
@@ -261,7 +347,7 @@ export function usePreviewState({
         return false;
       }
     },
-    [request],
+    [request, scheduleReload],
   );
 
   /** 用户主动 checkout（点胶囊 / 拖进度条 / 回到 LIVE）：要先停下自动回放。 */
@@ -275,14 +361,22 @@ export function usePreviewState({
 
   const play = useCallback(() => {
     if (!enabledRef.current || stepsRef.current.length === 0) return;
-    // 已经停在尾部（或从未开始）时，从头重放：否则按播放什么都不动。
-    if (nextPlayableStep(stepsRef.current, checkoutRef.current) === null) {
-      void runCheckout(null);
-    }
+    // 全是「跳过」时没有可回放的画面：不进播放态，否则播放键看起来按了却永远不动。
+    if (activeSteps(stepsRef.current).length === 0) return;
+    // 已经停在尾部（或从未开始）时，下一次 tick 从第一步重放。
+    //
+    // 不能在这里直接 `checkout(null)`：那是异步 RPC，播放 effect 的第一次 tick
+    // 会带着旧的 `checkoutRef`（仍是尾部步号）先跑起来，判定「没有下一步」立刻
+    // 停下——尾部重放永远不会发生。改用一个标志位把「从头」交给 tick。
+    restartFromStartRef.current =
+      nextPlayableStep(stepsRef.current, checkoutRef.current) === null;
     setPlaying(true);
-  }, [runCheckout]);
+  }, []);
 
-  const pause = useCallback(() => setPlaying(false), []);
+  const pause = useCallback(() => {
+    restartFromStartRef.current = false;
+    setPlaying(false);
+  }, []);
 
   /**
    * 自动回放：串行 `setTimeout` 而不是 `setInterval`。
@@ -297,7 +391,9 @@ export function usePreviewState({
     let timer: number | undefined;
     const tick = () => {
       if (cancelled) return;
-      const next = nextPlayableStep(stepsRef.current, checkoutRef.current);
+      const current = restartFromStartRef.current ? null : checkoutRef.current;
+      restartFromStartRef.current = false;
+      const next = nextPlayableStep(stepsRef.current, current);
       if (next === null) {
         setPlaying(false);
         return;
@@ -345,7 +441,9 @@ export function usePreviewState({
       return [...prev.filter((s) => s.step !== step.step), merged].sort(byStep);
     });
     setHotReloadToast({ step: step.step, files: step.files });
-  }, []);
+    // 只看 LIVE：回放停在历史快照上时，新快照不该把画面拽走（checkout 自己会刷新）。
+    if (autoReloadRef.current && checkoutRef.current === null) scheduleReload();
+  }, [scheduleReload]);
 
   /** 标记/取消跳过；乐观更新，失败回滚（跳过只是展示偏好，不该等一个 RTT）。 */
   const toggleSkipped = useCallback(
@@ -396,6 +494,8 @@ export function usePreviewState({
     detectedUrls,
     reloadNonce,
     reload,
+    autoReload,
+    toggleAutoReload,
     viewport,
     setViewport,
     demoWide,
