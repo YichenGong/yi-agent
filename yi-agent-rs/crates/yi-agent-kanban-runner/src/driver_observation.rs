@@ -174,6 +174,7 @@ pub fn normalize(
                         last_seen_alive_at: Some(now),
                         session_observation: Some(SessionObservation::Loaded.as_str().to_string()),
                         observed_at: Some(now.to_rfc3339()),
+                        idle: None,
                     }
                 }
                 None => {
@@ -190,6 +191,7 @@ pub fn normalize(
                             SessionObservation::NotLoaded.as_str().to_string(),
                         ),
                         observed_at: Some(now.to_rfc3339()),
+                        idle: None,
                     }
                 }
             },
@@ -221,6 +223,7 @@ pub fn normalize(
                                     .to_string(),
                                 ),
                                 observed_at: Some(now.to_rfc3339()),
+                                idle: None,
                             },
                             // 缺字段：**不**写展示态，也**不**借默认值刷新时间。
                             None => Observation {
@@ -229,6 +232,7 @@ pub fn normalize(
                                     .and_then(|old| old.last_seen_alive_at),
                                 session_observation: None,
                                 observed_at: None,
+                                idle: None,
                             },
                         }
                     }
@@ -238,6 +242,7 @@ pub fn normalize(
                         last_seen_alive_at: previous_entry.and_then(|old| old.last_seen_alive_at),
                         session_observation: None,
                         observed_at: None,
+                        idle: None,
                     },
                 }
             }
@@ -564,6 +569,7 @@ mod tests {
                 last_seen_alive_at: Some(at(8, 35)),
                 session_observation: None,
                 observed_at: None,
+                idle: None,
             },
         );
         let normalized = normalize(&input, &relevant(&["t"]), &previous, at(10, 0));

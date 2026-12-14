@@ -58,6 +58,17 @@ fn optional_string<'de, D: serde::Deserializer<'de>>(
     Ok(value.as_str().map(str::to_owned))
 }
 
+/// 容错布尔反序列化：坏类型（字符串、数字、对象、数组）当作缺失。
+///
+/// 理由同 [`optional_string`]：一个坏 `idle` 不该让整份 `observations.json`
+/// 退回空表，把别的会话的有效记录一起抹掉。
+fn optional_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(value.as_bool())
+}
+
 /// 一个会话的最近一次观测。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
@@ -70,6 +81,14 @@ pub struct Observation {
     /// 这一拍展示态对应的时间（RFC3339）。**不是**最后活动时间。
     #[serde(default, deserialize_with = "optional_string")]
     pub observed_at: Option<String>,
+    /// 这一拍会话是否空闲（`true` = 已停下、没有活跃回合；`false` = 正在跑回合或
+    /// 等审批；`None` = 未加载或旧文件缺字段）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_bool"
+    )]
+    pub idle: Option<bool>,
 }
 
 impl Observation {
@@ -95,6 +114,17 @@ impl Observation {
             .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
             .map(|at| at.with_timezone(&Local))
     }
+
+    /// 这个会话此刻是否应占用一个全局并发槽位。
+    ///
+    /// 只有「仍在宿主内存里 **且** 不是已知空闲」才占槽：
+    /// - `alive == false`：已卸载，不占槽；
+    /// - `alive == true && idle == Some(true)`：仅留在热表里，没有活跃回合，不占槽；
+    /// - `alive == true && idle == Some(false)`：正在跑回合或等审批，必须占槽；
+    /// - `alive == true && idle == None`：旧观测缺 `idle` 字段，保守按占槽算。
+    pub fn holds_lease(&self) -> bool {
+        self.alive && self.idle != Some(true)
+    }
 }
 
 /// 整份观测文件。
@@ -116,6 +146,7 @@ impl ObservationFile {
                 last_seen_alive_at: None,
                 session_observation: None,
                 observed_at: None,
+                idle: None,
             });
         entry.alive = alive;
         // 走到这里的调用方拿到的都是宿主**明确**给出的布尔值，所以它可以同时
@@ -403,6 +434,7 @@ mod tests {
                 last_seen_alive_at: None,
                 session_observation: Some("not_loaded".to_string()),
                 observed_at: Some("2026-11-03T10:00:00+08:00".to_string()),
+                idle: None,
             },
         );
         assert_eq!(for_card(card, &file), SessionObservation::NotLoaded);
@@ -445,6 +477,7 @@ mod tests {
                 last_seen_alive_at: None,
                 session_observation: None,
                 observed_at: None,
+                idle: None,
             },
         );
         assert!(
@@ -459,6 +492,7 @@ mod tests {
                 last_seen_alive_at: None,
                 session_observation: Some("not_loaded".to_string()),
                 observed_at: Some("2026-11-03T10:00:00+08:00".to_string()),
+                idle: None,
             },
         );
         assert!(stale(card, &file).is_some());
@@ -470,6 +504,7 @@ mod tests {
                 last_seen_alive_at: Some(at(1, 0)),
                 session_observation: Some("loaded".to_string()),
                 observed_at: Some("2026-11-03T10:00:00+08:00".to_string()),
+                idle: None,
             },
         );
         assert!(stale(card, &file).is_none(), "loaded is not stale");
@@ -499,6 +534,78 @@ mod tests {
             file.threads["thread-1"].last_seen_alive_at,
             Some(at(1, 0)),
             "a dead sighting must not overwrite the last-alive time"
+        );
+    }
+
+    /// 租约只为「真正在跑的会话」持有：仍在宿主热表里但已空闲的会话必须还槽，
+    /// 而忙着的、以及旧格式缺 `idle` 字段的（保守）都继续占槽。
+    #[test]
+    fn holds_lease_releases_loaded_idle_session_but_keeps_busy_and_legacy_unknown() {
+        let busy = Observation {
+            alive: true,
+            last_seen_alive_at: None,
+            session_observation: Some("loaded".to_string()),
+            observed_at: None,
+            idle: Some(false),
+        };
+        assert!(
+            busy.holds_lease(),
+            "a busy loaded session must hold its slot"
+        );
+
+        let idle = Observation {
+            alive: true,
+            last_seen_alive_at: None,
+            session_observation: Some("loaded".to_string()),
+            observed_at: None,
+            idle: Some(true),
+        };
+        assert!(
+            !idle.holds_lease(),
+            "a loaded but idle session must release its slot"
+        );
+
+        let legacy = Observation {
+            alive: true,
+            last_seen_alive_at: None,
+            session_observation: Some("loaded".to_string()),
+            observed_at: None,
+            idle: None,
+        };
+        assert!(
+            legacy.holds_lease(),
+            "a legacy record without idle must conservatively keep its slot"
+        );
+
+        let gone = Observation {
+            alive: false,
+            last_seen_alive_at: None,
+            session_observation: Some("not_loaded".to_string()),
+            observed_at: None,
+            idle: Some(false),
+        };
+        assert!(!gone.holds_lease(), "an unloaded session holds nothing");
+    }
+
+    /// 坏 `idle` 字段只降级它自己：整条记录仍可反序列化，且同一份文件里别的
+    /// 条目不受牵连。
+    #[test]
+    fn corrupt_idle_field_degrades_to_none_without_dropping_entry() {
+        let obs: Observation =
+            serde_json::from_value(serde_json::json!({"alive": true, "idle": "bad"})).unwrap();
+        assert!(obs.alive);
+        assert_eq!(obs.idle, None, "a bad idle must degrade to None");
+
+        let file: ObservationFile = serde_json::from_value(serde_json::json!({"threads":{
+            "bad":{"alive":true,"idle":"bad"},
+            "good":{"alive":true,"idle":true}
+        }}))
+        .unwrap();
+        assert_eq!(file.threads["bad"].idle, None);
+        assert_eq!(file.threads["good"].idle, Some(true));
+        assert!(
+            !file.threads["good"].holds_lease(),
+            "a well-formed idle entry still drives the lease decision"
         );
     }
 }

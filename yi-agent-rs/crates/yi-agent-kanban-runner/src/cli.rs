@@ -2420,6 +2420,7 @@ mod tests {
                 last_seen_alive_at: None,
                 session_observation: Some("not_loaded".to_string()),
                 observed_at: Some(now.to_rfc3339()),
+                idle: None,
             },
         );
         crate::observation::save(dir.path(), &observations).unwrap();
