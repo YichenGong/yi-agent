@@ -4674,3 +4674,428 @@ async fn interjecting_records_last_input_at() {
     provider.release.notify_waiters();
     h.shutdown().await;
 }
+
+/// Regression: with `live_preview` on, the driver's preview hook must be a pure
+/// observer — it must never swallow `AgentEvent::ToolCall` for `write`/`edit`, nor
+/// any successful `AgentEvent::ToolResult`.
+///
+/// Before the fix, the preview match arms consumed both: `write`/`edit` never
+/// emitted `item/started`, and every successful tool result (non-bash included)
+/// never reached the translator, so `finish_turn` later swept those cards into
+/// `failed` with no result.
+///
+/// The preview snapshot root is `instance_home_dir()`, which the driver hard-codes,
+/// so this test pre-cleans and post-cleans that one thread's snapshot directory to
+/// stay repeatable without touching unrelated state.
+#[tokio::test(flavor = "multi_thread")]
+async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enabled() {
+    use yi_agent_core::provider::{ProviderEvent, StopReason};
+
+    /// Step 0 asks for three tools in one batch; step 1 ends the turn.
+    ///
+    /// Note: `StopReason` has no `ToolUse` variant — the loop continues whenever the
+    /// assistant message carries tool uses, so `EndTurn` is the correct stop here.
+    struct PreviewToolTestProvider {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl yi_agent_core::Provider for PreviewToolTestProvider {
+        async fn call_stream(
+            &self,
+            _req: yi_agent_core::provider::ProviderRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, ProviderEvent>,
+            yi_agent_core::provider::ProviderError,
+        > {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            let events = match n {
+                0 => vec![
+                    ProviderEvent::ToolUseStart {
+                        id: "call-read-1".into(),
+                        name: "read".into(),
+                    },
+                    ProviderEvent::ToolUseDelta {
+                        id: "call-read-1".into(),
+                        partial_json: serde_json::json!({ "path": "notes.txt" }).to_string(),
+                    },
+                    ProviderEvent::ToolUseEnd {
+                        id: "call-read-1".into(),
+                    },
+                    ProviderEvent::ToolUseStart {
+                        id: "call-write-ok".into(),
+                        name: "write".into(),
+                    },
+                    ProviderEvent::ToolUseDelta {
+                        id: "call-write-ok".into(),
+                        partial_json: serde_json::json!({
+                            "path": "hello.txt",
+                            "content": "after"
+                        })
+                        .to_string(),
+                    },
+                    ProviderEvent::ToolUseEnd {
+                        id: "call-write-ok".into(),
+                    },
+                    ProviderEvent::ToolUseStart {
+                        id: "call-write-err".into(),
+                        name: "write".into(),
+                    },
+                    ProviderEvent::ToolUseDelta {
+                        id: "call-write-err".into(),
+                        partial_json: serde_json::json!({
+                            "path": "denied.txt",
+                            "content": "nope"
+                        })
+                        .to_string(),
+                    },
+                    ProviderEvent::ToolUseEnd {
+                        id: "call-write-err".into(),
+                    },
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+                _ => vec![
+                    ProviderEvent::TextDelta("all done".into()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+            };
+            Ok(futures::stream::iter(events).boxed())
+        }
+    }
+
+    /// A non-edit tool: the bug swallowed its successful `ToolResult`, leaving the
+    /// card open for `finish_turn` to mark `failed`.
+    struct FakeReadTool;
+
+    #[async_trait]
+    impl yi_agent_core::Tool for FakeReadTool {
+        fn name(&self) -> &str {
+            "read"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn description(&self) -> &str {
+            "fake read"
+        }
+        async fn call(&self, _args: serde_json::Value) -> yi_agent_core::ToolResult {
+            yi_agent_core::ToolResult::text("file contents")
+        }
+    }
+
+    /// An edit tool that writes into the same workspace the preview recorder reads,
+    /// and fails for one path so both the success and failure paths are covered.
+    struct FakeWriteTool {
+        workspace: std::path::PathBuf,
+    }
+
+    #[async_trait]
+    impl yi_agent_core::Tool for FakeWriteTool {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn description(&self) -> &str {
+            "fake write"
+        }
+        async fn call(&self, args: serde_json::Value) -> yi_agent_core::ToolResult {
+            let path = args["path"].as_str().unwrap_or_default();
+            if path == "denied.txt" {
+                return yi_agent_core::ToolResult::error("permission denied");
+            }
+            let content = args["content"].as_str().unwrap_or_default();
+            std::fs::write(self.workspace.join(path), content).unwrap();
+            yi_agent_core::ToolResult::text(format!("wrote {path}"))
+        }
+    }
+
+    let workspace = tempfile::TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("hello.txt"), "before").unwrap();
+
+    let thread_id = "thread-preview-non-consuming".to_string();
+    // The driver records snapshots under `instance_home_dir()`; clear this thread's
+    // slice first so a previous run's manifest cannot influence this one.
+    let snapshot_dir = crate::server::instance_home_dir()
+        .join("preview-snapshots")
+        .join(&thread_id);
+    let _ = std::fs::remove_dir_all(&snapshot_dir);
+
+    // One store, rooted at the workspace: the preview recorder resolves paths
+    // against `store.workdir()`, which must be the directory the fake tools write.
+    let store = Arc::new(
+        crate::thread_store::ThreadStore::new(workspace.path())
+            .with_preview_gate(crate::preview_gate::constant(true)),
+    );
+    let now = crate::thread_store::now_millis();
+    store
+        .create(&crate::thread_store::ThreadMeta {
+            thread_id: thread_id.clone(),
+            cwd: workspace.path().to_string_lossy().to_string(),
+            model: crate::test_support::TEST_MODEL.to_string(),
+            created_at: now,
+            updated_at: now,
+            // A non-`None` title makes `store.touch()` return `false`, so the driver
+            // does not spawn title generation (an extra provider call that would
+            // shift the scripted step counter).
+            title: Some("preview".to_string()),
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            preserve_thinking: true,
+            avatar: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+            role: None,
+            tag: None,
+            extra_roots: Vec::new(),
+        })
+        .expect("thread meta must persist");
+
+    let mut registry = yi_agent_core::ToolRegistry::new();
+    registry.register(Arc::new(FakeReadTool));
+    registry.register(Arc::new(FakeWriteTool {
+        workspace: workspace.path().to_path_buf(),
+    }));
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(PreviewToolTestProvider {
+        step: AtomicUsize::new(0),
+    });
+    let config = yi_agent_core::AgentConfig {
+        model: crate::test_support::TEST_MODEL.to_string(),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let agent = yi_agent_core::Agent::new(provider.clone(), Arc::new(registry), config.clone());
+
+    let (prompt_tx, prompt_rx) = mpsc::channel::<TurnPrompt>(8);
+    let (_interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
+    let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(16);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let (_session_tx, session_rx) = mpsc::channel::<SessionCommand>(8);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let (hub, client) = test_hub(server_w);
+
+    let handle = tokio::spawn(run_thread_driver(
+        thread_id.clone(),
+        agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        Arc::new(AtomicUsize::new(0)),
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(60),
+        Arc::new(AtomicU64::new(1)),
+        None,
+        store.clone(),
+        ThreadSession::new_status(),
+        provider,
+        config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        workspace.path().to_path_buf(),
+        None,
+        None,
+        crate::session::empty_context_inspector(),
+    ));
+
+    prompt_tx
+        .send(TurnPrompt {
+            turn_id: "turn-1".into(),
+            prompt: "run tools".into(),
+            activate: None,
+            attachments: Vec::new(),
+            image_blocks: Vec::new(),
+            image_refs: Vec::new(),
+            display_text: "run tools".into(),
+        })
+        .await
+        .unwrap();
+
+    let mut client_r = BufReader::new(client_r);
+    let mut started_calls: Vec<String> = Vec::new();
+    let mut completed_calls: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut preview_snapshots = 0usize;
+    let mut turn_status = None;
+
+    for _ in 0..64 {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(EVENT_WAIT, client_r.read_line(&mut buf))
+            .await
+            .expect("timed out waiting for notification")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+        match v["method"].as_str() {
+            Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
+                started_calls.push(v["params"]["item"]["call_id"].as_str().unwrap().to_string());
+            }
+            Some("item/completed") if v["params"]["item"]["type"] == "toolCall" => {
+                let item = &v["params"]["item"];
+                completed_calls.insert(
+                    item["call_id"].as_str().unwrap().to_string(),
+                    (
+                        item["status"].as_str().unwrap().to_string(),
+                        item["result"].as_str().map(str::to_string),
+                    ),
+                );
+            }
+            Some("preview/snapshotAdded") => {
+                preview_snapshots += 1;
+            }
+            Some("turn/completed") => {
+                turn_status = v["params"]["status"].as_str().map(str::to_string);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // `turn/completed` is broadcast before persistence; `Finished` is sent only
+    // after `append_turn` returns, so draining it makes the page read safe.
+    let ev = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+        .await
+        .expect("timed out waiting for TurnEvent::Finished")
+        .unwrap();
+    // `TurnEvent` deliberately has no `Debug` (it carries no payload here, but the
+    // enum is `pub(crate)` and unprinted), so assert without formatting it.
+    assert!(
+        matches!(ev, TurnEvent::Finished { .. }),
+        "the first driver event after the turn must be TurnEvent::Finished"
+    );
+    drop(prompt_tx);
+    let _ = handle.await;
+
+    assert_eq!(
+        turn_status.as_deref(),
+        Some("completed"),
+        "the turn itself must complete normally"
+    );
+    assert_eq!(
+        started_calls,
+        vec!["call-read-1", "call-write-ok", "call-write-err"],
+        "live_preview must not swallow ToolCall for write/edit, and must preserve batch order"
+    );
+    assert_eq!(
+        completed_calls.len(),
+        3,
+        "every tool must close exactly once: {completed_calls:?}"
+    );
+
+    let read = completed_calls
+        .get("call-read-1")
+        .expect("the non-edit tool must receive a completed card");
+    assert_eq!(read.0, "completed", "read must close as completed");
+    assert!(
+        read.1
+            .as_deref()
+            .is_some_and(|r| r.contains("file contents")),
+        "live_preview must not swallow a successful non-edit ToolResult: {read:?}"
+    );
+
+    let wrote = completed_calls
+        .get("call-write-ok")
+        .expect("the successful write must receive a completed card");
+    assert_eq!(
+        wrote.0, "completed",
+        "successful write must close as completed"
+    );
+    assert!(
+        wrote
+            .1
+            .as_deref()
+            .is_some_and(|r| r.contains("wrote hello.txt")),
+        "live_preview must preserve the successful write ToolResult: {wrote:?}"
+    );
+
+    let denied = completed_calls
+        .get("call-write-err")
+        .expect("the failing write must receive a failed card");
+    assert_eq!(denied.0, "failed", "failed write must close as failed");
+    assert!(
+        denied
+            .1
+            .as_deref()
+            .is_some_and(|r| r.contains("permission denied")),
+        "a failed write must still surface its real error result: {denied:?}"
+    );
+
+    assert_eq!(
+        preview_snapshots, 1,
+        "only the successful write should record a preview snapshot"
+    );
+
+    // Persistence: exactly the three real calls, with no phantom trailing `failed`
+    // entries that `finish_turn` used to append for tools left open.
+    let page = store
+        .read_items_page(&thread_id, &crate::thread_store::ReadItemsQuery::default())
+        .expect("page read must succeed")
+        .expect("thread must exist");
+    let persisted_tools: Vec<_> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            crate::protocol::Item::ToolCall {
+                call_id,
+                status,
+                result,
+                ..
+            } => Some((call_id.as_str(), status.clone(), result.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        persisted_tools.len(),
+        3,
+        "the turn must persist exactly the three real tool calls, got {persisted_tools:?}"
+    );
+    assert!(
+        persisted_tools.iter().any(|(id, st, res)| {
+            *id == "call-read-1"
+                && *st == crate::protocol::ToolStatus::Completed
+                && res.as_deref().is_some_and(|r| r.contains("file contents"))
+        }),
+        "persisted read call must be completed with its result: {persisted_tools:?}"
+    );
+    assert!(
+        persisted_tools.iter().any(|(id, st, res)| {
+            *id == "call-write-ok"
+                && *st == crate::protocol::ToolStatus::Completed
+                && res
+                    .as_deref()
+                    .is_some_and(|r| r.contains("wrote hello.txt"))
+        }),
+        "persisted successful write must be completed with its result: {persisted_tools:?}"
+    );
+    assert!(
+        persisted_tools.iter().any(|(id, st, res)| {
+            *id == "call-write-err"
+                && *st == crate::protocol::ToolStatus::Failed
+                && res
+                    .as_deref()
+                    .is_some_and(|r| r.contains("permission denied"))
+        }),
+        "persisted failed write must be failed with its error result: {persisted_tools:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&snapshot_dir);
+}
