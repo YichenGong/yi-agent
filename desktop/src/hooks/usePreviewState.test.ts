@@ -14,7 +14,9 @@ import { renderHook, act, cleanup } from "@testing-library/react";
 import { usePreviewState } from "./usePreviewState";
 import {
   notifyPreviewSnapshotAdded,
+  notifyPreviewTurnStarted,
   resetPreviewSnapshotListeners,
+  resetPreviewTurnStartedListeners,
 } from "../lib/previewBus";
 import type { PreviewStep } from "../lib/preview";
 import type { ProcessInfo } from "../lib/protocol";
@@ -25,6 +27,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   resetPreviewSnapshotListeners();
+  resetPreviewTurnStartedListeners();
   sessionStorage.clear();
 });
 
@@ -343,5 +346,72 @@ describe("usePreviewState — 防抖自动刷新", () => {
     expect(
       request.mock.calls.filter(([method]) => method === "preview/checkout"),
     ).toHaveLength(0);
+  });
+});
+
+describe("usePreviewState — 起轮即退出回放", () => {
+  /**
+   * 新一轮开始时，回放必须立刻停。
+   *
+   * 后端在 turn 运行期间拒绝倒带（`cannot rewind preview while a turn is
+   * running`），若前端仍停在历史步号并继续自动回放，就会撞上一串 `invalid_params`
+   * 错误，画面却一动不动。所以「起轮」这件事必须主动把状态机推回 LIVE，
+   * 而不是等下一次 checkout 失败再收拾。
+   */
+  it("本会话起轮时立即停下自动回放并把 checkoutStep 归 null", async () => {
+    useFakeTimers();
+    const { client, request } = clientWith({
+      steps: [step(1), step(2), step(3)],
+      checkoutStepAtMount: 2,
+    });
+    const { result } = renderPreview(client);
+    await act(async () => {});
+
+    expect(result.current.checkoutStep).toBe(2);
+    expect(result.current.playing).toBe(false);
+
+    act(() => {
+      result.current.play();
+    });
+    expect(result.current.playing).toBe(true);
+
+    // 起轮：本会话的新 turn 开始。
+    act(() => {
+      notifyPreviewTurnStarted({ threadId: "t1" });
+    });
+
+    expect(result.current.playing).toBe(false);
+    expect(result.current.checkoutStep).toBeNull();
+
+    // 回放已停：推进计时器不该再发出任何倒带请求。
+    const before = request.mock.calls.filter(([m]) => m === "preview/checkout").length;
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    await act(async () => {});
+    const after = request.mock.calls.filter(([m]) => m === "preview/checkout").length;
+    expect(after).toBe(before);
+  });
+
+  it("别的会话起轮时不影响本会话的回放", async () => {
+    useFakeTimers();
+    const { client } = clientWith({
+      steps: [step(1), step(2)],
+      checkoutStepAtMount: 1,
+    });
+    const { result } = renderPreview(client);
+    await act(async () => {});
+
+    act(() => {
+      result.current.play();
+    });
+    expect(result.current.playing).toBe(true);
+
+    act(() => {
+      notifyPreviewTurnStarted({ threadId: "other-thread" });
+    });
+
+    expect(result.current.playing).toBe(true);
+    expect(result.current.checkoutStep).toBe(1);
   });
 });

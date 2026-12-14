@@ -236,6 +236,41 @@ describe("LivePreviewPanel", () => {
     renderPanel(makeState({ url: "", error: "method not found" }));
     expect(screen.getByText("method not found")).toBeTruthy();
   });
+
+  /**
+   * 刷新必须只改 `src`，不能换 `<iframe>` 的 DOM 节点。
+   *
+   * 换 `key` 会让 React 销毁并重建整个 `<iframe>`：画面先白屏再从零加载，
+   * 滚动位置与页面里的登录态全丢。这里断言的就是「同一个节点」——它是
+   * 「不销毁刷新」唯一可观察的判据。
+   */
+  it("reloading updates iframe src without remounting the DOM node", () => {
+    const { rerender } = render(
+      <I18nProvider language="zh-CN">
+        <LivePreviewPanel
+          state={makeState({ reloadNonce: 0 })}
+          processes={[]}
+          onJumpToDiff={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    const frameBefore = screen.getByTestId("preview-frame");
+    expect(frameBefore.getAttribute("src")).toBe("http://localhost:5173");
+
+    rerender(
+      <I18nProvider language="zh-CN">
+        <LivePreviewPanel
+          state={makeState({ reloadNonce: 1 })}
+          processes={[]}
+          onJumpToDiff={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const frameAfter = screen.getByTestId("preview-frame");
+    expect(frameAfter).toBe(frameBefore);
+    expect(frameAfter.getAttribute("src")).toContain("_yi_reload=1");
+  });
 });
 
 /*

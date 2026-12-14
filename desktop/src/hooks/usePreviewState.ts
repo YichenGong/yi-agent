@@ -21,7 +21,7 @@ import {
   type PreviewStep,
   type ViewportId,
 } from "../lib/preview";
-import { onPreviewSnapshotAdded } from "../lib/previewBus";
+import { onPreviewSnapshotAdded, onPreviewTurnStarted } from "../lib/previewBus";
 
 /** 回放步进间隔（毫秒）。三档固定值，不做自由输入。 */
 export type PreviewIntervalMs = 2500 | 1500 | 800;
@@ -484,6 +484,23 @@ export function usePreviewState({
       onSnapshotAdded(event.step);
     });
   }, [enabled, threadId, onSnapshotAdded]);
+
+  // ── 通知 → 状态：`turn/started` 退回 LIVE ─────────────────────────────────
+  //
+  // 轮次运行期间后端拒绝倒带。停在历史步号还继续自动回放，只会撞上一串
+  // `invalid_params` 而画面不动——所以起轮时主动把状态机推回 LIVE：
+  // 停播、清掉 checkout 步号（`checkoutRef` 同步清，否则下一次 tick 仍读旧步号）。
+  //
+  // 只认本会话：其它会话起轮与这里的画面无关。
+  useEffect(() => {
+    if (!enabled || threadId === null) return;
+    return onPreviewTurnStarted((event) => {
+      if (event.threadId !== threadId) return;
+      setPlaying(false);
+      checkoutRef.current = null;
+      setCheckoutStep(null);
+    });
+  }, [enabled, threadId]);
 
   const reload = useCallback(() => setReloadNonce((n) => n + 1), []);
   const toggleDemoWide = useCallback(() => setDemoWide((v) => !v), []);

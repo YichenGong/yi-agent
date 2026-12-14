@@ -1219,6 +1219,17 @@ export default function App() {
     currentId: sess.currentId,
   });
   /**
+   * 实时预览是否**真正**可用：开关打开、不是远端客户端、且活动槽位是本地。
+   *
+   * 预览的 `<iframe>` 加载的是**本机** dev server，`preview/*` 操作的也是本地
+   * 工作区——远端槽位下的预览没有意义（画面会是一张永远连不上的空白）。三处
+   * 使用点（`usePreviewState` 的 `enabled`、开关「开→关」的收拾 effect、
+   * `ThreadDetailPanel` 的预览 props）必须读同一个派生值，否则会出现「开关开、
+   * 面板在、但既拉不到也不还原」的半开状态。
+   */
+  const effectiveLivePreviewEnabled =
+    livePreviewEnabled && !isRemoteClient() && activeSlot === LOCAL_SLOT;
+  /**
    * 实时预览台的会话级状态（实验特性 `live_preview`）。
    *
    * 与进程状态并列创建：探测地址直接派生自 `proc.processes`，两者本来就同源。
@@ -1229,7 +1240,7 @@ export default function App() {
     request: rpc,
     threadId: sess.currentId,
     processes: proc.processes,
-    enabled: livePreviewEnabled,
+    enabled: effectiveLivePreviewEnabled,
   });
   /**
    * 预览状态的 ref 影子。
@@ -1252,14 +1263,14 @@ export default function App() {
    * 用 ref 记住上一帧而不是把副作用塞进 setter：开关可能被握手路径（非用户
    * 操作）改掉，只认 setter 会漏掉那条路。
    */
-  const prevLivePreviewEnabledRef = useRef(livePreviewEnabled);
+  const prevLivePreviewEnabledRef = useRef(effectiveLivePreviewEnabled);
   useEffect(() => {
     const prev = prevLivePreviewEnabledRef.current;
-    prevLivePreviewEnabledRef.current = livePreviewEnabled;
-    if (!prev || livePreviewEnabled) return;
+    prevLivePreviewEnabledRef.current = effectiveLivePreviewEnabled;
+    if (!prev || effectiveLivePreviewEnabled) return;
     previewRef.current.checkout(null);
     if (detailTabRef.current === "preview") changeDetailTabRef.current("subagents");
-  }, [livePreviewEnabled]);
+  }, [effectiveLivePreviewEnabled]);
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
   // 见 `hooks/useDiffState.ts`。面板开合不在这里：它属会话关注点，由下面几处
   // 调用点在重置 diff 的同一现场自己收起。
@@ -2891,9 +2902,9 @@ export default function App() {
       openInferenceTab,
     },
     preview: {
-      enabled: livePreviewEnabled,
+      enabled: effectiveLivePreviewEnabled,
       props:
-        livePreviewEnabled && sess.currentId !== null
+        effectiveLivePreviewEnabled && sess.currentId !== null
           ? {
               threadId: sess.currentId,
               state: preview,
