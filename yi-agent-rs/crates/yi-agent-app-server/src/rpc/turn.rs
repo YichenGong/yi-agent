@@ -68,25 +68,38 @@ pub(crate) async fn handle(
                 .get("threadId")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            // 实时预览台防丢代码护栏（spec §3.2 / §6）：若该会话正停在历史快照上，
+            // 实时预览台防丢代码护栏（spec §3.2 / §3.3）：若该会话正停在历史快照上，
             // 先还原工作区到 LIVE 最新态，再启动这一轮——确保 AI 永远基于最新代码
             // 继续开发，不会在旧快照上覆盖最新成果。
             //
-            // 放在 `start_turn_core` 之前（它才会投递 prompt、真正开跑）；开关关着
-            // 时不做（此时也不存在由录制钩子产生的回放态）。失败只记警告、不阻断
+            // 放在 `start_turn_core` 之前（它才会投递 prompt、真正开跑）。
+            //
+            // **不受 `preview_enabled()` 门控**：曾经倒带过、随后关掉开关的会话
+            // （包括当前没被选中的其它会话）也必须在下一次发消息前回到 LIVE，
+            // 否则面板已卸载、再没有「回到 LIVE」按钮，工作区会永久卡在旧快照上。
+            // 无 manifest 时 `ensure_live_head()` 在第一次 `exists()` 就返回，不建
+            // 任何目录，故开关关着且从未用过的会话仍是零副作用。
+            //
+            // 磁盘 I/O 走 `spawn_blocking`（spec §3.7）。失败只记警告、不阻断
             // 这一轮：还原失败不该把用户的对话挡在门外。
             if let Some(thread_id) = &user_turn_thread {
                 let store = store_lookup(state.threads, state.workspaces, state.cfg, thread_id);
-                if store.preview_enabled() {
-                    let storage_root = crate::server::instance_home_dir();
-                    if let Err(err) = store
-                        .preview_store(thread_id, &storage_root)
-                        .ensure_live_head()
-                    {
+                let storage_root = crate::server::instance_home_dir();
+                let preview_store = store.preview_store(thread_id, &storage_root);
+                match tokio::task::spawn_blocking(move || preview_store.ensure_live_head()).await {
+                    Ok(Ok(_restored)) => {}
+                    Ok(Err(err)) => {
                         tracing::warn!(
                             thread_id = %thread_id,
                             %err,
                             "preview ensure_live_head before turn failed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            thread_id = %thread_id,
+                            %err,
+                            "preview ensure_live_head task failed"
                         );
                     }
                 }

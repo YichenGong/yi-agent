@@ -121,6 +121,48 @@ impl ThreadStore {
         store
     }
 
+    /// 本 store 已缓存的所有 thread 快照仓库。
+    ///
+    /// 关掉实验开关时要把**每一个**已加载会话从回放态还原到 LIVE（spec §3.3）：
+    /// 面板卸载后用户再也没有「回到 LIVE」按钮，只有服务端能统一收口。这里只返回
+    /// 已缓存的实例——从未碰过预览的会话根本没有条目，也就不需要还原。
+    pub(crate) fn cached_preview_stores(
+        &self,
+    ) -> Vec<Arc<crate::preview_snapshot::PreviewSnapshotStore>> {
+        let map = self
+            .preview_stores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.values().map(Arc::clone).collect()
+    }
+
+    /// 清掉一个会话的快照缓存与磁盘目录（`thread/delete` 成功后调用，spec §3.10）。
+    ///
+    /// 顺序是先摘缓存再删目录：缓存里的旧 `Arc` 一旦被 RPC/driver 继续复用，就会
+    /// 在目录已删后把所有步号与基线内存态带进下一个同 id 会话。删除失败只告警，
+    /// 不阻断会话删除——残留目录是可清理的垃圾，删会话失败却是用户操作失败。
+    pub(crate) fn purge_preview_store(&self, thread_id: &str, storage_root: &Path) {
+        {
+            let mut map = self
+                .preview_stores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.remove(thread_id);
+        }
+        let dir = storage_root.join("preview-snapshots").join(thread_id);
+        if !dir.exists() {
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            tracing::warn!(
+                thread_id,
+                path = %dir.display(),
+                %error,
+                "failed to remove preview snapshot directory"
+            );
+        }
+    }
+
     /// 存储根(`<cwd>/.yi-agent/threads`)。
     ///
     /// 供调用方从 root 反推会话工作区——`thread/delete` 分支拿不到 cwd(`server.rs`

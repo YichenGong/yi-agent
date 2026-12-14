@@ -5475,3 +5475,261 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
 
     let _ = std::fs::remove_dir_all(&snapshot_dir);
 }
+
+/// Regression (spec §3.9): a `write` whose `path` is the **absolute** workspace
+/// path must still produce a workspace-relative `summary`.
+///
+/// Tool inputs commonly carry absolute paths. Recording the raw argument gave
+/// `更新 /abs/path/src/a.txt`, which is both unreadable in the timeline and
+/// inconsistent with the bash path (`record_bash_step` always relativizes via
+/// the after-scan). The recorder normalizes through `display_rel_path`.
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_write_summary_uses_the_workspace_relative_path() {
+    use yi_agent_core::provider::{ProviderEvent, StopReason};
+
+    /// Step 0 writes one file by its absolute path; step 1 ends the turn.
+    struct AbsolutePathWriteProvider {
+        step: AtomicUsize,
+        target: std::path::PathBuf,
+    }
+
+    #[async_trait]
+    impl yi_agent_core::Provider for AbsolutePathWriteProvider {
+        async fn call_stream(
+            &self,
+            _req: yi_agent_core::provider::ProviderRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, ProviderEvent>,
+            yi_agent_core::provider::ProviderError,
+        > {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            let events = match n {
+                0 => vec![
+                    ProviderEvent::ToolUseStart {
+                        id: "call-write-abs".into(),
+                        name: "write".into(),
+                    },
+                    ProviderEvent::ToolUseDelta {
+                        id: "call-write-abs".into(),
+                        partial_json: serde_json::json!({
+                            "path": self.target.to_string_lossy(),
+                            "content": "hello"
+                        })
+                        .to_string(),
+                    },
+                    ProviderEvent::ToolUseEnd {
+                        id: "call-write-abs".into(),
+                    },
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+                _ => vec![
+                    ProviderEvent::TextDelta("done".into()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+            };
+            Ok(futures::stream::iter(events).boxed())
+        }
+    }
+
+    /// Writes the file it is told to; accepts both relative and absolute paths.
+    struct AbsoluteWriteTool {
+        workspace: std::path::PathBuf,
+    }
+
+    #[async_trait]
+    impl yi_agent_core::Tool for AbsoluteWriteTool {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn description(&self) -> &str {
+            "fake absolute write"
+        }
+        async fn call(&self, args: serde_json::Value) -> yi_agent_core::ToolResult {
+            let path = std::path::PathBuf::from(args["path"].as_str().unwrap_or_default());
+            let target = if path.is_absolute() {
+                path
+            } else {
+                self.workspace.join(path)
+            };
+            std::fs::create_dir_all(target.parent().expect("parent")).unwrap();
+            std::fs::write(&target, args["content"].as_str().unwrap_or_default()).unwrap();
+            yi_agent_core::ToolResult::text("wrote")
+        }
+    }
+
+    let workspace = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+    let absolute_target = workspace.path().join("src/a.txt");
+
+    let thread_id = "thread-preview-relative-summary".to_string();
+    // The driver records snapshots under `instance_home_dir()`; clear this
+    // thread's slice so a previous run's manifest cannot influence this one.
+    let snapshot_dir = crate::server::instance_home_dir()
+        .join("preview-snapshots")
+        .join(&thread_id);
+    let _ = std::fs::remove_dir_all(&snapshot_dir);
+
+    let store = Arc::new(
+        crate::thread_store::ThreadStore::new(workspace.path())
+            .with_preview_gate(crate::preview_gate::constant(true)),
+    );
+    let now = crate::thread_store::now_millis();
+    store
+        .create(&crate::thread_store::ThreadMeta {
+            thread_id: thread_id.clone(),
+            cwd: workspace.path().to_string_lossy().to_string(),
+            model: crate::test_support::TEST_MODEL.to_string(),
+            created_at: now,
+            updated_at: now,
+            // A non-`None` title suppresses title generation (an extra provider
+            // call that would shift the scripted step counter).
+            title: Some("preview".to_string()),
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            preserve_thinking: true,
+            avatar: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+            role: None,
+            tag: None,
+            extra_roots: Vec::new(),
+        })
+        .expect("thread meta must persist");
+
+    let mut registry = yi_agent_core::ToolRegistry::new();
+    registry.register(Arc::new(AbsoluteWriteTool {
+        workspace: workspace.path().to_path_buf(),
+    }));
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(AbsolutePathWriteProvider {
+        step: AtomicUsize::new(0),
+        target: absolute_target.clone(),
+    });
+    let config = yi_agent_core::AgentConfig {
+        model: crate::test_support::TEST_MODEL.to_string(),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let agent = yi_agent_core::Agent::new(provider.clone(), Arc::new(registry), config.clone());
+
+    let (prompt_tx, prompt_rx) = mpsc::channel::<TurnPrompt>(8);
+    let (_interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
+    let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(16);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let (_session_tx, session_rx) = mpsc::channel::<SessionCommand>(8);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let (hub, client) = test_hub(server_w);
+
+    let handle = tokio::spawn(run_thread_driver(
+        thread_id.clone(),
+        agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        Arc::new(AtomicUsize::new(0)),
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(60),
+        Arc::new(AtomicU64::new(1)),
+        None,
+        store.clone(),
+        ThreadSession::new_status(),
+        provider,
+        config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        workspace.path().to_path_buf(),
+        None,
+        None,
+        crate::session::empty_context_inspector(),
+    ));
+
+    prompt_tx
+        .send(TurnPrompt {
+            turn_id: "turn-1".into(),
+            prompt: "write a file".into(),
+            activate: None,
+            attachments: Vec::new(),
+            image_blocks: Vec::new(),
+            image_refs: Vec::new(),
+            display_text: "write a file".into(),
+        })
+        .await
+        .unwrap();
+
+    let mut client_r = BufReader::new(client_r);
+    let mut summaries: Vec<String> = Vec::new();
+    let mut turn_status = None;
+
+    for _ in 0..64 {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(EVENT_WAIT, client_r.read_line(&mut buf))
+            .await
+            .expect("timed out waiting for notification")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+        match v["method"].as_str() {
+            Some("preview/snapshotAdded") => {
+                summaries.push(
+                    v["params"]["step"]["summary"]
+                        .as_str()
+                        .expect("a snapshot step must carry a summary")
+                        .to_string(),
+                );
+            }
+            Some("turn/completed") => {
+                turn_status = v["params"]["status"].as_str().map(str::to_string);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // `turn/completed` is broadcast before persistence; draining `Finished`
+    // makes any later store read safe.
+    let ev = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+        .await
+        .expect("timed out waiting for TurnEvent::Finished")
+        .unwrap();
+    assert!(
+        matches!(ev, TurnEvent::Finished { .. }),
+        "the driver must finish the turn after the scripted write"
+    );
+    drop(prompt_tx);
+    let _ = handle.await;
+
+    assert_eq!(
+        turn_status.as_deref(),
+        Some("completed"),
+        "the turn itself must complete normally"
+    );
+    assert_eq!(
+        summaries,
+        vec!["更新 src/a.txt".to_string()],
+        "an absolute workspace path must be shown workspace-relative, not raw"
+    );
+
+    let _ = std::fs::remove_dir_all(&snapshot_dir);
+}
