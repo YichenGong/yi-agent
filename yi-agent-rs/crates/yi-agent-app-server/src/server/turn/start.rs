@@ -284,9 +284,7 @@ pub(crate) async fn start_thread_core(
 
     // dev server URL 缓存：watcher 增量写入、`process/list` 读取，两处必须共享
     // 同一份 `Arc`，否则后端缓存与 RPC 响应各说各话。
-    let detected_urls = std::sync::Arc::new(std::sync::Mutex::new(
-        std::collections::HashMap::<String, Vec<String>>::new(),
-    ));
+    let detected_urls = crate::session::DetectedUrls::default();
 
     let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 

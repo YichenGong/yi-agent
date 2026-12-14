@@ -202,6 +202,12 @@ pub enum CompactOutcome {
     Failed(String),
 }
 
+/// 每会话的 dev server URL 缓存：`process_id` → 曾探测到的本机地址（最新在前）。
+///
+/// 写成别名是为了让 `ThreadSession` 的字段类型、`watch_processes` 的参数与各
+/// 构造点说的是同一件事：三处共享同一份 `Arc`，不是各自一份 `HashMap`。
+pub type DetectedUrls = Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>;
+
 /// app-server 侧的一个 thread。
 pub struct ThreadSession {
     pub thread_id: String,
@@ -224,7 +230,7 @@ pub struct ThreadSession {
     ///
     /// 进程退出时条目保留（地址仍是该进程曾监听的端口，重新 `process/list` 时
     /// 用户还能看到），只有 `watch_processes` 的增量游标会清掉。
-    pub detected_urls: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    pub detected_urls: DetectedUrls,
     /// 向该 thread 的 driver task 投递 turn。
     pub(crate) prompt_tx: mpsc::Sender<TurnPrompt>,
     /// 请求中断当前 turn(携带目标 turn id,driver 据此丢弃残留信号)。
