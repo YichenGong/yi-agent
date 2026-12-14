@@ -174,7 +174,9 @@ pub fn normalize(
                         last_seen_alive_at: Some(now),
                         session_observation: Some(SessionObservation::Loaded.as_str().to_string()),
                         observed_at: Some(now.to_rfc3339()),
-                        idle: None,
+                        // 完整快照里命中即「加载着」，它的 `idle` 是这一拍唯一的
+                        // 权威空闲态：租约据此判断还要不要继续占槽。
+                        idle: Some(fact.idle),
                     }
                 }
                 None => {
@@ -223,7 +225,9 @@ pub fn normalize(
                                     .to_string(),
                                 ),
                                 observed_at: Some(now.to_rfc3339()),
-                                idle: None,
+                                // 只有活着时 `idle` 才有意义：死了的会话不占槽，
+                                // 写 `Some(false)` 只会让文件看起来还在跑。
+                                idle: if alive { Some(fact.idle) } else { None },
                             },
                             // 缺字段：**不**写展示态，也**不**借默认值刷新时间。
                             None => Observation {
@@ -232,7 +236,9 @@ pub fn normalize(
                                     .and_then(|old| old.last_seen_alive_at),
                                 session_observation: None,
                                 observed_at: None,
-                                idle: None,
+                                // 缺显式 `alive` 时按调度默认值 `fact.alive` 走同一
+                                // 映射：活着才记 idle，死了不记。
+                                idle: if fact.alive { Some(fact.idle) } else { None },
                             },
                         }
                     }
@@ -720,6 +726,116 @@ mod tests {
         assert_eq!(
             normalized.file.threads["t"].presentation(),
             SessionObservation::NotLoaded
+        );
+    }
+
+    /// 完整快照命中时把 `idle` 原样落盘，未命中（明确没加载）时写 `None`：
+    /// 未加载不谈空闲，`alive == false` 本身就不占槽。
+    #[test]
+    fn normalize_persists_idle_for_loaded_and_clears_for_not_loaded() {
+        let input = parse_observation_input(&serde_json::json!({
+            "threads":[{"thread_id":"thread-gone","alive":true,"idle":true}],
+            "loaded_threads":[
+                {"thread_id":"thread-busy","idle":false},
+                {"thread_id":"thread-idle","idle":true}
+            ]
+        }))
+        .unwrap();
+        let normalized = normalize(
+            &input,
+            &relevant(&["thread-busy", "thread-idle", "thread-gone"]),
+            &ObservationFile::default(),
+            at(10, 0),
+        );
+
+        let busy = &normalized.file.threads["thread-busy"];
+        assert!(busy.alive);
+        assert_eq!(
+            busy.idle,
+            Some(false),
+            "a loaded busy session must persist idle:false"
+        );
+        assert!(busy.holds_lease(), "a busy loaded session holds its slot");
+
+        let idle = &normalized.file.threads["thread-idle"];
+        assert!(idle.alive);
+        assert_eq!(
+            idle.idle,
+            Some(true),
+            "a loaded idle session must persist idle:true"
+        );
+        assert!(
+            !idle.holds_lease(),
+            "a loaded idle session must release its slot"
+        );
+        assert_eq!(
+            idle.presentation(),
+            SessionObservation::Loaded,
+            "releasing the slot must not change the displayed loading state"
+        );
+
+        let gone = &normalized.file.threads["thread-gone"];
+        assert!(!gone.alive);
+        assert_eq!(
+            gone.idle, None,
+            "an unloaded session must not claim an idle state"
+        );
+    }
+
+    /// 旧宿主没有完整快照：显式 `alive:true` 时落盘 `idle`，`alive:false`
+    /// 时落 `None`；缺显式 `alive` 的条目按 `fact.alive` 决定同一映射。
+    #[test]
+    fn normalize_persists_idle_for_legacy_host_facts() {
+        let input = parse_observation_input(&serde_json::json!({
+            "threads":[
+                {"thread_id":"alive-idle","alive":true,"idle":true},
+                {"thread_id":"alive-busy","alive":true,"idle":false},
+                {"thread_id":"dead","alive":false,"idle":true}
+            ]
+        }))
+        .unwrap();
+        let normalized = normalize(
+            &input,
+            &relevant(&["alive-idle", "alive-busy", "dead"]),
+            &ObservationFile::default(),
+            at(10, 0),
+        );
+
+        assert_eq!(
+            normalized.file.threads["alive-idle"].idle,
+            Some(true),
+            "an explicitly alive legacy fact persists its idle flag"
+        );
+        assert!(!normalized.file.threads["alive-idle"].holds_lease());
+
+        assert_eq!(normalized.file.threads["alive-busy"].idle, Some(false));
+        assert!(normalized.file.threads["alive-busy"].holds_lease());
+
+        assert!(!normalized.file.threads["dead"].alive);
+        assert_eq!(
+            normalized.file.threads["dead"].idle, None,
+            "a legacy fact reported dead must not carry an idle state"
+        );
+
+        // 缺显式 `alive`：按 `fact.alive`（缺省 true）走同一映射。
+        let defaulted = parse_observation_input(&serde_json::json!({
+            "threads":[{"thread_id":"no-alive","idle":true}]
+        }))
+        .unwrap();
+        let normalized = normalize(
+            &defaulted,
+            &relevant(&["no-alive"]),
+            &ObservationFile::default(),
+            at(10, 0),
+        );
+        assert!(
+            normalized.file.threads["no-alive"].alive,
+            "a missing alive defaults to alive for scheduling"
+        );
+        assert_eq!(
+            normalized.file.threads["no-alive"].idle,
+            Some(true),
+            "the same mapping applies when alive was defaulted"
         );
     }
 }
