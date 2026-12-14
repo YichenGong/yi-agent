@@ -41,26 +41,14 @@ pub fn flags_path() -> Option<PathBuf> {
     instance_home().map(|home| home.join("flags.json"))
 }
 
-/// 实例状态根。与 `yi_agent_store::paths::instance_home` **逐字一致**
-/// （含「覆盖值不以 `.yi-agent` 结尾就补一层」的归一化），有对照测试钉住。
+/// 实例状态根。规则由 [`yi_agent_paths`] 提供，与 `yi_agent_store::paths` 同一份
+/// 实现（含「覆盖值不以 `.yi-agent` 结尾就补一层」的归一化），有对照测试钉住。
 ///
-/// 刻意不依赖 `yi-agent-store`：那个 crate 带 `rusqlite`（bundled），桌面壳
-/// 一旦依赖本 crate 做开关判定，就会把整个 SQLite 链进 Tauri 二进制。
+/// 用零依赖的 `yi-agent-paths` 而不是 `yi-agent-store`：后者带 `rusqlite`
+/// （bundled），桌面壳一旦依赖本 crate 做开关判定，就会把整个 SQLite 链进
+/// Tauri 二进制。
 fn instance_home() -> Option<PathBuf> {
-    let override_value = std::env::var_os("YI_AGENT_HOME").filter(|value| !value.is_empty());
-    if let Some(dir) = override_value {
-        let dir = PathBuf::from(dir);
-        if dir.as_os_str().is_empty() {
-            // fall through to the default
-        } else if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-            return Some(dir);
-        } else {
-            return Some(dir.join(".yi-agent"));
-        }
-    }
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".yi-agent"))
+    yi_agent_paths::instance_home()
 }
 
 /// 文件里只存开着的键与否；缺省一律视为关。

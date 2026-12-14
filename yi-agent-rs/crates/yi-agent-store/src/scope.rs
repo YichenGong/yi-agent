@@ -222,43 +222,24 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 /// disagreed, reading only `YI_AGENT_HOME` would put the daemon's socket somewhere
 /// the frontend never looks.
 pub fn instance_home_for_sockets() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("YI_AGENT_INSTANCE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let override_value = std::env::var_os("YI_AGENT_HOME").filter(|v| !v.is_empty());
-    instance_home_from_env(override_value.as_deref(), home.as_deref())
+    yi_agent_paths::instance_home_for_sockets()
 }
 
 /// `YI_AGENT_HOME` / `$HOME` -> instance home, including the `.yi-agent` suffix
 /// normalisation.
 ///
-/// This is the single source of truth: `paths::instance_home()` delegates here
-/// rather than carrying its own copy, so there is no second implementation to
-/// drift. It stays `#[doc(hidden)] pub` because the `daemon_socket_contract`
-/// integration test calls it directly to check the fixture's suffix rules; a
-/// sibling module would only need `pub(crate)`, but an integration test lives
-/// outside the crate.
+/// The rule lives in [`yi_agent_paths`], the single source of truth that every
+/// component delegates to; this wrapper exists only to keep the historical
+/// `scope` path. It stays `#[doc(hidden)] pub` because the
+/// `daemon_socket_contract` integration test calls it directly to check the
+/// fixture's suffix rules; a sibling module would only need `pub(crate)`, but an
+/// integration test lives outside the crate.
 #[doc(hidden)]
 pub fn instance_home_from_env(
     override_value: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = override_value {
-        let dir = PathBuf::from(dir);
-        if !dir.as_os_str().is_empty() {
-            return Some(
-                if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-                    dir
-                } else {
-                    dir.join(".yi-agent")
-                },
-            );
-        }
-    }
-    home.map(|home| home.join(".yi-agent"))
+    yi_agent_paths::instance_home_from_env(override_value, home)
 }
 
 /// The runtime directory a project uses.
@@ -399,6 +380,14 @@ mod tests {
         assert_eq!(
             instance_home_from_env(Some(std::ffi::OsStr::new("")), Some(Path::new("/home/me"))),
             Some(PathBuf::from("/home/me/.yi-agent"))
+        );
+    }
+
+    #[test]
+    fn whitespace_override_falls_back_to_home() {
+        assert_eq!(
+            instance_home_from_env(Some(std::ffi::OsStr::new("   ")), Some(Path::new("/tmp/h"))),
+            Some(PathBuf::from("/tmp/h/.yi-agent"))
         );
     }
 

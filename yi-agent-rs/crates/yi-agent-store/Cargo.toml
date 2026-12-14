@@ -10,6 +10,8 @@ authors.workspace = true
 
 [dependencies]
 yi-agent-core = { workspace = true }
+# `.yi-agent` suffix rules live here; this crate only re-exports them.
+yi-agent-paths = { workspace = true }
 # 维护屏障读的是插件契约核心的日志格式。store 只依赖契约核心，
 # 不反向依赖 app-server —— 那会让 daemon 把整个宿主拖进来。
 chrono = { workspace = true }

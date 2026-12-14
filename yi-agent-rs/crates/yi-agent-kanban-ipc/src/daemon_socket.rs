@@ -6,10 +6,10 @@
 //! 的 runtime.sock，太长就回退到 TMPDIR」解析，宿主换成新布局后两者再也不会
 //! 指向同一个文件——探活必然 connection refused，插件三次失败后退出。
 //!
-//! 本模块是宿主 `yi-agent-store::scope` 的**独立复刻**：插件不得依赖任何
-//! `yi-agent-*` crate，否则它无法独立安装。两侧用同一份公共夹具
-//! `contracts/fixtures/daemon-socket.json` 与跨进程真实函数对照锁死，
-//! 任何一侧改了规则而没同步都会被测试拦住。
+//! 实例根与 socket 目录规则由零依赖的 [`yi_agent_paths`] 单源提供（曾经的
+//! "插件不得依赖任何 `yi-agent-*` crate" 约束已于 2026-11-26 并入主 workspace
+//! 后解除）。两侧仍用同一份公共夹具 `contracts/fixtures/daemon-socket.json` 与
+//! 跨进程真实函数对照锁死：任何一侧改了规则而没同步都会被测试拦住。
 //!
 //! 查询通道（`plugin-` 前缀、TMPDIR 回退）是另一套规则，原样保留在
 //! [`crate::socket`]。
@@ -59,33 +59,21 @@ impl std::fmt::Display for DaemonSocketError {
 
 impl std::error::Error for DaemonSocketError {}
 
-fn nonempty(value: Option<&OsStr>) -> Option<&OsStr> {
-    value.filter(|value| !value.is_empty())
-}
-
 /// 按与宿主一致的优先级把三个环境来源解析成实例家目录。
 ///
 /// 优先级：非空 `YI_AGENT_INSTANCE_HOME`（原样）→ 非空 `YI_AGENT_HOME`
 /// （末级不是 `.yi-agent` 时追加）→ 非空 `HOME/.yi-agent` → 报错。
 /// 传入纯值而不是读进程环境，测试才能在不 `set_var` 的情况下覆盖所有分支。
+///
+/// 规则本身在 [`yi_agent_paths`]（全仓唯一实现），这里只保留历史上的
+/// `Option<&OsStr>` 三元组签名与 `Option -> Result` 的映射：契约测试与本 crate
+/// 的用例都按 `Some(OsStr::new(…))` 调用，签名不能动，故在委托点转换。
 pub fn instance_home_from_values(
     instance: Option<&OsStr>,
     override_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf, DaemonSocketError> {
-    if let Some(value) = nonempty(instance) {
-        return Ok(PathBuf::from(value));
-    }
-    if let Some(value) = nonempty(override_home) {
-        let path = PathBuf::from(value);
-        return Ok(if path.file_name() == Some(OsStr::new(".yi-agent")) {
-            path
-        } else {
-            path.join(".yi-agent")
-        });
-    }
-    nonempty(home)
-        .map(|home| PathBuf::from(home).join(".yi-agent"))
+    yi_agent_paths::instance_home_from_values(instance, override_home, home.map(Path::new))
         .ok_or(DaemonSocketError::InstanceHomeUnavailable)
 }
 

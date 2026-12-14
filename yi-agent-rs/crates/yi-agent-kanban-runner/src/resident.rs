@@ -1,8 +1,9 @@
 //! 通用「常驻 daemon」登记——**宿主与插件共享的文件契约**。
 //!
-//! 登记文件是 `$HOME/.yi-agent/resident-daemons.json`，回答的是「哪些项目需要
-//! 一个常驻 daemon、由谁请求」。格式与宿主的 `yi_agent_store::resident` 逐字段
-//! 一致（`{"projects":[{"project":…,"required_by":[…]}]}`），枚举它的是宿主的
+//! 登记文件是 `<实例根>/resident-daemons.json`（实例根 = `YI_AGENT_HOME`，未设置
+//! 时 `$HOME/.yi-agent`），回答的是「哪些项目需要一个常驻 daemon、由谁请求」。
+//! 格式与宿主的 `yi_agent_store::resident` 逐字段一致
+//! （`{"projects":[{"project":…,"required_by":[…]}]}`），枚举它的是宿主的
 //! 值守者（watchman 与 app 内循环）。
 //!
 //! **为什么插件自带一份读写而不是依赖宿主的 crate**：插件对主程序保持
@@ -15,18 +16,29 @@
 //! 与宿主同一口径，否则一份读到一半的坏文件会被下一次写入抹掉，登记就此
 //! 消失。
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// 宿主通用目录：`$HOME/.yi-agent`。`HOME` 缺失返回 `None`。
+/// 宿主通用目录：`<实例根>`（`YI_AGENT_HOME` 优先，否则 `$HOME/.yi-agent`）。
 ///
-/// 与 `yi_agent_store::resident::default_dir` 同义：这个目录是所有项目共享的
-/// 宿主级状态目录，登记文件只是它里面的一个文件。
+/// 与 `yi_agent_store::resident::default_dir` **同一条解析规则**：两者最终都走
+/// [`yi_agent_paths::instance_home_from_env`]（宿主经 `instance_home()`，这里经
+/// [`default_dir_from`]，读的都是 `YI_AGENT_HOME` / `HOME`）。这个目录是所有
+/// 项目共享的宿主级状态目录，登记文件只是它里面的一个文件；两侧必须逐字一致，
+/// 否则插件写下的登记落在宿主从不读取的地方——多实例（开发版 + 正式版）并存时
+/// 登记等于没写。
 pub fn default_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".yi-agent"))
+    default_dir_from(
+        std::env::var_os("YI_AGENT_HOME").as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )
+}
+
+/// [`default_dir`] 的纯函数内核：传入值而不是读进程环境，测试才没有竞态。
+fn default_dir_from(override_value: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    yi_agent_paths::instance_home_from_env(override_value, home)
 }
 
 /// 登记文件路径：`<dir>/resident-daemons.json`。
@@ -201,6 +213,46 @@ mod tests {
             std::fs::read_to_string(registry_path(dir.path())).unwrap(),
             "{ not json"
         );
+    }
+
+    /// 回归：`YI_AGENT_HOME` 必须生效（多实例并存时落点跟实例走）。
+    ///
+    /// 修复前 `default_dir()` 只读 `HOME`，于是插件把 `resident-daemons.json`
+    /// 写在 `$HOME/.yi-agent`，而宿主（`yi_agent_store::resident::default_dir()`）
+    /// 读的是实例根——两边指向不同文件，登记等于没写。这里断言**纯函数**，不碰
+    /// 进程环境，所以与并行测试无竞态。
+    #[test]
+    fn default_dir_respects_yi_agent_home_override() {
+        // 契约：覆盖值不带 `.yi-agent` 时补一层；它必须压过 `HOME`。
+        assert_eq!(
+            default_dir_from(
+                Some(OsStr::new("/tmp/isolated")),
+                Some(Path::new("/Users/me"))
+            ),
+            Some(PathBuf::from("/tmp/isolated/.yi-agent")),
+            "YI_AGENT_HOME must win over HOME, not be silently ignored"
+        );
+
+        // 已经叫 `.yi-agent` 时不重复追加（否则会落到 `…/.yi-agent/.yi-agent`）。
+        assert_eq!(
+            default_dir_from(
+                Some(OsStr::new("/tmp/isolated/.yi-agent")),
+                Some(Path::new("/Users/me"))
+            ),
+            Some(PathBuf::from("/tmp/isolated/.yi-agent"))
+        );
+
+        // 未设置或空串才回退到 `HOME`；空串与宿主同样视作未设置。
+        for unset in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                default_dir_from(unset, Some(Path::new("/Users/me"))),
+                Some(PathBuf::from("/Users/me/.yi-agent")),
+                "an unset override must fall back to HOME: {unset:?}"
+            );
+        }
+
+        // 三级来源都不可用时不猜一个目录。
+        assert_eq!(default_dir_from(None, None), None);
     }
 
     #[test]

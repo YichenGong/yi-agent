@@ -826,6 +826,7 @@ dependencies = [
  "tokio",
  "uuid",
  "yi-agent-flags",
+ "yi-agent-paths",
 ]
 
 [[package]]
@@ -5555,7 +5556,12 @@ name = "yi-agent-flags"
 version = "0.1.21"
 dependencies = [
  "serde_json",
+ "yi-agent-paths",
 ]
+
+[[package]]
+name = "yi-agent-paths"
+version = "0.1.21"
 
 [[package]]
 name = "yoke"

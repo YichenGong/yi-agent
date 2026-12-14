@@ -27,30 +27,6 @@ use crate::quota;
 use crate::resident;
 use crate::worktree::{ensure_worktree, slugify};
 
-/// 解析实例根：`YI_AGENT_HOME` 优先，否则 `<HOME>/.yi-agent`。
-///
-/// 与 `yi_agent_store::paths::instance_home` 同一口径（含"值本身已叫
-/// `.yi-agent` 时不重复拼接"这一条）。插件不链接那个 crate，所以在这里写一份
-/// 同样的规则；`drain.rs` 只依赖它的**结果**目录形状。
-///
-/// 与 `home` 参数不同：`home` 是测试注入的全局层替身，实例根是宿主真正记账的
-/// 地方。把两者混为一谈会让注入 `home` 的测试永远看不到宿主日志。
-fn instance_home_from_env() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("YI_AGENT_HOME").filter(|value| !value.is_empty()) {
-        let dir = PathBuf::from(value);
-        return Some(
-            if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-                dir
-            } else {
-                dir.join(".yi-agent")
-            },
-        );
-    }
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".yi-agent"))
-}
-
 /// 一次成功认领：卡片 id、它的 worktree、以及给会话用的标题。
 pub struct LaunchClaim {
     pub card_id: String,
@@ -505,7 +481,7 @@ impl BoardService {
         // 真正记账的地方。注入 `home` 的测试若也把实例根指到那里，排空测试就
         // 写不了宿主日志的真实落点；所以这里只认 `YI_AGENT_HOME` / 真实 `HOME`，
         // 测试通过 `with_instance_home` 显式替换。
-        let instance_home = instance_home_from_env();
+        let instance_home = yi_agent_paths::instance_home();
         // 与 `lease::global_leases_dir` 同一条解析链，只是注入 `home` 时以它
         // 为准（测试据此不碰真实的 `$HOME`）。
         let leases_dir = home

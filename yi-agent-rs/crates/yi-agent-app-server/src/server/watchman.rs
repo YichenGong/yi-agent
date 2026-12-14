@@ -36,20 +36,14 @@ pub(crate) fn project_has_plugin_manifest(project: &Path) -> bool {
     })
 }
 /// 注入版：把 `YI_AGENT_HOME` 归一化成实例状态根。
+///
+/// 规则由 [`yi_agent_paths`] 提供（全仓唯一实现）。签名仍收 `OsStr` 并返回
+/// `PathBuf`，因为调用方传的是环境变量原值、且解析失败时按空路径继续启动。
 pub(crate) fn skills_home_from(
     override_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> PathBuf {
-    if let Some(dir) = override_home.filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(dir);
-        return if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-            dir
-        } else {
-            dir.join(".yi-agent")
-        };
-    }
-    home.map(|h| PathBuf::from(h).join(".yi-agent"))
-        .unwrap_or_default()
+    yi_agent_paths::instance_home_from_env(override_home, home.map(Path::new)).unwrap_or_default()
 }
 pub(crate) fn agent_trace_row(
     row: yi_agent_store::ipc::IpcTraceRow,

@@ -4997,6 +4997,7 @@ dependencies = [
  "yi-agent-flags",
  "yi-agent-kanban-core",
  "yi-agent-mcp",
+ "yi-agent-paths",
  "yi-agent-power",
  "yi-agent-relay",
  "yi-agent-runtime",
@@ -5034,6 +5035,7 @@ version = "0.1.21"
 dependencies = [
  "serde_json",
  "tempfile",
+ "yi-agent-paths",
  "yi-agent-store",
 ]
 
@@ -5046,6 +5048,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "yi-agent-paths",
 ]
 
 [[package]]
@@ -5057,6 +5060,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "yi-agent-paths",
 ]
 
 [[package]]
@@ -5073,6 +5077,8 @@ dependencies = [
  "toml",
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
+ "yi-agent-paths",
+ "yi-agent-store",
 ]
 
 [[package]]
@@ -5108,6 +5114,10 @@ dependencies = [
  "wiremock",
  "yi-agent-core",
 ]
+
+[[package]]
+name = "yi-agent-paths"
+version = "0.1.21"
 
 [[package]]
 name = "yi-agent-power"
@@ -5199,6 +5209,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "yi-agent-core",
+ "yi-agent-paths",
 ]
 
 [[package]]
@@ -5266,6 +5277,7 @@ dependencies = [
  "wiremock",
  "yi-agent-core",
  "yi-agent-llm",
+ "yi-agent-paths",
  "yi-agent-skills",
  "zip",
 ]

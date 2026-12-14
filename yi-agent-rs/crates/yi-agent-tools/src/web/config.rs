@@ -164,30 +164,14 @@ impl WebSearchConfig {
     }
 }
 
-/// 实例状态根，与 `yi_agent_store::paths::instance_home` 同一契约：
-/// `YI_AGENT_HOME` 优先（值不以 `.yi-agent` 结尾则自动补上），否则 `$HOME/.yi-agent`。
-///
-/// **为什么在这里重写而不用 `yi_agent_store`**：那个 crate 为了会话持久化会拉
-/// rusqlite（bundled SQLite）。本 crate 只是要拼一个路径，为此把 SQLite 链进
-/// 工具层不值得。契约只有十几行，改动时请与 `yi-agent-store/src/paths.rs`
-/// 的 `instance_home_from` 对照。
-fn instance_home() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("YI_AGENT_HOME").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(dir);
-        if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-            return Some(dir);
-        }
-        return Some(dir.join(".yi-agent"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".yi-agent"))
-}
-
 /// `<instance_home>/websearch.json`；实例目录不可解析时回退
 /// `.yi-agent/websearch.json`，与 `models_path` 同口径。
+///
+/// 实例状态根的规则只有一份实现，在零依赖的 [`yi_agent_paths`]（`YI_AGENT_HOME`
+/// 优先、不以 `.yi-agent` 结尾则补一层，否则 `$HOME/.yi-agent`）。本模块不再自带
+/// 副本，也因此不必为拼一个路径把 `yi-agent-store` 的 SQLite 链进工具层。
 pub fn websearch_path() -> PathBuf {
-    instance_home()
+    yi_agent_paths::instance_home()
         .map(|home| home.join("websearch.json"))
         .unwrap_or_else(|| PathBuf::from(".yi-agent").join("websearch.json"))
 }
