@@ -109,10 +109,6 @@ pub struct Cli {
     /// Enable debug-level tracing for conversation content (LLM messages and responses)
     #[arg(long)]
     pub debug: bool,
-
-    /// Minimal 4k shared-context (input + output) chat-only TUI demo mode (no tools, minimal prompt)
-    #[arg(long = "demo-4k")]
-    pub demo_4k: bool,
 }
 
 /// 子命令
@@ -1045,23 +1041,5 @@ mod kanban_host_cli_tests {
             cli.command,
             Some(Command::KanbanHost { ref project }) if project == Path::new("/tmp/demo")
         ));
-    }
-
-    #[test]
-    fn cli_parses_demo_4k_flag_for_tui_and_resume_and_fork() {
-        let tui = Cli::parse_from(["yi-agent", "--demo-4k"]);
-        assert!(tui.demo_4k);
-        assert!(tui.command.is_none());
-
-        let resume = Cli::parse_from(["yi-agent", "--demo-4k", "resume", "--last"]);
-        assert!(resume.demo_4k);
-        assert!(matches!(
-            resume.command,
-            Some(Command::Resume { last: true, .. })
-        ));
-
-        let fork = Cli::parse_from(["yi-agent", "--demo-4k", "fork", "abc123"]);
-        assert!(fork.demo_4k);
-        assert!(matches!(fork.command, Some(Command::Fork { .. })));
     }
 }
