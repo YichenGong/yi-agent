@@ -221,6 +221,34 @@ pub struct AgentConfig {
     /// request copy while keeping the **last** assistant message's (the in-round
     /// hard guarantee: the current tool loop's credentials must round-trip).
     pub preserve_thinking: bool,
+    /// Optional total (input + output) context budget in tokens.
+    ///
+    /// When `Some(budget)`, each think/compact request clamps `params.max_tokens`
+    /// to the remaining headroom after subtracting the estimated prefill tokens
+    /// and [`SHARED_BUDGET_SAFETY_MARGIN`] (floored at
+    /// [`SHARED_BUDGET_MIN_OUTPUT_TOKENS`]). Default `None` leaves requests
+    /// untouched.
+    pub shared_context_budget: Option<u32>,
+}
+
+/// 共享上下文预算（输入 + 输出共用同一窗口）的分词估算误差缓冲（tokens）。
+pub(crate) const SHARED_BUDGET_SAFETY_MARGIN: u32 = 128;
+/// 共享上下文预算下为单轮生成保留的最小 `max_tokens` 下限。
+pub(crate) const SHARED_BUDGET_MIN_OUTPUT_TOKENS: u32 = 64;
+
+/// 在输入 + 输出共享 `budget` 时，按估算输入 `prefill_estimate` 钳制本轮 `max_tokens`。
+pub(crate) fn clamp_max_tokens_for_shared_budget(
+    budget: u32,
+    prefill_estimate: u32,
+    existing: Option<u32>,
+) -> u32 {
+    let available = budget
+        .saturating_sub(prefill_estimate.saturating_add(SHARED_BUDGET_SAFETY_MARGIN))
+        .max(SHARED_BUDGET_MIN_OUTPUT_TOKENS);
+    match existing {
+        Some(current) => current.min(available),
+        None => available,
+    }
 }
 
 /// 视觉图片默认最大长边（像素）；与 `vision.max_image_dimension` 的默认值一致。
@@ -266,6 +294,7 @@ impl Default for AgentConfig {
             max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
             image_downscaler: None,
             preserve_thinking: true,
+            shared_context_budget: None,
         }
     }
 }
@@ -1894,7 +1923,7 @@ async fn prepare_think_request(
             .await;
         return Err(ThinkOutcome::Stopped);
     }
-    let request = ProviderRequest {
+    let mut request = ProviderRequest {
         model: effective.model.clone(),
         system: effective.system_prompt.clone(),
         messages: projected.messages,
@@ -1905,6 +1934,13 @@ async fn prepare_think_request(
     // the provider returns real usage (OpenAI-compatible APIs only send usage at
     // stream end).
     let prefill_estimate = estimate_prefill_tokens(&request);
+    if let Some(budget) = effective.shared_context_budget {
+        request.params.max_tokens = Some(clamp_max_tokens_for_shared_budget(
+            budget,
+            prefill_estimate,
+            request.params.max_tokens,
+        ));
+    }
     {
         // 本轮发请求前：记下本次估算，并清掉上一轮的实测值。若本轮 provider 不
         // 报 usage，下一轮的判据必须回落到这份估算，而不是被上一轮的旧实测值
@@ -3379,7 +3415,7 @@ fn human_bytes(bytes: usize) -> String {
     }
 }
 
-fn estimate_prefill_tokens(req: &crate::provider::ProviderRequest) -> u32 {
+pub(crate) fn estimate_prefill_tokens(req: &crate::provider::ProviderRequest) -> u32 {
     u32::try_from(crate::token_estimate::estimate_request_tokens(req)).unwrap_or(u32::MAX)
 }
 
@@ -8309,6 +8345,7 @@ mod tests {
             max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
             image_downscaler: None,
             preserve_thinking: true,
+            shared_context_budget: None,
         };
         assert_eq!(config.model, "custom-model");
         assert_eq!(config.max_turns, Some(50));
@@ -10003,5 +10040,75 @@ mod tests {
             .await
             .unwrap();
         assert!(run.control.is_finished());
+    }
+
+    #[test]
+    fn shared_context_budget_clamps_max_tokens() {
+        assert_eq!(
+            clamp_max_tokens_for_shared_budget(4096, 100, None),
+            4096 - 100 - SHARED_BUDGET_SAFETY_MARGIN
+        );
+        assert_eq!(
+            clamp_max_tokens_for_shared_budget(4096, 100, Some(512)),
+            512
+        );
+        assert_eq!(
+            clamp_max_tokens_for_shared_budget(4096, 3900, Some(512)),
+            4096 - 3900 - SHARED_BUDGET_SAFETY_MARGIN
+        );
+        assert_eq!(
+            clamp_max_tokens_for_shared_budget(4096, 4050, None),
+            SHARED_BUDGET_MIN_OUTPUT_TOKENS
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_context_budget_applies_to_think_request() {
+        let captured = Arc::new(Mutex::new(Vec::<ProviderRequest>::new()));
+        struct CapturingProvider(Arc<Mutex<Vec<ProviderRequest>>>);
+        #[async_trait::async_trait]
+        impl Provider for CapturingProvider {
+            async fn call_stream(
+                &self,
+                request: ProviderRequest,
+            ) -> Result<futures::stream::BoxStream<'static, ProviderEvent>, ProviderError>
+            {
+                self.0.lock().unwrap().push(request);
+                Ok(Box::pin(futures::stream::iter(vec![
+                    ProviderEvent::TextDelta("ok".into()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ])))
+            }
+        }
+
+        let config = AgentConfig {
+            system_prompt: Some("You are yi-agent.".into()),
+            shared_context_budget: Some(4096),
+            ..Default::default()
+        };
+        let mut agent = Agent::new(
+            Arc::new(CapturingProvider(captured.clone())),
+            Arc::new(ToolRegistry::new()),
+            config,
+        );
+        let events: Vec<_> = agent
+            .run("hello".to_string())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "expected Done event, got {events:?}"
+        );
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let max_tokens = reqs[0]
+            .params
+            .max_tokens
+            .expect("shared_context_budget must clamp max_tokens");
+        assert!((SHARED_BUDGET_MIN_OUTPUT_TOKENS..4096).contains(&max_tokens));
     }
 }
