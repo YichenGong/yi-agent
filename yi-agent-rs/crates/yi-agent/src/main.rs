@@ -81,6 +81,18 @@ fn demo_4k_system_prompt(cli: &Cli) -> String {
         .unwrap_or_else(|| DEMO_4K_SYSTEM_PROMPT.to_string())
 }
 
+/// 构造 `--demo-4k` 纯聊 TUI 的空工具集与 `AgentConfig`。
+fn build_demo_4k_tui_setup(
+    cfg: &config::Config,
+    cli: &Cli,
+) -> (Arc<yi_agent_core::ToolRegistry>, yi_agent_core::AgentConfig) {
+    let tools = Arc::new(yi_agent_core::ToolRegistry::new());
+    let mut agent_config =
+        yi_agent_runtime::bootstrap::build_agent_config(cfg, Some(demo_4k_system_prompt(cli)));
+    agent_config.shared_context_budget = cfg.model_context_length;
+    (tools, agent_config)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     validate_demo_4k_command(&cli)?;
@@ -1841,13 +1853,14 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
         Some(seed) => (seed.model_ref.as_deref(), seed.reasoning_effort.as_deref()),
         None => (None, None),
     };
-    let (config, restored_model_ref, restored_effort) = resolve_resumed_session_overrides(
+    let (mut config, restored_model_ref, restored_effort) = resolve_resumed_session_overrides(
         &config,
         &catalog,
         cli_model_explicit,
         seed_model_ref,
         seed_reasoning_effort,
     );
+    apply_demo_4k_config(&mut config, &cli);
     // 一台既没有配置、也拿不到 key 的机器，给出与 `run_headless` 同一条指引，
     // 而不是加载器那句干巴巴的 "API key required"。
     if let Some(line) = unconfigured_guidance(yi_agent_runtime::models::is_usable(&config)) {
@@ -1874,94 +1887,119 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
 
     let provider = yi_agent_runtime::bootstrap::build_provider(&config)?;
 
-    let mut registry = yi_agent_core::ToolRegistry::new();
+    let (tools, base_registry, process_manager, prompt_catalog, mcp, agent_config, live_settings) =
+        if cli.demo_4k {
+            let (tools, agent_config) = build_demo_4k_tui_setup(&config, &cli);
+            let process_manager = yi_agent_tools::ProcessManager::new(config.workdir.clone());
+            (
+                tools,
+                yi_agent_core::ToolRegistry::new(),
+                process_manager,
+                None,
+                yi_agent_mcp::McpManager::empty(),
+                agent_config,
+                None,
+            )
+        } else {
+            let mut registry = yi_agent_core::ToolRegistry::new();
 
-    // --- Skills system setup ---
-    let prompt = yi_agent_runtime::bootstrap::build_prompt_setup(&config)?;
+            // --- Skills system setup ---
+            let prompt = yi_agent_runtime::bootstrap::build_prompt_setup(&config)?;
 
-    // Register Skill tool
-    if let Some(svc) = &prompt.skills {
-        registry.register(Arc::new(yi_agent_tools::SkillTool::new(svc.clone())));
-    }
+            // Register Skill tool
+            if let Some(svc) = &prompt.skills {
+                registry.register(Arc::new(yi_agent_tools::SkillTool::new(svc.clone())));
+            }
 
-    // `base_registry` MUST stay skills-only: `build_tui_root_tools` clones it
-    // and adds workspace-rooted builtin tools + subagent tools on top.
-    let base_registry = registry.clone();
-    // 单根会话：FS 根集与 shell 沙箱可写根分别照原值传入。
-    //
-    // `view_image detail: high` 的长边走**运行期**设置：这个进程持有
-    // `settings_binding`，保存 `vision.max_image_dimension` 后下一次查看图片
-    // 立即采用新值。曾经这里走不带解析器的注册函数，于是 `--max-image-dimension`
-    // 与设置都停在写死的 2048。
-    let image_max_dim =
-        yi_agent_runtime::bootstrap::image_dim_resolver(&config, Some(&settings_binding));
-    yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
-        &mut registry,
-        vec![config.workdir.clone()],
-        // controller 参数与改动前的 `register_builtin_tools_with_sandbox` 逐字
-        // 保持一致（yolo 关闭、不可提权）：本次只接图片长边解析器，不顺带改动
-        // 沙箱与 YOLO 的耦合方式。
-        yi_agent_tools::SandboxController::new(
-            yi_agent_core::autonomy::YoloSwitch::new(false),
-            config.sandbox,
-            false,
-        ),
-        config.sandbox_writable_roots.clone(),
-        Vec::new(),
-        Some(image_max_dim),
-    );
-    let process_manager = yi_agent_tools::ProcessManager::with_sandbox(
-        config.workdir.clone(),
-        yi_agent_tools::SandboxPolicy::new(
-            config.sandbox,
-            &config.workdir,
-            config.sandbox_writable_roots.clone(),
-        ),
-    );
-    yi_agent_tools::register_process_tools(&mut registry, process_manager.clone());
+            // `base_registry` MUST stay skills-only: `build_tui_root_tools` clones it
+            // and adds workspace-rooted builtin tools + subagent tools on top.
+            let base_registry = registry.clone();
+            // 单根会话：FS 根集与 shell 沙箱可写根分别照原值传入。
+            //
+            // `view_image detail: high` 的长边走**运行期**设置：这个进程持有
+            // `settings_binding`，保存 `vision.max_image_dimension` 后下一次查看图片
+            // 立即采用新值。曾经这里走不带解析器的注册函数，于是 `--max-image-dimension`
+            // 与设置都停在写死的 2048。
+            let image_max_dim =
+                yi_agent_runtime::bootstrap::image_dim_resolver(&config, Some(&settings_binding));
+            yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
+                &mut registry,
+                vec![config.workdir.clone()],
+                // controller 参数与改动前的 `register_builtin_tools_with_sandbox` 逐字
+                // 保持一致（yolo 关闭、不可提权）：本次只接图片长边解析器，不顺带改动
+                // 沙箱与 YOLO 的耦合方式。
+                yi_agent_tools::SandboxController::new(
+                    yi_agent_core::autonomy::YoloSwitch::new(false),
+                    config.sandbox,
+                    false,
+                ),
+                config.sandbox_writable_roots.clone(),
+                Vec::new(),
+                Some(image_max_dim),
+            );
+            let process_manager = yi_agent_tools::ProcessManager::with_sandbox(
+                config.workdir.clone(),
+                yi_agent_tools::SandboxPolicy::new(
+                    config.sandbox,
+                    &config.workdir,
+                    config.sandbox_writable_roots.clone(),
+                ),
+            );
+            yi_agent_tools::register_process_tools(&mut registry, process_manager.clone());
 
-    // Register MCP tools and keep the manager so the TUI can toggle servers and
-    // the driver can refresh the registry at runtime. A bad MCP config must never
-    // block the agent: warn and continue with an empty manager.
-    let mcp = match yi_agent_mcp::register_mcp_tools(&mut registry, &config.workdir) {
-        Ok(Some(manager)) => manager,
-        Ok(None) => yi_agent_mcp::McpManager::empty(),
-        Err(err) => {
-            tracing::warn!("MCP disabled: {err:#}");
-            yi_agent_mcp::McpManager::empty()
-        }
-    };
+            // Register MCP tools and keep the manager so the TUI can toggle servers and
+            // the driver can refresh the registry at runtime. A bad MCP config must never
+            // block the agent: warn and continue with an empty manager.
+            let mcp = match yi_agent_mcp::register_mcp_tools(&mut registry, &config.workdir) {
+                Ok(Some(manager)) => manager,
+                Ok(None) => yi_agent_mcp::McpManager::empty(),
+                Err(err) => {
+                    tracing::warn!("MCP disabled: {err:#}");
+                    yi_agent_mcp::McpManager::empty()
+                }
+            };
 
-    // `mcp_reload` 必须**始终**存在,包括还没有 mcp.json 的时候——那正是用户
-    // 想说"帮我加一个 MCP"的场景。与上面的 `mcp` 共享同一个 manager,否则
-    // 它改完配置后本轮的工具集不会跟着变。
-    let blocklist_fn: yi_agent_core::permission::BlocklistFn =
-        Arc::new(|cmd: &str| yi_agent_tools::blocklist::is_blocked(cmd).map(str::to_string));
-    yi_agent_mcp::register_mcp_reload_tool(
-        &mut registry,
-        Arc::clone(&mcp),
-        &config.workdir,
-        Some(blocklist_fn),
-    );
+            // `mcp_reload` 必须**始终**存在,包括还没有 mcp.json 的时候——那正是用户
+            // 想说"帮我加一个 MCP"的场景。与上面的 `mcp` 共享同一个 manager,否则
+            // 它改完配置后本轮的工具集不会跟着变。
+            let blocklist_fn: yi_agent_core::permission::BlocklistFn = Arc::new(|cmd: &str| {
+                yi_agent_tools::blocklist::is_blocked(cmd).map(str::to_string)
+            });
+            yi_agent_mcp::register_mcp_reload_tool(
+                &mut registry,
+                Arc::clone(&mcp),
+                &config.workdir,
+                Some(blocklist_fn),
+            );
 
-    let tools = Arc::new(registry);
+            let tools = Arc::new(registry);
 
-    // 这里**只**构造条目默认配置:恢复的 effort 覆盖由 `run_tui_agent` 里的
-    // `LiveRebuild::start_for_session` 应用。若在这里先把它写进 `agent_config`，
-    // 那份配置就同时带着「条目默认」和「恢复覆盖」两个身份，`LiveRebuild` 会把
-    // 它当成 `entry_effort`，`/effort default` 将永远回落到旧覆盖。静态守卫
-    // `the_resumed_override_never_reaches_live_rebuild_as_the_entry_default`
-    // 钉住这一点。
-    let agent_config =
-        yi_agent_runtime::bootstrap::build_agent_config(&config, prompt.system_prompt);
+            // 这里**只**构造条目默认配置:恢复的 effort 覆盖由 `run_tui_agent` 里的
+            // `LiveRebuild::start_for_session` 应用。若在这里先把它写进 `agent_config`，
+            // 那份配置就同时带着「条目默认」和「恢复覆盖」两个身份，`LiveRebuild` 会把
+            // 它当成 `entry_effort`，`/effort default` 将永远回落到旧覆盖。静态守卫
+            // `the_resumed_override_never_reaches_live_rebuild_as_the_entry_default`
+            // 钉住这一点。
+            let agent_config =
+                yi_agent_runtime::bootstrap::build_agent_config(&config, prompt.system_prompt);
 
-    // Build the source once from the same composer the static prompt came from;
-    // every driver rebuild carries this `Arc` forward.
-    let live_settings = yi_agent_runtime::bootstrap::live_source_for(
-        &config,
-        prompt.catalog.as_ref(),
-        Some(&settings_binding),
-    );
+            // Build the source once from the same composer the static prompt came from;
+            // every driver rebuild carries this `Arc` forward.
+            let live_settings = yi_agent_runtime::bootstrap::live_source_for(
+                &config,
+                prompt.catalog.as_ref(),
+                Some(&settings_binding),
+            );
+            (
+                tools,
+                base_registry,
+                process_manager,
+                prompt.catalog,
+                mcp,
+                agent_config,
+                live_settings,
+            )
+        };
 
     run_tui_agent(
         provider,
@@ -1975,7 +2013,7 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
         config,
         base_registry,
         process_manager,
-        prompt.catalog,
+        prompt_catalog,
         mcp,
         seed,
         restored_model_ref,
@@ -2753,6 +2791,9 @@ impl LiveRebuild {
             (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
         };
         self.config.request_max_images = effective.model_max_images.map(|n| n as usize);
+        if self.config.shared_context_budget.is_some() {
+            self.config.shared_context_budget = effective.model_context_length;
+        }
         self.entry_effort = effective.reasoning_effort.clone();
         self.config.gen_params.reasoning_effort = self
             .session_effort_override
@@ -3340,13 +3381,16 @@ fn run_tui_agent(
             // A failure here degrades to a session without delegation: the
             // `SubagentRuntimeUnavailable` event draws the dismissible notice
             // in the TUI, and the transcript stays usable.
-            match attach_tui_runtime(
-                &cli,
-                &config,
-                session_store_for_driver
-                    .as_ref()
-                    .map(|store| store.thread_id()),
-            ) {
+            // `--demo-4k` 纯聊模式不附着 subagent runtime，避免 `build_tui_root_tools`
+            // 把内置/MCP/子 agent 工具重新挂进空工具集。
+            if !cli.demo_4k {
+                match attach_tui_runtime(
+                    &cli,
+                    &config,
+                    session_store_for_driver
+                        .as_ref()
+                        .map(|store| store.thread_id()),
+                ) {
                 TuiRuntimeSession::Unavailable { reason } => {
                     tracing::warn!(
                         cause = %reason,
@@ -3454,6 +3498,7 @@ fn run_tui_agent(
                                 .await;
                         }
                     }
+                }
                 }
             }
 
@@ -3634,6 +3679,9 @@ fn run_tui_agent(
                                     .collect();
                                 format!("MCP 配置已重载，但探测失败: {}", failed.join(", "))
                             };
+                            if cli.demo_4k {
+                                continue;
+                            }
                             let mut refreshed = (*current_tools).clone();
                             mcp_for_driver.refresh_registry(&mut refreshed);
                             current_tools = Arc::new(refreshed);
@@ -3659,6 +3707,9 @@ fn run_tui_agent(
                             tracing::info!("MCP config reloaded from disk");
                         }
                         DriverControl::McpRefresh => {
+                            if cli.demo_4k {
+                                continue;
+                            }
                             let mut refreshed = (*current_tools).clone();
                             mcp_for_driver.refresh_registry(&mut refreshed);
                             current_tools = Arc::new(refreshed);
@@ -3683,11 +3734,12 @@ fn run_tui_agent(
                             // display name → 清单条目 → provider/api_url/api_key/model。
                             // 载入清单在闭包里,不在 TUI 线程:切换只在控制命令这一刻读盘。
                             let model_catalog = yi_agent_runtime::models::load_catalog();
-                            let effective = yi_agent_runtime::models::resolve_effective(
+                            let mut effective = yi_agent_runtime::models::resolve_effective(
                                 &config,
                                 &model_catalog,
                                 display_name.as_deref(),
                             );
+                            apply_demo_4k_config(&mut effective, &cli);
                             // provider 构造放在最前:失败就短路,`agent` 尚未被消费,
                             // 旧 agent 原样保留(绝不半重建)。
                             match yi_agent_runtime::bootstrap::build_provider(&effective) {
@@ -3862,8 +3914,9 @@ fn run_tui_agent(
                 // 因此返回 false,而 `current_tools` 仍是旧的(工具在本轮执行期间
                 // 加不进本轮工具表),新工具永远注册不进来。只看「磁盘变没变」是会
                 // 被自己骗过的代理指标,必须再比一次「registry 与快照是否一致」。
-                if mcp_for_driver.needs_reload(&driver_workdir, yi_agent_mcp::now_unix())
-                    || mcp_for_driver.needs_registry_refresh(&current_tools)
+                if !cli.demo_4k
+                    && (mcp_for_driver.needs_reload(&driver_workdir, yi_agent_mcp::now_unix())
+                        || mcp_for_driver.needs_registry_refresh(&current_tools))
                 {
                     let report = mcp_for_driver.reload(&driver_workdir, yi_agent_mcp::now_unix()).await;
                     for s in &report.servers {
@@ -7593,5 +7646,64 @@ mod tests {
 
         let custom_cli = Cli::parse_from(["yi-agent", "--demo-4k", "--system-prompt", "Be brief."]);
         assert_eq!(demo_4k_system_prompt(&custom_cli), "Be brief.");
+    }
+
+    #[test]
+    fn demo_4k_tui_agent_config_has_zero_tools_minimal_prompt_and_4k_budget() {
+        let cli = Cli::parse_from(["yi-agent", "--demo-4k"]);
+        let mut cfg = test_config();
+        cfg.model_context_length = Some(128_000);
+        apply_demo_4k_config(&mut cfg, &cli);
+
+        let (tools, agent_cfg) = build_demo_4k_tui_setup(&cfg, &cli);
+        assert!(
+            tools.schemas().is_empty(),
+            "demo-4k must register zero tools"
+        );
+        assert_eq!(
+            agent_cfg.system_prompt.as_deref(),
+            Some(DEMO_4K_SYSTEM_PROMPT)
+        );
+        assert_eq!(
+            agent_cfg.shared_context_budget,
+            Some(DEMO_4K_CONTEXT_LENGTH)
+        );
+        assert_eq!(agent_cfg.compact_threshold, Some(2662));
+        assert_eq!(
+            agent_cfg.compact_user_budget_tokens,
+            DEMO_4K_COMPACT_USER_BUDGET_TOKENS
+        );
+        assert_eq!(
+            agent_cfg.compact_tool_budget_tokens,
+            DEMO_4K_COMPACT_TOOL_BUDGET_TOKENS
+        );
+    }
+
+    #[test]
+    fn demo_4k_model_switch_keeps_4096_shared_budget_and_threshold() {
+        let cli = Cli::parse_from(["yi-agent", "--demo-4k"]);
+        let mut effective = test_config();
+        effective.model = "qwen3_8_flash_next_125b".into();
+        effective.model_context_length = Some(32_768);
+        effective.compact_ratio = 80;
+        apply_demo_4k_config(&mut effective, &cli);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let checker = yi_agent_runtime::bootstrap::load_permission_checker(dir.path(), true)
+            .expect("checker");
+        let provider: Arc<dyn Provider> = Arc::new(NeverCalledProvider);
+        let (tools, initial_cfg) = build_demo_4k_tui_setup(&effective, &cli);
+        let mut live = LiveRebuild::new(Arc::clone(&provider), initial_cfg);
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let session = Arc::new(std::sync::Mutex::new(yi_agent_core::Session::new()));
+
+        let agent = live.apply_selection(&effective, provider, tools, checker, rx, session);
+        assert!(agent.tools().schemas().is_empty());
+        assert_eq!(
+            agent.config().shared_context_budget,
+            Some(DEMO_4K_CONTEXT_LENGTH)
+        );
+        assert_eq!(agent.config().compact_threshold, Some(2662));
     }
 }
