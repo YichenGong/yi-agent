@@ -23,7 +23,7 @@
 开启 `--demo-4k` 时：
 
 1. **极简系统提示词**：
-   - 默认值：`You are yi-agent, a helpful assistant. Respond concisely in plain text without emoji.`（约 25 tokens）。
+   - 默认值：`You are yi-agent, a helpful assistant. Respond in plain text without emoji.`（约 25 tokens）。
    - 若用户显式传入 `--system-prompt`，以用户传入为准。
    - 不调用 `build_prompt_setup`：不加载 `CLAUDE.md`/`AGENTS.md`，不扫描 skills 目录，不拼装 skills catalog 与环境大段文本。
    - 不挂接会重渲染大提示词的 `live_settings`（`live_settings = None`），防止运行期保存设置时把默认 70 行大提示词与项目指令热刷回会话。

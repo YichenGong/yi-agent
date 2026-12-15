@@ -38,7 +38,7 @@ const DEMO_4K_COMPACT_RATIO: u32 = 65;
 const DEMO_4K_COMPACT_USER_BUDGET_TOKENS: usize = 1024;
 const DEMO_4K_COMPACT_TOOL_BUDGET_TOKENS: usize = 0;
 const DEMO_4K_SYSTEM_PROMPT: &str =
-    "You are yi-agent, a helpful assistant. Respond concisely in plain text without emoji.";
+    "You are yi-agent, a helpful assistant. Respond in plain text without emoji.";
 
 /// 校验 `--demo-4k` 仅与 TUI 入口合用（默认 TUI、`resume`、`fork`）。
 fn validate_demo_4k_command(cli: &Cli) -> Result<()> {
