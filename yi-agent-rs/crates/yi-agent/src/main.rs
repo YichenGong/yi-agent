@@ -33,8 +33,57 @@ use crate::config::{
     AgentAction, Cli, Command, DaemonAction, FlagsAction, PairAction, ScheduleAction,
 };
 
+const DEMO_4K_CONTEXT_LENGTH: u32 = 4096;
+const DEMO_4K_COMPACT_RATIO: u32 = 65;
+const DEMO_4K_COMPACT_USER_BUDGET_TOKENS: usize = 1024;
+const DEMO_4K_COMPACT_TOOL_BUDGET_TOKENS: usize = 0;
+const DEMO_4K_SYSTEM_PROMPT: &str =
+    "You are yi-agent, a helpful assistant. Respond concisely in plain text without emoji.";
+
+/// 校验 `--demo-4k` 仅与 TUI 入口合用（默认 TUI、`resume`、`fork`）。
+fn validate_demo_4k_command(cli: &Cli) -> Result<()> {
+    if !cli.demo_4k {
+        return Ok(());
+    }
+    match cli.command {
+        None | Some(Command::Resume { .. }) | Some(Command::Fork { .. }) => Ok(()),
+        Some(_) => anyhow::bail!(
+            "--demo-4k is only supported in interactive TUI mode (default, resume, fork)"
+        ),
+    }
+}
+
+/// 在 `--demo-4k` 下按「输入 + 输出共享 4096」归一化上下文与压缩预算；
+/// 用户显式传入对应 CLI flag 时始终以用户值为准。
+fn apply_demo_4k_config(cfg: &mut config::Config, cli: &Cli) {
+    if !cli.demo_4k {
+        return;
+    }
+    let window = cli.model_context_length.unwrap_or(DEMO_4K_CONTEXT_LENGTH);
+    cfg.model_context_length = Some(window);
+    if cli.compact_ratio.is_none() {
+        cfg.compact_ratio = DEMO_4K_COMPACT_RATIO;
+    }
+    if cli.compact_user_budget_tokens.is_none() {
+        cfg.compact_user_budget_tokens = DEMO_4K_COMPACT_USER_BUDGET_TOKENS;
+    }
+    if cli.compact_tool_budget_tokens.is_none() {
+        cfg.compact_tool_budget_tokens = DEMO_4K_COMPACT_TOOL_BUDGET_TOKENS;
+    }
+    cfg.compact_threshold =
+        (u64::from(window) * u64::from(cfg.compact_ratio) / 100).min(u64::from(u32::MAX)) as u32;
+}
+
+/// `--demo-4k` 的极简系统提示词：`--system-prompt` 优先。
+fn demo_4k_system_prompt(cli: &Cli) -> String {
+    cli.system_prompt
+        .clone()
+        .unwrap_or_else(|| DEMO_4K_SYSTEM_PROMPT.to_string())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    validate_demo_4k_command(&cli)?;
 
     // The kanban board CLI is dispatched *here*, before anything else touches the
     // process: no flag build-info, no tracing.
@@ -7450,5 +7499,99 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "runtime shutdown must not block indefinitely on stuck stdin/blocking threads"
         );
+    }
+
+    #[test]
+    fn demo_4k_command_validation_accepts_tui_and_rejects_other_subcommands() {
+        for ok_argv in [
+            vec!["yi-agent", "--demo-4k"],
+            vec!["yi-agent", "--demo-4k", "resume", "--last"],
+            vec!["yi-agent", "--demo-4k", "fork", "abc123"],
+            vec!["yi-agent", "run", "hello"],
+        ] {
+            let cli = Cli::parse_from(ok_argv);
+            assert!(
+                validate_demo_4k_command(&cli).is_ok(),
+                "expected Ok for {:?}",
+                cli.command
+            );
+        }
+
+        for bad_argv in [
+            vec!["yi-agent", "--demo-4k", "run", "hello"],
+            vec!["yi-agent", "--demo-4k", "web"],
+            vec!["yi-agent", "--demo-4k", "app-server"],
+            vec!["yi-agent", "--demo-4k", "threads"],
+        ] {
+            let cli = Cli::parse_from(bad_argv);
+            let err = validate_demo_4k_command(&cli).expect_err("non-TUI subcommand must fail");
+            assert!(
+                err.to_string().contains("--demo-4k"),
+                "error should mention --demo-4k, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn demo_4k_config_sets_shared_4096_defaults_and_respects_explicit_flags() {
+        let cli = Cli::parse_from(["yi-agent", "--demo-4k"]);
+        let mut cfg = test_config();
+        cfg.model_context_length = Some(32_768);
+        cfg.compact_ratio = 80;
+        cfg.compact_user_budget_tokens = 20_000;
+        cfg.compact_tool_budget_tokens = 12_000;
+        apply_demo_4k_config(&mut cfg, &cli);
+
+        assert_eq!(cfg.model_context_length, Some(DEMO_4K_CONTEXT_LENGTH));
+        assert_eq!(cfg.compact_ratio, DEMO_4K_COMPACT_RATIO);
+        assert_eq!(cfg.compact_threshold, 2662);
+        assert_eq!(
+            cfg.compact_user_budget_tokens,
+            DEMO_4K_COMPACT_USER_BUDGET_TOKENS
+        );
+        assert_eq!(
+            cfg.compact_tool_budget_tokens,
+            DEMO_4K_COMPACT_TOOL_BUDGET_TOKENS
+        );
+
+        let override_cli = Cli::parse_from([
+            "yi-agent",
+            "--demo-4k",
+            "--model-context-length",
+            "3072",
+            "--compact-ratio",
+            "50",
+            "--compact-user-budget-tokens",
+            "512",
+            "--compact-tool-budget-tokens",
+            "128",
+        ]);
+        let mut override_cfg = test_config();
+        override_cfg.model_context_length = Some(3072);
+        override_cfg.compact_ratio = 50;
+        override_cfg.compact_user_budget_tokens = 512;
+        override_cfg.compact_tool_budget_tokens = 128;
+        apply_demo_4k_config(&mut override_cfg, &override_cli);
+
+        assert_eq!(override_cfg.model_context_length, Some(3072));
+        assert_eq!(override_cfg.compact_ratio, 50);
+        assert_eq!(override_cfg.compact_threshold, 1536);
+        assert_eq!(override_cfg.compact_user_budget_tokens, 512);
+        assert_eq!(override_cfg.compact_tool_budget_tokens, 128);
+    }
+
+    #[test]
+    fn demo_4k_system_prompt_is_minimal_and_honors_override() {
+        let cli = Cli::parse_from(["yi-agent", "--demo-4k"]);
+        let prompt = demo_4k_system_prompt(&cli);
+        assert_eq!(prompt, DEMO_4K_SYSTEM_PROMPT);
+        let tokens = yi_agent_core::token_estimate::estimate_text_tokens(&prompt);
+        assert!(
+            tokens < 64,
+            "minimal prompt should be <64 tokens, got {tokens}"
+        );
+
+        let custom_cli = Cli::parse_from(["yi-agent", "--demo-4k", "--system-prompt", "Be brief."]);
+        assert_eq!(demo_4k_system_prompt(&custom_cli), "Be brief.");
     }
 }
