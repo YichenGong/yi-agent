@@ -32,6 +32,14 @@ ci-push:
     - source "$HOME/.cargo/env"
     - export CARGO_TARGET_DIR="$HOME/cargo-target/gitlab"
     - mkdir -p "$CARGO_TARGET_DIR"
+    # 日志留档：GitLab 的 trace API 对长日志只返回前 ~233KB（`Content-Length`
+    # 报完整长度，实际回包被截断，`Range` 请求无效），而 `just ci` 的输出远超这个
+    # 量级，失败尾部因此永远取不到。2026-12-15 两次 main push 的 `ci-push` 都在
+    # 314 秒失败、trace 停在测试中段且没有任何 FAIL 行，只能上 runner 手动复跑
+    # （同一命令连同 runner 的环境变量全绿）才排除了「代码坏了」。把完整输出落一份
+    # 到 $HOME，下次失败可以直接读尾部，不必再靠手动复现。
+    - export CI_LOG_DIR="$HOME/ci-log/$CI_JOB_ID"
+    - mkdir -p "$CI_LOG_DIR"
     - cd yi-agent-rs
     - rustup default stable
     - rustup update stable
@@ -40,7 +48,9 @@ ci-push:
     - export PATH="$HOME/.local/bin:$PATH"
     - just --version 2>/dev/null || curl -sSf https://just.systems/install.sh | sh -s -- --to "$HOME/.local/bin"
     - just --version
-    - just ci
+    # `set -o pipefail` 让管道取 just 的退出码而不是 tee 的。GitLab 的 shell
+    # executor 各 script 行共用一个 shell，所以这一行对后续管道同样生效。
+    - set -o pipefail; just ci 2>&1 | tee "$CI_LOG_DIR/1-just-ci.log"
     # 三个发布目标都必须真的能编译。这一条是本 job 独有的缺口：
     #   - `just ci` 只编 host 目标，而 Mac mini 的 host 是 macOS；
     #   - GitHub 的 ubuntu job 虽然原生编 Linux，但那条路径只在 PR 上触发，
@@ -52,12 +62,12 @@ ci-push:
     # `Build & package all platforms` 步退 1，npm 与 Homebrew 全部 skipped。
     # mac-mini 已装 zig（release 需要），所以这里可以直接跑完整门禁。
     - source scripts/setup-build-env.sh
-    - just release-targets-check
+    - just release-targets-check 2>&1 | tee "$CI_LOG_DIR/2-release-targets.log"
     # 桌面端原生壳层（Tauri Rust）测试：独立于 yi-agent-rs workspace，
     # 依赖 macOS AppKit / Tauri 编译条件，故由 Mac mini 的 push 路径覆盖。
     # 真进程生命周期测试不带 #[ignore]，已由上面的 `just ci`（nextest
     # `--workspace`）跑过一遍，不再单独重复执行。
-    - just desktop-rust-check
+    - just desktop-rust-check 2>&1 | tee "$CI_LOG_DIR/3-desktop-rust.log"
 
 # MR(Merge Request)走云端 runner
 ci-mr:
