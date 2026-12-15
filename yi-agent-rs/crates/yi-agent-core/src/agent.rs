@@ -10109,6 +10109,6 @@ mod tests {
             .params
             .max_tokens
             .expect("shared_context_budget must clamp max_tokens");
-        assert!(max_tokens < 4096 && max_tokens >= SHARED_BUDGET_MIN_OUTPUT_TOKENS);
+        assert!((SHARED_BUDGET_MIN_OUTPUT_TOKENS..4096).contains(&max_tokens));
     }
 }

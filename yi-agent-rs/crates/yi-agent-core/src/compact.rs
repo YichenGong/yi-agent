@@ -1250,7 +1250,7 @@ mod tests {
             .max_tokens
             .expect("compact summary must clamp max_tokens under shared_context_budget");
         assert!(
-            max_tokens < 4096 && max_tokens >= crate::agent::SHARED_BUDGET_MIN_OUTPUT_TOKENS,
+            (crate::agent::SHARED_BUDGET_MIN_OUTPUT_TOKENS..4096).contains(&max_tokens),
             "unexpected clamped max_tokens: {max_tokens}"
         );
     }
