@@ -20,6 +20,14 @@ export const METHODS = {
   enqueue: "board/enqueue",
   enqueuePrequeued: "board/enqueuePrequeued",
   promote: "board/promote",
+  /**
+   * 整表替换一张卡片的依赖。
+   *
+   * manifest 把它声明成 Write，dispatch 侧翻译成 `card.deps`。UI 目前没有
+   * 编辑依赖的入口，但清单与这张表必须逐条对齐（缺一条就是运行时
+   * `unknown method`），所以它仍然登记在这里并算作写。
+   */
+  setDeps: "board/setDeps",
   switchRead: "board/readSwitch",
   switchWrite: "board/writeSwitch",
   settingsRead: "board/prefs",
@@ -42,6 +50,7 @@ export const WRITE_METHODS: readonly KanbanMethod[] = [
   METHODS.enqueue,
   METHODS.enqueuePrequeued,
   METHODS.promote,
+  METHODS.setDeps,
   METHODS.switchWrite,
   METHODS.settingsWrite,
   METHODS.lifecycleCreate,
