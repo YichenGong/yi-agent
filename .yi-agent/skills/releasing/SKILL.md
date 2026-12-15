@@ -150,15 +150,28 @@ python3 -c "import re;print(re.sub(r'\x1b\[[0-9;]*m','',open('/tmp/trace.txt',er
 ```
 
 runner 日志只记任务级状态，不含 trace；它适合确认「有没有被 runner 领取、job-status 是什么」。
-需要 job 内部留档时仍可写 `$HOME/ci-log/$CI_JOB_ID/`：
+需要 job 内部留档时仍可写 `$HOME/ci-log/$CI_JOB_ID/`。**`ci-push` 自 v0.1.22 起已经常驻这段
+留档**（`.gitlab-ci.yml` 的三段门禁各自 `tee` 到 `$HOME/ci-log/$CI_JOB_ID/N-*.log`，并在
+`just ci` 前 `set -o pipefail`），所以它不再是需要临时加、事后 revert 的脚手架：
 
 ```yaml
-- mkdir -p "$HOME/ci-log/$CI_JOB_ID"
-- set -o pipefail; just ci 2>&1 | tee "$HOME/ci-log/$CI_JOB_ID/1-justci.log"
+- export CI_LOG_DIR="$HOME/ci-log/$CI_JOB_ID"
+- mkdir -p "$CI_LOG_DIR"
+- set -o pipefail; just ci 2>&1 | tee "$CI_LOG_DIR/1-just-ci.log"
 ```
 
+`pipefail` 那一行是有必要实测定过的：GitLab 的 shell executor 各 script 行共用一个 shell，
+所以它对其后所有管道生效。用一个退出 3 的假命令验证：`set -e` + `pipefail` 下管道失败会
+正确中止并返回非零；没有 `pipefail` 时退出码取 `tee` 的 0，失败会被吞成绿灯。
+
+**为什么必须留档：trace API 对长日志只回前 ~233KB**，`Content-Length` 报的是完整长度，
+`Range` 请求被忽略，`?full=true` 也无效。`just ci` 的输出远超这个量级，于是「失败尾部」在
+API 上根本取不到——v0.1.21 与 v0.1.22 各踩过一次：trace 停在测试中段、没有任何 FAIL 行，
+只能上 mini 手动复跑才能排除「代码坏了」。
+
 用临时分支触发（不要用临时 tag，tag 会连带触发 dmg 发布；若必须用 tag，把 tag 名做成
-`diag-*` 并在 dmg 的 rules 里排除）。诊断完把这段改动 revert 掉，别留在 main。
+`diag-*` 并在 dmg 的 rules 里排除）。若确为一次性诊断而临时加了留档，诊断完 revert；
+但优先考虑像 `ci-push` 那样常驻——下一次红的时候你仍然需要它。
 
 ## 反复出现的四类失败
 
@@ -318,6 +331,43 @@ Recv failure: Operation timed out
 重启 runner 只能 `kill -9`：SIGTERM 被忽略，`launchctl kickstart` 报
 `Domain does not support specified action`（125），`launchctl stop` 被安全过滤器拦截。
 `kill -9 <pid>` 后 launchd 的 KeepAlive 会在 20~30 秒内拉起新实例。
+
+## 打 tag 前先 DRY_RUN 预演一次 dmg
+
+`v0.1.21` 的 `release:macos-dmg` 在 **17 秒**失败，原因是 `release-dmg.sh` 里的
+`npm ci` 报了 `EALLOWREMOTE`：三个 `package-lock.json` 的 `resolved` 全指向
+`registry.npmmirror.com`（desktop 403 条、kanban ui 214 条），被当时那版 npm 当成
+remote 依赖拒绝。结果是 GitLab 侧那一版**完全没有 dmg**，而 CLI 与 npm 都是好的，
+光看流水线颜色很容易漏掉。
+
+所以在打 tag **之前**，先在 mini 上把整条发布脚本空跑一遍。`DRY_RUN=1` 会完整执行
+构建与打包，只跳过上传与建 Release：
+
+```bash
+ssh agenticlabs@10.103.132.15
+cd ~/builds/bzoxCnA6M/0/agenticlabs/yi-agent   # 或任意一份当前 main 的检出
+git fetch -q origin main && git checkout -q FETCH_HEAD
+DRY_RUN=1 CI_COMMIT_TAG=vX.Y.Z \
+  CI_API_V4_URL="http://10.79.10.70:1080/api/v4" CI_PROJECT_ID=102 \
+  CI_PROJECT_URL="http://10.79.10.70:1080/agenticlabs/yi-agent" \
+  RELEASE_TOKEN=placeholder \
+  bash desktop/scripts/release-dmg.sh
+```
+
+两个要点：`RELEASE_TOKEN` 必须给非空占位（凭据检查在 dry-run 分支之前），
+`CI_PROJECT_URL` 必须给（末尾 log 无 `:?` 保护）。判断成功看 `dist/` 下出现
+`yi-agent_X.Y.Z_aarch64.dmg` 与 `-apple-darwin.tar.gz` 各配 `.sha256`，且脚本 exit 0。
+
+**预演完必须核对它真的没发东西**，否则你会以为产物已就位而漏掉真发布：
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" --header "PRIVATE-TOKEN: $TOKEN" \
+  "$API/projects/102/releases/vX.Y.Z"                       # 应仍是 404
+```
+
+**用 `screen -dmS` 而不是 `nohup ... &` 跑**：mini 上 ssh 断开时后台进程会被回收，
+`nohup` 也保不住；`setsid` 在 macOS 上根本不存在（实测 `command not found`）。
+跳出去之前确认 `screen -ls` 里那个会话还在。
 
 ## GitLab 侧缺产物：手工补发的唯一可行路径
 
