@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- **Worktree isolation:** Never edit or commit directly on `main`. All changes happen in `.worktrees/remove-demo-4k` on branch `refactor/remove-demo-4k`.
+- **Worktree isolation:** Never edit or commit directly on `main`. Run all commands from the assigned feature worktree root.
 - **Exact restoration:** After Tasks 1 and 2, the 4 Rust files (`agent.rs`, `compact.rs`, `config.rs`, `main.rs`) must have zero diff against commit `23391207`.
 - **Test runner:** Always run `yi-agent` tests via `just test-crate` / `just test-affected` / `just ci` (which use `cargo nextest`), and use sufficient command timeout (`>= 600s` for build/test runs).
 - **Formatting & CI:** Run `cargo fmt --all` before committing and verify `just ci` passes before merging to `main`.
@@ -30,7 +30,7 @@
 
 - [ ] **Step 1: Remove `shared_context_budget` field, constants, helper, clamping, and tests in `agent.rs`**
 
-In `.worktrees/remove-demo-4k/yi-agent-rs/crates/yi-agent-core/src/agent.rs`:
+In `yi-agent-rs/crates/yi-agent-core/src/agent.rs`:
 1. Delete `pub shared_context_budget: Option<u32>` (lines 224-231), `SHARED_BUDGET_SAFETY_MARGIN`, `SHARED_BUDGET_MIN_OUTPUT_TOKENS`, and `clamp_max_tokens_for_shared_budget` (lines 234-252).
 2. Delete `shared_context_budget: None,` from `impl Default for AgentConfig` (line 297).
 3. In `prepare_think_request` (line 1926), change `let mut request = ProviderRequest {` back to `let request = ProviderRequest {` and delete the `if let Some(budget) = effective.shared_context_budget { ... }` block (lines 1937-1943).
@@ -40,7 +40,7 @@ In `.worktrees/remove-demo-4k/yi-agent-rs/crates/yi-agent-core/src/agent.rs`:
 
 - [ ] **Step 2: Remove `shared_context_budget` clamping and test in `compact.rs`**
 
-In `.worktrees/remove-demo-4k/yi-agent-rs/crates/yi-agent-core/src/compact.rs`:
+In `yi-agent-rs/crates/yi-agent-core/src/compact.rs`:
 1. In `compact_session_with_budgets` (lines 497-513), replace the `summary_request` local + `if let Some(budget) = config.shared_context_budget` block with the original inline call:
 
 ```rust
@@ -62,17 +62,15 @@ In `.worktrees/remove-demo-4k/yi-agent-rs/crates/yi-agent-core/src/compact.rs`:
 
 Run:
 ```bash
-cd .worktrees/remove-demo-4k && \
-  git diff 23391207 -- yi-agent-rs/crates/yi-agent-core/src/agent.rs yi-agent-rs/crates/yi-agent-core/src/compact.rs && \
-  cd yi-agent-rs && cargo fmt --all && just test-crate yi-agent-core
+git diff 23391207 -- yi-agent-rs/crates/yi-agent-core/src/agent.rs yi-agent-rs/crates/yi-agent-core/src/compact.rs && \
+  (cd yi-agent-rs && cargo fmt --all && just test-crate yi-agent-core)
 ```
 Expected: `git diff 23391207` outputs nothing; `just test-crate yi-agent-core` exits 0 with all tests passing.
 
 - [ ] **Step 4: Commit Task 1**
 
 ```bash
-cd .worktrees/remove-demo-4k && \
-  git add yi-agent-rs/crates/yi-agent-core/src/agent.rs yi-agent-rs/crates/yi-agent-core/src/compact.rs && \
+git add yi-agent-rs/crates/yi-agent-core/src/agent.rs yi-agent-rs/crates/yi-agent-core/src/compact.rs && \
   git commit -m "refactor(core): remove shared_context_budget clamping"
 ```
 
@@ -90,13 +88,13 @@ cd .worktrees/remove-demo-4k && \
 
 - [ ] **Step 1: Remove `Cli.demo_4k` and its CLI parsing test in `config.rs`**
 
-In `.worktrees/remove-demo-4k/yi-agent-rs/crates/yi-agent/src/config.rs`:
+In `yi-agent-rs/crates/yi-agent/src/config.rs`:
 1. Delete the doc comment and `#[arg(long = "demo-4k")] pub demo_4k: bool,` field (lines 113-115).
 2. Delete unit test `cli_parses_demo_4k_flag_for_tui_and_resume_and_fork` (lines 1050-1067).
 
 - [ ] **Step 2: Remove all `--demo-4k` constants, helpers, TUI branches, and tests in `main.rs`**
 
-In `.worktrees/remove-demo-4k/yi-agent-rs/crates/yi-agent/src/main.rs`:
+In `yi-agent-rs/crates/yi-agent/src/main.rs`:
 1. Delete constants `DEMO_4K_CONTEXT_LENGTH`, `DEMO_4K_COMPACT_RATIO`, `DEMO_4K_COMPACT_USER_BUDGET_TOKENS`, `DEMO_4K_COMPACT_TOOL_BUDGET_TOKENS`, `DEMO_4K_SYSTEM_PROMPT` and functions `validate_demo_4k_command`, `apply_demo_4k_config`, `demo_4k_system_prompt`, `build_demo_4k_tui_setup` (lines 36-94).
 2. In `main()` (line 98), delete `validate_demo_4k_command(&cli)?;`.
 3. In `run_agent_with_seed`:
@@ -128,17 +126,15 @@ In `.worktrees/remove-demo-4k/yi-agent-rs/crates/yi-agent/src/main.rs`:
 
 Run:
 ```bash
-cd .worktrees/remove-demo-4k && \
-  git diff 23391207 -- yi-agent-rs/crates/yi-agent/src/config.rs yi-agent-rs/crates/yi-agent/src/main.rs && \
-  cd yi-agent-rs && cargo fmt --all && just test-crate yi-agent
+git diff 23391207 -- yi-agent-rs/crates/yi-agent/src/config.rs yi-agent-rs/crates/yi-agent/src/main.rs && \
+  (cd yi-agent-rs && cargo fmt --all && just test-crate yi-agent)
 ```
 Expected: `git diff 23391207` outputs nothing; `just test-crate yi-agent` exits 0 with all tests passing.
 
 - [ ] **Step 4: Commit Task 2**
 
 ```bash
-cd .worktrees/remove-demo-4k && \
-  git add yi-agent-rs/crates/yi-agent/src/config.rs yi-agent-rs/crates/yi-agent/src/main.rs && \
+git add yi-agent-rs/crates/yi-agent/src/config.rs yi-agent-rs/crates/yi-agent/src/main.rs && \
   git commit -m "refactor(cli): remove --demo-4k flag and TUI chat-only mode"
 ```
 
@@ -157,20 +153,18 @@ cd .worktrees/remove-demo-4k && \
 - [ ] **Step 1: Delete obsolete `--demo-4k` spec and plan docs**
 
 ```bash
-cd .worktrees/remove-demo-4k && \
-  git rm docs/superpowers/specs/2026-12-15-tui-demo-4k-design.md \
-         docs/superpowers/plans/2026-12-15-tui-demo-4k.md && \
+git rm docs/superpowers/specs/2026-12-15-tui-demo-4k-design.md \
+       docs/superpowers/plans/2026-12-15-tui-demo-4k.md && \
   git commit -m "docs: remove obsolete --demo-4k spec and plan"
 ```
 
 - [ ] **Step 2: Run residual-reference scan and CLI smoke check**
 
 ```bash
-cd .worktrees/remove-demo-4k && \
-  ! rg -n "demo_4k|demo-4k|DEMO_4K|shared_context_budget" yi-agent-rs/ && \
-  cd yi-agent-rs && \
-  (! cargo run -p yi-agent -- --demo-4k 2>&1 | grep -q "only supported in interactive TUI") && \
-  (! cargo run -p yi-agent -- --help | grep -q "demo-4k")
+! rg -n "demo_4k|demo-4k|DEMO_4K|shared_context_budget" yi-agent-rs/ && \
+  (cd yi-agent-rs && \
+   (! cargo run -p yi-agent -- --demo-4k 2>&1 | grep -q "only supported in interactive TUI") && \
+   (! cargo run -p yi-agent -- --help | grep -q "demo-4k"))
 ```
 Expected:
 - `rg` finds 0 matches in `yi-agent-rs/`.
@@ -180,10 +174,10 @@ Expected:
 - [ ] **Step 3: Run full `just ci` gate in worktree**
 
 ```bash
-cd .worktrees/remove-demo-4k/yi-agent-rs && cargo fmt --all && just ci
+cd yi-agent-rs && cargo fmt --all && just ci
 ```
 Expected: All 24 CI gates pass (exit 0).
 
-- [ ] **Step 4: Handoff to `finishing-a-development-branch`**
+- [ ] **Step 4: Finish and report**
 
-Once `just ci` is green, merge `refactor/remove-demo-4k` back into `main` via `git merge --no-ff refactor/remove-demo-4k`, re-run `just ci` on `main`, remove `.worktrees/remove-demo-4k` and branch `refactor/remove-demo-4k`, and remind the user to run `./scripts/rebuild.sh cli` if they want the locally installed global `yi-agent` binary refreshed.
+If running inside a kanban card session, declare `yi-agent kanban state --self awaiting_merge` without running `git merge` directly. Otherwise follow `finishing-a-development-branch` (`git merge --no-ff` into `main`, re-run `just ci`, clean up worktree). Remind the user to run `./scripts/rebuild.sh cli` if they want the locally installed global `yi-agent` binary refreshed.

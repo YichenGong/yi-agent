@@ -1,8 +1,7 @@
 # 移除 TUI `--demo-4k` 功能设计
 
 日期：2026-12-15
-分支：`refactor/remove-demo-4k`
-工作区：`.worktrees/remove-demo-4k`
+目标：在隔离工作区分支中完整移除 `--demo-4k` 功能
 
 ## 1. 背景与目标
 
