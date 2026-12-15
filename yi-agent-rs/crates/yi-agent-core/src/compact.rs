@@ -494,14 +494,23 @@ async fn compact_session_with_budgets(
         retained_tool_tokens = plan.retained_tool_tokens(),
         "compact: requesting checkpoint summary"
     );
+    let mut summary_request = ProviderRequest {
+        model: config.model.clone(),
+        system: None,
+        messages: vec![Message::user(build_summary_prompt(session.messages()))],
+        tools: vec![],
+        params: config.gen_params.clone(),
+    };
+    if let Some(budget) = config.shared_context_budget {
+        let prefill_estimate = crate::agent::estimate_prefill_tokens(&summary_request);
+        summary_request.params.max_tokens = Some(crate::agent::clamp_max_tokens_for_shared_budget(
+            budget,
+            prefill_estimate,
+            summary_request.params.max_tokens,
+        ));
+    }
     let response = provider
-        .call(ProviderRequest {
-            model: config.model.clone(),
-            system: None,
-            messages: vec![Message::user(build_summary_prompt(session.messages()))],
-            tools: vec![],
-            params: config.gen_params.clone(),
-        })
+        .call(summary_request)
         .await
         .map_err(AgentError::Provider)?;
     let summary = response
@@ -1187,5 +1196,62 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(retained_ids, vec!["new"]);
+    }
+
+    #[tokio::test]
+    async fn compact_session_clamps_max_tokens_under_shared_context_budget() {
+        use crate::provider::{ProviderError, ProviderEvent, StopReason};
+
+        let captured = Arc::new(std::sync::Mutex::new(None::<ProviderRequest>));
+        struct CapturingProvider(Arc<std::sync::Mutex<Option<ProviderRequest>>>);
+        #[async_trait::async_trait]
+        impl Provider for CapturingProvider {
+            async fn call_stream(
+                &self,
+                request: ProviderRequest,
+            ) -> Result<futures::stream::BoxStream<'static, ProviderEvent>, ProviderError>
+            {
+                *self.0.lock().unwrap() = Some(request);
+                Ok(Box::pin(futures::stream::iter(vec![
+                    ProviderEvent::TextDelta("checkpoint summary".into()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ])))
+            }
+        }
+
+        let mut session = Session::new();
+        for i in 0..8 {
+            session.push(Message::user(format!("turn {i}: {}", "alpha ".repeat(40))));
+            session.push(Message::assistant(vec![ContentBlock::Text(format!(
+                "reply {i}: {}",
+                "beta ".repeat(40)
+            ))]));
+        }
+
+        let provider: Arc<dyn Provider> = Arc::new(CapturingProvider(captured.clone()));
+        let config = AgentConfig {
+            compact_user_budget_tokens: 200,
+            compact_tool_budget_tokens: 0,
+            shared_context_budget: Some(4096),
+            ..Default::default()
+        };
+
+        let result = compact_session(&provider, &config, &session).await.unwrap();
+        assert!(result.is_some());
+        let req = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("summary request must be sent");
+        let max_tokens = req
+            .params
+            .max_tokens
+            .expect("compact summary must clamp max_tokens under shared_context_budget");
+        assert!(
+            max_tokens < 4096 && max_tokens >= crate::agent::SHARED_BUDGET_MIN_OUTPUT_TOKENS,
+            "unexpected clamped max_tokens: {max_tokens}"
+        );
     }
 }
