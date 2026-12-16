@@ -354,6 +354,21 @@ describe("draftLinksToWire / wireLinksToUtf16", () => {
     expect(out).toHaveLength(2);
     expect(out.map((l) => l.url)).toEqual(["https://a.example", "https://b.example"]);
   });
+
+  it("drops wire links whose URL scheme is not http(s)", () => {
+    const text = "看 @接口文档 和 @设计稿 和 @数据";
+    const tok = (needle: string) => {
+      const start = text.indexOf(needle);
+      return { start: utf16ToUtf8Offset(text, start), end: utf16ToUtf8Offset(text, start + needle.length) };
+    };
+    const out = wireLinksToUtf16(text, [
+      { ...tok("@接口文档"), url: "javascript:alert(1)" },
+      { ...tok("@设计稿"), url: "https://ok.example/design" },
+      { ...tok("@数据"), url: "data:text/html,x" },
+    ]);
+    expect(out).toHaveLength(1);
+    expect(out[0].url).toBe("https://ok.example/design");
+  });
 });
 
 describe("DraftUndoStack", () => {

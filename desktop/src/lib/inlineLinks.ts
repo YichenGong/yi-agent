@@ -12,6 +12,8 @@
  * by the composer, the thread store's text reconciliation, and message bubbles.
  */
 
+import type { InlineLink } from "./generated/InlineLink";
+
 /** A link while editing: offsets are UTF-16 code units into the draft text. */
 export interface DraftInlineLink {
   /** Stable per-draft identity for React keys, hit-testing, and editing. */
@@ -145,8 +147,8 @@ export function utf8ToUtf16Offset(text: string, utf8Offset: number): number {
 export function draftLinksToWire(
   text: string,
   links: DraftInlineLink[],
-): Array<{ start: number; end: number; url: string }> {
-  const out: Array<{ start: number; end: number; url: string }> = [];
+): InlineLink[] {
+  const out: InlineLink[] = [];
   for (const link of links) {
     if (link.start < 0 || link.end > text.length || link.start >= link.end) continue;
     out.push({
@@ -161,12 +163,13 @@ export function draftLinksToWire(
 /**
  * Wire links (UTF-8) -> ordered UTF-16 ranges for rendering.
  *
- * Invalid, out-of-range, non-boundary, and overlapping entries are dropped
- * (overlap keeps the earlier one). Prices are sorted by `start`.
+ * Invalid, out-of-range, non-boundary, disallowed-scheme, and overlapping
+ * entries are dropped (overlap keeps the earlier one). Ranges are sorted by
+ * `start`.
  */
 export function wireLinksToUtf16(
   text: string,
-  links: Array<{ start: number; end: number; url: string }> | undefined,
+  links: InlineLink[] | undefined,
 ): Array<{ start: number; end: number; url: string }> {
   if (!links || links.length === 0) return [];
   const byteLen = utf16ToUtf8Offset(text, text.length);
@@ -180,6 +183,11 @@ export function wireLinksToUtf16(
     ) {
       continue;
     }
+    // The wire is a rendering boundary: never let a disallowed scheme
+    // (`javascript:`, `data:`, `file:`, ...) from persisted or remote history
+    // reach an `<a href>`.
+    const url = normalizeHttpUrl(link.url);
+    if (url === null) continue;
     if (link.start < 0 || link.end > byteLen || link.start >= link.end) continue;
     const start = utf8ToUtf16Offset(text, link.start);
     const end = utf8ToUtf16Offset(text, link.end);
@@ -191,7 +199,7 @@ export function wireLinksToUtf16(
       // Offset landed inside a multi-byte character.
       continue;
     }
-    mapped.push({ start, end, url: link.url });
+    mapped.push({ start, end, url });
   }
   mapped.sort((a, b) => a.start - b.start || a.end - b.end);
   const out: Array<{ start: number; end: number; url: string }> = [];
