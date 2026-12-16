@@ -188,3 +188,70 @@ export const VIEWPORT_PRESETS: readonly ViewportPreset[] = [
   { id: "tablet", width: 768, labelKey: "app.preview.viewport.tablet" },
   { id: "mobile", width: 390, labelKey: "app.preview.viewport.mobile" },
 ] as const;
+
+export interface ViewportLayout {
+  /** 是否处于等比缩放态（仅当固定预设宽 > 容器宽时为 true）。 */
+  scaled: boolean;
+  /** 缩放系数，范围 `(0, 1]`；未缩放时为 `1`。 */
+  scale: number;
+  /** iframe 的逻辑宽度（px）；`auto` 模式为 `null`（使用 `100%`）。 */
+  frameWidth: number | null;
+  /** iframe 的逻辑高度（px）；未缩放或高度未知时为 `null`（使用 `100%`）。 */
+  frameHeight: number | null;
+  /** 缩放后的视觉占位宽度（px）；`auto` 模式为 `null`。 */
+  stageWidth: number | null;
+  /** 缩放后的视觉占位高度（px）；未缩放或高度未知时为 `null`。 */
+  stageHeight: number | null;
+}
+
+/**
+ * 计算预览画布的等比缩放几何。
+ *
+ * - `presetWidth === null`（`auto`）：完全自适应容器，不做缩放。
+ * - 容器宽度未知或 `>= presetWidth`：保持 1:1 渲染，绝不放大失真。
+ * - 容器宽度 `< presetWidth`：按 `containerWidth / presetWidth` 缩小 iframe，并把
+ *   iframe 逻辑高度按 `ceil(containerHeight / scale)` 反向拉长，使缩放后的视觉高度
+ *   正好铺满容器，底部不留大块空白。
+ */
+export function computeViewportLayout(
+  presetWidth: number | null,
+  containerWidth: number,
+  containerHeight: number,
+): ViewportLayout {
+  if (presetWidth === null) {
+    return {
+      scaled: false,
+      scale: 1,
+      frameWidth: null,
+      frameHeight: null,
+      stageWidth: null,
+      stageHeight: null,
+    };
+  }
+
+  if (
+    !Number.isFinite(containerWidth) ||
+    containerWidth <= 0 ||
+    containerWidth >= presetWidth
+  ) {
+    return {
+      scaled: false,
+      scale: 1,
+      frameWidth: presetWidth,
+      frameHeight: null,
+      stageWidth: presetWidth,
+      stageHeight: null,
+    };
+  }
+
+  const scale = containerWidth / presetWidth;
+  const hasHeight = Number.isFinite(containerHeight) && containerHeight > 0;
+  return {
+    scaled: true,
+    scale,
+    frameWidth: presetWidth,
+    frameHeight: hasHeight ? Math.ceil(containerHeight / scale) : null,
+    stageWidth: containerWidth,
+    stageHeight: hasHeight ? containerHeight : null,
+  };
+}
