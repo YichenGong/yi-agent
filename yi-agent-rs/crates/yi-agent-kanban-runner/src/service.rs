@@ -353,6 +353,11 @@ struct Inner {
     merge_accepted_on_tick: Option<u64>,
 }
 
+/// 派发普通 `Launch` 后等待宿主回报的最短墙钟窗口。
+const DEFAULT_LAUNCH_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 派发普通 `Launch` 后至少经过多少个 driver tick 才允许判超时，避免单拍阻塞误杀。
+const LAUNCH_ACK_MIN_TICKS: u64 = 3;
+
 /// 一个已交出、等回报的动作。
 struct PendingAction {
     card_id: CardId,
@@ -361,6 +366,8 @@ struct PendingAction {
     /// 次」：动作 id 由本进程的 nonce 保证不撞，加上 action id 与派发时绑定的
     /// `(thread, workdir)`，迟到的旧回报、串了线的回报都对不上。
     resume: Option<ResumeLedger>,
+    dispatched_at_tick: u64,
+    dispatched_at: std::time::Instant,
 }
 
 /// 一次续跑派发的账：动作 id、期望绑定的 thread/workdir、原入队时刻。
@@ -444,6 +451,7 @@ pub struct BoardService {
     /// 独立的叶子锁：`publish` 会写磁盘，把它留在 `inner` 里等于每拍都持着
     /// 服务主锁做一次文件 I/O。**锁内绝不碰 `Inner` 或 `board.lock`。**
     activity: Mutex<Option<crate::quota::LocalActivity>>,
+    launch_ack_timeout: std::time::Duration,
     inner: Mutex<Inner>,
 }
 
@@ -503,6 +511,7 @@ impl BoardService {
             home,
             leases_dir,
             activity: Mutex::new(None),
+            launch_ack_timeout: DEFAULT_LAUNCH_ACK_TIMEOUT,
             inner: Mutex::new(Inner {
                 leases: Default::default(),
                 pending_actions: Default::default(),
@@ -525,6 +534,11 @@ impl BoardService {
     /// 生产路径不调它——`new` 已经从环境解析好了。
     pub fn with_instance_home(mut self, instance_home: Option<PathBuf>) -> Self {
         self.instance_home = instance_home;
+        self
+    }
+
+    pub fn with_launch_ack_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.launch_ack_timeout = timeout;
         self
     }
 
@@ -811,6 +825,9 @@ impl BoardService {
         // 先把本进程此刻的会话数**发布**到整机活动表，再算余量。顺序不能反：
         // 反了的话本拍读到的是上一拍的自己，刚起的会话会少算一个名额。
         self.publish_activity(sessions_running.unwrap_or(0));
+        // 恰好在本拍到达的合法回报已在上面被消费；这里只回收既长期没有回报、
+        // 又已超过最短拍数与墙钟窗口的普通 Launch。
+        self.reap_expired_launches(tick_seq, std::time::Instant::now());
         // 先把租约池与本拍观测对齐：已空闲/已退出的旧会话立即还槽（即便开关关闭或
         // 余量为 0 也不把槽位留给僵尸记录；重启后正在跑的会话也能在 budget=0 时
         // 补领）。必须早于 `promote_merge_queue` 与 `next_launch`——否则旧卡占着
@@ -1555,12 +1572,15 @@ impl BoardService {
                 // 被替换的旧租约留到锁外 drop：`Lease` 的 drop 会走 `flock`
                 // 释放，持 `Inner` 做这件事正是本分支要消灭的违约。
                 let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
+                let dispatched_at_tick = inner.driver_tick_seq;
                 inner.pending_actions.insert(
                     ledger.action_id.clone(),
                     PendingAction {
                         card_id: card.id.clone(),
                         kind: PendingKind::ResumeForMerge,
                         resume: Some(ledger.clone()),
+                        dispatched_at_tick,
+                        dispatched_at: std::time::Instant::now(),
                     },
                 );
                 Ok(replaced)
@@ -1687,12 +1707,15 @@ impl BoardService {
                 inner.merge_gate = Some(gate);
                 // 同 `dispatch_resume`：被替换的旧租约留到锁外 drop。
                 let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
+                let dispatched_at_tick = inner.driver_tick_seq;
                 inner.pending_actions.insert(
                     action_id.to_string(),
                     PendingAction {
                         card_id: card.id.clone(),
                         kind: PendingKind::LaunchForMerge,
                         resume: None,
+                        dispatched_at_tick,
+                        dispatched_at: std::time::Instant::now(),
                     },
                 );
                 Ok(replaced)
@@ -1909,12 +1932,16 @@ impl BoardService {
     }
 
     fn remember_pending(&self, action_id: &str, card_id: &CardId, kind: PendingKind) {
-        self.lock().pending_actions.insert(
+        let mut inner = self.lock();
+        let dispatched_at_tick = inner.driver_tick_seq;
+        inner.pending_actions.insert(
             action_id.to_string(),
             PendingAction {
                 card_id: card_id.clone(),
                 kind,
                 resume: None,
+                dispatched_at_tick,
+                dispatched_at: std::time::Instant::now(),
             },
         );
     }
@@ -1928,7 +1955,9 @@ impl BoardService {
         kind: PendingKind,
         thread_id: &str,
     ) {
-        self.lock().pending_actions.insert(
+        let mut inner = self.lock();
+        let dispatched_at_tick = inner.driver_tick_seq;
+        inner.pending_actions.insert(
             action_id.to_string(),
             PendingAction {
                 card_id: card_id.clone(),
@@ -1939,6 +1968,8 @@ impl BoardService {
                     expected_workdir: self.project_root.clone(),
                     merge_queued_at: None,
                 }),
+                dispatched_at_tick,
+                dispatched_at: std::time::Instant::now(),
             },
         );
     }
@@ -2269,6 +2300,87 @@ impl BoardService {
     /// 启动时补领本进程既有活会话的全局名额（`next_launch` 每拍也会做一次）。
     pub fn adopt_running_leases(&self, limit: u16) {
         self.reconcile_leases(limit);
+    }
+
+    /// 回收长时间未收到宿主回报的普通 `Launch` 动作（不确定宿主是否已创建会话）。
+    ///
+    /// 必须在 `consume_results` 之后、`reconcile_leases` 之前调用：
+    /// - 恰好在本拍到达的合法回报已被正常消费，不会误杀；
+    /// - 摘除 `pending_actions` 并把卡片转入 `NeedsYou` 后，随后的 `reconcile_leases`
+    ///   会自动释放该卡占用的全局并发租约。
+    fn reap_expired_launches(&self, tick_seq: u64, now: std::time::Instant) {
+        let expired: Vec<(String, CardId, u64, u64)> = {
+            let mut inner = self.lock();
+            let keys: Vec<String> = inner
+                .pending_actions
+                .iter()
+                .filter_map(|(action_id, pending)| {
+                    if pending.kind != PendingKind::Launch {
+                        return None;
+                    }
+                    let elapsed_ticks = tick_seq.saturating_sub(pending.dispatched_at_tick);
+                    let elapsed_time = now.saturating_duration_since(pending.dispatched_at);
+                    if elapsed_ticks >= LAUNCH_ACK_MIN_TICKS
+                        && elapsed_time >= self.launch_ack_timeout
+                    {
+                        Some(action_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            keys.into_iter()
+                .filter_map(|action_id| {
+                    inner.pending_actions.remove(&action_id).map(|pending| {
+                        let ticks = tick_seq.saturating_sub(pending.dispatched_at_tick);
+                        let secs = now
+                            .saturating_duration_since(pending.dispatched_at)
+                            .as_secs();
+                        (action_id, pending.card_id, ticks, secs)
+                    })
+                })
+                .collect()
+        };
+
+        for (action_id, card_id, ticks, secs) in expired {
+            let reason = format!(
+                "launch action {action_id} received no acknowledgement from host after \
+                 {ticks} ticks ({secs}s); cannot confirm whether a session was started — \
+                 inspect and re-queue manually"
+            );
+            let transitioned = persist::with_board(&self.state_dir, |board| {
+                let Some(card) = board.get(&card_id) else {
+                    return Ok(false);
+                };
+                let unbound = card
+                    .thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .is_none();
+                if card.state != CardState::Running || !unbound {
+                    return Ok(false);
+                }
+                board
+                    .transition(&card_id, CardState::NeedsYou)
+                    .map_err(|error| error.to_string())?;
+                board
+                    .set_detail(&card_id, Some(reason.clone()))
+                    .map_err(|error| error.to_string())?;
+                Ok(true)
+            });
+            match transitioned {
+                Ok(true) => eprintln!(
+                    "yi-agent kanban: expired unacknowledged launch {action_id} for {} -> needs_you",
+                    card_id.0
+                ),
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "yi-agent kanban: failed to expire launch {action_id} for {}: {error}",
+                    card_id.0
+                ),
+            }
+        }
     }
 
     /// 当 `driver/next` 返回的 `Launch` 动作在 IPC 写回阶段失败（如 `Broken pipe`）
@@ -9149,6 +9261,90 @@ mod tests {
             .clone();
         assert_eq!(card.state, CardState::Running);
         assert_eq!(card.thread_id.as_deref(), Some("thread-already-bound"));
+    }
+
+    #[test]
+    fn unacknowledged_launch_transitions_to_needs_you_and_releases_lease_after_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project)
+            .with_launch_ack_timeout(std::time::Duration::from_millis(20));
+        one_slot_only(&service);
+
+        let action = launched(&service);
+        assert!(matches!(action, DriverAction::Launch { .. }));
+
+        // 等待超过 20ms，但前 2 拍（不足 3 拍）不应触发超时回收。
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert_eq!(
+            persist::read_board(&service.state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running
+        );
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert_eq!(
+            persist::read_board(&service.state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running
+        );
+
+        // 第 3 拍（且已超 20ms）：转 NeedsYou、写 detail、释放租约。
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::NeedsYou);
+        assert!(
+            card.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("no acknowledgement from host")),
+            "unexpected detail: {:?}",
+            card.detail
+        );
+        assert!(service.lock().pending_actions.is_empty());
+        assert!(service.lock().leases.is_empty());
+    }
+
+    #[test]
+    fn launch_result_arriving_on_expiry_tick_is_consumed_instead_of_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project)
+            .with_launch_ack_timeout(std::time::Duration::from_millis(10));
+        one_slot_only(&service);
+
+        let action_id = match launched(&service) {
+            DriverAction::Launch { action_id, .. } => action_id,
+            other => panic!("expected Launch, got {other:?}"),
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+
+        // 第 3 拍刚好带回成功回报：consume_results 先于 reap_expired_launches，必须正常绑定。
+        let result = DriverResult {
+            action_id,
+            ok: true,
+            thread_id: Some("thread-just-in-time".to_string()),
+            error: None,
+            error_code: None,
+        };
+        service
+            .driver_step(&[], &[result], Some(1), &no_caps())
+            .unwrap();
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Running);
+        assert_eq!(card.thread_id.as_deref(), Some("thread-just-in-time"));
     }
 }
 
