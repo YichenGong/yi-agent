@@ -30,6 +30,7 @@ import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useThreadSelection } from "./hooks/useThreadSelection";
 import { useThreadMutations } from "./hooks/useThreadMutations";
 import { useComposerActions } from "./hooks/useComposerActions";
+import { useAppShortcuts } from "./hooks/useAppShortcuts";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { I18nProvider, t as translate } from "./lib/i18n";
 import {
@@ -2543,6 +2544,55 @@ export default function App() {
           hostKey: activeSlotRef.current,
           parentId: sess.currentId,
         };
+
+  /**
+   * 当前会话在侧栏列表里的那一行（置顶优先，其次分组）。快捷键要用它的
+   * `cwd` 作新建会话的默认工作区，故在列表变化时重算一次。
+   */
+  const activeThreadMeta = useMemo(() => {
+    if (!sess.currentId) return null;
+    const pinnedHit = sess.pinned.find((t) => t.thread_id === sess.currentId);
+    if (pinnedHit) return pinnedHit;
+    for (const g of sess.groups) {
+      const hit = g.threads.find((t) => t.thread_id === sess.currentId);
+      if (hit) return hit;
+    }
+    return null;
+  }, [sess.currentId, sess.pinned, sess.groups]);
+
+  /**
+   * 统一的 macOS 快捷键分发（键盘 Cmd 组合键 + 原生菜单 `menu://action`）。
+   *
+   * 先于所有早退分支（这里没有早退，视图挑选在最后的 JSX 里），故 hook 顺序稳定。
+   * 依赖全部按最新渲染值传入——hook 内部用 ref 读最新值，闭包不会陈旧。
+   */
+  useAppShortcuts({
+    isMobile,
+    blockedByOverlay: prefs.onboarding.needed || needsPairing(isIos()) || prefs.repairing,
+    settingsOpen: prefs.settingsOpen,
+    currentThreadId: sess.currentId,
+    currentWorkspaceCwd: activeThreadMeta?.cwd ?? null,
+    fallbackWorkspaceCwd: sess.workspaces[0]?.path ?? null,
+    turnRunning: Boolean(
+      activeSide === null ? current?.session.turnActive : activeSide.running,
+    ),
+    fontScale: prefs.fontScale,
+    onOpenSettings: () => prefs.setSettingsOpen(true),
+    onNewThread: (cwd) => void onNew(cwd),
+    onOpenWorkspace: () => void onBrowse(),
+    onToggleSidebar: sess.toggleSidebarCollapsed,
+    onChangeFontScale: prefs.changeFontScale,
+    onStopTurn: () => stopTurn(),
+    onOpenDetailTab: (tab) => {
+      if (!sess.panelOpen) {
+        sess.setPanelOpen(true);
+        if (sess.currentId) {
+          void diff.loadThreadDiff(sess.currentId, diff.diffBase);
+        }
+      }
+      changeDetailTab(tab);
+    },
+  });
 
   /**
    * 旁支所属父会话的标题，只用于返回条的副标题。

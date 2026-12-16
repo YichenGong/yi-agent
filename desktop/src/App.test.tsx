@@ -12396,3 +12396,215 @@ describe("App 推理速度可视化开关", () => {
     expect(screen.getByTestId("inference-empty-hint")).toBeTruthy();
   });
 });
+
+describe("App macOS Command shortcuts", () => {
+  /** 推进到默认线程 t1 已被选中并 resume（与文件里其它用例同一判据）。 */
+  async function settle() {
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    // 当前会话已就绪（详情面板开关只在有 currentId 时渲染）。
+    await screen.findByLabelText("会话详情面板");
+  }
+
+  /** 在 document 上派发一次按键（useAppShortcuts 监听 document）。 */
+  function pressKey(init: KeyboardEventInit) {
+    const event = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    act(() => {
+      document.dispatchEvent(event);
+    });
+    return event;
+  }
+
+  /** 触发原生菜单发来的 `menu://action` 事件。 */
+  function emitMenuAction(action: string) {
+    act(() => {
+      tauriEvents.handlers.get("menu://action")?.({ payload: action });
+    });
+  }
+
+  it("opens Settings with Cmd+,", async () => {
+    render(<App />);
+    await settle();
+    expect(document.querySelector("[data-settings-backdrop]")).toBeNull();
+
+    const event = pressKey({ key: ",", metaKey: true });
+
+    expect(await screen.findByRole("dialog", { name: "设置" })).toBeTruthy();
+    expect(document.querySelector("[data-settings-backdrop]")).not.toBeNull();
+    // 认领了这次按键，webview 不再做默认行为。
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it("opens Settings from a menu://action event", async () => {
+    render(<App />);
+    await settle();
+    // 菜单桥接是异步动态 import，等它注册好再发事件。
+    await waitFor(() => expect(tauriEvents.handlers.has("menu://action")).toBe(true));
+    expect(document.querySelector("[data-settings-backdrop]")).toBeNull();
+
+    emitMenuAction("open-settings");
+
+    expect(await screen.findByRole("dialog", { name: "设置" })).toBeTruthy();
+    expect(document.querySelector("[data-settings-backdrop]")).not.toBeNull();
+  });
+
+  it("hides the desktop sidebar with Cmd+B and restores it from the expand button", async () => {
+    render(<App />);
+    await settle();
+    expect(document.querySelector("[data-sidebar-top]")).not.toBeNull();
+    expect(document.querySelector("[data-sidebar-expand]")).toBeNull();
+
+    pressKey({ key: "b", metaKey: true });
+
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-expand]")).not.toBeNull(),
+    );
+    expect(document.querySelector("[data-sidebar-top]")).toBeNull();
+    expect(localStorage.getItem("app.sidebarCollapsed")).toBe("1");
+
+    // 顶栏的展开按钮是收起的回程路。
+    fireEvent.click(document.querySelector("[data-sidebar-expand]")!);
+
+    await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
+    expect(document.querySelector("[data-sidebar-expand]")).toBeNull();
+    expect(localStorage.getItem("app.sidebarCollapsed")).toBe("0");
+
+    // Cmd+B 再按两次：收起、恢复。
+    pressKey({ key: "b", metaKey: true });
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-expand]")).not.toBeNull(),
+    );
+    pressKey({ key: "b", metaKey: true });
+    await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
+  });
+
+  it("steps the desktop font scale with Cmd+=, Cmd+-, and Cmd+0", async () => {
+    render(<App />);
+    await settle();
+    await waitFor(() =>
+      expect(document.documentElement.dataset.fontScale).toBe("standard"),
+    );
+    const scaleWrites = () =>
+      clients[0].requests
+        .filter((r) => r.method === "ui/settings/write")
+        .map((r) => r.params);
+
+    // standard → large，真的写出去。
+    pressKey({ key: "=", metaKey: true });
+    await waitFor(() => expect(scaleWrites()).toContainEqual({ font_scale_desktop: "large" }));
+    await waitFor(() => expect(document.documentElement.dataset.fontScale).toBe("large"));
+    expect(scaleWrites()).toHaveLength(1);
+
+    // large 已是最高档：再按一次是 no-op，不重复写。
+    pressKey({ key: "=", metaKey: true });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(scaleWrites()).toHaveLength(1);
+
+    // large → standard。
+    pressKey({ key: "-", metaKey: true });
+    await waitFor(() => expect(scaleWrites()).toHaveLength(2));
+    await waitFor(() =>
+      expect(document.documentElement.dataset.fontScale).toBe("standard"),
+    );
+    expect(scaleWrites()).toContainEqual({ font_scale_desktop: "standard" });
+
+    // standard → small，写出去。
+    pressKey({ key: "-", metaKey: true });
+    await waitFor(() => expect(scaleWrites()).toHaveLength(3));
+    await waitFor(() => expect(document.documentElement.dataset.fontScale).toBe("small"));
+    expect(scaleWrites()).toContainEqual({ font_scale_desktop: "small" });
+
+    // Cmd+0 回到桌面默认档。
+    pressKey({ key: "0", metaKey: true });
+    await waitFor(() => expect(scaleWrites()).toHaveLength(4));
+    await waitFor(() =>
+      expect(document.documentElement.dataset.fontScale).toBe("standard"),
+    );
+  });
+
+  it("opens the detail panel on Git Diff with Cmd+2", async () => {
+    state.dataSources["thread/diff/read"] = () => ({
+      base: "origin/main",
+      baseKind: "origin-default",
+      mergeBase: "abc1234",
+      commits: [],
+      files: [{ path: "a.txt", status: "M", additions: 1, deletions: 1, binary: false }],
+      unifiedDiff: "diff --git a/a.txt b/a.txt\n",
+      truncated: false,
+    });
+    render(<App />);
+    await settle();
+    expect(screen.queryByLabelText("会话详情")).toBeNull();
+
+    pressKey({ key: "2", metaKey: true });
+
+    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
+    expect(
+      screen.getByRole("tab", { name: "Git Diff" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "thread/diff/read",
+        params: { threadId: "t1" },
+      }),
+    );
+  });
+
+  it("interrupts the active turn with Cmd+.", async () => {
+    render(<App />);
+    await settle();
+
+    // 没有在跑的 turn 时不发中断。
+    pressKey({ key: ".", metaKey: true });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(clients[0].requests.some((r) => r.method === "turn/interrupt")).toBe(false);
+
+    act(() => {
+      for (const cb of state.notifHandlers)
+        cb({ method: "turn/started", params: { thread_id: "t1", turn_id: "u1" } });
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: /stop/i })).toBeTruthy());
+
+    pressKey({ key: ".", metaKey: true });
+
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "turn/interrupt",
+        params: { threadId: "t1" },
+      }),
+    );
+  });
+
+  it("dedups the same action arriving from menu within 120ms of the keyboard", async () => {
+    render(<App />);
+    await settle();
+    await waitFor(() => expect(tauriEvents.handlers.has("menu://action")).toBe(true));
+
+    // 键盘先收起侧栏，菜单同动作紧接着到：不能再切回展开。
+    pressKey({ key: "b", metaKey: true });
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-expand]")).not.toBeNull(),
+    );
+    emitMenuAction("toggle-sidebar");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(document.querySelector("[data-sidebar-expand]")).not.toBeNull();
+
+    // 过了去重窗口后，菜单通道本身仍然有效：再发一次会恢复侧栏。
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    emitMenuAction("toggle-sidebar");
+    await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
+  });
+});
