@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isRemoteClient } from "../lib/platform";
 import { DESKTOP_THREAD_LIST_CACHE_KEY, writeListCache, type ThreadListCache } from "../lib/sessionCache";
 import { formatError } from "../lib/errorMessage";
+import { readSidebarCollapsed, writeSidebarCollapsed } from "../lib/shortcuts";
 import type {
   AgentChildrenListResult,
   ListAllResponse,
@@ -95,6 +96,16 @@ export function useSessionState({
   const [runningSubagents, setRunningSubagents] = useState(0);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // 桌面端左侧栏折叠状态（持久化在 localStorage）。手机端的抽屉另由
+  // `sidebarOpen` 管：桌面折叠后顶栏才出现展开按钮。
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => readSidebarCollapsed());
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      writeSidebarCollapsed(next);
+      return next;
+    });
+  }, []);
   // 服务端上一次全量 `listAll` 返回的 ETag。远端客户端在内存已有非空列表时可
   // 带上它做条件请求（命中 304 就跳过重播种）。首屏来自 `initialListCache` 的
   // ETag，冷启第一次刷新即可命中；重配后必须清空（见下方 pairingVersion effect）。
@@ -376,6 +387,7 @@ export function useSessionState({
     runningSubagents,
     workspaces,
     sidebarOpen,
+    sidebarCollapsed,
     // 当前对话的子 agent 行。状态栏入口（数量徽标、是否有内容）与右侧面板共用同一份，
     // 故在此派生一次，不在 JSX 里重复取。
     railRows: currentId ? railStore.get(currentId) : [],
@@ -388,6 +400,7 @@ export function useSessionState({
     setRunningSubagents,
     setWorkspaces,
     setSidebarOpen,
+    toggleSidebarCollapsed,
     setPanelOpen,
     setDetailTab,
     // refs：App 的一次性通知闭包直接读——`ui/gitDiff/focus` 认领当前会话，

@@ -748,48 +748,50 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
            * 滑动。`shrink-0` 锁住既有宽度（原先 `flex-basis:auto` 也不收缩），故桌面
            * 与手机布局逐像素不变，仅去掉溢出。
            */}
-          <div
-            className={
-              isMobile
-                ? `app-sidebar flex min-h-0 shrink-0${sess.sidebarOpen ? " sidebar-open" : ""}`
-                : "flex min-h-0 shrink-0"
-            }
-          >
-            <WorkspaceActionsProvider value={model.workspaceActions}>
-              <ThreadSidebar
-                // 只传数据 / UI 状态；26 个动作回调由 Context 提供（见上）。
-                groups={sess.groups}
-                workspaces={sess.workspaces}
-                currentId={sess.currentId}
-                revealRequest={revealRequest}
-                pinned={sess.pinned}
-                statuses={statuses}
-                runningSubagents={sess.runningSubagents}
-                unread={unread}
-                tagNames={tagNames}
-                // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
-                kanbanAdded={kanbanAdded}
-                // 侧栏那行要能标出「当前看的就是这个项目的板」。
-                activeKanbanProject={kanbanProject}
-                isMobile={isMobile}
-                statusStale={offline || syncStale}
-                leadAgentEnabled={leadAgentEnabled === true}
-                // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
-                environmentSwitcher={
-                  remoteEnabled ? (
-                    <EnvironmentSwitcher
-                      servers={environmentServers}
-                      statuses={environmentStatuses}
-                      activeSlot={activeSlot}
-                      pendingApprovalsBySlot={pendingApprovalCounts}
-                      onSelectSlot={(slot) => void switchSlot(slot)}
-                      onManageServers={() => prefs.setSettingsOpen(true)}
-                    />
-                  ) : null
-                }
-              />
-            </WorkspaceActionsProvider>
-          </div>
+          {(isMobile || !sess.sidebarCollapsed) && (
+            <div
+              className={
+                isMobile
+                  ? `app-sidebar flex min-h-0 shrink-0${sess.sidebarOpen ? " sidebar-open" : ""}`
+                  : "flex min-h-0 shrink-0"
+              }
+            >
+              <WorkspaceActionsProvider value={model.workspaceActions}>
+                <ThreadSidebar
+                  // 只传数据 / UI 状态；26 个动作回调由 Context 提供（见上）。
+                  groups={sess.groups}
+                  workspaces={sess.workspaces}
+                  currentId={sess.currentId}
+                  revealRequest={revealRequest}
+                  pinned={sess.pinned}
+                  statuses={statuses}
+                  runningSubagents={sess.runningSubagents}
+                  unread={unread}
+                  tagNames={tagNames}
+                  // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
+                  kanbanAdded={kanbanAdded}
+                  // 侧栏那行要能标出「当前看的就是这个项目的板」。
+                  activeKanbanProject={kanbanProject}
+                  isMobile={isMobile}
+                  statusStale={offline || syncStale}
+                  leadAgentEnabled={leadAgentEnabled === true}
+                  // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
+                  environmentSwitcher={
+                    remoteEnabled ? (
+                      <EnvironmentSwitcher
+                        servers={environmentServers}
+                        statuses={environmentStatuses}
+                        activeSlot={activeSlot}
+                        pendingApprovalsBySlot={pendingApprovalCounts}
+                        onSelectSlot={(slot) => void switchSlot(slot)}
+                        onManageServers={() => prefs.setSettingsOpen(true)}
+                      />
+                    ) : null
+                  }
+                />
+              </WorkspaceActionsProvider>
+            </div>
+          )}
           <div className="app-main relative flex min-w-0 flex-1 flex-col">
             {/*
               通顶壳层的主区拖拽条：`titleBarStyle: "Overlay"` 下窗口没有系统标题栏，
@@ -803,8 +805,24 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
             <div
               data-main-topbar=""
               data-tauri-drag-region
-              className="app-titlebar relative flex h-9 shrink-0 items-center justify-end px-3"
+              className={`app-titlebar relative flex h-9 shrink-0 items-center ${
+                !isMobile && sess.sidebarCollapsed ? "justify-between pl-[76px] pr-3" : "justify-end px-3"
+              }`}
             >
+              {!isMobile && sess.sidebarCollapsed && (
+                <button
+                  type="button"
+                  data-sidebar-expand=""
+                  aria-label={tr("app.aria.sidebarExpand")}
+                  title={tr("app.sidebar.expand")}
+                  onClick={sess.toggleSidebarCollapsed}
+                  className="flex items-center rounded p-1 text-fg-muted hover:bg-raised/50 hover:text-fg"
+                >
+                  <svg viewBox="0 0 16 16" className="size-4" fill="currentColor" aria-hidden="true">
+                    <path d="M1.5 3.5h13v9h-13v-9Zm1.2 1.2v6.6h3.1V4.7H2.7Zm4.3 0v6.6h6.3V4.7H7Z" />
+                  </svg>
+                </button>
+              )}
               {detailPanelToggleButton}
             </div>
             {isMobile && (
