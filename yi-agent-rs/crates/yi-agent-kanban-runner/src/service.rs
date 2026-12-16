@@ -2271,6 +2271,63 @@ impl BoardService {
         self.reconcile_leases(limit);
     }
 
+    /// 当 `driver/next` 返回的 `Launch` 动作在 IPC 写回阶段失败（如 `Broken pipe`）
+    /// 时调用：此时 100% 确定宿主没有收到该动作、没有创建会话，因此安全回滚到 `Queued`
+    /// 并立即释放并发租约。
+    ///
+    /// 严格限定于普通实现卡的 `PendingKind::Launch`；合并动作由 `merge.attempt.json`
+    /// 独立兜底，绝不在此处回滚。
+    pub fn rollback_undelivered_launch(&self, action_id: &str) {
+        let (card_id, lease) = {
+            let mut inner = self.lock();
+            let is_plain_launch = inner
+                .pending_actions
+                .get(action_id)
+                .is_some_and(|pending| pending.kind == PendingKind::Launch);
+            if !is_plain_launch {
+                return;
+            }
+            let Some(pending) = inner.pending_actions.remove(action_id) else {
+                return;
+            };
+            let lease = inner.leases.remove(&pending.card_id);
+            (pending.card_id, lease)
+        };
+        // 锁外释放文件锁租约。
+        drop(lease);
+
+        let rolled_back = persist::with_board(&self.state_dir, |board| {
+            let Some(card) = board.get(&card_id) else {
+                return Ok(false);
+            };
+            let unbound = card
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .is_none();
+            if card.state != CardState::Running || !unbound {
+                return Ok(false);
+            }
+            board
+                .transition(&card_id, CardState::Queued)
+                .map_err(|error| error.to_string())?;
+            let _ = board.set_detail(&card_id, None);
+            Ok(true)
+        });
+        match rolled_back {
+            Ok(true) => eprintln!(
+                "yi-agent kanban: rolled back undelivered launch {action_id} for {} to queued",
+                card_id.0
+            ),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "yi-agent kanban: failed to roll back undelivered launch {action_id} for {}: {error}",
+                card_id.0
+            ),
+        }
+    }
+
     /// 会话已起来：记下 thread id。
     ///
     /// **不碰卡片状态**：会话起来这件事只说明「插件交出去的动作成功了」，卡的
@@ -9018,6 +9075,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rollback_undelivered_launch_requeues_card_and_releases_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        one_slot_only(&service);
+
+        let action = launched(&service);
+        let action_id = match action {
+            DriverAction::Launch { action_id, .. } => action_id,
+            other => panic!("expected Launch, got {other:?}"),
+        };
+
+        // 此时卡片处于 Running 且无 thread_id，唯一槽位被占用。
+        assert_eq!(
+            persist::read_board(&service.state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running
+        );
+
+        service.rollback_undelivered_launch(&action_id);
+
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Queued);
+        assert!(card.thread_id.is_none());
+        assert!(service.lock().pending_actions.is_empty());
+        assert!(service.lock().leases.is_empty());
+
+        // 下一拍可以重新认领同一张卡，说明租约和状态都干净恢复。
+        let retry = launched(&service);
+        assert!(matches!(retry, DriverAction::Launch { card_id, .. } if card_id == "card-1"));
+    }
+
+    #[test]
+    fn rollback_undelivered_launch_ignores_merge_actions_and_already_bound_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+
+        // 1) Merge 类 pending action 绝不被 rollback 碰。
+        service.remember_pending(
+            "act-merge-1",
+            &CardId::new("card-1"),
+            PendingKind::LaunchForMerge,
+        );
+        service.rollback_undelivered_launch("act-merge-1");
+        assert!(
+            service.lock().pending_actions.contains_key("act-merge-1"),
+            "LaunchForMerge must not be rolled back by launch IPC failure handler"
+        );
+
+        // 2) 已经绑定了 thread_id 的 Running 卡不被退回 Queued。
+        let action = launched(&service);
+        let action_id = match action {
+            DriverAction::Launch { action_id, .. } => action_id,
+            other => panic!("expected Launch, got {other:?}"),
+        };
+        service
+            .mark_running("card-1", "thread-already-bound")
+            .unwrap();
+        service.rollback_undelivered_launch(&action_id);
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Running);
+        assert_eq!(card.thread_id.as_deref(), Some("thread-already-bound"));
     }
 }
 

@@ -1766,6 +1766,20 @@ impl yi_agent_kanban_ipc::server::Dispatch for QueryDispatch {
             params,
         )
     }
+
+    fn on_reply_write_failed(&self, method: &str, reply: &serde_json::Value) {
+        if method != "driver/next" {
+            return;
+        }
+        // `driver/next` 成功应答的顶层就是动作对象本身（`{"kind":...,"action_id":...}`，
+        // 见 `DriverAction::to_json`）；无动作时是 `{"action": null}`。
+        if reply.get("kind").and_then(serde_json::Value::as_str) != Some("launch") {
+            return;
+        }
+        if let Some(action_id) = reply.get("action_id").and_then(serde_json::Value::as_str) {
+            self.service.rollback_undelivered_launch(action_id);
+        }
+    }
 }
 
 /// 清一个候选路径上的陈旧 socket：连得上就保留，连不上就删。
@@ -4362,6 +4376,118 @@ mod tests {
         );
         assert!(parse(&["deps", "c", "extra", "--state-dir", "/s"]).is_err());
         assert!(parse(&["deps", "c", "--oops", "--state-dir", "/s"]).is_err());
+    }
+
+    #[test]
+    fn on_reply_write_failed_rolls_back_only_a_top_level_driver_next_launch() {
+        use crate::service::BoardService;
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::{CardId, CardState};
+        use yi_agent_kanban_ipc::server::Dispatch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&project)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(project.join("README.md"), "seed\n").unwrap();
+        std::fs::write(project.join(".gitignore"), ".yi-agent/\n.worktrees/\n").unwrap();
+        git(&["add", "README.md", ".gitignore"]);
+        git(&[
+            "-c",
+            "user.email=e@e",
+            "-c",
+            "user.name=E",
+            "commit",
+            "-q",
+            "-m",
+            "seed",
+        ]);
+
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut board = Board::new();
+        board.enqueue(
+            CardId::new("card-1"),
+            "c.spec.md".into(),
+            "c.plan.md".into(),
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+        // 装齐声明的上游技能：否则就绪检查会挡住自动启动。
+        let instance_home = dir.path().join("home/.yi-agent");
+        for declared in
+            crate::readiness::declared_workflows(include_str!("../../../kanban/plugin.json"))
+                .unwrap()
+        {
+            let skill = instance_home.join("skills").join(&declared.name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), "---\nname: x\n---\n").unwrap();
+        }
+        let service = std::sync::Arc::new(
+            BoardService::new(
+                state_dir.clone(),
+                project.clone(),
+                Some(dir.path().join("home")),
+            )
+            .with_instance_home(Some(instance_home)),
+        );
+        let dispatch = super::QueryDispatch {
+            service: std::sync::Arc::clone(&service),
+            state_dir: state_dir.clone(),
+        };
+
+        // 走一遍真实 driver/next 拿到顶层动作对象。
+        let reply = dispatch
+            .dispatch(
+                "driver/next",
+                &serde_json::json!({ "threads": [], "results": [] }),
+            )
+            .unwrap();
+        assert_eq!(reply["kind"], "launch", "{reply}");
+        assert!(
+            reply["action_id"].as_str().is_some_and(|id| !id.is_empty()),
+            "{reply}"
+        );
+        assert_eq!(
+            crate::persist::read_board(&state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running
+        );
+
+        // 形状不对 / 方法不对的应答不得触发回滚：pending action 仍在，卡保持 Running。
+        dispatch.on_reply_write_failed("driver/next", &serde_json::json!({ "action": reply }));
+        dispatch.on_reply_write_failed("board/list", &reply);
+        dispatch.on_reply_write_failed("driver/next", &serde_json::json!({ "action": null }));
+        assert_eq!(
+            crate::persist::read_board(&state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running,
+            "non-matching replies must not roll back the launch"
+        );
+
+        dispatch.on_reply_write_failed("driver/next", &reply);
+
+        let card = crate::persist::read_board(&state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Queued);
+        assert!(card.thread_id.is_none());
     }
 
     /// clap 的动词表必须与 `USAGE` 逐字一致：`USAGE` 是文档与 `usage_verbs()` 的
