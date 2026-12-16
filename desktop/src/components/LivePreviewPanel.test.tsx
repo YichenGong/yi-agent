@@ -12,6 +12,7 @@ import { LivePreviewPanel } from "./LivePreviewPanel";
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 const step = (n: number, files: string[] = [], skipped = false): PreviewStep => ({
@@ -270,6 +271,63 @@ describe("LivePreviewPanel", () => {
     const frameAfter = screen.getByTestId("preview-frame");
     expect(frameAfter).toBe(frameBefore);
     expect(frameAfter.getAttribute("src")).toContain("_yi_reload=1");
+  });
+
+  it("scales fixed viewport presets to fit a narrow canvas without remounting the iframe", () => {
+    let observerCb: ResizeObserverCallback | null = null;
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observerCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+
+    const { rerender } = render(
+      <I18nProvider language="zh-CN">
+        <LivePreviewPanel
+          state={makeState({ viewport: "desktop" })}
+          processes={[]}
+          onJumpToDiff={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const frame = screen.getByTestId("preview-frame") as HTMLIFrameElement;
+    act(() => {
+      observerCb?.(
+        [{ contentRect: { width: 360, height: 600 } } as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+    });
+
+    const expectedScale = 360 / 1024;
+    expect(frame.style.width).toBe("1024px");
+    expect(frame.style.height).toBe(`${Math.ceil(600 / expectedScale)}px`);
+    expect(frame.style.transform).toBe(`scale(${expectedScale})`);
+    expect(frame.style.transformOrigin).toBe("top left");
+
+    const stage = screen.getByTestId("preview-stage");
+    expect(stage.style.width).toBe("360px");
+    expect(stage.style.height).toBe("600px");
+    expect(screen.getByTestId("preview-scale-badge").textContent).toBe("35%");
+
+    // 切回 auto：不卸载重建 iframe，撤销 transform 并隐藏缩放徽标。
+    rerender(
+      <I18nProvider language="zh-CN">
+        <LivePreviewPanel
+          state={makeState({ viewport: "auto" })}
+          processes={[]}
+          onJumpToDiff={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    const frameAfter = screen.getByTestId("preview-frame") as HTMLIFrameElement;
+    expect(frameAfter).toBe(frame);
+    expect(frameAfter.style.transform).toBe("");
+    expect(screen.queryByTestId("preview-scale-badge")).toBeNull();
   });
 });
 

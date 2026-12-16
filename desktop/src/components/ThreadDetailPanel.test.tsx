@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, fireEvent, cleanup, screen } from "@testing-library/react";
+import { act, render, fireEvent, cleanup, screen } from "@testing-library/react";
 import { ThreadDetailPanel } from "./ThreadDetailPanel";
 import { PANEL_WIDTH_STORAGE_KEY, DEFAULT_PANEL_WIDTH } from "../lib/panelWidth";
 
@@ -637,6 +637,97 @@ describe("ThreadDetailPanel", () => {
         />,
       );
       expect(sectionWidth(container)).toBe("");
+    });
+
+    it("mounts a drag shield over the panel body while resizing and removes it on mouseup", () => {
+      render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={previewProps}
+        />,
+      );
+      expect(screen.queryByTestId("detail-panel-drag-shield")).toBeNull();
+
+      const handle = screen.getByRole("separator", { name: "调整会话详情栏宽度" });
+      fireEvent.mouseDown(handle, { clientX: 600 });
+      expect(screen.getByTestId("detail-panel-drag-shield")).toBeTruthy();
+
+      fireEvent.mouseMove(document, { clientX: 540 });
+      fireEvent.mouseUp(document);
+      expect(screen.queryByTestId("detail-panel-drag-shield")).toBeNull();
+    });
+
+    it("starts dragging from the effective width in demoWide mode and exits demoWide on move", () => {
+      localStorage.removeItem(PANEL_WIDTH_STORAGE_KEY);
+      const toggleDemoWide = vi.fn();
+      const { container, rerender } = render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={{
+            ...previewProps,
+            state: { ...previewState, demoWide: true, toggleDemoWide },
+          }}
+        />,
+      );
+      const initialEffective = Math.min(
+        640,
+        Math.max(320, Math.floor(window.innerWidth * 0.6)),
+        window.innerWidth,
+      );
+      expect(sectionWidth(container)).toBe(`${initialEffective}px`);
+
+      const handle = screen.getByRole("separator", { name: "调整会话详情栏宽度" });
+      fireEvent.mouseDown(handle, { clientX: 500 });
+      // 向右拖 100px（缩窄）：从 effectiveWidth 起算，应立即退出 demoWide 并缩到 initialEffective - 100。
+      fireEvent.mouseMove(document, { clientX: 600 });
+      expect(toggleDemoWide).toHaveBeenCalledTimes(1);
+
+      // 模拟父状态因 toggleDemoWide 变为 false。
+      rerender(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="preview"
+          livePreviewEnabled
+          previewProps={{
+            ...previewProps,
+            state: { ...previewState, demoWide: false, toggleDemoWide },
+          }}
+        />,
+      );
+      fireEvent.mouseUp(document);
+      expect(sectionWidth(container)).toBe(`${initialEffective - 100}px`);
+    });
+
+    it("recomputes the demoWide viewport safety cap on window resize", () => {
+      const origWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { value: 1200, configurable: true });
+      try {
+        const { container } = render(
+          <ThreadDetailPanel
+            {...baseProps}
+            tab="preview"
+            livePreviewEnabled
+            previewProps={{
+              ...previewProps,
+              state: { ...previewState, demoWide: true },
+            }}
+          />,
+        );
+        expect(sectionWidth(container)).toBe("640px");
+
+        act(() => {
+          Object.defineProperty(window, "innerWidth", { value: 800, configurable: true });
+          window.dispatchEvent(new Event("resize"));
+        });
+        // 800 * 0.6 = 480 < 640
+        expect(sectionWidth(container)).toBe("480px");
+      } finally {
+        Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+      }
     });
   });
 

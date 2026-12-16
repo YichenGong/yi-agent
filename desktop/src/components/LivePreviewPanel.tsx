@@ -11,12 +11,13 @@
  * 2. 播控与阶段胶囊条（`steps.length > 0` 时才有）。
  * 3. 主预览画布：受控 `<iframe>` + `Hot Reload` 提示胶囊 / 空态。
  */
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { isRemoteClient, openExternalLink } from "../lib/platform";
 import {
   buildIframeSrc,
+  computeViewportLayout,
   validatePreviewUrl,
   VIEWPORT_PRESETS,
   type ViewportId,
@@ -56,6 +57,36 @@ export function LivePreviewPanel({
   const preset = VIEWPORT_PRESETS.find((p) => p.id === state.viewport) ?? VIEWPORT_PRESETS[0];
   const status: "live" | "replay" | "disconnected" =
     liveUrl === null ? "disconnected" : state.checkoutStep !== null ? "replay" : "live";
+
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const update = (width: number, height: number) => {
+      setCanvasSize((prev) =>
+        prev.width === width && prev.height === height ? prev : { width, height },
+      );
+    };
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 || rect.height > 0) {
+      update(rect.width, rect.height);
+    }
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      update(entry.contentRect.width, entry.contentRect.height);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [liveUrl !== null]);
+
+  const layout = computeViewportLayout(preset.width, canvasSize.width, canvasSize.height);
 
   // 进度条的端点与「当前步」都按**全部**步号算：跳过的步仍在时间轴上占据位置，
   // 只是不参与自动回放（那由 `nextPlayableStep` 负责）。
@@ -198,6 +229,14 @@ export function LivePreviewPanel({
                 </button>
               );
             })}
+            {layout.scaled && (
+              <span
+                data-testid="preview-scale-badge"
+                className="ml-0.5 rounded border border-line bg-panel px-1 py-0.5 font-mono text-[10px] tabular-nums text-fg-subtle"
+              >
+                {Math.round(layout.scale * 100)}%
+              </span>
+            )}
           </div>
           <div className="ml-auto flex items-center gap-1">
             <button
@@ -359,11 +398,30 @@ export function LivePreviewPanel({
       )}
 
       {/* ── 3. 主预览画布 ─────────────────────────────────────────────── */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-auto bg-panel">
+      <div
+        ref={canvasRef}
+        data-testid="preview-canvas"
+        className="relative flex min-h-0 flex-1 flex-col overflow-auto bg-panel"
+      >
         {liveUrl !== null ? (
           <div
-            className="relative mx-auto flex min-h-0 w-full flex-1 justify-center"
-            style={preset.width !== null ? { maxWidth: `${preset.width}px` } : undefined}
+            data-testid="preview-stage"
+            className={
+              layout.scaled
+                ? "relative mx-auto shrink-0 overflow-hidden"
+                : "relative mx-auto flex min-h-0 w-full flex-1 justify-center"
+            }
+            style={
+              layout.scaled
+                ? {
+                    width: `${layout.stageWidth}px`,
+                    height:
+                      layout.stageHeight !== null ? `${layout.stageHeight}px` : "100%",
+                  }
+                : preset.width !== null
+                  ? { maxWidth: `${preset.width}px` }
+                  : undefined
+            }
           >
             {/* 刷新只改 `src`，绝不换 `key`：换 `key` 会让 React 销毁并
                 重建整个 `<iframe>`，画面白屏后从零加载，滚动位置与页面里的
@@ -372,7 +430,22 @@ export function LivePreviewPanel({
               data-testid="preview-frame"
               title={t("app.preview.frameTitle")}
               src={buildIframeSrc(liveUrl, state.reloadNonce)}
-              className="h-full w-full border-0 bg-surface"
+              className={
+                layout.scaled
+                  ? "block border-0 bg-surface"
+                  : "h-full w-full border-0 bg-surface"
+              }
+              style={
+                layout.scaled
+                  ? {
+                      width: `${layout.frameWidth}px`,
+                      height:
+                        layout.frameHeight !== null ? `${layout.frameHeight}px` : "100%",
+                      transform: `scale(${layout.scale})`,
+                      transformOrigin: "top left",
+                    }
+                  : undefined
+              }
             />
             {state.hotReloadToast !== null && (
               <div

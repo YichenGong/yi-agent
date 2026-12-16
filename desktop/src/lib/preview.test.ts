@@ -4,6 +4,7 @@ import {
   VIEWPORT_PRESETS,
   activeSteps,
   buildIframeSrc,
+  computeViewportLayout,
   nextPlayableStep,
   validatePreviewUrl,
   type PreviewStep,
@@ -244,5 +245,72 @@ describe("VIEWPORT_PRESETS", () => {
   it("has a unique id per preset", () => {
     const ids = VIEWPORT_PRESETS.map((p) => p.id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("computeViewportLayout", () => {
+  it("keeps auto viewport unscaled and fluid", () => {
+    expect(computeViewportLayout(null, 360, 600)).toEqual({
+      scaled: false,
+      scale: 1,
+      frameWidth: null,
+      frameHeight: null,
+      stageWidth: null,
+      stageHeight: null,
+    });
+  });
+
+  it("does not upscale when the container is at least as wide as the preset", () => {
+    expect(computeViewportLayout(390, 640, 600)).toEqual({
+      scaled: false,
+      scale: 1,
+      frameWidth: 390,
+      frameHeight: null,
+      stageWidth: 390,
+      stageHeight: null,
+    });
+    expect(computeViewportLayout(390, 390, 600)).toEqual({
+      scaled: false,
+      scale: 1,
+      frameWidth: 390,
+      frameHeight: null,
+      stageWidth: 390,
+      stageHeight: null,
+    });
+  });
+
+  it("scales fixed presets down proportionally and compensates height when container is narrower", () => {
+    const layout = computeViewportLayout(1024, 360, 600);
+    expect(layout.scaled).toBe(true);
+    expect(layout.scale).toBeCloseTo(360 / 1024, 6);
+    expect(layout.frameWidth).toBe(1024);
+    expect(layout.frameHeight).toBe(Math.ceil(600 / (360 / 1024)));
+    expect(layout.stageWidth).toBe(360);
+    expect(layout.stageHeight).toBe(600);
+  });
+
+  it("falls back safely when container dimensions are zero or non-finite", () => {
+    expect(computeViewportLayout(1024, 0, 600)).toEqual({
+      scaled: false,
+      scale: 1,
+      frameWidth: 1024,
+      frameHeight: null,
+      stageWidth: 1024,
+      stageHeight: null,
+    });
+    expect(computeViewportLayout(1024, Number.NaN, 600)).toEqual({
+      scaled: false,
+      scale: 1,
+      frameWidth: 1024,
+      frameHeight: null,
+      stageWidth: 1024,
+      stageHeight: null,
+    });
+    const noHeight = computeViewportLayout(1024, 360, 0);
+    expect(noHeight.scaled).toBe(true);
+    expect(noHeight.frameWidth).toBe(1024);
+    expect(noHeight.frameHeight).toBeNull();
+    expect(noHeight.stageWidth).toBe(360);
+    expect(noHeight.stageHeight).toBeNull();
   });
 });
