@@ -143,8 +143,31 @@ export function ThreadDetailPanel({
 }) {
   const { t } = useI18n();
   const [width, setWidth] = useState(loadPanelWidth);
+  const [dragging, setDragging] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 0,
+  );
   const widthRef = useRef(width);
   const cleanupDrag = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const previewDemoActive =
+    !isMobile && tab === "preview" && previewProps?.state.demoWide === true;
+  const inferenceDemoActive =
+    !isMobile && tab === "inference" && inferenceProps?.demoMode === true;
+
+  const demoWidth = inferenceDemoActive
+    ? viewportSafeWidth(Math.max(width, DEMO_PANEL_WIDTH), viewportWidth)
+    : previewDemoActive
+      ? viewportSafeWidth(Math.max(width, DEMO_PREVIEW_WIDTH), viewportWidth)
+      : null;
+  const effectiveWidth = demoWidth ?? width;
 
   // 手柄在左缘，往左拖是变宽：故位移取反。其余（清理、body 样式、blur 兜底）
   // 与 `ThreadSidebar` 的右缘手柄逐条对齐，避免两处行为漂移。
@@ -152,12 +175,24 @@ export function ThreadDetailPanel({
     e.preventDefault();
     cleanupDrag.current?.();
     const startX = e.clientX;
-    const startWidth = widthRef.current;
+    const startWidth = effectiveWidth;
+    let exitedDemo = false;
     const prevCursor = document.body.style.cursor;
     const prevUserSelect = document.body.style.userSelect;
 
     const onMove = (ev: MouseEvent) => {
-      const next = clampPanelWidth(startWidth - (ev.clientX - startX));
+      const delta = ev.clientX - startX;
+      if (delta === 0) return;
+      if (!exitedDemo) {
+        if (previewDemoActive) {
+          exitedDemo = true;
+          previewProps?.state.toggleDemoWide();
+        } else if (inferenceDemoActive) {
+          exitedDemo = true;
+          inferenceProps?.onToggleDemoMode();
+        }
+      }
+      const next = clampPanelWidth(startWidth - delta);
       widthRef.current = next;
       setWidth(next);
     };
@@ -168,6 +203,7 @@ export function ThreadDetailPanel({
       window.removeEventListener("blur", onBlur);
       document.body.style.cursor = prevCursor;
       document.body.style.userSelect = prevUserSelect;
+      setDragging(false);
       cleanupDrag.current = null;
     };
 
@@ -181,6 +217,7 @@ export function ThreadDetailPanel({
       savePanelWidth(widthRef.current);
     };
 
+    setDragging(true);
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     document.addEventListener("mousemove", onMove);
@@ -211,22 +248,9 @@ export function ThreadDetailPanel({
   // 后台进程同理：计数与汇总状态都在这里从同一份列表推出，与状态栏入口同一套
   // 判据（`activeProcessCount` / `aggregateProcessStatus`），免得两处各说一套。
   //
-  // 演示态的临时宽度：只作用于桌面端且仅当停在推理 Tab。它从不写回
-  // `savePanelWidth`——那是用户的日常宽度，退出演示模式/切走 Tab 必须精确还原。
-  // 同时受视口安全上限约束，避免窄窗口下把聊天区挤没。
-  const demoWidth =
-    !isMobile && tab === "inference" && inferenceProps?.demoMode === true
-      ? viewportSafeWidth(
-          Math.max(width, DEMO_PANEL_WIDTH),
-          typeof window !== "undefined" ? window.innerWidth : 0,
-        )
-      : !isMobile && tab === "preview" && previewProps?.state.demoWide === true
-        ? viewportSafeWidth(
-            Math.max(width, DEMO_PREVIEW_WIDTH),
-            typeof window !== "undefined" ? window.innerWidth : 0,
-          )
-        : null;
-  const effectiveWidth = demoWidth ?? width;
+  // 演示态的临时宽度：见上方 `previewDemoActive` / `inferenceDemoActive`。它从不
+  // 写回 `savePanelWidth`——那是用户的日常宽度，退出演示模式/切走 Tab 必须精确
+  // 还原，并受视口安全上限约束，避免窄窗口下把聊天区挤没。
 
   const activeProcesses = activeProcessCount(processProps.processes);
   const processStatus = aggregateProcessStatus(processProps.processes);
@@ -345,7 +369,14 @@ export function ThreadDetailPanel({
         </button>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {dragging && (
+          <div
+            data-testid="detail-panel-drag-shield"
+            aria-hidden="true"
+            className="absolute inset-0 z-20 cursor-col-resize"
+          />
+        )}
         {/*
           实时预览的**保活宿主**：只要开关开着、预览 props 在，iframe 就始终挂载，
           切到别的 Tab 时只加 `hidden`（display:none），切回来画面与游戏进度原封
