@@ -4,6 +4,11 @@ import { render, screen, fireEvent, cleanup, waitFor, act } from "@testing-libra
 import type { ComponentProps, ReactNode } from "react";
 import { useState } from "react";
 import { MessageInput } from "./MessageInput";
+import type { DraftInlineLink } from "../lib/inlineLinks";
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn().mockResolvedValue(undefined),
+}));
 
 afterEach(cleanup);
 
@@ -1418,5 +1423,178 @@ describe("MessageInput compacting state", () => {
     });
     const btn = screen.getByRole("button", { name: "执行命令" }) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
+  });
+});
+
+describe("inline links", () => {
+  function renderLinksInput(
+    initialValue: string,
+    initialLinks: DraftInlineLink[] = [],
+  ) {
+    const onDraftChange = vi.fn();
+    const onDraftStateChange = vi.fn();
+    let latestText = initialValue;
+    let latestLinks = initialLinks;
+
+    function Harness() {
+      const [text, setText] = useState(initialValue);
+      const [links, setLinks] = useState<DraftInlineLink[]>(initialLinks);
+      latestText = text;
+      latestLinks = links;
+      return (
+        <MessageInput
+          turnActive={false}
+          onSend={vi.fn(async () => true)}
+          onInterrupt={vi.fn()}
+          mode="normal"
+          onModeChange={vi.fn()}
+          onSlashCommand={vi.fn(() => true)}
+          value={text}
+          draftLinks={links}
+          onDraftChange={(next, id) => {
+            onDraftChange(next, id);
+            setText(next);
+          }}
+          onDraftStateChange={(next, nextLinks, id) => {
+            onDraftStateChange(next, nextLinks, id);
+            setText(next);
+            setLinks(nextLinks);
+          }}
+          attachments={[]}
+          onPickAttachments={vi.fn()}
+          onRemoveAttachment={vi.fn()}
+          call={vi.fn(async () => ({}))}
+        />
+      );
+    }
+
+    const utils = render(<Harness />);
+    return {
+      ...utils,
+      onDraftChange,
+      onDraftStateChange,
+      latest: () => ({ text: latestText, links: latestLinks }),
+    };
+  }
+
+  const token = (text: string, label: string, url: string, id = "link-1"): DraftInlineLink => {
+    const start = text.indexOf("@" + label);
+    return { id, start, end: start + 1 + label.length, label, url };
+  };
+
+  it("turns a selection into an @token when a URL is pasted and renders the mirror span", () => {
+    const { onDraftStateChange, latest } = renderLinksInput("请看 接口文档");
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.setSelectionRange(3, 7);
+    fireEvent.select(textarea);
+    fireEvent.paste(textarea, {
+      clipboardData: { getData: () => "https://example.com/api" },
+    });
+
+    expect(textarea.value).toBe("请看 @接口文档");
+    const state = latest();
+    expect(state.text).toBe("请看 @接口文档");
+    expect(onDraftStateChange).toHaveBeenLastCalledWith("请看 @接口文档", expect.any(Array), undefined);
+    expect(state.links).toHaveLength(1);
+    const link = state.links[0];
+    expect(link.url).toBe("https://example.com/api");
+    expect(link.label).toBe("接口文档");
+    expect(state.text.slice(link.start, link.end)).toBe("@接口文档");
+    expect(link.start).toBe(3);
+    expect(link.end).toBe(8);
+    const span = document.querySelector(`[data-inline-link-id="${link.id}"]`) as HTMLElement | null;
+    expect(span).not.toBeNull();
+    expect(span!.textContent).toBe("@接口文档");
+    expect(span!.className).not.toMatch(/(^|\s)(p|m)[xr]?-/);
+  });
+
+  it("opens LinkPopover on Cmd+K, normalizes the URL, and rejects dangerous schemes", () => {
+    const { latest } = renderLinksInput("请看 接口文档");
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.setSelectionRange(3, 7);
+    fireEvent.select(textarea);
+    fireEvent.keyDown(textarea, { key: "k", metaKey: true });
+
+    expect(screen.getByTestId("link-popover")).toBeTruthy();
+    const input = screen.getByTestId("link-url-input") as HTMLInputElement;
+    expect(document.activeElement).toBe(input);
+
+    fireEvent.change(input, { target: { value: "javascript:alert(1)" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("alert").textContent).toBeTruthy();
+    expect(screen.getByTestId("link-popover")).toBeTruthy();
+    expect(textarea.value).toBe("请看 接口文档");
+
+    fireEvent.change(input, { target: { value: "example.com/doc" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.queryByTestId("link-popover")).toBeNull();
+    expect(textarea.value).toBe("请看 @接口文档");
+    const state = latest();
+    expect(state.links).toHaveLength(1);
+    expect(state.links[0].url).toBe("https://example.com/doc");
+  });
+
+  it("deletes a token atomically on Backspace and restores text and links with Cmd+Z", () => {
+    const value = "请看 @接口文档";
+    const link = token(value, "接口文档", "https://example.com/api");
+    const { latest } = renderLinksInput(value, [link]);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.focus();
+    textarea.setSelectionRange(link.end, link.end);
+    fireEvent.select(textarea);
+
+    fireEvent.keyDown(textarea, { key: "Backspace" });
+    expect(textarea.value).toBe("请看 ");
+    expect(latest().links).toEqual([]);
+
+    fireEvent.keyDown(textarea, { key: "z", metaKey: true });
+    expect(textarea.value).toBe("请看 @接口文档");
+    expect(latest().links).toEqual([link]);
+  });
+
+  it("edits the URL and unlinks from an edge caret with Cmd+K", () => {
+    const value = "请看 @接口文档";
+    const link = token(value, "接口文档", "https://example.com/api");
+    const { latest } = renderLinksInput(value, [link]);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.focus();
+    textarea.setSelectionRange(link.end, link.end);
+    fireEvent.select(textarea);
+
+    fireEvent.keyDown(textarea, { key: "k", metaKey: true });
+    expect(screen.getByTestId("link-popover")).toBeTruthy();
+    const input = screen.getByTestId("link-url-input") as HTMLInputElement;
+    expect(input.value).toBe("https://example.com/api");
+    fireEvent.change(input, { target: { value: "https://example.org/new" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.queryByTestId("link-popover")).toBeNull();
+    expect(textarea.value).toBe("请看 @接口文档");
+    expect(latest().links[0].url).toBe("https://example.org/new");
+
+    textarea.setSelectionRange(8, 8);
+    fireEvent.select(textarea);
+    fireEvent.keyDown(textarea, { key: "k", metaKey: true });
+    expect(screen.getByTestId("link-popover")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消链接" }));
+    expect(textarea.value).toBe("请看 接口文档");
+    expect(latest().links).toEqual([]);
+  });
+
+  it("keeps existing link offsets intact while an IME composition inserts text elsewhere", () => {
+    const value = "请看 @接口文档";
+    const link = token(value, "接口文档", "https://example.com/api");
+    const { latest } = renderLinksInput(value, [link]);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+
+    fireEvent.compositionStart(textarea);
+    fireEvent.change(textarea, { target: { value: "请看新的 @接口文档" } });
+    fireEvent.compositionEnd(textarea);
+
+    expect(textarea.value).toBe("请看新的 @接口文档");
+    const state = latest();
+    expect(state.links).toHaveLength(1);
+    const moved = state.links[0];
+    expect(state.text.slice(moved.start, moved.end)).toBe("@接口文档");
+    expect(moved.url).toBe("https://example.com/api");
   });
 });

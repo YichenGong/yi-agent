@@ -1,7 +1,26 @@
-import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type ReactNode, type Ref } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { AttachmentChips } from "./AttachmentChips";
+import { LinkPopover } from "./LinkPopover";
 import { ModeChip } from "./ModeChip";
 import { SlashPopup } from "./SlashPopup";
+import {
+  DraftUndoStack,
+  applyLinkToSelection,
+  deleteBackwardAtomic,
+  deleteForwardAtomic,
+  normalizeHttpUrl,
+  normalizeSelectionForLinks,
+  reconcileLinksAfterTextChange,
+  stepCursorLeft,
+  stepCursorRight,
+  unlinkToken,
+  updateLinkUrl,
+  type DraftInlineLink,
+  type DraftSnapshot,
+  type InlineLinkEdit,
+} from "../lib/inlineLinks";
+import { isRemoteClient, openExternalLink } from "../lib/platform";
 import { filterCommands, parseSlashInput } from "../lib/slash";
 import { sideInputPolicy, type SideCommand } from "../lib/sideCommands";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
@@ -9,6 +28,10 @@ import type { ThreadMode } from "../lib/threadPermissionMode";
 import type { PendingAttachment } from "../lib/attachmentLimits";
 import type { ImageReadCall } from "../lib/useImageData";
 import { useI18n } from "../lib/i18n";
+
+type LinkPopoverState =
+  | { mode: "create"; selStart: number; selEnd: number }
+  | { mode: "edit"; linkId: string; selStart: number; selEnd: number };
 
 /** 输入框所属会话的形状。既有调用点不需要关心它（见 `DEFAULT_CONVERSATION`）。 */
 export interface ComposerConversation {
@@ -26,6 +49,33 @@ const DEFAULT_CONVERSATION: ComposerConversation = {
   canControl: true,
 };
 
+/** Split the draft text into plain runs and `@token` spans (mirror layer only). */
+function renderMirrorContent(text: string, links: DraftInlineLink[]): ReactNode[] {
+  if (links.length === 0) return [text];
+  const ordered = [...links]
+    .filter((l) => l.start >= 0 && l.end <= text.length && l.start < l.end)
+    .sort((a, b) => a.start - b.start);
+  const out: ReactNode[] = [];
+  let cursor = 0;
+  for (const link of ordered) {
+    if (link.start < cursor) continue;
+    if (link.start > cursor) out.push(text.slice(cursor, link.start));
+    const slice = text.slice(link.start, link.end);
+    out.push(
+      <span
+        key={link.id}
+        data-inline-link-id={link.id}
+        className="rounded-sm bg-accent-soft text-fg"
+      >
+        {slice}
+      </span>,
+    );
+    cursor = link.end;
+  }
+  if (cursor < text.length) out.push(text.slice(cursor));
+  return out;
+}
+
 export function MessageInput({
   turnActive,
   onSend,
@@ -35,6 +85,8 @@ export function MessageInput({
   onSlashCommand,
   value,
   onDraftChange,
+  draftLinks,
+  onDraftStateChange,
   attachments,
   onPickAttachments,
   isMobile = false,
@@ -69,6 +121,20 @@ export function MessageInput({
   value: string;
   /** 编辑默认写当前会话；异步清稿显式指定提交时的 threadId。 */
   onDraftChange: (text: string, threadId?: string | null) => void;
+  /**
+   * 当前草稿的行内链接（UTF-16 偏移，覆盖前导 `@` 的整段 token）。与 `value`
+   * 同理由父级按会话保管；缺省时组件退化为内部状态（既有调用点无链接编辑）。
+   */
+  draftLinks?: DraftInlineLink[];
+  /**
+   * 文本与链接同步变化时通知父级（输入、粘贴转链接、原子删除、取消链接、撤销/重做）。
+   * 既有 `onDraftChange` 仍会照常调用以兼容旧行为。
+   */
+  onDraftStateChange?: (
+    text: string,
+    links: DraftInlineLink[],
+    threadId?: string | null,
+  ) => void;
   /**
    * 当前会话待发送的附件，父级按 session 保管（与 `value` 同理：附件属于会话）。
    *
@@ -195,6 +261,22 @@ export function MessageInput({
   // `isImeCompositionKey` for why keyCode 229 is the load-bearing check here.
   const ime = useImeGuard();
 
+  // Inline links: the parent owns `draftLinks` together with `value` (same
+  // per-thread isolation). Call sites that omit `draftLinks` get an internal
+  // fallback so local link edits still work inside this instance.
+  const [internalLinks, setInternalLinks] = useState<DraftInlineLink[]>([]);
+  const links = draftLinks ?? internalLinks;
+  const linksRef = useRef(links);
+  linksRef.current = links;
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const [linkPopover, setLinkPopover] = useState<LinkPopoverState | null>(null);
+  const [hoveredLinkId, setHoveredLinkId] = useState<string | null>(null);
+  const mirrorRef = useRef<HTMLDivElement>(null);
+  const undoRef = useRef(new DraftUndoStack());
+  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const compositionRef = useRef<{ text: string; links: DraftInlineLink[] } | null>(null);
+
   // An async receipt belongs to its original thread and draft, not whichever
   // thread happens to be visible when the request resolves.
   const latestDraft = useRef({ threadId, value });
@@ -229,7 +311,238 @@ export function MessageInput({
   const clearSubmittedDraft = (submittedText: string) => {
     if (latestDraft.current.threadId === threadId && latestDraft.current.value === submittedText) {
       onDraftChange("", threadId);
+      if (draftLinks === undefined) setInternalLinks([]);
+      onDraftStateChange?.("", [], threadId);
+      undoRef.current.reset();
+      setLinkPopover(null);
     }
+  };
+
+  /* ── inline-link editing (mirror layer, Cmd+K, atomic delete, undo) ─────── */
+
+  const snapshotFor = (selectionStart: number, selectionEnd: number): DraftSnapshot => ({
+    text: valueRef.current,
+    links: linksRef.current.map((l) => ({ ...l })),
+    selectionStart,
+    selectionEnd,
+  });
+
+  const snapshotCurrent = (): DraftSnapshot => {
+    const el = inputRef.current;
+    const start = el?.selectionStart ?? valueRef.current.length;
+    const end = el?.selectionEnd ?? start;
+    return snapshotFor(start, end);
+  };
+
+  const sameLinks = (a: DraftInlineLink[], b: DraftInlineLink[]): boolean =>
+    a.length === b.length &&
+    a.every(
+      (l, i) =>
+        l.id === b[i].id &&
+        l.start === b[i].start &&
+        l.end === b[i].end &&
+        l.label === b[i].label &&
+        l.url === b[i].url,
+    );
+
+  const emitDraftState = (
+    nextText: string,
+    nextLinks: DraftInlineLink[],
+    opts: {
+      threadId?: string | null;
+      selection?: { start: number; end: number };
+      linkOnly?: boolean;
+    } = {},
+  ) => {
+    if (draftLinks === undefined && !sameLinks(nextLinks, linksRef.current)) {
+      setInternalLinks(nextLinks);
+    }
+    if (opts.selection) pendingSelectionRef.current = opts.selection;
+    if (!opts.linkOnly) {
+      if (opts.threadId === undefined) onDraftChange(nextText);
+      else onDraftChange(nextText, opts.threadId);
+    }
+    onDraftStateChange?.(nextText, nextLinks, opts.threadId);
+  };
+
+  const applyEditResult = (edit: InlineLinkEdit) => {
+    emitDraftState(edit.text, edit.links, {
+      selection: { start: edit.caret, end: edit.caret },
+    });
+  };
+
+  const applyUndo = (): boolean => {
+    const prev = undoRef.current.undo(snapshotCurrent());
+    if (!prev) return false;
+    emitDraftState(prev.text, prev.links, {
+      selection: { start: prev.selectionStart, end: prev.selectionEnd },
+    });
+    return true;
+  };
+
+  const applyRedo = (): boolean => {
+    const next = undoRef.current.redo(snapshotCurrent());
+    if (!next) return false;
+    emitDraftState(next.text, next.links, {
+      selection: { start: next.selectionStart, end: next.selectionEnd },
+    });
+    return true;
+  };
+
+  const restoreSelection = (sel: { start: number; end: number }) => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(sel.start, sel.end);
+  };
+
+  const handleLinkShortcut = (el: HTMLTextAreaElement) => {
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    if (start < end) {
+      const slice = valueRef.current.slice(start, end);
+      if (!slice.trim() || slice.includes("\n") || slice.includes("\r")) return;
+      setLinkPopover({ mode: "create", selStart: start, selEnd: end });
+      return;
+    }
+    const linksNow = linksRef.current;
+    const hit =
+      linksNow.find((l) => l.start === start || l.end === start) ??
+      linksNow.find((l) => l.start < start && start < l.end);
+    if (hit) {
+      setLinkPopover({ mode: "edit", linkId: hit.id, selStart: start, selEnd: end });
+    }
+  };
+
+  const finishComposition = (finalText: string) => {
+    const start = compositionRef.current;
+    compositionRef.current = null;
+    ime.onCompositionEnd();
+    if (!start) return;
+    const nextLinks = reconcileLinksAfterTextChange(start.text, finalText, start.links);
+    if (start.links.length > 0 || nextLinks.length > 0) {
+      emitDraftState(finalText, nextLinks);
+    }
+  };
+
+  const handlePaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+    if (ime.composing.current || compositionRef.current !== null) return;
+    if (el.selectionStart >= el.selectionEnd) return;
+    const raw = e.clipboardData?.getData("text/plain") ?? "";
+    if (!raw || /[\r\n]/.test(raw.trim())) return;
+    const normalized = normalizeHttpUrl(raw, true);
+    if (!normalized) return;
+    const edit = applyLinkToSelection(
+      valueRef.current,
+      linksRef.current,
+      el.selectionStart,
+      el.selectionEnd,
+      normalized,
+    );
+    if (!edit) return;
+    e.preventDefault();
+    undoRef.current.push(snapshotCurrent());
+    applyEditResult(edit);
+  };
+
+  const linkAtPoint = (clientX: number, clientY: number): DraftInlineLink | null => {
+    const mirror = mirrorRef.current;
+    if (!mirror) return null;
+    const spans = Array.from(
+      mirror.querySelectorAll<HTMLElement>("[data-inline-link-id]"),
+    );
+    for (const span of spans) {
+      const id = span.getAttribute("data-inline-link-id");
+      const link = linksRef.current.find((l) => l.id === id);
+      if (!link) continue;
+      const rects = Array.from(span.getClientRects());
+      if (rects.length === 0) {
+        const r = span.getBoundingClientRect();
+        if (
+          (r.width > 0 || r.height > 0) &&
+          clientX >= r.left &&
+          clientX <= r.right &&
+          clientY >= r.top &&
+          clientY <= r.bottom
+        ) {
+          return link;
+        }
+        continue;
+      }
+      for (const r of rects) {
+        if (
+          clientX >= r.left &&
+          clientX <= r.right &&
+          clientY >= r.top &&
+          clientY <= r.bottom
+        ) {
+          return link;
+        }
+      }
+    }
+    return null;
+  };
+
+  const handlePopoverConfirm = (url: string) => {
+    const pop = linkPopover;
+    if (!pop) return;
+    if (pop.mode === "create") {
+      const edit = applyLinkToSelection(
+        valueRef.current,
+        linksRef.current,
+        pop.selStart,
+        pop.selEnd,
+        url,
+      );
+      if (!edit) {
+        setLinkPopover(null);
+        restoreSelection({ start: pop.selStart, end: pop.selEnd });
+        return;
+      }
+      undoRef.current.push(snapshotFor(pop.selStart, pop.selEnd));
+      setLinkPopover(null);
+      applyEditResult(edit);
+      return;
+    }
+    const nextLinks = updateLinkUrl(linksRef.current, pop.linkId, url);
+    if (!nextLinks) {
+      setLinkPopover(null);
+      restoreSelection({ start: pop.selStart, end: pop.selEnd });
+      return;
+    }
+    undoRef.current.push(snapshotFor(pop.selStart, pop.selEnd));
+    setLinkPopover(null);
+    emitDraftState(valueRef.current, nextLinks, {
+      selection: { start: pop.selStart, end: pop.selEnd },
+      linkOnly: true,
+    });
+  };
+
+  const handlePopoverUnlink = () => {
+    const pop = linkPopover;
+    if (!pop || pop.mode !== "edit") return;
+    const edit = unlinkToken(valueRef.current, linksRef.current, pop.linkId);
+    if (!edit) {
+      setLinkPopover(null);
+      return;
+    }
+    undoRef.current.push(snapshotFor(pop.selStart, pop.selEnd));
+    setLinkPopover(null);
+    applyEditResult(edit);
+  };
+
+  const handlePopoverOpen = (url: string) => {
+    void openExternalLink(url, { remote: isRemoteClient(), native: openUrl }).catch(() => {});
+    const pop = linkPopover;
+    setLinkPopover(null);
+    if (pop) restoreSelection({ start: pop.selStart, end: pop.selEnd });
+  };
+
+  const handlePopoverCancel = () => {
+    const pop = linkPopover;
+    setLinkPopover(null);
+    if (pop) restoreSelection({ start: pop.selStart, end: pop.selEnd });
   };
 
   const text = value;
@@ -282,6 +595,38 @@ export function MessageInput({
     el.focus();
     el.setSelectionRange(caretSeek.pos, caretSeek.pos);
   }, [caretSeek]);
+
+  // After a controlled edit produced by an inline-link action (paste, atomic
+  // delete, undo/redo, unlink), put the caret where the engine said it belongs.
+  // Keep the mirror's box exactly over the textarea (not the toolbar below it):
+  // the textarea is `rows={3}` with its own internal scroll, so the highlight
+  // layer must be clipped to the same height.
+  useLayoutEffect(() => {
+    const mirror = mirrorRef.current;
+    const el = inputRef.current;
+    if (!mirror || !el) return;
+    mirror.style.height = `${el.clientHeight}px`;
+  });
+
+  useLayoutEffect(() => {
+    const sel = pendingSelectionRef.current;
+    if (!sel) return;
+    pendingSelectionRef.current = null;
+    const el = inputRef.current;
+    if (!el) return;
+    const start = Math.max(0, Math.min(el.value.length, sel.start));
+    const end = Math.max(0, Math.min(el.value.length, sel.end));
+    el.focus();
+    el.setSelectionRange(start, end);
+  }, [value, links]);
+
+  // Switching threads swaps the draft (and links) under this instance: drop the
+  // per-draft popover, hover state and undo history so they never leak across.
+  useEffect(() => {
+    setLinkPopover(null);
+    setHoveredLinkId(null);
+    undoRef.current.reset();
+  }, [threadId]);
 
   /**
    * 旁支里的一次普通提交。
@@ -526,6 +871,43 @@ export function MessageInput({
       className={isHome ? "relative w-full" : "relative bg-surface pb-3 pt-2"}
     >
       {showPopup && <SlashPopup commands={options} selected={selected} />}
+      {linkPopover !== null && (
+        <LinkPopover
+          key={
+            linkPopover.mode === "create"
+              ? `create:${linkPopover.selStart}:${linkPopover.selEnd}`
+              : `edit:${linkPopover.linkId}`
+          }
+          mode={linkPopover.mode}
+          initialUrl={
+            linkPopover.mode === "edit"
+              ? (links.find((l) => l.id === linkPopover.linkId)?.url ?? "")
+              : ""
+          }
+          label={
+            linkPopover.mode === "edit"
+              ? (links.find((l) => l.id === linkPopover.linkId)?.label ?? "")
+              : text.slice(linkPopover.selStart, linkPopover.selEnd).trim().replace(/^@/, "")
+          }
+          onConfirm={handlePopoverConfirm}
+          onUnlink={linkPopover.mode === "edit" ? handlePopoverUnlink : undefined}
+          onOpen={linkPopover.mode === "edit" ? handlePopoverOpen : undefined}
+          onCancel={handlePopoverCancel}
+        />
+      )}
+      {hoveredLinkId !== null &&
+        (() => {
+          const hovered = links.find((l) => l.id === hoveredLinkId);
+          if (!hovered) return null;
+          return (
+            <div
+              role="tooltip"
+              className="pointer-events-none absolute bottom-full left-0 z-20 mb-1 max-w-full truncate rounded border border-line-strong bg-raised px-2 py-1 text-xs text-fg shadow-lg"
+            >
+              {hovered.url}
+            </div>
+          );
+        })()}
       {(blockedReason ?? commandBlocked) !== null && (
         // 明确拒绝必须可见：命令没执行、稿也没清，用户唯一能知道原因的途径
         // 就是这一行（spec §5.3「错误、未确定提交、关闭冲突和权限不足属于操作
@@ -564,24 +946,100 @@ export function MessageInput({
          * `justify-between` 便无空间可分配，「附加文件」会被挤到右端（实测：并排时距卡
          * 左缘 924px，竖排时 13px）。jsdom 断的是类名而非几何，故这条靠结构契约守住。
          */}
-        <div className="flex flex-col">
+        <div className="relative flex flex-col">
+          {links.length > 0 && (
+            <div
+              ref={mirrorRef}
+              aria-hidden="true"
+              data-testid="composer-mirror"
+              className={`pointer-events-none absolute left-0 right-0 top-0 overflow-hidden whitespace-pre-wrap break-words text-sm text-fg ${
+                isHome ? "px-4 pt-3.5 pb-1" : "px-3.5 pt-2.5 pb-1"
+              }`}
+            >
+              {renderMirrorContent(text, links)}
+              {"\u200b"}
+            </div>
+          )}
           <textarea
             ref={inputRef}
             value={text}
             onChange={(e) => {
               const next = e.target.value;
               setCommandBlocked(null);
-              onDraftChange(next);
+              // IME composition: let the composition finish and reconcile once at
+              // compositionend, so offsets are never rewritten mid-composition.
+              if (ime.composing.current || compositionRef.current !== null) {
+                onDraftChange(next);
+                setPopupOpen((!turnActive || !isSideView) && /^\/[^\s/]*$/.test(next.trim()));
+                return;
+              }
+              const prevLinks = linksRef.current;
+              const nextLinks =
+                prevLinks.length > 0
+                  ? reconcileLinksAfterTextChange(valueRef.current, next, prevLinks)
+                  : [];
+              emitDraftState(next, nextLinks);
               // Re-arm the popup whenever the text still looks like a command name.
               // Main-session turns accept mid-turn input on both desktop and mobile;
               // running side sessions remain Stop-only, so their popup stays shut.
               setPopupOpen((!turnActive || !isSideView) && /^\/[^\s/]*$/.test(next.trim()));
             }}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
-            onBlur={ime.resetComposition}
-            onSelect={(e) => onCaretChange?.(e.currentTarget.selectionStart)}
-            onClick={(e) => onCaretChange?.(e.currentTarget.selectionStart)}
+            onPaste={handlePaste}
+            onCompositionStart={() => {
+              compositionRef.current = {
+                text: valueRef.current,
+                links: linksRef.current.map((l) => ({ ...l })),
+              };
+              ime.onCompositionStart();
+            }}
+            onCompositionEnd={(e) => {
+              finishComposition(e.currentTarget.value);
+            }}
+            onBlur={() => {
+              ime.resetComposition();
+              compositionRef.current = null;
+            }}
+            onSelect={(e) => {
+              const el = e.currentTarget;
+              if (!ime.composing.current && compositionRef.current === null) {
+                const norm = normalizeSelectionForLinks(
+                  el.selectionStart,
+                  el.selectionEnd,
+                  linksRef.current,
+                );
+                if (norm.start !== el.selectionStart || norm.end !== el.selectionEnd) {
+                  el.setSelectionRange(norm.start, norm.end);
+                }
+              }
+              onCaretChange?.(el.selectionStart);
+            }}
+            onClick={(e) => {
+              onCaretChange?.(e.currentTarget.selectionStart);
+              if (ime.composing.current || compositionRef.current !== null) return;
+              if (e.currentTarget.selectionStart !== e.currentTarget.selectionEnd) return;
+              const hit = linkAtPoint(e.clientX, e.clientY);
+              if (hit) {
+                setHoveredLinkId(null);
+                setLinkPopover({
+                  mode: "edit",
+                  linkId: hit.id,
+                  selStart: e.currentTarget.selectionStart,
+                  selEnd: e.currentTarget.selectionEnd,
+                });
+              }
+            }}
+            onMouseMove={(e) => {
+              if (linksRef.current.length === 0) return;
+              const hit = linkAtPoint(e.clientX, e.clientY);
+              setHoveredLinkId(hit ? hit.id : null);
+            }}
+            onMouseLeave={() => setHoveredLinkId(null)}
+            onScroll={(e) => {
+              const mirror = mirrorRef.current;
+              if (!mirror) return;
+              mirror.scrollTop = e.currentTarget.scrollTop;
+              mirror.scrollLeft = e.currentTarget.scrollLeft;
+            }}
             onKeyUp={(e) => onCaretChange?.(e.currentTarget.selectionStart)}
             onKeyDown={(e) => {
               if (isImeEnter(e, ime.composing.current)) return;
@@ -621,6 +1079,84 @@ export function MessageInput({
                 setPopupOpen(false);
                 return;
               }
+              const composing =
+                ime.composing.current ||
+                e.nativeEvent.isComposing ||
+                compositionRef.current !== null;
+              if (!composing) {
+                const el = e.currentTarget;
+                const mod = e.metaKey || e.ctrlKey;
+                const key = e.key.toLowerCase();
+                if (mod && key === "k") {
+                  e.preventDefault();
+                  handleLinkShortcut(el);
+                  return;
+                }
+                if (mod && key === "z") {
+                  const ok = e.shiftKey ? applyRedo() : applyUndo();
+                  if (ok) {
+                    e.preventDefault();
+                    return;
+                  }
+                }
+                if (e.ctrlKey && !e.metaKey && key === "y") {
+                  if (applyRedo()) {
+                    e.preventDefault();
+                    return;
+                  }
+                }
+                if (
+                  !e.altKey &&
+                  !e.metaKey &&
+                  !e.ctrlKey &&
+                  (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+                  el.selectionStart === el.selectionEnd
+                ) {
+                  const caret = el.selectionStart;
+                  if (e.key === "ArrowLeft") {
+                    const next = stepCursorLeft(caret, linksRef.current);
+                    if (next !== Math.max(0, caret - 1)) {
+                      e.preventDefault();
+                      restoreSelection({ start: next, end: next });
+                      onCaretChange?.(next);
+                      return;
+                    }
+                  } else {
+                    const next = Math.min(
+                      valueRef.current.length,
+                      stepCursorRight(caret, linksRef.current),
+                    );
+                    if (next !== Math.min(valueRef.current.length, caret + 1)) {
+                      e.preventDefault();
+                      restoreSelection({ start: next, end: next });
+                      onCaretChange?.(next);
+                      return;
+                    }
+                  }
+                }
+                if (e.key === "Backspace" || e.key === "Delete") {
+                  const edit =
+                    e.key === "Backspace"
+                      ? deleteBackwardAtomic(
+                          valueRef.current,
+                          linksRef.current,
+                          el.selectionStart,
+                          el.selectionEnd,
+                        )
+                      : deleteForwardAtomic(
+                          valueRef.current,
+                          linksRef.current,
+                          el.selectionStart,
+                          el.selectionEnd,
+                        );
+                  if (edit) {
+                    e.preventDefault();
+                    undoRef.current.push(snapshotCurrent());
+                    applyEditResult(edit);
+                    return;
+                  }
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey && !isMobile) {
                 // Confirming a candidate with Enter is the IME's key, not the user's:
                 // let the composition land in the box and wait for the next Enter.
@@ -647,9 +1183,9 @@ export function MessageInput({
             // 故 textarea 直接占满整行；宽度由 `w-full` 决定，不再需要 `flex-1` / `max-md:*`。
             // placeholder 用 `fg-faint/60` 降一级灰度：`--fg-faint` 为满足全底色 WCAG 4.5:1
             // 在 `bg-surface` 上偏深，叠 60% 透明度后在深/浅主题下都呈现柔和的占位灰且仍清晰可辨。
-            className={`min-w-0 w-full resize-none bg-transparent text-sm text-fg placeholder:text-fg-faint/60 focus:outline-none disabled:opacity-50 ${
-              isHome ? "px-4 pt-3.5 pb-1" : "px-3.5 pt-2.5 pb-1"
-            }`}
+            className={`min-w-0 w-full resize-none bg-transparent text-sm placeholder:text-fg-faint/60 focus:outline-none disabled:opacity-50 ${
+              links.length > 0 ? "text-transparent caret-fg" : "text-fg"
+            } ${isHome ? "px-4 pt-3.5 pb-1" : "px-3.5 pt-2.5 pb-1"}`}
           />
           {/*
            * 手机端工具栏：**两行**——第一行「附加文件」，第二行 Mode / 模型 / Send，
