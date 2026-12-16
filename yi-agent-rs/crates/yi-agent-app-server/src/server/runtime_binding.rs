@@ -222,16 +222,3 @@ pub(crate) fn production_factory_with_binding(
         ))
     }
 }
-/// 从 `turn/start` 的 params 提取用户文本:`input:[{type:"text",text}]` 拼接。
-///
-/// 非 text 的 block（含 attachment）由 `crate::attachments::parse_input` 另行处理；
-/// 这里只看文本，空文本返回 `None`。**注意**：附件-only 的消息在这里是 `None`，
-/// 是否放行由调用方结合附件列表决定（见 `prepare_turn_core`）。
-pub(crate) fn extract_prompt(params: &serde_json::Value) -> Option<String> {
-    let (text, _paths) = crate::attachments::parse_input(params);
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
-    }
-}

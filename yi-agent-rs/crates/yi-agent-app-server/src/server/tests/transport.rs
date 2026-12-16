@@ -249,6 +249,7 @@ async fn driver_reports_finished_when_writer_fails() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
+            links: Vec::new(),
         })
         .await
         .unwrap();

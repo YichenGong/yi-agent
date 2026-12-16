@@ -147,6 +147,13 @@ pub struct Translator {
     /// 它**绝不**参与 `totals()` / `turn_totals()` / `committed` / `turn` 的累加，
     /// 否则每次推送都会把上一轮用量重复计入累计值。
     persisted_usage: Option<crate::thread_store::TurnUsage>,
+    /// 已并入本轮、但尚未被 core 消费的插话回显元数据（tag → `display_text` +
+    /// `links`）。core 的 `AgentEvent::InterjectionAccepted` 只携带送模型的
+    /// `text`（已重写为 Markdown 链接），不含用户原话与链接区间；driver 在
+    /// 接受插话时登记到这里，`on_event` 翻译成 `UserInterjection` 时按 `tag`
+    /// 取出并移除。没有登记的（例如测试直接构造事件）回落到事件自带的 `text`
+    /// 与空 `links`。
+    interjection_meta: HashMap<String, (String, Vec<crate::protocol::InlineLink>)>,
 }
 
 impl Translator {
@@ -171,7 +178,24 @@ impl Translator {
             active_call_seq: 0,
             completed_at: 0,
             persisted_usage: None,
+            interjection_meta: HashMap::new(),
         }
+    }
+
+    /// 登记一条已并入本轮 inbox 的插话的回显元数据（见 `interjection_meta`）。
+    pub fn set_interjection_meta(
+        &mut self,
+        tag: &str,
+        display_text: String,
+        links: Vec<crate::protocol::InlineLink>,
+    ) {
+        self.interjection_meta
+            .insert(tag.to_string(), (display_text, links));
+    }
+
+    /// 丢弃一条不会再被消费的插话的元数据（被退回 / 提前结束）。
+    pub fn clear_interjection_meta(&mut self, tag: &str) {
+        self.interjection_meta.remove(tag);
     }
 
     /// 替换推理遥测闸门（测试注入，或将来做运行期热切换）。
@@ -331,6 +355,8 @@ impl Translator {
         // `Translator` 在每个 thread 内被复用；序号是**回合内**概念，必须归零。
         // 否则上一轮遗留的序号会把新 turn 的首个 `DecodeDelta` 记到旧调用名下。
         self.active_call_seq = 0;
+        // 上一轮遗留的插话回显元数据（被取消、未消费）不能带进新的一轮。
+        self.interjection_meta.clear();
         self.turn_id = turn_id;
     }
 
@@ -599,13 +625,17 @@ impl Translator {
                 // `tag` is the interjection id minted at the RPC boundary; fall
                 // back to the item namespace when a caller supplied none (the
                 // TUI does not need cross-process matching).
+                let (display_text, links) = tag
+                    .as_deref()
+                    .and_then(|t| self.interjection_meta.remove(t))
+                    .unwrap_or_else(|| (text.clone(), Vec::new()));
                 let id = tag.unwrap_or_else(|| self.alloc_item_id());
                 let item = crate::protocol::Item::UserInterjection {
                     id,
-                    text,
+                    text: display_text,
                     attachments: Vec::new(),
                     images: Vec::new(),
-                    links: Vec::new(),
+                    links,
                 };
                 out.push(Notification::ItemStarted {
                     thread_id: self.thread_id.clone(),
@@ -2385,6 +2415,90 @@ mod tests {
                 }
                 other => panic!("expected UserInterjection item, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn interjection_accepted_uses_registered_display_text_and_links() {
+        let mut t = translator();
+        t.set_turn("turn-2".into());
+        let link = crate::protocol::InlineLink {
+            start: 2,
+            end: 8,
+            url: "https://example.com/api".into(),
+        };
+        t.set_interjection_meta(
+            "interject-turn-2-1",
+            "看 @接口文档".into(),
+            vec![link.clone()],
+        );
+        let out = t.on_event(AgentEvent::InterjectionAccepted {
+            seq: 1,
+            text: "看 [@接口文档](https://example.com/api)".into(),
+            tag: Some("interject-turn-2-1".into()),
+        });
+        assert_eq!(out.len(), 2, "expected ItemStarted then ItemCompleted");
+        for n in &out {
+            match n {
+                Notification::ItemStarted {
+                    item:
+                        Item::UserInterjection {
+                            id, text, links, ..
+                        },
+                    ..
+                }
+                | Notification::ItemCompleted {
+                    item:
+                        Item::UserInterjection {
+                            id, text, links, ..
+                        },
+                    ..
+                } => {
+                    assert_eq!(id, "interject-turn-2-1");
+                    assert_eq!(text, "看 @接口文档", "must echo the user's own words");
+                    assert_eq!(links, &vec![link.clone()], "links must be preserved");
+                }
+                other => panic!("expected UserInterjection item, got {other:?}"),
+            }
+        }
+        // 元数据只能被消费一次：同 tag 再来一次时回落到事件文本与空 links。
+        let out = t.on_event(AgentEvent::InterjectionAccepted {
+            seq: 2,
+            text: "看 [@接口文档](https://example.com/api)".into(),
+            tag: Some("interject-turn-2-1".into()),
+        });
+        match &out[0] {
+            Notification::ItemStarted {
+                item: Item::UserInterjection { text, links, .. },
+                ..
+            } => {
+                assert_eq!(text, "看 [@接口文档](https://example.com/api)");
+                assert!(links.is_empty());
+            }
+            other => panic!("expected UserInterjection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clearing_interjection_meta_falls_back_to_event_text() {
+        let mut t = translator();
+        t.set_turn("turn-3".into());
+        t.set_interjection_meta("tag-1", "原话".into(), Vec::new());
+        t.clear_interjection_meta("tag-1");
+        let out = t.on_event(AgentEvent::InterjectionAccepted {
+            seq: 1,
+            text: "fallback".into(),
+            tag: Some("tag-1".into()),
+        });
+        match &out[0] {
+            Notification::ItemStarted {
+                item: Item::UserInterjection { text, links, .. },
+                ..
+            } => {
+                assert_eq!(text, "fallback");
+                assert!(links.is_empty());
+            }
+            other => panic!("expected UserInterjection, got {other:?}"),
         }
     }
 

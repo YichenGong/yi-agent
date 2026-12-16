@@ -1995,6 +1995,7 @@ async fn deliver_to_lead_does_not_block_when_queue_is_full() {
                 image_blocks: Vec::new(),
                 image_refs: Vec::new(),
                 display_text: "filler".into(),
+                links: Vec::new(),
             })
             .await
             .expect("the queue has room for exactly eight");

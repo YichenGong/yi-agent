@@ -212,6 +212,7 @@ pub(crate) async fn apply_session_command(
                 None,
                 &[],
                 &[],
+                &[],
                 &agent,
                 Vec::new(),
                 None,
@@ -286,6 +287,7 @@ pub(crate) async fn apply_session_command(
                 // 不是回合结束（turn_id 为 None），完成时刻不写盘；传 0 明示。
                 0,
                 None,
+                &[],
                 &[],
                 &[],
                 &agent,
@@ -512,6 +514,7 @@ pub(crate) async fn apply_session_command(
                 // 不是回合结束（turn_id 为 None），完成时刻不写盘；传 0 明示。
                 0,
                 None,
+                &[],
                 &[],
                 &[],
                 &agent,

@@ -68,6 +68,9 @@ pub(crate) struct PreparedTurn {
     pub(crate) image_blocks: Vec<yi_agent_core::ContentBlock>,
     /// 本轮图片元数据；回显在开启项上（`Item::UserMessage.images`）。
     pub(crate) image_refs: Vec<crate::protocol::ImageRef>,
+    /// 本轮用户附加的行内链接（UTF-8 字节偏移，相对 `display_text`）。
+    /// 回显在开启项上（`Item::UserMessage.links`），并随 `TurnPrompt` 落盘。
+    pub(crate) links: Vec<crate::protocol::InlineLink>,
     pub(crate) activate: Option<Arc<ThreadRoot>>,
     pub(crate) status_handle: Arc<std::sync::Mutex<ThreadStatus>>,
 }
@@ -103,9 +106,9 @@ pub(crate) async fn prepare_turn_core(
         .and_then(|v| v.as_str())
         .ok_or(TurnPrepareError::MissingThreadId)?
         .to_string();
-    // 一次性拆出「文本 + 附件源路径 + 图片输入」:文本为空但有附件或图片时仍然
-    // 放行(附件-only / 图片-only)。
-    let (text, source_paths) = crate::attachments::parse_input(params);
+    // 一次性拆出「文本 + 附件源路径 + 图片输入 + 行内链接」:文本为空但有附件
+    // 或图片时仍然放行(附件-only / 图片-only)。
+    let (text, source_paths, links) = crate::attachments::parse_input_with_links(params);
     let image_inputs = crate::attachments::parse_image_inputs(params);
     let text_opt = if text.trim().is_empty() {
         None
@@ -309,20 +312,21 @@ pub(crate) async fn prepare_turn_core(
         eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
     }
     let activate = pending_activation.get(&thread_id).cloned().flatten();
-    // prompt 送进模型时带上附件清单;气泡文本仍是原话(见 `display_text`)。
-    let prompt = crate::attachments::prompt_with_attachments(
-        text_opt.as_deref().unwrap_or(""),
-        &attachments,
-    );
+    // 气泡文本仍是原话(`display_text`);送进模型的 prompt 先把行内链接按位置
+    // 重写成 Markdown 链接,再追加附件清单。
+    let display_text = text_opt.unwrap_or_default();
+    let prompt_base = crate::inline_links::rewrite_links_for_prompt(&display_text, &links);
+    let prompt = crate::attachments::prompt_with_attachments(&prompt_base, &attachments);
     Ok(PreparedTurn {
         thread_id,
         turn_id,
         prompt_tx,
         prompt,
-        display_text: text_opt.unwrap_or_default(),
+        display_text,
         attachments,
         image_blocks,
         image_refs,
+        links,
         activate,
         status_handle,
     })
@@ -353,13 +357,14 @@ pub(crate) fn opening_user_item(
     text: &str,
     attachments: Vec<crate::protocol::Attachment>,
     images: Vec<crate::protocol::ImageRef>,
+    links: Vec<crate::protocol::InlineLink>,
 ) -> crate::protocol::Item {
     crate::protocol::Item::UserMessage {
         id: format!("user-{turn_id}"),
         text: text.to_string(),
         attachments,
         images,
-        links: Vec::new(),
+        links,
     }
 }
 /// Emit one item as both `item/started` and `item/completed`.
@@ -506,6 +511,7 @@ async fn start_turn_core_inner(
                 &prepared.display_text,
                 prepared.attachments.clone(),
                 prepared.image_refs.clone(),
+                prepared.links.clone(),
             ),
         )
         .await?;
@@ -556,6 +562,7 @@ async fn start_turn_core_inner(
             image_blocks: prepared.image_blocks,
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
+            links: prepared.links,
         })
         .await
         .is_err()

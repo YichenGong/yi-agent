@@ -79,6 +79,7 @@ pub(crate) struct PartialTurnInput<'a> {
     pub(crate) user_prompt: &'a str,
     pub(crate) user_attachments: &'a [crate::protocol::Attachment],
     pub(crate) user_image_refs: &'a [crate::protocol::ImageRef],
+    pub(crate) user_links: &'a [crate::protocol::InlineLink],
 }
 /// 驱动器起会话的真实实现:复用无帧内核(`start_thread_core` +
 /// `prepare_turn_core`),**不**调用会向客户端发帧的 `start_turn_core`。
@@ -449,6 +450,7 @@ where
                 &prepared.display_text,
                 prepared.attachments.clone(),
                 prepared.image_refs.clone(),
+                prepared.links.clone(),
             ),
         )
         .await;
@@ -479,6 +481,7 @@ where
                 image_blocks: prepared.image_blocks,
                 image_refs: prepared.image_refs,
                 display_text: prepared.display_text,
+                links: prepared.links,
             })
             .await
         {
@@ -723,6 +726,7 @@ where
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: text,
+            links: Vec::new(),
         }) {
             Ok(()) => {
                 // 热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
@@ -781,6 +785,8 @@ where
             turn_id: turn_id.clone(),
             interjection_id: interjection_id.clone(),
             text: text.clone(),
+            display_text: text.clone(),
+            links: Vec::new(),
             // 组长投递：未能并入当前轮时由 driver 降级为新开一轮，绝不退回输入框。
             fallback_to_new_turn: true,
             // 投递前已 +1，driver 在任一终结路径上必须 -1。
@@ -884,6 +890,7 @@ where
                     &prepared.display_text,
                     prepared.attachments.clone(),
                     prepared.image_refs.clone(),
+                    prepared.links.clone(),
                 ),
             )
             .await
@@ -915,6 +922,7 @@ where
             image_blocks: prepared.image_blocks,
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
+            links: prepared.links,
         };
         let send_result: Result<(), String> =
             prepared

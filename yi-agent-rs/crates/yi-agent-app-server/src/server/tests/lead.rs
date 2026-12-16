@@ -3434,6 +3434,7 @@ fn race_turn_prompt(turn_id: &str) -> TurnPrompt {
         image_blocks: Vec::new(),
         image_refs: Vec::new(),
         display_text: "work".into(),
+        links: Vec::new(),
     }
 }
 
@@ -3487,6 +3488,8 @@ async fn lead_send_message_interjection_falls_back_to_new_turn_on_cancel() {
             turn_id: "turn-1".into(),
             interjection_id: "lead-ij-1".into(),
             text: "[来自项目组长] 别停".into(),
+            display_text: "[来自项目组长] 别停".into(),
+            links: Vec::new(),
             fallback_to_new_turn: true,
             counted: true,
         })
@@ -3553,6 +3556,8 @@ async fn lead_send_message_interjection_falls_back_when_arriving_at_idle_boundar
             turn_id: "stale-turn".into(),
             interjection_id: "lead-ij-idle".into(),
             text: "[来自项目组长] 空闲到达".into(),
+            display_text: "[来自项目组长] 空闲到达".into(),
+            links: Vec::new(),
             fallback_to_new_turn: true,
             counted: true,
         })
