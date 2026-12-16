@@ -6,6 +6,8 @@ pub mod island;
 pub mod island_macos;
 #[cfg(desktop)]
 mod login_shell_path;
+#[cfg(target_os = "macos")]
+pub mod menu;
 #[cfg(desktop)]
 mod remote;
 #[cfg(desktop)]
@@ -79,6 +81,14 @@ pub fn run() {
             // Sizing is cosmetic: log and continue rather than fail launch.
             if let Err(err) = window::fit_main_window(app.handle()) {
                 eprintln!("[window] fit failed: {err}");
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mac_menu = menu::build_macos_menu(app.handle())?;
+                app.set_menu(mac_menu)?;
+                app.on_menu_event(|app, event| {
+                    menu::handle_menu_event(app, event.id().as_ref());
+                });
             }
             // 浮窗只在开关打开时才有意义；先建好并保持隐藏，等主窗口第一份
             // 模型到达再显示（设计文档 §10「保活」）。失败只记日志：岛是
