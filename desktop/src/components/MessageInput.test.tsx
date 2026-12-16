@@ -1,6 +1,14 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup, waitFor, act } from "@testing-library/react";
+import {
+  render,
+  screen,
+  fireEvent,
+  createEvent,
+  cleanup,
+  waitFor,
+  act,
+} from "@testing-library/react";
 import type { ComponentProps, ReactNode } from "react";
 import { useState } from "react";
 import { MessageInput } from "./MessageInput";
@@ -1720,5 +1728,91 @@ describe("inline links", () => {
     act(() => externalSet!(""));
     expect(document.querySelector("[data-inline-link-id]")).toBeNull();
     span = null;
+  });
+
+  const sideConversation = { view: "side" as const, supported: true, canControl: true };
+
+  it("side conversation: Cmd+K / Ctrl+K does not open the link popover or mutate the draft", () => {
+    const onDraftChange = vi.fn();
+    renderInput({
+      conversation: sideConversation,
+      onSubmitSide: vi.fn(async () => {}),
+      conversationKey: '["side","s1"]',
+      draftLinks: [],
+      onDraftChange,
+      value: "请看 接口文档",
+    });
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+
+    for (const init of [{ metaKey: true }, { ctrlKey: true }]) {
+      textarea.focus();
+      textarea.setSelectionRange(3, 7);
+      fireEvent.select(textarea);
+      fireEvent.keyDown(textarea, { key: "k", ...init });
+      expect(screen.queryByTestId("link-popover")).toBeNull();
+    }
+    expect(textarea.value).toBe("请看 接口文档");
+    expect(onDraftChange).not.toHaveBeenCalled();
+  });
+
+  it("side conversation: pasting an http(s) URL over a selection does not hijack paste", () => {
+    const onDraftChange = vi.fn();
+    renderInput({
+      conversation: sideConversation,
+      onSubmitSide: vi.fn(async () => {}),
+      conversationKey: '["side","s1"]',
+      draftLinks: [],
+      onDraftChange,
+      value: "请看 接口文档",
+    });
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.setSelectionRange(3, 7);
+    fireEvent.select(textarea);
+    const pasteEvent = createEvent.paste(textarea, {
+      clipboardData: { getData: () => "https://example.com/api" },
+    });
+    fireEvent(textarea, pasteEvent);
+
+    expect(pasteEvent.defaultPrevented).toBe(false);
+    expect(textarea.value).toBe("请看 接口文档");
+    expect(onDraftChange).not.toHaveBeenCalled();
+  });
+
+  it("main conversation with parent-owned empty links still converts a pasted URL", () => {
+    const onDraftChange = vi.fn();
+    const onDraftStateChange = vi.fn();
+    renderInput({
+      draftLinks: [],
+      onDraftChange,
+      onDraftStateChange,
+      value: "请看 接口文档",
+    });
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.setSelectionRange(3, 7);
+    fireEvent.select(textarea);
+    fireEvent.paste(textarea, {
+      clipboardData: { getData: () => "https://example.com/api" },
+    });
+
+    expect(textarea.value).toBe("请看 @接口文档");
+    expect(onDraftStateChange).toHaveBeenLastCalledWith(
+      "请看 @接口文档",
+      [expect.objectContaining({ label: "接口文档", url: "https://example.com/api" })],
+      undefined,
+    );
+  });
+
+  it("main conversation with parent-owned empty links still opens the popover on Cmd+K", () => {
+    renderInput({
+      draftLinks: [],
+      onDraftStateChange: vi.fn(),
+      value: "请看 接口文档",
+    });
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.setSelectionRange(3, 7);
+    fireEvent.select(textarea);
+    fireEvent.keyDown(textarea, { key: "k", metaKey: true });
+
+    expect(screen.getByTestId("link-popover")).toBeTruthy();
   });
 });

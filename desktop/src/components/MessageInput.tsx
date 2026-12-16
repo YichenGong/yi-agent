@@ -412,6 +412,7 @@ export function MessageInput({
   };
 
   const handleLinkShortcut = (el: HTMLTextAreaElement) => {
+    if (!inlineLinksEnabled) return;
     const start = el.selectionStart;
     const end = el.selectionEnd;
     if (start < end) {
@@ -450,6 +451,7 @@ export function MessageInput({
   };
 
   const handlePaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    if (!inlineLinksEnabled) return;
     const el = e.currentTarget;
     if (ime.composing.current || compositionRef.current !== null) return;
     if (el.selectionStart >= el.selectionEnd) return;
@@ -599,6 +601,15 @@ export function MessageInput({
     policy.action === "executeSideCommand" &&
     (isMobile || conversation.view === "side");
   const isSideView = conversation.view === "side";
+  // Inline-link editing needs somewhere to store the bindings: the parent
+  // owns `draftLinks` + `onDraftStateChange`, or (when `draftLinks` is omitted)
+  // this instance keeps an internal fallback. Side conversations deliberately
+  // have neither (MainLayout passes `draftLinks={[]}` with no state callback),
+  // so every link-editing entry point must stay inert there — otherwise a
+  // Cmd+K / URL-paste would rewrite the selection into `@label` while silently
+  // dropping the link.
+  const inlineLinksEnabled =
+    !isSideView && (draftLinks === undefined || onDraftStateChange !== undefined);
   // Command names contain no spaces (the catalog has no argument-bearing
   // names), so a space means the caret left the name for the argument list and
   // the popup closes. A bare `/` opens the popup too, even though
@@ -664,6 +675,7 @@ export function MessageInput({
     setLinkPopover(null);
     setHoveredLinkId(null);
     undoRef.current.reset();
+    compositionRef.current = null;
   }, [threadId]);
 
   // Uncontrolled fallback (`draftLinks` omitted): when the parent changes
@@ -1076,6 +1088,7 @@ export function MessageInput({
             }}
             onClick={(e) => {
               onCaretChange?.(e.currentTarget.selectionStart);
+              if (!inlineLinksEnabled) return;
               if (ime.composing.current || compositionRef.current !== null) return;
               if (e.currentTarget.selectionStart !== e.currentTarget.selectionEnd) return;
               const hit = linkAtPoint(e.clientX, e.clientY);
@@ -1090,6 +1103,7 @@ export function MessageInput({
               }
             }}
             onMouseMove={(e) => {
+              if (!inlineLinksEnabled) return;
               if (linksRef.current.length === 0) return;
               const hit = linkAtPoint(e.clientX, e.clientY);
               setHoveredLinkId(hit ? hit.id : null);
@@ -1148,7 +1162,7 @@ export function MessageInput({
                 const el = e.currentTarget;
                 const mod = e.metaKey || e.ctrlKey;
                 const key = e.key.toLowerCase();
-                if (mod && key === "k") {
+                if (mod && key === "k" && inlineLinksEnabled) {
                   e.preventDefault();
                   handleLinkShortcut(el);
                   return;
