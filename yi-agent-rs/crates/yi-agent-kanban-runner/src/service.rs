@@ -2039,6 +2039,15 @@ impl BoardService {
     /// 整个过程**不修改卡片状态、不占租约**，避免把耗时的 `git worktree add` 放在
     /// `driver/next` 的 3 秒超时路径里。
     fn ensure_head_worktree_ready_async(&self) -> Result<bool, String> {
+        // 后台预建仍在途时，本拍必须等：`git worktree add` 会先建出
+        // `<target>/.git` 再检出工作树，若只看 `.git` 是否存在就会把半成品
+        // worktree 当成就绪。槽位只在 `WorktreePrepGuard::drop`（即
+        // `ensure_worktree` 返回）后清空，所以 `worktree_prep.is_none()` 时
+        // 看到的 `.git` 一定来自已完成预建或既有 worktree。
+        if self.lock().worktree_prep.is_some() {
+            return Ok(false);
+        }
+
         let candidate: Option<CardId> = persist::with_board(&self.state_dir, |board| {
             let Some(card_id) = board.next_startable() else {
                 return Ok(None);
@@ -2057,6 +2066,11 @@ impl BoardService {
 
         let target = crate::worktree::worktree_path(&self.project_root, &card_id);
         if target.join(".git").exists() {
+            // `.git` 存在不够：可能在第一步检查之后有预建刚启动，其 git 已建出
+            // `.git` 而仍在检出。再短锁复核一次槽位。
+            if self.lock().worktree_prep.is_some() {
+                return Ok(false);
+            }
             return Ok(true);
         }
 
@@ -9560,6 +9574,41 @@ mod tests {
         let second = service.driver_step(&[], &[], Some(1), &no_caps()).unwrap();
         assert!(
             matches!(second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-2")
+        );
+    }
+
+    #[test]
+    fn async_worktree_waits_while_prep_in_flight_even_if_dot_git_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project).with_async_worktree(true);
+        one_slot_only(&service);
+
+        // 模拟 `git worktree add` 已建出 `<target>/.git` 但仍在检出工作树。
+        let target = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+        std::fs::create_dir_all(target.join(".git")).unwrap();
+        service.lock().worktree_prep = Some(WorktreePrep {
+            card_id: CardId::new("card-1"),
+        });
+
+        // 预建在途：即使 `.git` 已存在，本拍也必须等待（不认领、不占租约）。
+        let waiting = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(
+            waiting.is_none(),
+            "tick should wait while background prep is in flight"
+        );
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Queued);
+        assert!(service.lock().leases.is_empty());
+
+        // 预建结束清空槽位后，下一拍看到 `.git` 即可正常认领并 Launch。
+        service.lock().worktree_prep = None;
+        let launched = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(
+            matches!(launched, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1")
         );
     }
 
