@@ -1898,7 +1898,8 @@ fn run_daemon(args: Args) -> i32 {
         .is_ok_and(|p| p.is_some());
     let service = Arc::new(
         BoardService::new(args.state_dir.clone(), args.project_root.clone(), None)
-            .with_managed(managed),
+            .with_managed(managed)
+            .with_async_worktree(true),
     );
 
     // 合并安全检查必须在开始回答任何请求**之前**：此时还没有新合并可能被派出去。

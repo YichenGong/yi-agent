@@ -12,7 +12,7 @@
 //! 从不参与判断。
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Local};
 use serde::Deserialize;
@@ -351,6 +351,34 @@ struct Inner {
     driver_tick_seq: u64,
     /// 记录被受理（`Accepted`）在第几拍。`None` 表示还没有一条被受理的合并记录。
     merge_accepted_on_tick: Option<u64>,
+    /// 正在后台预建 worktree 的卡片（严格单通道：同一时刻最多一个）。
+    worktree_prep: Option<WorktreePrep>,
+}
+
+struct WorktreePrep {
+    card_id: CardId,
+}
+
+/// 保证后台预建线程无论正常返回还是 panic 都能清空 `worktree_prep` 槽位。
+struct WorktreePrepGuard {
+    inner: Arc<Mutex<Inner>>,
+    card_id: CardId,
+}
+
+impl Drop for WorktreePrepGuard {
+    fn drop(&mut self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner
+            .worktree_prep
+            .as_ref()
+            .is_some_and(|prep| prep.card_id == self.card_id)
+        {
+            inner.worktree_prep = None;
+        }
+    }
 }
 
 /// 派发普通 `Launch` 后等待宿主回报的最短墙钟窗口。
@@ -452,7 +480,11 @@ pub struct BoardService {
     /// 服务主锁做一次文件 I/O。**锁内绝不碰 `Inner` 或 `board.lock`。**
     activity: Mutex<Option<crate::quota::LocalActivity>>,
     launch_ack_timeout: std::time::Duration,
-    inner: Mutex<Inner>,
+    /// 是否把队首实现卡的 worktree 预建放进后台线程（见 `ensure_head_worktree_ready_async`）。
+    ///
+    /// 默认 `false`：保持既有同步路径（以及既有测试）的行为不变；生产入口显式打开。
+    async_worktree: bool,
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl BoardService {
@@ -512,19 +544,21 @@ impl BoardService {
             leases_dir,
             activity: Mutex::new(None),
             launch_ack_timeout: DEFAULT_LAUNCH_ACK_TIMEOUT,
-            inner: Mutex::new(Inner {
+            async_worktree: false,
+            inner: Arc::new(Mutex::new(Inner {
                 leases: Default::default(),
                 pending_actions: Default::default(),
                 merge_gate: None,
                 next_action_seq: 0,
                 driver_tick_seq: 0,
                 merge_accepted_on_tick: None,
+                worktree_prep: None,
                 action_nonce: format!(
                     "{}-{}",
                     std::process::id(),
                     chrono::Local::now().timestamp_millis()
                 ),
-            }),
+            })),
         }
     }
 
@@ -539,6 +573,11 @@ impl BoardService {
 
     pub fn with_launch_ack_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.launch_ack_timeout = timeout;
+        self
+    }
+
+    pub fn with_async_worktree(mut self, enabled: bool) -> Self {
+        self.async_worktree = enabled;
         self
     }
 
@@ -1994,6 +2033,92 @@ impl BoardService {
             .unwrap_or_default()
     }
 
+    /// 检查队首实现卡的 worktree 是否已就绪；若未就绪则触发单通道后台预建并返回 `Ok(false)`。
+    ///
+    /// 返回 `Ok(true)` 表示可以进入同步认领（队空、独立合并卡或目标 worktree 已存在）。
+    /// 整个过程**不修改卡片状态、不占租约**，避免把耗时的 `git worktree add` 放在
+    /// `driver/next` 的 3 秒超时路径里。
+    fn ensure_head_worktree_ready_async(&self) -> Result<bool, String> {
+        let candidate: Option<CardId> = persist::with_board(&self.state_dir, |board| {
+            let Some(card_id) = board.next_startable() else {
+                return Ok(None);
+            };
+            let is_merge = board
+                .get(&card_id)
+                .is_some_and(|card| card.kind == CardKind::Merge);
+            if is_merge {
+                return Ok(None);
+            }
+            Ok(Some(card_id))
+        })?;
+        let Some(card_id) = candidate else {
+            return Ok(true);
+        };
+
+        let target = crate::worktree::worktree_path(&self.project_root, &card_id);
+        if target.join(".git").exists() {
+            return Ok(true);
+        }
+
+        // 严格单通道串行：已有任意后台建树在跑，本拍直接等下一拍，避免多条
+        // `git worktree add` 并发抢 `.git/index.lock`。
+        {
+            let mut inner = self.lock();
+            if inner.worktree_prep.is_some() {
+                return Ok(false);
+            }
+            inner.worktree_prep = Some(WorktreePrep {
+                card_id: card_id.clone(),
+            });
+        }
+
+        let inner = Arc::clone(&self.inner);
+        let project_root = self.project_root.clone();
+        let state_dir = self.state_dir.clone();
+        let branch = format!("kanban/{}", slugify(&card_id));
+        let worker_card_id = card_id.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name(format!("kanban-wt-{}", slugify(&card_id)))
+            .spawn(move || {
+                let _guard = WorktreePrepGuard {
+                    inner,
+                    card_id: worker_card_id.clone(),
+                };
+                if let Err(error) = ensure_worktree(&project_root, &worker_card_id, &branch) {
+                    let reason = format!("worktree for {} failed: {error}", worker_card_id);
+                    let _ = persist::with_board(&state_dir, |board| {
+                        // 仅当卡片仍处于 Queued 时标 Failed，避免覆盖期间人工操作。
+                        if board
+                            .get(&worker_card_id)
+                            .is_some_and(|card| card.state == CardState::Queued)
+                        {
+                            let _ = board.transition(&worker_card_id, CardState::Failed);
+                            let _ = board.set_detail(&worker_card_id, Some(reason.clone()));
+                        }
+                        Ok(())
+                    });
+                    eprintln!("yi-agent kanban: background {reason}");
+                }
+            });
+
+        if let Err(error) = spawn_result {
+            let mut inner = self.lock();
+            if inner
+                .worktree_prep
+                .as_ref()
+                .is_some_and(|prep| prep.card_id == card_id)
+            {
+                inner.worktree_prep = None;
+            }
+            return Err(format!(
+                "could not spawn background worktree builder for {}: {error}",
+                card_id.0
+            ));
+        }
+
+        Ok(false)
+    }
+
     /// 认领下一张排队卡：先补账本进程已占的槽位，再领新租约、建 worktree。
     ///
     /// 名额的判据只有一条：**全局租约池还有空位**。卡片状态不参与——一张标了
@@ -2029,6 +2154,9 @@ impl BoardService {
         // 都没有）。这一步把「谁该占槽」与「实际占槽」对齐，否则重启后名额会被
         // 别的项目抢走。
         self.reconcile_leases(limit as u16);
+        if self.async_worktree && !self.ensure_head_worktree_ready_async()? {
+            return Ok(None);
+        }
         // 再占槽：拿不到就说明名额已满（含本进程自己已持有的）。
         let Some(lease) = lease::acquire_in(dir, limit) else {
             return Ok(None);
@@ -9345,6 +9473,127 @@ mod tests {
             .clone();
         assert_eq!(card.state, CardState::Running);
         assert_eq!(card.thread_id.as_deref(), Some("thread-just-in-time"));
+    }
+
+    #[test]
+    fn async_worktree_returns_none_while_preparing_then_launches_once_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project).with_async_worktree(true);
+        one_slot_only(&service);
+
+        // 第一拍：worktree 尚未就绪 -> 返回 None，卡片保持 Queued，不占租约。
+        let first = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(
+            first.is_none(),
+            "first tick should trigger background prep and return None"
+        );
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Queued);
+        assert!(service.lock().leases.is_empty());
+
+        // 等待后台建树完成。
+        let target = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+        assert!(
+            wait_until(|| target.join(".git").exists() && service.lock().worktree_prep.is_none()),
+            "background worktree prep should finish"
+        );
+
+        // 下一拍：worktree 已就绪 -> 立刻认领并返回 Launch。
+        let second = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(
+            matches!(second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1")
+        );
+    }
+
+    #[test]
+    fn async_worktree_prepares_one_card_at_a_time_for_multiple_queued_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project).with_async_worktree(true);
+        peak_of(&service, 2);
+
+        // 追加第二张排队卡。
+        persist::with_board(&service.state_dir, |board| {
+            board.enqueue(
+                CardId::new("card-2"),
+                PathBuf::from("b.spec.md"),
+                PathBuf::from("b.plan.md"),
+                at(),
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // 连续触发两拍：第一张在准备时绝不并发为第二张建树。
+        assert!(
+            service
+                .driver_step(&[], &[], Some(0), &no_caps())
+                .unwrap()
+                .is_none()
+        );
+        let target1 = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+        let target2 = crate::worktree::worktree_path(&project, &CardId::new("card-2"));
+        assert!(
+            wait_until(|| target1.join(".git").exists() && service.lock().worktree_prep.is_none()),
+            "card-1 worktree should finish first"
+        );
+
+        // card-1 启动成功。
+        let first = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(matches!(first, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1"));
+
+        // 下一拍为 card-2 触发后台建树。
+        assert!(
+            service
+                .driver_step(&[], &[], Some(1), &no_caps())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            wait_until(|| target2.join(".git").exists() && service.lock().worktree_prep.is_none()),
+            "card-2 worktree should finish next"
+        );
+        let second = service.driver_step(&[], &[], Some(1), &no_caps()).unwrap();
+        assert!(
+            matches!(second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-2")
+        );
+    }
+
+    #[test]
+    fn async_worktree_failure_marks_queued_card_failed_with_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        // 刻意不初始化 git 仓库，使 ensure_worktree 必然失败。
+        let service = service_with_card(dir.path()).with_async_worktree(true);
+        one_slot_only(&service);
+
+        assert!(
+            service
+                .driver_step(&[], &[], Some(0), &no_caps())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            wait_until(|| {
+                service.lock().worktree_prep.is_none()
+                    && persist::read_board(&service.state_dir)
+                        .get(&CardId::new("card-1"))
+                        .is_some_and(|c| c.state == CardState::Failed)
+            }),
+            "failed background worktree prep should mark queued card Failed"
+        );
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert!(
+            card.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("worktree for card-1 failed"))
+        );
     }
 }
 
