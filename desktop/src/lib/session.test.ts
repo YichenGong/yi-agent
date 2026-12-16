@@ -2023,3 +2023,54 @@ describe("Session activeReasoningId", () => {
     expect(s.activeReasoningId).toBeNull();
   });
 });
+
+describe("Session inline links", () => {
+  const links = [{ start: 6, end: 16, url: "https://example.com/docs" }];
+
+  it("keeps links on the optimistic user bubble", () => {
+    const s = new Session();
+    s.addUserMessage("请看 @接口文档 吧", [], links);
+    expect(s.items[0]).toMatchObject({ type: "userMessage", links });
+  });
+
+  it("omits the links field when there are none", () => {
+    const s = new Session();
+    s.addUserMessage("hi", [], []);
+    expect((s.items[0] as { links?: unknown }).links).toBeUndefined();
+  });
+
+  it("preserves links when normalising userInterjection in apply()", () => {
+    const s = new Session();
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: { type: "userInterjection", id: "i-1", text: "请看 @接口文档 吧", links },
+      },
+    } as never);
+    expect(s.items[0]).toMatchObject({ type: "userMessage", id: "i-1", links });
+  });
+
+  it("preserves links when normalising userInterjection in upsertItems()", () => {
+    const s = new Session();
+    s.upsertItems([
+      { type: "userInterjection", id: "i-1", text: "请看 @接口文档 吧", links },
+    ] as Item[]);
+    expect(s.items[0]).toMatchObject({ type: "userMessage", id: "i-1", links });
+  });
+
+  it("preserves links when normalising userInterjection in replaceItemInPlace()", () => {
+    const s = new Session();
+    s.upsertItems([{ type: "userInterjection", id: "i-1", text: "请看 @接口文档 吧" }] as Item[]);
+    s.replaceItemInPlace({ type: "userInterjection", id: "i-1", text: "请看 @接口文档 吧", links } as Item);
+    expect(s.items[0]).toMatchObject({ type: "userMessage", id: "i-1", links });
+  });
+
+  it("preserves links when normalising userInterjection in prependItems()", () => {
+    const s = new Session();
+    s.prependItems([
+      { type: "userInterjection", id: "i-1", text: "请看 @接口文档 吧", links },
+    ] as Item[]);
+    expect(s.items[0]).toMatchObject({ type: "userMessage", id: "i-1", links });
+  });
+});

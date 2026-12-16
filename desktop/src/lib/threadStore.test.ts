@@ -801,3 +801,101 @@ describe("ThreadStore explicit mutation methods", () => {
     expect(t1Spy).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("draft inline links", () => {
+  const link = (id: string, start: number, end: number, label: string) => ({
+    id,
+    start,
+    end,
+    label,
+    url: "https://example.com/" + id,
+  });
+
+  it("starts every thread with no draft links", () => {
+    const store = new ThreadStore();
+    expect(store.view("t1").draftLinks).toEqual([]);
+  });
+
+  it("setDraftState isolates draft links per thread", () => {
+    const store = new ThreadStore();
+    const t1Text = "请看 @文档 吧";
+    const t1Link = link("l1", 3, 6, "文档");
+    store.setDraftState("t1", t1Text, [t1Link]);
+    store.setDraftState("t2", "去看 @新闻", [link("l2", 3, 6, "新闻")]);
+
+    store.select("t1");
+    expect(store.view("t1").draft).toBe(t1Text);
+    expect(store.view("t1").draftLinks).toEqual([t1Link]);
+    store.select("t2");
+    expect(store.view("t2").draft).toBe("去看 @新闻");
+    expect(store.view("t2").draftLinks).toEqual([link("l2", 3, 6, "新闻")]);
+  });
+
+  it("setDraftState ignores unchanged values without emitting", () => {
+    const store = new ThreadStore();
+    const l = link("l1", 3, 6, "文档");
+    store.setDraftState("t1", "请看 @文档 吧", [l]);
+    const spy = vi.fn();
+    store.subscribeThread("t1", spy);
+    store.setDraftState("t1", "请看 @文档 吧", [{ ...l }]);
+    expect(spy).toHaveBeenCalledTimes(0);
+  });
+
+  it("setDraftState emits when only the links change", () => {
+    const store = new ThreadStore();
+    const text = "请看 @文档 吧";
+    store.setDraftState("t1", text, [link("l1", 3, 6, "文档")]);
+    const spy = vi.fn();
+    store.subscribeThread("t1", spy);
+    store.setDraftState("t1", text, []);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(store.view("t1").draftLinks).toEqual([]);
+  });
+
+  it("setDraftState with empty text drops links", () => {
+    const store = new ThreadStore();
+    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
+    store.setDraftState("t1", "", []);
+    expect(store.view("t1").draft).toBe("");
+    expect(store.view("t1").draftLinks).toEqual([]);
+  });
+
+  it("setDraft reconciles link offsets when text is inserted before them", () => {
+    const store = new ThreadStore();
+    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
+    store.setDraft("t1", "a请看 @文档 吧");
+    expect(store.view("t1").draft).toBe("a请看 @文档 吧");
+    expect(store.view("t1").draftLinks).toEqual([link("l1", 4, 7, "文档")]);
+  });
+
+  it("setDraft shifts links backward when text before them is removed", () => {
+    const store = new ThreadStore();
+    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
+    store.setDraft("t1", "请 @文档 吧");
+    expect(store.view("t1").draftLinks).toEqual([link("l1", 2, 5, "文档")]);
+  });
+
+  it("setDraft drops links whose token was edited away", () => {
+    const store = new ThreadStore();
+    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
+    store.setDraft("t1", "请看 @文X档 吧");
+    expect(store.view("t1").draftLinks).toEqual([]);
+  });
+
+  it("setDraft with empty text clears draft links", () => {
+    const store = new ThreadStore();
+    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
+    store.setDraft("t1", "");
+    expect(store.view("t1").draftLinks).toEqual([]);
+  });
+
+  it("setDraft still emits once and skips unchanged writes with links present", () => {
+    const store = new ThreadStore();
+    const text = "请看 @文档 吧";
+    store.setDraftState("t1", text, [link("l1", 3, 6, "文档")]);
+    const spy = vi.fn();
+    store.subscribeThread("t1", spy);
+    store.setDraft("t1", text);
+    expect(spy).toHaveBeenCalledTimes(0);
+  });
+});

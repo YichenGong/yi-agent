@@ -1,4 +1,5 @@
 import { Session } from "./session";
+import { reconcileLinksAfterTextChange, type DraftInlineLink } from "./inlineLinks";
 import { delegationWarningFor } from "./delegationStatus";
 import type { DelegationWarning } from "./delegationStatus";
 import type { ApprovalRequest, Notification, ThreadStatus, ThreadSummary } from "./protocol";
@@ -11,6 +12,19 @@ import type { ThreadMode } from "./threadPermissionMode";
  * 调用点（`App.tsx`、`ChatView` 的宿主接线）都需要这个类型。
  */
 export type RuntimeState = "cold" | "activating" | "active";
+
+/** Two draft-link lists carry the same ranges/urls (ids included). */
+function sameDraftLinks(a: DraftInlineLink[], b: DraftInlineLink[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every(
+    (l, i) =>
+      l.id === b[i].id &&
+      l.start === b[i].start &&
+      l.end === b[i].end &&
+      l.label === b[i].label &&
+      l.url === b[i].url,
+  );
+}
 
 /** 单个 thread 的客户端视图：会话 + 服务端权威状态 + 未读 + 待处理审批。 */
 export interface ThreadView {
@@ -60,6 +74,12 @@ export interface ThreadView {
    * 纯客户端、纯 UI：不上协议，服务端不知道它的存在。
    */
   draft: string;
+  /**
+   * 草稿里的行内链接（UTF-16 偏移，覆盖前导 `@` 的整段 token）。与 `draft` 一起
+   * **按会话隔离**：切走时留在原处、切回时原样出现；草稿置空时一并清空。
+   * 发送时由 `useComposerActions.send` 转为 UTF-8 `InlineLink[]` 上协议。
+   */
+  draftLinks: DraftInlineLink[];
   /**
    * 本会话是否正在执行 `/compact`（按会话隔离，不阻塞其他会话）。
    *
@@ -302,6 +322,7 @@ export class ThreadStore {
       mode: null,
       reasoningEffort: null,
       draft: "",
+      draftLinks: [],
       compacting: false,
       syncState: "synced",
       delegationWarning: null,
@@ -725,8 +746,30 @@ export class ThreadStore {
    */
   setDraft(id: string, draft: string): void {
     const v = this.view(id);
-    if (v.draft === draft) return;
+    // 文本变了但链接是相对旧文本的偏移：用 reconcile 自动平移/清洗，保证
+    // 所有只改文本的调用点（拖放插路径、清空草稿、slash 命令）也保持偏移一致。
+    const nextLinks =
+      draft === "" ? [] : reconcileLinksAfterTextChange(v.draft, draft, v.draftLinks);
+    if (v.draft === draft && sameDraftLinks(v.draftLinks, nextLinks)) return;
     v.draft = draft;
+    v.draftLinks = nextLinks;
+    this.emit(id);
+  }
+
+  /**
+   * 同时写入草稿文本与行内链接（`MessageInput` 的权威状态，链接已按文本算好）。
+   *
+   * `links` 是相对 `draft` 的 UTF-16 区间，这里只做不变量校验/清洗（越界、标签
+   * 不再匹配的链接丢弃）并去重；当 `draft` 为空时强制清空链接。值没有任何变化
+   * 时不通知订阅者。
+   */
+  setDraftState(id: string, draft: string, links: DraftInlineLink[]): void {
+    const v = this.view(id);
+    const nextLinks =
+      draft === "" ? [] : reconcileLinksAfterTextChange(draft, draft, links);
+    if (v.draft === draft && sameDraftLinks(v.draftLinks, nextLinks)) return;
+    v.draft = draft;
+    v.draftLinks = nextLinks;
     this.emit(id);
   }
 
