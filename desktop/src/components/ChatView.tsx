@@ -20,7 +20,7 @@ import { HelpCard } from "./HelpCard";
 import { UsageCard } from "./UsageCard";
 import { CompactCard } from "./CompactCard";
 import { ToolCallCard } from "./ToolCallCard";
-import { HighlightText } from "./HighlightText";
+import { UserMessageText } from "./UserMessageText";
 import { SEARCH_HIT_SELECTOR } from "../hooks/useTranscriptSearch";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { useI18n } from "../lib/i18n";
@@ -223,7 +223,7 @@ const ChatItem = memo(
                 ))}
               </div>
             )}
-            <HighlightText text={item.text} query={query} />
+            <UserMessageText text={item.text} links={item.links} query={query} />
           </div>
         );
       case "agentMessage":
