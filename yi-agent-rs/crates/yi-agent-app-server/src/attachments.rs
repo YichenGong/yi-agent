@@ -169,25 +169,24 @@ pub fn parse_input_with_links(
                 if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
                     let base = text.len();
                     text.push_str(t);
-                    if let Some(raw) = block.get("links") {
-                        if let Ok(block_links) =
+                    if let Some(raw) = block.get("links")
+                        && let Ok(block_links) =
                             serde_json::from_value::<Vec<crate::protocol::InlineLink>>(raw.clone())
-                        {
-                            for link in block_links {
-                                // `start`/`end` 是客户端给的 `usize`：debug 下
-                                // `+ base` 溢出会 panic，release 下回绕成看似合法的
-                                // 偏移。溢出即丢弃该条（与越界同样按无效处理）。
-                                let (Some(start), Some(end)) =
-                                    (link.start.checked_add(base), link.end.checked_add(base))
-                                else {
-                                    continue;
-                                };
-                                links.push(crate::protocol::InlineLink {
-                                    start,
-                                    end,
-                                    url: link.url,
-                                });
-                            }
+                    {
+                        for link in block_links {
+                            // `start`/`end` 是客户端给的 `usize`：debug 下
+                            // `+ base` 溢出会 panic，release 下回绕成看似合法的
+                            // 偏移。溢出即丢弃该条（与越界同样按无效处理）。
+                            let (Some(start), Some(end)) =
+                                (link.start.checked_add(base), link.end.checked_add(base))
+                            else {
+                                continue;
+                            };
+                            links.push(crate::protocol::InlineLink {
+                                start,
+                                end,
+                                url: link.url,
+                            });
                         }
                     }
                 }

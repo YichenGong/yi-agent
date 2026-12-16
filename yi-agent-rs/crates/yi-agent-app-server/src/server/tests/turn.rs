@@ -5830,14 +5830,13 @@ async fn turn_start_with_inline_links_rewrites_for_model_and_keeps_links() {
     let mut persisted_user: Option<serde_json::Value> = None;
     let deadline = tokio::time::Instant::now() + EVENT_WAIT;
     while tokio::time::Instant::now() < deadline {
-        if let Ok((items, _messages)) = observing_store.persisted_full_for_test(&tid) {
-            if let Some(item) = items
+        if let Ok((items, _messages)) = observing_store.persisted_full_for_test(&tid)
+            && let Some(item) = items
                 .iter()
                 .find(|it| it.get("type").and_then(|t| t.as_str()) == Some("userMessage"))
-            {
-                persisted_user = Some(item.clone());
-                break;
-            }
+        {
+            persisted_user = Some(item.clone());
+            break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -6002,14 +6001,13 @@ async fn turn_interject_with_inline_links_keeps_display_text_and_links() {
     let mut persisted_interjection: Option<serde_json::Value> = None;
     let deadline = tokio::time::Instant::now() + EVENT_WAIT;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(items) = observing_store.persisted_item_jsons_for_test(&tid) {
-            if let Some(item) = items
+        if let Ok(items) = observing_store.persisted_item_jsons_for_test(&tid)
+            && let Some(item) = items
                 .iter()
                 .find(|it| it.get("type").and_then(|t| t.as_str()) == Some("userInterjection"))
-            {
-                persisted_interjection = Some(item.clone());
-                break;
-            }
+        {
+            persisted_interjection = Some(item.clone());
+            break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
