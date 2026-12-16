@@ -224,7 +224,7 @@ pub(crate) async fn run_thread_driver(
                         yi_agent_core::AgentEvent::InterjectionsReturned {
                             items: vec![yi_agent_core::Interjection {
                                 seq: 0,
-                                text: request.text,
+                                text: request.display_text,
                                 tag: Some(request.interjection_id),
                             }],
                         },
@@ -834,13 +834,23 @@ pub(crate) async fn run_thread_driver(
                                     // 逐条分流：受计数的归还；组长插话降级新开；其余
                                     // （用户手动插话）照旧退回前端草稿框。
                                     let mut user_returned = Vec::new();
-                                    for item in items {
+                                    for mut item in items {
                                         let tag = item.tag.clone();
+                                        let mut display_text = None;
                                         if let Some(t) = tag.as_deref() {
                                             counted.consume(t);
                                             // 这条插话不会以 `InterjectionAccepted`
-                                            // 回显，元数据随之作废。
-                                            translator.clear_interjection_meta(t);
+                                            // 回显，元数据随之作废；但退回客户端前要用
+                                            // 它把 core 回带的重写文本恢复成用户原话，
+                                            // 否则草稿框里会出现 `[@x](url)` Markdown。
+                                            if let Some((display, _links)) =
+                                                translator.clear_interjection_meta(t)
+                                            {
+                                                display_text = Some(display);
+                                            }
+                                        }
+                                        if let Some(display) = display_text {
+                                            item.text = display;
                                         }
                                         let falls_back = tag
                                             .as_deref()

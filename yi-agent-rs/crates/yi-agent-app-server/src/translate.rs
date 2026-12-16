@@ -193,9 +193,13 @@ impl Translator {
             .insert(tag.to_string(), (display_text, links));
     }
 
-    /// 丢弃一条不会再被消费的插话的元数据（被退回 / 提前结束）。
-    pub fn clear_interjection_meta(&mut self, tag: &str) {
-        self.interjection_meta.remove(tag);
+    /// 丢弃一条不会再被消费的插话的元数据（被退回 / 提前结束），并返回被丢弃的
+    /// `(display_text, links)`，便于退回客户端时用原话替换被重写过的 `text`。
+    pub fn clear_interjection_meta(
+        &mut self,
+        tag: &str,
+    ) -> Option<(String, Vec<crate::protocol::InlineLink>)> {
+        self.interjection_meta.remove(tag)
     }
 
     /// 替换推理遥测闸门（测试注入，或将来做运行期热切换）。
@@ -2483,8 +2487,19 @@ mod tests {
     fn clearing_interjection_meta_falls_back_to_event_text() {
         let mut t = translator();
         t.set_turn("turn-3".into());
-        t.set_interjection_meta("tag-1", "原话".into(), Vec::new());
-        t.clear_interjection_meta("tag-1");
+        let link = crate::protocol::InlineLink {
+            start: 2,
+            end: 8,
+            url: "https://example.com/api".into(),
+        };
+        t.set_interjection_meta("tag-1", "原话".into(), vec![link.clone()]);
+        let removed = t.clear_interjection_meta("tag-1");
+        assert_eq!(
+            removed,
+            Some(("原话".to_string(), vec![link])),
+            "the removed meta must be handed back so returned drafts can restore the original text"
+        );
+        assert_eq!(t.clear_interjection_meta("tag-1"), None);
         let out = t.on_event(AgentEvent::InterjectionAccepted {
             seq: 1,
             text: "fallback".into(),

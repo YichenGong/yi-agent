@@ -5850,6 +5850,60 @@ async fn turn_start_with_inline_links_rewrites_for_model_and_keeps_links() {
     h.shutdown().await;
 }
 
+/// 空白-only 文本 + 附件（放行路径）会把 `display_text` 清成空串：`links` 是相对
+/// 原空白文本校验的，此时偏移全部失效，必须一起清空；否则回显/落盘的 `userMessage`
+/// 会出现 `text: ""` 却带越界 `links` 的 item（违反 `links` 相对 `display_text` 的约定）。
+#[tokio::test(flavor = "multi_thread")]
+async fn whitespace_only_text_with_links_and_attachment_drops_links() {
+    let workdir = tempfile::TempDir::new().unwrap();
+    let mut cfg = default_config();
+    cfg.workdir = workdir.path().to_path_buf();
+    let mut h = Harness::with_cfg(cfg).await;
+    let tid = start_thread(&mut h).await;
+    let outside = tempfile::TempDir::new().unwrap();
+    let src = outside.path().join("报告.pdf");
+    std::fs::write(&src, b"%PDF-1.4 fake").unwrap();
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 33, "method": "turn/start",
+            "params": {
+                "threadId": tid,
+                "input": [
+                    { "type": "attachment", "path": src.display().to_string() },
+                    {
+                        "type": "text",
+                        "text": "   ",
+                        "links": [{ "start": 0, "end": 3, "url": "https://example.com/ws" }],
+                    },
+                ],
+            },
+        })
+        .to_string(),
+    )
+    .await;
+
+    let mut opener: Option<serde_json::Value> = None;
+    for _ in 0..60 {
+        let v = h.read_value().await;
+        if v.get("method").and_then(|m| m.as_str()) == Some("item/started") {
+            opener = Some(v["params"]["item"].clone());
+            break;
+        }
+    }
+    let opener = opener.expect("turn/start with an attachment must announce the opening item");
+    assert_eq!(opener["type"], "userMessage", "{opener}");
+    assert_eq!(opener["text"], "", "{opener}");
+    assert!(
+        opener
+            .get("links")
+            .is_none_or(|l| l.as_array().is_some_and(|a| a.is_empty())),
+        "whitespace-only text is emptied, so its links must be dropped: {opener}"
+    );
+
+    h.shutdown().await;
+}
+
 /// `turn/interject` 携带行内链接：回显的 `userInterjection` 保留原话与 `links`，
 /// 而模型侧上下文里是重写后的 Markdown 链接。
 #[tokio::test(flavor = "multi_thread")]
@@ -5941,6 +5995,30 @@ async fn turn_interject_with_inline_links_keeps_display_text_and_links() {
         serialized.contains("[@设计稿](https://example.com/design)"),
         "the folded interjection must reach the model as a markdown link: {serialized}"
     );
+
+    // 落盘 item 同样保留原话与 links（`userInterjection` 随 `completed_items`
+    // 进入 turn 的持久化记录）。
+    let observing_store = crate::thread_store::ThreadStore::new(dir.path());
+    let mut persisted_interjection: Option<serde_json::Value> = None;
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(items) = observing_store.persisted_item_jsons_for_test(&tid) {
+            if let Some(item) = items
+                .iter()
+                .find(|it| it.get("type").and_then(|t| t.as_str()) == Some("userInterjection"))
+            {
+                persisted_interjection = Some(item.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let persisted = persisted_interjection
+        .expect("the folded userInterjection item must be persisted with the turn");
+    assert_eq!(persisted["text"], display, "{persisted}");
+    assert_eq!(persisted["links"][0]["start"], start, "{persisted}");
+    assert_eq!(persisted["links"][0]["end"], end, "{persisted}");
+    assert_eq!(persisted["links"][0]["url"], url, "{persisted}");
 
     h.shutdown().await;
 }

@@ -142,7 +142,7 @@ pub fn remove_attachments(cwd: &Path, thread_id: &str) {
 
 /// 从 `turn/start` 的 params 里拆出用户文本与附件源路径。
 ///
-/// 非 text / attachment 的 block 仍被忽略（与既有 `extract_prompt` 同口径）。
+/// 非 text / attachment 的 block 仍被忽略。
 pub fn parse_input(params: &serde_json::Value) -> (String, Vec<String>) {
     let (text, paths, _links) = parse_input_with_links(params);
     (text, paths)
@@ -174,9 +174,17 @@ pub fn parse_input_with_links(
                             serde_json::from_value::<Vec<crate::protocol::InlineLink>>(raw.clone())
                         {
                             for link in block_links {
+                                // `start`/`end` 是客户端给的 `usize`：debug 下
+                                // `+ base` 溢出会 panic，release 下回绕成看似合法的
+                                // 偏移。溢出即丢弃该条（与越界同样按无效处理）。
+                                let (Some(start), Some(end)) =
+                                    (link.start.checked_add(base), link.end.checked_add(base))
+                                else {
+                                    continue;
+                                };
                                 links.push(crate::protocol::InlineLink {
-                                    start: link.start + base,
-                                    end: link.end + base,
+                                    start,
+                                    end,
                                     url: link.url,
                                 });
                             }
@@ -606,5 +614,61 @@ mod tests {
         assert_eq!(links[1].start, shifted);
         assert_eq!(links[1].end, shifted + "@设计稿".len());
         assert_eq!(links[1].url, "https://example.com/design");
+    }
+
+    /// 客户端给的偏移是未校验的 `usize`：`+ base` 溢出时必须丢弃该条而不是
+    /// panic（debug）或回绕成合法偏移（release）；同一块里合法条目照常保留。
+    #[test]
+    fn parse_input_with_links_drops_overflowing_offsets() {
+        let first_text = "看 @接口文档";
+        let second_text = " 和 @设计稿";
+        let design_start = second_text.find("@设计稿").unwrap();
+        let params: serde_json::Value = serde_json::json!({
+            "input": [
+                { "type": "text", "text": first_text },
+                {
+                    "type": "text",
+                    "text": second_text,
+                    "links": [
+                        {
+                            "start": usize::MAX,
+                            "end": usize::MAX,
+                            "url": "https://example.com/overflow",
+                        },
+                        {
+                            "start": design_start,
+                            "end": design_start + "@设计稿".len(),
+                            "url": "https://example.com/design",
+                        },
+                    ],
+                },
+            ]
+        });
+        let (text, _paths, links) = parse_input_with_links(&params);
+        assert_eq!(text, format!("{first_text}{second_text}"));
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].start, first_text.len() + design_start);
+        assert_eq!(links[0].url, "https://example.com/design");
+    }
+
+    /// malformed 的 `links` 字段（不是数组 / 条目缺字段）按空处理，文本与附件
+    /// 照常解析，不连带丢数据。
+    #[test]
+    fn parse_input_with_links_ignores_malformed_links_field() {
+        let params: serde_json::Value = serde_json::json!({
+            "input": [
+                { "type": "text", "text": "看 ", "links": "not-an-array" },
+                { "type": "attachment", "path": "/tmp/report.pdf" },
+                {
+                    "type": "text",
+                    "text": "@接口文档",
+                    "links": [{ "start": 0, "end": 5 }],
+                },
+            ]
+        });
+        let (text, paths, links) = parse_input_with_links(&params);
+        assert_eq!(text, "看 @接口文档");
+        assert_eq!(paths, vec!["/tmp/report.pdf".to_string()]);
+        assert!(links.is_empty(), "{links:?}");
     }
 }

@@ -314,7 +314,17 @@ pub(crate) async fn prepare_turn_core(
     let activate = pending_activation.get(&thread_id).cloned().flatten();
     // 气泡文本仍是原话(`display_text`);送进模型的 prompt 先把行内链接按位置
     // 重写成 Markdown 链接,再追加附件清单。
+    //
+    // 空白-only 文本（仅附件/图片时放行）会被清成空串 `display_text`：`links`
+    // 原本是相对那段空白文本校验的，此时偏移全部失效。必须一起清空，否则回显
+    // 与落盘会出现 `text: ""` 却带越界 `links` 的 item（违反 `links` 相对
+    // `display_text` 的约定）。
     let display_text = text_opt.unwrap_or_default();
+    let links = if display_text.is_empty() {
+        Vec::new()
+    } else {
+        links
+    };
     let prompt_base = crate::inline_links::rewrite_links_for_prompt(&display_text, &links);
     let prompt = crate::attachments::prompt_with_attachments(&prompt_base, &attachments);
     Ok(PreparedTurn {
