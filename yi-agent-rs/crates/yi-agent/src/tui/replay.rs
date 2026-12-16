@@ -131,6 +131,7 @@ mod tests {
             text: text.into(),
             attachments: Vec::new(),
             images: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -253,6 +254,7 @@ mod tests {
                 text: "mid-turn".into(),
                 attachments: Vec::new(),
                 images: Vec::new(),
+                links: Vec::new(),
             },
         ]);
         assert_eq!(cells.len(), 2);

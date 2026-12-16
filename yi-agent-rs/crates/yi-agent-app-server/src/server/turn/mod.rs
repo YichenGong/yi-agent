@@ -359,6 +359,7 @@ pub(crate) fn opening_user_item(
         text: text.to_string(),
         attachments,
         images,
+        links: Vec::new(),
     }
 }
 /// Emit one item as both `item/started` and `item/completed`.

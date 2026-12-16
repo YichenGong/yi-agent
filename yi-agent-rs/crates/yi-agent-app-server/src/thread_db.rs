@@ -862,6 +862,7 @@ mod tests {
             text: format!("msg-{i}"),
             attachments: vec![],
             images: vec![],
+            links: Vec::new(),
         }
     }
 

@@ -156,6 +156,7 @@ impl TurnLog {
             text: prompt.to_string(),
             attachments: Vec::new(),
             images: Vec::new(),
+            links: Vec::new(),
         });
         items.extend(self.items.iter().cloned());
 

@@ -819,6 +819,7 @@ async fn a_cold_parent_opens_through_load_for_activation() {
                     text: "父会话早先的进度".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,

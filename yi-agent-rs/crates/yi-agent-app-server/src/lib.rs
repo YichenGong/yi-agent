@@ -7,6 +7,7 @@ pub(crate) mod git_diff;
 pub mod git_diff_tool;
 pub mod group_store;
 pub mod image_upload;
+pub mod inline_links;
 // 「这个项目装过看板」的权威事实：`added.json` 存在即已添加。
 pub(crate) mod kanban_install;
 /// 看板装配/卸载契约的公开出口：桌面端与 TUI 共用同一份实现，不得各写一遍。

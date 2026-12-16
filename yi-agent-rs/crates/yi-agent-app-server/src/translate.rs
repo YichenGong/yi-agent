@@ -605,6 +605,7 @@ impl Translator {
                     text,
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 };
                 out.push(Notification::ItemStarted {
                     thread_id: self.thread_id.clone(),

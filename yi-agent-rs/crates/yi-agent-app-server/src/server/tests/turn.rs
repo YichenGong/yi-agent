@@ -2129,6 +2129,7 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
                     text: "first".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,
@@ -2147,6 +2148,7 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
                         text: "second".into(),
                         attachments: Vec::new(),
                         images: Vec::new(),
+                        links: Vec::new(),
                     },
                     crate::protocol::Item::AgentMessage {
                         id: "item-turn-t2-1".into(),
@@ -2250,6 +2252,7 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
                     text: "first".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,
@@ -2269,6 +2272,7 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
                         text: "second".into(),
                         attachments: Vec::new(),
                         images: Vec::new(),
+                        links: Vec::new(),
                     },
                     crate::protocol::Item::AgentMessage {
                         id: "item-turn-t2-1".into(),
