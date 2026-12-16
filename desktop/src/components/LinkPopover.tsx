@@ -118,7 +118,7 @@ export function LinkPopover({
           <button
             type="button"
             onClick={openLink}
-            className="rounded-md border border-line-strong px-2 py-1 text-xs text-fg hover:bg-raised"
+            className="rounded-md border border-line-strong px-2 py-1 text-xs text-fg hover:bg-panel"
           >
             {t("input.link.open")}
           </button>
@@ -127,7 +127,7 @@ export function LinkPopover({
           <button
             type="button"
             onClick={onUnlink}
-            className="rounded-md border border-line-strong px-2 py-1 text-xs text-fg hover:bg-raised"
+            className="rounded-md border border-line-strong px-2 py-1 text-xs text-fg hover:bg-panel"
           >
             {t("input.link.unlink")}
           </button>
@@ -135,7 +135,7 @@ export function LinkPopover({
         <button
           type="button"
           onClick={onCancel}
-          className="ml-auto rounded-md border border-line-strong px-2 py-1 text-xs text-fg-muted hover:bg-raised hover:text-fg"
+          className="ml-auto rounded-md border border-line-strong px-2 py-1 text-xs text-fg-muted hover:bg-panel hover:text-fg"
         >
           {t("input.link.cancel")}
         </button>

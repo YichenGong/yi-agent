@@ -270,6 +270,10 @@ export function MessageInput({
   linksRef.current = links;
   const valueRef = useRef(value);
   valueRef.current = value;
+  // Last text this component emitted or saw. Used to distinguish an external
+  // `value` change (slash completion, drop insertion, parent clear) from the
+  // echo of our own `onDraftChange` when `draftLinks` is omitted.
+  const lastExternalTextRef = useRef(value);
   const [linkPopover, setLinkPopover] = useState<LinkPopoverState | null>(null);
   const [hoveredLinkId, setHoveredLinkId] = useState<string | null>(null);
   const mirrorRef = useRef<HTMLDivElement>(null);
@@ -311,7 +315,12 @@ export function MessageInput({
   const clearSubmittedDraft = (submittedText: string) => {
     if (latestDraft.current.threadId === threadId && latestDraft.current.value === submittedText) {
       onDraftChange("", threadId);
-      if (draftLinks === undefined) setInternalLinks([]);
+      if (draftLinks === undefined) {
+        setInternalLinks([]);
+        lastExternalTextRef.current = "";
+      }
+      valueRef.current = "";
+      linksRef.current = [];
       onDraftStateChange?.("", [], threadId);
       undoRef.current.reset();
       setLinkPopover(null);
@@ -357,6 +366,12 @@ export function MessageInput({
     if (draftLinks === undefined && !sameLinks(nextLinks, linksRef.current)) {
       setInternalLinks(nextLinks);
     }
+    // Synchronous ref sync: a trailing native `onChange` (or an IME
+    // compositionend→onChange ordering race) must reconcile from the state we
+    // just emitted, not from the pre-render one.
+    valueRef.current = nextText;
+    linksRef.current = nextLinks;
+    if (draftLinks === undefined) lastExternalTextRef.current = nextText;
     if (opts.selection) pendingSelectionRef.current = opts.selection;
     if (!opts.linkOnly) {
       if (opts.threadId === undefined) onDraftChange(nextText);
@@ -423,6 +438,15 @@ export function MessageInput({
     if (start.links.length > 0 || nextLinks.length > 0) {
       emitDraftState(finalText, nextLinks);
     }
+    // Keep refs in sync even when nothing was emitted: a trailing `onChange`
+    // (compositionend can fire before the final change in WKWebView) then
+    // reconciles from the final state instead of dropping the links.
+    valueRef.current = finalText;
+    linksRef.current = nextLinks;
+    if (draftLinks === undefined) {
+      lastExternalTextRef.current = finalText;
+      setInternalLinks((prev) => (sameLinks(nextLinks, prev) ? prev : nextLinks));
+    }
   };
 
   const handlePaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
@@ -431,7 +455,9 @@ export function MessageInput({
     if (el.selectionStart >= el.selectionEnd) return;
     const raw = e.clipboardData?.getData("text/plain") ?? "";
     if (!raw || /[\r\n]/.test(raw.trim())) return;
-    const normalized = normalizeHttpUrl(raw, true);
+    // Only explicit http(s) URLs: `allowImplicitHttps` would treat any plain
+    // single word ("React", "42") as a host and hijack normal paste-over-selection.
+    const normalized = normalizeHttpUrl(raw, false);
     if (!normalized) return;
     const edit = applyLinkToSelection(
       valueRef.current,
@@ -601,12 +627,24 @@ export function MessageInput({
   // Keep the mirror's box exactly over the textarea (not the toolbar below it):
   // the textarea is `rows={3}` with its own internal scroll, so the highlight
   // layer must be clipped to the same height.
-  useLayoutEffect(() => {
+  const syncMirrorBox = () => {
     const mirror = mirrorRef.current;
     const el = inputRef.current;
     if (!mirror || !el) return;
     mirror.style.height = `${el.clientHeight}px`;
-  });
+    mirror.scrollTop = el.scrollTop;
+    mirror.scrollLeft = el.scrollLeft;
+  };
+  useLayoutEffect(() => {
+    syncMirrorBox();
+  }, [value, links, variant]);
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncMirrorBox());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   useLayoutEffect(() => {
     const sel = pendingSelectionRef.current;
@@ -627,6 +665,25 @@ export function MessageInput({
     setHoveredLinkId(null);
     undoRef.current.reset();
   }, [threadId]);
+
+  // Uncontrolled fallback (`draftLinks` omitted): when the parent changes
+  // `value` outside our own emit path (slash completion, drop insertion,
+  // parent clear, thread switch), translate the stale offsets or drop them.
+  useEffect(() => {
+    if (draftLinks !== undefined) {
+      lastExternalTextRef.current = value;
+      return;
+    }
+    if (value === lastExternalTextRef.current) return;
+    const prevText = lastExternalTextRef.current;
+    lastExternalTextRef.current = value;
+    const nextLinks =
+      value === ""
+        ? []
+        : reconcileLinksAfterTextChange(prevText, value, linksRef.current);
+    linksRef.current = nextLinks;
+    setInternalLinks((prev) => (sameLinks(nextLinks, prev) ? prev : nextLinks));
+  }, [value, draftLinks]);
 
   /**
    * 旁支里的一次普通提交。
@@ -895,7 +952,8 @@ export function MessageInput({
           onCancel={handlePopoverCancel}
         />
       )}
-      {hoveredLinkId !== null &&
+      {linkPopover === null &&
+        hoveredLinkId !== null &&
         (() => {
           const hovered = links.find((l) => l.id === hoveredLinkId);
           if (!hovered) return null;
@@ -995,7 +1053,10 @@ export function MessageInput({
             onCompositionEnd={(e) => {
               finishComposition(e.currentTarget.value);
             }}
-            onBlur={() => {
+            onBlur={(e) => {
+              if (compositionRef.current !== null) {
+                finishComposition(e.currentTarget.value);
+              }
               ime.resetComposition();
               compositionRef.current = null;
             }}
@@ -1184,7 +1245,9 @@ export function MessageInput({
             // placeholder 用 `fg-faint/60` 降一级灰度：`--fg-faint` 为满足全底色 WCAG 4.5:1
             // 在 `bg-surface` 上偏深，叠 60% 透明度后在深/浅主题下都呈现柔和的占位灰且仍清晰可辨。
             className={`min-w-0 w-full resize-none bg-transparent text-sm placeholder:text-fg-faint/60 focus:outline-none disabled:opacity-50 ${
-              links.length > 0 ? "text-transparent caret-fg" : "text-fg"
+              links.length > 0
+                ? "text-transparent caret-fg selection:bg-accent-soft-hover"
+                : "text-fg"
             } ${isHome ? "px-4 pt-3.5 pb-1" : "px-3.5 pt-2.5 pb-1"}`}
           />
           {/*

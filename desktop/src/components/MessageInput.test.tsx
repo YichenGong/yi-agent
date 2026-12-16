@@ -1597,4 +1597,128 @@ describe("inline links", () => {
     expect(state.text.slice(moved.start, moved.end)).toBe("@接口文档");
     expect(moved.url).toBe("https://example.com/api");
   });
+
+  it("does not turn plain-text paste over a selection into a link", () => {
+    const { latest } = renderLinksInput("请看 接口文档");
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.setSelectionRange(3, 7);
+    fireEvent.select(textarea);
+    fireEvent.paste(textarea, {
+      clipboardData: { getData: () => "hello" },
+    });
+
+    expect(textarea.value).toBe("请看 接口文档");
+    expect(latest().links).toEqual([]);
+    expect(document.querySelector("[data-inline-link-id]")).toBeNull();
+  });
+
+  it("keeps links when a trailing onChange arrives after compositionend", () => {
+    const value = "请看 @接口文档";
+    const link = token(value, "接口文档", "https://example.com/api");
+    const { latest } = renderLinksInput(value, [link]);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+
+    fireEvent.compositionStart(textarea);
+    fireEvent.change(textarea, { target: { value: "请看新的 @接口文档" } });
+    fireEvent.compositionEnd(textarea);
+    // Real browsers may deliver the final change event right after
+    // compositionend: it must not wipe the reconciled links.
+    fireEvent.change(textarea, { target: { value: "请看新的 @接口文档" } });
+
+    const state = latest();
+    expect(state.links).toHaveLength(1);
+    const moved = state.links[0];
+    expect(state.text.slice(moved.start, moved.end)).toBe("@接口文档");
+    expect(moved.url).toBe("https://example.com/api");
+  });
+
+  it("cancels LinkPopover on Escape without changing the draft", () => {
+    const { latest } = renderLinksInput("请看 接口文档");
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.focus();
+    textarea.setSelectionRange(3, 7);
+    fireEvent.select(textarea);
+    fireEvent.keyDown(textarea, { key: "k", metaKey: true });
+    const input = screen.getByTestId("link-url-input") as HTMLInputElement;
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    expect(screen.queryByTestId("link-popover")).toBeNull();
+    expect(textarea.value).toBe("请看 接口文档");
+    expect(latest().links).toEqual([]);
+  });
+
+  it("deletes a token atomically on Delete at its left edge", () => {
+    const value = "请看 @接口文档 完";
+    const link = token(value, "接口文档", "https://example.com/api");
+    const { latest } = renderLinksInput(value, [link]);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.focus();
+    textarea.setSelectionRange(link.start, link.start);
+    fireEvent.select(textarea);
+
+    fireEvent.keyDown(textarea, { key: "Delete" });
+    expect(textarea.value).toBe("请看  完");
+    expect(latest().links).toEqual([]);
+  });
+
+  it("steps the caret over a token with ArrowLeft and ArrowRight", () => {
+    const value = "请看 @接口文档 完";
+    const link = token(value, "接口文档", "https://example.com/api");
+    renderLinksInput(value, [link]);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.focus();
+    textarea.setSelectionRange(link.end, link.end);
+    fireEvent.select(textarea);
+
+    fireEvent.keyDown(textarea, { key: "ArrowLeft" });
+    expect(textarea.selectionStart).toBe(link.start);
+    expect(textarea.selectionEnd).toBe(link.start);
+
+    fireEvent.keyDown(textarea, { key: "ArrowRight" });
+    expect(textarea.selectionStart).toBe(link.end);
+    expect(textarea.selectionEnd).toBe(link.end);
+  });
+
+  it("reconciles uncontrolled internal links when the parent changes value externally", () => {
+    let externalSet: ((next: string) => void) | null = null;
+    function UncontrolledHarness() {
+      const [text, setText] = useState("请看 接口文档");
+      externalSet = setText;
+      return (
+        <MessageInput
+          turnActive={false}
+          onSend={vi.fn(async () => true)}
+          onInterrupt={vi.fn()}
+          mode="normal"
+          onModeChange={vi.fn()}
+          onSlashCommand={vi.fn(() => true)}
+          value={text}
+          onDraftChange={(next) => setText(next)}
+          attachments={[]}
+          onPickAttachments={vi.fn()}
+          onRemoveAttachment={vi.fn()}
+          call={vi.fn(async () => ({}))}
+        />
+      );
+    }
+    render(<UncontrolledHarness />);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.setSelectionRange(3, 7);
+    fireEvent.select(textarea);
+    fireEvent.paste(textarea, {
+      clipboardData: { getData: () => "https://example.com/api" },
+    });
+    expect(document.querySelector("[data-inline-link-id]")).not.toBeNull();
+
+    // Slash completion / drop insertion replaces the value from the parent.
+    act(() => externalSet!("请看 @接口文档 完"));
+    let span = document.querySelector("[data-inline-link-id]") as HTMLElement | null;
+    expect(span).not.toBeNull();
+    expect(span!.textContent).toBe("@接口文档");
+
+    // External clear drops links and their spans.
+    act(() => externalSet!(""));
+    expect(document.querySelector("[data-inline-link-id]")).toBeNull();
+    span = null;
+  });
 });
