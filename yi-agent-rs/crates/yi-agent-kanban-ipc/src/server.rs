@@ -31,6 +31,10 @@ pub fn socket_path(state_dir: &Path) -> Result<PathBuf, crate::socket::SocketPat
 /// 一条查询的处理者。实现者在 runner 里，可脱离 socket 测试。
 pub trait Dispatch: Send + Sync {
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, String>;
+
+    /// 应答写回对端 socket 或 flush 失败时调用（仅当 `dispatch` 返回 `Ok(reply)`）。
+    /// 默认空实现，供需要回滚已落账未送达动作的调用方覆写。
+    fn on_reply_write_failed(&self, _method: &str, _reply: &Value) {}
 }
 
 /// 单条连接的读超时：比 daemon 侧的 5s 转发超时更短，避免占用不必要的线程。
@@ -41,27 +45,43 @@ const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(4);
 /// 延迟；它只是「多久回头看一眼 `keep_going`」。
 const ACCEPT_POLL: Duration = Duration::from_millis(200);
 
-/// 处理一条请求行，回一行应答。纯函数，测试不必起 socket。
-pub fn respond_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> Vec<u8> {
+struct EvaluatedReply {
+    frame: Vec<u8>,
+    ok_outcome: Option<(String, Value)>,
+}
+
+fn evaluate_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> EvaluatedReply {
+    let err = |msg: &str| EvaluatedReply {
+        frame: error_frame(msg),
+        ok_outcome: None,
+    };
     let body = line.strip_suffix(b"\n").unwrap_or(line);
     if body.len() > MAX_FRAME_BYTES {
-        return error_frame("query frame is too large");
+        return err("query frame is too large");
     }
     let request: Value = match serde_json::from_slice(body) {
         Ok(request) => request,
-        Err(error) => return error_frame(&format!("malformed query frame: {error}")),
+        Err(error) => return err(&format!("malformed query frame: {error}")),
     };
     if request.get("type").and_then(Value::as_str) != Some("plugin.query") {
-        return error_frame("expected a `plugin.query` frame");
+        return err("expected a `plugin.query` frame");
     }
     let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return error_frame("query is missing its `method`");
+        return err("query is missing its `method`");
     };
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     match dispatch.dispatch(method, &params) {
-        Ok(value) => frame(&json!({ "type": "plugin.result", "value": value })),
-        Err(error) => error_frame(&error),
+        Ok(value) => EvaluatedReply {
+            frame: frame(&json!({ "type": "plugin.result", "value": value })),
+            ok_outcome: Some((method.to_string(), value)),
+        },
+        Err(error) => err(&error),
     }
+}
+
+/// 处理一条请求行，回一行应答。纯函数，测试不必起 socket。
+pub fn respond_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> Vec<u8> {
+    evaluate_line(dispatch, line).frame
 }
 
 fn frame(value: &Value) -> Vec<u8> {
@@ -113,8 +133,17 @@ fn serve_connection<D: Dispatch>(dispatch: &D, stream: UnixStream) -> std::io::R
         return Ok(());
     }
     let mut stream = stream;
-    stream.write_all(&respond_line(dispatch, &line))?;
-    stream.flush()
+    let evaluated = evaluate_line(dispatch, &line);
+    let write_result = stream
+        .write_all(&evaluated.frame)
+        .and_then(|()| stream.flush());
+    if let Err(error) = write_result {
+        if let Some((method, reply)) = evaluated.ok_outcome {
+            dispatch.on_reply_write_failed(&method, &reply);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// 等到 listener 可读(有连接待 accept)，或超时。
@@ -546,5 +575,130 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn on_reply_write_failed_fires_when_peer_closes_before_reply() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Barrier, Mutex};
+
+        struct RecordingDispatch {
+            barrier: Arc<Barrier>,
+            failed: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+
+        impl Dispatch for RecordingDispatch {
+            fn dispatch(&self, method: &str, _params: &Value) -> Result<Value, String> {
+                // 等待客户端关闭连接后再返回应答，确保 write_all 命中 EPIPE。
+                self.barrier.wait();
+                Ok(
+                    json!({ "method": method, "action": { "kind": "launch", "action_id": "act-1" } }),
+                )
+            }
+
+            fn on_reply_write_failed(&self, method: &str, reply: &Value) {
+                self.failed
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), reply.clone()));
+            }
+        }
+
+        let (server_stream, mut client_stream) = UnixStream::pair().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = RecordingDispatch {
+            barrier: Arc::clone(&barrier),
+            failed: Arc::clone(&failed),
+        };
+
+        let server_thread = std::thread::spawn(move || serve_connection(&dispatch, server_stream));
+
+        client_stream
+            .write_all(br#"{"type":"plugin.query","method":"driver/next","params":{}}"#)
+            .unwrap();
+        client_stream.write_all(b"\n").unwrap();
+        client_stream.flush().unwrap();
+        // 立刻关闭客户端，让服务端在 write_all 时必然 EPIPE。
+        drop(client_stream);
+        barrier.wait();
+
+        let result = server_thread.join().unwrap();
+        assert!(result.is_err(), "expected broken pipe error");
+        let recorded = failed.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "driver/next");
+        assert_eq!(recorded[0].1["action"]["action_id"], "act-1");
+    }
+
+    #[test]
+    fn on_reply_write_failed_does_not_fire_on_success_or_error_reply() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Barrier, Mutex};
+
+        struct RecordingDispatch {
+            barrier: Option<Arc<Barrier>>,
+            fail_dispatch: bool,
+            failed: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+
+        impl Dispatch for RecordingDispatch {
+            fn dispatch(&self, _method: &str, _params: &Value) -> Result<Value, String> {
+                if let Some(barrier) = &self.barrier {
+                    barrier.wait();
+                }
+                if self.fail_dispatch {
+                    Err("boom".into())
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
+            }
+
+            fn on_reply_write_failed(&self, method: &str, reply: &Value) {
+                self.failed
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), reply.clone()));
+            }
+        }
+
+        // Case 1: 正常写回成功，不触发回调。
+        let (server_stream, mut client_stream) = UnixStream::pair().unwrap();
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = RecordingDispatch {
+            barrier: None,
+            fail_dispatch: false,
+            failed: Arc::clone(&failed),
+        };
+        let server_thread = std::thread::spawn(move || serve_connection(&dispatch, server_stream));
+        client_stream
+            .write_all(br#"{"type":"plugin.query","method":"board/list","params":{}}"#)
+            .unwrap();
+        client_stream.write_all(b"\n").unwrap();
+        let mut reader = BufReader::new(client_stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(server_thread.join().unwrap().is_ok());
+        assert!(failed.lock().unwrap().is_empty());
+
+        // Case 2: dispatch 返回 Err，即便对端关闭也不触发回调。
+        let (server_stream, mut client_stream) = UnixStream::pair().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let dispatch = RecordingDispatch {
+            barrier: Some(Arc::clone(&barrier)),
+            fail_dispatch: true,
+            failed: Arc::clone(&failed),
+        };
+        let server_thread = std::thread::spawn(move || serve_connection(&dispatch, server_stream));
+        client_stream
+            .write_all(br#"{"type":"plugin.query","method":"driver/next","params":{}}"#)
+            .unwrap();
+        client_stream.write_all(b"\n").unwrap();
+        drop(client_stream);
+        barrier.wait();
+        assert!(server_thread.join().unwrap().is_err());
+        assert!(failed.lock().unwrap().is_empty());
     }
 }

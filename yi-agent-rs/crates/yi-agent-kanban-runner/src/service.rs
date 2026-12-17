@@ -12,7 +12,7 @@
 //! 从不参与判断。
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Local};
 use serde::Deserialize;
@@ -351,7 +351,40 @@ struct Inner {
     driver_tick_seq: u64,
     /// 记录被受理（`Accepted`）在第几拍。`None` 表示还没有一条被受理的合并记录。
     merge_accepted_on_tick: Option<u64>,
+    /// 正在后台预建 worktree 的卡片（严格单通道：同一时刻最多一个）。
+    worktree_prep: Option<WorktreePrep>,
 }
+
+struct WorktreePrep {
+    card_id: CardId,
+}
+
+/// 保证后台预建线程无论正常返回还是 panic 都能清空 `worktree_prep` 槽位。
+struct WorktreePrepGuard {
+    inner: Arc<Mutex<Inner>>,
+    card_id: CardId,
+}
+
+impl Drop for WorktreePrepGuard {
+    fn drop(&mut self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner
+            .worktree_prep
+            .as_ref()
+            .is_some_and(|prep| prep.card_id == self.card_id)
+        {
+            inner.worktree_prep = None;
+        }
+    }
+}
+
+/// 派发普通 `Launch` 后等待宿主回报的最短墙钟窗口。
+const DEFAULT_LAUNCH_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 派发普通 `Launch` 后至少经过多少个 driver tick 才允许判超时，避免单拍阻塞误杀。
+const LAUNCH_ACK_MIN_TICKS: u64 = 3;
 
 /// 一个已交出、等回报的动作。
 struct PendingAction {
@@ -361,6 +394,8 @@ struct PendingAction {
     /// 次」：动作 id 由本进程的 nonce 保证不撞，加上 action id 与派发时绑定的
     /// `(thread, workdir)`，迟到的旧回报、串了线的回报都对不上。
     resume: Option<ResumeLedger>,
+    dispatched_at_tick: u64,
+    dispatched_at: std::time::Instant,
 }
 
 /// 一次续跑派发的账：动作 id、期望绑定的 thread/workdir、原入队时刻。
@@ -444,7 +479,12 @@ pub struct BoardService {
     /// 独立的叶子锁：`publish` 会写磁盘，把它留在 `inner` 里等于每拍都持着
     /// 服务主锁做一次文件 I/O。**锁内绝不碰 `Inner` 或 `board.lock`。**
     activity: Mutex<Option<crate::quota::LocalActivity>>,
-    inner: Mutex<Inner>,
+    launch_ack_timeout: std::time::Duration,
+    /// 是否把队首实现卡的 worktree 预建放进后台线程（见 `ensure_head_worktree_ready_async`）。
+    ///
+    /// 默认 `false`：保持既有同步路径（以及既有测试）的行为不变；生产入口显式打开。
+    async_worktree: bool,
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl BoardService {
@@ -503,19 +543,22 @@ impl BoardService {
             home,
             leases_dir,
             activity: Mutex::new(None),
-            inner: Mutex::new(Inner {
+            launch_ack_timeout: DEFAULT_LAUNCH_ACK_TIMEOUT,
+            async_worktree: false,
+            inner: Arc::new(Mutex::new(Inner {
                 leases: Default::default(),
                 pending_actions: Default::default(),
                 merge_gate: None,
                 next_action_seq: 0,
                 driver_tick_seq: 0,
                 merge_accepted_on_tick: None,
+                worktree_prep: None,
                 action_nonce: format!(
                     "{}-{}",
                     std::process::id(),
                     chrono::Local::now().timestamp_millis()
                 ),
-            }),
+            })),
         }
     }
 
@@ -525,6 +568,16 @@ impl BoardService {
     /// 生产路径不调它——`new` 已经从环境解析好了。
     pub fn with_instance_home(mut self, instance_home: Option<PathBuf>) -> Self {
         self.instance_home = instance_home;
+        self
+    }
+
+    pub fn with_launch_ack_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.launch_ack_timeout = timeout;
+        self
+    }
+
+    pub fn with_async_worktree(mut self, enabled: bool) -> Self {
+        self.async_worktree = enabled;
         self
     }
 
@@ -811,6 +864,9 @@ impl BoardService {
         // 先把本进程此刻的会话数**发布**到整机活动表，再算余量。顺序不能反：
         // 反了的话本拍读到的是上一拍的自己，刚起的会话会少算一个名额。
         self.publish_activity(sessions_running.unwrap_or(0));
+        // 恰好在本拍到达的合法回报已在上面被消费；这里只回收既长期没有回报、
+        // 又已超过最短拍数与墙钟窗口的普通 Launch。
+        self.reap_expired_launches(tick_seq, std::time::Instant::now());
         // 先把租约池与本拍观测对齐：已空闲/已退出的旧会话立即还槽（即便开关关闭或
         // 余量为 0 也不把槽位留给僵尸记录；重启后正在跑的会话也能在 budget=0 时
         // 补领）。必须早于 `promote_merge_queue` 与 `next_launch`——否则旧卡占着
@@ -1555,12 +1611,15 @@ impl BoardService {
                 // 被替换的旧租约留到锁外 drop：`Lease` 的 drop 会走 `flock`
                 // 释放，持 `Inner` 做这件事正是本分支要消灭的违约。
                 let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
+                let dispatched_at_tick = inner.driver_tick_seq;
                 inner.pending_actions.insert(
                     ledger.action_id.clone(),
                     PendingAction {
                         card_id: card.id.clone(),
                         kind: PendingKind::ResumeForMerge,
                         resume: Some(ledger.clone()),
+                        dispatched_at_tick,
+                        dispatched_at: std::time::Instant::now(),
                     },
                 );
                 Ok(replaced)
@@ -1687,12 +1746,15 @@ impl BoardService {
                 inner.merge_gate = Some(gate);
                 // 同 `dispatch_resume`：被替换的旧租约留到锁外 drop。
                 let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
+                let dispatched_at_tick = inner.driver_tick_seq;
                 inner.pending_actions.insert(
                     action_id.to_string(),
                     PendingAction {
                         card_id: card.id.clone(),
                         kind: PendingKind::LaunchForMerge,
                         resume: None,
+                        dispatched_at_tick,
+                        dispatched_at: std::time::Instant::now(),
                     },
                 );
                 Ok(replaced)
@@ -1909,12 +1971,16 @@ impl BoardService {
     }
 
     fn remember_pending(&self, action_id: &str, card_id: &CardId, kind: PendingKind) {
-        self.lock().pending_actions.insert(
+        let mut inner = self.lock();
+        let dispatched_at_tick = inner.driver_tick_seq;
+        inner.pending_actions.insert(
             action_id.to_string(),
             PendingAction {
                 card_id: card_id.clone(),
                 kind,
                 resume: None,
+                dispatched_at_tick,
+                dispatched_at: std::time::Instant::now(),
             },
         );
     }
@@ -1928,7 +1994,9 @@ impl BoardService {
         kind: PendingKind,
         thread_id: &str,
     ) {
-        self.lock().pending_actions.insert(
+        let mut inner = self.lock();
+        let dispatched_at_tick = inner.driver_tick_seq;
+        inner.pending_actions.insert(
             action_id.to_string(),
             PendingAction {
                 card_id: card_id.clone(),
@@ -1939,6 +2007,8 @@ impl BoardService {
                     expected_workdir: self.project_root.clone(),
                     merge_queued_at: None,
                 }),
+                dispatched_at_tick,
+                dispatched_at: std::time::Instant::now(),
             },
         );
     }
@@ -1961,6 +2031,106 @@ impl BoardService {
         let grace = chrono::Duration::hours(hours.min(24 * 30) as i64);
         persist::with_board(&self.state_dir, |board| Ok(board.archive_due(now, grace)))
             .unwrap_or_default()
+    }
+
+    /// 检查队首实现卡的 worktree 是否已就绪；若未就绪则触发单通道后台预建并返回 `Ok(false)`。
+    ///
+    /// 返回 `Ok(true)` 表示可以进入同步认领（队空、独立合并卡或目标 worktree 已存在）。
+    /// 整个过程**不修改卡片状态、不占租约**，避免把耗时的 `git worktree add` 放在
+    /// `driver/next` 的 3 秒超时路径里。
+    fn ensure_head_worktree_ready_async(&self) -> Result<bool, String> {
+        // 后台预建仍在途时，本拍必须等：`git worktree add` 会先建出
+        // `<target>/.git` 再检出工作树，若只看 `.git` 是否存在就会把半成品
+        // worktree 当成就绪。槽位只在 `WorktreePrepGuard::drop`（即
+        // `ensure_worktree` 返回）后清空，所以 `worktree_prep.is_none()` 时
+        // 看到的 `.git` 一定来自已完成预建或既有 worktree。
+        if self.lock().worktree_prep.is_some() {
+            return Ok(false);
+        }
+
+        let candidate: Option<CardId> = persist::with_board(&self.state_dir, |board| {
+            let Some(card_id) = board.next_startable() else {
+                return Ok(None);
+            };
+            let is_merge = board
+                .get(&card_id)
+                .is_some_and(|card| card.kind == CardKind::Merge);
+            if is_merge {
+                return Ok(None);
+            }
+            Ok(Some(card_id))
+        })?;
+        let Some(card_id) = candidate else {
+            return Ok(true);
+        };
+
+        let target = crate::worktree::worktree_path(&self.project_root, &card_id);
+        if target.join(".git").exists() {
+            // `.git` 存在不够：可能在第一步检查之后有预建刚启动，其 git 已建出
+            // `.git` 而仍在检出。再短锁复核一次槽位。
+            if self.lock().worktree_prep.is_some() {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+
+        // 严格单通道串行：已有任意后台建树在跑，本拍直接等下一拍，避免多条
+        // `git worktree add` 并发抢 `.git/index.lock`。
+        {
+            let mut inner = self.lock();
+            if inner.worktree_prep.is_some() {
+                return Ok(false);
+            }
+            inner.worktree_prep = Some(WorktreePrep {
+                card_id: card_id.clone(),
+            });
+        }
+
+        let inner = Arc::clone(&self.inner);
+        let project_root = self.project_root.clone();
+        let state_dir = self.state_dir.clone();
+        let branch = format!("kanban/{}", slugify(&card_id));
+        let worker_card_id = card_id.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name(format!("kanban-wt-{}", slugify(&card_id)))
+            .spawn(move || {
+                let _guard = WorktreePrepGuard {
+                    inner,
+                    card_id: worker_card_id.clone(),
+                };
+                if let Err(error) = ensure_worktree(&project_root, &worker_card_id, &branch) {
+                    let reason = format!("worktree for {} failed: {error}", worker_card_id);
+                    let _ = persist::with_board(&state_dir, |board| {
+                        // 仅当卡片仍处于 Queued 时标 Failed，避免覆盖期间人工操作。
+                        if board
+                            .get(&worker_card_id)
+                            .is_some_and(|card| card.state == CardState::Queued)
+                        {
+                            let _ = board.transition(&worker_card_id, CardState::Failed);
+                            let _ = board.set_detail(&worker_card_id, Some(reason.clone()));
+                        }
+                        Ok(())
+                    });
+                    eprintln!("yi-agent kanban: background {reason}");
+                }
+            });
+
+        if let Err(error) = spawn_result {
+            let mut inner = self.lock();
+            if inner
+                .worktree_prep
+                .as_ref()
+                .is_some_and(|prep| prep.card_id == card_id)
+            {
+                inner.worktree_prep = None;
+            }
+            return Err(format!(
+                "could not spawn background worktree builder for {}: {error}",
+                card_id.0
+            ));
+        }
+
+        Ok(false)
     }
 
     /// 认领下一张排队卡：先补账本进程已占的槽位，再领新租约、建 worktree。
@@ -1998,6 +2168,9 @@ impl BoardService {
         // 都没有）。这一步把「谁该占槽」与「实际占槽」对齐，否则重启后名额会被
         // 别的项目抢走。
         self.reconcile_leases(limit as u16);
+        if self.async_worktree && !self.ensure_head_worktree_ready_async()? {
+            return Ok(None);
+        }
         // 再占槽：拿不到就说明名额已满（含本进程自己已持有的）。
         let Some(lease) = lease::acquire_in(dir, limit) else {
             return Ok(None);
@@ -2269,6 +2442,144 @@ impl BoardService {
     /// 启动时补领本进程既有活会话的全局名额（`next_launch` 每拍也会做一次）。
     pub fn adopt_running_leases(&self, limit: u16) {
         self.reconcile_leases(limit);
+    }
+
+    /// 回收长时间未收到宿主回报的普通 `Launch` 动作（不确定宿主是否已创建会话）。
+    ///
+    /// 必须在 `consume_results` 之后、`reconcile_leases` 之前调用：
+    /// - 恰好在本拍到达的合法回报已被正常消费，不会误杀；
+    /// - 摘除 `pending_actions` 并把卡片转入 `NeedsYou` 后，随后的 `reconcile_leases`
+    ///   会自动释放该卡占用的全局并发租约。
+    fn reap_expired_launches(&self, tick_seq: u64, now: std::time::Instant) {
+        let expired: Vec<(String, CardId, u64, u64)> = {
+            let mut inner = self.lock();
+            let keys: Vec<String> = inner
+                .pending_actions
+                .iter()
+                .filter_map(|(action_id, pending)| {
+                    if pending.kind != PendingKind::Launch {
+                        return None;
+                    }
+                    let elapsed_ticks = tick_seq.saturating_sub(pending.dispatched_at_tick);
+                    let elapsed_time = now.saturating_duration_since(pending.dispatched_at);
+                    if elapsed_ticks >= LAUNCH_ACK_MIN_TICKS
+                        && elapsed_time >= self.launch_ack_timeout
+                    {
+                        Some(action_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            keys.into_iter()
+                .filter_map(|action_id| {
+                    inner.pending_actions.remove(&action_id).map(|pending| {
+                        let ticks = tick_seq.saturating_sub(pending.dispatched_at_tick);
+                        let secs = now
+                            .saturating_duration_since(pending.dispatched_at)
+                            .as_secs();
+                        (action_id, pending.card_id, ticks, secs)
+                    })
+                })
+                .collect()
+        };
+
+        for (action_id, card_id, ticks, secs) in expired {
+            let reason = format!(
+                "launch action {action_id} received no acknowledgement from host after \
+                 {ticks} ticks ({secs}s); cannot confirm whether a session was started — \
+                 inspect and re-queue manually"
+            );
+            let transitioned = persist::with_board(&self.state_dir, |board| {
+                let Some(card) = board.get(&card_id) else {
+                    return Ok(false);
+                };
+                let unbound = card
+                    .thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .is_none();
+                if card.state != CardState::Running || !unbound {
+                    return Ok(false);
+                }
+                board
+                    .transition(&card_id, CardState::NeedsYou)
+                    .map_err(|error| error.to_string())?;
+                board
+                    .set_detail(&card_id, Some(reason.clone()))
+                    .map_err(|error| error.to_string())?;
+                Ok(true)
+            });
+            match transitioned {
+                Ok(true) => eprintln!(
+                    "yi-agent kanban: expired unacknowledged launch {action_id} for {} -> needs_you",
+                    card_id.0
+                ),
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "yi-agent kanban: failed to expire launch {action_id} for {}: {error}",
+                    card_id.0
+                ),
+            }
+        }
+    }
+
+    /// 当 `driver/next` 返回的 `Launch` 动作在 IPC 写回阶段失败（如 `Broken pipe`）
+    /// 时调用：此时 100% 确定宿主没有收到该动作、没有创建会话，因此安全回滚到 `Queued`
+    /// 并立即释放并发租约。
+    ///
+    /// 严格限定于普通实现卡的 `PendingKind::Launch`；合并动作由 `merge.attempt.json`
+    /// 独立兜底，绝不在此处回滚。
+    pub fn rollback_undelivered_launch(&self, action_id: &str) {
+        let (card_id, lease) = {
+            let mut inner = self.lock();
+            let is_plain_launch = inner
+                .pending_actions
+                .get(action_id)
+                .is_some_and(|pending| pending.kind == PendingKind::Launch);
+            if !is_plain_launch {
+                return;
+            }
+            let Some(pending) = inner.pending_actions.remove(action_id) else {
+                return;
+            };
+            let lease = inner.leases.remove(&pending.card_id);
+            (pending.card_id, lease)
+        };
+        // 锁外释放文件锁租约。
+        drop(lease);
+
+        let rolled_back = persist::with_board(&self.state_dir, |board| {
+            let Some(card) = board.get(&card_id) else {
+                return Ok(false);
+            };
+            let unbound = card
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .is_none();
+            if card.state != CardState::Running || !unbound {
+                return Ok(false);
+            }
+            board
+                .transition(&card_id, CardState::Queued)
+                .map_err(|error| error.to_string())?;
+            let _ = board.set_detail(&card_id, None);
+            Ok(true)
+        });
+        match rolled_back {
+            Ok(true) => eprintln!(
+                "yi-agent kanban: rolled back undelivered launch {action_id} for {} to queued",
+                card_id.0
+            ),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "yi-agent kanban: failed to roll back undelivered launch {action_id} for {}: {error}",
+                card_id.0
+            ),
+        }
     }
 
     /// 会话已起来：记下 thread id。
@@ -9018,6 +9329,320 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rollback_undelivered_launch_requeues_card_and_releases_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        one_slot_only(&service);
+
+        let action = launched(&service);
+        let action_id = match action {
+            DriverAction::Launch { action_id, .. } => action_id,
+            other => panic!("expected Launch, got {other:?}"),
+        };
+
+        // 此时卡片处于 Running 且无 thread_id，唯一槽位被占用。
+        assert_eq!(
+            persist::read_board(&service.state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running
+        );
+
+        service.rollback_undelivered_launch(&action_id);
+
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Queued);
+        assert!(card.thread_id.is_none());
+        assert!(service.lock().pending_actions.is_empty());
+        assert!(service.lock().leases.is_empty());
+
+        // 下一拍可以重新认领同一张卡，说明租约和状态都干净恢复。
+        let retry = launched(&service);
+        assert!(matches!(retry, DriverAction::Launch { card_id, .. } if card_id == "card-1"));
+    }
+
+    #[test]
+    fn rollback_undelivered_launch_ignores_merge_actions_and_already_bound_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+
+        // 1) Merge 类 pending action 绝不被 rollback 碰。
+        service.remember_pending(
+            "act-merge-1",
+            &CardId::new("card-1"),
+            PendingKind::LaunchForMerge,
+        );
+        service.rollback_undelivered_launch("act-merge-1");
+        assert!(
+            service.lock().pending_actions.contains_key("act-merge-1"),
+            "LaunchForMerge must not be rolled back by launch IPC failure handler"
+        );
+
+        // 2) 已经绑定了 thread_id 的 Running 卡不被退回 Queued。
+        let action = launched(&service);
+        let action_id = match action {
+            DriverAction::Launch { action_id, .. } => action_id,
+            other => panic!("expected Launch, got {other:?}"),
+        };
+        service
+            .mark_running("card-1", "thread-already-bound")
+            .unwrap();
+        service.rollback_undelivered_launch(&action_id);
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Running);
+        assert_eq!(card.thread_id.as_deref(), Some("thread-already-bound"));
+    }
+
+    #[test]
+    fn unacknowledged_launch_transitions_to_needs_you_and_releases_lease_after_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project)
+            .with_launch_ack_timeout(std::time::Duration::from_millis(20));
+        one_slot_only(&service);
+
+        let action = launched(&service);
+        assert!(matches!(action, DriverAction::Launch { .. }));
+
+        // 等待超过 20ms，但前 2 拍（不足 3 拍）不应触发超时回收。
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert_eq!(
+            persist::read_board(&service.state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running
+        );
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert_eq!(
+            persist::read_board(&service.state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running
+        );
+
+        // 第 3 拍（且已超 20ms）：转 NeedsYou、写 detail、释放租约。
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::NeedsYou);
+        assert!(
+            card.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("no acknowledgement from host")),
+            "unexpected detail: {:?}",
+            card.detail
+        );
+        assert!(service.lock().pending_actions.is_empty());
+        assert!(service.lock().leases.is_empty());
+    }
+
+    #[test]
+    fn launch_result_arriving_on_expiry_tick_is_consumed_instead_of_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project)
+            .with_launch_ack_timeout(std::time::Duration::from_millis(10));
+        one_slot_only(&service);
+
+        let action_id = match launched(&service) {
+            DriverAction::Launch { action_id, .. } => action_id,
+            other => panic!("expected Launch, got {other:?}"),
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+
+        // 第 3 拍刚好带回成功回报：consume_results 先于 reap_expired_launches，必须正常绑定。
+        let result = DriverResult {
+            action_id,
+            ok: true,
+            thread_id: Some("thread-just-in-time".to_string()),
+            error: None,
+            error_code: None,
+        };
+        service
+            .driver_step(&[], &[result], Some(1), &no_caps())
+            .unwrap();
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Running);
+        assert_eq!(card.thread_id.as_deref(), Some("thread-just-in-time"));
+    }
+
+    #[test]
+    fn async_worktree_returns_none_while_preparing_then_launches_once_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project).with_async_worktree(true);
+        one_slot_only(&service);
+
+        // 第一拍：worktree 尚未就绪 -> 返回 None，卡片保持 Queued，不占租约。
+        let first = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(
+            first.is_none(),
+            "first tick should trigger background prep and return None"
+        );
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Queued);
+        assert!(service.lock().leases.is_empty());
+
+        // 等待后台建树完成。
+        let target = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+        assert!(
+            wait_until(|| target.join(".git").exists() && service.lock().worktree_prep.is_none()),
+            "background worktree prep should finish"
+        );
+
+        // 下一拍：worktree 已就绪 -> 立刻认领并返回 Launch。
+        let second = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(
+            matches!(second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1")
+        );
+    }
+
+    #[test]
+    fn async_worktree_prepares_one_card_at_a_time_for_multiple_queued_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project).with_async_worktree(true);
+        peak_of(&service, 2);
+
+        // 追加第二张排队卡。
+        persist::with_board(&service.state_dir, |board| {
+            board.enqueue(
+                CardId::new("card-2"),
+                PathBuf::from("b.spec.md"),
+                PathBuf::from("b.plan.md"),
+                at(),
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // 连续触发两拍：第一张在准备时绝不并发为第二张建树。
+        assert!(
+            service
+                .driver_step(&[], &[], Some(0), &no_caps())
+                .unwrap()
+                .is_none()
+        );
+        let target1 = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+        let target2 = crate::worktree::worktree_path(&project, &CardId::new("card-2"));
+        assert!(
+            wait_until(|| target1.join(".git").exists() && service.lock().worktree_prep.is_none()),
+            "card-1 worktree should finish first"
+        );
+
+        // card-1 启动成功。
+        let first = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(matches!(first, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1"));
+
+        // 下一拍为 card-2 触发后台建树。
+        assert!(
+            service
+                .driver_step(&[], &[], Some(1), &no_caps())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            wait_until(|| target2.join(".git").exists() && service.lock().worktree_prep.is_none()),
+            "card-2 worktree should finish next"
+        );
+        let second = service.driver_step(&[], &[], Some(1), &no_caps()).unwrap();
+        assert!(
+            matches!(second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-2")
+        );
+    }
+
+    #[test]
+    fn async_worktree_waits_while_prep_in_flight_even_if_dot_git_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project).with_async_worktree(true);
+        one_slot_only(&service);
+
+        // 模拟 `git worktree add` 已建出 `<target>/.git` 但仍在检出工作树。
+        let target = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+        std::fs::create_dir_all(target.join(".git")).unwrap();
+        service.lock().worktree_prep = Some(WorktreePrep {
+            card_id: CardId::new("card-1"),
+        });
+
+        // 预建在途：即使 `.git` 已存在，本拍也必须等待（不认领、不占租约）。
+        let waiting = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(
+            waiting.is_none(),
+            "tick should wait while background prep is in flight"
+        );
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert_eq!(card.state, CardState::Queued);
+        assert!(service.lock().leases.is_empty());
+
+        // 预建结束清空槽位后，下一拍看到 `.git` 即可正常认领并 Launch。
+        service.lock().worktree_prep = None;
+        let launched = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+        assert!(
+            matches!(launched, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1")
+        );
+    }
+
+    #[test]
+    fn async_worktree_failure_marks_queued_card_failed_with_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        // 刻意不初始化 git 仓库，使 ensure_worktree 必然失败。
+        let service = service_with_card(dir.path()).with_async_worktree(true);
+        one_slot_only(&service);
+
+        assert!(
+            service
+                .driver_step(&[], &[], Some(0), &no_caps())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            wait_until(|| {
+                service.lock().worktree_prep.is_none()
+                    && persist::read_board(&service.state_dir)
+                        .get(&CardId::new("card-1"))
+                        .is_some_and(|c| c.state == CardState::Failed)
+            }),
+            "failed background worktree prep should mark queued card Failed"
+        );
+        let card = persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .clone();
+        assert!(
+            card.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("worktree for card-1 failed"))
+        );
     }
 }
 
