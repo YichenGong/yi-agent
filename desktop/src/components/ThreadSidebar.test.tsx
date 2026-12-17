@@ -1469,6 +1469,22 @@ describe("ThreadSidebar 搜索", () => {
   it.each([
     { name: "桌面", isMobile: false },
     { name: "手机", isMobile: true },
+  ])("$name 搜索框底色和边框对齐 New Thread 按钮", ({ isMobile }) => {
+    renderSidebar({ isMobile });
+    const newThreadButton = screen.getByRole("button", { name: /new thread|新建会话/i });
+    const box = searchBox();
+
+    for (const cls of ["border", "border-accent-soft-border", "bg-accent-soft"]) {
+      expect(newThreadButton.classList.contains(cls)).toBe(true);
+      expect(box.classList.contains(cls)).toBe(true);
+    }
+    expect(box.classList.contains("bg-surface")).toBe(false);
+    expect(box.classList.contains("border-line")).toBe(false);
+  });
+
+  it.each([
+    { name: "桌面", isMobile: false },
+    { name: "手机", isMobile: true },
   ])("$name 清除按钮相对输入框垂直居中", ({ isMobile }) => {
     // `top-1/2` 的 50% 是相对**定位父级**算的。若父级仍是带 `pb-2` 的外层容器，
     // 它比输入框高 8px，按钮就会偏低 4px。这条钉住父级必须是输入框那一层。

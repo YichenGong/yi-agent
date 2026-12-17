@@ -2173,7 +2173,7 @@ export function ThreadSidebar({
               }
             }
           }}
-          className="thread-search-input w-full rounded-lg border border-line bg-surface py-1.5 pr-8 pl-7 text-sm text-fg placeholder:text-fg-faint focus:border-fg-subtle focus:outline-none"
+          className="thread-search-input w-full rounded-lg border border-accent-soft-border bg-accent-soft py-1.5 pr-8 pl-7 text-sm text-fg placeholder:text-fg-faint focus:border-fg-subtle focus:outline-none"
         />
         {query !== "" && (
           <button
