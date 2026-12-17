@@ -1449,6 +1449,16 @@ pub struct ImageRef {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct InlineLink {
+    #[ts(type = "number")]
+    pub start: usize,
+    #[ts(type = "number")]
+    pub end: usize,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -1460,6 +1470,8 @@ pub enum Item {
         attachments: Vec<Attachment>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<InlineLink>,
     },
     AgentMessage {
         id: String,
@@ -1498,6 +1510,8 @@ pub enum Item {
         attachments: Vec<Attachment>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<InlineLink>,
     },
     /// 一次推理的展示条目（design §6.1 的「思考」卡片）。**不携带凭证**——
     /// signature / encrypted_content 是服务端回传 API 用的协议数据，前端渲染
@@ -1770,6 +1784,7 @@ mod tests {
             text: "hi".into(),
             attachments: Vec::new(),
             images: Vec::new(),
+            links: Vec::new(),
         };
         let v: Value = serde_json::to_value(&item).unwrap();
         assert_eq!(v["type"], "userMessage");
@@ -2168,6 +2183,7 @@ mod tests {
                 size: 1234,
             }],
             images: Vec::new(),
+            links: Vec::new(),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["attachments"][0]["name"], "报告.pdf");
@@ -2183,6 +2199,7 @@ mod tests {
             text: "hi".into(),
             attachments: Vec::new(),
             images: Vec::new(),
+            links: Vec::new(),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert!(json.get("attachments").is_none(), "got: {json}");
@@ -2207,6 +2224,7 @@ mod tests {
                 size: 1234,
                 detail: Some("high".into()),
             }],
+            links: Vec::new(),
         };
         let v = serde_json::to_value(&item).unwrap();
         assert_eq!(
@@ -2228,6 +2246,7 @@ mod tests {
             text: "hi".into(),
             attachments: Vec::new(),
             images: Vec::new(),
+            links: Vec::new(),
         };
         assert!(serde_json::to_value(&item).unwrap().get("images").is_none());
     }
@@ -2405,6 +2424,7 @@ mod tests {
                 text: "hi".to_string(),
                 attachments: Vec::new(),
                 images: Vec::new(),
+                links: Vec::new(),
             }],
         };
         let v = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();

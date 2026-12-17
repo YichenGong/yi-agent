@@ -224,7 +224,7 @@ pub(crate) async fn run_thread_driver(
                         yi_agent_core::AgentEvent::InterjectionsReturned {
                             items: vec![yi_agent_core::Interjection {
                                 seq: 0,
-                                text: request.text,
+                                text: request.display_text,
                                 tag: Some(request.interjection_id),
                             }],
                         },
@@ -244,6 +244,7 @@ pub(crate) async fn run_thread_driver(
             image_blocks,
             image_refs,
             display_text,
+            links: turn_links,
         }) = turn_prompt
         else {
             break; // prompt_rx 关闭:driver 收尾退出
@@ -454,6 +455,8 @@ pub(crate) async fn run_thread_driver(
         // 里的 `opening_user_item`）用的是 prepare 阶段那一份——两处各算各的,
         // 一旦口径不同,同一个图在实时气泡与回放气泡上会显示成两个大小。
         let user_image_refs = image_refs;
+        // 本轮行内链接:落盘/checkpoint 时写进开启的 userMessage item 的 `links`。
+        let user_links = turn_links;
         // 送给模型的内容块:文本(若有)在前,图片在后。
         let mut blocks: Vec<yi_agent_core::ContentBlock> = Vec::new();
         if !prompt.is_empty() {
@@ -480,6 +483,7 @@ pub(crate) async fn run_thread_driver(
                     user_prompt: &user_prompt,
                     user_attachments: &user_attachments,
                     user_image_refs: &user_image_refs,
+                    user_links: &user_links,
                 },
                 &[],
                 agent.session().messages().to_vec(),
@@ -608,6 +612,7 @@ pub(crate) async fn run_thread_driver(
                     Some(&user_prompt),
                     &user_attachments,
                     &user_image_refs,
+                    &user_links,
                     &agent,
                     std::mem::take(&mut completed_items),
                     last_usage.take(),
@@ -829,10 +834,23 @@ pub(crate) async fn run_thread_driver(
                                     // 逐条分流：受计数的归还；组长插话降级新开；其余
                                     // （用户手动插话）照旧退回前端草稿框。
                                     let mut user_returned = Vec::new();
-                                    for item in items {
+                                    for mut item in items {
                                         let tag = item.tag.clone();
+                                        let mut display_text = None;
                                         if let Some(t) = tag.as_deref() {
                                             counted.consume(t);
+                                            // 这条插话不会以 `InterjectionAccepted`
+                                            // 回显，元数据随之作废；但退回客户端前要用
+                                            // 它把 core 回带的重写文本恢复成用户原话，
+                                            // 否则草稿框里会出现 `[@x](url)` Markdown。
+                                            if let Some((display, _links)) =
+                                                translator.clear_interjection_meta(t)
+                                            {
+                                                display_text = Some(display);
+                                            }
+                                        }
+                                        if let Some(display) = display_text {
+                                            item.text = display;
                                         }
                                         let falls_back = tag
                                             .as_deref()
@@ -992,6 +1010,7 @@ pub(crate) async fn run_thread_driver(
                                 user_prompt: &user_prompt,
                                 user_attachments: &user_attachments,
                                 user_image_refs: &user_image_refs,
+                                user_links: &user_links,
                             },
                             &completed_items,
                             agent.session().messages().to_vec(),
@@ -1043,7 +1062,13 @@ pub(crate) async fn run_thread_driver(
                     if accepted {
                         // 已进 `inbox`：记下 tag，等后续 `InterjectionAccepted`
                         // （被消耗）或 `InterjectionsReturned`（本轮提前结束）决定
-                        // 归还计数与是否降级。
+                        // 归还计数与是否降级。core 的 `InterjectionAccepted`
+                        // 只带送模型的 `text`，回显要用的原话与链接在这里登记。
+                        translator.set_interjection_meta(
+                            &request.interjection_id,
+                            request.display_text.clone(),
+                            request.links.clone(),
+                        );
                         if request.fallback_to_new_turn {
                             fallback_tags.insert(request.interjection_id.clone());
                         }
@@ -1065,7 +1090,7 @@ pub(crate) async fn run_thread_driver(
                                 yi_agent_core::AgentEvent::InterjectionsReturned {
                                     items: vec![yi_agent_core::Interjection {
                                         seq: 0,
-                                        text: request.text,
+                                        text: request.display_text,
                                         tag: Some(request.interjection_id),
                                     }],
                                 },
@@ -1129,6 +1154,7 @@ pub(crate) async fn run_thread_driver(
             Some(&user_prompt),
             &user_attachments,
             &user_image_refs,
+            &user_links,
             &agent,
             std::mem::take(&mut completed_items),
             last_usage.take(),

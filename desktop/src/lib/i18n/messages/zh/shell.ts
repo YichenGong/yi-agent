@@ -334,6 +334,14 @@ export const zhShell = {
   "input.modelAria": "模型：{label}",
   "input.effortAria": "推理档位：{label}",
   "input.modelNotFound": "模型不存在，可能已被删除",
+  "input.link.titleCreate": "添加链接",
+  "input.link.titleEdit": "编辑链接",
+  "input.link.placeholder": "输入链接地址（如 example.com/doc）",
+  "input.link.save": "保存",
+  "input.link.cancel": "取消",
+  "input.link.open": "打开链接",
+  "input.link.unlink": "取消链接",
+  "input.link.invalidUrl": "请输入有效的 http(s) 链接",
 
   // ══════════════════════════════════════════════════════════════════════════
   // status.*

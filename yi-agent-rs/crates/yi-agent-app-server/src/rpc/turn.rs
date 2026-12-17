@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
-use crate::server::{extract_prompt, require_thread_id, start_turn_core, store_lookup};
+use crate::server::{require_thread_id, start_turn_core, store_lookup};
 use crate::session::InterjectionRequest;
 
 /// 处理本域的一个 RPC 请求。
@@ -164,15 +164,16 @@ pub(crate) async fn handle(
             else {
                 return Ok(Flow::Continue);
             };
-            let text = match extract_prompt(&req.params) {
-                Some(p) => p,
-                None => {
-                    state
-                        .err(id, RpcError::invalid_params("missing or empty input text"))
-                        .await?;
-                    return Ok(Flow::Continue);
-                }
-            };
+            let (display_text, _paths, links) =
+                crate::attachments::parse_input_with_links(&req.params);
+            if display_text.trim().is_empty() {
+                state
+                    .err(id, RpcError::invalid_params("missing or empty input text"))
+                    .await?;
+                return Ok(Flow::Continue);
+            }
+            // 送模型的是按位置重写成 Markdown 的那一份;回显用原话与链接区间。
+            let text = crate::inline_links::rewrite_links_for_prompt(&display_text, &links);
             // 单值 `active_turn_id` 决定了"往哪一轮追加":没有活跃 turn
             // 就没有可并入的上下文,返回 -32013 让客户端改走 turn/start。
             let (tx, turn_id) = {
@@ -194,6 +195,8 @@ pub(crate) async fn handle(
                     turn_id: turn_id.clone(),
                     interjection_id: interjection_id.clone(),
                     text,
+                    display_text,
+                    links,
                     fallback_to_new_turn: false,
                     counted: false,
                 })

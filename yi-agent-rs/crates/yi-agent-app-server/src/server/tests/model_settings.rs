@@ -2586,6 +2586,7 @@ pub(crate) fn plain_prompt(turn_id: &str) -> crate::session::TurnPrompt {
         image_blocks: Vec::new(),
         image_refs: Vec::new(),
         display_text: "继续".into(),
+        links: Vec::new(),
     }
 }
 

@@ -29,6 +29,7 @@ import { pickImageFiles } from "../lib/imagePicker";
 import { isHeic, uploadImage } from "../lib/imageUpload";
 import type { ImageReadCall } from "../lib/useImageData";
 import { superpowersInstallPrompt } from "../lib/kanbanGuide";
+import { draftLinksToWire, type DraftInlineLink } from "../lib/inlineLinks";
 import { isRemoteClient } from "../lib/platform";
 import type {
   ThreadCompactResult,
@@ -140,7 +141,11 @@ export interface ComposerActionsDeps {
 }
 
 export interface ComposerActions {
-  send: (text: string, threadIdOverride?: string) => Promise<boolean>;
+  send: (
+    text: string,
+    threadIdOverride?: string,
+    draftLinks?: DraftInlineLink[],
+  ) => Promise<boolean>;
   onSlashCommand: (name: string, args: string | null) => Promise<boolean>;
   runCompact: (
     id: string,
@@ -521,6 +526,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
   const send = async (
     text: string,
     threadIdOverride?: string,
+    draftLinks?: DraftInlineLink[],
   ): Promise<boolean> => {
     const id = threadIdOverride ?? store.currentId;
     const c = clientRef.current;
@@ -653,6 +659,11 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       store.setSessionError(id, tr("app.sendBlockedAttachment"));
       return false;
     }
+    // 行内链接：显式传入的优先，否则读该会话草稿里存着的 `draftLinks`（切到
+    // 别的会话再发时也取的是目标会话自己的链接）。转成协议要求的 UTF-8 字节偏移；
+    // 失效区间（越界、标签不再匹配）在这里被丢弃。
+    const links = draftLinks ?? store.peek(id)?.draftLinks ?? [];
+    const wireLinks = draftLinksToWire(text, links);
     // 乐观回显只带**文档**：图片由服务端在回显的 item 上带 `images` 引用
     // （元数据来自摄取后的落盘），本地此刻并不知道 media_type/size。
     // 乐观回显写进 store 并立即通知：用户点发送的这一刻就看得到自己那条。
@@ -660,6 +671,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       sess2.addUserMessage(
         text,
         documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
+        wireLinks,
       );
     });
     // The cached status can be stale: `turn/completed` reaches us before the
@@ -685,7 +697,10 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
           type: "attachment" as const,
           path: f.path,
         })),
-        { type: "text" as const, text },
+        // 没有链接时保持 dst 基线形状 `{ type: "text", text }`（不凭空多一个空数组）。
+        wireLinks.length > 0
+          ? { type: "text" as const, text, links: wireLinks }
+          : { type: "text" as const, text },
       ],
     };
     // `turn/interject` 的入参只认文本——附件会被服务端静默丢掉——所以带附件时
@@ -714,7 +729,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         await c.request(method, withAnchor(method));
         // 成功才清空该会话的待发附件（本地路径），服务端已把它们落库。
         setPending((prev) => ({ ...prev, [id]: [] }));
-        if (store.peek(id)?.draft === text) store.setDraft(id, "");
+        if (store.peek(id)?.draft === text) store.setDraftState(id, "", []);
         // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` /
         // `turn/interject` 里就落了盘，此刻重拉即读到新顺序（尤其 `turn/interject`
         // 时会话已在 running，不再重推 `thread/status/updated`）。

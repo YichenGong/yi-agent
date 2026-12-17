@@ -320,3 +320,108 @@ describe("useComposerActions", () => {
     expect(store.peek("t1")?.draft).toBe("keep");
   });
 });
+
+describe("useComposerActions inline links", () => {
+  const draftLink = {
+    id: "l1",
+    start: 3,
+    end: 6,
+    label: "文档",
+    url: "https://example.com/docs",
+  };
+
+  it("send 把草稿里的链接转成 UTF-8 wire links 放进 text block 并做乐观回显", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraftState("t1", "请看 @文档 吧", [draftLink]);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("请看 @文档 吧");
+    });
+
+    const wireLink = { start: 7, end: 14, url: "https://example.com/docs" };
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "turn/start",
+      expect.objectContaining({
+        threadId: "t1",
+        input: [{ type: "text", text: "请看 @文档 吧", links: [wireLink] }],
+      }),
+    );
+    const items = store.peek("t1")!.session.items;
+    expect(items[items.length - 1]).toMatchObject({
+      type: "userMessage",
+      links: [wireLink],
+    });
+  });
+
+  it("send 在链接编辑中（无文本变化）仍按传入的 draftLinks 发送", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraftState("t1", "请看 @文档 吧", []);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("请看 @文档 吧", undefined, [draftLink]);
+    });
+
+    const wireLink = { start: 7, end: 14, url: "https://example.com/docs" };
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "turn/start",
+      expect.objectContaining({
+        input: [{ type: "text", text: "请看 @文档 吧", links: [wireLink] }],
+      }),
+    );
+  });
+
+  it("send 成功清稿时同步清空 draftLinks，失败时保留草稿与链接", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraftState("t1", "请看 @文档 吧", [draftLink]);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockRejectedValueOnce({ code: -32000 });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("请看 @文档 吧");
+    });
+    expect(store.peek("t1")?.draft).toBe("请看 @文档 吧");
+    expect(store.peek("t1")?.draftLinks).toEqual([draftLink]);
+
+    requestSpy(deps).mockResolvedValueOnce({});
+    await act(async () => {
+      await result.current.send("请看 @文档 吧");
+    });
+    expect(store.peek("t1")?.draft).toBe("");
+    expect(store.peek("t1")?.draftLinks).toEqual([]);
+  });
+
+  it("turn/interject 也携带 text block 的 links", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraftState("t1", "请看 @文档 吧", [draftLink]);
+    store.setStatus("t1", "running");
+    store.mutateSession("t1", (s) => {
+      s.turnActive = true;
+    });
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("请看 @文档 吧");
+    });
+
+    const wireLink = { start: 7, end: 14, url: "https://example.com/docs" };
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "turn/interject",
+      expect.objectContaining({
+        input: [{ type: "text", text: "请看 @文档 吧", links: [wireLink] }],
+      }),
+    );
+  });
+});

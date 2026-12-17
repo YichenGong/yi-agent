@@ -624,6 +624,7 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
+            links: Vec::new(),
         })
         .await
         .unwrap();
@@ -1110,6 +1111,7 @@ async fn a_turn_while_off_persists_without_credentials() {
         None,
         &[],
         &[],
+        &[],
         &agent,
         Vec::new(),
         None,
@@ -1217,6 +1219,7 @@ async fn a_turn_with_default_retention_persists_the_session_verbatim() {
         None,
         &[],
         &[],
+        &[],
         &agent,
         Vec::new(),
         None,
@@ -1303,6 +1306,7 @@ async fn driver_uses_unique_item_ids_across_turns() {
                 image_blocks: Vec::new(),
                 image_refs: Vec::new(),
                 display_text: "hi".into(),
+                links: Vec::new(),
             })
             .await
             .unwrap();
@@ -1581,6 +1585,7 @@ async fn approval_request_survives_a_full_outbound_queue() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
+            links: Vec::new(),
         })
         .await
         .unwrap();
@@ -1684,6 +1689,7 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
+            links: Vec::new(),
         })
         .await
         .unwrap();
@@ -2129,6 +2135,7 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
                     text: "first".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,
@@ -2147,6 +2154,7 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
                         text: "second".into(),
                         attachments: Vec::new(),
                         images: Vec::new(),
+                        links: Vec::new(),
                     },
                     crate::protocol::Item::AgentMessage {
                         id: "item-turn-t2-1".into(),
@@ -2250,6 +2258,7 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
                     text: "first".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,
@@ -2269,6 +2278,7 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
                         text: "second".into(),
                         attachments: Vec::new(),
                         images: Vec::new(),
+                        links: Vec::new(),
                     },
                     crate::protocol::Item::AgentMessage {
                         id: "item-turn-t2-1".into(),
@@ -2447,6 +2457,7 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
+            links: Vec::new(),
         })
         .await
         .unwrap();
@@ -4382,6 +4393,7 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
                     image_blocks: Vec::new(),
                     image_refs: Vec::new(),
                     display_text: "hi".into(),
+                    links: Vec::new(),
                 })
                 .await
                 .unwrap();
@@ -4925,6 +4937,7 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "run tools".into(),
+            links: Vec::new(),
         })
         .await
         .unwrap();
@@ -5342,6 +5355,7 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "run bash".into(),
+            links: Vec::new(),
         })
         .await
         .unwrap();
@@ -5672,6 +5686,7 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "write a file".into(),
+            links: Vec::new(),
         })
         .await
         .unwrap();
@@ -5732,4 +5747,276 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
     );
 
     let _ = std::fs::remove_dir_all(&snapshot_dir);
+}
+
+/// `turn/start` 携带行内链接：模型收到的是按位置重写后的 Markdown 链接；
+/// 回显与落盘的 `userMessage` item 保留用户原话与 `links` 区间。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_start_with_inline_links_rewrites_for_model_and_keeps_links() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+
+    let prompts: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prompts_factory = Arc::clone(&prompts);
+    let build = move |session: Option<yi_agent_core::Session>,
+                      cwd: &std::path::Path,
+                      mode: crate::thread_store::ThreadMode| {
+        let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingProvider {
+            prompts: Arc::clone(&prompts_factory),
+        });
+        build_test_agent_with_provider(provider, session, cwd, mode)
+    };
+    let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    let display = "看 @接口文档";
+    let start = display.find("@接口文档").unwrap();
+    let end = start + "@接口文档".len();
+    let url = "https://example.com/api";
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 31, "method": "turn/start",
+            "params": {
+                "threadId": tid,
+                "input": [{
+                    "type": "text",
+                    "text": display,
+                    "links": [{ "start": start, "end": end, "url": url }],
+                }],
+            },
+        })
+        .to_string(),
+    )
+    .await;
+
+    let mut started_item: Option<serde_json::Value> = None;
+    let mut completed_item: Option<serde_json::Value> = None;
+    for _ in 0..200 {
+        let v = h.read_value().await;
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("item/started") if v["params"]["item"]["type"] == "userMessage" => {
+                started_item = Some(v["params"]["item"].clone());
+            }
+            Some("item/completed") if v["params"]["item"]["type"] == "userMessage" => {
+                completed_item = Some(v["params"]["item"].clone());
+            }
+            Some("turn/completed") => break,
+            _ => {}
+        }
+    }
+
+    // 送给模型的必须已是 Markdown 链接。
+    let seen = prompts.lock().unwrap().clone();
+    let sent = seen.last().expect("provider must be called");
+    assert!(
+        sent.contains("[@接口文档](https://example.com/api)"),
+        "model prompt must carry the rewritten markdown link: {sent:?}"
+    );
+
+    // 回显 item：text 是原话，links 原样保留。
+    for (kind, item) in [("started", &started_item), ("completed", &completed_item)] {
+        let item = item
+            .as_ref()
+            .unwrap_or_else(|| panic!("the userMessage item must be {kind} and completed"));
+        assert_eq!(item["text"], display, "{kind}: {item}");
+        assert_eq!(item["links"][0]["start"], start, "{kind}: {item}");
+        assert_eq!(item["links"][0]["end"], end, "{kind}: {item}");
+        assert_eq!(item["links"][0]["url"], url, "{kind}: {item}");
+    }
+
+    // 落盘 item 同样保留原话与 links。
+    let observing_store = crate::thread_store::ThreadStore::new(dir.path());
+    let mut persisted_user: Option<serde_json::Value> = None;
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok((items, _messages)) = observing_store.persisted_full_for_test(&tid)
+            && let Some(item) = items
+                .iter()
+                .find(|it| it.get("type").and_then(|t| t.as_str()) == Some("userMessage"))
+        {
+            persisted_user = Some(item.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let persisted = persisted_user.expect("the userMessage item must be persisted");
+    assert_eq!(persisted["text"], display, "{persisted}");
+    assert_eq!(persisted["links"][0]["url"], url, "{persisted}");
+    assert_eq!(persisted["links"][0]["start"], start, "{persisted}");
+    assert_eq!(persisted["links"][0]["end"], end, "{persisted}");
+
+    h.shutdown().await;
+}
+
+/// 空白-only 文本 + 附件（放行路径）会把 `display_text` 清成空串：`links` 是相对
+/// 原空白文本校验的，此时偏移全部失效，必须一起清空；否则回显/落盘的 `userMessage`
+/// 会出现 `text: ""` 却带越界 `links` 的 item（违反 `links` 相对 `display_text` 的约定）。
+#[tokio::test(flavor = "multi_thread")]
+async fn whitespace_only_text_with_links_and_attachment_drops_links() {
+    let workdir = tempfile::TempDir::new().unwrap();
+    let mut cfg = default_config();
+    cfg.workdir = workdir.path().to_path_buf();
+    let mut h = Harness::with_cfg(cfg).await;
+    let tid = start_thread(&mut h).await;
+    let outside = tempfile::TempDir::new().unwrap();
+    let src = outside.path().join("报告.pdf");
+    std::fs::write(&src, b"%PDF-1.4 fake").unwrap();
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 33, "method": "turn/start",
+            "params": {
+                "threadId": tid,
+                "input": [
+                    { "type": "attachment", "path": src.display().to_string() },
+                    {
+                        "type": "text",
+                        "text": "   ",
+                        "links": [{ "start": 0, "end": 3, "url": "https://example.com/ws" }],
+                    },
+                ],
+            },
+        })
+        .to_string(),
+    )
+    .await;
+
+    let mut opener: Option<serde_json::Value> = None;
+    for _ in 0..60 {
+        let v = h.read_value().await;
+        if v.get("method").and_then(|m| m.as_str()) == Some("item/started") {
+            opener = Some(v["params"]["item"].clone());
+            break;
+        }
+    }
+    let opener = opener.expect("turn/start with an attachment must announce the opening item");
+    assert_eq!(opener["type"], "userMessage", "{opener}");
+    assert_eq!(opener["text"], "", "{opener}");
+    assert!(
+        opener
+            .get("links")
+            .is_none_or(|l| l.as_array().is_some_and(|a| a.is_empty())),
+        "whitespace-only text is emptied, so its links must be dropped: {opener}"
+    );
+
+    h.shutdown().await;
+}
+
+/// `turn/interject` 携带行内链接：回显的 `userInterjection` 保留原话与 `links`，
+/// 而模型侧上下文里是重写后的 Markdown 链接。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_interject_with_inline_links_keeps_display_text_and_links() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let provider = Arc::new(GatedToolProvider {
+        conversation_calls: AtomicUsize::new(0),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        later_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(
+        cfg,
+        gated_lead_factory(Arc::clone(&provider)),
+        PERMISSION_TIMEOUT,
+    );
+    let tid = start_thread(&mut h).await;
+
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":41,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"first"}}]}}}}"#
+    ))
+    .await;
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the turn must reach the provider");
+
+    let display = "也看 @设计稿";
+    let start = display.find("@设计稿").unwrap();
+    let end = start + "@设计稿".len();
+    let url = "https://example.com/design";
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 42, "method": "turn/interject",
+            "params": {
+                "threadId": tid,
+                "input": [{
+                    "type": "text",
+                    "text": display,
+                    "links": [{ "start": start, "end": end, "url": url }],
+                }],
+            },
+        })
+        .to_string(),
+    )
+    .await;
+    let accepted = read_response(&mut h, 42).await;
+    assert!(
+        accepted.get("error").is_none(),
+        "the interjection must be accepted: {accepted}"
+    );
+
+    provider.release.notify_waiters();
+
+    let mut interjection_item: Option<serde_json::Value> = None;
+    for _ in 0..300 {
+        let v = h.read_value().await;
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("item/started") | Some("item/completed") => {
+                if v["params"]["item"]["type"] == "userInterjection" {
+                    interjection_item = Some(v["params"]["item"].clone());
+                }
+            }
+            Some("turn/completed") => break,
+            _ => {}
+        }
+    }
+
+    let item =
+        interjection_item.expect("the folded interjection must surface as a userInterjection");
+    assert_eq!(item["text"], display, "{item}");
+    assert_eq!(item["links"][0]["start"], start, "{item}");
+    assert_eq!(item["links"][0]["end"], end, "{item}");
+    assert_eq!(item["links"][0]["url"], url, "{item}");
+
+    // 模型侧上下文：折叠进来的文本应是重写后的 Markdown 链接。
+    let later = provider
+        .later_messages
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let second = later
+        .last()
+        .expect("the turn must reach another provider call after its tool round")
+        .clone();
+    let serialized = serde_json::to_string(&second).unwrap();
+    assert!(
+        serialized.contains("[@设计稿](https://example.com/design)"),
+        "the folded interjection must reach the model as a markdown link: {serialized}"
+    );
+
+    // 落盘 item 同样保留原话与 links（`userInterjection` 随 `completed_items`
+    // 进入 turn 的持久化记录）。
+    let observing_store = crate::thread_store::ThreadStore::new(dir.path());
+    let mut persisted_interjection: Option<serde_json::Value> = None;
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(items) = observing_store.persisted_item_jsons_for_test(&tid)
+            && let Some(item) = items
+                .iter()
+                .find(|it| it.get("type").and_then(|t| t.as_str()) == Some("userInterjection"))
+        {
+            persisted_interjection = Some(item.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let persisted = persisted_interjection
+        .expect("the folded userInterjection item must be persisted with the turn");
+    assert_eq!(persisted["text"], display, "{persisted}");
+    assert_eq!(persisted["links"][0]["start"], start, "{persisted}");
+    assert_eq!(persisted["links"][0]["end"], end, "{persisted}");
+    assert_eq!(persisted["links"][0]["url"], url, "{persisted}");
+
+    h.shutdown().await;
 }

@@ -42,6 +42,7 @@ import { LIVE_PREVIEW_FLAG } from "./lib/preview";
 import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
+import type { DraftInlineLink } from "./lib/inlineLinks";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
 import { parseSideCapability, SideCapabilityRegistry } from "./lib/sideCapability";
@@ -2372,6 +2373,23 @@ export default function App() {
       maybePrewarmRuntime(id);
     }
   };
+  /**
+   * 同时写入草稿文本与行内链接（`MessageInput` 在链接编辑后的权威状态）。
+   *
+   * 与 `changeDraft` 同一条通路：`onDraftChange` 仍会先经 `setDraft` 更新文本并
+   * 调和链接，随后这里以 `MessageInput` 算好的链接为准覆盖（值一致时不重复通知）。
+   */
+  const changeDraftState = (
+    text: string,
+    links: DraftInlineLink[],
+    id: string | null = store.currentId,
+  ) => {
+    if (!id) return;
+    store.setDraftState(id, text, links);
+    if (text.trim().length > 0) {
+      maybePrewarmRuntime(id);
+    }
+  };
   // `useSideSession` 首问失败时把原问题还回输入框（避免吞掉用户输入）。
   changeDraftRef.current = (text, id) => changeDraft(text, id ?? store.currentId);
 
@@ -2997,6 +3015,7 @@ export default function App() {
       composerFeedback,
       runSideCommand,
       changeDraft,
+      changeDraftState,
       pending,
       caretSeek,
       composerCaret,

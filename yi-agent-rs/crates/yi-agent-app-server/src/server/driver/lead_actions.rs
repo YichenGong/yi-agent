@@ -348,6 +348,7 @@ impl LeadActionCtx<'_> {
                 &prepared.display_text,
                 prepared.attachments.clone(),
                 prepared.image_refs.clone(),
+                prepared.links.clone(),
             ),
         )
         .await
@@ -371,6 +372,7 @@ impl LeadActionCtx<'_> {
             image_blocks: prepared.image_blocks,
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
+            links: prepared.links,
         }) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {

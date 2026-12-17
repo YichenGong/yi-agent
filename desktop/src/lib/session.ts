@@ -1,6 +1,7 @@
 import {
   NO_SUBAGENTS,
   type Attachment,
+  type InlineLink,
   type Item,
   type Notification,
   type RetryCause,
@@ -510,10 +511,15 @@ export class Session {
    *
    * `attachments` 是**发送时**的本地附件（名称/路径/大小），只用于立刻渲染出
    * 带附件的用户气泡。服务端项是权威——它一到，这条本地回声就被就地替换（见
-   * `apply` / `upsertItems`），那时展示的才是服务端的元数据。没有附件时字段不
-   * 出现（`...(…)` 展开），以免凭空造出一个空数组字段与服务端形状不符。
+   * `apply` / `upsertItems`），那时展示的才是服务端的元数据。没有附件或没有
+   * 链接时对应字段不出现（`...(…)` 展开），以免凭空造出一个空数组字段与服务端
+   * 形状不符。`links` 是 UTF-8 字节偏移的线形状（与协议 `Item.links` 一致）。
    */
-  addUserMessage(text: string, attachments: Attachment[] = []): void {
+  addUserMessage(
+    text: string,
+    attachments: Attachment[] = [],
+    links: InlineLink[] = [],
+  ): void {
     // 用户又发了一条：上一段的 CoT 到此为止，不会与这一轮的思考混成一块。
     this.breakReasoningRun();
     this.items.push({
@@ -521,7 +527,24 @@ export class Session {
       id: nextLocalId(),
       text,
       ...(attachments.length > 0 ? { attachments } : {}),
+      ...(links.length > 0 ? { links } : {}),
     });
+  }
+
+  /**
+   * Normalise a `userInterjection` into the `userMessage` bubble the transcript
+   * renders. The wire distinction only matters mid-turn; the display keeps the
+   * authoritative `links` (and drops the field when empty so the shapes stay
+   * identical to a plain user message).
+   */
+  private static normalizeInterjection(item: Item): Item {
+    if (item.type !== "userInterjection") return item;
+    return {
+      type: "userMessage",
+      id: item.id,
+      text: item.text,
+      ...(item.links && item.links.length > 0 ? { links: item.links } : {}),
+    };
   }
 
   /**
@@ -752,10 +775,7 @@ export class Session {
     for (const item of items) {
       // Same normalisation as `apply`: a mid-turn interjection renders as a user
       // bubble, so a cold replay must not introduce a second shape.
-      const normalized: Item =
-        item.type === "userInterjection"
-          ? { type: "userMessage", id: item.id, text: item.text }
-          : item;
+      const normalized: Item = Session.normalizeInterjection(item);
       const index = this.items.findIndex((i) => i.id === normalized.id);
       if (index >= 0) {
         this.items[index] = Session.mergeThinkingText(this.items[index], normalized);
@@ -797,10 +817,7 @@ export class Session {
    * 未找到对应 `id` 时返回 `false`、不做任何改动。
    */
   replaceItemInPlace(item: Item): boolean {
-    const normalized: Item =
-      item.type === "userInterjection"
-        ? { type: "userMessage", id: item.id, text: item.text }
-        : item;
+    const normalized: Item = Session.normalizeInterjection(item);
     const index = this.items.findIndex((i) => i.id === normalized.id);
     if (index < 0) return false;
     this.items[index] = Session.mergeThinkingText(this.items[index], normalized);
@@ -848,10 +865,7 @@ export class Session {
     for (const item of items) {
       // Same normalisation as `upsertItems`: a mid-turn interjection renders as
       // a user bubble, so a backward page must not introduce a second shape.
-      const normalized: Item =
-        item.type === "userInterjection"
-          ? { type: "userMessage", id: item.id, text: item.text }
-          : item;
+      const normalized: Item = Session.normalizeInterjection(item);
       if (existing.has(normalized.id)) continue;
       existing.add(normalized.id);
       toInsert.push(normalized);
@@ -910,10 +924,7 @@ export class Session {
         // should read as a conversation, and the distinct protocol type exists
         // so the distinction is visible on the wire, not to require a second
         // renderer here.
-        const item: Item =
-          incoming.type === "userInterjection"
-            ? { type: "userMessage", id: incoming.id, text: incoming.text }
-            : incoming;
+        const item: Item = Session.normalizeInterjection(incoming);
         if (this.replayIds !== null) this.replayIds.add(item.id);
         // 服务端 thinking item 是权威：实时期间前端先用本地 `reasoning` 块保留流式
         // 手感，本 item 一到就**就地接管**——在原块的位置换成服务端项（位置不变），

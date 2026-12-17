@@ -408,6 +408,7 @@ mod tests {
             text: "hello".into(),
             attachments: Vec::new(),
             images: Vec::new(),
+            links: Vec::new(),
         }];
         let messages = vec![Message {
             role: Role::User,
@@ -443,6 +444,7 @@ mod tests {
                     text: "x".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 &[],
                 None,
@@ -571,6 +573,7 @@ mod tests {
                     text: "first".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 &[Message {
                     role: Role::User,
@@ -772,6 +775,7 @@ mod tests {
                     text: "回放我".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 &[],
                 None,
@@ -821,6 +825,7 @@ mod tests {
                     text: "问".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 &[Message {
                     role: Role::User,
@@ -875,6 +880,7 @@ mod tests {
                     text: "问".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
+                    links: Vec::new(),
                 }],
                 &[Message {
                     role: Role::User,

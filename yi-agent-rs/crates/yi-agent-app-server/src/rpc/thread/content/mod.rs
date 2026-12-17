@@ -566,6 +566,7 @@ mod read_items_tests {
                 text: "hi".into(),
                 attachments: vec![],
                 images: vec![],
+                links: Vec::new(),
             }],
             has_older: true,
             oldest_item_id: Some("item-0".into()),
@@ -668,6 +669,7 @@ mod read_items_tests {
                 text: "x".into(),
                 attachments: vec![],
                 images: vec![],
+                links: Vec::new(),
             })
             .collect();
         store

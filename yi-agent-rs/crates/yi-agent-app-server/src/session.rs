@@ -73,6 +73,11 @@ pub struct TurnPrompt {
     /// `prompt` 是加了清单(送给模型)的那一份;落盘/checkpoint 必须用这一份,
     /// 否则回放里的用户气泡会带上模型才该看到的清单。
     pub display_text: String,
+    /// 本轮用户附加的行内链接（UTF-8 字节偏移，相对 `display_text`）。
+    ///
+    /// 只用于回显与落盘；送给模型的 `prompt` 已由 `rewrite_links_for_prompt`
+    /// 按位置改写成 Markdown 链接。
+    pub links: Vec<crate::protocol::InlineLink>,
 }
 
 /// 一条中途追加的用户消息,投递给该 thread 的 driver。
@@ -82,7 +87,12 @@ pub struct InterjectionRequest {
     pub turn_id: String,
     /// 协议层 item id,在 RPC 入口或服务端投递入口铸好,便于客户端精确对账。
     pub interjection_id: String,
+    /// 送进模型的文本（行内链接已按位置重写为 Markdown 链接）。
     pub text: String,
+    /// 气泡回显与落盘用的用户原话（不含重写后的 Markdown）。
+    pub display_text: String,
+    /// 这条插话携带的行内链接（UTF-8 字节偏移，相对 `display_text`）。
+    pub links: Vec<crate::protocol::InlineLink>,
     /// 为 `true` 时，若未能并入当前轮（空闲到达 / turn_id 不匹配 / inbox 满 / 本轮
     /// 结束或被取消前未被消耗），不发 `turn/interjectionsReturned`，而是通过
     /// `TurnEvent::FallbackPrompt` 交给主循环自动新开一轮。

@@ -658,6 +658,7 @@ mod tests {
                             text: "干活".into(),
                             attachments: Vec::new(),
                             images: Vec::new(),
+                            links: Vec::new(),
                         },
                         crate::protocol::Item::AgentMessage {
                             id: "a-1".into(),

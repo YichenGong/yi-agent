@@ -28,6 +28,7 @@ import type { PreviewState } from "../hooks/usePreviewState";
 import type { TranscriptWindowApi } from "../hooks/useTranscriptWindow";
 import type { ViewAnchor } from "../lib/viewAnchor";
 import type { ThreadStore, ThreadView } from "../lib/threadStore";
+import type { DraftInlineLink } from "../lib/inlineLinks";
 import type { SubagentRailStore } from "../lib/subagents";
 import type { UseSideSession } from "../hooks/useSideSession";
 import type { ClientRegistry } from "../lib/clientRegistry";
@@ -237,6 +238,11 @@ export interface MainLayoutModel {
     composerFeedback: { tone: "error" | "warn" | "info"; text: string } | null;
     runSideCommand: (command: SideCommand) => Promise<boolean>;
     changeDraft: (text: string, id?: string | null) => void;
+    changeDraftState: (
+      text: string,
+      links: DraftInlineLink[],
+      id?: string | null,
+    ) => void;
     pending: Record<string, PendingAttachment[]>;
     caretSeek: { seq: number; pos: number } | null;
     composerCaret: { current: number };
@@ -380,6 +386,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     composerFeedback,
     runSideCommand,
     changeDraft,
+    changeDraftState,
     pending,
     caretSeek,
     composerCaret,
@@ -618,6 +625,14 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           conversation.kind === "side"
             ? (text) => sideSessionRef.current.setDraft(text)
             : changeDraft
+        }
+        // 行内链接与草稿同属主会话：旁支没有链接编辑，传空数组且不接回调，
+        // 避免把父会话的链接串进旁支输入框。
+        draftLinks={conversation.kind === "side" ? [] : (current?.draftLinks ?? [])}
+        onDraftStateChange={
+          conversation.kind === "side"
+            ? undefined
+            : (text, links, id) => changeDraftState(text, links, id ?? sess.currentId)
         }
         cardRef={composerCardRef}
         // 拖放落点判定的是父输入卡片的矩形；旁支没有附件入口，

@@ -319,6 +319,14 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "input.modelAria": "Model: {label}",
   "input.effortAria": "Reasoning effort: {label}",
   "input.modelNotFound": "Model not found; it may have been deleted",
+  "input.link.titleCreate": "Add link",
+  "input.link.titleEdit": "Edit link",
+  "input.link.placeholder": "Enter a URL (e.g. example.com/doc)",
+  "input.link.save": "Save",
+  "input.link.cancel": "Cancel",
+  "input.link.open": "Open link",
+  "input.link.unlink": "Unlink",
+  "input.link.invalidUrl": "Enter a valid http(s) URL",
 
   // ══════════════════════════════════════════════════════════════════════════
   // status.*
