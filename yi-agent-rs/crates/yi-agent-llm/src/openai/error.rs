@@ -9,7 +9,7 @@ use yi_agent_core::ProviderError;
 /// | 401, 403          | `Auth`                       |
 /// | 429               | `RateLimited`                |
 /// | 400, 422          | `InvalidRequest`             |
-/// | 500..=599         | `Server`                     |
+/// | 499, 500..=599    | `Server`                     |
 /// | other 4xx         | `InvalidRequest` (deterministic) |
 /// | other 5xx         | `Server`                     |
 pub async fn map_status_error(resp: reqwest::Response) -> ProviderError {
@@ -25,7 +25,7 @@ pub fn map_status_error_from(status: u16, body: &str) -> ProviderError {
         401 | 403 => ProviderError::Auth(format!("{}: {}", status, body)),
         429 => ProviderError::RateLimited,
         400 | 422 => ProviderError::InvalidRequest(format!("{}: {}", status, body)),
-        500..=599 => ProviderError::Server(format!("{}: {}", status, body)),
+        499..=599 => ProviderError::Server(format!("{}: {}", status, body)),
         // 其余 4xx 是确定性的客户端错误（404 路由/模型不存在、413 请求过大……）：
         // 归为 `Server` 会被重投逻辑误当成可重试的 5xx，故按 `InvalidRequest` 归类。
         _ => ProviderError::InvalidRequest(format!("unexpected status {}: {}", status, body)),
@@ -116,6 +116,14 @@ mod tests {
             map_status_error_from(401, "nope"),
             ProviderError::Auth(_)
         ));
+    }
+
+    #[test]
+    fn status_499_is_classified_as_retryable_server_error() {
+        assert_eq!(
+            map_status_error_from(499, "client closed request"),
+            ProviderError::Server("499: client closed request".to_string())
+        );
     }
 
     #[test]
