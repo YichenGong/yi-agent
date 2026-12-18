@@ -25,7 +25,7 @@ pub fn map_status_error_from(status: u16, body: &str) -> ProviderError {
         401 | 403 => ProviderError::Auth(format!("{}: {}", status, body)),
         429 => ProviderError::RateLimited,
         400 | 422 => ProviderError::InvalidRequest(format!("{}: {}", status, body)),
-        499 | 500..=599 => ProviderError::Server(format!("{}: {}", status, body)),
+        499..=599 => ProviderError::Server(format!("{}: {}", status, body)),
         // 其余 4xx 是确定性的客户端错误（404 路由/模型不存在、413 请求过大……）：
         // 归为 `Server` 会被重投逻辑误当成可重试的 5xx，故按 `InvalidRequest` 归类。
         _ => ProviderError::InvalidRequest(format!("unexpected status {}: {}", status, body)),
