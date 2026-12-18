@@ -471,10 +471,15 @@ async fn contract_usage_keeps_input_and_output() {
     }
 }
 
-/// 错误码分类：401 → Auth，429 → RateLimited，500 → Server。
+/// 错误码分类：401 → Auth，429 → RateLimited，499/500 → Server。
 #[tokio::test]
 async fn contract_error_status_mapping() {
-    let cases = [(401u16, "auth"), (429, "rate"), (500, "server")];
+    let cases = [
+        (401u16, "auth"),
+        (429, "rate"),
+        (499, "server"),
+        (500, "server"),
+    ];
     for kind in KINDS {
         for (status, label) in cases {
             let server = MockServer::start().await;
@@ -618,6 +623,78 @@ async fn contract_agent_retries_a_stream_failure_then_completes() {
                 .count(),
             1,
             "{channel:?}: the user message must be recorded exactly once"
+        );
+    }
+}
+
+/// 跨层验收（HTTP 499）：服务端首次返回 HTTP 499，第二次返回正常 SSE。
+/// 三个通道（Anthropic / OpenAI Chat / OpenAI Responses）都必须触发一次
+/// `RetryCause::ServerError` 重试并最终正常收尾。
+#[tokio::test]
+async fn contract_agent_retries_http_499_then_completes() {
+    use wiremock::Request;
+    use yi_agent_core::agent::AgentConfig;
+    use yi_agent_core::{Agent, AgentEvent, DoneReason, RetryCause, ToolRegistry};
+
+    for channel in CHANNELS {
+        let script = retry_script(channel);
+        let server = MockServer::start().await;
+        let attempts: Arc<std::sync::atomic::AtomicUsize> =
+            Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        Mock::given(method("POST"))
+            .and(path(script.path))
+            .respond_with(move |_req: &Request| {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(499).set_body_string("client closed request")
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(script.success_body)
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let agent_config = AgentConfig {
+            model: "test-model".into(),
+            think_idle_timeout: None,
+            think_stall_backoff_base: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let mut agent = Agent::new(
+            retry_provider(channel, &server.uri()),
+            Arc::new(ToolRegistry::new()),
+            agent_config,
+        );
+        let events = collect_agent_events(agent.run("go".into()).await.unwrap()).await;
+
+        let causes: Vec<RetryCause> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderRetry { cause, .. } => Some(*cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![RetryCause::ServerError],
+            "{channel:?}: HTTP 499 must be retried as ServerError: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Done {
+                    reason: DoneReason::EndTurn
+                })
+            ),
+            "{channel:?}: the retried turn must finish cleanly: {events:?}"
+        );
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{channel:?}: the client must resend the request once after HTTP 499"
         );
     }
 }
