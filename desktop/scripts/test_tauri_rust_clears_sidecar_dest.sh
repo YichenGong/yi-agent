@@ -26,15 +26,20 @@ FAKE="$TMP/fake-cargo"
 cat > "$FAKE" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-dest="${CARGO_TARGET_DIR:-}/debug/build/yi-agent"
-# (a) 进入 cargo 时落点必须已经被清掉，否则 tauri-build 会 panic。
-if [ -e "$dest" ] || [ -L "$dest" ]; then
-  echo "FAIL: sidecar dest still present when cargo started: $dest" >&2
-  exit 9
-fi
-# 模拟 tauri-build 的副作用：把 sidecar 写成**文件**。
-mkdir -p "$(dirname "$dest")"
-printf 'sidecar' > "$dest"
+dest_dir="${CARGO_TARGET_DIR:-}/debug/build"
+# (a) 进入 cargo 时两个落点都必须已经被清掉，否则 tauri-build 会 panic。
+for name in yi-agent yi-agent.exe; do
+  d="$dest_dir/$name"
+  if [ -e "$d" ] || [ -L "$d" ]; then
+    echo "FAIL: sidecar dest still present when cargo started: $d" >&2
+    exit 9
+  fi
+done
+# 模拟 tauri-build 的副作用：把 sidecar 写成**文件**（Windows 上带 .exe）。
+mkdir -p "$dest_dir"
+for name in yi-agent yi-agent.exe; do
+  printf 'sidecar' > "$dest_dir/$name"
+done
 EOF
 chmod +x "$FAKE"
 
@@ -57,6 +62,12 @@ if [ -e "$TARGET/debug/build/yi-agent" ] || [ -L "$TARGET/debug/build/yi-agent" 
   bad "sidecar dest left behind after cargo exited (next cargo would fail with ENOTDIR)"
 else
   ok "sidecar dest is cleared again after cargo exits"
+fi
+
+if [ -e "$TARGET/debug/build/yi-agent.exe" ] || [ -L "$TARGET/debug/build/yi-agent.exe" ]; then
+  bad "Windows .exe sidecar dest left behind after cargo exited"
+else
+  ok "Windows .exe sidecar dest is cleared again after cargo exits"
 fi
 
 # 事故现场的目录内容也应被清掉（不能只删一部分）。

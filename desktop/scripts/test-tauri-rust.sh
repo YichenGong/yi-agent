@@ -46,9 +46,20 @@ CREATED_BIN=0
 
 # cargo 的 target 目录：只从 cargo metadata / CARGO_TARGET_DIR 推导，
 # 不假定是 src-tauri/target（CI 把它指到 $HOME/cargo-target/*）。
-TARGET_DIR="$(cargo metadata --manifest-path "$MANIFEST" \
-  --format-version 1 --no-deps 2>/dev/null \
-  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+# 先用 node 解析 JSON（Windows 上 target_directory 含反斜杠，JSON 里是 `\\`，
+# 直接 sed 抓出来会留下双反斜杠导致路径无效）；node 不可用时退回 sed 并反转义。
+metadata_raw="$(cargo metadata --manifest-path "$MANIFEST" \
+  --format-version 1 --no-deps 2>/dev/null || true)"
+TARGET_DIR=""
+if [ -n "$metadata_raw" ] && command -v node >/dev/null 2>&1; then
+  TARGET_DIR="$(printf '%s' "$metadata_raw" \
+    | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);if(j.target_directory)process.stdout.write(j.target_directory)}catch{}})' 2>/dev/null || true)"
+fi
+if [ -z "$TARGET_DIR" ]; then
+  TARGET_DIR="$(printf '%s' "$metadata_raw" \
+    | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' \
+    | sed 's/\\\\/\\/g')"
+fi
 [ -n "$TARGET_DIR" ] || TARGET_DIR="$HERE/src-tauri/target"
 # 测试跑在 debug profile 下（cargo test 的默认）。
 PROFILE=debug

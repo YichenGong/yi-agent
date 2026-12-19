@@ -57,7 +57,7 @@ while IFS= read -r f; do
     test_scripts_target_dir.sh) continue ;;  # 本文件自身含有这些字面量
   esac
   if grep -vE '^[[:space:]]*(#|//)' "$f" \
-      | grep -qE '"[^"]*yi-agent-rs/target/(debug|release)|src-tauri/target/release'; then
+      | grep -qE "[\"'\`][^\"'\`]*yi-agent-rs/target/(debug|release)|src-tauri/target/release"; then
     hardcoded="$hardcoded
        $(basename "$f") hardcodes a target path"
   fi
