@@ -26,7 +26,7 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
   `workspace/*`、`thread/*`、`turn/*`、`model/*`、`onboarding/*`、`fs/listDir`、
   `agent/*`、`side/*` 走活动槽位；审批带 `sourceSlot`，回包发回来源槽位。
 
-## 完成情况（12 项验收）
+## 完成情况（12 项验收 + Windows 客户端适配）
 
 - [x] **1 开关与门禁**：`remote_ssh` 关时侧栏无切换器、设置页无远程分区，非
       清理类命令一律被闸门拒绝 — `desktop/src-tauri/src/bridge.rs:1572`
@@ -123,3 +123,13 @@ cd desktop && npx tsc --noEmit && npx vitest run
 # 全量门禁
 cd yi-agent-rs && cargo fmt --all && just ci
 ```
+
+
+## Windows 客户端适配（spec 2026-12-19-windows-support-design Task 9）
+
+设计见 [Windows 支持与双端共存版本设计](../superpowers/specs/2026-12-19-windows-support-design.md) §3.7，计划见[同名 plan](../superpowers/plans/2026-12-19-windows-support.md)。Windows 上 `ssh` / `scp` / `ssh-keyscan` 来自「可选功能 → OpenSSH 客户端」，默认可能没装；以下把客户端路径与提示跨平台化，纯逻辑由参数化函数在任意平台单测。
+
+- [x] **空设备路径按平台取值** — `desktop/src-tauri/src/remote/install.rs:143` 的 `global_known_hosts_null_path()` 走 `global_known_hosts_null_path_for(cfg!(windows))`（`:148`）：Unix 返回 `/dev/null`，Windows 返回 `NUL`（OpenSSH for Windows 会把 `/dev/null` 当相对路径去读而报错）。用于生成 `-o GlobalKnownHostsFile=...` 与临时 known_hosts 的配置。判据：`cd desktop/src-tauri && cargo test --lib remote::install`（32 passed，含 `global_known_hosts_null_path_differs_by_platform`）
+- [x] **本地路径规范化** — `install.rs:160` 的 `normalize_scp_local_path(path)` / `:165` 的 `normalize_local_path_for(path, windows)`：Windows 上 OpenSSH 把 `\` 当转义符，统一换成 `/`；Unix 路径原样保留（`\` 在 Unix 文件名里合法）。`UserKnownHostsFile` 与 `scp` 本地参数共用同一套规范化。判据：`missing` 同名测试 `normalize_local_path_handles_windows_and_unix`
+- [x] **客户端缺失时给出 Windows 安装指引** — `install.rs:177` 的 `missing_client_hint(windows)`：Windows 提示在「设置 → 系统 → 可选功能 → OpenSSH 客户端」启用，或执行 `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`；Unix 提示安装 `openssh-client`/`openssh`。`launch_error`（`:187`）与 `ensure_ssh_client_available`（`:203` / `:208` 的 `_for`）在 `ErrorKind::NotFound` 时带上这段指引，而不是只报 `program not found`。判据：测试 `missing_ssh_client_reports_windows_openssh_hint`、`ensure_ssh_client_available_accepts_an_installed_client`
+- [x] **`ensure_ssh_client_available` 先探活再用** — `install.rs:203` 在启动 `ssh` / `scp` / `ssh-keyscan` 前执行 `program -V`（stdin/stdout/stderr 全部 `null`，只需能启动，退出码非零也算可用——`scp -V` / `ssh-keyscan -V` 会打印 usage 并返回非零），仅 `NotFound` 映射为缺失指引。判据：`cd desktop/src-tauri && cargo test --lib remote::`（远程模块全部单测通过）
