@@ -402,6 +402,15 @@ html[data-mobile="true"] {
   display: none;
 }
 
+/*
+ * 移动端顶栏整条收起：主区顶bar 在非 macOS 上不带 `.app-titlebar`（Windows/Linux
+ * 由系统绘制标题栏），上面那条规则覆盖不到它；窄视口下它里面的按钮本来也都
+ * 按 `isMobile` 收起了，留着只会占一条 36px 的空栏。
+ */
+[data-mobile="true"] [data-main-topbar] {
+  display: none;
+}
+
 /* Windows 由系统绘制原生标题栏（decorations: true），自绘的拖拽条不再需要。 */
 [data-platform="windows"] .app-titlebar {
   display: none;

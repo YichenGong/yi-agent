@@ -10,6 +10,11 @@
 //!
 //! 这里向登录 shell 问一次 `PATH`，只取这一个变量。只影响本地 sidecar 及其
 //! 子进程，不改 App 自己的环境，也不碰远端槽位。
+//!
+//! Windows：`PATH` 由系统在进程创建时继承（且用 `;` 分隔，与下面按 `:` 切分的
+//! `merge_paths` 不兼容），所以整个探测链路只在非 Windows 编译；Windows 的
+//! `resolve()` 直接返回 `None`。`parse_probe_output` / `merge_paths` /
+//! `probe_with` 保留给测试用（它们的测试在 Windows 上也会编译并运行）。
 
 /// 探测输出的边界标记。
 ///
@@ -24,7 +29,7 @@ const END: &str = "__YI_AGENT_PATH_END__";
 ///
 /// 登录脚本里可能有拖着不返回的东西（网络挂载、慢速插件）。探测失败就退回
 /// 继承来的 `PATH`，不能让 App 启动被它拖住。
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// 从探测输出里取出 `PATH`。
@@ -74,7 +79,7 @@ pub fn merge_paths(login_shell: &str, inherited: Option<&str>) -> String {
 /// 拉起用户登录 shell，读一次 `PATH`。
 ///
 /// 失败（shell 不存在、超时、脚本写坏了）返回 `None`。
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 pub fn probe() -> Option<String> {
     probe_with(std::env::var("SHELL").ok().as_deref(), PROBE_TIMEOUT)
 }

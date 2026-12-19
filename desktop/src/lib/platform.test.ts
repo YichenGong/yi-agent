@@ -98,6 +98,8 @@ describe("detectPlatform", () => {
     const dir = String((import.meta as unknown as { dirname: string }).dirname);
     const css = readFileSync(`${dir}/../index.css`, "utf8");
     expect(css).toMatch(/\[data-platform="windows"\]\s+\.app-titlebar\s*\{[^}]*display:\s*none/);
+    // 非 macOS 的主区顶栏不带 `.app-titlebar`，移动端要靠单独一条规则把它整条收起。
+    expect(css).toMatch(/\[data-mobile="true"\]\s+\[data-main-topbar\]\s*\{[^}]*display:\s*none/);
   });
 });
 
