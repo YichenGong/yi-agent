@@ -11,7 +11,8 @@
 //   3. npm ci (unless YI_SKIP_NPM_CI=1), npm run sidecar:release, npm run build,
 //      npx tauri build --config <tmp> --bundles nsis,msi
 //   4. verify the NSIS installer's ProductVersion via PowerShell
-//   5. sign with AzureSignTool or signtool when signing env vars are present,
+//   5. sign with Azure Trusted Signing (signtool + Azure.CodeSigning.Dlib.dll)
+//      or a local certificate (signtool) when signing env vars are present,
 //      then verify the Authenticode signature
 //   6. copy .exe/.msi + .sha256 to <release-dir> (default yi-agent-rs/dist)
 //      and to yi-agent-rs/yi-agent-cli/platforms/win32-x64/installer/
@@ -20,12 +21,16 @@
 // the entry point only runs when this file is invoked directly.
 //
 // Env:
-//   Signing (optional, either one enables signing):
-//     Azure Trusted Signing (AzureSignTool):
+//   Signing (optional, either provider enables signing):
+//     Azure Trusted Signing (signtool /dlib Azure.CodeSigning.Dlib.dll /dmdf metadata.json):
 //       AZURE_SIGNING_ENDPOINT  e.g. https://weu.codesigning.azure.net
 //       AZURE_SIGNING_ACCOUNT   trusted signing account name
 //       AZURE_SIGNING_PROFILE   certificate profile name
-//       AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
+//       AZURE_CODE_SIGNING_DLIB optional path to Azure.CodeSigning.Dlib.dll
+//                               (default: resolved from PATH)
+//       Authentication uses the Azure credential chain (DefaultAzureCredential):
+//       either managed identity / az login, or AZURE_TENANT_ID + AZURE_CLIENT_ID +
+//       AZURE_CLIENT_SECRET for a service principal.
 //     Certificate file (signtool):
 //       WINDOWS_SIGN_CERT_PFX, WINDOWS_SIGN_CERT_PASSWORD
 //     Certificate in the Windows store (signtool):
@@ -171,43 +176,42 @@ export function sha256Hex(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
 }
 
-/// AzureSignTool arguments for a list of files. Returns null when the
-/// Azure Trusted Signing env vars are not fully configured.
-export function buildAzureSignToolArgs(env, files) {
+/// Azure Trusted Signing metadata for signtool's `/dmdf`. Returns null unless
+/// all three Trusted Signing values are set. Authentication (tenant/client id/
+/// client secret, OIDC, managed identity, az login) is handled by the Azure
+/// credential chain via Azure.CodeSigning.Dlib.dll, not by these fields.
+export function buildTrustedSigningMetadata(env) {
   const e = env || {};
   const endpoint = e.AZURE_SIGNING_ENDPOINT;
   const account = e.AZURE_SIGNING_ACCOUNT;
   const profile = e.AZURE_SIGNING_PROFILE;
-  const tenant = e.AZURE_TENANT_ID;
-  const clientId = e.AZURE_CLIENT_ID;
-  const clientSecret = e.AZURE_CLIENT_SECRET;
-  if (!endpoint || !profile || !tenant || !clientId || !clientSecret) {
-    return null;
-  }
-  const args = [
+  if (!endpoint || !account || !profile) return null;
+  return {
+    Endpoint: endpoint,
+    CodeSigningAccountName: account,
+    CertificateProfileName: profile,
+  };
+}
+
+/// signtool arguments for Azure Trusted Signing:
+///   signtool sign /v /debug /fd SHA256 /tr <ts> /td SHA256
+///     /dlib <Azure.CodeSigning.Dlib.dll> /dmdf <metadata.json> <files...>
+export function buildTrustedSigningArgs(metadataPath, dlibPath, files) {
+  return [
     "sign",
-    "-kvu",
-    endpoint,
-    "-kvc",
-    profile,
-    "-kvt",
-    tenant,
-    "-kvi",
-    clientId,
-    "-kvs",
-    clientSecret,
-    "-tr",
-    "http://timestamp.digicert.com",
-    "-td",
-    "sha256",
-    "-fd",
-    "sha256",
-    "-v",
-  ];
-  if (account) {
-    args.push("-kau", account);
-  }
-  return args.concat(files);
+    "/v",
+    "/debug",
+    "/fd",
+    "SHA256",
+    "/tr",
+    "http://timestamp.acs.microsoft.com",
+    "/td",
+    "SHA256",
+    "/dlib",
+    dlibPath,
+    "/dmdf",
+    metadataPath,
+  ].concat(files);
 }
 
 /// signtool arguments for a list of files. Returns null when no certificate
@@ -237,13 +241,21 @@ export function buildSigntoolArgs(env, files) {
 }
 
 /// Decide how to sign. Azure Trusted Signing wins when configured, otherwise
-/// signtool. Returns { tool: "azure" | "signtool" | null, args, reason }.
+/// signtool with a local certificate.
+/// Returns { tool: "trusted-signing" | "signtool" | null, args, reason, ... }.
+/// For "trusted-signing" the caller writes `metadata` to a JSON file and builds
+/// the signtool args with `buildTrustedSigningArgs(metadataPath, dlibPath, files)`.
 export function planSigning(env, files) {
-  const azureArgs = buildAzureSignToolArgs(env, files);
-  if (azureArgs) {
+  const metadata = buildTrustedSigningMetadata(env);
+  if (metadata) {
+    const dlibPath =
+      (env && env.AZURE_CODE_SIGNING_DLIB) || "Azure.CodeSigning.Dlib.dll";
     return {
-      tool: "azure",
-      args: azureArgs,
+      tool: "trusted-signing",
+      metadata,
+      dlibPath,
+      files: (files || []).slice(),
+      args: [],
       reason: "Azure Trusted Signing env configured",
     };
   }
@@ -256,6 +268,56 @@ export function planSigning(env, files) {
     };
   }
   return { tool: null, args: [], reason: "no signing env configured" };
+}
+
+/// Quotes one argument for a `cmd.exe /c` command line. Simple tokens are left
+/// bare; anything with whitespace or cmd metacharacters is double-quoted.
+export function quoteCmdArg(arg) {
+  const s = String(arg);
+  if (s.length > 0 && !/[\s"&|<>^()!]/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+/// Plan how to invoke a tool. `.exe` tools (cargo, powershell, signtool,
+/// AzureSignTool) run directly with shell: false. On win32, npm/npx are `.cmd`
+/// shims: Node refuses `.cmd` without a shell (EINVAL) and PATHEXT is not
+/// resolved by execFileSync, so route them through `cmd.exe /d /s /c "<line>"`
+/// with literal argument joining.
+export function planCommand(cmd, args, options = {}) {
+  const platform = options.platform || process.platform;
+  const list = (args || []).map(String);
+  const base = String(cmd);
+  const isNpmLauncher =
+    base === "npm" || base === "npx" || base === "npm.cmd" || base === "npx.cmd";
+  if (platform === "win32" && isNpmLauncher) {
+    const comspec = options.comspec || "cmd.exe";
+    const line = [base, ...list].map(quoteCmdArg).join(" ");
+    return {
+      command: comspec,
+      args: ["/d", "/s", "/c", `"${line}"`],
+      windowsVerbatimArguments: true,
+      shell: false,
+    };
+  }
+  return { command: base, args: list, shell: false };
+}
+
+const SECRET_FLAGS = new Set(["/p", "/kp", "-kvs"]);
+
+/// Replace values that follow a secret-bearing flag so logged command lines
+/// never print passwords or client secrets.
+export function redactArgs(args) {
+  const list = (args || []).map(String);
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const flag = list[i];
+    out.push(flag);
+    if (SECRET_FLAGS.has(flag.toLowerCase()) && i + 1 < list.length) {
+      out.push("***");
+      i++;
+    }
+  }
+  return out;
 }
 
 function psQuote(value) {
@@ -337,8 +399,27 @@ function log(msg) {
 }
 
 function run(cmd, args, opts = {}) {
-  log(`${cmd} ${args.join(" ")}`);
-  return execFileSync(cmd, args, { stdio: "inherit", ...opts });
+  const plan = planCommand(cmd, args, {
+    platform: process.platform,
+    comspec: process.env.ComSpec,
+  });
+  log(
+    `${plan.command} ${redactArgs(plan.args)
+      .map((a) => `${a}`)
+      .join(" ")}` +
+      (plan.windowsVerbatimArguments ? " [windowsVerbatimArguments]" : "")
+  );
+  const execOpts = {
+    shell: plan.shell,
+    ...(plan.windowsVerbatimArguments
+      ? { windowsVerbatimArguments: true }
+      : {}),
+    ...opts,
+  };
+  return execFileSync(plan.command, plan.args, {
+    stdio: "inherit",
+    ...execOpts,
+  });
 }
 
 function capture(cmd, args, opts = {}) {
@@ -358,7 +439,10 @@ function resolveTauriTargetDir() {
     const parsed = JSON.parse(raw);
     if (parsed && parsed.target_directory) return parsed.target_directory;
   } catch (_) {
-    // fall through to default
+    // fall through to CARGO_TARGET_DIR / default
+  }
+  if (process.env.CARGO_TARGET_DIR) {
+    return resolve(process.env.CARGO_TARGET_DIR);
   }
   return join(TAURI_DIR, "target");
 }
@@ -434,8 +518,24 @@ function signAndVerify(files) {
     log(`signing skipped: ${plan.reason}`);
     return;
   }
-  if (plan.tool === "azure") {
-    run("AzureSignTool", plan.args);
+  if (plan.tool === "trusted-signing") {
+    const metadataPath = join(
+      tmpdir(),
+      `yi-agent-trusted-signing-${process.pid}.json`
+    );
+    try {
+      writeFileSync(metadataPath, `${JSON.stringify(plan.metadata, null, 2)}\n`);
+      run(
+        "signtool",
+        buildTrustedSigningArgs(metadataPath, plan.dlibPath, files)
+      );
+    } finally {
+      try {
+        rmSync(metadataPath, { force: true });
+      } catch (_) {
+        // best effort cleanup
+      }
+    }
   } else {
     run("signtool", plan.args);
   }
@@ -470,7 +570,8 @@ async function main() {
       run("npm", ["ci"], { cwd: DESKTOP_DIR });
     }
     run("npm", ["run", "sidecar:release"], { cwd: DESKTOP_DIR });
-    run("npm", ["run", "build"], { cwd: DESKTOP_DIR });
+    // The frontend build runs once via tauri.conf.json `build.beforeBuildCommand`
+    // ("npm run build"); do not call `npm run build` here as well.
 
     const targetDir = resolveTauriTargetDir();
     clearStaleExternalBin(targetDir);

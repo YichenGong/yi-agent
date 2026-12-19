@@ -399,3 +399,93 @@ test('invariant: injected internal failure exits 0 and warns on stderr', () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// --- entry.js: platform package resolution ---
+
+function runEntryWithFakePlatformPkg(root, {
+  platform,
+  arch = 'x64',
+  binFileName,
+}) {
+  const pkgDir = path.join(root, 'node_modules', '@yi-agent', `yi-agent-${platform}-${arch}`);
+  const binDir = path.join(pkgDir, 'binaries');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(pkgDir, 'package.json'),
+    JSON.stringify({ name: `@yi-agent/yi-agent-${platform}-${arch}`, version: '0.0.0' })
+  );
+  const binPath = path.join(binDir, binFileName);
+  fs.writeFileSync(binPath, 'fake-binary');
+
+  const reportPath = path.join(root, 'spawn-report.json');
+  const preload = path.join(root, 'entry-preload.js');
+  fs.writeFileSync(
+    preload,
+    "'use strict';\n" +
+      "const fs = require('fs');\n" +
+      "const path = require('path');\n" +
+      "const Module = require('module');\n" +
+      "const cp = require('child_process');\n" +
+      `const pkgDir = ${JSON.stringify(pkgDir)};\n` +
+      `const reportPath = ${JSON.stringify(reportPath)};\n` +
+      `Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });\n` +
+      `Object.defineProperty(process, 'arch', { value: ${JSON.stringify(arch)} });\n` +
+      "const origResolve = Module._resolveFilename;\n" +
+      "Module._resolveFilename = function (request, ...rest) {\n" +
+      "  if (request === `@yi-agent/yi-agent-${process.platform}-${process.arch}/package.json`) {\n" +
+      "    return path.join(pkgDir, 'package.json');\n" +
+      "  }\n" +
+      "  return origResolve.call(this, request, ...rest);\n" +
+      "};\n" +
+      "cp.spawn = function (file, args) {\n" +
+      "  fs.writeFileSync(reportPath, JSON.stringify({ file, args }));\n" +
+      "  const handlers = {};\n" +
+      "  const child = {\n" +
+      "    on(evt, fn) { handlers[evt] = fn; return child; },\n" +
+      "  };\n" +
+      "  setImmediate(() => { if (handlers.close) handlers.close(0); });\n" +
+      "  return child;\n" +
+      "};\n"
+  );
+
+  const ENTRY = path.resolve(__dirname, 'entry.js');
+  const res = spawnSync(
+    process.execPath,
+    ['-r', preload, ENTRY, '--version', '--json'],
+    { encoding: 'utf8', cwd: root }
+  );
+  return { res, reportPath, binPath };
+}
+
+test('entry.js: resolves binaries/yi-agent.exe on win32-x64', () => {
+  const root = makeTempDir();
+  try {
+    const { res, reportPath, binPath } = runEntryWithFakePlatformPkg(root, {
+      platform: 'win32',
+      binFileName: 'yi-agent.exe',
+    });
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    assert.equal(report.file, binPath);
+    assert.match(report.file, /yi-agent\.exe$/);
+    assert.deepEqual(report.args, ['--version', '--json']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('entry.js: resolves binaries/yi-agent (no suffix) on darwin-x64', () => {
+  const root = makeTempDir();
+  try {
+    const { res, reportPath, binPath } = runEntryWithFakePlatformPkg(root, {
+      platform: 'darwin',
+      binFileName: 'yi-agent',
+    });
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    assert.equal(report.file, binPath);
+    assert.match(report.file, /yi-agent$/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
