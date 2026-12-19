@@ -37,20 +37,31 @@ fi
 
 target_dir="${1%/}"
 profile="$2"
-dest="$target_dir/$profile/build/yi-agent"
+build_dir="$target_dir/$profile/build"
 
-[ -e "$dest" ] || [ -L "$dest" ] || exit 0
+# Windows 上 tauri-build 的落点是 `yi-agent.exe`，Unix 上是 `yi-agent`。
+# 两个名字都查，避免跨平台产物残留。
+status=0
+for name in yi-agent yi-agent.exe; do
+  dest="$build_dir/$name"
+  [ -e "$dest" ] || [ -L "$dest" ] || continue
 
-# 只清这个名字下的东西：它是 tauri-build 的落点，不是 cargo 的正常缓存树根。
-# 解标志再删：self-hosted runner 上残留过 uchg / 只读位（package-npm-app.sh
-# 有同一段历史教训），先尽力解开，仍删不掉才算真错误。
-chmod -Rf u+w "$dest" 2>/dev/null || true
-chflags -Rf nouchg noschg "$dest" 2>/dev/null || true
-rm -rf "$dest" 2>/dev/null || true
+  # 只清这个名字下的东西：它是 tauri-build 的落点，不是 cargo 的正常缓存树根。
+  # 解标志再删：self-hosted runner 上残留过 uchg / 只读位（package-npm-app.sh
+  # 有同一段历史教训），先尽力解开，仍删不掉才算真错误。
+  chmod -Rf u+w "$dest" 2>/dev/null || true
+  if command -v chflags >/dev/null 2>&1; then
+    chflags -Rf nouchg noschg "$dest" 2>/dev/null || true
+  fi
+  rm -rf "$dest" 2>/dev/null || true
 
-if [ -e "$dest" ] || [ -L "$dest" ]; then
-  echo "ERROR: cannot remove stale sidecar dest: $dest" >&2
-  ls -ldO "$dest" >&2 || true
-  exit 1
-fi
-echo "cleared stale sidecar dest: $dest"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "ERROR: cannot remove stale sidecar dest: $dest" >&2
+    ls -ldO "$dest" >&2 || true
+    status=1
+  else
+    echo "cleared stale sidecar dest: $dest"
+  fi
+done
+
+exit "$status"

@@ -11,7 +11,9 @@
 #   3. 中间态 dest 是指向已删除目标的坏软链
 #   4. dest 不存在：幂等，exit 0
 #   5. 不误删同层其它构建产物
-#   6. 参数个数不对退 2
+#   6. profile 分离：清 debug 不能动 release
+#   7. Windows 的 yi-agent.exe 落点同样会被清掉（与 yi-agent 并存时都清）
+#   8. 参数个数不对退 2
 #
 # 退出码：0 = 全通过；1 = 有断言失败。
 set -euo pipefail
@@ -85,6 +87,28 @@ if [ ! -e "$TMP/t6/debug/build/yi-agent" ] && [ -d "$TMP/t6/release/build/yi-age
   ok "touches only the requested profile"
 else
   bad "cleared the wrong profile directory"
+fi
+
+# --- 6b. Windows `.exe` 落点（与 Unix 落点并存时都要清掉） ----------------
+mkdir -p "$TMP/t6b/debug/build/yi-agent/abc/out"
+printf 'sidecar\n' > "$TMP/t6b/debug/build/yi-agent.exe"
+if bash "$SCRIPT" "$TMP/t6b" debug >/dev/null; then
+  if [ ! -e "$TMP/t6b/debug/build/yi-agent" ] && [ ! -e "$TMP/t6b/debug/build/yi-agent.exe" ]; then
+    ok "removes both yi-agent and yi-agent.exe dests"
+  else
+    bad "Windows .exe dest (or its Unix sibling) survived"
+  fi
+else
+  bad "exited non-zero for a .exe dest"
+fi
+
+# 只有 .exe 时也要清掉（Windows-only 产物残留场景）。
+mkdir -p "$TMP/t6c/debug/build"
+printf 'sidecar\n' > "$TMP/t6c/debug/build/yi-agent.exe"
+if bash "$SCRIPT" "$TMP/t6c" debug >/dev/null && [ ! -e "$TMP/t6c/debug/build/yi-agent.exe" ]; then
+  ok "removes a Windows .exe dest on its own"
+else
+  bad "Windows .exe dest survived on its own"
 fi
 
 # --- 7. 参数校验 ----------------------------------------------------------
