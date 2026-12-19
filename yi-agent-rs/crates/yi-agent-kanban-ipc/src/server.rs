@@ -16,7 +16,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::Value;
@@ -57,6 +57,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(200);
 #[cfg(any(unix, test))]
 struct EvaluatedReply {
     frame: Vec<u8>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     ok_outcome: Option<(String, Value)>,
 }
 

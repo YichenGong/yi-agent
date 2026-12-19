@@ -1,3 +1,8 @@
+// Windows Phase 0: the daemon body is Unix-only and compiled out; the
+// helpers below stay in place for Phase 1 (Named Pipe) and would otherwise
+// trip `dead_code` under `-D warnings`.
+#![cfg_attr(windows, allow(dead_code))]
+
 use super::*;
 
 pub(crate) const CONFIRMATION_TTL: Duration = Duration::from_secs(60);
