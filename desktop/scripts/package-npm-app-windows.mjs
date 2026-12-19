@@ -1,0 +1,547 @@
+#!/usr/bin/env node
+// Build the Windows desktop app (NSIS + MSI) and stage the installers for
+// release: the GitHub Release output dir and the npm win32-x64 platform package.
+//
+// Usage (from anywhere; runs on Windows):
+//   node desktop/scripts/package-npm-app-windows.mjs <version> [release-dir]
+//
+// Steps:
+//   1. read/validate <version> against yi-agent-rs/Cargo.toml
+//   2. merge version + bundle targets into a temporary tauri windows config
+//   3. npm ci (unless YI_SKIP_NPM_CI=1), npm run sidecar:release, npm run build,
+//      npx tauri build --config <tmp> --bundles nsis,msi
+//   4. verify the NSIS installer's ProductVersion via PowerShell
+//   5. sign with AzureSignTool or signtool when signing env vars are present,
+//      then verify the Authenticode signature
+//   6. copy .exe/.msi + .sha256 to <release-dir> (default yi-agent-rs/dist)
+//      and to yi-agent-rs/yi-agent-cli/platforms/win32-x64/installer/
+//
+// Pure helpers are exported so the logic can be unit-tested on macOS/Linux;
+// the entry point only runs when this file is invoked directly.
+//
+// Env:
+//   Signing (optional, either one enables signing):
+//     Azure Trusted Signing (AzureSignTool):
+//       AZURE_SIGNING_ENDPOINT  e.g. https://weu.codesigning.azure.net
+//       AZURE_SIGNING_ACCOUNT   trusted signing account name
+//       AZURE_SIGNING_PROFILE   certificate profile name
+//       AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
+//     Certificate file (signtool):
+//       WINDOWS_SIGN_CERT_PFX, WINDOWS_SIGN_CERT_PASSWORD
+//     Certificate in the Windows store (signtool):
+//       WINDOWS_SIGN_CERT_THUMBPRINT
+//   YI_SKIP_NPM_CI=1  skip `npm ci` (workflow already installed deps)
+
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const DESKTOP_DIR = resolve(HERE, "..");
+export const REPO_ROOT = resolve(DESKTOP_DIR, "..");
+export const CARGO_TOML = join(REPO_ROOT, "yi-agent-rs", "Cargo.toml");
+export const TAURI_DIR = join(DESKTOP_DIR, "src-tauri");
+export const WINDOWS_CONF = join(TAURI_DIR, "tauri.windows.conf.json");
+export const RELEASE_OUT_DEFAULT = join(REPO_ROOT, "yi-agent-rs", "dist");
+export const NPM_INSTALLER_DIR = join(
+  REPO_ROOT,
+  "yi-agent-rs",
+  "yi-agent-cli",
+  "platforms",
+  "win32-x64",
+  "installer"
+);
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Strip an optional leading `v` and surrounding whitespace.
+export function normalizeVersion(raw) {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^v/, "");
+}
+
+/// A semver-ish version with an optional prerelease suffix.
+export function isValidVersion(v) {
+  return /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(v);
+}
+
+/// Read `version = "..."` from a Cargo.toml text (first match, top-level).
+export function readCargoVersion(cargoTomlText) {
+  const m = String(cargoTomlText ?? "").match(/^version\s*=\s*"([^"]+)"/m);
+  return m ? m[1] : null;
+}
+
+/// Resolve the version from argv, falling back to Cargo.toml.
+/// Throws when the explicit version is invalid or disagrees with Cargo.toml.
+export function resolveVersion(argv, cargoTomlText) {
+  const cargoVersion = readCargoVersion(cargoTomlText);
+  const fromArg = argv && argv.length ? normalizeVersion(argv[0]) : "";
+  const version = fromArg || cargoVersion;
+  if (!version) {
+    throw new Error("missing version: pass <version> or set version in Cargo.toml");
+  }
+  if (!isValidVersion(version)) {
+    throw new Error(`invalid version: ${version}`);
+  }
+  if (cargoVersion && version !== cargoVersion) {
+    throw new Error(
+      `version ${version} does not match yi-agent-rs/Cargo.toml (${cargoVersion})`
+    );
+  }
+  return version;
+}
+
+/// Merge the version and Windows bundle targets into the base Windows config.
+/// Keeps any other settings (webview install mode, nsis install mode) intact.
+export function mergeWindowsConfig(baseConfig, version) {
+  const base =
+    baseConfig && typeof baseConfig === "object" && !Array.isArray(baseConfig)
+      ? baseConfig
+      : {};
+  const bundle =
+    base.bundle && typeof base.bundle === "object" ? base.bundle : {};
+  return {
+    ...base,
+    version,
+    bundle: {
+      ...bundle,
+      targets: ["nsis", "msi"],
+    },
+  };
+}
+
+/// Pick one artifact file name from a directory listing.
+/// kind: "nsis" (*-setup.exe) or "msi" (*.msi).
+/// Prefers a name containing the expected version; requires a match so a stale
+/// artifact from a previous build can never be shipped by accident.
+export function selectBundleArtifact(fileNames, kind, version) {
+  if (!Array.isArray(fileNames)) return null;
+  const names = fileNames.filter((n) => typeof n === "string");
+  let candidates;
+  if (kind === "nsis") {
+    candidates = names.filter((n) => n.toLowerCase().endsWith("-setup.exe"));
+  } else if (kind === "msi") {
+    candidates = names.filter((n) => n.toLowerCase().endsWith(".msi"));
+  } else {
+    throw new Error(`unknown artifact kind: ${kind}`);
+  }
+  const versionTag = `_${version}_`;
+  const matching = candidates.filter((n) => n.includes(versionTag));
+  const pool = matching.length ? matching : [];
+  if (!pool.length) return null;
+  pool.sort();
+  return pool[pool.length - 1];
+}
+
+/// True when two version strings are equal, tolerating a trailing `.0`
+/// (PowerShell ProductVersion sometimes pads to 4 components).
+export function versionsMatch(actual, expected) {
+  const a = normalizeVersion(actual);
+  const e = normalizeVersion(expected);
+  if (!a || !e) return false;
+  if (a === e) return true;
+  const pad = (v) => {
+    const parts = v.split(".");
+    while (parts.length < 4) parts.push("0");
+    return parts.slice(0, 4).join(".");
+  };
+  const aCore = a.split("-")[0];
+  const eCore = e.split("-")[0];
+  if (a !== aCore || e !== eCore) return false;
+  return pad(aCore) === pad(eCore);
+}
+
+/// SHA-256 hex digest of a buffer.
+export function sha256Hex(buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+/// AzureSignTool arguments for a list of files. Returns null when the
+/// Azure Trusted Signing env vars are not fully configured.
+export function buildAzureSignToolArgs(env, files) {
+  const e = env || {};
+  const endpoint = e.AZURE_SIGNING_ENDPOINT;
+  const account = e.AZURE_SIGNING_ACCOUNT;
+  const profile = e.AZURE_SIGNING_PROFILE;
+  const tenant = e.AZURE_TENANT_ID;
+  const clientId = e.AZURE_CLIENT_ID;
+  const clientSecret = e.AZURE_CLIENT_SECRET;
+  if (!endpoint || !profile || !tenant || !clientId || !clientSecret) {
+    return null;
+  }
+  const args = [
+    "sign",
+    "-kvu",
+    endpoint,
+    "-kvc",
+    profile,
+    "-kvt",
+    tenant,
+    "-kvi",
+    clientId,
+    "-kvs",
+    clientSecret,
+    "-tr",
+    "http://timestamp.digicert.com",
+    "-td",
+    "sha256",
+    "-fd",
+    "sha256",
+    "-v",
+  ];
+  if (account) {
+    args.push("-kau", account);
+  }
+  return args.concat(files);
+}
+
+/// signtool arguments for a list of files. Returns null when no certificate
+/// env vars are configured.
+export function buildSigntoolArgs(env, files) {
+  const e = env || {};
+  const args = [
+    "sign",
+    "/fd",
+    "sha256",
+    "/tr",
+    "http://timestamp.digicert.com",
+    "/td",
+    "sha256",
+  ];
+  if (e.WINDOWS_SIGN_CERT_PFX) {
+    args.push("/f", e.WINDOWS_SIGN_CERT_PFX);
+    if (e.WINDOWS_SIGN_CERT_PASSWORD) {
+      args.push("/p", e.WINDOWS_SIGN_CERT_PASSWORD);
+    }
+  } else if (e.WINDOWS_SIGN_CERT_THUMBPRINT) {
+    args.push("/sha1", e.WINDOWS_SIGN_CERT_THUMBPRINT);
+  } else {
+    return null;
+  }
+  return args.concat(files);
+}
+
+/// Decide how to sign. Azure Trusted Signing wins when configured, otherwise
+/// signtool. Returns { tool: "azure" | "signtool" | null, args, reason }.
+export function planSigning(env, files) {
+  const azureArgs = buildAzureSignToolArgs(env, files);
+  if (azureArgs) {
+    return {
+      tool: "azure",
+      args: azureArgs,
+      reason: "Azure Trusted Signing env configured",
+    };
+  }
+  const signtoolArgs = buildSigntoolArgs(env, files);
+  if (signtoolArgs) {
+    return {
+      tool: "signtool",
+      args: signtoolArgs,
+      reason: "certificate env configured",
+    };
+  }
+  return { tool: null, args: [], reason: "no signing env configured" };
+}
+
+function psQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+/// PowerShell script that prints `<path>\t<ProductVersion>` for each PE file.
+export function productVersionScript(paths) {
+  const lines = ["$ErrorActionPreference = 'Stop'"];
+  for (const p of paths) {
+    lines.push(
+      `$v = (Get-Item -LiteralPath ${psQuote(p)}).VersionInfo.ProductVersion; Write-Output (${psQuote(p)} + "\`t" + $v)`
+    );
+  }
+  return lines.join("\n");
+}
+
+/// Parse productVersionScript output into a Map path -> version.
+export function parseProductVersionOutput(stdout) {
+  const out = new Map();
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const idx = line.indexOf("\t");
+    if (idx < 0) continue;
+    const file = line.slice(0, idx).trim();
+    const version = line.slice(idx + 1).trim();
+    out.set(file, version);
+  }
+  return out;
+}
+
+/// PowerShell script that verifies Authenticode status for each file and
+/// exits non-zero unless every signature is Valid.
+export function verifySignatureScript(paths) {
+  const lines = ["$ErrorActionPreference = 'Stop'", "$failed = $false"];
+  for (const p of paths) {
+    lines.push(
+      `$s = Get-AuthenticodeSignature -LiteralPath ${psQuote(p)}`,
+      `if ($s.Status -ne 'Valid') { Write-Output (${psQuote(p)} + " => " + $s.Status + " " + $s.StatusMessage); $failed = $true } else { Write-Output (${psQuote(p)} + " => Valid") }`
+    );
+  }
+  lines.push("if ($failed) { exit 1 }");
+  return lines.join("\n");
+}
+
+/// Compute the destination file paths and copy the artifacts plus their
+/// `.sha256` sidecars into both the release dir and the npm installer dir.
+/// `sha256HexFn` is injectable for tests.
+export function stageArtifacts({
+  sources,
+  releaseDir,
+  npmInstallerDir,
+  sha256HexFn = sha256Hex,
+  fsImpl = { mkdirSync, copyFileSync, writeFileSync, readFileSync },
+}) {
+  const staged = [];
+  for (const dir of [releaseDir, npmInstallerDir]) {
+    fsImpl.mkdirSync(dir, { recursive: true });
+  }
+  for (const src of sources) {
+    const name = src.split(/[\\/]/).pop();
+    const digest = sha256HexFn(fsImpl.readFileSync(src));
+    for (const dir of [releaseDir, npmInstallerDir]) {
+      const dest = join(dir, name);
+      fsImpl.copyFileSync(src, dest);
+      fsImpl.writeFileSync(`${dest}.sha256`, `${digest}\n`);
+      staged.push(dest);
+    }
+  }
+  return staged;
+}
+
+// ---------------------------------------------------------------------------
+// Side-effecting orchestration (only reachable from main())
+// ---------------------------------------------------------------------------
+
+function log(msg) {
+  process.stdout.write(`>>> ${msg}\n`);
+}
+
+function run(cmd, args, opts = {}) {
+  log(`${cmd} ${args.join(" ")}`);
+  return execFileSync(cmd, args, { stdio: "inherit", ...opts });
+}
+
+function capture(cmd, args, opts = {}) {
+  return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+}
+
+function resolveTauriTargetDir() {
+  try {
+    const raw = capture("cargo", [
+      "metadata",
+      "--manifest-path",
+      join(TAURI_DIR, "Cargo.toml"),
+      "--format-version",
+      "1",
+      "--no-deps",
+    ]);
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.target_directory) return parsed.target_directory;
+  } catch (_) {
+    // fall through to default
+  }
+  return join(TAURI_DIR, "target");
+}
+
+/// tauri-build copies the sidecar to `<target>/<profile>/build/yi-agent.exe`.
+/// Remove a stale file from an interrupted build so the next build does not
+/// trip over it (directories are build-script caches and must be kept).
+export function clearStaleExternalBin(targetDir) {
+  for (const candidate of [
+    join(targetDir, "release", "build", "yi-agent.exe"),
+    join(targetDir, "release", "build", "yi-agent"),
+  ]) {
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) {
+        rmSync(candidate, { force: true });
+        log(`cleared stale externalBin target: ${candidate}`);
+      }
+    } catch (e) {
+      log(`warning: could not clear ${candidate}: ${e.message}`);
+    }
+  }
+}
+
+function runPowerShell(script) {
+  const shell = process.platform === "win32" ? "powershell.exe" : "pwsh";
+  return capture(shell, [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-Command",
+    script,
+  ]);
+}
+
+function writeTempWindowsConfig(version) {
+  let base = {};
+  if (existsSync(WINDOWS_CONF)) {
+    base = JSON.parse(readFileSync(WINDOWS_CONF, "utf8"));
+  } else {
+    log(
+      "warning: src-tauri/tauri.windows.conf.json not found; using minimal Windows config"
+    );
+  }
+  const merged = mergeWindowsConfig(base, version);
+  // Write outside the repo so a failed run never leaves a dirty working tree.
+  const tmp = join(tmpdir(), `yi-agent-tauri-windows-release-${process.pid}.conf.json`);
+  writeFileSync(tmp, `${JSON.stringify(merged, null, 2)}\n`);
+  return tmp;
+}
+
+function verifyProductVersions(exePaths, version) {
+  if (!exePaths.length) return;
+  const stdout = runPowerShell(productVersionScript(exePaths));
+  const parsed = parseProductVersionOutput(stdout);
+  for (const p of exePaths) {
+    const actual = parsed.get(p);
+    if (!actual) {
+      throw new Error(`could not read ProductVersion from ${p}`);
+    }
+    if (!versionsMatch(actual, version)) {
+      throw new Error(
+        `ProductVersion mismatch for ${p}: got ${actual}, expected ${version}`
+      );
+    }
+    log(`ProductVersion ok for ${p.split(/[\\/]/).pop()}: ${actual}`);
+  }
+}
+
+function signAndVerify(files) {
+  const plan = planSigning(process.env, files);
+  if (!plan.tool) {
+    log(`signing skipped: ${plan.reason}`);
+    return;
+  }
+  if (plan.tool === "azure") {
+    run("AzureSignTool", plan.args);
+  } else {
+    run("signtool", plan.args);
+  }
+  const out = runPowerShell(verifySignatureScript(files));
+  if (out) process.stdout.write(out);
+  log(`signature verified for ${files.length} file(s)`);
+}
+
+async function main() {
+  if (process.platform !== "win32") {
+    throw new Error(
+      `package-npm-app-windows.mjs must run on Windows (current platform: ${process.platform})`
+    );
+  }
+  const argv = process.argv.slice(2);
+  if (argv[0] === "--help" || argv[0] === "-h") {
+    process.stdout.write(
+      "usage: node desktop/scripts/package-npm-app-windows.mjs <version> [release-dir]\n"
+    );
+    return;
+  }
+
+  const cargoToml = readFileSync(CARGO_TOML, "utf8");
+  const version = resolveVersion(argv, cargoToml);
+  const releaseDir = argv[1] ? resolve(argv[1]) : RELEASE_OUT_DEFAULT;
+  log(`version ${version}; release dir ${releaseDir}`);
+
+  const tmpConf = writeTempWindowsConfig(version);
+  let staged = false;
+  try {
+    if (process.env.YI_SKIP_NPM_CI !== "1") {
+      run("npm", ["ci"], { cwd: DESKTOP_DIR });
+    }
+    run("npm", ["run", "sidecar:release"], { cwd: DESKTOP_DIR });
+    run("npm", ["run", "build"], { cwd: DESKTOP_DIR });
+
+    const targetDir = resolveTauriTargetDir();
+    clearStaleExternalBin(targetDir);
+    run(
+      "npx",
+      [
+        "tauri",
+        "build",
+        "--config",
+        tmpConf,
+        "--bundles",
+        "nsis,msi",
+      ],
+      { cwd: DESKTOP_DIR }
+    );
+
+    const bundleDir = join(targetDir, "release", "bundle");
+    const nsisDir = join(bundleDir, "nsis");
+    const msiDir = join(bundleDir, "msi");
+    const nsisName = selectBundleArtifact(
+      existsSync(nsisDir) ? readdirSync(nsisDir) : [],
+      "nsis",
+      version
+    );
+    const msiName = selectBundleArtifact(
+      existsSync(msiDir) ? readdirSync(msiDir) : [],
+      "msi",
+      version
+    );
+    if (!nsisName) {
+      throw new Error(`no NSIS installer for version ${version} under ${nsisDir}`);
+    }
+    if (!msiName) {
+      throw new Error(`no MSI installer for version ${version} under ${msiDir}`);
+    }
+    const nsisPath = join(nsisDir, nsisName);
+    const msiPath = join(msiDir, msiName);
+
+    // The NSIS setup exe carries the PE ProductVersion; verify it.
+    verifyProductVersions([nsisPath], version);
+
+    // Sign the installers before staging so their hashes cover signed bytes.
+    // Signing is optional: CI without secrets still produces unsigned build.
+    signAndVerify([nsisPath, msiPath]);
+
+    stageArtifacts({
+      sources: [nsisPath, msiPath],
+      releaseDir,
+      npmInstallerDir: NPM_INSTALLER_DIR,
+    });
+    staged = true;
+    log(`staged installers to ${releaseDir} and ${NPM_INSTALLER_DIR}`);
+  } finally {
+    try {
+      rmSync(tmpConf, { force: true });
+    } catch (_) {
+      // best effort cleanup
+    }
+    if (!staged) {
+      log("packaging did not complete; no artifacts were staged");
+    }
+  }
+}
+
+const invokedDirectly =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (invokedDirectly) {
+  main().catch((e) => {
+    console.error(`ERROR: ${e && e.message ? e.message : e}`);
+    process.exit(1);
+  });
+}

@@ -21,7 +21,12 @@ function shouldRun(env, platform) {
     return { ok: false, reason: 'not a global install' };
   }
   if (platform === 'win32') {
-    return { ok: false, reason: 'platform win32 is unsupported' };
+    // npm 在 Windows 上会为 `bin` 字段原生生成 .cmd / .ps1 shim 并放进
+    // 全局 prefix（与 PATH 一致），不需要也不兼容这里的 Unix 软链自愈。
+    return {
+      ok: false,
+      reason: 'platform win32 uses npm-generated .cmd/.ps1 shims natively',
+    };
   }
   return { ok: true, reason: 'ok' };
 }

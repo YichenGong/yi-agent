@@ -1,0 +1,13 @@
+{
+  "name": "@yi-agent/yi-agent-win32-x64",
+  "version": "0.1.0",
+  "description": "yi-agent binary for win32-x64",
+  "license": "MIT",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "scripts": {
+    "postinstall": "node install-desktop.js",
+    "test": "node --test test-install-desktop.js"
+  },
+  "files": ["binaries/", "installer/", "install-desktop.js"]
+}

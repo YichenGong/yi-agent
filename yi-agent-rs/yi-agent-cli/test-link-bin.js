@@ -52,10 +52,12 @@ test('shouldRun: skips non-global install', () => {
   assert.match(r.reason, /global/i);
 });
 
-test('shouldRun: skips win32', () => {
+test('shouldRun: skips win32 (npm generates .cmd/.ps1 shims natively)', () => {
   const r = shouldRun({ npm_config_global: 'true' }, 'win32');
   assert.equal(r.ok, false);
-  assert.match(r.reason, /win32/i);
+  assert.match(r.reason, /win32/);
+  assert.match(r.reason, /\.cmd\/\.ps1 shims/);
+  assert.doesNotMatch(r.reason, /unsupported/);
 });
 
 test('shouldRun: allows global install on darwin and linux', () => {
