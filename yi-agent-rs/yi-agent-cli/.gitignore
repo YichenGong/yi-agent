@@ -3,4 +3,6 @@ platforms/*/binaries/
 # 桌面 App 也是构建产物：由 desktop/scripts/package-npm-app.sh 生成，
 # 由 npm-pack-desktop 在发布前填充，不入版本控制。
 platforms/*/yi-agent.app/
+# Windows 平台包的 NSIS/MSI 安装器同样由 package-npm-app-windows.mjs 生成。
+platforms/win32-x64/installer/
 node_modules/

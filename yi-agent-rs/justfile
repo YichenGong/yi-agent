@@ -1,5 +1,10 @@
 # justfile (位于 yi-agent-rs/)
 
+# Windows 上没有 /bin/sh：所有 recipe 都按 bash 语法写，所以让 just 在
+# Windows 上走 bash（Git for Windows / Git Bash 提供 bash.exe）。
+# macOS / Linux 不受影响。
+set windows-shell := ["bash.exe", "-c"]
+
 # 默认列出所有任务
 default:
     @just --list
@@ -429,8 +434,8 @@ version := `grep '^version' Cargo.toml | head -1 | awk -F'"' '{print $2}'`
 # npm 包目录
 npm-dir := "yi-agent-cli"
 
-# 平台子包目录名列表
-platform-dirs := "darwin-x64 darwin-arm64 linux-x64"
+# 平台子包目录名列表（npm 按 os/cpu 只装匹配的那一个）
+platform-dirs := "darwin-x64 darwin-arm64 linux-x64 win32-x64"
 
 # 构建产物目录（遵循 CARGO_TARGET_DIR 环境变量）
 target-dir := env_var_or_default("CARGO_TARGET_DIR", "target")
@@ -493,17 +498,41 @@ npm-pack: package-all
     for dir in {{ platform-dirs }}; do
         if [ "$dir" = "darwin-x64" ]; then
             target="x86_64-apple-darwin"
+            bin="yi-agent"
         elif [ "$dir" = "darwin-arm64" ]; then
             target="aarch64-apple-darwin"
+            bin="yi-agent"
         elif [ "$dir" = "linux-x64" ]; then
             target="x86_64-unknown-linux-gnu"
+            bin="yi-agent"
+        elif [ "$dir" = "win32-x64" ]; then
+            # package-all 只在 macOS 上交叉编译 darwin/linux；Windows 二进制由
+            # windows runner 产出（见 package-npm-app-windows.mjs 与发布
+            # workflow）。本机若已下载/编出则顺便填上，没有就跳过——这里不能
+            # 失败，否则 macOS 单机打包被 Windows 产物拖死。
+            target="x86_64-pc-windows-msvc"
+            bin="yi-agent.exe"
+            src=""
+            for candidate in \
+                "{{ target-dir }}/$target/release/$bin" \
+                "dist/yi-agent-x86_64-pc-windows-msvc/$bin" \
+                "dist/$bin"; do
+                if [ -f "$candidate" ]; then src="$candidate"; break; fi
+            done
+            if [ -z "$src" ]; then
+                echo "== win32-x64: no Windows binary on this host, skipping (see release workflow)" >&2
+                continue
+            fi
+            mkdir -p "{{ npm-dir }}/platforms/$dir/binaries"
+            cp "$src" "{{ npm-dir }}/platforms/$dir/binaries/$bin"
+            continue
         else
             echo "ERROR: Unknown platform dir: $dir" >&2
             exit 1
         fi
         mkdir -p "{{ npm-dir }}/platforms/$dir/binaries"
-        cp "{{ target-dir }}/$target/release/yi-agent" \
-            "{{ npm-dir }}/platforms/$dir/binaries/yi-agent"
+        cp "{{ target-dir }}/$target/release/$bin" \
+            "{{ npm-dir }}/platforms/$dir/binaries/$bin"
     done
     # 同步版本号到主包、所有子包，以及主包的 optionalDependencies。
     # 依赖表必须跟着版本走：只改 "version" 会让 npm 装到旧版平台包
@@ -511,11 +540,49 @@ npm-pack: package-all
     # 脚本同时自检 platforms/ 目录与依赖表是否逐一对应，脱节即失败。
     bash scripts/sync-npm-versions.sh "{{ version }}" "{{ npm-dir }}"
 
-# 发布到 npm(CI 调用,子包先发)
-# 容错:已发布的版本自动跳过(npm 不允许覆盖)
-npm-publish: npm-pack
+# 发布已组装好的 npm 包（CI 多 runner 汇总发布用；子包先发）。
+#
+# 与 `npm-publish` 的区别：**不依赖 package-all / npm-pack**，不重新编译任何
+# 东西，直接发布 `yi-agent-cli/platforms/*` 里已经填好的产物。发布流水线把
+# macOS runner 与 Windows runner 上传的 artifact 下载、拼装进 4 个
+# platforms/* 目录后再调用它，避免把三平台交叉编译 + Tauri 桌面构建在
+# publish job 里再跑一遍（那正是旧版 npm-publish: npm-pack 的问题）。
+#
+# 发布前自检：require_all（默认 true）时每个平台目录都必须有 CLI 二进制，
+# 否则拒绝发布——一个没有 binaries/ 的子包发上去，用户装完看到的就是
+# `Platform package not installed` / 占位二进制。只有单机全流程
+# `npm-publish` 会传 "false"：macOS 单机编不出 Windows 二进制，那一项跳过并告警。
+npm-publish-assembled require_all="true":
     #!/usr/bin/env bash
     set -e
+
+    # 版本号与依赖表必须和本地 platforms/* 一致；脚本幂等，已同步时无副作用。
+    bash scripts/sync-npm-versions.sh "{{ version }}" "{{ npm-dir }}"
+
+    publishable=()
+    for dir in {{ platform-dirs }}; do
+        bin="yi-agent"
+        [ "$dir" = "win32-x64" ] && bin="yi-agent.exe"
+        bin_path="{{ npm-dir }}/platforms/$dir/binaries/$bin"
+        if [ ! -f "$bin_path" ]; then
+            if [ "{{ require_all }}" = "true" ]; then
+                echo "ERROR: missing CLI binary for platforms/$dir: $bin_path" >&2
+                echo "       assemble artifacts into {{ npm-dir }}/platforms/$dir/binaries/ before publishing" >&2
+                exit 1
+            fi
+            echo "WARNING: missing CLI binary for platforms/$dir, skipping it (single-host publish)" >&2
+            continue
+        fi
+        if [ "$dir" = "darwin-arm64" ] && [ ! -d "{{ npm-dir }}/platforms/$dir/yi-agent.app" ]; then
+            echo "WARNING: platforms/darwin-arm64/yi-agent.app missing (desktop app will not ship)" >&2
+        fi
+        if [ "$dir" = "win32-x64" ]; then
+            if ! ls "{{ npm-dir }}/platforms/$dir/installer"/*-setup.exe >/dev/null 2>&1; then
+                echo "WARNING: platforms/win32-x64/installer/*-setup.exe missing (desktop installer will not ship)" >&2
+            fi
+        fi
+        publishable+=("$dir")
+    done
 
     publish_if_new() {
         # $1 = package directory, $2 = package name@version
@@ -528,12 +595,17 @@ npm-publish: npm-pack
         fi
     }
 
-    for dir in {{ platform-dirs }}; do
+    for dir in "${publishable[@]}"; do
         echo "Publishing @yi-agent/yi-agent-$dir@{{ version }}..."
         publish_if_new "{{ npm-dir }}/platforms/$dir" "@yi-agent/yi-agent-$dir@{{ version }}"
     done
     echo "Publishing @yi-agent/yi-agent@{{ version }}..."
     publish_if_new "{{ npm-dir }}" "@yi-agent/yi-agent@{{ version }}"
+
+# 发布到 npm（单机全流程：先打包再发布）。
+# 容错:已发布的版本自动跳过(npm 不允许覆盖)
+# 多 runner 汇总发布请直接用 `npm-publish-assembled`，不要走这里重新编译。
+npm-publish: npm-pack (npm-publish-assembled "false")
 
 # Release 流水线入口（CI 调用）
 release: clean npm-pack
@@ -545,6 +617,7 @@ clean:
     cargo clean
     rm -rf dist
     rm -rf "{{ npm-dir }}/platforms"/*/binaries
+    rm -rf "{{ npm-dir }}/platforms/win32-x64/installer"
 
 # 回收 target 里可证明无用的产物，不整体 `cargo clean`。
 #
