@@ -11,13 +11,18 @@ use tokio::process::Command;
 use tokio::sync::broadcast;
 use tokio::time;
 
+use crate::process_group::WinJobHandle;
+#[cfg(windows)]
+use crate::process_group::configure_process_group;
+#[cfg(not(windows))]
 use crate::process_group::{self, configure_process_group, signal_process_group};
 use crate::sandbox::{SandboxController, SandboxMode, SandboxPolicy};
 use crate::shell::blocklist;
 
 pub const DEFAULT_STREAM_CAP_BYTES: usize = 256 * 1024;
 
-/// kill 时留给进程响应 SIGTERM 的宽限期。
+/// kill 时留给进程响应 SIGTERM 的宽限期（仅 Unix：Windows 用 Job Object 直接终止）。
+#[cfg(not(windows))]
 const KILL_GRACE: Duration = Duration::from_secs(3);
 /// 升级到 SIGKILL 后等待整组消散的上限。
 const KILL_REAP_WAIT: Duration = Duration::from_secs(2);
@@ -286,6 +291,9 @@ pub enum ProcessEvent {
 /// A child this process owns, plus the kill path that reaps its whole group.
 struct SpawnedChild {
     child: tokio::process::Child,
+    /// Windows Job Object owning this child's process tree (None on Unix).
+    #[cfg(windows)]
+    job: Option<WinJobHandle>,
 }
 
 impl SpawnedChild {
@@ -316,16 +324,30 @@ impl SpawnedChild {
             let _ = child.start_kill();
             return;
         };
-        signal_process_group(pid, libc::SIGTERM);
-        if local_group_drained(child, pid, KILL_GRACE).await {
-            return;
+        #[cfg(windows)]
+        {
+            // Job Object termination takes the whole tree, including
+            // grandchildren. Fall back to the direct child when no job could be
+            // created (e.g. restricted host job forbids breakaway).
+            if let Some(job) = &self.job {
+                let _ = job.terminate(1);
+            }
+            let _ = child.start_kill();
+            local_group_drained(child, pid, self.job.as_ref(), KILL_REAP_WAIT).await;
         }
-        // Grace expired: take the whole group, including grandchildren that ignore
-        // SIGTERM. The extra `start_kill()` covers a leader whose group signal
-        // landed nowhere (already gone, pid reused).
-        signal_process_group(pid, process_group::SIGKILL);
-        let _ = child.start_kill();
-        local_group_drained(child, pid, KILL_REAP_WAIT).await;
+        #[cfg(not(windows))]
+        {
+            signal_process_group(pid, libc::SIGTERM);
+            if local_group_drained(child, pid, None, KILL_GRACE).await {
+                return;
+            }
+            // Grace expired: take the whole group, including grandchildren that ignore
+            // SIGTERM. The extra `start_kill()` covers a leader whose group signal
+            // landed nowhere (already gone, pid reused).
+            signal_process_group(pid, process_group::SIGKILL);
+            let _ = child.start_kill();
+            local_group_drained(child, pid, None, KILL_REAP_WAIT).await;
+        }
     }
 }
 
@@ -336,12 +358,31 @@ impl SpawnedChild {
 async fn local_group_drained(
     child: &mut tokio::process::Child,
     pid: u32,
+    job: Option<&WinJobHandle>,
     timeout: Duration,
 ) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         let reaped = !matches!(child.try_wait(), Ok(None));
-        if reaped && !process_group::group_exists(pid) {
+        let group_gone = {
+            #[cfg(windows)]
+            {
+                let _ = pid;
+                // The job's active-process count drops to zero once every
+                // descendant has exited; an unreadable count is treated as gone
+                // so a broken query never stalls kill forever.
+                match job {
+                    Some(job) => job.active_process_count().map(|n| n == 0).unwrap_or(true),
+                    None => true,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = job;
+                !process_group::group_exists(pid)
+            }
+        };
+        if reaped && group_gone {
             return true;
         }
         if Instant::now() >= deadline {
@@ -453,9 +494,11 @@ impl ProcessManager {
             return Err("ready_timeout_sec is too large".into());
         }
         let cwd = self.resolve_cwd(opts.cwd.as_ref())?;
+        // Managed processes surface raw output to the user, so they must use
+        // the wrapper without the BashTool cwd sentinel line.
         let (program, args) = self
             .sandbox
-            .command(command, &cwd)
+            .process_command(command, &cwd)
             .map_err(|err| err.to_string())?;
 
         let process_id = self.next_process_id();
@@ -524,6 +567,25 @@ impl ProcessManager {
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        #[cfg(windows)]
+        let child = {
+            let kill_on_close = on_exit == OnExitPolicy::Kill;
+            let job = match WinJobHandle::new(kill_on_close) {
+                Ok(job) => match job.assign_child(&child) {
+                    Ok(()) => Some(job),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "process: AssignProcessToJobObject failed; falling back to direct child kill");
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(error = %err, "process: CreateJobObjectW failed; falling back to direct child kill");
+                    None
+                }
+            };
+            SpawnedChild { child, job }
+        };
+        #[cfg(not(windows))]
         let child = SpawnedChild { child };
 
         // The child is moved out so both branches can own it: the rejection path
@@ -1082,6 +1144,34 @@ mod tests {
     use super::*;
     use tokio::time::{Duration, sleep};
 
+    fn sleep_for(secs: u32) -> String {
+        if cfg!(windows) {
+            format!("Start-Sleep -Seconds {secs}")
+        } else {
+            format!("sleep {secs}")
+        }
+    }
+
+    fn sleep_30() -> String {
+        sleep_for(30)
+    }
+
+    fn write_stdout(text: &str) -> String {
+        if cfg!(windows) {
+            format!("[Console]::Out.Write('{text}')")
+        } else {
+            format!("printf '{text}'")
+        }
+    }
+
+    fn exit_with(code: i32) -> String {
+        if cfg!(windows) {
+            format!("cmd /c exit {code}")
+        } else {
+            format!("exit {code}")
+        }
+    }
+
     fn start_options(command: &str, name: &str) -> ProcessStartOptions {
         ProcessStartOptions {
             command: command.into(),
@@ -1170,7 +1260,12 @@ mod tests {
     async fn manager_start_read_and_kill_process() {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
-        let mut opts = start_options("printf ready; sleep 30", "server");
+        let ready_cmd = if cfg!(windows) {
+            "[Console]::Out.Write('ready'); Start-Sleep -Seconds 30".to_string()
+        } else {
+            "printf ready; sleep 30".to_string()
+        };
+        let mut opts = start_options(&ready_cmd, "server");
         opts.ready_pattern = Some("ready".into());
         opts.ready_timeout_sec = Some(5);
 
@@ -1184,6 +1279,20 @@ mod tests {
             .await
             .unwrap();
         assert!(output.stdout.contains("ready"));
+        assert!(
+            !output
+                .stdout
+                .contains(crate::shell::windows::CWD_SENTINEL_PREFIX),
+            "managed process output must not leak the cwd sentinel: {:?}",
+            output.stdout
+        );
+        assert!(
+            !output
+                .stderr
+                .contains(crate::shell::windows::CWD_SENTINEL_PREFIX),
+            "managed process stderr must not leak the cwd sentinel: {:?}",
+            output.stderr
+        );
 
         manager
             .kill(ProcessSelector::Id("proc_1".into()))
@@ -1199,11 +1308,11 @@ mod tests {
         let manager = ProcessManager::new(temp.path().to_path_buf());
 
         manager
-            .start(start_options("sleep 30", "dup"))
+            .start(start_options(&sleep_30(), "dup"))
             .await
             .unwrap();
         let err = manager
-            .start(start_options("sleep 30", "dup"))
+            .start(start_options(&sleep_30(), "dup"))
             .await
             .unwrap_err();
 
@@ -1215,7 +1324,7 @@ mod tests {
     async fn manager_ready_timeout_keeps_process_running() {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
-        let mut opts = start_options("sleep 30", "slow");
+        let mut opts = start_options(&sleep_30(), "slow");
         opts.ready_pattern = Some("never".into());
         opts.ready_timeout_sec = Some(1);
 
@@ -1238,10 +1347,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
         manager
-            .start(start_options("sleep 30", "kill-me"))
+            .start(start_options(&sleep_30(), "kill-me"))
             .await
             .unwrap();
-        let mut keep_opts = start_options("sleep 30", "keep-me");
+        let mut keep_opts = start_options(&sleep_30(), "keep-me");
         keep_opts.on_exit = OnExitPolicy::Keep;
         manager.start(keep_opts).await.unwrap();
 
@@ -1346,7 +1455,7 @@ mod tests {
         let mut events = manager.subscribe();
 
         let started = manager
-            .start(start_options("sleep 30", "victim"))
+            .start(start_options(&sleep_30(), "victim"))
             .await
             .unwrap();
         let process_id = started.process_id.clone();
@@ -1402,7 +1511,7 @@ mod tests {
         let mut events = manager.subscribe();
 
         let started = manager
-            .start(start_options("exit 7", "short"))
+            .start(start_options(&exit_with(7), "short"))
             .await
             .unwrap();
         let process_id = started.process_id.clone();
@@ -1480,7 +1589,7 @@ mod tests {
 
         manager.shutdown().await.unwrap();
         let err = manager
-            .start(start_options("sleep 30", "late"))
+            .start(start_options(&sleep_30(), "late"))
             .await
             .unwrap_err();
 
@@ -1492,7 +1601,12 @@ mod tests {
     async fn manager_read_cursor_does_not_skip_slower_stderr() {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
-        let mut opts = start_options("printf out; sleep 1; printf err >&2; sleep 30", "mixed");
+        let mixed_cmd = if cfg!(windows) {
+            "[Console]::Out.Write('out'); Start-Sleep -Seconds 1; [Console]::Error.Write('err'); Start-Sleep -Seconds 30".to_string()
+        } else {
+            "printf out; sleep 1; printf err >&2; sleep 30".to_string()
+        };
+        let mut opts = start_options(&mixed_cmd, "mixed");
         opts.ready_pattern = Some("out".into());
         opts.ready_timeout_sec = Some(2);
         manager.start(opts).await.unwrap();
@@ -1533,11 +1647,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
         manager
-            .start(start_options("printf done", "short"))
+            .start(start_options(&write_stdout("done"), "short"))
             .await
             .unwrap();
 
-        wait_until(Duration::from_secs(1), || {
+        wait_until(Duration::from_secs(5), || {
             manager
                 .list()
                 .iter()
@@ -1632,7 +1746,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let manager = ProcessManager::new(temp.path().to_path_buf());
             let started = manager
-                .start(start_options("sleep 30", "trimmed"))
+                .start(start_options(&sleep_30(), "trimmed"))
                 .await
                 .unwrap();
             {
@@ -1670,7 +1784,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
         let started = manager
-            .start(start_options("sleep 30", "zero-budget"))
+            .start(start_options(&sleep_30(), "zero-budget"))
             .await
             .unwrap();
         manager.append_output(&started.process_id, StreamKind::Stdout, b"output");
@@ -1693,7 +1807,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
         manager
-            .start(start_options("printf '0123456789'", "paged"))
+            .start(start_options(&write_stdout("0123456789"), "paged"))
             .await
             .unwrap();
         wait_until(Duration::from_secs(3), || {
@@ -1727,8 +1841,13 @@ mod tests {
         let manager = ProcessManager::new(temp.path().to_path_buf());
         // 非法 UTF-8 字节渲染成 3 字节的 U+FFFD,max_bytes=1 时按渲染长度收窗口
         // 会把它整段裁掉。游标必须仍然前进,否则轮询方会永远停在同一位置。
+        let binary_cmd = if cfg!(windows) {
+            "$b = [byte[]](0xff, 0xfe); [Console]::OpenStandardOutput().Write($b, 0, 2)".to_string()
+        } else {
+            r#"printf '\xff\xfe'"#.to_string()
+        };
         manager
-            .start(start_options(r#"printf '\xff\xfe'"#, "binary"))
+            .start(start_options(&binary_cmd, "binary"))
             .await
             .unwrap();
         wait_until(Duration::from_secs(5), || {
@@ -1765,7 +1884,7 @@ mod tests {
         // 单个汉字 3 字节。max_bytes=1 时窗口装不下它:无论如何都要让游标前进,
         // 否则轮询方永远读同一位置(死循环),而整字返回只是稍微超一点上限。
         manager
-            .start(start_options("printf '中'", "wide-char"))
+            .start(start_options(&write_stdout("中"), "wide-char"))
             .await
             .unwrap();
         wait_until(Duration::from_secs(5), || {
@@ -1790,11 +1909,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
         // stdout 在前、stderr 在后:两条流都完整保留,游标 0 一定能读到全部。
+        let interleaved_cmd = if cfg!(windows) {
+            r#"[Console]::Out.Write("O1`n"); Start-Sleep -Milliseconds 200; [Console]::Error.Write("E1`n")"#
+                .to_string()
+        } else {
+            "printf 'O1\n'; sleep 0.2; printf 'E1\n' >&2".to_string()
+        };
         manager
-            .start(start_options(
-                "printf 'O1\n'; sleep 0.2; printf 'E1\n' >&2",
-                "interleaved",
-            ))
+            .start(start_options(&interleaved_cmd, "interleaved"))
             .await
             .unwrap();
         wait_until(Duration::from_secs(5), || {
@@ -1824,11 +1946,14 @@ mod tests {
         let manager = ProcessManager::new(temp.path().to_path_buf());
         // stdout 远超单流 256 KiB 上限,stderr 写在最后。共享游标若跳过头,
         // 这条错误信息会被永久跳过。
+        let overflow_cmd = if cfg!(windows) {
+            "[Console]::Out.Write([string]::new('o', 300000)); [Console]::Error.Write('ERRMARK')"
+                .to_string()
+        } else {
+            r#"sh -c 'head -c 300000 /dev/zero | tr "\0" "o"; printf "ERRMARK" >&2'"#.to_string()
+        };
         manager
-            .start(start_options(
-                r#"sh -c 'head -c 300000 /dev/zero | tr "\0" "o"; printf "ERRMARK" >&2'"#,
-                "overflow",
-            ))
+            .start(start_options(&overflow_cmd, "overflow"))
             .await
             .unwrap();
         wait_until(Duration::from_secs(10), || {
@@ -1864,9 +1989,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
 
+        let done = write_stdout("done");
         for i in 0..16 {
             manager
-                .start(start_options("printf done", &format!("short-{i}")))
+                .start(start_options(&done, &format!("short-{i}")))
                 .await
                 .unwrap();
         }
@@ -1882,7 +2008,7 @@ mod tests {
 
         // 已退出的进程占着槽位却永远不再产生输出,必须能被回收。
         manager
-            .start(start_options("sleep 30", "after-eviction"))
+            .start(start_options(&sleep_30(), "after-eviction"))
             .await
             .expect("terminal processes must not exhaust the slot budget");
 
@@ -1894,6 +2020,18 @@ mod tests {
 mod sleep_hardening_tests {
     use super::*;
     use tokio::time::{Duration, sleep};
+
+    fn sleep_for(secs: u32) -> String {
+        if cfg!(windows) {
+            format!("Start-Sleep -Seconds {secs}")
+        } else {
+            format!("sleep {secs}")
+        }
+    }
+
+    fn sleep_30() -> String {
+        sleep_for(30)
+    }
 
     fn options(command: &str, name: &str) -> ProcessStartOptions {
         ProcessStartOptions {
@@ -1917,7 +2055,7 @@ mod sleep_hardening_tests {
         let manager = ProcessManager::new(temp.path().to_path_buf());
         // 先起一个真实进程拿到一条记录，再在锁内直接改它的状态与意图——
         // 这样不依赖 `start` 之外的任何新入口。
-        manager.start(options("sleep 300", "st")).await.unwrap();
+        manager.start(options(&sleep_for(300), "st")).await.unwrap();
 
         let cases = [
             (ProcessStatus::Starting, true),
@@ -1974,10 +2112,12 @@ mod sleep_hardening_tests {
         let gate = temp.path().join("done");
         let manager = ProcessManager::new(temp.path().to_path_buf());
 
-        let mut opts = options(
-            "printf READY; while [ ! -e \"$DONE\" ]; do sleep 0.02; done",
-            "gated",
-        );
+        let gated_cmd = if cfg!(windows) {
+            "[Console]::Out.Write('READY'); while (-not (Test-Path -LiteralPath $env:DONE)) { Start-Sleep -Milliseconds 20 }".to_string()
+        } else {
+            "printf READY; while [ ! -e \"$DONE\" ]; do sleep 0.02; done".to_string()
+        };
+        let mut opts = options(&gated_cmd, "gated");
         opts.env.insert("DONE".into(), gate.display().to_string());
         opts.ready_pattern = Some("READY".into());
         opts.ready_timeout_sec = Some(5);
@@ -2043,7 +2183,7 @@ mod sleep_hardening_tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
         let started = manager
-            .start(options("sleep 30", "resident"))
+            .start(options(&sleep_30(), "resident"))
             .await
             .unwrap();
         assert!(!started.prevent_idle_sleep, "the default is false");
