@@ -192,6 +192,7 @@ export const zhShell = {
   "inference.decode": "Decode",
   "inference.tool": "Tool",
   "inference.waterfall": "代码 / Token 瀑布",
+  "inference.live": "实时",
   "inference.demoMode": "演示模式",
   "inference.exitDemoMode": "退出演示",
   "inference.measuring": "待测",

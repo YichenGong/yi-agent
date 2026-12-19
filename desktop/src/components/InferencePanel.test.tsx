@@ -139,6 +139,7 @@ describe("InferencePanel", () => {
   it("omits the whole meta row when neither a token count nor inference time exists", () => {
     renderPanel({
       ...activeSnapshot,
+      lastTtftMs: null,
       lastOutputTokens: null,
       lastEstimated: false,
       decodeMs: 0,
@@ -258,6 +259,111 @@ describe("InferencePanel", () => {
     expect(screen.getByTestId("inference-wave").getAttribute("aria-label")).toBe(
       "Throughput waveform",
     );
+  });
+
+  // ── refresh: live indicator, line numbers, wave fill, grouped rate, meta row ──
+
+  it("renders neither a copy button nor a light/dark theme toggle", () => {
+    renderPanel(activeSnapshot);
+    expect(screen.queryByRole("button", { name: /copy|复制/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /light|dark/i })).toBeNull();
+  });
+
+  it("shows the live indicator and highlights the last waterfall row while a phase is active", () => {
+    renderPanel(activeSnapshot);
+    expect(screen.getByTestId("inference-live").textContent).toContain("Live");
+    const activeRows = screen
+      .getByTestId("inference-panel")
+      .querySelectorAll('[data-active-line="true"]');
+    expect(activeRows).toHaveLength(1);
+    const rows = screen.getByTestId("inference-waterfall").querySelectorAll("[data-channel]");
+    expect(activeRows[0]).toBe(rows[rows.length - 1]);
+    expect(activeRows[0].className).toContain("bg-inference-active-row");
+  });
+
+  it("hides the live indicator and highlights no row when the phase is idle", () => {
+    renderPanel({ ...activeSnapshot, phase: "idle" });
+    expect(screen.queryByTestId("inference-live")).toBeNull();
+    expect(
+      screen.getByTestId("inference-panel").querySelector('[data-active-line="true"]'),
+    ).toBeNull();
+  });
+
+  it("numbers each waterfall line from 1", () => {
+    renderPanel(activeSnapshot);
+    const numbers = screen
+      .getAllByTestId("waterfall-lineno")
+      .map((el) => el.textContent?.trim());
+    expect(numbers).toEqual(["1", "2", "3"]);
+  });
+
+  it("draws a gradient-filled wave area with three Y-axis ticks", () => {
+    renderPanel(activeSnapshot);
+    const svg = screen.getByTestId("inference-wave");
+    const area = screen.getByTestId("inference-wave-area");
+    expect(area.getAttribute("fill")).toMatch(/^url\(#.+\)$/);
+    const gradient = svg.querySelector("linearGradient");
+    expect(gradient).not.toBeNull();
+    expect(gradient?.querySelector("stop")?.getAttribute("stop-color")).toBe(
+      "var(--inference-wave-top)",
+    );
+    expect(screen.getAllByTestId("inference-wave-tick")).toHaveLength(3);
+    expect(svg.outerHTML).not.toContain("NaN");
+  });
+
+  it("never emits NaN coordinates when wave samples are empty or constant", () => {
+    renderPanel({ ...activeSnapshot, samples: [] });
+    const emptySvg = screen.getByTestId("inference-wave");
+    expect(emptySvg.querySelectorAll('[data-testid="inference-wave-tick"]')).toHaveLength(3);
+    expect(screen.getByTestId("inference-wave-area")).toBeTruthy();
+    expect(emptySvg.outerHTML).not.toContain("NaN");
+
+    cleanup();
+    renderPanel({
+      ...activeSnapshot,
+      samples: [
+        { ts: 0, tokPerSec: 30 },
+        { ts: 500, tokPerSec: 30 },
+      ],
+    });
+    const flatSvg = screen.getByTestId("inference-wave");
+    expect(flatSvg.querySelectorAll('[data-testid="inference-wave-tick"]')).toHaveLength(3);
+    expect(flatSvg.outerHTML).not.toContain("NaN");
+
+    cleanup();
+    renderPanel({
+      ...activeSnapshot,
+      samples: [
+        { ts: 0, tokPerSec: 0 },
+        { ts: 500, tokPerSec: 0 },
+      ],
+    });
+    const zeroSvg = screen.getByTestId("inference-wave");
+    expect(zeroSvg.querySelectorAll('[data-testid="inference-wave-tick"]')).toHaveLength(3);
+    expect(zeroSvg.outerHTML).not.toContain("NaN");
+  });
+
+  it("groups thousands visually in the rate readout while keeping the aria label un-comma'd", () => {
+    renderPanel(activeSnapshot);
+    const prefill = screen.getByTestId("inference-prefill-tokps");
+    const comma = prefill.querySelector(".rolling-comma");
+    expect(comma).not.toBeNull();
+    expect(comma?.textContent).toBe(",");
+    expect(prefill.getAttribute("aria-label")).toBe("3200 tok/s");
+    // Sub-1000 rates carry no separator.
+    const decode = screen.getByTestId("inference-tokps");
+    expect(decode.querySelector(".rolling-comma")).toBeNull();
+    expect(decode.getAttribute("aria-label")).toBe("42 tok/s");
+  });
+
+  it("places TTFT, output tokens, and pure inference in one compact meta row", () => {
+    renderPanel(activeSnapshot);
+    const meta = screen.getByTestId("inference-meta");
+    expect(meta.contains(screen.getByTestId("inference-ttft"))).toBe(true);
+    expect(meta.contains(screen.getByTestId("inference-output-tokens"))).toBe(true);
+    expect(meta.contains(screen.getByTestId("inference-decode-ms"))).toBe(true);
+    expect(meta.className).toContain("justify-between");
+    expect(screen.getByTestId("inference-ttft").textContent).toBe("320ms");
   });
 
   it("renders equal, finite proportion segments when every total is zero", () => {

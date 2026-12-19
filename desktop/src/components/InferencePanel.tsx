@@ -8,18 +8,66 @@
  * `font-mono` 读数、`bg-panel` / `text-fg-muted` 语义色 token。演示态只是放大
  * 同一套信息，不另起一套设计。
  */
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useId, useMemo, useRef } from "react";
+import hljs from "highlight.js/lib/core";
+import typescript from "highlight.js/lib/languages/typescript";
+import javascript from "highlight.js/lib/languages/javascript";
+import rust from "highlight.js/lib/languages/rust";
+import python from "highlight.js/lib/languages/python";
+import json from "highlight.js/lib/languages/json";
+import bash from "highlight.js/lib/languages/bash";
+import "highlight.js/styles/github-dark.css";
+import "../lib/highlight-light.css";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { useStickToBottom } from "../lib/useStickToBottom";
 import type { ThreadTelemetrySnapshot, WaterfallChannel } from "../lib/inferenceTelemetry";
 import { RollingNumber } from "./RollingNumber";
 
 /** 日常波形高度（px）；演示态加高到 `DEMO_CHART_HEIGHT`。 */
-const CHART_HEIGHT = 64;
+const CHART_HEIGHT = 84;
 const DEMO_CHART_HEIGHT = 120;
-/** 波形左右内边距，避免结算圆点被裁掉。 */
-const CHART_PAD_X = 4;
-const CHART_PAD_Y = 6;
+/** 波形画布宽度与内边距。 */
+const CHART_WIDTH = 240;
+const CHART_PAD_TOP = 6;
+const CHART_PAD_BOTTOM = 6;
+const CHART_PAD_RIGHT = 4;
+/** 左侧 Y 轴刻度标签占用的留白宽度。 */
+const TICK_GUTTER = 26;
+/** 空采样时使用的退化刻度上限（保证 3 档刻度且不产生 NaN）。 */
+const EMPTY_PEAK = 100;
+
+/** 轻量语法高亮：只注册常用语言，仅对 decode 通道的代码行做按行高亮。 */
+const HIGHLIGHT_LANGUAGES = [
+  "typescript",
+  "javascript",
+  "rust",
+  "python",
+  "json",
+  "bash",
+];
+hljs.registerLanguage("typescript", typescript);
+hljs.registerLanguage("javascript", javascript);
+hljs.registerLanguage("rust", rust);
+hljs.registerLanguage("python", python);
+hljs.registerLanguage("json", json);
+hljs.registerLanguage("bash", bash);
+
+/** 单行高亮结果缓存：按行文本记忆，容量有界（FIFO 淘汰），避免流式追加卡顿。 */
+const HIGHLIGHT_CACHE_LIMIT = 500;
+const highlightCache = new Map<string, string>();
+
+function highlightDecodeLine(text: string): string {
+  const cached = highlightCache.get(text);
+  if (cached !== undefined) return cached;
+  // hljs 输出会对 HTML 实体做转义，可直接作为 innerHTML 渲染。
+  const { value } = hljs.highlightAuto(text, HIGHLIGHT_LANGUAGES);
+  if (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT) {
+    const oldest = highlightCache.keys().next().value;
+    if (oldest !== undefined) highlightCache.delete(oldest);
+  }
+  highlightCache.set(text, value);
+  return value;
+}
 
 /** 三通道的左边线语义色：解码=成功绿、思考=信息蓝、正文=前景灰。 */
 const CHANNEL_BORDER: Record<WaterfallChannel, string> = {
@@ -38,7 +86,7 @@ function safe(n: number): number {
  *
  * `RollingNumber` 是纯视觉组件：它渲染 0-9 数字带并整体 `aria-hidden`，读屏器
  * 拿不到真实数值。给容器补一个 `aria-label`，既是无障碍修正，也给测试一个稳定
- * 的断言点（不必去数数字带里的字符）。
+ * 的断言点（不必去数数字带里的字符）。千分位只影响视觉，这里保持无逗号原值。
  */
 function formatRate(value: number): string {
   return value < 10 ? value.toFixed(1) : String(Math.round(value));
@@ -56,12 +104,19 @@ function formatMsExact(ms: number): string {
   return `${Math.round(safe(ms))}ms`;
 }
 
+/** Y 轴刻度标签：整数原样，带小数的保留一位。 */
+function formatTick(value: number): string {
+  if (!Number.isFinite(value)) return "0";
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
 /**
  * 速率读数：有值走 `RollingNumber`，无值走「待测」文案。
  *
  * `RollingNumber` 的契约是「先放大成整数，再用 `fractionDigits` 定位小数点」，
  * 所以 `5.3 tok/s` 必须传 `value={53} fractionDigits={1}`；直接传 `5` 会渲染成
- * `0.5`（`splitDigits` 对 `5` 只取一位整数）。
+ * `0.5`（`splitDigits` 对 `5` 只取一位整数）。数值 >= 1000 时视觉上插入千分位
+ * 逗号（`groupThousands`），`aria-label` 仍保持无逗号原始数值。
  *
  * 速率为空时**不渲染 `--`**，也不渲染 `tok/s` 单位：一个「待测」比两根横线更
  * 像"还没量到"，也不会让读数行看起来像坏掉了。`aria-label` 与可见文案同源。
@@ -71,12 +126,14 @@ function RateReadout({
   usageKey,
   sizeClass,
   unitClass,
+  colorClass,
   testId,
 }: {
   rate: number | null;
   usageKey: string | null;
   sizeClass: string;
   unitClass: string;
+  colorClass: string;
   testId: string;
 }) {
   const { t } = useI18n();
@@ -92,7 +149,7 @@ function RateReadout({
         aria-label={t("inference.measuring")}
         className={`flex items-baseline gap-1 font-mono ${sizeClass} text-fg`}
       >
-        <span className="text-xs font-sans text-fg-faint">{t("inference.measuring")}</span>
+        <span className="font-sans text-xs text-fg-faint">{t("inference.measuring")}</span>
       </div>
     );
   }
@@ -104,42 +161,57 @@ function RateReadout({
     <div
       data-testid={testId}
       aria-label={`${formatRate(value)} ${t("inference.tokPerSec")}`}
-      className={`flex items-baseline gap-1 font-mono ${sizeClass} text-fg`}
+      className={`flex items-baseline gap-1 font-mono font-semibold ${sizeClass} ${colorClass}`}
     >
-      <RollingNumber value={scaled} usageKey={usageKey} fractionDigits={fractionDigits} />
-      <span className={`${unitClass} text-fg-subtle`}>{t("inference.tokPerSec")}</span>
+      <RollingNumber
+        value={scaled}
+        usageKey={usageKey}
+        fractionDigits={fractionDigits}
+        groupThousands
+      />
+      <span className={`font-normal ${unitClass} text-fg-subtle`}>{t("inference.tokPerSec")}</span>
     </div>
   );
 }
 
 /**
- * 核心读数区下方的紧凑元信息行：输出 tokens 与纯推理耗时。
+ * 核心读数区下方的紧凑元信息行：TTFT、输出 tokens 与纯推理耗时三元组。
  *
- * TTFT 已在 Prefill 列下方展示，这里不重复。`~est` 紧跟 token 数（它修饰的
- * 正是这个数），而不是挂在顶栏模型名旁边。
- *
- * 两项都没有值时整行不渲染：没有数字时留一串 `--` 只是噪声。同理，
- * 缺 token 数就不渲染 token 项、耗时为 0 就不渲染耗时项。
+ * 每项「淡色标签 + 加粗等宽数值」；无有效值时按项隐藏，三项全空时整行不渲染，
+ * 绝不出现 `--` 占位。
  */
 function MetaRow({ snapshot }: { snapshot: ThreadTelemetrySnapshot }) {
   const { t } = useI18n();
 
+  const ttftMs = snapshot.lastTtftMs;
+  const hasTtft = ttftMs != null && Number.isFinite(ttftMs);
   const hasTokens = snapshot.lastOutputTokens != null || snapshot.lastEstimated;
   const hasDuration = snapshot.decodeMs > 0;
-  if (!hasTokens && !hasDuration) return null;
+  if (!hasTtft && !hasTokens && !hasDuration) return null;
 
   return (
     <div
       data-testid="inference-meta"
-      className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[10px] text-fg-subtle"
+      className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-line pb-2.5 text-[10px] text-fg-subtle"
     >
+      {ttftMs != null && Number.isFinite(ttftMs) && (
+        <span className="inline-flex items-baseline gap-1">
+          <span>{t("inference.ttft")}</span>
+          <span
+            data-testid="inference-ttft"
+            className="font-mono text-[11px] font-semibold text-fg-muted"
+          >
+            {formatMs(ttftMs)}
+          </span>
+        </span>
+      )}
       {hasTokens && (
         <span className="inline-flex items-baseline gap-1">
-          <span className="uppercase tracking-wide">{t("inference.outputTokens")}</span>
+          <span>{t("inference.outputTokens")}</span>
           {snapshot.lastOutputTokens != null && (
             <span
               data-testid="inference-output-tokens"
-              className="font-mono text-[11px] text-fg-muted"
+              className="font-mono text-[11px] font-semibold text-fg-muted"
             >
               {String(snapshot.lastOutputTokens)}
             </span>
@@ -157,10 +229,10 @@ function MetaRow({ snapshot }: { snapshot: ThreadTelemetrySnapshot }) {
       )}
       {hasDuration && (
         <span className="inline-flex items-baseline gap-1">
-          <span className="uppercase tracking-wide">{t("inference.pureInference")}</span>
+          <span>{t("inference.pureInference")}</span>
           <span
             data-testid="inference-decode-ms"
-            className="font-mono text-[11px] text-fg-muted"
+            className="font-mono text-[11px] font-semibold text-fg-muted"
           >
             {formatMs(snapshot.decodeMs)}
           </span>
@@ -187,17 +259,17 @@ function ProportionBar({
     bar: string;
     label: MessageKey;
   }> = [
-    { key: "prefill", ms: safe(prefillMs), bar: "bg-trace-info", label: "inference.prefill" },
-    { key: "decode", ms: safe(decodeMs), bar: "bg-trace-success", label: "inference.decode" },
-    { key: "tool", ms: safe(toolMs), bar: "bg-trace-warning", label: "inference.tool" },
+    { key: "prefill", ms: safe(prefillMs), bar: "bg-inference-prefill", label: "inference.prefill" },
+    { key: "decode", ms: safe(decodeMs), bar: "bg-inference-accent", label: "inference.decode" },
+    { key: "tool", ms: safe(toolMs), bar: "bg-inference-tool", label: "inference.tool" },
   ];
 
   const total = segments.reduce((sum, seg) => sum + seg.ms, 0);
   const hasTotal = total > 0;
 
   return (
-    <div className="space-y-1">
-      <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-raised">
+    <div className="space-y-1.5">
+      <div className="flex h-2 w-full gap-0.5 overflow-hidden rounded-full bg-raised">
         {segments.map((seg) => {
           const width = hasTotal ? `${(seg.ms / total) * 100}%` : "33.333%";
           return (
@@ -210,9 +282,13 @@ function ProportionBar({
           );
         })}
       </div>
-      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-fg-subtle">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-fg-subtle">
         {segments.map((seg) => (
-          <span key={seg.key} className="inline-flex items-center gap-1" data-testid={`seg-${seg.key}`}>
+          <span
+            key={seg.key}
+            className="inline-flex items-center gap-1"
+            data-testid={`seg-${seg.key}`}
+          >
             <span className={`inline-block size-1.5 rounded-full ${seg.bar}`} aria-hidden="true" />
             <span>{t(seg.label)}</span>
             <span className="font-mono text-fg-muted">{formatMsExact(seg.ms)}</span>
@@ -223,9 +299,110 @@ function ProportionBar({
   );
 }
 
+type WaveGeometry = {
+  ticks: number[];
+  gridLines: Array<{ value: number; y: number }>;
+  points: string;
+  area: string;
+  settled: Array<{ x: number; y: number }>;
+  latest: { x: number; y: number } | null;
+  plotLeft: number;
+  plotRight: number;
+};
+
 /**
- * 吞吐波形：纯 `<svg>` 折线 + 结算圆点。纵向按本批采样的最大值归一化；
- * 采样为空时退化为一条基线，不产生 `NaN` 坐标。
+ * 计算波形几何：3 档 Y 轴刻度 + 网格线 + 折线/面积多边形 + 结算/末点圆点。
+ *
+ * 采样为空或全相同时走退化分支（`[0, peak/2, peak]`），所有坐标都经过 `safe`
+ * 与分母保护，不会出现 `NaN`。
+ */
+function computeWave(
+  samples: ThreadTelemetrySnapshot["samples"],
+  height: number,
+): WaveGeometry {
+  const width = CHART_WIDTH;
+  const plotLeft = TICK_GUTTER;
+  const plotRight = width - CHART_PAD_RIGHT;
+  const usableW = Math.max(1, plotRight - plotLeft);
+  const usableH = Math.max(1, height - CHART_PAD_TOP - CHART_PAD_BOTTOM);
+  const baseline = height - CHART_PAD_BOTTOM;
+  const values = samples.map((s) => safe(s.tokPerSec));
+  const n = values.length;
+  const max = n > 0 ? Math.max(...values) : EMPTY_PEAK;
+  const min = n > 0 ? Math.min(...values) : 0;
+  const flat = n === 0 || max === min;
+  // 平坦/空采样用退化峰值为刻度上限，避免全零样本产出三档重叠的 `0` 刻度。
+  const flatPeak = max > 0 ? max : EMPTY_PEAK;
+
+  // 3 档刻度 [low, mid, high]：空/平坦退化为 [0, peak/2, peak]。
+  const tickLow = flat ? 0 : Math.floor(min);
+  const tickMid = flat ? flatPeak / 2 : (tickLow + Math.ceil(max)) / 2;
+  const tickHigh = flat ? flatPeak : Math.ceil(max);
+  const ticks = [tickLow, tickMid, tickHigh];
+
+  // Y 映射域：平坦/空采样留出顶部余量，避免折线贴在画布边缘被裁切。
+  const domainLow = flat ? 0 : tickLow;
+  const domainHigh = flat ? flatPeak * 1.25 : tickHigh;
+  const span = domainHigh - domainLow > 0 ? domainHigh - domainLow : 1;
+  const yAt = (value: number) =>
+    CHART_PAD_TOP + usableH - ((safe(value) - domainLow) / span) * usableH;
+
+  const gridLines = ticks.map((value) => ({ value, y: yAt(value) }));
+
+  let coords: Array<{ x: number; y: number }> = [];
+  if (n > 0) {
+    const xAt = (i: number) =>
+      n === 1 ? plotLeft + usableW / 2 : plotLeft + (i / (n - 1)) * usableW;
+    coords = values.map((value, i) => ({ x: xAt(i), y: yAt(value) }));
+  }
+
+  if (coords.length === 0) {
+    const points = `${plotLeft.toFixed(1)},${baseline.toFixed(1)} ${plotRight.toFixed(
+      1,
+    )},${baseline.toFixed(1)}`;
+    return {
+      ticks,
+      gridLines,
+      points,
+      area: `${plotLeft.toFixed(1)},${baseline.toFixed(1)} ${plotRight.toFixed(
+        1,
+      )},${baseline.toFixed(1)} ${plotRight.toFixed(1)},${baseline.toFixed(
+        1,
+      )} ${plotLeft.toFixed(1)},${baseline.toFixed(1)}`,
+      settled: [],
+      latest: null,
+      plotLeft,
+      plotRight,
+    };
+  }
+
+  const linePoints = coords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`);
+  const areaPoints = [
+    `${coords[0].x.toFixed(1)},${baseline.toFixed(1)}`,
+    ...linePoints,
+    `${coords[coords.length - 1].x.toFixed(1)},${baseline.toFixed(1)}`,
+  ];
+  const settled = samples
+    .map((s, i) => ({ s, i }))
+    .filter(({ s }) => s.settled)
+    .map(({ i }) => coords[i]);
+  const latest = coords[coords.length - 1];
+
+  return {
+    ticks,
+    gridLines,
+    points: linePoints.join(" "),
+    area: areaPoints.join(" "),
+    settled,
+    latest,
+    plotLeft,
+    plotRight,
+  };
+}
+
+/**
+ * 吞吐波形：Y 轴 3 档刻度 + 水平网格线 + 面积渐变填充折线 + 结算/末点圆点。
+ * 采样为空时退化为基线，不产生 `NaN` 坐标。
  */
 function ThroughputWave({
   samples,
@@ -234,58 +411,81 @@ function ThroughputWave({
   samples: ThreadTelemetrySnapshot["samples"];
   height: number;
 }) {
-  const width = 240;
   const { t } = useI18n();
-
-  const { points, settled } = useMemo(() => {
-    const n = samples.length;
-    if (n === 0) {
-      return { points: `${CHART_PAD_X},${height - CHART_PAD_Y} ${width - CHART_PAD_X},${height - CHART_PAD_Y}`, settled: [] as Array<{ x: number; y: number }> };
-    }
-    const peak = samples.reduce((max, s) => Math.max(max, safe(s.tokPerSec)), 0);
-    const denom = peak > 0 ? peak : 1;
-    const usableW = width - CHART_PAD_X * 2;
-    const usableH = height - CHART_PAD_Y * 2;
-    const xAt = (i: number) => (n === 1 ? CHART_PAD_X + usableW / 2 : CHART_PAD_X + (i / (n - 1)) * usableW);
-    const yAt = (tokPerSec: number) => CHART_PAD_Y + usableH - (safe(tokPerSec) / denom) * usableH;
-
-    const pts = samples.map((s, i) => `${xAt(i).toFixed(1)},${yAt(s.tokPerSec).toFixed(1)}`);
-    const dots = samples
-      .map((s, i) => ({ s, i }))
-      .filter(({ s }) => s.settled)
-      .map(({ s, i }) => ({ x: xAt(i), y: yAt(s.tokPerSec) }));
-    return { points: pts.join(" "), settled: dots };
-  }, [samples, height]);
+  const rawId = useId();
+  const gradId = `inference-wave-grad-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const wave = useMemo(() => computeWave(samples, height), [samples, height]);
 
   return (
     <svg
       data-testid="inference-wave"
       role="img"
       aria-label={t("inference.waveAria")}
-      width={width}
+      width={CHART_WIDTH}
       height={height}
-      viewBox={`0 0 ${width} ${height}`}
-      className="w-full text-trace-success"
+      viewBox={`0 0 ${CHART_WIDTH} ${height}`}
+      className="w-full text-inference-accent"
       preserveAspectRatio="none"
     >
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="var(--inference-wave-top)" />
+          <stop offset="100%" stopColor="var(--inference-wave-top)" stopOpacity={0} />
+        </linearGradient>
+      </defs>
+      {wave.gridLines.map((line, index) => (
+        <line
+          key={index}
+          x1={wave.plotLeft}
+          x2={wave.plotRight}
+          y1={line.y}
+          y2={line.y}
+          stroke="var(--line)"
+          strokeWidth={1}
+          vectorEffect="non-scaling-stroke"
+        />
+      ))}
+      {wave.ticks.map((value, index) => (
+        <text
+          key={index}
+          data-testid="inference-wave-tick"
+          x={TICK_GUTTER - 4}
+          y={Math.max(9, Math.min(height - 2, wave.gridLines[index].y + 3))}
+          textAnchor="end"
+          className="fill-fg-faint font-mono text-[9px]"
+        >
+          {formatTick(value)}
+        </text>
+      ))}
+      <polygon data-testid="inference-wave-area" fill={`url(#${gradId})`} points={wave.area} />
       <polyline
         fill="none"
         stroke="currentColor"
         strokeWidth={1.5}
         strokeLinejoin="round"
         strokeLinecap="round"
-        points={points}
+        points={wave.points}
         vectorEffect="non-scaling-stroke"
       />
-      {settled.map((dot, index) => (
+      {wave.settled.map((dot, index) => (
         <circle
           key={index}
           cx={dot.x}
           cy={dot.y}
           r={2}
-          className="fill-trace-success"
+          className="fill-inference-accent"
+          vectorEffect="non-scaling-stroke"
         />
       ))}
+      {wave.latest && (
+        <circle
+          cx={wave.latest.x}
+          cy={wave.latest.y}
+          r={2.5}
+          className="fill-inference-accent"
+          vectorEffect="non-scaling-stroke"
+        />
+      )}
     </svg>
   );
 }
@@ -300,8 +500,11 @@ function ThroughputWave({
  */
 function WaterfallStream({
   waterfall,
+  active,
 }: {
   waterfall: ThreadTelemetrySnapshot["waterfall"];
+  /** 有阶段在进行中：显示 Live 指示灯并高亮最后一行。 */
+  active: boolean;
 }) {
   const { t } = useI18n();
   const { ref, scrollToBottom, followIfAtBottom } = useStickToBottom();
@@ -321,27 +524,76 @@ function WaterfallStream({
   }, [waterfall.length, lastLineId, lastLineLen, scrollToBottom, followIfAtBottom]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-1">
-      <div className="text-[10px] uppercase tracking-wide text-fg-subtle">
-        {t("inference.waterfall")}
+    <div className="flex min-h-0 flex-1 flex-col gap-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-fg-subtle">
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            className="size-3 shrink-0 fill-none stroke-current"
+            strokeWidth={1.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M6 3 2 8l4 5" />
+            <path d="m10 3 4 5-4 5" />
+            <path d="m9 2-2 12" />
+          </svg>
+          <span>{t("inference.waterfall")}</span>
+        </div>
+        {active && (
+          <span
+            data-testid="inference-live"
+            className="inline-flex items-center gap-1 text-[10px] font-medium normal-case text-inference-accent"
+          >
+            <span
+              aria-hidden="true"
+              className="inline-block size-1.5 animate-pulse rounded-full bg-inference-accent"
+            />
+            {t("inference.live")}
+          </span>
+        )}
       </div>
       <div
         ref={ref}
         data-testid="inference-waterfall"
-        className="min-h-0 flex-1 overflow-y-auto rounded-md bg-surface/70 p-1 font-mono text-[10px] leading-4 text-fg-muted"
+        className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-line bg-panel/50 p-1.5 font-mono text-[11px] leading-5 text-fg-muted"
       >
         {waterfall.length === 0 ? (
           <div className="px-1 py-0.5 text-fg-faint">{t("inference.emptyHint")}</div>
         ) : (
-          waterfall.map((line) => (
-            <div
-              key={line.id}
-              data-channel={line.channel}
-              className={`whitespace-pre-wrap break-all border-l-2 py-0.5 pl-2 ${CHANNEL_BORDER[line.channel]}`}
-            >
-              {line.text}
-            </div>
-          ))
+          waterfall.map((line, index) => {
+            const isActiveLine = active && index === waterfall.length - 1;
+            return (
+              <div
+                key={line.id}
+                data-channel={line.channel}
+                data-active-line={isActiveLine ? "true" : undefined}
+                className={`flex items-start gap-2 whitespace-pre-wrap break-all border-l-2 py-0.5 pl-1.5 ${
+                  isActiveLine
+                    ? "border-l-inference-accent bg-inference-active-row"
+                    : CHANNEL_BORDER[line.channel]
+                }`}
+              >
+                <span
+                  data-testid="waterfall-lineno"
+                  aria-hidden="true"
+                  className="w-7 shrink-0 select-none text-right text-[10px] tabular-nums text-fg-faint"
+                >
+                  {index + 1}
+                </span>
+                {line.channel === "decode" ? (
+                  <span
+                    className="min-w-0 flex-1"
+                    // hljs 已对输入做 HTML 实体转义，仅输出受控的 token span。
+                    dangerouslySetInnerHTML={{ __html: highlightDecodeLine(line.text) }}
+                  />
+                ) : (
+                  <span className="min-w-0 flex-1">{line.text}</span>
+                )}
+              </div>
+            );
+          })
         )}
       </div>
     </div>
@@ -349,7 +601,7 @@ function WaterfallStream({
 }
 
 /**
- * 核心读数区的一列：标题 + 速率 + 可选的 TTFT。
+ * 核心读数区的一列：标签 + 速率。
  *
  * Prefill 与 Decode 共用这一份版式，天然保证两列左右对齐、读数同一口径；
  * 演示态只是换字号与卡片的底色/内边距，不另起一套结构。
@@ -361,8 +613,7 @@ function RateColumn({
   usageKey,
   sizeClass,
   unitClass,
-  ttftMs,
-  ttftClass,
+  colorClass,
   cardClass,
 }: {
   label: string;
@@ -371,32 +622,20 @@ function RateColumn({
   usageKey: string | null;
   sizeClass: string;
   unitClass: string;
-  ttftMs: number | null;
-  ttftClass: string;
+  colorClass: string;
   cardClass: string;
 }) {
-  const { t } = useI18n();
   return (
     <div className={cardClass}>
-      <div className="text-[10px] uppercase tracking-wide text-fg-subtle">{label}</div>
+      <div className="text-[11px] text-fg-subtle">{label}</div>
       <RateReadout
         testId={testId}
         rate={rate}
         usageKey={usageKey}
         sizeClass={sizeClass}
         unitClass={unitClass}
+        colorClass={colorClass}
       />
-      {/* TTFT 是 Prefill 阶段的副信息，挂在 Prefill 列下；没有值就整行不渲染。 */}
-      {ttftMs != null && Number.isFinite(ttftMs) && (
-        <div className="mt-0.5 flex items-baseline gap-1">
-          <span className="text-[10px] uppercase tracking-wide text-fg-subtle">
-            {t("inference.ttft")}
-          </span>
-          <span data-testid="inference-ttft" className={`font-mono text-fg-muted ${ttftClass}`}>
-            {formatMs(ttftMs)}
-          </span>
-        </div>
-      )}
     </div>
   );
 }
@@ -428,6 +667,7 @@ export function InferencePanel({
     : snapshot.decodeTokPerSec;
 
   const chartHeight = demoMode ? DEMO_CHART_HEIGHT : CHART_HEIGHT;
+  const activePhase = snapshot.phase !== "idle";
 
   return (
     <div
@@ -435,53 +675,79 @@ export function InferencePanel({
       aria-label={t("inference.chartAria")}
       className="flex h-full min-h-0 flex-col gap-3 overflow-hidden p-3 text-xs text-fg-muted"
     >
-      {/* 顶栏：模型名（有才显示）+ 演示开关。不再有来回跳的阶段徽章。 */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
+      {/* 顶栏：模型名（有才显示）+ 演示开关。不渲染 BOX 徽章 / 主题切换。 */}
+      <div className="flex items-center justify-between gap-2 border-b border-line pb-2">
+        <div className="flex min-w-0 items-center gap-1.5">
           {snapshot.model != null && (
-            <span
-              data-testid="inference-model"
-              className="truncate font-mono text-[11px] text-fg-subtle"
-            >
-              {snapshot.model}
-            </span>
+            <>
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 16 16"
+                className="size-3.5 shrink-0 fill-none stroke-current text-fg-subtle"
+                strokeWidth={1.5}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <rect x="4.5" y="4.5" width="7" height="7" rx="1" />
+                <path d="M6.5 4.5V2.5M9.5 4.5V2.5M6.5 13.5v-2M9.5 13.5v-2M4.5 6.5h-2M4.5 9.5h-2M13.5 6.5h-2M13.5 9.5h-2" />
+              </svg>
+              <span
+                data-testid="inference-model"
+                className="truncate text-xs font-semibold text-fg"
+              >
+                {snapshot.model}
+              </span>
+            </>
           )}
         </div>
         <button
           type="button"
           aria-pressed={demoMode}
           onClick={onToggleDemoMode}
-          className="shrink-0 rounded-md border border-line px-2 py-0.5 text-[10px] text-fg-subtle hover:border-line-strong hover:text-fg focus:outline-none focus-visible:ring-1 focus-visible:ring-line-strong"
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line-strong px-2 py-0.5 text-[11px] text-fg-subtle hover:bg-raised/60 hover:text-fg focus:outline-none focus-visible:ring-1 focus-visible:ring-line-strong"
         >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            className="size-3 shrink-0 fill-none stroke-current"
+            strokeWidth={1.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <rect x="2" y="3" width="12" height="8" rx="1" />
+            <path d="M6 13.5h4M8 11v2.5" />
+          </svg>
           {demoMode ? t("inference.exitDemoMode") : t("inference.demoMode")}
         </button>
       </div>
 
       {/* 核心读数区：Prefill 与 Decode 固定两列并列，两种模式同一版式。 */}
       {hasData ? (
-        <div className="space-y-1">
+        <div className="space-y-2">
           <div className={demoMode ? "grid grid-cols-2 gap-3" : "grid grid-cols-2 gap-2"}>
             <RateColumn
               label={t("inference.prefill")}
               testId="inference-prefill-tokps"
               rate={snapshot.prefillTokPerSec}
               usageKey={snapshot.model}
-              sizeClass={demoMode ? "text-2xl" : "text-lg"}
-              unitClass={demoMode ? "text-xs" : "text-[11px]"}
-              ttftMs={snapshot.lastTtftMs}
-              ttftClass={demoMode ? "text-sm" : "text-xs"}
-              cardClass={demoMode ? "rounded-md bg-raised/60 px-3 py-2" : "min-w-0"}
+              sizeClass={demoMode ? "text-3xl" : "text-2xl"}
+              unitClass="text-xs"
+              colorClass="text-fg"
+              cardClass={demoMode ? "min-w-0 rounded-md bg-raised/60 px-3 py-2" : "min-w-0"}
             />
             <RateColumn
               label={demoMode ? t("inference.peakTokPerSec") : t("inference.decode")}
               testId={demoMode ? "inference-peak" : "inference-tokps"}
               rate={decodeRate}
               usageKey={snapshot.model}
-              sizeClass={demoMode ? "text-2xl" : "text-lg"}
-              unitClass={demoMode ? "text-xs" : "text-[11px]"}
-              ttftMs={null}
-              ttftClass=""
-              cardClass={demoMode ? "rounded-md bg-raised/60 px-3 py-2" : "min-w-0"}
+              sizeClass={demoMode ? "text-3xl" : "text-2xl"}
+              unitClass="text-xs"
+              colorClass="text-inference-accent"
+              cardClass={
+                demoMode
+                  ? "min-w-0 rounded-md border-l border-line bg-raised/60 px-3 py-2"
+                  : "min-w-0 border-l border-line pl-3"
+              }
             />
           </div>
           <MetaRow snapshot={snapshot} />
@@ -509,7 +775,7 @@ export function InferencePanel({
           />
 
           {/* 瀑布 */}
-          <WaterfallStream waterfall={snapshot.waterfall} />
+          <WaterfallStream waterfall={snapshot.waterfall} active={activePhase} />
         </>
       )}
     </div>
