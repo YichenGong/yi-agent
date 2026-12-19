@@ -45,7 +45,9 @@ dest="$target_dir/$profile/build/yi-agent"
 # 解标志再删：self-hosted runner 上残留过 uchg / 只读位（package-npm-app.sh
 # 有同一段历史教训），先尽力解开，仍删不掉才算真错误。
 chmod -Rf u+w "$dest" 2>/dev/null || true
-chflags -Rf nouchg noschg "$dest" 2>/dev/null || true
+if command -v chflags >/dev/null 2>&1; then
+  chflags -Rf nouchg noschg "$dest" 2>/dev/null || true
+fi
 rm -rf "$dest" 2>/dev/null || true
 
 if [ -e "$dest" ] || [ -L "$dest" ]; then

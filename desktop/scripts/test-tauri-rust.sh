@@ -33,7 +33,11 @@ fi
 DIST_DIR="$HERE/dist"
 DIST_INDEX="$DIST_DIR/index.html"
 BIN_DIR="$HERE/src-tauri/binaries"
-BIN_FILE="$BIN_DIR/yi-agent-$TRIPLE"
+BIN_EXT=""
+case "$TRIPLE" in
+    *windows*) BIN_EXT=".exe" ;;
+esac
+BIN_FILE="$BIN_DIR/yi-agent-$TRIPLE$BIN_EXT"
 
 CREATED_DIST=0
 CREATED_INDEX=0
