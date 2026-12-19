@@ -114,6 +114,31 @@ describe("semantic text contrast", () => {
   }
 });
 
+describe("inference & composer pill semantic contrast", () => {
+  for (const theme of themes) {
+    it(`${theme.name}: --inference-accent reaches ${FLOOR}:1 on --surface and --panel`, () => {
+      const accent = theme.tokens["--inference-accent"];
+      expect(accent, `${theme.name} missing --inference-accent`).toMatch(/^#[0-9a-f]{6}$/);
+      for (const bg of ["--surface", "--panel"]) {
+        expect(
+          contrast(accent, theme.tokens[bg]),
+          `${theme.name} --inference-accent=${accent} on ${bg}=${theme.tokens[bg]}`,
+        ).toBeGreaterThanOrEqual(FLOOR);
+      }
+    });
+
+    it(`${theme.name}: defines --inference-prefill and --inference-tool hex tokens`, () => {
+      expect(theme.tokens["--inference-prefill"]).toMatch(/^#[0-9a-f]{6}$/);
+      expect(theme.tokens["--inference-tool"]).toMatch(/^#[0-9a-f]{6}$/);
+    });
+  }
+
+  it("light: YOLO and Stop pill foreground/background reach 4.5:1", () => {
+    expect(contrast(light["--yolo-fg"], light["--yolo-bg"])).toBeGreaterThanOrEqual(FLOOR);
+    expect(contrast(light["--stop-fg"], light["--stop-bg"])).toBeGreaterThanOrEqual(FLOOR);
+  });
+});
+
 /**
  * 焦点环的对比度门禁（WCAG 2.2 SC 1.4.11，非文字 3:1）。
  *
