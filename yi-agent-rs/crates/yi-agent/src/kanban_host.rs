@@ -75,6 +75,17 @@ pub(crate) fn spawn_kanban_host_detached(project: &Path) -> Result<(), String> {
         }
     }
 
+    // Windows 没有 setsid:CREATE_NEW_PROCESS_GROUP 让宿主不随 TUI 的进程组
+    // 一起退出,DETACHED_PROCESS 与 CREATE_NO_WINDOW 让它不继承控制台、不弹窗。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+
     command
         .spawn()
         .map(|_child| ())

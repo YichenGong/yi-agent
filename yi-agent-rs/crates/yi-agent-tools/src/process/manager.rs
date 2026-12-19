@@ -323,7 +323,7 @@ impl SpawnedChild {
         // Grace expired: take the whole group, including grandchildren that ignore
         // SIGTERM. The extra `start_kill()` covers a leader whose group signal
         // landed nowhere (already gone, pid reused).
-        signal_process_group(pid, libc::SIGKILL);
+        signal_process_group(pid, process_group::SIGKILL);
         let _ = child.start_kill();
         local_group_drained(child, pid, KILL_REAP_WAIT).await;
     }

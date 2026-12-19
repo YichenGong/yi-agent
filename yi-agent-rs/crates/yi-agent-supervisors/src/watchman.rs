@@ -12,8 +12,10 @@
 //! launchctl 调用经 `_with` 变体注入，测试不需要真的动 launchd。
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use yi_agent_store::deadline::Deadline;
 
 /// 通用化之后的 LaunchAgent 标签（现已不再安装，仅用于清理）。
@@ -25,6 +27,7 @@ pub const LABEL: &str = "ai.yi-agent.resident-daemon-watchman";
 pub const LEGACY_LABEL: &str = "ai.yi-agent.board-watchman";
 
 /// 本次清理调用的总预算。一次卡死的 `launchctl` 不能拖住启动路径。
+#[cfg(target_os = "macos")]
 const CLEANUP_BUDGET: Duration = Duration::from_secs(5);
 
 pub fn plist_path(home: &Path) -> PathBuf {
@@ -42,9 +45,18 @@ pub fn legacy_plist_path(home: &Path) -> PathBuf {
 
 /// 清理两个历史 LaunchAgent。
 ///
+/// 只在 macOS 上存在 LaunchAgent；其它平台是空操作，恒返回 `Ok(false)`。
+#[cfg(not(target_os = "macos"))]
+pub fn cleanup_legacy_launch_agents(_home: &Path) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// 清理两个历史 LaunchAgent（macOS）。
+///
 /// 返回 `Ok(true)` 表示至少执行了一次清理（删了 plist），`Ok(false)` 表示两个
 /// plist 都不存在、什么都没做。有界的 `launchctl` 调用由 [`Deadline`] 兜底；
 /// 单个标签的失败不阻断另一个标签。
+#[cfg(target_os = "macos")]
 pub fn cleanup_legacy_launch_agents(home: &Path) -> Result<bool, String> {
     let deadline = Deadline::after(CLEANUP_BUDGET);
     let launchctl = PathBuf::from("launchctl");
@@ -64,6 +76,7 @@ pub fn cleanup_legacy_launch_agents(home: &Path) -> Result<bool, String> {
 /// 幂等快速路径：两个 plist 都不存在时直接返回 `Ok(false)`，绝不调用 `launchctl`。
 /// 只要任一存在就逐个处理：先 `bootout`（失败视为正常，例如本就未加载），再删
 /// plist（`NotFound` 视为成功）。任一 plist 删除失败记一个错误，但不跳过另一个。
+#[cfg(target_os = "macos")]
 pub fn cleanup_legacy_launch_agents_with(
     home: &Path,
     launchctl: &mut dyn FnMut(&[String]) -> Result<(), String>,
@@ -102,11 +115,13 @@ pub fn cleanup_legacy_launch_agents_with(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn uid_domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
 
 /// How often an over-budget `launchctl` child is re-checked.
+#[cfg(target_os = "macos")]
 const LAUNCHCTL_POLL: Duration = Duration::from_millis(20);
 
 /// Run `command args` under `deadline`, killing the child if it overruns.
@@ -119,6 +134,7 @@ const LAUNCHCTL_POLL: Duration = Duration::from_millis(20);
 /// child stops us from waiting, it does not undo a `bootout` the child may already
 /// have performed. So an overrun is reported as unknown rather than pretending the
 /// world is clean.
+#[cfg(target_os = "macos")]
 fn run_bounded(command: &Path, args: &[String], deadline: &Deadline) -> Result<(), String> {
     let mut child = std::process::Command::new(command)
         .args(args)
@@ -158,7 +174,7 @@ fn run_bounded(command: &Path, args: &[String], deadline: &Deadline) -> Result<(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
@@ -313,5 +329,26 @@ mod tests {
             outcome.is_ok(),
             "a quick launchctl must succeed: {outcome:?}"
         );
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod non_macos_tests {
+    use super::*;
+
+    /// 非 macOS 没有 launchd：即使目录里存在同名 plist 也什么都不做，
+    /// 更不能删掉用户文件。
+    #[test]
+    fn cleanup_is_a_noop_off_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let path = plist_path(home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "plist").unwrap();
+
+        let outcome = cleanup_legacy_launch_agents(home).unwrap();
+
+        assert!(!outcome, "off macOS there is no LaunchAgent to clean");
+        assert!(path.exists(), "off macOS the file must be left untouched");
     }
 }

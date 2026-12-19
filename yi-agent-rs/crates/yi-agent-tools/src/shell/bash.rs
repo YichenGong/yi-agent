@@ -165,22 +165,24 @@ impl Tool for BashTool {
             }
         };
 
-        let mut child = match Command::new(program)
-            .args(command_args)
+        let mut cmd = Command::new(program);
+        cmd.args(command_args)
             .current_dir(&cwd)
             // Strip internal runtime-routing overrides inherited from a managed
             // daemon so user/agent commands (such as `cargo test`) never target
             // the host project's live daemon by accident.
             .env_remove("YI_AGENT_RUNTIME_DIR")
             .envs(self.ctx.session_env().iter().cloned())
-            .process_group(0) // 自成进程组（pgid == 子进程 pid），与 yi-agent 隔离
             // Dropping the agent's tool future must not leave the shell running.
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+            .stderr(Stdio::piped());
+        // 自成进程组（pgid == 子进程 pid），与 yi-agent 隔离。仅 Unix：Windows
+        // 上 tokio 无此方法，进程树回收走 Job Object（设计 §3.5）。
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
                 let _ = tx.send(ToolEvent::Exit { code: Some(-1) }).await;

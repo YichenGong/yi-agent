@@ -163,6 +163,7 @@ pub fn clear_holder(state_dir: &Path) {
 }
 
 /// `pid` 还活着吗。`ESRCH` 才算消失；`EPERM` 视为存在（别人的进程也是活的）。
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -172,6 +173,31 @@ fn pid_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// `pid` 还活着吗。Windows 上没有信号 0，改用打开进程句柄后零超时等待：
+/// 句柄能打开且尚未被打上 signaled（即 `WaitForSingleObject` 超时）说明进程
+/// 仍在运行；打不开（已退出、无权限、pid 为 0）一律按不存在处理。
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` 只读内核状态；返回的句柄非空时由本函数
+    // `CloseHandle` 关闭，`WaitForSingleObject` 对合法句柄只做零超时查询。
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
 }
 
 /// holder 记录里的进程还活着吗。给「记录在、但没人真持有」的残留判定用。
