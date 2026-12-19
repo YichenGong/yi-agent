@@ -56,6 +56,22 @@ describe("shortcuts pure helpers", () => {
     expect(matchShortcutKeydown(keyEvent({ key: "3", metaKey: true }))).toBe("detail-tab-processes");
   });
 
+  it("matches the same shortcuts with Ctrl as with Cmd (Windows/Linux)", () => {
+    expect(matchShortcutKeydown(keyEvent({ key: ",", ctrlKey: true }))).toBe("open-settings");
+    expect(matchShortcutKeydown(keyEvent({ key: "n", ctrlKey: true }))).toBe("new-thread");
+    expect(matchShortcutKeydown(keyEvent({ key: "N", ctrlKey: true, shiftKey: true }))).toBe(
+      "open-workspace",
+    );
+    expect(matchShortcutKeydown(keyEvent({ key: "b", ctrlKey: true }))).toBe("toggle-sidebar");
+    expect(matchShortcutKeydown(keyEvent({ key: "=", ctrlKey: true }))).toBe("zoom-in");
+    expect(matchShortcutKeydown(keyEvent({ key: "-", ctrlKey: true }))).toBe("zoom-out");
+    expect(matchShortcutKeydown(keyEvent({ key: "0", ctrlKey: true }))).toBe("zoom-reset");
+    expect(matchShortcutKeydown(keyEvent({ key: ".", ctrlKey: true }))).toBe("stop-turn");
+    expect(matchShortcutKeydown(keyEvent({ key: "1", ctrlKey: true }))).toBe("detail-tab-subagents");
+    expect(matchShortcutKeydown(keyEvent({ key: "2", ctrlKey: true }))).toBe("detail-tab-diff");
+    expect(matchShortcutKeydown(keyEvent({ key: "3", ctrlKey: true }))).toBe("detail-tab-processes");
+  });
+
   it("ignores keys without Cmd/Ctrl, during IME composition, or with Alt", () => {
     expect(matchShortcutKeydown(keyEvent({ key: "," }))).toBeNull();
     expect(matchShortcutKeydown(keyEvent({ key: ",", metaKey: true, isComposing: true }))).toBeNull();
@@ -63,6 +79,8 @@ describe("shortcuts pure helpers", () => {
     expect(matchShortcutKeydown(keyEvent({ key: ",", metaKey: true, shiftKey: true }))).toBeNull();
     expect(matchShortcutKeydown(keyEvent({ key: "b", metaKey: true, shiftKey: true }))).toBeNull();
     expect(matchShortcutKeydown(keyEvent({ key: "f", metaKey: true }))).toBeNull();
+    expect(matchShortcutKeydown(keyEvent({ key: ",", ctrlKey: true, altKey: true }))).toBeNull();
+    expect(matchShortcutKeydown(keyEvent({ key: ",", ctrlKey: true, isComposing: true }))).toBeNull();
   });
 
   it("steps font scale and clamps at both ends", () => {

@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import "./lib/platform";
 import { syncCacheScope } from "./lib/cacheScope";
 import { applyLanguage, readCachedLanguage } from "./lib/language";
 import { setActiveLocale } from "./lib/i18n";

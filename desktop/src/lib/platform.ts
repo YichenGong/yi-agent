@@ -67,3 +67,73 @@ export async function openExternalLink(url: string, deps: OpenExternalLinkDeps):
   }
   await deps.native(url);
 }
+
+/**
+ * 桌面操作系统识别（macOS / Windows / Linux）。
+ *
+ * 前端需要按平台微调几处窗口细节（自绘拖拽条、交通灯留白、快捷键文案、
+ * 灵动岛开关）。唯一可用的信号是 webview 的 UA：macOS 的 WKWebView 报
+ * `Macintosh` / `Darwin`，Windows 的 WebView2 报 `Windows NT` / `Win64`。
+ * 认不出的桌面平台保守归到 `linux`（POSIX 行为），不影响 macOS 既有表现。
+ *
+ * `userAgent` 可注入，纯逻辑因此能被单测直接覆盖，不必改全局 `navigator`。
+ */
+export type Platform = "macos" | "windows" | "linux";
+
+function looksLikeWindows(ua: string): boolean {
+  return /\bWindows\b|\bWin64\b|\bWin32\b|\bWOW64\b/i.test(ua);
+}
+
+function looksLikeMac(ua: string): boolean {
+  return /\bMacintosh\b|\bMac OS X\b|\bDarwin\b/i.test(ua);
+}
+
+export function detectPlatform(
+  userAgent: string = globalThis.navigator?.userAgent ?? "",
+): Platform {
+  if (looksLikeWindows(userAgent)) return "windows";
+  if (looksLikeMac(userAgent)) return "macos";
+  return "linux";
+}
+
+/** True on the macOS desktop shell. */
+export function isMacOS(userAgent?: string): boolean {
+  return detectPlatform(userAgent) === "macos";
+}
+
+/** True on the Windows desktop shell. */
+export function isWindows(userAgent?: string): boolean {
+  return detectPlatform(userAgent) === "windows";
+}
+
+/**
+ * 快捷键的主修饰键文案：macOS 用 `⌘`，其余平台用 `Ctrl+`。
+ * 文案里的 `{mod}` 占位符由调用方在渲染期传入（见 `i18n` 的 `t`）。
+ */
+export function modKeyLabel(userAgent?: string): string {
+  return isMacOS(userAgent) ? "⌘" : "Ctrl+";
+}
+
+/**
+ * 把平台写到 `<html data-platform>`，让 CSS 按平台切换（例如 Windows 由系统
+ * 绘制标题栏，不再需要自绘拖拽条）。
+ *
+ * 没有 DOM 的环境（node 单测）直接跳过，不抛错。
+ */
+/** 只需要能写 `documentElement.dataset.platform` 的最小文档形状。 */
+export interface PlatformRoot {
+  documentElement: { dataset: { [key: string]: string | undefined } };
+}
+
+export function applyPlatformAttribute(
+  doc: PlatformRoot | undefined = typeof document === "undefined"
+    ? undefined
+    : document,
+): void {
+  if (doc?.documentElement) {
+    doc.documentElement.dataset.platform = detectPlatform();
+  }
+}
+
+// 模块加载即生效：`main.tsx` 在首帧前 import 本模块，CSS 的选择器在首帧就能匹配。
+applyPlatformAttribute();

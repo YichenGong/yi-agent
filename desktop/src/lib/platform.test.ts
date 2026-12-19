@@ -1,5 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import { isIos, isRemoteClient, openExternalLink } from "./platform";
+// @ts-ignore -- node 内置模块;本包不依赖 @types/node
+import { readFileSync } from "node:fs";
+import {
+  applyPlatformAttribute,
+  detectPlatform,
+  isIos,
+  isMacOS,
+  isRemoteClient,
+  isWindows,
+  modKeyLabel,
+  openExternalLink,
+} from "./platform";
 import { REMOTE_STORAGE_KEY, type StorageLike } from "./remoteConfig";
 
 function storages(entries: Record<string, string> = {}): StorageLike {
@@ -45,6 +56,50 @@ describe("isIos", () => {
     expect(isIos("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15")).toBe(false);
     expect(isIos("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe(false);
     expect(isIos("")).toBe(false);
+  });
+});
+
+describe("detectPlatform", () => {
+  it("recognizes macOS desktop webviews", () => {
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15";
+    expect(detectPlatform(ua)).toBe("macos");
+    expect(isMacOS(ua)).toBe(true);
+    expect(isWindows(ua)).toBe(false);
+    expect(modKeyLabel(ua)).toBe("⌘");
+  });
+
+  it("recognizes Windows webviews", () => {
+    const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+    expect(detectPlatform(ua)).toBe("windows");
+    expect(isWindows(ua)).toBe(true);
+    expect(isMacOS(ua)).toBe(false);
+    expect(modKeyLabel(ua)).toBe("Ctrl+");
+  });
+
+  it("falls back to linux for other desktop UAs", () => {
+    const ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
+    expect(detectPlatform(ua)).toBe("linux");
+    expect(isMacOS(ua)).toBe(false);
+    expect(isWindows(ua)).toBe(false);
+    expect(modKeyLabel(ua)).toBe("Ctrl+");
+  });
+
+  it("writes the detected platform onto <html data-platform>", () => {
+    const root = { documentElement: { dataset: {} as Record<string, string> } };
+    applyPlatformAttribute(root);
+    // vitest 的 node 环境里没有完整 DOM，这里只验写入行为本身。
+    expect(root.documentElement.dataset.platform).toMatch(/^(macos|windows|linux)$/);
+    // 没有 document 时也不能抛错（SSR / 纯 node 脚本）。
+    expect(() => applyPlatformAttribute(undefined)).not.toThrow();
+  });
+
+  it("hides the self-drawn titlebar via CSS on Windows", () => {
+    // 规则必须真在打包的 index.css 里：Windows 有系统标题栏，自绘那条会多占 36px。
+    const dir = String((import.meta as unknown as { dirname: string }).dirname);
+    const css = readFileSync(`${dir}/../index.css`, "utf8");
+    expect(css).toMatch(/\[data-platform="windows"\]\s+\.app-titlebar\s*\{[^}]*display:\s*none/);
+    // 非 macOS 的主区顶栏不带 `.app-titlebar`，移动端要靠单独一条规则把它整条收起。
+    expect(css).toMatch(/\[data-mobile="true"\]\s+\[data-main-topbar\]\s*\{[^}]*display:\s*none/);
   });
 });
 

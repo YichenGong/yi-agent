@@ -47,7 +47,7 @@ import type { useSubagentTrace } from "../hooks/useSubagentTrace";
 import type { useTranscriptSearch } from "../hooks/useTranscriptSearch";
 import type { SettingsTabId } from "./SettingsDialog";
 
-import { isRemoteClient } from "../lib/platform";
+import { isMacOS, isRemoteClient, modKeyLabel } from "../lib/platform";
 import { formatError } from "../lib/errorMessage";
 import { sideItemsForChat } from "../lib/sideItems";
 import { NO_SUBAGENTS } from "../lib/protocol";
@@ -816,20 +816,30 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
 
               移动端由 `[data-mobile="true"] .app-titlebar { display: none }` 收掉，
               与侧栏那条同时隐藏；`.app-main` 的 48px 上内边距仍为抽屉按钮让位。
+
+              这条还托管着侧栏展开按钮与详情面板开关，所以 Windows 上**不能**挂
+              `app-titlebar`：那条 CSS 规则（`[data-platform="windows"] .app-titlebar
+              { display: none }`）会把整条连同按钮一起隐藏。Windows 由系统绘制原生
+              标题栏，只有侧栏那条空的 `.app-titlebar` 拖拽条需要隐藏；这里保留
+              flex/h-9 让按钮照常渲染，仅 macOS 才是自绘拖拽区。
             */}
             <div
               data-main-topbar=""
-              data-tauri-drag-region
-              className={`app-titlebar relative flex h-9 shrink-0 items-center ${
-                !isMobile && sess.sidebarCollapsed ? "justify-between pl-[76px] pr-3" : "justify-end px-3"
-              }`}
+              {...(isMacOS() ? { "data-tauri-drag-region": true } : {})}
+              className={
+                (isMacOS() ? "app-titlebar " : "") +
+                "relative flex h-9 shrink-0 items-center " +
+                (!isMobile && sess.sidebarCollapsed
+                  ? "justify-between " + (isMacOS() ? "pl-[76px] " : "") + "pr-3"
+                  : "justify-end px-3")
+              }
             >
               {!isMobile && sess.sidebarCollapsed && (
                 <button
                   type="button"
                   data-sidebar-expand=""
                   aria-label={tr("app.aria.sidebarExpand")}
-                  title={tr("app.sidebar.expand")}
+                  title={tr("app.sidebar.expand", { mod: modKeyLabel() })}
                   onClick={sess.toggleSidebarCollapsed}
                   className="flex items-center rounded p-1 text-fg-muted hover:bg-raised/50 hover:text-fg"
                 >
