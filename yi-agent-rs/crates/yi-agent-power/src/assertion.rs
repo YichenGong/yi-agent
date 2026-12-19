@@ -10,7 +10,11 @@ pub fn platform_assertion(label: &str) -> Box<dyn Assertion> {
     {
         Box::new(MacAssertion::new(label))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        Box::new(WindowsAssertion::new(label))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = label;
         Box::new(NoopAssertion)
@@ -31,6 +35,75 @@ impl Assertion for NoopAssertion {
 
 #[cfg(target_os = "macos")]
 pub use mac::MacAssertion;
+
+#[cfg(windows)]
+pub use windows_impl::WindowsAssertion;
+
+/// Windows 防休眠断言：`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`。
+///
+/// 该 API 是**线程级**状态：必须由同一个线程持续持有并在 Drop 时恢复
+/// `ES_CONTINUOUS`。`SetThreadExecutionState` 返回上一次的状态，0 表示失败。
+#[cfg(windows)]
+mod windows_impl {
+    use super::Assertion;
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+
+    /// 单次调用：`ES_SYSTEM_REQUIRED` 阻止系统空闲睡眠，`ES_CONTINUOUS` 让该
+    /// 状态保持到下一次调用显式清除。
+    const ACQUIRE_FLAGS: u32 = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
+    /// 清除请求：只保留 `ES_CONTINUOUS`，允许系统恢复正常空闲睡眠。
+    const RELEASE_FLAGS: u32 = ES_CONTINUOUS;
+
+    pub struct WindowsAssertion {
+        held: bool,
+    }
+
+    // SAFETY: 结构体只有 bool；Win32 调用是线程局部的，且都在 `&mut self` 下串行。
+    unsafe impl Send for WindowsAssertion {}
+
+    impl WindowsAssertion {
+        pub fn new(label: &str) -> Self {
+            // 标签只用于日志/调试：SetThreadExecutionState 没有命名字段。
+            let _ = label;
+            Self { held: false }
+        }
+    }
+
+    impl Assertion for WindowsAssertion {
+        fn acquire(&mut self) -> bool {
+            // SAFETY: 无指针参数；失败返回 0。
+            let previous = unsafe { SetThreadExecutionState(ACQUIRE_FLAGS) };
+            if previous != 0 {
+                self.held = true;
+                true
+            } else {
+                self.held = false;
+                false
+            }
+        }
+
+        fn release(&mut self) {
+            if !self.held {
+                return;
+            }
+            // SAFETY: 无指针参数；恢复为 ES_CONTINUOUS 释放本线程的阻止请求。
+            let _ = unsafe { SetThreadExecutionState(RELEASE_FLAGS) };
+            self.held = false;
+        }
+
+        fn is_held(&self) -> bool {
+            self.held
+        }
+    }
+
+    impl Drop for WindowsAssertion {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod mac {
