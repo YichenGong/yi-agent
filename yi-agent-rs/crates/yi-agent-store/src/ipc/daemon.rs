@@ -508,26 +508,20 @@ impl InstanceLock {
     fn acquire(runtime_dir: &Path, lock_path: &Path) -> Result<Self, IpcError> {
         let file = OpenOptions::new()
             .create(true)
+            .read(true)
             .write(true)
             .truncate(false)
             .open(lock_path)?;
-        let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if outcome == 0 {
-            return Ok(Self { _file: file });
-        }
-        let error = std::io::Error::last_os_error();
-        // `EWOULDBLOCK` is how a held advisory lock reports contention; anything
-        // else is a real failure (a bad descriptor, an unsupported filesystem)
-        // and must not be misreported as "another daemon is running".
-        if matches!(
-            error.raw_os_error(),
-            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-        ) {
-            return Err(IpcError::AlreadyRunning {
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            // `WouldBlock` is how a held advisory lock reports contention; anything
+            // else is a real failure (a bad descriptor, an unsupported filesystem)
+            // and must not be misreported as "another daemon is running".
+            Err(std::fs::TryLockError::WouldBlock) => Err(IpcError::AlreadyRunning {
                 path: runtime_dir.to_path_buf(),
-            });
+            }),
+            Err(std::fs::TryLockError::Error(error)) => Err(IpcError::Io(error)),
         }
-        Err(IpcError::Io(error))
     }
 }
 

@@ -108,8 +108,38 @@ fn write_holder(state_dir: &Path, holder: &Holder) -> Result<(), String> {
         file.sync_all()
             .map_err(|error| format!("could not sync {}: {error}", tmp.display()))?;
     }
-    std::fs::rename(&tmp, &path)
+    replace_file_atomic(&tmp, &path)
         .map_err(|error| format!("could not publish {}: {error}", path.display()))
+}
+
+/// 原子替换：Unix 直接 `fs::rename`；Windows 上杀软/索引器可能短暂占用目标文件，
+/// `rename` 会瞬时返回 `PermissionDenied` / `AlreadyExists`，按 10/20/30/40/50 ms
+/// 退避重试。
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dst)
+    }
+    #[cfg(windows)]
+    {
+        const BACKOFF_MS: [u64; 5] = [10, 20, 30, 40, 50];
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    ) && attempt < BACKOFF_MS.len() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 /// 只有当记录**确实是这张卡、且 pid 是本进程**时才删。

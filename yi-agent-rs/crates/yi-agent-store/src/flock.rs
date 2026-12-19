@@ -1,9 +1,8 @@
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-/// 进程级建议性文件锁句柄。Drop 关闭 fd 时内核自动释放 `flock`，
+/// 进程级建议性文件锁句柄。Drop 关闭 fd 时内核自动释放锁，
 /// 包括进程崩溃或 `kill -9`。锁文件本身保留不删除，避免与并发打开者发生 inode 竞态。
 #[derive(Debug)]
 pub struct FileLock {
@@ -32,55 +31,45 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     }
     OpenOptions::new()
         .create(true)
+        .read(true)
         .write(true)
         .truncate(false)
         .open(path)
 }
 
-fn flock_nonblocking(file: &File, flags: libc::c_int) -> io::Result<bool> {
-    let outcome = unsafe { libc::flock(file.as_raw_fd(), flags | libc::LOCK_NB) };
-    if outcome == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    if matches!(
-        error.raw_os_error(),
-        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-    ) {
-        return Ok(false);
-    }
-    Err(error)
-}
-
 pub fn try_acquire_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
     let file = open_lock_file(path)?;
-    if flock_nonblocking(&file, libc::LOCK_EX)? {
-        Ok(Some(FileLock { _file: file }))
-    } else {
-        Ok(None)
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { _file: file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err),
     }
 }
 
 pub fn acquire_shared(path: &Path) -> io::Result<FileLock> {
     let file = open_lock_file(path)?;
-    let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
-    if outcome == 0 {
-        Ok(FileLock { _file: file })
-    } else {
-        Err(io::Error::last_os_error())
+    loop {
+        match file.lock_shared() {
+            Ok(()) => return Ok(FileLock { _file: file }),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
 }
 
 /// 非阻塞探测 `path` 上是否已有其他句柄持锁。文件不存在时直接返回 `Ok(false)`，
 /// 不产生磁盘副作用。
 pub fn is_exclusive_held(path: &Path) -> io::Result<bool> {
-    let file = match OpenOptions::new().write(true).open(path) {
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let acquired = flock_nonblocking(&file, libc::LOCK_EX)?;
-    Ok(!acquired)
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
 }
 
 #[cfg(test)]

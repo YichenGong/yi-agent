@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 
 use super::*;
@@ -103,20 +102,17 @@ fn process_locks() -> &'static LockTable {
     PROCESS_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// 把 `flock` 失败分类成「被占用」或「真故障」。
+/// 把文件锁失败分类成「被占用」或「真故障」。
 ///
 /// 单独成函数是为了能被**直接测试**：真实路径上的非 Busy 错误（EBADF 之类）
 /// 在进程里很难自然制造，而"打印后放行"正是要根除的行为——没有这条可直接驱动
-/// 的分类函数，就只能靠测文件 open 失败来假装覆盖，那条路根本走不到 flock。
+/// 的分类函数，就只能靠测文件 open 失败来假装覆盖，那条路根本走不到文件锁。
 pub(super) fn classify_flock_error(
     error: std::io::Error,
     thread_id: &str,
     path: &Path,
 ) -> ThreadLockError {
-    if matches!(
-        error.raw_os_error(),
-        Some(c) if c == libc::EWOULDBLOCK || c == libc::EAGAIN
-    ) {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
         return ThreadLockError::Busy(ThreadBusy {
             thread_id: thread_id.to_string(),
         });
@@ -154,18 +150,29 @@ pub fn acquire_thread_lock(
 
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .write(true)
         .truncate(false)
         .open(&path)
         .map_err(ThreadLockError::Io)?;
 
-    let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if outcome != 0 {
-        return Err(classify_flock_error(
-            std::io::Error::last_os_error(),
-            thread_id,
-            &path,
-        ));
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ThreadLockError::Busy(ThreadBusy {
+                    thread_id: thread_id.to_string(),
+                }));
+            }
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(classify_flock_error(error, thread_id, &path));
+            }
+        }
     }
 
     let lock = Arc::new(ThreadWriterLock {
