@@ -193,6 +193,64 @@ describe("ModelPicker", () => {
     expect(screen.getByRole("button", { name: /模型/ }).textContent).toContain("model-a");
   });
 
+  it("renders the model & effort triggers as borderless lightweight chevron buttons", async () => {
+    const { call } = seam();
+    render(
+      <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
+    );
+    const modelTrigger = await screen.findByRole("button", { name: /模型/ });
+    const effortTrigger = await screen.findByRole("button", { name: /推理档位/ });
+    for (const trigger of [modelTrigger, effortTrigger]) {
+      expect(trigger.className).toContain("rounded-lg");
+      expect(trigger.className).toContain("hover:bg-raised/70");
+      expect(trigger.className).not.toContain("rounded-full");
+      expect(trigger.className).not.toContain("border-line-strong");
+      // Decorative chevron: hidden from assistive tech and carries no text (so the
+      // effort trigger's textContent stays exactly its label).
+      const chevron = trigger.querySelector("svg");
+      expect(chevron).not.toBeNull();
+      expect(chevron?.getAttribute("aria-hidden")).toBe("true");
+      expect(chevron?.textContent).toBe("");
+    }
+  });
+
+  it("renders model menu items with hover feedback inside a bg-surface popover", async () => {
+    const { call } = seam();
+    render(
+      <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /模型/ }));
+    const menu = screen.getByRole("menu");
+    expect(menu.className).toContain("bg-surface");
+    expect(menu.className).toContain("rounded-xl");
+    expect(menu.className).toContain("border-line");
+    expect(menu.className).toContain("shadow-[var(--popover-shadow)]");
+    const items = screen.getAllByRole("menuitemradio");
+    expect(items.length).toBeGreaterThan(0);
+    for (const item of items) {
+      expect(item.className).toContain("hover:bg-raised/80");
+      expect(item.className).toContain("rounded-lg");
+    }
+    const selected = items.find((el) => el.getAttribute("aria-checked") === "true");
+    expect(selected?.className).toContain("bg-accent-soft");
+  });
+
+  it("renders effort menu items with hover feedback inside a bg-surface popover", async () => {
+    const { call } = seam();
+    render(
+      <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /推理档位/ }));
+    const menu = screen.getByRole("menu");
+    expect(menu.className).toContain("bg-surface");
+    expect(menu.className).toContain("shadow-[var(--popover-shadow)]");
+    const items = screen.getAllByRole("menuitemradio");
+    expect(items.length).toBeGreaterThan(0);
+    for (const item of items) {
+      expect(item.className).toContain("hover:bg-raised/80");
+    }
+  });
+
   it("caps the model label width on the phone so it shares one line with Send", async () => {
     const { call } = seam();
     render(

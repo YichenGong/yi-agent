@@ -62,11 +62,49 @@ describe("ModeChip", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("shows YOLO with red styling when the mode is yolo", () => {
+  it("shows YOLO as a soft amber capsule with a shield icon and chevron", () => {
     render(<ModeChip mode="yolo" onChange={vi.fn()} />);
     const el = trigger();
     expect(el.textContent).toContain("YOLO");
-    expect(el.className).toContain("bg-red-");
+    expect(el.className).toContain("bg-yolo-bg");
+    expect(el.className).toContain("border-yolo-border");
+    expect(el.className).toContain("text-yolo-fg");
+    expect(el.className).toContain("rounded-lg");
+    expect(el.className).not.toContain("bg-red-");
+    // Shield + chevron are decorative SVGs hidden from assistive tech.
+    const svgs = el.querySelectorAll("svg");
+    expect(svgs.length).toBe(2);
+    for (const svg of Array.from(svgs)) {
+      expect(svg.getAttribute("aria-hidden")).toBe("true");
+    }
+  });
+
+  it("renders the normal trigger as a lightweight borderless chevron button", () => {
+    render(<ModeChip mode="normal" onChange={vi.fn()} />);
+    const el = trigger();
+    expect(el.className).toContain("rounded-lg");
+    expect(el.className).toContain("hover:bg-raised/70");
+    expect(el.className).not.toContain("rounded-full");
+    expect(el.className).not.toContain("border");
+    const chevron = el.querySelector("svg");
+    expect(chevron).not.toBeNull();
+    expect(chevron?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("renders the dropdown as a bg-surface popover with hoverable raised items", () => {
+    render(<ModeChip mode="normal" onChange={vi.fn()} />);
+    fireEvent.click(trigger());
+    const menu = screen.getByRole("menu");
+    expect(menu.className).toContain("bg-surface");
+    expect(menu.className).toContain("rounded-xl");
+    expect(menu.className).toContain("border-line");
+    expect(menu.className).toContain("shadow-[var(--popover-shadow)]");
+    expect(menu.className).not.toContain("bg-raised");
+    for (const item of [normalItem(), yoloItem()]) {
+      expect(item.className).toContain("hover:bg-raised/80");
+      expect(item.className).toContain("rounded-lg");
+    }
+    expect(normalItem().className).toContain("bg-accent-soft");
   });
 
   it("disables YOLO immediately without confirmation", () => {

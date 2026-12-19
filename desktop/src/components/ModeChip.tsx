@@ -115,13 +115,40 @@ export function ModeChip({
         onClick={() => {
           if (!confirming) setOpen((v) => !v);
         }}
-        className={`rounded-full border px-2 py-0.5 text-xs font-medium disabled:opacity-50 ${
+        className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium disabled:opacity-50 ${
           isYolo
-            ? "border-red-600 bg-red-600 text-white hover:bg-red-500"
-            : "border-line-strong text-fg-muted hover:bg-raised"
+            ? "border border-yolo-border bg-yolo-bg text-yolo-fg hover:brightness-95"
+            : "text-fg-muted hover:bg-raised/70 hover:text-fg"
         }`}
       >
+        {isYolo && (
+          <svg
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={1.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            className="h-3 w-3 shrink-0"
+          >
+            <path d="M8 2 3 4v3.5c0 3 2.1 5.6 5 6.5 2.9-.9 5-3.5 5-6.5V4L8 2Z" />
+            <path d="m6 8 1.5 1.5L10.5 6.5" />
+          </svg>
+        )}
         {label}
+        <svg
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          className="h-3 w-3 shrink-0 opacity-70"
+        >
+          <path d="m4 6 4 4 4-4" />
+        </svg>
       </button>
 
       {/* 下拉与确认弹层各自的 Escape 关闭都由原语负责（onClose=close 含回焦）。 */}
@@ -129,7 +156,7 @@ export function ModeChip({
         <div
           role="menu"
           onKeyDown={onMenuKeyDown}
-          className="absolute bottom-full left-0 z-20 mb-1 rounded-md border border-line-strong bg-raised py-1 shadow-xl"
+          className="absolute bottom-full left-0 z-20 mb-1.5 min-w-[8rem] rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
         >
           {OPTIONS.map((m, i) => (
             <button
@@ -141,7 +168,9 @@ export function ModeChip({
               role="menuitemradio"
               aria-checked={m === mode}
               onClick={() => choose(m)}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs whitespace-nowrap text-fg transition-colors hover:bg-raised/80 ${
+                m === mode ? "bg-accent-soft font-medium" : ""
+              }`}
             >
               <span className="w-3 text-fg-muted">{m === mode ? "✓" : ""}</span>
               {modeLabel(m, t)}

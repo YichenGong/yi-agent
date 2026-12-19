@@ -995,9 +995,8 @@ export function MessageInput({
         ref={cardRef}
         data-drop-active={dropActive ? "" : undefined}
         className={
-          `rounded-2xl border border-line-strong bg-surface transition-colors focus-within:border-fg-subtle ${
-            isHome ? "shadow-sm" : "shadow-xs"
-          }` + (dropActive ? " ring-2 ring-blue-500" : "")
+          `composer-card-surface rounded-2xl border border-line-strong bg-surface transition-colors focus-within:border-fg-subtle` +
+          (dropActive ? " ring-2 ring-blue-500" : "")
         }
         data-testid="composer-card"
       >
@@ -1287,18 +1286,32 @@ export function MessageInput({
           >
             <button
               type="button"
-              // 纯文本标签（仓库不用 emoji）；`aria-label` 与可见文字一致，是测试锚点。
+              // 回形针图标按钮：可访问名与 tooltip 取 `input.attach`（测试锚点）；
+              // 可见文字改成 `sr-only` 保留，既去掉文字边框的拥挤感，又让
+              // `getByText("附加文件")`（App 侧用例）与读屏都能拿到标签。
               //
               // 文档与图片共用这一个入口：一次选择里可以混选，父级按扩展名分流（两个
               // 白名单互斥）。合并的是「入口」，不是「预检」——各自的上限与协议形态
               // 在 App 与发送端照旧。
               aria-label={t("input.attach")}
               title={t("input.attach")}
-              className="rounded-md border border-line-strong px-2 py-0.5 text-xs text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-50"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-fg-subtle hover:bg-raised/70 hover:text-fg disabled:opacity-50"
               onClick={onPickAttachments}
               disabled={disabled}
             >
-              {t("input.attach")}
+              <svg
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.5}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                className="h-[15px] w-[15px]"
+              >
+                <path d="M10.5 4.5 5.3 9.7a2 2 0 0 0 2.83 2.83l5.2-5.2a3.25 3.25 0 0 0-4.6-4.6L3.6 7.8a4.5 4.5 0 0 0 6.36 6.36l4.2-4.2" />
+              </svg>
+              <span className="sr-only">{t("input.attach")}</span>
             </button>
             <div className="flex items-center gap-2 max-md:flex-wrap max-md:min-w-0 max-md:basis-full">
               <ModeChip mode={mode} onChange={onModeChange} disabled={mode === null} />
@@ -1328,8 +1341,15 @@ export function MessageInput({
                     type="button"
                     onClick={onInterrupt}
                     disabled={stopDisabled}
-                    className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50 max-md:ml-auto"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-stop-border bg-stop-bg px-3 py-1.5 text-xs font-medium text-stop-fg hover:brightness-95 disabled:opacity-50 max-md:ml-auto"
                   >
+                    <svg
+                      viewBox="0 0 12 12"
+                      aria-hidden="true"
+                      className="h-3 w-3 shrink-0"
+                    >
+                      <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
+                    </svg>
                     {t("input.stop")}
                   </button>
                 ) : hasSideCommand ? (
@@ -1351,8 +1371,15 @@ export function MessageInput({
                       type="button"
                       onClick={onInterrupt}
                       disabled={stopDisabled}
-                      className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50 max-md:ml-auto"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-stop-border bg-stop-bg px-3 py-1.5 text-xs font-medium text-stop-fg hover:brightness-95 disabled:opacity-50 max-md:ml-auto"
                     >
+                      <svg
+                        viewBox="0 0 12 12"
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0"
+                      >
+                        <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
+                      </svg>
                       {t("input.stop")}
                     </button>
                   )}
