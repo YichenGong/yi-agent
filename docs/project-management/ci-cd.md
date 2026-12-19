@@ -9,7 +9,7 @@ yi-agent 的自动化构建、测试、发布流水线。基于 justfile 作为�
 **做什么：**
 - 本地构建/测试/打包任务（justfile）
 - CI 流水线配置（GitLab CI + GitHub Actions）
-- 三平台交叉编译（macOS x64/ARM64、Linux x64）
+- 四平台构建：macOS x64/ARM64、Linux x64、Windows x64（`x86_64-pc-windows-msvc`）
 - 三渠道发布（GitHub Release、Homebrew、npm）
 - Mac mini runner 配置
 - 真实 LLM 测试基础设施（`#[ignore]` gate，CI 不跑）
@@ -20,7 +20,6 @@ yi-agent 的自动化构建、测试、发布流水线。基于 justfile 作为�
 - 不做覆盖率硬阈值 / 变异测试 / 属性测试 / 测试影响分析（理由见 [spec 附录 B](../superpowers/specs/2026-11-01-test-ci-hardening-design.md)，已逐条记录）
 - 不做 crates.io 发布 — YAGNI
 - 不做 ARM Linux 支持 — YAGNI
-- 不做 Windows 支持 — YAGNI
 - 不做安全审计（cargo-deny）— YAGNI
 
 ## Features
@@ -171,3 +170,5 @@ yi-agent 的自动化构建、测试、发布流水线。基于 justfile 作为�
   **四端产物验收**（全部实测，不看流水线颜色）：npm 四包 `latest` 均为 `0.1.22`（显式 `--registry=https://registry.npmjs.org`）；`npm i @yi-agent/yi-agent@0.1.22` 装出的 CLI 自报 `yi-agent 0.1.22`（裸版本号 = release 构建，非 `-dev`）；GitHub run（`Worker_20261215-072409-utc.log`）为 `Job result after all job steps finish: Succeeded`，三个平台 tar.gz 均 200，且 arm64 真实下载 19,984,021 字节的 sha256 = `5656717f…` 与 Homebrew formula 记录**逐字节一致**；Homebrew formula `version "0.1.22"`；GitLab Release `v0.1.22` 五个资产全部 HTTP 200（含 dmg 与其 sha256）。
   **七个投影点**：本次 `git diff --stat` 恰好 7 个文件 27 行，`Cargo.lock` 的改动只落在 `yi-agent*` 包（两个 lock 分别为 18 + 2 处）。
   **顺带记下两个已知限制**：`api.github.com` 在本机匿名查询会很快触发限流（本次靠 mini 的 `Worker_*.log` 判定结论）；`raw.githubusercontent.com` 在本机代理下常 `curl (35)`，查 Homebrew 一律用 `git clone --depth 1`。
+
+- [x] **Windows 支持与四 job 并行发布流水线** — `release.yml` 拆成 `macos-release`（self-hosted Mac mini，原逻辑不变）、`windows-release`（`windows-latest`，C 工具链前置检查、`cargo build -p yi-agent --release`、`--version` 门禁、可选 Authenticode 签名、NSIS/MSI 打包、CLI zip + sha256、win32-x64 载荷）、`publish`（`needs` 两方，拼装 4 个平台子包并发布 npm）、`github-release`（`needs` 两方，上传三端 Release 资产与 sha256，最后更新 Homebrew tap）；`desktop/scripts/package-npm-app-windows.mjs` 产出 NSIS/MSI；`yi-agent-rs/yi-agent-cli/platforms/win32-x64/` 为 Windows 平台子包。判据：`cd yi-agent-rs && bash scripts/test_release_workflow_env.sh`（20 passed）；`python3 -c "import yaml; print(list(yaml.safe_load(open('.github/workflows/release.yml'))['jobs']))"` 得 4 个 job。设计见 [Windows 支持设计](../superpowers/specs/2026-12-19-windows-support-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-19-windows-support.md)。

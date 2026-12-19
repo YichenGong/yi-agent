@@ -69,6 +69,9 @@ cargo build --release
 # 产物：target/release/yi-agent
 ```
 
+Windows 上还需要 Visual Studio Build Tools（MSVC C++ 工具链）、Windows SDK、
+CMake 与 NASM，产物为 `target\release\yi-agent.exe`。
+
 装好后确认一下：
 
 ```bash
