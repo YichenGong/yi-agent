@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { compact } from "../lib/compactNumber";
 import { connectionStatusLabel } from "../lib/connectionStatus";
+import { shortenPath } from "../lib/shortenPath";
 import { useI18n } from "../lib/i18n";
 import type { SubagentTotals, Usage, UsageTotals } from "../lib/protocol";
 import { RollingNumber } from "./RollingNumber";
@@ -233,7 +234,11 @@ export function StatusBar({
           </span>
         </span>
       )}
-      {cwd && <span className="truncate font-mono">{cwd}</span>}
+      {cwd && (
+        <span className="truncate font-mono" title={cwd}>
+          {shortenPath(cwd)}
+        </span>
+      )}
       <div className="ml-auto flex items-center gap-3">
         {inferenceBadge && <InferenceBadge {...inferenceBadge} />}
         {shown && (
