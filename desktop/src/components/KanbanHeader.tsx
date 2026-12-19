@@ -15,6 +15,7 @@
 import { useEffect, useRef } from "react";
 
 import { useI18n } from "../lib/i18n";
+import { pathBasename } from "../lib/pathUtil";
 import type { KanbanSyncNotice } from "../hooks/useKanbanBoard";
 
 export interface KanbanHeaderProps {
@@ -135,7 +136,7 @@ export function KanbanHeader({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [isReadyBoard]);
 
-  const displayName = project.split("/").filter(Boolean).pop() ?? project;
+  const displayName = pathBasename(project) || project;
   const filterActive = searchQuery.trim() !== "" || onlyAttention;
   const countLabel = t("kanban.count.total", { count: totalCount });
   const filteredCountLabel = t("kanban.count.filtered", {

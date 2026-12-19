@@ -15,6 +15,7 @@
  */
 
 import { t } from "./i18n";
+import { pathBasename } from "./pathUtil";
 
 export type KanbanColumn = "queued" | "doing" | "needDecision" | "done";
 
@@ -181,7 +182,7 @@ function titleOf(entry: Record<string, unknown>, id: string): string {
     return entry.title;
   }
   if (typeof entry.spec_path === "string") {
-    const name = entry.spec_path.split("/").pop();
+    const name = pathBasename(entry.spec_path);
     if (name) return name;
   }
   return id;

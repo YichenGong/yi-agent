@@ -402,6 +402,11 @@ html[data-mobile="true"] {
   display: none;
 }
 
+/* Windows 由系统绘制原生标题栏（decorations: true），自绘的拖拽条不再需要。 */
+[data-platform="windows"] .app-titlebar {
+  display: none;
+}
+
 /*
  * 宽度与「点击穿透」：`.app-sidebar` 是 `fixed` 的包裹层（见上方抽屉规则）；桌面记忆
  * 下来的 256px 宽度只写在内层 `aside` 的 `style.width` 上，手机上不再按视口比例取宽

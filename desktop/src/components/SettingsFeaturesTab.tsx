@@ -1,4 +1,5 @@
 import { useI18n } from "../lib/i18n";
+import { isWindows } from "../lib/platform";
 
 /**
  * 「特色功能」页：内建在正式版里的可选功能，目前只有灵动岛一项。
@@ -34,7 +35,9 @@ export function SettingsFeaturesTab({
     );
   }
   const showIsland =
-    dynamicIslandEnabled !== undefined && onToggleDynamicIsland !== undefined;
+    !isWindows() &&
+    dynamicIslandEnabled !== undefined &&
+    onToggleDynamicIsland !== undefined;
   return (
     <section className="p-5">
       {showIsland && (

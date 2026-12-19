@@ -68,3 +68,23 @@ describe("SettingsFeaturesTab (mobile)", () => {
     expect(screen.getByText("当前没有适用于手机端的特色功能。")).toBeTruthy();
   });
 });
+
+describe("SettingsFeaturesTab (Windows)", () => {
+  it("hides the island toggle on Windows (island is a macOS floating window)", () => {
+    const spy = vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    );
+    try {
+      render(
+        <SettingsFeaturesTab
+          dynamicIslandEnabled
+          onToggleDynamicIsland={() => {}}
+        />,
+      );
+      expect(screen.queryByRole("checkbox", { name: "灵动岛开关" })).toBeNull();
+      expect(screen.queryByText("灵动岛")).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

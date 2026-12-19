@@ -47,7 +47,7 @@ import type { useSubagentTrace } from "../hooks/useSubagentTrace";
 import type { useTranscriptSearch } from "../hooks/useTranscriptSearch";
 import type { SettingsTabId } from "./SettingsDialog";
 
-import { isRemoteClient } from "../lib/platform";
+import { isMacOS, isRemoteClient, modKeyLabel } from "../lib/platform";
 import { formatError } from "../lib/errorMessage";
 import { sideItemsForChat } from "../lib/sideItems";
 import { NO_SUBAGENTS } from "../lib/protocol";
@@ -821,7 +821,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               data-main-topbar=""
               data-tauri-drag-region
               className={`app-titlebar relative flex h-9 shrink-0 items-center ${
-                !isMobile && sess.sidebarCollapsed ? "justify-between pl-[76px] pr-3" : "justify-end px-3"
+                !isMobile && sess.sidebarCollapsed
+                  ? "justify-between " + (isMacOS() ? "pl-[76px] " : "") + "pr-3"
+                  : "justify-end px-3"
               }`}
             >
               {!isMobile && sess.sidebarCollapsed && (
@@ -829,7 +831,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   type="button"
                   data-sidebar-expand=""
                   aria-label={tr("app.aria.sidebarExpand")}
-                  title={tr("app.sidebar.expand")}
+                  title={tr("app.sidebar.expand", { mod: modKeyLabel() })}
                   onClick={sess.toggleSidebarCollapsed}
                   className="flex items-center rounded p-1 text-fg-muted hover:bg-raised/50 hover:text-fg"
                 >

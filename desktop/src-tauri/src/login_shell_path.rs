@@ -114,6 +114,11 @@ pub(crate) fn probe_with(shell: Option<&str>, timeout: std::time::Duration) -> O
 }
 
 /// 给本地 sidecar 用的 `PATH`；探测不出来时保留继承值。
+///
+/// Windows 不探测登录 shell：`PATH` 由系统在进程创建时继承，且 Windows 的
+/// 路径分隔符是 `;` 而不是 `:`（下面 `merge_paths` 按 `:` 切分会把整条
+/// `PATH` 拆碎）。所以 Windows 直接返回 `None`，调用方保持继承值。
+#[cfg(not(windows))]
 pub fn resolve() -> Option<String> {
     let inherited = std::env::var("PATH").ok();
     match probe() {
@@ -123,6 +128,12 @@ pub fn resolve() -> Option<String> {
             inherited
         }
     }
+}
+
+/// Windows：直接继承系统 `PATH`（见上方 `#[cfg(not(windows))]` 版本的说明）。
+#[cfg(windows)]
+pub fn resolve() -> Option<String> {
+    None
 }
 
 #[cfg(test)]
