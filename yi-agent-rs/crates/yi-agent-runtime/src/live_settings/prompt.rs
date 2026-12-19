@@ -302,11 +302,8 @@ fn stable_tail(workdir: &Path) -> String {
     tail.push_str("\n\n## Environment\n\n");
     tail.push_str(&format!("Working directory: {}\n", workdir.display()));
     tail.push_str(
-        "All file tools (read/edit/write/grep/glob) resolve relative paths against this directory.\n\
-         The bash tool starts in this directory and keeps its working directory across calls.\n\
-         Run `pwd` once when you need to confirm a location after `cd`.\n\n\
-         Do not probe for the project location. If this directory looks wrong, say so instead of\n\
-         guessing other paths.",
+        "Run `pwd` once when you need to confirm a location after `cd`.\n\
+         Do not probe for the project location; if this directory looks wrong, say so instead of guessing other paths.",
     );
     let today = chrono::Local::now().format("%Y-%m-%d");
     tail.push_str(&format!("\n\nCurrent date: {today}"));
