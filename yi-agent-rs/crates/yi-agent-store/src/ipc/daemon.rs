@@ -88,19 +88,12 @@ impl Daemon {
     /// Starts the daemon with application-owned worker construction. The
     /// default `start` remains useful for inspection-only clients, but a
     /// runnable daemon supplies its provider/tool factory here.
+    #[cfg(unix)]
     pub fn start_with_factory(
         runtime_dir: impl AsRef<Path>,
         database_path: impl AsRef<Path>,
         factory: Arc<dyn AgentWorkerFactory>,
     ) -> Result<Self, IpcError> {
-        #[cfg(windows)]
-        {
-            let _ = (runtime_dir, database_path, factory);
-            return Err(IpcError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Windows Named Pipe transport not yet enabled",
-            )));
-        }
         raise_file_descriptor_limit();
         let runtime_dir = runtime_dir.as_ref();
         fs::create_dir_all(runtime_dir)?;
@@ -359,6 +352,20 @@ impl Daemon {
             reclaimed_orphans,
             _instance_lock: instance_lock,
         })
+    }
+
+    /// Windows Phase 0: the Named Pipe transport is not enabled yet.
+    #[cfg(windows)]
+    pub fn start_with_factory(
+        runtime_dir: impl AsRef<Path>,
+        database_path: impl AsRef<Path>,
+        factory: Arc<dyn AgentWorkerFactory>,
+    ) -> Result<Self, IpcError> {
+        let _ = (runtime_dir, database_path, factory);
+        Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Windows Named Pipe transport not yet enabled",
+        )))
     }
 
     pub fn socket_path(&self) -> &Path {

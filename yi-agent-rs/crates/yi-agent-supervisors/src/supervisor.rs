@@ -511,6 +511,7 @@ fn remove_stale_query_socket(path: &Path, log: &mut ChildLog) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     /// 写一份清单到 `<workdir>/.yi-agent/supervisors/<name>.json`。

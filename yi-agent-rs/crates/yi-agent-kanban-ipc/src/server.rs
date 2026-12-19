@@ -16,10 +16,14 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(unix, test))]
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(any(unix, test))]
+use serde_json::json;
 
+#[cfg(any(unix, test))]
 use crate::wire::MAX_FRAME_BYTES;
 
 /// 查询 socket 的落点。
@@ -47,13 +51,16 @@ const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(4);
 ///
 /// 连接到达时 [`wait_readable`] 立刻返回，故这个值**不再**是每次查询的固有
 /// 延迟；它只是「多久回头看一眼 `keep_going`」。
+#[cfg(unix)]
 const ACCEPT_POLL: Duration = Duration::from_millis(200);
 
+#[cfg(any(unix, test))]
 struct EvaluatedReply {
     frame: Vec<u8>,
     ok_outcome: Option<(String, Value)>,
 }
 
+#[cfg(any(unix, test))]
 fn evaluate_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> EvaluatedReply {
     let err = |msg: &str| EvaluatedReply {
         frame: error_frame(msg),
@@ -84,10 +91,12 @@ fn evaluate_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> EvaluatedReply {
 }
 
 /// 处理一条请求行，回一行应答。纯函数，测试不必起 socket。
+#[cfg(any(unix, test))]
 pub fn respond_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> Vec<u8> {
     evaluate_line(dispatch, line).frame
 }
 
+#[cfg(any(unix, test))]
 fn frame(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(value).unwrap_or_else(|_| {
         br#"{"type":"plugin.error","error":"could not encode reply"}"#.to_vec()
@@ -96,6 +105,7 @@ fn frame(value: &Value) -> Vec<u8> {
     bytes
 }
 
+#[cfg(any(unix, test))]
 fn error_frame(message: &str) -> Vec<u8> {
     frame(&json!({ "type": "plugin.error", "error": message }))
 }
