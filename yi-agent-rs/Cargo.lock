@@ -5275,6 +5275,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
+ "windows-sys 0.59.0",
  "wiremock",
  "yi-agent-core",
  "yi-agent-llm",

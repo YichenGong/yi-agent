@@ -87,6 +87,12 @@ impl SandboxController {
 pub struct SandboxPolicy {
     controller: SandboxController,
     writable_roots: Vec<PathBuf>,
+    /// Explicit opt-in allowing restricted modes to run unsandboxed on Windows.
+    ///
+    /// Windows has no OS-level filesystem/network sandbox in this build (the Job
+    /// Object only guards process-tree lifetime). Restricted modes therefore
+    /// fail closed unless this flag is set. Defaults to `false`.
+    windows_allow_unsandboxed: bool,
 }
 
 impl SandboxPolicy {
@@ -118,7 +124,22 @@ impl SandboxPolicy {
         Self {
             controller,
             writable_roots,
+            windows_allow_unsandboxed: false,
         }
+    }
+
+    /// Explicitly opt in to running restricted modes unsandboxed on Windows.
+    ///
+    /// The caller is responsible for surfacing that no filesystem/network
+    /// isolation applies. Has no effect on macOS/Linux.
+    pub fn with_windows_allow_unsandboxed(mut self, allow: bool) -> Self {
+        self.windows_allow_unsandboxed = allow;
+        self
+    }
+
+    /// Whether restricted modes may run unsandboxed on Windows.
+    pub fn windows_allow_unsandboxed(&self) -> bool {
+        self.windows_allow_unsandboxed
     }
 
     pub fn mode(&self) -> SandboxMode {
@@ -135,18 +156,51 @@ impl SandboxPolicy {
     }
 
     /// Wrap a shell command in the host-native sandbox launcher.
+    ///
+    /// On Windows the resulting PowerShell wrapper emits a trailing cwd sentinel
+    /// line so `BashTool` can persist the working directory. Callers that
+    /// surface raw process output must use [`Self::process_command`] instead.
     pub fn command(
         &self,
         shell_command: &str,
         cwd: &Path,
     ) -> Result<(String, Vec<String>), ToolsError> {
+        self.command_inner(shell_command, cwd, true)
+    }
+
+    /// Like [`Self::command`], but for managed background processes whose
+    /// stdout/stderr are surfaced verbatim to the user.
+    ///
+    /// On Windows this omits the trailing cwd sentinel line from the PowerShell
+    /// wrapper; a managed process owns its working directory and its streams
+    /// must not contain framework-internal markers.
+    pub fn process_command(
+        &self,
+        shell_command: &str,
+        cwd: &Path,
+    ) -> Result<(String, Vec<String>), ToolsError> {
+        self.command_inner(shell_command, cwd, false)
+    }
+
+    fn command_inner(
+        &self,
+        shell_command: &str,
+        cwd: &Path,
+        emit_cwd_sentinel: bool,
+    ) -> Result<(String, Vec<String>), ToolsError> {
         match self.controller.effective() {
-            SandboxMode::DangerFullAccess => {
-                Ok(("sh".into(), vec!["-c".into(), shell_command.into()]))
-            }
-            mode @ (SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite) => {
-                platform_command(mode, &self.writable_roots, shell_command, cwd)
-            }
+            SandboxMode::DangerFullAccess => Ok(platform_full_access_command(
+                shell_command,
+                emit_cwd_sentinel,
+            )),
+            mode @ (SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite) => platform_command(
+                mode,
+                &self.writable_roots,
+                shell_command,
+                cwd,
+                self.windows_allow_unsandboxed,
+                emit_cwd_sentinel,
+            ),
         }
     }
 }
@@ -161,6 +215,8 @@ fn platform_command(
     writable_roots: &[PathBuf],
     shell_command: &str,
     _cwd: &Path,
+    _windows_allow_unsandboxed: bool,
+    _emit_cwd_sentinel: bool,
 ) -> Result<(String, Vec<String>), ToolsError> {
     const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
     if !Path::new(SANDBOX_EXEC).is_file() {
@@ -216,6 +272,8 @@ fn platform_command(
     writable_roots: &[PathBuf],
     shell_command: &str,
     cwd: &Path,
+    _windows_allow_unsandboxed: bool,
+    _emit_cwd_sentinel: bool,
 ) -> Result<(String, Vec<String>), ToolsError> {
     let bwrap = find_bwrap().ok_or_else(|| {
         ToolsError::SandboxUnavailable(
@@ -267,12 +325,61 @@ fn find_bwrap() -> Option<String> {
         })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Command wrapper for `DangerFullAccess` on the host platform.
+#[cfg(windows)]
+fn platform_full_access_command(
+    shell_command: &str,
+    emit_cwd_sentinel: bool,
+) -> (String, Vec<String>) {
+    let program = crate::shell::windows::resolve_shell_program();
+    let wrapped =
+        crate::shell::windows::wrap_powershell_script_with(shell_command, emit_cwd_sentinel);
+    (
+        program.into(),
+        crate::shell::windows::powershell_args(wrapped),
+    )
+}
+
+#[cfg(not(windows))]
+fn platform_full_access_command(
+    shell_command: &str,
+    _emit_cwd_sentinel: bool,
+) -> (String, Vec<String>) {
+    ("sh".into(), vec!["-c".into(), shell_command.into()])
+}
+
+#[cfg(windows)]
+fn platform_command(
+    mode: SandboxMode,
+    _writable_roots: &[PathBuf],
+    shell_command: &str,
+    _cwd: &Path,
+    windows_allow_unsandboxed: bool,
+    emit_cwd_sentinel: bool,
+) -> Result<(String, Vec<String>), ToolsError> {
+    if !windows_allow_unsandboxed {
+        return Err(ToolsError::SandboxUnavailable(format!(
+            "Windows has no {} filesystem/network sandbox backend; \
+             set windows_allow_unsandboxed to explicitly run without file or network isolation",
+            mode.as_str()
+        )));
+    }
+    // Explicit opt-in: run through PowerShell. The caller must clearly warn the
+    // user that no filesystem/network isolation applies.
+    Ok(platform_full_access_command(
+        shell_command,
+        emit_cwd_sentinel,
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn platform_command(
     _mode: SandboxMode,
     _writable_roots: &[PathBuf],
     _shell_command: &str,
     _cwd: &Path,
+    _windows_allow_unsandboxed: bool,
+    _emit_cwd_sentinel: bool,
 ) -> Result<(String, Vec<String>), ToolsError> {
     Err(ToolsError::SandboxUnavailable(
         "this platform has no supported sandbox backend".into(),
@@ -298,6 +405,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn dangerous_mode_runs_sh_without_a_wrapper() {
         let policy = SandboxPolicy::new(SandboxMode::DangerFullAccess, Path::new("/tmp"), vec![]);
@@ -305,6 +413,30 @@ mod tests {
             policy.command("echo ok", Path::new("/tmp")).unwrap().0,
             "sh"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dangerous_mode_uses_powershell_on_windows() {
+        let policy = SandboxPolicy::new(SandboxMode::DangerFullAccess, Path::new(r"C:\"), vec![]);
+        let (program, args) = policy.command("echo ok", Path::new(r"C:\")).unwrap();
+        assert!(
+            program.eq_ignore_ascii_case("pwsh.exe")
+                || program.eq_ignore_ascii_case("powershell.exe")
+        );
+        assert!(args.iter().any(|a| a == "-Command"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restricted_modes_fail_closed_without_windows_opt_in() {
+        let policy = SandboxPolicy::new(SandboxMode::WorkspaceWrite, Path::new(r"C:\tmp"), vec![]);
+        assert!(matches!(
+            policy.command("echo ok", Path::new(r"C:\tmp")),
+            Err(ToolsError::SandboxUnavailable(_))
+        ));
+        let opted = policy.with_windows_allow_unsandboxed(true);
+        assert!(opted.command("echo ok", Path::new(r"C:\tmp")).is_ok());
     }
 
     #[test]
@@ -375,10 +507,29 @@ mod tests {
             policy.command("echo ok", Path::new("/tmp")).unwrap().0,
             "/usr/bin/sandbox-exec"
         );
+        #[cfg(windows)]
+        {
+            // Windows has no restricted sandbox: workspace-write is fail-closed.
+            let err = policy.command("echo ok", Path::new("C:\\")).unwrap_err();
+            assert!(
+                matches!(err, ToolsError::SandboxUnavailable(_)),
+                "got {err:?}"
+            );
+        }
         sw.set(true);
+        #[cfg(not(windows))]
         assert_eq!(
             policy.command("echo ok", Path::new("/tmp")).unwrap().0,
             "sh"
         );
+        #[cfg(windows)]
+        {
+            let (program, _) = policy.command("echo ok", Path::new("C:\\")).unwrap();
+            assert!(
+                program.eq_ignore_ascii_case("pwsh.exe")
+                    || program.eq_ignore_ascii_case("powershell.exe"),
+                "got {program}"
+            );
+        }
     }
 }

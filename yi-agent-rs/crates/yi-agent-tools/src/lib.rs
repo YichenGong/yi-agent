@@ -7,9 +7,9 @@ mod context;
 mod error;
 pub(crate) mod fs;
 mod process;
-mod process_group;
+pub mod process_group;
 mod sandbox;
-mod shell;
+pub mod shell;
 mod skill_tool;
 mod web;
 
@@ -24,6 +24,7 @@ use yi_agent_core::ToolRegistry;
 
 pub use context::ToolsContext;
 pub use error::ToolsError;
+pub use fs::path_util;
 pub use fs::view_image::ImageMaxDimResolver;
 pub use fs::{EditTool, GlobTool, GrepTool, ReadDocumentTool, ReadTool, ViewImageTool, WriteTool};
 pub use process::{
