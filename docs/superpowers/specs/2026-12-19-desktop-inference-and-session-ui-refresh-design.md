@@ -37,18 +37,18 @@
 2. **核心读数区（Prefill / Decode 两列 + 元信息行）**
    - 保持 `grid-cols-2` 两列结构（满足既有结构断言），两列之间以细竖线 `border-l border-line` 分隔（日常态与演示态共用同一结构，演示态继续放大字号）。
    - 左列：标签 `Prefill`（`text-[11px] text-fg-subtle`）+ 大号等宽读数 `RateReadout`（`data-testid="inference-prefill-tokps"`，`font-semibold tabular-nums`；日常态 `text-2xl`、演示态 `text-3xl`，单位 `tok/s` 为 `text-xs text-fg-subtle`）。数字 >= 1000 时在视觉展示上加千分位分隔（如 `28,086`），同时 `aria-label` 保持无逗号原始数值格式（如 `"3200 tok/s"`），确保读屏与既有单测断言完全兼容。
-   - 右列：日常态标签 `Decode`（`data-testid="inference-tokps"`）、演示态标签 `inference.peakTokPerSec`（`data-testid="inference-peak"`），采用与左列完全对齐的大号等宽读数。
+   - 右列：日常态标签 `Decode`（`data-testid="inference-tokps"`）、演示态标签 `inference.peakTokPerSec`（`data-testid="inference-peak"`），采用与左列完全对齐的大号等宽读数，**数字颜色采用主推理青绿色 `text-inference-accent`**，呼应参考图 `Decode 153 tok/s` 与下方青绿波形的视觉联动。
    - **元信息行（`MetaRow`，`data-testid="inference-meta"`）**：将 `TTFT`、`Output tokens`（`data-testid="inference-output-tokens"` + 可选 `data-testid="inference-estimated"`）、`Pure inference`（`data-testid="inference-decode-ms"`）收敛为核心读数下方的一行紧凑三元组（`flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-line pb-2.5`），每项采用「淡色标签 + 加粗等宽数值」样式（如 `TTFT 1.1s`、`Output tokens 254`、`Pure inference 19s`）。无有效值时按项隐藏，全空时不渲染，**绝不出现 `--`**。
 
 3. **吞吐波形图（`ThroughputWave`）**
    - 升级当前裸折线为**带 Y 轴参考刻度与面积渐变填充的折线图**（纯 `<svg data-testid="inference-wave">` 实现，不引入外部图表库）：
      - 保留高度约定：日常态 84px（较原 64px 略高以容纳 3 条水平参考线与 Y 轴刻度），演示态维持 `DEMO_CHART_HEIGHT = 120`（与既有测试断言一致）。
      - **Y 轴刻度与水平虚线/细线**：根据当前 `samples` 的 `[min, max]` 计算 3 档可读整数刻度（低 / 中 / 高，如 `140` / `160` / `180`；当采样为空或全相同时退化为 `[0, peak/2, peak]` 或单基线，绝不产生 `NaN`），刻度标签渲染在图内左侧（`font-mono text-[9px] fill-fg-faint`），对应 3 条极淡水平网格线（`stroke="var(--line)"`）。
-     - **面积渐变填充**：在 `<polyline>` 下方闭合 `<polygon>` / `<path>`，使用 `<linearGradient>`（用 `useId()` 生成唯一 id，避免多实例冲突）从 `var(--trace-success)`（20% 不透明度）渐变至透明。
-     - **末点 / 结算点标记**：保留结算圆点（`settled`），当前最新采样点渲染实心圆点（`r={2.5}`）增强实时感。
+     - **面积渐变填充**：在 `<polyline>` 下方闭合 `<polygon>` / `<path>`，折线使用 `text-inference-accent`（青绿色），面积渐变 `<linearGradient>`（用 `useId()` 生成唯一 id，避免多实例冲突）从 `var(--inference-wave-top)` 渐变至透明。
+     - **末点 / 结算点标记**：保留结算圆点（`settled`），当前最新采样点渲染实心圆点（`r={2.5}`，`fill-inference-accent`）增强实时感。
 
 4. **三段占比条（`ProportionBar`）**
-   - 保持 `prefill`（`bg-trace-info`）、`decode`（`bg-trace-success`）、`tool`（`bg-trace-warning`）三段占比条与 `seg-prefill` / `seg-decode` / `seg-tool` 锚点，条高微调为 `h-2`、段间留 `gap-0.5` 微缝，图例在下方横向均布（`flex flex-wrap items-center justify-between gap-2`），毫秒值保持无逗号整数（如 `4100ms`），与既有 `seg-*` 测试断言一致。总时长为 0 时仍等分渲染，不产生 `NaN%`。
+   - 使用参考图三色方案：`prefill`（`bg-inference-prefill` 蓝紫）、`decode`（`bg-inference-accent` 青绿）、`tool`（`bg-inference-tool` 暖琥珀），保持 `seg-prefill` / `seg-decode` / `seg-tool` 锚点，条高微调为 `h-2`、段间留 `gap-0.5` 微缝，图例在下方横向均布（`flex flex-wrap items-center justify-between gap-2`），毫秒值保持无逗号整数（如 `4100ms`），与既有 `seg-*` 测试断言一致。总时长为 0 时仍等分渲染，不产生 `NaN%`。
 
 5. **Code / Token waterfall（`WaterfallStream`）**
    - **标题行**：左侧为 `</>` 图标 + `inference.waterfall` 标题（中文「代码 / Token 瀑布」，英文 `Code / Token waterfall`）；右侧**仅渲染**活跃态 `Live` 指示（当 `snapshot.phase !== "idle"` 时显示绿色呼吸圆点 + `Live` 文本；空闲时隐藏）。**不渲染任何复制按钮**。
@@ -56,7 +56,7 @@
      - 浅底/深底均使用 `rounded-lg border border-line bg-panel/50` 承托，保持 `useStickToBottom` 贴底跟随逻辑不变。
      - **行号列**：每行左侧渲染右对齐、不可选中的等宽行号（`select-none w-7 shrink-0 text-right text-[10px] text-fg-faint tabular-nums`），从 1 开始按 `waterfall` 顺序编号（或使用 `line.id` 顺序映射，确保单调递增）。
      - **通道语义保留**：每行继续携带 `data-channel={line.channel}`；`reasoning` / `text` / `decode` 通过左侧细色条（`border-l-2`）或行底微弱语义区分，不丢失三通道识别度。
-     - **末行活跃高亮**：当 `snapshot.phase !== "idle"` 且存在内容时，最后一行附带柔和的强调底色与左侧强调边（`bg-trace-success/10 border-l-2 border-l-trace-success`），模拟参考图底部正在生成的聚焦行效果。
+     - **末行活跃高亮**：当 `snapshot.phase !== "idle"` 且存在内容时，最后一行附带柔和的强调底色与左侧强调边（`bg-inference-active-row border-l-2 border-l-inference-accent`），模拟参考图底部正在生成的聚焦行效果。
      - **轻量语法高亮**：复用仓库已有依赖 `highlight.js`（已在 `desktop/package.json` 且配有 `github-dark.css` 与 `highlight-light.css`），仅对 `decode` 通道的代码行做轻量按行/增量高亮（使用 `hljs.highlightAuto` 的受限语言子集或轻量纯词法着色函数，避免每个 token delta 对整段做昂贵的 O(N^2) 全量重排；`reasoning` 与 `text` 通道保持普通文本色）。单行结果按 `(line.id, line.text)` 记忆化，确保流式高频追加不卡顿且符合浅色/深色主题的 WCAG 对比度。
 
 ---
@@ -80,7 +80,7 @@
   - **工具名**：`font-mono font-medium text-fg shrink-0`（保持 `item.name || t("tool.unknownName")`）。
   - **参数摘要**：`min-w-0 flex-1 truncate font-mono text-fg-muted`，`title={summary}` 保留完整摘要供悬停与读屏查看。
   - **右侧状态指示（去胶囊化）**：去掉当前厚重的 `rounded-full border bg-*-500/15` 彩色边框胶囊，改为参考图风格的**无边框轻量图标 + 状态文案**（`ml-auto inline-flex shrink-0 items-center gap-1 text-xs font-medium`）：
-    - `completed`：对勾图标 + `Completed`（颜色走 `text-trace-success`，适配深浅双主题 4.5:1 对比度）
+    - `completed`：对勾图标 + `Completed`（颜色走 `text-inference-accent`，与参考图柔和青绿一致且双主题满足 >= 4.5:1 对比度）
     - `running`：轻量旋转圆环 + `Running`（颜色走 `text-trace-warning`）
     - `failed`：叉号/告警图标 + `Failed`（颜色走 `text-trace-danger`）
     - 状态容器统一携带 `data-status={item.status}`，文案通过 i18n（英文 `Completed` / `Running` / `Failed`，中文沿用既有状态译文）渲染。
@@ -163,10 +163,22 @@
 
 ---
 
-## 6. 主题与可访问性约束
+## 6. 配色系统与可访问性约束
 
-- 所有新增颜色与阴影必须同时在 `:root`（深色）与 `[data-theme="light"]`（浅色）中声明语义变量，并在 `@theme inline`（如需要 Tailwind 颜色类）暴露。
-- 严禁引入 `neutral-*` 等字面色阶（`desktop/src/lib/themeTokens.test.ts` 门禁）。
+参照参考图（青绿色为推理主色、蓝紫/琥珀做三段占比区分、暖琥珀柔胶囊做 YOLO、柔和粉红胶囊做 Stop、极浅冷灰白卡片承托工具调用与代码瀑布），在 `desktop/src/index.css` 中新增以下深/浅双主题语义 token，所有组件仅引用语义变量，**严禁引入 `neutral-*` 等字面色阶**（`desktop/src/lib/themeTokens.test.ts` 门禁）：
+
+| 语义 Token | 深色主题（`:root`） | 浅色主题（`[data-theme="light"]`） | 用途 |
+|---|---|---|---|
+| `--inference-accent` | `#2dd4bf` | `#0f766e` | Decode 速率波形线、Decode 占比段、波形末点、瀑布流末行强调边、`Completed` 状态（teal-700 压浅底 >= 5.1:1） |
+| `--inference-prefill` | `#818cf8` | `#4f46e5` | Prefill 占比段与图例点（靛蓝/蓝紫） |
+| `--inference-tool` | `#fbbf24` | `#d97706` | Tool 占比段与图例点（暖琥珀） |
+| `--inference-wave-top` | `rgb(45 212 191 / 0.22)` | `rgb(15 118 110 / 0.18)` | 波形面积渐变顶部填充 |
+| `--inference-active-row` | `rgb(45 212 191 / 0.14)` | `rgb(15 118 110 / 0.10)` | Code / Token waterfall 末行活跃聚焦底色 |
+| `--yolo-bg` / `--yolo-border` / `--yolo-fg` | `rgb(245 158 11 / 0.16)` / `rgb(245 158 11 / 0.38)` / `#fcd34d` | `#fef3c7` / `#f5d08a` / `#92400e` | 输入区 `YOLO` 柔和警示胶囊（浅色底+深琥珀字 >= 6.8:1） |
+| `--stop-bg` / `--stop-border` / `--stop-fg` | `rgb(239 68 68 / 0.18)` / `rgb(239 68 68 / 0.38)` / `#fca5a5` | `#fee2e2` / `#fecaca` / `#b91c1c` | 输入区 `Stop` 柔和红底胶囊（浅色底+深红字 >= 5.4:1） |
+| `--composer-shadow` / `--composer-shadow-home` / `--composer-shadow-focus` / `--popover-shadow` | 深色柔和投影（见 §5.1） | 浅色柔和扩散投影（见 §5.1） | 输入卡片与下拉弹出菜单浮起阴影 |
+
+- 所有新增颜色变量需同步在 `@theme inline` 暴露为 Tailwind 语义工具类（如 `text-inference-accent`、`bg-inference-prefill`、`bg-yolo-bg`、`text-stop-fg` 等）。
 - 所有新增或调整后的前景/背景组合必须通过 `desktop/src/themeContrast.test.ts` 的 WCAG AA（正文 >= 4.5:1，非文本 UI >= 3:1）门禁。
 - 保留所有关键无障碍属性（`aria-expanded`、`aria-controls`、`aria-pressed`、`aria-label`、`role="menu"`、`role="menuitemradio"`、`aria-checked`）。
 
