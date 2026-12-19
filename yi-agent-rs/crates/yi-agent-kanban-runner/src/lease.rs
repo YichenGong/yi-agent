@@ -54,8 +54,8 @@ impl Lease {
 /// second hand-built join, so the lease pool and the quota domain cannot drift
 /// apart.
 pub fn global_leases_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
-    crate::quota::QuotaDomain::resolve(Path::new(&home)).map(|domain| domain.leases_dir())
+    let home = yi_agent_paths::os_home()?;
+    crate::quota::QuotaDomain::resolve(&home).map(|domain| domain.leases_dir())
 }
 
 /// Takes one of `limit` slots in `dir`, or returns `None` when all are held.

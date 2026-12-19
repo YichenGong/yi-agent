@@ -1899,7 +1899,7 @@ impl BoardService {
     pub fn quota_domain(&self) -> Option<crate::quota::QuotaDomain> {
         let home = match self.home.clone() {
             Some(home) => home,
-            None => PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty())?),
+            None => yi_agent_paths::os_home()?,
         };
         crate::quota::QuotaDomain::resolve(&home)
     }

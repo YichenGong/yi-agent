@@ -98,11 +98,11 @@ pub fn daemon_socket_with_home(runtime: &Path, home: &Path) -> Result<PathBuf, D
 pub fn daemon_socket_for(runtime: &Path) -> Result<PathBuf, DaemonSocketError> {
     let instance = std::env::var_os("YI_AGENT_INSTANCE_HOME");
     let override_home = std::env::var_os("YI_AGENT_HOME");
-    let home = std::env::var_os("HOME");
+    let home = yi_agent_paths::os_home();
     let home = instance_home_from_values(
         instance.as_deref(),
         override_home.as_deref(),
-        home.as_deref(),
+        home.as_deref().map(Path::as_os_str),
     )?;
     daemon_socket_with_home(runtime, &home)
 }

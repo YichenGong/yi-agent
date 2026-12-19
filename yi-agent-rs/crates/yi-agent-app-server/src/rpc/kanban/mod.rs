@@ -505,9 +505,7 @@ fn settings_payload(
 }
 
 fn current_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    yi_agent_paths::os_home()
 }
 
 fn read_global_settings_in(

@@ -18,15 +18,14 @@ use crate::server::{
 /// 生产环境的 `$HOME`。未设置时回退空路径——与 `resident_dir` 同一策略：宁可让
 /// 路径解析落进一个无人读取的目录，也不要因为环境缺失让整个服务起不来。
 pub(crate) fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
+    yi_agent_paths::os_home().unwrap_or_default()
 }
 /// 实例状态根。preferences、skills 等随实例走。
 pub(crate) fn instance_home_dir() -> PathBuf {
+    let home = yi_agent_paths::os_home();
     skills_home_from(
         std::env::var_os("YI_AGENT_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
+        home.as_deref().map(Path::as_os_str),
     )
 }
 /// `skill/*` 需要一个「home 形状」的目录（它自己会拼 `.yi-agent/skills`）。

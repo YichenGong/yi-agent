@@ -38,7 +38,8 @@ pub const SUPERPOWERS_KANBAN_REQUESTER: &str = "superpowers-kanban";
 /// 故意读真实 `$HOME` 而不是实例目录：这是**旧布局**的迁移来源，
 /// 跟随 `YI_AGENT_HOME` 会让开发实例迁移不到稳定版的旧登记表。
 pub fn legacy_board_dir() -> Option<PathBuf> {
-    legacy_board_dir_from(std::env::var_os("HOME").as_deref())
+    let home = yi_agent_paths::os_home();
+    legacy_board_dir_from(home.as_deref().map(Path::as_os_str))
 }
 
 /// [`legacy_board_dir`] 的注入版：测试给定 `HOME`，不碰真实环境。

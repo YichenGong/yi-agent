@@ -211,9 +211,7 @@ impl ConcurrencyCalendar {
 
     /// 当前用户的 home。与 `layout` 的解析口径一致（空值等于没有）。
     pub fn home_dir() -> Option<std::path::PathBuf> {
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(std::path::PathBuf::from)
+        yi_agent_paths::os_home()
     }
 
     pub fn load_or_default(path: &std::path::Path) -> Self {
