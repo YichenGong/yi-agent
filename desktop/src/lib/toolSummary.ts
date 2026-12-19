@@ -8,6 +8,7 @@
  */
 
 import { t } from "./i18n";
+import { shortenPath } from "./shortenPath";
 
 /** Tools whose most informative argument is `command`. */
 const COMMAND_TOOLS = new Set(["bash", "process_start"]);
@@ -75,4 +76,23 @@ export function toolCallSummary(name: string, input: unknown): string | null {
       : t("common.tool.leadDeleteThreadWithId", { id: threadId });
   }
   return raw === null ? null : truncate(raw);
+}
+
+/**
+ * Same summary choice as {@link toolCallSummary}, but split into what the card
+ * shows (`display`, possibly path-abbreviated) and what it keeps in the hover
+ * `title` (`full`, unshortened). File-tool paths go through `shortenPath` so a
+ * deep path still fits a single-line header; `title` always holds the real path.
+ */
+export function toolCallSummaryDisplay(
+  name: string,
+  input: unknown,
+): { display: string; full: string } | null {
+  if (PATH_TOOLS.has(name)) {
+    const full = pick(input, "path");
+    if (full === null) return null;
+    return { display: truncate(shortenPath(full)), full };
+  }
+  const s = toolCallSummary(name, input);
+  return s === null ? null : { display: s, full: s };
 }
