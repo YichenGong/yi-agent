@@ -16,7 +16,43 @@
 //! 所有用户态状态都受同一个 deadline 约束，结束后由 [`process::ChildSession`]
 //! 一次性清理进程组。
 
+#[cfg(unix)]
 mod process;
+
+/// Windows Phase 0：自述所需的进程组/文件描述符语义尚未移植；spawn 直接失败，
+/// 上层按「坏插件」降级到磁盘上的旧清单。
+#[cfg(windows)]
+mod process {
+    use std::io;
+    use std::process::{ChildStderr, ChildStdout};
+
+    use super::{DescribeError, ObservedExit};
+
+    pub(super) struct ChildSession {
+        pub(super) stdout: Option<ChildStdout>,
+        pub(super) stderr: Option<ChildStderr>,
+    }
+
+    impl ChildSession {
+        pub(super) fn spawn(_command: &str) -> Result<Self, DescribeError> {
+            Err(DescribeError::Io {
+                stage: "spawn the plugin",
+                source: io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "plugin manifest description is not available on Windows yet",
+                ),
+            })
+        }
+
+        pub(super) fn observe(&mut self) -> Result<Option<ObservedExit>, DescribeError> {
+            Ok(None)
+        }
+
+        pub(super) fn finish(&mut self) -> Result<(), DescribeError> {
+            Ok(())
+        }
+    }
+}
 
 use std::time::{Duration, Instant};
 
@@ -553,5 +589,5 @@ pub(super) fn describe(
     describe_with_clock(command, policy, should_stop, &mut |_| Instant::now())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

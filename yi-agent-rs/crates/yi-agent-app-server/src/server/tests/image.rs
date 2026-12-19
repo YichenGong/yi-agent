@@ -1606,6 +1606,7 @@ async fn image_read_refuses_an_oversized_image() {
 /// 整个套件被拖死。自建 runtime 让测试用 `tokio::time::timeout` 把它变成一次
 /// **可读的失败**，再 `mem::forget` 掉这个 join 不掉的 runtime，进程照常退出。
 #[test]
+#[cfg(unix)]
 fn image_read_refuses_a_non_regular_file() {
     let workdir = tempfile::TempDir::new().unwrap();
     let mut cfg = default_config();

@@ -647,6 +647,7 @@ mod tests {
 
     /// 看板应答什么，宿主就转交什么——不解释、不改写。
     #[test]
+    #[cfg(unix)]
     fn the_board_answer_is_relayed_verbatim() {
         let workdir = tempfile::tempdir().unwrap();
         let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path());
@@ -847,6 +848,7 @@ mod tests {
     /// socket 连上了却不应答 = 进程正忙着。这绝不能当成「没在跑」：那会让移除
     /// 停掉一个正在干活的看板。移除臂据此拒绝，所以探测必须答 `Busy`。
     #[test]
+    #[cfg(unix)]
     fn probing_an_unresponsive_socket_reports_busy() {
         let workdir = tempfile::tempdir().unwrap();
         let socket = write_manifest_with_socket(workdir.path());
@@ -910,6 +912,7 @@ mod tests {
     /// 里路径必须**只出现一次**：拼两次会让日志里同一路径出现两次，读不出
     /// 「哪个是端口、哪个是原因」。
     #[test]
+    #[cfg(unix)]
     fn board_outcome_classifies_connect_error_as_not_running_without_duplicate_path() {
         let workdir = tempfile::tempdir().unwrap();
         let socket = write_manifest_with_socket(workdir.path());
@@ -940,6 +943,7 @@ mod tests {
     /// socket 连上了却不回包 = 进程正忙着。桌面据此显示「响应较慢」而不是
     /// 「暂时不可用」，所以判据必须与 [`probe_board`] 的 `Busy` 一致。
     #[test]
+    #[cfg(unix)]
     fn board_outcome_classifies_timeout_as_busy() {
         let workdir = tempfile::tempdir().unwrap();
         let socket = write_manifest_with_socket(workdir.path());
@@ -973,6 +977,7 @@ mod tests {
     /// 「不连」是这里的关键：开关关着还去探测，等于把一次可能卡 3 秒的同步读
     /// 放在渲染面板的热路径上。用非阻塞 accept 证明没有连接挂上来。
     #[test]
+    #[cfg(unix)]
     fn board_outcome_returns_disabled_when_switch_off() {
         let workdir = tempfile::tempdir().unwrap();
         let socket = write_manifest_with_socket(workdir.path());
@@ -1250,6 +1255,7 @@ mod tests {
     /// 之间那一行 JSON 的形状」：帧是 `plugin.query`、参数键是看板侧的 `card_id`、
     /// 应答原样回传。方法名从参数进来，本用例传的就是映射后的 `merge_request`。
     #[test]
+    #[cfg(unix)]
     fn query_project_command_relays_merge_request_over_socket() {
         let workdir = tempfile::tempdir().unwrap();
         let socket = write_manifest_with_socket(workdir.path());
@@ -1298,6 +1304,7 @@ mod tests {
     /// 取消合并走同一条通道，只是方法名不同：分开测是因为看板侧是两个独立
     /// 方法，通道对两者的处理不该有差别（参数键、应答转交、错误映射都一样）。
     #[test]
+    #[cfg(unix)]
     fn query_project_command_relays_merge_cancel_over_socket() {
         let workdir = tempfile::tempdir().unwrap();
         let socket = write_manifest_with_socket(workdir.path());
@@ -1339,6 +1346,7 @@ mod tests {
     /// 开关关闭时直接拒绝，且**不碰 socket**：合并是会改状态的动作，开关关着还去
     /// 连一次，等于给一个不该发生的操作留了发起入口。
     #[test]
+    #[cfg(unix)]
     fn query_project_command_rejects_when_switch_off() {
         let workdir = tempfile::tempdir().unwrap();
         let socket = write_manifest_with_socket(workdir.path());

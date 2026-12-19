@@ -601,6 +601,7 @@ mod tests {
     /// 没有同步回答过列表问题，所以第一轮轮询拿到的东西必须推出去，否则只建了
     /// 一个永不发声的任务。
     #[tokio::test]
+    #[cfg(unix)]
     async fn a_children_watch_started_at_thread_readiness_pushes_the_first_real_list() {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
@@ -885,6 +886,7 @@ mod tests {
     /// 于是 resume 之后如果子任务都已经完成、列表不再变化，新 driver 永远拿不到
     /// 真实汇总，UI 停在 0。
     #[tokio::test]
+    #[cfg(unix)]
     async fn watch_children_emits_initial_nonzero_totals_even_without_poll_diff() {
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("no-poll.sock");
@@ -936,6 +938,7 @@ mod tests {
     /// 旧守望者会继续向已废弃的 `subagent_tx` 写入，新 driver 永远收不到
     /// `subagent_rx.changed()`，会话页的 subagent 用量停滞。
     #[tokio::test]
+    #[cfg(unix)]
     async fn replace_children_watch_stops_old_task_and_binds_new_sender() {
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("runtime.sock");
@@ -1016,6 +1019,7 @@ mod tests {
     /// 恢复会话后必须在远小于旧 500ms 的窗口内拿到真实汇总与列表，否则首屏
     /// 会先显示 0 再跳。
     #[tokio::test]
+    #[cfg(unix)]
     async fn watch_children_with_empty_initial_polls_immediately() {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;

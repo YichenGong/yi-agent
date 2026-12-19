@@ -785,6 +785,7 @@ mod tests {
     /// 的子进程」,这正是残留 `index.lock` 或网络挂载点上的 git 的表现。
     /// 不走 PATH 注入,故不会污染并行测试。
     #[test]
+    #[cfg(unix)]
     fn run_git_bounded_gives_up_after_the_timeout() {
         let started = std::time::Instant::now();
         let out = run_git_bounded(
@@ -803,6 +804,7 @@ mod tests {
 
     /// 正常返回的子进程要照常给出 stdout,且不受上界影响。
     #[test]
+    #[cfg(unix)]
     fn run_git_bounded_returns_stdout_on_success() {
         let out = run_git_bounded(
             "/bin/sh",
@@ -1520,6 +1522,7 @@ mod tests {
     /// 这一条只证明**标记机制**本身：真的让 `git` 挂住需要构造仓库级故障
     /// （如占住 `index.lock`），故 `git_ok` 的端到端超时上报仍无自动化覆盖。
     #[test]
+    #[cfg(unix)]
     fn run_git_bounded_records_a_timeout() {
         let dir = tempfile::tempdir().unwrap();
         reset_git_timeout();

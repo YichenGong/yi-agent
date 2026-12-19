@@ -1,4 +1,6 @@
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,6 +170,7 @@ pub fn send_status_with_budget(
 
 /// Sends one request and returns the reply. One connection per request, which
 /// matches how the daemon serves non-subscription traffic.
+#[cfg(unix)]
 pub fn send(socket: &Path, command: Command) -> Result<Reply, ClientError> {
     let request_id = next_request_id();
     let frame = encode_request(&request_id, command)?;
@@ -184,6 +187,15 @@ pub fn send(socket: &Path, command: Command) -> Result<Reply, ClientError> {
         return Err(ClientError::Truncated);
     }
     decode_response(&line, &request_id)
+}
+
+/// Windows Phase 0：Named Pipe 传输尚未启用。
+#[cfg(windows)]
+pub fn send(_socket: &Path, _command: Command) -> Result<Reply, ClientError> {
+    Err(ClientError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows Named Pipe transport not yet enabled",
+    )))
 }
 
 #[cfg(test)]

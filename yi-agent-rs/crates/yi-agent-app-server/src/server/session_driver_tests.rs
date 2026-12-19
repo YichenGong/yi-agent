@@ -1238,6 +1238,7 @@ async fn resume_append_refuses_a_meta_only_cold_thread() {
 
 /// 另一个 writer 进程持有该会话的写锁 ⇒ `busy`,且**不读盘、不登记**。
 #[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)]
 async fn resume_append_reports_a_busy_writer_lock() {
     use std::os::unix::io::AsRawFd;
 

@@ -36,7 +36,7 @@ pub fn subscribe_trace(
     task_ids: &[String],
     kinds: &[String],
 ) -> Result<TraceSubscription, IpcError> {
-    let mut stream = UnixStream::connect(socket_path)?;
+    let mut stream = LocalStream::connect(socket_path)?;
     let request_id = next_request_id();
     write_request(
         &mut stream,
@@ -58,7 +58,7 @@ pub fn subscribe_trace(
 /// A client-side trace stream. The first frame is always a `TraceSubscription`
 /// snapshot, which `next_row` consumes before yielding any row.
 pub struct TraceSubscription {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<LocalStream>,
     request_id: String,
     /// The snapshot frame is consumed lazily so a caller can still inspect the
     /// frame it arrived in.
@@ -211,7 +211,7 @@ pub(crate) fn trace_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_trace_subscription(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     database_path: &Path,
     stop: Arc<AtomicBool>,
     coordinator: Arc<RuntimeCoordinator>,
@@ -289,12 +289,12 @@ pub(crate) fn stream_trace_subscription(
     producer_result
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod trace_subscription_tests {
     use super::*;
 
     struct Server {
-        writer: UnixStream,
+        writer: LocalStream,
         request_id: String,
     }
 
@@ -309,7 +309,7 @@ mod trace_subscription_tests {
     }
 
     fn pair(request_id: &str) -> (TraceSubscription, Server) {
-        let (server, client) = UnixStream::pair().unwrap();
+        let (server, client) = LocalStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();

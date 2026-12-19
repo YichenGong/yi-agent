@@ -1360,6 +1360,7 @@ fn command_merge_request(state_dir: &std::path::Path, card_id: &str) -> Result<S
 /// 退回离线路径的唯一凭据。其它错误（连上了却不说话、回帧坏了）一律回
 /// `Some(Err)`，因为那时「有没有执行」不可知，静默改走离线路径会把一次已经
 /// 发生的恢复重做一遍。
+#[cfg(unix)]
 fn query_live_daemon(
     state_dir: &std::path::Path,
     method: &str,
@@ -1406,6 +1407,19 @@ fn query_live_daemon(
         Ok(_) => Some(decode_query_reply(&line)),
         Err(error) => Some(Err(format!("could not read the plugin's reply: {error}"))),
     }
+}
+
+/// Windows Phase 0：Named Pipe 传输尚未启用。返回 `Some(Err)`（而不是
+/// `None`）是刻意的——`None` 只表示「确定没有 daemon 在听」，会触发离线重做。
+#[cfg(windows)]
+fn query_live_daemon(
+    _state_dir: &std::path::Path,
+    _method: &str,
+    _params: &serde_json::Value,
+) -> Option<Result<serde_json::Value, String>> {
+    Some(Err(
+        "kanban local query channel is not available on Windows yet".to_string(),
+    ))
 }
 
 /// 把一行 `plugin.result` / `plugin.error` 解成 `Result<Value, String>`。
@@ -1786,6 +1800,7 @@ impl yi_agent_kanban_ipc::server::Dispatch for QueryDispatch {
 ///
 /// 「连不上」是「绑定进程已不在」的可靠证据（Unix socket 语义）；不用 mtime/
 /// 存在性——那些会被无关操作扰动。
+#[cfg(unix)]
 fn sweep_one_socket(path: &std::path::Path) {
     if !path.exists() {
         return;
@@ -1794,6 +1809,12 @@ fn sweep_one_socket(path: &std::path::Path) {
         return; // 有活实例，绝不误删。
     }
     let _ = std::fs::remove_file(path);
+}
+
+/// Windows Phase 0：没有可探测的 Unix socket，不做清理。
+#[cfg(windows)]
+fn sweep_one_socket(path: &std::path::Path) {
+    let _ = path;
 }
 
 /// 清理本插件派生出的两个确定路径上的死 socket。
@@ -2695,6 +2716,7 @@ mod tests {
     }
 
     /// 起一个只答一条的假插件 socket，回 `reply`，并把收到的请求行交回给测试。
+    #[cfg(unix)]
     fn serve_one_reply(
         state_dir: &std::path::Path,
         reply: serde_json::Value,
@@ -2724,6 +2746,7 @@ mod tests {
 
     /// daemon 在跑时，`--recover` 必须走在线路径：把 `merge_recover` 发过去，
     /// 并按回复报告结果，而不是去抢 `plugin.lock` 做离线恢复。
+    #[cfg(unix)]
     #[test]
     fn recover_queries_the_live_daemon_instead_of_going_offline() {
         let dir = tempfile::tempdir().unwrap();
@@ -2760,6 +2783,7 @@ mod tests {
 
     /// 没有 daemon 在听时必须退回离线路径（它自己会拒掉没有 `--ack-stopped`
     /// 的调用）。"连不上" 是唯一允许改走离线的证据。
+    #[cfg(unix)]
     #[test]
     fn recover_falls_back_to_the_offline_path_when_no_daemon_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -2777,6 +2801,7 @@ mod tests {
     }
 
     /// `--state` 是状态迁移，离线路径不做：明确告诉调用方去起插件或先改状态。
+    #[cfg(unix)]
     #[test]
     fn recover_offline_refuses_to_apply_a_target_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -3010,6 +3035,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn sweep_removes_a_dead_socket_and_keeps_a_live_one() {
         use std::os::unix::net::{UnixListener, UnixStream};
@@ -4070,6 +4096,7 @@ mod tests {
     }
 
     /// daemon 在听时必须走 IPC `card.deps`，而不是离线改盘。
+    #[cfg(unix)]
     #[test]
     fn deps_write_queries_the_live_daemon_when_it_answers() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Status 探活预算的进程级测试：真实 Unix socket、真实客户端入口。
 //!
 //! 这里只用公开 API（[`send_status_with_budget`]）；需要绕过公开入口的小请求

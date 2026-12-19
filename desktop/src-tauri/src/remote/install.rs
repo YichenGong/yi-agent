@@ -298,7 +298,7 @@ fn run_guarded(mut builder: Command, label: &str, timeout: Duration) -> Result<S
 }
 
 /// 同一套 watchdog，命令由调用方给。测试用它跑本地 `/bin/sh`。
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_local_within(command: &str, timeout: Duration) -> Result<String, String> {
     let mut builder = Command::new("/bin/sh");
     builder.args(["-c", command]);
@@ -816,6 +816,7 @@ mod tests {
     }
 
     /// 父目录必须建出来并设为 0700：ssh 会拒绝使用权限过宽目录里的 known_hosts。
+    #[cfg(unix)]
     #[test]
     fn append_known_hosts_creates_a_private_ssh_dir() {
         use std::os::unix::fs::PermissionsExt;
@@ -900,6 +901,7 @@ mod tests {
     /// 只测 watchdog 本身：`sleep` 作为「远端命令」交给本地 `/bin/sh`，不经过
     /// ssh——否则在一台没有 sshd 的机器上会变成「ssh 立刻失败」，根本没走到
     /// 被测代码。
+    #[cfg(unix)]
     #[test]
     fn a_stuck_command_times_out_and_is_killed() {
         let started = Instant::now();
@@ -913,6 +915,7 @@ mod tests {
         assert!(error.contains("timed out"), "{error}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fast_command_returns_its_stdout() {
         let out = run_local_within("printf YI_OK", Duration::from_secs(10)).unwrap();
@@ -920,6 +923,7 @@ mod tests {
     }
 
     /// 非零退出必须失败，并把 stderr 带出来——否则用户只看到「失败」两个字。
+    #[cfg(unix)]
     #[test]
     fn a_failing_command_surfaces_stderr() {
         let error = run_local_within("echo boom >&2; exit 3", Duration::from_secs(10)).unwrap_err();
@@ -973,6 +977,7 @@ mod tests {
 
     /// 本机可连 `localhost` 时才跑（真实 ssh 往返）。它验证的是「临时文件真的
     /// 会被 ssh 写入公钥」这一条，参数形状由上面的测试钉住。
+    #[cfg(unix)]
     #[test]
     fn learn_host_key_records_a_key_from_a_reachable_local_sshd() {
         let reachable = run_local_within(

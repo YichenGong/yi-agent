@@ -3253,6 +3253,7 @@ async fn view_read_refresh_does_not_block_the_main_loop() {
 /// 关键反例：若把锁实现成「app-server 一旦打开 thread 就长期持锁」，
 /// 桌面挂着某会话时终端永远 resume 不了。锁必须只在启动 driver 时取。
 #[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)]
 async fn writer_lock_refuses_a_second_writer_on_the_same_thread() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();

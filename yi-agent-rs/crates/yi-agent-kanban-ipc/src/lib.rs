@@ -9,5 +9,23 @@ pub mod daemon_socket;
 pub mod server;
 pub mod socket;
 /// Status 探活的有界 IO（crate 私有）。
+#[cfg(unix)]
 mod status_io;
+
+/// Windows Phase 0：Named Pipe 传输尚未启用，探活直接返回 `Unsupported`。
+#[cfg(windows)]
+mod status_io {
+    use crate::client::ClientError;
+
+    pub(super) fn exchange(
+        _socket: &std::path::Path,
+        _request: &[u8],
+        _deadline: std::time::Instant,
+    ) -> Result<Vec<u8>, ClientError> {
+        Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Windows Named Pipe transport not yet enabled",
+        )))
+    }
+}
 pub mod wire;

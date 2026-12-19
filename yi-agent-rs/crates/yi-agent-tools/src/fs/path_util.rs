@@ -391,6 +391,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn roots_reject_symlink_escape_from_secondary() {
         let a = TempDir::new().unwrap();
         let b = TempDir::new().unwrap();
@@ -418,6 +419,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn roots_reject_symlinked_parent_escape_on_write() {
         let a = TempDir::new().unwrap();
         let b = TempDir::new().unwrap();
@@ -436,6 +438,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn roots_write_rejects_symlink_escape_from_secondary() {
         let a = TempDir::new().unwrap();
         let b = TempDir::new().unwrap();
@@ -469,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resolve_propagates_permission_denied_instead_of_not_found() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();

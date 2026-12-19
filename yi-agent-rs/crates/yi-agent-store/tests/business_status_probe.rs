@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! A probe that decides "is a daemon already here?" must be bounded and read-only.
 //!
 //! Three ways this can go wrong, all of which show up as a *start* decision made

@@ -416,6 +416,7 @@ mod tests {
     /// 一个「收下请求但永不回复」的 daemon 不让探测卡住超过超时。
     /// 这条是本功能对主循环的唯一硬承诺。
     #[test]
+    #[cfg(unix)]
     fn a_silent_daemon_costs_at_most_the_probe_timeout() {
         use std::io::Read;
         use std::os::unix::net::UnixListener;
@@ -509,6 +510,7 @@ mod tests {
     /// 复用 `send_request_with_version_timeout` 的线格式：读出请求帧、按同一
     /// `request_id` 回一帧 `ResponseEnvelope`。这样 `daemon_sample` 走的是与生产
     /// 完全相同的 IPC 往返，测的是真实聚合路径而不是替身。
+    #[cfg(unix)]
     fn spawn_summaries_daemon(
         socket: std::path::PathBuf,
         tasks: Vec<yi_agent_store::ipc::IpcTaskSummary>,
@@ -548,6 +550,7 @@ mod tests {
     /// spec §6：多项目 daemon 汇总——`running_subagents` 跨项目求和，
     /// `busy` 仍只在任一项目有推进类任务时为真。
     #[test]
+    #[cfg(unix)]
     fn daemon_sample_sums_running_subagents_across_projects() {
         let dir = tempfile::TempDir::new().unwrap();
 
@@ -601,6 +604,7 @@ mod tests {
     /// 造一个可连续受理多次 `ListTaskSummaries` 的假 daemon，并统计收到的请求次数。
     ///
     /// 受理线程按非阻塞轮询配合停止标志退出，避免测试在去重后只连一次时卡死在 `accept()`。
+    #[cfg(unix)]
     fn spawn_counting_summaries_daemon(
         socket: std::path::PathBuf,
         tasks: Vec<yi_agent_store::ipc::IpcTaskSummary>,
@@ -665,6 +669,7 @@ mod tests {
     /// 多个 worktree 共享同一个 daemon socket 时，`daemon_sample` 只能查一次、算一次，
     /// 不能把同一批运行中的 subagent 按 worktree 数量重复累加。
     #[test]
+    #[cfg(unix)]
     fn daemon_sample_deduplicates_bindings_sharing_a_socket() {
         let dir = tempfile::TempDir::new().unwrap();
 

@@ -411,6 +411,7 @@ mod tests {
         assert!(resolved.ends_with("a/c"), "{resolved:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_existing_path_canonicalises_through_symlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -540,6 +541,7 @@ mod tests {
     /// The real checkout that produced the silent failure in practice.
     const DEEP_RUNTIME_DIR: &str = "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/yi-agent/.yi-agent/runtime";
 
+    #[cfg(unix)]
     #[test]
     fn the_daemon_socket_is_actually_bindable() {
         // A `tempfile::TempDir` is unusable here: on macOS it resolves to
@@ -605,6 +607,7 @@ mod tests {
     /// The resolved path must really be bindable, not merely short: this is the
     /// whole point of hashing under the instance home, and a test that only
     /// measured bytes could pass while `bind` still failed.
+    #[cfg(unix)]
     #[test]
     fn the_resolved_daemon_socket_for_a_deep_checkout_can_be_bound() {
         // Uses an explicit instance home under /tmp: a test must never bind inside

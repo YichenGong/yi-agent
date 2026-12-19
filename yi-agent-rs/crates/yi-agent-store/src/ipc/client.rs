@@ -1,5 +1,4 @@
 use super::*;
-use std::os::fd::AsRawFd;
 
 pub(crate) const COMMAND_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -117,7 +116,7 @@ pub fn send_request_with_version_timeout(
     request: IpcRequest,
     reply_timeout: Duration,
 ) -> Result<IpcResponse, IpcError> {
-    let mut stream = UnixStream::connect(socket_path)?;
+    let mut stream = LocalStream::connect(socket_path)?;
     // Bounded on the client too, not only on the server: a daemon that reads the
     // request and then never answers must not block the caller forever. A
     // timeout, like any other read error, surfaces through `read_limited_frame`
@@ -178,7 +177,7 @@ pub fn subscribe_with_filters(
     after_event_id: i64,
     filters: SubscriptionFilters,
 ) -> Result<Subscription, IpcError> {
-    let mut stream = UnixStream::connect(socket_path)?;
+    let mut stream = LocalStream::connect(socket_path)?;
     let request_id = next_request_id();
     write_request(
         &mut stream,
@@ -210,12 +209,13 @@ pub fn subscribe_with_filters(
 /// Read-only by construction: the only request this can send is `Status`, which is
 /// how a probe may touch the business channel without changing anything about the
 /// daemon it is looking at.
+#[cfg(unix)]
 pub fn send_status_until(
     socket_path: impl AsRef<Path>,
     deadline: &crate::deadline::Deadline,
 ) -> Result<IpcResponse, IpcError> {
     let socket_path = socket_path.as_ref();
-    let mut stream = connect_until(socket_path, deadline)?;
+    let mut stream = LocalStream::connect_with_deadline(socket_path, deadline)?;
     let request_id = next_request_id();
     let frame = serde_json::to_vec(&RequestEnvelope {
         protocol_version: PROTOCOL_VERSION,
@@ -242,98 +242,24 @@ pub fn send_status_until(
     Ok(envelope.result)
 }
 
-/// A non-blocking connect that gives up when the budget does.
-///
-/// `UnixStream::connect` has no timeout and blocks once the listener's backlog is
-/// full, so a wedged daemon would pin the caller inside `connect` -- outside any
-/// budget the caller thinks it set. Doing the connect by hand keeps it on the same
-/// deadline as the rest of the exchange: non-blocking `connect`, wait for
-/// writability, then read `SO_ERROR` for the result.
-fn connect_until(
-    socket_path: &Path,
+/// On Windows the Phase 0 transport is not available yet; report the same
+/// `Unsupported` error every transport entry point uses.
+#[cfg(windows)]
+pub fn send_status_until(
+    socket_path: impl AsRef<Path>,
     deadline: &crate::deadline::Deadline,
-) -> Result<UnixStream, IpcError> {
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path_bytes = socket_path.as_os_str().as_bytes();
-    if path_bytes.len() > MAX_SOCKET_PATH_BYTES {
-        return Err(IpcError::SocketPathTooLong {
-            path: socket_path.display().to_string(),
-            limit: MAX_SOCKET_PATH_BYTES,
-        });
-    }
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(IpcError::Io(std::io::Error::last_os_error()));
-    }
-    // From here the descriptor must be closed on every path, so it is owned by a
-    // `UnixStream` as soon as it exists and only handed out once connected.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    stream.set_nonblocking(true)?;
-
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (slot, byte) in address.sun_path.iter_mut().zip(path_bytes.iter()) {
-        *slot = *byte as libc::c_char;
-    }
-    // The length is the offset of `sun_path` plus the path, **not** the size of the
-    // family type plus the path: the BSDs put a `sun_len` byte ahead of the family,
-    // so the naive sum points `connect` at a shorter string than intended. On macOS
-    // that lands the path in the wrong place and `connect` reports ENOENT for a
-    // socket that is right there -- which a probe would read as "nothing running".
-    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-    let length = (path_offset + path_bytes.len()) as libc::socklen_t;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        address.sun_len = length as u8;
-    }
-    let connected = unsafe {
-        libc::connect(
-            fd,
-            &address as *const libc::sockaddr_un as *const libc::sockaddr,
-            length,
-        )
-    };
-    if connected == 0 {
-        return Ok(stream);
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::EINPROGRESS) {
-        // Refused, missing, permission denied: the caller maps this to absence or
-        // to "unknown", never to a launch decision on its own.
-        return Err(IpcError::Io(error));
-    }
-    wait_for(fd, libc::POLLOUT, deadline)?;
-    let mut so_error: libc::c_int = 0;
-    let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let read = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            &mut so_error as *mut libc::c_int as *mut libc::c_void,
-            &mut size,
-        )
-    };
-    if read != 0 {
-        return Err(IpcError::Io(std::io::Error::last_os_error()));
-    }
-    if so_error != 0 {
-        return Err(IpcError::Io(std::io::Error::from_raw_os_error(so_error)));
-    }
-    Ok(stream)
+) -> Result<IpcResponse, IpcError> {
+    let _ = (socket_path, deadline);
+    Err(IpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows Named Pipe transport not yet enabled",
+    )))
 }
 
 /// Write the whole buffer, polling on the remaining budget.
+#[cfg(unix)]
 fn write_all_until(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     bytes: &[u8],
     deadline: &crate::deadline::Deadline,
 ) -> Result<(), IpcError> {
@@ -360,8 +286,9 @@ fn write_all_until(
 }
 
 /// Read one newline-terminated frame, polling on the remaining budget.
+#[cfg(unix)]
 fn read_line_until(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     deadline: &crate::deadline::Deadline,
 ) -> Result<Vec<u8>, IpcError> {
     use std::io::Read;
@@ -398,44 +325,8 @@ fn read_line_until(
     }
 }
 
-/// Block until `events` on `fd`, or fail when the budget is spent.
-///
-/// `poll` rather than a socket timeout: a timeout set on the stream is per-syscall,
-/// so a stream trickling one byte at a time would never trip it. Asking for the
-/// *remaining* budget each time makes the whole exchange bounded.
-fn wait_for(
-    fd: std::os::unix::io::RawFd,
-    events: libc::c_short,
-    deadline: &crate::deadline::Deadline,
-) -> Result<(), IpcError> {
-    let remaining = deadline.remaining();
-    if remaining.is_zero() {
-        return Err(IpcError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "the business socket did not answer within the budget",
-        )));
-    }
-    let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
-    let mut pollfd = libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
-    let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
-    if ready > 0 {
-        return Ok(());
-    }
-    if ready == 0 {
-        return Err(IpcError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "the business socket did not answer within the budget",
-        )));
-    }
-    Err(IpcError::Io(std::io::Error::last_os_error()))
-}
-
 pub(crate) fn write_request(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     protocol_version: u32,
     request_id: String,
     request: IpcRequest,
@@ -454,7 +345,7 @@ pub(crate) fn write_request(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod frame_limit_tests {
     use super::*;
 
@@ -479,7 +370,7 @@ mod frame_limit_tests {
             fork_token: None,
             subagent_role: None,
         };
-        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (client, _server) = LocalStream::pair().unwrap();
         let mut client = client;
         let error = write_request(&mut client, PROTOCOL_VERSION, "req-1".into(), request)
             .expect_err("an oversized frame must be refused");
@@ -490,9 +381,10 @@ mod frame_limit_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod late_reply_tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     /// A reply that arrives after the deadline must be reported as a *timeout*,
     /// not as an opaque syscall error.
@@ -674,7 +566,7 @@ mod socket_path_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod socket_identity_tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
@@ -748,9 +640,10 @@ mod socket_identity_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod client_request_timeout_tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     /// A client must never block forever on a daemon that accepts the
     /// connection but never answers. The server side already bounds its reads

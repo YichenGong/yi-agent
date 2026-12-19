@@ -254,7 +254,7 @@ fn stop_in(runtime: &Path, project: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

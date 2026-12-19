@@ -8,8 +8,11 @@
 //! 请求 `{"type":"plugin.query","method":..,"params":..}`，
 //! 应答 `{"type":"plugin.result","value":..}` 或 `{"type":"plugin.error","error":".."}`。
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +41,7 @@ pub trait Dispatch: Send + Sync {
 }
 
 /// 单条连接的读超时：比 daemon 侧的 5s 转发超时更短，避免占用不必要的线程。
+#[cfg(unix)]
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(4);
 /// `keep_going` 的检查粒度，兼作 accept 的等待上限。
 ///
@@ -110,6 +114,7 @@ fn error_frame(message: &str) -> Vec<u8> {
 /// 读超时的作用是防止一个连上来却不说话的对端占住线程；对端既然已经走了，
 /// 就没有可防的对象。真正的判断依据是下面的 `read`：它会干净地返回 `Ok(0)`。
 /// 因此这里只忽略**这一类**失败，其余 I/O 错误照旧上报。
+#[cfg(unix)]
 fn serve_connection<D: Dispatch>(dispatch: &D, stream: UnixStream) -> std::io::Result<()> {
     // 监听 socket 是非阻塞的（循环要能被 `keep_going` 打断），而 **accept 出来的
     // 连接会继承这个标志**（macOS 实测：`O_NONBLOCK` 真被复制过去）。不显式改回
@@ -150,6 +155,7 @@ fn serve_connection<D: Dispatch>(dispatch: &D, stream: UnixStream) -> std::io::R
 ///
 /// 返回 `true` 表示可以 `accept`；`false` 表示超时——调用方借此保持
 /// `keep_going` 的检查粒度，同时不给连接引入 `ACCEPT_POLL` 的固有延迟。
+#[cfg(unix)]
 fn wait_readable(listener: &UnixListener, timeout: Duration) -> std::io::Result<bool> {
     let mut descriptor = libc::pollfd {
         fd: listener.as_raw_fd(),
@@ -169,6 +175,7 @@ fn wait_readable(listener: &UnixListener, timeout: Duration) -> std::io::Result<
     }
 }
 
+#[cfg(unix)]
 /// 绑定并服务，直到 `keep_going` 返回 false。阻塞调用；调用方放到自己的线程里。
 pub fn serve_with<D, F>(socket: &Path, dispatch: Arc<D>, keep_going: F) -> std::io::Result<()>
 where
@@ -203,6 +210,19 @@ where
     }
     let _ = std::fs::remove_file(socket);
     Ok(())
+}
+
+/// Windows Phase 0：Named Pipe 传输尚未启用。
+#[cfg(windows)]
+pub fn serve_with<D, F>(_socket: &Path, _dispatch: Arc<D>, _keep_going: F) -> std::io::Result<()>
+where
+    D: Dispatch + 'static,
+    F: Fn() -> bool,
+{
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows Named Pipe transport not yet enabled",
+    ))
 }
 
 #[cfg(test)]
@@ -289,6 +309,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_deep_state_dir_still_binds_and_answers() {
         // 这是本 spec 存在的理由：深项目路径下，查询 socket 必须在**回退位置**
@@ -343,6 +364,7 @@ mod tests {
         handle.join().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_client_that_connects_and_leaves_does_not_stop_serving() {
         let dir = tempfile::tempdir().unwrap();
@@ -389,6 +411,7 @@ mod tests {
     /// **对端已关闭**的 AF_UNIX socket 调用它返回 `EINVAL`。宿主每 500ms 探活一次，
     /// 于是日志被 `query connection failed: Invalid argument (os error 22)` 淹没
     /// （实测单日 1.9 万条），真正的问题被埋掉。探活是正常现象，不该报错。
+    #[cfg(unix)]
     #[test]
     fn a_bare_liveness_probe_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -439,6 +462,7 @@ mod tests {
 
     /// 核心不变量：探活连接（对端已关闭）必须被当作「没有请求可答」，而不是
     /// 一条 I/O 错误。这条直接锁住 `serve_connection` 的契约。
+    #[cfg(unix)]
     #[test]
     fn serving_a_probe_that_already_left_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -469,6 +493,7 @@ mod tests {
     /// `Resource temporarily unavailable`，看板对每次查询都答不上来——实测表现
     /// 就是「开关打开了、界面永远没有板」。Linux 不复制 `O_NONBLOCK`，所以这条
     /// 缺陷在 Linux CI 上不会暴露，只能靠断言标志位守住。
+    #[cfg(unix)]
     #[test]
     fn an_accepted_connection_is_made_blocking_before_it_is_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -532,6 +557,7 @@ mod tests {
     /// 回归：accept 不再盲睡 200ms。三个**连续**查询的总耗时必须远小于
     /// `ACCEPT_POLL`——旧实现里每个查询都要等下一次轮询醒来(实测每个 ~200ms,
     /// 三个合计 ~600ms)，新实现每个 ~1ms。
+    #[cfg(unix)]
     #[test]
     fn consecutive_queries_do_not_wait_for_the_accept_poll() {
         let dir = tempfile::tempdir().unwrap();
@@ -577,6 +603,7 @@ mod tests {
         handle.join().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn on_reply_write_failed_fires_when_peer_closes_before_reply() {
         use std::io::Write;
@@ -632,6 +659,7 @@ mod tests {
         assert_eq!(recorded[0].1["action"]["action_id"], "act-1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn on_reply_write_failed_does_not_fire_on_success_or_error_reply() {
         use std::io::{BufRead, Write};

@@ -1846,6 +1846,7 @@ mod tests {
     /// 这是 `ensure_no_escaping_symlink` 的第 2 条分支：目标自身可能是一个**存在**
     /// 的正常文件（`link/passwd`），只有解析祖先 `link` 才能发现它其实在外部。
     #[test]
+    #[cfg(unix)]
     fn symlink_ancestor_directory_escaping_workspace_is_rejected() {
         let fx = Fixture::new();
         let outside_dir = fx.tmp.path().join("outside-dir");
@@ -1881,6 +1882,7 @@ mod tests {
     /// `symlink_metadata` 看是存在的（lstat 不解引用），但 `canonicalize` 会因目标
     /// 不存在而失败。若把该错误吞掉，越界路径会被放行。
     #[test]
+    #[cfg(unix)]
     fn dangling_ancestor_symlink_is_rejected() {
         let fx = Fixture::new();
         let outside = fx.tmp.path().join("does-not-exist");

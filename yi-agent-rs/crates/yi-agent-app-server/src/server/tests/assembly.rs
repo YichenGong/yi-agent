@@ -448,6 +448,7 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
 /// everyday case: canonicalizing resolved it only once the directory was
 /// there, so an absent path used to key as its literal spelling.
 #[test]
+#[cfg(unix)]
 fn a_project_directory_keys_the_same_before_and_after_it_exists() {
     // Reach the directory through a symlinked parent so its literal spelling
     // and its canonical path genuinely differ -- this is the shape of the
@@ -477,6 +478,7 @@ fn a_project_directory_keys_the_same_before_and_after_it_exists() {
 /// through the link or the target, so two spellings of one project share a
 /// runtime instead of attaching two.
 #[test]
+#[cfg(unix)]
 fn a_symlinked_project_keys_by_its_target() {
     let target = tempfile::TempDir::new().unwrap();
     let link_parent = tempfile::TempDir::new().unwrap();
