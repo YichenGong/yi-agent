@@ -115,7 +115,12 @@ impl SystemPowerProbe {
             .unwrap_or(true)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    pub fn on_ac(&self) -> bool {
+        windows_impl::on_ac()
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn on_ac(&self) -> bool {
         true
     }
@@ -181,8 +186,27 @@ mod mac {
     }
 }
 
-pub struct SystemNetProbe;
+/// Windows 电源状态探测：`GetSystemPowerStatus` 的 `ACLineStatus == 1` 表示接交流电。
+#[cfg(windows)]
+mod windows_impl {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
+    /// `ACLineStatus` 取值：0 = 电池供电，1 = 交流电，255 = 未知。
+    const AC_LINE_ONLINE: u8 = 1;
+
+    pub(super) fn on_ac() -> bool {
+        let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: `status` 是本地可写结构体，由 API 填充。
+        let ok = unsafe { GetSystemPowerStatus(&mut status) };
+        if ok == 0 {
+            // 查询失败按「接电」处理：宁可不因电池误判而放弃保活。
+            return true;
+        }
+        status.ACLineStatus == AC_LINE_ONLINE
+    }
+}
+
+pub struct SystemNetProbe;
 impl SystemNetProbe {
     pub fn new() -> Self {
         Self

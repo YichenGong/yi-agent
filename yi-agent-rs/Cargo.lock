@@ -5124,6 +5124,7 @@ name = "yi-agent-power"
 version = "0.1.22"
 dependencies = [
  "libc",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
