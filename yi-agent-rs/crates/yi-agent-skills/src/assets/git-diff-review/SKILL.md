@@ -1,6 +1,6 @@
 ---
 name: git-diff-review
-description: Use when the user would benefit from reviewing the code you changed in this conversation - e.g. you finished implementing a feature or fixing a bug and want them to review the diff. Opens the desktop app's Git Diff tab and drives the view with a read-only shell command you choose, such as git diff or git log.
+description: Use when the user should review code changes from this conversation; opens the desktop Git Diff tab driven by a read-only command such as git diff or git log.
 ---
 
 # Git Diff Review
