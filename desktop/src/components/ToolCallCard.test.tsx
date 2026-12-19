@@ -2,6 +2,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 import { ToolCallCard } from "./ToolCallCard";
+import { I18nProvider, setActiveLocale } from "../lib/i18n";
 import type { Item } from "../lib/protocol";
 
 type ToolCallItem = Extract<Item, { type: "toolCall" }>;
@@ -14,7 +15,10 @@ vi.mock("../lib/useImageData", () => ({
 // 稳定的读取接缝（组件只在有 `call` 时才画图片）。
 const call = async () => ({ data: "", nextOffset: null, mediaType: "image/png", size: 0 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  setActiveLocale("zh-CN");
+});
 
 const bash = (input: unknown, over: Partial<ToolCallItem> = {}): ToolCallItem => ({
   type: "toolCall",
@@ -53,6 +57,11 @@ describe("ToolCallCard", () => {
     expect(screen.getByTitle("ls -la")).toBeTruthy();
   });
 
+  it("keeps the tool name from shrinking in the single-line header", () => {
+    render(<ToolCallCard item={bash({ command: "ls -la" }, { name: "some_very_long_tool_name" })} />);
+    expect(screen.getByText("some_very_long_tool_name").className).toContain("shrink-0");
+  });
+
   it("shows a placeholder when the tool name is empty", () => {
     render(<ToolCallCard item={bash({ command: "ls -la" }, { name: "" })} />);
     expect(screen.getByText("(unknown tool)")).toBeTruthy();
@@ -85,6 +94,80 @@ describe("ToolCallCard", () => {
   it("renders no image when the tool result has no refs", () => {
     const { queryAllByTestId } = render(<ToolCallCard item={bash({ command: "ls" })} />);
     expect(queryAllByTestId("tool-image")).toHaveLength(0);
+  });
+
+  it("renders borderless status with data-status attribute", () => {
+    for (const status of ["completed", "running", "failed"] as const) {
+      const { container, unmount } = render(
+        <ToolCallCard item={bash({ command: "echo hi" }, { status })} />,
+      );
+      const el = container.querySelector(`[data-status="${status}"]`);
+      expect(el).not.toBeNull();
+      expect(el!.className).not.toContain("rounded-full");
+      expect(el!.className).not.toContain("border");
+      unmount();
+    }
+  });
+
+  it("labels the status through i18n", () => {
+    render(
+      <I18nProvider language="en">
+        <ToolCallCard item={bash({ command: "echo hi" }, { status: "completed" })} />
+      </I18nProvider>,
+    );
+    expect(screen.getByText("Completed")).toBeTruthy();
+
+    cleanup();
+    render(
+      <I18nProvider language="en">
+        <ToolCallCard item={bash({ command: "echo hi" }, { status: "running" })} />
+      </I18nProvider>,
+    );
+    expect(screen.getByText("Running")).toBeTruthy();
+
+    cleanup();
+    render(
+      <I18nProvider language="en">
+        <ToolCallCard item={bash({ command: "echo hi" }, { status: "failed" })} />
+      </I18nProvider>,
+    );
+    expect(screen.getByText("Failed")).toBeTruthy();
+  });
+
+  it("renders an aria-hidden tool kind icon that differs by tool kind", () => {
+    const { container: bashBox } = render(
+      <ToolCallCard item={bash({ command: "echo hi" })} />,
+    );
+    const bashIcon = bashBox.querySelector('svg[aria-hidden="true"].size-3\\.5');
+    expect(bashIcon).not.toBeNull();
+    const bashMarkup = bashIcon!.innerHTML;
+
+    cleanup();
+    const { container: readBox } = render(
+      <ToolCallCard item={bash({ path: "src/App.tsx" }, { name: "read" })} />,
+    );
+    const readIcon = readBox.querySelector('svg[aria-hidden="true"].size-3\\.5');
+    expect(readIcon).not.toBeNull();
+    expect(readIcon!.innerHTML).not.toBe(bashMarkup);
+  });
+
+  it("abbreviates long file paths in summary while preserving full path in title", () => {
+    const full =
+      "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/scratch-proj/qa.mjs";
+    render(<ToolCallCard item={bash({ path: full }, { name: "read" })} />);
+    const el = screen.getByText("~/Documents/…/qa.mjs");
+    expect(el.getAttribute("title")).toBe(full);
+  });
+
+  it("abbreviates long paths for write and edit too", () => {
+    const full =
+      "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/scratch-proj/qa.mjs";
+    for (const name of ["write", "edit"]) {
+      cleanup();
+      render(<ToolCallCard item={bash({ path: full }, { name })} />);
+      const el = screen.getByText("~/Documents/…/qa.mjs");
+      expect(el.getAttribute("title")).toBe(full);
+    }
   });
 });
 

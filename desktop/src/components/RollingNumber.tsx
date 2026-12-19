@@ -40,6 +40,7 @@ export function RollingNumber({
   usageKey,
   fractionDigits = 0,
   unit = "",
+  groupThousands = false,
 }: {
   value: number;
   usageKey?: string | null;
@@ -47,6 +48,8 @@ export function RollingNumber({
   fractionDigits?: number;
   /** 数字后面的单位（`k` / `M` / …），不参与滚动。 */
   unit?: string;
+  /** 视觉上按千分位插入逗号（默认关，状态栏等紧凑读数不受影响）。 */
+  groupThousands?: boolean;
 }) {
   const prev = useRef({ value, usageKey });
   // `digits` 进依赖数组，必须在值不变时保持同一身份，否则每次渲染都会空转一次 effect。
@@ -142,6 +145,9 @@ export function RollingNumber({
           <Fragment key={index}>
             {fractionDigits > 0 && index === pointBefore && (
               <span className="rolling-point">.</span>
+            )}
+            {groupThousands && index > 0 && index < pointBefore && (pointBefore - index) % 3 === 0 && (
+              <span className="rolling-comma">,</span>
             )}
             <span className="rolling-digit">
               <span

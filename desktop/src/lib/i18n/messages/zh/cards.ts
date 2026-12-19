@@ -21,6 +21,10 @@ export const zhCards = {
   "tool.reasoning.redacted": "已加密的思考",
   "tool.reasoning.empty": "已推理（无明文）",
 
+  "tool.status.running": "执行中",
+  "tool.status.completed": "已完成",
+  "tool.status.failed": "失败",
+
   // —— 审批横幅与对话框 ——
   "approval.banner.one": "1 thread needs approval",
   "approval.banner.many": "{count} threads need approval",

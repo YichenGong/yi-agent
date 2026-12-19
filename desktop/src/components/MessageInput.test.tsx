@@ -233,7 +233,8 @@ describe("MessageInput", () => {
     expect(root!.className).not.toContain("bg-panel");
     const card = screen.getByTestId("composer-card");
     expect(card.className).toContain("rounded-2xl");
-    expect(card.className).toContain("shadow-sm");
+    expect(card.className).toContain("composer-card-surface");
+    expect(card.className).not.toContain("shadow-sm");
     const textarea = screen.getByRole("textbox");
     expect(textarea.className.split(/\s+/)).toContain("placeholder:text-fg-faint/60");
   });
@@ -246,7 +247,8 @@ describe("MessageInput", () => {
     expect(root!.className).not.toMatch(/(^|\s)px-/);
     const card = screen.getByTestId("composer-card");
     expect(card.className).toContain("rounded-2xl");
-    expect(card.className).toContain("shadow-xs");
+    expect(card.className).toContain("composer-card-surface");
+    expect(card.className).not.toContain("shadow-xs");
   });
 
   it("draws one card around the composer, with a borderless textarea", () => {
@@ -408,6 +410,26 @@ describe("MessageInput", () => {
       expect(onSend).toHaveBeenCalledWith("additional detail");
       expect(onInterrupt).not.toHaveBeenCalled();
       expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
+    });
+
+    it("styles the Stop button as a soft coral capsule, not a solid red block", () => {
+      renderInput({ turnActive: true, value: "" });
+      const stop = screen.getByRole("button", { name: /^stop$/i });
+      expect(stop.className).toContain("bg-stop-bg");
+      expect(stop.className).toContain("border-stop-border");
+      expect(stop.className).toContain("text-stop-fg");
+      expect(stop.className).not.toContain("bg-red-600");
+      expect(stop.className).toContain("rounded-lg");
+      expect(stop.querySelector("svg")).not.toBeNull();
+    });
+
+    it("uses the soft coral Stop capsule on mobile too", () => {
+      renderInput({ isMobile: true, turnActive: true, value: "" });
+      const stop = screen.getByRole("button", { name: /^stop$/i });
+      expect(stop.className).toContain("bg-stop-bg");
+      expect(stop.className).toContain("text-stop-fg");
+      expect(stop.className).not.toContain("bg-red-600");
+      expect(stop.className).toContain("max-md:ml-auto");
     });
 
     it("does nothing on an empty Enter and disables only Send", () => {
@@ -626,6 +648,19 @@ describe("MessageInput", () => {
       renderInput();
       // 文档与图片共用一个入口：图片按钮已并入回形针。
       expect(screen.queryByRole("button", { name: "附加图片" })).toBeNull();
+    });
+
+    it("renders the attach button as a lightweight paperclip icon button", () => {
+      renderInput();
+      const attach = paperclip();
+      expect(attach.className).toContain("rounded-lg");
+      expect(attach.className).toContain("h-7");
+      expect(attach.className).toContain("w-7");
+      expect(attach.className).not.toContain("border-line-strong");
+      const svg = attach.querySelector("svg");
+      expect(svg).not.toBeNull();
+      expect(svg?.getAttribute("aria-hidden")).toBe("true");
+      expect(attach.getAttribute("title")).toBe("附加文件");
     });
 
     it("reports the removed attachment path and only clears the text on a send", async () => {

@@ -19,6 +19,10 @@ export const enCards: Record<keyof typeof zhCards, string> = {
   "tool.reasoning.redacted": "Encrypted thinking",
   "tool.reasoning.empty": "Reasoned (no plaintext)",
 
+  "tool.status.running": "Running",
+  "tool.status.completed": "Completed",
+  "tool.status.failed": "Failed",
+
   "approval.banner.one": "1 thread needs approval",
   "approval.banner.many": "{count} threads need approval",
   "approval.banner.jump": "Jump · {tool}",

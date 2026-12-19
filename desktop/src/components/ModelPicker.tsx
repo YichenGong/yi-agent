@@ -238,9 +238,21 @@ export function ModelPicker({
         aria-label={t("input.modelAria", { label: current.label })}
         disabled={!rpc || !threadId}
         onClick={() => setOpen((v) => !v)}
-        className="max-w-[16rem] max-md:max-w-[8rem] truncate rounded-full border border-line-strong px-2 py-0.5 text-xs font-medium text-fg-muted hover:bg-raised disabled:opacity-50"
+        className="inline-flex max-w-[16rem] max-md:max-w-[8rem] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted hover:bg-raised/70 hover:text-fg disabled:opacity-50"
       >
-        {current.label}
+        <span className="truncate">{current.label}</span>
+        <svg
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          className="h-3 w-3 shrink-0 opacity-70"
+        >
+          <path d="m4 6 4 4 4-4" />
+        </svg>
       </button>
 
       {/* 下拉的 Escape 关闭由 Popover 负责；onClose 里把焦点交回**那个**下拉的触发
@@ -256,7 +268,7 @@ export function ModelPicker({
       >
         <div
           role="menu"
-          className="absolute right-0 bottom-full z-20 mb-1 max-h-64 overflow-y-auto rounded-md border border-line-strong bg-raised py-1 shadow-xl"
+          className="absolute right-0 bottom-full z-20 mb-1.5 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
         >
           {options.map((option) => (
             <button
@@ -265,7 +277,9 @@ export function ModelPicker({
               role="menuitemradio"
               aria-checked={option.selected}
               onClick={() => void choose(option.value)}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs whitespace-nowrap text-fg transition-colors hover:bg-raised/80 ${
+                option.selected ? "bg-accent-soft font-medium" : ""
+              }`}
             >
               <span className="w-3 text-fg-muted">{option.selected ? "✓" : ""}</span>
               {option.label}
@@ -292,9 +306,21 @@ export function ModelPicker({
         aria-label={t("input.effortAria", { label: currentEffortOption.label })}
         disabled={!rpc || !threadId}
         onClick={() => setEffortOpen((v) => !v)}
-        className="max-w-[10rem] max-md:max-w-[8rem] truncate rounded-full border border-line-strong px-2 py-0.5 text-xs font-medium text-fg-muted hover:bg-raised disabled:opacity-50"
+        className="inline-flex max-w-[10rem] max-md:max-w-[8rem] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted hover:bg-raised/70 hover:text-fg disabled:opacity-50"
       >
-        {currentEffortOption.label}
+        <span className="truncate">{currentEffortOption.label}</span>
+        <svg
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          className="h-3 w-3 shrink-0 opacity-70"
+        >
+          <path d="m4 6 4 4 4-4" />
+        </svg>
       </button>
 
       <Popover
@@ -306,7 +332,7 @@ export function ModelPicker({
       >
         <div
           role="menu"
-          className="absolute right-0 bottom-full z-20 mb-1 max-h-64 overflow-y-auto rounded-md border border-line-strong bg-raised py-1 shadow-xl"
+          className="absolute right-0 bottom-full z-20 mb-1.5 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
         >
           {effortOptions.map((option) => (
             <button
@@ -315,7 +341,9 @@ export function ModelPicker({
               role="menuitemradio"
               aria-checked={option.selected}
               onClick={() => void chooseEffort(option.value)}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs whitespace-nowrap text-fg transition-colors hover:bg-raised/80 ${
+                option.selected ? "bg-accent-soft font-medium" : ""
+              }`}
             >
               <span className="w-3 text-fg-muted">{option.selected ? "✓" : ""}</span>
               {option.label}

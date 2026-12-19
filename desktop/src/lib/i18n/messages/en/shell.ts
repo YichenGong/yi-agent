@@ -173,6 +173,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "inference.decode": "Decode",
   "inference.tool": "Tool",
   "inference.waterfall": "Code / token waterfall",
+  "inference.live": "Live",
   "inference.demoMode": "Demo mode",
   "inference.exitDemoMode": "Exit demo",
   "inference.measuring": "Pending",

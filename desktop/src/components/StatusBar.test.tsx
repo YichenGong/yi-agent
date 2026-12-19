@@ -33,6 +33,21 @@ describe("StatusBar", () => {
     expect(screen.getByText("/w")).toBeTruthy();
   });
 
+  it("abbreviates long cwd paths while keeping the full path in title", () => {
+    const full =
+      "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/scratch-proj";
+    const { rerender } = render(
+      bar({ cwd: full, status: "connected", totals: null, fallbackUsage: null }),
+    );
+    const el = screen.getByText("~/Documents/…/scratch-proj");
+    expect(el.getAttribute("title")).toBe(full);
+
+    // 短路径保持原样，不因缩写逻辑被改写。
+    rerender(bar({ cwd: "/w", status: "connected", totals: null, fallbackUsage: null }));
+    expect(screen.getByText("/w")).toBeTruthy();
+    expect(screen.getByText("/w").getAttribute("title")).toBe("/w");
+  });
+
   it("no longer renders the model text", () => {
     // 模型已从状态栏移出（改由会话输入区的下拉承担）。这里不再传任何 model，
     // 并钉死一段绝不会来自状态栏的模型字样。`toBeInTheDocument` 不可用
