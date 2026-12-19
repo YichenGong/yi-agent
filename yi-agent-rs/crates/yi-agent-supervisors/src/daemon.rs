@@ -162,7 +162,7 @@ fn wait_ready_for(project: &Path, limit: &yi_agent_store::deadline::Deadline) ->
     wait_ready_in_for(&runtime_dir(project), limit)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn wait_ready_in(runtime: &Path, timeout: Duration) -> bool {
     let deadline = yi_agent_store::deadline::Deadline::after(timeout);
     wait_ready_in_for(runtime, &deadline)

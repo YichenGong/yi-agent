@@ -1,14 +1,18 @@
 //! Local IPC transport boundary.
 //!
 //! On Unix this is a thin wrapper over `UnixListener` / `UnixStream` with the
-//! same behaviour as before. On Windows the Phase 0 build provides compile-time
-//! stubs that fail with [`std::io::ErrorKind::Unsupported`]; the Named Pipe
-//! transport replaces them in Phase 2 without changing callers.
+//! same behaviour as before. On Windows the same API is backed by Named Pipes
+//! (`\\.\pipe\yi-agent-<hash>` derived from the normalised socket path) using
+//! overlapped I/O for timeouts, cancellable accepts and deadline-bounded
+//! connects.
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -16,14 +20,6 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use super::IpcError;
-
-#[cfg(windows)]
-const WINDOWS_UNSUPPORTED: &str = "Windows Named Pipe transport not yet enabled";
-
-#[cfg(windows)]
-fn unsupported() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, WINDOWS_UNSUPPORTED)
-}
 
 /// The platform-native address of a local IPC endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +33,7 @@ pub enum LocalEndpoint {
 /// Maps a filesystem socket path onto the endpoint the current platform uses.
 ///
 /// Unix binds the path directly. Windows derives a deterministic Named Pipe
-/// name from the lower-cased path so every process resolving the same runtime
+/// name from the normalised path so every process resolving the same runtime
 /// directory lands on the same pipe.
 pub fn endpoint_for_socket_path(path: &Path) -> LocalEndpoint {
     #[cfg(unix)]
@@ -46,32 +42,67 @@ pub fn endpoint_for_socket_path(path: &Path) -> LocalEndpoint {
     }
     #[cfg(windows)]
     {
-        use sha2::{Digest, Sha256};
-        let normalized = path.to_string_lossy().to_ascii_lowercase();
-        let digest = Sha256::digest(normalized.as_bytes());
-        let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-        LocalEndpoint::NamedPipe(format!(r"\\.\pipe\yi-agent-{hex}"))
+        LocalEndpoint::NamedPipe(windows_pipe_name_for(path))
     }
 }
 
-/// A local listening endpoint.
+/// The Named Pipe name a socket path maps to on Windows.
+///
+/// The path is normalised (separators unified to `/`, ASCII-lowercased) before
+/// hashing: host and plugin can spell the same socket with `/` or `\`, and two
+/// spellings of one path must land on one pipe. Kept unconditional (not
+/// `cfg(windows)`) so Unix tests can pin the rule.
+pub fn windows_pipe_name_for(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = normalize_path_for_hash(path);
+    let digest = Sha256::digest(normalized.as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!(r"\\.\pipe\yi-agent-{hex}")
+}
+
+/// Separator- and case-normal form of a path used as a hash input on Windows.
+///
+/// Windows paths are case-insensitive and accept both `/` and `\`; a manifest
+/// template such as `{state_dir}/superpowers-kanban.sock` therefore produces a
+/// mixed spelling while the plugin joins components with `\`. Normalising both
+/// sides before hashing keeps host and plugin on one endpoint.
+pub(crate) fn normalize_path_for_hash(path: &Path) -> String {
+    // Windows paths are case-insensitive and accept both `/` and `\`, so the
+    // normalisation is unconditional: Unix tests can pin the rule cross-platform.
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+/// A local listening endpoint. Cloning yields another handle to the same
+/// listener (used to wake the accept loop from another thread).
+#[derive(Clone)]
 pub struct LocalListener {
     #[cfg(unix)]
-    inner: UnixListener,
+    inner: Arc<UnixListener>,
+    #[cfg(unix)]
+    path: PathBuf,
     #[cfg(windows)]
-    _private: (),
+    inner: Arc<win::WindowsListener>,
 }
 
 impl LocalListener {
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
         #[cfg(unix)]
         {
-            UnixListener::bind(path).map(|inner| Self { inner })
+            let listener = UnixListener::bind(path)?;
+            Ok(Self {
+                inner: Arc::new(listener),
+                path: path.to_path_buf(),
+            })
         }
         #[cfg(windows)]
         {
-            let _ = path.as_ref();
-            Err(unsupported())
+            let listener = win::WindowsListener::bind(&windows_pipe_name_for(path))?;
+            Ok(Self {
+                inner: Arc::new(listener),
+            })
         }
     }
 
@@ -82,21 +113,52 @@ impl LocalListener {
         }
         #[cfg(windows)]
         {
+            // Accepts are always bounded by `accept_with_timeout`; there is no
+            // per-instance non-blocking flag on a Named Pipe listener.
             let _ = nonblocking;
-            Err(unsupported())
+            Ok(())
         }
     }
 
+    /// Accepts one connection, blocking until one arrives.
     pub fn accept(&self) -> io::Result<LocalStream> {
+        loop {
+            match self.accept_with_timeout(Duration::from_millis(100))? {
+                Some(stream) => return Ok(stream),
+                None => continue,
+            }
+        }
+    }
+
+    /// Accepts one connection if one arrives within `timeout`.
+    ///
+    /// `Ok(None)` means the budget elapsed with no connection. A wake from
+    /// [`Self::wake_accept`] also returns promptly; callers re-check their own
+    /// stop flag in that case ("no connection this round").
+    pub fn accept_with_timeout(&self, timeout: Duration) -> io::Result<Option<LocalStream>> {
         #[cfg(unix)]
         {
-            self.inner
-                .accept()
-                .map(|(stream, _)| LocalStream::from_unix(stream))
+            accept_with_timeout_unix(self, timeout)
         }
         #[cfg(windows)]
         {
-            Err(unsupported())
+            self.inner.accept_with_timeout(timeout)
+        }
+    }
+
+    /// Wakes a thread blocked in [`Self::accept_with_timeout`].
+    ///
+    /// On Unix this is the historical self-connection: a pending connection
+    /// makes `poll` report readable at once. On Windows it signals the
+    /// listener's wake event, cancelling the pending accept wait.
+    pub fn wake_accept(&self) {
+        #[cfg(unix)]
+        {
+            let _ = UnixStream::connect(&self.path);
+        }
+        #[cfg(windows)]
+        {
+            self.inner.wake_accept();
         }
     }
 
@@ -106,24 +168,68 @@ impl LocalListener {
     }
 }
 
+#[cfg(unix)]
+fn accept_with_timeout_unix(
+    listener: &LocalListener,
+    timeout: Duration,
+) -> io::Result<Option<LocalStream>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd; poll only reads `fd`/`events` and
+        // writes `revents`.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if ready == 0 {
+            return Ok(None);
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        match listener.inner.accept() {
+            Ok((stream, _)) => return Ok(Some(LocalStream::from_unix(stream))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// A connected local stream.
+#[derive(Clone)]
 pub struct LocalStream {
     #[cfg(unix)]
-    inner: UnixStream,
+    inner: Arc<UnixStream>,
     #[cfg(windows)]
-    _private: (),
+    inner: Arc<win::WindowsStream>,
+}
+
+impl std::fmt::Debug for LocalStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalStream").finish_non_exhaustive()
+    }
 }
 
 impl LocalStream {
     pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
         #[cfg(unix)]
         {
             UnixStream::connect(path).map(Self::from_unix)
         }
         #[cfg(windows)]
         {
-            let _ = path.as_ref();
-            Err(unsupported())
+            win::connect(&windows_pipe_name_for(path), None, "the business socket")
+                .map(Self::from_windows)
         }
     }
 
@@ -139,8 +245,17 @@ impl LocalStream {
         }
         #[cfg(windows)]
         {
-            let _ = (path, deadline);
-            Err(IpcError::Io(unsupported()))
+            let remaining = deadline.remaining();
+            if remaining.is_zero() {
+                return Err(IpcError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the business socket did not answer within the budget",
+                )));
+            }
+            let limit = Instant::now().checked_add(remaining);
+            win::connect(&windows_pipe_name_for(path), limit, "the business socket")
+                .map(Self::from_windows)
+                .map_err(IpcError::Io)
         }
     }
 
@@ -152,13 +267,27 @@ impl LocalStream {
         }
         #[cfg(windows)]
         {
-            Err(unsupported())
+            // Named pipes have no anonymous socketpair equivalent; pair() is
+            // only used by Unix-gated unit tests.
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "LocalStream::pair is not supported on Windows",
+            ))
         }
     }
 
     #[cfg(unix)]
     fn from_unix(inner: UnixStream) -> Self {
-        Self { inner }
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_windows(inner: win::WindowsStream) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -168,8 +297,8 @@ impl LocalStream {
         }
         #[cfg(windows)]
         {
-            let _ = nonblocking;
-            Err(unsupported())
+            self.inner.set_nonblocking(nonblocking);
+            Ok(())
         }
     }
 
@@ -180,8 +309,8 @@ impl LocalStream {
         }
         #[cfg(windows)]
         {
-            let _ = timeout;
-            Err(unsupported())
+            self.inner.set_read_timeout(timeout);
+            Ok(())
         }
     }
 
@@ -192,8 +321,8 @@ impl LocalStream {
         }
         #[cfg(windows)]
         {
-            let _ = timeout;
-            Err(unsupported())
+            self.inner.set_write_timeout(timeout);
+            Ok(())
         }
     }
 
@@ -204,7 +333,7 @@ impl LocalStream {
         }
         #[cfg(windows)]
         {
-            Err(unsupported())
+            Ok(self.clone())
         }
     }
 
@@ -215,8 +344,8 @@ impl LocalStream {
         }
         #[cfg(windows)]
         {
-            let _ = how;
-            Err(unsupported())
+            self.inner.shutdown(how);
+            Ok(())
         }
     }
 
@@ -230,12 +359,11 @@ impl Read for LocalStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
-            self.inner.read(buffer)
+            (&*self.inner).read(buffer)
         }
         #[cfg(windows)]
         {
-            let _ = buffer;
-            Err(unsupported())
+            self.inner.read(buffer)
         }
     }
 }
@@ -244,23 +372,22 @@ impl Write for LocalStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
-            self.inner.write(buffer)
+            (&*self.inner).write(buffer)
         }
         #[cfg(windows)]
         {
-            let _ = buffer;
-            Err(unsupported())
+            self.inner.write(buffer)
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            self.inner.flush()
+            (&*self.inner).flush()
         }
         #[cfg(windows)]
         {
-            Err(unsupported())
+            self.inner.flush()
         }
     }
 }
@@ -390,4 +517,830 @@ fn connect_with_deadline_unix(
         return Err(IpcError::Io(std::io::Error::from_raw_os_error(so_error)));
     }
     Ok(LocalStream::from_unix(stream))
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+        ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ,
+        GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        WaitNamedPipeW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    };
+
+    const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+
+    /// Owns a Win32 `HANDLE` and closes it on drop.
+    struct OwnedHandle(HANDLE);
+
+    // SAFETY: a kernel handle may be used from any thread; operations on it are
+    // synchronized by the kernel (and by the mutexes/atomics in this module).
+    unsafe impl Send for OwnedHandle {}
+    unsafe impl Sync for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle is valid and owned by this wrapper.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn wide(name: &str) -> Vec<u16> {
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn map_error(code: u32) -> io::Error {
+        match code {
+            ERROR_FILE_NOT_FOUND => io::Error::from_raw_os_error(code as i32),
+            ERROR_ACCESS_DENIED => io::Error::from_raw_os_error(code as i32),
+            ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA => {
+                io::Error::new(io::ErrorKind::BrokenPipe, "the peer closed the pipe")
+            }
+            ERROR_PIPE_BUSY => io::Error::new(io::ErrorKind::WouldBlock, "the pipe is busy"),
+            ERROR_SEM_TIMEOUT => {
+                io::Error::new(io::ErrorKind::TimedOut, "the pipe operation timed out")
+            }
+            ERROR_OPERATION_ABORTED => {
+                io::Error::new(io::ErrorKind::Interrupted, "the pipe operation was aborted")
+            }
+            other => io::Error::from_raw_os_error(other as i32),
+        }
+    }
+
+    fn last_error() -> io::Error {
+        // SAFETY: no arguments; reads the calling thread's last error.
+        let code = unsafe { GetLastError() };
+        map_error(code)
+    }
+
+    fn check_handle(handle: HANDLE, what: &str) -> io::Result<HANDLE> {
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            let error = last_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{what} failed: {error}"),
+            ));
+        }
+        Ok(handle)
+    }
+
+    fn create_event() -> io::Result<OwnedHandle> {
+        // SAFETY: null security attributes, manual-reset event, initially
+        // unsignaled, unnamed. A null return means failure.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let handle = check_handle(handle, "CreateEventW")?;
+        Ok(OwnedHandle(handle))
+    }
+
+    fn new_overlapped(event: HANDLE) -> OVERLAPPED {
+        // SAFETY: OVERLAPPED is plain data whose documented initial state is
+        // all-zero except for hEvent.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
+        overlapped
+    }
+
+    /// Waits for an overlapped operation, then reports its byte count.
+    ///
+    /// On timeout the operation is cancelled and awaited to completion so the
+    /// caller's `OVERLAPPED` (which lives on its stack) stays valid until the
+    /// kernel is finished with it.
+    fn finish_overlapped(
+        handle: HANDLE,
+        overlapped: &mut OVERLAPPED,
+        timeout_ms: u32,
+        timeout_error: impl FnOnce() -> io::Error,
+    ) -> io::Result<u32> {
+        let event = overlapped.hEvent;
+        // SAFETY: `event` is this call's own event handle.
+        let wait = unsafe { WaitForSingleObject(event, timeout_ms) };
+        if wait == WAIT_OBJECT_0 {
+            let mut transferred: u32 = 0;
+            // SAFETY: `overlapped` is a live stack object whose I/O completed.
+            let ok = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 0) };
+            if ok != 0 {
+                return Ok(transferred);
+            }
+            return Err(last_error());
+        }
+        if wait == WAIT_TIMEOUT {
+            // A timeout can race with completion: CancelIoEx fails and the
+            // operation actually transferred bytes. Report those bytes rather
+            // than discarding them as a timeout.
+            return match cancel_and_drain(handle, overlapped) {
+                Ok(transferred) if transferred > 0 => Ok(transferred),
+                _ => Err(timeout_error()),
+            };
+        }
+        if wait == WAIT_FAILED {
+            // Capture WAIT_FAILED's error before draining, because the drain
+            // overwrites the thread's last-error value.
+            let wait_error = last_error();
+            let _ = cancel_and_drain(handle, overlapped);
+            return Err(wait_error);
+        }
+        let _ = cancel_and_drain(handle, overlapped);
+        Err(io::Error::other(format!("unexpected wait result {wait}")))
+    }
+
+    /// Cancels an in-flight overlapped request and waits for the kernel to
+    /// release it. Returns the number of bytes the operation actually moved:
+    /// cancellation can lose the race to completion, in which case the data
+    /// must not be thrown away.
+    fn cancel_and_drain(handle: HANDLE, overlapped: &mut OVERLAPPED) -> io::Result<u32> {
+        // SAFETY: `overlapped` is the in-flight request owned by this thread.
+        let cancelled = unsafe { CancelIoEx(handle, overlapped) };
+        let cancel_error = if cancelled == 0 {
+            // SAFETY: reads this thread's last error.
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        let mut transferred: u32 = 0;
+        // SAFETY: `overlapped` is still owned by this thread and the kernel
+        // finishes with it before GetOverlappedResult returns.
+        let completed = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 1) };
+        if completed != 0 {
+            return Ok(transferred);
+        }
+        // SAFETY: reads this thread's last error.
+        let result_error = unsafe { GetLastError() };
+        if cancel_error != 0
+            && cancel_error != ERROR_NOT_FOUND
+            && cancel_error != ERROR_OPERATION_ABORTED
+        {
+            return Err(map_error(cancel_error));
+        }
+        Err(map_error(result_error))
+    }
+
+    fn timeout_millis(timeout: Option<Duration>) -> Option<u32> {
+        timeout.map(|duration| {
+            if duration.is_zero() {
+                0
+            } else {
+                duration.as_millis().min(u32::MAX as u128) as u32
+            }
+        })
+    }
+
+    // ---- client end -------------------------------------------------------
+
+    fn open_client_pipe(name: &[u16]) -> io::Result<HANDLE> {
+        // SAFETY: `name` is a nul-terminated UTF-16 string that outlives the call;
+        // null security attributes / template handle are the documented defaults.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(last_error());
+        }
+        Ok(handle)
+    }
+
+    /// Connects a client end.
+    ///
+    /// `deadline: None` means a plain blocking connect that retries
+    /// `ERROR_PIPE_BUSY` for up to five seconds. With a deadline, busy retries
+    /// stop at the budget and a missing pipe fails immediately with `NotFound`.
+    pub(super) fn connect(
+        name: &str,
+        deadline: Option<Instant>,
+        peer: &str,
+    ) -> io::Result<WindowsStream> {
+        let wide_name = wide(name);
+        let started = Instant::now();
+        let hard_deadline = deadline.or_else(|| started.checked_add(Duration::from_secs(5)));
+        loop {
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{peer} did not answer within the budget"),
+                ));
+            }
+            match open_client_pipe(&wide_name) {
+                Ok(handle) => return Ok(WindowsStream::new(OwnedHandle(handle))),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // ERROR_PIPE_BUSY: every instance is busy. WaitNamedPipeW
+                    // sleeps until an instance is free or the slice elapses.
+                    let slice = match hard_deadline {
+                        Some(limit) => limit
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .clamp(1, 20) as u32,
+                        None => 20,
+                    };
+                    if let Some(limit) = hard_deadline
+                        && Instant::now() >= limit
+                    {
+                        if deadline.is_none() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for a free pipe instance",
+                            ));
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("{peer} did not answer within the budget"),
+                        ));
+                    }
+                    // SAFETY: name pointer is valid for the call.
+                    unsafe {
+                        WaitNamedPipeW(wide_name.as_ptr(), slice);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    // ---- listener ---------------------------------------------------------
+
+    struct PendingInstance {
+        /// `None` once the connected pipe has been handed to a stream.
+        handle: Option<OwnedHandle>,
+        event: OwnedHandle,
+        overlapped: Box<OVERLAPPED>,
+        connect_issued: bool,
+        connected: bool,
+    }
+
+    // SAFETY: the raw pointer inside `OVERLAPPED` is only read and written by
+    // the kernel while the instance is owned by the listener mutex.
+    unsafe impl Send for PendingInstance {}
+
+    impl PendingInstance {
+        fn raw_handle(&self) -> HANDLE {
+            self.handle
+                .as_ref()
+                .expect("pending instance owns its handle until accepted")
+                .raw()
+        }
+
+        fn take_connected(&mut self) -> io::Result<OwnedHandle> {
+            self.handle
+                .take()
+                .ok_or_else(|| io::Error::other("connected pipe instance lost its handle"))
+        }
+    }
+
+    impl Drop for PendingInstance {
+        fn drop(&mut self) {
+            // A pending ConnectNamedPipe must be cancelled and drained before the
+            // OVERLAPPED (and its event) can be freed; otherwise the kernel
+            // could write into released memory.
+            if self.connect_issued
+                && !self.connected
+                && let Some(handle) = self.handle.as_ref()
+            {
+                let _ = cancel_and_drain(handle.raw(), &mut self.overlapped);
+            }
+        }
+    }
+
+    pub(super) struct WindowsListener {
+        name: Vec<u16>,
+        wake: OwnedHandle,
+        woken: AtomicBool,
+        pending: Mutex<Option<PendingInstance>>,
+    }
+
+    impl WindowsListener {
+        pub(super) fn bind(name: &str) -> io::Result<Self> {
+            let wide_name = wide(name);
+            let wake = create_event()?;
+            let listener = Self {
+                name: wide_name,
+                wake,
+                woken: AtomicBool::new(false),
+                pending: Mutex::new(None),
+            };
+            // Create the first listening instance immediately so a client that
+            // connects right after `bind` never sees a missing pipe.
+            let instance = listener.create_instance()?;
+            *listener
+                .pending
+                .lock()
+                .expect("listener pending mutex poisoned") = Some(instance);
+            Ok(listener)
+        }
+
+        fn create_instance(&self) -> io::Result<PendingInstance> {
+            // SAFETY: `self.name` is nul-terminated UTF-16 and outlives the call.
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    self.name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    PIPE_BUFFER_BYTES,
+                    PIPE_BUFFER_BYTES,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            let handle = check_handle(handle, "CreateNamedPipeW")?;
+            let event = create_event()?;
+            let overlapped = Box::new(new_overlapped(event.raw()));
+            Ok(PendingInstance {
+                handle: Some(OwnedHandle(handle)),
+                event,
+                overlapped,
+                connect_issued: false,
+                connected: false,
+            })
+        }
+
+        fn issue_connect(instance: &mut PendingInstance) -> io::Result<()> {
+            // SAFETY: `overlapped` is heap-pinned with the instance's event; the
+            // handle is a live Named Pipe server instance.
+            let ok = unsafe { ConnectNamedPipe(instance.raw_handle(), &mut *instance.overlapped) };
+            if ok != 0 {
+                instance.connect_issued = true;
+                instance.connected = true;
+                return Ok(());
+            }
+            // SAFETY: reads this thread's last error.
+            let code = unsafe { GetLastError() };
+            match code {
+                ERROR_PIPE_CONNECTED => {
+                    instance.connect_issued = true;
+                    instance.connected = true;
+                    Ok(())
+                }
+                ERROR_IO_PENDING => {
+                    instance.connect_issued = true;
+                    Ok(())
+                }
+                other => Err(map_error(other)),
+            }
+        }
+
+        fn complete_connect(instance: &mut PendingInstance) -> io::Result<()> {
+            let mut ignored: u32 = 0;
+            // SAFETY: the connect overlapped I/O signalled; read its result.
+            let ok = unsafe {
+                GetOverlappedResult(
+                    instance.raw_handle(),
+                    &*instance.overlapped,
+                    &mut ignored,
+                    0,
+                )
+            };
+            if ok != 0 {
+                instance.connected = true;
+                return Ok(());
+            }
+            Err(last_error())
+        }
+
+        pub(super) fn accept_with_timeout(
+            &self,
+            timeout: Duration,
+        ) -> io::Result<Option<LocalStream>> {
+            let deadline = Instant::now() + timeout;
+            if self.woken.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let mut guard = self
+                .pending
+                .lock()
+                .expect("listener pending mutex poisoned");
+            if guard.is_none() {
+                *guard = Some(self.create_instance()?);
+            }
+            let instance = guard.as_mut().expect("pending instance just ensured");
+            if !instance.connect_issued {
+                Self::issue_connect(instance)?;
+            }
+            if !instance.connected {
+                let event = instance.event.raw();
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let millis = remaining.as_millis().min((u32::MAX - 1) as u128) as u32;
+                let handles = [event, self.wake.raw()];
+                // SAFETY: two valid HANDLEs; `WAIT_OBJECT_0 + 1` identifies wake.
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) };
+                if wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0 + 1 {
+                    return Ok(None);
+                }
+                if wait != WAIT_OBJECT_0 {
+                    let error = last_error();
+                    return Err(error);
+                }
+                Self::complete_connect(instance)?;
+            }
+            let mut connected = guard.take().expect("connected instance is present");
+            let handle = connected.take_connected()?;
+            // Eagerly create the next listening instance before returning the
+            // stream so concurrent clients always see a connectable pipe.
+            *guard = self.create_instance().ok();
+            drop(guard);
+            drop(connected);
+            Ok(Some(LocalStream::from_windows(WindowsStream::new(handle))))
+        }
+
+        pub(super) fn wake_accept(&self) {
+            self.woken.store(true, Ordering::Release);
+            // SAFETY: `wake` is a live manual-reset event handle.
+            unsafe {
+                SetEvent(self.wake.raw());
+            }
+        }
+    }
+
+    impl Drop for WindowsListener {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.pending.lock() {
+                drop(guard.take());
+            }
+        }
+    }
+
+    // ---- connected stream -------------------------------------------------
+
+    pub(super) struct WindowsStream {
+        handle: OwnedHandle,
+        nonblocking: AtomicBool,
+        read_timeout: Mutex<Option<Duration>>,
+        write_timeout: Mutex<Option<Duration>>,
+    }
+
+    impl WindowsStream {
+        fn new(handle: OwnedHandle) -> Self {
+            Self {
+                handle,
+                nonblocking: AtomicBool::new(false),
+                read_timeout: Mutex::new(None),
+                write_timeout: Mutex::new(None),
+            }
+        }
+
+        pub(super) fn set_nonblocking(&self, nonblocking: bool) {
+            self.nonblocking.store(nonblocking, Ordering::Release);
+        }
+
+        pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) {
+            *self
+                .read_timeout
+                .lock()
+                .expect("read timeout mutex poisoned") = timeout;
+        }
+
+        pub(super) fn set_write_timeout(&self, timeout: Option<Duration>) {
+            *self
+                .write_timeout
+                .lock()
+                .expect("write timeout mutex poisoned") = timeout;
+        }
+
+        pub(super) fn shutdown(&self, how: Shutdown) {
+            match how {
+                // Byte-mode pipe writes are unbuffered; the peer observes EOF
+                // when the last handle to this instance is closed.
+                Shutdown::Write | Shutdown::Read => {}
+                Shutdown::Both => {
+                    // SAFETY: `handle` is a live pipe handle.
+                    unsafe {
+                        DisconnectNamedPipe(self.handle.raw());
+                    }
+                }
+            }
+        }
+
+        fn effective_timeout(&self, read: bool) -> Option<Duration> {
+            if self.nonblocking.load(Ordering::Acquire) {
+                return Some(Duration::ZERO);
+            }
+            let guard = if read {
+                self.read_timeout
+                    .lock()
+                    .expect("read timeout mutex poisoned")
+            } else {
+                self.write_timeout
+                    .lock()
+                    .expect("write timeout mutex poisoned")
+            };
+            *guard
+        }
+
+        pub(super) fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let len = buffer.len().min(u32::MAX as usize) as u32;
+            let event = create_event()?;
+            let mut overlapped = new_overlapped(event.raw());
+            let mut transferred: u32 = 0;
+            // SAFETY: buffer and overlapped are valid for the duration of the
+            // call; overlapped I/O keeps them alive until completion/cancel.
+            let ok = unsafe {
+                ReadFile(
+                    self.handle.raw(),
+                    buffer.as_mut_ptr(),
+                    len,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            // SAFETY: reads this thread's last error.
+            let code = unsafe { GetLastError() };
+            match code {
+                ERROR_IO_PENDING => {
+                    let timeout = self.effective_timeout(true);
+                    let millis = match timeout {
+                        Some(_) => timeout_millis(timeout).unwrap_or(0),
+                        None => INFINITE,
+                    };
+                    let timed_out_kind = if millis == 0 {
+                        io::ErrorKind::WouldBlock
+                    } else {
+                        io::ErrorKind::TimedOut
+                    };
+                    match finish_overlapped(self.handle.raw(), &mut overlapped, millis, || {
+                        io::Error::new(timed_out_kind, "timed out reading from the pipe")
+                    }) {
+                        Ok(count) => Ok(count as usize),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::UnexpectedEof
+                            ) =>
+                        {
+                            Ok(0)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA => Ok(0),
+                other => Err(map_error(other)),
+            }
+        }
+
+        pub(super) fn write(&self, buffer: &[u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let len = buffer.len().min(u32::MAX as usize) as u32;
+            let event = create_event()?;
+            let mut overlapped = new_overlapped(event.raw());
+            let mut transferred: u32 = 0;
+            // SAFETY: buffer and overlapped are valid for the duration of the
+            // call; overlapped I/O keeps them alive until completion/cancel.
+            let ok = unsafe {
+                WriteFile(
+                    self.handle.raw(),
+                    buffer.as_ptr(),
+                    len,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            // SAFETY: reads this thread's last error.
+            let code = unsafe { GetLastError() };
+            match code {
+                ERROR_IO_PENDING => {
+                    let timeout = self.effective_timeout(false);
+                    let millis = match timeout {
+                        Some(_) => timeout_millis(timeout).unwrap_or(0),
+                        None => INFINITE,
+                    };
+                    let timed_out_kind = if millis == 0 {
+                        io::ErrorKind::WouldBlock
+                    } else {
+                        io::ErrorKind::TimedOut
+                    };
+                    let count =
+                        finish_overlapped(self.handle.raw(), &mut overlapped, millis, || {
+                            io::Error::new(timed_out_kind, "timed out writing to the pipe")
+                        })?;
+                    Ok(count as usize)
+                }
+                other => Err(map_error(other)),
+            }
+        }
+
+        pub(super) fn flush(&self) -> io::Result<()> {
+            // Byte-mode pipe writes are not user-space buffered; FlushFileBuffers
+            // would block until the peer reads, which would bypass the write
+            // timeout the caller configured.
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn temp_socket_path(tag: &str) -> PathBuf {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Keep the directory alive by leaking it: the socket path must remain
+        // valid for the test and `TempDir` would remove it on drop otherwise.
+        let path = dir.path().join(format!("{tag}.sock"));
+        std::mem::forget(dir);
+        path
+    }
+
+    #[test]
+    fn windows_pipe_name_is_deterministic_and_normalises_the_path() {
+        let first = windows_pipe_name_for(Path::new(r"C:\Users\Me\State\superpowers-kanban.sock"));
+        let second = windows_pipe_name_for(Path::new(r"C:\Users\Me\State\superpowers-kanban.sock"));
+        assert_eq!(first, second, "same path must map to the same pipe");
+        assert!(first.starts_with(r"\\.\pipe\yi-agent-"), "{first}");
+        assert_eq!(first.len(), r"\\.\pipe\yi-agent-".len() + 32, "{first}");
+        assert_ne!(first, windows_pipe_name_for(Path::new(r"C:\other.sock")));
+        // Normalisation is unconditional so this holds on Unix too: casing and
+        // `/` vs `\` spellings of one path map to one pipe on every platform.
+        let other_case =
+            windows_pipe_name_for(Path::new(r"c:\users\me\state\superpowers-kanban.sock"));
+        assert_eq!(first, other_case);
+        let mixed = windows_pipe_name_for(Path::new("C:\\Users/Me\\State/superpowers-kanban.sock"));
+        assert_eq!(first, mixed);
+    }
+
+    #[test]
+    fn bind_and_connect_round_trip() {
+        let path = temp_socket_path("roundtrip");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let mut stream = listener
+                .accept_with_timeout(Duration::from_secs(5))
+                .expect("accept")
+                .expect("a client must connect");
+            let mut request = [0_u8; 4];
+            stream.read_exact(&mut request).expect("read request");
+            assert_eq!(&request, b"ping");
+            stream.write_all(b"pong").expect("write reply");
+            stream.flush().expect("flush");
+        });
+        let mut client = LocalStream::connect(&path).expect("connect");
+        client.write_all(b"ping").expect("write request");
+        client.flush().expect("flush");
+        let mut reply = [0_u8; 4];
+        client.read_exact(&mut reply).expect("read reply");
+        assert_eq!(&reply, b"pong");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn connect_without_a_listener_fails_within_the_deadline() {
+        let path = temp_socket_path("missing");
+        let deadline = crate::deadline::Deadline::after(Duration::from_millis(300));
+        let started = Instant::now();
+        let error = LocalStream::connect_with_deadline(&path, &deadline).expect_err("no listener");
+        let io_kind = match error {
+            IpcError::Io(error) => error.kind(),
+            other => panic!("expected IpcError::Io, got {other:?}"),
+        };
+        assert!(
+            matches!(
+                io_kind,
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
+            ),
+            "{io_kind:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "connect must not hang: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wake_accept_returns_from_a_blocked_accept_promptly() {
+        let path = temp_socket_path("wake");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let waker = listener.clone();
+        let started = Instant::now();
+        let wake_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            waker.wake_accept();
+        });
+        let outcome = listener
+            .accept_with_timeout(Duration::from_secs(5))
+            .expect("accept must not error");
+        // Unix's self-connection surfaces as a real (empty) stream; Windows
+        // wakes the wait and reports no connection. Both must return quickly.
+        let _ = outcome;
+        wake_thread.join().expect("wake thread");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wake_accept must interrupt the wait: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn concurrent_clients_are_all_served() {
+        const CLIENTS: usize = 4;
+        let path = temp_socket_path("concurrent");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for _ in 0..CLIENTS {
+                let mut stream = None;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while stream.is_none() && Instant::now() < deadline {
+                    stream = listener
+                        .accept_with_timeout(Duration::from_millis(200))
+                        .expect("accept");
+                }
+                let mut stream = stream.expect("client connected");
+                let mut line = Vec::new();
+                let mut byte = [0_u8; 1];
+                loop {
+                    stream.read_exact(&mut byte).expect("read");
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                }
+                stream.write_all(&line).expect("echo");
+                stream.write_all(b"\n").expect("echo newline");
+                received.push(String::from_utf8(line).expect("utf8"));
+            }
+            received
+        });
+
+        let mut handles = Vec::new();
+        for index in 0..CLIENTS {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut stream = LocalStream::connect(&path).expect("client connect");
+                let payload = format!("client-{index}");
+                stream
+                    .write_all(format!("{payload}\n").as_bytes())
+                    .expect("write");
+                stream.flush().expect("flush");
+                let mut reply = [0_u8; 64];
+                let mut got = Vec::new();
+                loop {
+                    let read = stream.read(&mut reply).expect("read reply");
+                    assert!(read > 0, "server closed before replying");
+                    got.extend_from_slice(&reply[..read]);
+                    if got.ends_with(b"\n") {
+                        break;
+                    }
+                }
+                got
+            }));
+        }
+
+        for handle in handles {
+            let got = handle.join().expect("client thread");
+            assert!(got.ends_with(b"\n"));
+        }
+        let received = server.join().expect("server thread");
+        let mut sorted = received;
+        sorted.sort();
+        assert_eq!(sorted, vec!["client-0", "client-1", "client-2", "client-3"]);
+    }
 }

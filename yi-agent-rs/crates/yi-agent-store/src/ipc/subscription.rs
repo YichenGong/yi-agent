@@ -271,12 +271,12 @@ impl PendingSubscriptionFrames {
             .map_err(IpcError::Io)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn drain_for_test(&self) -> Vec<ResponseEnvelope> {
         self.state.lock().unwrap().frames.drain(..).collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn is_closed(&self) -> bool {
         self.state.lock().unwrap().close_reason != SubscriptionQueueClose::Open
     }

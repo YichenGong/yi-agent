@@ -18,10 +18,13 @@
 //! 业务解析失败（缺 home / 超长）是**正常输出**，退出码 0；只有 CLI 用法错误或
 //! IO 失败才 exit 1。测试必须比较 `error`，不能只看退出码。
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
+#[cfg(unix)]
 use yi_agent_store::scope;
 
+#[cfg(unix)]
 fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
     if !text.len().is_multiple_of(2) {
         return Err(format!("odd hex length: {text}"));
@@ -35,15 +38,28 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[cfg(unix)]
 fn emit(value: serde_json::Value) {
     println!("{value}");
 }
 
 fn main() {
+    #[cfg(unix)]
+    unix_main();
+    #[cfg(not(unix))]
+    {
+        eprintln!("daemon_socket_contract_probe is only supported on Unix");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(unix)]
+fn unix_main() {
     let mut args = std::env::args().skip(1);
     let Some(runtime_hex) = args.next() else {
         eprintln!("usage: daemon_socket_contract_probe <runtime_hex> [--delete-cwd]");

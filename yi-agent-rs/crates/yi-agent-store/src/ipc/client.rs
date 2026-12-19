@@ -75,6 +75,9 @@ pub fn socket_path_for(runtime_dir: &Path) -> Result<PathBuf, IpcError> {
     let home =
         crate::scope::instance_home_for_sockets().ok_or(IpcError::InstanceHomeUnavailable)?;
     let socket = crate::scope::daemon_socket(runtime_dir, &home);
+    // Windows maps the path onto a Named Pipe name derived from a hash, so
+    // `sun_path`'s length limit does not apply there.
+    #[cfg(unix)]
     if socket.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
         return Err(IpcError::SocketPathTooLong {
             path: socket.display().to_string(),
@@ -122,6 +125,9 @@ pub fn send_request_with_version_timeout(
     // timeout, like any other read error, surfaces through `read_limited_frame`
     // as a typed `IpcError`.
     stream.set_read_timeout(Some(reply_timeout))?;
+    // Bound the write too: a daemon that stops reading must not block the
+    // caller forever while the request frame is being sent.
+    stream.set_write_timeout(Some(reply_timeout))?;
     let request_id = next_request_id();
     write_request(&mut stream, protocol_version, request_id.clone(), request)?;
     let response = read_limited_frame(&mut BufReader::new(stream))
@@ -209,7 +215,6 @@ pub fn subscribe_with_filters(
 /// Read-only by construction: the only request this can send is `Status`, which is
 /// how a probe may touch the business channel without changing anything about the
 /// daemon it is looking at.
-#[cfg(unix)]
 pub fn send_status_until(
     socket_path: impl AsRef<Path>,
     deadline: &crate::deadline::Deadline,
@@ -242,22 +247,23 @@ pub fn send_status_until(
     Ok(envelope.result)
 }
 
-/// On Windows the Phase 0 transport is not available yet; report the same
-/// `Unsupported` error every transport entry point uses.
-#[cfg(windows)]
-pub fn send_status_until(
-    socket_path: impl AsRef<Path>,
-    deadline: &crate::deadline::Deadline,
-) -> Result<IpcResponse, IpcError> {
-    let _ = (socket_path, deadline);
-    Err(IpcError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "Windows Named Pipe transport not yet enabled",
-    )))
+/// Waits for the remaining budget when the platform has no `poll` on the
+/// transport (Named Pipes expose per-call timeouts instead).
+#[cfg(not(unix))]
+fn wait_for_deadline(deadline: &crate::deadline::Deadline) -> Result<(), IpcError> {
+    if deadline.is_expired() {
+        return Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the business socket did not answer within the budget",
+        )));
+    }
+    // A short sleep keeps the retry loop cheap while still honouring the
+    // shared deadline on every iteration.
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    Ok(())
 }
 
 /// Write the whole buffer, polling on the remaining budget.
-#[cfg(unix)]
 fn write_all_until(
     stream: &mut LocalStream,
     bytes: &[u8],
@@ -276,7 +282,10 @@ fn write_all_until(
             }
             Ok(count) => written += count,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                #[cfg(unix)]
                 wait_for(stream.as_raw_fd(), libc::POLLOUT, deadline)?;
+                #[cfg(not(unix))]
+                wait_for_deadline(deadline)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(IpcError::Io(error)),
@@ -286,7 +295,6 @@ fn write_all_until(
 }
 
 /// Read one newline-terminated frame, polling on the remaining budget.
-#[cfg(unix)]
 fn read_line_until(
     stream: &mut LocalStream,
     deadline: &crate::deadline::Deadline,
@@ -317,7 +325,10 @@ fn read_line_until(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                #[cfg(unix)]
                 wait_for(stream.as_raw_fd(), libc::POLLIN, deadline)?;
+                #[cfg(not(unix))]
+                wait_for_deadline(deadline)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(IpcError::Io(error)),
@@ -499,7 +510,9 @@ mod socket_path_tests {
         let socket = socket_path_for(runtime_dir).expect("resolves");
 
         assert!(
-            socket.to_string_lossy().contains("/sockets/"),
+            socket
+                .components()
+                .any(|component| component.as_os_str() == "sockets"),
             "socket must move to the shared directory: {}",
             socket.display()
         );
@@ -523,6 +536,7 @@ mod socket_path_tests {
             deep.as_os_str().len(),
             "length must depend only on the instance home"
         );
+        #[cfg(unix)]
         assert!(deep.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
     }
 

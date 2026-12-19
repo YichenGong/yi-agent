@@ -321,7 +321,7 @@ impl Supervisor {
     }
 
     /// 仅测试用：某托管进程当前的退避值。
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn backoff_for_test(&self, name: &str) -> Option<Duration> {
         self.running.get(name).map(|running| running.backoff)
     }

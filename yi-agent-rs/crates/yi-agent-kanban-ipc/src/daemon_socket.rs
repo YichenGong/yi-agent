@@ -83,13 +83,18 @@ pub fn daemon_socket_with_home(runtime: &Path, home: &Path) -> Result<PathBuf, D
         .join("sockets")
         .join(digest16(runtime));
     let candidate = directory.join("runtime.sock");
-    let bytes = candidate.as_os_str().as_encoded_bytes().len();
-    if bytes > MAX_SOCKET_PATH_BYTES {
-        return Err(DaemonSocketError::PathTooLong {
-            bytes,
-            limit: MAX_SOCKET_PATH_BYTES,
-            path: candidate,
-        });
+    // `sun_path` is a Unix socket address limit. On Windows the path is mapped
+    // onto a Named Pipe by hashing, so its length is not a binding constraint.
+    #[cfg(unix)]
+    {
+        let bytes = candidate.as_os_str().as_encoded_bytes().len();
+        if bytes > MAX_SOCKET_PATH_BYTES {
+            return Err(DaemonSocketError::PathTooLong {
+                bytes,
+                limit: MAX_SOCKET_PATH_BYTES,
+                path: candidate,
+            });
+        }
     }
     Ok(candidate)
 }
@@ -204,10 +209,7 @@ mod tests {
 
     #[test]
     fn the_digest_uses_canonical_bytes() {
-        let root = tempfile::Builder::new()
-            .prefix("kd")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = tempfile::Builder::new().prefix("kd").tempdir().unwrap();
         let canonical = std::fs::canonicalize(root.path()).unwrap();
         assert_eq!(digest16(&canonical), digest16(root.path()));
     }

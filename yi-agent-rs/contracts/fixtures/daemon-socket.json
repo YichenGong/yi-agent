@@ -1,5 +1,5 @@
 {
-  "_comment": "宿主业务 daemon 与插件客户端的 socket 地址契约。两端读同一份；任一侧规则漂移都会让测试失败。地址形如 <instance_home>/sockets/<canonical-runtime 的 SHA-256 前 16 hex>/runtime.sock，长度只取决于实例家目录，不取决于项目深度。",
+  "_comment": "宿主业务 daemon 与插件客户端的 socket 地址契约。两端读同一份；任一侧规则漂移都会让测试失败。地址形如 <instance_home>/sockets/<canonical-runtime 的 SHA-256 前 16 hex>/runtime.sock，长度只取决于实例家目录，不取决于项目深度。Windows 上没有 sun_path 限制，该路径按规范化（分隔符统一为 /、ASCII 小写）后的 SHA-256 前 16 字节（32 hex）映射为 Named Pipe \\\\.\\pipe\\yi-agent-<32hex>；Unix 布局与 103 字节限制保持不变。",
   "algorithm": "sha256-canonical-runtime-first8",
   "instance_priority": [
     "YI_AGENT_INSTANCE_HOME",

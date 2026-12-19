@@ -1,7 +1,4 @@
-#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -170,11 +167,10 @@ pub fn send_status_with_budget(
 
 /// Sends one request and returns the reply. One connection per request, which
 /// matches how the daemon serves non-subscription traffic.
-#[cfg(unix)]
 pub fn send(socket: &Path, command: Command) -> Result<Reply, ClientError> {
     let request_id = next_request_id();
     let frame = encode_request(&request_id, command)?;
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = crate::LocalStream::connect(socket)?;
     stream.write_all(&frame)?;
     stream.flush()?;
     let mut reader = BufReader::new(stream);
@@ -189,15 +185,6 @@ pub fn send(socket: &Path, command: Command) -> Result<Reply, ClientError> {
     decode_response(&line, &request_id)
 }
 
-/// Windows Phase 0：Named Pipe 传输尚未启用。
-#[cfg(windows)]
-pub fn send(_socket: &Path, _command: Command) -> Result<Reply, ClientError> {
-    Err(ClientError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "Windows Named Pipe transport not yet enabled",
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,14 +195,25 @@ mod tests {
     #[test]
     fn the_socket_lives_in_the_instance_socket_directory() {
         use crate::daemon_socket::daemon_socket_with_home;
-        let resolved = daemon_socket_with_home(
-            std::path::Path::new("/project/.yi-agent/runtime"),
-            std::path::Path::new("/instance"),
-        )
-        .expect("short path resolves");
-        assert!(resolved.starts_with("/instance/sockets"), "{resolved:?}");
+        // macOS's default temp dir is too deep for the 103-byte sun_path limit,
+        // so Unix uses a short root there; Windows has no length limit.
+        #[cfg(unix)]
+        let root = tempfile::Builder::new()
+            .prefix("kd")
+            .tempdir_in("/tmp")
+            .expect("short temp home");
+        #[cfg(not(unix))]
+        let root = tempfile::tempdir().expect("temp home");
+        let home = std::fs::canonicalize(root.path()).expect("canonical home");
+        let resolved =
+            daemon_socket_with_home(std::path::Path::new("/project/.yi-agent/runtime"), &home)
+                .expect("short path resolves");
+        let sockets = home.join("sockets");
+        assert!(resolved.starts_with(&sockets), "{resolved:?}");
+        let relative = resolved.strip_prefix(&sockets).expect("under sockets");
+        // <hash>/runtime.sock: exactly two levels below the sockets directory.
+        assert_eq!(relative.components().count(), 2, "{resolved:?}");
         assert_eq!(resolved.file_name().unwrap(), "runtime.sock");
-        assert_eq!(resolved.components().count(), 5, "{resolved:?}");
     }
 
     #[test]

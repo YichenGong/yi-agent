@@ -177,15 +177,25 @@ mod tests {
     /// 只保留「兼容入口确实转调新规则」这一条（详细规则在新模块与公共夹具里测）。
     #[test]
     fn the_daemon_entry_delegates_to_the_instance_socket_directory() {
+        // macOS's default temp dir is too deep for the 103-byte sun_path limit,
+        // so Unix uses a short root there; Windows has no length limit.
+        #[cfg(unix)]
+        let root = tempfile::Builder::new()
+            .prefix("kd")
+            .tempdir_in("/tmp")
+            .expect("short temp home");
+        #[cfg(not(unix))]
+        let root = tempfile::tempdir().expect("temp home");
+        let home = std::fs::canonicalize(root.path()).expect("canonical home");
         let socket = crate::daemon_socket::daemon_socket_with_home(
             Path::new("/tmp/project/.yi-agent/runtime"),
-            Path::new("/instance"),
+            &home,
         )
         .expect("resolves");
-        assert_eq!(
-            socket.parent().unwrap().parent().unwrap().parent().unwrap(),
-            Path::new("/instance")
-        );
+        let sockets = home.join("sockets");
+        assert!(socket.starts_with(&sockets), "{socket:?}");
+        let relative = socket.strip_prefix(&sockets).expect("under sockets");
+        assert_eq!(relative.components().count(), 2, "{socket:?}");
         assert_eq!(socket.file_name().unwrap(), "runtime.sock");
     }
 

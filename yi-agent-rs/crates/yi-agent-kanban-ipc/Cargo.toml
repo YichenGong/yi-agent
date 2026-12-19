@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 # `.yi-agent` 后缀规则的单源实现（零第三方依赖）。
 yi-agent-paths.workspace = true
+# 跨平台本地 IPC 传输层（Unix domain socket / Windows Named Pipe）。
+yi-agent-store = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10"

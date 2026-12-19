@@ -5061,6 +5061,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "yi-agent-paths",
+ "yi-agent-store",
 ]
 
 [[package]]
@@ -5209,6 +5210,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.59.0",
  "yi-agent-core",
  "yi-agent-paths",
 ]
@@ -5245,6 +5247,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "windows-sys 0.59.0",
  "yi-agent-flags",
  "yi-agent-store",
 ]

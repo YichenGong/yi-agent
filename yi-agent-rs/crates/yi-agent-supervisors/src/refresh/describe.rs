@@ -18,41 +18,9 @@
 
 #[cfg(unix)]
 mod process;
-
-/// Windows Phase 0：自述所需的进程组/文件描述符语义尚未移植；spawn 直接失败，
-/// 上层按「坏插件」降级到磁盘上的旧清单。
 #[cfg(windows)]
-mod process {
-    use std::io;
-    use std::process::{ChildStderr, ChildStdout};
-
-    use super::{DescribeError, ObservedExit};
-
-    pub(super) struct ChildSession {
-        pub(super) stdout: Option<ChildStdout>,
-        pub(super) stderr: Option<ChildStderr>,
-    }
-
-    impl ChildSession {
-        pub(super) fn spawn(_command: &str) -> Result<Self, DescribeError> {
-            Err(DescribeError::Io {
-                stage: "spawn the plugin",
-                source: io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "plugin manifest description is not available on Windows yet",
-                ),
-            })
-        }
-
-        pub(super) fn observe(&mut self) -> Result<Option<ObservedExit>, DescribeError> {
-            Ok(None)
-        }
-
-        pub(super) fn finish(&mut self) -> Result<(), DescribeError> {
-            Ok(())
-        }
-    }
-}
+#[path = "describe/process_windows.rs"]
+mod process;
 
 use std::time::{Duration, Instant};
 
@@ -139,7 +107,7 @@ impl DescribePolicy {
     }
 
     /// 测试用的短预算：仍走同一套断言。
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn shortened(timeout: Duration) -> Self {
         Self::with_stdout_limit(timeout, 1024 * 1024)
     }
@@ -169,7 +137,7 @@ impl DescribePolicy {
     }
 
     /// 测试用：短预算 + 指定的 stdout 硬上限。
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_stdout_limit(timeout: Duration, stdout_limit: usize) -> Self {
         Self::checked(
             timeout,
@@ -222,6 +190,7 @@ pub(super) enum DescribeError {
         stage: &'static str,
         source: std::io::Error,
     },
+    #[cfg_attr(not(unix), allow(dead_code))]
     OwnershipLost,
     CleanupFailed(String),
     WithCleanup {

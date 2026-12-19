@@ -1360,7 +1360,6 @@ fn command_merge_request(state_dir: &std::path::Path, card_id: &str) -> Result<S
 /// 退回离线路径的唯一凭据。其它错误（连上了却不说话、回帧坏了）一律回
 /// `Some(Err)`，因为那时「有没有执行」不可知，静默改走离线路径会把一次已经
 /// 发生的恢复重做一遍。
-#[cfg(unix)]
 fn query_live_daemon(
     state_dir: &std::path::Path,
     method: &str,
@@ -1373,7 +1372,7 @@ fn query_live_daemon(
         // 解析不出地址只可能是配置错误，不是「daemon 恰好不在」。
         Err(error) => return Some(Err(format!("could not resolve the query socket: {error}"))),
     };
-    let mut stream = match std::os::unix::net::UnixStream::connect(&socket) {
+    let mut stream = match yi_agent_kanban_ipc::LocalStream::connect(&socket) {
         Ok(stream) => stream,
         Err(error)
             if matches!(
@@ -1392,6 +1391,7 @@ fn query_live_daemon(
     };
     // 有界应答：daemon 卡住时不该让 CLI 永远挂着。
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let request = serde_json::json!({ "type": "plugin.query", "method": method, "params": params });
     if let Err(error) = writeln!(stream, "{request}") {
         return Some(Err(format!("could not send the query: {error}")));
@@ -1407,19 +1407,6 @@ fn query_live_daemon(
         Ok(_) => Some(decode_query_reply(&line)),
         Err(error) => Some(Err(format!("could not read the plugin's reply: {error}"))),
     }
-}
-
-/// Windows Phase 0：Named Pipe 传输尚未启用。返回 `Some(Err)`（而不是
-/// `None`）是刻意的——`None` 只表示「确定没有 daemon 在听」，会触发离线重做。
-#[cfg(windows)]
-fn query_live_daemon(
-    _state_dir: &std::path::Path,
-    _method: &str,
-    _params: &serde_json::Value,
-) -> Option<Result<serde_json::Value, String>> {
-    Some(Err(
-        "kanban local query channel is not available on Windows yet".to_string(),
-    ))
 }
 
 /// 把一行 `plugin.result` / `plugin.error` 解成 `Result<Value, String>`。
@@ -2016,11 +2003,12 @@ mod tests {
     use super::{
         DepsOp, Duration, KanbanCli, RecoverArgs, STATE_DIR_ENV, Subcommand, card_state_label,
         command_add, command_add_merge, command_archive, command_deps, command_done, command_list,
-        command_manifest, command_merge_recover, command_merge_request, command_prequeued,
-        command_promote, command_purge, command_set_switch, command_state, decode_query_reply,
-        default_state_dir, effective_interval, manifest_json, parse_subcommand,
-        resolve_default_state_dir, sweep_one_socket, sweep_stale_sockets,
+        command_manifest, command_merge_request, command_prequeued, command_promote, command_purge,
+        command_set_switch, command_state, decode_query_reply, default_state_dir,
+        effective_interval, manifest_json, parse_subcommand, resolve_default_state_dir,
     };
+    #[cfg(unix)]
+    use super::{command_merge_recover, sweep_one_socket, sweep_stale_sockets};
     use std::path::PathBuf;
 
     use yi_agent_kanban_core::switch::SwitchValue;

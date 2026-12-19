@@ -1,8 +1,3 @@
-// Windows Phase 0: the daemon body is Unix-only and compiled out; the
-// helpers below stay in place for Phase 1 (Named Pipe) and would otherwise
-// trip `dead_code` under `-D warnings`.
-#![cfg_attr(windows, allow(dead_code))]
-
 use super::*;
 
 pub(crate) const CONFIRMATION_TTL: Duration = Duration::from_secs(60);
@@ -67,6 +62,9 @@ pub struct Daemon {
     stop: Arc<AtomicBool>,
     coordinator: Arc<RuntimeCoordinator>,
     listener: Option<JoinHandle<()>>,
+    /// Another handle to the bound listener, used by [`Self::stop_listener`] to
+    /// wake the accept wait without waiting out the poll interval.
+    listener_wake: Option<LocalListener>,
     /// Orphaned tasks the startup sweep reclaimed, reported to the caller
     /// instead of printed. Whoever owns the terminal must decide how this
     /// reaches the user: a bare write corrupts a live TUI frame, because the
@@ -93,7 +91,6 @@ impl Daemon {
     /// Starts the daemon with application-owned worker construction. The
     /// default `start` remains useful for inspection-only clients, but a
     /// runnable daemon supplies its provider/tool factory here.
-    #[cfg(unix)]
     pub fn start_with_factory(
         runtime_dir: impl AsRef<Path>,
         database_path: impl AsRef<Path>,
@@ -117,6 +114,7 @@ impl Daemon {
         // so any socket node still on disk was left by a killed process. `bind`
         // fails with `EADDRINUSE` on an existing path, so the stale node must go
         // before we bind our own listener.
+        #[cfg(unix)]
         remove_if_exists(&socket_path)?;
         let mut repository = RuntimeRepository::open(database_path.as_ref())?;
         repository.recover_inflight_tasks()?;
@@ -167,6 +165,9 @@ impl Daemon {
         // readiness, but the peer can disconnect in between, and that must
         // surface as `WouldBlock` rather than blocking the loop.
         listener.set_nonblocking(true)?;
+        // A second handle lets the stop path wake the accept wait directly
+        // instead of relying on a self-connection (which Named Pipes lack).
+        let listener_wake = listener.clone();
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -286,18 +287,12 @@ impl Daemon {
                 // keeps `thread_stop` on a fixed cadence without adding the
                 // wait's whole duration to every request, which is what the old
                 // non-blocking-plus-sleep shape did.
-                let ready = match daemon_accept_wait(&listener, DAEMON_ACCEPT_POLL) {
-                    Ok(ready) => ready,
-                    Err(error) => {
-                        tracing::error!(error = %error, "daemon accept poll failed; retrying");
-                        continue;
-                    }
-                };
-                if !ready {
-                    continue;
-                }
-                match listener.accept() {
-                    Ok(stream) => {
+                match listener.accept_with_timeout(DAEMON_ACCEPT_POLL) {
+                    Ok(Some(stream)) => {
+                        if thread_stop.load(Ordering::Acquire) {
+                            drop(stream);
+                            break;
+                        }
                         let database_path = database_path.clone();
                         let request_context = Arc::clone(&request_context);
                         let stop = Arc::clone(&thread_stop);
@@ -328,8 +323,12 @@ impl Daemon {
                         handlers.retain(|handle| !handle.is_finished());
                         handlers.push(handler);
                     }
+                    Ok(None) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        tracing::error!(error = %error, "daemon accept failed; retrying");
+                    }
                 }
             }
             let handlers = std::mem::take(
@@ -354,23 +353,10 @@ impl Daemon {
             stop,
             coordinator: daemon_coordinator,
             listener: Some(listener),
+            listener_wake: Some(listener_wake),
             reclaimed_orphans,
             _instance_lock: instance_lock,
         })
-    }
-
-    /// Windows Phase 0: the Named Pipe transport is not enabled yet.
-    #[cfg(windows)]
-    pub fn start_with_factory(
-        runtime_dir: impl AsRef<Path>,
-        database_path: impl AsRef<Path>,
-        factory: Arc<dyn AgentWorkerFactory>,
-    ) -> Result<Self, IpcError> {
-        let _ = (runtime_dir, database_path, factory);
-        Err(IpcError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Windows Named Pipe transport not yet enabled",
-        )))
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -443,9 +429,10 @@ impl Daemon {
 
     fn stop_listener(&mut self) -> Result<(), IpcError> {
         self.stop.store(true, Ordering::Release);
-        // Wake the accept loop so shutdown does not wait out the poll interval:
-        // the connection makes the listener readable, so `poll` returns at once.
-        let _ = LocalStream::connect(&self.socket_path);
+        // Wake the accept loop so shutdown does not wait out the poll interval.
+        if let Some(wake) = self.listener_wake.take() {
+            wake.wake_accept();
+        }
         if let Some(listener) = self.listener.take() {
             listener.join().map_err(|_| IpcError::ListenerPanicked)?;
         }
@@ -645,47 +632,6 @@ pub(crate) fn remove_socket_if_same_inode(path: &Path, expected: Option<(u64, u6
 #[cfg(not(unix))]
 pub(crate) fn remove_socket_if_same_inode(path: &Path, expected: Option<(u64, u64)>) {
     let _ = (path, expected);
-}
-
-/// Wait until the listener is readable (a connection is pending) or the timeout
-/// elapses; the granularity matches [`DAEMON_ACCEPT_POLL`].
-///
-/// `poll(2)` replaces "non-blocking plus sleep", so a connection returns
-/// immediately rather than adding a blind 0-10ms wait to every request, while
-/// `thread_stop` still gets checked on a fixed cadence.
-#[cfg(unix)]
-pub(crate) fn daemon_accept_wait(
-    listener: &LocalListener,
-    timeout: Duration,
-) -> std::io::Result<bool> {
-    let mut descriptor = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let milliseconds = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-    // SAFETY: one initialized `pollfd`, so `nfds = 1` matches it; `poll` only
-    // reads `fd`/`events` and writes `revents`. There are no other pointer
-    // arguments.
-    let ready = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
-    match ready {
-        // Timed out: no connection arrived.
-        0 => Ok(false),
-        // Readable, or hung up: `accept` reports the specific error if so.
-        count if count > 0 => Ok(true),
-        _ => Err(std::io::Error::last_os_error()),
-    }
-}
-
-/// The Phase 0 Windows transport never reaches an accept loop (the daemon
-/// refuses to start before binding), so there is nothing to wait on.
-#[cfg(not(unix))]
-pub(crate) fn daemon_accept_wait(
-    listener: &LocalListener,
-    timeout: Duration,
-) -> std::io::Result<bool> {
-    let _ = (listener, timeout);
-    Ok(false)
 }
 
 /// accept wait granularity: it only decides how often `thread_stop` is checked,
