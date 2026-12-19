@@ -187,7 +187,8 @@ pub fn handle_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &ta
 /// 隐藏主窗口只会留下一个用户再也点不出来的后台进程（还带着 sidecar 与浮窗）。
 /// 所以在主窗口收到 `CloseRequested` 时：
 /// 1. 销毁灵动岛浮窗（如果存在）——它是独立窗口，不随主窗口一起关；
-/// 2. `begin_shutdown` 先禁止槽位重生，再 `kill_all_slots` 真正杀掉 sidecar；
+/// 2. `begin_shutdown` 先禁止槽位重生，再 `kill_all_slots` 真正杀掉 sidecar
+///    （与 `lib.rs` 的 `ExitRequested` 处理重复调用是幂等的）；
 /// 3. `app.exit(0)` 结束事件循环。
 ///
 /// 不拦截关闭（不调用 `prevent_close`），系统照常销毁主窗口。

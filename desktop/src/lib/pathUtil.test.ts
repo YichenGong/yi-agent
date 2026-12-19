@@ -11,4 +11,11 @@ describe("pathBasename", () => {
     expect(pathBasename("C:\\Users\\me\\repo\\")).toBe("repo");
     expect(pathBasename("\\\\server\\share\\repo")).toBe("repo");
   });
+  it("handles empty, root, and bare-name edge cases", () => {
+    expect(pathBasename("")).toBe("");
+    expect(pathBasename("/")).toBe("");
+    expect(pathBasename("C:\\")).toBe("C:");
+    expect(pathBasename("repo")).toBe("repo");
+    expect(pathBasename("/Users/me/repo///")).toBe("repo");
+  });
 });

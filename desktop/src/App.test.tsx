@@ -12086,6 +12086,35 @@ describe("App home-page redesign", () => {
     await waitFor(() => expect(screen.queryByLabelText("会话详情")).toBeNull());
   });
 
+  it("keeps the main top bar controls visible on Windows (no app-titlebar class)", async () => {
+    // Windows 由 CSS 隐藏 `.app-titlebar`；主顶栏托管着侧栏展开与详情开关，
+    // 挂上该类会把按钮一起藏没。Windows 下它不能带 app-titlebar / 拖拽区。
+    const spy = vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    );
+    try {
+      render(<App />);
+      await waitFor(() =>
+        expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      );
+      const topbar = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>("[data-main-topbar]");
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      expect(topbar.classList.contains("app-titlebar")).toBe(false);
+      expect(topbar.hasAttribute("data-tauri-drag-region")).toBe(false);
+      // 交互控件仍在（且不落在任何 .app-titlebar 元素里）。
+      const toggle = await screen.findByLabelText("会话详情面板");
+      expect(topbar.contains(toggle)).toBe(true);
+      expect(toggle.closest(".app-titlebar")).toBeNull();
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle.getAttribute("aria-expanded")).toBe("true"));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   // 零条消息时「正在重试」横幅只活在转录分支里，首页分支会把它整个吞掉——
   // 用户会看到一张干净的首页，而实际上服务端正在重试上一轮。
   it("keeps the transcript layout while a zero-message session is retrying", async () => {
