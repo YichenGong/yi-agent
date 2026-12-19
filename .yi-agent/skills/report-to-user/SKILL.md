@@ -1,6 +1,6 @@
 ---
 name: report-to-user
-description: Use when reporting to the user - progress updates, task results, what problem was hit, how you plan to solve it, what the user gains, or any explanatory reply. Defaults to executive-style reporting (problem / plan / payoff, conclusion first) and omits implementation detail - file paths, function names, line numbers, commits, diffs, tool logs, config key names - unless the user asks. Skip the compression when the user explicitly wants technical detail, is reviewing code or a diff, needs reproduction steps, or the detail itself is the basis of a decision (bug report, 汇报, 进展, 结论, 我改了什么).
+description: Use when reporting progress, results, problems, or plans to the user (汇报/进展/结论/我改了什么). Defaults to concise executive-style summaries (problem/plan/payoff) without code details unless technical detail is requested or needed for a decision.
 ---
 
 # 向用户汇报

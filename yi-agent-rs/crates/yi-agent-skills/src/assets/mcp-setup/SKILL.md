@@ -1,6 +1,6 @@
 ---
 name: mcp-setup
-description: Add, disable, remove, or troubleshoot MCP servers for yi-agent. Use when the user says things like "帮我加一个 xxx MCP"、"把这个 MCP 加上"、"关掉/删掉某个 MCP"、"我的 MCP 连不上"、"mcp.json 怎么写", or when an MCP server's tools are missing or a probe fails.
+description: Use when adding, disabling, removing, configuring (`mcp.json`), or troubleshooting MCP servers for yi-agent (missing tools or probe failures).
 ---
 
 # MCP Setup

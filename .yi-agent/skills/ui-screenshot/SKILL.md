@@ -1,6 +1,6 @@
 ---
 name: ui-screenshot
-description: Use when debugging or verifying the desktop UI's visual state - layout, scroll geometry, flex collapse, theming, or any "does this actually render" question. Captures the real component in headless Chrome and returns a PNG path you can view.
+description: Use when visually inspecting or verifying desktop UI layout, scroll geometry, theming, or rendering; captures components via headless Chrome to a PNG.
 ---
 
 # 桌面 UI 截图

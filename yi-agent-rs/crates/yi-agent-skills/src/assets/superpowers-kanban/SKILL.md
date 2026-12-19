@@ -1,6 +1,6 @@
 ---
 name: superpowers-kanban
-description: "Use when the user works with the Superpowers kanban board instead of writing specs or plans: enqueue an existing spec+plan pair (\"加到看板\", \"排队\", \"enqueue this\"), record a pre-queued idea (\"先记着\", \"run it later\"), promote a pre-queued card once its spec and plan exist, ask for queue status or where a card stands, request the per-project merge slot from a card's own session (\"合并这张卡\", \"merge it into main\"), or settle and archive a card that was already merged. It only drives the superpowers-kanban CLI; it never writes specs, plans, or board files."
+description: "Use when driving the Superpowers kanban board CLI: enqueue spec+plan pairs (\"加到看板\", \"排队\"), record/promote pre-queued ideas (\"先记着\"), check queue status, request merge slots (\"合并这张卡\"), or settle merged cards. Never writes specs or plans."
 ---
 
 # Superpowers 看板

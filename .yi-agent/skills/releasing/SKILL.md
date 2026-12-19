@@ -1,6 +1,6 @@
 ---
 name: releasing
-description: Use when bumping the version and publishing a release to GitLab and GitHub - covers the version-truth files to sync, what must be green before tagging, how to diagnose the two pipelines, and what is unrecoverable once a tag is published. Also use when a release pipeline is red, a tag pipeline has jobs stuck pending with no runner, a GitLab Release is missing artifacts (manual re-publish path), a GitHub Actions release run shows zero jobs or its name degenerates to the workflow file path, a release step fails with a proxy 403, or you need to decide between rerunning, fixing forward, or re-tagging.
+description: Use when bumping versions, publishing releases to GitLab/GitHub, or troubleshooting release/tag pipelines (stuck jobs, missing artifacts, 403 errors, rerun vs fix-forward vs re-tag).
 ---
 
 # 发版
