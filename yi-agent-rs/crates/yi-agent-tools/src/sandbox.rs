@@ -430,13 +430,21 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn restricted_modes_fail_closed_without_windows_opt_in() {
-        let policy = SandboxPolicy::new(SandboxMode::WorkspaceWrite, Path::new(r"C:\tmp"), vec![]);
-        assert!(matches!(
-            policy.command("echo ok", Path::new(r"C:\tmp")),
-            Err(ToolsError::SandboxUnavailable(_))
-        ));
-        let opted = policy.with_windows_allow_unsandboxed(true);
-        assert!(opted.command("echo ok", Path::new(r"C:\tmp")).is_ok());
+        for mode in [SandboxMode::WorkspaceWrite, SandboxMode::ReadOnly] {
+            let policy = SandboxPolicy::new(mode, Path::new(r"C:\tmp"), vec![]);
+            assert!(
+                matches!(
+                    policy.command("echo ok", Path::new(r"C:\tmp")),
+                    Err(ToolsError::SandboxUnavailable(_))
+                ),
+                "{mode:?} must fail closed without opt-in"
+            );
+            let opted = policy.with_windows_allow_unsandboxed(true);
+            assert!(
+                opted.command("echo ok", Path::new(r"C:\tmp")).is_ok(),
+                "{mode:?} must run once opted in"
+            );
+        }
     }
 
     #[test]

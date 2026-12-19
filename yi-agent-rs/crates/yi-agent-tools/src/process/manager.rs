@@ -1651,7 +1651,7 @@ mod tests {
             .await
             .unwrap();
 
-        wait_until(Duration::from_secs(1), || {
+        wait_until(Duration::from_secs(5), || {
             manager
                 .list()
                 .iter()

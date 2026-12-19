@@ -177,7 +177,7 @@ fn windows_block_reason(cmd: &str) -> Option<&'static str> {
     let recurse =
         RECURSE_FLAG.get_or_init(|| Regex::new(r"(?i)(?:^|\s)(?:-recurse|/s)(?:\s|$)").unwrap());
     let root = ROOT_TARGET.get_or_init(|| {
-        Regex::new(r#"(?i)(?:^|[\s"\'])(?:[a-z]:[\\/]*(?:\s|["\']|$)|\\+(?:\s|["\']|$)|\$env:(?:systemroot|windir)\b|%systemroot%)"#).unwrap()
+        Regex::new(r#"(?i)(?:^|[\s"\'])(?:[a-z]:[\\/]*\*?(?:\s|["\']|$)|\\+(?:\s|["\']|$)|\$env:(?:systemroot|windir)\b|%systemroot%)"#).unwrap()
     });
     if delete_cmd.is_match(cmd) && recurse.is_match(cmd) && root.is_match(cmd) {
         return Some("recursive delete of drive root");
@@ -440,6 +440,7 @@ mod tests {
     fn blocks_windows_destructive_commands() {
         for cmd in [
             r"Remove-Item -Recurse -Force C:\",
+            r"Remove-Item -Recurse -Force C:\*",
             r"remove-item -force -recurse C:\",
             r"rd /s /q C:\",
             r"rmdir /s /q C:\",

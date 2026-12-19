@@ -28,6 +28,48 @@ struct ProcessGroupGuard {
     armed: bool,
 }
 
+/// Filters the cwd sentinel line out of live stdout chunks on Windows.
+///
+/// The sentinel is only emitted by PowerShell wrappers, and only as the final
+/// stdout line, so a trailing partial line that could still become the sentinel
+/// is withheld until it resolves. On Unix this is a pass-through so streaming
+/// behavior is unchanged.
+#[cfg(windows)]
+struct StdoutStreamFilter(crate::shell::windows::CwdSentinelFilter);
+
+#[cfg(windows)]
+impl StdoutStreamFilter {
+    fn new() -> Self {
+        Self(crate::shell::windows::CwdSentinelFilter::new())
+    }
+
+    fn push(&mut self, data: &[u8]) -> Vec<u8> {
+        self.0.push(data)
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        self.0.finish()
+    }
+}
+
+#[cfg(not(windows))]
+struct StdoutStreamFilter;
+
+#[cfg(not(windows))]
+impl StdoutStreamFilter {
+    fn new() -> Self {
+        Self
+    }
+
+    fn push(&mut self, data: &[u8]) -> Vec<u8> {
+        data.to_vec()
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
 impl ProcessGroupGuard {
     #[cfg(not(windows))]
     fn new(pgid: Option<u32>) -> Self {
@@ -302,6 +344,7 @@ impl Tool for BashTool {
         // Track whether each reader channel is still open.
         let mut stdout_rx = Some(stdout_rx);
         let mut stderr_rx = Some(stderr_rx);
+        let mut stdout_stream_filter = StdoutStreamFilter::new();
 
         loop {
             // Build the select branches conditionally using Option<Receiver>.
@@ -326,11 +369,14 @@ impl Tool for BashTool {
                 chunk = stdout_recv => {
                     match chunk {
                         Some(data) => {
-                            let text = String::from_utf8_lossy(&data).into_owned();
-                            let _ = tx.send(ToolEvent::OutputDelta {
-                                stream: OutputStream::Stdout,
-                                text,
-                            }).await;
+                            let streamed = stdout_stream_filter.push(&data);
+                            if !streamed.is_empty() {
+                                let text = String::from_utf8_lossy(&streamed).into_owned();
+                                let _ = tx.send(ToolEvent::OutputDelta {
+                                    stream: OutputStream::Stdout,
+                                    text,
+                                }).await;
+                            }
 
                             let was_truncated = stdout_truncated;
                             append_with_truncation(
@@ -455,13 +501,16 @@ impl Tool for BashTool {
         // buffer. That is not a timing nicety: it dropped real output.
         if let Some(rx) = stdout_rx.as_mut() {
             while let Ok(data) = rx.try_recv() {
-                let text = String::from_utf8_lossy(&data).into_owned();
-                let _ = tx
-                    .send(ToolEvent::OutputDelta {
-                        stream: OutputStream::Stdout,
-                        text,
-                    })
-                    .await;
+                let streamed = stdout_stream_filter.push(&data);
+                if !streamed.is_empty() {
+                    let text = String::from_utf8_lossy(&streamed).into_owned();
+                    let _ = tx
+                        .send(ToolEvent::OutputDelta {
+                            stream: OutputStream::Stdout,
+                            text,
+                        })
+                        .await;
+                }
                 let was_truncated = stdout_truncated;
                 append_with_truncation(
                     &mut stdout_buf,
@@ -506,6 +555,18 @@ impl Tool for BashTool {
             }
         }
 
+        // Flush any withheld non-sentinel stdout remainder before Exit.
+        let flushed = stdout_stream_filter.finish();
+        if !flushed.is_empty() {
+            let text = String::from_utf8_lossy(&flushed).into_owned();
+            let _ = tx
+                .send(ToolEvent::OutputDelta {
+                    stream: OutputStream::Stdout,
+                    text,
+                })
+                .await;
+        }
+
         // Emit Exit event.
         let _ = tx.send(ToolEvent::Exit { code: exit_code }).await;
 
@@ -530,13 +591,14 @@ impl Tool for BashTool {
         } else {
             let exit = exit_code.unwrap_or(-1);
             // Windows reports the real cwd through the PowerShell sentinel;
-            // Unix relies on parsing a standalone `cd`.
-            if let Some(new_cwd) = sentinel_cwd {
-                self.ctx.set_cwd(new_cwd);
-            } else if exit == 0
-                && let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd)
-            {
-                self.ctx.set_cwd(new_cwd);
+            // Unix relies on parsing a standalone `cd`. Only a successful
+            // command may move the persistent session cwd.
+            if exit == 0 {
+                if let Some(new_cwd) = sentinel_cwd {
+                    self.ctx.set_cwd(new_cwd);
+                } else if let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd) {
+                    self.ctx.set_cwd(new_cwd);
+                }
             }
             ToolResult::text(format!(
                 "cwd: {}\nexit: {}\nstdout:\n{}\nstderr:\n{}",
@@ -570,6 +632,11 @@ async fn stop_local(child: &mut tokio::process::Child, job: Option<&WinJobHandle
     if let Some(pgid) = child.id() {
         crate::process_group::signal_process_group(pgid, crate::process_group::SIGKILL);
     }
+    // Job Object creation/assignment can fail (e.g. inside a restricted host
+    // job); on Windows `signal_process_group` is a no-op, so kill the direct
+    // child explicitly or the timeout branch hangs forever in `wait()`.
+    #[cfg(windows)]
+    let _ = child.start_kill();
     let _ = child.wait().await;
 }
 
@@ -673,6 +740,44 @@ mod tests {
             yi_agent_core::ContentBlock::Text(text) => text,
             _ => panic!("expected a text result"),
         }
+    }
+
+    /// Compare two filesystem paths for equality across platforms.
+    ///
+    /// On Windows, PowerShell may report an expanded long path (or differing
+    /// drive-letter case) when `%TEMP%` itself uses an 8.3 short name; strip
+    /// verbatim prefixes and canonicalize before comparing. On Unix compare
+    /// the exact strings.
+    fn paths_equal(actual: &std::path::Path, expected: &std::path::Path) -> bool {
+        #[cfg(windows)]
+        {
+            let normalize = |path: &std::path::Path| {
+                let stripped = crate::fs::path_util::strip_verbatim_prefix(path);
+                stripped
+                    .canonicalize()
+                    .unwrap_or(stripped)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            normalize(actual).eq_ignore_ascii_case(&normalize(expected))
+        }
+        #[cfg(not(windows))]
+        {
+            actual == expected
+        }
+    }
+
+    /// Assert the leading `cwd:` line of a tool result names `expected`.
+    fn assert_cwd_equals(text: &str, expected: &std::path::Path) {
+        let cwd_line = text.lines().next().unwrap_or_default();
+        let actual = cwd_line
+            .strip_prefix("cwd: ")
+            .unwrap_or_else(|| panic!("result must lead with a `cwd:` line, got: {text}"));
+        assert!(
+            paths_equal(std::path::Path::new(actual), expected),
+            "cwd line must be {:?}, got: {text}",
+            expected.display()
+        );
     }
 
     #[tokio::test]
@@ -800,7 +905,33 @@ mod tests {
         let yi_agent_core::ContentBlock::Text(output) = &result.content[0] else {
             panic!("expected text output");
         };
-        assert!(output.contains(tmp.path().to_string_lossy().as_ref()));
+        assert_cwd_equals(output, tmp.path());
+        assert!(!output.contains("subdir"));
+    }
+
+    #[tokio::test]
+    async fn failed_command_does_not_persist_cwd() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("subdir")).unwrap();
+        let tool = make_tool(&tmp);
+
+        // On Windows the sentinel still reports `subdir`, but the non-zero
+        // exit must reject the cwd update.
+        let command = if cfg!(windows) {
+            "Set-Location subdir; exit 3"
+        } else {
+            "cd subdir; exit 3"
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
+        assert!(!result.is_error);
+        assert!(text_result(&result).contains("exit: 3"));
+
+        let pwd_command = if cfg!(windows) { "Get-Location" } else { "pwd" };
+        let after = tool
+            .call(serde_json::json!({ "command": pwd_command }))
+            .await;
+        let output = text_result(&after);
+        assert_cwd_equals(output, tmp.path());
         assert!(!output.contains("subdir"));
     }
 
@@ -1354,14 +1485,9 @@ mod tests {
         let result = tool.call(serde_json::json!({ "command": command })).await;
 
         let text = text_result(&result);
-        // 不要 canonicalize：`ToolsContext::new` 存的是 `tmp.path()` 原样，
-        // 而 macOS 上 TempDir 的 `/var/folders/...` 与 canonicalize 后的
-        // `/private/var/folders/...` 不是同一个字符串，断言会必然失败。
-        let expected = format!("cwd: {}\n", tmp.path().display());
-        assert!(
-            text.starts_with(&expected),
-            "result must lead with the cwd line, expected prefix {expected:?}, got: {text}"
-        );
+        // Do not raw-compare `tmp.path().display()`: on Windows PowerShell may
+        // report the expanded long path while `%TEMP%` is an 8.3 short name.
+        assert_cwd_equals(text, tmp.path());
         assert!(
             text.contains("exit: 0"),
             "exit line must survive, got: {text}"
@@ -1501,14 +1627,20 @@ mod tests {
         });
 
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while !pid_file.exists() && std::time::Instant::now() < deadline {
+        // `Set-Content` holds the file exclusively while writing; poll until
+        // the content is readable and parses instead of an `exists()` race.
+        let pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PowerShell must write its $PID before we cancel"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let pid: u32 = std::fs::read_to_string(&pid_file)
-            .unwrap_or_default()
-            .trim()
-            .parse()
-            .expect("PowerShell must write its $PID before we cancel");
+        };
 
         task.abort();
         let _ = task.await;
