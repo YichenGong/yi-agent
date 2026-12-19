@@ -177,22 +177,30 @@ fn pid_alive(pid: u32) -> bool {
 
 /// `pid` 还活着吗。Windows 上没有信号 0，改用打开进程句柄后零超时等待：
 /// 句柄能打开且尚未被打上 signaled（即 `WaitForSingleObject` 超时）说明进程
-/// 仍在运行；打不开（已退出、无权限、pid 为 0）一律按不存在处理。
+/// 仍在运行；`OpenProcess` 因权限（`ERROR_ACCESS_DENIED`，例如更高完整性级别或
+/// 其他用户的进程）打不开时视为存在，对齐 Unix 的 `EPERM` 语义；其余打不开
+/// （已退出、pid 为 0）一律按不存在处理。
 #[cfg(windows)]
 fn pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
     if pid == 0 {
         return false;
     }
+    // `WaitForSingleObject` 要求句柄带 `SYNCHRONIZE` 权限；只给
+    // `PROCESS_QUERY_LIMITED_INFORMATION` 会让等待返回 `WAIT_FAILED`（拒绝访问），
+    // 把活进程误判成死的。
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     // SAFETY: `OpenProcess` 只读内核状态；返回的句柄非空时由本函数
     // `CloseHandle` 关闭，`WaitForSingleObject` 对合法句柄只做零超时查询。
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let handle = OpenProcess(access, 0, pid);
         if handle.is_null() {
-            return false;
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
         CloseHandle(handle);
@@ -272,6 +280,15 @@ pub fn acquire(state_dir: &Path) -> Option<MergeLock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pid_alive_recognizes_self_and_rejects_zero() {
+        assert!(
+            pid_alive(std::process::id()),
+            "the calling process is alive"
+        );
+        assert!(!pid_alive(0), "pid 0 is never a live holder");
+    }
 
     #[test]
     fn a_dead_holder_is_reclaimed_instead_of_blocking() {
