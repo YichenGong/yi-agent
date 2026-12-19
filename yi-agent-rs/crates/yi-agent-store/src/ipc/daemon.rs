@@ -64,6 +64,14 @@ pub struct Daemon {
     listener: Option<JoinHandle<()>>,
     /// Another handle to the bound listener, used by [`Self::stop_listener`] to
     /// wake the accept wait without waiting out the poll interval.
+    ///
+    /// Windows-only on purpose: on Unix a cloned listener keeps the listening
+    /// fd alive after the accept thread has exited (and after the socket node
+    /// is unlinked), so a late connect lands in a backlog nobody will ever
+    /// accept and the client blocks until its reply deadline -- a 30s stall
+    /// instead of an immediate reset. Unix keeps the historical
+    /// self-connection wake below, which needs no extra fd.
+    #[cfg(windows)]
     listener_wake: Option<LocalListener>,
     /// Orphaned tasks the startup sweep reclaimed, reported to the caller
     /// instead of printed. Whoever owns the terminal must decide how this
@@ -167,6 +175,7 @@ impl Daemon {
         listener.set_nonblocking(true)?;
         // A second handle lets the stop path wake the accept wait directly
         // instead of relying on a self-connection (which Named Pipes lack).
+        #[cfg(windows)]
         let listener_wake = listener.clone();
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -289,10 +298,13 @@ impl Daemon {
                 // non-blocking-plus-sleep shape did.
                 match listener.accept_with_timeout(DAEMON_ACCEPT_POLL) {
                     Ok(Some(stream)) => {
-                        if thread_stop.load(Ordering::Acquire) {
-                            drop(stream);
-                            break;
-                        }
+                        // Hand the connection to a handler even when a stop is
+                        // already in flight: the peer may have connected in the
+                        // window before the node was unlinked, and dropping it
+                        // here turns a readable reply (including `Stopping`)
+                        // into an `UnexpectedEof` the caller must treat as an
+                        // ambiguous delivery. The loop condition exits after
+                        // this pass, and shutdown joins the handler.
                         let database_path = database_path.clone();
                         let request_context = Arc::clone(&request_context);
                         let stop = Arc::clone(&thread_stop);
@@ -353,6 +365,7 @@ impl Daemon {
             stop,
             coordinator: daemon_coordinator,
             listener: Some(listener),
+            #[cfg(windows)]
             listener_wake: Some(listener_wake),
             reclaimed_orphans,
             _instance_lock: instance_lock,
@@ -430,8 +443,17 @@ impl Daemon {
     fn stop_listener(&mut self) -> Result<(), IpcError> {
         self.stop.store(true, Ordering::Release);
         // Wake the accept loop so shutdown does not wait out the poll interval.
+        #[cfg(windows)]
         if let Some(wake) = self.listener_wake.take() {
             wake.wake_accept();
+        }
+        // Unix: the historical self-connection makes the accept wait return at
+        // once. Deliberately a fresh connection rather than a cloned listener
+        // handle: the clone would keep the listening fd alive past the accept
+        // thread's exit (see `listener_wake`).
+        #[cfg(unix)]
+        {
+            let _ = LocalStream::connect(&self.socket_path);
         }
         if let Some(listener) = self.listener.take() {
             listener.join().map_err(|_| IpcError::ListenerPanicked)?;
