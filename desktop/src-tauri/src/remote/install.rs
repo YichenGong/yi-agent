@@ -489,6 +489,16 @@ fn learn_host_key_args(host: &str, port: Option<u16>, known_hosts: &Path) -> Vec
     )
 }
 
+/// OpenSSH 的配置解析器按空白切分 `UserKnownHostsFile`，所以含空格的路径必须
+/// 用双引号包起来（Windows 的 `%TEMP%` 常见 `C:/Users/John Doe/...`）。
+fn user_known_hosts_option(known_hosts: &str) -> String {
+    if known_hosts.chars().any(char::is_whitespace) {
+        format!("UserKnownHostsFile=\"{known_hosts}\"")
+    } else {
+        format!("UserKnownHostsFile={known_hosts}")
+    }
+}
+
 /// 参数化版本：Unix 单测也能钉住 Windows 下的 `NUL` 与路径规范化。
 fn learn_host_key_args_with(
     host: &str,
@@ -504,7 +514,7 @@ fn learn_host_key_args_with(
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
         "-o".into(),
-        format!("UserKnownHostsFile={known_hosts}"),
+        user_known_hosts_option(known_hosts),
         "-o".into(),
         format!("GlobalKnownHostsFile={null_path}"),
     ];
@@ -1175,7 +1185,7 @@ mod tests {
         );
         assert!(
             args.iter()
-                .any(|arg| arg == "UserKnownHostsFile=C:/Users/me/known hosts"),
+                .any(|arg| arg == "UserKnownHostsFile=\"C:/Users/me/known hosts\""),
             "{args:?}"
         );
         assert!(
@@ -1194,6 +1204,17 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "GlobalKnownHostsFile=/dev/null"),
             "{unix_args:?}"
+        );
+        assert!(
+            unix_args
+                .iter()
+                .any(|arg| arg == "UserKnownHostsFile=\"/tmp/known hosts\""),
+            "{unix_args:?}"
+        );
+        // 无空格路径保持不加引号，避免改变既有 argv 形态。
+        assert_eq!(
+            user_known_hosts_option("/tmp/known_hosts"),
+            "UserKnownHostsFile=/tmp/known_hosts"
         );
     }
 
