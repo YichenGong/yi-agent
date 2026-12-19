@@ -57,6 +57,11 @@ describe("ToolCallCard", () => {
     expect(screen.getByTitle("ls -la")).toBeTruthy();
   });
 
+  it("keeps the tool name from shrinking in the single-line header", () => {
+    render(<ToolCallCard item={bash({ command: "ls -la" }, { name: "some_very_long_tool_name" })} />);
+    expect(screen.getByText("some_very_long_tool_name").className).toContain("shrink-0");
+  });
+
   it("shows a placeholder when the tool name is empty", () => {
     render(<ToolCallCard item={bash({ command: "ls -la" }, { name: "" })} />);
     expect(screen.getByText("(unknown tool)")).toBeTruthy();

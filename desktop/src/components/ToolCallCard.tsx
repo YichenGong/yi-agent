@@ -253,7 +253,7 @@ export function ToolCallCard({
           <polyline points="4.5,2.5 8,6 4.5,9.5" />
         </svg>
         <ToolKindIcon name={item.name} />
-        <span className="font-mono font-medium text-fg">
+        <span className="shrink-0 font-mono font-medium text-fg">
           {item.name || t("tool.unknownName")}
         </span>
         {summary && (

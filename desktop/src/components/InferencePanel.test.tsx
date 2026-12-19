@@ -281,6 +281,42 @@ describe("InferencePanel", () => {
     expect(activeRows[0].className).toContain("bg-inference-active-row");
   });
 
+  it("highlights decode lines and escapes HTML payloads in the waterfall", () => {
+    const payload = "<script>alert(1)</script><img src=x onerror=alert(1)>";
+    renderPanel({
+      ...activeSnapshot,
+      waterfall: [
+        { id: 1, channel: "decode", text: "const x = 42" },
+        { id: 2, channel: "decode", text: payload },
+        { id: 3, channel: "reasoning", text: "const hidden = 1" },
+        { id: 4, channel: "text", text: "final answer" },
+      ],
+    });
+    const panel = screen.getByTestId("inference-panel");
+    const rows = screen.getByTestId("inference-waterfall").querySelectorAll("[data-channel]");
+    expect(rows).toHaveLength(4);
+
+    const codeRow = rows[0];
+    expect(codeRow.querySelector(".hljs-keyword")).not.toBeNull();
+    expect(codeRow.textContent).toContain("const x = 42");
+
+    const payloadRow = rows[1];
+    expect(payloadRow.querySelector("script")).toBeNull();
+    expect(payloadRow.querySelector("img")).toBeNull();
+    expect(payloadRow.textContent).toContain(payload);
+
+    const reasoningRow = rows[2];
+    expect(reasoningRow.querySelector("[class*='hljs']")).toBeNull();
+    expect(reasoningRow.textContent).toContain("const hidden = 1");
+
+    const textRow = rows[3];
+    expect(textRow.querySelector("[class*='hljs']")).toBeNull();
+    expect(textRow.textContent).toContain("final answer");
+
+    expect(panel.querySelector("script")).toBeNull();
+    expect(panel.querySelector("img")).toBeNull();
+  });
+
   it("hides the live indicator and highlights no row when the phase is idle", () => {
     renderPanel({ ...activeSnapshot, phase: "idle" });
     expect(screen.queryByTestId("inference-live")).toBeNull();
