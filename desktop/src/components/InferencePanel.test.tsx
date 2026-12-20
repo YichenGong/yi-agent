@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { I18nProvider } from "../lib/i18n";
 import { STRIP_BASE, stripY } from "../lib/rollingDigits";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
@@ -350,7 +350,7 @@ describe("InferencePanel", () => {
   it("never emits NaN coordinates when wave samples are empty or constant", () => {
     renderPanel({ ...activeSnapshot, samples: [] });
     const emptySvg = screen.getByTestId("inference-wave");
-    expect(emptySvg.querySelectorAll('[data-testid="inference-wave-tick"]')).toHaveLength(3);
+    expect(screen.getAllByTestId("inference-wave-tick")).toHaveLength(3);
     expect(screen.getByTestId("inference-wave-area")).toBeTruthy();
     expect(emptySvg.outerHTML).not.toContain("NaN");
 
@@ -363,7 +363,7 @@ describe("InferencePanel", () => {
       ],
     });
     const flatSvg = screen.getByTestId("inference-wave");
-    expect(flatSvg.querySelectorAll('[data-testid="inference-wave-tick"]')).toHaveLength(3);
+    expect(screen.getAllByTestId("inference-wave-tick")).toHaveLength(3);
     expect(flatSvg.outerHTML).not.toContain("NaN");
 
     cleanup();
@@ -375,8 +375,69 @@ describe("InferencePanel", () => {
       ],
     });
     const zeroSvg = screen.getByTestId("inference-wave");
-    expect(zeroSvg.querySelectorAll('[data-testid="inference-wave-tick"]')).toHaveLength(3);
+    expect(screen.getAllByTestId("inference-wave-tick")).toHaveLength(3);
     expect(zeroSvg.outerHTML).not.toContain("NaN");
+  });
+
+  it("renders Y-axis ticks as native HTML outside the SVG without preserveAspectRatio=none", () => {
+    renderPanel(activeSnapshot);
+    const svg = screen.getByTestId("inference-wave");
+    expect(svg.getAttribute("preserveAspectRatio")).not.toBe("none");
+
+    const ticks = screen.getAllByTestId("inference-wave-tick");
+    expect(ticks).toHaveLength(3);
+    for (const tick of ticks) {
+      expect(svg.contains(tick)).toBe(false);
+      expect(tick.tagName.toLowerCase()).not.toBe("text");
+    }
+    expect(ticks.map((el) => el.textContent?.trim())).toEqual(["12", "27", "42"]);
+  });
+
+  it("matches the SVG viewBox width 1:1 to the observed container width on resize", () => {
+    // InferencePanel also renders WaterfallStream, whose useStickToBottom hook owns a
+    // ResizeObserver of its own. Record every observer with its observed target so this
+    // test drives the one watching the SVG's host container, not whichever was built last.
+    const observers: Array<{ cb: ResizeObserverCallback; target: Element | null }> = [];
+    const originalRO = globalThis.ResizeObserver;
+    class MockResizeObserver {
+      private readonly entry: { cb: ResizeObserverCallback; target: Element | null };
+      constructor(cb: ResizeObserverCallback) {
+        this.entry = { cb, target: null };
+        observers.push(this.entry);
+      }
+      observe(target: Element) {
+        this.entry.target = target;
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      renderPanel(activeSnapshot);
+      const svg = screen.getByTestId("inference-wave");
+      expect(svg.getAttribute("viewBox")).toBe("0 0 240 84");
+
+      const waveObserver = observers.find(
+        (o) => o.target != null && o.target.contains(svg) && o.target !== svg,
+      );
+      expect(waveObserver).toBeTruthy();
+
+      act(() => {
+        waveObserver?.cb(
+          [{ contentRect: { width: 488, height: 84 } } as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+
+      expect(svg.getAttribute("width")).toBe("488");
+      expect(svg.getAttribute("viewBox")).toBe("0 0 488 84");
+      const polyline = svg.querySelector("polyline");
+      expect(polyline?.getAttribute("points")).toContain("485.0,");
+      expect(svg.outerHTML).not.toContain("NaN");
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+    }
   });
 
   it("groups thousands visually in the rate readout while keeping the aria label un-comma'd", () => {
