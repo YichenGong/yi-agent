@@ -8,7 +8,7 @@
  * `font-mono` 读数、`bg-panel` / `text-fg-muted` 语义色 token。演示态只是放大
  * 同一套信息，不另起一套设计。
  */
-import { useEffect, useId, useMemo, useRef } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import hljs from "highlight.js/lib/core";
 import typescript from "highlight.js/lib/languages/typescript";
 import javascript from "highlight.js/lib/languages/javascript";
@@ -26,13 +26,12 @@ import { RollingNumber } from "./RollingNumber";
 /** 日常波形高度（px）；演示态加高到 `DEMO_CHART_HEIGHT`。 */
 const CHART_HEIGHT = 84;
 const DEMO_CHART_HEIGHT = 120;
-/** 波形画布宽度与内边距。 */
+/** 波形默认画布宽度（ResizeObserver 尚未上报或 jsdom 环境时的回退值）与内边距。 */
 const CHART_WIDTH = 240;
 const CHART_PAD_TOP = 6;
 const CHART_PAD_BOTTOM = 6;
-const CHART_PAD_RIGHT = 4;
-/** 左侧 Y 轴刻度标签占用的留白宽度。 */
-const TICK_GUTTER = 26;
+/** 折线绘图区左右安全边距（略大于末点半径 2.5px，避免圆点贴边被裁切）。 */
+const PLOT_PAD_X = 3;
 /** 空采样时使用的退化刻度上限（保证 3 档刻度且不产生 NaN）。 */
 const EMPTY_PEAK = 100;
 
@@ -318,11 +317,12 @@ type WaveGeometry = {
  */
 function computeWave(
   samples: ThreadTelemetrySnapshot["samples"],
+  width: number,
   height: number,
 ): WaveGeometry {
-  const width = CHART_WIDTH;
-  const plotLeft = TICK_GUTTER;
-  const plotRight = width - CHART_PAD_RIGHT;
+  const safeWidth = Number.isFinite(width) && width > 0 ? width : CHART_WIDTH;
+  const plotLeft = PLOT_PAD_X;
+  const plotRight = Math.max(plotLeft + 1, safeWidth - PLOT_PAD_X);
   const usableW = Math.max(1, plotRight - plotLeft);
   const usableH = Math.max(1, height - CHART_PAD_TOP - CHART_PAD_BOTTOM);
   const baseline = height - CHART_PAD_BOTTOM;
@@ -414,79 +414,109 @@ function ThroughputWave({
   const { t } = useI18n();
   const rawId = useId();
   const gradId = `inference-wave-grad-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
-  const wave = useMemo(() => computeWave(samples, height), [samples, height]);
+  const plotHostRef = useRef<HTMLDivElement>(null);
+  const [plotWidth, setPlotWidth] = useState(CHART_WIDTH);
+
+  useEffect(() => {
+    const el = plotHostRef.current;
+    if (!el) return;
+
+    const updateWidth = (raw: number) => {
+      if (!Number.isFinite(raw) || raw <= 0) return;
+      const next = Math.max(1, Math.round(raw));
+      setPlotWidth((prev) => (prev === next ? prev : next));
+    };
+
+    updateWidth(el.getBoundingClientRect().width);
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      updateWidth(entry.contentRect.width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const wave = useMemo(() => computeWave(samples, plotWidth, height), [samples, plotWidth, height]);
 
   return (
-    <svg
-      data-testid="inference-wave"
-      role="img"
-      aria-label={t("inference.waveAria")}
-      width={CHART_WIDTH}
-      height={height}
-      viewBox={`0 0 ${CHART_WIDTH} ${height}`}
-      className="w-full text-inference-accent"
-      preserveAspectRatio="none"
-    >
-      <defs>
-        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="var(--inference-wave-top)" />
-          <stop offset="100%" stopColor="var(--inference-wave-top)" stopOpacity={0} />
-        </linearGradient>
-      </defs>
-      {wave.gridLines.map((line, index) => (
-        <line
-          key={index}
-          x1={wave.plotLeft}
-          x2={wave.plotRight}
-          y1={line.y}
-          y2={line.y}
-          stroke="var(--line)"
-          strokeWidth={1}
-          vectorEffect="non-scaling-stroke"
-        />
-      ))}
-      {wave.ticks.map((value, index) => (
-        <text
-          key={index}
-          data-testid="inference-wave-tick"
-          x={TICK_GUTTER - 4}
-          y={Math.max(9, Math.min(height - 2, wave.gridLines[index].y + 3))}
-          textAnchor="end"
-          className="fill-fg-faint font-mono text-[9px]"
+    <div className="flex items-stretch">
+      <div
+        className="relative w-8 shrink-0 select-none font-mono text-[9px] leading-none text-fg-faint"
+        style={{ height }}
+      >
+        {wave.ticks.map((value, index) => {
+          const y = Math.max(5, Math.min(height - 5, wave.gridLines[index].y));
+          return (
+            <span
+              key={index}
+              data-testid="inference-wave-tick"
+              className="absolute right-1 -translate-y-1/2 tabular-nums"
+              style={{ top: `${y}px` }}
+            >
+              {formatTick(value)}
+            </span>
+          );
+        })}
+      </div>
+      <div ref={plotHostRef} className="min-w-0 flex-1">
+        <svg
+          data-testid="inference-wave"
+          role="img"
+          aria-label={t("inference.waveAria")}
+          width={plotWidth}
+          height={height}
+          viewBox={`0 0 ${plotWidth} ${height}`}
+          className="block w-full text-inference-accent"
         >
-          {formatTick(value)}
-        </text>
-      ))}
-      <polygon data-testid="inference-wave-area" fill={`url(#${gradId})`} points={wave.area} />
-      <polyline
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.5}
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        points={wave.points}
-        vectorEffect="non-scaling-stroke"
-      />
-      {wave.settled.map((dot, index) => (
-        <circle
-          key={index}
-          cx={dot.x}
-          cy={dot.y}
-          r={2}
-          className="fill-inference-accent"
-          vectorEffect="non-scaling-stroke"
-        />
-      ))}
-      {wave.latest && (
-        <circle
-          cx={wave.latest.x}
-          cy={wave.latest.y}
-          r={2.5}
-          className="fill-inference-accent"
-          vectorEffect="non-scaling-stroke"
-        />
-      )}
-    </svg>
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--inference-wave-top)" />
+              <stop offset="100%" stopColor="var(--inference-wave-top)" stopOpacity={0} />
+            </linearGradient>
+          </defs>
+          {wave.gridLines.map((line, index) => (
+            <line
+              key={index}
+              x1={wave.plotLeft}
+              x2={wave.plotRight}
+              y1={line.y}
+              y2={line.y}
+              stroke="var(--line)"
+              strokeWidth={1}
+            />
+          ))}
+          <polygon data-testid="inference-wave-area" fill={`url(#${gradId})`} points={wave.area} />
+          <polyline
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={1.5}
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            points={wave.points}
+          />
+          {wave.settled.map((dot, index) => (
+            <circle
+              key={index}
+              cx={dot.x}
+              cy={dot.y}
+              r={2}
+              className="fill-inference-accent"
+            />
+          ))}
+          {wave.latest && (
+            <circle
+              cx={wave.latest.x}
+              cy={wave.latest.y}
+              r={2.5}
+              className="fill-inference-accent"
+            />
+          )}
+        </svg>
+      </div>
+    </div>
   );
 }
 
