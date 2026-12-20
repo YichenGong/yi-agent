@@ -108,8 +108,38 @@ fn write_holder(state_dir: &Path, holder: &Holder) -> Result<(), String> {
         file.sync_all()
             .map_err(|error| format!("could not sync {}: {error}", tmp.display()))?;
     }
-    std::fs::rename(&tmp, &path)
+    replace_file_atomic(&tmp, &path)
         .map_err(|error| format!("could not publish {}: {error}", path.display()))
+}
+
+/// 原子替换：Unix 直接 `fs::rename`；Windows 上杀软/索引器可能短暂占用目标文件，
+/// `rename` 会瞬时返回 `PermissionDenied` / `AlreadyExists`，按 10/20/30/40/50 ms
+/// 退避重试。
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dst)
+    }
+    #[cfg(windows)]
+    {
+        const BACKOFF_MS: [u64; 5] = [10, 20, 30, 40, 50];
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    ) && attempt < BACKOFF_MS.len() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 /// 只有当记录**确实是这张卡、且 pid 是本进程**时才删。
@@ -133,6 +163,7 @@ pub fn clear_holder(state_dir: &Path) {
 }
 
 /// `pid` 还活着吗。`ESRCH` 才算消失；`EPERM` 视为存在（别人的进程也是活的）。
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -142,6 +173,39 @@ fn pid_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// `pid` 还活着吗。Windows 上没有信号 0，改用打开进程句柄后零超时等待：
+/// 句柄能打开且尚未被打上 signaled（即 `WaitForSingleObject` 超时）说明进程
+/// 仍在运行；`OpenProcess` 因权限（`ERROR_ACCESS_DENIED`，例如更高完整性级别或
+/// 其他用户的进程）打不开时视为存在，对齐 Unix 的 `EPERM` 语义；其余打不开
+/// （已退出、pid 为 0）一律按不存在处理。
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // `WaitForSingleObject` 要求句柄带 `SYNCHRONIZE` 权限；只给
+    // `PROCESS_QUERY_LIMITED_INFORMATION` 会让等待返回 `WAIT_FAILED`（拒绝访问），
+    // 把活进程误判成死的。
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    // SAFETY: `OpenProcess` 只读内核状态；返回的句柄非空时由本函数
+    // `CloseHandle` 关闭，`WaitForSingleObject` 对合法句柄只做零超时查询。
+    unsafe {
+        let handle = OpenProcess(access, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
 }
 
 /// holder 记录里的进程还活着吗。给「记录在、但没人真持有」的残留判定用。
@@ -216,6 +280,15 @@ pub fn acquire(state_dir: &Path) -> Option<MergeLock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pid_alive_recognizes_self_and_rejects_zero() {
+        assert!(
+            pid_alive(std::process::id()),
+            "the calling process is alive"
+        );
+        assert!(!pid_alive(0), "pid 0 is never a live holder");
+    }
 
     #[test]
     fn a_dead_holder_is_reclaimed_instead_of_blocking() {

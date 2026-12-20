@@ -1003,13 +1003,17 @@ fn merge_queue_position(entry: &Value) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
+    #[cfg(unix)]
     use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
     use yi_agent_kanban_core::board::Board;
     use yi_agent_kanban_core::card::{CardId, CardState};
+    #[cfg(unix)]
     use yi_agent_kanban_ipc::server::socket_path;
 
     // -- helpers -----------------------------------------------------------
@@ -1018,6 +1022,7 @@ mod tests {
     ///
     /// `expected` 是预期连接数：服务端只处理这么多条，避免测试结束时线程
     /// 永久阻塞在 `accept` 上。
+    #[cfg(unix)]
     fn serve(
         state_dir: &Path,
         expected: usize,
@@ -1056,6 +1061,7 @@ mod tests {
         (socket, seen)
     }
 
+    #[cfg(unix)]
     fn card(id: &str, state: &str, enqueued_at: &str) -> Value {
         json!({
             "id": id,
@@ -1066,12 +1072,14 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn done_card(id: &str, terminal_at: Option<&str>, enqueued_at: &str) -> Value {
         let mut value = card(id, "done", enqueued_at);
         value["terminal_at"] = json!(terminal_at);
         value
     }
 
+    #[cfg(unix)]
     fn wait_for_requests(seen: &Arc<Mutex<Vec<Value>>>, count: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while seen.lock().expect("lock").len() < count {
@@ -1120,6 +1128,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn fetch_board_reads_online_socket_and_sorts_done_newest_first() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workdir = dir.path();
@@ -1404,6 +1413,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn online_write_commands_send_expected_plugin_query_frames() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workdir = dir.path();
@@ -1457,6 +1467,7 @@ mod tests {
 
     /// 队首必须是「第 1 位」，不是线上 0-based 的「第 0 位」。
     #[test]
+    #[cfg(unix)]
     fn request_merge_displays_the_queue_head_as_first_position() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workdir = dir.path();
@@ -1513,6 +1524,7 @@ mod tests {
 
     /// 在线应答里的四个依赖字段逐条归一化；认不出形状的条目丢弃而不是猜。
     #[test]
+    #[cfg(unix)]
     fn online_snapshot_parses_dependency_fields() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workdir = dir.path();
@@ -1597,6 +1609,7 @@ mod tests {
 
     /// 旧 daemon 的应答没有这四个字段：一律回落为空，渲染与改版前完全一致。
     #[test]
+    #[cfg(unix)]
     fn online_snapshot_without_dependency_fields_defaults_to_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workdir = dir.path();
@@ -1784,6 +1797,7 @@ mod tests {
     /// 已经在跑（在线 + 已添加）时启动是幂等的：直接返回「已在运行」，
     /// 不重新安装、不拉任何进程。
     #[test]
+    #[cfg(unix)]
     fn start_project_kanban_reports_already_running() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workdir = dir.path();
@@ -1861,6 +1875,7 @@ mod tests {
     /// 桌面端以后每次扫描都以为这个项目仍被需要。macOS 上 `/tmp -> /private/tmp`
     /// 本身就构成这种情形。
     #[test]
+    #[cfg(unix)]
     fn stop_project_kanban_releases_residency_through_a_symlink() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");

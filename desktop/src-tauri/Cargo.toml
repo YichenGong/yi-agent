@@ -21,9 +21,12 @@ default = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-# `macos-private-api` 是透明窗口的前提：没有它 `transparent(true)` 在编译期
-# 就报 `TransparentWindowApiNotEnabled`。必须同时配 `tauri.conf.json` 的
-# `"macOSPrivateApi": true`，两者缺一不可。
+# `macos-private-api` 必须在基础 `tauri` 依赖上声明：tauri-build 的 manifest 检查
+# 只读 `[dependencies] tauri`（见 tauri-build src/manifest.rs find_dependency），
+# 忽略 target 专属表；若只在 cfg(macos) 表里开，macOS 上的 `macOSPrivateApi: true`
+# 合并后会直接 panic「add the `macos-private-api` feature」。该 feature 在
+# 非 macOS 上是 no-op（wry 的 transparent/fullscreen cfg 仅在 macOS 生效），
+# 故保留在基础依赖。
 tauri = { version = "2", features = ["macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,8 +43,6 @@ tokio = { version = "1", features = ["time"] }
 dirs = "6"
 # remote.json / remote-status.json 的唯一临时名需要它（并发写者不得共用同一路径）。
 uuid = { version = "1", features = ["v4"] }
-# flock 用于跨进程的读-改-写互斥。
-libc = "0.2"
 # 远端二进制下载后必须校验 sha256 才允许落盘。
 sha2 = "0.10"
 # 复用 tauri 已经拉进来的 reqwest（0.13）做阻塞下载，避免再多一棵依赖树。
@@ -53,6 +54,10 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 yi-agent-flags = { path = "../../yi-agent-rs/crates/yi-agent-flags" }
 # 实例状态根的唯一解析规则（零依赖，仅 std），与 sidecar 侧读同一份实现。
 yi-agent-paths = { path = "../../yi-agent-rs/crates/yi-agent-paths" }
+
+[target.'cfg(unix)'.dependencies]
+# flock 用于跨进程的读-改-写互斥（仅 Unix）。
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # 物理刘海探测与 NSWindow 层级：必须直接持有 AppKit 绑定，Tauri 的

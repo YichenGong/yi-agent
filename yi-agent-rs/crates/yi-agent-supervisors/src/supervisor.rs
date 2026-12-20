@@ -313,13 +313,15 @@ impl Supervisor {
             &self.layout.state_dir(&manifest.name),
             &self.layout.runtime_dir,
         ) {
-            Some(Ok(socket)) => std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+            Some(Ok(socket)) => {
+                yi_agent_store::ipc::transport::LocalStream::connect(&socket).is_ok()
+            }
             _ => false,
         }
     }
 
     /// 仅测试用：某托管进程当前的退避值。
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn backoff_for_test(&self, name: &str) -> Option<Duration> {
         self.running.get(name).map(|running| running.backoff)
     }
@@ -509,9 +511,11 @@ fn remove_stale_query_socket(path: &Path, log: &mut ChildLog) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     /// 写一份清单到 `<workdir>/.yi-agent/supervisors/<name>.json`。
+    #[cfg(unix)]
     fn write_manifest(workdir: &Path, name: &str, extra: &str) -> SupervisorManifest {
         let dir = workdir.join(".yi-agent").join("supervisors");
         std::fs::create_dir_all(&dir).unwrap();
@@ -527,6 +531,7 @@ mod tests {
     ///
     /// 返回解析后的清单：测试用 [`SupervisorManifest::query_socket_path`] 自己
     /// 算出真实路径，而不是手写拼接结果——长度回退规则改变时测试会跟着走。
+    #[cfg(unix)]
     fn write_long_running_manifest(
         workdir: &Path,
         name: &str,
@@ -551,6 +556,7 @@ mod tests {
     }
 
     /// 写全局 `flags.json`（**不是**项目层 `preferences.json`）。
+    #[cfg(unix)]
     fn set_switch(workdir: &Path, switch_key: &str, on: bool) {
         std::fs::create_dir_all(workdir.join(".yi-agent")).unwrap();
         std::fs::write(
@@ -561,11 +567,13 @@ mod tests {
     }
 
     /// 指向项目内 `flags.json` 的监督器：测试绝不碰真实 `$YI_AGENT_HOME`。
+    #[cfg(unix)]
     fn supervisor_for(workdir: &Path) -> Supervisor {
         Supervisor::new(Layout::for_workdir(workdir), "dev".to_string())
             .with_flags_path(workdir.join(".yi-agent/flags.json"))
     }
 
+    #[cfg(unix)]
     fn socket_of(manifest: &SupervisorManifest, layout: &Layout) -> PathBuf {
         manifest
             .query_socket_path(
@@ -578,6 +586,7 @@ mod tests {
     }
 
     /// 该路径此刻是否是一个 Unix socket 文件（不跟随父路径之外的东西）。
+    #[cfg(unix)]
     fn is_socket(path: &Path) -> bool {
         use std::os::unix::fs::FileTypeExt;
         std::fs::symlink_metadata(path)
@@ -587,6 +596,7 @@ mod tests {
 
     /// 留下一个「死 socket」：`bind` 后立刻丢掉监听者，文件留在磁盘上但无人
     /// 应答——这正是 `SIGKILL` 之后现场的形态。
+    #[cfg(unix)]
     fn leave_dead_socket(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         drop(std::os::unix::net::UnixListener::bind(path).unwrap());
@@ -596,6 +606,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn stop_removes_cached_query_socket_on_switch_off() {
         let dir = tempfile::tempdir().unwrap();
@@ -630,6 +641,7 @@ mod tests {
         supervisor.stop_all();
     }
 
+    #[cfg(unix)]
     #[test]
     fn stop_removes_cached_query_socket_when_manifest_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -662,6 +674,7 @@ mod tests {
         supervisor.stop_all();
     }
 
+    #[cfg(unix)]
     #[test]
     fn stop_does_not_remove_regular_file_at_query_socket_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -692,6 +705,7 @@ mod tests {
         supervisor.stop_all();
     }
 
+    #[cfg(unix)]
     #[test]
     fn repeated_failures_grow_the_backoff_up_to_the_cap() {
         let dir = tempfile::tempdir().unwrap();

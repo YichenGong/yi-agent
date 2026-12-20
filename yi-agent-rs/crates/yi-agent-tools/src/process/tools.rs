@@ -364,6 +364,22 @@ mod tests {
         }
     }
 
+    fn sleep_30() -> &'static str {
+        if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        }
+    }
+
+    fn ready_then_sleep(word: &str, secs: u32) -> String {
+        if cfg!(windows) {
+            format!("[Console]::Out.Write('{word}'); Start-Sleep -Seconds {secs}")
+        } else {
+            format!("printf {word}; sleep {secs}")
+        }
+    }
+
     #[tokio::test]
     async fn process_tools_start_list_read_kill() {
         let temp = TempDir::new().unwrap();
@@ -375,7 +391,7 @@ mod tests {
 
         let started = start
             .call(serde_json::json!({
-                "command": "printf ready; sleep 2",
+                "command": ready_then_sleep("ready", 2),
                 "name": "dev-server",
                 "ready_pattern": "ready",
                 "ready_timeout_sec": 2
@@ -408,7 +424,7 @@ mod tests {
             let start = ProcessStartTool::new(manager.clone());
             let read = ProcessReadTool::new(manager.clone());
             let result = start.call(serde_json::json!({
-                "command": "sleep 30", "name": name, "ready_pattern": "", "ready_timeout_sec": 0,
+                "command": sleep_30(), "name": name, "ready_pattern": "", "ready_timeout_sec": 0,
             })).await;
             if result.is_error {
                 manager.shutdown().await.unwrap();
@@ -448,7 +464,7 @@ mod tests {
         let attempt =
             tokio::spawn(async move {
                 start.call(serde_json::json!({
-                "command": "sleep 30", "ready_pattern": "never", "ready_timeout_sec": u64::MAX,
+                "command": sleep_30(), "ready_pattern": "never", "ready_timeout_sec": u64::MAX,
             })).await
             })
             .await;
@@ -504,7 +520,7 @@ mod tests {
             let kill = ProcessKillTool::new(manager.clone());
             let started = start
                 .call(serde_json::json!({
-                    "command": "printf selector-ready; sleep 30",
+                    "command": ready_then_sleep("selector-ready", 30),
                     "name": "selector-contract",
                     "ready_pattern": "selector-ready",
                     "ready_timeout_sec": 5

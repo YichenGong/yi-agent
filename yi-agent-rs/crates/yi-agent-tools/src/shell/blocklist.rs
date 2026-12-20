@@ -107,10 +107,80 @@ pub fn is_blocked(cmd: &str) -> Option<&'static str> {
         ]
     });
 
+    if let Some(reason) = windows_block_reason(cmd) {
+        return Some(reason);
+    }
     for (re, reason) in patterns.iter() {
         if re.is_match(cmd) {
             return Some(reason);
         }
+    }
+    None
+}
+
+/// Windows/PowerShell destructive commands.
+///
+/// POSIX rules above do not recognise PowerShell cmdlets or cmd.exe syntax, so
+/// these run as an additional layer. They are compiled on every platform so
+/// the rule tests run cross-platform.
+fn windows_block_reason(cmd: &str) -> Option<&'static str> {
+    static WINDOWS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    static DELETE_CMD: OnceLock<Regex> = OnceLock::new();
+    static RECURSE_FLAG: OnceLock<Regex> = OnceLock::new();
+    static ROOT_TARGET: OnceLock<Regex> = OnceLock::new();
+
+    let patterns = WINDOWS.get_or_init(|| {
+        vec![
+            (
+                Regex::new(r"(?i)\bformat(?:\.com)?\s+[a-z]:").unwrap(),
+                "format drive",
+            ),
+            (
+                Regex::new(r"(?i)\bformat-volume\b").unwrap(),
+                "format drive",
+            ),
+            (
+                Regex::new(r"(?i)\bdiskpart(?:\.exe)?\b").unwrap(),
+                "diskpart",
+            ),
+            (
+                Regex::new(r"(?i)\bstop-computer\b").unwrap(),
+                "Stop-Computer",
+            ),
+            (
+                Regex::new(r"(?i)\brestart-computer\b").unwrap(),
+                "Restart-Computer",
+            ),
+            (Regex::new(r"(?i)\bbcdedit(?:\.exe)?\b").unwrap(), "bcdedit"),
+            (Regex::new(r"(?i)\bclear-disk\b").unwrap(), "Clear-Disk"),
+            (
+                Regex::new(r"(?i)\binitialize-disk\b").unwrap(),
+                "Initialize-Disk",
+            ),
+            (
+                Regex::new(r"(?i)\bremove-partition\b").unwrap(),
+                "Remove-Partition",
+            ),
+        ]
+    });
+
+    for (re, reason) in patterns.iter() {
+        if re.is_match(cmd) {
+            return Some(reason);
+        }
+    }
+
+    let delete_cmd = DELETE_CMD.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s&|;])(?:remove-item|ri|rm|del|erase|rd|rmdir)(?:\.exe)?(?:\s|$)")
+            .unwrap()
+    });
+    let recurse =
+        RECURSE_FLAG.get_or_init(|| Regex::new(r"(?i)(?:^|\s)(?:-recurse|/s)(?:\s|$)").unwrap());
+    let root = ROOT_TARGET.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[\s"\'])(?:[a-z]:[\\/]*\*?(?:\s|["\']|$)|\\+(?:\s|["\']|$)|\$env:(?:systemroot|windir)\b|%systemroot%)"#).unwrap()
+    });
+    if delete_cmd.is_match(cmd) && recurse.is_match(cmd) && root.is_match(cmd) {
+        return Some("recursive delete of drive root");
     }
     None
 }
@@ -364,5 +434,37 @@ mod tests {
             is_blocked("rm -rf /etc/passwd"),
             Some("rm -rf system directory")
         );
+    }
+
+    #[test]
+    fn blocks_windows_destructive_commands() {
+        for cmd in [
+            r"Remove-Item -Recurse -Force C:\",
+            r"Remove-Item -Recurse -Force C:\*",
+            r"remove-item -force -recurse C:\",
+            r"rd /s /q C:\",
+            r"rmdir /s /q C:\",
+            r"format C:",
+            r"diskpart",
+            r"Restart-Computer -Force",
+            r"Stop-Computer",
+            r"bcdedit /set testsigning on",
+            r"Remove-Item -Recurse -Force $env:SystemRoot",
+        ] {
+            assert!(is_blocked(cmd).is_some(), "cmd should be blocked: {cmd}");
+        }
+    }
+
+    #[test]
+    fn allows_safe_windows_commands() {
+        for cmd in [
+            r"Remove-Item -Recurse -Force .\build",
+            r"Remove-Item -Recurse -Force C:\Users\me\repo\target",
+            r"Get-ChildItem C:\Users",
+            r"Format-Table",
+            r"Get-Volume",
+        ] {
+            assert_eq!(is_blocked(cmd), None, "cmd should be allowed: {cmd}");
+        }
     }
 }

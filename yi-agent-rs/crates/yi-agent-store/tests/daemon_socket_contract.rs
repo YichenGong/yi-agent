@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! 宿主侧对公共 daemon socket 契约的断言。
 //!
 //! 两侧读同一份 `contracts/fixtures/daemon-socket.json`，各自调用**真实**

@@ -9,6 +9,8 @@
 //! 这个唯一入口使用它们。信号/部分写这类负例需要绕过公开入口的小请求，
 //! 所以测试留在本模块内，不扩大生产 API。
 
+#![cfg(unix)]
+
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;

@@ -123,7 +123,7 @@ export const zhShell = {
   "app.aria.detailPanel": "会话详情",
   "app.aria.detailPanelToggle": "会话详情面板",
   "app.aria.sidebarExpand": "展开侧边栏",
-  "app.sidebar.expand": "展开侧边栏 (⌘B)",
+  "app.sidebar.expand": "展开侧边栏 ({mod}B)",
   "app.detail.expand": "展开会话详情",
   "app.detail.collapse": "收起会话详情",
   "app.detail.resizeAria": "调整会话详情栏宽度",

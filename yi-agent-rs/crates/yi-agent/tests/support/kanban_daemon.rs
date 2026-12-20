@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! 进程级测试的共享脚手架：短根布局、子进程守卫、Status 桩。
 //!
 //! 用 `path` 模块引用（`#[path = "support/kanban_daemon.rs"] mod support;`），不把

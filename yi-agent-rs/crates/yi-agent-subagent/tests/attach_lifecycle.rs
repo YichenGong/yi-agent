@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Attach/bring-up lifecycle: the real-daemon guarantees a conversation root
 //! relies on, with no per-turn fencing involved.
 //!

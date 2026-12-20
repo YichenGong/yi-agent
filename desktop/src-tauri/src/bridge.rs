@@ -941,7 +941,7 @@ pub fn restart_sidecar(app: AppHandle) -> Result<(), String> {
 /// Kill the current sidecar child so the supervisor loop respawns it with the
 /// freshly persisted settings. An already-dead child is fine (its kill error is
 /// ignored): the supervisor is about to restart it either way.
-fn kill_sidecar(app: &AppHandle, slot: &ProfileKey) {
+fn kill_sidecar<R: tauri::Runtime>(app: &AppHandle<R>, slot: &ProfileKey) {
     let taken = app
         .state::<Sidecar>()
         .slot(slot)
@@ -977,7 +977,7 @@ pub fn begin_shutdown<R: tauri::Runtime>(app: &AppHandle<R>) {
 /// （spec §4.6 障碍一：改个中继配置就把所有远端项目一起断开是用户可见事故）。
 ///
 /// 退出路径上紧跟 [`begin_shutdown`]：先禁止重生，再把进程真正杀掉。
-pub fn kill_all_slots(app: &AppHandle) {
+pub fn kill_all_slots<R: tauri::Runtime>(app: &AppHandle<R>) {
     for key in app.state::<Sidecar>().keys() {
         kill_sidecar(app, &key);
     }

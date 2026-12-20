@@ -122,6 +122,7 @@ pub fn spawn_detached(exe: &Path, project: &Path) -> std::io::Result<u32> {
     // setsid: 让子进程成为新会话的首领，脱离父进程的会话与进程组。
     // 没有这一步，app 以进程组信号退出时会把 daemon 一并杀掉，
     // 「关掉 app 后看板继续跑」就不成立。
+    #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
@@ -130,6 +131,17 @@ pub fn spawn_detached(exe: &Path, project: &Path) -> std::io::Result<u32> {
             }
             Ok(())
         });
+    }
+    // Windows 没有 setsid：CREATE_NEW_PROCESS_GROUP 让 daemon 不随调用方的
+    // 进程组退出，DETACHED_PROCESS 不继承父控制台，CREATE_NO_WINDOW 不给它
+    // 弹出新控制台窗口。三者合起来等价于脱离。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
     Ok(command.spawn()?.id())
 }
@@ -150,7 +162,7 @@ fn wait_ready_for(project: &Path, limit: &yi_agent_store::deadline::Deadline) ->
     wait_ready_in_for(&runtime_dir(project), limit)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn wait_ready_in(runtime: &Path, timeout: Duration) -> bool {
     let deadline = yi_agent_store::deadline::Deadline::after(timeout);
     wait_ready_in_for(runtime, &deadline)
@@ -242,7 +254,7 @@ fn stop_in(runtime: &Path, project: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

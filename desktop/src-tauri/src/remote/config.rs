@@ -85,11 +85,13 @@ pub fn save(path: &Path, config: &RemoteConfig) -> io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let lock_path = path.with_extension("json.lock");
-    // 锁文件只用来 `flock`，内容永远不读也不写；显式 `truncate(false)` 是为了
+    // 锁文件只用来加文件锁，内容永远不读也不写；显式 `truncate(false)` 是为了
     // 说明"不截断"是有意的：`create(true)` 配 `write(true)` 在 clippy 看来是
-    // 未定义意图，而截断一个正被别人持锁的锁文件没有任何好处。
+    // 未定义意图，而截断一个正被别人持锁的锁文件没有任何好处。`read(true)`
+    // 是 Windows `LockFileEx` 句柄权限的要求。
     let lock = File::options()
         .create(true)
+        .read(true)
         .write(true)
         .truncate(false)
         .open(&lock_path)?;
@@ -98,23 +100,47 @@ pub fn save(path: &Path, config: &RemoteConfig) -> io::Result<()> {
     let body = serde_json::to_string_pretty(config).map_err(io::Error::other)?;
     let tmp = temp_path(path);
     std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)
+    replace_file_atomic(&tmp, path)
 }
 
-/// `flock(LOCK_EX)`，被信号打断则重试。
+/// 阻塞排他锁，被信号打断则重试。
 fn lock_exclusive(file: &File) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd;
     loop {
-        // SAFETY: `file` 活得比这次调用久，fd 有效。
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc == 0 {
-            return Ok(());
+        match file.lock() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            continue;
+    }
+}
+
+/// 原子替换：Unix 直接 `fs::rename`；Windows 上杀软/索引器可能短暂占用目标文件，
+/// `rename` 会瞬时返回 `PermissionDenied` / `AlreadyExists`，按 10/20/30/40/50 ms
+/// 退避重试。
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dst)
+    }
+    #[cfg(windows)]
+    {
+        const BACKOFF_MS: [u64; 5] = [10, 20, 30, 40, 50];
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+                    ) && attempt < BACKOFF_MS.len() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        return Err(error);
     }
 }
 

@@ -16,6 +16,10 @@
 //! 所有用户态状态都受同一个 deadline 约束，结束后由 [`process::ChildSession`]
 //! 一次性清理进程组。
 
+#[cfg(unix)]
+mod process;
+#[cfg(windows)]
+#[path = "describe/process_windows.rs"]
 mod process;
 
 use std::time::{Duration, Instant};
@@ -103,7 +107,7 @@ impl DescribePolicy {
     }
 
     /// 测试用的短预算：仍走同一套断言。
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn shortened(timeout: Duration) -> Self {
         Self::with_stdout_limit(timeout, 1024 * 1024)
     }
@@ -133,7 +137,7 @@ impl DescribePolicy {
     }
 
     /// 测试用：短预算 + 指定的 stdout 硬上限。
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_stdout_limit(timeout: Duration, stdout_limit: usize) -> Self {
         Self::checked(
             timeout,
@@ -186,6 +190,7 @@ pub(super) enum DescribeError {
         stage: &'static str,
         source: std::io::Error,
     },
+    #[cfg_attr(not(unix), allow(dead_code))]
     OwnershipLost,
     CleanupFailed(String),
     WithCleanup {
@@ -553,5 +558,5 @@ pub(super) fn describe(
     describe_with_clock(command, policy, should_stop, &mut |_| Instant::now())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -271,7 +271,7 @@ fn drive_supervision_file(
 ///
 /// 不是运行时依赖，也不是给 supervisors 开的测试 API：只在 cfg(test) 里按路径
 /// 编进本 crate 的测试模块。fixture 本身只依赖 std/tempfile/serde_json。
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(dead_code)] // Shared fixture: each test crate uses a different subset of fields.
 #[path = "../../yi-agent-supervisors/src/refresh/describe/fixture.rs"]
 mod refresh_fixture;
@@ -297,6 +297,7 @@ mod tests {
 
     /// 一个假子进程：把 pid 写进 marker 后睡到被杀。与 supervisors 的测试同款，
     /// 免得这条测试依赖真实插件二进制。
+    #[cfg(unix)]
     fn write_fake_child(dir: &Path, marker: &Path) -> PathBuf {
         let script = dir.join("child.sh");
         std::fs::write(
@@ -318,6 +319,7 @@ mod tests {
     /// 键必须是注册表里的名字——未注册的一律读成关。
     ///
     /// 返回 `(child, flags_path)`，后者供 [`serve_armed`] 注入。
+    #[cfg(unix)]
     fn armed_project(workdir: &Path, marker: &Path) -> (PathBuf, PathBuf) {
         let child = write_fake_child(workdir, marker);
         let manifests = workdir.join(".yi-agent").join("supervisors");
@@ -344,6 +346,7 @@ mod tests {
     /// **两处注入都不可省**：测试二进制的 `build_kind()` 恒为 `release`，
     /// `release` 下任何 flag 都不生效；不注入 dev 就永远看不到子进程起来，
     /// 这些测试会静默变成"断言一条死路径"。
+    #[cfg(unix)]
     fn serve_armed(workdir: &Path, flags: &Path) -> SuperviseHandle {
         // 不刷新清单：这里的"插件"是忽略 argv 的假脚本，把它当 `manifest`
         // 调会写出 marker（假阳性）并空等满超时。校准行为另有专门用例。
@@ -362,6 +365,7 @@ mod tests {
     /// 单元测试并发跑，被测的 daemon 线程几秒内根本拿不到调度。断言写的是
     /// 「子进程会被拉起」，固定 3s 却把「机器有多空」写了进去。20s 是 backstop：
     /// 正常情况毫秒级返回，只有真的永不成立才会走满。
+    #[cfg(unix)]
     const SETTLE_BUDGET: Duration = Duration::from_secs(20);
 
     /// 观测「被测进程已按前置条件启动」的预算，只用于**前置条件**，不用于被测性质。
@@ -376,8 +380,10 @@ mod tests {
     /// 不能用「宽一点」糊过去：把被测性质也放进同一个预算，就等于又按机器速度打分。
     /// 所以这里只放宽前置条件，`recv_timeout(2s)` 保持原样——停止必须立即生效，
     /// 那条断言本身就是被测属性。
+    #[cfg(unix)]
     const SPAWN_BUDGET: Duration = Duration::from_secs(120);
 
+    #[cfg(unix)]
     fn wait_for(path: &Path, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -395,6 +401,7 @@ mod tests {
     }
 
     /// 子进程是否还活着。`kill(pid, 0)` 只探存在性，不发信号。
+    #[cfg(unix)]
     fn pids_alive(marker: &Path) -> bool {
         let Ok(raw) = std::fs::read_to_string(marker) else {
             return false;
@@ -407,6 +414,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_served_project_starts_its_switched_on_child() {
         let _guard = exclusive();
         let dir = tempfile::tempdir().unwrap();
@@ -422,6 +430,7 @@ mod tests {
         handle.stop();
     }
     #[test]
+    #[cfg(unix)]
     fn an_idle_handle_does_not_supervise() {
         let _guard = exclusive();
         let dir = tempfile::tempdir().unwrap();
@@ -442,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_rule_supervises_only_what_this_process_started() {
         let _guard = exclusive();
         let owned_dir = tempfile::tempdir().unwrap();
@@ -475,6 +485,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn dropping_the_handle_stops_supervision() {
         let _guard = exclusive();
         let dir = tempfile::tempdir().unwrap();
@@ -518,6 +529,7 @@ mod tests {
     ///
     /// 走真实 `serve_with_environment`（不是 `serve_without_manifest_refresh`），
     /// 所以这里检验的是生产接线，而不是某条测试专用捷径。
+    #[cfg(unix)]
     fn assert_refresh_shutdown(use_drop: bool) {
         let _guard = exclusive();
         let fixture = super::refresh_fixture::PluginFixture::new();
@@ -560,17 +572,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn stopping_during_manifest_refresh_joins_promptly() {
         assert_refresh_shutdown(false);
     }
 
     #[test]
+    #[cfg(unix)]
     fn dropping_during_manifest_refresh_joins_promptly() {
         assert_refresh_shutdown(true);
     }
 
     /// 一个慢插件只该拖住它自己：生产 15 秒预算走完后，后面的插件正常起跑并可查询。
     #[test]
+    #[cfg(unix)]
     fn a_slow_description_does_not_block_later_supervision() {
         let _guard = exclusive();
         let fixture = super::refresh_fixture::PluginFixture::new();
@@ -623,6 +638,7 @@ mod tests {
     }
 
     /// 连到插件 socket 发一行请求，读回一行 JSON。
+    #[cfg(unix)]
     fn probe_plugin(socket: &Path) -> serde_json::Value {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;

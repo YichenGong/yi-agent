@@ -83,13 +83,18 @@ pub fn daemon_socket_with_home(runtime: &Path, home: &Path) -> Result<PathBuf, D
         .join("sockets")
         .join(digest16(runtime));
     let candidate = directory.join("runtime.sock");
-    let bytes = candidate.as_os_str().as_encoded_bytes().len();
-    if bytes > MAX_SOCKET_PATH_BYTES {
-        return Err(DaemonSocketError::PathTooLong {
-            bytes,
-            limit: MAX_SOCKET_PATH_BYTES,
-            path: candidate,
-        });
+    // `sun_path` is a Unix socket address limit. On Windows the path is mapped
+    // onto a Named Pipe by hashing, so its length is not a binding constraint.
+    #[cfg(unix)]
+    {
+        let bytes = candidate.as_os_str().as_encoded_bytes().len();
+        if bytes > MAX_SOCKET_PATH_BYTES {
+            return Err(DaemonSocketError::PathTooLong {
+                bytes,
+                limit: MAX_SOCKET_PATH_BYTES,
+                path: candidate,
+            });
+        }
     }
     Ok(candidate)
 }
@@ -98,11 +103,11 @@ pub fn daemon_socket_with_home(runtime: &Path, home: &Path) -> Result<PathBuf, D
 pub fn daemon_socket_for(runtime: &Path) -> Result<PathBuf, DaemonSocketError> {
     let instance = std::env::var_os("YI_AGENT_INSTANCE_HOME");
     let override_home = std::env::var_os("YI_AGENT_HOME");
-    let home = std::env::var_os("HOME");
+    let home = yi_agent_paths::os_home();
     let home = instance_home_from_values(
         instance.as_deref(),
         override_home.as_deref(),
-        home.as_deref(),
+        home.as_deref().map(Path::as_os_str),
     )?;
     daemon_socket_with_home(runtime, &home)
 }
@@ -204,10 +209,7 @@ mod tests {
 
     #[test]
     fn the_digest_uses_canonical_bytes() {
-        let root = tempfile::Builder::new()
-            .prefix("kd")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = tempfile::Builder::new().prefix("kd").tempdir().unwrap();
         let canonical = std::fs::canonicalize(root.path()).unwrap();
         assert_eq!(digest16(&canonical), digest16(root.path()));
     }

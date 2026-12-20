@@ -62,6 +62,17 @@ pub struct Daemon {
     stop: Arc<AtomicBool>,
     coordinator: Arc<RuntimeCoordinator>,
     listener: Option<JoinHandle<()>>,
+    /// Another handle to the bound listener, used by [`Self::stop_listener`] to
+    /// wake the accept wait without waiting out the poll interval.
+    ///
+    /// Windows-only on purpose: on Unix a cloned listener keeps the listening
+    /// fd alive after the accept thread has exited (and after the socket node
+    /// is unlinked), so a late connect lands in a backlog nobody will ever
+    /// accept and the client blocks until its reply deadline -- a 30s stall
+    /// instead of an immediate reset. Unix keeps the historical
+    /// self-connection wake below, which needs no extra fd.
+    #[cfg(windows)]
+    listener_wake: Option<LocalListener>,
     /// Orphaned tasks the startup sweep reclaimed, reported to the caller
     /// instead of printed. Whoever owns the terminal must decide how this
     /// reaches the user: a bare write corrupts a live TUI frame, because the
@@ -96,7 +107,7 @@ impl Daemon {
         raise_file_descriptor_limit();
         let runtime_dir = runtime_dir.as_ref();
         fs::create_dir_all(runtime_dir)?;
-        fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
+        restrict_dir_permissions(runtime_dir)?;
 
         let socket_path = socket_path_for(runtime_dir)?;
         let lock_path = runtime_dir.join("runtime.lock");
@@ -111,6 +122,7 @@ impl Daemon {
         // so any socket node still on disk was left by a killed process. `bind`
         // fails with `EADDRINUSE` on an existing path, so the stale node must go
         // before we bind our own listener.
+        #[cfg(unix)]
         remove_if_exists(&socket_path)?;
         let mut repository = RuntimeRepository::open(database_path.as_ref())?;
         repository.recover_inflight_tasks()?;
@@ -141,9 +153,9 @@ impl Daemon {
         // behind: those returns are common in tests and on a mismatched build.
         if let Some(socket_dir) = socket_path.parent() {
             fs::create_dir_all(socket_dir)?;
-            fs::set_permissions(socket_dir, fs::Permissions::from_mode(0o700))?;
+            restrict_dir_permissions(socket_dir)?;
         }
-        let listener = match UnixListener::bind(&socket_path) {
+        let listener = match LocalListener::bind(&socket_path) {
             Ok(listener) => listener,
             Err(error) => {
                 if let Some(socket_dir) = socket_path.parent() {
@@ -152,20 +164,19 @@ impl Daemon {
                 return Err(error.into());
             }
         };
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        restrict_socket_permissions(&socket_path)?;
         // Record the socket node's identity so the exit path can tell our node
         // apart from a replacement bound at the same path after this directory
         // was rebuilt.
-        let socket_identity = {
-            use std::os::unix::fs::MetadataExt;
-            fs::symlink_metadata(&socket_path)
-                .map(|metadata| (metadata.dev(), metadata.ino()))
-                .ok()
-        };
+        let socket_identity = socket_node_identity(&socket_path);
         // Stays non-blocking: `accept` runs only after the poll reports
         // readiness, but the peer can disconnect in between, and that must
         // surface as `WouldBlock` rather than blocking the loop.
         listener.set_nonblocking(true)?;
+        // A second handle lets the stop path wake the accept wait directly
+        // instead of relying on a self-connection (which Named Pipes lack).
+        #[cfg(windows)]
+        let listener_wake = listener.clone();
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -285,18 +296,15 @@ impl Daemon {
                 // keeps `thread_stop` on a fixed cadence without adding the
                 // wait's whole duration to every request, which is what the old
                 // non-blocking-plus-sleep shape did.
-                let ready = match daemon_accept_wait(&listener, DAEMON_ACCEPT_POLL) {
-                    Ok(ready) => ready,
-                    Err(error) => {
-                        tracing::error!(error = %error, "daemon accept poll failed; retrying");
-                        continue;
-                    }
-                };
-                if !ready {
-                    continue;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => {
+                match listener.accept_with_timeout(DAEMON_ACCEPT_POLL) {
+                    Ok(Some(stream)) => {
+                        // Hand the connection to a handler even when a stop is
+                        // already in flight: the peer may have connected in the
+                        // window before the node was unlinked, and dropping it
+                        // here turns a readable reply (including `Stopping`)
+                        // into an `UnexpectedEof` the caller must treat as an
+                        // ambiguous delivery. The loop condition exits after
+                        // this pass, and shutdown joins the handler.
                         let database_path = database_path.clone();
                         let request_context = Arc::clone(&request_context);
                         let stop = Arc::clone(&thread_stop);
@@ -327,8 +335,12 @@ impl Daemon {
                         handlers.retain(|handle| !handle.is_finished());
                         handlers.push(handler);
                     }
+                    Ok(None) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        tracing::error!(error = %error, "daemon accept failed; retrying");
+                    }
                 }
             }
             let handlers = std::mem::take(
@@ -353,6 +365,8 @@ impl Daemon {
             stop,
             coordinator: daemon_coordinator,
             listener: Some(listener),
+            #[cfg(windows)]
+            listener_wake: Some(listener_wake),
             reclaimed_orphans,
             _instance_lock: instance_lock,
         })
@@ -428,9 +442,19 @@ impl Daemon {
 
     fn stop_listener(&mut self) -> Result<(), IpcError> {
         self.stop.store(true, Ordering::Release);
-        // Wake the accept loop so shutdown does not wait out the poll interval:
-        // the connection makes the listener readable, so `poll` returns at once.
-        let _ = UnixStream::connect(&self.socket_path);
+        // Wake the accept loop so shutdown does not wait out the poll interval.
+        #[cfg(windows)]
+        if let Some(wake) = self.listener_wake.take() {
+            wake.wake_accept();
+        }
+        // Unix: the historical self-connection makes the accept wait return at
+        // once. Deliberately a fresh connection rather than a cloned listener
+        // handle: the clone would keep the listening fd alive past the accept
+        // thread's exit (see `listener_wake`).
+        #[cfg(unix)]
+        {
+            let _ = LocalStream::connect(&self.socket_path);
+        }
         if let Some(listener) = self.listener.take() {
             listener.join().map_err(|_| IpcError::ListenerPanicked)?;
         }
@@ -455,6 +479,7 @@ impl Daemon {
 /// limit (256 on macOS) is easily exhausted, at which point `accept` fails with
 /// `EMFILE` and the listener thread exits, dropping every connection. Raising
 /// the soft limit toward the hard limit lets the daemon keep serving.
+#[cfg(unix)]
 pub(crate) fn raise_file_descriptor_limit() {
     static RAISED: std::sync::Once = std::sync::Once::new();
     RAISED.call_once(|| {
@@ -483,6 +508,52 @@ pub(crate) fn raise_file_descriptor_limit() {
     });
 }
 
+#[cfg(not(unix))]
+pub(crate) fn raise_file_descriptor_limit() {}
+
+/// Restricts a directory to the owning user (no-op on Windows, where the ACL
+/// on the instance home carries this).
+fn restrict_dir_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Restricts a socket node to the owning user (no-op on Windows).
+fn restrict_socket_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// The `(dev, ino)` identity used to tell our socket node from a replacement.
+fn socket_node_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path)
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// The exclusive instance lock for one runtime directory.
 ///
 /// Backed by an advisory `flock` on `runtime.lock` rather than a PID file, so
@@ -508,26 +579,20 @@ impl InstanceLock {
     fn acquire(runtime_dir: &Path, lock_path: &Path) -> Result<Self, IpcError> {
         let file = OpenOptions::new()
             .create(true)
+            .read(true)
             .write(true)
             .truncate(false)
             .open(lock_path)?;
-        let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if outcome == 0 {
-            return Ok(Self { _file: file });
-        }
-        let error = std::io::Error::last_os_error();
-        // `EWOULDBLOCK` is how a held advisory lock reports contention; anything
-        // else is a real failure (a bad descriptor, an unsupported filesystem)
-        // and must not be misreported as "another daemon is running".
-        if matches!(
-            error.raw_os_error(),
-            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-        ) {
-            return Err(IpcError::AlreadyRunning {
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            // `WouldBlock` is how a held advisory lock reports contention; anything
+            // else is a real failure (a bad descriptor, an unsupported filesystem)
+            // and must not be misreported as "another daemon is running".
+            Err(std::fs::TryLockError::WouldBlock) => Err(IpcError::AlreadyRunning {
                 path: runtime_dir.to_path_buf(),
-            });
+            }),
+            Err(std::fs::TryLockError::Error(error)) => Err(IpcError::Io(error)),
         }
-        Err(IpcError::Io(error))
     }
 }
 
@@ -569,6 +634,7 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<(), std::io::Error> {
 /// daemon would then unlink *its* socket, stranding the replacement the same way
 /// this whole design exists to prevent. Comparing `(dev, ino)` deletes only the
 /// node this daemon bound.
+#[cfg(unix)]
 pub(crate) fn remove_socket_if_same_inode(path: &Path, expected: Option<(u64, u64)>) {
     use std::os::unix::fs::MetadataExt;
     // No recorded identity means we cannot tell our node from someone else's, so
@@ -584,33 +650,10 @@ pub(crate) fn remove_socket_if_same_inode(path: &Path, expected: Option<(u64, u6
     }
 }
 
-/// Wait until the listener is readable (a connection is pending) or the timeout
-/// elapses; the granularity matches [`DAEMON_ACCEPT_POLL`].
-///
-/// `poll(2)` replaces "non-blocking plus sleep", so a connection returns
-/// immediately rather than adding a blind 0-10ms wait to every request, while
-/// `thread_stop` still gets checked on a fixed cadence.
-pub(crate) fn daemon_accept_wait(
-    listener: &UnixListener,
-    timeout: Duration,
-) -> std::io::Result<bool> {
-    let mut descriptor = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let milliseconds = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-    // SAFETY: one initialized `pollfd`, so `nfds = 1` matches it; `poll` only
-    // reads `fd`/`events` and writes `revents`. There are no other pointer
-    // arguments.
-    let ready = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
-    match ready {
-        // Timed out: no connection arrived.
-        0 => Ok(false),
-        // Readable, or hung up: `accept` reports the specific error if so.
-        count if count > 0 => Ok(true),
-        _ => Err(std::io::Error::last_os_error()),
-    }
+/// No Unix socket node exists on Windows; nothing to unlink.
+#[cfg(not(unix))]
+pub(crate) fn remove_socket_if_same_inode(path: &Path, expected: Option<(u64, u64)>) {
+    let _ = (path, expected);
 }
 
 /// accept wait granularity: it only decides how often `thread_stop` is checked,
@@ -636,7 +679,7 @@ fn envelope_version(frame: &[u8]) -> Option<u32> {
 }
 
 pub(crate) fn handle_client(
-    mut stream: UnixStream,
+    mut stream: LocalStream,
     database_path: &Path,
     context: &RequestContext,
     stop: &Arc<AtomicBool>,
@@ -795,7 +838,7 @@ pub(crate) fn handle_client(
 }
 
 pub(crate) fn respond_to_subscription_result(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     request_id: &str,
     result: Result<(), SubscriptionFailure>,
 ) -> Result<(), IpcError> {
@@ -913,7 +956,7 @@ pub(crate) fn prepare_coordinator_for_stop(
 }
 
 pub(crate) fn write_response_frame(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     request_id: &str,
     event_id: Option<i64>,
     response: &IpcResponse,
@@ -933,7 +976,7 @@ pub(crate) fn write_response_frame(
 /// instead, sleeping briefly until the peer drains the buffer or the deadline
 /// expires.
 pub(crate) fn write_frame_until(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     bytes: &[u8],
     deadline: Instant,
 ) -> Result<(), IpcError> {
@@ -969,7 +1012,7 @@ pub(crate) fn write_frame_until(
 }
 
 pub(crate) fn write_envelope_frame(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     envelope: &ResponseEnvelope,
 ) -> Result<(), IpcError> {
     let frame = match encode_envelope(envelope) {
@@ -2017,7 +2060,7 @@ mod request_context_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod watchdog_tick_tests {
     //! spec §3.3 的「驱动路径」回归：从 daemon 线程每分调用的那条路径证明
     //! 越限 attempt 真的会被终止。
@@ -2283,7 +2326,7 @@ mod watchdog_tick_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod schema_preflight_tests {
     use super::*;
 

@@ -25,9 +25,37 @@ fn non_blank_path(value: Option<&Path>) -> Option<&Path> {
     non_blank_os(Some(p.as_os_str())).map(|_| p)
 }
 
+fn os_home_from(
+    home: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+    homedrive: Option<&OsStr>,
+    homepath: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(val) = non_blank_os(home) {
+        return Some(PathBuf::from(val));
+    }
+    if let Some(val) = non_blank_os(userprofile) {
+        return Some(PathBuf::from(val));
+    }
+    if let (Some(drive), Some(path)) = (non_blank_os(homedrive), non_blank_os(homepath)) {
+        let mut combined = OsString::from(drive);
+        combined.push(path);
+        return Some(PathBuf::from(combined));
+    }
+    None
+}
+
 pub fn os_home() -> Option<PathBuf> {
-    let val: OsString = std::env::var_os("HOME")?;
-    non_blank_os(Some(val.as_os_str())).map(PathBuf::from)
+    let home = std::env::var_os("HOME");
+    let userprofile = std::env::var_os("USERPROFILE");
+    let homedrive = std::env::var_os("HOMEDRIVE");
+    let homepath = std::env::var_os("HOMEPATH");
+    os_home_from(
+        home.as_deref(),
+        userprofile.as_deref(),
+        homedrive.as_deref(),
+        homepath.as_deref(),
+    )
 }
 
 pub fn instance_home_from_env(
@@ -139,6 +167,33 @@ mod tests {
             ),
             Some(PathBuf::from("/tmp/dev-a/.yi-agent"))
         );
+    }
+
+    #[test]
+    fn os_home_falls_back_to_userprofile_then_homedrive_homepath() {
+        assert_eq!(
+            os_home_from(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new(r"C:\Users\alice")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            os_home_from(None, Some(OsStr::new(r"C:\Users\alice")), None, None),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(
+            os_home_from(
+                Some(OsStr::new("   ")),
+                None,
+                Some(OsStr::new("C:")),
+                Some(OsStr::new(r"\Users\alice")),
+            ),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(os_home_from(None, None, Some(OsStr::new("C:")), None), None);
     }
 
     #[test]

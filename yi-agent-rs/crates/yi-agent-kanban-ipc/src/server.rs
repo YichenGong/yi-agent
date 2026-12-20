@@ -9,13 +9,12 @@
 //! 应答 `{"type":"plugin.result","value":..}` 或 `{"type":"plugin.error","error":".."}`。
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use serde_json::json;
 
 use crate::wire::MAX_FRAME_BYTES;
 
@@ -41,8 +40,8 @@ pub trait Dispatch: Send + Sync {
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(4);
 /// `keep_going` 的检查粒度，兼作 accept 的等待上限。
 ///
-/// 连接到达时 [`wait_readable`] 立刻返回，故这个值**不再**是每次查询的固有
-/// 延迟；它只是「多久回头看一眼 `keep_going`」。
+/// 连接到达时 [`LocalListener::accept_with_timeout`] 立刻返回，故这个值**不再**
+/// 是每次查询的固有延迟；它只是「多久回头看一眼 `keep_going`」。
 const ACCEPT_POLL: Duration = Duration::from_millis(200);
 
 struct EvaluatedReply {
@@ -110,7 +109,7 @@ fn error_frame(message: &str) -> Vec<u8> {
 /// 读超时的作用是防止一个连上来却不说话的对端占住线程；对端既然已经走了，
 /// 就没有可防的对象。真正的判断依据是下面的 `read`：它会干净地返回 `Ok(0)`。
 /// 因此这里只忽略**这一类**失败，其余 I/O 错误照旧上报。
-fn serve_connection<D: Dispatch>(dispatch: &D, stream: UnixStream) -> std::io::Result<()> {
+fn serve_connection<D: Dispatch>(dispatch: &D, stream: crate::LocalStream) -> std::io::Result<()> {
     // 监听 socket 是非阻塞的（循环要能被 `keep_going` 打断），而 **accept 出来的
     // 连接会继承这个标志**（macOS 实测：`O_NONBLOCK` 真被复制过去）。不显式改回
     // 阻塞，下面 `read_until` 在请求还没到达时就返回 `EAGAIN`，于是每个查询都
@@ -119,12 +118,17 @@ fn serve_connection<D: Dispatch>(dispatch: &D, stream: UnixStream) -> std::io::R
     //
     // 宿主侧 `guardian::prepare_control_stream` 早就这么做，此处此前漏了。
     stream.set_nonblocking(false)?;
-    if let Err(error) = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT)) {
-        // EINVAL：对端已关闭（见上）。除了这一种，别的错误仍要冒泡。
-        if error.raw_os_error() != Some(libc::EINVAL) {
-            return Err(error);
+    #[cfg(unix)]
+    {
+        if let Err(error) = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT)) {
+            // EINVAL：对端已关闭（见上）。除了这一种，别的错误仍要冒泡。
+            if error.raw_os_error() != Some(libc::EINVAL) {
+                return Err(error);
+            }
         }
     }
+    #[cfg(not(unix))]
+    stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = Vec::new();
     let read = reader.read_until(b'\n', &mut line)?;
@@ -146,29 +150,6 @@ fn serve_connection<D: Dispatch>(dispatch: &D, stream: UnixStream) -> std::io::R
     Ok(())
 }
 
-/// 等到 listener 可读(有连接待 accept)，或超时。
-///
-/// 返回 `true` 表示可以 `accept`；`false` 表示超时——调用方借此保持
-/// `keep_going` 的检查粒度，同时不给连接引入 `ACCEPT_POLL` 的固有延迟。
-fn wait_readable(listener: &UnixListener, timeout: Duration) -> std::io::Result<bool> {
-    let mut descriptor = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let milliseconds = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-    // SAFETY: `descriptor` 是一个已初始化的 `pollfd`，`poll` 只读它的 `fd`/`events`
-    // 并写 `revents`；`nfds = 1` 与之匹配。没有其它指针参数。
-    let ready = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
-    match ready {
-        // 超时：没有连接。
-        0 => Ok(false),
-        // 一个待 accept 的连接（或挂断等情况，`accept` 会给出具体错误）。
-        count if count > 0 => Ok(true),
-        _ => Err(std::io::Error::last_os_error()),
-    }
-}
-
 /// 绑定并服务，直到 `keep_going` 返回 false。阻塞调用；调用方放到自己的线程里。
 pub fn serve_with<D, F>(socket: &Path, dispatch: Arc<D>, keep_going: F) -> std::io::Result<()>
 where
@@ -179,28 +160,29 @@ where
         std::fs::create_dir_all(parent)?;
     }
     // 进程被杀后 socket 文件会留在原地；EADDRINUSE 会挡住重启，所以先清掉。
+    // Windows 的 Named Pipe 不落文件节点，且占位路径可能对应真实文件，不删。
+    #[cfg(unix)]
     let _ = std::fs::remove_file(socket);
-    let listener = UnixListener::bind(socket)?;
-    // 仍设非阻塞：`accept` 只在 `poll` 说可读之后调用，但两者之间对端可能已
+    let listener = crate::LocalListener::bind(socket)?;
+    // 仍设非阻塞：Unix 下 accept 只在 poll 报告可读之后调用，但两者之间对端可能已
     // 断开，那时我们要拿到 `WouldBlock` 而不是卡住。
     listener.set_nonblocking(true)?;
     while keep_going() {
-        // 连接一到就返回；超时才回到 `keep_going` 检查（粒度不变）。
-        if !wait_readable(&listener, ACCEPT_POLL)? {
-            continue;
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
+        match listener.accept_with_timeout(ACCEPT_POLL) {
+            Ok(Some(stream)) => {
                 // 单条连接的失败不得拖垮监听：记下就走，继续服务下一个。
                 if let Err(error) = serve_connection(dispatch.as_ref(), stream) {
                     eprintln!("yi-agent kanban: query connection failed: {error}");
                 }
             }
-            // `poll` 与 `accept` 之间对端断开：等下一次事件即可。
+            Ok(None) => {}
+            // poll/accept 之间对端断开：等下一次事件即可。
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
+    #[cfg(unix)]
     let _ = std::fs::remove_file(socket);
     Ok(())
 }
@@ -208,6 +190,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
     use std::sync::Mutex;
 
     /// 用桩替代真实业务逻辑：这一层只该关心编解码，测试也只需证明这一点。
@@ -289,6 +273,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_deep_state_dir_still_binds_and_answers() {
         // 这是本 spec 存在的理由：深项目路径下，查询 socket 必须在**回退位置**
@@ -343,6 +328,7 @@ mod tests {
         handle.join().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_client_that_connects_and_leaves_does_not_stop_serving() {
         let dir = tempfile::tempdir().unwrap();
@@ -389,6 +375,7 @@ mod tests {
     /// **对端已关闭**的 AF_UNIX socket 调用它返回 `EINVAL`。宿主每 500ms 探活一次，
     /// 于是日志被 `query connection failed: Invalid argument (os error 22)` 淹没
     /// （实测单日 1.9 万条），真正的问题被埋掉。探活是正常现象，不该报错。
+    #[cfg(unix)]
     #[test]
     fn a_bare_liveness_probe_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -439,20 +426,24 @@ mod tests {
 
     /// 核心不变量：探活连接（对端已关闭）必须被当作「没有请求可答」，而不是
     /// 一条 I/O 错误。这条直接锁住 `serve_connection` 的契约。
+    #[cfg(unix)]
     #[test]
     fn serving_a_probe_that_already_left_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let socket = socket_path(dir.path()).expect("temp dir fits");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = crate::LocalListener::bind(&socket).unwrap();
         let dispatch = fake();
 
         // 必须**先连再彻底关闭、且等内核把 FIN 送达**，`accept` 才会拿到一条
         // 「fd 有效但对端已走」的连接——这正是宿主探活留下的状态。只 `shutdown`
         // 不 drop 时 macOS 仍会让 `set_read_timeout` 成功，测不出问题。
-        let peer = UnixStream::connect(&socket).expect("connect");
+        let peer = crate::LocalStream::connect(&socket).expect("connect");
         drop(peer);
         std::thread::sleep(Duration::from_millis(50));
-        let (stream, _) = listener.accept().unwrap();
+        let stream = listener
+            .accept_with_timeout(Duration::from_secs(5))
+            .expect("accept must not error")
+            .expect("probe connection must be accepted");
 
         let outcome = serve_connection(dispatch.as_ref(), stream);
         assert!(
@@ -469,11 +460,12 @@ mod tests {
     /// `Resource temporarily unavailable`，看板对每次查询都答不上来——实测表现
     /// 就是「开关打开了、界面永远没有板」。Linux 不复制 `O_NONBLOCK`，所以这条
     /// 缺陷在 Linux CI 上不会暴露，只能靠断言标志位守住。
+    #[cfg(unix)]
     #[test]
     fn an_accepted_connection_is_made_blocking_before_it_is_read() {
         let dir = tempfile::tempdir().unwrap();
         let socket = socket_path(dir.path()).expect("temp dir fits");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = crate::LocalListener::bind(&socket).unwrap();
         // 模拟 serve_with 的做法：先设为非阻塞再 accept。
         listener.set_nonblocking(true).unwrap();
 
@@ -482,7 +474,7 @@ mod tests {
             std::thread::spawn(move || {
                 // 故意晚一点连、更晚一点写：非阻塞的读会在数据到达前就返回。
                 std::thread::sleep(Duration::from_millis(50));
-                let mut stream = UnixStream::connect(&path).unwrap();
+                let mut stream = crate::LocalStream::connect(&path).unwrap();
                 std::thread::sleep(Duration::from_millis(100));
                 stream
                     .write_all(br#"{"type":"plugin.query","method":"list","params":{}}"#)
@@ -498,20 +490,10 @@ mod tests {
         };
 
         // 等连接就绪再 accept。
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let (stream, _) = loop {
-            match listener.accept() {
-                Ok(pair) => break pair,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "no connection arrived"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("accept failed: {error}"),
-            }
-        };
+        let stream = listener
+            .accept_with_timeout(Duration::from_secs(5))
+            .expect("accept must not error")
+            .expect("connection must arrive");
 
         // 关键断言：继承来的 `O_NONBLOCK` 必须被清掉。
         let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
@@ -532,6 +514,7 @@ mod tests {
     /// 回归：accept 不再盲睡 200ms。三个**连续**查询的总耗时必须远小于
     /// `ACCEPT_POLL`——旧实现里每个查询都要等下一次轮询醒来(实测每个 ~200ms,
     /// 三个合计 ~600ms)，新实现每个 ~1ms。
+    #[cfg(unix)]
     #[test]
     fn consecutive_queries_do_not_wait_for_the_accept_poll() {
         let dir = tempfile::tempdir().unwrap();
@@ -577,10 +560,10 @@ mod tests {
         handle.join().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn on_reply_write_failed_fires_when_peer_closes_before_reply() {
         use std::io::Write;
-        use std::os::unix::net::UnixStream;
         use std::sync::{Arc, Barrier, Mutex};
 
         struct RecordingDispatch {
@@ -605,7 +588,7 @@ mod tests {
             }
         }
 
-        let (server_stream, mut client_stream) = UnixStream::pair().unwrap();
+        let (server_stream, mut client_stream) = crate::LocalStream::pair().unwrap();
         let barrier = Arc::new(Barrier::new(2));
         let failed = Arc::new(Mutex::new(Vec::new()));
         let dispatch = RecordingDispatch {
@@ -632,10 +615,10 @@ mod tests {
         assert_eq!(recorded[0].1["action"]["action_id"], "act-1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn on_reply_write_failed_does_not_fire_on_success_or_error_reply() {
         use std::io::{BufRead, Write};
-        use std::os::unix::net::UnixStream;
         use std::sync::{Arc, Barrier, Mutex};
 
         struct RecordingDispatch {
@@ -665,7 +648,7 @@ mod tests {
         }
 
         // Case 1: 正常写回成功，不触发回调。
-        let (server_stream, mut client_stream) = UnixStream::pair().unwrap();
+        let (server_stream, mut client_stream) = crate::LocalStream::pair().unwrap();
         let failed = Arc::new(Mutex::new(Vec::new()));
         let dispatch = RecordingDispatch {
             barrier: None,
@@ -684,7 +667,7 @@ mod tests {
         assert!(failed.lock().unwrap().is_empty());
 
         // Case 2: dispatch 返回 Err，即便对端关闭也不触发回调。
-        let (server_stream, mut client_stream) = UnixStream::pair().unwrap();
+        let (server_stream, mut client_stream) = crate::LocalStream::pair().unwrap();
         let barrier = Arc::new(Barrier::new(2));
         let dispatch = RecordingDispatch {
             barrier: Some(Arc::clone(&barrier)),

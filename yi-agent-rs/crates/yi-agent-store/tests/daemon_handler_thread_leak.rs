@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Regression test: the daemon's accept loop must not pin the stack of every
 //! finished connection-handler thread.
 //!

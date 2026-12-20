@@ -10,24 +10,33 @@
 //!
 //! 这里向登录 shell 问一次 `PATH`，只取这一个变量。只影响本地 sidecar 及其
 //! 子进程，不改 App 自己的环境，也不碰远端槽位。
+//!
+//! Windows：`PATH` 由系统在进程创建时继承（且用 `;` 分隔，与下面按 `:` 切分的
+//! `merge_paths` 不兼容），所以整个探测链路只在非 Windows 编译；Windows 的
+//! `resolve()` 直接返回 `None`。`parse_probe_output` / `merge_paths` /
+//! `probe_with` 保留给测试用（它们的测试在 Windows 上也会编译并运行）。
 
 /// 探测输出的边界标记。
 ///
 /// 登录脚本可能往 stdout 打欢迎语、版本提示、插件加载信息，所以不能把整段
 /// 输出当 `PATH`。用不可能出现在路径里的标记把值夹住，再按标记切出来。
+#[cfg(any(not(windows), test))]
 const BEGIN: &str = "__YI_AGENT_PATH_BEGIN__";
+#[cfg(any(not(windows), test))]
 const END: &str = "__YI_AGENT_PATH_END__";
 
 /// 探测的等待上限。
 ///
 /// 登录脚本里可能有拖着不返回的东西（网络挂载、慢速插件）。探测失败就退回
 /// 继承来的 `PATH`，不能让 App 启动被它拖住。
+#[cfg(not(windows))]
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// 从探测输出里取出 `PATH`。
 ///
 /// 只认夹在边界标记之间的第一段；标记缺失、内容为空、或不像一条路径表时
 /// 一律返回 `None`，由调用方退回原值。
+#[cfg(any(not(windows), test))]
 pub fn parse_probe_output(raw: &str) -> Option<String> {
     let begin = raw.find(BEGIN)? + BEGIN.len();
     let rest = &raw[begin..];
@@ -44,6 +53,7 @@ pub fn parse_probe_output(raw: &str) -> Option<String> {
 /// 登录 shell 的顺序是用户配置的意图，必须原样保留在最前；继承 `PATH` 里
 /// 多出来的条目（例如从终端启动 App 时临时加的目录）补在后面，这样从终端
 /// 启动不会比从 Finder 启动少东西。重复条目只留第一次出现的位置。
+#[cfg(any(not(windows), test))]
 pub fn merge_paths(login_shell: &str, inherited: Option<&str>) -> String {
     let mut seen: Vec<&str> = Vec::new();
     let mut ordered: Vec<&str> = Vec::new();
@@ -69,11 +79,13 @@ pub fn merge_paths(login_shell: &str, inherited: Option<&str>) -> String {
 /// 拉起用户登录 shell，读一次 `PATH`。
 ///
 /// 失败（shell 不存在、超时、脚本写坏了）返回 `None`。
+#[cfg(not(windows))]
 pub fn probe() -> Option<String> {
     probe_with(std::env::var("SHELL").ok().as_deref(), PROBE_TIMEOUT)
 }
 
 /// `probe` 的可注入版本：测试用假 shell 替换真实登录 shell。
+#[cfg(any(not(windows), test))]
 pub(crate) fn probe_with(shell: Option<&str>, timeout: std::time::Duration) -> Option<String> {
     let shell = shell.filter(|value| !value.trim().is_empty())?;
     // 登录 shell 才能读到 `~/.zprofile` 里的 `brew shellenv`：`-l` 是这里
@@ -114,6 +126,11 @@ pub(crate) fn probe_with(shell: Option<&str>, timeout: std::time::Duration) -> O
 }
 
 /// 给本地 sidecar 用的 `PATH`；探测不出来时保留继承值。
+///
+/// Windows 不探测登录 shell：`PATH` 由系统在进程创建时继承，且 Windows 的
+/// 路径分隔符是 `;` 而不是 `:`（下面 `merge_paths` 按 `:` 切分会把整条
+/// `PATH` 拆碎）。所以 Windows 直接返回 `None`，调用方保持继承值。
+#[cfg(not(windows))]
 pub fn resolve() -> Option<String> {
     let inherited = std::env::var("PATH").ok();
     match probe() {
@@ -123,6 +140,12 @@ pub fn resolve() -> Option<String> {
             inherited
         }
     }
+}
+
+/// Windows：直接继承系统 `PATH`（见上方 `#[cfg(not(windows))]` 版本的说明）。
+#[cfg(windows)]
+pub fn resolve() -> Option<String> {
+    None
 }
 
 #[cfg(test)]

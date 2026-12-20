@@ -18,14 +18,19 @@
       `wall`、判「时钟没前进」用 `mono`。验证：
       `cargo test -p yi-agent-power policy`（16 个用例）
 - [x] `clock` 睡眠感知时钟：macOS `CLOCK_MONOTONIC_RAW`、Linux
-      `CLOCK_BOOTTIME`；比例判据 `dt_mono * 10 < slept_for` 的墙钟自检，
+      `CLOCK_BOOTTIME`、Windows `QueryUnbiasedInterruptTime`（`src/clock.rs:55`，
+      100ns 计数、排除系统睡眠时间）；比例判据 `dt_mono * 10 < slept_for` 的墙钟自检，
       连续 3 次降级且单向不可恢复。公开 `Stamp::from_duration` /
       `Stamp::as_duration` 供跨 crate 使用。验证：
       `cargo test -p yi-agent-power clock`
 - [x] `assertion` IOKit `PreventUserIdleSystemSleep`，`Drop` 幂等释放；
-      非 macOS no-op。验证：`cargo test -p yi-agent-power assertion`；
+      Windows 用 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
+      （`src/assertion.rs:47` 的 `windows_impl`，`release` 回到 `ES_CONTINUOUS`）；
+      仅 Linux 等其余平台 no-op。验证：`cargo test -p yi-agent-power assertion`；
       真机 `cargo test -p yi-agent-power assertion -- --ignored`
-- [x] `probe` 电源（UPS/未知算插电）与网络**被动双栈资格**（2026-11-03 起：
+- [x] `probe` 电源（UPS/未知算插电；Windows 走 `GetSystemPowerStatus` 的
+      `ACLineStatus == 1`，`src/probe.rs:191` 的 `windows_impl`，查询失败按插电处理）
+      与网络**被动双栈资格**（2026-11-03 起：
       一次 `getifaddrs` 快照，不再 `route`/TCP 80 主动探测）。三态
       `NetworkState::{Online,Offline,Unknown}`：`Unknown`（采样失败，无可信快照）
       也提供资格，成功但无合格接口才是 `Offline`。验证：
@@ -162,13 +167,21 @@
 
 这四项只在本模块计数，tools/app-server 交叉引用不重复增加需求数。通过 spec/plan 不表示产品修复；原已完成项记录基线行为，实施后再同步替换旧探针说明。
 
+## Windows 原生 API（spec 2026-12-19-windows-support-design Task 9）
+
+设计见 [Windows 支持与双端共存版本设计](../superpowers/specs/2026-12-19-windows-support-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-19-windows-support.md)。Windows 上三条平台原语从「编译成 no-op」改为真实 Win32 调用（`windows-sys` 0.59，`[target.'cfg(windows)'.dependencies]` 见 `Cargo.toml`）。
+
+- [x] 防休眠断言 `WindowsAssertion` — `src/assertion.rs:47` 的 `windows_impl`：`acquire` 调 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`，`release` 回到 `ES_CONTINUOUS`，`held` 保证 `Drop` 幂等；`platform_assertion`（`src/assertion.rs:8`）在 Windows 上返回它。判据：`cargo test -p yi-agent-power assertion`（5 passed，含 `acquire_then_release_flips_state`、`release_is_idempotent_when_guarded_by_is_held`、`a_real_assertion_can_be_acquired_and_released`）
+- [x] 电源状态 `on_ac()` — `src/probe.rs:191` 的 `windows_impl::on_ac` 调 `GetSystemPowerStatus`，`ACLineStatus == 1` 算接交流电，查询失败按插电处理（宁可不误判掉保活）；`probe.rs:120` 的 `on_ac()` 在 Windows 转到这里。判据：`cargo test -p yi-agent-power probe`（17 passed）
+- [x] 单调时钟 `platform_monotonic()` — `src/clock.rs:55` 调 `QueryUnbiasedInterruptTime`（100ns 计数，排除系统睡眠时间）换算 `Duration`；与 macOS `CLOCK_MONOTONIC_RAW` 语义相反，唤醒后停走，正好让 `is_suspicious` 的墙钟自检识别挂起。判据：`cargo test -p yi-agent-power clock`（12 passed）
+
 ## 非目标
 
 - 不实现唤醒后续跑（需独立 spec）。
 - 不阻止合盖 / 手动睡眠 / 系统更新重启。
 - 不为孤儿 daemon 保活（宿主 app-server 退出即无断言）。
 - 不覆盖 `yi-agent run` / TUI 入口（交互式，人就在键盘前）。
-- 不覆盖 Linux / Windows 的真实断言（编译成 no-op）。
+- 不覆盖 Linux 的真实断言（编译成 no-op）。Windows 自 2026-12-19 起是真实实现（`SetThreadExecutionState` / `GetSystemPowerStatus` / `QueryUnbiasedInterruptTime`，见下方 Windows 原生 API 一节），不再是 no-op。
 
 ## 已知边界
 

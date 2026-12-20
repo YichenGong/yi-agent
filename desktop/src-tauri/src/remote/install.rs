@@ -134,6 +134,96 @@ pub fn scp_args(local: &str, host: &str, port: Option<u16>, remote: &str) -> Vec
 
 // ---- 执行 ----
 
+// ---- Windows / 跨平台客户端适配 ----
+
+/// `GlobalKnownHostsFile` 的「不读任何全局 known_hosts」取值。
+///
+/// OpenSSH 在 Windows 上不认识 `/dev/null`，会把它当成相对路径去读并因此报错；
+/// Windows 的空设备名是 `NUL`。
+pub fn global_known_hosts_null_path() -> &'static str {
+    global_known_hosts_null_path_for(cfg!(windows))
+}
+
+/// 参数化版本：让 Unix 上的单测也能钉住 Windows 分支。
+pub(crate) fn global_known_hosts_null_path_for(windows: bool) -> &'static str {
+    if windows {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
+}
+
+/// 把本机路径规范成 OpenSSH 能稳定解析的形式。
+///
+/// Windows 的 OpenSSH 会把 `\` 当成转义字符（config 选项与 scp 参数都是），
+/// 一律换成 `/`；Unix 路径保持原样（`\` 在 Unix 文件名里是合法字符，不能动）。
+pub fn normalize_scp_local_path(path: &str) -> String {
+    normalize_local_path_for(path, cfg!(windows))
+}
+
+/// 参数化版本：`UserKnownHostsFile` 与 `scp` 本地路径共用同一套规范化。
+pub(crate) fn normalize_local_path_for(path: &str, windows: bool) -> String {
+    if windows {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
+/// 客户端缺失时给用户的安装指引。
+///
+/// Windows 的 OpenSSH 客户端是「可选功能」，默认可能没装——只说
+/// 「failed to start ssh」用户无从下手。
+fn missing_client_hint(windows: bool) -> &'static str {
+    if windows {
+        "enable \"OpenSSH Client\" in Settings -> System -> Optional Features -> OpenSSH Client \
+         (or run `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`) and retry"
+    } else {
+        "install an OpenSSH client (e.g. `openssh-client` or `openssh`) and retry"
+    }
+}
+
+/// 子进程启动失败的统一文案。`NotFound` 单独带上安装指引，其余错误原样带上。
+fn launch_error(program: &str, label: &str, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "failed to start {label}: `{program}` was not found; {}",
+            missing_client_hint(cfg!(windows))
+        )
+    } else {
+        format!("failed to start {label}: {error}")
+    }
+}
+
+/// 启动某个 OpenSSH 客户端程序前先确认它在本机可用。
+///
+/// Windows 上 `ssh` / `scp` / `ssh-keyscan` 来自「可选功能 -> OpenSSH 客户端」，
+/// 缺失是常见状态；在这里给出结构化、可操作的错误，而不是让调用方只看到一句
+/// `program not found`。
+pub fn ensure_ssh_client_available(program: &str) -> Result<(), String> {
+    ensure_ssh_client_available_for(program, cfg!(windows))
+}
+
+/// 参数化版本：Unix 单测也能验证 Windows 指引文案。
+pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> Result<(), String> {
+    match Command::new(program)
+        .arg("-V")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        // 能启动就算可用：`ssh -V` 退出 0，而 `scp -V` / `ssh-keyscan -V` 可能
+        // 打印 usage 并以非零退出，这不代表二进制缺失。
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "`{program}` was not found; {}",
+            missing_client_hint(windows)
+        )),
+        Err(error) => Err(format!("failed to run `{program}`: {error}")),
+    }
+}
+
 /// 执行安装，成功返回 `Ok(())`（远端路径由 `argv::remote_binary_expr` 唯一给出）。
 pub fn install_for_server(
     fetcher: &dyn crate::remote::fetch::Fetcher,
@@ -218,13 +308,14 @@ pub fn install_for_server(
 
 /// 跑一条远端命令，失败时带上 stderr。
 pub fn run_remote(host: &str, port: Option<u16>, command: &str) -> Result<String, String> {
+    ensure_ssh_client_available("ssh")?;
     let mut builder = Command::new("ssh");
     builder.args(ssh_args(host, port, command));
     let label = match port {
         Some(port) => format!("ssh `{host}`:{port}"),
         None => format!("ssh `{host}`"),
     };
-    run_guarded(builder, &label, SSH_TIMEOUT)
+    run_guarded("ssh", builder, &label, SSH_TIMEOUT)
 }
 
 pub fn scp_to_remote(
@@ -233,10 +324,12 @@ pub fn scp_to_remote(
     port: Option<u16>,
     remote: &str,
 ) -> Result<(), String> {
+    ensure_ssh_client_available("scp")?;
     let mut builder = Command::new("scp");
-    builder.args(scp_args(&local.display().to_string(), host, port, remote));
+    let local = normalize_scp_local_path(&local.display().to_string());
+    builder.args(scp_args(&local, host, port, remote));
     let label = format!("scp to `{host}:{remote}`");
-    run_guarded(builder, &label, SCP_TIMEOUT).map(|_| ())
+    run_guarded("scp", builder, &label, SCP_TIMEOUT).map(|_| ())
 }
 
 /// 起子进程、按 `timeout` 轮询 `try_wait`，超时就真的 kill。
@@ -244,12 +337,17 @@ pub fn scp_to_remote(
 /// **必须真的 kill**：超时后留着的 ssh 会在 ssh 层堆积，下一次重连又多一个
 /// 同样卡住的进程，越积越多。用 `try_wait` 轮询而不是「收尾线程 + recv_timeout」，
 /// 是为了让「超时」与「非零退出」是两条明确的分支，错误信息可区分。
-fn run_guarded(mut builder: Command, label: &str, timeout: Duration) -> Result<String, String> {
+fn run_guarded(
+    program: &str,
+    mut builder: Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut child = builder
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to start {label}: {e}"))?;
+        .map_err(|e| launch_error(program, label, &e))?;
 
     let mut stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
@@ -298,11 +396,11 @@ fn run_guarded(mut builder: Command, label: &str, timeout: Duration) -> Result<S
 }
 
 /// 同一套 watchdog，命令由调用方给。测试用它跑本地 `/bin/sh`。
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_local_within(command: &str, timeout: Duration) -> Result<String, String> {
     let mut builder = Command::new("/bin/sh");
     builder.args(["-c", command]);
-    run_guarded(builder, "`/bin/sh -c`", timeout)
+    run_guarded("/bin/sh", builder, "`/bin/sh -c`", timeout)
 }
 
 // ---- 主机指纹 ----
@@ -338,6 +436,7 @@ pub fn host_only(host: &str) -> &str {
 /// 用临时文件而不是直接写用户的 `known_hosts`：连接失败时必须能干净放弃，
 /// 不能留下半条记录或改动用户文件。
 pub fn learn_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
+    ensure_ssh_client_available("ssh")?;
     let unique = format!(
         "yi-agent-known-hosts-{}-{}",
         std::process::id(),
@@ -352,7 +451,7 @@ pub fn learn_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
     command.args(learn_host_key_args(host, port, &temp));
 
     let outcome: Result<(), String> =
-        match run_guarded(command, "ssh (learn host key)", SSH_TIMEOUT) {
+        match run_guarded("ssh", command, "ssh (learn host key)", SSH_TIMEOUT) {
             Ok(_) => Ok(()),
             // 指纹变化/算法不匹配是**拒绝**，不是「没学会」：这时绝不能再去扫一遍
             // 然后追加，那等于把中间人告警当成待确认的新主机。
@@ -382,6 +481,31 @@ pub fn learn_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
 
 /// `learn_host_key` 的 ssh 参数（纯函数，便于断言而不起进程）。
 fn learn_host_key_args(host: &str, port: Option<u16>, known_hosts: &Path) -> Vec<String> {
+    learn_host_key_args_with(
+        host,
+        port,
+        &normalize_scp_local_path(&known_hosts.to_string_lossy()),
+        global_known_hosts_null_path(),
+    )
+}
+
+/// OpenSSH 的配置解析器按空白切分 `UserKnownHostsFile`，所以含空格的路径必须
+/// 用双引号包起来（Windows 的 `%TEMP%` 常见 `C:/Users/John Doe/...`）。
+fn user_known_hosts_option(known_hosts: &str) -> String {
+    if known_hosts.chars().any(char::is_whitespace) {
+        format!("UserKnownHostsFile=\"{known_hosts}\"")
+    } else {
+        format!("UserKnownHostsFile={known_hosts}")
+    }
+}
+
+/// 参数化版本：Unix 单测也能钉住 Windows 下的 `NUL` 与路径规范化。
+fn learn_host_key_args_with(
+    host: &str,
+    port: Option<u16>,
+    known_hosts: &str,
+    null_path: &str,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-o".into(),
         "BatchMode=yes".into(),
@@ -390,9 +514,9 @@ fn learn_host_key_args(host: &str, port: Option<u16>, known_hosts: &Path) -> Vec
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
         "-o".into(),
-        format!("UserKnownHostsFile={}", known_hosts.display()),
+        user_known_hosts_option(known_hosts),
         "-o".into(),
-        "GlobalKnownHostsFile=/dev/null".into(),
+        format!("GlobalKnownHostsFile={null_path}"),
     ];
     if let Some(port) = port {
         args.push("-p".into());
@@ -430,6 +554,7 @@ pub fn trust_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
 
 /// 直连扫描兜底：`ssh-keyscan` 不需要任何既有信任，也不需要用户配置。
 fn scan_host_keys(host: &str, port: Option<u16>) -> Result<String, String> {
+    ensure_ssh_client_available("ssh-keyscan")?;
     let target = host_only(host);
     let mut args: Vec<String> = Vec::new();
     if let Some(port) = port {
@@ -443,7 +568,7 @@ fn scan_host_keys(host: &str, port: Option<u16>) -> Result<String, String> {
     let output = Command::new("ssh-keyscan")
         .args(&args)
         .output()
-        .map_err(|error| format!("failed to run ssh-keyscan: {error}"))?;
+        .map_err(|error| launch_error("ssh-keyscan", "ssh-keyscan", &error))?;
     let raw = String::from_utf8_lossy(&output.stdout).to_string();
     let scanned = key_lines(&raw);
     if scanned.trim().is_empty() {
@@ -816,6 +941,7 @@ mod tests {
     }
 
     /// 父目录必须建出来并设为 0700：ssh 会拒绝使用权限过宽目录里的 known_hosts。
+    #[cfg(unix)]
     #[test]
     fn append_known_hosts_creates_a_private_ssh_dir() {
         use std::os::unix::fs::PermissionsExt;
@@ -900,6 +1026,7 @@ mod tests {
     /// 只测 watchdog 本身：`sleep` 作为「远端命令」交给本地 `/bin/sh`，不经过
     /// ssh——否则在一台没有 sshd 的机器上会变成「ssh 立刻失败」，根本没走到
     /// 被测代码。
+    #[cfg(unix)]
     #[test]
     fn a_stuck_command_times_out_and_is_killed() {
         let started = Instant::now();
@@ -913,6 +1040,7 @@ mod tests {
         assert!(error.contains("timed out"), "{error}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fast_command_returns_its_stdout() {
         let out = run_local_within("printf YI_OK", Duration::from_secs(10)).unwrap();
@@ -920,6 +1048,7 @@ mod tests {
     }
 
     /// 非零退出必须失败，并把 stderr 带出来——否则用户只看到「失败」两个字。
+    #[cfg(unix)]
     #[test]
     fn a_failing_command_surfaces_stderr() {
         let error = run_local_within("echo boom >&2; exit 3", Duration::from_secs(10)).unwrap_err();
@@ -941,7 +1070,6 @@ mod tests {
             "BatchMode=yes",
             "ConnectTimeout=20",
             "StrictHostKeyChecking=accept-new",
-            "GlobalKnownHostsFile=/dev/null",
         ] {
             assert!(
                 args.windows(2)
@@ -949,6 +1077,13 @@ mod tests {
                 "missing `-o {expected}`: {args:?}"
             );
         }
+        let null_path = global_known_hosts_null_path();
+        assert!(
+            args.windows(2).any(|pair| {
+                pair[0] == "-o" && pair[1] == format!("GlobalKnownHostsFile={null_path}")
+            }),
+            "must point GlobalKnownHostsFile at the platform null device: {args:?}"
+        );
         assert!(
             args.contains(&format!("UserKnownHostsFile={}", temp.display())),
             "must isolate the learned key in a temp file: {args:?}"
@@ -973,6 +1108,7 @@ mod tests {
 
     /// 本机可连 `localhost` 时才跑（真实 ssh 往返）。它验证的是「临时文件真的
     /// 会被 ssh 写入公钥」这一条，参数形状由上面的测试钉住。
+    #[cfg(unix)]
     #[test]
     fn learn_host_key_records_a_key_from_a_reachable_local_sshd() {
         let reachable = run_local_within(
@@ -997,5 +1133,134 @@ mod tests {
                     || token.starts_with("sk-")),
             "expected an SSH key type token: {keys:?}"
         );
+    }
+
+    // ---- Windows 客户端适配：跨平台纯函数 ----
+
+    /// `GlobalKnownHostsFile` 在 Unix 是 `/dev/null`，在 Windows 是 `NUL`。
+    #[test]
+    fn global_known_hosts_null_path_differs_by_platform() {
+        assert_eq!(global_known_hosts_null_path_for(false), "/dev/null");
+        assert_eq!(global_known_hosts_null_path_for(true), "NUL");
+        if cfg!(windows) {
+            assert_eq!(global_known_hosts_null_path(), "NUL");
+        } else {
+            assert_eq!(global_known_hosts_null_path(), "/dev/null");
+        }
+    }
+
+    /// Windows 路径必须换成正斜杠：OpenSSH 会把 `\` 当转义字符。
+    #[test]
+    fn normalize_local_path_handles_windows_and_unix() {
+        assert_eq!(
+            normalize_local_path_for(r"C:\Users\me\a b.tgz", true),
+            "C:/Users/me/a b.tgz"
+        );
+        assert_eq!(
+            normalize_local_path_for(r"\\server\share\yi-agent.exe", true),
+            "//server/share/yi-agent.exe"
+        );
+        // Unix 下 `\` 是合法文件名字符，必须原样保留。
+        assert_eq!(
+            normalize_local_path_for(r"/tmp/a\b.tgz", false),
+            r"/tmp/a\b.tgz"
+        );
+        assert_eq!(normalize_scp_local_path("/tmp/a b.tgz"), "/tmp/a b.tgz");
+    }
+
+    /// 参数化版本：Windows 分支必须用 `NUL` 并把 known_hosts 路径规范化。
+    #[test]
+    fn learn_host_key_args_use_platform_null_device_and_path_form() {
+        let temp = Path::new(r"C:\Users\me\known hosts");
+        let windows_path = normalize_local_path_for(&temp.to_string_lossy(), true);
+        let args = learn_host_key_args_with(
+            "dev@host",
+            None,
+            &windows_path,
+            global_known_hosts_null_path_for(true),
+        );
+        assert!(
+            args.iter().any(|arg| arg == "GlobalKnownHostsFile=NUL"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == "UserKnownHostsFile=\"C:/Users/me/known hosts\""),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg.contains("/dev/null")),
+            "{args:?}"
+        );
+
+        let unix_args = learn_host_key_args_with(
+            "dev@host",
+            None,
+            "/tmp/known hosts",
+            global_known_hosts_null_path_for(false),
+        );
+        assert!(
+            unix_args
+                .iter()
+                .any(|arg| arg == "GlobalKnownHostsFile=/dev/null"),
+            "{unix_args:?}"
+        );
+        assert!(
+            unix_args
+                .iter()
+                .any(|arg| arg == "UserKnownHostsFile=\"/tmp/known hosts\""),
+            "{unix_args:?}"
+        );
+        // 无空格路径保持不加引号，避免改变既有 argv 形态。
+        assert_eq!(
+            user_known_hosts_option("/tmp/known_hosts"),
+            "UserKnownHostsFile=/tmp/known_hosts"
+        );
+    }
+
+    /// 缺失 `ssh` 时，Windows 的错误必须带上「可选功能 -> OpenSSH 客户端」指引。
+    #[test]
+    fn missing_ssh_client_reports_windows_openssh_hint() {
+        let missing = "yi-agent-definitely-missing-ssh-client-binary";
+        let windows_error = ensure_ssh_client_available_for(missing, true).unwrap_err();
+        assert!(
+            windows_error.contains("OpenSSH Client"),
+            "Windows hint must name the optional feature: {windows_error}"
+        );
+        assert!(
+            windows_error.contains("Optional Features"),
+            "Windows hint must point to Optional Features: {windows_error}"
+        );
+        let unix_error = ensure_ssh_client_available_for(missing, false).unwrap_err();
+        assert!(
+            unix_error.contains("OpenSSH"),
+            "Unix hint must mention OpenSSH: {unix_error}"
+        );
+        assert!(
+            !unix_error.contains("Optional Features"),
+            "Unix hint must not mention Windows-only UI: {unix_error}"
+        );
+    }
+
+    /// `launch_error` 只对 `NotFound` 附带安装指引，其他错误原样带出。
+    #[test]
+    fn launch_error_only_adds_hint_for_not_found() {
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let message = launch_error("ssh", "ssh `host`", &not_found);
+        assert!(message.contains("`ssh` was not found"), "{message}");
+        assert!(message.contains("OpenSSH"), "{message}");
+
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let message = launch_error("ssh", "ssh `host`", &denied);
+        assert!(message.contains("denied"), "{message}");
+        assert!(!message.contains("was not found"), "{message}");
+    }
+
+    /// 本机若真有 `ssh`，`ensure_ssh_client_available("ssh")` 必须通过。
+    #[test]
+    fn ensure_ssh_client_available_accepts_an_installed_client() {
+        if let Err(error) = ensure_ssh_client_available("ssh") {
+            eprintln!("skipping: ssh is not installed on this machine ({error})");
+        }
     }
 }

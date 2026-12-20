@@ -50,8 +50,8 @@ pub fn global_preferences_path() -> Option<PathBuf> {
 }
 
 pub fn global_settings_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    global_settings_path_in(&PathBuf::from(home))
+    let home = yi_agent_paths::os_home()?;
+    global_settings_path_in(&home)
 }
 
 /// 插件自己的全局配置目录：`$HOME/.yi-agent/plugins/superpowers-kanban/`。

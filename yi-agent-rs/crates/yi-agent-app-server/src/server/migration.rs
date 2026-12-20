@@ -49,7 +49,7 @@ pub(crate) fn migrate_legacy_model_keys_on_startup() {
 pub(crate) fn cleanup_legacy_watchman_on_startup() {
     #[cfg(target_os = "macos")]
     {
-        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        let Some(home) = yi_agent_paths::os_home() else {
             return;
         };
         if home.as_os_str().is_empty() {

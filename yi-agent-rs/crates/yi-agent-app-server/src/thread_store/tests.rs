@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use yi_agent_core::{ContentBlock, Message};
 
+#[cfg(unix)]
 use super::lock::classify_flock_error;
 use super::*;
 use crate::protocol::Item;
@@ -332,6 +333,7 @@ fn driver_restore_does_not_deliver_when_promotion_cannot_clear_the_partial() {
 }
 
 #[test]
+#[cfg(unix)]
 fn driver_restore_does_not_duplicate_the_append_when_only_the_clear_failed() {
     // 计划要求的那条精确路径：**append 成功、clear 失败**。用 immutable 位让
     // 删除失败（与「partial 是目录」不同，那种在 append 之前就失败了）。
@@ -3527,6 +3529,7 @@ fn thread_lock_is_reacquirable_after_drop() {
 /// 放行——放行意味着两个进程同时写同一份历史。走到这条路径需要真正的 flock
 /// 失败，而不是文件 open 失败。
 #[test]
+#[cfg(unix)]
 fn a_real_flock_failure_classifies_as_io_not_busy() {
     // 从无效 fd 上真跑一次 flock，拿到内核给的 EBADF。
     let bad_fd: std::os::unix::io::RawFd = -1;
@@ -3550,6 +3553,7 @@ fn a_real_flock_failure_classifies_as_io_not_busy() {
 
 /// EWOULDBLOCK 走同一分类函数时必须变成 Busy（而不是 Io）。
 #[test]
+#[cfg(unix)]
 fn a_would_block_flock_failure_classifies_as_busy() {
     let error = std::io::Error::from_raw_os_error(libc::EWOULDBLOCK);
     match classify_flock_error(error, "thread-busy", Path::new("/tmp/x.lock")) {

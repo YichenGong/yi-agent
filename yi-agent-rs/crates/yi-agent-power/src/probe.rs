@@ -7,7 +7,9 @@
 //!
 //! 所以采样是**被动**的：一次 `getifaddrs` 快照，不发起任何连接、不起子进程。
 //! 局域网有地址而上游断开时允许保活，这是「保任务优先」的显式取舍。
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(unix)]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// 一次 `getifaddrs` 快照里单个接口的聚合视图：同名接口的多条地址节点合并
 /// 成一项，`flags` 取并集。平台层只负责复制，资格判定在这里做纯函数。
@@ -49,6 +51,8 @@ pub fn is_virtual_interface(name: &str) -> bool {
     PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
+const IFF_UP_FLAG: u32 = 0x1;
+const IFF_RUNNING_FLAG: u32 = 0x40;
 const IFF_LOOPBACK: u32 = 0x8;
 
 /// 该地址能否单独证明一条可用的本地链路。
@@ -82,8 +86,8 @@ fn usable_address(address: &IpAddr) -> bool {
 /// 不在虚拟/旁路前缀集合里、且至少一个可用单播地址。
 pub fn network_state(interfaces: &[InterfaceSnapshot]) -> NetworkState {
     let has_candidate = interfaces.iter().any(|interface| {
-        let up = interface.flags & (libc::IFF_UP as u32) != 0;
-        let running = interface.flags & (libc::IFF_RUNNING as u32) != 0;
+        let up = interface.flags & IFF_UP_FLAG != 0;
+        let running = interface.flags & IFF_RUNNING_FLAG != 0;
         let loopback = interface.flags & IFF_LOOPBACK != 0;
         up && running
             && !loopback
@@ -111,7 +115,12 @@ impl SystemPowerProbe {
             .unwrap_or(true)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    pub fn on_ac(&self) -> bool {
+        windows_impl::on_ac()
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn on_ac(&self) -> bool {
         true
     }
@@ -177,8 +186,27 @@ mod mac {
     }
 }
 
-pub struct SystemNetProbe;
+/// Windows 电源状态探测：`GetSystemPowerStatus` 的 `ACLineStatus == 1` 表示接交流电。
+#[cfg(windows)]
+mod windows_impl {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
+    /// `ACLineStatus` 取值：0 = 电池供电，1 = 交流电，255 = 未知。
+    const AC_LINE_ONLINE: u8 = 1;
+
+    pub(super) fn on_ac() -> bool {
+        let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: `status` 是本地可写结构体，由 API 填充。
+        let ok = unsafe { GetSystemPowerStatus(&mut status) };
+        if ok == 0 {
+            // 查询失败按「接电」处理：宁可不因电池误判而放弃保活。
+            return true;
+        }
+        status.ACLineStatus == AC_LINE_ONLINE
+    }
+}
+
+pub struct SystemNetProbe;
 impl SystemNetProbe {
     pub fn new() -> Self {
         Self
@@ -343,8 +371,8 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
 
-    const UP: u32 = libc::IFF_UP as u32;
-    const RUNNING: u32 = libc::IFF_RUNNING as u32;
+    const UP: u32 = IFF_UP_FLAG;
+    const RUNNING: u32 = IFF_RUNNING_FLAG;
 
     fn interface(name: &str, flags: u32, addresses: &[&str]) -> InterfaceSnapshot {
         InterfaceSnapshot {
@@ -388,7 +416,7 @@ mod tests {
     fn sleep_hardening_ipv6_only_is_online() {
         let interfaces = vec![InterfaceSnapshot {
             name: "en0".into(),
-            flags: (libc::IFF_UP | libc::IFF_RUNNING) as u32,
+            flags: IFF_UP_FLAG | IFF_RUNNING_FLAG,
             addresses: vec!["2001:db8::1234".parse().unwrap()],
         }];
         assert_eq!(network_state(&interfaces), NetworkState::Online);

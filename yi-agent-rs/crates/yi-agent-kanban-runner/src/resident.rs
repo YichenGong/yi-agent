@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 pub fn default_dir() -> Option<PathBuf> {
     default_dir_from(
         std::env::var_os("YI_AGENT_HOME").as_deref(),
-        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        yi_agent_paths::os_home().as_deref(),
     )
 }
 

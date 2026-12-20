@@ -20,7 +20,9 @@ npm install -g @yi-agent/yi-agent
 ```
 
 Requires Node.js 14 or newer. The package ships prebuilt binaries for macOS
-(Intel / Apple Silicon) and Linux (x64), so no compilation is needed.
+(Intel / Apple Silicon), Linux (x64), and Windows (x64), so no compilation is
+needed. On Windows the desktop installer payload (NSIS `.exe` / MSI) is pulled
+in via `optionalDependencies` and runs silently on global installs.
 
 On macOS / Linux you can also use Homebrew:
 
@@ -38,7 +40,9 @@ brew install YichenGong/yi-agent/yi-agent
 > if an existing binary blocks linking.
 
 The desktop app, offline dmg, and building from source are covered in the user
-guide ([docs/guide.md](docs/guide.md), Chinese).
+guide ([docs/guide.md](docs/guide.md), Chinese). Building from source on Windows
+also needs Visual Studio Build Tools (MSVC C++ toolchain), the Windows SDK,
+CMake, and NASM.
 
 ## Quick start
 

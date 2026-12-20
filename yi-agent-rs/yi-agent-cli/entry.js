@@ -9,7 +9,11 @@ const platformMap = {
   'darwin-x64': '@yi-agent/yi-agent-darwin-x64',
   'darwin-arm64': '@yi-agent/yi-agent-darwin-arm64',
   'linux-x64': '@yi-agent/yi-agent-linux-x64',
+  'win32-x64': '@yi-agent/yi-agent-win32-x64',
 };
+
+// Windows 的二进制带 .exe 后缀（cargo 在 Windows 上产出的文件名）。
+const binName = process.platform === 'win32' ? 'yi-agent.exe' : 'yi-agent';
 
 const key = `${platform}-${arch}`;
 const pkgName = platformMap[key];
@@ -22,7 +26,7 @@ if (!pkgName) {
 let binPath;
 try {
   const pkgJsonPath = require.resolve(`${pkgName}/package.json`);
-  binPath = join(dirname(pkgJsonPath), 'binaries', 'yi-agent');
+  binPath = join(dirname(pkgJsonPath), 'binaries', binName);
 } catch (e) {
   console.error(`Platform package ${pkgName} not installed.`);
   process.exit(1);

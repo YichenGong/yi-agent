@@ -181,6 +181,40 @@ pub fn handle_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &ta
     }
 }
 
+/// Windows / Linux 的关闭策略：关主窗口就是彻底退出，不留无界面进程。
+///
+/// 与 macOS 的「隐藏到 Dock」不同，Windows/Linux 没有 Dock 与 `Reopen` 事件，
+/// 隐藏主窗口只会留下一个用户再也点不出来的后台进程（还带着 sidecar 与浮窗）。
+/// 所以在主窗口收到 `CloseRequested` 时：
+/// 1. 销毁灵动岛浮窗（如果存在）——它是独立窗口，不随主窗口一起关；
+/// 2. `begin_shutdown` 先禁止槽位重生，再 `kill_all_slots` 真正杀掉 sidecar
+///    （与 `lib.rs` 的 `ExitRequested` 处理重复调用是幂等的）；
+/// 3. `app.exit(0)` 结束事件循环。
+///
+/// 不拦截关闭（不调用 `prevent_close`），系统照常销毁主窗口。
+#[cfg(not(target_os = "macos"))]
+pub fn handle_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &tauri::RunEvent) {
+    use tauri::Manager;
+
+    match event {
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { .. },
+            ..
+        } if hide_on_close_is_our_window(label) => {
+            if let Some(island) = app.get_webview_window(crate::island::ISLAND_WINDOW) {
+                if let Err(err) = island.destroy() {
+                    eprintln!("[window] failed to destroy island window: {err}");
+                }
+            }
+            crate::bridge::begin_shutdown(app);
+            crate::bridge::kill_all_slots(app);
+            app.exit(0);
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

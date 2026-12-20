@@ -10,14 +10,13 @@
 //! 另一方刚加的设备就丢了。曾出现整张表被写成 `{"devices":[]}` 的事故——桥接
 //! 凭据随之消失,桥接连本机环回 ws 被 4401 拒,中继侧永远等不到 `agent connected`。
 //!
-//! 因此读-改-写在**内核** `flock` 下串行化(与 `yi-agent-store` 的 `InstanceLock`
+//! 因此读-改-写在**内核**文件锁下串行化(与 `yi-agent-store` 的 `InstanceLock`
 //! 同一手法):锁由内核按 inode 授予,持锁进程退出(含崩溃)即自动释放,不会像
 //! PID 文件那样被复用 PID 骗到。临时文件名也改成 pid+uuid 唯一,避免一个写者
 //! `rename` 走共享临时文件后,另一个写者的 `rename` 报 `ENOENT`。
 
 use std::fs::OpenOptions;
 use std::io;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -84,20 +83,17 @@ impl DeviceStore {
         }
         let file = OpenOptions::new()
             .create(true)
+            .read(true)
             .write(true)
             .truncate(false)
             .open(self.lock_path())?;
         loop {
-            let outcome = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if outcome == 0 {
-                return Ok(file);
+            match file.lock() {
+                Ok(()) => return Ok(file),
+                // 被信号打断不是错误,重试即可;其余(坏描述符、不支持的 fs)要抛出。
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             }
-            let error = io::Error::last_os_error();
-            // 被信号打断不是错误,重试即可;其余(坏描述符、不支持的 fs)要抛出。
-            if error.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(error);
         }
     }
 
@@ -128,7 +124,7 @@ impl DeviceStore {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &self.path)
+        replace_file_atomic(&tmp, &self.path)
     }
 
     pub fn list(&self) -> Vec<Device> {
@@ -159,6 +155,36 @@ impl DeviceStore {
             self.write(&file)?;
         }
         Ok(removed)
+    }
+}
+
+/// 原子替换:Unix 直接 `fs::rename`;Windows 上杀软/索引器可能短暂占用目标文件,
+/// `rename` 会瞬时返回 `PermissionDenied` / `AlreadyExists`,按 10/20/30/40/50 ms
+/// 退避重试。
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dst)
+    }
+    #[cfg(windows)]
+    {
+        const BACKOFF_MS: [u64; 5] = [10, 20, 30, 40, 50];
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+                    ) && attempt < BACKOFF_MS.len() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 

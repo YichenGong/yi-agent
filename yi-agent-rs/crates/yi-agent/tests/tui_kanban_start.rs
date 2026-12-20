@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! `kanban-host` 生命周期的进程级回归:真二进制、真 socket、真 flock。
 //!
 //! # 这些测试在防什么

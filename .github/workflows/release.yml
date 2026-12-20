@@ -1,6 +1,12 @@
 name: Release
 
-# tag 推送时触发,跑在 Mac mini self-hosted runner
+# tag 推送时触发，拆成 4 个 job：
+#   macos-release  — self-hosted Mac mini：交叉编译 darwin x64/arm64 + linux x64，
+#                    构建 arm64 .app，上传 dist 与 npm 平台产物
+#   windows-release — windows-latest：编译 yi-agent.exe（可选签名）、打 zip，
+#                    构建 NSIS/MSI 安装包，上传 dist 与 win32-x64 npm 产物
+#   publish        — 汇总两方 artifacts，发布 4 个 npm 平台子包 + 主包
+#   github-release — 合并上传全部 Release 资产并更新 Homebrew tap
 on:
   push:
     tags:
@@ -11,11 +17,13 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+# 构建 job 只需要读权限；只有 github-release 需要 contents: write 创建 Release。
+permissions:
+  contents: read
+
 jobs:
-  release:
+  macos-release:
     runs-on: self-hosted  # Mac mini 上注册的 GitHub Actions runner
-    permissions:
-      contents: write  # softprops/action-gh-release 需要写权限创建 Release
     env:
       # 只放与机器无关的开关。PATH / CARGO_TARGET_DIR 依赖 runner 的
       # 登录用户，统一在下面的 prepare step 里用 $HOME 推导后导出到
@@ -132,17 +140,21 @@ jobs:
           fi
 
       - name: Verify the tag is on main
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
           # release.yml 只由 tag 触发，且只打包、不跑测试。一个打在未合并
           # 功能分支上的 tag 会被直接发布出去，线上版本从此脱离主干。
           # 这里在动编译器之前就把它拦下来。
           git fetch --no-tags origin main || true
-          bash yi-agent-rs/scripts/check-tag-on-main.sh "${{ github.ref_name }}" origin/main
+          bash yi-agent-rs/scripts/check-tag-on-main.sh "$REF_NAME" origin/main
 
       - name: Verify tag matches Cargo.toml version
         id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG_VERSION="${{ github.ref_name }}"
+          TAG_VERSION="$REF_NAME"
           CARGO_VERSION=$(grep '^version' yi-agent-rs/Cargo.toml | head -1 | awk -F'"' '{print $2}')
           if [ "v$CARGO_VERSION" != "$TAG_VERSION" ]; then
             echo "ERROR: Git tag ($TAG_VERSION) does not match Cargo.toml version (v$CARGO_VERSION)"
@@ -385,35 +397,458 @@ jobs:
           grep -q "^version = \"$V\"" ../../../Cargo.toml || {
             echo "ERROR: desktop app version $V != workspace version"; exit 1; }
 
-      - name: Upload artifacts to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Stage npm platform payloads (macOS/Linux)
+        # 多 runner 发布把「交叉编译 + 桌面构建」（本 job）与「npm publish」
+        # （publish job）拆开，所以这里把 package-all 的 CLI 二进制填进
+        # platforms/*/binaries，并把三个平台目录打成一个 tar artifact。
+        # 用 tar 而不是直接 upload 目录：upload-artifact 的 zip 不保留 Unix
+        # 可执行位与 .app 里的符号链接。
+        working-directory: yi-agent-rs
+        run: |
+          for pair in "darwin-x64:x86_64-apple-darwin" \
+                      "darwin-arm64:aarch64-apple-darwin" \
+                      "linux-x64:x86_64-unknown-linux-gnu"; do
+            dir="${pair%%:*}"
+            target="${pair##*:}"
+            bin="${CARGO_TARGET_DIR:-target}/$target/release/yi-agent"
+            if [ ! -x "$bin" ]; then
+              echo "ERROR: missing CLI binary at $bin"
+              exit 1
+            fi
+            mkdir -p "yi-agent-cli/platforms/$dir/binaries"
+            cp "$bin" "yi-agent-cli/platforms/$dir/binaries/yi-agent"
+            chmod +x "yi-agent-cli/platforms/$dir/binaries/yi-agent"
+          done
+          test -d yi-agent-cli/platforms/darwin-arm64/yi-agent.app || {
+            echo "ERROR: darwin-arm64 yi-agent.app missing before staging"
+            exit 1
+          }
+          mkdir -p npm-artifacts
+          tar -czf npm-artifacts/macos-platforms.tar.gz \
+            -C yi-agent-cli/platforms darwin-x64 darwin-arm64 linux-x64
+          ls -lh npm-artifacts/macos-platforms.tar.gz
+
+      - name: Upload macOS/Linux release assets
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: macos-dist
+          path: |
             yi-agent-rs/dist/*.tar.gz
             yi-agent-rs/dist/*.sha256
-          generate_release_notes: true
+          if-no-files-found: error
+          retention-days: 5
 
-      - name: Publish to npm
+      - name: Upload macOS/Linux npm platform payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-npm
+          path: yi-agent-rs/npm-artifacts/macos-platforms.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
+  windows-release:
+    # 云端 Windows runner 与原 Mac mini 并行构建。产出 CLI zip、NSIS/MSI 安装包
+    # 以及 win32-x64 平台子包的载荷，全部交给后面的 publish / github-release。
+    runs-on: windows-latest
+    timeout-minutes: 90
+    # 默认 shell 设为 bash：Windows runner 默认 pwsh，而下面的脚本、cygpath、
+    # 以及 package-npm-app-windows.mjs 的调用都按 POSIX shell 语义写。
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify the tag is on main
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          git fetch --no-tags origin main || true
+          bash yi-agent-rs/scripts/check-tag-on-main.sh "$REF_NAME" origin/main
+
+      - name: Verify tag matches Cargo.toml version
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG_VERSION="$REF_NAME"
+          CARGO_VERSION=$(grep '^version' yi-agent-rs/Cargo.toml | head -1 | awk -F'"' '{print $2}')
+          if [ "v$CARGO_VERSION" != "$TAG_VERSION" ]; then
+            echo "ERROR: Git tag ($TAG_VERSION) does not match Cargo.toml version (v$CARGO_VERSION)"
+            exit 1
+          fi
+          echo "Version match: $TAG_VERSION"
+          echo "version=$CARGO_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            yi-agent-rs
+            desktop/src-tauri
+
+      - name: Verify Windows C toolchain prerequisites
+        # 本地开发要求 VS Build Tools + Windows SDK + CMake + NASM（README 已写）；
+        # windows-latest 自带这些，这里先把版本打出来、缺了就明确失败，而不是等
+        # aws-lc-sys 之类的 build script 报一串 cmake/nasm not found。
+        # `cl` 不在普通 bash 的 PATH 上（rustc 的 cc 经 vswhere 定位 MSVC），
+        # 所以 MSVC 只通过 vswhere 确认，不要求 `command -v cl`。
+        run: |
+          missing=0
+          for tool in cmake nasm; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "$tool: $(command -v "$tool")"
+            else
+              echo "::error title=windows-prereq::missing $tool (need VS Build Tools + Windows SDK + CMake + NASM)"
+              missing=1
+            fi
+          done
+          VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          if [ -x "$VSWHERE" ]; then
+            MSVC_PATH="$("$VSWHERE" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+            if [ -n "$MSVC_PATH" ]; then
+              echo "MSVC: $MSVC_PATH"
+            else
+              echo "::error title=windows-prereq::vswhere.exe found no MSVC VC Tools; install Visual Studio Build Tools"
+              missing=1
+            fi
+          else
+            echo "::error title=windows-prereq::vswhere.exe not found; Visual Studio Build Tools / MSVC missing"
+            missing=1
+          fi
+          cmake --version | head -1 || true
+          nasm -v || true
+          [ "$missing" -eq 0 ]
+
+      - name: Prepare optional Windows code signing
+        # 签名完全可选：所有 secret 都为空时什么都不写，后续步骤产出的就是
+        # 未签名产物。配置了 Azure Trusted Signing 或证书之一时才启用。
+        #
+        # 变量名与 desktop/scripts/package-npm-app-windows.mjs 的 planSigning
+        # 契约一致。PFX 证书以 base64 secret 传入（GitHub secret 不能直接当
+        # 文件路径用），这里解码到临时文件后把路径写进 WINDOWS_SIGN_CERT_PFX。
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_CODE_SIGNING_DLIB: ${{ secrets.AZURE_CODE_SIGNING_DLIB }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          WINDOWS_SIGN_CERT_PFX: ${{ secrets.WINDOWS_SIGN_CERT_PFX }}
+          WINDOWS_SIGN_CERT_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_PFX_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          WINDOWS_SIGN_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_CERT_THUMBPRINT }}
+        run: |
+          signing=0
+          if [ -n "${AZURE_SIGNING_ENDPOINT:-}" ] && [ -n "${AZURE_SIGNING_ACCOUNT:-}" ] && [ -n "${AZURE_SIGNING_PROFILE:-}" ]; then
+            signing=1
+          fi
+          if [ -n "${WINDOWS_SIGN_CERT_PFX_BASE64:-}" ]; then
+            PFX_DIR="$(cygpath -u "${RUNNER_TEMP:-/tmp}")"
+            mkdir -p "$PFX_DIR"
+            PFX="$PFX_DIR/yi-agent-codesign.pfx"
+            node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.env.WINDOWS_SIGN_CERT_PFX_BASE64, "base64"))' "$PFX"
+            echo "WINDOWS_SIGN_CERT_PFX=$(cygpath -w "$PFX")" >> "$GITHUB_ENV"
+            signing=1
+          elif [ -n "${WINDOWS_SIGN_CERT_PFX:-}" ]; then
+            echo "WINDOWS_SIGN_CERT_PFX=$WINDOWS_SIGN_CERT_PFX" >> "$GITHUB_ENV"
+            signing=1
+          fi
+          if [ -n "${WINDOWS_SIGN_CERT_THUMBPRINT:-}" ]; then
+            signing=1
+          fi
+          # 把非空签名变量传给后续步骤（planSigning 只看这些名字）。
+          for name in \
+            AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE \
+            AZURE_CODE_SIGNING_DLIB AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET \
+            WINDOWS_SIGN_CERT_PASSWORD WINDOWS_SIGN_CERT_THUMBPRINT; do
+            value="${!name:-}"
+            if [ -n "$value" ]; then
+              printf '%s=%s\n' "$name" "$value" >> "$GITHUB_ENV"
+            fi
+          done
+          if [ "$signing" -eq 0 ] && { [ -n "${AZURE_SIGNING_ENDPOINT:-}" ] || [ -n "${AZURE_SIGNING_ACCOUNT:-}" ] || [ -n "${AZURE_SIGNING_PROFILE:-}" ]; }; then
+            echo "::warning title=windows-signing::partial Azure Trusted Signing secrets (need ENDPOINT + ACCOUNT + PROFILE); building unsigned"
+          fi
+          if [ "$signing" -eq 1 ]; then
+            # signtool 默认不在 PATH：从 Windows Kits 10 里找最新版 x64 目录。
+            if ! command -v signtool >/dev/null 2>&1; then
+              KITS="/c/Program Files (x86)/Windows Kits/10/bin"
+              SIGNDIR=""
+              if [ -d "$KITS" ]; then
+                SIGNDIR="$(find "$KITS" -mindepth 2 -maxdepth 2 -type d -name x64 2>/dev/null | sort | tail -n 1)"
+              fi
+              if [ -z "$SIGNDIR" ] || [ ! -f "$SIGNDIR/signtool.exe" ]; then
+                echo "::error title=windows-signing::signtool.exe not found under $KITS; install the Windows SDK or clear the signing secrets"
+                exit 1
+              fi
+              cygpath -w "$SIGNDIR" >> "$GITHUB_PATH"
+            fi
+            if [ -z "${AZURE_CODE_SIGNING_DLIB:-}" ] && [ -n "${AZURE_SIGNING_ENDPOINT:-}" ]; then
+              echo "::warning title=windows-signing::AZURE_CODE_SIGNING_DLIB not set; signtool will resolve Azure.CodeSigning.Dlib.dll from PATH"
+            fi
+            echo "windows signing enabled"
+          else
+            echo "windows signing env not configured; building unsigned artifacts"
+          fi
+
+      - name: Build yi-agent.exe
+        working-directory: yi-agent-rs
+        run: cargo build -p yi-agent --release
+
+      - name: Verify the Windows binary reports the release version
+        working-directory: yi-agent-rs
+        run: |
+          BIN="target/release/yi-agent.exe"
+          test -x "$BIN" || {
+            echo "ERROR: expected the host binary at $BIN"
+            exit 1
+          }
+          bash scripts/check-release-version.sh "${{ steps.version.outputs.version }}" \
+            "$("$BIN" --version | awk '{print $2}')"
+
+      - name: Sign yi-agent.exe (optional)
+        # 安装包由 packager 自己签；独立的 CLI 二进制还要单独签一次。这里复用
+        # packager 导出的 planSigning / buildTrustedSigningArgs / verifySignatureScript，
+        # 避免两处签名契约漂移；没有签名 env 时脚本直接跳过（未签名构建）。
+        run: |
+          SCRIPT="$(pwd)/yi-agent-rs/target/sign-cli.mjs"
+          cat > "$SCRIPT" <<'EOF'
+          import { execFileSync } from "node:child_process";
+          import { rmSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join, resolve } from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+          const modUrl = pathToFileURL(
+            resolve(workspace, "desktop", "scripts", "package-npm-app-windows.mjs"),
+          ).href;
+          const mod = await import(modUrl);
+          const files = process.argv.slice(2).map((p) => resolve(p));
+          if (files.length === 0) {
+            console.error("usage: sign-cli.mjs <file>...");
+            process.exit(2);
+          }
+          const plan = mod.planSigning(process.env, files);
+          if (!plan.tool) {
+            console.log(`windows signing skipped: ${plan.reason}`);
+            process.exit(0);
+          }
+          if (plan.tool === "trusted-signing") {
+            const metaPath = join(tmpdir(), `yi-agent-trusted-signing-${process.pid}.json`);
+            try {
+              writeFileSync(metaPath, `${JSON.stringify(plan.metadata, null, 2)}\n`);
+              execFileSync("signtool", mod.buildTrustedSigningArgs(metaPath, plan.dlibPath, files), {
+                stdio: "inherit",
+              });
+            } finally {
+              try {
+                rmSync(metaPath, { force: true });
+              } catch {}
+            }
+          } else {
+            execFileSync("signtool", plan.args, { stdio: "inherit" });
+          }
+          execFileSync(
+            "powershell.exe",
+            [
+              "-NoProfile",
+              "-NonInteractive",
+              "-ExecutionPolicy",
+              "Bypass",
+              "-Command",
+              mod.verifySignatureScript(files),
+            ],
+            { stdio: "inherit" },
+          );
+          console.log(`signed and verified: ${files.join(", ")}`);
+          EOF
+          CLI_EXE="$(cygpath -w "$(pwd)/yi-agent-rs/target/release/yi-agent.exe")"
+          node "$(cygpath -w "$SCRIPT")" "$CLI_EXE"
+
+      - name: Build Windows desktop installers (NSIS + MSI)
+        # package-npm-app-windows.mjs 自己做 npm ci、sidecar:release、tauri build、
+        # ProductVersion 校验、可选签名与 staging：把 NSIS/MSI 及其 .sha256 写到
+        # yi-agent-rs/dist/ 和 platforms/win32-x64/installer/。
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          node desktop/scripts/package-npm-app-windows.mjs "$VERSION"
+
+      - name: Package Windows CLI zip and stage win32-x64 binary
+        working-directory: yi-agent-rs
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          mkdir -p dist
+          ZIP="dist/yi-agent-${VERSION}-x86_64-pc-windows-msvc.zip"
+          rm -f "$ZIP" "$ZIP.sha256"
+          powershell.exe -NoProfile -NonInteractive -Command \
+            "Compress-Archive -Path 'target/release/yi-agent.exe' -DestinationPath '$ZIP' -Force"
+          test -f "$ZIP" || {
+            echo "ERROR: Compress-Archive did not produce $ZIP"
+            exit 1
+          }
+          sha256sum "$ZIP" | awk '{print $1}' > "$ZIP.sha256"
+          mkdir -p yi-agent-cli/platforms/win32-x64/binaries
+          cp target/release/yi-agent.exe \
+            yi-agent-cli/platforms/win32-x64/binaries/yi-agent.exe
+          ls -lh "$ZIP" "$ZIP.sha256" \
+            yi-agent-cli/platforms/win32-x64/binaries/yi-agent.exe
+
+      - name: Verify Windows installer artifacts
+        working-directory: yi-agent-rs
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          NSIS="$(ls dist/*-setup.exe 2>/dev/null | head -1)"
+          MSI="$(ls dist/*.msi 2>/dev/null | head -1)"
+          test -n "$NSIS" || {
+            echo "ERROR: no NSIS installer under yi-agent-rs/dist"
+            ls -la dist || true
+            exit 1
+          }
+          test -n "$MSI" || {
+            echo "ERROR: no MSI installer under yi-agent-rs/dist"
+            ls -la dist || true
+            exit 1
+          }
+          echo "$NSIS" | grep -q "_${VERSION}_" || {
+            echo "ERROR: NSIS installer name does not contain _${VERSION}_: $NSIS"
+            exit 1
+          }
+          echo "$MSI" | grep -q "_${VERSION}_" || {
+            echo "ERROR: MSI installer name does not contain _${VERSION}_: $MSI"
+            exit 1
+          }
+          test -f "$NSIS.sha256"
+          test -f "$MSI.sha256"
+          test -f "yi-agent-cli/platforms/win32-x64/installer/$(basename "$NSIS")"
+          test -f "yi-agent-cli/platforms/win32-x64/installer/$(basename "$MSI")"
+          ls -lh dist
+          echo "NSIS=$NSIS"
+          echo "MSI=$MSI"
+
+      - name: Archive win32-x64 npm platform payload
+        working-directory: yi-agent-rs
+        run: |
+          test -f yi-agent-cli/platforms/win32-x64/binaries/yi-agent.exe
+          test -d yi-agent-cli/platforms/win32-x64/installer
+          mkdir -p npm-artifacts
+          tar -czf npm-artifacts/windows-platform.tar.gz \
+            -C yi-agent-cli/platforms win32-x64
+          ls -lh npm-artifacts/windows-platform.tar.gz
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            yi-agent-rs/dist/*.zip
+            yi-agent-rs/dist/*.zip.sha256
+            yi-agent-rs/dist/*-setup.exe
+            yi-agent-rs/dist/*-setup.exe.sha256
+            yi-agent-rs/dist/*.msi
+            yi-agent-rs/dist/*.msi.sha256
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Upload Windows npm platform payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-npm
+          path: yi-agent-rs/npm-artifacts/windows-platform.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [macos-release, windows-release]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install just
+        uses: extractions/setup-just@v2
+
+      - name: Download macOS/Linux npm platform payload
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-npm
+          path: download/macos-npm
+
+      - name: Download Windows npm platform payload
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-npm
+          path: download/windows-npm
+
+      - name: Assemble four platform packages
+        working-directory: yi-agent-rs
+        run: |
+          # 两个 job 交上来的 tar 覆盖 platforms/ 下四个平台目录：前三个来自
+          # macos-release（含 darwin-arm64 的 .app），win32-x64 来自
+          # windows-release（含 binaries/yi-agent.exe 与 installer/*.exe|.msi）。
+          tar -xzf ../download/macos-npm/macos-platforms.tar.gz \
+            -C yi-agent-cli/platforms
+          tar -xzf ../download/windows-npm/windows-platform.tar.gz \
+            -C yi-agent-cli/platforms
+
+          for dir in darwin-x64 darwin-arm64 linux-x64; do
+            bin="yi-agent-cli/platforms/$dir/binaries/yi-agent"
+            test -f "$bin" || { echo "ERROR: missing $bin"; exit 1; }
+            chmod +x "$bin"
+          done
+          test -x yi-agent-cli/platforms/darwin-arm64/yi-agent.app/Contents/MacOS/yi-agent || {
+            echo "ERROR: darwin-arm64 yi-agent.app missing from artifact"
+            exit 1
+          }
+          test -f yi-agent-cli/platforms/win32-x64/binaries/yi-agent.exe || {
+            echo "ERROR: win32-x64 yi-agent.exe missing from artifact"
+            exit 1
+          }
+          ls yi-agent-cli/platforms/win32-x64/installer/*-setup.exe >/dev/null || {
+            echo "ERROR: win32-x64 NSIS installer missing from artifact"
+            exit 1
+          }
+          ls yi-agent-cli/platforms/win32-x64/installer/*.msi >/dev/null || {
+            echo "ERROR: win32-x64 MSI installer missing from artifact"
+            exit 1
+          }
+
+          # 版本号与依赖表必须和 platforms/* 一致（recipe 内也会再跑一遍，幂等）。
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          bash scripts/sync-npm-versions.sh "$VERSION" yi-agent-cli
+          ls -la yi-agent-cli/platforms/*/binaries
+
+      - name: Publish npm packages
+        # npm-publish-assembled 依次发布 4 个平台子包与主包；require_all 默认 true，
+        # 缺任一平台二进制会在这里直接失败，不会发出残缺版本。
         working-directory: yi-agent-rs
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org
         run: |
-          # `npm-publish` 依赖 `npm-pack` → `package-all`，也就是说这一步会
-          # 重新做一次三平台交叉编译。与第 10 步是同一类工作，需要同一套
-          # 环境准备（PATH 让 rustup 的 cargo 优先、抬高 fd 上限）。
-          source scripts/setup-build-env.sh
-          LOG="$(mktemp -t npm-publish)"
-          set +e
-          just npm-publish >"$LOG" 2>&1
-          PUB_RC=$?
-          set -e
-          cat "$LOG"
-          if [ "$PUB_RC" -ne 0 ]; then
-            detail="$(grep -E 'npm error|ERR!|ERROR|Publishing' "$LOG" \
-              | tail -20 | tr '\n' '|' | tr -s ' ' | cut -c1-1800)"
-            echo "::error title=npm-publish::$detail"
-            exit "$PUB_RC"
-          fi
+          just npm-publish-assembled
+
+      - name: Verify npm registry has all packages
+        working-directory: yi-agent-rs
+        run: |
           # 退出码不够：`publish_if_new` 会跳过注册表上已存在的版本，于是
           # 「某个子包没发上去，主包照样发出去」这种情况本步会报 success，
           # 用户装完得到 Platform package not installed。这里逐个核对注册表
@@ -428,10 +863,7 @@ jobs:
           #   "Your package is being processed and may take a few minutes to
           #    become available."
           # 实测 v0.1.16 的四个包在 06:00:33 / 06:00:47 / 06:01:29 / 06:03:27
-          # 陆续可见，跨度约 3 分钟；而旧的单次核对在 publish 刚返回时立刻
-          # 查询，于是四个包全判「缺失」，Release 整条流水线标红——产物其实
-          # 全都上了。现在最多等 15 分钟（30 次 x 30 秒），只有超时仍缺才算
-          # 真失败。
+          # 陆续可见，跨度约 3 分钟；现在最多等 15 分钟（30 次 x 30 秒）。
           REG="https://registry.npmjs.org"
           V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           PKGS=""
@@ -460,9 +892,65 @@ jobs:
             sleep 30
           done
 
+  github-release:
+    runs-on: ubuntu-latest
+    needs: [macos-release, windows-release]
+    permissions:
+      contents: write  # softprops/action-gh-release 需要写权限创建 Release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download macOS/Linux release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: yi-agent-rs/dist
+
+      - name: Download Windows release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: yi-agent-rs/dist
+
+      - name: Verify all release assets are present
+        # 合并上传前先验清单：macOS/Linux 三个 .tar.gz + Windows .zip + NSIS .exe
+        # + MSI .msi，合计 6 个资产，各自必须带 .sha256。
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(yi-agent-rs/dist/*.tar.gz yi-agent-rs/dist/*.zip \
+                  yi-agent-rs/dist/*-setup.exe yi-agent-rs/dist/*.msi)
+          echo "release assets (${#assets[@]}):"
+          printf '  %s\n' "${assets[@]}"
+          if [ "${#assets[@]}" -ne 6 ]; then
+            echo "ERROR: expected 6 release assets, found ${#assets[@]}"
+            ls -la yi-agent-rs/dist || true
+            exit 1
+          fi
+          for a in "${assets[@]}"; do
+            if [ ! -f "$a.sha256" ]; then
+              echo "ERROR: missing checksum for $a"
+              exit 1
+            fi
+          done
+
+      - name: Upload artifacts to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            yi-agent-rs/dist/*.tar.gz
+            yi-agent-rs/dist/*.zip
+            yi-agent-rs/dist/*-setup.exe
+            yi-agent-rs/dist/*.msi
+            yi-agent-rs/dist/*.sha256
+          generate_release_notes: true
+
       - name: Update Homebrew tap
+        # 必须在 Release 资产上传完成之后：update-homebrew-tap.sh 会从刚上传的
+        # Release 下载 .tar.gz.sha256 来生成 Formula。
         env:
           TAP_REPO_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          ./.github/scripts/update-homebrew-tap.sh "${{ github.ref_name }}" "$VERSION"
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' yi-agent-rs/Cargo.toml | head -1)"
+          ./.github/scripts/update-homebrew-tap.sh "$REF_NAME" "$VERSION"

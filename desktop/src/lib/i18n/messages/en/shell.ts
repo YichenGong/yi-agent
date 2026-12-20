@@ -104,7 +104,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.aria.detailPanel": "Session details",
   "app.aria.detailPanelToggle": "Session details panel",
   "app.aria.sidebarExpand": "Expand sidebar",
-  "app.sidebar.expand": "Expand sidebar (⌘B)",
+  "app.sidebar.expand": "Expand sidebar ({mod}B)",
   "app.detail.expand": "Expand session details",
   "app.detail.collapse": "Collapse session details",
   "app.detail.resizeAria": "Resize the session details panel",

@@ -23,5 +23,15 @@ yi-agent-flags = { workspace = true }
 # `daemon` 用 setsid 让子进程脱离会话；`watchman` 读 uid 拼 launchd 域名。
 libc = "0.2"
 
+# Windows Job Object for plugin manifest description process-tree cleanup.
+# Version matches the existing windows-sys 0.59 in Cargo.lock; no new tree.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile = "3"

@@ -1,5 +1,4 @@
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -171,7 +170,7 @@ pub fn send_status_with_budget(
 pub fn send(socket: &Path, command: Command) -> Result<Reply, ClientError> {
     let request_id = next_request_id();
     let frame = encode_request(&request_id, command)?;
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = crate::LocalStream::connect(socket)?;
     stream.write_all(&frame)?;
     stream.flush()?;
     let mut reader = BufReader::new(stream);
@@ -196,14 +195,25 @@ mod tests {
     #[test]
     fn the_socket_lives_in_the_instance_socket_directory() {
         use crate::daemon_socket::daemon_socket_with_home;
-        let resolved = daemon_socket_with_home(
-            std::path::Path::new("/project/.yi-agent/runtime"),
-            std::path::Path::new("/instance"),
-        )
-        .expect("short path resolves");
-        assert!(resolved.starts_with("/instance/sockets"), "{resolved:?}");
+        // macOS's default temp dir is too deep for the 103-byte sun_path limit,
+        // so Unix uses a short root there; Windows has no length limit.
+        #[cfg(unix)]
+        let root = tempfile::Builder::new()
+            .prefix("kd")
+            .tempdir_in("/tmp")
+            .expect("short temp home");
+        #[cfg(not(unix))]
+        let root = tempfile::tempdir().expect("temp home");
+        let home = std::fs::canonicalize(root.path()).expect("canonical home");
+        let resolved =
+            daemon_socket_with_home(std::path::Path::new("/project/.yi-agent/runtime"), &home)
+                .expect("short path resolves");
+        let sockets = home.join("sockets");
+        assert!(resolved.starts_with(&sockets), "{resolved:?}");
+        let relative = resolved.strip_prefix(&sockets).expect("under sockets");
+        // <hash>/runtime.sock: exactly two levels below the sockets directory.
+        assert_eq!(relative.components().count(), 2, "{resolved:?}");
         assert_eq!(resolved.file_name().unwrap(), "runtime.sock");
-        assert_eq!(resolved.components().count(), 5, "{resolved:?}");
     }
 
     #[test]

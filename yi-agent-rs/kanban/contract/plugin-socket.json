@@ -1,5 +1,5 @@
 {
-  "_comment": "宿主转发表与插件服务端共用的 socket 契约。两端读同一份，任一侧规则漂移都会测试失败。`state_dir` 刻意是一条**足够长**的示例路径：这条契约存在的理由就是深路径下的回退规则，短路径会让回退分支永远不被覆盖。",
+  "_comment": "宿主转发表与插件服务端共用的 socket 契约。两端读同一份，任一侧规则漂移都会测试失败。`state_dir` 刻意是一条**足够长**的示例路径：这条契约存在的理由就是深路径下的回退规则，短路径会让回退分支永远不被覆盖。Windows 上该路径按规范化后的 SHA-256 前 16 字节（32 hex）映射为 Named Pipe \\\\.\\pipe\\yi-agent-<32hex>，但路径解析与回退规则与 Unix 保持一致。",
   "state_dir": "/tmp/example-instance/projects/technical-stuff/personal-projects/example-project/.yi-agent/plugin-state",
   "query_socket_template": "{state_dir}/plugin.sock",
   "expected_direct_path": "/tmp/example-instance/projects/technical-stuff/personal-projects/example-project/.yi-agent/plugin-state/plugin.sock",

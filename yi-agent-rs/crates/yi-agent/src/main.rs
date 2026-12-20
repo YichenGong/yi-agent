@@ -4311,6 +4311,7 @@ mod tests {
     /// 需要看的是子进程为什么死。用 15s 的真实预算跑这条，如果实现退化成
     /// 等满预算，这条会因为测试时长而被看出（并且 `calls` 会远超 2）。
     #[test]
+    #[cfg(unix)]
     fn a_daemon_that_exits_early_is_reported_as_exited_not_as_a_timeout() {
         let mut calls = 0;
         let mut slept = std::time::Duration::ZERO;
@@ -4376,6 +4377,7 @@ mod tests {
     /// 先 probe 再看 reaped 的顺序由这条钉住：反过来会把这个已经成立的
     /// 成功报成失败。
     #[test]
+    #[cfg(unix)]
     fn an_answered_daemon_is_ready_even_if_it_exits_right_after() {
         let outcome = wait_for_daemon(
             || true,
@@ -5731,6 +5733,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_supervisor_loop_starts_a_manifest_when_its_switch_is_on() {
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
@@ -7059,7 +7062,9 @@ mod tests {
 
     // --- a wedged daemon must not survive a restart ---
 
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(unix)]
     use std::os::unix::net::{UnixListener, UnixStream};
 
     /// A stand-in for the daemon that wedged in the field: a live listener that
@@ -7069,6 +7074,7 @@ mod tests {
     ///
     /// It never touches a database, so the only thing under test is the client's
     /// decision to retire a wedged daemon and start a fresh one.
+    #[cfg(unix)]
     struct InternalErrorDaemon {
         socket: PathBuf,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -7077,6 +7083,7 @@ mod tests {
         listener: Option<std::thread::JoinHandle<()>>,
     }
 
+    #[cfg(unix)]
     impl InternalErrorDaemon {
         fn start(socket: &std::path::Path) -> Self {
             // The real daemon creates `<instance_home>/sockets/<hash>/` right before
@@ -7129,6 +7136,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for InternalErrorDaemon {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::Release);
@@ -7143,6 +7151,7 @@ mod tests {
 
     /// A bare `internal` for everything except `Stop`, which stops the probe --
     /// exactly how the field daemon behaved.
+    #[cfg(unix)]
     fn answer_like_a_wedged_daemon(
         mut stream: UnixStream,
         stop: &std::sync::atomic::AtomicBool,
@@ -7191,6 +7200,7 @@ mod tests {
     /// restarts yi-agent, and the restart reconnects to the same wedged daemon
     /// and reports the same failure forever.
     #[test]
+    #[cfg(unix)]
     fn an_existing_daemon_that_answers_internal_is_retired_not_adopted() {
         let dir = tempfile::TempDir::new().unwrap();
         let runtime_dir = dir.path().join(".yi-agent/runtime");
@@ -7214,6 +7224,7 @@ mod tests {
 
     /// The healthy case must stay cheap: one probe round trip and no stop.
     #[test]
+    #[cfg(unix)]
     fn a_daemon_that_answers_status_is_not_retired() {
         let dir = tempfile::TempDir::new().unwrap();
         let runtime_dir = dir.path().join(".yi-agent/runtime");
@@ -7239,6 +7250,7 @@ mod tests {
     /// retirement path, then proves the next launch serves the request that used
     /// to fail.
     #[test]
+    #[cfg(unix)]
     fn retiring_a_wedged_daemon_lets_the_next_launch_start_a_working_runtime() {
         // `/private/tmp` and an explicit instance home: the socket now lives at
         // `<instance_home>/sockets/<16 hex>/runtime.sock`, which neither fits under

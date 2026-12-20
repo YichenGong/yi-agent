@@ -10,9 +10,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +40,7 @@ mod error;
 mod protocol;
 mod subscription;
 mod trace;
+pub mod transport;
 mod typed_client;
 
 // Internal re-exports so sibling submodules can reach each other's helpers
@@ -52,6 +52,9 @@ pub(crate) use error::*;
 pub(crate) use protocol::*;
 pub(crate) use subscription::*;
 pub(crate) use trace::*;
+#[cfg(unix)]
+pub(crate) use transport::wait_for;
+pub(crate) use transport::{LocalListener, LocalStream};
 
 pub use client::{
     MAX_SOCKET_PATH_BYTES, into_result, reply_budget, send_request, send_request_with_version,

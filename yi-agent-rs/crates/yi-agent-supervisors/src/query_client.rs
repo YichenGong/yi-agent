@@ -18,11 +18,12 @@
 //! `supervisor` 里那条「生产代码不含插件名」的守门测试。
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
+use yi_agent_store::deadline::Deadline;
+use yi_agent_store::ipc::transport::LocalStream;
 
 /// 单次查询的超时。
 ///
@@ -80,10 +81,18 @@ pub fn query(
     params: &Value,
     timeout: Duration,
 ) -> Result<Value, QueryError> {
-    let stream = UnixStream::connect(socket).map_err(|error| QueryError::Connect {
-        path: socket.display().to_string(),
-        error: error.to_string(),
+    let deadline = Deadline::after(timeout);
+    let mut stream = LocalStream::connect_with_deadline(socket, &deadline).map_err(|error| {
+        QueryError::Connect {
+            path: socket.display().to_string(),
+            error: error.to_string(),
+        }
     })?;
+    // `connect_with_deadline` leaves the stream non-blocking (it polls for
+    // readiness itself); the query path relies on blocking reads + a timeout.
+    stream
+        .set_nonblocking(false)
+        .map_err(|error| QueryError::Io(format!("cannot switch to blocking I/O: {error}")))?;
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|error| QueryError::Io(format!("cannot set read timeout: {error}")))?;
@@ -100,11 +109,11 @@ pub fn query(
         .map_err(|error| QueryError::Protocol(format!("cannot encode the request: {error}")))?;
     bytes.push(b'\n');
 
-    (&stream)
+    stream
         .write_all(&bytes)
         .map_err(|error| QueryError::Io(format!("cannot write the request: {error}")))?;
 
-    let mut reader = BufReader::new(&stream);
+    let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     // `read_until` 会把超时报成 io error，正是我们要的那条路径。
     let read = reader
@@ -145,7 +154,7 @@ pub fn query(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::BufRead;

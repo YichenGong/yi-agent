@@ -5,6 +5,8 @@
 //!
 //! 每个项目一个临时目录：目录消失就是所有 helper 进程的回收 backstop。
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 

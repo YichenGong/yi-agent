@@ -17,7 +17,39 @@ pub fn canonicalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 /// 路径是否落在根集中任一根之内。
 fn contained_in_any(candidate: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| candidate.starts_with(root))
+    let candidate = normalize_for_containment(candidate);
+    roots
+        .iter()
+        .any(|root| candidate.starts_with(normalize_for_containment(root)))
+}
+
+/// Normalize a path for containment comparison.
+///
+/// On Windows, `canonicalize` yields extended-length verbatim paths
+/// (`\\?\C:\...`) and drive-letter case can differ between an absolute input
+/// and the canonicalized root. Strip the verbatim prefix and uppercase the drive
+/// letter before comparing components. On Unix this is the identity, preserving
+/// exact byte-level behavior.
+#[cfg(windows)]
+fn normalize_for_containment(path: &Path) -> PathBuf {
+    let stripped = strip_verbatim_prefix(path);
+    let text = stripped.to_string_lossy();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let mut upper = text.into_owned();
+        let mut chars = upper.chars();
+        if let Some(first) = chars.next() {
+            let replacement = first.to_ascii_uppercase().to_string();
+            upper = replacement + chars.as_str();
+        }
+        return PathBuf::from(upper);
+    }
+    stripped
+}
+
+#[cfg(not(windows))]
+fn normalize_for_containment(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 /// 词法兜底专用的包含检查：先找到 `normalized` 最深的**已存在**祖先并 canonicalize，
@@ -213,6 +245,28 @@ pub fn resolve_for_write(root: &Path, path: &str) -> Result<PathBuf, ToolsError>
     resolve_for_write_roots(&[root.to_path_buf()], path)
 }
 
+/// Strip the Windows extended-length verbatim prefix from a path for display.
+///
+/// `\\?\C:\repo` becomes `C:\repo` and `\\?\UNC\srv\share` becomes
+/// `\\srv\share`. Other paths are returned unchanged. The input is treated as
+/// text rather than a `Path` because on non-Windows hosts the separator and
+/// prefix are not parsed as Windows path components, and tests for this
+/// normalization must run on every platform.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    PathBuf::from(strip_verbatim_prefix_str(&path.to_string_lossy()))
+}
+
+/// String form of [`strip_verbatim_prefix`].
+pub fn strip_verbatim_prefix_str(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    path.to_string()
+}
+
 /// Lexically normalize a path by resolving `.` and `..` components
 /// without touching the filesystem. Used as a fallback check when
 /// `canonicalize()` fails because the path doesn't exist.
@@ -391,6 +445,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn roots_reject_symlink_escape_from_secondary() {
         let a = TempDir::new().unwrap();
         let b = TempDir::new().unwrap();
@@ -418,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn roots_reject_symlinked_parent_escape_on_write() {
         let a = TempDir::new().unwrap();
         let b = TempDir::new().unwrap();
@@ -436,6 +492,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn roots_write_rejects_symlink_escape_from_secondary() {
         let a = TempDir::new().unwrap();
         let b = TempDir::new().unwrap();
@@ -469,6 +526,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resolve_propagates_permission_denied_instead_of_not_found() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();
@@ -487,5 +545,27 @@ mod tests {
             }
             other => panic!("期望 Io(PermissionDenied)，实际：{other:?}"),
         }
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_drive_path() {
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\C:\repo\file.rs"),
+            r"C:\repo\file.rs"
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_unc_path() {
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\UNC\srv\share\repo"),
+            r"\\srv\share\repo"
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_leaves_regular_paths_unchanged() {
+        assert_eq!(strip_verbatim_prefix_str("/tmp/repo"), "/tmp/repo");
+        assert_eq!(strip_verbatim_prefix_str(r"C:\repo"), r"C:\repo");
     }
 }

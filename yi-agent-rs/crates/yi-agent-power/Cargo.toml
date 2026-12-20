@@ -10,3 +10,9 @@ authors.workspace = true
 [dependencies]
 # `clock_gettime(CLOCK_MONOTONIC_RAW)` / `getifaddrs(3)` / `sysctl` 相关的裸调用。
 libc = "0.2"
+
+# Windows 原生电源 API：`SetThreadExecutionState` / `GetSystemPowerStatus`
+# （Win32_System_Power）与 `QueryUnbiasedInterruptTime`（Win32_System_WindowsProgramming）。
+# 版本与 Cargo.lock 中已有的 windows-sys 0.59 对齐，不引入新依赖树。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_WindowsProgramming"] }

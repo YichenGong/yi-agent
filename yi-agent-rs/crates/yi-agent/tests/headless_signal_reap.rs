@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Regression: interrupting `yi-agent run` (headless) must reap the tool's
 //! process group, not just kill the CLI process.
 //!

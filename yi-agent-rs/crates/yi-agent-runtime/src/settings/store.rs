@@ -329,14 +329,14 @@ fn writer_mutex(path: &Path) -> &'static Mutex<()> {
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
 
-/// 写锁守卫：进程内 mutex + 文件锁 fd，析构即释放（锁文件不 unlink）。
+/// 写锁守卫：进程内 mutex + 文件锁句柄，析构即释放（锁文件不 unlink）。
 pub(crate) struct WriterGuard {
     _process_guard: std::sync::MutexGuard<'static, ()>,
-    /// 持有文件锁的 fd；drop 即关闭，`flock` 随之释放。
+    /// 持有文件锁的句柄；drop 即关闭，锁随之释放。
     _file: std::fs::File,
 }
 
-/// 先取进程内 writer 锁，再取 `flock`；两次等待共用一个 deadline。
+/// 先取进程内 writer 锁，再取文件锁；两次等待共用一个 deadline。
 pub(crate) fn acquire_writer_lock(path: &Path) -> Result<WriterGuard, SettingsError> {
     let deadline = std::time::Instant::now() + lock_wait_limit();
     let process = writer_mutex(path);
@@ -357,32 +357,23 @@ pub(crate) fn acquire_writer_lock(path: &Path) -> Result<WriterGuard, SettingsEr
 
     let lock_path = lock_file_path(path);
     let file = open_lock_file(&lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        loop {
-            // SAFETY: `fd` 由 `file` 持有，调用期间不会关闭。
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                break;
-            }
-            let error = std::io::Error::last_os_error();
-            match error.raw_os_error() {
-                // EWOULDBLOCK 与 EAGAIN 在 Linux/macOS 上同值，但分别列出以免依赖。
-                Some(code)
-                    if code == libc::EWOULDBLOCK || code == libc::EAGAIN || code == libc::EINTR =>
-                {
-                    if code == libc::EINTR {
-                        continue;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        record_timeout_stage("flock");
-                        return Err(SettingsError::LockTimeout);
-                    }
-                    std::thread::sleep(LOCK_RETRY_INTERVAL);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    record_timeout_stage("flock");
+                    return Err(SettingsError::LockTimeout);
                 }
-                _ => return Err(SettingsError::Io(error.to_string())),
+                std::thread::sleep(LOCK_RETRY_INTERVAL);
+            }
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(SettingsError::Io(error.to_string()));
             }
         }
     }
@@ -401,7 +392,7 @@ fn lock_file_path(path: &Path) -> PathBuf {
 /// 锁文件 0600 创建（已存在则只打开，不改权限、不截断）。
 fn open_lock_file(lock_path: &Path) -> Result<std::fs::File, SettingsError> {
     let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -539,7 +530,7 @@ fn write_prepared_temp_then_rename(path: &Path, raw: &Value) -> Result<(), Setti
     }
     drop(file);
 
-    std::fs::rename(&tmp_path, path).map_err(|error| {
+    replace_file_atomic(&tmp_path, path).map_err(|error| {
         let _ = std::fs::remove_file(&tmp_path);
         SettingsError::Io(error.to_string())
     })?;
@@ -552,6 +543,36 @@ fn write_prepared_temp_then_rename(path: &Path, raw: &Value) -> Result<(), Setti
         );
     }
     Ok(())
+}
+
+/// 原子替换：Unix 直接 `fs::rename`；Windows 上杀软/索引器可能短暂占用目标
+/// 文件，`rename` 会瞬时返回 `PermissionDenied` / `AlreadyExists`，按
+/// 10/20/30/40/50 ms 退避重试。
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dst)
+    }
+    #[cfg(windows)]
+    {
+        const BACKOFF_MS: [u64; 5] = [10, 20, 30, 40, 50];
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    ) && attempt < BACKOFF_MS.len() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 /// 排他创建本次唯一的临时文件；0600 由创建模式给定，umask 只会更严。
@@ -887,6 +908,42 @@ mod tests {
             !error.to_string().contains("TOPSECRET"),
             "values must not leak: {error}"
         );
+    }
+
+    /// 跨句柄互斥：一个句柄持有 writer 锁时，另一个独立打开的句柄不能同时拿到
+    /// 同一把文件锁；守卫 drop 后第二个句柄必须能重新拿到。
+    ///
+    /// 这条断言在非 Unix 上尤其关键：旧实现把文件锁整段包在 `#[cfg(unix)]` 里，
+    /// Windows 上 `WriterGuard` 只剩进程内 mutex，跨进程/跨句柄都静默无锁。
+    #[test]
+    fn writer_lock_is_enforced_across_file_handles() {
+        let (_dir, path) = temp_settings();
+        commit_patch(
+            &path,
+            &serde_json::json!({"agent.max_turns": 1}),
+            PatchMode::ReplaceProvided,
+        )
+        .unwrap();
+
+        let guard = super::acquire_writer_lock(&path).expect("first writer lock must be acquired");
+        let lock_path = lock_file_path(&path);
+        let second = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open the existing lock file");
+        match second.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            other => panic!(
+                "a second file handle must be blocked while the first holds the writer lock: {other:?}"
+            ),
+        }
+
+        drop(guard);
+        second
+            .try_lock()
+            .expect("the lock must be free after the writer guard drops");
+        drop(second);
     }
 
     /// 本任务先用两个独立 fd 验证锁超时/释放，不靠 sleep 安排竞态。

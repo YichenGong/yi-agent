@@ -131,6 +131,9 @@ pub fn run() {
         }
         #[cfg(target_os = "macos")]
         window::handle_run_event(app, &event);
+        // Windows / Linux：关主窗口 = 彻底退出（销毁浮窗、停 sidecar、退出事件循环）。
+        #[cfg(all(desktop, not(target_os = "macos")))]
+        window::handle_run_event(app, &event);
         #[cfg(not(desktop))]
         let _ = (app, event);
     });

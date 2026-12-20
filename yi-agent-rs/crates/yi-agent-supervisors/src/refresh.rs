@@ -410,7 +410,7 @@ fn outcome_name(outcome: &RefreshOutcome) -> &str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

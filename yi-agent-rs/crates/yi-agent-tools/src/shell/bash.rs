@@ -11,6 +11,7 @@ use yi_agent_core::{OutputStream, Tool, ToolEvent, ToolMetadata, ToolResult, Too
 
 use crate::context::ToolsContext;
 use crate::error::ToolsError;
+use crate::process_group::WinJobHandle;
 use crate::sandbox::{SandboxMode, SandboxPolicy};
 use crate::shell::blocklist::is_blocked;
 
@@ -22,26 +23,93 @@ const MAX_OUTPUT_BYTES: usize = 100 * 1024; // 100KB
 /// 只在未被 disarm 时于 `Drop` 中对整组发 `SIGKILL`。
 struct ProcessGroupGuard {
     pgid: Option<u32>,
+    /// Windows Job Object holding the child's process tree (None on Unix).
+    job: Option<WinJobHandle>,
     armed: bool,
 }
 
+/// Filters the cwd sentinel line out of live stdout chunks on Windows.
+///
+/// The sentinel is only emitted by PowerShell wrappers, and only as the final
+/// stdout line, so a trailing partial line that could still become the sentinel
+/// is withheld until it resolves. On Unix this is a pass-through so streaming
+/// behavior is unchanged.
+#[cfg(windows)]
+struct StdoutStreamFilter(crate::shell::windows::CwdSentinelFilter);
+
+#[cfg(windows)]
+impl StdoutStreamFilter {
+    fn new() -> Self {
+        Self(crate::shell::windows::CwdSentinelFilter::new())
+    }
+
+    fn push(&mut self, data: &[u8]) -> Vec<u8> {
+        self.0.push(data)
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        self.0.finish()
+    }
+}
+
+#[cfg(not(windows))]
+struct StdoutStreamFilter;
+
+#[cfg(not(windows))]
+impl StdoutStreamFilter {
+    fn new() -> Self {
+        Self
+    }
+
+    fn push(&mut self, data: &[u8]) -> Vec<u8> {
+        data.to_vec()
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
 impl ProcessGroupGuard {
+    #[cfg(not(windows))]
     fn new(pgid: Option<u32>) -> Self {
-        Self { pgid, armed: true }
+        Self {
+            pgid,
+            job: None,
+            armed: true,
+        }
+    }
+
+    #[cfg(windows)]
+    fn with_windows_job(job: Option<WinJobHandle>) -> Self {
+        Self {
+            pgid: None,
+            job,
+            armed: true,
+        }
     }
 
     /// 标记为正常结束：不再回收整组（保留后台进程）。
     fn disarm(&mut self) {
         self.armed = false;
+        // Normal exit must keep background processes alive; clear the
+        // kill-on-close limit before the job handle is dropped.
+        if let Some(job) = &self.job {
+            let _ = job.set_kill_on_close(false);
+        }
     }
 }
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(pgid) = self.pgid
-        {
+        if !self.armed {
+            return;
+        }
+        if let Some(pgid) = self.pgid {
             crate::process_group::signal_process_group(pgid, crate::process_group::SIGKILL);
+        }
+        if let Some(job) = &self.job {
+            let _ = job.terminate(1);
         }
     }
 }
@@ -80,7 +148,11 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a shell command via sh -c. Subject to blocklist + timeout. cwd persists across calls. On timeout or cancellation the command's entire process group is killed, including background processes it started; for long-lived services use the managed process tools instead. Prefer combining dependent steps with && into a single call (e.g. `mkdir -p foo && touch foo/bar.txt && ls foo`) rather than splitting across turns."
+        if cfg!(windows) {
+            "Execute a PowerShell command via powershell.exe or pwsh.exe. Subject to blocklist + timeout. cwd persists across calls. Use PowerShell syntax and `$env:VAR` for environment variables. On timeout or cancellation the command's entire process tree is killed via Job Object, including background processes it started; for long-lived services use the managed process tools instead. Prefer combining dependent steps into a single call (e.g. `New-Item -ItemType Directory -Force foo; New-Item foo\\bar.txt; Get-ChildItem foo`) rather than splitting across turns."
+        } else {
+            "Execute a shell command via sh -c. Subject to blocklist + timeout. cwd persists across calls. On timeout or cancellation the command's entire process group is killed, including background processes it started; for long-lived services use the managed process tools instead. Prefer combining dependent steps with && into a single call (e.g. `mkdir -p foo && touch foo/bar.txt && ls foo`) rather than splitting across turns."
+        }
     }
 
     fn sandbox_mode(&self) -> Option<&'static str> {
@@ -165,22 +237,24 @@ impl Tool for BashTool {
             }
         };
 
-        let mut child = match Command::new(program)
-            .args(command_args)
+        let mut cmd = Command::new(program);
+        cmd.args(command_args)
             .current_dir(&cwd)
             // Strip internal runtime-routing overrides inherited from a managed
             // daemon so user/agent commands (such as `cargo test`) never target
             // the host project's live daemon by accident.
             .env_remove("YI_AGENT_RUNTIME_DIR")
             .envs(self.ctx.session_env().iter().cloned())
-            .process_group(0) // 自成进程组（pgid == 子进程 pid），与 yi-agent 隔离
             // Dropping the agent's tool future must not leave the shell running.
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+            .stderr(Stdio::piped());
+        // 自成进程组（pgid == 子进程 pid），与 yi-agent 隔离。仅 Unix：Windows
+        // 上 tokio 无此方法，进程树回收走 Job Object（设计 §3.5）。
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
                 let _ = tx.send(ToolEvent::Exit { code: Some(-1) }).await;
@@ -191,7 +265,28 @@ impl Tool for BashTool {
         // 必须在任何 wait() 之前抓取：Child::id() 一旦子进程被 poll 完成
         // 即返回 None（tokio 1.53.0 process/mod.rs:1216-1227）。
         // 隔离后该值同时是子进程的进程组 id。
+        #[cfg(not(windows))]
         let child_pgid = child.id();
+        #[cfg(windows)]
+        let mut pgid_guard = {
+            let job = match WinJobHandle::new(true) {
+                Ok(job) => match job.assign_child(&child) {
+                    Ok(()) => Some(job),
+                    Err(e) => {
+                        // Host job may forbid breakaway; degrade to killing the
+                        // direct child only.
+                        tracing::warn!(error = %e, "bash: AssignProcessToJobObject failed; falling back to direct child kill");
+                        None
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "bash: CreateJobObjectW failed; falling back to direct child kill");
+                    None
+                }
+            };
+            ProcessGroupGuard::with_windows_job(job)
+        };
+        #[cfg(not(windows))]
         let mut pgid_guard = ProcessGroupGuard::new(child_pgid);
 
         // Take stdout/stderr pipes.
@@ -249,6 +344,7 @@ impl Tool for BashTool {
         // Track whether each reader channel is still open.
         let mut stdout_rx = Some(stdout_rx);
         let mut stderr_rx = Some(stderr_rx);
+        let mut stdout_stream_filter = StdoutStreamFilter::new();
 
         loop {
             // Build the select branches conditionally using Option<Receiver>.
@@ -273,11 +369,14 @@ impl Tool for BashTool {
                 chunk = stdout_recv => {
                     match chunk {
                         Some(data) => {
-                            let text = String::from_utf8_lossy(&data).into_owned();
-                            let _ = tx.send(ToolEvent::OutputDelta {
-                                stream: OutputStream::Stdout,
-                                text,
-                            }).await;
+                            let streamed = stdout_stream_filter.push(&data);
+                            if !streamed.is_empty() {
+                                let text = String::from_utf8_lossy(&streamed).into_owned();
+                                let _ = tx.send(ToolEvent::OutputDelta {
+                                    stream: OutputStream::Stdout,
+                                    text,
+                                }).await;
+                            }
 
                             let was_truncated = stdout_truncated;
                             append_with_truncation(
@@ -337,7 +436,7 @@ impl Tool for BashTool {
                     // group, not just the direct child: background grandchildren
                     // (`sh -c 'while :; do :; done' &`) would otherwise be
                     // orphaned and keep burning CPU forever.
-                    stop_local(&mut child).await;
+                    stop_local(&mut child, pgid_guard.job.as_ref()).await;
                     let _ = tx.send(ToolEvent::Timeout).await;
                     timed_out = true;
                     pgid_guard.disarm();
@@ -347,7 +446,7 @@ impl Tool for BashTool {
                 _ = tokio::time::sleep_until(hard_deadline) => {
                     // Hard timeout: same whole-group reclamation as the idle
                     // watchdog above.
-                    stop_local(&mut child).await;
+                    stop_local(&mut child, pgid_guard.job.as_ref()).await;
                     let _ = tx.send(ToolEvent::Timeout).await;
                     timed_out = true;
                     pgid_guard.disarm();
@@ -402,13 +501,16 @@ impl Tool for BashTool {
         // buffer. That is not a timing nicety: it dropped real output.
         if let Some(rx) = stdout_rx.as_mut() {
             while let Ok(data) = rx.try_recv() {
-                let text = String::from_utf8_lossy(&data).into_owned();
-                let _ = tx
-                    .send(ToolEvent::OutputDelta {
-                        stream: OutputStream::Stdout,
-                        text,
-                    })
-                    .await;
+                let streamed = stdout_stream_filter.push(&data);
+                if !streamed.is_empty() {
+                    let text = String::from_utf8_lossy(&streamed).into_owned();
+                    let _ = tx
+                        .send(ToolEvent::OutputDelta {
+                            stream: OutputStream::Stdout,
+                            text,
+                        })
+                        .await;
+                }
                 let was_truncated = stdout_truncated;
                 append_with_truncation(
                     &mut stdout_buf,
@@ -453,6 +555,18 @@ impl Tool for BashTool {
             }
         }
 
+        // Flush any withheld non-sentinel stdout remainder before Exit.
+        let flushed = stdout_stream_filter.finish();
+        if !flushed.is_empty() {
+            let text = String::from_utf8_lossy(&flushed).into_owned();
+            let _ = tx
+                .send(ToolEvent::OutputDelta {
+                    stream: OutputStream::Stdout,
+                    text,
+                })
+                .await;
+        }
+
         // Emit Exit event.
         let _ = tx.send(ToolEvent::Exit { code: exit_code }).await;
 
@@ -462,7 +576,8 @@ impl Tool for BashTool {
         // needs to build the prefix. The buffer length alone can't tell us
         // whether truncation happened (it is exactly at the cap, not above
         // it).
-        let stdout_text = format_truncated(&stdout_buf, stdout_truncated, stdout_skipped);
+        let (stdout_text, sentinel_cwd) =
+            platform_output_text(&stdout_buf, stdout_truncated, stdout_skipped);
         let stderr_text = format_truncated(&stderr_buf, stderr_truncated, stderr_skipped);
 
         if timed_out {
@@ -475,12 +590,15 @@ impl Tool for BashTool {
             ))
         } else {
             let exit = exit_code.unwrap_or(-1);
-            // Only a successful standalone cd can change our persistent cwd.
-            // A cd embedded in a shell expression may not run at all.
-            if exit == 0
-                && let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd)
-            {
-                self.ctx.set_cwd(new_cwd);
+            // Windows reports the real cwd through the PowerShell sentinel;
+            // Unix relies on parsing a standalone `cd`. Only a successful
+            // command may move the persistent session cwd.
+            if exit == 0 {
+                if let Some(new_cwd) = sentinel_cwd {
+                    self.ctx.set_cwd(new_cwd);
+                } else if let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd) {
+                    self.ctx.set_cwd(new_cwd);
+                }
             }
             ToolResult::text(format!(
                 "cwd: {}\nexit: {}\nstdout:\n{}\nstderr:\n{}",
@@ -507,11 +625,40 @@ impl Tool for BashTool {
 /// The group signal reaches grandchildren; the wait reaps the leader. A signal to
 /// the leader alone would leave a backgrounded `sh -c 'while :; do :; done' &`
 /// orphaned and burning CPU.
-async fn stop_local(child: &mut tokio::process::Child) {
+async fn stop_local(child: &mut tokio::process::Child, job: Option<&WinJobHandle>) {
+    if let Some(job) = job {
+        let _ = job.terminate(1);
+    }
     if let Some(pgid) = child.id() {
         crate::process_group::signal_process_group(pgid, crate::process_group::SIGKILL);
     }
+    // Job Object creation/assignment can fail (e.g. inside a restricted host
+    // job); on Windows `signal_process_group` is a no-op, so kill the direct
+    // child explicitly or the timeout branch hangs forever in `wait()`.
+    #[cfg(windows)]
+    let _ = child.start_kill();
     let _ = child.wait().await;
+}
+
+/// Render stdout for the result and, on Windows, strip the trailing cwd
+/// sentinel line and return its path.
+#[cfg(windows)]
+fn platform_output_text(
+    bytes: &[u8],
+    truncated: bool,
+    skipped: usize,
+) -> (String, Option<std::path::PathBuf>) {
+    let raw = format_truncated(bytes, truncated, skipped);
+    crate::shell::windows::extract_cwd_sentinel(&raw)
+}
+
+#[cfg(not(windows))]
+fn platform_output_text(
+    bytes: &[u8],
+    truncated: bool,
+    skipped: usize,
+) -> (String, Option<std::path::PathBuf>) {
+    (format_truncated(bytes, truncated, skipped), None)
 }
 
 /// Format the captured output for the ToolResult. If `truncated` is true,
@@ -595,6 +742,44 @@ mod tests {
         }
     }
 
+    /// Compare two filesystem paths for equality across platforms.
+    ///
+    /// On Windows, PowerShell may report an expanded long path (or differing
+    /// drive-letter case) when `%TEMP%` itself uses an 8.3 short name; strip
+    /// verbatim prefixes and canonicalize before comparing. On Unix compare
+    /// the exact strings.
+    fn paths_equal(actual: &std::path::Path, expected: &std::path::Path) -> bool {
+        #[cfg(windows)]
+        {
+            let normalize = |path: &std::path::Path| {
+                let stripped = crate::fs::path_util::strip_verbatim_prefix(path);
+                stripped
+                    .canonicalize()
+                    .unwrap_or(stripped)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            normalize(actual).eq_ignore_ascii_case(&normalize(expected))
+        }
+        #[cfg(not(windows))]
+        {
+            actual == expected
+        }
+    }
+
+    /// Assert the leading `cwd:` line of a tool result names `expected`.
+    fn assert_cwd_equals(text: &str, expected: &std::path::Path) {
+        let cwd_line = text.lines().next().unwrap_or_default();
+        let actual = cwd_line
+            .strip_prefix("cwd: ")
+            .unwrap_or_else(|| panic!("result must lead with a `cwd:` line, got: {text}"));
+        assert!(
+            paths_equal(std::path::Path::new(actual), expected),
+            "cwd line must be {:?}, got: {text}",
+            expected.display()
+        );
+    }
+
     #[tokio::test]
     async fn bash_echo() {
         let tmp = TempDir::new().unwrap();
@@ -669,9 +854,12 @@ mod tests {
     async fn bash_stderr_captured() {
         let tmp = TempDir::new().unwrap();
         let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({"command": "echo err >&2"}))
-            .await;
+        let command = if cfg!(windows) {
+            "[Console]::Error.WriteLine('err')"
+        } else {
+            "echo err >&2"
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
         assert!(!result.is_error);
         if let yi_agent_core::ContentBlock::Text(s) = &result.content[0] {
             assert!(s.contains("err"));
@@ -702,19 +890,52 @@ mod tests {
         fs::create_dir(tmp.path().join("subdir")).unwrap();
         let tool = make_tool(&tmp);
 
-        let result = tool
-            .call(serde_json::json!({"command": "false && cd subdir"}))
-            .await;
+        // Conditional cd that must not run. PowerShell 5.1 has no `&&`, so the
+        // Windows form uses an if-block that never executes; both must leave
+        // the cwd untouched.
+        let command = if cfg!(windows) {
+            "if ($false) { Set-Location subdir }"
+        } else {
+            "false && cd subdir"
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
         assert!(!result.is_error);
 
         let result = tool.call(serde_json::json!({"command": "pwd"})).await;
         let yi_agent_core::ContentBlock::Text(output) = &result.content[0] else {
             panic!("expected text output");
         };
-        assert!(output.contains(tmp.path().to_string_lossy().as_ref()));
+        assert_cwd_equals(output, tmp.path());
         assert!(!output.contains("subdir"));
     }
 
+    #[tokio::test]
+    async fn failed_command_does_not_persist_cwd() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("subdir")).unwrap();
+        let tool = make_tool(&tmp);
+
+        // On Windows the sentinel still reports `subdir`, but the non-zero
+        // exit must reject the cwd update.
+        let command = if cfg!(windows) {
+            "Set-Location subdir; exit 3"
+        } else {
+            "cd subdir; exit 3"
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
+        assert!(!result.is_error);
+        assert!(text_result(&result).contains("exit: 3"));
+
+        let pwd_command = if cfg!(windows) { "Get-Location" } else { "pwd" };
+        let after = tool
+            .call(serde_json::json!({ "command": pwd_command }))
+            .await;
+        let output = text_result(&after);
+        assert_cwd_equals(output, tmp.path());
+        assert!(!output.contains("subdir"));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn dropping_bash_call_stops_the_child_process() {
         let tmp = TempDir::new().unwrap();
@@ -770,9 +991,14 @@ mod tests {
     async fn bash_timeout_kills() {
         let tmp = TempDir::new().unwrap();
         let tool = make_tool(&tmp);
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 10"
+        } else {
+            "sleep 10"
+        };
         let result = tool
             .call(serde_json::json!({
-                "command": "sleep 10",
+                "command": command,
                 "timeout": 1
             }))
             .await;
@@ -850,11 +1076,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let tool = make_tool(&tmp);
         // Generate ~200KB output
-        let result = tool
-            .call(serde_json::json!({
-                "command": "yes hello | head -c 200000"
-            }))
-            .await;
+        let command = if cfg!(windows) {
+            // 20000 lines of "hello\r\n" ~= 140KB, past the 100KB cap.
+            "for ($i = 0; $i -lt 20000; $i++) { Write-Output 'hello' }"
+        } else {
+            "yes hello | head -c 200000"
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
         assert!(!result.is_error);
         if let yi_agent_core::ContentBlock::Text(s) = &result.content[0] {
             assert!(s.contains("[truncated:"));
@@ -863,6 +1091,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn parse_standalone_cd_target_simple() {
         let cwd = std::path::Path::new("/root");
@@ -870,6 +1099,7 @@ mod tests {
         assert_eq!(target, std::path::PathBuf::from("/root/foo"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn parse_standalone_cd_target_absolute() {
         let cwd = std::path::Path::new("/root");
@@ -877,12 +1107,14 @@ mod tests {
         assert_eq!(target, std::path::PathBuf::from("/abs/path"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn parse_standalone_cd_target_rejects_compound_command() {
         let cwd = std::path::Path::new("/root");
         assert!(parse_standalone_cd_target("cd foo && cd bar", cwd).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn parse_standalone_cd_target_none() {
         let cwd = std::path::Path::new("/root");
@@ -890,14 +1122,33 @@ mod tests {
     }
 
     #[test]
-    fn bash_description_encourages_combining_steps() {
+    fn bash_description_guides_platform_appropriate_syntax() {
         let tmp = TempDir::new().unwrap();
         let tool = make_tool(&tmp);
         let desc = tool.description();
-        assert!(
-            desc.contains("&&"),
-            "description should guide combining dependent steps with &&, got: {desc}"
-        );
+        if cfg!(windows) {
+            assert!(
+                desc.contains("PowerShell"),
+                "Windows description must name PowerShell, got: {desc}"
+            );
+            assert!(
+                desc.contains("$env:"),
+                "Windows description must show $env:VAR syntax, got: {desc}"
+            );
+            assert!(
+                !desc.contains("&&"),
+                "Windows description must not teach POSIX &&, got: {desc}"
+            );
+        } else {
+            assert!(
+                desc.contains("&&"),
+                "description should guide combining dependent steps with &&, got: {desc}"
+            );
+            assert!(
+                desc.contains("sh -c"),
+                "Unix description must name sh -c, got: {desc}"
+            );
+        }
     }
 
     /// Regression: when the main bash process exits but an orphaned
@@ -913,6 +1164,7 @@ mod tests {
     /// (join_all never completes), the Done event to never fire, and
     /// the TUI to show a frozen decode counter + ticking bash timer
     /// until the user manually cancelled.
+    #[cfg(unix)]
     #[tokio::test]
     async fn bash_orphan_subprocess_does_not_hang_call_stream() {
         let tmp = TempDir::new().unwrap();
@@ -1168,9 +1420,12 @@ mod tests {
             vec![("YI_AGENT_THREAD_ID".to_string(), "thread-abc".to_string())],
         ));
         let tool = BashTool::new(ctx);
-        let result = tool
-            .call(serde_json::json!({"command": "echo $YI_AGENT_THREAD_ID"}))
-            .await;
+        let command = if cfg!(windows) {
+            "Write-Output $env:YI_AGENT_THREAD_ID"
+        } else {
+            "echo $YI_AGENT_THREAD_ID"
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
         assert!(!result.is_error);
         if let yi_agent_core::ContentBlock::Text(s) = &result.content[0] {
             assert!(
@@ -1199,9 +1454,12 @@ mod tests {
         // 注入，agent 自己跑的测试也会继承）。所以把父进程的值取下来，再要求
         // 子进程看到的**恰是这个值**——工具若多注入了一个，这里就会不同。
         let inherited = std::env::var("YI_AGENT_THREAD_ID").unwrap_or_default();
-        let result = tool
-            .call(serde_json::json!({"command": "echo \"[$YI_AGENT_THREAD_ID]\""}))
-            .await;
+        let command = if cfg!(windows) {
+            "Write-Output \"[$env:YI_AGENT_THREAD_ID]\""
+        } else {
+            "echo \"[$YI_AGENT_THREAD_ID]\""
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
         assert!(!result.is_error);
         if let yi_agent_core::ContentBlock::Text(s) = &result.content[0] {
             assert!(
@@ -1219,17 +1477,17 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let tool = make_tool(&tmp);
 
-        let result = tool.call(serde_json::json!({"command": "true"})).await;
+        let command = if cfg!(windows) {
+            "Write-Output ok"
+        } else {
+            "true"
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
 
         let text = text_result(&result);
-        // 不要 canonicalize：`ToolsContext::new` 存的是 `tmp.path()` 原样，
-        // 而 macOS 上 TempDir 的 `/var/folders/...` 与 canonicalize 后的
-        // `/private/var/folders/...` 不是同一个字符串，断言会必然失败。
-        let expected = format!("cwd: {}\n", tmp.path().display());
-        assert!(
-            text.starts_with(&expected),
-            "result must lead with the cwd line, expected prefix {expected:?}, got: {text}"
-        );
+        // Do not raw-compare `tmp.path().display()`: on Windows PowerShell may
+        // report the expanded long path while `%TEMP%` is an 8.3 short name.
+        assert_cwd_equals(text, tmp.path());
         assert!(
             text.contains("exit: 0"),
             "exit line must survive, got: {text}"
@@ -1245,14 +1503,29 @@ mod tests {
         let after_cd = tool.call(serde_json::json!({"command": "cd sub"})).await;
         let text = text_result(&after_cd);
         assert!(
-            text.contains("cwd: ") && text.contains("/sub"),
+            text.lines().next().unwrap_or_default().starts_with("cwd: ")
+                && std::path::Path::new(
+                    text.lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_start_matches("cwd: ")
+                )
+                .ends_with("sub"),
             "the cd must be visible immediately, got: {text}"
         );
 
-        let next = tool.call(serde_json::json!({"command": "pwd"})).await;
+        let pwd_command = if cfg!(windows) { "Get-Location" } else { "pwd" };
+        let next = tool
+            .call(serde_json::json!({ "command": pwd_command }))
+            .await;
         let next_text = text_result(&next);
         assert!(
-            next_text.contains("/sub"),
+            next_text
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("cwd: ")
+                .ends_with("sub"),
             "the directory must persist across calls, got: {next_text}"
         );
     }
@@ -1262,9 +1535,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let tool = make_tool(&tmp);
 
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 10"
+        } else {
+            "sleep 10"
+        };
         let result = tool
             // 与既有 `bash_timeout_kills` 同样的形状：sleep 10 + timeout 1。
-            .call(serde_json::json!({"command": "sleep 10", "timeout": 1}))
+            .call(serde_json::json!({"command": command, "timeout": 1}))
             .await;
 
         let text = text_result(&result);
@@ -1275,6 +1553,147 @@ mod tests {
             "the timeout result must still show the cwd, got: {text}"
         );
         assert!(text.contains("command timeout after 1s"), "got: {text}");
+    }
+
+    #[cfg(windows)]
+    fn windows_pid_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_powershell_cwd_sentinel_and_utf8_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("subdir")).unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool
+            .call(serde_json::json!({
+                "command": "Set-Location subdir; Write-Output '你好'"
+            }))
+            .await;
+        assert!(!result.is_error, "{result:?}");
+        let text = text_result(&result);
+        assert!(
+            !text.contains(crate::shell::windows::CWD_SENTINEL_PREFIX),
+            "sentinel must be stripped from user-visible output: {text}"
+        );
+        assert!(
+            text.contains("你好"),
+            "UTF-8 output must round-trip: {text}"
+        );
+        let cwd_line = text.lines().next().unwrap_or_default();
+        assert!(
+            std::path::Path::new(cwd_line.trim_start_matches("cwd: ")).ends_with("subdir"),
+            "cwd line must reflect the PowerShell location: {text}"
+        );
+
+        let next = tool
+            .call(serde_json::json!({ "command": "Get-Location" }))
+            .await;
+        let next_text = text_result(&next);
+        assert!(next_text.contains("subdir"), "{next_text}");
+        assert!(!next_text.contains(crate::shell::windows::CWD_SENTINEL_PREFIX));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_dropping_bash_call_stops_the_child_process() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("child.pid");
+        let marker = tmp.path().join("should-not-exist");
+        let tool = Arc::new(make_tool(&tmp));
+        let command = format!(
+            "Set-Content -NoNewline -Path '{}' -Value $PID; Start-Sleep -Seconds 30; New-Item -ItemType File -Path '{}'",
+            pid_file.display(),
+            marker.display()
+        );
+        let task = tokio::spawn({
+            let tool = tool.clone();
+            async move { tool.call(serde_json::json!({ "command": command })).await }
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        // `Set-Content` holds the file exclusively while writing; poll until
+        // the content is readable and parses instead of an `exists()` race.
+        let pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PowerShell must write its $PID before we cancel"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        task.abort();
+        let _ = task.await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while windows_pid_alive(pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !windows_pid_alive(pid),
+            "cancelled PowerShell call must kill the child (pid {pid} still alive)"
+        );
+        assert!(
+            !marker.exists(),
+            "child process outlived cancelled tool call"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_blocklist_blocks_powershell_destructive_command() {
+        let tmp = TempDir::new().unwrap();
+        let tool = make_tool(&tmp);
+        for command in [
+            r"Remove-Item -Recurse -Force C:\",
+            r"rd /s /q C:\",
+            "diskpart",
+            "Restart-Computer -Force",
+        ] {
+            let result = tool.call(serde_json::json!({ "command": command })).await;
+            assert!(
+                result.is_error,
+                "PowerShell destructive command must be blocked: {command}"
+            );
+            let text = text_result(&result);
+            assert!(text.contains("blocked"), "got: {text}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_timeout_kills_powershell_command() {
+        let tmp = TempDir::new().unwrap();
+        let tool = make_tool(&tmp);
+        let result = tool
+            .call(serde_json::json!({
+                "command": "Start-Sleep -Seconds 30",
+                "timeout": 2
+            }))
+            .await;
+        assert!(result.is_error, "{result:?}");
+        let text = text_result(&result);
+        assert!(text.contains("timeout"), "got: {text}");
     }
 
     #[tokio::test]

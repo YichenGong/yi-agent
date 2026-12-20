@@ -2,7 +2,7 @@ use super::*;
 
 /// A client-side event stream. The first frame is always a `Subscription` snapshot.
 pub struct Subscription {
-    pub(crate) reader: BufReader<UnixStream>,
+    pub(crate) reader: BufReader<LocalStream>,
     pub(crate) request_id: String,
 }
 
@@ -49,7 +49,7 @@ pub(crate) enum SubscriptionFailure {
 }
 
 pub(crate) fn stream_subscription(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     database_path: &Path,
     stop: Arc<AtomicBool>,
     coordinator: Arc<RuntimeCoordinator>,
@@ -271,12 +271,12 @@ impl PendingSubscriptionFrames {
             .map_err(IpcError::Io)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn drain_for_test(&self) -> Vec<ResponseEnvelope> {
         self.state.lock().unwrap().frames.drain(..).collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn is_closed(&self) -> bool {
         self.state.lock().unwrap().close_reason != SubscriptionQueueClose::Open
     }
@@ -303,7 +303,7 @@ impl PendingFrameWrite {
 }
 
 pub(crate) fn write_subscription_frames(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     pending: &PendingSubscriptionFrames,
     stop: &AtomicBool,
 ) -> Result<(), IpcError> {
@@ -362,10 +362,9 @@ pub(crate) fn write_subscription_frames(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod subscription_queue_tests {
     use super::*;
-    use std::os::fd::AsRawFd;
     use std::sync::mpsc;
 
     fn event(event_id: i64) -> IpcEvent {
@@ -439,7 +438,7 @@ mod subscription_queue_tests {
 
     #[test]
     fn slow_subscriber_receives_resync_then_socket_closes() {
-        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let (mut writer, reader) = LocalStream::pair().unwrap();
         reader
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
@@ -472,7 +471,7 @@ mod subscription_queue_tests {
 
     #[test]
     fn partial_event_frame_finishes_before_resync_frame() {
-        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let (mut writer, reader) = LocalStream::pair().unwrap();
         set_send_buffer(&writer, 4 * 1024);
         reader
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -513,7 +512,7 @@ mod subscription_queue_tests {
 
     #[test]
     fn producer_close_interrupts_a_blocked_partial_frame_writer() {
-        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let (mut writer, reader) = LocalStream::pair().unwrap();
         set_send_buffer(&writer, 4 * 1024);
         let queue = Arc::new(PendingSubscriptionFrames::new("closed-client", 2));
         let mut large_event = event(1);
@@ -605,7 +604,7 @@ mod subscription_queue_tests {
 
     #[test]
     fn normal_oversized_response_uses_a_typed_error_not_subscription_resync() {
-        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let (mut writer, reader) = LocalStream::pair().unwrap();
         let response = response_envelope(
             "normal-client",
             None,
@@ -639,7 +638,7 @@ mod subscription_queue_tests {
         // A peer that closes mid-frame yields a frame without its terminator.
         // That is a *transport* failure, not a size violation; conflating the two
         // sends operators chasing a payload-size limit that was never hit.
-        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let (mut writer, reader) = LocalStream::pair().unwrap();
         writer.write_all(b"{\"partial\":").unwrap();
         writer.shutdown(Shutdown::Write).unwrap();
 
@@ -660,7 +659,7 @@ mod subscription_queue_tests {
         // from its own thread: a same-thread write fills the buffer and blocks
         // before this thread ever reaches read_limited_frame, hanging the test
         // instead of exercising the error path.
-        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let (mut writer, reader) = LocalStream::pair().unwrap();
         let pump = std::thread::spawn(move || {
             let oversized = vec![b'x'; MAX_FRAME_BYTES + 1];
             writer.write_all(&oversized).unwrap();
@@ -695,7 +694,7 @@ mod subscription_queue_tests {
 
     #[test]
     fn subscription_failure_after_initial_frame_does_not_append_an_error_frame() {
-        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let (mut writer, mut reader) = LocalStream::pair().unwrap();
         writer.write_all(br#"{"partial":"#).unwrap();
 
         respond_to_subscription_result(
@@ -719,7 +718,7 @@ mod subscription_queue_tests {
         );
     }
 
-    fn set_send_buffer(stream: &UnixStream, bytes: libc::c_int) {
+    fn set_send_buffer(stream: &LocalStream, bytes: libc::c_int) {
         // SAFETY: the file descriptor and option pointer are valid for this call.
         let result = unsafe {
             libc::setsockopt(
@@ -735,7 +734,7 @@ mod subscription_queue_tests {
 
     #[test]
     fn a_frame_larger_than_the_send_buffer_is_written_in_full() {
-        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let (mut writer, mut reader) = LocalStream::pair().unwrap();
         writer.set_nonblocking(true).unwrap();
         set_send_buffer(&writer, 4 * 1024);
 
@@ -771,7 +770,7 @@ mod subscription_queue_tests {
         );
     }
 
-    fn wait_until_socket_has_bytes(stream: &UnixStream) -> bool {
+    fn wait_until_socket_has_bytes(stream: &LocalStream) -> bool {
         for _ in 0..1_000 {
             let mut byte = 0_u8;
             // SAFETY: the one-byte output buffer and file descriptor are valid.

@@ -51,12 +51,228 @@ pub(crate) fn group_exists(pgid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn group_exists(_pgid: u32) -> bool {
-    false
+pub(crate) fn signal_process_group(_pid: u32, _sig: i32) {}
+
+/// Windows Job Object wrapper used to track and reclaim a whole process tree.
+///
+/// On Unix process groups cover this; on Windows every child and descendant is
+/// assigned to a job so `terminate` can kill the entire tree in one call.
+#[cfg(windows)]
+pub mod win_job {
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    /// Owns a Job Object handle and knows how to reclaim every process in it.
+    pub struct WinJobHandle {
+        handle: Mutex<Option<HANDLE>>,
+    }
+
+    // The raw handle is owned exclusively by this wrapper and only used through
+    // the Win32 APIs under the mutex.
+    unsafe impl Send for WinJobHandle {}
+    unsafe impl Sync for WinJobHandle {}
+
+    impl std::fmt::Debug for WinJobHandle {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("WinJobHandle").finish()
+        }
+    }
+
+    impl Drop for WinJobHandle {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.handle.lock()
+                && let Some(handle) = guard.take()
+                && !handle.is_null()
+            {
+                unsafe { CloseHandle(handle) };
+            }
+        }
+    }
+
+    impl WinJobHandle {
+        /// Create a Job Object.
+        ///
+        /// When `kill_on_close` is set, closing the last handle to the job
+        /// terminates every process assigned to it. `OnExitPolicy::Keep` must
+        /// pass `false` so a kept process survives the manager shutting down.
+        pub fn new(kill_on_close: bool) -> Result<Self, std::io::Error> {
+            // CreateJobObjectW returns NULL on failure.
+            let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if raw.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let job = Self {
+                handle: Mutex::new(Some(raw)),
+            };
+            if kill_on_close {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = unsafe {
+                    SetInformationJobObject(
+                        raw,
+                        JobObjectExtendedLimitInformation,
+                        &info as *const _ as *const std::ffi::c_void,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    )
+                };
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(job)
+        }
+
+        /// Assign an already-spawned child process (by pid) to this job.
+        ///
+        /// Failure (e.g. the host already runs inside a restricted job that
+        /// forbids breakaway) is returned so callers can fall back to killing
+        /// the direct child and log a warning.
+        pub fn assign_pid(&self, pid: u32) -> Result<(), std::io::Error> {
+            // OpenProcess returns NULL on failure.
+            let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            if process.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let handle = self.handle.lock().ok().and_then(|g| *g);
+            let Some(job) = handle else {
+                unsafe { CloseHandle(process) };
+                return Err(std::io::Error::other("job handle already closed"));
+            };
+            let ok = unsafe { AssignProcessToJobObject(job, process) };
+            let result = if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+            unsafe { CloseHandle(process) };
+            result
+        }
+
+        /// Assign the given child process handle to this job.
+        pub fn assign_child(&self, child: &tokio::process::Child) -> Result<(), std::io::Error> {
+            let process = child
+                .raw_handle()
+                .ok_or_else(|| std::io::Error::other("child has no process handle"))?
+                as HANDLE;
+            if process.is_null() {
+                return Err(std::io::Error::other("child has no process handle"));
+            }
+            let handle = self.handle.lock().ok().and_then(|g| *g);
+            let Some(job) = handle else {
+                return Err(std::io::Error::other("job handle already closed"));
+            };
+            let ok = unsafe { AssignProcessToJobObject(job, process) };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        /// Toggle `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on an existing job.
+        ///
+        /// Used when a short command exits normally: the tree must survive the
+        /// guard being dropped, so the kill-on-close limit is cleared first.
+        pub fn set_kill_on_close(&self, enabled: bool) -> Result<(), std::io::Error> {
+            let handle = self.handle.lock().ok().and_then(|g| *g);
+            let Some(job) = handle else {
+                return Err(std::io::Error::other("job handle already closed"));
+            };
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            if enabled {
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        /// Terminate every process currently in the job.
+        pub fn terminate(&self, exit_code: u32) -> Result<(), std::io::Error> {
+            let handle = self.handle.lock().ok().and_then(|g| *g);
+            let Some(job) = handle else {
+                return Err(std::io::Error::other("job handle already closed"));
+            };
+            let ok = unsafe { TerminateJobObject(job, exit_code) };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        /// Number of processes still active in the job.
+        pub fn active_process_count(&self) -> Result<u32, std::io::Error> {
+            let handle = self.handle.lock().ok().and_then(|g| *g);
+            let Some(job) = handle else {
+                return Err(std::io::Error::other("job handle already closed"));
+            };
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    job,
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    &mut returned,
+                )
+            };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(info.ActiveProcesses)
+            }
+        }
+    }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn signal_process_group(_pid: u32, _sig: i32) {}
+#[cfg(windows)]
+pub use win_job::WinJobHandle;
+
+/// Non-Windows placeholder so call sites can name the type unconditionally.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct WinJobHandle;
+
+#[cfg(not(windows))]
+impl WinJobHandle {
+    pub fn new(_kill_on_close: bool) -> Result<Self, std::io::Error> {
+        Ok(Self)
+    }
+    pub fn assign_pid(&self, _pid: u32) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    pub fn set_kill_on_close(&self, _enabled: bool) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    pub fn terminate(&self, _exit_code: u32) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    pub fn active_process_count(&self) -> Result<u32, std::io::Error> {
+        Ok(0)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -107,5 +323,110 @@ mod tests {
             group, -1,
             "process group must be gone after group kill (survivors remain)"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_job_assigns_child_and_reports_active_process_count() {
+        let job = WinJobHandle::new(true).expect("CreateJobObjectW");
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        let mut child = cmd.spawn().expect("spawn");
+        job.assign_child(&child).expect("AssignProcessToJobObject");
+
+        // The direct child is active in the job right after assignment.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let count = job.active_process_count().expect("query job accounting");
+            if count >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "assigned child never appeared in the job"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        job.terminate(1).expect("TerminateJobObject");
+        let status = child.wait().await.expect("reap child");
+        assert!(!status.success(), "terminated child must not exit 0");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_job_terminate_kills_the_whole_process_tree() {
+        // A PowerShell parent that spawns a long-lived grandchild; terminating
+        // the job must reclaim both, not just the direct child.
+        let job = WinJobHandle::new(true).expect("CreateJobObjectW");
+        let script = "Start-Process -FilePath powershell.exe -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -WindowStyle Hidden; Start-Sleep -Seconds 60";
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ]);
+        let mut child = cmd.spawn().expect("spawn");
+        job.assign_child(&child).expect("AssignProcessToJobObject");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let count = job.active_process_count().expect("query job accounting");
+            if count >= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "grandchild never joined the job (active count {count})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        job.terminate(1).expect("TerminateJobObject");
+        let _ = child.wait().await;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let count = job.active_process_count().expect("query job accounting");
+            if count == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "job still has {count} active processes after terminate"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_job_kill_on_close_reclaims_the_child_when_dropped() {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        let mut child = cmd.spawn().expect("spawn");
+        {
+            let job = WinJobHandle::new(true).expect("CreateJobObjectW");
+            job.assign_child(&child).expect("AssignProcessToJobObject");
+            // Closing the last job handle with KILL_ON_JOB_CLOSE ends the child.
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("child must exit after the job handle closes")
+            .expect("reap child");
     }
 }

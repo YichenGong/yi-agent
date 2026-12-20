@@ -5061,6 +5061,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "yi-agent-paths",
+ "yi-agent-store",
 ]
 
 [[package]]
@@ -5074,6 +5075,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "windows-sys 0.59.0",
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
  "yi-agent-paths",
@@ -5123,6 +5125,7 @@ name = "yi-agent-power"
 version = "0.1.22"
 dependencies = [
  "libc",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5207,6 +5210,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.59.0",
  "yi-agent-core",
  "yi-agent-paths",
 ]
@@ -5243,6 +5247,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "windows-sys 0.59.0",
  "yi-agent-flags",
  "yi-agent-store",
 ]
@@ -5273,6 +5278,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
+ "windows-sys 0.59.0",
  "wiremock",
  "yi-agent-core",
  "yi-agent-llm",

@@ -1,13 +1,12 @@
 import type { Workspace, WorkspaceGroup } from "./protocol";
+import { pathBasename } from "./pathUtil";
 
 export function groupCount(groups: WorkspaceGroup[]): number {
   return groups.reduce((n, g) => n + g.threads.length, 0);
 }
 
 export function basename(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+  return pathBasename(path);
 }
 
 /** 一个顶层组及其附属根小节。 */

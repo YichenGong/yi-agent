@@ -138,4 +138,29 @@ describe("useAppShortcuts", () => {
     expect(deps.onStopTurn).not.toHaveBeenCalled();
     expect(deps.onOpenDetailTab).not.toHaveBeenCalled();
   });
+
+  it("handles Ctrl shortcuts the same way as Cmd (Windows/Linux)", () => {
+    const deps = makeDeps({ turnRunning: true, fontScale: "standard" });
+    render(<Harness deps={deps} />);
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", ctrlKey: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "n", ctrlKey: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "N", ctrlKey: true, shiftKey: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "=", ctrlKey: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "-", ctrlKey: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: ".", ctrlKey: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "2", ctrlKey: true }));
+    });
+
+    expect(deps.onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(deps.onNewThread).toHaveBeenCalledWith("/proj/a");
+    expect(deps.onOpenWorkspace).toHaveBeenCalledTimes(1);
+    expect(deps.onToggleSidebar).toHaveBeenCalledTimes(1);
+    expect(deps.onChangeFontScale).toHaveBeenCalledWith("large");
+    expect(deps.onChangeFontScale).toHaveBeenCalledWith("small");
+    expect(deps.onStopTurn).toHaveBeenCalledTimes(1);
+    expect(deps.onOpenDetailTab).toHaveBeenCalledWith("diff");
+  });
 });

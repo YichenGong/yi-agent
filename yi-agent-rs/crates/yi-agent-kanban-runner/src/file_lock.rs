@@ -1,17 +1,16 @@
-//! 独占文件锁原语（`flock(LOCK_EX)`）。
+//! 独占文件锁原语（基于 std `File::lock`，Unix 走 `flock`，Windows 走 `LockFileEx`）。
 //!
-//! 全 crate **唯一**允许调用 `libc::flock` 的模块。所有领域锁（`board.lock`、
+//! 全 crate **唯一**允许调用文件锁原语的模块。所有领域锁（`board.lock`、
 //! `operations.lock`、`plugin.lock`、`merge.lock`、`leases/slot-*.lock`、
 //! `activity/*.activity`）都必须通过本模块获取与释放，以统一保证四条硬不变量：
 //!
-//! 1. 自动创建父目录，并以 `.create(true).write(true).truncate(false)` 打开；
-//! 2. 所有 `flock` 系统调用遇到 `EINTR` 自动循环重试；
-//! 3. `Drop` 关闭底层文件描述符即释放锁；
+//! 1. 自动创建父目录，并以 `.create(true).read(true).write(true).truncate(false)` 打开；
+//! 2. 所有锁系统调用遇到 `EINTR` 自动循环重试；
+//! 3. `Drop` 关闭底层文件句柄即释放锁；
 //! 4. **永不 unlink 锁文件**（删文件会导致旧 inode 与新 inode 同时被两个进程持有）。
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,29 +29,28 @@ pub(crate) enum TryLockOutcome {
 }
 
 impl FileLock {
-    /// 阻塞获取独占锁（`LOCK_EX`）。遇到 `EINTR` 自动重试。
+    /// 阻塞获取独占锁。遇到 `EINTR` 自动重试。
     pub(crate) fn lock_blocking(path: &Path) -> io::Result<Self> {
         let file = open_lock_file(path)?;
-        flock_retry(file.as_raw_fd(), libc::LOCK_EX)?;
+        lock_retry(&file)?;
         Ok(Self {
             _file: file,
             path: path.to_path_buf(),
         })
     }
 
-    /// 非阻塞尝试获取独占锁（`LOCK_EX | LOCK_NB`）。
+    /// 非阻塞尝试获取独占锁。
     ///
     /// 明确区分三类结果：拿到锁（`Acquired`）、被其他持锁者占用（`Contended`）、
     /// 以及真实 I/O 或系统调用错误（`Err`）。遇到 `EINTR` 自动重试。
     pub(crate) fn try_lock(path: &Path) -> io::Result<TryLockOutcome> {
         let file = open_lock_file(path)?;
-        match flock_retry(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) {
-            Ok(()) => Ok(TryLockOutcome::Acquired(Self {
+        match try_lock_retry(&file)? {
+            true => Ok(TryLockOutcome::Acquired(Self {
                 _file: file,
                 path: path.to_path_buf(),
             })),
-            Err(error) if is_would_block(&error) => Ok(TryLockOutcome::Contended),
-            Err(error) => Err(error),
+            false => Ok(TryLockOutcome::Contended),
         }
     }
 
@@ -91,20 +89,19 @@ impl FileLock {
     }
 }
 
-/// 非破坏性探活：不创建新文件，仅打开已存在路径做 `LOCK_EX | LOCK_NB`。
+/// 非破坏性探活：不创建新文件，仅打开已存在路径做非阻塞独占试锁。
 ///
-/// - 试锁成功说明当前无持有者：立即 `LOCK_UN`（带 `EINTR` 重试）并返回 `Ok(false)`。
-/// - 返回 `EWOULDBLOCK` / `EAGAIN` 说明正被占用：返回 `Ok(true)`。
+/// - 试锁成功说明当前无持有者：立即 `unlock()`（带 `EINTR` 重试）并返回 `Ok(false)`。
+/// - `TryLockError::WouldBlock` 说明正被占用：返回 `Ok(true)`。
 /// - 其他打开或系统调用错误（含 `NotFound`）原样返回 `Err`，由调用方按策略处理。
 pub(crate) fn probe_contended(path: &Path) -> io::Result<bool> {
-    let file = OpenOptions::new().write(true).open(path)?;
-    match flock_retry(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) {
-        Ok(()) => {
-            let _ = flock_retry(file.as_raw_fd(), libc::LOCK_UN);
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    match try_lock_retry(&file)? {
+        true => {
+            unlock_retry(&file);
             Ok(false)
         }
-        Err(error) if is_would_block(&error) => Ok(true),
-        Err(error) => Err(error),
+        false => Ok(true),
     }
 }
 
@@ -116,30 +113,46 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     }
     OpenOptions::new()
         .create(true)
+        .read(true)
         .write(true)
         .truncate(false)
         .open(path)
 }
 
-fn flock_retry(fd: std::os::unix::io::RawFd, op: libc::c_int) -> io::Result<()> {
+/// 阻塞独占锁，`EINTR` 重试。
+fn lock_retry(file: &File) -> io::Result<()> {
     loop {
-        let rc = unsafe { libc::flock(fd, op) };
-        if rc == 0 {
-            return Ok(());
+        match file.lock() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(error);
     }
 }
 
-fn is_would_block(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-    )
+/// 非阻塞独占锁：`Ok(true)` 已拿到、`Ok(false)` 被占用、`Err` 真故障。
+fn try_lock_retry(file: &File) -> io::Result<bool> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// 释放锁，`EINTR` 重试；失败只影响探活残余状态，由调用方忽略。
+fn unlock_retry(file: &File) {
+    loop {
+        match file.unlock() {
+            Ok(()) => return,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 #[cfg(test)]

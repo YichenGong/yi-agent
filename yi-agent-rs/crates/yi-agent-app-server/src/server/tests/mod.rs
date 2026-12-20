@@ -3108,6 +3108,7 @@ fn watermark_of(list: &serde_json::Value, thread_id: &str, field: &str) -> u64 {
 
 #[test]
 #[ignore]
+#[cfg(unix)]
 fn child_holds_thread_lock() {
     use std::io::Write;
     let path = std::path::PathBuf::from(std::env::var("YI_LOCK_PATH").unwrap());
@@ -3284,6 +3285,7 @@ mod context_read;
 mod fs;
 #[cfg(test)]
 mod image;
+#[cfg(unix)]
 mod kanban;
 #[cfg(test)]
 mod lead;

@@ -63,6 +63,73 @@ jobs:
         working-directory: yi-agent-rs
         run: just npm-link-bin-check
 
+  windows:
+    # Windows 专属代码（cfg(windows) / cfg(unix) 门控）在 ubuntu / macos runner 上
+    # 根本不会被编译，PR 阶段就该有信号，否则 Windows 构建问题要等到发布才暴露。
+    #
+    # 默认 shell 设为 bash：GitHub windows runner 默认 pwsh，而脚本（test-tauri-rust.sh）
+    # 与 just 的 desktop-check/npm-link-bin-check 依赖 POSIX shell 行为。
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            yi-agent-rs
+            desktop/src-tauri
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.150
+
+      - name: Install just
+        uses: extractions/setup-just@v2
+
+      - name: Rustfmt check
+        working-directory: yi-agent-rs
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        working-directory: yi-agent-rs
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run workspace tests
+        working-directory: yi-agent-rs
+        run: cargo nextest run --all-features --workspace --profile ci
+
+      # 桌面端原生壳层（Tauri Rust）测试：Windows 上 externalBin 带 .exe 后缀，
+      # 脚本自动根据 rustc host triple 拼接并在干净 checkout 上补最小占位。
+      - name: Run desktop Rust (Tauri) tests
+        working-directory: yi-agent-rs
+        run: bash ../desktop/scripts/test-tauri-rust.sh
+
+      - name: Desktop type check + unit tests
+        working-directory: yi-agent-rs
+        run: just desktop-check
+
+      - name: npm link-bin PATH self-heal unit tests
+        working-directory: yi-agent-rs
+        run: just npm-link-bin-check
+
   kanban:
     # 看板 UI 前端是独立 Node 工程，门禁单独一个 job：
     #

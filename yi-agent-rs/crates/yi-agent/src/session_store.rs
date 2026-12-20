@@ -466,6 +466,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn second_open_of_same_thread_is_busy() {
         let dir = tempfile::TempDir::new().unwrap();
         let first = TuiSessionStore::create_new(
@@ -533,6 +534,7 @@ mod tests {
     /// 由 `second_open_of_same_thread_is_busy` 以子进程方式调用。
     #[test]
     #[ignore]
+    #[cfg(unix)]
     fn child_holds_lock() {
         use std::io::Write;
         let path = std::path::PathBuf::from(std::env::var("YI_LOCK_PATH").unwrap());

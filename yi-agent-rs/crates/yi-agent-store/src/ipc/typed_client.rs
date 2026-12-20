@@ -498,9 +498,10 @@ fn into_status(response: IpcResponse) -> Result<DaemonStatus, IpcError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     /// The daemon's rejection has to survive the trip to the caller with both
     /// halves intact. Formatting it twice at each call site is what produced a

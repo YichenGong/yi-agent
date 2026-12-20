@@ -213,6 +213,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// A session whose cwd is the temp dir, so `project_key` finds the binding.
+    #[cfg(unix)]
     fn session_at(dir: &Path, thread_id: &str) -> ThreadSession {
         let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::channel(1);
         let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel(1);
@@ -245,6 +246,7 @@ mod tests {
     ///
     /// The delay is the whole point: it is the window in which a blocking
     /// `send_request` would hold a tokio worker hostage.
+    #[cfg(unix)]
     fn spawn_slow_daemon(
         socket: std::path::PathBuf,
         delay: Duration,
@@ -283,6 +285,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn runtimes_binding_to(socket: std::path::PathBuf, dir: &Path) -> ProjectRuntimes {
         let handle = yi_agent_subagent::binding::RuntimeHandle {
             socket_path: socket,
@@ -307,6 +310,7 @@ mod tests {
     /// waited behind it. Offloading the blocking hop to `spawn_blocking` lets the
     /// 20ms timer fire while the daemon is still thinking.
     #[tokio::test(flavor = "current_thread")]
+    #[cfg(unix)]
     async fn forward_to_daemon_does_not_block_the_tokio_worker() {
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("runtime.sock");

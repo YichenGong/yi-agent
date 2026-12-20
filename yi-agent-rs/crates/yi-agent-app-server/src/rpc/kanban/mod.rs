@@ -505,9 +505,7 @@ fn settings_payload(
 }
 
 fn current_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    yi_agent_paths::os_home()
 }
 
 fn read_global_settings_in(
@@ -1284,6 +1282,7 @@ mod tests {
     /// 清单在、socket 连得上却不应答（超时）= 进程正忙。必须**拒绝**：
     /// 当成「没有卡在跑」会停掉一个正在干活的看板。
     #[test]
+    #[cfg(unix)]
     fn removing_is_refused_when_the_board_does_not_answer() {
         use std::os::unix::net::UnixListener;
 

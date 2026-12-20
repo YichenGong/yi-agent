@@ -1372,7 +1372,7 @@ fn query_live_daemon(
         // 解析不出地址只可能是配置错误，不是「daemon 恰好不在」。
         Err(error) => return Some(Err(format!("could not resolve the query socket: {error}"))),
     };
-    let mut stream = match std::os::unix::net::UnixStream::connect(&socket) {
+    let mut stream = match yi_agent_kanban_ipc::LocalStream::connect(&socket) {
         Ok(stream) => stream,
         Err(error)
             if matches!(
@@ -1391,6 +1391,7 @@ fn query_live_daemon(
     };
     // 有界应答：daemon 卡住时不该让 CLI 永远挂着。
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let request = serde_json::json!({ "type": "plugin.query", "method": method, "params": params });
     if let Err(error) = writeln!(stream, "{request}") {
         return Some(Err(format!("could not send the query: {error}")));
@@ -1786,6 +1787,7 @@ impl yi_agent_kanban_ipc::server::Dispatch for QueryDispatch {
 ///
 /// 「连不上」是「绑定进程已不在」的可靠证据（Unix socket 语义）；不用 mtime/
 /// 存在性——那些会被无关操作扰动。
+#[cfg(unix)]
 fn sweep_one_socket(path: &std::path::Path) {
     if !path.exists() {
         return;
@@ -1794,6 +1796,12 @@ fn sweep_one_socket(path: &std::path::Path) {
         return; // 有活实例，绝不误删。
     }
     let _ = std::fs::remove_file(path);
+}
+
+/// Windows Phase 0：没有可探测的 Unix socket，不做清理。
+#[cfg(windows)]
+fn sweep_one_socket(path: &std::path::Path) {
+    let _ = path;
 }
 
 /// 清理本插件派生出的两个确定路径上的死 socket。
@@ -1995,11 +2003,12 @@ mod tests {
     use super::{
         DepsOp, Duration, KanbanCli, RecoverArgs, STATE_DIR_ENV, Subcommand, card_state_label,
         command_add, command_add_merge, command_archive, command_deps, command_done, command_list,
-        command_manifest, command_merge_recover, command_merge_request, command_prequeued,
-        command_promote, command_purge, command_set_switch, command_state, decode_query_reply,
-        default_state_dir, effective_interval, manifest_json, parse_subcommand,
-        resolve_default_state_dir, sweep_one_socket, sweep_stale_sockets,
+        command_manifest, command_merge_request, command_prequeued, command_promote, command_purge,
+        command_set_switch, command_state, decode_query_reply, default_state_dir,
+        effective_interval, manifest_json, parse_subcommand, resolve_default_state_dir,
     };
+    #[cfg(unix)]
+    use super::{command_merge_recover, sweep_one_socket, sweep_stale_sockets};
     use std::path::PathBuf;
 
     use yi_agent_kanban_core::switch::SwitchValue;
@@ -2695,6 +2704,7 @@ mod tests {
     }
 
     /// 起一个只答一条的假插件 socket，回 `reply`，并把收到的请求行交回给测试。
+    #[cfg(unix)]
     fn serve_one_reply(
         state_dir: &std::path::Path,
         reply: serde_json::Value,
@@ -2724,6 +2734,7 @@ mod tests {
 
     /// daemon 在跑时，`--recover` 必须走在线路径：把 `merge_recover` 发过去，
     /// 并按回复报告结果，而不是去抢 `plugin.lock` 做离线恢复。
+    #[cfg(unix)]
     #[test]
     fn recover_queries_the_live_daemon_instead_of_going_offline() {
         let dir = tempfile::tempdir().unwrap();
@@ -2760,6 +2771,7 @@ mod tests {
 
     /// 没有 daemon 在听时必须退回离线路径（它自己会拒掉没有 `--ack-stopped`
     /// 的调用）。"连不上" 是唯一允许改走离线的证据。
+    #[cfg(unix)]
     #[test]
     fn recover_falls_back_to_the_offline_path_when_no_daemon_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -2777,6 +2789,7 @@ mod tests {
     }
 
     /// `--state` 是状态迁移，离线路径不做：明确告诉调用方去起插件或先改状态。
+    #[cfg(unix)]
     #[test]
     fn recover_offline_refuses_to_apply_a_target_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -3010,6 +3023,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn sweep_removes_a_dead_socket_and_keeps_a_live_one() {
         use std::os::unix::net::{UnixListener, UnixStream};
@@ -4070,6 +4084,7 @@ mod tests {
     }
 
     /// daemon 在听时必须走 IPC `card.deps`，而不是离线改盘。
+    #[cfg(unix)]
     #[test]
     fn deps_write_queries_the_live_daemon_when_it_answers() {
         let dir = tempfile::tempdir().unwrap();

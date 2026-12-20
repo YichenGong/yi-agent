@@ -16,8 +16,9 @@
 npm install -g @yi-agent/yi-agent
 ```
 
-需要 Node.js 14 或更高。包内含 macOS（Intel / Apple Silicon）与 Linux（x64）的
-预编译二进制，装完无需编译。
+需要 Node.js 14 或更高。包内含 macOS（Intel / Apple Silicon）、Linux（x64）与
+Windows（x64）的预编译二进制，装完无需编译。Windows 上还会通过 `optionalDependencies`
+安装桌面安装器载荷（NSIS `.exe` / MSI），全局安装时静默运行安装器。
 
 macOS / Linux 也可以用 Homebrew：
 
@@ -34,7 +35,8 @@ brew install YichenGong/yi-agent/yi-agent
 > `brew link --overwrite yi-agent`。
 
 桌面 App、内网 dmg、从源码构建等其它安装方式见
-[使用指南](docs/guide.md#其余安装方式)。
+[使用指南](docs/guide.md#其余安装方式)。Windows 从源码构建需要 Visual Studio
+Build Tools（MSVC C++ 工具链）、Windows SDK、CMake 与 NASM。
 
 ## 快速开始
 
