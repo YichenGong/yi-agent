@@ -4,6 +4,8 @@ import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import remarkRehype from "remark-rehype";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 import { rehypeSearchMark } from "./rehypeSearchMark";
 
 /** markdown → hast，带我们的插件。直接驱动管线，不经过 React。 */
@@ -57,5 +59,23 @@ describe("rehypeSearchMark", () => {
 
   it("keeps headings and list text searchable", async () => {
     expect(marks(await toHast("# title\n\n- item hello\n", "hello"))).toEqual(["hello"]);
+  });
+
+  async function toHastWithMath(markdown: string, query: string) {
+    const processor = unified()
+      .use(remarkParse)
+      .use(remarkGfm)
+      .use(remarkMath)
+      .use(remarkRehype)
+      // rehype-katex 的 `Options` 类型刻意去掉 `throwOnError`（它内部强制打开再兜底），
+      // 但运行时会透传给 KaTeX；这里的断言只为让 tsc 通过，不改变测试期望。
+      .use(rehypeKatex, { throwOnError: false, strict: "ignore" } as Parameters<typeof rehypeKatex>[0])
+      .use(rehypeSearchMark, { query });
+    return processor.run(processor.parse(markdown));
+  }
+
+  it("skips KaTeX formula subtrees so hidden MathML and glyphs get no marks", async () => {
+    const tree = await toHastWithMath("alpha $alpha + beta$ alpha", "alpha");
+    expect(marks(tree)).toEqual(["alpha", "alpha"]);
   });
 });
