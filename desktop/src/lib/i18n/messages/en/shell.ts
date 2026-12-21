@@ -113,10 +113,10 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.detail.tab.processes": "Background processes",
   "app.detail.tab.diff": "Git Diff",
   "app.detail.tab.inference": "Inference speed",
-  "app.detail.tab.preview": "Live preview",
+  "app.detail.tab.preview": "Live Stage",
 
   // ══════════════════════════════════════════════════════════════════════════
-  // app.preview.* — live preview studio (experimental `live_preview`, off by default)
+  // app.preview.* — Live Stage (Settings → Features `live_stage_enabled`, off by default)
   // ══════════════════════════════════════════════════════════════════════════
   "app.preview.status.live": "LIVE",
   "app.preview.status.replay": "Replay",
@@ -157,7 +157,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.preview.startHint": "Start a local dev server, or type a local address above.",
   "app.preview.runningProcesses": "Running background processes",
   "app.preview.noProcesses": "This session has no background processes yet.",
-  "app.preview.frameTitle": "Live preview frame",
+  "app.preview.frameTitle": "Live Stage frame",
 
   // ══════════════════════════════════════════════════════════════════════════
   // inference.* — inference-speed telemetry panel (experimental, off by default)

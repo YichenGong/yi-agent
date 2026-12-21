@@ -26,6 +26,10 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.features.inferenceTelemetryToggle": "Inference speed telemetry toggle",
   "settings.features.inferenceTelemetryHint":
     "Collects real-time TTFT and decode speed, showing a tok/s gauge and demo mode in the status bar and right detail panel. Off by default.",
+  "settings.features.liveStage": "Live Stage",
+  "settings.features.liveStageToggle": "Live Stage toggle",
+  "settings.features.liveStageHint":
+    "Adds a Live Stage tab in the right detail panel with local dev server hot-reload preview, file change step recording, and snapshot time-travel replay. Off by default.",
 
   // ─── Project picker (shared by Skills / MCP) ────────────────────────────
   "settings.projectPicker.label": "Project",
