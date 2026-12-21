@@ -809,3 +809,25 @@ mark.search-hit[data-search-active="true"] {
     animation: none;
   }
 }
+
+/* KaTeX 数学公式：继承双主题正文色、跟随 --font-scale、超长块级公式在自身盒内横向滚动。 */
+.prose .katex {
+  color: inherit;
+  font-size: 1.1em;
+}
+
+.prose .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding: 0.25rem 0;
+}
+
+.prose .katex-display > .katex {
+  white-space: nowrap;
+}
+
+.trace-prose .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+}

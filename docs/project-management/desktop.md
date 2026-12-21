@@ -178,20 +178,23 @@
 - 聊天 UI（消息列表、自动滚动、错误横幅、输入框、工具调用卡片、状态栏）
 - 权限审批弹窗（Allow once / Always allow tool / Always allow prefix / Deny）
 - 历史侧栏（列表 / 恢复继续对话 / 双击内联重命名 / 删除 / New thread）
-- agentMessage markdown 富渲染 + 代码高亮（react-markdown + remark-gfm + rehype-highlight）
+- agentMessage markdown 富渲染 + 代码高亮 + LaTeX 数学公式（react-markdown + remark-gfm + remark-math + rehype-katex + rehype-highlight）
 - 会话累计用量（`/usage` 与 StatusBar 显示本会话累计 input / cache read / output；
   右下角折叠态三组数字实时随每次 provider 调用刷新，展开面板列累计明细 + 估算成本）
 
 **不做什么（非目标）：**
 - 会话 item 上限 / 裁剪（长会话**内存**无界增长，baseline 接受；**渲染**侧的
   长会话打开延迟已由下面的窗口化条目解决，两者不是同一件事）
-- markdown 中的 LaTeX / 数学公式渲染
 
 **后续路线：** 计划中但尚未交付的能力（reasoning 展示、P1 剩余、P2/P3 路线图、
 打包交付缺口）逐一登记在下方 Features 的 `[ ]` 条目；路线图出处为设计文档 §11
 （`docs/superpowers/plans/2026-09-26-desktop-gui-design.md:344`）。
 
 ## Features
+
+### 会话正文 LaTeX 数学公式渲染（spec 2026-12-21-markdown-latex-design）
+
+- [x] 会话正文 LaTeX 数学公式渲染（KaTeX）— `desktop/package.json` 新增 `katex: ^0.16.22`、`rehype-katex: ^7.0.1`、`remark-math: ^6.0.0`；`desktop/src/lib/preprocessMath.ts` 做代码感知的 `\(...\)` / `\[...\]` 归一化与单 `$` 货币防误判（跳过围栏代码块、行内代码 span 与转义序列，流式中未闭合分隔符原样保留）；`desktop/src/components/MarkdownText.tsx` 接入 `remark-math`（`singleDollarTextMath: true`）+ `rehype-katex`（`throwOnError: false`）+ `katex/dist/katex.min.css`，`preprocessMath(text)` 按 `text` 备忘，rehype 插件顺序为 `rehypeKatex` → `rehypeHighlight` → `rehypeSearchMark`；`desktop/src/lib/rehypeSearchMark.ts` 跳过 `.katex` / `<math>` 子树，避免在隐藏 MathML 与可见字形里出现双份 `<mark>`（`desktop/src/lib/searchIndex.ts` 的 `collectHits` 注释同步记录该口径差异）；`desktop/src/index.css` 追加 `.prose .katex`（`color: inherit`、`font-size: 1.1em`，随 `--font-scale`）/ `.prose .katex-display`（`overflow-x: auto`、`max-width: 100%`）/ `.trace-prose .katex-display` 规则。判据：`cd desktop && npx tsc --noEmit` exit 0；`npx vitest run` = 237 文件 / 4039 测试通过（含 `MarkdownText.test.tsx` 23 例：17 既有 + 6 新增 LaTeX 用例，`preprocessMath.test.ts` 13 例）；`npm run build` exit 0，`desktop/dist/assets/` 产出 19 个 `KaTeX_*.woff2`。设计见 [会话正文 LaTeX 数学公式渲染设计](../superpowers/specs/2026-12-21-markdown-latex-design.md)，计划见 [同名 plan](../superpowers/plans/2026-12-21-markdown-latex.md)。
 
 ### 手机运行中按钮自适应 Stop ↔ Send（spec 2026-12-03-mobile-mid-turn-send）
 

@@ -2,12 +2,20 @@ import { memo, useMemo, type ComponentPropsWithoutRef, type ReactNode } from "re
 import type { PluggableList } from "unified";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { isRemoteClient, openExternalLink } from "../lib/platform";
 import "highlight.js/styles/github-dark.css";
 import "../lib/highlight-light.css";
+import "katex/dist/katex.min.css";
 import { rehypeSearchMark } from "../lib/rehypeSearchMark";
+import { preprocessMath } from "../lib/preprocessMath";
+
+// remark-math 只在 `singleDollarTextMath` 开启时才把单 `$...$` 当行内公式；
+// 货币误判已由 `preprocessMath` 先行转义兜底。
+const REMARK_PLUGINS: PluggableList = [remarkGfm, [remarkMath, { singleDollarTextMath: true }]];
 
 /**
  * 外链在系统浏览器打开,避免 webview 被导航走。
@@ -74,20 +82,32 @@ export const MarkdownText = memo(
     // readonly 元组不可赋值给可变元组而失败；`react-markdown` **不导出**
     // `Pluggable`；`unified` 的 `PluggableList` 才是对的。
     //
-    // 顺序要紧：`rehypeHighlight` 必须在前，它会把代码块切成多个 span，
-    // 本插件随后才能在这些 span 的文本节点里找命中。
+    // 顺序要紧：`rehypeKatex` 先把数学节点变成 `.katex` 子树；`rehypeHighlight`
+    // 随后切代码块；`rehypeSearchMark` 最后在文本节点里找命中（它已跳过 KaTeX 子树，
+    // 不会把 `<mark>` 注入公式）。
+    //
+    // `rehype-katex@7` 的 `Options` 类型省略了 `throwOnError`，但运行时原样透传给
+    // KaTeX；这里用最小 cast 声明「非法 LaTeX 不抛异常」。
     const rehypePlugins = useMemo(
-      (): PluggableList => [rehypeHighlight, [rehypeSearchMark, { query }]],
+      (): PluggableList => [
+        [
+          rehypeKatex,
+          { throwOnError: false, strict: "ignore" } as unknown as Parameters<typeof rehypeKatex>[0],
+        ],
+        rehypeHighlight,
+        [rehypeSearchMark, { query }],
+      ],
       [query],
     );
+    const normalizedText = useMemo(() => preprocessMath(text), [text]);
     return (
       <div className="prose prose-invert max-w-none break-words prose-img:max-w-full prose-pre:bg-panel">
         <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
+          remarkPlugins={REMARK_PLUGINS}
           rehypePlugins={rehypePlugins}
           components={{ a: ExternalLink, table: TableBlock }}
         >
-          {text}
+          {normalizedText}
         </ReactMarkdown>
       </div>
     );

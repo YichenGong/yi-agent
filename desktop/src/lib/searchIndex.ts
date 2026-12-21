@@ -38,6 +38,8 @@ type AnyItem = Item | NoticeItem | ReasoningItem;
  *   `rehypeSearchMark`，且默认折叠 → 有命中但没有 mark。
  * - 普通文本 `notice` 在 `ChatView` 里渲染 `{item.text}`（不套 `HighlightText`）
  *   → 有命中但没有 mark；带结构化载荷的 notice 走卡片，`itemText` 返回 `""`。
+ * - LaTeX 数学公式渲染出的 `.katex` / `<math>` 子树被 `rehypeSearchMark` 整体跳过，
+ *   避免在隐藏 MathML 与可见字形里产生双份 `<mark>` 或非法嵌套 → 有命中但没有 mark。
  * - `toolCall` 两边都不匹配。
  *
  * 所以跳转到这类命中时「高亮看不见」，需要挂载后可能还要展开块。这是设计接受的

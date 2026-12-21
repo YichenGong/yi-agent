@@ -308,3 +308,53 @@ describe("MarkdownText search highlighting", () => {
     expect(container.querySelectorAll("mark.search-hit").length).toBe(0);
   });
 });
+
+describe("MarkdownText LaTeX rendering", () => {
+  it("renders inline $...$ and \\(...\\) math with KaTeX", () => {
+    const { container } = render(
+      <MarkdownText text={"Inline $E = mc^2$ and \\(a^2 + b^2 = c^2\\)."} />,
+    );
+    const katexNodes = container.querySelectorAll(".katex");
+    expect(katexNodes.length).toBe(2);
+    expect(container.querySelector(".katex-display")).toBeNull();
+  });
+
+  it("renders block $$...$$ and \\[...\\] math with .katex-display", () => {
+    const { container } = render(
+      <MarkdownText text={"$$\n\\sum_{i=1}^n i\n$$\n\n\\[\\int_0^1 x^2 \\, dx\\]"} />,
+    );
+    const displays = container.querySelectorAll(".katex-display");
+    expect(displays.length).toBe(2);
+  });
+
+  it("does not misparse currency amounts as math", () => {
+    const { container } = render(<MarkdownText text={"It costs $5 and $10, or $100 total."} />);
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.textContent).toContain("$5");
+    expect(container.textContent).toContain("$10");
+    expect(container.textContent).toContain("$100");
+  });
+
+  it("does not throw on invalid LaTeX or unclosed streaming delimiters", () => {
+    expect(() =>
+      render(<MarkdownText text={"Bad $\\nonexistentcmd{x}$ and unclosed $$\\frac{1}{2"} />),
+    ).not.toThrow();
+  });
+
+  it("keeps math syntax untouched inside code blocks and inline code", () => {
+    const { container } = render(
+      <MarkdownText text={"Inline `$x^2$`\n\n```tex\n\\[y = mx + b\\]\n```"} />,
+    );
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.querySelector("code")?.textContent).toContain("$x^2$");
+  });
+
+  it("highlights prose search matches without injecting marks inside KaTeX", () => {
+    const { container } = render(
+      <MarkdownText text={"alpha $alpha + 1$ alpha"} query="alpha" />,
+    );
+    const hits = container.querySelectorAll("mark.search-hit");
+    expect(hits.length).toBe(2);
+    expect(container.querySelector(".katex mark.search-hit")).toBeNull();
+  });
+});
