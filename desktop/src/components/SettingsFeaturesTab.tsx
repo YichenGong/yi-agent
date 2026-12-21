@@ -14,6 +14,8 @@ export function SettingsFeaturesTab({
   onToggleDynamicIsland,
   inferenceTelemetryEnabled,
   onToggleInferenceTelemetry,
+  liveStageEnabled,
+  onToggleLiveStage,
 }: {
   /**
    * 手机端：灵动岛是 macOS 桌面上的常驻浮窗，手机端既看不到也拨不动，故整项
@@ -32,6 +34,12 @@ export function SettingsFeaturesTab({
    */
   inferenceTelemetryEnabled?: boolean;
   onToggleInferenceTelemetry?: (next: boolean) => void;
+  /**
+   * 实时演播台开关的当前值。缺省 `undefined` 表示宿主没提供该能力：此时
+   * 不渲染这一项，与灵动岛、推理速度可视化同一口径。
+   */
+  liveStageEnabled?: boolean;
+  onToggleLiveStage?: (next: boolean) => void;
 }) {
   const { t } = useI18n();
   // 手机端没有可用的特色功能；即使宿主误传了开关状态也不渲染。
@@ -49,6 +57,8 @@ export function SettingsFeaturesTab({
   const showInference =
     inferenceTelemetryEnabled !== undefined &&
     onToggleInferenceTelemetry !== undefined;
+  const showLiveStage =
+    liveStageEnabled !== undefined && onToggleLiveStage !== undefined;
   return (
     <section className="flex flex-col gap-5 p-5">
       {showIsland && (
@@ -80,6 +90,22 @@ export function SettingsFeaturesTab({
           </label>
           <p className="mt-1 text-xs text-fg-subtle">
             {t("settings.features.inferenceTelemetryHint")}
+          </p>
+        </div>
+      )}
+      {showLiveStage && (
+        <div>
+          <label className="flex items-center gap-3 text-sm">
+            <input
+              type="checkbox"
+              aria-label={t("settings.features.liveStageToggle")}
+              checked={liveStageEnabled}
+              onChange={(event) => onToggleLiveStage(event.target.checked)}
+            />
+            <span>{t("settings.features.liveStage")}</span>
+          </label>
+          <p className="mt-1 text-xs text-fg-subtle">
+            {t("settings.features.liveStageHint")}
           </p>
         </div>
       )}

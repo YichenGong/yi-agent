@@ -448,12 +448,12 @@ describe("ThreadDetailPanel", () => {
   });
 
   /*
-   * 实时预览 Tab（实验特性 `live_preview`）。
+   * 实时演播台 Tab（实验特性 `live_preview`）。
    *
    * 与「推理速度」同一门控：开关关闭时连 Tab 按钮都不渲染；开启时若同会话内
    * 切走 Tab，iframe 只隐藏不卸载（保活），换会话则由 `threadId` 的 key 重建。
    */
-  describe("实时预览 Tab", () => {
+  describe("实时演播台 Tab", () => {
     const previewState = {
       url: "http://localhost:5173",
       setUrl: () => {},
@@ -494,7 +494,7 @@ describe("ThreadDetailPanel", () => {
 
     it("hides the preview tab unless the flag is on", () => {
       render(<ThreadDetailPanel {...baseProps} tab="subagents" />);
-      expect(screen.queryByRole("tab", { name: "实时预览" })).toBeNull();
+      expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
 
       cleanup();
       render(
@@ -505,7 +505,7 @@ describe("ThreadDetailPanel", () => {
           previewProps={previewProps}
         />,
       );
-      expect(screen.queryByRole("tab", { name: "实时预览" })).toBeNull();
+      expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
     });
 
     it("renders the preview tab and keeps the frame mounted when the flag is on", () => {
@@ -517,7 +517,7 @@ describe("ThreadDetailPanel", () => {
           previewProps={previewProps}
         />,
       );
-      expect(screen.getByRole("tab", { name: "实时预览" })).toBeTruthy();
+      expect(screen.getByRole("tab", { name: "实时演播台" })).toBeTruthy();
       expect(screen.getByTestId("preview-frame")).toBeTruthy();
     });
 
@@ -532,7 +532,7 @@ describe("ThreadDetailPanel", () => {
           previewProps={previewProps}
         />,
       );
-      fireEvent.click(screen.getByRole("tab", { name: "实时预览" }));
+      fireEvent.click(screen.getByRole("tab", { name: "实时演播台" }));
       expect(onTabChange).toHaveBeenCalledWith("preview");
     });
 
