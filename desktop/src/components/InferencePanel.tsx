@@ -1,5 +1,5 @@
 /**
- * 推理速度遥测面板（实验特性）。
+ * 推理速度遥测面板（设置 → 特色功能偏好 `inference_telemetry_enabled`）。
  *
  * 纯展示组件：所有状态都来自 `InferenceTelemetryStore` 生成的
  * `ThreadTelemetrySnapshot`，本组件只负责渲染，不持有任何遥测状态，也不落盘。

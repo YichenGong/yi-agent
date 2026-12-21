@@ -77,6 +77,10 @@ pub(crate) async fn handle(
             // preferences.json，故一并从同一个 workdir 读。缺省 `false`。
             let dynamic_island_enabled =
                 crate::settings_store::load_dynamic_island_enabled(workdir);
+            // 推理速度可视化开关（「特色功能」页）：与 theme/中继同处一个
+            // preferences.json，故一并从同一个 workdir 读。缺省 `false`。
+            let inference_telemetry_enabled =
+                crate::settings_store::load_inference_telemetry_enabled(workdir);
             // 标签显示名：与 theme/中继同处一个 preferences.json，
             // 故同样从 workdir 读。只回**用户覆盖项**，默认名由前端持有。
             let tag_names = crate::settings_store::load_tag_names(workdir);
@@ -105,6 +109,7 @@ pub(crate) async fn handle(
                         "theme": theme.as_str(),
                         "relay_url": relay_url,
                         crate::settings_store::DYNAMIC_ISLAND_KEY: dynamic_island_enabled,
+                        crate::settings_store::INFERENCE_TELEMETRY_KEY: inference_telemetry_enabled,
                         "tag_names": tag_names,
                         crate::settings_store::FONT_SCALE_DESKTOP_KEY: font_scale_desktop
                             .map(crate::settings_store::FontScale::as_str),
@@ -290,6 +295,30 @@ pub(crate) async fn handle(
                         }
                     }
                 };
+            // 推理速度可视化开关：仅接受布尔值，非布尔必须立刻报 -32602，
+            // 且不得把同一请求里其它键写一半（与 theme/tag_names 同一口径）。
+            let requested_inference_telemetry = if let Some(value) = req
+                .params
+                .get(crate::settings_store::INFERENCE_TELEMETRY_KEY)
+            {
+                match value.as_bool() {
+                    Some(enabled) => Some(enabled),
+                    None => {
+                        state
+                            .err(
+                                id,
+                                RpcError::invalid_params(format!(
+                                    "{} must be a boolean",
+                                    crate::settings_store::INFERENCE_TELEMETRY_KEY
+                                )),
+                            )
+                            .await?;
+                        return Ok(Flow::Continue);
+                    }
+                }
+            } else {
+                None
+            };
             // 全部校验（font_scale / language / theme / tag_names）通过后，才按原顺序
             // 落盘。校验与落盘必须分开：多键请求里任一键非法都返回 -32602，
             // 此时不允许把同一请求里其它键写一半（部分写盘且不发通知）。
@@ -353,6 +382,19 @@ pub(crate) async fn handle(
                     state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
+            }
+
+            // 推理速度可视化开关（已在上方校验）：落盘并同步进程级运行期闸门，
+            // 使正在跑的会话立刻跟随，不必重启。
+            if let Some(enabled) = requested_inference_telemetry {
+                let workdir = state.theme_handle.workdir();
+                if let Err(error) =
+                    crate::settings_store::save_inference_telemetry_enabled(workdir, enabled)
+                {
+                    state.err(id, RpcError::internal(error.to_string())).await?;
+                    return Ok(Flow::Continue);
+                }
+                crate::translate::set_inference_telemetry_enabled(enabled);
             }
 
             if let Some(theme) = requested_theme {

@@ -599,6 +599,27 @@ describe("SettingsDialog general tab per platform", () => {
     expect(onToggle).toHaveBeenCalledWith(true);
   });
 
+  it("renders the 特色功能 panel with the inference telemetry toggle", () => {
+    const onToggleTelemetry = vi.fn();
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        inferenceTelemetryEnabled={false}
+        onToggleInferenceTelemetry={onToggleTelemetry}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "特色功能" }));
+    const box = screen.getByRole("checkbox", {
+      name: "推理速度可视化开关",
+    }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+    expect(onToggleTelemetry).toHaveBeenCalledWith(true);
+  });
+
   it("keeps 特色功能 on the phone but hides the island toggle inside it", () => {
     // 手机端的分类列表里必须有「特色功能」（与桌面同一份 Tab 表），进子页后
     // 灵动岛整项消失、只剩一句空状态——浮窗是桌面上的东西。

@@ -1,12 +1,35 @@
+import { RPC } from "./routes";
+import type { HostSettingsCall } from "./dynamicIsland";
 import { createDecodeStreamFormatter, type DecodeStreamFormatter } from "./decodeStreamFormatter";
 
 /**
- * 实验开关名（`yi-agent-flags` 注册表里的同名字面量）。
+ * 「推理速度可视化」开关——宿主级偏好，落在 `<workdir>/.yi-agent/preferences.json`。
  *
- * 前端只认这一个拼写：握手读 `flags/list`、设置页写 `flags/set`、App 回灌
- * 权威值全都引用它，避免同一串常量在三处各写一遍漂移。
+ * 已从 `yi-agent-flags` 毕业进入「特色功能」页，键名与 Rust 侧
+ * `settings_store::INFERENCE_TELEMETRY_KEY` 逐字一致。
  */
-export const INFERENCE_TELEMETRY_FLAG = "inference_telemetry";
+export const INFERENCE_TELEMETRY_KEY = "inference_telemetry_enabled";
+
+/** 只有严格布尔 `true` 才算开，其余一律按关处理（fail-closed）。 */
+export function parseInferenceTelemetry(raw: unknown): boolean {
+  return raw === true;
+}
+
+/** 从 `ui/settings/read` 应答中读取推理速度可视化开关。 */
+export function inferenceTelemetryFromSettings(
+  settings: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!settings) return false;
+  return parseInferenceTelemetry(settings[INFERENCE_TELEMETRY_KEY]);
+}
+
+/** 通过 `ui/settings/write` 持久化推理速度可视化开关。 */
+export async function writeInferenceTelemetry(
+  call: HostSettingsCall,
+  enabled: boolean,
+): Promise<void> {
+  await call(RPC.uiSettingsWrite, { [INFERENCE_TELEMETRY_KEY]: enabled });
+}
 
 export type InferencePhase = "idle" | "prefill" | "decode" | "tool";
 

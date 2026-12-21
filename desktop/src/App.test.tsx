@@ -103,9 +103,10 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 条目、组内第一行归位）测的都是"开关打开时的行为"，缺省成关会让它们
     // 全部变成在测另一条分支。
     leadFlagEnabled: true,
-    // `flags/list` 里 `inference_telemetry` 的值。默认**关**：这是实验特性，
-    // 关着时状态栏徽章与「推理速度」Tab 都不该出现（正式版就是这样）。
-    inferenceFlagEnabled: false,
+    // `ui/settings/read` 里 `inference_telemetry_enabled` 的值。默认**关**：这是
+    // 可选特色功能，关着时状态栏徽章与「推理速度」Tab 都不该出现。它已从实验
+    // 开关毕业成 preferences 里的普通偏好，故不再由 `flags/list` 承载。
+    inferenceTelemetryPreference: false,
     // 该宿主是否声明旁支契约（`capabilities.side_conversation_v2`）。默认**关**：
     // 旁支是新增能力，既有用例（都是老宿主）不该因为多了一条通知命名空间而改变行为。
     sideSupported: false,
@@ -443,15 +444,6 @@ vi.mock("./lib/rpc", () => ({
               expires_on: "2027-01-31",
               source: state.leadFlagEnabled ? "file" : "default",
             },
-            // 推理速度遥测：实验开关，默认关。开着时前端才会渲染状态栏
-            // `tok/s` 徽章与右侧栏「推理速度」Tab。
-            {
-              name: "inference_telemetry",
-              summary: "推理速度可视化",
-              enabled: state.inferenceFlagEnabled,
-              expires_on: "2027-06-30",
-              source: state.inferenceFlagEnabled ? "file" : "default",
-            },
           ],
         };
       }
@@ -460,7 +452,6 @@ vi.mock("./lib/rpc", () => ({
         // 否则"设置页拨完开关，界面要跟着变"这条路径根本测不出来。
         const { name, enabled } = params as { name: string; enabled: boolean };
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
-        if (name === "inference_telemetry") state.inferenceFlagEnabled = enabled;
         return { name, enabled };
       }
       if (method === "thread/lead") {
@@ -490,6 +481,7 @@ vi.mock("./lib/rpc", () => ({
         return {
           theme: "dark",
           dynamic_island_enabled: state.islandEnabledPreference,
+          inference_telemetry_enabled: state.inferenceTelemetryPreference,
         };
       }
       // 「运行参数」Tab 的读：所有用例共用一个字段，够 App 层接线断言用。
@@ -516,9 +508,15 @@ vi.mock("./lib/rpc", () => ({
       if (method === "ui/settings/write") {
         // 真实宿主会落盘，下一次 read 就能读到新值。mock 必须照做，否则
         // 「拨完开关，界面与握手要跟着变」这条路径根本测不出来。
-        const body = (params ?? {}) as { dynamic_island_enabled?: unknown };
+        const body = (params ?? {}) as {
+          dynamic_island_enabled?: unknown;
+          inference_telemetry_enabled?: unknown;
+        };
         if (typeof body.dynamic_island_enabled === "boolean") {
           state.islandEnabledPreference = body.dynamic_island_enabled;
+        }
+        if (typeof body.inference_telemetry_enabled === "boolean") {
+          state.inferenceTelemetryPreference = body.inference_telemetry_enabled;
         }
         return { ok: true };
       }
@@ -632,7 +630,7 @@ beforeEach(() => {
   state.leadCwds = [];
   state.leadAttempts = [];
   state.leadFlagEnabled = true;
-  state.inferenceFlagEnabled = false;
+  state.inferenceTelemetryPreference = false;
   // 旁支的 fixture 同样要逐用例清：摘要/快照是「服务端此刻有什么」的替身，
   // 留着上一条用例的 side-1 会让下一条用例莫名其妙看到一个已存在、状态却过期的
   // 旁支（表现为「Stop 按钮不出现」这类看似 UI bug 的失败）。
@@ -12188,20 +12186,23 @@ describe("App 新建会话自动展开所在工作区", () => {
 });
 
 /*
- * 推理速度可视化（实验开关 `inference_telemetry`）的整条链路：握手门控 →
+ * 推理速度可视化（特色功能 `inference_telemetry_enabled`）的整条链路：握手门控 →
  * 状态栏徽章 / 右侧栏 Tab → 通知路由进 `InferenceTelemetryStore` → 设置页关掉
  * 开关后立刻清空并可再次打开。
+ *
+ * 开关已从实验开关毕业成 preferences.json 里的普通偏好：读写都走
+ * `ui/settings/read|write`，界面入口是设置里的「特色功能」Tab（release 可见）。
  *
  * 断言只落在真实可见的东西上（徽章、Tab、面板里的读数），不读 store 内部状态：
  * 用户能看到的与测试能断言的必须是同一件事。
  */
 describe("App 推理速度可视化开关", () => {
-  /** 打开设置并进入「实验功能」页，返回推理遥测那个开关。 */
-  async function openInferenceFlagToggle() {
+  /** 打开设置并进入「特色功能」页，返回推理速度可视化那个开关。 */
+  async function openInferenceToggle() {
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "特色功能" }));
     return (await screen.findByRole("checkbox", {
-      name: "inference_telemetry 开关",
+      name: "推理速度可视化开关",
     })) as HTMLInputElement;
   }
 
@@ -12212,7 +12213,7 @@ describe("App 推理速度可视化开关", () => {
   };
 
   it("开关关闭时不出现 tok/s 徽章与「推理速度」Tab", async () => {
-    state.inferenceFlagEnabled = false;
+    state.inferenceTelemetryPreference = false;
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
@@ -12234,7 +12235,7 @@ describe("App 推理速度可视化开关", () => {
   }
 
   it("开关打开后先不显示徽章；测出速度后出现徽章、点击打开「推理速度」Tab，新回合保留读数", async () => {
-    state.inferenceFlagEnabled = true;
+    state.inferenceTelemetryPreference = true;
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
@@ -12290,7 +12291,7 @@ describe("App 推理速度可视化开关", () => {
   });
 
   it("开关打开后 thread/inference/* 通知实时更新面板与徽章", async () => {
-    state.inferenceFlagEnabled = true;
+    state.inferenceTelemetryPreference = true;
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
@@ -12352,7 +12353,7 @@ describe("App 推理速度可视化开关", () => {
       { thread_id: "t1", title: "one", permission_mode: "normal" },
       { thread_id: "t2", title: "two", permission_mode: "normal" },
     ];
-    state.inferenceFlagEnabled = true;
+    state.inferenceTelemetryPreference = true;
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
@@ -12375,7 +12376,7 @@ describe("App 推理速度可视化开关", () => {
   });
 
   it("在设置里关掉开关：清空遥测并自动切回「子 agent」Tab", async () => {
-    state.inferenceFlagEnabled = true;
+    state.inferenceTelemetryPreference = true;
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
@@ -12394,17 +12395,14 @@ describe("App 推理速度可视化开关", () => {
     );
 
     // 设置页里关掉。
-    const toggle = await openInferenceFlagToggle();
+    const toggle = await openInferenceToggle();
     expect(toggle.checked).toBe(true);
     fireEvent.click(toggle);
     await waitFor(() =>
-      expect(
-        clients[0].requests.some(
-          (r) =>
-            r.method === "flags/set" &&
-            (r.params as { name?: string }).name === "inference_telemetry",
-        ),
-      ).toBe(true),
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { inference_telemetry_enabled: false },
+      }),
     );
 
     // Tab 消失、当前落在「子 agent」；状态栏徽章同样消失。
@@ -12419,10 +12417,72 @@ describe("App 推理速度可视化开关", () => {
     // 重新打开开关：面板必须是干净的（旧遥测已被 clearAll 清掉），
     // 而不是上一轮留下的 claude-x。没有模型名就不渲染模型行，也不留 `--`。
     fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { inference_telemetry_enabled: true },
+      }),
+    );
     fireEvent.click(await screen.findByRole("tab", { name: "推理速度" }));
     await screen.findByTestId("inference-panel");
     expect(screen.queryByTestId("inference-model")).toBeNull();
     expect(screen.getByTestId("inference-empty-hint")).toBeTruthy();
+  });
+
+  it("release 构建（宿主没有 flags/list）下开关照常可拨，走 ui/settings/*", async () => {
+    // 开关已毕业成 preferences 里的普通偏好：release 构建没有「实验功能」
+    // Tab，老宿主也可能完全不应答 `flags/list`（-32601）——这种宿主上开关
+    // 必须照常可用，入口在「特色功能」页。
+    state.buildKind = "release";
+    state.rejectCode["flags/list"] = -32601;
+    state.inferenceTelemetryPreference = false;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 确认真的处在 release：没有「实验功能」Tab，证明这不是靠 dev 夹具蒙对的。
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(screen.queryByRole("tab", { name: "实验功能" })).toBeNull();
+    fireEvent.click(await screen.findByRole("tab", { name: "特色功能" }));
+    const toggle = (await screen.findByRole("checkbox", {
+      name: "推理速度可视化开关",
+    })) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+
+    // 拨开：ui/settings/write 落盘，入口（状态栏徽章 / 右侧栏 Tab）随之可用。
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { inference_telemetry_enabled: true },
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("checkbox", { name: "推理速度可视化开关" }) as HTMLInputElement)
+          .checked,
+      ).toBe(true),
+    );
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // 开关真的生效：详情栏里出现「推理速度」Tab。
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    await screen.findByLabelText("会话详情");
+    expect(screen.getByRole("tab", { name: "推理速度" })).toBeTruthy();
+
+    // 再拨关：同样落盘，Tab 消失。
+    const again = await openInferenceToggle();
+    fireEvent.click(again);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { inference_telemetry_enabled: false },
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull(),
+    );
   });
 });
 

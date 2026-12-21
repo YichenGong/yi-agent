@@ -152,6 +152,9 @@ pub async fn serve_single_project_driver(
     let permission_timeout = PERMISSION_TIMEOUT;
 
     let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
+    crate::translate::set_inference_telemetry_enabled(
+        crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
+    );
     let git_diff_handle = crate::git_diff_tool::GitDiffHandle::new();
     let workspaces = Arc::new(crate::workspace_index::WorkspaceIndex::new(
         crate::workspace_index::default_path(),

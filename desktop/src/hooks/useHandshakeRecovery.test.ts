@@ -50,6 +50,8 @@ function harness(
     settings?: Record<string, unknown>;
     /** 模拟「用户已经拨过灵动岛开关」，此时握手不该覆盖它。 */
     islandTouched?: boolean;
+    /** 模拟「用户已经拨过推理速度可视化开关」，此时握手不该覆盖它。 */
+    inferenceTelemetryTouched?: boolean;
     /** 模拟「用户已经改过界面语言」，此时握手不该覆盖它。 */
     languageTouched?: boolean;
     /**
@@ -195,6 +197,9 @@ function harness(
     setLivePreviewEnabled: (v: boolean) => events.push(`livePreview:${v}`),
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
     islandTouchedRef: { current: options.islandTouched ?? false },
+    inferenceTelemetryTouchedRef: {
+      current: options.inferenceTelemetryTouched ?? false,
+    },
     selectThread:
       options.selectThread ??
       (async () => {
@@ -312,38 +317,74 @@ describe("握手与轨迹就绪的顺序", () => {
     expect(requests.filter((m) => m === "thread/lead")).toHaveLength(0);
   });
 
-  it("从 flags/list 采纳推理遥测开关，缺省与读失败一律关（fail-closed）", async () => {
-    // 实验开关：只有宿主明确说开才算开。release 构建根本不会有这一行，
-    // 读失败（老宿主 / -32601）同样落到关——前端因此不会渲染侧栏 Tab 与徽章。
+  it("从 ui/settings/read 采纳推理速度可视化开关，缺省与读失败一律关（fail-closed）", async () => {
+    // 已从实验开关毕业成 preferences 里的普通偏好：与灵动岛同源，只认
+    // `ui/settings/read` 的 `inference_telemetry_enabled`，release 下同样可用。
     const on = harness({
+      settings: { inference_telemetry_enabled: true },
+    });
+    await on.handshake();
+    expect(on.events).toContain("inference:true");
+
+    // 宿主没这个键（旧偏好文件）或 value 缺失：关。
+    const missing = harness();
+    await missing.handshake();
+    expect(missing.events).toContain("inference:false");
+
+    // 读失败：关（按关渲染），且不阻塞握手其余部分。
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failed = harness({
+      methods: {
+        "ui/settings/read": () => Promise.reject(new Error("settings down")),
+      },
+    });
+    await failed.handshake();
+    expect(failed.events).not.toContain("inference:true");
+    expect(failed.events).toContain("listSynced:true");
+  });
+
+  it("推理速度可视化开关只认 true，字符串与数字一律按关", async () => {
+    const stringly = harness({
+      settings: { inference_telemetry_enabled: "true" },
+    });
+    await stringly.handshake();
+    expect(stringly.events).toContain("inference:false");
+
+    const numbery = harness({
+      settings: { inference_telemetry_enabled: 1 },
+    });
+    await numbery.handshake();
+    expect(numbery.events).toContain("inference:false");
+  });
+
+  it("flags/list 里的 inference_telemetry 行被忽略（不再从 flags 读）", async () => {
+    // 旧宿主磁盘上可能还留着这个 flag 行；毕业后前端只看 ui/settings/read，
+    // 残留的 flag 行不许把开关拨开。
+    const { handshake, events } = harness({
       flags: [
         { name: "lead_agent", enabled: true },
         { name: "inference_telemetry", enabled: true },
       ],
     });
-    await on.handshake();
-    expect(on.events).toContain("inference:true");
-
-    // flags/list 正常返回但没有这一行（release 构建）：关。
-    const missing = harness({ flags: [{ name: "lead_agent", enabled: false }] });
-    await missing.handshake();
-    expect(missing.events).toContain("inference:false");
-
-    // 读失败：关，且不阻塞握手其余部分。
-    const failed = harness();
-    await failed.handshake();
-    expect(failed.events).toContain("inference:false");
+    await handshake();
+    expect(events).toContain("inference:false");
+    expect(events).not.toContain("inference:true");
   });
 
-  it("推理遥测开关只认 true，字符串与数字一律按关", async () => {
-    const truthyish = harness({
-      flags: [
-        { name: "inference_telemetry", enabled: "true" },
-        { name: "inference_telemetry", enabled: 1 },
-      ] as never,
+  it("用户已经拨过推理速度可视化开关时，迟到的 ui/settings/read 不覆盖它", async () => {
+    const settings = deferred<Record<string, unknown>>();
+    const h = harness({
+      methods: { "ui/settings/read": () => settings.promise },
+      inferenceTelemetryTouched: true,
     });
-    await truthyish.handshake();
-    expect(truthyish.events).toContain("inference:false");
+    const run = h.handshake();
+    await flush();
+
+    // 用户此刻已在设置页拨过开关：在途 read 带回的旧值必须让位。
+    settings.resolve({ theme: "dark", inference_telemetry_enabled: true });
+    await run;
+
+    expect(h.events.filter((e) => e.startsWith("inference:"))).toEqual([]);
   });
 
   it("读不到 flags 时也不派发看板开关状态", async () => {

@@ -1,5 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { EMPTY_INFERENCE_SNAPSHOT, InferenceTelemetryStore } from "./inferenceTelemetry";
+import { describe, expect, it, vi } from "vitest";
+import {
+  EMPTY_INFERENCE_SNAPSHOT,
+  INFERENCE_TELEMETRY_KEY,
+  InferenceTelemetryStore,
+  inferenceTelemetryFromSettings,
+  parseInferenceTelemetry,
+  writeInferenceTelemetry,
+} from "./inferenceTelemetry";
 
 function makeStore(clock: { now: number }) {
   const store = new InferenceTelemetryStore({
@@ -683,5 +690,33 @@ describe("InferenceTelemetryStore prefill/decode speeds and per-thread retention
     expect(snap.prefillMs).toBe(200);
     expect(snap.decodeMs).toBe(500);
     expect(snap.turnAvgTokPerSec).toBeCloseTo(200, 1);
+  });
+});
+
+describe("inference telemetry preference helpers", () => {
+  it("parses only strict boolean true as enabled", () => {
+    expect(parseInferenceTelemetry(true)).toBe(true);
+    expect(parseInferenceTelemetry(false)).toBe(false);
+    expect(parseInferenceTelemetry("true")).toBe(false);
+    expect(parseInferenceTelemetry(1)).toBe(false);
+    expect(parseInferenceTelemetry(null)).toBe(false);
+    expect(parseInferenceTelemetry(undefined)).toBe(false);
+  });
+
+  it("extracts inference_telemetry_enabled from ui/settings/read payload", () => {
+    expect(inferenceTelemetryFromSettings(undefined)).toBe(false);
+    expect(inferenceTelemetryFromSettings(null)).toBe(false);
+    expect(inferenceTelemetryFromSettings({})).toBe(false);
+    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: true })).toBe(true);
+    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: false })).toBe(false);
+    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: "true" })).toBe(false);
+  });
+
+  it("writes inference_telemetry_enabled via ui/settings/write", async () => {
+    const call = vi.fn().mockResolvedValue({ ok: true });
+    await writeInferenceTelemetry(call, true);
+    expect(call).toHaveBeenCalledWith("ui/settings/write", {
+      inference_telemetry_enabled: true,
+    });
   });
 });

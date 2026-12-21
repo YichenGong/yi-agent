@@ -42,7 +42,7 @@ function formatRate(value: number): string {
 }
 
 /**
- * 状态栏的极简推理速率徽章（实验特性 `inference_telemetry`）。
+ * 状态栏的极简推理速率徽章（特色功能偏好 `inference_telemetry_enabled`）。
  *
  * `RollingNumber` 的契约是「先放大成整数，再用 `fractionDigits` 定位小数点」，
  * 所以 `5.3 tok/s` 必须传 `value={53} fractionDigits={1}`；直接传 `5` 会渲染成
@@ -167,10 +167,10 @@ export function StatusBar({
    */
   remoteEnvironment?: { label: string; host: string } | null;
   /**
-   * 实时推理速率徽章（实验特性 `inference_telemetry`）。
+   * 实时推理速率徽章（特色功能偏好 `inference_telemetry_enabled`）。
    *
-   * 只有宿主在开关打开且拿到快照时才传入；缺省 / `null` 一律不渲染，正式版与
-   * release 构建的状态栏因此逐像素不变。点击等于「打开详情栏并落到推理 Tab」。
+   * 只有宿主在偏好打开且拿到快照时才传入；缺省 / `null` 一律不渲染，开关关闭时
+   * 状态栏因此逐像素不变。点击等于「打开详情栏并落到推理 Tab」。
    */
   inferenceBadge?: { tokPerSec: number | null; active: boolean; onClick: () => void } | null;
 }) {

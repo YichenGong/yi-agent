@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use yi_agent_core::message::{ContentBlock, ImageSource, ThinkingToken};
@@ -14,6 +15,26 @@ use yi_agent_core::{AgentEvent, DoneReason, TokenUsage};
 
 use crate::protocol::{Item, Notification, ToolStatus, TurnStatus};
 use crate::thread_store::UsageTotals;
+
+static INFERENCE_TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// 更新进程级推理速度遥测运行期闸门（启动载入与 `ui/settings/write` 写入后调用）。
+pub fn set_inference_telemetry_enabled(enabled: bool) {
+    INFERENCE_TELEMETRY_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// 读取进程级推理速度遥测运行期闸门（默认 `false`）。
+pub fn is_inference_telemetry_enabled() -> bool {
+    INFERENCE_TELEMETRY_ENABLED.load(Ordering::Relaxed)
+}
+
+/// 串行化所有读写 [`INFERENCE_TELEMETRY_ENABLED`] 的测试。
+///
+/// 该开关是进程级 `AtomicBool`，`cargo test` 的同一个测试进程里多个用例并发
+/// 跑时会互相踩；改动它的用例先取此锁。
+#[cfg(test)]
+pub(crate) static INFERENCE_TELEMETRY_GATE_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 /// 正在累积、尚未 finalize 的 agent 文本消息。
 struct ActiveAgentMsg {
@@ -118,9 +139,10 @@ pub struct Translator {
     /// 本会话所有 subagent 的累计。与 `committed`/`turn`/`usage` 平行但独立：
     /// 它不来自本 thread 的 provider 流，而是从子任务列表汇总来的。
     subagent: crate::protocol::SubagentTotals,
-    /// 实验开关 `inference_telemetry` 的运行期闸门。
+    /// 偏好 `inference_telemetry_enabled` 的运行期闸门（默认关）。
     ///
-    /// 默认读注册表；测试与将来的热切换用
+    /// 默认读进程级 `AtomicBool` 闸门 [`is_inference_telemetry_enabled`]，
+    /// 该闸门随 `ui/settings/read` / `ui/settings/write` 翻转；测试用
     /// [`Translator::with_inference_telemetry_gate`] 替换。它是一个
     /// `Fn` 而不是 `bool`，因为开关可以在运行期翻转，而 `Translator`
     /// 每个 thread 只建一次。
@@ -172,9 +194,7 @@ impl Translator {
             committed: baseline,
             turn: UsageTotals::default(),
             subagent: crate::protocol::SubagentTotals::default(),
-            inference_telemetry_gate: Arc::new(|| {
-                yi_agent_flags::is_enabled(yi_agent_flags::registry::INFERENCE_TELEMETRY_FLAG)
-            }),
+            inference_telemetry_gate: Arc::new(is_inference_telemetry_enabled),
             active_call_seq: 0,
             completed_at: 0,
             persisted_usage: None,
@@ -1016,6 +1036,44 @@ mod tests {
         assert!(
             out.is_empty(),
             "decode delta must not open an agentMessage, got {out:?}"
+        );
+    }
+
+    /// 默认闸门跟随进程级共享开关（spec §2.3 / §5.1）：不注入
+    /// `with_inference_telemetry_gate` 时，`Translator` 每次判定都读
+    /// [`is_inference_telemetry_enabled`]，故开关翻转后无需重建翻译器。
+    #[tokio::test]
+    async fn default_gate_tracks_the_shared_toggle() {
+        let _guard = crate::translate::INFERENCE_TELEMETRY_GATE_TEST_LOCK
+            .lock()
+            .await;
+        set_inference_telemetry_enabled(true);
+        let mut t = Translator::new("th1".into(), UsageTotals::default());
+        assert!(is_inference_telemetry_enabled());
+        let on = t.on_event(AgentEvent::InferenceCallStarted {
+            call_seq: 1,
+            model: "m".into(),
+            prefill_est: 500,
+        });
+        assert!(
+            matches!(
+                on.as_slice(),
+                [Notification::InferenceStarted { call_seq: 1, .. }]
+            ),
+            "shared toggle on must open the gate: {on:?}"
+        );
+
+        set_inference_telemetry_enabled(false);
+        let mut t2 = Translator::new("th2".into(), UsageTotals::default());
+        assert!(!is_inference_telemetry_enabled());
+        let off = t2.on_event(AgentEvent::InferenceCallStarted {
+            call_seq: 1,
+            model: "m".into(),
+            prefill_est: 500,
+        });
+        assert!(
+            off.is_empty(),
+            "shared toggle off must close the gate: {off:?}"
         );
     }
 
