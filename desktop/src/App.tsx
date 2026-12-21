@@ -38,7 +38,7 @@ import {
   writeInferenceTelemetry,
   type ThreadTelemetrySnapshot,
 } from "./lib/inferenceTelemetry";
-import { LIVE_PREVIEW_FLAG } from "./lib/preview";
+import { writeLiveStage } from "./lib/preview";
 import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
@@ -487,11 +487,11 @@ export default function App() {
     false,
   );
   /**
-   * 实时预览台的实验开关（`flags/list` 里的 `live_preview`）。
+   * 实时演播台开关（`ui/settings/read` 的 `live_stage_enabled`）。
    *
-   * 与推理遥测同一口径：只有宿主明确说 `true` 才算开，缺行（release 构建）
-   * 与读失败都按关处理。关着时右侧栏不渲染「实时预览」Tab，也不发任何
-   * `preview/*` 请求——实验特性必须「关掉即无感」。
+   * 已从实验开关毕业成 `preferences.json` 里的普通偏好，release 构建同样可用。
+   * 只有 `true` 才算开，其余一律按关处理（fail-closed）。关着时右侧栏不渲染
+   * 「实时演播台」Tab，也不发任何 `preview/*` 请求。
    */
   const [livePreviewEnabled, setLivePreviewEnabled] = useState<boolean>(false);
   /**
@@ -542,6 +542,13 @@ export default function App() {
    * 刚拨下的开关悄悄拨回旧值。
    */
   const inferenceTelemetryTouchedRef = useRef(false);
+  /**
+   * 用户是否已拨过实时演播台开关。
+   *
+   * 与 `inferenceTelemetryTouchedRef` 同一理由：在途的 `ui/settings/read` 回来时
+   * 不能把用户刚拨下的开关悄悄拨回旧值。
+   */
+  const liveStageTouchedRef = useRef(false);
   /**
    * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
    *
@@ -1240,7 +1247,7 @@ export default function App() {
   const effectiveLivePreviewEnabled =
     livePreviewEnabled && !isRemoteClient() && activeSlot === LOCAL_SLOT;
   /**
-   * 实时预览台的会话级状态（实验特性 `live_preview`）。
+   * 实时演播台的会话级状态（偏好 `live_stage_enabled`）。
    *
    * 与进程状态并列创建：探测地址直接派生自 `proc.processes`，两者本来就同源。
    * `request` 传 `rpc`（活动槽位的连接）——预览的 `<iframe>` 加载的是**本机**
@@ -1255,20 +1262,21 @@ export default function App() {
   /**
    * 预览状态的 ref 影子。
    *
-   * `flagsCall` 的依赖为空（只闭合 ref 与稳定 setter），拿不到最新渲染帧里的
-   * `preview`；而「关开关时还原 LIVE」必须按**此刻**的会话判定。`checkout` 自身
-   * 是稳定回调（依赖链只到 `rpc`），经 ref 调用既不丢最新会话，也不会引发重渲染。
+   * 「关开关时还原 LIVE」在迁移效应里调用，必须按**此刻**的会话判定，而不是
+   * 捕获迁移效应建好那一帧的 `preview`。`checkout` 自身是稳定回调（依赖链只到
+   * `rpc`），经 ref 调用既不丢最新会话，也不会引发重渲染。
    */
   const previewRef = useRef(preview);
   previewRef.current = preview;
   /**
-   * 实时预览开关「开 → 关」的唯一收拾出口。
+   * 实时演播台开关「开 → 关」的唯一收拾出口。
    *
-   * `flags/set` 的回灌、握手失败时的 fail-closed、重连后 `flags/list` 少了一行，
-   * 三条路都会让 `livePreviewEnabled` 变假；收拾动作只在这里写一次：
+   * 用户在「特色功能」页关掉开关（`onToggleLiveStage` 落盘成功）、握手失败时的
+   * fail-closed、重连后 `ui/settings/read` 带回关值，各路都会让
+   * `livePreviewEnabled` 变假；收拾动作只在这里写一次：
    * 1. 工作区若停在历史快照上，立刻 `checkout(null)` 还原 LIVE——否则用户的
    *    文件永久卡在旧版本，而他连回到 LIVE 的按钮都没有了。
-   * 2. 正停在「实时预览」Tab 就切回默认 Tab，否则会看到一张没有入口的空面板。
+   * 2. 正停在「实时演播台」Tab 就切回默认 Tab，否则会看到一张没有入口的空面板。
    *
    * 用 ref 记住上一帧而不是把副作用塞进 setter：开关可能被握手路径（非用户
    * 操作）改掉，只认 setter 会漏掉那条路。
@@ -1468,11 +1476,10 @@ export default function App() {
         // 推理速度可视化**不再**在这里处理：它已从实验开关毕业成
         // preferences.json 里的普通偏好，由「特色功能」页走 `ui/settings/write`
         // + `onToggleInferenceTelemetry`，release 构建同样可用。
-        // 实时预览台：这里只回灌权威值。开关「开 → 关」时的资源收拾（还原
-        // LIVE、切走预览 Tab）由下面那个**迁移效应**统一负责——`flags/set`、
-        // 握手失败回灌、重连后 `flags/list` 少了一行，三条路都会走到同一个出口，
-        // 不会出现「某条路径忘了还原工作区」。
-        setLivePreviewEnabled(read(LIVE_PREVIEW_FLAG));
+        // 实时演播台**也不再**在这里处理：它同样已毕业成 preferences.json 里的
+        // 普通偏好，由「特色功能」页走 `ui/settings/write` + `onToggleLiveStage`；
+        // 开关「开 → 关」时的资源收拾（还原 LIVE、切走预览 Tab）由下面那个
+        // **迁移效应**按 `livePreviewEnabled` 的翻转统一负责。
         // 灵动岛**不再**在这里处理：它已经毕业成 preferences.json 里的普通偏好，
         // 由「特色功能」页走 `ui/settings/write` + `onToggleDynamicIsland`。
         // 看板**也不在这里**处理：它已转正为默认功能，不由 `flags/list` 门控，
@@ -1531,6 +1538,27 @@ export default function App() {
               changeDetailTabRef.current("subagents");
             }
           }
+        })
+        .catch(() => {
+          // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
+        });
+    },
+    [hostCall],
+  );
+
+  /**
+   * 「特色功能」页的实时演播台开关。
+   *
+   * 与 `onToggleInferenceTelemetry` 同一口径：不做乐观更新，写盘成功才改本地
+   * 状态。关掉时由下面那个「开 → 关」迁移效应统一收拾资源——还原 LIVE
+   * （`checkout(null)`）并把停在「实时演播台」的 Tab 切回默认 Tab。
+   */
+  const onToggleLiveStage = useCallback(
+    (next: boolean) => {
+      liveStageTouchedRef.current = true;
+      void writeLiveStage(hostCall, next)
+        .then(() => {
+          setLivePreviewEnabled(next);
         })
         .catch(() => {
           // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
@@ -2130,6 +2158,7 @@ export default function App() {
       setIslandEnabled,
       islandTouchedRef,
       inferenceTelemetryTouchedRef,
+      liveStageTouchedRef,
       selectThread,
       /**
        * 首屏预取的裁决输入；返回 `null` = 这条会话这一步不需要补读。
@@ -3073,6 +3102,8 @@ export default function App() {
       islandEnabled,
       onToggleDynamicIsland,
       onToggleInferenceTelemetry,
+      liveStageEnabled: livePreviewEnabled,
+      onToggleLiveStage,
       buildKind,
       restartSidecar,
     },

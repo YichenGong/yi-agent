@@ -33,7 +33,7 @@ import { buildListAllParams, type useSessionState } from "./useSessionState";
 import { parseSideCapability, type SideCapabilityRegistry } from "../lib/sideCapability";
 import { storedRemoteConfig, updateRemoteLanUrls } from "../lib/remoteConfig";
 import { inferenceTelemetryFromSettings } from "../lib/inferenceTelemetry";
-import { LIVE_PREVIEW_FLAG } from "../lib/preview";
+import { liveStageFromSettings } from "../lib/preview";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
@@ -136,7 +136,12 @@ export interface HandshakeRecoveryDeps {
    * 就能拿到，release 构建同样可用。读不到 / 非布尔一律按关（fail-closed）。
    */
   setInferenceTelemetryEnabled: (v: boolean) => void;
-  /** 实时预览台实验开关（`live_preview`），与推理遥测同口径 fail-closed。 */
+  /**
+   * 实时演播台开关（`ui/settings/read` 的 `live_stage_enabled`）。
+   *
+   * 已从实验开关毕业成 `preferences.json` 里的普通偏好：与推理遥测同一趟 read
+   * 就能拿到，release 构建同样可用。读不到 / 非布尔一律按关（fail-closed）。
+   */
   setLivePreviewEnabled: (v: boolean) => void;
   /**
    * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。
@@ -159,6 +164,13 @@ export interface HandshakeRecoveryDeps {
    * 用户刚拨下的开关悄悄拨回去。
    */
   inferenceTelemetryTouchedRef: React.MutableRefObject<boolean>;
+  /**
+   * 用户是否已拨过实时演播台开关。
+   *
+   * 与 `islandTouchedRef` / `inferenceTelemetryTouchedRef` 同一理由：在途的
+   * `ui/settings/read` 迟到时不能把用户刚拨下的开关悄悄拨回去。
+   */
+  liveStageTouchedRef: React.MutableRefObject<boolean>;
   /**
    * 切会话。返回值是这次首屏选了哪条路（`cache_none` / `running_read` /
    * `full_resume` / `warm` / `unknown`），只用于耗时归因。
@@ -247,6 +259,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setIslandEnabled,
     islandTouchedRef,
     inferenceTelemetryTouchedRef,
+    liveStageTouchedRef,
     selectThread,
     prefetchInputs,
     applyPrefetchedTail,
@@ -390,9 +403,9 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // 连远端项目时按本机开关值渲染组长样式,而远端宿主的开关关着。`-32601`
       // (老宿主没有这个方法)同样落到 fail-closed 分支。
       //
-      // 灵动岛、推理速度可视化与看板**都不在这里**读：
-      // - 灵动岛与推理速度可视化已从实验开关毕业成 `preferences.json` 里的普通
-      //   偏好，随下面 `ui/settings/read` 一起回来。
+      // 灵动岛、推理速度可视化、实时演播台与看板**都不在这里**读：
+      // - 灵动岛、推理速度可视化与实时演播台已从实验开关毕业成
+      //   `preferences.json` 里的普通偏好，随下面 `ui/settings/read` 一起回来。
       // - 看板已转正为默认功能，不再经 `flags/list` 门控：入口对 release 与 dev
       //   一律可见，故握手不再消费 `superpowers_kanban`（老宿主磁盘上即便还留着
       //   这个键也不看）。
@@ -408,15 +421,11 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
             rows.find((f) => f.name === name)?.enabled === true;
           leadOn = read("lead_agent");
           setLeadAgentEnabled(leadOn);
-          // 实时预览台：同一趟读、同一口径——缺行（release 构建）与读失败都按
-          // 关处理。前端据此决定右侧栏是否长出「实时预览」Tab。
-          setLivePreviewEnabled(read(LIVE_PREVIEW_FLAG));
         } catch {
           if (isStale()) return;
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
           setLeadAgentEnabled(false);
-          setLivePreviewEnabled(false);
         }
       });
 
@@ -429,6 +438,8 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           dynamic_island_enabled?: unknown;
           /** 推理速度可视化开关：同样已毕业成普通偏好（缺省关）。 */
           inference_telemetry_enabled?: unknown;
+          /** 实时演播台开关：同样已毕业成普通偏好（缺省关）。 */
+          live_stage_enabled?: unknown;
           relay_url?: unknown;
           tag_names?: unknown;
           /** 字号档位：两个平台各一个键，客户端只认自己那个。 */
@@ -508,6 +519,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         // 设置页可能已在屏上。
         if (!inferenceTelemetryTouchedRef.current) {
           setInferenceTelemetryEnabled(inferenceTelemetryFromSettings(settings));
+        }
+        // 实时演播台：同一趟 read 里就有 `live_stage_enabled`，缺省关
+        // （fail-closed）。只在用户还没拨过开关时采纳——重启重放握手时设置页
+        // 可能已在屏上。
+        if (!liveStageTouchedRef.current) {
+          setLivePreviewEnabled(liveStageFromSettings(settings));
         }
         // 标签显示名：服务端只回**用户覆盖项**。默认名不在这里合并——那会把
         // 合并时的 locale 冻结进 state，切语言后标签停在旧语言。存原始值让

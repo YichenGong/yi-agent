@@ -36,6 +36,10 @@ export const zhSettings = {
   "settings.features.inferenceTelemetryToggle": "推理速度可视化开关",
   "settings.features.inferenceTelemetryHint":
     "开启后实时采集 TTFT 与解码速率，在状态栏与右侧详情栏显示 tok/s 遥测仪与演示模式。默认关闭。",
+  "settings.features.liveStage": "实时演播台",
+  "settings.features.liveStageToggle": "实时演播台开关",
+  "settings.features.liveStageHint":
+    "开启后在右侧详情栏提供本地 dev server 热重载预览、多文件变更节点记录与历史快照倒带回放。默认关闭。",
 
   // ─── 项目选择器（技能 / MCP 共用）──────────────────────────────────────
   "settings.projectPicker.label": "项目",

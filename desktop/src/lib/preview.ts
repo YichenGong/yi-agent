@@ -6,8 +6,31 @@
  * 只放行 `http://localhost:<port>` 与 `http://127.0.0.1:<port>`。
  */
 
-/** `yi-agent-flags` 里注册的实验开关名。前后端必须是同一个串。 */
-export const LIVE_PREVIEW_FLAG = "live_preview";
+import { RPC } from "./routes";
+
+/** `preferences.json` 中「实时演播台」开关的键名（设置 → 特色功能）。 */
+export const LIVE_STAGE_KEY = "live_stage_enabled";
+
+/** 只认严格布尔 `true`，其余（缺省、字符串、数字、null）一律 fail-closed 为 `false`。 */
+export function parseLiveStage(raw: unknown): boolean {
+  return raw === true;
+}
+
+/** 从 `ui/settings/read` 应答里提取实时演播台开关；缺省或非布尔回退 `false`。 */
+export function liveStageFromSettings(
+  settings: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!settings || typeof settings !== "object") return false;
+  return parseLiveStage(settings[LIVE_STAGE_KEY]);
+}
+
+/** 经 `ui/settings/write` 持久化实时演播台开关。 */
+export async function writeLiveStage(
+  call: (method: string, params: Record<string, unknown>) => Promise<unknown>,
+  enabled: boolean,
+): Promise<void> {
+  await call(RPC.uiSettingsWrite, { [LIVE_STAGE_KEY]: enabled });
+}
 
 /**
  * 时间轴上的一个落盘节点。

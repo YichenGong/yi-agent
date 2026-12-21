@@ -52,6 +52,8 @@ function harness(
     islandTouched?: boolean;
     /** 模拟「用户已经拨过推理速度可视化开关」，此时握手不该覆盖它。 */
     inferenceTelemetryTouched?: boolean;
+    /** 模拟「用户已经拨过实时演播台开关」，此时握手不该覆盖它。 */
+    liveStageTouched?: boolean;
     /** 模拟「用户已经改过界面语言」，此时握手不该覆盖它。 */
     languageTouched?: boolean;
     /**
@@ -199,6 +201,9 @@ function harness(
     islandTouchedRef: { current: options.islandTouched ?? false },
     inferenceTelemetryTouchedRef: {
       current: options.inferenceTelemetryTouched ?? false,
+    },
+    liveStageTouchedRef: {
+      current: options.liveStageTouched ?? false,
     },
     selectThread:
       options.selectThread ??
@@ -385,6 +390,71 @@ describe("握手与轨迹就绪的顺序", () => {
     await run;
 
     expect(h.events.filter((e) => e.startsWith("inference:"))).toEqual([]);
+  });
+
+  it("从 ui/settings/read 采纳实时演播台开关，缺省与读失败一律关（fail-closed）", async () => {
+    // 已从实验开关毕业成 preferences 里的普通偏好：只认 `ui/settings/read`
+    // 的 `live_stage_enabled`，release 构建同样可用。
+    const on = harness({ settings: { live_stage_enabled: true } });
+    await on.handshake();
+    expect(on.events).toContain("livePreview:true");
+
+    const missing = harness();
+    await missing.handshake();
+    expect(missing.events).toContain("livePreview:false");
+  });
+
+  it("实时演播台开关只认 true，字符串与数字一律按关", async () => {
+    const stringly = harness({ settings: { live_stage_enabled: "true" } });
+    await stringly.handshake();
+    expect(stringly.events).toContain("livePreview:false");
+
+    const numbery = harness({ settings: { live_stage_enabled: 1 } });
+    await numbery.handshake();
+    expect(numbery.events).toContain("livePreview:false");
+  });
+
+  it("flags/list 里的 live_preview 行被忽略（不再从 flags 读）", async () => {
+    // 旧宿主磁盘上可能还留着这个 flag 行；毕业后前端只看 ui/settings/read，
+    // 残留的 flag 行不许把开关拨开，flags/list 缺失也不该把它拨回去。
+    const { handshake, events } = harness({
+      flags: [
+        { name: "lead_agent", enabled: true },
+        { name: "live_preview", enabled: true },
+      ],
+      settings: { live_stage_enabled: false },
+    });
+    await handshake();
+    expect(events).toContain("livePreview:false");
+    expect(events).not.toContain("livePreview:true");
+
+    // flags/list 失败（release 构建）不影响偏好采纳：读到的 true 必须保留。
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failed = harness({
+      methods: {
+        "flags/list": () => Promise.reject(new Error("flags down")),
+      },
+      settings: { live_stage_enabled: true },
+    });
+    await failed.handshake();
+    expect(failed.events).toContain("livePreview:true");
+    expect(failed.events).not.toContain("livePreview:false");
+  });
+
+  it("用户已经拨过实时演播台开关时，迟到的 ui/settings/read 不覆盖它", async () => {
+    const settings = deferred<Record<string, unknown>>();
+    const h = harness({
+      methods: { "ui/settings/read": () => settings.promise },
+      liveStageTouched: true,
+    });
+    const run = h.handshake();
+    await flush();
+
+    // 用户此刻已在设置页拨过开关：在途 read 带回的旧值必须让位。
+    settings.resolve({ theme: "dark", live_stage_enabled: true });
+    await run;
+
+    expect(h.events.filter((e) => e.startsWith("livePreview:"))).toEqual([]);
   });
 
   it("读不到 flags 时也不派发看板开关状态", async () => {

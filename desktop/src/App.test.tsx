@@ -107,6 +107,9 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 可选特色功能，关着时状态栏徽章与「推理速度」Tab 都不该出现。它已从实验
     // 开关毕业成 preferences 里的普通偏好，故不再由 `flags/list` 承载。
     inferenceTelemetryPreference: false,
+    // `ui/settings/read` 里 `live_stage_enabled` 的值。默认**关**：关着时右侧栏
+    // 不出现「实时演播台」Tab。已从实验开关毕业成 preferences 里的普通偏好。
+    liveStagePreference: false,
     // 该宿主是否声明旁支契约（`capabilities.side_conversation_v2`）。默认**关**：
     // 旁支是新增能力，既有用例（都是老宿主）不该因为多了一条通知命名空间而改变行为。
     sideSupported: false,
@@ -482,6 +485,7 @@ vi.mock("./lib/rpc", () => ({
           theme: "dark",
           dynamic_island_enabled: state.islandEnabledPreference,
           inference_telemetry_enabled: state.inferenceTelemetryPreference,
+          live_stage_enabled: state.liveStagePreference,
         };
       }
       // 「运行参数」Tab 的读：所有用例共用一个字段，够 App 层接线断言用。
@@ -511,12 +515,16 @@ vi.mock("./lib/rpc", () => ({
         const body = (params ?? {}) as {
           dynamic_island_enabled?: unknown;
           inference_telemetry_enabled?: unknown;
+          live_stage_enabled?: unknown;
         };
         if (typeof body.dynamic_island_enabled === "boolean") {
           state.islandEnabledPreference = body.dynamic_island_enabled;
         }
         if (typeof body.inference_telemetry_enabled === "boolean") {
           state.inferenceTelemetryPreference = body.inference_telemetry_enabled;
+        }
+        if (typeof body.live_stage_enabled === "boolean") {
+          state.liveStagePreference = body.live_stage_enabled;
         }
         return { ok: true };
       }
@@ -631,6 +639,7 @@ beforeEach(() => {
   state.leadAttempts = [];
   state.leadFlagEnabled = true;
   state.inferenceTelemetryPreference = false;
+  state.liveStagePreference = false;
   // 旁支的 fixture 同样要逐用例清：摘要/快照是「服务端此刻有什么」的替身，
   // 留着上一条用例的 side-1 会让下一条用例莫名其妙看到一个已存在、状态却过期的
   // 旁支（表现为「Stop 按钮不出现」这类看似 UI bug 的失败）。
@@ -12482,6 +12491,159 @@ describe("App 推理速度可视化开关", () => {
     );
     await waitFor(() =>
       expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull(),
+    );
+  });
+});
+
+/*
+ * 实时演播台（特色功能 `live_stage_enabled`）的整条链路：握手门控 →
+ * 右侧栏「实时演播台」Tab → 设置页关掉后还原 LIVE 并切走 Tab。
+ *
+ * 开关已从实验开关毕业成 preferences.json 里的普通偏好：读写都走
+ * `ui/settings/read|write`，界面入口是设置里的「特色功能」Tab（release 可见）。
+ */
+describe("App 实时演播台开关", () => {
+  /** 打开设置并进入「特色功能」页，返回实时演播台那个开关。 */
+  async function openLiveStageToggle() {
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "特色功能" }));
+    return (await screen.findByRole("checkbox", {
+      name: "实时演播台开关",
+    })) as HTMLInputElement;
+  }
+
+  it("开关关闭时不出现「实时演播台」Tab", async () => {
+    state.liveStagePreference = false;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    await screen.findByLabelText("会话详情");
+    expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
+  });
+
+  it("在设置里打开开关：落盘 live_stage_enabled 并长出「实时演播台」Tab", async () => {
+    state.liveStagePreference = false;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const toggle = await openLiveStageToggle();
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { live_stage_enabled: true },
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("checkbox", { name: "实时演播台开关" }) as HTMLInputElement)
+          .checked,
+      ).toBe(true),
+    );
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    await screen.findByLabelText("会话详情");
+    expect(screen.getByRole("tab", { name: "实时演播台" })).toBeTruthy();
+  });
+
+  it("在设置里关掉开关：落盘 live_stage_enabled=false、还原 LIVE 并切回「子 agent」Tab", async () => {
+    state.liveStagePreference = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 先停在「实时演播台」Tab。
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    await screen.findByLabelText("会话详情");
+    fireEvent.click(await screen.findByRole("tab", { name: "实时演播台" }));
+    await screen.findByTestId("preview-panel");
+
+    // 设置页里关掉。
+    const toggle = await openLiveStageToggle();
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { live_stage_enabled: false },
+      }),
+    );
+
+    // 工作区从历史快照还原回 LIVE。
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "preview/checkout",
+        params: { thread_id: "t1", step: null },
+      }),
+    );
+    // Tab 消失、当前落在「子 agent」。
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull(),
+    );
+    expect(
+      screen.getByRole("tab", { name: "子 agent" }).getAttribute("aria-selected"),
+    ).toBe("true");
+  });
+
+  it("release 构建（宿主没有 flags/list）下开关照常可拨，走 ui/settings/*", async () => {
+    // 开关已毕业成 preferences 里的普通偏好：release 构建没有「实验功能」
+    // Tab，老宿主也可能完全不应答 `flags/list`（-32601）——这种宿主上开关
+    // 必须照常可用，入口在「特色功能」页。
+    state.buildKind = "release";
+    state.rejectCode["flags/list"] = -32601;
+    state.liveStagePreference = false;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 确认真的处在 release：没有「实验功能」Tab，证明这不是靠 dev 夹具蒙对的。
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(screen.queryByRole("tab", { name: "实验功能" })).toBeNull();
+    fireEvent.click(await screen.findByRole("tab", { name: "特色功能" }));
+    const toggle = (await screen.findByRole("checkbox", {
+      name: "实时演播台开关",
+    })) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+
+    // 拨开：ui/settings/write 落盘，右侧栏出现「实时演播台」Tab。
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { live_stage_enabled: true },
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("checkbox", { name: "实时演播台开关" }) as HTMLInputElement)
+          .checked,
+      ).toBe(true),
+    );
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    await screen.findByLabelText("会话详情");
+    expect(screen.getByRole("tab", { name: "实时演播台" })).toBeTruthy();
+
+    // 再拨关：同样落盘，Tab 消失。
+    const again = await openLiveStageToggle();
+    fireEvent.click(again);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { live_stage_enabled: false },
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull(),
     );
   });
 });

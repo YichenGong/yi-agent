@@ -1,12 +1,16 @@
 import { describe, it, expect } from "vitest";
+import { RPC } from "./routes";
 import {
-  LIVE_PREVIEW_FLAG,
+  LIVE_STAGE_KEY,
   VIEWPORT_PRESETS,
   activeSteps,
   buildIframeSrc,
   computeViewportLayout,
+  liveStageFromSettings,
   nextPlayableStep,
+  parseLiveStage,
   validatePreviewUrl,
+  writeLiveStage,
   type PreviewStep,
 } from "./preview";
 
@@ -22,9 +26,40 @@ function step(n: number, skipped = false): PreviewStep {
   };
 }
 
-describe("LIVE_PREVIEW_FLAG", () => {
-  it("is the exact key registered in yi-agent-flags", () => {
-    expect(LIVE_PREVIEW_FLAG).toBe("live_preview");
+describe("live stage preference helpers", () => {
+  it("exports the preferences.json key name", () => {
+    expect(LIVE_STAGE_KEY).toBe("live_stage_enabled");
+  });
+
+  it("parses only strict boolean true as enabled", () => {
+    expect(parseLiveStage(true)).toBe(true);
+    expect(parseLiveStage(false)).toBe(false);
+    expect(parseLiveStage("true")).toBe(false);
+    expect(parseLiveStage(1)).toBe(false);
+    expect(parseLiveStage(null)).toBe(false);
+    expect(parseLiveStage(undefined)).toBe(false);
+  });
+
+  it("extracts live_stage_enabled from ui/settings/read payload", () => {
+    expect(liveStageFromSettings({ live_stage_enabled: true })).toBe(true);
+    expect(liveStageFromSettings({ live_stage_enabled: false })).toBe(false);
+    expect(liveStageFromSettings({})).toBe(false);
+    expect(liveStageFromSettings(null)).toBe(false);
+    expect(liveStageFromSettings(undefined)).toBe(false);
+  });
+
+  it("writes live_stage_enabled via ui/settings/write", async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const call = async (method: string, params: Record<string, unknown>) => {
+      calls.push({ method, params });
+      return { ok: true };
+    };
+    await writeLiveStage(call, true);
+    await writeLiveStage(call, false);
+    expect(calls).toEqual([
+      { method: RPC.uiSettingsWrite, params: { live_stage_enabled: true } },
+      { method: RPC.uiSettingsWrite, params: { live_stage_enabled: false } },
+    ]);
   });
 });
 

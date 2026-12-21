@@ -132,10 +132,10 @@ export const zhShell = {
   "app.detail.tab.processes": "后台进程",
   "app.detail.tab.diff": "Git Diff", // [both-en]
   "app.detail.tab.inference": "推理速度",
-  "app.detail.tab.preview": "实时预览",
+  "app.detail.tab.preview": "实时演播台",
 
   // ══════════════════════════════════════════════════════════════════════════
-  // app.preview.* —— 实时预览台（实验特性 `live_preview`，默认关闭）
+  // app.preview.* —— 实时演播台（设置 → 特色功能 `live_stage_enabled`，默认关闭）
   // ══════════════════════════════════════════════════════════════════════════
   "app.preview.status.live": "LIVE",
   "app.preview.status.replay": "回放",
@@ -176,7 +176,7 @@ export const zhShell = {
   "app.preview.startHint": "启动一个本地 dev server，或在地址栏手动填写本机地址。",
   "app.preview.runningProcesses": "正在运行的后台进程",
   "app.preview.noProcesses": "当前会话还没有后台进程。",
-  "app.preview.frameTitle": "实时预览画面",
+  "app.preview.frameTitle": "实时演播台画面",
 
   // ══════════════════════════════════════════════════════════════════════════
   // inference.* —— 推理速度遥测面板（实验特性，默认关闭）

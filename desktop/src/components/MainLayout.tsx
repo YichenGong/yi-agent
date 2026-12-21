@@ -286,6 +286,8 @@ export interface MainLayoutModel {
     islandEnabled: boolean | null;
     onToggleDynamicIsland: (next: boolean) => void;
     onToggleInferenceTelemetry: (next: boolean) => void;
+    liveStageEnabled: boolean;
+    onToggleLiveStage: (next: boolean) => void;
     buildKind: "dev" | "release" | "nogit" | null;
     restartSidecar: () => void;
   };
@@ -425,6 +427,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     islandEnabled,
     onToggleDynamicIsland,
     onToggleInferenceTelemetry,
+    liveStageEnabled,
+    onToggleLiveStage,
     buildKind,
     restartSidecar,
   } = model.misc;
@@ -1375,6 +1379,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         // 「特色功能」页的推理速度可视化开关：与灵动岛同一口径，手机端整项不传。
         inferenceTelemetryEnabled={isMobile ? undefined : inferenceTelemetryEnabled}
         onToggleInferenceTelemetry={isMobile ? undefined : onToggleInferenceTelemetry}
+        // 「特色功能」页的实时演播台开关：与推理速度可视化同一口径，手机端整项不传。
+        liveStageEnabled={isMobile ? undefined : liveStageEnabled}
+        onToggleLiveStage={isMobile ? undefined : onToggleLiveStage}
         // 看板顶栏来时落到「看板」页；关闭时清掉，下次普通打开仍回通用页。
         initialTab={settingsInitialTab}
         onClose={() => {

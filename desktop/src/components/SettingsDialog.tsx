@@ -76,6 +76,8 @@ export function SettingsDialog({
   onToggleDynamicIsland,
   inferenceTelemetryEnabled,
   onToggleInferenceTelemetry,
+  liveStageEnabled,
+  onToggleLiveStage,
   onClose,
   remoteCall: remoteCallProp,
   hostInvoke: hostInvokeProp,
@@ -137,6 +139,12 @@ export function SettingsDialog({
    */
   inferenceTelemetryEnabled?: boolean;
   onToggleInferenceTelemetry?: (next: boolean) => void;
+  /**
+   * 「特色功能」页的实时演播台开关。缺省 `undefined` 表示宿主没提供该能力：
+   * 此时该页不渲染这一项，与灵动岛同一口径。
+   */
+  liveStageEnabled?: boolean;
+  onToggleLiveStage?: (next: boolean) => void;
   onClose: () => void;
   /** 「远程访问」Tab 的 RPC 接缝，由宿主注入；缺省时该 Tab 只读。 */
   remoteCall?: RemoteCall;
@@ -476,6 +484,8 @@ export function SettingsDialog({
                 onToggleDynamicIsland={onToggleDynamicIsland}
                 inferenceTelemetryEnabled={inferenceTelemetryEnabled}
                 onToggleInferenceTelemetry={onToggleInferenceTelemetry}
+                liveStageEnabled={liveStageEnabled}
+                onToggleLiveStage={onToggleLiveStage}
               />
             ) : active === "remote" && !isMobile ? (
               // 手机端整页不显示：「远程访问」配的是**桌面主机侧**的配对

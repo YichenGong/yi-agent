@@ -137,6 +137,90 @@ describe("SettingsFeaturesTab (desktop)", () => {
       ),
     ).toBeTruthy();
   });
+
+  it("renders the Live Stage toggle reflecting the current value", () => {
+    render(
+      <SettingsFeaturesTab
+        liveStageEnabled={false}
+        onToggleLiveStage={() => {}}
+      />,
+    );
+    const box = screen.getByRole("checkbox", {
+      name: "实时演播台开关",
+    }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(screen.getByText("实时演播台")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "开启后在右侧详情栏提供本地 dev server 热重载预览、多文件变更节点记录与历史快照倒带回放。默认关闭。",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("shows the Live Stage toggle as checked when the preference is on", () => {
+    render(<SettingsFeaturesTab liveStageEnabled onToggleLiveStage={() => {}} />);
+    expect(
+      (screen.getByRole("checkbox", { name: "实时演播台开关" }) as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+  });
+
+  it("reports the requested next Live Stage value on change", () => {
+    const onToggle = vi.fn();
+    render(
+      <SettingsFeaturesTab
+        liveStageEnabled={false}
+        onToggleLiveStage={onToggle}
+      />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "实时演播台开关" }));
+    expect(onToggle).toHaveBeenCalledWith(true);
+
+    cleanup();
+    const onToggleBack = vi.fn();
+    render(
+      <SettingsFeaturesTab
+        liveStageEnabled
+        onToggleLiveStage={onToggleBack}
+      />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "实时演播台开关" }));
+    expect(onToggleBack).toHaveBeenCalledWith(false);
+  });
+
+  it("renders the Live Stage toggle in English", () => {
+    render(
+      <I18nProvider language="en">
+        <SettingsFeaturesTab
+          liveStageEnabled={false}
+          onToggleLiveStage={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "Live Stage toggle" }),
+    ).toBeTruthy();
+    expect(screen.getByText("Live Stage")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Adds a Live Stage tab in the right detail panel with local dev server hot-reload preview, file change step recording, and snapshot time-travel replay. Off by default.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("does not render the Live Stage toggle when either prop is omitted", () => {
+    const { rerender } = render(
+      <SettingsFeaturesTab liveStageEnabled />,
+    );
+    expect(screen.queryByRole("checkbox", { name: "实时演播台开关" })).toBeNull();
+    expect(screen.queryByText("实时演播台")).toBeNull();
+
+    rerender(
+      <SettingsFeaturesTab onToggleLiveStage={() => {}} />,
+    );
+    expect(screen.queryByRole("checkbox", { name: "实时演播台开关" })).toBeNull();
+    expect(screen.queryByText("实时演播台")).toBeNull();
+  });
 });
 
 describe("SettingsFeaturesTab (mobile)", () => {
@@ -148,6 +232,8 @@ describe("SettingsFeaturesTab (mobile)", () => {
         onToggleDynamicIsland={() => {}}
         inferenceTelemetryEnabled
         onToggleInferenceTelemetry={() => {}}
+        liveStageEnabled
+        onToggleLiveStage={() => {}}
       />,
     );
     // 即使宿主误传了开关状态，手机端也不显示灵动岛：它是桌面浮窗。
@@ -155,6 +241,8 @@ describe("SettingsFeaturesTab (mobile)", () => {
     expect(
       screen.queryByRole("checkbox", { name: "推理速度可视化开关" }),
     ).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "实时演播台开关" })).toBeNull();
+    expect(screen.queryByText("实时演播台")).toBeNull();
     expect(screen.getByText("当前没有适用于手机端的特色功能。")).toBeTruthy();
   });
 
@@ -167,6 +255,8 @@ describe("SettingsFeaturesTab (mobile)", () => {
           onToggleDynamicIsland={() => {}}
           inferenceTelemetryEnabled
           onToggleInferenceTelemetry={() => {}}
+          liveStageEnabled
+          onToggleLiveStage={() => {}}
         />
       </I18nProvider>,
     );
@@ -175,6 +265,9 @@ describe("SettingsFeaturesTab (mobile)", () => {
     ).toBeNull();
     expect(
       screen.queryByRole("checkbox", { name: "Inference speed telemetry toggle" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("checkbox", { name: "Live Stage toggle" }),
     ).toBeNull();
     expect(screen.getByText("No feature is available on phones yet.")).toBeTruthy();
   });
@@ -192,12 +285,17 @@ describe("SettingsFeaturesTab (Windows)", () => {
           onToggleDynamicIsland={() => {}}
           inferenceTelemetryEnabled={false}
           onToggleInferenceTelemetry={() => {}}
+          liveStageEnabled={false}
+          onToggleLiveStage={() => {}}
         />,
       );
       expect(screen.queryByRole("checkbox", { name: "灵动岛开关" })).toBeNull();
       expect(screen.queryByText("灵动岛")).toBeNull();
       expect(
         screen.getByRole("checkbox", { name: "推理速度可视化开关" }),
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("checkbox", { name: "实时演播台开关" }),
       ).toBeTruthy();
     } finally {
       spy.mockRestore();
