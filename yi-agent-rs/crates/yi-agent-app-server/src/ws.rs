@@ -108,6 +108,9 @@ pub(crate) async fn serve_ws_body_inner(
     // `theme`,故先克隆一份专供工厂。
     let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
     let theme_for_factory = theme.clone();
+    crate::translate::set_inference_telemetry_enabled(
+        crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
+    );
     // 清单按指纹跟随 `models.json`;工厂闭包逐会话取当前值解析 provider。
     let catalog =
         yi_agent_runtime::models::CatalogWatcher::new(yi_agent_runtime::models::models_path());

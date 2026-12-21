@@ -250,6 +250,30 @@ pub fn save_dynamic_island_enabled(workdir: &Path, enabled: bool) -> std::io::Re
     )
 }
 
+/// `preferences.json` 里推理速度可视化开关的键名（「特色功能」页）。
+pub const INFERENCE_TELEMETRY_KEY: &str = "inference_telemetry_enabled";
+
+/// 读推理速度可视化开关。缺文件 / 损坏 / 缺键 / 非布尔值一律回退 `false`（fail-closed）。
+pub fn load_inference_telemetry_enabled(workdir: &Path) -> bool {
+    let path = preferences_path(workdir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| value.get(INFERENCE_TELEMETRY_KEY).and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+/// 写推理速度可视化开关：读-改-写，保留其它顶层键，原子替换。
+pub fn save_inference_telemetry_enabled(workdir: &Path, enabled: bool) -> std::io::Result<()> {
+    set_object_value(
+        workdir,
+        INFERENCE_TELEMETRY_KEY,
+        serde_json::Value::Bool(enabled),
+    )
+}
+
 /// 颜色标签显示名覆盖（`preferences.json` 的 `tag_names` 键）。
 pub const TAG_NAMES_KEY: &str = "tag_names";
 
@@ -868,6 +892,47 @@ mod tests {
             std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
             std::fs::write(preferences_path(dir.path()), body).unwrap();
             assert!(!load_dynamic_island_enabled(dir.path()), "body: {body}");
+        }
+    }
+
+    /// 推理速度可视化开关（[`INFERENCE_TELEMETRY_KEY`]）的读写。
+    ///
+    /// 关键语义：**默认关闭**（它是「特色功能」，不是默认行为），且与
+    /// `theme` 同处一个 `preferences.json` 时互不覆盖。
+    #[test]
+    fn inference_telemetry_defaults_to_off_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !load_inference_telemetry_enabled(dir.path()),
+            "default is off"
+        );
+        save_inference_telemetry_enabled(dir.path(), true).unwrap();
+        assert!(load_inference_telemetry_enabled(dir.path()));
+        // Saving another key preserves inference_telemetry_enabled.
+        save(dir.path(), Theme::Dark).unwrap();
+        assert!(load_inference_telemetry_enabled(dir.path()));
+        assert_eq!(load(dir.path()), Theme::Dark);
+        save_inference_telemetry_enabled(dir.path(), false).unwrap();
+        assert!(!load_inference_telemetry_enabled(dir.path()));
+    }
+
+    /// 坏文件 / 缺键 / 非布尔一律回退「关闭」——坏偏好绝不把遥测打开。
+    #[test]
+    fn inference_telemetry_falls_back_to_off_on_broken_or_non_bool() {
+        for body in [
+            "{ not json",
+            r#"{"inference_telemetry_enabled":"true"}"#,
+            r#"{"inference_telemetry_enabled":1}"#,
+            r#"{"inference_telemetry_enabled":null}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = preferences_path(dir.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            assert!(
+                !load_inference_telemetry_enabled(dir.path()),
+                "body: {body}"
+            );
         }
     }
 

@@ -1831,6 +1831,113 @@ async fn ui_settings_write_then_read_round_trips_dynamic_island() {
     h.shutdown().await;
 }
 
+/// 推理速度可视化开关：缺省返回 `false`（它是「特色功能」，不是默认行为）。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_read_reports_inference_telemetry_off_by_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["result"][crate::settings_store::INFERENCE_TELEMETRY_KEY],
+        false,
+        "telemetry must default to off: {v}"
+    );
+    assert!(
+        v["result"]
+            .get(crate::settings_store::INFERENCE_TELEMETRY_KEY)
+            .is_some(),
+        "key must be present even when unset: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 写 `inference_telemetry_enabled` 后读回 `true`，运行期闸门同步打开，
+/// 落盘可供下一次启动载入；写回 `false` 同样生效。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_updates_inference_telemetry_gate_and_reads_back() {
+    let _guard = crate::translate::INFERENCE_TELEMETRY_GATE_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+    crate::translate::set_inference_telemetry_enabled(false);
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"inference_telemetry_enabled":true}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert!(
+        crate::translate::is_inference_telemetry_enabled(),
+        "the runtime gate must flip with the write"
+    );
+    assert!(
+        crate::settings_store::load_inference_telemetry_enabled(dir.path()),
+        "the switch must be on disk for the next startup"
+    );
+
+    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 3).await;
+    assert_eq!(
+        v["result"][crate::settings_store::INFERENCE_TELEMETRY_KEY],
+        true,
+        "{v}"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"inference_telemetry_enabled":false}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert!(!crate::translate::is_inference_telemetry_enabled());
+    assert!(!crate::settings_store::load_inference_telemetry_enabled(
+        dir.path()
+    ));
+    h.shutdown().await;
+}
+
+/// 非布尔值返回 `-32602`（`invalid_params`），且不改动磁盘与运行期闸门。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_rejects_non_bool_inference_telemetry() {
+    let _guard = crate::translate::INFERENCE_TELEMETRY_GATE_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+    crate::translate::set_inference_telemetry_enabled(false);
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"inference_telemetry_enabled":"yes"}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(v["error"]["code"], -32602, "got {v}");
+    assert!(
+        !crate::settings_store::load_inference_telemetry_enabled(dir.path()),
+        "a rejected write must not touch disk"
+    );
+    assert!(
+        !crate::translate::is_inference_telemetry_enabled(),
+        "a rejected write must not flip the gate"
+    );
+    h.shutdown().await;
+}
+
 /// 未配置时 `relay_url` 是显式的 `null`（不是缺键）：桌面设置页据此回填空串，
 /// 缺键与 `null` 在 JSON 里对前端是两码事。
 #[tokio::test(flavor = "multi_thread")]
