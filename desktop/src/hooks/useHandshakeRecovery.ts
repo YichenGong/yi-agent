@@ -32,7 +32,7 @@ import type { useSettingsState } from "./useSettingsState";
 import { buildListAllParams, type useSessionState } from "./useSessionState";
 import { parseSideCapability, type SideCapabilityRegistry } from "../lib/sideCapability";
 import { storedRemoteConfig, updateRemoteLanUrls } from "../lib/remoteConfig";
-import { INFERENCE_TELEMETRY_FLAG } from "../lib/inferenceTelemetry";
+import { inferenceTelemetryFromSettings } from "../lib/inferenceTelemetry";
 import { LIVE_PREVIEW_FLAG } from "../lib/preview";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
@@ -130,11 +130,10 @@ export interface HandshakeRecoveryDeps {
   setBuildKind: (v: "dev" | "nogit" | "release") => void;
   setLeadAgentEnabled: (v: boolean) => void;
   /**
-   * 推理速度遥测实验开关（`flags/list` 里的 `inference_telemetry`）。
+   * 推理速度可视化开关（`ui/settings/read` 的 `inference_telemetry_enabled`）。
    *
-   * 与组长同一趟读：它同样是「这个项目所在宿主有没有开」的属性，故问活动
-   * 槽位而不是本地全局读取器。读不到 / 没有这一行一律按关（fail-closed）——
-   * release 构建本就 fail-closed，前端因此连入口都不渲染。
+   * 已从实验开关毕业成 `preferences.json` 里的普通偏好：与灵动岛同一趟 read
+   * 就能拿到，release 构建同样可用。读不到 / 非布尔一律按关（fail-closed）。
    */
   setInferenceTelemetryEnabled: (v: boolean) => void;
   /** 实时预览台实验开关（`live_preview`），与推理遥测同口径 fail-closed。 */
@@ -153,6 +152,13 @@ export interface HandshakeRecoveryDeps {
    * 迟到的旧值悄悄拨回去。
    */
   islandTouchedRef: React.MutableRefObject<boolean>;
+  /**
+   * 用户是否已拨过推理速度可视化开关。
+   *
+   * 与 `islandTouchedRef` 同一理由：在途的 `ui/settings/read` 迟到时不能把
+   * 用户刚拨下的开关悄悄拨回去。
+   */
+  inferenceTelemetryTouchedRef: React.MutableRefObject<boolean>;
   /**
    * 切会话。返回值是这次首屏选了哪条路（`cache_none` / `running_read` /
    * `full_resume` / `warm` / `unknown`），只用于耗时归因。
@@ -240,6 +246,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setLivePreviewEnabled,
     setIslandEnabled,
     islandTouchedRef,
+    inferenceTelemetryTouchedRef,
     selectThread,
     prefetchInputs,
     applyPrefetchedTail,
@@ -383,9 +390,9 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // 连远端项目时按本机开关值渲染组长样式,而远端宿主的开关关着。`-32601`
       // (老宿主没有这个方法)同样落到 fail-closed 分支。
       //
-      // 灵动岛与看板**都不在这里**读：
-      // - 灵动岛已从实验开关毕业成 `preferences.json` 里的普通偏好，随下面
-      //   `ui/settings/read` 一起回来。
+      // 灵动岛、推理速度可视化与看板**都不在这里**读：
+      // - 灵动岛与推理速度可视化已从实验开关毕业成 `preferences.json` 里的普通
+      //   偏好，随下面 `ui/settings/read` 一起回来。
       // - 看板已转正为默认功能，不再经 `flags/list` 门控：入口对 release 与 dev
       //   一律可见，故握手不再消费 `superpowers_kanban`（老宿主磁盘上即便还留着
       //   这个键也不看）。
@@ -401,10 +408,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
             rows.find((f) => f.name === name)?.enabled === true;
           leadOn = read("lead_agent");
           setLeadAgentEnabled(leadOn);
-          // 推理遥测与组长同一趟读：实验开关只有宿主明确说开才算开，缺行
-          // （release 构建）与读失败都落到 `false`。前端据此决定是否渲染
-          // 状态栏徽章与右侧栏「推理速度」Tab。
-          setInferenceTelemetryEnabled(read(INFERENCE_TELEMETRY_FLAG));
           // 实时预览台：同一趟读、同一口径——缺行（release 构建）与读失败都按
           // 关处理。前端据此决定右侧栏是否长出「实时预览」Tab。
           setLivePreviewEnabled(read(LIVE_PREVIEW_FLAG));
@@ -413,7 +416,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
           setLeadAgentEnabled(false);
-          setInferenceTelemetryEnabled(false);
           setLivePreviewEnabled(false);
         }
       });
@@ -425,6 +427,8 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           theme?: unknown;
           /** 灵动岛开关：已从实验开关毕业成普通偏好（缺省关）。 */
           dynamic_island_enabled?: unknown;
+          /** 推理速度可视化开关：同样已毕业成普通偏好（缺省关）。 */
+          inference_telemetry_enabled?: unknown;
           relay_url?: unknown;
           tag_names?: unknown;
           /** 字号档位：两个平台各一个键，客户端只认自己那个。 */
@@ -498,6 +502,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
               }
             })();
           }
+        }
+        // 推理速度可视化：同一趟 read 里就有 `inference_telemetry_enabled`，
+        // 缺省关（fail-closed）。只在用户还没拨过开关时采纳——重启重放握手时
+        // 设置页可能已在屏上。
+        if (!inferenceTelemetryTouchedRef.current) {
+          setInferenceTelemetryEnabled(inferenceTelemetryFromSettings(settings));
         }
         // 标签显示名：服务端只回**用户覆盖项**。默认名不在这里合并——那会把
         // 合并时的 locale 冻结进 state，切语言后标签停在旧语言。存原始值让

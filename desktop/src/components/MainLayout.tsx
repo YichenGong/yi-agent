@@ -285,6 +285,7 @@ export interface MainLayoutModel {
     rejectImageRead: ImageReadCall;
     islandEnabled: boolean | null;
     onToggleDynamicIsland: (next: boolean) => void;
+    onToggleInferenceTelemetry: (next: boolean) => void;
     buildKind: "dev" | "release" | "nogit" | null;
     restartSidecar: () => void;
   };
@@ -423,6 +424,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     rejectImageRead,
     islandEnabled,
     onToggleDynamicIsland,
+    onToggleInferenceTelemetry,
     buildKind,
     restartSidecar,
   } = model.misc;
@@ -1186,7 +1188,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               fallbackUsage={activeSide !== null ? null : (current?.session.usage ?? null)}
               // 切换会话（含旁支换代）时数字直接跳终值，不从上一个会话滚过来。
               usageId={activeSide !== null ? composerConversationKey : sess.currentId}
-              // 推理速率徽章：实验开关打开、且不在旁支视图里才给（旁支没有
+              // 推理速率徽章：开关打开、且不在旁支视图里才给（旁支没有
               // 自己的遥测，拿父会话的读数会指认错对象）。
               // `tokPerSec` 取本会话展示用的 Decode 速率（跨回合保留上次测出的值）；
               // 从未测出有效速率时为 null，徽章整体不渲染，状态栏不会出现 `-- tok/s`。
@@ -1215,7 +1217,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               tab={sess.detailTab}
               onTabChange={changeDetailTab}
               onClose={() => closeSubagentPanel()}
-              // 实验开关与演示态都在这里一次性交给面板：面板本身不持有开关，
+              // 开关与演示态都在这里一次性交给面板：面板本身不持有开关，
               // 也不决定何时可用——门控只有一个来源。
               inferenceTelemetryEnabled={inferenceTelemetryEnabled}
               inferenceProps={
@@ -1370,6 +1372,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         // 手机上既看不到也拨不动（子组件同样按 isMobile 收成空状态，两处防呆）。
         dynamicIslandEnabled={isMobile ? undefined : islandEnabled === true}
         onToggleDynamicIsland={isMobile ? undefined : onToggleDynamicIsland}
+        // 「特色功能」页的推理速度可视化开关：与灵动岛同一口径，手机端整项不传。
+        inferenceTelemetryEnabled={isMobile ? undefined : inferenceTelemetryEnabled}
+        onToggleInferenceTelemetry={isMobile ? undefined : onToggleInferenceTelemetry}
         // 看板顶栏来时落到「看板」页；关闭时清掉，下次普通打开仍回通用页。
         initialTab={settingsInitialTab}
         onClose={() => {

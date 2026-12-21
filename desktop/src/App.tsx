@@ -35,7 +35,7 @@ import { useSettingsState } from "./hooks/useSettingsState";
 import { I18nProvider, t as translate } from "./lib/i18n";
 import {
   InferenceTelemetryStore,
-  INFERENCE_TELEMETRY_FLAG,
+  writeInferenceTelemetry,
   type ThreadTelemetrySnapshot,
 } from "./lib/inferenceTelemetry";
 import { LIVE_PREVIEW_FLAG } from "./lib/preview";
@@ -476,11 +476,12 @@ export default function App() {
    */
   const [islandEnabled, setIslandEnabled] = useState<boolean | null>(null);
   /**
-   * 推理速度可视化的实验开关（`flags/list` 里的 `inference_telemetry`）。
+   * 推理速度可视化开关（`ui/settings/read` 的 `inference_telemetry_enabled`）。
    *
-   * 只有 `true` 才算开，其余一律按关渲染：这是实验特性，release 构建的 `flags/list`
-   * 根本没有这一行，缺失即关（fail-closed）。开关打开时状态栏出现 `tok/s`
-   * 徽章、右侧栏出现「推理速度」Tab，通知路由开始喂 `InferenceTelemetryStore`。
+   * 已从实验开关毕业成 `preferences.json` 里的普通偏好，release 构建同样可用。
+   * 只有 `true` 才算开，其余一律按关渲染（fail-closed）。开关打开时状态栏出现
+   * `tok/s` 徽章、右侧栏出现「推理速度」Tab，通知路由开始喂
+   * `InferenceTelemetryStore`。
    */
   const [inferenceTelemetryEnabled, setInferenceTelemetryEnabled] = useState<boolean>(
     false,
@@ -534,6 +535,13 @@ export default function App() {
    * 拨回旧值——用户的选择才是当前选择。
    */
   const islandTouchedRef = useRef(false);
+  /**
+   * 用户是否已拨过推理速度可视化开关。
+   *
+   * 与 `islandTouchedRef` 同一理由：在途的 `ui/settings/read` 回来时不能把用户
+   * 刚拨下的开关悄悄拨回旧值。
+   */
+  const inferenceTelemetryTouchedRef = useRef(false);
   /**
    * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
    *
@@ -946,7 +954,7 @@ export default function App() {
   useSubagentRailVersion(railStore, sess.currentId);
 
   /**
-   * 当前会话的遥测快照（实验开关 `inference_telemetry`）。
+   * 当前会话的遥测快照（特色功能开关 `inference_telemetry_enabled`）。
    *
    * 订阅与读取都排在 `sess` 之后：它要读「此刻选中哪条会话」。
    *
@@ -1457,22 +1465,9 @@ export default function App() {
         const read = (name: string) =>
           rows.find((row) => row.name === name)?.enabled === true;
         setLeadAgentEnabled(read("lead_agent"));
-        // 推理遥测：回灌**权威值**（与握手同口径）。开关关掉时必须立刻收拾
-        // 本地资源——不清空的话，用户「关掉实验功能」后旧读数仍挂在面板上，
-        // 而服务端已经停发新帧，界面看起来像卡死。
-        const nextInference = read(INFERENCE_TELEMETRY_FLAG);
-        setInferenceTelemetryEnabled(nextInference);
-        if (!nextInference) {
-          telemetryStoreRef.current?.clearAll();
-          // 演示态会临时扩宽右栏：开关关掉后连入口都没有了，宽度必须还原。
-          setInferenceDemoMode(false);
-          // 正停在「推理速度」Tab 就切回默认 Tab，否则用户会看着一张
-          // 没有任何入口能回到的空面板。
-          // 走 `changeDetailTab` 而不是直接 `sess.setDetailTab`：切 Tab 的副作用
-          // （恢复 trace 可见性、退出演示态）只能有一处实现，绕过去会让用户
-          // 关掉开关后 trace 面板再也回不来，直到手动再切一次 Tab。
-          if (detailTabRef.current === "inference") changeDetailTabRef.current("subagents");
-        }
+        // 推理速度可视化**不再**在这里处理：它已从实验开关毕业成
+        // preferences.json 里的普通偏好，由「特色功能」页走 `ui/settings/write`
+        // + `onToggleInferenceTelemetry`，release 构建同样可用。
         // 实时预览台：这里只回灌权威值。开关「开 → 关」时的资源收拾（还原
         // LIVE、切走预览 Tab）由下面那个**迁移效应**统一负责——`flags/set`、
         // 握手失败回灌、重连后 `flags/list` 少了一行，三条路都会走到同一个出口，
@@ -1513,6 +1508,35 @@ export default function App() {
       });
     },
     [],
+  );
+
+  /**
+   * 「特色功能」页的推理速度可视化开关。
+   *
+   * 与 `onToggleDynamicIsland` 同一口径：不做乐观更新，写盘成功才改本地状态。
+   * 关掉时立刻收拾本地资源——不清空的话旧读数仍挂在面板上，而服务端已经停发
+   * 新帧，界面看起来像卡死；正停在「推理速度」Tab 就切回默认 Tab，否则用户会
+   * 看着一张没有任何入口能回到的空面板。
+   */
+  const onToggleInferenceTelemetry = useCallback(
+    (next: boolean) => {
+      inferenceTelemetryTouchedRef.current = true;
+      void writeInferenceTelemetry(hostCall, next)
+        .then(() => {
+          setInferenceTelemetryEnabled(next);
+          if (!next) {
+            telemetryStoreRef.current?.clearAll();
+            setInferenceDemoMode(false);
+            if (detailTabRef.current === "inference") {
+              changeDetailTabRef.current("subagents");
+            }
+          }
+        })
+        .catch(() => {
+          // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
+        });
+    },
+    [hostCall],
   );
 
   // Context 里的「宿主能力」表：只放稳定引用（store / registry / 已稳定的接缝）。
@@ -2105,6 +2129,7 @@ export default function App() {
       setLivePreviewEnabled,
       setIslandEnabled,
       islandTouchedRef,
+      inferenceTelemetryTouchedRef,
       selectThread,
       /**
        * 首屏预取的裁决输入；返回 `null` = 这条会话这一步不需要补读。
@@ -3047,6 +3072,7 @@ export default function App() {
       rejectImageRead,
       islandEnabled,
       onToggleDynamicIsland,
+      onToggleInferenceTelemetry,
       buildKind,
       restartSidecar,
     },
