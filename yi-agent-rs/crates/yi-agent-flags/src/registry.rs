@@ -20,9 +20,6 @@ pub const LEAD_AGENT_FLAG: &str = "lead_agent";
 /// 远程 SSH 执行的总开关。dev-only：stable 构建下恒关（spec §5.3.1）。
 pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 
-/// 实时热重载预览台实验开关。dev-only：release 构建下恒关。
-pub const LIVE_PREVIEW_FLAG: &str = "live_preview";
-
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -34,13 +31,6 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: REMOTE_SSH_FLAG,
         summary: "远程执行：经 ssh 在远端项目里跑常驻 app-server，手机可见",
-        owner: "yichen",
-        expires_on: "2027-06-30",
-        default: false,
-    },
-    FlagDef {
-        name: LIVE_PREVIEW_FLAG,
-        summary: "实时预览台：在右侧详情栏提供本地 dev server 热重载预览、多文件落盘节点记录与历史快照倒带回放",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -88,15 +78,12 @@ mod tests {
     }
 
     #[test]
-    fn the_live_preview_flag_is_registered() {
-        let def = find("live_preview").expect("live_preview must be registered");
+    fn live_preview_is_not_a_flag() {
         assert!(
-            !def.default,
-            "live_preview must default to off: it is experimental"
+            find("live_preview").is_none(),
+            "live_preview has graduated to preferences.json as live_stage_enabled (settings -> 特色功能); \
+             re-registering it as a flag would show a dead toggle in 实验功能"
         );
-        assert_eq!(def.name, LIVE_PREVIEW_FLAG);
-        assert!(!def.summary.trim().is_empty());
-        assert!(!def.owner.trim().is_empty());
     }
 
     #[test]
