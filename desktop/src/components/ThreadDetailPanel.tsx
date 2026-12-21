@@ -118,7 +118,7 @@ export function ThreadDetailPanel({
   /** 手机端不渲染拖拽手柄（那里宽度由媒体查询定）。 */
   isMobile: boolean;
   /**
-   * 推理遥测实验开关（`inference_telemetry`）。为假时不渲染「推理速度」Tab，
+   * 推理遥测偏好 `inference_telemetry_enabled`（设置 → 特色功能）。为假时不渲染「推理速度」Tab，
    * 侧栏与改动前逐像素一致。
    */
   inferenceTelemetryEnabled?: boolean;
@@ -344,8 +344,8 @@ export function ThreadDetailPanel({
             </button>
           )}
           {/*
-            推理速度 Tab 只在实验开关打开时出现：release 构建的 `flags/list`
-            根本不会给出这一行，于是这里连按钮都不渲染。
+            推理速度 Tab 只在偏好 `inference_telemetry_enabled` 打开时出现（经
+            `ui/settings/read` 采纳，不依赖 `flags/list`）；关着时这里连按钮都不渲染。
           */}
           {inferenceTelemetryEnabled && (
             <button

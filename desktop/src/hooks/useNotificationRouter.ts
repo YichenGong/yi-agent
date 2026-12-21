@@ -148,7 +148,7 @@ export interface NotificationRouterDeps {
    */
   onBackgroundApproval?: (slot: Slot, request: ApprovalRequest) => void;
   /**
-   * 推理遥测的落点（实验开关 `inference_telemetry`）。
+   * 推理遥测的落点（偏好 `inference_telemetry_enabled`，设置 → 特色功能）。
    *
    * `undefined` 时本路由对遥测帧完全无副作用，协议层行为与改动前等价。
    * `enabled` 是**活**门控（读 ref）而不是建路由那一刻的布尔值：用户会在
@@ -267,7 +267,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           }
           return;
         }
-        // ── 推理遥测（实验开关 `inference_telemetry`）────────────────────────
+        // ── 推理遥测（偏好 `inference_telemetry_enabled`）────────────────────
         //
         // 放在槽位归属判定之后：别的项目的遥测帧不该写进这条会话的内存态。
         //

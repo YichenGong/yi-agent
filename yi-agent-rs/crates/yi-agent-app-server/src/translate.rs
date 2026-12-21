@@ -139,9 +139,10 @@ pub struct Translator {
     /// 本会话所有 subagent 的累计。与 `committed`/`turn`/`usage` 平行但独立：
     /// 它不来自本 thread 的 provider 流，而是从子任务列表汇总来的。
     subagent: crate::protocol::SubagentTotals,
-    /// 实验开关 `inference_telemetry` 的运行期闸门。
+    /// 偏好 `inference_telemetry_enabled` 的运行期闸门（默认关）。
     ///
-    /// 默认读注册表；测试与将来的热切换用
+    /// 默认读进程级 `AtomicBool` 闸门 [`is_inference_telemetry_enabled`]，
+    /// 该闸门随 `ui/settings/read` / `ui/settings/write` 翻转；测试用
     /// [`Translator::with_inference_telemetry_gate`] 替换。它是一个
     /// `Fn` 而不是 `bool`，因为开关可以在运行期翻转，而 `Translator`
     /// 每个 thread 只建一次。

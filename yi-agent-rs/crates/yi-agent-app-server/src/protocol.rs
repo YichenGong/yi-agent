@@ -745,12 +745,12 @@ pub enum Notification {
         thread_id: Option<String>,
         note: Option<String>,
     },
-    // ---- 推理速度遥测（实验开关 `inference_telemetry` 门控）----
+    // ---- 推理速度遥测（偏好 `inference_telemetry_enabled` 门控）----
     //
     // 四条都**不落盘**：`.jsonl` / SQLite / `.partial.json` / `replay_history`
     // 均不写入，重连后不重放。它们只是右栏实时仪表的数据流，属于纯展示层。
-    // 服务端只在开关打开时才产出（见 `Translator` 的 gate），release 构建下
-    // 恒关，故线上零推送、前端零入口。
+    // 服务端只在偏好打开时才产出（见 `Translator` 的 gate），默认关闭
+    // （`ui/settings/read` 缺省返回 `false`），故仅在用户启用后推送。
     /// 单次 provider 调用的开始帧，带服务端量出的 prefill 估算。
     #[serde(rename = "thread/inference/started")]
     InferenceStarted {
