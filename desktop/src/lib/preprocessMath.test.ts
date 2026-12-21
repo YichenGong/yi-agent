@@ -69,4 +69,22 @@ describe("preprocessMath", () => {
   it("leaves empty \\(\\) and \\[\\] intact", () => {
     expect(preprocessMath("Empty \\(  \\) and \\[   \\]")).toBe("Empty \\(  \\) and \\[   \\]");
   });
+
+  it("does not pair currency $ into a following inline code span", () => {
+    expect(preprocessMath("It costs $5; run `a=$b`")).toBe("It costs \\$5; run `a=$b`");
+    expect(preprocessMath("It costs $5; run ``a=$b``")).toBe("It costs \\$5; run ``a=$b``");
+  });
+
+  it("does not pair currency $ into an adjacent fenced code block", () => {
+    const adjacentBacktick = "Cost is $5\n```sh\na=$b\n```";
+    expect(preprocessMath(adjacentBacktick)).toBe("Cost is \\$5\n```sh\na=$b\n```");
+
+    const indentedTilde = "Cost is $5\n  ~~~\na=$b\n  ~~~";
+    expect(preprocessMath(indentedTilde)).toBe("Cost is \\$5\n  ~~~\na=$b\n  ~~~");
+  });
+
+  it("handles escaped backticks and backslash pairs during single-$ lookahead", () => {
+    expect(preprocessMath("Cost is $5 \\`not code\\`")).toBe("Cost is \\$5 \\`not code\\`");
+    expect(preprocessMath("Cost is $5 \\\\ `a=$b`")).toBe("Cost is \\$5 \\\\ `a=$b`");
+  });
 });

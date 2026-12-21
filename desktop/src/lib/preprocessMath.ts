@@ -103,11 +103,19 @@ function findValidSingleDollarClose(text: string, openPos: number): number {
   let i = openPos + 1;
   while (i < text.length) {
     const ch = text[i];
-    if (ch === "\n" && text[i + 1] === "\n") return -1;
+    if (ch === "\n") {
+      if (text[i + 1] === "\n") return -1;
+      // 不得跨入下一行行首的围栏代码块（``` / ~~~，允许最多 3 个前导空格）
+      if (matchFenceOpen(text, i + 1)) return -1;
+      i++;
+      continue;
+    }
     if (ch === "\\" && i + 1 < text.length) {
       i += 2;
       continue;
     }
+    // 不得跨入行内代码 span（反引号是屏障；被转义的反引号已由上面的转义分支跳过）
+    if (ch === "`") return -1;
     if (ch === "$") {
       // 不把 `$$` 当作单 `$` 闭合符
       if (text[i + 1] === "$") return -1;
