@@ -22,6 +22,10 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.features.dynamicIslandToggle": "Dynamic Island toggle",
   "settings.features.dynamicIslandHint":
     "Shows a persistent floating window at the top of the screen with in-progress, pending-approval, and completed tasks. Off by default.",
+  "settings.features.inferenceTelemetry": "Inference speed telemetry",
+  "settings.features.inferenceTelemetryToggle": "Inference speed telemetry toggle",
+  "settings.features.inferenceTelemetryHint":
+    "Collects real-time TTFT and decode speed, showing a tok/s gauge and demo mode in the status bar and right detail panel. Off by default.",
 
   // ─── Project picker (shared by Skills / MCP) ────────────────────────────
   "settings.projectPicker.label": "Project",

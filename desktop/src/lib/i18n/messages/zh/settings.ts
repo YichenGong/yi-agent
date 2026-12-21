@@ -32,6 +32,10 @@ export const zhSettings = {
   "settings.features.dynamicIslandToggle": "灵动岛开关",
   "settings.features.dynamicIslandHint":
     "开启后在屏幕顶部显示常驻浮窗，实时展示进行中、待确认与已完成的任务。默认关闭。",
+  "settings.features.inferenceTelemetry": "推理速度可视化",
+  "settings.features.inferenceTelemetryToggle": "推理速度可视化开关",
+  "settings.features.inferenceTelemetryHint":
+    "开启后实时采集 TTFT 与解码速率，在状态栏与右侧详情栏显示 tok/s 遥测仪与演示模式。默认关闭。",
 
   // ─── 项目选择器（技能 / MCP 共用）──────────────────────────────────────
   "settings.projectPicker.label": "项目",
