@@ -330,7 +330,7 @@ export function ThreadDetailPanel({
             {t("app.detail.tab.diff")}
           </button>
           {/*
-            实时预览 Tab 与推理速度同一门控：实验开关关着时连按钮都不渲染。
+            实时预览 Tab 沿用实验开关（`live_preview`）：实验开关关着时连按钮都不渲染。
           */}
           {livePreviewEnabled && (
             <button
