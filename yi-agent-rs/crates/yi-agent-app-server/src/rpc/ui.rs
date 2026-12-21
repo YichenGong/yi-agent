@@ -81,6 +81,9 @@ pub(crate) async fn handle(
             // preferences.json，故一并从同一个 workdir 读。缺省 `false`。
             let inference_telemetry_enabled =
                 crate::settings_store::load_inference_telemetry_enabled(workdir);
+            // 实时演播台开关（「特色功能」页）：与 theme/中继同处一个
+            // preferences.json，故一并从同一个 workdir 读。缺省 `false`。
+            let live_stage_enabled = crate::settings_store::load_live_stage_enabled(workdir);
             // 标签显示名：与 theme/中继同处一个 preferences.json，
             // 故同样从 workdir 读。只回**用户覆盖项**，默认名由前端持有。
             let tag_names = crate::settings_store::load_tag_names(workdir);
@@ -110,6 +113,7 @@ pub(crate) async fn handle(
                         "relay_url": relay_url,
                         crate::settings_store::DYNAMIC_ISLAND_KEY: dynamic_island_enabled,
                         crate::settings_store::INFERENCE_TELEMETRY_KEY: inference_telemetry_enabled,
+                        crate::settings_store::LIVE_STAGE_KEY: live_stage_enabled,
                         "tag_names": tag_names,
                         crate::settings_store::FONT_SCALE_DESKTOP_KEY: font_scale_desktop
                             .map(crate::settings_store::FontScale::as_str),
@@ -319,6 +323,23 @@ pub(crate) async fn handle(
             } else {
                 None
             };
+            // 实时演播台开关：仅接受布尔值，非布尔必须立刻报 -32602，
+            // 且不得把同一请求里其它键写一半（与 inference_telemetry 同一口径）。
+            let requested_live_stage = match req.params.get(crate::settings_store::LIVE_STAGE_KEY) {
+                None => None,
+                Some(v) => match v.as_bool() {
+                    Some(enabled) => Some(enabled),
+                    None => {
+                        state
+                            .err(
+                                id,
+                                RpcError::invalid_params("live_stage_enabled must be a boolean"),
+                            )
+                            .await?;
+                        return Ok(Flow::Continue);
+                    }
+                },
+            };
             // 全部校验（font_scale / language / theme / tag_names）通过后，才按原顺序
             // 落盘。校验与落盘必须分开：多键请求里任一键非法都返回 -32602，
             // 此时不允许把同一请求里其它键写一半（部分写盘且不发通知）。
@@ -397,6 +418,23 @@ pub(crate) async fn handle(
                 crate::translate::set_inference_telemetry_enabled(enabled);
             }
 
+            // 实时演播台开关（已在上方校验）：落盘并同步进程级运行期闸门，
+            // 使正在跑的会话立刻跟随，不必重启。关掉时把已缓存会话的快照仓库
+            // 统一还原到 LIVE：面板卸载后用户再也没有「回到 LIVE」按钮，只有
+            // 服务端能收口，否则工作区会永久卡在旧快照上（spec §3.3）。
+            if let Some(enabled) = requested_live_stage {
+                let workdir = state.theme_handle.workdir();
+                if let Err(error) = crate::settings_store::save_live_stage_enabled(workdir, enabled)
+                {
+                    state.err(id, RpcError::internal(error.to_string())).await?;
+                    return Ok(Flow::Continue);
+                }
+                crate::preview_gate::set_live_preview_enabled(enabled);
+                if !enabled {
+                    restore_cached_previews_to_live(state.threads).await;
+                }
+            }
+
             if let Some(theme) = requested_theme {
                 state.theme_handle.set(theme);
             }
@@ -431,4 +469,103 @@ pub(crate) async fn handle(
     // 臂体走完而**没有** `continue` 的路径,在搬移前同样落到本轮 dispatch 的
     // 末尾、回到主循环下一轮 —— 即与 `continue` 等价,故统一在此收束。
     Ok(Flow::Continue)
+}
+
+/// 把每个已缓存会话的快照仓库还原到 LIVE（spec §3.3）。
+///
+/// 遍历内存中的会话表而不是 `state.workspaces`：后者只有目录清单，真正的
+/// `ThreadStore`（连同它的 `preview_stores` 缓存）挂在 `ThreadSession.store` 上。
+/// 冷会话没有缓存条目——它们从未在**本进程**里录过步，也没有需要还原的回放态。
+async fn restore_cached_previews_to_live(
+    threads: &std::collections::HashMap<String, crate::session::ThreadSession>,
+) {
+    let stores: Vec<(String, std::sync::Arc<crate::thread_store::ThreadStore>)> = threads
+        .values()
+        .map(|session| {
+            (
+                session.thread_id.clone(),
+                std::sync::Arc::clone(&session.store),
+            )
+        })
+        .collect();
+    restore_preview_stores_to_live(stores).await;
+}
+
+/// [`restore_cached_previews_to_live`] 的实际执行体：逐个 store 还原到 LIVE。
+///
+/// 每个 store 的失败只 `warn!`，一个坏会话不能挡住其它会话：关开关永远不该因为
+/// 某个会话的快照坏了而失败。各 store 之间没有共享锁，故并发跑而不是串行等磁盘。
+async fn restore_preview_stores_to_live(
+    stores: impl IntoIterator<Item = (String, std::sync::Arc<crate::thread_store::ThreadStore>)>,
+) {
+    let mut tasks = Vec::new();
+    for (thread_id, store) in stores {
+        for preview in store.cached_preview_stores() {
+            tasks.push((
+                thread_id.clone(),
+                tokio::task::spawn_blocking(move || preview.ensure_live_head()),
+            ));
+        }
+    }
+    for (thread_id, task) in tasks {
+        match task.await {
+            Ok(Ok(_restored)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(%thread_id, %err, "preview ensure_live_head on flag-off failed");
+            }
+            Err(err) => {
+                tracing::warn!(%thread_id, %err, "preview ensure_live_head task failed");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// 关开关时每个已缓存会话都被还原到 LIVE。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_preview_stores_to_live_returns_every_cached_store_to_live() {
+        // A session that never touched previews: no cached store, a no-op.
+        let cold_workdir = tempfile::TempDir::new().unwrap();
+        let cold_store = Arc::new(crate::thread_store::ThreadStore::new(cold_workdir.path()));
+        assert!(cold_store.cached_preview_stores().is_empty());
+
+        // A replayed session: cached store, manifest parked on a historical step.
+        let workdir = tempfile::TempDir::new().unwrap();
+        let storage = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(
+            crate::thread_store::ThreadStore::new(workdir.path())
+                .with_preview_gate(crate::preview_gate::constant(true)),
+        );
+        std::fs::write(workdir.path().join("a.txt"), "v0").unwrap();
+        let snapshot = store.preview_store("thread-1", storage.path());
+        snapshot
+            .capture_baseline_if_needed(std::path::Path::new("a.txt"))
+            .unwrap();
+        std::fs::write(workdir.path().join("a.txt"), "v1").unwrap();
+        snapshot
+            .record_step(
+                Some("turn-1".into()),
+                &[std::path::PathBuf::from("a.txt")],
+                "更新 a.txt".into(),
+            )
+            .unwrap();
+        snapshot.checkout(Some(1)).unwrap();
+        assert_eq!(snapshot.timeline().unwrap().checkout_step, Some(1));
+
+        restore_preview_stores_to_live([
+            ("thread-cold".to_string(), Arc::clone(&cold_store)),
+            ("thread-1".to_string(), Arc::clone(&store)),
+        ])
+        .await;
+
+        assert_eq!(
+            snapshot.timeline().unwrap().checkout_step,
+            None,
+            "flag-off must leave every cached session on LIVE, not a historical step"
+        );
+    }
 }

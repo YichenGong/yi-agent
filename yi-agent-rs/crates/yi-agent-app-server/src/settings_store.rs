@@ -274,6 +274,26 @@ pub fn save_inference_telemetry_enabled(workdir: &Path, enabled: bool) -> std::i
     )
 }
 
+/// `preferences.json` 里实时演播台开关的键名（「特色功能」页）。
+pub const LIVE_STAGE_KEY: &str = "live_stage_enabled";
+
+/// 读实时演播台开关。缺文件 / 损坏 / 缺键 / 非布尔值一律回退 `false`（fail-closed）。
+pub fn load_live_stage_enabled(workdir: &Path) -> bool {
+    let path = preferences_path(workdir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| value.get(LIVE_STAGE_KEY).and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+/// 写实时演播台开关：读-改-写，保留其它顶层键，原子替换。
+pub fn save_live_stage_enabled(workdir: &Path, enabled: bool) -> std::io::Result<()> {
+    set_object_value(workdir, LIVE_STAGE_KEY, serde_json::Value::Bool(enabled))
+}
+
 /// 颜色标签显示名覆盖（`preferences.json` 的 `tag_names` 键）。
 pub const TAG_NAMES_KEY: &str = "tag_names";
 
@@ -933,6 +953,36 @@ mod tests {
                 !load_inference_telemetry_enabled(dir.path()),
                 "body: {body}"
             );
+        }
+    }
+
+    #[test]
+    fn live_stage_defaults_to_off_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!load_live_stage_enabled(dir.path()), "default is off");
+        save_live_stage_enabled(dir.path(), true).unwrap();
+        assert!(load_live_stage_enabled(dir.path()));
+        // Saving another key preserves live_stage_enabled.
+        save(dir.path(), Theme::Dark).unwrap();
+        assert!(load_live_stage_enabled(dir.path()));
+        assert_eq!(load(dir.path()), Theme::Dark);
+        save_live_stage_enabled(dir.path(), false).unwrap();
+        assert!(!load_live_stage_enabled(dir.path()));
+    }
+
+    #[test]
+    fn live_stage_falls_back_to_off_on_broken_or_non_bool() {
+        for body in [
+            "{ not json",
+            r#"{"live_stage_enabled":"true"}"#,
+            r#"{"live_stage_enabled":1}"#,
+            r#"{"live_stage_enabled":null}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = preferences_path(dir.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            assert!(!load_live_stage_enabled(dir.path()), "body: {body}");
         }
     }
 

@@ -4,7 +4,6 @@
 //! **stable 构建里这些方法不存在**（`-32601`），而不是「存在但拒绝」——
 //! 这样前端不需要任何权限判断，只需要看 `build/info`。
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -33,17 +32,8 @@ pub(crate) async fn handle(
             // （`kanban/add`），这里**不碰任何项目目录**——历史上这里会
             // 给宿主目录与每个已登记项目批量部署清单，于是开关一打开所有
             // 项目一起长出看板，那正是「看板默认就有」的根因。
-            let disabling_live_preview = disables_live_preview(&req.params);
             let outcome = handle_flags_request(req.method.as_str(), &req.params);
-            let wrote = outcome.is_ok();
             state.respond(id, outcome).await?;
-            // 关闭实验开关后，面板不再存在，用户再没有「回到 LIVE」按钮。所有
-            // 已缓存会话（不止当前那个）必须先还原到 LIVE，否则工作区会永久卡在
-            // 旧快照上（spec §3.3）。只在写成功时做：写失败说明开关没变，此时
-            // 还原反而会干掉用户正在回放的状态。
-            if wrote && disabling_live_preview {
-                restore_cached_previews_to_live(state.threads).await;
-            }
         }
         _ => return Ok(Flow::Unknown),
     }
@@ -97,65 +87,6 @@ fn handle_flags_request_at(
             }
         }
         _ => Err(RpcError::method_not_found(method)),
-    }
-}
-
-/// 这次 `flags/set` 是否在关掉实时预览台。
-///
-/// 只看「名字对上且值为 false」——写成功与否由调用方判定：写失败说明开关没变，
-/// 此时不该去动任何会话的工作区。
-fn disables_live_preview(params: &Value) -> bool {
-    params
-        .get("name")
-        .and_then(|v| v.as_str())
-        .is_some_and(|name| name == crate::preview_gate::LIVE_PREVIEW_FLAG)
-        && params.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-}
-
-/// 把每个已缓存会话的快照仓库还原到 LIVE（spec §3.3）。
-///
-/// 遍历内存中的会话表而不是 `state.workspaces`：后者只有目录清单，真正的
-/// `ThreadStore`（连同它的 `preview_stores` 缓存）挂在 `ThreadSession.store` 上。
-/// 冷会话没有缓存条目——它们从未在**本进程**里录过步，也没有需要还原的回放态。
-async fn restore_cached_previews_to_live(threads: &HashMap<String, crate::session::ThreadSession>) {
-    let stores: Vec<(String, std::sync::Arc<crate::thread_store::ThreadStore>)> = threads
-        .values()
-        .map(|session| {
-            (
-                session.thread_id.clone(),
-                std::sync::Arc::clone(&session.store),
-            )
-        })
-        .collect();
-    restore_preview_stores_to_live(stores).await;
-}
-
-/// [`restore_cached_previews_to_live`] 的实际执行体：逐个 store 还原到 LIVE。
-///
-/// 每个 store 的失败只 `warn!`，一个坏会话不能挡住其它会话：关开关永远不该因为
-/// 某个会话的快照坏了而失败。各 store 之间没有共享锁，故并发跑而不是串行等磁盘。
-async fn restore_preview_stores_to_live(
-    stores: impl IntoIterator<Item = (String, std::sync::Arc<crate::thread_store::ThreadStore>)>,
-) {
-    let mut tasks = Vec::new();
-    for (thread_id, store) in stores {
-        for preview in store.cached_preview_stores() {
-            tasks.push((
-                thread_id.clone(),
-                tokio::task::spawn_blocking(move || preview.ensure_live_head()),
-            ));
-        }
-    }
-    for (thread_id, task) in tasks {
-        match task.await {
-            Ok(Ok(_restored)) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(%thread_id, %err, "preview ensure_live_head on flag-off failed");
-            }
-            Err(err) => {
-                tracing::warn!(%thread_id, %err, "preview ensure_live_head task failed");
-            }
-        }
     }
 }
 
@@ -293,71 +224,6 @@ mod tests {
         assert_eq!(
             err.code,
             crate::protocol::RpcError::method_not_found("x").code
-        );
-    }
-
-    /// 只有「关掉 live_preview」才触发收口；开它、动别的开关都不该碰工作区。
-    #[test]
-    fn only_disabling_live_preview_triggers_the_restore() {
-        assert!(disables_live_preview(
-            &json!({ "name": "live_preview", "enabled": false })
-        ));
-        assert!(!disables_live_preview(
-            &json!({ "name": "live_preview", "enabled": true })
-        ));
-        assert!(!disables_live_preview(
-            &json!({ "name": "superpowers_kanban", "enabled": false })
-        ));
-        // 缺字段不是「关闭」：宁可不动，也不要因为畸形参数去改工作区。
-        assert!(!disables_live_preview(&json!({ "name": "live_preview" })));
-        assert!(!disables_live_preview(&json!({})));
-    }
-
-    /// 关开关时每个已缓存会话都被还原到 LIVE。
-    #[tokio::test(flavor = "multi_thread")]
-    async fn flag_off_restores_every_cached_preview_to_live() {
-        // A session that never touched previews: no cached store, a no-op.
-        let cold_workdir = tempfile::TempDir::new().unwrap();
-        let cold_store =
-            std::sync::Arc::new(crate::thread_store::ThreadStore::new(cold_workdir.path()));
-        assert!(cold_store.cached_preview_stores().is_empty());
-
-        // A replayed session: cached store, manifest parked on a historical step.
-        let workdir = tempfile::TempDir::new().unwrap();
-        let storage = tempfile::TempDir::new().unwrap();
-        let store = std::sync::Arc::new(
-            crate::thread_store::ThreadStore::new(workdir.path())
-                .with_preview_gate(crate::preview_gate::constant(true)),
-        );
-        std::fs::write(workdir.path().join("a.txt"), "v0").unwrap();
-        let snapshot = store.preview_store("thread-1", storage.path());
-        snapshot
-            .capture_baseline_if_needed(std::path::Path::new("a.txt"))
-            .unwrap();
-        std::fs::write(workdir.path().join("a.txt"), "v1").unwrap();
-        snapshot
-            .record_step(
-                Some("turn-1".into()),
-                &[std::path::PathBuf::from("a.txt")],
-                "更新 a.txt".into(),
-            )
-            .unwrap();
-        snapshot.checkout(Some(1)).unwrap();
-        assert_eq!(snapshot.timeline().unwrap().checkout_step, Some(1));
-
-        restore_preview_stores_to_live([
-            (
-                "thread-cold".to_string(),
-                std::sync::Arc::clone(&cold_store),
-            ),
-            ("thread-1".to_string(), std::sync::Arc::clone(&store)),
-        ])
-        .await;
-
-        assert_eq!(
-            snapshot.timeline().unwrap().checkout_step,
-            None,
-            "flag-off must leave every cached session on LIVE, not a historical step"
         );
     }
 

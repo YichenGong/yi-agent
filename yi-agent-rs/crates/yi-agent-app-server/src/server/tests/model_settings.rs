@@ -1938,6 +1938,204 @@ async fn ui_settings_write_rejects_non_bool_inference_telemetry() {
     h.shutdown().await;
 }
 
+/// 实时演播台开关：缺省返回 `false`（它是「特色功能」，不是默认行为）。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_read_reports_live_stage_off_by_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["result"][crate::settings_store::LIVE_STAGE_KEY],
+        false,
+        "live stage must default to off: {v}"
+    );
+    assert!(
+        v["result"]
+            .get(crate::settings_store::LIVE_STAGE_KEY)
+            .is_some(),
+        "key must be present even when unset: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 写 `live_stage_enabled` 后读回 `true`，运行期闸门同步打开，落盘可供下一次
+/// 启动载入；写回 `false` 同样生效。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_updates_live_stage_gate_and_reads_back() {
+    let _guard = crate::preview_gate::LIVE_PREVIEW_GATE_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+    crate::preview_gate::set_live_preview_enabled(false);
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"live_stage_enabled":true}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert!(
+        crate::preview_gate::is_process_live_preview_enabled(),
+        "the runtime gate must flip with the write"
+    );
+    assert!(
+        crate::settings_store::load_live_stage_enabled(dir.path()),
+        "the switch must be on disk for the next startup"
+    );
+
+    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 3).await;
+    assert_eq!(
+        v["result"][crate::settings_store::LIVE_STAGE_KEY],
+        true,
+        "{v}"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"live_stage_enabled":false}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert!(!crate::preview_gate::is_process_live_preview_enabled());
+    assert!(!crate::settings_store::load_live_stage_enabled(dir.path()));
+    crate::preview_gate::set_live_preview_enabled(false);
+    h.shutdown().await;
+}
+
+/// 非布尔值返回 `-32602`（`invalid_params`），且不改动磁盘与运行期闸门。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_rejects_non_bool_live_stage() {
+    let _guard = crate::preview_gate::LIVE_PREVIEW_GATE_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+    crate::preview_gate::set_live_preview_enabled(false);
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"live_stage_enabled":"yes"}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(v["error"]["code"], -32602, "got {v}");
+    assert!(
+        !crate::settings_store::load_live_stage_enabled(dir.path()),
+        "a rejected write must not touch disk"
+    );
+    assert!(
+        !crate::preview_gate::is_process_live_preview_enabled(),
+        "a rejected write must not flip the gate"
+    );
+    crate::preview_gate::set_live_preview_enabled(false);
+    h.shutdown().await;
+}
+
+/// 关掉 `live_stage_enabled` 时，已缓存（回放态）的预览快照仓库被还原到 LIVE。
+///
+/// 走真实 RPC：`thread/start` 建会话 → `preview/checkout { step: 1 }` 进入回放 →
+/// `ui/settings/write { live_stage_enabled: false }` 收口。开关在写之前先打开，
+/// 这样回放步骤本身才被允许（开关关闭时倒带结构性不可用）。
+#[tokio::test(flavor = "multi_thread")]
+async fn disabling_live_stage_restores_cached_preview_to_live() {
+    let _guard = crate::preview_gate::LIVE_PREVIEW_GATE_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+    crate::preview_gate::set_live_preview_enabled(true);
+
+    h.send(
+        &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start",
+            "params":{"cwd": workspace.to_string_lossy()}})
+        .to_string(),
+    )
+    .await;
+    let started = read_response(&mut h, 2).await;
+    let thread_id = started["result"]["thread_id"]
+        .as_str()
+        .expect("thread/start must return a thread id")
+        .to_string();
+
+    // The snapshot store is the one the session's ThreadStore hands out, rooted at
+    // the well-known preview storage dir. Seed a baseline + one recorded step so
+    // there is a historical step to park on.
+    let storage_root = crate::server::instance_home_dir();
+    let session_store = crate::thread_store::ThreadStore::new(&workspace);
+    let snapshot = session_store.preview_store(&thread_id, &storage_root);
+    std::fs::write(workspace.join("a.txt"), "v0").unwrap();
+    snapshot
+        .capture_baseline_if_needed(std::path::Path::new("a.txt"))
+        .unwrap();
+    std::fs::write(workspace.join("a.txt"), "v1").unwrap();
+    snapshot
+        .record_step(
+            Some("turn-1".into()),
+            &[std::path::PathBuf::from("a.txt")],
+            "更新 a.txt".into(),
+        )
+        .unwrap();
+    // The LIVE content ("v2") differs from step 1 ("v1"), so the file assertion
+    // below can only pass if the store was actually restored to LIVE.
+    std::fs::write(workspace.join("a.txt"), "v2").unwrap();
+
+    h.send(
+        &serde_json::json!({"jsonrpc":"2.0","id":3,"method":"preview/checkout",
+            "params":{"thread_id": thread_id, "step": 1}})
+        .to_string(),
+    )
+    .await;
+    let checked_out = read_response(&mut h, 3).await;
+    assert!(
+        checked_out.get("error").is_none(),
+        "checkout must succeed while live stage is on: {checked_out}"
+    );
+    assert_eq!(snapshot.timeline().unwrap().checkout_step, Some(1));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "v1",
+        "checkout must park the workspace on the historical step"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"live_stage_enabled":false}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert_eq!(
+        snapshot.timeline().unwrap().checkout_step,
+        None,
+        "turning live stage off must leave the cached session on LIVE, not a historical step"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "v2",
+        "the workspace file must be restored to its LIVE content"
+    );
+    crate::preview_gate::set_live_preview_enabled(false);
+    let _ = std::fs::remove_dir_all(storage_root.join("preview-snapshots").join(&thread_id));
+    h.shutdown().await;
+}
+
 /// 未配置时 `relay_url` 是显式的 `null`（不是缺键）：桌面设置页据此回填空串，
 /// 缺键与 `null` 在 JSON 里对前端是两码事。
 #[tokio::test(flavor = "multi_thread")]

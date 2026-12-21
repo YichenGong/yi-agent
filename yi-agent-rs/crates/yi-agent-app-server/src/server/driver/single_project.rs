@@ -155,6 +155,9 @@ pub async fn serve_single_project_driver(
     crate::translate::set_inference_telemetry_enabled(
         crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
     );
+    crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
+        &cfg.workdir,
+    ));
     let git_diff_handle = crate::git_diff_tool::GitDiffHandle::new();
     let workspaces = Arc::new(crate::workspace_index::WorkspaceIndex::new(
         crate::workspace_index::default_path(),
