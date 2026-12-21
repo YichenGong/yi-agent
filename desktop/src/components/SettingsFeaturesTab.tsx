@@ -2,7 +2,7 @@ import { useI18n } from "../lib/i18n";
 import { isWindows } from "../lib/platform";
 
 /**
- * 「特色功能」页：内建在正式版里的可选功能，目前只有灵动岛一项。
+ * 「特色功能」页：内建在正式版里的可选功能，目前有灵动岛与推理速度可视化两项。
  *
  * 与「实验功能」不是一回事：那边是 dev-only 的开关注册表（stable 上方法都不存在），
  * 这边是跟主题、字号一样的宿主偏好，持久化在 `preferences.json`，release 版同样
@@ -12,6 +12,8 @@ export function SettingsFeaturesTab({
   isMobile = false,
   dynamicIslandEnabled,
   onToggleDynamicIsland,
+  inferenceTelemetryEnabled,
+  onToggleInferenceTelemetry,
 }: {
   /**
    * 手机端：灵动岛是 macOS 桌面上的常驻浮窗，手机端既看不到也拨不动，故整项
@@ -24,6 +26,12 @@ export function SettingsFeaturesTab({
    */
   dynamicIslandEnabled?: boolean;
   onToggleDynamicIsland?: (next: boolean) => void;
+  /**
+   * 推理速度可视化开关的当前值。缺省 `undefined` 表示宿主没提供该能力：此时
+   * 不渲染这一项，与灵动岛同一口径。
+   */
+  inferenceTelemetryEnabled?: boolean;
+  onToggleInferenceTelemetry?: (next: boolean) => void;
 }) {
   const { t } = useI18n();
   // 手机端没有可用的特色功能；即使宿主误传了开关状态也不渲染。
@@ -38,8 +46,11 @@ export function SettingsFeaturesTab({
     !isWindows() &&
     dynamicIslandEnabled !== undefined &&
     onToggleDynamicIsland !== undefined;
+  const showInference =
+    inferenceTelemetryEnabled !== undefined &&
+    onToggleInferenceTelemetry !== undefined;
   return (
-    <section className="p-5">
+    <section className="flex flex-col gap-5 p-5">
       {showIsland && (
         <div>
           <label className="flex items-center gap-3 text-sm">
@@ -53,6 +64,22 @@ export function SettingsFeaturesTab({
           </label>
           <p className="mt-1 text-xs text-fg-subtle">
             {t("settings.features.dynamicIslandHint")}
+          </p>
+        </div>
+      )}
+      {showInference && (
+        <div>
+          <label className="flex items-center gap-3 text-sm">
+            <input
+              type="checkbox"
+              aria-label={t("settings.features.inferenceTelemetryToggle")}
+              checked={inferenceTelemetryEnabled}
+              onChange={(event) => onToggleInferenceTelemetry(event.target.checked)}
+            />
+            <span>{t("settings.features.inferenceTelemetry")}</span>
+          </label>
+          <p className="mt-1 text-xs text-fg-subtle">
+            {t("settings.features.inferenceTelemetryHint")}
           </p>
         </div>
       )}
