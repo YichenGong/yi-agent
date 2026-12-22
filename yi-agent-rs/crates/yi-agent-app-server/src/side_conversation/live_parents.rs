@@ -158,30 +158,19 @@ impl LiveParentSource {
         &self.publisher
     }
 
-    /// Republish the parent's current provider/config/history.
+    /// Republish the parent's current provider/config/session bindings.
     ///
-    /// A failed rebuild (the agent has no forkable history, e.g. right after a
-    /// clear, or its history exceeds the side budget) marks the published source
-    /// unavailable with the same reason a reader would have got, so later opens
-    /// fail with a real cause instead of silently serving the previous state.
+    /// A failed rebuild (its history exceeds the side budget) marks the
+    /// published source unavailable with the same reason a reader would have
+    /// got, so later opens fail with a real cause instead of silently serving
+    /// the previous state.
     ///
-    /// **The parent's session lock is never held across the statistics.** The
-    /// budget check serialises every message, so doing it under the lock would
-    /// stall the parent's next turn for as long as the snapshot takes. The clone
-    /// under the lock is bounded by the message list itself; measuring and the rest
-    /// of the assembly happen after the guard is dropped.
+    /// The published source keeps sharing the live `agent`'s `Session` `Arc`
+    /// (budget measurement runs outside the lock on a temporary clone inside
+    /// `source_from_live_agent`), so messages committed during an in-flight
+    /// turn remain immediately visible to `/side`.
     pub fn refresh(&self, agent: &yi_agent_core::Agent) {
-        // Clone the committed history under the lock, then drop it. Everything
-        // below works on the owned copy.
-        let history = {
-            let bindings = agent.snapshot_bindings();
-            let guard = bindings
-                .session
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.messages().to_vec()
-        };
-        let next = match source_from_history(history, agent, self.primary.clone()) {
+        let next = match source_from_live_agent(agent, self.primary.clone()) {
             Ok(source) => source,
             Err(error) => {
                 self.publisher.mark_unavailable(error.reason);
@@ -196,46 +185,6 @@ impl LiveParentSource {
         };
         update.commit(next);
     }
-}
-
-/// Build a live source from an **already cloned** history.
-///
-/// The budget check runs on the owned copy, so no session lock is held while it
-/// serialises every message. Provider, config and gate still come from the live
-/// bindings: only the history was copied.
-fn source_from_history(
-    history: Vec<yi_agent_core::Message>,
-    agent: &yi_agent_core::Agent,
-    primary: PathBuf,
-) -> yi_agent_runtime::side_conversation::SideResult<
-    yi_agent_runtime::side_conversation::EffectiveSideSource,
-> {
-    use yi_agent_runtime::side_conversation::{EffectiveSideSource, SideError, SideErrorReason};
-    yi_agent_core::measure_messages(&history, &yi_agent_core::ManagedRunLimits::side_defaults())
-        .map_err(|error| {
-            SideError::new(
-                SideErrorReason::SnapshotTooLarge,
-                format!("父会话历史超出旁支预算：{error}"),
-            )
-        })?;
-    let bindings = agent.snapshot_bindings();
-    let config = bindings
-        .effective_config
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    Ok(EffectiveSideSource {
-        session: Arc::new(std::sync::Mutex::new(
-            yi_agent_core::Session::from_messages(history),
-        )),
-        provider: bindings.provider,
-        config,
-        primary,
-        revision: 1,
-        generation: 1,
-        provider_gate: bindings.provider_gate,
-        effective_config: Some(bindings.effective_config),
-    })
 }
 
 impl Drop for LiveParentSource {
