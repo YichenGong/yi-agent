@@ -314,9 +314,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
 
   /** 打开原生文件夹选择器，返回选中的绝对路径（取消则 null）。 */
   const pickDirectory = async (): Promise<string | null> => {
-    // 纯浏览器 / 远程（iOS）构建没有 Tauri dialog 插件：不动态 import，
-    // 直接当作取消（调用方已改走 `RemoteDirPicker`）。
-    if (!isTauriRuntime()) return null;
+    // 纯浏览器 / 远程（iOS）/ 配对后走中继的构建没有可用的本机目录语义：
+    // 不动态 import，直接当作取消（调用方已改走 `RemoteDirPicker`）。
+    if (!isTauriRuntime() || isRemoteClient()) return null;
     const { open } = await import("@tauri-apps/plugin-dialog");
     const picked = await open({ directory: true, multiple: false });
     return typeof picked === "string" ? picked : null;
@@ -399,9 +399,12 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   /** `RemoteDirPicker` 的确认回调：有关联主根时关联，否则加入并新建。 */
   const selectRemoteDir = async (path: string): Promise<void> => {
     const primary = remotePickerLinkPrimaryRef.current;
-    remotePickerLinkPrimaryRef.current = null;
     if (primary !== null) {
+      // 成功前不清待关联主根：`RemoteDirPicker` 会把失败内联显示并留在弹窗里，
+      // 用户重试时必须仍走 `workspace/link`，不能退化成 `workspace/add`。
+      // 取消关闭由 `closeRemotePicker` 负责清掉。
       await clientRef.current?.request("workspace/link", { primary, child: path });
+      remotePickerLinkPrimaryRef.current = null;
       await sess.refreshThreads();
       await sess.refreshWorkspaces();
       return;

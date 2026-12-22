@@ -15,6 +15,7 @@ import { collectIslandInputs } from "../lib/islandBridge";
 import { buildIslandModel, type IslandModel } from "../lib/island/model";
 import { islandModelsEqual } from "../lib/island/report";
 import { writeDynamicIsland } from "../lib/dynamicIsland";
+import { isTauriRuntime } from "../lib/platform";
 import type { HostSettingsCall } from "../lib/dynamicIsland";
 import type { Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
@@ -121,7 +122,9 @@ export function useDynamicIsland({
     // 开关没开就不上报：甚至不该让 Rust 侧多做一次比较。
     // 手机端同样不上报：它可能连着已开灵动岛的桌面主机（那里 read 回来 `true`），
     // 但浮窗在主机上，手机没有任何 IPC 可发——每帧白试一次 `island_report`。
-    if (isMobile || islandEnabled !== true) {
+    // 纯浏览器宿主同理：本地侧车可能报 `dynamic_island_enabled=true`，但页面
+    // 没有 Tauri IPC，每帧重试只会白烧。
+    if (!isTauriRuntime() || isMobile || islandEnabled !== true) {
       islandModelRef.current = null;
       return;
     }

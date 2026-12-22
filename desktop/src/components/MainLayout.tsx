@@ -705,8 +705,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   const body = (
     <>
       {/*
-       * 远端目录选择器：只在远端槽位下由 `onBrowse` 打开。`client` 传活动槽位
-       * 的连接——`null`（刚断开）时组件自己内联提示，不崩。
+       * 远端目录选择器：纯浏览器宿主，或本机对话框不适用的槽位下由 `onBrowse`
+       * / `linkFolder` 打开。`client` 传活动槽位的连接——`null`（刚断开）时
+       * 组件自己内联提示，不崩。
        */}
       <RemoteDirPicker
         open={remotePickerOpen}

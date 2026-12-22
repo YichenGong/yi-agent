@@ -11,6 +11,7 @@ import { ClientRegistry } from "../lib/clientRegistry";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { useThreadMutations, type ThreadMutationsDeps } from "./useThreadMutations";
 import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
+import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import { open as pluginDialogOpen } from "@tauri-apps/plugin-dialog";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -356,6 +357,51 @@ describe("useThreadMutations", () => {
     });
     expect(deps.sess.refreshThreads).toHaveBeenCalled();
     expect(deps.sess.refreshWorkspaces).toHaveBeenCalled();
+  });
+
+  it("pickDirectory 在 Tauri 但已配对远端（isRemoteClient）时不弹本机对话框", async () => {
+    // Tauri 宿主 + 持久化的中继绑定：isTauriRuntime() 为真，但目录语义属于远端。
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example/ws", token: "yia_x" }),
+    );
+    const deps = makeDeps({ activeSlotRef: { current: LOCAL_SLOT } });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.browseWorkspace();
+    });
+
+    expect(pluginDialogOpen).not.toHaveBeenCalled();
+  });
+
+  it("selectRemoteDir 在 workspace/link 被拒后保留待关联主根，重试仍走 workspace/link", async () => {
+    restoreTauriHost();
+    const deps = makeDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+    await act(async () => {
+      await result.current.linkFolder("/proj");
+    });
+    requestSpy(deps).mockClear();
+
+    // 第一次确认被拒（RemoteDirPicker 会内联报错并留在弹窗里）。
+    requestSpy(deps).mockRejectedValueOnce(new Error("link denied"));
+    await act(async () => {
+      await expect(result.current.selectRemoteDir("/proj/docs")).rejects.toThrow(
+        "link denied",
+      );
+    });
+
+    // 用户重试：必须仍带着同一个主根走 workspace/link，而不是退化成 add + 新会话。
+    requestSpy(deps).mockResolvedValueOnce({ ok: true });
+    await act(async () => {
+      await result.current.selectRemoteDir("/proj/docs");
+    });
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("workspace/add", expect.anything());
+    expect(requestSpy(deps)).toHaveBeenLastCalledWith("workspace/link", {
+      primary: "/proj",
+      child: "/proj/docs",
+    });
   });
 
   it("closeRemotePicker 清掉待关联主根并关闭弹窗", async () => {
