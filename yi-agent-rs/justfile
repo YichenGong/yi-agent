@@ -440,23 +440,44 @@ platform-dirs := "darwin-x64 darwin-arm64 linux-x64 win32-x64"
 # 构建产物目录（遵循 CARGO_TARGET_DIR 环境变量）
 target-dir := env_var_or_default("CARGO_TARGET_DIR", "target")
 
+# 构建前端产物（desktop/dist），供 `embed-web-ui` 编译期内嵌进单二进制。
+# 发布版必须内嵌浏览器 Web UI，否则 `yi-agent web` 运行时没有资源可用。
+# node_modules 缺失时先 `npm ci`（干净 checkout / 本机首次）；已存在则直接
+# `npm run build`，确保产物对应当前源码而不是上一版残留。
+# `YI_WEB_UI_DIST_DONE=1` 由 build-all-targets 导出，避免三平台循环里重复构建。
+web-ui-dist:
+    #!/usr/bin/env bash
+    set -e
+    if [ -n "${YI_WEB_UI_DIST_DONE:-}" ]; then
+        exit 0
+    fi
+    if [ ! -d ../desktop/node_modules ]; then
+        (cd ../desktop && npm ci)
+    fi
+    (cd ../desktop && npm run build)
+
 # 交叉编译单个目标
-build-target target:
+build-target target: web-ui-dist
     #!/usr/bin/env bash
     set -e
     # 先确认工具链可用：PATH 里若有 Homebrew 的 Rust 抢在 rustup 前面，
     # 这里会立即失败并说明原因，而不是让 cargo 报出难懂的 E0463。
     SETUP_BUILD_ENV_TARGETS="{{ target }}" source scripts/setup-build-env.sh
+    # `--features yi-agent/embed-web-ui`：把 web-ui-dist 产出的 desktop/dist
+    # 内嵌进 yi-agent。工作区级构建必须用 `<pkg>/<feature>` 语法，否则 cargo
+    # 会把 feature 当成根包的去查而报 unknown feature。
     if echo "{{ target }}" | grep -q "linux"; then
-        cargo zigbuild --release --target {{ target }}
+        cargo zigbuild --release --target {{ target }} --features yi-agent/embed-web-ui
     else
-        cargo build --release --target {{ target }}
+        cargo build --release --target {{ target }} --features yi-agent/embed-web-ui
     fi
 
 # 交叉编译三平台
 build-all-targets:
     #!/usr/bin/env bash
     set -e
+    just web-ui-dist
+    export YI_WEB_UI_DIST_DONE=1
     for target in {{ targets }}; do
         echo "Building $target..."
         just build-target "$target"
