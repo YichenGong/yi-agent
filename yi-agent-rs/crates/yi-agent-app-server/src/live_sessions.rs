@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::protocol::ThreadStatus;
 use crate::session::SessionCommand;
 
 /// What a probe needs to know about one live session.
@@ -43,13 +44,20 @@ pub(crate) struct LiveSession {
     /// leak an entry that `snapshot()` keeps reporting.
     model_ref: Mutex<Option<String>>,
     tx: tokio::sync::mpsc::Sender<SessionCommand>,
+    /// The live turn status shared with the thread session, when available.
+    status: Option<Arc<Mutex<ThreadStatus>>>,
 }
 
 impl LiveSession {
-    fn new(model_ref: Option<String>, tx: tokio::sync::mpsc::Sender<SessionCommand>) -> Self {
+    fn new(
+        model_ref: Option<String>,
+        tx: tokio::sync::mpsc::Sender<SessionCommand>,
+        status: Option<Arc<Mutex<ThreadStatus>>>,
+    ) -> Self {
         Self {
             model_ref: Mutex::new(model_ref),
             tx,
+            status,
         }
     }
 
@@ -77,13 +85,39 @@ impl LiveSession {
 
 /// Registry of the sessions this process is driving.
 #[derive(Default)]
-pub(crate) struct LiveSessions {
+pub struct LiveSessions {
     inner: Mutex<HashMap<String, Arc<LiveSession>>>,
 }
 
 impl LiveSessions {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Read-only status view: `"cold"` when not live, `"running"` for a live
+    /// session whose turn is running or awaiting approval, `"idle"` when live
+    /// with an idle (or unknown) turn status.
+    pub fn status_of(&self, thread_id: &str) -> &'static str {
+        let session = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(thread_id)
+            .cloned();
+        let Some(session) = session else {
+            return "cold";
+        };
+        let Some(status) = &session.status else {
+            // Live but with no shared status handle: treat as idle rather than running.
+            return "idle";
+        };
+        match *status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            ThreadStatus::Running | ThreadStatus::AwaitingApproval => "running",
+            ThreadStatus::Idle => "idle",
+        }
     }
 
     /// Register (or replace) `thread`'s entry.
@@ -149,8 +183,19 @@ impl LiveSessionRegistration {
         model_ref: Option<String>,
         tx: tokio::sync::mpsc::Sender<SessionCommand>,
     ) -> Arc<Self> {
+        Self::install_with_status(sessions, thread, model_ref, tx, None)
+    }
+
+    /// Build and publish the entry for `thread`, sharing its live status handle.
+    pub(crate) fn install_with_status(
+        sessions: Arc<LiveSessions>,
+        thread: impl Into<String>,
+        model_ref: Option<String>,
+        tx: tokio::sync::mpsc::Sender<SessionCommand>,
+        status: Option<Arc<Mutex<ThreadStatus>>>,
+    ) -> Arc<Self> {
         let thread = thread.into();
-        let session = Arc::new(LiveSession::new(model_ref, tx));
+        let session = Arc::new(LiveSession::new(model_ref, tx, status));
         sessions.publish(thread.clone(), Arc::clone(&session));
         Arc::new(Self {
             thread,

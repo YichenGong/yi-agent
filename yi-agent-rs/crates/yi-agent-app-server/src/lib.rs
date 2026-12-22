@@ -37,6 +37,8 @@ pub mod pair_uri;
 pub mod pairing;
 /// 普通会话跨项目互聊（`session_messaging`）的实时开关判定。与 `lead_gate` 同形：每请求现读的闭包。
 pub mod peer_gate;
+/// 普通会话跨项目互聊（`session_messaging`）的信箱、防循环熔断与模型工具。
+pub mod peer_messaging;
 /// 插件被自己的 flag 关掉的判定。与 `lead_gate` 同一手法：构造点算一次。
 pub(crate) mod power_busy;
 pub(crate) mod power_guard;
