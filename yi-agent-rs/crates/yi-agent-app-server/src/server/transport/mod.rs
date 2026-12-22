@@ -155,7 +155,7 @@ where
         // 看板开关。同形状、同理由：用户拨完之后不该要求重启 sidecar。
         kanban_gate,
         // 普通会话跨项目互聊的信箱与开关。开关每请求现读（同 `side_gate`），
-        // 信箱的接收端在本函数取出、由 `peers_rx` 分支消费。
+        // 信箱的接收端在本函数取出、由 `peer_rx` 分支消费。
         peer_inbox,
         peer_gate,
     } = attachments;

@@ -3343,6 +3343,8 @@ mod lead;
 #[cfg(test)]
 pub(crate) mod model_settings;
 #[cfg(test)]
+mod peer_messaging;
+#[cfg(test)]
 mod process;
 #[cfg(test)]
 mod reliability;
