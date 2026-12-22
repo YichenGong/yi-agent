@@ -11,7 +11,7 @@ import { ThreadStore } from "../lib/threadStore";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "../lib/transcriptEviction";
 import { useThreadSelection, type ThreadSelectionDeps } from "./useThreadSelection";
-import { stubTauriHost } from "../test/tauriHost";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 
 /**
  * `useThreadSelection` 的四条契约（brief 里的 1–4）。
@@ -111,6 +111,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  restoreTauriHost();
   localStorage.clear();
 });
 

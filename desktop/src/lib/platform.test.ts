@@ -146,8 +146,12 @@ describe("detectPlatform", () => {
     expect(css).toMatch(
       /\[data-host="web"\]\s+\[data-main-topbar\]\s*\{[^}]*padding-left:\s*0/,
     );
-    // 侧栏顶部那条空的拖拽标题栏占位（h-9）整条收起。
-    expect(css).toMatch(/\[data-host="web"\][^{]*\.app-titlebar[^{]*\{[^}]*display:\s*none/);
+    // 侧栏顶部那条空的拖拽标题栏占位（h-9）整条收起；选择器必须限定在
+    // `[data-sidebar-top]` 内——主区顶栏在 macOS 上同样带 `.app-titlebar`，
+    // 若被放宽成 `[data-host="web"] .app-titlebar` 会把顶栏按钮整条隐藏。
+    expect(css).toMatch(
+      /\[data-host="web"\][^{]*\[data-sidebar-top\][^{]*\.app-titlebar[^{]*\{[^}]*display:\s*none/,
+    );
   });
 });
 

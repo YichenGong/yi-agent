@@ -10,7 +10,7 @@ import { ClientRegistry } from "../lib/clientRegistry";
 import { LOCAL_SLOT } from "../lib/slots";
 import type { RpcClient } from "../lib/rpc";
 import type { HandshakePerfSummary, SelectPath } from "../lib/handshakePerf";
-import { stubTauriHost } from "../test/tauriHost";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 
 /**
  * 握手与轨迹就绪的**顺序**契约。
@@ -270,6 +270,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  restoreTauriHost();
   vi.restoreAllMocks();
 });
 

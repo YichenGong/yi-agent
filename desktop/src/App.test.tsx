@@ -606,7 +606,7 @@ import { nextReconnectDelay } from "./lib/reconnect";
 import { FOREGROUND_PROBE_TIMEOUT_MS } from "./hooks/connectionLifecycle";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
-import { stubTauriHost } from "./test/tauriHost";
+import { restoreTauriHost, stubTauriHost } from "./test/tauriHost";
 
 const PHONE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
@@ -689,6 +689,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
+  restoreTauriHost();
   // 应用 owner 的卸载终结检查是**0ms 之后**的一次性确认（spec §6.4）：它的用意
   // 就是「活过这次 cleanup」。用例必须等它跑完，否则它会带着上一条用例的
   // client/票据冲进下一条用例的 fixture（表现为「另一个用例的旁支莫名消失」）。

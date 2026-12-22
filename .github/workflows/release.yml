@@ -612,6 +612,10 @@ jobs:
 
       - name: Build yi-agent.exe
         working-directory: yi-agent-rs
+        # YI_EMBED_WEB_UI_STRICT=1：发布构建禁止 build.rs 在 desktop/dist 缺失时
+        # 静默退回空桩（上一步刚构建完 dist，缺失即说明前端构建坏了）。
+        env:
+          YI_EMBED_WEB_UI_STRICT: "1"
         run: cargo build -p yi-agent --release --features embed-web-ui
 
       - name: Verify the Windows binary reports the release version

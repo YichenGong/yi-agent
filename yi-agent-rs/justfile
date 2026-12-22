@@ -466,6 +466,9 @@ build-target target: web-ui-dist
     # `--features yi-agent/embed-web-ui`：把 web-ui-dist 产出的 desktop/dist
     # 内嵌进 yi-agent。工作区级构建必须用 `<pkg>/<feature>` 语法，否则 cargo
     # 会把 feature 当成根包的去查而报 unknown feature。
+    # YI_EMBED_WEB_UI_STRICT=1：发布构建绝不允许 build.rs 静默退回空桩——
+    # web-ui-dist 已在上方依赖里保证执行，dist 缺失说明 npm build 坏了，必须失败。
+    export YI_EMBED_WEB_UI_STRICT=1
     if echo "{{ target }}" | grep -q "linux"; then
         cargo zigbuild --release --target {{ target }} --features yi-agent/embed-web-ui
     else

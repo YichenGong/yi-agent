@@ -63,10 +63,19 @@ pub async fn serve(cli: Cli, opts: WebServeOptions) -> Result<()> {
 
     let port = local_addr.port();
     let (pair_url, plain_url, local_pair_url) = banner_urls(&opts.host, port, &pair_code.code);
-    print_banner(&opts.host, &pair_url, &plain_url, local_pair_url.as_deref());
+    let lines = banner_lines(
+        &opts.host,
+        &pair_url,
+        &plain_url,
+        local_pair_url.as_deref(),
+        scope,
+    );
+    for line in &lines {
+        println!("{line}");
+    }
 
     if opts.open {
-        open_browser_best_effort(pair_url.clone());
+        open_browser_best_effort(open_target_url(&pair_url, local_pair_url.as_deref()).to_string());
     }
 
     serve_ws_with_fallback(
@@ -101,23 +110,40 @@ fn banner_urls(host: &str, port: u16, code: &str) -> (String, String, Option<Str
     (pair_url, plain_url, local_pair_url)
 }
 
-fn print_banner(host: &str, pair_url: &str, plain_url: &str, local_pair_url: Option<&str>) {
-    println!("yi-agent Web UI 已启动");
-    println!("  首次打开（一次性自动登录，5 分钟内有效）:");
-    println!("    {pair_url}");
+/// 组装横幅输出行。安全警告只看实际铸造的权限级 `scope`（回环地址即 `Admin`），
+/// 而不是主机名字符串——`--host 127.0.0.2` 或解析到回环的主机名同样是 `Admin`。
+fn banner_lines(
+    host: &str,
+    pair_url: &str,
+    plain_url: &str,
+    local_pair_url: Option<&str>,
+    scope: Scope,
+) -> Vec<String> {
+    let mut lines = vec![
+        "yi-agent Web UI 已启动".to_string(),
+        "  首次打开（一次性自动登录，5 分钟内有效）:".to_string(),
+        format!("    {pair_url}"),
+    ];
     if let Some(local) = local_pair_url {
-        println!("  本机访问（监听 {host}）:");
-        println!("    {local}");
+        lines.push(format!("  本机访问（监听 {host}）:"));
+        lines.push(format!("    {local}"));
     }
-    println!("  已登录浏览器可直接访问:");
-    println!("    {plain_url}");
-    if host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "[::1]" {
-        println!(
+    lines.push("  已登录浏览器可直接访问:".to_string());
+    lines.push(format!("    {plain_url}"));
+    if scope != Scope::Admin {
+        lines.push(format!(
             "  安全提示: 正在监听非回环地址 {host}，启动配对码权限降级为 Control，\
              同一网络中的其他设备可访问此页面"
-        );
+        ));
     }
-    println!("按 Ctrl+C 停止");
+    lines.push("按 Ctrl+C 停止".to_string());
+    lines
+}
+
+/// `--open` 打开的目标：`0.0.0.0` / `::` 监听时优先用本机回环 URL（部分浏览器
+/// 与 Windows 上 0.0.0.0 不可访问），否则用横幅里的首次登录 URL。
+fn open_target_url<'a>(pair_url: &'a str, local_pair_url: Option<&'a str>) -> &'a str {
+    local_pair_url.unwrap_or(pair_url)
 }
 
 /// 尝试用系统默认浏览器打开 URL；失败只 warn，不中止服务。
@@ -167,7 +193,7 @@ mod tests {
 
     use crate::config::{Cli, Command};
     use crate::web::assets::{AssetSource, static_router};
-    use crate::web::scope_for_addr;
+    use crate::web::{banner_lines, open_target_url, scope_for_addr};
     use yi_agent_app_server::protocol::Scope;
 
     async fn get(app: &axum::Router, path: &str) -> (StatusCode, HeaderMap, String) {
@@ -267,6 +293,62 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert!(!body.contains("SECRET-MARKER"), "symlink leaked: {body}");
         }
+    }
+
+    #[test]
+    fn banner_omits_downgrade_warning_when_scope_is_admin_on_other_loopback_hosts() {
+        // `--host 127.0.0.2`（或解析到回环的主机名）仍铸造 Admin：横幅不能只看
+        // 字符串字面量而误报「降级为 Control」。
+        let lines = banner_lines(
+            "127.0.0.2",
+            "http://127.0.0.2:7292/?pair=CODE",
+            "http://127.0.0.2:7292/",
+            None,
+            Scope::Admin,
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("降级为 Control")),
+            "loopback host must not print a downgrade warning: {lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("127.0.0.2:7292")));
+    }
+
+    #[test]
+    fn banner_warns_downgrade_for_control_scope_and_keeps_host() {
+        let lines = banner_lines(
+            "0.0.0.0",
+            "http://0.0.0.0:7292/?pair=CODE",
+            "http://0.0.0.0:7292/",
+            Some("http://127.0.0.1:7292/?pair=CODE"),
+            Scope::Control,
+        );
+        let warning = lines
+            .iter()
+            .find(|line| line.contains("降级为 Control"))
+            .expect("non-loopback scope must print a downgrade warning");
+        assert!(
+            warning.contains("0.0.0.0"),
+            "warning should name the bound host: {warning}"
+        );
+        // 同时仍提示本机访问 URL。
+        assert!(lines.iter().any(|line| line.contains("127.0.0.1:7292")));
+    }
+
+    #[test]
+    fn open_target_prefers_local_loopback_url_for_wildcard_bind() {
+        let local = "http://127.0.0.1:7292/?pair=CODE";
+        assert_eq!(
+            open_target_url("http://0.0.0.0:7292/?pair=CODE", Some(local)),
+            local
+        );
+        assert_eq!(
+            open_target_url("http://[::]:7292/?pair=CODE", Some(local)),
+            local
+        );
+        assert_eq!(
+            open_target_url("http://127.0.0.1:7292/?pair=CODE", None),
+            "http://127.0.0.1:7292/?pair=CODE"
+        );
     }
 
     #[test]

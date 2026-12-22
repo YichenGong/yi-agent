@@ -7,13 +7,16 @@ import { AgentMessage, MarkdownText } from "./MarkdownText";
 import { readFileSync } from "node:fs";
 // @ts-ignore -- @tailwindcss/typography 以未类型化的 CJS 发布其样式表
 import typography from "@tailwindcss/typography/src/styles.js";
-import { stubTauriHost } from "../test/tauriHost";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn().mockResolvedValue(undefined),
 }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  restoreTauriHost();
+});
 /** 这组用例模拟 Tauri 桌面壳：外链走原生 opener，而不是浏览器的 `window.open`。 */
 beforeEach(stubTauriHost);
 
