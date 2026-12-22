@@ -88,6 +88,10 @@ export const zhCommon = {
   "common.tool.leadCloseThreadWithId": "关闭会话：{id}",
   "common.tool.leadDeleteThread": "删除会话",
   "common.tool.leadDeleteThreadWithId": "删除会话：{id}",
+  "common.tool.listSessions": "查看可对话会话",
+  "common.tool.listSessionsInProject": "查看会话（{project}）",
+  "common.tool.sendToSession": "向会话发消息",
+  "common.tool.sendToSessionWithBody": "向会话发消息：{message}",
 
   // —— 配对修复 ——
   "common.repair.deviceRemoved": "此设备已被桌面移除，请重新配对",

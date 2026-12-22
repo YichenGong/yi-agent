@@ -54,6 +54,24 @@ describe("toolCallSummary", () => {
     expect(toolCallSummary("lead_delete_thread", {})).toBe("删除会话");
   });
 
+  it("summarizes session messaging tools", () => {
+    expect(toolCallSummary("list_sessions", {})).toBe("查看可对话会话");
+    expect(toolCallSummary("list_sessions", { project: "backend" })).toBe("查看会话（backend）");
+    expect(toolCallSummary("send_to_session", { thread_id: "t1", message: "开始干活" })).toBe(
+      "向会话发消息：开始干活",
+    );
+    expect(toolCallSummary("send_to_session", {})).toBe("向会话发消息");
+  });
+
+  it("truncates session messaging summaries over 80 columns", () => {
+    const long = "x".repeat(200);
+    const out = toolCallSummary("send_to_session", { message: long });
+    expect(out).not.toBeNull();
+    expect(out!.startsWith("向会话发消息：")).toBe(true);
+    expect(out!.endsWith("...")).toBe(true);
+    expect(out!.length).toBeLessThanOrEqual(80);
+  });
+
   it("truncates lead tool summaries over 80 columns", () => {
     const long = "x".repeat(200);
     const out = toolCallSummary("lead_send_message", { message: long });
@@ -107,6 +125,14 @@ describe("toolCallSummary (en)", () => {
       expect(toolCallSummary("lead_delete_thread", { thread_id: "abc123" })).toBe(
         "Delete session: abc123",
       );
+      expect(toolCallSummary("list_sessions", {})).toBe("List sessions");
+      expect(toolCallSummary("list_sessions", { project: "backend" })).toBe(
+        "List sessions (backend)",
+      );
+      expect(toolCallSummary("send_to_session", { message: "ship it" })).toBe(
+        "Message session: ship it",
+      );
+      expect(toolCallSummary("send_to_session", {})).toBe("Message session");
       // 普通工具仍只回命令/路径原文，不翻译。
       expect(toolCallSummary("bash", { command: "git status" })).toBe("git status");
     } finally {
