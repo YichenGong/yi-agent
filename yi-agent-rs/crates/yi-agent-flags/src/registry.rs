@@ -20,6 +20,9 @@ pub const LEAD_AGENT_FLAG: &str = "lead_agent";
 /// 远程 SSH 执行的总开关。dev-only：stable 构建下恒关（spec §5.3.1）。
 pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 
+/// 普通会话跨项目异步互聊的总开关。dev-only，默认关闭。
+pub const SESSION_MESSAGING_FLAG: &str = "session_messaging";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -31,6 +34,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: REMOTE_SSH_FLAG,
         summary: "远程执行：经 ssh 在远端项目里跑常驻 app-server，手机可见",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: SESSION_MESSAGING_FLAG,
+        summary: "会话互聊：允许不同项目的普通会话互相发现并异步发送消息",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -93,6 +103,14 @@ mod tests {
             !def.default,
             "remote ssh must default to off: it is dev-only"
         );
+        assert!(!def.summary.is_empty());
+        assert!(!def.owner.is_empty());
+    }
+
+    #[test]
+    fn the_session_messaging_flag_is_registered() {
+        let def = find("session_messaging").expect("session_messaging must be in the registry");
+        assert!(!def.default, "session_messaging must default to off");
         assert!(!def.summary.is_empty());
         assert!(!def.owner.is_empty());
     }
