@@ -952,6 +952,11 @@ export default function App() {
     void pairBootstrapRef.current.then((result) => {
       if (!live) return;
       if (result.status === "paired") {
+        // 与手动配对 `onPaired` 同口径：先重置缓存范围再 bump 版本号，
+        // 否则旧服务端的列表/选中项会挂到新连接上。
+        void resetCacheScope().catch(() => {
+          /* 清理失败：scope 键保持旧值，下次启动会重试。 */
+        });
         setBrowserPairing({ checking: false });
         prefs.setPairingVersion((v) => v + 1);
         return;

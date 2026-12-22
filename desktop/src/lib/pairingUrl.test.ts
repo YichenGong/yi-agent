@@ -55,6 +55,15 @@ describe("sameOriginWsUrl", () => {
   it("uses the global location when no location is injected", () => {
     expect(sameOriginWsUrl()).toBe(`ws://${location.host}/ws`);
   });
+
+  it("returns an empty string when globalThis.location is undefined", () => {
+    vi.stubGlobal("location", undefined);
+    try {
+      expect(sameOriginWsUrl()).toBe("");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("inferWebDeviceName", () => {
@@ -85,6 +94,22 @@ describe("consumePairCodeFromUrl", () => {
     const storage = storages();
     const result = await consumePairCodeFromUrl({
       location: locationWith({ search: "?foo=bar", hash: "#top" }),
+      replaceState,
+      storage,
+      redeem,
+    });
+    expect(result).toEqual({ status: "none" });
+    expect(redeem).not.toHaveBeenCalled();
+    expect(replaceState).not.toHaveBeenCalled();
+    expect(storage.getItem(REMOTE_STORAGE_KEY)).toBeNull();
+  });
+
+  it("treats an empty ?pair= value as a no-op without side effects", async () => {
+    const redeem = vi.fn();
+    const replaceState = vi.fn();
+    const storage = storages();
+    const result = await consumePairCodeFromUrl({
+      location: locationWith({ search: "?pair=&foo=bar", hash: "#top" }),
       replaceState,
       storage,
       redeem,

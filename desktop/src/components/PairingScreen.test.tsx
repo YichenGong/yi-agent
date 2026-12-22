@@ -94,6 +94,11 @@ describe("PairingScreen browser defaults", () => {
     render(<PairingScreen redeem={vi.fn()} storage={storages()} />);
     expect(fields().url.value).toBe("");
   });
+
+  it('defaults the device name to "Web Browser" in a plain browser', () => {
+    render(<PairingScreen redeem={vi.fn()} storage={storages()} />);
+    expect(fields().name.value).toBe("Web Browser");
+  });
 });
 
 describe("PairingScreen validation", () => {
@@ -319,7 +324,7 @@ describe("PairingScreen QR scan", () => {
     fireEvent.click(screen.getByRole("button", { name: "扫码" }));
 
     await waitFor(() =>
-      expect(redeem).toHaveBeenCalledWith("wss://r/ws", "ABCD-EFGH", "iPhone"),
+      expect(redeem).toHaveBeenCalledWith("wss://r/ws", "ABCD-EFGH", "Web Browser"),
     );
     expect(storedRemoteConfig(storage)).toEqual({
       url: "wss://r/ws",

@@ -56,9 +56,13 @@ export type ConsumePairResult =
 /**
  * Build the same-origin WebSocket URL for the browser UI:
  * `http:` → `ws://host/ws`, `https:` → `wss://host/ws`.
+ *
+ * Returns an empty string when there is no location to derive an origin from
+ * (SSR / bare test environments), rather than throwing on `undefined.protocol`.
  */
 export function sameOriginWsUrl(loc?: Pick<Location, "protocol" | "host">): string {
   const target = loc ?? globalThis.location;
+  if (!target) return "";
   const scheme = target.protocol === "https:" ? "wss:" : "ws:";
   return `${scheme}//${target.host}/ws`;
 }
