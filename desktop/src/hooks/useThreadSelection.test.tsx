@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ContentMetaItem } from "../lib/contentMetaIndex";
 import type { Item } from "../lib/protocol";
@@ -11,6 +11,7 @@ import { ThreadStore } from "../lib/threadStore";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "../lib/transcriptEviction";
 import { useThreadSelection, type ThreadSelectionDeps } from "./useThreadSelection";
+import { stubTauriHost } from "../test/tauriHost";
 
 /**
  * `useThreadSelection` 的四条契约（brief 里的 1–4）。
@@ -103,6 +104,11 @@ function requestSpy(deps: ThreadSelectionDeps): ReturnType<typeof vi.fn> {
   return (deps.clientRef.current as unknown as { request: ReturnType<typeof vi.fn> })
     .request;
 }
+
+beforeEach(() => {
+  // 夹具覆盖 Tauri 桌面路径；远端用例再额外持久化配对绑定。
+  stubTauriHost();
+});
 
 afterEach(() => {
   localStorage.clear();

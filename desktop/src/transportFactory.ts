@@ -4,6 +4,7 @@ import {
   type StorageLike,
   storedRemoteConfig,
 } from "./lib/remoteConfig";
+import { isTauriRuntime } from "./lib/platform";
 import { LOCAL_SLOT, type Slot } from "./lib/slots";
 import { tauriTransport } from "./tauriTransport";
 import { racedWsTransport, wsTransport } from "./wsTransport";
@@ -50,7 +51,14 @@ export function transportFactory(
         (globalThis.localStorage as StorageLike | undefined) ??
         emptyStorage,
     );
-  if (!config) return tauriTransport(slot);
+  if (!config) {
+    // 普通浏览器里没有 Tauri IPC 也没有本机侧车：静默回落到 `tauriTransport`
+    // 只会无限重连一个不存在的宿主。正常路径已被配对页拦住，这里显式报错。
+    if (!isTauriRuntime()) {
+      throw new Error("no remote configuration in browser runtime; pair first");
+    }
+    return tauriTransport(slot);
+  }
 
   // 桌面端的远端槽位（SSH 服务器）走 Tauri 桥接，不经过中继：Rust 侧按
   // `remote.json` 起 ssh 子进程，帧仍从 `app-server://message/<slot>` 回来。

@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RpcClient } from "../lib/rpc";
 import type { Slot } from "../lib/slots";
@@ -10,6 +10,7 @@ import { TranscriptResidencyTracker } from "../lib/transcriptEviction";
 import { ClientRegistry } from "../lib/clientRegistry";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { useThreadMutations, type ThreadMutationsDeps } from "./useThreadMutations";
+import { stubTauriHost } from "../test/tauriHost";
 
 /**
  * `useThreadMutations` 的四条契约（brief 里的 1–4）。
@@ -90,6 +91,11 @@ function requestSpy(deps: ThreadMutationsDeps): ReturnType<typeof vi.fn> {
   return (deps.clientRef.current as unknown as { request: ReturnType<typeof vi.fn> })
     .request;
 }
+
+beforeEach(() => {
+  // 夹具覆盖 Tauri 桌面路径（本地侧车，无配对配置）。
+  stubTauriHost();
+});
 
 afterEach(() => {
   localStorage.clear();

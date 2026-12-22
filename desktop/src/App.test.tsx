@@ -606,6 +606,10 @@ import { nextReconnectDelay } from "./lib/reconnect";
 import { FOREGROUND_PROBE_TIMEOUT_MS } from "./hooks/connectionLifecycle";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
+import { stubTauriHost } from "./test/tauriHost";
+
+const PHONE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 
 // jsdom 没有 `URL.createObjectURL`，而待发图片的 chip 会经 `AttachmentThumb` →
 // `useImageData` 真的去 `image/read` 取字节、建对象 URL（hook 的缓存按 path 全局
@@ -614,6 +618,9 @@ URL.createObjectURL = vi.fn(() => "blob:test-thumb");
 URL.revokeObjectURL = vi.fn();
 
 beforeEach(() => {
+  // 这组用例模拟 Tauri 桌面壳（IPC + 本地侧车）。jsdom 默认 window 没有
+  // `__TAURI_INTERNALS__`，不显式打桩会被当成浏览器 Web UI（`isRemoteClient()` 为真）。
+  stubTauriHost();
   clients.length = 0;
   state.mode = "normal";
   state.failSet = false;
@@ -1145,11 +1152,14 @@ describe("App cross-device unread sync", () => {
  * 门控限定 `isMobile && offline`：桌面端不受影响。
  */
 describe("App offline unread suppression", () => {
-  const asRemote = () =>
+  const asRemote = () => {
+    // 已配对的手机：手机布局现在由 isIos()/窄视口决定，不再由配对信号推断。
+    state.platformUa = PHONE_UA;
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
     );
+  };
   const unreadDot = () => document.querySelector('[aria-label="Unread"]');
 
   it("hides the unread dot on the phone while disconnected", async () => {
@@ -4223,12 +4233,14 @@ describe("App remote subscription wiring (S2)", () => {
 // 手机端布局：桌面是两列常驻，390pt 的屏幕上聊天区会被挤到看不清。手机把会话
 // 侧栏改成抽屉（默认收起、选中即收），并隐藏子 agent 栏；桌面 build 完全不变。
 describe("App mobile layout (phone client)", () => {
-  /** 持久化 relay 绑定 —— 这正是 `isRemoteClient()` 为真的信号。 */
-  const asRemote = () =>
+  /** 已配对的手机：配对决定传输，UA 决定布局（见 `useIsMobile`）。 */
+  const asRemote = () => {
+    state.platformUa = PHONE_UA;
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
     );
+  };
 
   it("keeps the session drawer closed until the toggle opens it", async () => {
     asRemote();
@@ -4287,12 +4299,14 @@ describe("App mobile layout (phone client)", () => {
 // 打开抽屉是用户表达「我要看列表」的最强信号，此刻拉一次是零成本的兜底。
 // 只在已连接时拉：未连接时 `refreshThreads` 也发不出去，但别白开一次请求路径。
 describe("App mobile sidebar drawer refreshes the list", () => {
-  /** 持久化 relay 绑定 —— 这正是 `isRemoteClient()` 为真的信号。 */
-  const asRemote = () =>
+  /** 已配对的手机：配对决定传输，UA 决定布局。 */
+  const asRemote = () => {
+    state.platformUa = PHONE_UA;
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
     );
+  };
 
   const listCalls = () => clients[0].requests.filter((r) => r.method === "thread/listAll").length;
 
@@ -4349,6 +4363,7 @@ describe("App sidebar wrapper constrains height", () => {
   });
 
   it("keeps the height constraint on the phone drawer wrapper too", async () => {
+    state.platformUa = PHONE_UA;
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
@@ -4615,6 +4630,7 @@ describe("App 会话详情栏的开合", () => {
   });
 
   it("手机端不渲染场景入口（那里栏与面板都是抽屉）", async () => {
+    state.platformUa = PHONE_UA;
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
@@ -5899,11 +5915,13 @@ describe("App 远端图片上传", () => {
 });
 
 describe("App 输入框提示按平台分流", () => {
-  const asRemote = () =>
+  const asRemote = () => {
+    state.platformUa = PHONE_UA;
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
     );
+  };
 
   it("shows the newline hint (no Shift+Enter) on the phone client", async () => {
     asRemote();
@@ -9078,6 +9096,7 @@ describe("App 旁支视图", () => {
   it("lets a read-only device open nothing and refuses a question", async () => {
     // Observe：单活模型已删除旁观入口。只读设备连 `/side` 都不能开，
     // 带问题更必须当场拒绝并保留原文（spec §7「去掉 Observe 旁观入口」）。
+    state.platformUa = PHONE_UA;
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({
@@ -9087,7 +9106,7 @@ describe("App 旁支视图", () => {
       }),
     );
     await readyWithSide();
-    // 一旦有远端配置，前端就是手机布局——Enter 是换行，命令走主动作按钮。
+    // 已配对的 iPhone：手机布局，Enter 是换行，命令走主动作按钮。
     expect(document.documentElement.dataset.mobile).toBe("true");
 
     reset();
@@ -9908,6 +9927,7 @@ describe("App 灵动岛与手机端", () => {
   it("hides the island toggle on the phone but keeps the 特色功能 tab", async () => {
     // 已配对的手机客户端：设置走两级导航，分类列表里必须有「特色功能」，
     // 进去之后没有灵动岛开关（浮窗在桌面主机上）。
+    state.platformUa = PHONE_UA;
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
@@ -10073,8 +10093,7 @@ describe("App 项目看板入口", () => {
   });
 
   it("手机端打开项目看板时渲染移动端单列看板视图", async () => {
-    // 手机端判定走 isIos() / 已持久化的 relay 绑定，与 matchMedia 无关，
-    // 所以这里用与其它 iOS 用例相同的方式摆出「已配对的手机」现场。
+    // 手机端布局由 isIos()/窄视口决定；这里摆出「已配对的 iPhone」现场。
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({

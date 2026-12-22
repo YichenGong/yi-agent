@@ -417,6 +417,22 @@ html[data-mobile="true"] {
 }
 
 /*
+ * 浏览器 Web UI（`yi-agent web`）不是 Tauri 壳：没有 macOS 红绿灯，也没有窗口
+ * 拖拽区。`applyHostDataset()` 把 `<html data-host>` 写成 `web` 时：
+ * - 只收起侧栏顶部那条空的拖拽条（`[data-sidebar-top] .app-titlebar`，h-9 纯占位）。
+ *   主区顶栏在 macOS 上也带 `.app-titlebar` 类，但它里面托管着侧栏展开与详情面板
+ *   开关，不能整条隐藏——所以选择器必须限定到侧栏的 `[data-sidebar-top]`。
+ * - 主区顶栏不再给 macOS 红绿灯留 76px 的 `padding-left`（`MainLayout` 在侧栏
+ *   收起时写了 `pl-[76px]`，那 76px 在浏览器里只会把按钮挤偏）。
+ */
+[data-host="web"] [data-sidebar-top] .app-titlebar {
+  display: none;
+}
+[data-host="web"] [data-main-topbar] {
+  padding-left: 0;
+}
+
+/*
  * 宽度与「点击穿透」：`.app-sidebar` 是 `fixed` 的包裹层（见上方抽屉规则）；桌面记忆
  * 下来的 256px 宽度只写在内层 `aside` 的 `style.width` 上，手机上不再按视口比例取宽
  * ——那个 82vw 会与 `aside` 的宽度脱钩。

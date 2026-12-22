@@ -1,10 +1,15 @@
 /**
  * Platform branches for behavior that differs between the desktop build (Tauri
- * IPC, native dialogs) and the remote iOS build (a plain webview, no sidecar).
+ * IPC, native dialogs) and the browser/remote builds (a plain webview or page,
+ * no sidecar).
  *
- * The remote client is identified by the same persisted signal
- * `transportFactory` uses (`lib/remoteConfig`), so both agree on what "remote"
- * means.
+ * Three runtime facts are kept orthogonal:
+ * - `isTauriRuntime()` — is there a Tauri IPC host at all?
+ * - `isRemoteClient()` — must traffic go over the relay WebSocket instead of
+ *   the Tauri bridge? True for every non-Tauri runtime (iOS app and the
+ *   `yi-agent web` browser UI), and for a Tauri build that has a persisted
+ *   relay binding.
+ * - `isIos()` / `useIsMobile()` — layout shape only, never transport.
  */
 
 import { type StorageLike, storedRemoteConfig } from "./remoteConfig";
@@ -16,9 +21,38 @@ function defaultStorage(): StorageLike {
   return (globalThis.localStorage as StorageLike | undefined) ?? emptyStorage;
 }
 
-/** True when this build is a paired remote client (the iOS app), not the desktop. */
-export function isRemoteClient(storage: StorageLike = defaultStorage()): boolean {
-  return storedRemoteConfig(storage) !== null;
+/** Minimal window shape needed to tell whether Tauri IPC is present. */
+export interface TauriWindowLike {
+  __TAURI_INTERNALS__?: unknown;
+}
+
+/**
+ * True when running inside the Tauri shell (desktop app, or the Tauri iOS
+ * webview). The Tauri runtime injects `window.__TAURI_INTERNALS__`; a plain
+ * browser page (`yi-agent web` / Vite dev server) never has it.
+ *
+ * `win` is injectable so pure logic stays unit-testable without touching the
+ * global object.
+ */
+export function isTauriRuntime(win?: TauriWindowLike): boolean {
+  const target =
+    win ??
+    (typeof window === "undefined" ? undefined : (window as unknown as TauriWindowLike));
+  return Boolean(
+    target && "__TAURI_INTERNALS__" in target && target.__TAURI_INTERNALS__ !== undefined,
+  );
+}
+
+/**
+ * True when traffic must go over the relay WebSocket: every non-Tauri runtime
+ * (the iOS app, the `yi-agent web` browser UI) plus a Tauri build that has a
+ * persisted relay binding.
+ */
+export function isRemoteClient(
+  storage: StorageLike = defaultStorage(),
+  tauri: boolean = isTauriRuntime(),
+): boolean {
+  return !tauri || storedRemoteConfig(storage) !== null;
 }
 
 /**
@@ -133,6 +167,26 @@ export function applyPlatformAttribute(
   if (doc?.documentElement) {
     doc.documentElement.dataset.platform = detectPlatform();
   }
+}
+
+/** Host kind written to `<html data-host>`: Tauri shell vs plain browser. */
+export type HostKind = "tauri" | "web";
+
+/**
+ * 把宿主类型写到 `<html data-host>`，供 CSS 区分 Tauri 壳与浏览器 Web UI
+ * （例如浏览器下不需要 macOS 交通灯留白与自绘拖拽标题栏）。
+ *
+ * 没有 DOM 的环境（node 单测）直接跳过，不抛错；返回值始终是本次判定。
+ */
+export function applyHostDataset(
+  doc: PlatformRoot | undefined = typeof document === "undefined" ? undefined : document,
+  tauri: boolean = isTauriRuntime(),
+): HostKind {
+  const host: HostKind = tauri ? "tauri" : "web";
+  if (doc?.documentElement) {
+    doc.documentElement.dataset.host = host;
+  }
+  return host;
 }
 
 // 模块加载即生效：`main.tsx` 在首帧前 import 本模块，CSS 的选择器在首帧就能匹配。

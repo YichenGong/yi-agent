@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createHandshakeRecovery, planTailPrefetch } from "./useHandshakeRecovery";
 import type { PrefetchedTail } from "./useHandshakeRecovery";
@@ -10,6 +10,7 @@ import { ClientRegistry } from "../lib/clientRegistry";
 import { LOCAL_SLOT } from "../lib/slots";
 import type { RpcClient } from "../lib/rpc";
 import type { HandshakePerfSummary, SelectPath } from "../lib/handshakePerf";
+import { stubTauriHost } from "../test/tauriHost";
 
 /**
  * 握手与轨迹就绪的**顺序**契约。
@@ -262,6 +263,11 @@ function harness(
     finish: () => finishInitialize?.(),
   };
 }
+
+beforeEach(() => {
+  // 夹具默认模拟 Tauri 桌面壳；手机端用例再持久化配对绑定。
+  stubTauriHost();
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
