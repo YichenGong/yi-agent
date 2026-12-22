@@ -158,30 +158,19 @@ impl LiveParentSource {
         &self.publisher
     }
 
-    /// Republish the parent's current provider/config/history.
+    /// Republish the parent's current provider/config/session bindings.
     ///
-    /// A failed rebuild (the agent has no forkable history, e.g. right after a
-    /// clear, or its history exceeds the side budget) marks the published source
-    /// unavailable with the same reason a reader would have got, so later opens
-    /// fail with a real cause instead of silently serving the previous state.
+    /// A failed rebuild (its history exceeds the side budget) marks the
+    /// published source unavailable with the same reason a reader would have
+    /// got, so later opens fail with a real cause instead of silently serving
+    /// the previous state.
     ///
-    /// **The parent's session lock is never held across the statistics.** The
-    /// budget check serialises every message, so doing it under the lock would
-    /// stall the parent's next turn for as long as the snapshot takes. The clone
-    /// under the lock is bounded by the message list itself; measuring and the rest
-    /// of the assembly happen after the guard is dropped.
+    /// The published source keeps sharing the live `agent`'s `Session` `Arc`
+    /// (budget measurement runs outside the lock on a temporary clone inside
+    /// `source_from_live_agent`), so messages committed during an in-flight
+    /// turn remain immediately visible to `/side`.
     pub fn refresh(&self, agent: &yi_agent_core::Agent) {
-        // Clone the committed history under the lock, then drop it. Everything
-        // below works on the owned copy.
-        let history = {
-            let bindings = agent.snapshot_bindings();
-            let guard = bindings
-                .session
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.messages().to_vec()
-        };
-        let next = match source_from_history(history, agent, self.primary.clone()) {
+        let next = match source_from_live_agent(agent, self.primary.clone()) {
             Ok(source) => source,
             Err(error) => {
                 self.publisher.mark_unavailable(error.reason);
@@ -196,46 +185,6 @@ impl LiveParentSource {
         };
         update.commit(next);
     }
-}
-
-/// Build a live source from an **already cloned** history.
-///
-/// The budget check runs on the owned copy, so no session lock is held while it
-/// serialises every message. Provider, config and gate still come from the live
-/// bindings: only the history was copied.
-fn source_from_history(
-    history: Vec<yi_agent_core::Message>,
-    agent: &yi_agent_core::Agent,
-    primary: PathBuf,
-) -> yi_agent_runtime::side_conversation::SideResult<
-    yi_agent_runtime::side_conversation::EffectiveSideSource,
-> {
-    use yi_agent_runtime::side_conversation::{EffectiveSideSource, SideError, SideErrorReason};
-    yi_agent_core::measure_messages(&history, &yi_agent_core::ManagedRunLimits::side_defaults())
-        .map_err(|error| {
-            SideError::new(
-                SideErrorReason::SnapshotTooLarge,
-                format!("父会话历史超出旁支预算：{error}"),
-            )
-        })?;
-    let bindings = agent.snapshot_bindings();
-    let config = bindings
-        .effective_config
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    Ok(EffectiveSideSource {
-        session: Arc::new(std::sync::Mutex::new(
-            yi_agent_core::Session::from_messages(history),
-        )),
-        provider: bindings.provider,
-        config,
-        primary,
-        revision: 1,
-        generation: 1,
-        provider_gate: bindings.provider_gate,
-        effective_config: Some(bindings.effective_config),
-    })
 }
 
 impl Drop for LiveParentSource {
@@ -443,5 +392,88 @@ mod tests {
             "an empty parent must still be reported as not started, not inherited as empty",
         );
         assert_eq!(error.reason, SideErrorReason::ParentNotStarted);
+    }
+
+    /// Regression for kanban/live first-turn `/side`: `turn_driver` calls
+    /// `refresh(&agent)` right before the first turn starts (e.g. skills
+    /// catalog or MCP refresh) while the session is still empty. Messages
+    /// committed by the running agent during that turn must be visible to
+    /// `snapshot()` without waiting for the turn to finish and call `refresh`
+    /// again.
+    #[tokio::test]
+    async fn refresh_before_first_turn_keeps_tracking_live_session_progress() {
+        let parents = Arc::new(LiveSideParents::new());
+        let agent = parent_agent(false);
+        let installed = LiveParentSource::install(
+            Arc::clone(&parents),
+            "kanban-1",
+            &agent,
+            std::path::Path::new("/tmp"),
+        )
+        .expect("an empty live parent still publishes");
+
+        // Pre-turn skills/MCP refresh happens while history is still empty.
+        installed.refresh(&agent);
+
+        // The first turn starts and commits user + assistant messages into the
+        // live agent's session while the turn is still running.
+        {
+            let handle = agent.session_handle();
+            let mut guard = handle.lock().unwrap();
+            guard.push(yi_agent_core::Message::user("执行看板卡片任务"));
+            guard.push(yi_agent_core::Message::assistant(vec![
+                yi_agent_core::ContentBlock::Text("已完成第一步分析".into()),
+            ]));
+        }
+
+        let snapshot = installed
+            .publisher()
+            .snapshot()
+            .await
+            .expect("snapshot must see messages committed after a pre-turn refresh");
+        let messages = snapshot.session.lock().unwrap().messages().to_vec();
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(
+            serialized.contains("执行看板卡片任务") && serialized.contains("已完成第一步分析"),
+            "snapshot must include live in-turn messages: {serialized}"
+        );
+    }
+
+    /// Even after a mid-session `refresh`, later messages committed to the same
+    /// agent's session must remain visible to subsequent snapshots without
+    /// requiring another `refresh`.
+    #[tokio::test]
+    async fn refresh_keeps_live_session_attached_for_subsequent_commits() {
+        let parents = Arc::new(LiveSideParents::new());
+        let agent = parent_agent(true);
+        let installed = LiveParentSource::install(
+            Arc::clone(&parents),
+            "p-live",
+            &agent,
+            std::path::Path::new("/tmp"),
+        )
+        .expect("history publishes");
+
+        installed.refresh(&agent);
+
+        agent
+            .session_handle()
+            .lock()
+            .unwrap()
+            .push(yi_agent_core::Message::assistant(vec![
+                yi_agent_core::ContentBlock::Text("刷新后本轮新增内容".into()),
+            ]));
+
+        let snapshot = installed
+            .publisher()
+            .snapshot()
+            .await
+            .expect("snapshot must succeed");
+        let messages = snapshot.session.lock().unwrap().messages().to_vec();
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(
+            serialized.contains("刷新后本轮新增内容"),
+            "snapshot must see commits pushed after refresh: {serialized}"
+        );
     }
 }

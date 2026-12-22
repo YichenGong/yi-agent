@@ -308,24 +308,24 @@ pub fn source_from_live_agent(
     primary: impl Into<PathBuf>,
 ) -> SideResult<EffectiveSideSource> {
     let bindings = agent.snapshot_bindings();
-    // Measure outside the lock: `measure_side_history` serialises every message, and
-    // holding the parent's session lock for that would stall its next turn.
-    {
+    // Clone under the lock and measure outside: `measure_messages` serialises
+    // every message, and holding the parent's session lock for that would stall
+    // its next turn. The returned source still shares `bindings.session` so
+    // commits during an in-flight turn remain visible to `/side`.
+    let history = {
         let guard = bindings
             .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        yi_agent_core::measure_side_history(
-            &guard,
-            &yi_agent_core::ManagedRunLimits::side_defaults(),
-        )
+        guard.messages().to_vec()
+    };
+    yi_agent_core::measure_messages(&history, &yi_agent_core::ManagedRunLimits::side_defaults())
         .map_err(|error| {
             SideError::new(
                 SideErrorReason::SnapshotTooLarge,
                 format!("父会话历史超出旁支预算：{error}"),
             )
         })?;
-    }
     // Note: an *empty* history is published, not rejected. A live parent is
     // authoritative even when it has nothing yet: falling through to the cold
     // path would read the file copy instead, which can be older than what the
