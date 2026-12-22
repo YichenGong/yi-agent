@@ -6,7 +6,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { isIos, isRemoteClient } from "./lib/platform";
+import { isIos, isRemoteClient, isTauriRuntime } from "./lib/platform";
 import { storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
 import {
@@ -87,6 +87,7 @@ import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
 import type { ThreadMode } from "./lib/threadPermissionMode";
 import type { SettingsTabId } from "./components/SettingsDialog";
 import { needsPairing } from "./components/PairingScreen";
+import { consumePairCodeFromUrl } from "./lib/pairingUrl";
 import { readListCache, DESKTOP_THREAD_LIST_CACHE_KEY } from "./lib/sessionCache";
 import type { Session } from "./lib/session";
 import { resetCacheScope } from "./lib/cacheScope";
@@ -920,6 +921,62 @@ export default function App() {
     setCurrentError,
     isMobile,
   });
+
+  /**
+   * 浏览器（非 Tauri）首启 `?pair=` 引导态。
+   *
+   * 首帧就按 URL 判定，避免在兑换完成前闪现配对表单或抢跑常规连接；
+   * 兑换成功后 bump `pairingVersion` 走常规 WS 连接，失败时保留提示供配对页展示。
+   */
+  const [browserPairing, setBrowserPairing] = useState<{
+    checking: boolean;
+    notice?: string;
+  }>(() => {
+    if (isTauriRuntime()) return { checking: false };
+    const search = typeof window === "undefined" ? "" : window.location.search;
+    const code = new URLSearchParams(search).get("pair") ?? "";
+    return { checking: code.length > 0 };
+  });
+  const pairBootstrapRef = useRef<Promise<Awaited<ReturnType<typeof consumePairCodeFromUrl>>> | null>(null);
+  useEffect(() => {
+    // 仅非 Tauri 浏览器首启执行一次；desktop/Tauri 走既有侧车路径。
+    if (isTauriRuntime()) return;
+    if (pairBootstrapRef.current === null) {
+      const search = typeof window === "undefined" ? "" : window.location.search;
+      const code = new URLSearchParams(search).get("pair") ?? "";
+      // 没有一次性码：首帧 `checking` 已是 false，无需再写状态。
+      if (code.length === 0) return;
+      pairBootstrapRef.current = consumePairCodeFromUrl();
+    }
+    let live = true;
+    void pairBootstrapRef.current.then((result) => {
+      if (!live) return;
+      if (result.status === "paired") {
+        setBrowserPairing({ checking: false });
+        prefs.setPairingVersion((v) => v + 1);
+        return;
+      }
+      if (result.status === "failed") {
+        let hasConfig = false;
+        try {
+          hasConfig = storedRemoteConfig(localStorage) !== null;
+        } catch {
+          // storage 不可用按「没有配置」处理，交给配对页。
+        }
+        if (hasConfig) {
+          setBrowserPairing({ checking: false });
+          return;
+        }
+        setBrowserPairing({ checking: false, notice: result.message });
+        return;
+      }
+      setBrowserPairing({ checking: false });
+    });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const languageLocale = resolveLanguage(prefs.language);
   const tagNames = useMemo<Record<TagId, string>>(
@@ -2067,6 +2124,8 @@ export default function App() {
 
 
   useEffect(() => {
+    // 浏览器 `?pair=` 兑换仍在进行：不要抢跑建连，等兑换结果决定是否 bump。
+    if (browserPairing.checking) return;
     // iOS 首启还没配对：这一步不能建客户端。`transportFactory` 此时只可能落到
     // `tauriTransport()`，而 iOS 上根本没有 Tauri IPC——那正是要避开的死路。
     // 配对把配置落盘并 bump 版本号后本 effect 重跑，这一次才真的去连 ws。
@@ -2403,7 +2462,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", lifecycle.onForegroundWake);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prefs.pairingVersion]);
+  }, [prefs.pairingVersion, browserPairing.checking]);
 
 
 
@@ -2541,6 +2600,7 @@ export default function App() {
     <PairingShell
       repairing={prefs.repairing}
       repairNotice={prefs.repairNotice}
+      pairingNotice={browserPairing.notice}
       onPaired={() => {
         void resetCacheScope().catch(() => {
           /* 清理失败：scope 键保持旧值，下次启动会重试。
@@ -3128,7 +3188,13 @@ export default function App() {
         都要能读设置页，也得让 App 自己的子树统一走 Context 取接缝，不必逐层透传。
       */}
       <AppServicesProvider value={appServices}>
-        {needsPairing(isIos()) || prefs.repairing ? shell : body}
+        {browserPairing.checking ? (
+          <div className="flex h-screen items-center justify-center bg-surface p-4 text-fg">
+            <p role="status" className="text-xs text-fg-muted">
+              {tr("pairing.bootstrap")}
+            </p>
+          </div>
+        ) : needsPairing(isIos()) || prefs.repairing ? shell : body}
       </AppServicesProvider>
     </I18nProvider>
   );

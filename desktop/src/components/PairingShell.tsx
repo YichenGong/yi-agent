@@ -18,6 +18,8 @@ export interface PairingShellProps {
   repairing: boolean;
   /** 重配页的提示文案（为什么被弹回来）。 */
   repairNotice: string | null;
+  /** 浏览器首启 `?pair=` 兑换失败时的提示（非重配页也展示）。 */
+  pairingNotice?: string;
   /** 配对成功：落盘后重置缓存范围并 bump 版本号，触发重建连接。 */
   onPaired: () => void;
   /** 重配页「取消」：退出重配并记住用户已经答过。 */
@@ -36,12 +38,19 @@ const emptyStorageLike: StorageLike = {
 export function PairingShell({
   repairing,
   repairNotice,
+  pairingNotice,
   onPaired,
   onCancelRepair,
   onRepaired,
 }: PairingShellProps) {
   if (!repairing) {
-    return <PairingScreen onPaired={onPaired} redeem={defaultRedeem} />;
+    return (
+      <PairingScreen
+        notice={pairingNotice}
+        onPaired={onPaired}
+        redeem={defaultRedeem}
+      />
+    );
   }
   return (
     <PairingScreen

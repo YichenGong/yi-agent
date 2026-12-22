@@ -247,6 +247,7 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "pairing.connectFailed": "Cannot connect to the server",
   "pairing.notPairingQr": "Not a valid pairing QR code",
   "pairing.cameraUnavailable": "Cannot access the camera; you can enter the code manually",
+  "pairing.bootstrap": "Connecting to local service…",
 
   "qr.preview": "Camera preview",
 

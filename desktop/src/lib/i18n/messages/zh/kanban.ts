@@ -257,6 +257,7 @@ export const zhKanban = {
   "pairing.connectFailed": "无法连接服务器",
   "pairing.notPairingQr": "不是有效的配对二维码",
   "pairing.cameraUnavailable": "无法访问相机，可手输配对码",
+  "pairing.bootstrap": "正在连接本地服务…",
 
   // —— 扫码 ——
   "qr.preview": "相机预览",

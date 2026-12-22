@@ -6,7 +6,8 @@ import type { Scope } from "../lib/generated/Scope";
 import { QrScanner } from "./QrScanner";
 import type { ScanResultHandler } from "../lib/qrScanner";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
-import { isIos } from "../lib/platform";
+import { isIos, isTauriRuntime } from "../lib/platform";
+import { sameOriginWsUrl } from "../lib/pairingUrl";
 import {
   type StorageLike,
   type RemoteConfig,
@@ -143,7 +144,9 @@ export function PairingScreen({
   enableScan,
   scan,
 }: PairingScreenProps) {
-  const [url, setUrl] = useState(initialUrl ?? "");
+  const [url, setUrl] = useState(
+    () => initialUrl ?? (isTauriRuntime() ? "" : sameOriginWsUrl()),
+  );
   const { t } = useI18n();
   const [code, setCode] = useState("");
   const [deviceName, setDeviceName] = useState(() => inferDeviceName());
@@ -520,6 +523,10 @@ function ScanHost({
  * `storedRemoteConfig` 对损坏/缺失的值一律返回 null，所以「读不出来」与「没配过」
  * 走同一条路：进配对表单，而不是掉进无 Tauri 的死路。
  */
-export function needsPairing(isIos: boolean, storage: StorageLike = defaultStorage()): boolean {
-  return isIos && storedRemoteConfig(storage) === null;
+export function needsPairing(
+  isIos: boolean,
+  storage: StorageLike = defaultStorage(),
+  tauri: boolean = isTauriRuntime(),
+): boolean {
+  return (!tauri || isIos) && storedRemoteConfig(storage) === null;
 }
