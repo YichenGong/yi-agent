@@ -47,7 +47,7 @@ import type { useSubagentTrace } from "../hooks/useSubagentTrace";
 import type { useTranscriptSearch } from "../hooks/useTranscriptSearch";
 import type { SettingsTabId } from "./SettingsDialog";
 
-import { isMacOS, isRemoteClient, modKeyLabel } from "../lib/platform";
+import { isMacOS, isRemoteClient, isTauriRuntime, modKeyLabel } from "../lib/platform";
 import { formatError } from "../lib/errorMessage";
 import { sideItemsForChat } from "../lib/sideItems";
 import { NO_SUBAGENTS } from "../lib/protocol";
@@ -111,7 +111,8 @@ export interface MainLayoutModel {
   selection: Pick<ThreadSelection, "selectThread" | "loadOlderItems">;
   mutations: Pick<
     ThreadMutations,
-    | "newThread"
+    | "selectRemoteDir"
+    | "closeRemotePicker"
     | "browseWorkspace"
     | "saveTagName"
     | "changeThreadModel"
@@ -169,7 +170,6 @@ export interface MainLayoutModel {
     remoteNeedsModels: boolean;
     setRemoteNeedsModels: (v: boolean) => void;
     remotePickerOpen: boolean;
-    setRemotePickerOpen: (open: boolean) => void;
     switchSlot: (slot: Slot) => Promise<void>;
     refreshKanbanAdded: () => Promise<unknown>;
   };
@@ -308,7 +308,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   const { sess, prefs, proc, diff, trace, search, telemetrySnapshot, preview } = model;
   const { selectThread, loadOlderItems } = model.selection;
   const {
-    newThread,
+    selectRemoteDir,
+    closeRemotePicker,
     saveTagName,
     changeThreadModel,
     changeThreadEffort,
@@ -350,7 +351,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     remoteNeedsModels,
     setRemoteNeedsModels,
     remotePickerOpen,
-    setRemotePickerOpen,
     switchSlot,
     refreshKanbanAdded,
   } = model.environments;
@@ -712,15 +712,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         open={remotePickerOpen}
         serverLabel={activeRemoteEnvironment?.label ?? activeSlot}
         client={registryRef.current.get(activeSlot) ?? null}
-        onSelect={async (path) => {
-          // 与本地 `onBrowse` 同一条路：先加进该机器的最近目录，再在那里新建。
-          // 两个动作都经该槽位的连接（`clientRef` 此刻已指向它）。
-          await clientRef.current?.request("workspace/add", { path });
-          await newThread(path);
-          await sess.refreshWorkspaces();
-          setRemotePickerOpen(false);
-        }}
-        onClose={() => setRemotePickerOpen(false)}
+        onSelect={selectRemoteDir}
+        onClose={closeRemotePicker}
       />
       {prefs.onboarding.needed && (
         <OnboardingWizard
@@ -1374,8 +1367,14 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         onLanguageChange={prefs.changeLanguage}
         // 「特色功能」页的灵动岛开关。**手机端整节不传**：浮窗是桌面上的东西，
         // 手机上既看不到也拨不动（子组件同样按 isMobile 收成空状态，两处防呆）。
-        dynamicIslandEnabled={isMobile ? undefined : islandEnabled === true}
-        onToggleDynamicIsland={isMobile ? undefined : onToggleDynamicIsland}
+        // 灵动岛是 Tauri 桌面壳的能力（浮窗由壳建），纯浏览器桌面同样没有，
+        // 故这里按 `isTauriRuntime()` 与 `isMobile` 两个闸门一起收。
+        dynamicIslandEnabled={
+          isTauriRuntime() && !isMobile ? islandEnabled === true : undefined
+        }
+        onToggleDynamicIsland={
+          isTauriRuntime() && !isMobile ? onToggleDynamicIsland : undefined
+        }
         // 「特色功能」页的推理速度可视化开关：与灵动岛同一口径，手机端整项不传。
         inferenceTelemetryEnabled={isMobile ? undefined : inferenceTelemetryEnabled}
         onToggleInferenceTelemetry={isMobile ? undefined : onToggleInferenceTelemetry}
@@ -1405,8 +1404,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         mcpThreadId={sess.currentId ?? undefined}
         mcpThreadProject={current?.info?.cwd}
         relayUrl={prefs.relayUrl}
-        // 桌面（当前 transport 有侧车及其宿主）才给保存接缝；iOS 是个 ws 客户端。
-        saveRelayUrl={isRemoteClient() ? undefined : prefs.saveRelayUrl}
+        // Tauri 桌面宿主才给保存接缝（写侧车配置经 Tauri 命令）；纯浏览器与
+        // iOS（ws 客户端）都没有这条宿主能力。
+        saveRelayUrl={isTauriRuntime() ? prefs.saveRelayUrl : undefined}
         tagNames={tagNames}
         saveTagName={saveTagName}
         // `null`（尚未读到）按 undefined 传：Tab 不出现，读回来是 dev 才出现。

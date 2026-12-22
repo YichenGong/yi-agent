@@ -1298,16 +1298,17 @@ export default function App() {
     currentId: sess.currentId,
   });
   /**
-   * 实时预览是否**真正**可用：开关打开、不是远端客户端、且活动槽位是本地。
+   * 实时预览是否**真正**可用：开关打开、不是手机端、且活动槽位是本地。
    *
    * 预览的 `<iframe>` 加载的是**本机** dev server，`preview/*` 操作的也是本地
-   * 工作区——远端槽位下的预览没有意义（画面会是一张永远连不上的空白）。三处
-   * 使用点（`usePreviewState` 的 `enabled`、开关「开→关」的收拾 effect、
-   * `ThreadDetailPanel` 的预览 props）必须读同一个派生值，否则会出现「开关开、
-   * 面板在、但既拉不到也不还原」的半开状态。
+   * 工作区——远端槽位下的预览没有意义（画面会是一张永远连不上的空白）。纯浏览器
+   * 桌面宿主连的就是本机侧车，故这里按「是否手机」而不是「是否远端客户端」判断，
+   * 这样浏览器版也能用实时预览。三处使用点（`usePreviewState` 的 `enabled`、
+   * 开关「开→关」的收拾 effect、`ThreadDetailPanel` 的预览 props）必须读同一个
+   * 派生值，否则会出现「开关开、面板在、但既拉不到也不还原」的半开状态。
    */
   const effectiveLivePreviewEnabled =
-    livePreviewEnabled && !isRemoteClient() && activeSlot === LOCAL_SLOT;
+    livePreviewEnabled && !isMobile && activeSlot === LOCAL_SLOT;
   /**
    * 实时演播台的会话级状态（偏好 `live_stage_enabled`）。
    *
@@ -2046,6 +2047,8 @@ export default function App() {
     changeThreadEffort,
     removeWorkspace,
     browseWorkspace: onBrowse,
+    selectRemoteDir,
+    closeRemotePicker,
     onNew,
     linkFolder,
     unlinkFolder,
@@ -3040,8 +3043,9 @@ export default function App() {
     telemetrySnapshot,
     selection: { selectThread, loadOlderItems },
     mutations: {
-      newThread,
       browseWorkspace: onBrowse,
+      selectRemoteDir,
+      closeRemotePicker,
       saveTagName,
       changeThreadModel,
       changeThreadEffort,
@@ -3083,7 +3087,6 @@ export default function App() {
       remoteNeedsModels,
       setRemoteNeedsModels,
       remotePickerOpen,
-      setRemotePickerOpen,
       switchSlot,
       refreshKanbanAdded,
     },

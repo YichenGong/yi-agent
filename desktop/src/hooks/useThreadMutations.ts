@@ -14,8 +14,9 @@
  * `refreshWorkspaces()`，与搬移前逐处一致。`refreshThreads` 是 `useCallback`
  * 稳定引用，闭包捕获它不会读到陈旧实现。
  */
+import { useRef } from "react";
 import { formatError } from "../lib/errorMessage";
-import { isRemoteClient } from "../lib/platform";
+import { isRemoteClient, isTauriRuntime } from "../lib/platform";
 import { permissionModeFromResponse, setPermissionModeParams, type ThreadMode } from "../lib/threadPermissionMode";
 import { writeSelectedThread } from "../lib/selectedThread";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
@@ -128,6 +129,14 @@ export interface ThreadMutations {
   changeThreadEffort: (id: string, effort: string | null) => void;
   removeWorkspace: (path: string) => Promise<void>;
   browseWorkspace: () => Promise<void>;
+  /**
+   * 远端（含纯浏览器宿主）目录选择器的确认回调：待关联主根为空时按「加入
+   * 最近目录 + 新建会话」处理，否则走 `workspace/link` 把这台机器上的目录
+   * 关联到之前点「关联文件夹」的主根。
+   */
+  selectRemoteDir: (path: string) => Promise<void>;
+  /** 关上远端目录选择器，并清掉待关联主根（取消不留下副作用）。 */
+  closeRemotePicker: () => void;
   /** 带 cwd 直接新建；无 cwd 退化为目录选择器（侧栏入口）。 */
   onNew: (cwd?: string) => Promise<void>;
   linkFolder: (primary: string) => Promise<void>;
@@ -175,6 +184,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     warm,
     serverBindingGeneration,
   } = deps;
+  // 「关联文件夹」先弹远端目录选择器时要记住主根，等选择器回调里再发
+  // `workspace/link`；选择器关掉或普通浏览时清空，避免串到下一次浏览。
+  const remotePickerLinkPrimaryRef = useRef<string | null>(null);
 
   const maybePrewarmRuntime = (id: string): void => {
     if (!isRemoteClient()) return;
@@ -302,8 +314,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
 
   /** 打开原生文件夹选择器，返回选中的绝对路径（取消则 null）。 */
   const pickDirectory = async (): Promise<string | null> => {
-    // 远程（iOS）构建没有 Tauri dialog 插件：不动态 import，直接当作取消。
-    if (isRemoteClient()) return null;
+    // 纯浏览器 / 远程（iOS）构建没有 Tauri dialog 插件：不动态 import，
+    // 直接当作取消（调用方已改走 `RemoteDirPicker`）。
+    if (!isTauriRuntime()) return null;
     const { open } = await import("@tauri-apps/plugin-dialog");
     const picked = await open({ directory: true, multiple: false });
     return typeof picked === "string" ? picked : null;
@@ -327,7 +340,8 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * `RemoteDirPicker`，由服务端 `fs/listDir` 浏览它自己的目录。
    */
   const onBrowse = async () => {
-    if (!usesLocalPaths(activeSlotRef.current)) {
+    if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current)) {
+      remotePickerLinkPrimaryRef.current = null;
       setRemotePickerOpen(true);
       return;
     }
@@ -361,6 +375,13 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * 已在跑的会话：它们的根集在设计上就固定了（改关联只影响之后新建的会话）。
    */
   const linkFolder = async (primary: string) => {
+    // 没有 Tauri dialog（纯浏览器 / 远端）时由 `RemoteDirPicker` 选目录：
+    // 先记下主根，选择器确认后走 `selectRemoteDir` 发 `workspace/link`。
+    if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current)) {
+      remotePickerLinkPrimaryRef.current = primary;
+      setRemotePickerOpen(true);
+      return;
+    }
     let child: string | null = null;
     try {
       child = await pickDirectory();
@@ -373,6 +394,27 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     // 成功后刷新：附属根要从顶层分组挪进主根的嵌套小节，两份数据都得重新拉。
     await sess.refreshThreads();
     await sess.refreshWorkspaces();
+  };
+
+  /** `RemoteDirPicker` 的确认回调：有关联主根时关联，否则加入并新建。 */
+  const selectRemoteDir = async (path: string): Promise<void> => {
+    const primary = remotePickerLinkPrimaryRef.current;
+    remotePickerLinkPrimaryRef.current = null;
+    if (primary !== null) {
+      await clientRef.current?.request("workspace/link", { primary, child: path });
+      await sess.refreshThreads();
+      await sess.refreshWorkspaces();
+      return;
+    }
+    await clientRef.current?.request("workspace/add", { path });
+    await newThread(path);
+    await sess.refreshWorkspaces();
+  };
+
+  /** 关掉 `RemoteDirPicker` 并清掉待关联主根。 */
+  const closeRemotePicker = (): void => {
+    remotePickerLinkPrimaryRef.current = null;
+    setRemotePickerOpen(false);
   };
 
   /** 解除关联。失败也刷新，保证 UI 与服务端一致（与 removeWorkspace 同口径）。 */
@@ -802,6 +844,8 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     changeThreadEffort,
     removeWorkspace,
     browseWorkspace: onBrowse,
+    selectRemoteDir,
+    closeRemotePicker,
     onNew,
     linkFolder,
     unlinkFolder,

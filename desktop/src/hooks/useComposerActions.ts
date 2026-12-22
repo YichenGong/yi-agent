@@ -30,7 +30,7 @@ import { isHeic, uploadImage } from "../lib/imageUpload";
 import type { ImageReadCall } from "../lib/useImageData";
 import { superpowersInstallPrompt } from "../lib/kanbanGuide";
 import { draftLinksToWire, type DraftInlineLink } from "../lib/inlineLinks";
-import { isRemoteClient } from "../lib/platform";
+import { isRemoteClient, isTauriRuntime } from "../lib/platform";
 import type {
   ThreadCompactResult,
   ThreadContextStatus,
@@ -840,7 +840,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     if (!id) return;
     // iOS/远端没有原生选择器：桌面端能力，在别处不假装有。远端图片走自己的路
     // （见 `pickImagesOnRemote`），同样不碰这里。
-    if (isRemoteClient()) return;
+    if (!isTauriRuntime() || isRemoteClient()) return;
     const { open } = await import("@tauri-apps/plugin-dialog");
     const picked = await open({
       directory: false,
@@ -896,7 +896,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
    * （iOS）没有共享文件系统，回落为图片专用选择器（那里本就不支持文档附件）。
    */
   const pickAttachments = (): Promise<void> =>
-    isRemoteClient() ? pickImagesOnRemote() : pickIntoSession();
+    !isTauriRuntime() || isRemoteClient() ? pickImagesOnRemote() : pickIntoSession();
 
   /**
    * 远端（iOS）的图片选择器：webview 自带的 `<input type="file">`。

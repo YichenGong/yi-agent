@@ -31,6 +31,7 @@ import { getDefaultTagNames, type TagId } from "../lib/threadTags";
 import { useOptionalAppServices } from "../contexts/AppServicesContext";
 import type { Language } from "../lib/language";
 import { useI18n, type MessageKey } from "../lib/i18n";
+import { isTauriRuntime } from "../lib/platform";
 
 /**
  * 左侧 Tab 栏。加一个 Tab 只需往这张表里加项，再在下面渲染它的面板。
@@ -260,10 +261,11 @@ export function SettingsDialog({
     // 「看板」页要读写后端设置：没有接缝时藏起来，避免渲染一个点了只会报错的面板
     // （与 runtime / websearch 同一模式）。
     if (tab.id === "kanban") return kanbanSettingsCall !== undefined;
-    // 「远程访问」是**桌面主机侧**的配置：铸配对码、填侧车要连的中继端点。
-    // 手机是已经被配对的那一端——它既铸不出码，也改不了另一台机器的侧车地址，
-    // 所以整页不出现（连分类行也不留，免得点进一个空页）。
-    if (tab.id === "remote" && isMobile) return false;
+    // 「远程访问」是**Tauri 桌面主机侧**的配置：铸配对码、填侧车要连的中继端点。
+    // 手机是已经被配对的那一端——它既铸不出码，也改不了另一台机器的侧车地址；
+    // 纯浏览器客户端也没有 Tauri 宿主（铸码/写侧车配置都走不通），故整页不出现
+    // （连分类行也不留，免得点进一个空页）。
+    if (tab.id === "remote" && (!isTauriRuntime() || isMobile)) return false;
     return true;
   });
   const [active, setActive] = useState<TabId>("general");
@@ -487,7 +489,7 @@ export function SettingsDialog({
                 liveStageEnabled={liveStageEnabled}
                 onToggleLiveStage={onToggleLiveStage}
               />
-            ) : active === "remote" && !isMobile ? (
+            ) : active === "remote" && isTauriRuntime() && !isMobile ? (
               // 手机端整页不显示：「远程访问」配的是**桌面主机侧**的配对
               // （铸配对码、填侧车要连的中继端点）。手机是已经被配对的那一端，
               // 手机上既铸不出码，也改不了另一台机器的侧车地址。
