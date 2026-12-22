@@ -86,9 +86,20 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
-        Some(Command::Web { ref host, ref port }) => {
+        Some(Command::Web {
+            ref host,
+            port,
+            ref dist,
+            open,
+        }) => {
+            let opts = web::WebServeOptions {
+                host: host.clone(),
+                port,
+                dist: dist.clone(),
+                open,
+            };
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(async {
+            rt.block_on(async move {
                 // 唯一 `.env`：全局 `~/.yi-agent/.env`，无 HOME 时退回本地 `.yi-agent/.env`。
                 let env_path = config::resolve_global_env_path()
                     .unwrap_or_else(|| std::path::PathBuf::from(".yi-agent").join(".env"));
@@ -104,7 +115,7 @@ fn main() -> Result<()> {
                     &yi_agent_tools::websearch_path(),
                 );
                 yi_agent_runtime::migrate::log_env_settings_outcome(&outcome, &env_path);
-                web::serve(host, *port, yi_agent_runtime::settings::settings_path()).await
+                web::serve(cli, opts).await
             })
         }
         Some(Command::Run {

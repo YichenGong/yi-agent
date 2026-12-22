@@ -1,39 +1,318 @@
-//! yi-agent WebUI：编辑 `<instance_home>/settings.json`。
+//! `yi-agent web`：单端口同源托管浏览器 Web UI 静态资源与 `/ws` JSON-RPC 服务。
 //!
-//! 这是一层 HTTP 外壳，**不含任何配置元数据与校验规则**：字段类型、默认值、
-//! 取值范围、可选项都来自 `yi_agent_runtime::settings`，与桌面端同源。过去
-//! 这里有一份手抄的 `config_meta::ALL_VARS` 和一套 `env_file` 读写，默认值与
-//! `config.rs` 漂移过（`YI_AGENT_MAX_TURNS` 20 vs 200），写盘还会删掉不认识的键。
+//! 静态资源来自 `--dist <dir>` 或编译期 `embed-web-ui` 内嵌产物（见 [`assets`]）；
+//! 后端传输复用 `yi-agent-app-server` 的 ws 主循环（`serve_ws_with_fallback`），
+//! 启动时按监听地址铸造一次性配对码：回环地址铸 `Scope::Admin`（与桌面 App 同权），
+//! 非回环地址铸 `Scope::Control` 并打印安全警告。
 
-pub mod api;
+pub mod assets;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use anyhow::Result;
-use axum::routing::get;
+use anyhow::{Context, Result};
+use yi_agent_app_server::ws::{WsFrontendOptions, serve_ws_with_fallback};
+use yi_agent_app_server::{device_store, pairing::PairingState, protocol::Scope, workspace_index};
 
-/// 构造路由。抽出来让测试不必绑定端口。
-pub fn router(settings_path: PathBuf) -> axum::Router {
-    let state = api::AppState { settings_path };
-    axum::Router::new()
-        .route("/", get(api::index_html))
-        .route("/api/config", get(api::get_config).put(api::put_config))
-        .with_state(state)
+use crate::config::{self, Cli};
+
+/// `yi-agent web` 的启动参数（来自 CLI 子命令）。
+#[derive(Debug, Clone)]
+pub struct WebServeOptions {
+    pub host: String,
+    pub port: u16,
+    pub dist: Option<PathBuf>,
+    pub open: bool,
 }
 
-/// 启动 Web 配置服务器。
-pub async fn serve(host: &str, port: u16, settings_path: PathBuf) -> Result<()> {
-    println!("yi-agent web 配置服务器已启动");
-    println!("  地址:     http://{host}:{port}");
-    println!("  配置文件: {}", settings_path.display());
-    println!("按 Ctrl+C 停止");
+/// 监听地址对应的启动配对码权限级：回环 → `Admin`，非回环 → `Control`。
+pub fn scope_for_addr(addr: SocketAddr) -> Scope {
+    if addr.ip().is_loopback() {
+        Scope::Admin
+    } else {
+        Scope::Control
+    }
+}
 
-    let app = router(settings_path);
-    let addr = format!("{host}:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
+/// 启动浏览器 Web UI 服务器。
+///
+/// `source` 先于端口绑定解析，失败立即返回（不占端口）；随后绑定、组装与
+/// `run_app_server` 同一套运行时依赖（`WorkspaceIndex` / 共享设备表的
+/// `PairingState` / `RuntimeConfig` + `RuntimeSettingsBinding`）、铸造配对码、
+/// 打印横幅，最后交给 `serve_ws_with_fallback` 挂静态资源 fallback。
+pub async fn serve(cli: Cli, opts: WebServeOptions) -> Result<()> {
+    let source = assets::resolve_asset_source(opts.dist.clone())?;
+
+    let (cfg, binding) = config::load_lenient_with_binding(&cli)?;
+
+    let listener = tokio::net::TcpListener::bind((opts.host.as_str(), opts.port))
+        .await
+        .with_context(|| format!("failed to bind {}:{}", opts.host, opts.port))?;
+    let local_addr = listener.local_addr()?;
+
+    let workspaces = std::sync::Arc::new(workspace_index::WorkspaceIndex::new(
+        workspace_index::default_path(),
+    ));
+    // 与桌面/既有 ws 入口共享 `~/.yi-agent/devices.json`。
+    let pairing = std::sync::Arc::new(PairingState::new(device_store::DeviceStore::new(
+        device_store::default_path(),
+    )));
+
+    let scope = scope_for_addr(local_addr);
+    let pair_code = pairing.create_code_with_scope(scope);
+
+    let port = local_addr.port();
+    let (pair_url, plain_url, local_pair_url) = banner_urls(&opts.host, port, &pair_code.code);
+    print_banner(&opts.host, &pair_url, &plain_url, local_pair_url.as_deref());
+
+    if opts.open {
+        open_browser_best_effort(pair_url.clone());
+    }
+
+    serve_ws_with_fallback(
+        listener,
+        cfg,
+        workspaces,
+        pairing,
+        Some(binding),
+        WsFrontendOptions {
+            require_same_origin: true,
+        },
+        Some(assets::static_router(source)),
+    )
+    .await
+}
+
+/// 计算横幅中的 URL：`(首次登录 URL, 常规 URL, 0.0.0.0 时的本机访问 URL)`。
+fn banner_urls(host: &str, port: u16, code: &str) -> (String, String, Option<String>) {
+    let display_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let base = format!("http://{display_host}:{port}");
+    let pair_url = format!("{base}/?pair={code}");
+    let plain_url = format!("{base}/");
+    let local_pair_url = if host == "0.0.0.0" || host == "::" {
+        Some(format!("http://127.0.0.1:{port}/?pair={code}"))
+    } else {
+        None
+    };
+    (pair_url, plain_url, local_pair_url)
+}
+
+fn print_banner(host: &str, pair_url: &str, plain_url: &str, local_pair_url: Option<&str>) {
+    println!("yi-agent Web UI 已启动");
+    println!("  首次打开（一次性自动登录，5 分钟内有效）:");
+    println!("    {pair_url}");
+    if let Some(local) = local_pair_url {
+        println!("  本机访问（监听 {host}）:");
+        println!("    {local}");
+    }
+    println!("  已登录浏览器可直接访问:");
+    println!("    {plain_url}");
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "[::1]" {
+        println!(
+            "  安全提示: 正在监听非回环地址 {host}，启动配对码权限降级为 Control，\
+             同一网络中的其他设备可访问此页面"
+        );
+    }
+    println!("按 Ctrl+C 停止");
+}
+
+/// 尝试用系统默认浏览器打开 URL；失败只 warn，不中止服务。
+fn open_browser_best_effort(url: String) {
+    tokio::spawn(async move {
+        let result = spawn_browser(&url);
+        if let Err(error) = result {
+            tracing::warn!(%error, url = %url, "failed to open system browser");
+        }
+    });
+}
+
+fn spawn_browser(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+
+    cmd.spawn()
+        .map(|_child| ())
+        .with_context(|| format!("could not launch browser for {url}"))
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use std::path::PathBuf;
+
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use clap::Parser;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use crate::config::{Cli, Command};
+    use crate::web::assets::{AssetSource, static_router};
+    use crate::web::scope_for_addr;
+    use yi_agent_app_server::protocol::Scope;
+
+    async fn get(app: &axum::Router, path: &str) -> (StatusCode, HeaderMap, String) {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn disk_static_router_serves_index_assets_spa_fallback_and_blocks_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dist = tmp.path().join("dist");
+        std::fs::create_dir_all(dist.join("assets")).unwrap();
+        std::fs::write(dist.join("index.html"), "<html>INDEX-MARKER</html>").unwrap();
+        std::fs::write(
+            dist.join("assets/main-abc.js"),
+            "console.log('ASSET-MARKER');",
+        )
+        .unwrap();
+        std::fs::write(dist.join("island.html"), "<html>ISLAND-MARKER</html>").unwrap();
+        std::fs::write(tmp.path().join("secret.txt"), "SECRET-MARKER").unwrap();
+
+        let app = static_router(AssetSource::Disk(dist.clone()));
+
+        // GET / -> index.html
+        let (status, headers, body) = get(&app, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(headers.get("cache-control").unwrap(), "no-cache");
+        assert!(body.contains("INDEX-MARKER"), "body: {body}");
+
+        // GET /assets/main-abc.js -> hashed asset, immutable cache
+        let (status, headers, body) = get(&app, "/assets/main-abc.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            headers.get("cache-control").unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert!(body.contains("ASSET-MARKER"), "body: {body}");
+
+        // GET /threads/123 -> extensionless SPA fallback returns index.html
+        let (status, headers, body) = get(&app, "/threads/123").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(headers.get("cache-control").unwrap(), "no-cache");
+        assert!(body.contains("INDEX-MARKER"), "body: {body}");
+
+        // GET /assets/missing.js -> missing static asset with extension is 404
+        let (status, _headers, body) = get(&app, "/assets/missing.js").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("INDEX-MARKER"), "must not fall back: {body}");
+
+        // GET /island.html -> never exposed
+        let (status, _headers, body) = get(&app, "/island.html").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("ISLAND-MARKER"), "island leaked: {body}");
+
+        // Traversal attempts: raw and percent-decoded
+        for path in ["/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt"] {
+            let (status, _headers, body) = get(&app, path).await;
+            assert!(
+                status == StatusCode::NOT_FOUND || status == StatusCode::BAD_REQUEST,
+                "{path} should be rejected, got {status}"
+            );
+            assert!(
+                !body.contains("SECRET-MARKER"),
+                "{path} leaked a file outside the dist root: {body}"
+            );
+        }
+
+        // Symlink escape must also be refused.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path().join("secret.txt"), dist.join("escape.txt"))
+                .unwrap();
+            let (status, _headers, body) = get(&app, "/escape.txt").await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!body.contains("SECRET-MARKER"), "symlink leaked: {body}");
+        }
+    }
+
+    #[test]
+    fn startup_scope_is_admin_for_loopback_and_control_for_non_loopback() {
+        assert_eq!(
+            scope_for_addr("127.0.0.1:7292".parse().unwrap()),
+            Scope::Admin
+        );
+        assert_eq!(scope_for_addr("[::1]:7292".parse().unwrap()), Scope::Admin);
+        assert_eq!(
+            scope_for_addr("0.0.0.0:7292".parse().unwrap()),
+            Scope::Control
+        );
+        assert_eq!(
+            scope_for_addr("192.168.1.20:7292".parse().unwrap()),
+            Scope::Control
+        );
+    }
+
+    #[test]
+    fn cli_parses_web_flags_dist_and_open() {
+        let cli = Cli::try_parse_from([
+            "yi-agent",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8080",
+            "--dist",
+            "/tmp/dist",
+            "--open",
+        ])
+        .expect("web flags must parse");
+        match cli.command {
+            Some(Command::Web {
+                host,
+                port,
+                dist,
+                open,
+            }) => {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 8080);
+                assert_eq!(dist, Some(PathBuf::from("/tmp/dist")));
+                assert!(open);
+            }
+            other => panic!("expected Web command, got {other:?}"),
+        }
+    }
+}

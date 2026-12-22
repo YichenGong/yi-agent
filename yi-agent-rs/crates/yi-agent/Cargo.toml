@@ -64,6 +64,13 @@ async-trait = "0.1"
 # would consume the reply byte before a plain `Read` could see it.
 libc = "0.2"
 
+[features]
+default = []
+# Embed the browser Web UI bundle (`desktop/dist`) into the binary.
+# Off by default: pure Rust development and `just ci` (which runs
+# `--all-features`) must not require a prebuilt `desktop/dist`.
+embed-web-ui = []
+
 [dev-dependencies]
 # `test-support` 暴露 `ThreadStore` 的只读观察钩子：迁移后 `.jsonl` 不再被写，
 # 集成测试（`e2e_resume`）不能再靠读文件判断「是否落盘」。放在 dev-dependencies

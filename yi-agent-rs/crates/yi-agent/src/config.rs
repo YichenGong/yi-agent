@@ -143,7 +143,7 @@ pub enum Command {
         #[arg(long)]
         resume: Option<String>,
     },
-    /// Start web config UI
+    /// Start browser Web UI
     Web {
         /// Host to bind
         #[arg(long, default_value = "127.0.0.1")]
@@ -152,6 +152,14 @@ pub enum Command {
         /// Port to bind
         #[arg(long, default_value = "7292")]
         port: u16,
+
+        /// Serve frontend assets from this directory instead of embedded ones
+        #[arg(long)]
+        dist: Option<PathBuf>,
+
+        /// Open the one-time login URL in the system browser
+        #[arg(long, default_value_t = false)]
+        open: bool,
     },
     /// Inspect or stop the manually started local subagent runtime daemon.
     Daemon {
@@ -777,9 +785,16 @@ mod tests {
         use clap::Parser;
         let cli = Cli::parse_from(["yi-agent", "web", "--host", "0.0.0.0", "--port", "9999"]);
         match cli.command {
-            Some(Command::Web { host, port }) => {
+            Some(Command::Web {
+                host,
+                port,
+                dist,
+                open,
+            }) => {
                 assert_eq!(host, "0.0.0.0");
                 assert_eq!(port, 9999);
+                assert!(dist.is_none());
+                assert!(!open);
             }
             other => panic!("expected Web command, got {:?}", other),
         }
@@ -790,9 +805,16 @@ mod tests {
         use clap::Parser;
         let cli = Cli::parse_from(["yi-agent", "web"]);
         match cli.command {
-            Some(Command::Web { host, port }) => {
+            Some(Command::Web {
+                host,
+                port,
+                dist,
+                open,
+            }) => {
                 assert_eq!(host, "127.0.0.1");
                 assert_eq!(port, 7292);
+                assert!(dist.is_none());
+                assert!(!open);
             }
             other => panic!("expected Web command, got {:?}", other),
         }
