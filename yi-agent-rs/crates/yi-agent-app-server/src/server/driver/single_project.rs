@@ -165,6 +165,11 @@ pub async fn serve_single_project_driver(
     let lead_inbox = crate::lead::LeadInbox::new();
     let lead_action_inbox = crate::lead::LeadActionInbox::new();
     let lead_gate = crate::lead_gate::from_process_environment();
+    // 普通会话跨项目互聊：本宿主没有主循环 `peer_rx` 消费端（见 `serve_single_project_driver`
+    // 只镜像了 turn 事件泵），故工具一律不注册——恒关判定是诚实取值，而不是
+    // 开着一个没人收的信箱。
+    let peer_inbox = crate::peer_messaging::PeerInbox::new();
+    let peer_gate = crate::peer_gate::constant(false);
 
     // 两个 `Arc` 必须绑到本地再借用:循环里要以 `Some(&arc)` 的形式反复传下去,
     // 若用 `Some(&Arc::new(..))` 临时值,它在语句结束就 drop 了。
@@ -323,6 +328,8 @@ pub async fn serve_single_project_driver(
                         &lead_gate,
                         Some(&live_side_parents),
                         Some(&live_sessions),
+                        &peer_inbox,
+                        &peer_gate,
                     )
                     .await;
                 }
@@ -379,6 +386,8 @@ pub async fn serve_single_project_driver(
                             build_agent: &build_agent,
                             lead_inbox: &lead_inbox,
                             lead_action_inbox: &lead_action_inbox,
+                            peer_inbox: &peer_inbox,
+                            peer_gate: &peer_gate,
                             // 这是「补开一轮」而非组长唤醒:目标由事件给定。
                             lead_target: None,
                             #[cfg(test)]

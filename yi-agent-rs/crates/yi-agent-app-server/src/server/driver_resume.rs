@@ -274,6 +274,9 @@ where
             self.workspaces,
             self.live_settings,
             sandbox_baseline,
+            self.peer_inbox,
+            self.peer_gate,
+            self.live_sessions,
             built,
         );
         // spec §5.1:冷装配必须在**实际构造 bash 工具**时应用 env;装配失败就
@@ -340,11 +343,12 @@ where
         // 登记到活会话表，供后台探测把新探测出的图片上限投递进来。与
         // `side_source` 同在 `insert` 之前：表一出现就可能被探测命中。
         let live_session = self.live_sessions.map(|sessions| {
-            crate::live_sessions::LiveSessionRegistration::install(
+            crate::live_sessions::LiveSessionRegistration::install_with_status(
                 Arc::clone(sessions),
                 thread_id.to_string(),
                 loaded.meta.model_ref.clone(),
                 session_tx.clone(),
+                Some(Arc::clone(&store_status)),
             )
         });
 

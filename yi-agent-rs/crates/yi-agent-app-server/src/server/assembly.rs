@@ -202,6 +202,13 @@ pub(crate) fn build_runtime_tooling(
     // 在 `launch` 动作里给它自己起的那张卡一个句柄）。宿主不认识其中任何一个
     // 键名——它只是把插件给的东西转交给 bash。
     extra_session_env: Vec<(String, String)>,
+    // 普通会话跨项目互聊的信箱与开关。与 `lead_inbox`/`lead_gate` 同一注入理由：
+    // 共享主循环那一份实例，开关在装配这一刻现调一次（新会话与 resume 立即按
+    // 当前值生效）；`None` = 装配方漏传，按关处理（fail closed）。
+    peer_inbox: crate::peer_messaging::PeerInbox,
+    peer_gate: Option<&crate::peer_gate::PeerMessagingGate>,
+    // 宿主级活会话表（只读视图），给 `list_sessions` 报实时状态用。
+    live_sessions: Option<Arc<crate::live_sessions::LiveSessions>>,
 ) -> Result<RuntimeTooling, String> {
     // The tools get the root handle itself, not its snapshot: they re-resolve
     // the live socket and this conversation's own root on every call.
@@ -299,6 +306,27 @@ pub(crate) fn build_runtime_tooling(
             lead_inbox,
             project_key.clone(),
             thread_id.to_string(),
+        )));
+    }
+    // 普通会话跨项目互聊（spec `session_messaging` §3）：仅当实时开关为 `true`，且
+    // 本会话是普通会话（不是组长、不在看板卡片 worktree 里）时注册。与 `ask_lead`
+    // 同一组排除条件——组长与卡片会话都不在互聊范围内。
+    let peer_enabled = crate::peer_gate::is_session_messaging_enabled(peer_gate);
+    if peer_enabled && !is_lead && !crate::driver_worktree::is_driver_worktree(session_cwd) {
+        let live_gate = peer_gate
+            .cloned()
+            .unwrap_or_else(|| crate::peer_gate::constant(false));
+        registry.register(Arc::new(crate::peer_messaging::ListSessionsTool::new(
+            thread_id.to_string(),
+            Arc::clone(workspaces),
+            live_sessions.clone(),
+            Arc::clone(&live_gate),
+        )));
+        registry.register(Arc::new(crate::peer_messaging::SendToSessionTool::new(
+            peer_inbox,
+            thread_id.to_string(),
+            session_cwd.to_path_buf(),
+            live_gate,
         )));
     }
     // lead_memory 只给组长:普通会话与子 worker 一律看不到(spec §7.5)。判定用

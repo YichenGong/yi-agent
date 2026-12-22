@@ -79,6 +79,9 @@ pub(crate) async fn handle(
                     state
                         .lead_exchange_guard
                         .reset_thread(&project_key, &thread_id);
+                    // 会话已不存在:互聊熔断里残留的计数同样会在 id 复用时变成
+                    // 幽灵配额,一并清掉。
+                    state.peer_exchange_guard.reset_thread(&thread_id);
                     // 快照缓存与磁盘目录一起清（spec §3.10）：留着它们会让同 id 新建
                     // 的会话带着上一份 manifest 开局。必须在回响应**之前**做完——
                     // 客户端看到「删除成功」就该意味着磁盘上真的没有残留了。

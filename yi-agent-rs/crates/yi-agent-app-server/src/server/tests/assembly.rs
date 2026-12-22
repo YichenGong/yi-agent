@@ -91,6 +91,9 @@ async fn a_git_project_gets_the_delegation_tools() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling");
     let names = tooling.registry.names();
@@ -182,6 +185,9 @@ fn a_git_project_gets_the_show_git_diff_tool() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling");
     let names = tooling.registry.names();
@@ -240,6 +246,9 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling");
     let bash = tooling.registry.get("bash").expect("bash is registered");
@@ -307,6 +316,9 @@ async fn the_session_env_reaches_the_bash_child() {
         None,
         Some(&crate::lead_gate::constant(false)),
         vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling");
 
@@ -375,6 +387,9 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling");
     let names = tooling.registry.names();
@@ -532,6 +547,9 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         // These cases exercise root reuse, not sandbox resolution; `None` keeps
         // the configured defaults from `cfg`.
         None,
+        &crate::peer_messaging::PeerInbox::new(),
+        &crate::peer_gate::constant(false),
+        None,
         build_test_agent(None, &cfg.workdir, crate::thread_store::ThreadMode::Normal).unwrap(),
     );
     let second = attach_delegation(
@@ -559,6 +577,9 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         None,
         // These cases exercise root reuse, not sandbox resolution; `None` keeps
         // the configured defaults from `cfg`.
+        None,
+        &crate::peer_messaging::PeerInbox::new(),
+        &crate::peer_gate::constant(false),
         None,
         build_test_agent(None, &cfg.workdir, crate::thread_store::ThreadMode::Normal).unwrap(),
     );
@@ -623,6 +644,9 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         &crate::test_support::empty_workspace_index(),
         None,
         Some(baseline),
+        &crate::peer_messaging::PeerInbox::new(),
+        &crate::peer_gate::constant(false),
+        None,
         build_test_agent(None, &cfg.workdir, crate::thread_store::ThreadMode::Normal).unwrap(),
     );
     let registry = activation.built.agent.tools();
@@ -1165,6 +1189,9 @@ fn delegation_tooling_carries_the_theme_tool() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling");
     assert!(

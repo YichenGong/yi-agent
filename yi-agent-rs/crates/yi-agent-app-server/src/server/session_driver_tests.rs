@@ -33,6 +33,8 @@ struct Host {
     /// 该 launcher 的组长信箱。测试不投递,故用一份空信箱即可。
     lead_inbox: crate::lead::LeadInbox,
     lead_action_inbox: crate::lead::LeadActionInbox,
+    peer_inbox: crate::peer_messaging::PeerInbox,
+    peer_gate: crate::peer_gate::PeerMessagingGate,
     /// 组长开关的判定函数。默认关 = stable 行为；需要组长工具的用例换成开着的
     /// 判定。给闭包而不是 `bool`：与生产同形状，`start_thread_core` 按它现读。
     lead_gate: crate::lead_gate::LeadGate,
@@ -73,6 +75,8 @@ impl Host {
             models_path: isolated_models_path(theme_dir.path()),
             lead_inbox: crate::lead::LeadInbox::new(),
             lead_action_inbox: crate::lead::LeadActionInbox::new(),
+            peer_inbox: crate::peer_messaging::PeerInbox::new(),
+            peer_gate: crate::peer_gate::constant(false),
             lead_gate: crate::lead_gate::constant(false),
             _workdir_dir: workdir_dir,
             _theme_dir: theme_dir,
@@ -92,6 +96,8 @@ impl Host {
         ServeLauncher {
             lead_inbox: &self.lead_inbox,
             lead_action_inbox: &self.lead_action_inbox,
+            peer_inbox: &self.peer_inbox,
+            peer_gate: &self.peer_gate,
             lead_gate: &self.lead_gate,
             lead_target: None,
             threads: &mut self.threads,

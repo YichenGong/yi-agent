@@ -631,6 +631,17 @@ pub(crate) struct Harness {
     /// 留成字段而不是闭包里藏一个私有 `Arc`：用例要在**同一条连接**上先关后开，
     /// 验证「开关是每请求现读的」——那正是把它做成判定函数而不是快照的理由。
     pub(crate) kanban_switch: Arc<std::sync::atomic::AtomicBool>,
+    /// 互聊开关的可翻转句柄：所有 harness 都把它接到 `peer_gate` 闭包上，默认
+    /// `false`（= stable 行为）；用例直接 `store(true, ...)` 或在构造时用
+    /// `with_peer_flag(true)` 打开。与 `lead_gate`/`kanban_gate` 同形：给闭包而
+    /// 不是 `bool`，才能钉住「运行期拨动立即生效」。
+    #[allow(dead_code)]
+    pub(crate) peer_switch: Arc<std::sync::atomic::AtomicBool>,
+    /// 宿主消费的互聊信箱，与主循环共享同一实例（clone 共用同一个 `mpsc`）。
+    /// 测试经 `h.peer_inbox.send_and_wait(...)` 直接投递，走的是真实主循环
+    /// `peer_rx` 分支 → `PeerActionCtx::handle_peer_message`。
+    #[allow(dead_code)]
+    pub(crate) peer_inbox: crate::peer_messaging::PeerInbox,
     /// 宿主自己那份旁支桥接（工厂产物）。
     ///
     /// 与 `MergedHarness` 同一手法：工厂在 hub 就位后构造,产物记进这个槽,
@@ -786,6 +797,28 @@ impl Harness {
             Scope::Admin,
             crate::lead_gate::constant(enabled),
         )
+    }
+
+    /// 互聊开关按值注入（scope 固定 `Admin`）。走可翻转的 `Arc<AtomicBool>` 而
+    /// 不是写 `flags.json`：后者要求 build kind 为 `dev` 且共享进程级
+    /// `YI_AGENT_HOME`，并行测试必然互相污染（同 `with_lead_flag` 的理由）。
+    #[allow(dead_code)]
+    pub(crate) async fn with_peer_flag(enabled: bool) -> Self {
+        let harness = Self::with_scope(Scope::Admin).await;
+        harness
+            .peer_switch
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        harness
+    }
+
+    /// 指定 `cfg`（例如隔离的 `workdir`）的互聊 harness。
+    #[allow(dead_code)]
+    pub(crate) async fn with_cfg_and_peer_flag(cfg: RuntimeConfig, enabled: bool) -> Self {
+        let harness = Self::with_cfg(cfg).await;
+        harness
+            .peer_switch
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        harness
     }
 
     /// 旁问开关按值注入。scope 固定 `Admin`。
@@ -1156,6 +1189,14 @@ impl Harness {
         // 且**只**在 `with_scope_and_kanban` 里被注入的闸门读到——不注入闸门时
         // 没人读它，所以这个 `false` 不代表「既有用例默认不看板」。
         let kanban_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // 互聊开关与信箱：与主循环共享同一实例；闭包读可翻转的 `peer_switch`，
+        // 默认关（stable 行为），用例可打开或中途拨动。
+        let peer_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peer_gate: crate::peer_gate::PeerMessagingGate = {
+            let switch = Arc::clone(&peer_switch);
+            Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let peer_inbox = crate::peer_messaging::PeerInbox::new();
         let (client_w, server_r) = tokio::io::duplex(64 * 1024);
         let (server_w, client_r) = tokio::io::duplex(64 * 1024);
         let index_dir = tempfile::TempDir::new().unwrap();
@@ -1274,6 +1315,8 @@ impl Harness {
                 // 收到,自造第二份会投进没人听的通道。
                 lead_inbox: lead_inbox.clone(),
                 lead_action_inbox: lead_action_inbox.clone(),
+                peer_inbox: peer_inbox.clone(),
+                peer_gate,
             },
             build,
             scope,
@@ -1298,6 +1341,8 @@ impl Harness {
             live_side_parents,
             // 由 `with_scope_and_kanban` 覆写；其余构造器不看板。
             kanban_switch,
+            peer_switch,
+            peer_inbox,
             side_bridge_slot,
         }
     }
@@ -2195,6 +2240,9 @@ fn tooling_registry_for(
         None,
         lead_gate.as_ref(),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling")
     .registry
@@ -2913,6 +2961,8 @@ impl MergedHarness {
                 // 这些用例不涉运行期设置：静态装配。
                 live_settings: None,
                 lead_gate: crate::lead_gate::constant(false),
+                peer_inbox: crate::peer_messaging::PeerInbox::new(),
+                peer_gate: crate::peer_gate::constant(false),
                 onboarding_preferences_path: PathBuf::new(),
                 resident_dir: PathBuf::new(),
                 // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -3292,6 +3342,8 @@ mod lead;
 #[cfg(test)]
 #[cfg(test)]
 pub(crate) mod model_settings;
+#[cfg(test)]
+mod peer_messaging;
 #[cfg(test)]
 mod process;
 #[cfg(test)]

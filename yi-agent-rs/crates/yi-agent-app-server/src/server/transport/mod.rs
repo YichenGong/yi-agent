@@ -31,10 +31,10 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 // `serve()` 的签名与函数体用到的其余名字仍由 `server.rs` 提供。
 use crate::server::{
     BuiltAgent, ChildrenWatch, ClientInitialized, ClientScopes, DRIVER_TICK, EVICT_IDLE_AFTER,
-    LeadActionCtx, POWER_TICK, ProcessWatch, RuntimeAttachments, ServeLauncher, SyncAction,
-    TraceWatch, TurnEvent, attached_runtimes, decision_label, driver_tick, err_response,
-    evict_idle_runtimes, ok_response, parse_resume_hints, plan_sync_lazy, resolve_lead_target,
-    route_client_response, store_lookup, write_notification, write_response,
+    LeadActionCtx, POWER_TICK, PeerActionCtx, ProcessWatch, RuntimeAttachments, ServeLauncher,
+    SyncAction, TraceWatch, TurnEvent, attached_runtimes, decision_label, driver_tick,
+    err_response, evict_idle_runtimes, ok_response, parse_resume_hints, plan_sync_lazy,
+    resolve_lead_target, route_client_response, store_lookup, write_notification, write_response,
 };
 use crate::thread_store::ThreadMeta;
 pub(crate) mod scoped;
@@ -154,6 +154,10 @@ where
         side_gate,
         // 看板开关。同形状、同理由：用户拨完之后不该要求重启 sidecar。
         kanban_gate,
+        // 普通会话跨项目互聊的信箱与开关。开关每请求现读（同 `side_gate`），
+        // 信箱的接收端在本函数取出、由 `peer_rx` 分支消费。
+        peer_inbox,
+        peer_gate,
     } = attachments;
     // 活跃父来源表:一个进程一份。driver 在会话 attach / 每轮刷新后把发布器放进
     // 这里,resolver 优先读它;只有父不在本进程驱动时才冷读磁盘。
@@ -403,6 +407,11 @@ where
     // 组长动作信箱的消费端:四个编排工具经 `LeadActionInbox::send_and_wait` 投递,
     // 主循环在这里串行执行(改动 `threads`/磁盘)。接收端只能取一次。
     let mut lead_action_rx = lead_action_inbox.take_receiver();
+    // 普通会话跨项目互聊信箱的消费端:与 `lead_action_rx` 同一手法,接收端只能
+    // 取一次,且必须留在本循环的 `select!` 里(投递路径要 `&mut` 借 `threads`)。
+    let mut peer_rx = peer_inbox.take_receiver();
+    // 互聊的「连续自动交互」计数表:与组长那张刻意分开,主循环独占。
+    let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
     // 「连续自动双向交互」计数表:普通会话的 `ask_lead` 与组长的 `lead_send_message`
     // 共用同一张,主循环独占。
     let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
@@ -717,6 +726,9 @@ where
                             lead_action_inbox: &lead_action_inbox,
                             lead_gate: &lead_gate,
                             lead_exchange_guard: &mut lead_exchange_guard,
+                            peer_exchange_guard: &mut peer_exchange_guard,
+                            peer_inbox: &peer_inbox,
+                            peer_gate: &peer_gate,
                             side_gate: &side_gate,
                             kanban_gate: &kanban_gate,
                             live_side_parents: Some(&live_parents),
@@ -1005,6 +1017,8 @@ where
                             build_agent: &build_agent,
                             lead_inbox: &lead_inbox,
                             lead_action_inbox: &lead_action_inbox,
+                            peer_inbox: &peer_inbox,
+                            peer_gate: &peer_gate,
                             // 本动作是「把已投递的消息补开一轮」而非组长唤醒：
                             // 目标由事件给定，不需要解析，也不需要落盘组长 meta。
                             lead_target: None,
@@ -1079,6 +1093,8 @@ where
                     &lead_gate,
                     Some(&live_parents),
                     Some(&live_sessions),
+                    &peer_inbox,
+                    &peer_gate,
                 )
                 .await;
 
@@ -1100,6 +1116,51 @@ where
                         project.display()
                     );
                 }
+            }
+            // 普通会话跨项目互聊:由 `send_to_session` 经 `PeerInbox` 投放,主循环
+            // 串行执行(目标定位读 `threads`、投递要 `&mut` 借宿主局部量)。接收端
+            // 为 `None` 时该分支 `pending`,不消耗 CPU。
+            Some(req) = async {
+                match peer_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // 动作在主循环里串行执行。与 `lead_actions` 同一约束:不另起任务。
+                let build_agent_fn = |session, cwd: &Path, mode| build_agent(session, cwd, mode);
+                let mut ctx = PeerActionCtx {
+                    threads: &mut threads,
+                    pending_activation: &mut pending_activation,
+                    process_watches: &mut process_watches,
+                    children_watches: &mut children_watches,
+                    uploads: &mut uploads,
+                    runtimes: &runtimes,
+                    thread_roots: &thread_roots,
+                    models_path: &models_path,
+                    live_settings: live_settings.as_ref(),
+                    cfg: &cfg,
+                    hub: &hub,
+                    turn_tx: &turn_tx,
+                    pending: &pending,
+                    permission_timeout,
+                    perm_seq: &perm_seq,
+                    theme: &theme_handle,
+                    git_diff: &git_diff_handle,
+                    workspaces: &workspaces,
+                    live_side_parents: Some(&live_parents),
+                    live_sessions: Some(&live_sessions),
+                    build_agent: &build_agent_fn,
+                    lead_inbox: &lead_inbox,
+                    lead_action_inbox: &lead_action_inbox,
+                    lead_gate: &lead_gate,
+                    peer_gate: &peer_gate,
+                    peer_exchange_guard: &mut peer_exchange_guard,
+                    peer_inbox: &peer_inbox,
+                };
+                let reply = ctx.handle_peer_message(&req).await;
+                // 每条提前返回路径都必须回包:工具侧正等在这条回执上,漏回
+                // 只能等到 15 秒超时。
+                let _ = req.reply.send(reply);
             }
             // 组长动作:由编排工具(lead_create_thread 等)投放,主循环串行执行。
             // `lead_action_rx` 为 `None`(接收端已被取走或未接)时该分支 `pending`,
@@ -1151,6 +1212,9 @@ where
                     lead_action_inbox: &lead_action_inbox,
                     lead_gate: &lead_gate,
                     lead_exchange_guard: &mut lead_exchange_guard,
+                    peer_inbox: &peer_inbox,
+                    peer_gate: &peer_gate,
+                    peer_exchange_guard: &mut peer_exchange_guard,
                     live_settings: live_settings.as_ref(),
                     build_agent: &build_agent_fn,
                 };
@@ -1236,6 +1300,8 @@ where
                     build_agent: &build_agent,
                     lead_inbox: &lead_inbox,
                     lead_action_inbox: &lead_action_inbox,
+                    peer_inbox: &peer_inbox,
+                    peer_gate: &peer_gate,
                     lead_target: Some(target),
                     // 组长路径：不绑插件、不落绑定。
                     #[cfg(test)]

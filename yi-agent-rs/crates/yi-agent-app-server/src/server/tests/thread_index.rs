@@ -625,6 +625,8 @@ async fn eof_exits_gracefully() {
             // 这些用例不涉运行期设置：静态装配。
             live_settings: None,
             lead_gate: crate::lead_gate::constant(false),
+            peer_inbox: crate::peer_messaging::PeerInbox::new(),
+            peer_gate: crate::peer_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -710,6 +712,8 @@ async fn oversized_frame_returns_err() {
             // 这些用例不涉运行期设置：静态装配。
             live_settings: None,
             lead_gate: crate::lead_gate::constant(false),
+            peer_inbox: crate::peer_messaging::PeerInbox::new(),
+            peer_gate: crate::peer_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。

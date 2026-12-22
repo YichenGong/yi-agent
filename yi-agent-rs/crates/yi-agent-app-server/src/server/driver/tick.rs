@@ -129,6 +129,10 @@ pub(crate) async fn driver_tick<F>(
     // 必须能被 `/side` 看到；`None` = 宿主无旁问能力。
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 普通会话互聊的信箱与开关：转交给被驱动会话的装配（与 `lead_gate` 同口径，
+    // 每请求现读；单项目宿主传恒关判定）。
+    peer_inbox: &crate::peer_messaging::PeerInbox,
+    peer_gate: &crate::peer_gate::PeerMessagingGate,
 ) where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -165,6 +169,8 @@ pub(crate) async fn driver_tick<F>(
         lead_gate,
         live_side_parents,
         live_sessions,
+        peer_inbox,
+        peer_gate,
     )
     .await;
 }
@@ -206,6 +212,10 @@ pub(crate) async fn driver_tick_for_projects<F>(
     lead_gate: &crate::lead_gate::LeadGate,
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 普通会话互聊的信箱与开关：转交给被驱动会话的装配（与 `lead_gate` 同口径，
+    // 每请求现读；单项目宿主传恒关判定）。
+    peer_inbox: &crate::peer_messaging::PeerInbox,
+    peer_gate: &crate::peer_gate::PeerMessagingGate,
 ) where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -299,6 +309,8 @@ pub(crate) async fn driver_tick_for_projects<F>(
                 build_agent,
                 lead_inbox,
                 lead_action_inbox,
+                peer_inbox,
+                peer_gate,
                 // 驱动器从不对组长投递:`LeadTarget` 的解析会**落盘**一个组长
                 // meta(见 `resolve_lead_target`),而驱动器每 3s 就要为每个
                 // (项目, 插件) 构造一次 launcher——在这里解析会让每次 tick 都

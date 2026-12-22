@@ -92,6 +92,10 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
   "common.tool.leadCloseThreadWithId": "Close session: {id}",
   "common.tool.leadDeleteThread": "Delete session",
   "common.tool.leadDeleteThreadWithId": "Delete session: {id}",
+  "common.tool.listSessions": "List sessions",
+  "common.tool.listSessionsInProject": "List sessions ({project})",
+  "common.tool.sendToSession": "Message session",
+  "common.tool.sendToSessionWithBody": "Message session: {message}",
 
   // —— Pairing repair ——
   "common.repair.deviceRemoved": "This device was removed from the desktop. Pair it again.",
