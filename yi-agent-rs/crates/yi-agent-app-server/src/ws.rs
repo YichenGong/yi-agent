@@ -71,6 +71,10 @@ pub fn is_same_origin(headers: &HeaderMap) -> bool {
     if origin.username() != "" || origin.password().is_some() {
         return false;
     }
+    // Fetch 规范里 Origin 只序列化为 scheme://host[:port]，带路径/查询/片段一律拒绝。
+    if origin.path() != "/" || origin.query().is_some() || origin.fragment().is_some() {
+        return false;
+    }
     let Some(origin_host) = origin.host_str() else {
         return false;
     };
@@ -82,16 +86,19 @@ pub fn is_same_origin(headers: &HeaderMap) -> bool {
     let Ok(host_str) = host_raw.to_str() else {
         return false;
     };
-    // Host 头只应是 host[:port]；含路径/凭据/空白等字符直接拒绝，避免借
+    // Host 头只应是 host[:port]；含路径/凭据/空白/反斜杠等字符直接拒绝，避免借
     // URL 解析器把额外片段混进比较。
     if host_str.is_empty()
         || host_str
             .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#'))
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
     {
         return false;
     }
-    let Ok(host_url) = url::Url::parse(&format!("http://{host_str}")) else {
+    // 必须用 Origin 的 scheme 解析 Host：`Url::port()` 会把与 scheme 默认端口相同
+    // 的端口归一成 `None`；若固定用 `http://` 解析，`https://example.test` 会把
+    // `Host: example.test:80` 误归一成 443 而匹配成功。
+    let Ok(host_url) = url::Url::parse(&format!("{}://{host_str}", origin.scheme())) else {
         return false;
     };
     let Some(host_host) = host_url.host_str() else {
@@ -198,30 +205,14 @@ pub(crate) async fn serve_ws_body_inner(
     pairing: Arc<PairingState>,
     binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 ) -> anyhow::Result<()> {
-    // 主题句柄:`ui/settings/read|write` 与每个 thread 的 `set_theme` 工具共用,
-    // 与 stdio 路径同构——工厂闭包是 `'static`,拿不到 `serve_ws_inner` 里的
-    // `theme`,故先克隆一份专供工厂。
-    let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
-    let theme_for_factory = theme.clone();
-    crate::translate::set_inference_telemetry_enabled(
-        crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
-    );
-    crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
-        &cfg.workdir,
-    ));
-    // 清单按指纹跟随 `models.json`;工厂闭包逐会话取当前值解析 provider。
-    let catalog =
-        yi_agent_runtime::models::CatalogWatcher::new(yi_agent_runtime::models::models_path());
-    let build_agent =
-        production_factory_with_binding(cfg.clone(), theme_for_factory, catalog, binding.clone());
-    serve_ws_inner(
+    serve_ws_body_with_options(
         listener,
         cfg,
         workspaces,
         pairing,
-        theme,
         binding,
-        build_agent,
+        WsFrontendOptions::default(),
+        None,
     )
     .await
 }
@@ -271,6 +262,7 @@ pub(crate) async fn serve_ws_body_with_options(
 ///
 /// 参数多是因为装配期各自独立的输入都在这里汇合（主题句柄、设置绑定、工厂）；
 /// 合并成一个结构体只会让"哪些组合真的存在"更难读，与文件内其它装配点保持一致。
+#[allow(dead_code)] // Test seam; production goes through `serve_ws_body_with_options`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_ws_inner<F>(
     listener: tokio::net::TcpListener,
@@ -1966,6 +1958,23 @@ mod tests {
             ("origin", "https://example.test:443"),
             ("host", "example.test"),
         ])));
+        assert!(is_same_origin(&headers_with(&[
+            ("origin", "https://example.test"),
+            ("host", "example.test:443"),
+        ])));
+        assert!(is_same_origin(&headers_with(&[
+            ("origin", "http://example.test:80"),
+            ("host", "example.test"),
+        ])));
+        // Host 解析必须按 Origin 的 scheme 归一端口，否则 scheme 默认端口互换会误匹配。
+        assert!(!is_same_origin(&headers_with(&[
+            ("origin", "https://example.test"),
+            ("host", "example.test:80"),
+        ])));
+        assert!(!is_same_origin(&headers_with(&[
+            ("origin", "http://example.test"),
+            ("host", "example.test:443"),
+        ])));
         // Origin 存在但缺 Host / Origin 畸形 / 非 http(s) scheme 一律拒绝。
         assert!(!is_same_origin(&headers_with(&[(
             "origin",
@@ -1978,6 +1987,24 @@ mod tests {
         assert!(!is_same_origin(&headers_with(&[
             ("origin", "ws://127.0.0.1:7292"),
             ("host", "127.0.0.1:7292"),
+        ])));
+        // Origin 带路径/查询/片段、Host 带反斜杠一律拒绝。
+        for origin in [
+            "http://example.test/path",
+            "http://example.test/?q=1",
+            "http://example.test/#frag",
+        ] {
+            assert!(
+                !is_same_origin(&headers_with(&[
+                    ("origin", origin),
+                    ("host", "example.test"),
+                ])),
+                "origin with path/query/fragment must be rejected: {origin}"
+            );
+        }
+        assert!(!is_same_origin(&headers_with(&[
+            ("origin", "http://example.test"),
+            ("host", "example.test\\evil"),
         ])));
     }
 
@@ -2019,7 +2046,6 @@ mod tests {
         let workdir = dir.path().to_path_buf();
         let index_path = dir.path().join("workspaces.json");
         let devices_path = dir.path().join("devices.json");
-        std::mem::forget(dir);
         let mut cfg = crate::test_support::test_config();
         cfg.workdir = workdir;
         let workspaces = Arc::new(WorkspaceIndex::new(index_path));
@@ -2053,5 +2079,7 @@ mod tests {
         assert_eq!(raw_http_status(addr, &cross_origin_upgrade).await, 403);
 
         handle.abort();
+        let _ = handle.await;
+        drop(dir);
     }
 }
