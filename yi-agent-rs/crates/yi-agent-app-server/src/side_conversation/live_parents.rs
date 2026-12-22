@@ -444,4 +444,87 @@ mod tests {
         );
         assert_eq!(error.reason, SideErrorReason::ParentNotStarted);
     }
+
+    /// Regression for kanban/live first-turn `/side`: `turn_driver` calls
+    /// `refresh(&agent)` right before the first turn starts (e.g. skills
+    /// catalog or MCP refresh) while the session is still empty. Messages
+    /// committed by the running agent during that turn must be visible to
+    /// `snapshot()` without waiting for the turn to finish and call `refresh`
+    /// again.
+    #[tokio::test]
+    async fn refresh_before_first_turn_keeps_tracking_live_session_progress() {
+        let parents = Arc::new(LiveSideParents::new());
+        let agent = parent_agent(false);
+        let installed = LiveParentSource::install(
+            Arc::clone(&parents),
+            "kanban-1",
+            &agent,
+            std::path::Path::new("/tmp"),
+        )
+        .expect("an empty live parent still publishes");
+
+        // Pre-turn skills/MCP refresh happens while history is still empty.
+        installed.refresh(&agent);
+
+        // The first turn starts and commits user + assistant messages into the
+        // live agent's session while the turn is still running.
+        {
+            let handle = agent.session_handle();
+            let mut guard = handle.lock().unwrap();
+            guard.push(yi_agent_core::Message::user("执行看板卡片任务"));
+            guard.push(yi_agent_core::Message::assistant(vec![
+                yi_agent_core::ContentBlock::Text("已完成第一步分析".into()),
+            ]));
+        }
+
+        let snapshot = installed
+            .publisher()
+            .snapshot()
+            .await
+            .expect("snapshot must see messages committed after a pre-turn refresh");
+        let messages = snapshot.session.lock().unwrap().messages().to_vec();
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(
+            serialized.contains("执行看板卡片任务") && serialized.contains("已完成第一步分析"),
+            "snapshot must include live in-turn messages: {serialized}"
+        );
+    }
+
+    /// Even after a mid-session `refresh`, later messages committed to the same
+    /// agent's session must remain visible to subsequent snapshots without
+    /// requiring another `refresh`.
+    #[tokio::test]
+    async fn refresh_keeps_live_session_attached_for_subsequent_commits() {
+        let parents = Arc::new(LiveSideParents::new());
+        let agent = parent_agent(true);
+        let installed = LiveParentSource::install(
+            Arc::clone(&parents),
+            "p-live",
+            &agent,
+            std::path::Path::new("/tmp"),
+        )
+        .expect("history publishes");
+
+        installed.refresh(&agent);
+
+        agent
+            .session_handle()
+            .lock()
+            .unwrap()
+            .push(yi_agent_core::Message::assistant(vec![
+                yi_agent_core::ContentBlock::Text("刷新后本轮新增内容".into()),
+            ]));
+
+        let snapshot = installed
+            .publisher()
+            .snapshot()
+            .await
+            .expect("snapshot must succeed");
+        let messages = snapshot.session.lock().unwrap().messages().to_vec();
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(
+            serialized.contains("刷新后本轮新增内容"),
+            "snapshot must see commits pushed after refresh: {serialized}"
+        );
+    }
 }
