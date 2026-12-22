@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, Uri};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, mpsc};
@@ -40,6 +41,76 @@ const PAIR_REDEEMED_METHOD: &str = "pair/redeemed";
 /// 未提供 `device_name` 时的默认设备名。
 const DEFAULT_DEVICE_NAME: &str = "iPhone";
 
+/// 可选的前端行为开关；默认值与历史行为一致（不校验 Origin、无 fallback）。
+#[derive(Default, Clone, Copy, Debug)]
+pub struct WsFrontendOptions {
+    /// 为 `true` 时，`/ws` 握手在升级前校验 `Origin` 与 `Host` 同源，
+    /// 跨站请求直接返回 403（浏览器 Web UI 必须开启）。
+    pub require_same_origin: bool,
+}
+
+/// 校验请求是否同源：缺 `Origin` 视为同源（原生非浏览器客户端）；
+/// `Origin` 存在时必须为 `http`/`https`，且 host[:port] 与 `Host` 头一致
+/// （大小写不敏感；省略端口按 scheme 默认端口 80/443 等价比较）。
+/// `Origin` 存在但 `Host` 缺失、`Origin` 畸形或非 http(s) scheme 一律拒绝。
+pub fn is_same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin_raw) = headers.get(axum::http::header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin_str) = origin_raw.to_str() else {
+        return false;
+    };
+    let Ok(origin) = url::Url::parse(origin_str) else {
+        return false;
+    };
+    let default_port = match origin.scheme() {
+        "http" => 80,
+        "https" => 443,
+        _ => return false,
+    };
+    if origin.username() != "" || origin.password().is_some() {
+        return false;
+    }
+    // Fetch 规范里 Origin 只序列化为 scheme://host[:port]，带路径/查询/片段一律拒绝。
+    if origin.path() != "/" || origin.query().is_some() || origin.fragment().is_some() {
+        return false;
+    }
+    let Some(origin_host) = origin.host_str() else {
+        return false;
+    };
+    let origin_port = origin.port().unwrap_or(default_port);
+
+    let Some(host_raw) = headers.get(axum::http::header::HOST) else {
+        return false;
+    };
+    let Ok(host_str) = host_raw.to_str() else {
+        return false;
+    };
+    // Host 头只应是 host[:port]；含路径/凭据/空白/反斜杠等字符直接拒绝，避免借
+    // URL 解析器把额外片段混进比较。
+    if host_str.is_empty()
+        || host_str
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+    {
+        return false;
+    }
+    // 必须用 Origin 的 scheme 解析 Host：`Url::port()` 会把与 scheme 默认端口相同
+    // 的端口归一成 `None`；若固定用 `http://` 解析，`https://example.test` 会把
+    // `Host: example.test:80` 误归一成 443 而匹配成功。
+    let Ok(host_url) = url::Url::parse(&format!("{}://{host_str}", origin.scheme())) else {
+        return false;
+    };
+    let Some(host_host) = host_url.host_str() else {
+        return false;
+    };
+    if !origin_host.eq_ignore_ascii_case(host_host) {
+        return false;
+    }
+    let host_port = host_url.port().unwrap_or(default_port);
+    host_port == origin_port
+}
+
 /// 用一个已绑定的 listener 跑 ws 传输(生产:注入 `production_factory`)。
 ///
 /// `pairing` 由调用方注入,必须与桌面 stdio 主循环是**同一个** `Arc`:桌面铸的
@@ -64,6 +135,34 @@ pub async fn serve_ws_with_binding(
     pairing: Arc<PairingState>,
     binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 ) -> anyhow::Result<()> {
+    serve_ws_with_fallback(
+        listener,
+        cfg,
+        workspaces,
+        pairing,
+        binding,
+        WsFrontendOptions::default(),
+        None,
+    )
+    .await
+}
+
+/// [`serve_ws_with_binding`] 加上可组合的前端选项与 fallback 路由。
+///
+/// 启动期一次性工作（迁移、历史值守清理、常驻自愈循环）仍在本函数内完成，
+/// 与 [`serve_ws_with_binding`] 同构；测试接缝 [`serve_ws_body`] 不做这些工作。
+/// 当 `fallback` 为 `Some(r)` 时，`/ws` 仍由本前端处理，其余 HTTP 路径落入
+/// `r`（`yi-agent web` 用它同端口挂静态资源与 SPA fallback）。
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_ws_with_fallback(
+    listener: tokio::net::TcpListener,
+    cfg: RuntimeConfig,
+    workspaces: Arc<WorkspaceIndex>,
+    pairing: Arc<PairingState>,
+    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    options: WsFrontendOptions,
+    fallback: Option<axum::Router>,
+) -> anyhow::Result<()> {
     // 启动期一次性工作。ws 是第三条生产入口,与 `run` / `serve_stdio_with_relay`
     // 同构:漏了它,`app-server --listen ws://`(以及 `--relay` 的环回桥)的首次
     // 运行就不迁移旧登记表,也没有会话期自愈循环——验收 §6.6 在这条路径上不成立。
@@ -80,7 +179,10 @@ pub async fn serve_ws_with_binding(
     // 启动期静默清理历史后台值守 LaunchAgent（一次性、幂等；非阻塞；失败只 warn）。
     crate::server::cleanup_legacy_watchman_on_startup();
     crate::server::spawn_resident_watch_loop(resident_dir);
-    serve_ws_body_inner(listener, cfg, workspaces, pairing, binding).await
+    serve_ws_body_with_options(
+        listener, cfg, workspaces, pairing, binding, options, fallback,
+    )
+    .await
 }
 
 /// [`serve_ws`] 去掉启动期工作的本体:可被测试直接调用(测试入参是隔离
@@ -103,6 +205,29 @@ pub(crate) async fn serve_ws_body_inner(
     pairing: Arc<PairingState>,
     binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 ) -> anyhow::Result<()> {
+    serve_ws_body_with_options(
+        listener,
+        cfg,
+        workspaces,
+        pairing,
+        binding,
+        WsFrontendOptions::default(),
+        None,
+    )
+    .await
+}
+
+/// [`serve_ws_body_inner`] 的可组合版本：附带前端选项与 fallback 路由。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_ws_body_with_options(
+    listener: tokio::net::TcpListener,
+    cfg: RuntimeConfig,
+    workspaces: Arc<WorkspaceIndex>,
+    pairing: Arc<PairingState>,
+    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    options: WsFrontendOptions,
+    fallback: Option<axum::Router>,
+) -> anyhow::Result<()> {
     // 主题句柄:`ui/settings/read|write` 与每个 thread 的 `set_theme` 工具共用,
     // 与 stdio 路径同构——工厂闭包是 `'static`,拿不到 `serve_ws_inner` 里的
     // `theme`,故先克隆一份专供工厂。
@@ -119,7 +244,7 @@ pub(crate) async fn serve_ws_body_inner(
         yi_agent_runtime::models::CatalogWatcher::new(yi_agent_runtime::models::models_path());
     let build_agent =
         production_factory_with_binding(cfg.clone(), theme_for_factory, catalog, binding.clone());
-    serve_ws_inner(
+    serve_ws_inner_with_options(
         listener,
         cfg,
         workspaces,
@@ -127,6 +252,8 @@ pub(crate) async fn serve_ws_body_inner(
         theme,
         binding,
         build_agent,
+        options,
+        fallback,
     )
     .await
 }
@@ -135,8 +262,44 @@ pub(crate) async fn serve_ws_body_inner(
 ///
 /// 参数多是因为装配期各自独立的输入都在这里汇合（主题句柄、设置绑定、工厂）；
 /// 合并成一个结构体只会让"哪些组合真的存在"更难读，与文件内其它装配点保持一致。
+#[allow(dead_code)] // Test seam; production goes through `serve_ws_body_with_options`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_ws_inner<F>(
+    listener: tokio::net::TcpListener,
+    cfg: RuntimeConfig,
+    workspaces: Arc<WorkspaceIndex>,
+    pairing: Arc<PairingState>,
+    theme: crate::theme_tool::ThemeHandle,
+    live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    build_agent: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(
+            Option<yi_agent_core::Session>,
+            &std::path::Path,
+            crate::thread_store::ThreadMode,
+        ) -> anyhow::Result<crate::server::BuiltAgent>
+        + Send
+        + Sync
+        + 'static,
+{
+    serve_ws_inner_with_options(
+        listener,
+        cfg,
+        workspaces,
+        pairing,
+        theme,
+        live_settings,
+        build_agent,
+        WsFrontendOptions::default(),
+        None,
+    )
+    .await
+}
+
+/// [`serve_ws_inner`] 的可组合版本：附带前端选项与 fallback 路由。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_ws_inner_with_options<F>(
     listener: tokio::net::TcpListener,
     cfg: RuntimeConfig,
     workspaces: Arc<WorkspaceIndex>,
@@ -146,6 +309,8 @@ pub(crate) async fn serve_ws_inner<F>(
     // 决定，本函数不重新构造工厂），而是给内嵌项目 daemon 的 worker 工厂用。
     live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
     build_agent: F,
+    options: WsFrontendOptions,
+    fallback: Option<axum::Router>,
 ) -> anyhow::Result<()>
 where
     F: Fn(
@@ -249,7 +414,7 @@ where
     // (见本文件测试模块,约 ws.rs:952)用 `!handle.is_finished()`(约 ws.rs:977-980)
     // 断言共享主循环在客户端离开后仍存活,直接返回会打破该断言,同时丢掉「前端失败
     // → `Err`」的传播。
-    let frontend = attach_ws_frontend(
+    let frontend = attach_ws_frontend_with_options(
         listener,
         hub,
         inbound_tx,
@@ -257,6 +422,8 @@ where
         client_initialized,
         device_clients,
         pairing,
+        options,
+        fallback,
     );
     // 守卫必须在 await **之前**取:本函数唯一的 `?` 就在下面的 `frontend.await??`,
     // 它一旦传播就直接 return,走不到末尾的 `serve_task.abort()`(生产上 `axum::serve`
@@ -317,6 +484,36 @@ pub(crate) fn attach_ws_frontend(
     device_clients: WsDeviceRegistry,
     pairing: Arc<PairingState>,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    attach_ws_frontend_with_options(
+        listener,
+        hub,
+        inbound_tx,
+        client_scopes,
+        client_initialized,
+        device_clients,
+        pairing,
+        WsFrontendOptions::default(),
+        None,
+    )
+}
+
+/// [`attach_ws_frontend`] 的可组合版本：附带同源校验开关与 fallback 路由。
+///
+/// `fallback` 为 `Some(r)` 时合并为 `app.fallback_service(r)`：`/ws` 路由仍优先
+/// 匹配，其余请求交给 `r`（如静态资源/SPA 前端）。当 `require_same_origin` 为
+/// `true` 时，跨站 `Origin` 的 `/ws` 握手在升级前直接返回 403。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attach_ws_frontend_with_options(
+    listener: tokio::net::TcpListener,
+    hub: Arc<Broadcaster>,
+    inbound_tx: mpsc::Sender<(ClientId, anyhow::Result<String>)>,
+    client_scopes: ClientScopes,
+    client_initialized: ClientInitialized,
+    device_clients: WsDeviceRegistry,
+    pairing: Arc<PairingState>,
+    options: WsFrontendOptions,
+    fallback: Option<Router>,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let app = Router::new().route(
         "/ws",
         get(
@@ -328,6 +525,16 @@ pub(crate) fn attach_ws_frontend(
                 let devices = Arc::clone(&device_clients);
                 let pairing = Arc::clone(&pairing);
                 async move {
+                    // 同源校验必须在任何握手准入（配对码兑换 / token 认证）之前：
+                    // 浏览器 Web UI 与 ws 同端口时，跨站页面不得触发这些路径。
+                    if options.require_same_origin && !is_same_origin(&headers) {
+                        tracing::warn!("ws upgrade rejected: cross-origin");
+                        return (
+                            axum::http::StatusCode::FORBIDDEN,
+                            "cross-origin websocket rejected",
+                        )
+                            .into_response();
+                    }
                     // Flow A(spec §5.1/§4.3):手机扫到二维码里的是一次性配对码,
                     // 带外没有 token,必须在握手时用 `?pair=<code>` 兑换。这条路径
                     // **在准入认证之前**处理,但它自己不做任何鉴权放行——成功只把这
@@ -369,6 +576,12 @@ pub(crate) fn attach_ws_frontend(
             },
         ),
     );
+
+    // `/ws` 仍由上面的路由优先匹配；fallback 承接其余路径（静态资源/SPA）。
+    let app = match fallback {
+        Some(r) => app.fallback_service(r),
+        None => app,
+    };
 
     tokio::spawn(async move {
         tracing::info!(addr = %listener.local_addr()?, "app-server ws listening");
@@ -1698,5 +1911,177 @@ mod tests {
                 return v;
             }
         }
+    }
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn same_origin_allows_missing_origin_and_matching_host_rejects_cross_origin() {
+        assert!(
+            is_same_origin(&headers_with(&[("host", "127.0.0.1:7292")])),
+            "missing Origin (non-browser client) must be allowed"
+        );
+        assert!(
+            is_same_origin(&headers_with(&[
+                ("origin", "http://127.0.0.1:7292"),
+                ("host", "127.0.0.1:7292"),
+            ])),
+            "matching origin and host must be allowed"
+        );
+        assert!(
+            !is_same_origin(&headers_with(&[
+                ("origin", "https://evil.example"),
+                ("host", "127.0.0.1:7292"),
+            ])),
+            "cross-origin must be rejected"
+        );
+        assert!(
+            !is_same_origin(&headers_with(&[
+                ("origin", "http://127.0.0.1:9999"),
+                ("host", "127.0.0.1:7292"),
+            ])),
+            "mismatched port must be rejected"
+        );
+        // 默认端口等价：Origin 省略 :80 与 Host 带 :80 视作同源。
+        assert!(is_same_origin(&headers_with(&[
+            ("origin", "http://example.test"),
+            ("host", "EXAMPLE.test:80"),
+        ])));
+        assert!(is_same_origin(&headers_with(&[
+            ("origin", "https://example.test:443"),
+            ("host", "example.test"),
+        ])));
+        assert!(is_same_origin(&headers_with(&[
+            ("origin", "https://example.test"),
+            ("host", "example.test:443"),
+        ])));
+        assert!(is_same_origin(&headers_with(&[
+            ("origin", "http://example.test:80"),
+            ("host", "example.test"),
+        ])));
+        // Host 解析必须按 Origin 的 scheme 归一端口，否则 scheme 默认端口互换会误匹配。
+        assert!(!is_same_origin(&headers_with(&[
+            ("origin", "https://example.test"),
+            ("host", "example.test:80"),
+        ])));
+        assert!(!is_same_origin(&headers_with(&[
+            ("origin", "http://example.test"),
+            ("host", "example.test:443"),
+        ])));
+        // Origin 存在但缺 Host / Origin 畸形 / 非 http(s) scheme 一律拒绝。
+        assert!(!is_same_origin(&headers_with(&[(
+            "origin",
+            "http://127.0.0.1:7292"
+        )])));
+        assert!(!is_same_origin(&headers_with(&[
+            ("origin", "null"),
+            ("host", "127.0.0.1:7292"),
+        ])));
+        assert!(!is_same_origin(&headers_with(&[
+            ("origin", "ws://127.0.0.1:7292"),
+            ("host", "127.0.0.1:7292"),
+        ])));
+        // Origin 带路径/查询/片段、Host 带反斜杠一律拒绝。
+        for origin in [
+            "http://example.test/path",
+            "http://example.test/?q=1",
+            "http://example.test/#frag",
+        ] {
+            assert!(
+                !is_same_origin(&headers_with(&[
+                    ("origin", origin),
+                    ("host", "example.test"),
+                ])),
+                "origin with path/query/fragment must be rejected: {origin}"
+            );
+        }
+        assert!(!is_same_origin(&headers_with(&[
+            ("origin", "http://example.test"),
+            ("host", "example.test\\evil"),
+        ])));
+    }
+
+    async fn raw_http_status(addr: SocketAddr, request: &str) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        // 只读到响应头结束：升级请求的响应可能保持连接打开，不能等 EOF。
+        let mut buf = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before response headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out reading HTTP response headers");
+        let text = String::from_utf8_lossy(&buf);
+        let status_line = text
+            .lines()
+            .next()
+            .expect("response must have a status line");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status line must contain a status code")
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ws_with_require_same_origin_rejects_cross_origin_upgrade_with_403() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workdir = dir.path().to_path_buf();
+        let index_path = dir.path().join("workspaces.json");
+        let devices_path = dir.path().join("devices.json");
+        let mut cfg = crate::test_support::test_config();
+        cfg.workdir = workdir;
+        let workspaces = Arc::new(WorkspaceIndex::new(index_path));
+        let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
+            devices_path,
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fallback = Router::new().route("/health", get(|| async { axum::http::StatusCode::OK }));
+        let handle = tokio::spawn(serve_ws_body_with_options(
+            listener,
+            cfg,
+            workspaces,
+            pairing,
+            None,
+            WsFrontendOptions {
+                require_same_origin: true,
+            },
+            Some(fallback),
+        ));
+
+        let health = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        assert_eq!(raw_http_status(addr, &health).await, 200);
+
+        // 一次形态完整、但 Origin 跨站的升级尝试：必须在升级前被 403 拒绝。
+        let cross_origin_upgrade = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        assert_eq!(raw_http_status(addr, &cross_origin_upgrade).await, 403);
+
+        handle.abort();
+        let _ = handle.await;
+        drop(dir);
     }
 }

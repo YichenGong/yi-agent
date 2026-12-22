@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { SettingsDialog } from "./SettingsDialog";
 import { I18nProvider, setActiveLocale } from "../lib/i18n";
@@ -13,6 +13,7 @@ import { ClientRegistry } from "../lib/clientRegistry";
 import type { RpcClient } from "../lib/rpc";
 import { SubagentRailStore } from "../lib/subagents";
 import { ThreadStore } from "../lib/threadStore";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 
 /**
  * 只满足 `AppServices` 类型、行为无意义的替身。
@@ -45,8 +46,14 @@ function makeServices(overrides: Partial<AppServices> = {}): AppServices {
   };
 }
 
+beforeEach(() => {
+  // 绝大多数用例断言的是 Tauri 桌面宿主下的设置页（含「远程访问」Tab）。
+  stubTauriHost();
+});
+
 afterEach(() => {
   cleanup();
+  restoreTauriHost();
   // Provider 渲染期会写模块级 locale，跨用例不清会让后续中文断言随机翻英文。
   setActiveLocale("zh-CN");
   document.documentElement.lang = "";
@@ -897,6 +904,25 @@ describe("SettingsDialog kanban settings tab", () => {
       <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     expect(screen.queryByRole("tab", { name: "看板" })).toBeNull();
+  });
+
+  it("hides the remote tab in a plain browser but keeps models, mcp, runtime and kanban", () => {
+    restoreTauriHost();
+    render(
+      <SettingsDialog
+        open
+        isMobile={false}
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        kanbanSettingsCall={async () => ({})}
+      />,
+    );
+    expect(screen.queryByRole("tab", { name: "远程访问" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "模型" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "MCP" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "运行参数" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "看板" })).toBeTruthy();
   });
 
   it("falls back to 通用 when initialTab is requested but the tab is hidden", () => {

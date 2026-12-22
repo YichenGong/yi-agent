@@ -40,6 +40,14 @@ export default defineConfig(() => ({
       // 3. tell Vite to ignore watching `src-tauri`
       ignored: ["**/src-tauri/**"],
     },
+    // 浏览器版 dev server 与 sidecar WebSocket 同源：把 `/ws` 代理到本机 sidecar
+    // （默认 7292），前端不必再为纯浏览器开发单独配远端地址。
+    proxy: {
+      "/ws": {
+        target: "http://127.0.0.1:7292",
+        ws: true,
+      },
+    },
   },
 
   test: {

@@ -33,8 +33,16 @@ describe("needsPairing", () => {
   });
 
   it("is false on the desktop regardless of storage — desktop never sees the form", () => {
-    expect(needsPairing(false, storages())).toBe(false);
-    expect(needsPairing(false, storages({ [REMOTE_STORAGE_KEY]: PAIRED }))).toBe(false);
+    expect(needsPairing(false, storages(), true)).toBe(false);
+    expect(needsPairing(false, storages({ [REMOTE_STORAGE_KEY]: PAIRED }), true)).toBe(false);
+  });
+
+  it("is true in a plain browser with no persisted config", () => {
+    expect(needsPairing(false, storages(), false)).toBe(true);
+  });
+
+  it("is false in a plain browser once a config is persisted", () => {
+    expect(needsPairing(false, storages({ [REMOTE_STORAGE_KEY]: PAIRED }), false)).toBe(false);
   });
 });
 

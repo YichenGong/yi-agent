@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_STORAGE_KEY, type StorageLike } from "./lib/remoteConfig";
 
 /**
@@ -41,6 +41,24 @@ const remote = (url: string, token: string) => ({
 });
 
 describe("transportFactory", () => {
+  beforeEach(() => {
+    vi.mocked(tauriTransport).mockClear();
+    // 这些用例模拟 Tauri 桌面壳（有 IPC、有侧车）。浏览器运行时另有专门用例。
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("throws a clear error in a plain browser with no remote configuration", () => {
+    vi.stubGlobal("window", {});
+    expect(() => transportFactory({ storage: storages() })).toThrow(
+      "no remote configuration in browser runtime; pair first",
+    );
+    expect(tauriTransport).not.toHaveBeenCalled();
+  });
+
   it("uses tauriTransport when there is no persisted remote config (desktop path)", () => {
     expect(transportFactory({ storage: storages() })).toEqual({
       kind: "tauri",

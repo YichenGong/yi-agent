@@ -1,27 +1,30 @@
 /**
- * Detect the phone client and drive the mobile layout.
+ * Detect the phone/narrow layout and drive it.
  *
- * The desktop build and the iOS build share one bundle; on a phone the two
- * desktop side columns (the 256px session list and the 288px sub-agent rail)
- * leave the chat almost no width, so the phone treats them as off-canvas
- * drawers instead. This hook answers "is this the phone client" and mirrors the
- * answer onto `<html data-mobile>` so the CSS can switch the layout.
+ * The desktop build, the iOS build and the browser Web UI share one bundle. On
+ * a phone (or any narrow viewport) the two desktop side columns (the 256px
+ * session list and the 288px sub-agent rail) leave the chat almost no width, so
+ * they become off-canvas drawers instead. This hook answers "is this the mobile
+ * layout" and mirrors the answer onto `<html data-mobile>` so the CSS can
+ * switch the layout.
  *
- * The signal is the one `platform.isRemoteClient()` already uses — the persisted
- * relay binding, which the desktop build never writes — plus an iOS
- * user-agent guard so the very first frame already looks like a phone, before
- * storage is consulted. On the desktop this is `false` and the layout is
- * byte-for-byte unchanged.
+ * Layout is deliberately decoupled from transport: the signal is `isIos()` OR a
+ * narrow viewport (`(max-width: 767px)`), never `isRemoteClient()`. A desktop
+ * browser paired with the relay still gets the full three-column desktop UI.
+ * Only iOS locks pinch-zoom; locking it in a desktop browser would be wrong.
  */
 import { useEffect, useState } from "react";
-import { isIos, isRemoteClient } from "./platform";
+import { isIos } from "./platform";
+
+/** The viewport width below which the layout switches to drawers. */
+export const MOBILE_VIEWPORT_QUERY = "(max-width: 767px)";
 
 /**
  * Pure predicate behind {@link useIsMobile}. Takes both signals as arguments so
- * the decision is unit-testable without a DOM, storage, or a real navigator.
+ * the decision is unit-testable without a DOM or a real navigator.
  */
-export function detectMobile(remote: boolean, onIos: boolean): boolean {
-  return remote || onIos;
+export function detectMobile(onIos: boolean, narrowViewport: boolean): boolean {
+  return onIos || narrowViewport;
 }
 
 /** The minimum shape `lockZoom` needs, so tests can pass a bare document. */
@@ -65,16 +68,41 @@ export function lockZoom(doc: ViewportHost = document): void {
   meta.setAttribute("content", parts.join(", "));
 }
 
-/** True when the UI runs on the paired phone client. */
+/** Current narrow-viewport verdict; false when the host has no matchMedia. */
+function narrowViewportNow(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.matchMedia?.(MOBILE_VIEWPORT_QUERY)?.matches ?? false;
+}
+
+/** True when the UI should use the mobile (drawer) layout. */
 export function useIsMobile(): boolean {
-  const [mobile] = useState<boolean>(() => detectMobile(isRemoteClient(), isIos()));
+  const onIos = isIos();
+  const [mobile, setMobile] = useState<boolean>(() =>
+    detectMobile(onIos, narrowViewportNow()),
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const query = window.matchMedia?.(MOBILE_VIEWPORT_QUERY);
+    if (!query) return;
+    // Sync once: the viewport may have changed between first render and effect.
+    setMobile(detectMobile(onIos, query.matches));
+    const onChange = (event: { matches: boolean }) => {
+      setMobile(detectMobile(onIos, event.matches));
+    };
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, [onIos]);
+
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.mobile = mobile ? "true" : "false";
-    if (mobile) lockZoom(document);
+    // Pinch-zoom only needs pinning on iOS; a desktop browser must keep its zoom.
+    if (onIos) lockZoom(document);
     return () => {
       delete root.dataset.mobile;
     };
-  }, [mobile]);
+  }, [mobile, onIos]);
+
   return mobile;
 }

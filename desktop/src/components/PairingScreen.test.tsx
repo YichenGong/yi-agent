@@ -14,12 +14,15 @@ import {
   CONNECT_FAILED_TEXT,
   INVALID_CODE_TEXT,
   PairingScreen,
+  needsPairing,
 } from "./PairingScreen";
 import {
   REMOTE_STORAGE_KEY,
   type StorageLike,
   storedRemoteConfig,
 } from "../lib/remoteConfig";
+import { sameOriginWsUrl } from "../lib/pairingUrl";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 import type { ScanResultHandler } from "../lib/qrScanner";
 
 /** In-memory stand-in for `localStorage`; same shape `remoteConfig.test.ts` uses. */
@@ -55,6 +58,48 @@ function fill(
 }
 
 afterEach(cleanup);
+
+describe("PairingScreen browser defaults", () => {
+  afterEach(() => {
+    restoreTauriHost();
+  });
+
+  it("needsPairing is true in a plain browser with no persisted config", () => {
+    expect(needsPairing(false, storages(), false)).toBe(true);
+  });
+
+  it("needsPairing is false on the Tauri desktop even with no persisted config", () => {
+    expect(needsPairing(false, storages(), true)).toBe(false);
+  });
+
+  it("needsPairing is false once a config is persisted in a browser", () => {
+    expect(
+      needsPairing(
+        false,
+        storages({
+          [REMOTE_STORAGE_KEY]: JSON.stringify({ url: "ws://127.0.0.1:7292/ws", token: "yia_tok" }),
+        }),
+        false,
+      ),
+    ).toBe(false);
+  });
+
+  it("prefills the same-origin ws url in a browser when initialUrl is absent", () => {
+    render(<PairingScreen redeem={vi.fn()} storage={storages()} />);
+    expect(fields().url.value).toBe(sameOriginWsUrl());
+  });
+
+  it("keeps the address empty on the Tauri desktop when initialUrl is absent", () => {
+    stubTauriHost();
+    render(<PairingScreen redeem={vi.fn()} storage={storages()} />);
+    expect(fields().url.value).toBe("");
+  });
+
+  it('defaults the device name to "Web Browser" in a plain browser', () => {
+    render(<PairingScreen redeem={vi.fn()} storage={storages()} />);
+    expect(fields().name.value).toBe("Web Browser");
+  });
+});
 
 describe("PairingScreen validation", () => {
   it("keeps submit disabled until both the address and the code are filled", () => {
@@ -279,7 +324,7 @@ describe("PairingScreen QR scan", () => {
     fireEvent.click(screen.getByRole("button", { name: "扫码" }));
 
     await waitFor(() =>
-      expect(redeem).toHaveBeenCalledWith("wss://r/ws", "ABCD-EFGH", "iPhone"),
+      expect(redeem).toHaveBeenCalledWith("wss://r/ws", "ABCD-EFGH", "Web Browser"),
     );
     expect(storedRemoteConfig(storage)).toEqual({
       url: "wss://r/ws",

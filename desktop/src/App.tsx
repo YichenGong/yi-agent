@@ -6,7 +6,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { isIos, isRemoteClient } from "./lib/platform";
+import { isIos, isRemoteClient, isTauriRuntime } from "./lib/platform";
 import { storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
 import {
@@ -87,6 +87,7 @@ import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
 import type { ThreadMode } from "./lib/threadPermissionMode";
 import type { SettingsTabId } from "./components/SettingsDialog";
 import { needsPairing } from "./components/PairingScreen";
+import { consumePairCodeFromUrl } from "./lib/pairingUrl";
 import { readListCache, DESKTOP_THREAD_LIST_CACHE_KEY } from "./lib/sessionCache";
 import type { Session } from "./lib/session";
 import { resetCacheScope } from "./lib/cacheScope";
@@ -921,6 +922,67 @@ export default function App() {
     isMobile,
   });
 
+  /**
+   * 浏览器（非 Tauri）首启 `?pair=` 引导态。
+   *
+   * 首帧就按 URL 判定，避免在兑换完成前闪现配对表单或抢跑常规连接；
+   * 兑换成功后 bump `pairingVersion` 走常规 WS 连接，失败时保留提示供配对页展示。
+   */
+  const [browserPairing, setBrowserPairing] = useState<{
+    checking: boolean;
+    notice?: string;
+  }>(() => {
+    if (isTauriRuntime()) return { checking: false };
+    const search = typeof window === "undefined" ? "" : window.location.search;
+    const code = new URLSearchParams(search).get("pair") ?? "";
+    return { checking: code.length > 0 };
+  });
+  const pairBootstrapRef = useRef<Promise<Awaited<ReturnType<typeof consumePairCodeFromUrl>>> | null>(null);
+  useEffect(() => {
+    // 仅非 Tauri 浏览器首启执行一次；desktop/Tauri 走既有侧车路径。
+    if (isTauriRuntime()) return;
+    if (pairBootstrapRef.current === null) {
+      const search = typeof window === "undefined" ? "" : window.location.search;
+      const code = new URLSearchParams(search).get("pair") ?? "";
+      // 没有一次性码：首帧 `checking` 已是 false，无需再写状态。
+      if (code.length === 0) return;
+      pairBootstrapRef.current = consumePairCodeFromUrl();
+    }
+    let live = true;
+    void pairBootstrapRef.current.then((result) => {
+      if (!live) return;
+      if (result.status === "paired") {
+        // 与手动配对 `onPaired` 同口径：先重置缓存范围再 bump 版本号，
+        // 否则旧服务端的列表/选中项会挂到新连接上。
+        void resetCacheScope().catch(() => {
+          /* 清理失败：scope 键保持旧值，下次启动会重试。 */
+        });
+        setBrowserPairing({ checking: false });
+        prefs.setPairingVersion((v) => v + 1);
+        return;
+      }
+      if (result.status === "failed") {
+        let hasConfig = false;
+        try {
+          hasConfig = storedRemoteConfig(localStorage) !== null;
+        } catch {
+          // storage 不可用按「没有配置」处理，交给配对页。
+        }
+        if (hasConfig) {
+          setBrowserPairing({ checking: false });
+          return;
+        }
+        setBrowserPairing({ checking: false, notice: result.message });
+        return;
+      }
+      setBrowserPairing({ checking: false });
+    });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const languageLocale = resolveLanguage(prefs.language);
   const tagNames = useMemo<Record<TagId, string>>(
     () => resolveTagNames(tagOverrides, languageLocale),
@@ -1236,16 +1298,17 @@ export default function App() {
     currentId: sess.currentId,
   });
   /**
-   * 实时预览是否**真正**可用：开关打开、不是远端客户端、且活动槽位是本地。
+   * 实时预览是否**真正**可用：开关打开、不是手机端、且活动槽位是本地。
    *
    * 预览的 `<iframe>` 加载的是**本机** dev server，`preview/*` 操作的也是本地
-   * 工作区——远端槽位下的预览没有意义（画面会是一张永远连不上的空白）。三处
-   * 使用点（`usePreviewState` 的 `enabled`、开关「开→关」的收拾 effect、
-   * `ThreadDetailPanel` 的预览 props）必须读同一个派生值，否则会出现「开关开、
-   * 面板在、但既拉不到也不还原」的半开状态。
+   * 工作区——远端槽位下的预览没有意义（画面会是一张永远连不上的空白）。纯浏览器
+   * 桌面宿主连的就是本机侧车，故这里按「是否手机」而不是「是否远端客户端」判断，
+   * 这样浏览器版也能用实时预览。三处使用点（`usePreviewState` 的 `enabled`、
+   * 开关「开→关」的收拾 effect、`ThreadDetailPanel` 的预览 props）必须读同一个
+   * 派生值，否则会出现「开关开、面板在、但既拉不到也不还原」的半开状态。
    */
   const effectiveLivePreviewEnabled =
-    livePreviewEnabled && !isRemoteClient() && activeSlot === LOCAL_SLOT;
+    livePreviewEnabled && !isMobile && activeSlot === LOCAL_SLOT;
   /**
    * 实时演播台的会话级状态（偏好 `live_stage_enabled`）。
    *
@@ -1984,6 +2047,8 @@ export default function App() {
     changeThreadEffort,
     removeWorkspace,
     browseWorkspace: onBrowse,
+    selectRemoteDir,
+    closeRemotePicker,
     onNew,
     linkFolder,
     unlinkFolder,
@@ -2067,6 +2132,8 @@ export default function App() {
 
 
   useEffect(() => {
+    // 浏览器 `?pair=` 兑换仍在进行：不要抢跑建连，等兑换结果决定是否 bump。
+    if (browserPairing.checking) return;
     // iOS 首启还没配对：这一步不能建客户端。`transportFactory` 此时只可能落到
     // `tauriTransport()`，而 iOS 上根本没有 Tauri IPC——那正是要避开的死路。
     // 配对把配置落盘并 bump 版本号后本 effect 重跑，这一次才真的去连 ws。
@@ -2403,7 +2470,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", lifecycle.onForegroundWake);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prefs.pairingVersion]);
+  }, [prefs.pairingVersion, browserPairing.checking]);
 
 
 
@@ -2541,6 +2608,7 @@ export default function App() {
     <PairingShell
       repairing={prefs.repairing}
       repairNotice={prefs.repairNotice}
+      pairingNotice={browserPairing.notice}
       onPaired={() => {
         void resetCacheScope().catch(() => {
           /* 清理失败：scope 键保持旧值，下次启动会重试。
@@ -2975,8 +3043,9 @@ export default function App() {
     telemetrySnapshot,
     selection: { selectThread, loadOlderItems },
     mutations: {
-      newThread,
       browseWorkspace: onBrowse,
+      selectRemoteDir,
+      closeRemotePicker,
       saveTagName,
       changeThreadModel,
       changeThreadEffort,
@@ -3018,7 +3087,6 @@ export default function App() {
       remoteNeedsModels,
       setRemoteNeedsModels,
       remotePickerOpen,
-      setRemotePickerOpen,
       switchSlot,
       refreshKanbanAdded,
     },
@@ -3128,7 +3196,13 @@ export default function App() {
         都要能读设置页，也得让 App 自己的子树统一走 Context 取接缝，不必逐层透传。
       */}
       <AppServicesProvider value={appServices}>
-        {needsPairing(isIos()) || prefs.repairing ? shell : body}
+        {browserPairing.checking ? (
+          <div className="flex h-screen items-center justify-center bg-surface p-4 text-fg">
+            <p role="status" className="text-xs text-fg-muted">
+              {tr("pairing.bootstrap")}
+            </p>
+          </div>
+        ) : needsPairing(isIos()) || prefs.repairing ? shell : body}
       </AppServicesProvider>
     </I18nProvider>
   );

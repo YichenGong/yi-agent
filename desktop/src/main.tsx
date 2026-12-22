@@ -1,7 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
-import "./lib/platform";
+import { applyHostDataset } from "./lib/platform";
 import { syncCacheScope } from "./lib/cacheScope";
 import { applyLanguage, readCachedLanguage } from "./lib/language";
 import { setActiveLocale } from "./lib/i18n";
@@ -13,6 +13,9 @@ import "./index.css";
 // 放进 App.tsx 的 render body（如 initialListCache 那行旁边）会导致每次重渲染
 // 都比对一遍并可能重写 localStorage，StrictMode 的双次渲染会放大这个问题。
 syncCacheScope();
+// 浏览器 Web UI（非 Tauri 壳）不需要 macOS 交通灯留白与自绘拖拽标题栏；
+// 首帧前写 `<html data-host>`，让 CSS 在首次绘制时就选中对应分支。
+applyHostDataset();
 
 // 同一理由：首帧（以及首帧崩溃时的兜底页）就该是用户上次选的语言。`I18nProvider`
 // 挂载后还会再同步一次，但那是**渲染期**；在此之前 out of React 的代码（含

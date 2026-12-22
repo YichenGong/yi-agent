@@ -20,6 +20,7 @@ pub const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
 pub struct PairCode {
     pub code: String,
     pub expires_in: u64,
+    pub scope: Scope,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +40,13 @@ struct CodesFile {
 struct StoredCode {
     code: String,
     expires_at: i64,
+    #[serde(default = "default_control_scope")]
+    scope: Scope,
+}
+
+/// 旧版 `pairing.json` 没有 `scope` 字段:缺省按新配对设备一贯的默认值 `Control`。
+fn default_control_scope() -> Scope {
+    Scope::Control
 }
 
 pub struct PairingState {
@@ -187,10 +195,18 @@ impl PairingState {
         std::fs::rename(&tmp, &self.local_device_path)
     }
 
-    /// 铸一枚一次性配对码。桌面端拿到后渲染二维码/明文。
+    /// 铸一枚一次性配对码(默认 `Control` scope)。桌面端拿到后渲染二维码/明文。
     ///
     /// 落盘(不缓存进程内状态),这样**另一个进程**在 `?pair=` 兑换时能读到。
     pub fn create_code(&self) -> PairCode {
+        self.create_code_with_scope(Scope::Control)
+    }
+
+    /// 铸一枚一次性配对码,兑换后设备获得指定 `scope`。
+    ///
+    /// 落盘时把 `scope` 一并写入 `pairing.json`,兑换方(可能是另一进程)据此
+    /// 铸造对应权限级的设备。旧文件缺 `scope` 字段时按 `Control` 处理。
+    pub fn create_code_with_scope(&self, scope: Scope) -> PairCode {
         let code = short_code();
         let expires_at = now_epoch_secs() + PAIR_CODE_TTL.as_secs() as i64;
         let _guard = self.codes_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -198,6 +214,7 @@ impl PairingState {
         file.codes.push(StoredCode {
             code: code.clone(),
             expires_at,
+            scope,
         });
         if let Err(e) = self.write_codes(&file) {
             tracing::warn!(error = %e, "failed to persist pairing code; it will not be redeemable");
@@ -205,32 +222,32 @@ impl PairingState {
         PairCode {
             code,
             expires_in: PAIR_CODE_TTL.as_secs(),
+            scope,
         }
     }
 
     /// 用配对码换设备 token。返回设备与**明文 token**;码用后即焚(从文件移除)。
     pub fn redeem(&self, code: &str, device_name: &str) -> Result<(Device, String), PairError> {
-        {
+        let scope = {
             let _guard = self.codes_lock.lock().unwrap_or_else(|p| p.into_inner());
             // `read_codes` 已剪掉过期项:命中即未过期。
             let mut file = self.read_codes();
-            let before = file.codes.len();
-            file.codes.retain(|c| c.code != code);
-            if file.codes.len() == before {
+            let Some(pos) = file.codes.iter().position(|c| c.code == code) else {
                 return Err(PairError::InvalidCode);
-            }
-            // 码用后即焚:写回(已不含该码)。写失败则保守拒绝,绝不放行。
+            };
+            // 码用后即焚:取出该码并写回(已不含它)。写失败则保守拒绝,绝不放行。
+            let scope = file.codes.remove(pos).scope;
             self.write_codes(&file)
                 .map_err(|_| PairError::InvalidCode)?;
-        }
+            scope
+        };
 
         let token = format!("yia_{}", short_code_secret());
         let now = now_epoch_secs();
         let device = Device {
             id: format!("dev-{}", uuid::Uuid::new_v4()),
             name: device_name.to_string(),
-            // 新配对设备默认 Control(决策 A)。
-            scope: Scope::Control,
+            scope,
             token_hash: hash_token(&token),
             created_at: now,
             last_seen_at: now,
@@ -318,6 +335,7 @@ impl PairingState {
         file.codes.push(StoredCode {
             code: code.to_string(),
             expires_at: now_epoch_secs() - 1,
+            scope: Scope::Control,
         });
         self.write_codes(&file).expect("write expired code");
     }
@@ -559,6 +577,43 @@ mod tests {
         // 过期码被剪掉,新码保留。
         assert!(!device_file_contains_code(&pairing.codes_path, "OLD1-0001"));
         assert!(device_file_contains_code(&pairing.codes_path, &fresh.code));
+    }
+
+    #[test]
+    fn create_code_with_scope_admin_mints_admin_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PairingState::new(DeviceStore::new(dir.path().join("devices.json")));
+        let pc = state.create_code_with_scope(Scope::Admin);
+        assert_eq!(pc.scope, Scope::Admin);
+        let (device, token) = state.redeem(&pc.code, "Web Browser").unwrap();
+        assert_eq!(device.scope, Scope::Admin);
+        assert_eq!(state.authenticate(&token).unwrap().scope, Scope::Admin);
+    }
+
+    #[test]
+    fn create_code_defaults_to_control_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PairingState::new(DeviceStore::new(dir.path().join("devices.json")));
+        let pc = state.create_code();
+        assert_eq!(pc.scope, Scope::Control);
+        let (device, _) = state.redeem(&pc.code, "iPhone").unwrap();
+        assert_eq!(device.scope, Scope::Control);
+    }
+
+    #[test]
+    fn legacy_pairing_json_without_scope_defaults_to_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices_path = dir.path().join("devices.json");
+        let pairing_path = dir.path().join("pairing.json");
+        let future_secs = now_epoch_secs() + 60;
+        std::fs::write(
+            &pairing_path,
+            format!(r#"{{"codes":[{{"code":"LEGACY01","expires_at":{future_secs}}}]}}"#),
+        )
+        .unwrap();
+        let state = PairingState::new(DeviceStore::new(devices_path));
+        let (device, _) = state.redeem("LEGACY01", "Legacy").unwrap();
+        assert_eq!(device.scope, Scope::Control);
     }
 
     fn device_file_contains_code(path: &std::path::Path, code: &str) -> bool {

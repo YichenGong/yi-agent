@@ -1,15 +1,20 @@
 /** @vitest-environment jsdom */
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RpcClient } from "../lib/rpc";
-import type { Slot } from "../lib/slots";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ThreadSummary } from "../lib/protocol";
 import { ThreadStore } from "../lib/threadStore";
 import { TranscriptResidencyTracker } from "../lib/transcriptEviction";
 import { ClientRegistry } from "../lib/clientRegistry";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { useThreadMutations, type ThreadMutationsDeps } from "./useThreadMutations";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
+import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
+import { open as pluginDialogOpen } from "@tauri-apps/plugin-dialog";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
 /**
  * `useThreadMutations` 的四条契约（brief 里的 1–4）。
@@ -91,8 +96,15 @@ function requestSpy(deps: ThreadMutationsDeps): ReturnType<typeof vi.fn> {
     .request;
 }
 
+beforeEach(() => {
+  // 夹具覆盖 Tauri 桌面路径（本地侧车，无配对配置）。
+  stubTauriHost();
+  vi.mocked(pluginDialogOpen).mockClear();
+});
+
 afterEach(() => {
   localStorage.clear();
+  restoreTauriHost();
 });
 
 describe("useThreadMutations", () => {
@@ -282,5 +294,136 @@ describe("useThreadMutations", () => {
     // 本地模式（非远端）永远不动手：激活只对远端冷会话有意义。
     result.current.maybePrewarmRuntime("cold");
     expect(deps.ensureRuntimeActive).not.toHaveBeenCalled();
+  });
+
+  it("onBrowse 在浏览器宿主（!isTauriRuntime）且本地槽位下改开 RemoteDirPicker", async () => {
+    restoreTauriHost();
+    const deps = makeDeps({ activeSlotRef: { current: LOCAL_SLOT } });
+    // 上一次「关联文件夹」残留的待关联主根不能让浏览新建走错分支。
+    const { result } = renderHook(() => useThreadMutations(deps));
+    await act(async () => {
+      await result.current.linkFolder("/proj");
+    });
+    vi.mocked(deps.setRemotePickerOpen).mockClear();
+    requestSpy(deps).mockClear();
+
+    await act(async () => {
+      await result.current.browseWorkspace();
+    });
+
+    expect(deps.setRemotePickerOpen).toHaveBeenCalledWith(true);
+    expect(pluginDialogOpen).not.toHaveBeenCalled();
+
+    // 确认选择走「加入最近目录 + 新建会话」，不再当作关联文件夹。
+    requestSpy(deps).mockResolvedValueOnce({
+      thread_id: "t-picked",
+      cwd: "/picked",
+      model: "gpt-5",
+    });
+    await act(async () => {
+      await result.current.selectRemoteDir("/picked");
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", { path: "/picked" });
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("workspace/link", expect.anything());
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "thread/start",
+      expect.objectContaining({ cwd: "/picked" }),
+    );
+  });
+
+  it("linkFolder 在浏览器宿主下改开 RemoteDirPicker，确认后走 workspace/link", async () => {
+    restoreTauriHost();
+    const deps = makeDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.linkFolder("/proj");
+    });
+
+    expect(deps.setRemotePickerOpen).toHaveBeenCalledWith(true);
+    expect(pluginDialogOpen).not.toHaveBeenCalled();
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith(
+      "workspace/link",
+      expect.anything(),
+    );
+
+    requestSpy(deps).mockResolvedValueOnce({ ok: true });
+    await act(async () => {
+      await result.current.selectRemoteDir("/proj/docs");
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/link", {
+      primary: "/proj",
+      child: "/proj/docs",
+    });
+    expect(deps.sess.refreshThreads).toHaveBeenCalled();
+    expect(deps.sess.refreshWorkspaces).toHaveBeenCalled();
+  });
+
+  it("pickDirectory 在 Tauri 但已配对远端（isRemoteClient）时不弹本机对话框", async () => {
+    // Tauri 宿主 + 持久化的中继绑定：isTauriRuntime() 为真，但目录语义属于远端。
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example/ws", token: "yia_x" }),
+    );
+    const deps = makeDeps({ activeSlotRef: { current: LOCAL_SLOT } });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.browseWorkspace();
+    });
+
+    expect(pluginDialogOpen).not.toHaveBeenCalled();
+  });
+
+  it("selectRemoteDir 在 workspace/link 被拒后保留待关联主根，重试仍走 workspace/link", async () => {
+    restoreTauriHost();
+    const deps = makeDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+    await act(async () => {
+      await result.current.linkFolder("/proj");
+    });
+    requestSpy(deps).mockClear();
+
+    // 第一次确认被拒（RemoteDirPicker 会内联报错并留在弹窗里）。
+    requestSpy(deps).mockRejectedValueOnce(new Error("link denied"));
+    await act(async () => {
+      await expect(result.current.selectRemoteDir("/proj/docs")).rejects.toThrow(
+        "link denied",
+      );
+    });
+
+    // 用户重试：必须仍带着同一个主根走 workspace/link，而不是退化成 add + 新会话。
+    requestSpy(deps).mockResolvedValueOnce({ ok: true });
+    await act(async () => {
+      await result.current.selectRemoteDir("/proj/docs");
+    });
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("workspace/add", expect.anything());
+    expect(requestSpy(deps)).toHaveBeenLastCalledWith("workspace/link", {
+      primary: "/proj",
+      child: "/proj/docs",
+    });
+  });
+
+  it("closeRemotePicker 清掉待关联主根并关闭弹窗", async () => {
+    restoreTauriHost();
+    const deps = makeDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+    await act(async () => {
+      await result.current.linkFolder("/proj");
+    });
+    vi.mocked(deps.setRemotePickerOpen).mockClear();
+    requestSpy(deps).mockClear();
+
+    act(() => {
+      result.current.closeRemotePicker();
+    });
+    expect(deps.setRemotePickerOpen).toHaveBeenCalledWith(false);
+
+    // 关掉之后的下一次目录选择应是普通浏览，不会意外关联到 /proj。
+    await act(async () => {
+      await result.current.selectRemoteDir("/other");
+    });
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("workspace/link", expect.anything());
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", { path: "/other" });
   });
 });

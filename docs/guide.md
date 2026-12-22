@@ -1,7 +1,7 @@
 # yi-agent 使用指南
 
-README 只保留安装与核心功能。这里放细节：其余安装方式、三种用法、远程连接、
-配置与 MCP。
+README 只保留安装与核心功能。这里放细节：其余安装方式、三种用法、浏览器 Web UI、
+远程连接、配置与 MCP。
 
 ## 其余安装方式
 
@@ -130,6 +130,32 @@ echo "解释一下 Makefile 里的 deploy 目标" | yi-agent run
 原生窗口，对话、工具调用卡片、审批弹窗、子 agent 都在图形界面里。安装与开发方式见
 [desktop/README.md](../desktop/README.md)。
 
+## 浏览器 Web UI（`yi-agent web`）
+
+同一套桌面前端也可以跑在浏览器里，后端与 TUI/桌面共用同一份会话、配置与设备表：
+
+```bash
+yi-agent web [--host 127.0.0.1] [--port 7292] [--dist <dir>] [--open]
+```
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--host` | `127.0.0.1` | 监听地址；指定非回环地址（如 `0.0.0.0`）会打印安全提醒，启动配对码降级为 `control` |
+| `--port` | `7292` | 监听端口；`0` 表示由系统分配可用端口 |
+| `--dist <dir>` | 无 | 从磁盘目录托管前端产物（如 `desktop/dist`，需先 `cd desktop && npm run build`）；优先于内嵌资源 |
+| `--open` | `false` | 启动后尝试用系统默认浏览器打开带 `?pair=` 的地址（失败只提示，不中止服务） |
+
+启动后终端打印的首次打开地址形如 `http://127.0.0.1:7292/?pair=XXXX-XXXX`：这是一次性
+自动登录码（5 分钟内有效），打开即兑换成该浏览器的设备 token，兑换后自动从地址栏清除；
+之后访问 `http://127.0.0.1:7292/` 或刷新都会直接重连。监听回环地址时兑换出的设备是
+`admin` 权限（与桌面 App 同权，可浏览本机目录、管理设备）；监听非回环地址时降级为
+`control`，只建议在可信局域网使用。`/ws` 只接受同源页面的连接，跨站 `Origin` 的升级
+请求返回 403。
+
+npm / Homebrew 发布的单二进制已内嵌前端产物（`--features embed-web-ui`），开箱即用；
+从源码构建且未启用该特性时，需要传 `--dist desktop/dist`。开发时可同时运行
+`yi-agent web` 与 `cd desktop && npm run dev`，Vite 会把 `/ws` 代理到 `127.0.0.1:7292`。
+
 ## 配置放在哪
 
 | 层 | 位置 | 用途 |
@@ -150,7 +176,7 @@ echo "解释一下 Makefile 里的 deploy 目标" | yi-agent run
 
 **图形化入口**：桌面端「设置 → 模型」配置模型（写 `~/.yi-agent/models.json`），
 「设置 → 运行参数」配置轮次、压缩、沙箱等（写 `~/.yi-agent/settings.json`）；
-`yi-agent web`（默认 <http://127.0.0.1:7292>）改的是同一份 `settings.json`。
+`yi-agent web`（浏览器 Web UI，见上文）改的也是同一份 `settings.json`。
 
 ## 常用配置
 

@@ -2,11 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 // @ts-ignore -- node 内置模块;本包不依赖 @types/node
 import { readFileSync } from "node:fs";
 import {
+  applyHostDataset,
   applyPlatformAttribute,
   detectPlatform,
   isIos,
   isMacOS,
   isRemoteClient,
+  isTauriRuntime,
   isWindows,
   modKeyLabel,
   openExternalLink,
@@ -22,20 +24,55 @@ function storages(entries: Record<string, string> = {}): StorageLike {
   };
 }
 
-describe("isRemoteClient", () => {
-  it("is false with no persisted remote config", () => {
-    expect(isRemoteClient(storages())).toBe(false);
+describe("isTauriRuntime", () => {
+  it("is true when window exposes __TAURI_INTERNALS__", () => {
+    expect(isTauriRuntime({ __TAURI_INTERNALS__: {} })).toBe(true);
   });
 
-  it("is true once a remote url+token is persisted", () => {
+  it("is false without __TAURI_INTERNALS__ or a window", () => {
+    expect(isTauriRuntime({})).toBe(false);
+    expect(isTauriRuntime({ __TAURI_INTERNALS__: undefined })).toBe(false);
+    expect(isTauriRuntime(undefined)).toBe(false);
+  });
+});
+
+describe("isRemoteClient", () => {
+  it("is true in a plain browser even with no persisted remote config", () => {
+    expect(isRemoteClient(storages(), false)).toBe(true);
+  });
+
+  it("is false on the Tauri desktop with no persisted remote config", () => {
+    expect(isRemoteClient(storages(), true)).toBe(false);
+  });
+
+  it("is true once a remote url+token is persisted, in either runtime", () => {
     const s = storages({
       [REMOTE_STORAGE_KEY]: JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
     });
-    expect(isRemoteClient(s)).toBe(true);
+    expect(isRemoteClient(s, true)).toBe(true);
+    expect(isRemoteClient(s, false)).toBe(true);
   });
 
-  it("is false (never throws) on malformed persisted json", () => {
-    expect(isRemoteClient(storages({ [REMOTE_STORAGE_KEY]: "{nope" }))).toBe(false);
+  it("ignores malformed persisted json on the Tauri desktop (never throws)", () => {
+    expect(isRemoteClient(storages({ [REMOTE_STORAGE_KEY]: "{nope" }), true)).toBe(false);
+  });
+});
+
+describe("applyHostDataset", () => {
+  it('writes data-host="web" when not in a Tauri runtime', () => {
+    const root = { documentElement: { dataset: {} as Record<string, string | undefined> } };
+    expect(applyHostDataset(root, false)).toBe("web");
+    expect(root.documentElement.dataset.host).toBe("web");
+  });
+
+  it('writes data-host="tauri" when in a Tauri runtime', () => {
+    const root = { documentElement: { dataset: {} as Record<string, string | undefined> } };
+    expect(applyHostDataset(root, true)).toBe("tauri");
+    expect(root.documentElement.dataset.host).toBe("tauri");
+  });
+
+  it("does not throw when there is no document (node tests / SSR)", () => {
+    expect(applyHostDataset(undefined, false)).toBe("web");
   });
 });
 
@@ -100,6 +137,21 @@ describe("detectPlatform", () => {
     expect(css).toMatch(/\[data-platform="windows"\]\s+\.app-titlebar\s*\{[^}]*display:\s*none/);
     // 非 macOS 的主区顶栏不带 `.app-titlebar`，移动端要靠单独一条规则把它整条收起。
     expect(css).toMatch(/\[data-mobile="true"\]\s+\[data-main-topbar\]\s*\{[^}]*display:\s*none/);
+  });
+
+  it("drops the macOS traffic-light padding and drag strip in the browser host", () => {
+    const dir = String((import.meta as unknown as { dirname: string }).dirname);
+    const css = readFileSync(`${dir}/../index.css`, "utf8");
+    // 浏览器 Web UI 不是 Tauri 壳：主区顶栏不再给 macOS 红绿灯留 76px。
+    expect(css).toMatch(
+      /\[data-host="web"\]\s+\[data-main-topbar\]\s*\{[^}]*padding-left:\s*0/,
+    );
+    // 侧栏顶部那条空的拖拽标题栏占位（h-9）整条收起；选择器必须限定在
+    // `[data-sidebar-top]` 内——主区顶栏在 macOS 上同样带 `.app-titlebar`，
+    // 若被放宽成 `[data-host="web"] .app-titlebar` 会把顶栏按钮整条隐藏。
+    expect(css).toMatch(
+      /\[data-host="web"\][^{]*\[data-sidebar-top\][^{]*\.app-titlebar[^{]*\{[^}]*display:\s*none/,
+    );
   });
 });
 

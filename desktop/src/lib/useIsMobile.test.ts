@@ -1,18 +1,107 @@
 /** @vitest-environment jsdom */
-import { describe, it, expect, beforeEach } from "vitest";
-import { detectMobile, lockZoom } from "./useIsMobile";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { detectMobile, lockZoom, useIsMobile } from "./useIsMobile";
 
 describe("detectMobile", () => {
-  it("is true for a paired remote client", () => {
-    expect(detectMobile(true, false)).toBe(true);
+  it("is false on a wide desktop browser", () => {
+    expect(detectMobile(false, false)).toBe(false);
   });
 
-  it("is true on iOS before a relay binding exists", () => {
+  it("is true on a narrow viewport (drawer layout)", () => {
     expect(detectMobile(false, true)).toBe(true);
   });
 
-  it("is false on the desktop build", () => {
-    expect(detectMobile(false, false)).toBe(false);
+  it("is true on iOS even on a wide viewport", () => {
+    expect(detectMobile(true, false)).toBe(true);
+  });
+});
+
+const IPHONE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15";
+
+// jsdom 没有 `matchMedia`；按 `(max-width: 767px)` 的结果装一个可驱动的假实现。
+const originalMatchMedia = window.matchMedia;
+
+function installMatchMedia(initial: boolean) {
+  const listeners = new Set<(event: { matches: boolean }) => void>();
+  let current = initial;
+  const mql = {
+    get matches() {
+      return current;
+    },
+    media: "(max-width: 767px)",
+    addEventListener: (_type: string, cb: (event: { matches: boolean }) => void) => {
+      listeners.add(cb);
+    },
+    removeEventListener: (_type: string, cb: (event: { matches: boolean }) => void) => {
+      listeners.delete(cb);
+    },
+  };
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: () => mql,
+  });
+  return {
+    set(next: boolean) {
+      current = next;
+      for (const cb of listeners) cb({ matches: next });
+    },
+  };
+}
+
+describe("useIsMobile", () => {
+  beforeEach(() => {
+    document.head.innerHTML =
+      '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />';
+    document.documentElement.removeAttribute("data-mobile");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: originalMatchMedia,
+    });
+  });
+
+  const viewportMeta = () => document.querySelector('meta[name="viewport"]')!.getAttribute("content")!;
+
+  it("stays in the desktop layout on a wide browser viewport", () => {
+    vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Macintosh)");
+    installMatchMedia(false);
+    const { result } = renderHook(() => useIsMobile());
+    expect(result.current).toBe(false);
+    expect(document.documentElement.dataset.mobile).toBe("false");
+    // 浏览器缩放手势不是手机问题，桌面浏览器绝不锁缩放。
+    expect(viewportMeta()).not.toContain("maximum-scale");
+  });
+
+  it("switches to the drawer layout when the viewport becomes narrow", () => {
+    vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Macintosh)");
+    const media = installMatchMedia(false);
+    const { result } = renderHook(() => useIsMobile());
+    expect(result.current).toBe(false);
+
+    act(() => media.set(true));
+    expect(result.current).toBe(true);
+    expect(document.documentElement.dataset.mobile).toBe("true");
+    expect(viewportMeta()).not.toContain("maximum-scale");
+
+    act(() => media.set(false));
+    expect(result.current).toBe(false);
+    expect(document.documentElement.dataset.mobile).toBe("false");
+  });
+
+  it("is mobile on iOS even when the viewport is wide, and locks zoom", () => {
+    vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    installMatchMedia(false);
+    const { result } = renderHook(() => useIsMobile());
+    expect(result.current).toBe(true);
+    expect(document.documentElement.dataset.mobile).toBe("true");
+    expect(viewportMeta()).toContain("maximum-scale=1");
   });
 });
 

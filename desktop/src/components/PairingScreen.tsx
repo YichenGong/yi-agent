@@ -6,7 +6,8 @@ import type { Scope } from "../lib/generated/Scope";
 import { QrScanner } from "./QrScanner";
 import type { ScanResultHandler } from "../lib/qrScanner";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
-import { isIos } from "../lib/platform";
+import { isIos, isTauriRuntime } from "../lib/platform";
+import { inferWebDeviceName, sameOriginWsUrl } from "../lib/pairingUrl";
 import {
   type StorageLike,
   type RemoteConfig,
@@ -51,6 +52,14 @@ export function inferDeviceName(userAgent?: string): string {
   if (/\biPhone\b|\biPod\b/i.test(ua)) return "iPhone";
   if (/\bMacintosh\b/i.test(ua) && /\bMobile\b/i.test(ua)) return "iPad";
   return "iPhone";
+}
+
+/**
+ * 设备名的平台默认值：iOS 沿用原有推断（认不出时 `"iPhone"`），
+ * 普通浏览器 / 桌面浏览器用 `inferWebDeviceName()`（如 `"Web Browser"`）。
+ */
+export function defaultPairingDeviceName(): string {
+  return isIos() ? inferDeviceName() : inferWebDeviceName();
 }
 
 export interface PairingScreenProps {
@@ -143,10 +152,12 @@ export function PairingScreen({
   enableScan,
   scan,
 }: PairingScreenProps) {
-  const [url, setUrl] = useState(initialUrl ?? "");
+  const [url, setUrl] = useState(
+    () => initialUrl ?? (isTauriRuntime() ? "" : sameOriginWsUrl()),
+  );
   const { t } = useI18n();
   const [code, setCode] = useState("");
-  const [deviceName, setDeviceName] = useState(() => inferDeviceName());
+  const [deviceName, setDeviceName] = useState(() => defaultPairingDeviceName());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -199,7 +210,7 @@ export function PairingScreen({
     attempt.current = current; // 先占用，再做任何有副作用的事
     const live = () =>
       mounted.current && current.active && attempt.current === current;
-    const name = deviceName.trim() || inferDeviceName();
+    const name = deviceName.trim() || defaultPairingDeviceName();
 
     // 识别成功即离开相机：覆盖层必须在 `await` 之前消失。留着它等兑换结果，
     // 用户看到的就是「扫上码之后黑屏」。
@@ -520,6 +531,10 @@ function ScanHost({
  * `storedRemoteConfig` 对损坏/缺失的值一律返回 null，所以「读不出来」与「没配过」
  * 走同一条路：进配对表单，而不是掉进无 Tauri 的死路。
  */
-export function needsPairing(isIos: boolean, storage: StorageLike = defaultStorage()): boolean {
-  return isIos && storedRemoteConfig(storage) === null;
+export function needsPairing(
+  isIos: boolean,
+  storage: StorageLike = defaultStorage(),
+  tauri: boolean = isTauriRuntime(),
+): boolean {
+  return (!tauri || isIos) && storedRemoteConfig(storage) === null;
 }

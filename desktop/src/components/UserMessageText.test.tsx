@@ -4,13 +4,19 @@ import { render, cleanup } from "@testing-library/react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { UserMessageText } from "./UserMessageText";
 import type { InlineLink } from "../lib/protocol";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn().mockResolvedValue(undefined),
 }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  restoreTauriHost();
+});
 beforeEach(() => {
+  // 模拟 Tauri 桌面壳：外链走原生 opener。
+  stubTauriHost();
   vi.mocked(openUrl).mockClear();
 });
 

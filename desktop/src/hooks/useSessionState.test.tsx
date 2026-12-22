@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { useSessionState } from "./useSessionState";
 import { ThreadStore } from "../lib/threadStore";
@@ -7,6 +7,7 @@ import { SubagentRailStore } from "../lib/subagents";
 import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import { THREAD_LIST_CACHE_KEY, readListCache } from "../lib/sessionCache";
 import type { RpcClient } from "../lib/rpc";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 
 // 宿主层的像素断言依赖真实布局，jsdom 下不可靠；位置的**真实**行为已由
 // `ChatView` 的测试钉住。这里只钉存储语义：按会话分开、`undefined`（从没记过）
@@ -124,7 +125,9 @@ describe("useSessionState view anchors", () => {
 });
 
 describe("useSessionState listAll ETag", () => {
+  beforeEach(stubTauriHost);
   afterEach(() => {
+    restoreTauriHost();
     localStorage.removeItem(REMOTE_STORAGE_KEY);
     localStorage.removeItem(THREAD_LIST_CACHE_KEY);
   });
