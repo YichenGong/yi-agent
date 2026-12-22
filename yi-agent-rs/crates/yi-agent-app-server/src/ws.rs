@@ -213,6 +213,8 @@ where
                 live_settings,
                 // 与 stdio 路径同一来源：每请求重读的闭包，不在 `serve()` 里解析。
                 lead_gate: crate::lead_gate::from_process_environment(),
+                peer_inbox: crate::peer_messaging::PeerInbox::new(),
+                peer_gate: crate::peer_gate::from_process_environment(),
                 side_gate: Arc::new(crate::side_gate::from_process_environment),
                 kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
                 onboarding_preferences_path: crate::server::instance_home_dir()

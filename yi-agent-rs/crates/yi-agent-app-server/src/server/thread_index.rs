@@ -305,6 +305,11 @@ pub(crate) fn attach_delegation(
     // it while re-opening an old one is the retroactive widening this whole
     // module is about. Callers resolve it from the conversation's own record.
     sandbox_baseline: Option<crate::session_sandbox::SandboxBaseline>,
+    // 普通会话跨项目互聊的信箱与开关：转交 `build_runtime_tooling`,使普通会话
+    // 在开关开启时拿到 `list_sessions` / `send_to_session`。
+    peer_inbox: &crate::peer_messaging::PeerInbox,
+    peer_gate: &crate::peer_gate::PeerMessagingGate,
+    live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
     built: BuiltAgent,
 ) -> Activation {
     let mut thread_cfg = cfg.clone();
@@ -367,6 +372,9 @@ pub(crate) fn attach_delegation(
             anchor_sha,
             lead_gate,
             extra_session_env,
+            peer_inbox.clone(),
+            Some(peer_gate),
+            live_sessions.cloned(),
         )
     }) {
         Ok(tooling) => {

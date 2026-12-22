@@ -129,6 +129,11 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     /// 组长动作信箱:冷启动的会话同样需要四个编排工具(若它是组长)与 `ask_lead`
     /// (若它是普通会话)。与主循环共享同一实例,自造一份会让工具投进没人听的通道。
     pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
+    /// 普通会话跨项目互聊的信箱与开关。冷启动/热唤醒时要经 `start_thread_core`
+    /// 把同一份主循环实例交给新装配的会话,使 `send_to_session` 投进本主循环消费
+    /// 的同一通道、且开关按当前值生效。
+    pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
+    pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
     /// 该 launcher 对应项目的组长 thread id 与 cwd,由消费方在调用前解析。
     /// 用 owned 值而非从 `threads` 反查:组长可能尚未被打开,不在 `threads` 里。
     /// `None` = 该 launcher 不承载组长投递(目前只有 `driver_tick` 构造的
@@ -324,6 +329,8 @@ where
             self.live_settings,
             self.live_side_parents,
             self.live_sessions,
+            self.peer_inbox,
+            self.peer_gate,
         )
         .await?;
 
@@ -681,6 +688,8 @@ where
             self.live_settings,
             self.live_side_parents,
             self.live_sessions,
+            self.peer_inbox,
+            self.peer_gate,
         )
         .await?;
 

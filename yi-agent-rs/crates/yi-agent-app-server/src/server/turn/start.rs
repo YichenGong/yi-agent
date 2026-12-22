@@ -89,6 +89,10 @@ pub(crate) async fn start_thread_core(
     // 宿主级活会话表。`None` = 该宿主不支持探测热生效（裸装配的测试）；那时
     // 不登记，探测只广播不投递，与热生效上线前逐字一致。
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 普通会话跨项目互聊的信箱与开关：转交 `attach_delegation`，使新会话的
+    // 工具集与主循环共享同一个信箱、且开关按当前值现读。
+    peer_inbox: &crate::peer_messaging::PeerInbox,
+    peer_gate: &crate::peer_gate::PeerMessagingGate,
 ) -> anyhow::Result<Option<String>> {
     let thread_store = Arc::new(crate::thread_store::ThreadStore::new(Path::new(cwd)));
 
@@ -130,6 +134,9 @@ pub(crate) async fn start_thread_core(
         workspaces,
         live_settings,
         Some(sandbox_baseline),
+        peer_inbox,
+        peer_gate,
+        live_sessions,
         built,
     );
     // A degraded attach is no longer fatal: the conversation opens, and the
@@ -261,11 +268,12 @@ pub(crate) async fn start_thread_core(
     // 返回了，此刻探测就可能命中本会话。`LiveSessionRegistration::drop` 负责
     // 在会话退出时摘除，故这里不需要任何清理路径。
     let live_session = live_sessions.map(|sessions| {
-        crate::live_sessions::LiveSessionRegistration::install(
+        crate::live_sessions::LiveSessionRegistration::install_with_status(
             Arc::clone(sessions),
             thread_id.clone(),
             model_ref.clone(),
             session_tx.clone(),
+            Some(Arc::clone(&store_status)),
         )
     });
 

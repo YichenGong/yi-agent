@@ -117,6 +117,9 @@ fn only_the_lead_sees_the_memory_tools() {
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
             Some(&crate::lead_gate::constant(true)),
             Vec::new(),
+            crate::peer_messaging::PeerInbox::new(),
+            None,
+            None,
         )
         .expect("tooling")
     };
@@ -246,6 +249,9 @@ fn only_the_lead_sees_the_view_tools() {
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
             Some(&crate::lead_gate::constant(true)),
             Vec::new(),
+            crate::peer_messaging::PeerInbox::new(),
+            None,
+            None,
         )
         .expect("tooling")
     };
@@ -369,6 +375,9 @@ fn a_lead_in_a_repo_subdirectory_sees_the_memory_tools() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling");
     let names = tooling.registry.names();
@@ -1069,6 +1078,9 @@ fn a_card_session_does_not_get_ask_lead() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling")
     .registry
@@ -1096,6 +1108,9 @@ fn a_card_session_does_not_get_ask_lead() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling")
     .registry
@@ -1161,6 +1176,9 @@ fn a_merge_round_session_does_not_get_ask_lead() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling")
     .registry
@@ -1235,6 +1253,9 @@ fn the_lead_does_not_get_ask_lead() {
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
             Some(&crate::lead_gate::constant(true)),
             Vec::new(),
+            crate::peer_messaging::PeerInbox::new(),
+            None,
+            None,
         )
         .expect("tooling")
     };

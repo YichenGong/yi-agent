@@ -177,6 +177,10 @@ pub(crate) struct LiveSessionRegistration {
 
 impl LiveSessionRegistration {
     /// Build and publish the entry for `thread`.
+    ///
+    /// 生产路径一律带真实状态句柄（[`Self::install_with_status`]）；不共享状态
+    /// 的 `None` 变体只留给测试构造「只读视图」用例。
+    #[cfg(test)]
     pub(crate) fn install(
         sessions: Arc<LiveSessions>,
         thread: impl Into<String>,

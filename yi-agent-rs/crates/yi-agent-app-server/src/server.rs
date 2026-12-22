@@ -159,8 +159,8 @@ pub use transport::{
 #[allow(unused_imports)]
 pub(crate) use driver::{
     DRIVER_TICK, DeltaCoalescer, EVICT_IDLE_AFTER, LeadActionCtx, LeadTarget, PERMISSION_TIMEOUT,
-    POWER_TICK, PartialTurnInput, ServeLauncher, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes,
-    project_root_of, resolve_lead_target, run_thread_driver,
+    POWER_TICK, PartialTurnInput, PeerActionCtx, ServeLauncher, TITLE_TIMEOUT, driver_tick,
+    evict_idle_runtimes, project_root_of, resolve_lead_target, run_thread_driver,
 };
 // `lib.rs` 以 `pub use` 把它们交给 CLI 的 `kanban-host`,这条链必须一路 `pub`。
 #[allow(unused_imports)]
@@ -328,6 +328,16 @@ pub(crate) struct RuntimeAttachments {
     /// （[`crate::rpc::kanban::ops::UnavailableReason::Disabled`]），以及验证判定是
     /// 每请求现读而非装配快照。
     pub(crate) kanban_gate: crate::kanban_gate::KanbanGate,
+    /// 普通会话跨项目互聊的信箱（spec `session_messaging`）。与 `lead_inbox` 同
+    /// 手法：主循环启动时 `take_receiver()` 取走唯一接收端，工具侧经 clone 投递。
+    /// 测试注入同一实例即可直接驱动主循环的 `peer_rx` 分支。
+    pub(crate) peer_inbox: crate::peer_messaging::PeerInbox,
+    /// 互聊开关。**判定函数**而不是 `bool`，理由与 `side_gate` 相同：每请求现读，
+    /// 装配时的快照会让「关掉」在已运行的宿主上失效。
+    ///
+    /// 生产构造点统一调 [`crate::peer_gate::from_process_environment`]；测试直接给
+    /// [`crate::peer_gate::constant`] 或自己的闭包。
+    pub(crate) peer_gate: crate::peer_gate::PeerMessagingGate,
     /// Where `preferences.json` lives, for the `onboarding_dismissed` marker.
     /// Injectable for the same reason `models_path` is: dismissing the first-run
     /// guide must never touch the developer's real preferences file.

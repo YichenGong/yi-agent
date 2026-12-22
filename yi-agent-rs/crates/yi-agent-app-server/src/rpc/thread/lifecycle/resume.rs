@@ -325,6 +325,9 @@ pub(crate) async fn handle(
                 state.workspaces,
                 state.live_settings,
                 Some(resolved_baseline.baseline),
+                state.peer_inbox,
+                state.peer_gate,
+                state.live_sessions,
                 built,
             );
             // Re-opening a conversation whose delegation did not attach is still a
@@ -396,11 +399,12 @@ pub(crate) async fn handle(
 
             // 登记到活会话表，供后台探测把新探测出的图片上限投递进来。
             let live_session = state.live_sessions.map(|sessions| {
-                crate::live_sessions::LiveSessionRegistration::install(
+                crate::live_sessions::LiveSessionRegistration::install_with_status(
                     Arc::clone(sessions),
                     thread_id.clone(),
                     loaded.meta.model_ref.clone(),
                     session_tx.clone(),
+                    Some(Arc::clone(&store_status)),
                 )
             });
 

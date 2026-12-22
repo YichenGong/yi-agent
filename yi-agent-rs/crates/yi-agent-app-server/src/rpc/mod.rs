@@ -428,6 +428,15 @@ pub(crate) struct AppState<'a> {
     /// `crate::server::driver::lead::reset_for_user_turn`)。不另设第二份——
     /// 两份计数会让熔断在两个方向上各自失效。
     pub(crate) lead_exchange_guard: &'a mut crate::server::driver::lead::LeadExchangeGuard,
+    /// 普通会话跨项目互聊的「连续自动交互」计数表(主循环独占,与组长那张分开)。
+    /// `turn/start`(用户介入)与 `thread/delete` 要就地清理对应计数;不另设第二份
+    /// ——两份计数会让熔断在互聊方向上各自失效。
+    pub(crate) peer_exchange_guard: &'a mut crate::peer_messaging::PeerExchangeGuard,
+    /// 互聊信箱与开关：`thread/start` / `thread/resume` 交给 `start_thread_core`
+    /// / `attach_delegation`，使 RPC 起的会话与主循环共享同一份信箱、开关按
+    /// 当前值现读（与 `lead_inbox` / `lead_gate` 同一注入理由）。
+    pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
+    pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
     /// 旁问开关的判定函数。每请求调一次，见 `RuntimeAttachments::side_gate`。
     pub(crate) side_gate: &'a crate::side_gate::SideGate,
     /// 看板开关的判定函数。`kanban/board` 的读板臂、`kanban/add`、

@@ -131,6 +131,9 @@ pub(crate) async fn handle(
                     &thread_id,
                     state.lead_exchange_guard,
                 );
+                // 用户在本会话发起新一轮 = 介入,清掉互聊熔断里所有含本会话的
+                // 会话对计数,让自动交互可以重新开始。
+                state.peer_exchange_guard.reset_thread(&thread_id);
             }
         }
         "turn/interrupt" => {

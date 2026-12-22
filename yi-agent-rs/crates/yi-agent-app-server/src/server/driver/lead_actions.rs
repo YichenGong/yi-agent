@@ -88,6 +88,12 @@ pub(crate) struct LeadActionCtx<'a> {
     pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
     pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
     pub(crate) lead_exchange_guard: &'a mut LeadExchangeGuard,
+    /// 互聊信箱/开关/熔断计数。这里只做**转交**:建会话与冷投递要经
+    /// `start_thread_core` / `ServeLauncher` 把同一份主循环实例传下去,删除会话
+    /// 成功后要清互聊熔断里含该会话的计数(与组长表同口径)。
+    pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
+    pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
+    pub(crate) peer_exchange_guard: &'a mut crate::peer_messaging::PeerExchangeGuard,
     pub(crate) live_settings:
         Option<&'a yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
     /// 与 `rpc::BuildAgent` 同一份工厂类型。复用别名而不是就地展开:展开的那份
@@ -207,6 +213,8 @@ impl LeadActionCtx<'_> {
             self.live_settings,
             self.live_side_parents,
             self.live_sessions,
+            self.peer_inbox,
+            self.peer_gate,
         )
         .await
         .map_err(|error| format!("创建会话失败：{error}"))?;
@@ -496,6 +504,8 @@ impl LeadActionCtx<'_> {
         }
         self.lead_exchange_guard
             .reset_thread(&self.project_key, &thread_id);
+        // 会话已不存在:互聊熔断里含该会话的计数一并清掉(与 RPC 删除同口径)。
+        self.peer_exchange_guard.reset_thread(&thread_id);
         let _ = write_notification(self.hub, &Notification::ListChanged {}).await;
         Ok(serde_json::json!({ "thread_id": thread_id, "deleted": true }).to_string())
     }
@@ -544,6 +554,8 @@ impl LeadActionCtx<'_> {
             build_agent: self.build_agent,
             lead_inbox: self.lead_inbox,
             lead_action_inbox: self.lead_action_inbox,
+            peer_inbox: self.peer_inbox,
+            peer_gate: self.peer_gate,
             lead_target: None,
             lead_gate: self.lead_gate,
             #[cfg(test)]

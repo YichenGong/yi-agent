@@ -2138,6 +2138,9 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
         Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
     )
     .expect("tooling");
     // Taken *before* the rebuild: a clone shares the caller slot the tools

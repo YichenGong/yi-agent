@@ -1327,6 +1327,9 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let kanban_gate: crate::kanban_gate::KanbanGate = Arc::new(|| false);
         let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
         let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
+        let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
+        let peer_inbox = crate::peer_messaging::PeerInbox::new();
+        let peer_gate: crate::peer_gate::PeerMessagingGate = crate::peer_gate::constant(false);
         let flow = {
             let mut state = crate::rpc::AppState {
                 hub: &hub,
@@ -1367,6 +1370,9 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 lead_action_inbox: &lead_action_inbox,
                 lead_gate: &lead_gate,
                 lead_exchange_guard: &mut lead_exchange_guard,
+                peer_exchange_guard: &mut peer_exchange_guard,
+                peer_inbox: &peer_inbox,
+                peer_gate: &peer_gate,
                 side_gate: &side_gate,
                 kanban_gate: &kanban_gate,
                 side_bridge: &side_bridge,
