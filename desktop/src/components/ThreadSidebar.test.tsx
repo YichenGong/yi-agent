@@ -3549,3 +3549,29 @@ function sidebarActions(): WorkspaceActions {
     onUnlinkFolder: fn,
   };
 }
+
+describe("ThreadSidebar bottom-right updater button", () => {
+  it("renders no update button when updater is not supplied", () => {
+    const { container } = render(<ThreadSidebar {...sidebarProps()} />);
+    expect(container.querySelector("[data-update-button]")).toBeNull();
+  });
+
+  it("mounts the update button in an ml-auto container and wires onInstall", () => {
+    const onInstall = vi.fn();
+    const { container } = render(
+      <ThreadSidebar
+        {...sidebarProps({
+          updater: {
+            state: { phase: "available", version: "0.1.26", notes: null },
+            onInstall,
+          },
+        })}
+      />,
+    );
+    const button = container.querySelector<HTMLElement>("[data-update-button]");
+    expect(button).not.toBeNull();
+    expect(button!.closest(".ml-auto")).not.toBeNull();
+    fireEvent.click(button!);
+    expect(onInstall).toHaveBeenCalledTimes(1);
+  });
+});

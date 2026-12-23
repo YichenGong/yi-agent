@@ -51,6 +51,8 @@ import { filterThreadTree } from "../lib/threadSearch";
 import { Popover } from "../ui/Popover";
 import { LeadAvatar } from "./LeadAvatar";
 import { LeadAvatarPicker } from "./LeadAvatarPicker";
+import { UpdateButton } from "./UpdateButton";
+import type { UpdaterState } from "../lib/appUpdater";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
 import { useOptionalWorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadContextMenu";
@@ -330,6 +332,7 @@ export function ThreadSidebar({
   leadAgentEnabled = false,
   revealRequest = null,
   environmentSwitcher = null,
+  updater,
 }: {
   groups: WorkspaceGroup[];
   /** Recent dirs for the New-thread dropdown. */
@@ -446,6 +449,8 @@ export function ThreadSidebar({
    * 不渲染——远端开关关着的时候侧栏逐像素不变。
    */
   environmentSwitcher?: ReactNode;
+  /** 自动更新状态与安装回调。缺省时不渲染右下角更新按钮，既有用法行为不变。 */
+  updater?: { state: UpdaterState; onInstall: () => void };
 }) {
   /**
    * 动作表的来源次序：显式 prop 优先，缺省回落到 `WorkspaceActionsContext`。
@@ -2718,24 +2723,35 @@ export function ThreadSidebar({
         </div>
       </div>
       {selectionBar}
-      <div className="mt-auto flex items-center border-t border-line p-2">
+      <div className="mt-auto flex items-center gap-1.5 border-t border-line p-2">
         <button
           type="button"
           aria-label={t("sidebar.settings")}
           title={t("sidebar.settings")}
           onClick={onOpenSettings}
-          className="rounded p-1 text-fg-subtle hover:bg-raised/50 hover:text-fg"
+          className="shrink-0 rounded p-1 text-fg-subtle hover:bg-raised/50 hover:text-fg"
         >
           <svg viewBox="0 0 16 16" className="size-4" fill="currentColor" aria-hidden="true">
             <path d="M8 10.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z" />
             <path d="M6.9 1.3a.7.7 0 0 0-.7.6l-.1.9a5.4 5.4 0 0 0-.9.5l-.9-.3a.7.7 0 0 0-.8.3l-.7 1.2a.7.7 0 0 0 .1.9l.7.6a5.5 5.5 0 0 0 0 1l-.7.6a.7.7 0 0 0-.1.9l.7 1.2a.7.7 0 0 0 .8.3l.9-.3c.3.2.6.4.9.5l.1.9a.7.7 0 0 0 .7.6h1.4a.7.7 0 0 0 .7-.6l.1-.9c.3-.1.6-.3.9-.5l.9.3a.7.7 0 0 0 .8-.3l.7-1.2a.7.7 0 0 0-.1-.9l-.7-.6a5.5 5.5 0 0 0 0-1l.7-.6a.7.7 0 0 0 .1-.9l-.7-1.2a.7.7 0 0 0-.8-.3l-.9.3a5.4 5.4 0 0 0-.9-.5l-.1-.9a.7.7 0 0 0-.7-.6H6.9Zm1.1 8a1.6 1.6 0 1 1 0-3.2 1.6 1.6 0 0 1 0 3.2Z" />
           </svg>
         </button>
-        <ActiveSessionCount
-          count={runningCount}
-          subagentCount={runningSubagents}
-          stale={statusStale}
-        />
+        <div className="min-w-0 flex-1">
+          <ActiveSessionCount
+            count={runningCount}
+            subagentCount={runningSubagents}
+            stale={statusStale}
+          />
+        </div>
+        {updater && (
+          <div className="ml-auto shrink-0">
+            <UpdateButton
+              state={updater.state}
+              runningCount={runningCount}
+              onInstall={updater.onInstall}
+            />
+          </div>
+        )}
       </div>
       <div
         role="separator"

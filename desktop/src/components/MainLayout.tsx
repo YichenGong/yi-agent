@@ -38,6 +38,7 @@ import type { CurrentConversation } from "../lib/currentConversation";
 import type { WorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import type { ThreadSelection } from "../hooks/useThreadSelection";
 import type { ThreadMutations } from "../hooks/useThreadMutations";
+import type { UpdaterState } from "../lib/appUpdater";
 import type { ComposerActions } from "../hooks/useComposerActions";
 import type { useSessionState } from "../hooks/useSessionState";
 import type { useSettingsState } from "../hooks/useSettingsState";
@@ -271,6 +272,8 @@ export interface MainLayoutModel {
     revealRequest: { threadId: string; nonce: number } | null;
     tagNames: Record<TagId, string>;
     leadAgentEnabled: boolean | null;
+    /** 自动更新状态与安装回调；缺省时侧栏不渲染右下角更新按钮。 */
+    updater?: { state: UpdaterState; onInstall: () => void };
   };
 
   /** 外壳与配对/重配接线。 */
@@ -414,7 +417,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     query: searchQuery,
     close: closeSearch,
   } = model.searchbar;
-  const { revealRequest, tagNames, leadAgentEnabled } = model.sidebar;
+  const { revealRequest, tagNames, leadAgentEnabled, updater } = model.sidebar;
   const {
     tr,
     isMobile,
@@ -790,6 +793,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   isMobile={isMobile}
                   statusStale={offline || syncStale}
                   leadAgentEnabled={leadAgentEnabled === true}
+                  updater={updater}
                   // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
                   environmentSwitcher={
                     remoteEnabled ? (
