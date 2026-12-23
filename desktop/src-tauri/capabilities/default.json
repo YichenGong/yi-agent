@@ -29,6 +29,8 @@
     "allow-island-resize",
     "allow-island-state",
     "allow-island-screen-info",
-    "allow-island-set-enabled"
+    "allow-island-set-enabled",
+    "updater:default",
+    "process:allow-restart"
   ]
 }
