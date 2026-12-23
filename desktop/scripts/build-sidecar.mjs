@@ -24,7 +24,9 @@ const triple = tripleMatch[1];
 // Windows 产物带 .exe 后缀（Tauri externalBin 与 rustc 一致带后缀）。
 const ext = triple.includes("windows") ? ".exe" : "";
 
-const cargoArgs = ["build", "-p", "yi-agent"];
+// Desktop `.app` 已经通过 Tauri `frontendDist` 打包了一份前端，sidecar 只需提供
+// `app-server` 等后端能力，传 `--no-default-features` 关闭 `embed-web-ui` 避免重复打包。
+const cargoArgs = ["build", "-p", "yi-agent", "--no-default-features"];
 if (profile === "release") cargoArgs.push("--release");
 execFileSync("cargo", cargoArgs, { cwd: rustDir, stdio: "inherit" });
 

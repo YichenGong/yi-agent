@@ -76,6 +76,13 @@ else
   bad "build-sidecar.mjs must fall back when cargo metadata yields nothing"
 fi
 
+# 5) sidecar 不应重复内嵌前端：Desktop .app 已通过 Tauri frontendDist 打包一份。
+if scan build-sidecar.mjs | grep -qE -- '--no-default-features'; then
+  ok "build-sidecar.mjs disables embed-web-ui via --no-default-features"
+else
+  bad "build-sidecar.mjs must pass --no-default-features so .app does not bundle frontend twice"
+fi
+
 echo
 if [ "$failn" -eq 0 ]; then
   echo "$pass passed"
