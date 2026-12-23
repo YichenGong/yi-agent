@@ -9588,6 +9588,73 @@ describe("App local runtime wiring", () => {
     ).toBe(false);
   });
 
+  it("shows an actionable thread_busy notice instead of runtimeNotReady on a local write-lock conflict", async () => {
+    // 会话被另一渠道/窗口占用：服务端返回结构化 -32028 / data.code=thread_busy。
+    // 历史已经回放完毕，用户可读；但提示必须点明「被占用」而不是「运行环境未就绪」。
+    let resumes = 0;
+    state.dataSources["thread/resume"] = (params) => {
+      const p = params as { threadId: string; historyToken?: string };
+      resumes += 1;
+      state.notifHandlers[0]({
+        method: "thread/historyReady",
+        params: { thread_id: p.threadId, request_token: p.historyToken },
+      });
+      throw {
+        code: -32028,
+        message: `会话 ${p.threadId} 正被另一个 yi-agent 实例使用`,
+        data: { code: "thread_busy" },
+      };
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "此会话正在其他渠道或窗口中使用",
+      ),
+    );
+    expect(document.body.textContent).not.toContain("运行环境未就绪");
+    expect(document.body.textContent).not.toContain("激活失败");
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "keep this busy draft" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await act(async () => { await Promise.resolve(); });
+    // 发送仍被拦住，提示仍是占用提示，草稿完整保留、不发 turn。
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "此会话正在其他渠道或窗口中使用",
+      ),
+    );
+    expect(document.body.textContent).not.toContain("运行环境未就绪");
+    expect(box.value).toBe("keep this busy draft");
+    expect(resumes).toBe(1);
+    expect(
+      clients[0].requests.some((r) => r.method === "turn/start" || r.method === "thread/start"),
+    ).toBe(false);
+  });
+
+  it("falls back to the legacy -32603 busy message and shows the thread_busy notice", async () => {
+    // 客户端先升级、服务端仍是旧版：拒因是 -32603 + 中文 "正被另一个" 文案。
+    // 兜底识别必须仍然给出占用提示（而不是运行环境未就绪）。
+    state.dataSources["thread/resume"] = (params) => {
+      const p = params as { threadId: string; historyToken?: string };
+      state.notifHandlers[0]({
+        method: "thread/historyReady",
+        params: { thread_id: p.threadId, request_token: p.historyToken },
+      });
+      throw {
+        code: -32603,
+        message: `会话 ${p.threadId} 正被另一个 yi-agent 实例使用`,
+      };
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "此会话正在其他渠道或窗口中使用",
+      ),
+    );
+    expect(document.body.textContent).not.toContain("运行环境未就绪");
+    expect(document.body.textContent).not.toContain("激活失败");
+  });
+
   it("keeps the transcript failed and the draft when a client exits mid-handshake", async () => {
     // 重连发生在握手途中：旧连接的在途 resume 被丢弃，新连接不会替它重发。
     // 界面必须留下可见的失败面（会话自己的错误行），且草稿不能因此被发出去。
@@ -10987,6 +11054,46 @@ describe("App remote stage2 paged history + lazy activation", () => {
     expect((resumes()[1].params as { skipHistory?: boolean }).skipHistory).toBe(true);
     await waitFor(() => expect(requests("turn/start").length).toBe(1));
     expect(attempt).toBe(2);
+  });
+
+  it("shows the thread_busy notice and keeps the draft when a remote cold activation hits the writer lock", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+    });
+    state.dataSources["thread/resume"] = (params) => {
+      throw {
+        code: -32028,
+        message: `会话 ${(params as { threadId: string }).threadId} 正被另一个 yi-agent 实例使用`,
+        data: { code: "thread_busy" },
+      };
+    };
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+
+    typeMobile("keep my busy draft");
+    await waitFor(() => expect(resumes()).toHaveLength(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // 预热失败保持静默：不弹「运行环境未就绪」。
+    expect(document.body.textContent).not.toContain("运行环境未就绪");
+
+    clickSend();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "此会话正在其他渠道或窗口中使用",
+      ),
+    );
+    expect(document.body.textContent).not.toContain("运行环境未就绪");
+    expect(resumes().length).toBeGreaterThanOrEqual(2);
+    expect((resumes()[resumes().length - 1].params as { skipHistory?: boolean }).skipHistory).toBe(
+      true,
+    );
+    expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "keep my busy draft",
+    );
+    expect(requests("turn/start")).toHaveLength(0);
   });
 
   it("silently pre-warms a cold remote thread on first non-empty draft without repeating on further keystrokes", async () => {
