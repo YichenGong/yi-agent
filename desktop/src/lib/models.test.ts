@@ -213,6 +213,46 @@ describe("upsertModel channel fields", () => {
   });
 });
 
+describe("upsertModel context_length three-state wire", () => {
+  it("omits context_length when the caller leaves it undefined (keep existing)", async () => {
+    const rpc = vi.fn().mockResolvedValue({ ok: true });
+    await upsertModel(rpc, { name: "A", provider: "anthropic", api_url: "u", model: "m" });
+    expect(rpc.mock.calls[0][1]).not.toHaveProperty("context_length");
+  });
+
+  it("sends an explicit null to clear and a number to set", async () => {
+    const rpc = vi.fn().mockResolvedValue({ ok: true });
+    await upsertModel(rpc, {
+      name: "A",
+      provider: "anthropic",
+      api_url: "u",
+      model: "m",
+      context_length: null,
+    });
+    expect(rpc).toHaveBeenLastCalledWith("model/upsert", {
+      name: "A",
+      provider: "anthropic",
+      api_url: "u",
+      model: "m",
+      context_length: null,
+    });
+    await upsertModel(rpc, {
+      name: "A",
+      provider: "anthropic",
+      api_url: "u",
+      model: "m",
+      context_length: 128000,
+    });
+    expect(rpc).toHaveBeenLastCalledWith("model/upsert", {
+      name: "A",
+      provider: "anthropic",
+      api_url: "u",
+      model: "m",
+      context_length: 128000,
+    });
+  });
+});
+
 describe("setThreadReasoningEffort", () => {
   it("sets the override scoped to the thread and returns the applied effort", async () => {
     const rpc = vi.fn().mockResolvedValue({ ok: true, effort: "high" });

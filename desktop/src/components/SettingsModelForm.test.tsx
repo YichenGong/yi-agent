@@ -17,6 +17,7 @@ function makeDraft(overrides: Partial<ModelDraft> = {}): ModelDraft {
     keyEdited: false,
     api_style: "",
     reasoning_effort: "",
+    context_length: "",
     ...overrides,
   };
 }
@@ -161,8 +162,44 @@ describe("SettingsModelForm", () => {
     expect((screen.getByLabelText("API 地址") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByLabelText("API 密钥") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByLabelText("推理档位") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText("最大上下文长度（tokens）") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByLabelText("API 通道") as HTMLSelectElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "测试" }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("renders the context length input with bounds and patches its value", () => {
+    const onPatch = vi.fn();
+    render(
+      <SettingsModelForm
+        draft={makeDraft({ context_length: "128000" })}
+        existingEntry={EXISTING}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={onPatch}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText("最大上下文长度（tokens）") as HTMLInputElement;
+    expect(input.type).toBe("number");
+    expect(input.value).toBe("128000");
+    expect(input.min).toBe("1000");
+    expect(input.max).toBe("10000000");
+    expect(input.step).toBe("1000");
+    expect(input.getAttribute("inputmode")).toBe("numeric");
+    expect(input.placeholder).toBe("留空则使用默认（200,000）");
+
+    fireEvent.change(input, { target: { value: "64000" } });
+    expect(onPatch).toHaveBeenCalledWith({ context_length: "64000" });
   });
 });

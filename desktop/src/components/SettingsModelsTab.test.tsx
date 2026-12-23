@@ -831,6 +831,95 @@ describe("SettingsModelsTab per-role subagent models", () => {
   });
 });
 
+describe("SettingsModelsTab context length", () => {
+  it("pre-fills the edit form from the entry's context_length", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload({ models: [{ ...ENTRY, context_length: 128000 }] }) : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    const input = screen.getByLabelText("最大上下文长度（tokens）") as HTMLInputElement;
+    expect(input.value).toBe("128000");
+  });
+
+  it("leaves the input empty when the entry declares no context_length", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload({ models: [{ ...ENTRY, context_length: null }] }) : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    expect((screen.getByLabelText("最大上下文长度（tokens）") as HTMLInputElement).value).toBe("");
+  });
+
+  it("saves a valid context length as a number", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText("最大上下文长度（tokens）"), {
+      target: { value: "200000" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "model/upsert",
+        expect.objectContaining({ name: "A", context_length: 200000 }),
+      ),
+    );
+  });
+
+  it("sends an explicit null when the input is emptied, so the clear is not lost", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload({ models: [{ ...ENTRY, context_length: 128000 }] }) : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText("最大上下文长度（tokens）"), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(callsTo(call, "model/upsert").length).toBe(1));
+    const params = callsTo(call, "model/upsert")[0][1] as Record<string, unknown>;
+    // 必须「有」该键且为 null：省略会被宿主当成「保留原值」，清空就无声失败了。
+    expect("context_length" in params).toBe(true);
+    expect(params.context_length).toBeNull();
+  });
+
+  it("rejects out-of-range and non-integer values client-side without calling RPC", async () => {
+    for (const bad of ["999", "10000001", "12.5"]) {
+      const call = vi.fn(async (method: string, _params: unknown) =>
+        method === "model/list" ? payload() : { ok: true },
+      );
+      render(<SettingsModelsTab call={call} />);
+      await screen.findByText("m");
+
+      fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+      fireEvent.change(screen.getByLabelText("最大上下文长度（tokens）"), {
+        target: { value: bad },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("1000 到 10000000");
+      // 拦截在本地：一次注定被拒的写入不该发出去，草稿也留着让用户改。
+      expect(callsTo(call, "model/upsert")).toHaveLength(0);
+      expect((screen.getByLabelText("最大上下文长度（tokens）") as HTMLInputElement).value).toBe(bad);
+      cleanup();
+    }
+  });
+});
+
 describe("SettingsModelsTab (en)", () => {
   it("renders headings and section labels in English", async () => {
     const call = vi.fn(async (method: string) => {

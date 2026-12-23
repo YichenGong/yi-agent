@@ -51,6 +51,11 @@ export type ModelEntryView = {
    * 更难排查——用户看到的是一轮没有任何图片的对话，而不是一条明确的报错。
    */
   limits?: ModelLimits | null;
+  /**
+   * 该条目声明的上下文窗口（tokens）。**缺省/null = 未声明**，此时按宿主默认
+   * （200,000）或全局软上限 `compact.max_context_length` 计算。
+   */
+  context_length?: number | null;
 };
 
 /**
@@ -104,6 +109,8 @@ export type EffectiveModel = {
   model: string;
   has_key: boolean;
   api_key_masked: string;
+  /** 实际生效模型的上下文窗口（tokens）；与清单条目同一口径，null = 未声明。 */
+  context_length?: number | null;
 };
 
 /**
@@ -195,6 +202,15 @@ export async function importEnvModel(rpc: ModelRpc): Promise<{ name: string }> {
   return { name: typeof result?.name === "string" ? result.name : "" };
 }
 
+/**
+ * 上下文窗口（`context_length`）的合法范围，与宿主 `CONTEXT_LENGTH_MIN/MAX` 一致。
+ *
+ * 前端先拦一道，越界/非整数直接在表单内提示，不发一次注定被拒的 RPC；后端仍会
+ * 自己校验，这里不是安全边界。
+ */
+export const CONTEXT_LENGTH_MIN = 1000;
+export const CONTEXT_LENGTH_MAX = 10_000_000;
+
 /** `model/upsert` 的入参：`api_key` 省略 = 保留宿主里已有的 key。 */
 export type ModelUpsertInput = {
   name: string;
@@ -206,6 +222,11 @@ export type ModelUpsertInput = {
   api_style?: string;
   /** 省略 = 保留宿主里已有的声明（与 `api_key` 同写法）。 */
   reasoning_effort?: string;
+  /**
+   * 上下文窗口（tokens），三态：省略 = 保留宿主里已有的声明，`null` = 显式清空，
+   * 整数 = 设置（宿主只接受 1000..=10000000）。
+   */
+  context_length?: number | null;
 };
 
 /**
@@ -227,6 +248,9 @@ export async function upsertModel(rpc: ModelRpc, input: ModelUpsertInput): Promi
   // 字段时（`undefined`），写入不携带它们，既有条目因此零改动。
   if (input.api_style !== undefined) params.api_style = input.api_style;
   if (input.reasoning_effort !== undefined) params.reasoning_effort = input.reasoning_effort;
+  // 三态：`undefined` 不进参数（保留原值），`null` 显式传出（清空），数字原样写出。
+  // 不能用 `!= null`：那会把「显式清空」误当成「保留」。
+  if (input.context_length !== undefined) params.context_length = input.context_length;
   await rpc(RPC.modelUpsert, params);
 }
 

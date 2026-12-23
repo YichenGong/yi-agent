@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import {
+  CONTEXT_LENGTH_MAX,
+  CONTEXT_LENGTH_MIN,
   deleteModel,
   importEnvModel,
   isModelNotFound,
@@ -217,6 +219,7 @@ export function SettingsModelsTab({
       keyEdited: false,
       api_style: UNSET,
       reasoning_effort: UNSET,
+      context_length: "",
     });
     setAdvancedOpen(false);
     setTestResult(null);
@@ -234,6 +237,7 @@ export function SettingsModelsTab({
       keyEdited: false,
       api_style: entry.api_style ?? UNSET,
       reasoning_effort: entry.reasoning_effort ?? UNSET,
+      context_length: entry.context_length != null ? String(entry.context_length) : "",
     });
     setAdvancedOpen(false);
     setTestResult(null);
@@ -247,6 +251,22 @@ export function SettingsModelsTab({
 
   const saveDraft = async () => {
     if (!rpc || !draft) return;
+    // 先在本地校验上下文长度：越界或非整数注定会被宿主拒掉，没必要发一次 RPC。
+    // 空串是合法值，语义为「明确清空」（发 null），不是「保留」。
+    const rawContextLength = draft.context_length.trim();
+    let contextLength: number | null = null;
+    if (rawContextLength !== "") {
+      const parsed = /^\d+$/.test(rawContextLength) ? Number(rawContextLength) : Number.NaN;
+      if (
+        !Number.isInteger(parsed) ||
+        parsed < CONTEXT_LENGTH_MIN ||
+        parsed > CONTEXT_LENGTH_MAX
+      ) {
+        setActionError(t("settings.models.form.contextLengthInvalid"));
+        return;
+      }
+      contextLength = parsed;
+    }
     setBusy(true);
     setActionError(null);
     try {
@@ -255,6 +275,8 @@ export function SettingsModelsTab({
         provider: draft.provider,
         api_url: draft.api_url,
         model: draft.model,
+        // 三态里的「清空」：空串必须显式发 null，省略会被宿主当成「保留原值」。
+        context_length: contextLength,
       };
       if (draft.keyEdited) input.api_key = draft.api_key;
       if (draft.api_style !== UNSET) input.api_style = draft.api_style;
