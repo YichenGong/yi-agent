@@ -370,4 +370,24 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   // home.* — empty-session home view (centered main canvas)
   // ══════════════════════════════════════════════════════════════════════════
   "home.headline": "Build your future.",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // updater.* — sidebar bottom-right auto-update button
+  // ══════════════════════════════════════════════════════════════════════════
+  "updater.available": "Download update",
+  "updater.availableAria": "Download update v{version}",
+  "updater.availableTitle": "New version v{version} available. Click to download and restart",
+  "updater.availableTitleWithNotes": "New version v{version}: {notes}",
+  "updater.downloading": "{percent}%",
+  "updater.downloadingUnknown": "Downloading",
+  "updater.downloadingTitle": "Downloading v{version}...",
+  "updater.installing": "Installing…",
+  "updater.installingTitle": "Installing v{version} and preparing to restart...",
+  "updater.retry": "Retry update",
+  "updater.errorTitle": "Update to v{version} failed: {error} (click to retry)",
+  "updater.confirmTitle": "Sessions are running",
+  "updater.confirmBody":
+    "{count} session(s) are currently running. Updating now will interrupt them and restart the app.",
+  "updater.confirmCancel": "Cancel",
+  "updater.confirmProceed": "Update now",
 };

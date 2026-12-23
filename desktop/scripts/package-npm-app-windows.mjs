@@ -617,11 +617,35 @@ async function main() {
     // Signing is optional: CI without secrets still produces unsigned build.
     signAndVerify([nsisPath, msiPath]);
 
+    // Tauri updater signature for the NSIS installer. `tauri signer sign`
+    // writes `<nsisPath>.sig` next to the input; it is staged into the release
+    // dir (only there — it is not part of the npm installer payload). Skipped
+    // when no updater signing key is configured so unsigned builds still work.
+    let updaterSigPath = null;
+    if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
+      run("npx", ["tauri", "signer", "sign", nsisPath], { cwd: DESKTOP_DIR });
+      const sigPath = `${nsisPath}.sig`;
+      if (!existsSync(sigPath)) {
+        throw new Error(`tauri signer sign did not produce ${sigPath}`);
+      }
+      updaterSigPath = sigPath;
+    } else {
+      // Remove a stale signature from a previous signed build so an unsigned
+      // build can never ship a mismatched .sig (mirrors package-npm-app.sh).
+      rmSync(join(releaseDir, `${nsisName}.sig`), { force: true });
+      log("updater signing skipped: TAURI_SIGNING_PRIVATE_KEY not set");
+    }
+
     stageArtifacts({
       sources: [nsisPath, msiPath],
       releaseDir,
       npmInstallerDir: NPM_INSTALLER_DIR,
     });
+    if (updaterSigPath) {
+      const sigDest = join(releaseDir, `${nsisName}.sig`);
+      copyFileSync(updaterSigPath, sigDest);
+      log(`staged updater signature to ${sigDest}`);
+    }
     staged = true;
     log(`staged installers to ${releaseDir} and ${NPM_INSTALLER_DIR}`);
   } finally {

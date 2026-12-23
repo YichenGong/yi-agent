@@ -292,6 +292,12 @@ jobs:
         # working-directory 不能省：justfile 在 yi-agent-rs/ 下，仓库根没有，
         # 漏掉会让 just 在 0.03 秒内以「no justfile found」退 1。
         working-directory: yi-agent-rs
+        env:
+          # Tauri updater 离线签名私钥（package-npm-app.sh 用 tauri signer sign
+          # 给 yi-agent_${VERSION}_aarch64.app.tar.gz 生成 .sig）。secret 未配置时
+          # 脚本跳过签名，仍产出未签名的更新包。
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           source "$HOME/.cargo/env"
           # 这里的 `tauri build` 会编 desktop/src-tauri 并链接 release 依赖，
@@ -437,7 +443,11 @@ jobs:
           name: macos-dist
           path: |
             yi-agent-rs/dist/*.tar.gz
+            yi-agent-rs/dist/*.app.tar.gz
+            yi-agent-rs/dist/*.app.tar.gz.sig
             yi-agent-rs/dist/*.sha256
+          # 注意：if-no-files-found 作用于整个 upload，不是逐条 pattern。
+          # `.sig` 只在配置了 TAURI_SIGNING_PRIVATE_KEY 时存在，缺它不算失败。
           if-no-files-found: error
           retention-days: 5
 
@@ -693,6 +703,10 @@ jobs:
         # package-npm-app-windows.mjs 自己做 npm ci、sidecar:release、tauri build、
         # ProductVersion 校验、可选签名与 staging：把 NSIS/MSI 及其 .sha256 写到
         # yi-agent-rs/dist/ 和 platforms/win32-x64/installer/。
+        # TAURI_SIGNING_PRIVATE_KEY 存在时同时产出 NSIS 的 updater .sig。
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           node desktop/scripts/package-npm-app-windows.mjs "$VERSION"
@@ -768,6 +782,7 @@ jobs:
             yi-agent-rs/dist/*.zip.sha256
             yi-agent-rs/dist/*-setup.exe
             yi-agent-rs/dist/*-setup.exe.sha256
+            yi-agent-rs/dist/*-setup.exe.sig
             yi-agent-rs/dist/*.msi
             yi-agent-rs/dist/*.msi.sha256
           if-no-files-found: error
@@ -926,11 +941,27 @@ jobs:
       - name: Verify all release assets are present
         # 合并上传前先验清单：macOS/Linux 三个 .tar.gz + Windows .zip + NSIS .exe
         # + MSI .msi，合计 6 个资产，各自必须带 .sha256。
+        # 另外校验 Tauri updater 的 macOS 更新包
+        # yi-agent_${VERSION}_aarch64.app.tar.gz（它的 .sig 只在配置了
+        # TAURI_SIGNING_PRIVATE_KEY 时存在，故不强制要求）。
         run: |
           set -euo pipefail
           shopt -s nullglob
-          assets=(yi-agent-rs/dist/*.tar.gz yi-agent-rs/dist/*.zip \
-                  yi-agent-rs/dist/*-setup.exe yi-agent-rs/dist/*.msi)
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' yi-agent-rs/Cargo.toml | head -1)"
+          # `*.tar.gz` 会把 updater 的 *.app.tar.gz 也算进去，先剔掉再数 6 个基础资产。
+          base_tars=()
+          for t in yi-agent-rs/dist/*.tar.gz; do
+            case "$t" in
+              *.app.tar.gz) ;; # updater bundle, verified separately below
+              *) base_tars+=("$t") ;;
+            esac
+          done
+          assets=(
+            ${base_tars[@]+"${base_tars[@]}"}
+            yi-agent-rs/dist/*.zip
+            yi-agent-rs/dist/*-setup.exe
+            yi-agent-rs/dist/*.msi
+          )
           echo "release assets (${#assets[@]}):"
           printf '  %s\n' "${assets[@]}"
           if [ "${#assets[@]}" -ne 6 ]; then
@@ -944,6 +975,32 @@ jobs:
               exit 1
             fi
           done
+          UPDATER="yi-agent-rs/dist/yi-agent_${VERSION}_aarch64.app.tar.gz"
+          if [ ! -f "$UPDATER" ]; then
+            echo "ERROR: missing updater bundle $UPDATER"
+            ls -la yi-agent-rs/dist || true
+            exit 1
+          fi
+          echo "updater bundle: $UPDATER"
+
+      - name: Generate Tauri updater manifest
+        # 任一 *.sig 存在（mac 的 app.tar.gz.sig 或 windows 的 -setup.exe.sig）
+        # 才生成 latest.json；未配置签名密钥的构建不发布更新清单，避免产出
+        # 无签名的更新条目让 Tauri updater 校验失败。
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sigs=(yi-agent-rs/dist/*.sig)
+          if [ "${#sigs[@]}" -eq 0 ]; then
+            echo "::notice title=updater-manifest::no *.sig under yi-agent-rs/dist; skipping latest.json"
+            exit 0
+          fi
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' yi-agent-rs/Cargo.toml | head -1)"
+          node desktop/scripts/generate-updater-manifest.mjs \
+            --version "$VERSION" \
+            --dist yi-agent-rs/dist \
+            --out yi-agent-rs/dist/latest.json
+          cat yi-agent-rs/dist/latest.json
 
       - name: Upload artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -954,6 +1011,9 @@ jobs:
             yi-agent-rs/dist/*-setup.exe
             yi-agent-rs/dist/*.msi
             yi-agent-rs/dist/*.sha256
+            yi-agent-rs/dist/*.app.tar.gz.sig
+            yi-agent-rs/dist/*-setup.exe.sig
+            yi-agent-rs/dist/latest.json
           generate_release_notes: true
 
       - name: Update Homebrew tap

@@ -45,6 +45,7 @@ import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import type { DraftInlineLink } from "./lib/inlineLinks";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
+import { useAppUpdater } from "./hooks/useAppUpdater";
 import { parseSideCapability, SideCapabilityRegistry } from "./lib/sideCapability";
 import { describeCloseReason } from "./lib/sideCommands";
 import { LOCAL_SLOT, type Slot } from "./lib/slots";
@@ -599,6 +600,8 @@ export default function App() {
   const railStore = useRef(new SubagentRailStore()).current;
   // 手机端：会话侧栏与子 agent 栏是抽屉，不是常驻列，否则聊天区被挤到看不清。
   const isMobile = useIsMobile();
+  // 自动更新：Tauri 桌面端静默检查（5s 后首次、此后每 4h），结果供侧栏右下角按钮消费。
+  const appUpdater = useAppUpdater();
   // 手机端离线 = 尚未握手成功。桌面端恒为 false（不显示缓存相关 UI）。
   const offline = isRemoteClient() && status !== "connected";
   /**
@@ -3156,7 +3159,12 @@ export default function App() {
       sideUsageTotals,
     },
     searchbar: { open: searchOpen, input: searchInput, setInput: setSearchInput, query: searchQuery, close: closeSearch },
-    sidebar: { revealRequest, tagNames, leadAgentEnabled },
+    sidebar: {
+      revealRequest,
+      tagNames,
+      leadAgentEnabled,
+      updater: { state: appUpdater.state, onInstall: () => void appUpdater.installUpdate() },
+    },
     workspaceActions,
     misc: {
       tr,

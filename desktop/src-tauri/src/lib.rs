@@ -49,6 +49,8 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(bridge::Sidecar::new())
         // 浮窗的模型快照：`island_open_thread` 用它校验要被打开的会话确实
         // 出现在浮窗当前看到的内容里。

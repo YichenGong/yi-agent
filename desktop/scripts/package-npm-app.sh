@@ -258,6 +258,33 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
   exit 1
 fi
 
+# --- 4.5 更新包（Tauri updater）------------------------------------------
+# 桌面端侧栏的自动更新由 Tauri updater 拉取 latest.json，其中 darwin-aarch64
+# 指向 `yi-agent_${VERSION}_aarch64.app.tar.gz` 的 GitHub Release 资产，并校验
+# 同名的 `.sig`。把已签名/已校验的 .app 原样打包，签名文件由 `tauri signer sign`
+# 写在 tar.gz 旁边；没有私钥时跳过，本地与 fork 构建不受影响。
+UPDATER_DIST="$ROOT/yi-agent-rs/dist"
+UPDATER_TAR="$UPDATER_DIST/yi-agent_${VERSION}_aarch64.app.tar.gz"
+mkdir -p "$UPDATER_DIST"
+# 清掉上一轮残留：没有私钥时不能让旧 .sig 冒充这一轮的签名。
+rm -f "$UPDATER_TAR" "$UPDATER_TAR.sig"
+log "打包更新包 $UPDATER_TAR"
+tar -czf "$UPDATER_TAR" -C "$(dirname "$APP_SRC")" yi-agent.app
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+  gh_note "stage: sign updater bundle"
+  log "签名更新包（tauri signer sign）"
+  (cd "$HERE" && npx tauri signer sign "$UPDATER_TAR")
+  if [ ! -f "$UPDATER_TAR.sig" ]; then
+    echo "ERROR: tauri signer sign 未产出 $UPDATER_TAR.sig" >&2
+    gh_err "updater signature missing: $UPDATER_TAR.sig"
+    exit 1
+  fi
+  log "更新包签名完成: $UPDATER_TAR.sig"
+else
+  log "跳过更新包签名：未设置 TAURI_SIGNING_PRIVATE_KEY"
+  gh_note "updater signing skipped: TAURI_SIGNING_PRIVATE_KEY not set"
+fi
+
 # --- 5. 就位 -------------------------------------------------------------
 log "复制到 npm 子包"
 rm -rf "$NPM_PKG/yi-agent.app"
