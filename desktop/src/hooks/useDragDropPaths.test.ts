@@ -63,6 +63,38 @@ describe("dragHitsTarget", () => {
   it("元素为 null 时不命中", () => {
     expect(dragHitsTarget(null, { x: 0, y: 0 }, 1)).toBe(false);
   });
+
+  it("macOS Retina (dpr=2) 下不除 devicePixelRatio，直接按逻辑像素命中", () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+    );
+    vi.spyOn(window, "devicePixelRatio", "get").mockReturnValue(2);
+    const el = elWithRect({ left: 200, top: 600, right: 900, bottom: 720 });
+    expect(dragHitsTarget(el, { x: 500, y: 660 })).toBe(true);
+    expect(dragHitsTarget(el, { x: 1000, y: 1320 })).toBe(false);
+  });
+
+  it("Windows 高 DPI (dpr=1.5 / 2) 下除以 devicePixelRatio 将物理像素换算为 CSS 像素", () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    );
+    const dprSpy = vi.spyOn(window, "devicePixelRatio", "get").mockReturnValue(2);
+    const el = elWithRect({ left: 200, top: 600, right: 900, bottom: 720 });
+    expect(dragHitsTarget(el, { x: 1000, y: 1320 })).toBe(true);
+    expect(dragHitsTarget(el, { x: 500, y: 660 })).toBe(false);
+
+    dprSpy.mockReturnValue(1.5);
+    expect(dragHitsTarget(el, { x: 750, y: 990 })).toBe(true);
+  });
+
+  it("Linux HiDPI (dpr=2) 下不除 devicePixelRatio，直接按逻辑像素命中", () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15",
+    );
+    vi.spyOn(window, "devicePixelRatio", "get").mockReturnValue(2);
+    const el = elWithRect({ left: 200, top: 600, right: 900, bottom: 720 });
+    expect(dragHitsTarget(el, { x: 500, y: 660 })).toBe(true);
+  });
 });
 
 describe("useDragDropPaths", () => {
@@ -129,6 +161,25 @@ describe("useDragDropPaths", () => {
     await act(async () => {});
     view.unmount();
     expect(unlisten).toHaveBeenCalled();
+  });
+
+  it("macOS Retina (dpr=2) 下拖入底部输入框能高亮并触发 onDrop", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+    );
+    vi.spyOn(window, "devicePixelRatio", "get").mockReturnValue(2);
+    const onDrop = vi.fn();
+    const { handlerBox, view } = renderHookWithTarget({
+      isRemote: false,
+      onDrop,
+      rect: { left: 200, top: 600, right: 900, bottom: 720 },
+    });
+    await act(async () => {});
+    act(() => handlerBox.fn!({ type: "enter", paths: ["/tmp/demo.txt"], position: { x: 500, y: 660 } }));
+    expect(view.result.current.active).toBe(true);
+    act(() => handlerBox.fn!({ type: "drop", paths: ["/tmp/demo.txt"], position: { x: 500, y: 660 } }));
+    expect(onDrop).toHaveBeenCalledWith(["/tmp/demo.txt"]);
+    expect(view.result.current.active).toBe(false);
   });
 
   it("订阅被拒时不抛、不高亮，只记一笔", async () => {
