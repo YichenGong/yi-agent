@@ -40,6 +40,8 @@ import type { PendingAttachment } from "../../src/lib/attachmentLimits";
 import type { ThreadMode } from "../../src/lib/threadPermissionMode";
 import type { ThreadSummary, Workspace, WorkspaceGroup } from "../../src/lib/protocol";
 import { applyTheme, type Theme } from "../../src/lib/theme";
+import type { UpdaterState } from "../../src/lib/appUpdater";
+import { saveSidebarWidth } from "../../src/lib/sidebarWidth";
 import "../../src/index.css";
 
 /**
@@ -102,10 +104,47 @@ const afterFrame = (): Promise<void> =>
 
 interface ProbeState {
   theme: Theme;
+  /** `null` 表示不传 `updater`（侧栏不渲染更新按钮），与 App 里 web/iOS 路径一致。 */
+  updater: UpdaterState | null;
+}
+
+/**
+ * 截图时可经查询参数预置状态：`?updater=available|downloading|installing|error`
+ * 与 `?sidebarWidth=200`（窄侧栏）。`window.homePageProbe.set(...)` 也可在
+ * `--probe` 里运行时切换。这里只为截图服务，不参与生产逻辑。
+ */
+function initialUpdaterFromQuery(): UpdaterState | null {
+  const phase = new URLSearchParams(window.location.search).get("updater");
+  switch (phase) {
+    case "available":
+      return { phase: "available", version: "0.1.26", notes: "修复了若干问题。" };
+    case "downloading":
+      return {
+        phase: "downloading",
+        version: "0.1.26",
+        downloadedBytes: 42 * 1024 * 1024,
+        totalBytes: 100 * 1024 * 1024,
+        percent: 42,
+      };
+    case "installing":
+      return { phase: "installing", version: "0.1.26" };
+    case "error":
+      return { phase: "error", version: "0.1.26", message: "network timeout" };
+    default:
+      return null;
+  }
+}
+
+const queryWidth = Number(new URLSearchParams(window.location.search).get("sidebarWidth"));
+if (Number.isFinite(queryWidth) && queryWidth > 0) {
+  saveSidebarWidth(queryWidth);
 }
 
 function Fixture() {
-  const [state, setState] = useState<ProbeState>({ theme: "dark" });
+  const [state, setState] = useState<ProbeState>({
+    theme: "dark",
+    updater: initialUpdaterFromQuery(),
+  });
   // Controlled draft so typing works, exactly as `App` keeps `value` on the session.
   const [draft, setDraft] = useState("");
   const [attachments] = useState<PendingAttachment[]>([]);
@@ -117,11 +156,14 @@ function Fixture() {
 
   Object.assign(window, {
     homePageProbe: {
-      async set(opts: { theme?: Theme }): Promise<void> {
+      async set(opts: { theme?: Theme; updater?: UpdaterState | null }): Promise<void> {
         const theme = opts.theme;
         if (theme !== undefined) {
           flushSync(() => applyTheme(theme));
           mutate({ theme });
+        }
+        if (opts.updater !== undefined) {
+          mutate({ updater: opts.updater });
         }
         await afterFrame();
       },
@@ -183,6 +225,7 @@ function Fixture() {
             onUnlinkFolder={noop}
             leadAgentEnabled={false}
             environmentSwitcher={null}
+            updater={state.updater ? { state: state.updater, onInstall: noop } : undefined}
           />
         </div>
         <div className="app-main relative flex min-w-0 flex-1 flex-col bg-surface">
