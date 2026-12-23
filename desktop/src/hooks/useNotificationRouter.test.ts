@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createNotificationRouter } from "./useNotificationRouter";
 import { createSubagentTraceController } from "./useSubagentTrace";
+import { InferenceTelemetryStore } from "../lib/inferenceTelemetry";
 import { SubagentRailStore } from "../lib/subagents";
 import { LOCAL_SLOT } from "../lib/slots";
 import type { RpcClient } from "../lib/rpc";
@@ -442,5 +443,200 @@ describe("ui/language/updated", () => {
       params: { language: "en" },
     });
     expect(prefs.setTheme).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * 推理遥测只该吃 LLM 生成的 token。
+ *
+ * `item/delta` 这条帧被两种东西共用：`agentMessage` 的正文流（LLM 输出），
+ * 以及 `toolCall` 的实时日志（`ToolOutputDelta`，进程 stdout，与模型解码无关）。
+ * 路由层必须按「该 item 是否是活动中的 agentMessage」过滤，否则 bash 长命令
+ * 的输出会把 decode 速率、波形、瀑布图全污染掉——同时它仍要进 transcript
+ * store，不能因为过滤遥测把界面上的工具输出吞掉。
+ */
+describe("推理遥测的 item/delta 过滤", () => {
+  const THREAD_ID = "t1";
+
+  function telemetryHarness(enabledInitially = true) {
+    const handlers = {
+      notification: null as null | ((n: unknown) => void),
+    };
+    const client = {
+      request: vi.fn().mockResolvedValue({}),
+      onNotification: (cb: (n: unknown) => void) => {
+        handlers.notification = cb;
+        return () => {};
+      },
+      onApproval: () => () => {},
+      onStatus: () => () => {},
+    };
+    let enabled = enabledInitially;
+    // `scheduleFrame` 同步执行：`notify()` 的节流回调不必等 rAF，
+    // `now` 固定一处让 live 速率可算（首帧即非 null）。
+    const telemetry = new InferenceTelemetryStore({
+      now: () => 1000,
+      scheduleFrame: (cb) => cb(),
+    });
+    const onDelta = vi.spyOn(telemetry, "onDelta");
+    const applyNotification = vi.fn(() => false);
+    const router = createNotificationRouter({
+      activeSlotRef: { current: LOCAL_SLOT },
+      sess: {
+        groupsRef: { current: [] },
+        pinnedRef: { current: [] },
+        currentIdRef: { current: THREAD_ID },
+        refreshThreads: vi.fn(),
+      } as never,
+      prefs: {
+        repairingRef: { current: false },
+        repairDismissedRef: { current: false },
+      } as never,
+      diff: {} as never,
+      proc: {} as never,
+      railStore: new SubagentRailStore(),
+      store: { applyNotification } as never,
+      subWindow: { current: {} } as never,
+      toppedUp: { current: new Set<string>() },
+      warm: { current: new Set<string>() },
+      setStatus: () => {},
+      setTagOverrides: () => {},
+      markThreadRead: () => {},
+      schedulePersist: () => {},
+      selectThread: async () => "unknown" as const,
+      notifySyncActivity: () => {},
+      disposed: false,
+      scheduleReconnect: () => {},
+      acceptSideNotification: () => {},
+      trace: createSubagentTraceController(),
+      changeDetailTab: () => {},
+      setListSynced: () => {},
+      inferenceTelemetry: { store: telemetry, enabled: () => enabled },
+    });
+    router(client as unknown as RpcClient, LOCAL_SLOT);
+    return {
+      handlers,
+      telemetry,
+      onDelta,
+      applyNotification,
+      setEnabled: (v: boolean) => {
+        enabled = v;
+      },
+    };
+  }
+
+  const toolCallItem = (id: string) => ({
+    type: "toolCall",
+    id,
+    call_id: `call-${id}`,
+    name: "bash",
+    input: {},
+    status: "running",
+  });
+  const agentMessageItem = (id: string) => ({
+    type: "agentMessage",
+    id,
+    text: "",
+  });
+  const itemStarted = (item: unknown) => ({
+    method: "item/started",
+    params: { thread_id: THREAD_ID, item },
+  });
+  const itemCompleted = (item: unknown) => ({
+    method: "item/completed",
+    params: { thread_id: THREAD_ID, item },
+  });
+  const itemDelta = (item_id: string, delta: string) => ({
+    method: "item/delta",
+    params: { thread_id: THREAD_ID, item_id, delta },
+  });
+
+  it("does not forward toolCall item/delta to inference telemetry", () => {
+    const { handlers, telemetry, onDelta, applyNotification } = telemetryHarness();
+
+    handlers.notification!(itemStarted(toolCallItem("item-1-1")));
+    handlers.notification!(itemDelta("item-1-1", "npm install output\n"));
+
+    expect(onDelta).not.toHaveBeenCalled();
+    const snap = telemetry.snapshot(THREAD_ID);
+    expect(snap.waterfall).toEqual([]);
+    expect(snap.liveTokPerSec).toBeNull();
+    // 工具输出仍要进 transcript store：过滤遥测不能吞掉界面内容。
+    expect(applyNotification).toHaveBeenCalledWith(itemDelta("item-1-1", "npm install output\n"));
+  });
+
+  it("forwards agentMessage item/delta to inference telemetry as text", () => {
+    const { handlers, telemetry, onDelta } = telemetryHarness();
+
+    handlers.notification!(itemStarted(agentMessageItem("item-1-2")));
+    handlers.notification!(itemDelta("item-1-2", "你好，世界"));
+
+    expect(onDelta).toHaveBeenCalledWith(THREAD_ID, "text", "你好，世界");
+    expect(telemetry.snapshot(THREAD_ID).waterfall.map((l) => l.text)).toEqual([
+      "你好，世界",
+    ]);
+  });
+
+  it("stops forwarding deltas after item/completed for that agentMessage", () => {
+    const { handlers, onDelta } = telemetryHarness();
+
+    handlers.notification!(itemStarted(agentMessageItem("item-1-2")));
+    handlers.notification!(itemDelta("item-1-2", "前半段"));
+    expect(onDelta).toHaveBeenCalledTimes(1);
+
+    handlers.notification!(itemCompleted(agentMessageItem("item-1-2")));
+    onDelta.mockClear();
+    handlers.notification!(itemDelta("item-1-2", "迟到的一帧"));
+
+    expect(onDelta).not.toHaveBeenCalled();
+  });
+
+  it("stops forwarding deltas after turn/completed", () => {
+    const { handlers, onDelta } = telemetryHarness();
+
+    handlers.notification!(itemStarted(agentMessageItem("item-1-2")));
+    handlers.notification!(itemDelta("item-1-2", "前半段"));
+    onDelta.mockClear();
+
+    handlers.notification!({
+      method: "turn/completed",
+      params: { thread_id: THREAD_ID, turn_id: "turn-1", status: "completed" },
+    });
+    handlers.notification!(itemDelta("item-1-2", "迟到的一帧"));
+
+    expect(onDelta).not.toHaveBeenCalled();
+  });
+
+  it("stops forwarding deltas after turn/started", () => {
+    const { handlers, onDelta } = telemetryHarness();
+
+    handlers.notification!(itemStarted(agentMessageItem("item-1-2")));
+    onDelta.mockClear();
+
+    handlers.notification!({
+      method: "turn/started",
+      params: { thread_id: THREAD_ID, turn_id: "turn-2" },
+    });
+    handlers.notification!(itemDelta("item-1-2", "上一轮的尾巴"));
+
+    expect(onDelta).not.toHaveBeenCalled();
+  });
+
+  it("tracks lifecycle while disabled so mid-turn toggle only forwards agentMessage deltas", () => {
+    const { handlers, telemetry, onDelta, setEnabled } = telemetryHarness(false);
+
+    handlers.notification!(itemStarted(toolCallItem("item-1-1")));
+    handlers.notification!(itemStarted(agentMessageItem("item-1-2")));
+    expect(onDelta).not.toHaveBeenCalled();
+
+    setEnabled(true);
+    handlers.notification!(itemDelta("item-1-1", "工具日志"));
+    handlers.notification!(itemDelta("item-1-2", "模型正文"));
+
+    expect(onDelta).toHaveBeenCalledTimes(1);
+    expect(onDelta).toHaveBeenCalledWith(THREAD_ID, "text", "模型正文");
+    expect(telemetry.snapshot(THREAD_ID).waterfall.map((l) => l.text)).toEqual([
+      "模型正文",
+    ]);
   });
 });
