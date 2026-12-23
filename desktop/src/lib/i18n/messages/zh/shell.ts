@@ -385,4 +385,24 @@ export const zhShell = {
   // home.* —— 空会话首页（无历史消息时的居中主区）
   // ══════════════════════════════════════════════════════════════════════════
   "home.headline": "开始构建你的想法",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // updater.* —— 侧边栏右下角自动更新按钮
+  // ══════════════════════════════════════════════════════════════════════════
+  "updater.available": "下载新版本",
+  "updater.availableAria": "下载新版本 v{version}",
+  "updater.availableTitle": "发现新版本 v{version}，点击下载并重启更新",
+  "updater.availableTitleWithNotes": "发现新版本 v{version}：{notes}",
+  "updater.downloading": "{percent}%",
+  "updater.downloadingUnknown": "下载中",
+  "updater.downloadingTitle": "正在下载 v{version}...",
+  "updater.installing": "安装中…",
+  "updater.installingTitle": "正在安装 v{version} 并准备重启...",
+  "updater.retry": "重试更新",
+  "updater.errorTitle": "更新 v{version} 失败：{error}（点击重试）",
+  "updater.confirmTitle": "有会话正在运行",
+  "updater.confirmBody":
+    "当前有 {count} 个会话正在运行，立即更新将中断这些任务并重启应用。",
+  "updater.confirmCancel": "取消",
+  "updater.confirmProceed": "立即更新",
 } as const;
