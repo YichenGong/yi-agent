@@ -316,6 +316,14 @@ mod tests {
     /// 后者隐含「这台机器睡过」：本机累计睡过 41055 秒所以差值很大，而 Mac mini
     /// runner 从不休眠（差值 3 微秒）就必然失败——同一份代码两台机器一绿一红，
     /// 测的是机器习惯而不是语义。这里改用 `kern.boottime` 做机器无关的核对。
+    ///
+    /// 注意 `CLOCK_MONOTONIC_RAW` 是**未经 NTP 频率校正的晶体计数**，而墙钟与
+    /// `CLOCK_MONOTONIC` 一起被 NTP 校准（实测 mini 上 `boot + MONOTONIC - wall`
+    /// ≈ 0，但 `MONOTONIC - MONOTONIC_RAW` 开机 28 天后累积到 10.97s，约 4.5ppm）。
+    /// 所以 `boot + raw` 与墙钟的偏差会随 uptime 线性增长：固定 10s 容差在长跑
+    /// runner 上必然失守（2026-12-23 pipeline 2403 即因此红）。容差按 uptime
+    /// 以 100ppm 缩放并保留 30s 常数项（覆盖 boottime 截断与 NTP 步进）；机器
+    /// 真睡过数小时而 raw 漏算时偏差是小时/天级，仍会远超这个上界。
     #[test]
     fn raw_monotonic_includes_sleep_and_uptime_does_not() {
         fn read(id: libc::clockid_t) -> Option<Duration> {
@@ -355,13 +363,17 @@ mod tests {
             .expect("wall clock must be after the epoch");
 
         // (1) raw 含睡眠：`boot + raw` 必须回到「现在」。sleep 0 秒与 sleep 11 小时
-        // 的机器都成立，这才是机器无关的判据。容差 10s 覆盖 boottime 的秒截断。
+        // 的机器都成立，这才是机器无关的判据。但 raw 是未经 NTP 频率校正的晶体
+        // 计数，与墙钟的偏差随 uptime 线性增长（实测约 4.5ppm），故容差按 uptime
+        // 以 100ppm 缩放，再加 30s 常数项覆盖 boottime 截断与 NTP 步进。真漏算
+        // 睡眠时偏差是小时/天级，不会被这条放宽放过。
+        let tolerance = Duration::from_secs(30) + Duration::from_secs(uptime.as_secs() / 10_000);
         let since_boot = boot_epoch() + raw;
         let skew = since_boot.abs_diff(wall_now);
         assert!(
-            skew < Duration::from_secs(10),
+            skew < tolerance,
             "CLOCK_MONOTONIC_RAW 应当把睡眠算进去（≈ 自启动以来的墙钟流逝）：\
-             boot={:?} raw={raw:?} wall_now={wall_now:?} skew={skew:?}",
+             boot={:?} raw={raw:?} wall_now={wall_now:?} skew={skew:?} tolerance={tolerance:?}",
             boot_epoch()
         );
 
