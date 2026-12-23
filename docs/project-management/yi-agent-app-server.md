@@ -6,6 +6,12 @@
 
 - [x] `thread_store.rs` 按子域拆解与 `crate::server` 逆向依赖清零 — `item_id` 迁至 `src/protocol.rs`（`pub(crate) fn item_id`），`server/thread_index.rs` 保留 `pub(crate) use crate::protocol::item_id;` 兼容旧路径，`saturate_u32` 就地内联为 `u32::try_from(..).unwrap_or(u32::MAX)`；`src/thread_store.rs`（6757 行）拆为 `src/thread_store/{mod,meta,policy,turns,fork,lock,test_support,tests}.rs`，其中 `policy.rs` 显式承载产品/展示策略层（`LEAD_ROLE`、`TAG_IDS`、`is_valid_tag`、`normalize_avatar`、`is_lead_meta`、`ThreadMeta::{is_unread,sort_key}`、`title_from`、`first_user_text`、`rebuild_meta`、`assign_pin_seqs`），与持久化层分离；`mod.rs` 用 `pub use` 逐字重导出全部原有 `pub` / `pub(crate)` 符号，下游 crate 零改动。判据：`! grep -rn "crate::server" yi-agent-rs/crates/yi-agent-app-server/src/thread_store/ yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs`；`test ! -e yi-agent-rs/crates/yi-agent-app-server/src/thread_store.rs`；`cargo test --all-features -p yi-agent-app-server`（1604 passed，`thread_store::tests` 168 项与拆前逐一对应）；`cargo test --all-features -p yi-agent --test e2e_resume`（5 passed）。
 
+## Prefill 速度扣减缓存命中口径（spec 2026-12-23-prefill-speed-cache-exclusion-design）
+
+设计见 [Prefill 速度扣减缓存命中口径设计](../superpowers/specs/2026-12-23-prefill-speed-cache-exclusion-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-prefill-speed-cache-exclusion.md)。
+
+- [x] `thread/inference/completed` 下发 `prefill_tokens` — `src/protocol.rs:780` 在 `Notification::InferenceCompleted` 的 `input_tokens` 之后新增 `#[serde(default, skip_serializing_if = "Option::is_none")] #[ts(type = "number")] prefill_tokens: Option<u64>`（`Some(0)` 序列化为 `"prefill_tokens":0` 表示 100% 命中缓存，`None` 整键省略，`input_tokens` 语义不变）；`src/translate.rs:729-752` 透传该字段；`desktop/src/lib/generated/{Notification,NotificationEnvelope}.ts` 同步重新生成。判据：`cargo nextest run --all-features -p yi-agent-app-server -E 'test(inference)'`（9 passed，含 `inference_completed_forwards_prefill_tokens_verbatim`）与 `just bindings-check` 绿 — [spec](../superpowers/specs/2026-12-23-prefill-speed-cache-exclusion-design.md) §3.2 · [plan](../superpowers/plans/2026-12-23-prefill-speed-cache-exclusion.md) Task 2
+
 ## 推理速度可视化毕业至「特色功能」（spec 2026-12-21-inference-telemetry-features-design）
 
 设计见 [推理速度可视化毕业设计](../superpowers/specs/2026-12-21-inference-telemetry-features-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-21-inference-telemetry-features.md)。`inference_telemetry` 离开 `yi-agent-flags` 注册表，改为 `preferences.json` 里的宿主偏好 `inference_telemetry_enabled`（默认关、fail-closed，dev 与 release 同等可用）。
