@@ -508,6 +508,7 @@ pub enum AgentEvent {
         call_seq: u32,
         model: String,
         input_tokens: Option<u64>,
+        prefill_tokens: Option<u64>,
         output_tokens: Option<u64>,
         ttft_ms: Option<u64>,
         decode_ms: u64,
@@ -3255,6 +3256,7 @@ async fn emit_inference_completed(
             call_seq,
             model: model.to_string(),
             input_tokens: usage.map(|u| u64::from(u.input_tokens)),
+            prefill_tokens: usage.map(|u| u64::from(u.uncached_prefill_tokens())),
             output_tokens: usage.map(|u| u64::from(u.output_tokens)),
             ttft_ms,
             decode_ms,
@@ -3909,6 +3911,48 @@ mod tests {
         assert!(
             completed[0].ttft_ms.unwrap_or(0) <= completed[0].total_ms,
             "TTFT can never exceed the call total: {describe:?}"
+        );
+    }
+
+    /// `InferenceCallCompleted` must report prefill tokens net of cache reads:
+    /// `uncached_prefill_tokens()`, not the raw `input_tokens` the provider sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inference_call_completed_reports_uncached_prefill_tokens() {
+        use crate::provider::TokenUsage;
+
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("ok".into()),
+            ProviderEvent::Usage(TokenUsage {
+                input_tokens: 10_000,
+                output_tokens: 50,
+                cache_read_input_tokens: Some(8_000),
+                ..Default::default()
+            }),
+            ProviderEvent::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ]]);
+        let tools = Arc::new(ToolRegistry::new());
+        let mut agent = Agent::new(Arc::new(provider), tools, AgentConfig::default());
+
+        let stream = agent.run("hi".into()).await.unwrap();
+        let events = collect_events(stream);
+
+        let completed: Vec<(Option<u64>, Option<u64>)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::InferenceCallCompleted {
+                    input_tokens,
+                    prefill_tokens,
+                    ..
+                } => Some((*input_tokens, *prefill_tokens)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completed,
+            vec![(Some(10_000), Some(2_000))],
+            "prefill_tokens must subtract cache_read_input_tokens from input_tokens: {events:?}"
         );
     }
 
