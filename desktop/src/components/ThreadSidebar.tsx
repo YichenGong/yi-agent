@@ -55,6 +55,7 @@ import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../l
 import { useOptionalWorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadContextMenu";
 import { useI18n } from "../lib/i18n";
+import { isMacOS, isTauriRuntime, modKeyLabel } from "../lib/platform";
 import { t as translate } from "../lib/i18n";
 
 /** 与后端 `group_store::{NAME_MAX_CHARS, DESCRIPTION_MAX_CHARS}` 一致。 */
@@ -330,6 +331,7 @@ export function ThreadSidebar({
   leadAgentEnabled = false,
   revealRequest = null,
   environmentSwitcher = null,
+  onCollapseSidebar,
 }: {
   groups: WorkspaceGroup[];
   /** Recent dirs for the New-thread dropdown. */
@@ -412,6 +414,11 @@ export function ThreadSidebar({
   onLinkFolder?: (primary: string) => void;
   /** 解除某个附属根的关联。 */
   onUnlinkFolder?: (child: string) => void;
+  /**
+   * 收起侧边栏。缺省即不渲染收起按钮——让既有的独立侧栏用例与宿主行为不变。
+   * 桌面端才渲染；手机端抽屉靠遮罩关闭，不出现此按钮。
+   */
+  onCollapseSidebar?: () => void;
   /** 手机端才挂长按（= 右键）；桌面端保持现状，不装监听、不渲染会话菜单。 */
   isMobile?: boolean;
   /** 内容来自缓存、尚未与服务器对齐时置 true：徽标降透明并标注"可能过期"。
@@ -2567,6 +2574,23 @@ export function ThreadSidebar({
     </div>
   );
 
+  const hasOverlayTitlebar = isMacOS() && isTauriRuntime();
+  const collapseButton =
+    !isMobile && onCollapseSidebar ? (
+      <button
+        type="button"
+        data-sidebar-collapse=""
+        aria-label={t("app.aria.sidebarCollapse")}
+        title={t("app.sidebar.collapse", { mod: modKeyLabel() })}
+        onClick={onCollapseSidebar}
+        className="flex items-center rounded p-1 text-fg-muted hover:bg-raised/50 hover:text-fg"
+      >
+        <svg viewBox="0 0 16 16" className="size-4" fill="currentColor" aria-hidden="true">
+          <path d="M1.5 3.5h13v9h-13v-9Zm1.2 1.2v6.6h3.1V4.7H2.7Zm4.3 0v6.6h6.3V4.7H7Z" />
+        </svg>
+      </button>
+    ) : null;
+
   return (
     <aside
       {...(isMobile ? { ...longPress, "data-sidebar-longpress": "" } : {})}
@@ -2579,21 +2603,28 @@ export function ThreadSidebar({
        * 环境切换器与「新建会话」都是回答「这个侧栏是什么」的前提。
        */}
       <div data-sidebar-top="" className="shrink-0 border-b border-line bg-panel-top">
-        {/* 桌面端给 macOS 交通灯留出拖拽净空；手机端由 `.app-titlebar { display: none }` 隐藏。 */}
-        <div data-tauri-drag-region className="app-titlebar h-9 shrink-0" />
+        {/* 桌面端给 macOS 交通灯留出拖拽净空；手机端/Windows/Web 由 CSS 隐藏。 */}
+        <div
+          data-tauri-drag-region
+          className="app-titlebar flex h-9 shrink-0 items-center justify-end pr-2.5"
+        >
+          {hasOverlayTitlebar ? collapseButton : null}
+        </div>
         {/*
-          上内边距不能指望上面那条拖拽条：手机端 `.app-titlebar` 被整条
+          上内边距不能指望上面那条拖拽条：手机端/Windows/Web 下 `.app-titlebar` 被整条
           `display: none` 隐藏，净空随之消失，`Yi-Agent` 会贴着 `aside` 的安全区
           边缘（非刘海机型 `env(safe-area-inset-top)` 为 0，就是完全贴顶）。
-          因此品牌块自带上下对称的留白，两种布局都不贴顶。
+          因此品牌块自带上下对称的留白，两种布局都不贴顶；在无自绘拖拽条的桌面宿主
+          （Windows / Linux / 浏览器 Web）上，收起按钮落在本行右端。
         */}
-        <div className="px-3.5 pt-2.5 pb-2.5">
+        <div className="flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-2.5">
           <div
             data-testid="sidebar-brand"
             className="text-base font-semibold tracking-tight text-fg select-none"
           >
             Yi-Agent
           </div>
+          {!hasOverlayTitlebar ? collapseButton : null}
         </div>
         {environmentSwitcher !== null && (
           // 固定在最顶部：它回答的是「这个侧栏里所有会话属于哪台机器」，放在
