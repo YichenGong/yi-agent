@@ -524,9 +524,18 @@ install_cli_bin() {
   echo "版本确认: $("$GLOBAL_BIN" --version 2>&1 || echo '(执行失败)')"
 }
 
+build_web_ui_dist() {
+  log "A0. 构建浏览器 Web UI 静态资源 (desktop/dist)"
+  if [ ! -d "$DESKTOP_DIR/node_modules" ]; then
+    ( cd "$DESKTOP_DIR" && npm ci )
+  fi
+  ( cd "$DESKTOP_DIR" && npm run build )
+}
+
 build_cli() {
-  log "A. 编译 yi-agent CLI (release)"
-  ( cd "$RS_DIR" && cargo build --release -p yi-agent )
+  build_web_ui_dist
+  log "A. 编译 yi-agent CLI (release, 含内嵌 Web UI)"
+  ( cd "$RS_DIR" && YI_EMBED_WEB_UI_STRICT=1 cargo build --release -p yi-agent --features embed-web-ui )
   install_cli_bin "$RS_DIR/target/release/yi-agent"
 }
 

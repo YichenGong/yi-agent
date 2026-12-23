@@ -65,10 +65,12 @@ async-trait = "0.1"
 libc = "0.2"
 
 [features]
-default = []
+default = ["embed-web-ui"]
 # Embed the browser Web UI bundle (`desktop/dist`) into the binary.
-# Off by default: pure Rust development and `just ci` (which runs
-# `--all-features`) must not require a prebuilt `desktop/dist`.
+# Enabled by default: when `desktop/dist` is missing in a pure-Rust checkout,
+# `build.rs` emits an empty stub (unless `YI_EMBED_WEB_UI_STRICT=1`) so
+# `just ci` and Rust-only development remain unblocked, while any build with
+# a prebuilt `desktop/dist` automatically ships a self-contained `yi-agent web`.
 embed-web-ui = []
 
 [dev-dependencies]
