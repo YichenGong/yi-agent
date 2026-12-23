@@ -376,7 +376,9 @@ pub(crate) async fn handle(
                 match crate::thread_store::acquire_thread_lock(thread_store.root(), &thread_id) {
                     Ok(lock) => Some(lock),
                     Err(crate::thread_store::ThreadLockError::Busy(busy)) => {
-                        state.err(id, RpcError::internal(busy.to_string())).await?;
+                        state
+                            .err(id, RpcError::thread_busy(busy.to_string()))
+                            .await?;
                         return Ok(Flow::Continue);
                     }
                     Err(e @ crate::thread_store::ThreadLockError::Io(_)) => {

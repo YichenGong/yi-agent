@@ -1,5 +1,11 @@
 # yi-agent-app-server（GUI app-server）
 
+## 跨渠道占用会话激活提示（spec 2026-12-24-thread-busy-activation-notice-design）
+
+设计见 [跨渠道占用会话的激活提示修复](../superpowers/specs/2026-12-24-thread-busy-activation-notice-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-thread-busy-activation-notice.md)。
+
+- [x] `thread/resume` 写锁冲突返回结构化 `RpcError::thread_busy` — `src/protocol.rs` 新增 `RpcError::thread_busy(message: impl Into<String>)`（`code = -32028`，`data = {"code": "thread_busy"}`，文案沿用调用方传入的 `busy.to_string()`）；`src/rpc/thread/lifecycle/resume.rs` 在获取写锁遇 `ThreadLockError::Busy(busy)` 时由 `RpcError::internal(busy.to_string())` 改为 `RpcError::thread_busy(busy.to_string())`；不改进程互斥语义与 `thread/fork` 路径。判据：`cargo nextest run --all-features -p yi-agent-app-server -E 'test(thread_busy) | test(writer_lock_refuses_a_second_writer_on_the_same_thread)'`（3 passed，含 `thread_busy_has_a_stable_numeric_code_and_reason`、`thread_busy_does_not_collide_with_existing_codes`）— [spec](../superpowers/specs/2026-12-24-thread-busy-activation-notice-design.md) · [plan](../superpowers/plans/2026-12-24-thread-busy-activation-notice.md)
+
 ## 最大上下文长度设置（spec 2026-12-23-max-context-length-settings-design）
 
 设计见 [最大上下文长度设置设计](../superpowers/specs/2026-12-23-max-context-length-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-max-context-length-settings.md)。

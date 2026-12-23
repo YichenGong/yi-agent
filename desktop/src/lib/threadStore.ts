@@ -4,6 +4,9 @@ import { delegationWarningFor } from "./delegationStatus";
 import type { DelegationWarning } from "./delegationStatus";
 import type { ApprovalRequest, Notification, ThreadStatus, ThreadSummary } from "./protocol";
 import type { ThreadMode } from "./threadPermissionMode";
+import type { ActivationErrorKind } from "./errorMessage";
+
+export type { ActivationErrorKind };
 
 /**
  * 一条会话的运行环境激活状态（见 `ThreadView.runtimeState`）。
@@ -117,6 +120,8 @@ export interface ThreadView {
   syncError?: string | null;
   /** Project preparation or runtime activation failed; never invalidates the transcript. */
   activationError?: string | null;
+  /** Semantic category for `activationError`; drives banner formatting without string matching. */
+  activationErrorKind?: ActivationErrorKind | null;
   /**
    * 这一条会话的运行环境（服务端内存里的 agent）当前的激活状态。
    *
@@ -626,10 +631,24 @@ export class ThreadStore {
   }
 
   /** 运行环境激活状态；`activationError` 省略表示保持现状。 */
-  setRuntimeState(id: string, state: RuntimeState, activationError?: string | null): void {
+  setRuntimeState(
+    id: string,
+    state: RuntimeState,
+    activationError?: string | null,
+    activationErrorKind?: ActivationErrorKind | null,
+  ): void {
     const v = this.view(id);
     v.runtimeState = state;
-    if (activationError !== undefined) v.activationError = activationError;
+    if (activationError !== undefined) {
+      v.activationError = activationError;
+      if (activationErrorKind !== undefined) {
+        v.activationErrorKind = activationErrorKind;
+      } else if (activationError === null) {
+        v.activationErrorKind = null;
+      }
+    } else if (activationErrorKind !== undefined) {
+      v.activationErrorKind = activationErrorKind;
+    }
     this.emit(id);
   }
 
@@ -819,9 +838,16 @@ export class ThreadStore {
     // 任何变更，不该惊动它的订阅者。`batch` 把整批合并成一次通知。
     this.batch(() => {
       for (const [id, v] of this.views) {
-        if (v.runtimeState === state && v.activationError === null) continue;
+        if (
+          v.runtimeState === state &&
+          v.activationError === null &&
+          v.activationErrorKind == null
+        ) {
+          continue;
+        }
         v.runtimeState = state;
         v.activationError = null;
+        v.activationErrorKind = null;
         this.emit(id);
       }
     });

@@ -3363,6 +3363,22 @@ async fn writer_lock_refuses_a_second_writer_on_the_same_thread() {
         message.contains("正被另一个") || message.contains("busy"),
         "错误信息要能指导用户，实际: {message}"
     );
+    let err = &v["error"];
+    assert_eq!(
+        err["code"].as_i64(),
+        Some(-32028),
+        "占用写锁的拒绝应返回稳定码 -32028：{err:?}"
+    );
+    assert_eq!(
+        err["data"]["code"].as_str(),
+        Some("thread_busy"),
+        "占用写锁的拒绝应携带 data.code = thread_busy：{err:?}"
+    );
+    let msg = err["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("正被另一个"),
+        "错误信息应点明被另一实例占用：{msg}"
+    );
 
     // 释放占位锁后必须能正常 resume（否则就是锁没释放的死锁 bug）
     holder.kill().ok();

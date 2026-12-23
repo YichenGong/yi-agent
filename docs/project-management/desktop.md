@@ -2,6 +2,12 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## 跨渠道占用会话激活提示（spec 2026-12-24-thread-busy-activation-notice-design）
+
+设计见 [跨渠道占用会话的激活提示修复](../superpowers/specs/2026-12-24-thread-busy-activation-notice-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-thread-busy-activation-notice.md)。
+
+- [x] 写锁占用时展示可操作占用提示而非「运行环境未就绪」— `desktop/src/lib/errorMessage.ts` 新增 `THREAD_BUSY_RPC_CODE = -32028`、`ActivationErrorKind = "thread_busy"`、`isThreadBusyError`（`data.code === "thread_busy"` → `code === -32028` → `formatError(e)` 含「正被另一个」兜底旧服务端 → false）与 `formatActivationError(tr, reason, kind?)`（`thread_busy` 直接返回 `reason`，其余仍包 `app.runtimeNotReady`）；`desktop/src/lib/i18n/messages/{zh,en}/shell.ts` 对称新增 `app.threadBusy`；`desktop/src/lib/threadStore.ts` 在 `ThreadView` 增加 `activationErrorKind`，`setRuntimeState(id, state, activationError?, activationErrorKind?)` 与 `resetAllRuntimeStates` 同步写入/清零；`desktop/src/hooks/useThreadSelection.ts` 在 `selectThread` catch 与 `ensureRuntimeActive` catch 按 `isThreadBusyError` 写入 `tr("app.threadBusy")` + `"thread_busy"`，冷开重置与 `ensureRuntimeActive` 成功清零 kind；`desktop/src/hooks/useComposerActions.ts` 两处展示出口经 `formatActivationError`；`desktop/src/App.tsx` 连接重建同步清零 kind；非 `thread_busy` 的本地失败仍显示固定「激活失败」不泄露内部错误。判据：`cd desktop && npx vitest run src/lib/errorMessage.test.ts src/lib/threadStore.test.ts src/lib/i18n/i18nCoverage.test.ts`（75 passed）；`cd desktop && npm test`（241 文件 / 4126 passed）；`cd desktop && npx tsc --noEmit`（exit 0）— [spec](../superpowers/specs/2026-12-24-thread-busy-activation-notice-design.md) · [plan](../superpowers/plans/2026-12-24-thread-busy-activation-notice.md)
+
 ## Web 浏览器图标对齐 macOS App Logo（spec 2026-12-23-web-favicon-align-macos-logo-design）
 
 设计见 [Web 浏览器图标对齐设计](../superpowers/specs/2026-12-23-web-favicon-align-macos-logo-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-web-favicon-align-macos-logo.md)。

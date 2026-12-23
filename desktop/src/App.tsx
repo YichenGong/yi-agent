@@ -2334,6 +2334,7 @@ export default function App() {
             if (view && connection.slot === LOCAL_SLOT && !isRemoteClient()) {
               store.mutateThread(id, (v) => {
                 v.activationError = tr("app.connectionRebuilt");
+                v.activationErrorKind = null;
                 v.session.lastError = tr("app.connectionRebuiltRetry");
               });
               warm.current.delete(id);

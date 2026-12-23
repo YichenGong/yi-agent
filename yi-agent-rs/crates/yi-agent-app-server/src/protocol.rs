@@ -224,6 +224,21 @@ impl RpcError {
         }
     }
 
+    /// The thread's writer lock is already held by another yi-agent process
+    /// (e.g. CLI, Feishu channel, or another desktop instance).
+    ///
+    /// Uses a dedicated code (`-32028`) and `data.code = "thread_busy"` so
+    /// clients can explain that the thread is open elsewhere in read-only mode
+    /// instead of falling back to a generic "runtime not ready" activation
+    /// error.
+    pub fn thread_busy(message: impl Into<String>) -> Self {
+        Self {
+            code: -32028,
+            message: message.into(),
+            data: Some(serde_json::json!({ "code": "thread_busy" })),
+        }
+    }
+
     /// A side-conversation failure, carrying a stable `data.reason`.
     ///
     /// Same family shape as [`RpcError::side`]: the numeric code is a
@@ -1722,6 +1737,33 @@ mod tests {
             RpcError::stale_context("t").code,
             RpcError::model_not_found("m").code
         );
+    }
+
+    /// 会话写锁被另一进程持有时返回稳定错误码与 `data.code`，供客户端区分
+    /// 「其他渠道/窗口占用」与真正的运行环境激活失败。
+    #[test]
+    fn thread_busy_has_a_stable_numeric_code_and_reason() {
+        let error = RpcError::thread_busy("会话 thread-a 正被另一个 yi-agent 实例使用");
+        assert_eq!(
+            error.code, -32028,
+            "-32028 must stay reserved for thread_busy"
+        );
+        assert_eq!(error.data.unwrap()["code"], "thread_busy");
+        assert!(
+            error.message.contains("thread-a"),
+            "message must preserve caller details"
+        );
+    }
+
+    #[test]
+    fn thread_busy_does_not_collide_with_existing_codes() {
+        let busy = RpcError::thread_busy("busy").code;
+        assert_ne!(busy, RpcError::not_initialized().code);
+        assert_ne!(busy, RpcError::unknown_thread("t").code);
+        assert_ne!(busy, RpcError::turn_in_progress("t").code);
+        assert_ne!(busy, RpcError::model_not_found("m").code);
+        assert_ne!(busy, RpcError::stale_context("t").code);
+        assert_ne!(busy, RpcError::model_not_configured(&[]).code);
     }
 
     #[test]

@@ -24,7 +24,7 @@ import {
   type PendingAttachment,
 } from "../lib/attachmentLimits";
 import { configReadParams } from "../lib/configRequest";
-import { formatError } from "../lib/errorMessage";
+import { formatActivationError, formatError } from "../lib/errorMessage";
 import { pickImageFiles } from "../lib/imagePicker";
 import { isHeic, uploadImage } from "../lib/imageUpload";
 import type { ImageReadCall } from "../lib/useImageData";
@@ -562,11 +562,12 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       if (cold) store.setRuntimeState(id, cold.runtimeState, null);
       void ensureRuntimeActive(id);
     }
-    const activationError = store.peek(id)?.activationError;
+    const currentView = store.peek(id);
+    const activationError = currentView?.activationError;
     if (activationError) {
       store.setSessionError(
         id,
-        tr("app.runtimeNotReady", { reason: activationError }),
+        formatActivationError(tr, activationError, currentView?.activationErrorKind),
       );
       return false;
     }
@@ -629,7 +630,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         if (isStillWaiting() && target?.activationError) {
           store.setSessionError(
             id,
-            tr("app.runtimeNotReady", { reason: target.activationError }),
+            formatActivationError(tr, target.activationError, target.activationErrorKind),
           );
         }
         return false;

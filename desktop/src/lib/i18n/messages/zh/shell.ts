@@ -42,6 +42,8 @@ export const zhShell = {
   "app.activationFailed": "激活失败",
   "app.activationTimeout": "激活超时",
   "app.runtimeNotReady": "运行环境未就绪：{reason}；请重新选择此会话以重试",
+  "app.threadBusy":
+    "此会话正在其他渠道或窗口中使用，当前仅可查看历史；请先关闭另一端的会话，再重新选择此会话以继续",
   "app.connectionRebuiltSync": "连接已重建，内容尚未加载完成，请重试恢复会话",
   "app.connectionRebuilt": "连接已重建",
   "app.connectionRebuiltRetry": "连接已重建，请重新选择此会话以重试",

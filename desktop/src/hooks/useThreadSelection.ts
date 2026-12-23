@@ -36,7 +36,7 @@ import { ConnectionError } from "../lib/connectionError";
 import { permissionModeFromResponse, type ThreadMode } from "../lib/threadPermissionMode";
 import { usesLocalPaths } from "../lib/threadStart";
 import { resolveSyncPlan } from "../lib/syncPlan";
-import { formatError } from "../lib/errorMessage";
+import { formatActivationError, formatError, isThreadBusyError, type ActivationErrorKind } from "../lib/errorMessage";
 import {
   derivePaginationFromRead,
   REMOTE_HISTORY_LIMITS,
@@ -702,10 +702,11 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     // 与激活失败无关，不能被这次冷开顺手抹掉）。注意这里必须用真值判断：
     // `ThreadStore.create()` 不初始化 `activationError`，新会话上它是
     // `undefined`，写成 `!== null` 会让每次冷开都误清一条无关的业务错误。
-    if (coldView.activationError) {
+    if (coldView.activationError || coldView.activationErrorKind) {
       store.mutateThread(id, (view) => {
         view.session.lastError = null;
         view.activationError = null;
+        view.activationErrorKind = null;
       });
     }
     inFlightResume.current.add(id);
@@ -729,11 +730,12 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     // 控件（通知条与 `retryCurrentActivation` 已随托管控制面删除），用户能做的
     // 只有重新选一次会话。`reason` 因此只描述事实，不再自带「请重试准备」这类
     // 指向已删除操作的措辞。
-    const activationFailed = (reason: string) => {
+    const activationFailed = (reason: string, kind: ActivationErrorKind | null = null) => {
       if (!currentAttempt()) return;
       store.mutateThread(id, (view) => {
         view.activationError = reason;
-        view.session.lastError = tr("app.runtimeNotReady", { reason });
+        view.activationErrorKind = kind;
+        view.session.lastError = formatActivationError(tr, reason, kind);
       });
       warm.current.delete(id);
     };
@@ -830,9 +832,13 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
         const view = store.peek(id);
         if (view?.session === replaySession) {
           if (reconciled || !replayStarted) {
-            activationFailed(
-              localPreparation ? tr("app.activationFailed") : formatError(e),
-            );
+            if (isThreadBusyError(e)) {
+              activationFailed(tr("app.threadBusy"), "thread_busy");
+            } else {
+              activationFailed(
+                localPreparation ? tr("app.activationFailed") : formatError(e),
+              );
+            }
           } else {
             failSync(id, formatError(e));
             // Disposal may reject replay before the replacement client is
@@ -1060,6 +1066,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
       store.mutateThread(id, (updated) => {
         updated.runtimeState = "active";
         updated.activationError = null;
+        updated.activationErrorKind = null;
         if (fromResponse !== null) updated.mode = fromResponse;
         updated.reasoningEffort =
           typeof resumed.reasoning_effort === "string" ? resumed.reasoning_effort : null;
@@ -1072,10 +1079,16 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
         const now = store.peek(id);
         // 等待期间会话开跑了（别的端启动）：服务端已持有它，不当作失败。
         if (now === view && !(now.status === "running" || now.status === "awaiting_approval")) {
+          const busy = !timedOut && isThreadBusyError(e);
           store.setRuntimeState(
             id,
             "cold",
-            timedOut ? tr("app.activationTimeout") : formatError(e),
+            timedOut
+              ? tr("app.activationTimeout")
+              : busy
+                ? tr("app.threadBusy")
+                : formatError(e),
+            busy ? "thread_busy" : null,
           );
         } else if (now === view) {
           store.setRuntimeState(id, "active");
