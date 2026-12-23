@@ -188,6 +188,20 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     inferenceTelemetry,
   } = deps;
 
+  /**
+   * 每条会话里**当前活跃**的 `agentMessage` item id。
+   *
+   * `item/delta` 被两种帧共用：`agentMessage` 的正文流（LLM 解码输出）与
+   * `toolCall` 的实时日志（`ToolOutputDelta`，进程 stdout）。推理遥测只该吃
+   * 前者——后者直接送进 `onDelta` 会把 decode 速率、波形、瀑布图全污染掉。
+   * 故按 item 生命周期记账，转发前核对 id 是否属于活跃的 `agentMessage`。
+   *
+   * 记账**不受** `inferenceTelemetry.enabled()` 门控：用户可能在一条消息流到
+   * 一半时才拨开开关，若只在开着时记账，那个 `item/started` 就永远补不回来，
+   * 后续正文全被误判成非遥测帧。
+   */
+  const agentMessageIdsByThread = new Map<string, Set<string>>();
+
   return (client: RpcClient, slot: Slot = LOCAL_SLOT) => {
       client.onNotification((n) => {
         // 旁支帧先按**连接身份**路由，再做视图归属判定。
@@ -323,6 +337,32 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           }
           return;
         }
+        // ── 活跃 agentMessage 记账（遥测过滤的依据，见下）────────────────────
+        //
+        // 刻意放在 `inferenceTelemetry.enabled()` 门控**之外**：开关可以在一轮
+        // 中途拨开，这一帧 `item/started` 若因开关关着被跳过，之后整段正文都
+        // 对不上号。
+        //
+        // `turn/started` 与 `turn/completed` 都清空该会话的集合：回合边界之后
+        // 迟到/错配的 item id 不该再被当成活跃正文。
+        if (n.method === "item/started" && n.params.item.type === "agentMessage") {
+          let ids = agentMessageIdsByThread.get(n.params.thread_id);
+          if (!ids) {
+            ids = new Set();
+            agentMessageIdsByThread.set(n.params.thread_id, ids);
+          }
+          ids.add(n.params.item.id);
+        } else if (n.method === "item/completed" && n.params.item.type === "agentMessage") {
+          const ids = agentMessageIdsByThread.get(n.params.thread_id);
+          if (ids) {
+            ids.delete(n.params.item.id);
+            if (ids.size === 0) {
+              agentMessageIdsByThread.delete(n.params.thread_id);
+            }
+          }
+        } else if (n.method === "turn/started" || n.method === "turn/completed") {
+          agentMessageIdsByThread.delete(n.params.thread_id);
+        }
         if (inferenceTelemetry !== undefined && inferenceTelemetry.enabled()) {
           const store = inferenceTelemetry.store;
           switch (n.method) {
@@ -333,8 +373,13 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
               store.onTurnCompleted(n.params.thread_id);
               break;
             case "item/delta":
-              // 正文流：agent 的可见回复。
-              store.onDelta(n.params.thread_id, "text", n.params.delta);
+              // 仅将 `agentMessage` 的正文流送入推理遥测；`toolCall` 的实时日志
+              // (`ToolOutputDelta`) 也走 `item/delta`，绝不能算作 LLM decode 输出。
+              // 注意**不提前 return**：本帧仍要交给 `store.applyNotification`
+              // 写进 transcript，过滤只作用于遥测这一侧。
+              if (agentMessageIdsByThread.get(n.params.thread_id)?.has(n.params.item_id)) {
+                store.onDelta(n.params.thread_id, "text", n.params.delta);
+              }
               break;
             case "thread/reasoningDelta":
               // 思考流：`Content` 与 `Summary` 都是模型生成的 token，同属
