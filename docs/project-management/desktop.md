@@ -2,6 +2,12 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## Web 浏览器图标对齐 macOS App Logo（spec 2026-12-23-web-favicon-align-macos-logo-design）
+
+设计见 [Web 浏览器图标对齐设计](../superpowers/specs/2026-12-23-web-favicon-align-macos-logo-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-web-favicon-align-macos-logo.md)。
+
+- [x] Web 图标对齐 macOS App Logo — `desktop/scripts/generate-web-icons.mjs`（零依赖 Node ESM，`sips` 从 1024×1024 `desktop/src-tauri/icons/icon.png` 按 offset (100,100)/824×824 裁剪圆角本体，缩放 16/32/180 并打包 PNG-in-ICO）生成 `desktop/public/{favicon.ico,favicon-32x32.png,apple-touch-icon.png}`（总 52,653 B < 60 KiB）；`desktop/index.html:5-7` 用三条 `<link>`（`/favicon.ico` 16x16+32x32、`/favicon-32x32.png` 32x32、`/apple-touch-icon.png` 180x180）替换 Vite 默认 `vite.svg` 并删除 `desktop/public/vite.svg`；静态门禁 `desktop/src/webFavicon.test.ts` 校验 HTML 链接、PNG IHDR 尺寸、ICO 帧（16×16+32×32）与体积预算。判据：`cd desktop && npx vitest run src/webFavicon.test.ts`（2 passed）；`cd desktop && npm test`（241 文件 / 4115 passed）；`cd desktop && npm run build` 后 `dist/` 含三图标且无 `vite.svg` — [spec](../superpowers/specs/2026-12-23-web-favicon-align-macos-logo-design.md) · [plan](../superpowers/plans/2026-12-23-web-favicon-align-macos-logo.md)
+
 ## 最大上下文长度设置（spec 2026-12-23-max-context-length-settings-design）
 
 设计见 [最大上下文长度设置设计](../superpowers/specs/2026-12-23-max-context-length-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-max-context-length-settings.md)。
