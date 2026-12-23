@@ -302,6 +302,9 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
                 store.onCallCompleted(n.params.thread_id, {
                   outputTokens: n.params.output_tokens ?? null,
                   inputTokens: n.params.input_tokens ?? null,
+                  ...(n.params.prefill_tokens !== undefined
+                    ? { prefillTokens: n.params.prefill_tokens }
+                    : {}),
                   ttftMs: n.params.ttft_ms ?? null,
                   decodeMs: n.params.decode_ms,
                   totalMs: n.params.total_ms,

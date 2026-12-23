@@ -121,7 +121,7 @@ export const EMPTY_INFERENCE_SNAPSHOT: ThreadTelemetrySnapshot = Object.freeze({
 
 export interface CallStartedPayload {
   model: string;
-  /** 后端对本次 prompt 的 token 数估算（`prefill_est`），用于首字时估算 Prefill 速度。 */
+  /** 后端对本次 prompt 的 token 数估算（`prefill_est`）。 */
   prefillEst?: number | null;
 }
 
@@ -132,6 +132,11 @@ export interface CallCompletedPayload {
   totalMs: number;
   aborted: boolean;
   inputTokens?: number | null;
+  /**
+   * 服务端扣减缓存命中后的未命中 prefill token 数；`0` 表示 100% 命中缓存。
+   * 旧版后端不下发该字段（`undefined`）时回退到 `inputTokens`。
+   */
+  prefillTokens?: number | null;
 }
 
 export interface ToolTimingPayload {
@@ -362,18 +367,15 @@ export class InferenceTelemetryStore {
     state.arrivals.push({ ts: now, tokens: estimateTokens(text) });
     this.pruneArrivals(state, now);
 
-    // 首字到达 = Prefill 阶段结束。此刻用后端给的 prompt token 估算除以已等待
-    // 时长，先给一个 Prefill 速率，长回答不必等到整次调用结算才有读数。
+    // 首字到达 = Prefill 阶段结束。先记录前端观测到的等待时长供 TTFT 展示；
+    // Prefill 速率必须等到调用结算拿到服务端扣减缓存后的真实 usage 再更新，
+    // 避免高缓存命中场景下用全量估算算出虚高读数。
     if (!state.prefillMeasuredThisCall) {
       state.prefillMeasuredThisCall = true;
       if (state.callStartedAt != null) {
         const elapsedMs = now - state.callStartedAt;
-        if (elapsedMs > 0 && state.currentPrefillEst != null) {
-          const rate = state.currentPrefillEst / (elapsedMs / 1000);
-          if (Number.isFinite(rate)) {
-            state.prefillTokPerSec = rate;
-            state.lastTtftMs = elapsedMs;
-          }
+        if (elapsedMs > 0) {
+          state.lastTtftMs = elapsedMs;
         }
       }
     }
@@ -431,8 +433,15 @@ export class InferenceTelemetryStore {
       // 新回合的第一次有效结算：先清掉上一回合的累计，再写入本回合数据。
       this.applyPendingTurnReset(state);
 
-      // 权威 Prefill 速率：优先 `input_tokens`，缺了就退回 prompt 估算值。
-      const prefillTokens = positiveFinite(payload.inputTokens) ?? state.currentPrefillEst;
+      // 权威 Prefill 速率：使用服务端扣减缓存命中后的 `prefillTokens`
+      // （老版本后端未下发该字段时兼容回退到 `inputTokens`）。
+      // 100% 命中缓存（0）或本次无真实 usage 时跳过更新，保留上一次有效读数，
+      // 不再回退到全量 `currentPrefillEst`。
+      const rawPrefillTokens =
+        payload.prefillTokens !== undefined
+          ? payload.prefillTokens
+          : payload.inputTokens;
+      const prefillTokens = positiveFinite(rawPrefillTokens);
       if (
         ttftMs != null &&
         Number.isFinite(ttftMs) &&
