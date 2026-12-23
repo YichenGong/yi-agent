@@ -21,6 +21,8 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.activationTimeout": "Activation timed out",
   "app.runtimeNotReady":
     "Runtime not ready: {reason}. Reselect this session to retry.",
+  "app.threadBusy":
+    "This session is open in another channel or window (read-only view). Close it there and reselect this session to continue.",
   "app.connectionRebuiltSync":
     "The connection was rebuilt and content has not finished loading. Retry to resume the session.",
   "app.connectionRebuilt": "The connection was rebuilt",

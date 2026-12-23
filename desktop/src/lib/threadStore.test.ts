@@ -899,3 +899,24 @@ describe("draft inline links", () => {
     expect(spy).toHaveBeenCalledTimes(0);
   });
 });
+
+describe("activationErrorKind", () => {
+  it("setRuntimeState stores activationErrorKind and clears it when activationError is cleared", () => {
+    const s = new ThreadStore("cold");
+    s.setRuntimeState("a", "cold", "busy notice", "thread_busy");
+    expect(s.view("a").activationError).toBe("busy notice");
+    expect(s.view("a").activationErrorKind).toBe("thread_busy");
+
+    s.setRuntimeState("a", "activating", null);
+    expect(s.view("a").activationError).toBeNull();
+    expect(s.view("a").activationErrorKind).toBeNull();
+  });
+
+  it("resetAllRuntimeStates clears stale activationErrorKind on reconnect", () => {
+    const s = new ThreadStore("cold");
+    s.setRuntimeState("a", "cold", "busy notice", "thread_busy");
+    s.resetAllRuntimeStates("cold");
+    expect(s.view("a").activationError).toBeNull();
+    expect(s.view("a").activationErrorKind).toBeNull();
+  });
+});
