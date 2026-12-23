@@ -1161,6 +1161,136 @@ mod host_tests {
         assert!(second.contains("Current date:"));
     }
 
+    /// `compact.max_context_length` 收紧后，下一轮在下一个安全执行点真的触发
+    /// 自动压缩：阈值随实时软上限变小，上一轮实测用量越过新阈值。
+    ///
+    /// 起始 200k 窗口（默认阈值 160k），第一轮实测 100k 不触发；把软上限收紧
+    /// 到下限 1_000（阈值 800）后，第二轮在 THINK 之前先走摘要压缩，再发正常
+    /// 请求。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_max_context_length_triggers_auto_compaction_at_next_safe_point() {
+        use yi_agent_core::{TokenUsage, ToolRegistry};
+
+        struct ScriptedProvider {
+            scripts: Vec<Vec<ProviderEvent>>,
+            next: std::sync::Mutex<usize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for ScriptedProvider {
+            async fn call_stream(
+                &self,
+                _req: ProviderRequest,
+            ) -> Result<
+                futures::stream::BoxStream<'static, ProviderEvent>,
+                yi_agent_core::ProviderError,
+            > {
+                let mut next = self.next.lock().unwrap();
+                let script = self.scripts.get(*next).cloned().unwrap_or_default();
+                *next += 1;
+                Ok(futures::stream::iter(script).boxed())
+            }
+        }
+
+        let harness = harness(Some(200_000));
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
+            scripts: vec![
+                vec![
+                    ProviderEvent::TextDelta("first answer".to_string()),
+                    ProviderEvent::Usage(TokenUsage {
+                        input_tokens: 100_000,
+                        ..Default::default()
+                    }),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+                vec![
+                    ProviderEvent::TextDelta("summary".to_string()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+                vec![
+                    ProviderEvent::TextDelta("second answer".to_string()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+            ],
+            next: std::sync::Mutex::new(0),
+        });
+        // Seed two completed turns so compaction has something to drop: a
+        // two-message session cannot shrink below [user, summary].
+        let mut session = yi_agent_core::Session::new();
+        session.push(yi_agent_core::Message::user("old1"));
+        session.push(yi_agent_core::Message::assistant(vec![
+            yi_agent_core::ContentBlock::Text("reply1".into()),
+        ]));
+        session.push(yi_agent_core::Message::user("old2"));
+        session.push(yi_agent_core::Message::assistant(vec![
+            yi_agent_core::ContentBlock::Text("reply2".into()),
+        ]));
+        let mut agent = Agent::new(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+        )
+        .with_session(session);
+        agent.set_live_settings(harness.binding.agent_source(harness.context.clone()));
+
+        // 第一轮：200k * 80% = 160k 阈值，实测 100k 未越过 —— 不压缩。
+        let first = run(&mut agent, "first").await;
+        assert!(
+            first
+                .iter()
+                .all(|event| !matches!(event, AgentEvent::AutoCompacting { .. })),
+            "the large window must not auto-compact: {first:?}"
+        );
+        assert_eq!(agent.session().last_input_tokens(), Some(100_000));
+        assert_eq!(
+            agent.session().len(),
+            6,
+            "turn 1 must append the prompt and reply without compacting"
+        );
+
+        harness
+            .live
+            .commit(
+                &json!({"compact.max_context_length": 1_000}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(
+            harness
+                .binding
+                .agent_source(harness.context.clone())
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(800),
+            "1_000 * 80% must be the tightened threshold"
+        );
+
+        // 第二轮：实测 100k >= 800，在下一个安全执行点触发自动压缩。
+        let second = run(&mut agent, "second").await;
+        assert!(
+            second.iter().any(|event| matches!(
+                event,
+                AgentEvent::AutoCompacting {
+                    old_msg_count,
+                    new_msg_count,
+                } if *old_msg_count > *new_msg_count
+            )),
+            "lowering the soft cap must trigger auto-compaction: {second:?}"
+        );
+        assert_eq!(
+            agent.session().last_input_tokens(),
+            None,
+            "compaction must clear the measured usage baseline"
+        );
+    }
+
     /// A cap reached at the safe point ends the run before the next iteration,
     /// so no second request is built and no tool is replayed.
     ///

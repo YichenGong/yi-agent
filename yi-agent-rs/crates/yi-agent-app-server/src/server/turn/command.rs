@@ -18,8 +18,12 @@ use yi_agent_core::token_estimate::estimate_text_tokens;
 /// `apply_session_command` 就地把变更写回 `ContextInspector`，无需重新装配。
 ///
 /// 口径：
-/// - `context_window` 取 `cfg.model_context_length`（`> 0` 才认），未声明时用兜底
-///   常量，并把 `context_window_is_default` 置真。
+/// - `context_window`：模型声明窗口（`cfg.model_context_length`，`> 0` 才认）与
+///   用户全局软上限（`cfg.max_context_length`）合并，取
+///   `combine_context_length`；两边都未设置时回落到 200_000 兜底，并把
+///   `context_window_is_default` 置真。
+/// - `model_context_length` 只记模型声明窗口，供 `/context` 热路径与实时软上限
+///   重新合并。
 /// - `compact_threshold` 归一化 `Some(0)` → `None`（自动压缩关闭）。
 /// - `system_prompt_tokens` 用当前 `AgentConfig.system_prompt` 估算；真正的 system
 ///   prompt 由 runtime 在发请求时组装，这里取的是装配时写进 config 的那一份。
@@ -27,16 +31,16 @@ pub(crate) fn build_context_metadata(
     cfg: &yi_agent_runtime::config::RuntimeConfig,
     agent: &yi_agent_core::Agent,
 ) -> ContextMetadata {
-    let window = cfg
-        .model_context_length
-        .filter(|&v| v > 0)
-        .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+    let model_window = cfg.model_context_length.filter(|&v| v > 0);
+    let user_max = cfg.max_context_length.filter(|&v| v > 0);
+    let window = yi_agent_runtime::config::combine_context_length(user_max, model_window);
     let (builtin_tools, mcp_tools) = summarize_tools(&agent.tools().schemas());
     let agent_cfg = agent.config();
     ContextMetadata {
         model: agent_cfg.model.clone(),
         context_window: window,
-        context_window_is_default: cfg.model_context_length.filter(|&v| v > 0).is_none(),
+        context_window_is_default: user_max.is_none() && model_window.is_none(),
+        model_context_length: model_window,
         compact_threshold: agent_cfg.compact_threshold.filter(|&v| v > 0),
         compact_ratio: Some(cfg.compact_ratio),
         // 报**合并后**的生效上限（`min(用户配置, 模型上限)`），与 core 在
@@ -69,19 +73,18 @@ fn sync_model_metadata(
     cfg: &yi_agent_runtime::config::RuntimeConfig,
     agent_cfg: &yi_agent_core::AgentConfig,
 ) {
-    let window = cfg
-        .model_context_length
-        .filter(|&v| v > 0)
-        .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+    let model_window = cfg.model_context_length.filter(|&v| v > 0);
+    // 启动配置里的软上限只用于装配这一刻；之后用户在设置里改 `compact.max_context_length`
+    // 时，`/context` 热路径会按 live 绑定重新合并（见 `context_read.rs`）。
+    let user_max = cfg.max_context_length.filter(|&v| v > 0);
+    let window = yi_agent_runtime::config::combine_context_length(user_max, model_window);
+    let threshold = yi_agent_runtime::config::compact_threshold_for(window, cfg.compact_ratio);
     inspector.update_metadata(|m| {
         m.model = cfg.model.clone();
         m.context_window = window;
-        m.context_window_is_default = cfg.model_context_length.filter(|&v| v > 0).is_none();
-        m.compact_threshold = {
-            let threshold = (u64::from(window) * u64::from(cfg.compact_ratio) / 100)
-                .min(u64::from(u32::MAX)) as u32;
-            (cfg.compact_ratio > 0 && threshold > 0).then_some(threshold)
-        };
+        m.context_window_is_default = user_max.is_none() && model_window.is_none();
+        m.model_context_length = model_window;
+        m.compact_threshold = (cfg.compact_ratio > 0 && threshold > 0).then_some(threshold);
         m.compact_ratio = Some(cfg.compact_ratio);
         m.request_max_images = agent_cfg
             .effective_request_max_images()
@@ -334,13 +337,17 @@ pub(crate) async fn apply_session_command(
                 next_config.user_max_history_images = live.map(|n| n as usize);
             }
             // 自动压缩阈值跟模型窗口走：切模型后必须同步到 `AgentConfig`，否则 `/context`
-            // 报新阈值、实际压缩却仍按旧模型阈值触发。
+            // 报新阈值、实际压缩却仍按旧模型阈值触发。窗口口径与装配一致：
+            // `combine_context_length(软上限, 模型窗口)`，未声明时 200k 兜底。
             next_config.compact_threshold = {
-                let window = effective.model_context_length.filter(|&v| v > 0).unwrap_or(
-                    yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH,
+                let window = yi_agent_runtime::config::combine_context_length(
+                    effective.max_context_length,
+                    effective.model_context_length,
                 );
-                let threshold = (u64::from(window) * u64::from(effective.compact_ratio) / 100)
-                    .min(u64::from(u32::MAX)) as u32;
+                let threshold = yi_agent_runtime::config::compact_threshold_for(
+                    window,
+                    effective.compact_ratio,
+                );
                 (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
             };
             // 图片张数上限是**模型属性**，必须跟着换：不同条目的上限可以不同，
