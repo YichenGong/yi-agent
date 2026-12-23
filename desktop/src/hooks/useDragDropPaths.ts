@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { isWindows } from "../lib/platform";
 
 /**
  * Tauri 拖放事件的形状（`@tauri-apps/api/webview` 的 `DragDropEvent`）。
@@ -21,15 +22,21 @@ export type DragDropSubscribe = (handler: (event: DragDropPayload) => void) => P
 /**
  * 拖拽点是否落在 `el` 的矩形内。
  *
- * `position` 来自 Tauri，是**物理像素**；`getBoundingClientRect()` 是 CSS 像素。
- * 必须除以 `devicePixelRatio`（Retina 上是 2，不除会让判定整体偏移约一倍）。
+ * `position` 来自 Tauri 的 `DragDropEvent`，类型标注为 `PhysicalPosition`，但实际单位因平台而异
+ * （已核对 `wry 0.55.1` 与 `tauri-runtime-wry 2.11.4` 源码，升级 Tauri / wry 时需复核）：
+ * - Windows（`wry/src/webview2/drag_drop.rs`）：经 Win32 `ScreenToClient` 产出**物理像素**，需除以 `devicePixelRatio`。
+ * - macOS（`wry/src/wkwebview/drag_drop.rs`）：用 AppKit `draggingLocation()` / `NSView::frame()` 产出**逻辑点（CSS 像素）**；
+ *   Linux（`wry/src/webkitgtk/drag_drop.rs`）：GTK 回调同样给逻辑像素。
+ *   `tauri-runtime-wry 2.11.4`（`src/lib.rs`）直接把 `(x, y)` 装进 `PhysicalPosition` 而未乘 `scale_factor`，
+ *   因此在 macOS / Linux Retina/HiDPI 屏上不能再除以 `devicePixelRatio`，否则坐标减半导致落点完全偏移。
+ *
  * 边界取「左闭右开」：与 `elementFromPoint` 一类的命中语义一致，且矩形相邻时
  * 不会出现一个点同时命中两个框。
  */
 export function dragHitsTarget(
   el: HTMLElement | null,
   position: DragDropPosition,
-  ratio: number = globalThis.devicePixelRatio || 1,
+  ratio: number = isWindows() ? (globalThis.devicePixelRatio || 1) : 1,
 ): boolean {
   if (el === null) return false;
   const r = el.getBoundingClientRect();
