@@ -782,6 +782,12 @@ pub enum Notification {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(type = "number")]
         input_tokens: Option<u64>,
+        /// 本次请求实际需要 prefill 计算的未命中缓存 token 数
+        /// （`prompt_total_tokens - cache_read_input_tokens`）。
+        /// `Some(0)` 表示 100% 命中缓存，与未上报 usage 的 `None` 区分。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number")]
+        prefill_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(type = "number")]
         output_tokens: Option<u64>,
@@ -2506,6 +2512,7 @@ mod tests {
             call_seq: 2,
             model: "m".to_string(),
             input_tokens: Some(800),
+            prefill_tokens: Some(0),
             output_tokens: None,
             ttft_ms: Some(90),
             decode_ms: 500,
@@ -2521,6 +2528,8 @@ mod tests {
             v["params"].get("output_tokens").is_none(),
             "absent optional must be omitted: {v:?}"
         );
+        // 100% 命中缓存时 `Some(0)` 必须保留成数字 0（区别于未上报 usage 的省略）。
+        assert_eq!(v["params"]["prefill_tokens"], serde_json::json!(0));
         assert_eq!(completed.thread_key(), Some("t1"));
         assert_eq!(completed.delivery(), Delivery::Content);
 
