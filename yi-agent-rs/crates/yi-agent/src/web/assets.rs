@@ -26,9 +26,21 @@ pub enum AssetSource {
 
 /// 解析启动时的静态资源来源。
 ///
-/// - `Some(dir)`：必须是含 `index.html` 的目录；否则立即报错（不绑端口）。
-/// - `None`：启用 `embed-web-ui` 且产物存在时用内嵌资源；否则给出可操作指引。
+/// 优先级：
+/// 1. 显式 `--dist <dir>`：必须含 `index.html`，否则立即报错（不绑端口）。
+/// 2. 编译期内嵌资源（`embed-web-ui` 且构建时 `desktop/dist` 存在）。
+/// 3. 开发期自动探测常见 `desktop/dist` 路径，避免源码开发时仍需手传 `--dist`。
 pub fn resolve_asset_source(dist: Option<PathBuf>) -> Result<AssetSource> {
+    let has_embedded = embedded_get("index.html").is_some();
+    let fallbacks = default_dist_candidates();
+    resolve_asset_source_with_fallbacks(dist, has_embedded, &fallbacks)
+}
+
+pub(crate) fn resolve_asset_source_with_fallbacks(
+    dist: Option<PathBuf>,
+    has_embedded: bool,
+    fallbacks: &[PathBuf],
+) -> Result<AssetSource> {
     match dist {
         Some(dir) => {
             if !dir.join("index.html").is_file() {
@@ -40,28 +52,42 @@ pub fn resolve_asset_source(dist: Option<PathBuf>) -> Result<AssetSource> {
             }
             Ok(AssetSource::Disk(dir))
         }
-        None => resolve_embedded(),
+        None => {
+            if has_embedded {
+                return Ok(AssetSource::Embedded);
+            }
+            for candidate in fallbacks {
+                if candidate.join("index.html").is_file() {
+                    return Ok(AssetSource::Disk(candidate.clone()));
+                }
+            }
+            bail!(
+                "no Web UI assets found: run `cd desktop && npm run build` first (rebuild yi-agent \
+                 to embed them into the binary, or run from the repository directory)"
+            );
+        }
     }
 }
 
-#[cfg(feature = "embed-web-ui")]
-fn resolve_embedded() -> Result<AssetSource> {
-    if embedded_get("index.html").is_none() {
-        bail!(
-            "embedded Web UI assets are unavailable in this build (desktop/dist was missing at \
-             build time); run `cd desktop && npm run build` and rebuild with `--features \
-             embed-web-ui`, or pass `--dist desktop/dist`"
-        );
+/// 开发期自动探测的 `desktop/dist` 候选路径（按就近顺序）。
+fn default_dist_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("desktop").join("dist"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("desktop").join("dist"));
+        }
     }
-    Ok(AssetSource::Embedded)
-}
-
-#[cfg(not(feature = "embed-web-ui"))]
-fn resolve_embedded() -> Result<AssetSource> {
-    bail!(
-        "no Web UI assets: pass `--dist desktop/dist` (run `cd desktop && npm run build` first) \
-         or build yi-agent with `--features embed-web-ui` for embedded assets"
+    // 源码构建时从 `crates/yi-agent` 反推仓库根下的 `desktop/dist`。
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("desktop")
+            .join("dist"),
     );
+    candidates
 }
 
 /// 按扩展名返回 `Content-Type`。

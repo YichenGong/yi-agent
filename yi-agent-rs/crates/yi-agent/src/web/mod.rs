@@ -397,4 +397,46 @@ mod tests {
             other => panic!("expected Web command, got {other:?}"),
         }
     }
+
+    #[test]
+    fn resolve_asset_source_prefers_embedded_then_falls_back_to_auto_discovered_dist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fallback_dir = tmp.path().join("desktop/dist");
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        std::fs::write(fallback_dir.join("index.html"), "<html></html>").unwrap();
+
+        // 1. 有内嵌资源时优先使用 Embedded，不依赖磁盘目录。
+        let embedded = super::assets::resolve_asset_source_with_fallbacks(
+            None,
+            true,
+            std::slice::from_ref(&fallback_dir),
+        )
+        .expect("embedded assets should resolve");
+        assert!(matches!(embedded, super::assets::AssetSource::Embedded));
+
+        // 2. 无内嵌资源时自动探测 fallback 目录，无需手动传 `--dist`。
+        let missing_dir = tmp.path().join("nonexistent");
+        let discovered = super::assets::resolve_asset_source_with_fallbacks(
+            None,
+            false,
+            &[missing_dir, fallback_dir.clone()],
+        )
+        .expect("fallback dist should be auto-discovered");
+        match discovered {
+            super::assets::AssetSource::Disk(dir) => assert_eq!(dir, fallback_dir),
+            other => panic!("expected Disk fallback, got {other:?}"),
+        }
+
+        // 3. 既无内嵌也无 fallback 时返回清晰错误。
+        let err = super::assets::resolve_asset_source_with_fallbacks(
+            None,
+            false,
+            &[tmp.path().join("still-missing")],
+        )
+        .expect_err("missing both embedded and fallback must fail");
+        assert!(
+            err.to_string().contains("npm run build"),
+            "error should guide user to build frontend: {err}"
+        );
+    }
 }

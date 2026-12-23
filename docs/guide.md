@@ -152,9 +152,11 @@ yi-agent web [--host 127.0.0.1] [--port 7292] [--dist <dir>] [--open]
 `control`，只建议在可信局域网使用。`/ws` 只接受同源页面的连接，跨站 `Origin` 的升级
 请求返回 403。
 
-npm / Homebrew 发布的单二进制已内嵌前端产物（`--features embed-web-ui`），开箱即用；
-从源码构建且未启用该特性时，需要传 `--dist desktop/dist`。开发时可同时运行
-`yi-agent web` 与 `cd desktop && npm run dev`，Vite 会把 `/ws` 代理到 `127.0.0.1:7292`。
+npm / Homebrew 发布的单二进制以及 `./scripts/rebuild.sh` 本机编译产物均已内嵌前端资源，
+直接运行 `yi-agent web` 即可开箱即用，无需指定 `--dist`。在仓库目录中源码开发时，若先运行过
+`cd desktop && npm run build`，即使当前二进制未内嵌也会自动探测 `desktop/dist`；`--dist`
+仅用于临时覆盖自定义前端目录。开发时可同时运行 `yi-agent web` 与 `cd desktop && npm run dev`，
+Vite 会把 `/ws` 代理到 `127.0.0.1:7292`。
 
 ## 配置放在哪
 
