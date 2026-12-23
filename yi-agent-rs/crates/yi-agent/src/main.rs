@@ -2706,12 +2706,12 @@ impl LiveRebuild {
     ) -> yi_agent_core::Agent {
         self.config.model = effective.model.clone();
         self.config.compact_threshold = {
-            let window = effective
-                .model_context_length
-                .filter(|&v| v > 0)
-                .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
-            let threshold = (u64::from(window) * u64::from(effective.compact_ratio) / 100)
-                .min(u64::from(u32::MAX)) as u32;
+            let window = yi_agent_runtime::config::combine_context_length(
+                effective.max_context_length,
+                effective.model_context_length,
+            );
+            let threshold =
+                yi_agent_runtime::config::compact_threshold_for(window, effective.compact_ratio);
             (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
         };
         self.config.request_max_images = effective.model_max_images.map(|n| n as usize);
@@ -2837,25 +2837,28 @@ fn publish_side_source(
 /// 从启动时的生效配置与已装配的 `Agent` 构造 `/context` 的元数据快照。
 ///
 /// 与 app-server 的 `build_context_metadata` 同一口径：
-/// - `context_window` 取 `cfg.model_context_length`（`> 0` 才认），未声明时用兜底
-///   常量并把 `context_window_is_default` 置真。
+/// - `context_window` 由模型声明窗口与用户全局软上限合并
+///   （`combine_context_length`）；两边都未设置时回落到 200_000 兜底并把
+///   `context_window_is_default` 置真。
+/// - `model_context_length` 只记模型声明窗口，供 `/context` 热路径与实时软上限
+///   重新合并。
 /// - `compact_threshold` 归一化 `Some(0)` → `None`（自动压缩关闭）。
 /// - `system_prompt_tokens` 取装配时写进 `AgentConfig` 的那一份估算。
 fn build_context_metadata(
     cfg: &yi_agent_runtime::config::RuntimeConfig,
     agent: &yi_agent_core::Agent,
 ) -> yi_agent_core::ContextMetadata {
-    let window = cfg
-        .model_context_length
-        .filter(|&v| v > 0)
-        .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+    let model_window = cfg.model_context_length.filter(|&v| v > 0);
+    let user_max = cfg.max_context_length.filter(|&v| v > 0);
+    let window = yi_agent_runtime::config::combine_context_length(user_max, model_window);
     let (builtin_tools, mcp_tools) =
         yi_agent_core::context_status::summarize_tools(&agent.tools().schemas());
     let agent_cfg = agent.config();
     yi_agent_core::ContextMetadata {
         model: agent_cfg.model.clone(),
         context_window: window,
-        context_window_is_default: cfg.model_context_length.filter(|&v| v > 0).is_none(),
+        context_window_is_default: user_max.is_none() && model_window.is_none(),
+        model_context_length: model_window,
         compact_threshold: agent_cfg.compact_threshold.filter(|&v| v > 0),
         compact_ratio: Some(cfg.compact_ratio),
         request_max_images: agent_cfg.request_max_images.map(|v| v as u32),
@@ -2878,19 +2881,17 @@ fn sync_model_metadata(
     inspector: &yi_agent_core::ContextInspector,
     effective: &yi_agent_runtime::config::RuntimeConfig,
 ) {
-    let window = effective
-        .model_context_length
-        .filter(|&v| v > 0)
-        .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+    let model_window = effective.model_context_length.filter(|&v| v > 0);
+    let user_max = effective.max_context_length.filter(|&v| v > 0);
+    let window = yi_agent_runtime::config::combine_context_length(user_max, model_window);
+    let threshold =
+        yi_agent_runtime::config::compact_threshold_for(window, effective.compact_ratio);
     inspector.update_metadata(|m| {
         m.model = effective.model.clone();
         m.context_window = window;
-        m.context_window_is_default = effective.model_context_length.filter(|&v| v > 0).is_none();
-        m.compact_threshold = {
-            let threshold = (u64::from(window) * u64::from(effective.compact_ratio) / 100)
-                .min(u64::from(u32::MAX)) as u32;
-            (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
-        };
+        m.context_window_is_default = user_max.is_none() && model_window.is_none();
+        m.model_context_length = model_window;
+        m.compact_threshold = (effective.compact_ratio > 0 && threshold > 0).then_some(threshold);
         m.compact_ratio = Some(effective.compact_ratio);
         m.request_max_images = effective.model_max_images;
     });
@@ -6090,6 +6091,7 @@ mod tests {
             compact_threshold: 160_000,
             compact_ratio: 80,
             model_context_length: None,
+            max_context_length: None,
             model_max_images: None,
             max_history_images: None,
             max_image_dimension: yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,

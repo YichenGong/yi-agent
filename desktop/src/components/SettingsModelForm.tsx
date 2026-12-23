@@ -1,4 +1,9 @@
-import { looksMissingV1, type ModelEntryView } from "../lib/models";
+import {
+  CONTEXT_LENGTH_MAX,
+  CONTEXT_LENGTH_MIN,
+  looksMissingV1,
+  type ModelEntryView,
+} from "../lib/models";
 import { useI18n } from "../lib/i18n";
 
 /** 「未设置」哨兵值：空串不可能是合法档位 / 通道，故安全。 */
@@ -18,6 +23,11 @@ export type ModelDraft = {
   api_style: string;
   /** 推理档位：`""` = 未设置（不发送，保留宿主既有声明），否则七档之一。 */
   reasoning_effort: string;
+  /**
+   * 模型声明的上下文窗口（tokens）。空串 = 未声明（保存时显式发 `null` 清空），
+   * 否则须为 `1000..=10000000` 的整数（保存时发数字）。
+   */
+  context_length: string;
 };
 
 export type SettingsModelFormProps = {
@@ -207,6 +217,22 @@ export function SettingsModelForm({
                 </option>
               )}
           </select>
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
+          {t("settings.models.form.contextLength")}
+          <input
+            type="number"
+            inputMode="numeric"
+            min={CONTEXT_LENGTH_MIN}
+            max={CONTEXT_LENGTH_MAX}
+            step={1000}
+            value={draft.context_length}
+            placeholder={t("settings.models.form.contextLengthPlaceholder")}
+            onChange={(e) => onPatch({ context_length: e.target.value })}
+            disabled={disabled}
+            className={`${CONTROL_CLASS} tabular-nums ${isMobile ? "" : "max-w-[14rem]"}`}
+          />
         </label>
 
         <div>

@@ -88,6 +88,22 @@
       "consumes": "阈值在摘要期间抬高后，本次摘要仍按原快照处理，下一轮才换"
     },
     {
+      "key": "compact.max_context_length",
+      "package": "yi-agent-runtime",
+      "target_kind": "lib",
+      "target": "",
+      "test_name": "live_settings::binding::tests::live_max_context_length_updates_compact_threshold_for_declared_and_undeclared_models",
+      "consumes": "实时修改全局上下文软上限后，已声明/未声明窗口的压缩阈值随 min(软上限, 模型窗口) 或 200k 兜底变化，清空即恢复"
+    },
+    {
+      "key": "compact.max_context_length",
+      "package": "yi-agent-runtime",
+      "target_kind": "lib",
+      "target": "",
+      "test_name": "live_settings::binding::host_tests::live_max_context_length_triggers_auto_compaction_at_next_safe_point",
+      "consumes": "真实 Agent 收紧 compact.max_context_length 后，下一轮在安全执行点实际触发自动压缩"
+    },
+    {
       "key": "compact.user_budget_tokens",
       "package": "yi-agent-core",
       "target_kind": "test",

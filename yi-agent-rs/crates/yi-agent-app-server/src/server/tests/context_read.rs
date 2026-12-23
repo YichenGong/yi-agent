@@ -704,3 +704,307 @@ async fn set_model_refreshes_the_context_cap_from_live_settings_not_the_boot_val
     );
     h.shutdown().await;
 }
+
+/// 热态 `/context`：`compact.max_context_length` 收紧、放宽、清空（null）都必须
+/// 立即双向反映到 `context_window` / `context_window_is_default` /
+/// `compact_threshold`，且不把某次收紧烙进元数据。
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_context_reflects_live_max_context_length_when_model_window_is_undeclared() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // 模型未声明窗口：两边都未设置时走 200k 兜底并标记为默认。
+    cfg.model_context_length = None;
+    cfg.max_context_length = None;
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+
+    let mut h = Harness::with_live_settings_and_build(cfg, build_test_agent, binding.clone()).await;
+    let tid = start_thread(&mut h).await;
+
+    // 前置：无软上限、无模型窗口 → 200k 兜底，标记默认，阈值 160k。
+    let resp = rpc(
+        &mut h,
+        100,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["is_cold"], json!(false));
+    assert_eq!(resp["result"]["context_window"], json!(200_000));
+    assert_eq!(resp["result"]["context_window_is_default"], json!(true));
+    assert_eq!(resp["result"]["compact_threshold"], json!(160_000));
+
+    // 收紧 → 100k，默认标记清除，阈值 80k。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": 100_000 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("100_000 is in range");
+    let resp = rpc(
+        &mut h,
+        101,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(100_000));
+    assert_eq!(resp["result"]["context_window_is_default"], json!(false));
+    assert_eq!(resp["result"]["compact_threshold"], json!(80_000));
+
+    // 放宽 → 300k 立即按新窗口显示（模型没有声明窗口，不应被旧值卡住）。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": 300_000 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("300_000 is in range");
+    let resp = rpc(
+        &mut h,
+        102,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(300_000));
+    assert_eq!(resp["result"]["context_window_is_default"], json!(false));
+    assert_eq!(resp["result"]["compact_threshold"], json!(240_000));
+
+    // 清空（null）→ 回到 200k 兜底并重新标记默认，而不是停在 300k。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": serde_json::Value::Null }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("null clears the key");
+    let resp = rpc(
+        &mut h,
+        103,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(200_000));
+    assert_eq!(resp["result"]["context_window_is_default"], json!(true));
+    assert_eq!(resp["result"]["compact_threshold"], json!(160_000));
+    h.shutdown().await;
+}
+
+/// 热态 `/context`：模型声明 200k 窗口时，软上限只能收紧不能放大；清空后回到
+/// 模型窗口，且不把默认标记误置为真。
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_context_combines_live_max_context_length_with_declared_model_window() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.model_context_length = Some(200_000);
+    cfg.max_context_length = None;
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+
+    let mut h = Harness::with_live_settings_and_build(cfg, build_test_agent, binding.clone()).await;
+    let tid = start_thread(&mut h).await;
+
+    let resp = rpc(
+        &mut h,
+        104,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(200_000));
+    assert_eq!(resp["result"]["context_window_is_default"], json!(false));
+    assert_eq!(resp["result"]["compact_threshold"], json!(160_000));
+
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": 100_000 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("100_000 is in range");
+    let resp = rpc(
+        &mut h,
+        105,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(100_000));
+    assert_eq!(resp["result"]["compact_threshold"], json!(80_000));
+
+    // 软上限 300k 大于模型窗口 200k：不得放大模型窗口。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": 300_000 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("300_000 is in range");
+    let resp = rpc(
+        &mut h,
+        106,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(200_000));
+    assert_eq!(resp["result"]["context_window_is_default"], json!(false));
+    assert_eq!(resp["result"]["compact_threshold"], json!(160_000));
+
+    // 清空软上限：回到模型声明的 200k，仍不是默认窗口。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": serde_json::Value::Null }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("null clears the key");
+    let resp = rpc(
+        &mut h,
+        107,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(200_000));
+    assert_eq!(resp["result"]["context_window_is_default"], json!(false));
+    assert_eq!(resp["result"]["compact_threshold"], json!(160_000));
+    h.shutdown().await;
+}
+
+/// 冷态 `/context`：`compact.max_context_length` 与模型声明的 `context_length`
+/// 按软上限语义取小，清空后回到模型窗口。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_context_combines_live_max_context_length_with_model_context_length() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+    use yi_agent_runtime::models::{ModelCatalog, ModelEntry, ModelProvider, save_catalog_to};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+
+    let mut h = Harness::with_live_settings_and_build(cfg, build_test_agent, binding.clone()).await;
+    // 模型清单写进隔离的 models_dir，默认模型声明 120k 上下文窗口。
+    let catalog = ModelCatalog {
+        models: vec![ModelEntry {
+            name: "ctx-model".to_string(),
+            provider: ModelProvider::Anthropic,
+            api_url: "https://ctx.example".to_string(),
+            model: "ctx-model".to_string(),
+            api_key: String::new(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: Some(120_000),
+            limits: None,
+        }],
+        default_model: Some("ctx-model".to_string()),
+        ..Default::default()
+    };
+    save_catalog_to(&h._models_dir.path().join("models.json"), &catalog).unwrap();
+    initialize(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(
+        &store,
+        "cold-max-context",
+        &cwd,
+        vec![yi_agent_core::Message::user("hello there")],
+    );
+
+    // 无软上限：冷态报模型声明的 120k，阈值 96k。
+    let resp = rpc(
+        &mut h,
+        108,
+        "thread/context/read",
+        json!({ "threadId": "cold-max-context" }),
+    )
+    .await;
+    assert_eq!(resp["result"]["is_cold"], json!(true));
+    assert_eq!(resp["result"]["context_window"], json!(120_000));
+    assert_eq!(resp["result"]["context_window_is_default"], json!(false));
+    assert_eq!(resp["result"]["compact_threshold"], json!(96_000));
+
+    // 软上限 100k < 模型窗口 120k → 取小为 100k，阈值 80k。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": 100_000 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("100_000 is in range");
+    let resp = rpc(
+        &mut h,
+        109,
+        "thread/context/read",
+        json!({ "threadId": "cold-max-context" }),
+    )
+    .await;
+    assert_eq!(resp["result"]["is_cold"], json!(true));
+    assert_eq!(resp["result"]["context_window"], json!(100_000));
+    assert_eq!(resp["result"]["compact_threshold"], json!(80_000));
+
+    // 软上限 300k > 模型窗口 120k → 不得放大，仍为 120k。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": 300_000 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("300_000 is in range");
+    let resp = rpc(
+        &mut h,
+        110,
+        "thread/context/read",
+        json!({ "threadId": "cold-max-context" }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(120_000));
+    assert_eq!(resp["result"]["compact_threshold"], json!(96_000));
+
+    // 清空软上限 → 回到模型窗口 120k。
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "compact.max_context_length": serde_json::Value::Null }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("null clears the key");
+    let resp = rpc(
+        &mut h,
+        111,
+        "thread/context/read",
+        json!({ "threadId": "cold-max-context" }),
+    )
+    .await;
+    assert_eq!(resp["result"]["context_window"], json!(120_000));
+    assert_eq!(resp["result"]["compact_threshold"], json!(96_000));
+    h.shutdown().await;
+}

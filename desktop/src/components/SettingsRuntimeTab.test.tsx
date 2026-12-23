@@ -927,3 +927,126 @@ describe("SettingsRuntimeTab vision group", () => {
     expect(GROUP_HINTS.vision).toBe("历史图片保留数量与发送/查看时的分辨率缩放上限");
   });
 });
+
+/**
+ * 全局上下文软上限（`compact.max_context_length`）。
+ *
+ * 与 vision 组同一套写法：后端 label/description 故意写成不同文字，字典未命中时
+ * 页面会露出占位文案，测试立刻变红。
+ */
+describe("SettingsRuntimeTab compact.max_context_length", () => {
+  const contextField = (over: Partial<Record<string, unknown>> = {}) =>
+    field({
+      key: "compact.max_context_length",
+      group: "compact",
+      label: "后端原始标题-最大上下文长度",
+      type: "number",
+      value: null,
+      default: "",
+      description: "后端原始说明-最大上下文长度",
+      min: 1000,
+      max: 10000000,
+      ...over,
+    });
+
+  it("maps the key through fieldLabel and fieldDescription in both languages", () => {
+    const field_ = contextField();
+    expect(fieldLabel(field_ as never, "zh-CN")).toBe("最大上下文长度（tokens）");
+    expect(fieldDescription(field_ as never, "zh-CN")).toBe(
+      "全局上下文窗口软上限（tokens）；留空则跟随模型配置（默认 200,000），与模型上下文长度同时设置时取较小值",
+    );
+    expect(fieldLabel(field_ as never, "en")).toBe("Max context length (tokens)");
+    expect(fieldDescription(field_ as never, "en")).toBe(
+      "Global soft cap for the context window (tokens); leave empty to follow the model config (default 200,000). When both the model context length and this cap are set, the smaller value is used",
+    );
+  });
+
+  it("renders the localized label and description in the compact group", async () => {
+    render(
+      <I18nProvider language="zh-CN">
+        <SettingsRuntimeTab call={callWith([contextField()])} />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText("上下文压缩")).toBeTruthy();
+    const input = (await screen.findByLabelText("最大上下文长度（tokens）")) as HTMLInputElement;
+    expect(input.type).toBe("number");
+    // 边界原样落到控件上，与后端 FieldSpec 的 min/max 一致。
+    expect(input.min).toBe("1000");
+    expect(input.max).toBe("10000000");
+    expect(
+      screen.getByText(
+        "全局上下文窗口软上限（tokens）；留空则跟随模型配置（默认 200,000），与模型上下文长度同时设置时取较小值",
+      ),
+    ).toBeTruthy();
+    // 绝不能漏出后端原始文案。
+    expect(screen.queryByText("后端原始标题-最大上下文长度")).toBeNull();
+    expect(screen.queryByText("后端原始说明-最大上下文长度")).toBeNull();
+  });
+
+  it("renders in English inside a provider", async () => {
+    render(
+      <I18nProvider language="en">
+        <SettingsRuntimeTab call={callWith([contextField()])} />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByLabelText("Max context length (tokens)")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Global soft cap for the context window (tokens); leave empty to follow the model config (default 200,000). When both the model context length and this cap are set, the smaller value is used",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("keeps the three-state semantics: unset, set, and restore to null", async () => {
+    const unsetCall = callWith([contextField()]);
+    const first = render(
+      <I18nProvider language="zh-CN">
+        <SettingsRuntimeTab call={unsetCall} />
+      </I18nProvider>,
+    );
+    // 未设置：显示「默认 —」（默认值为空串），不出现「已设为」与恢复按钮。
+    expect(await screen.findByText("默认 —")).toBeTruthy();
+    expect(screen.queryByText(/已设为/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /恢复默认/ })).toBeNull();
+    first.unmount();
+
+    const setCall = callWith([contextField({ value: 128000 })]);
+    render(
+      <I18nProvider language="zh-CN">
+        <SettingsRuntimeTab call={setCall} />
+      </I18nProvider>,
+    );
+    // 已设置：显示「已设为」，恢复按钮可点，并把 null 写回宿主。
+    expect(await screen.findByText("已设为 128000")).toBeTruthy();
+    const restore = screen.getByRole("button", { name: /恢复默认/ }) as HTMLButtonElement;
+    expect(restore.disabled).toBe(false);
+    fireEvent.click(restore);
+    await waitFor(() => {
+      expect(setCall).toHaveBeenCalledWith("settings/write", {
+        patch: { "compact.max_context_length": null },
+      });
+    });
+  });
+
+  it("submits a typed value as a string under the dotted key", async () => {
+    const call = callWith([contextField()]);
+    render(
+      <I18nProvider language="zh-CN">
+        <SettingsRuntimeTab call={call} />
+      </I18nProvider>,
+    );
+
+    fireEvent.change(await screen.findByLabelText("最大上下文长度（tokens）"), {
+      target: { value: "250000" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
+
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith("settings/write", {
+        patch: { "compact.max_context_length": "250000" },
+      });
+    });
+  });
+});

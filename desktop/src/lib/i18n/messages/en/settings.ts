@@ -116,6 +116,9 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.runtime.field.compact.ratio.label": "Compaction trigger ratio (%)",
   "settings.runtime.field.compact.ratio.description":
     "Triggers automatic compaction when context usage reaches this percentage",
+  "settings.runtime.field.compact.max_context_length.label": "Max context length (tokens)",
+  "settings.runtime.field.compact.max_context_length.description":
+    "Global soft cap for the context window (tokens); leave empty to follow the model config (default 200,000). When both the model context length and this cap are set, the smaller value is used",
   "settings.runtime.field.compact.user_budget_tokens.label": "User tokens kept on compaction",
   "settings.runtime.field.compact.user_budget_tokens.description":
     "Number of real user input tokens to keep when compacting",
@@ -294,6 +297,10 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.models.form.keyPlaceholderAdd": "Enter the API key",
   "settings.models.form.keyPlaceholderEdit": "Leave empty to keep the existing key",
   "settings.models.form.reasoningEffort": "Reasoning effort",
+  "settings.models.form.contextLength": "Max context length (tokens)",
+  "settings.models.form.contextLengthPlaceholder": "Leave empty to use the default (200,000)",
+  "settings.models.form.contextLengthInvalid":
+    "Max context length must be an integer between 1000 and 10000000",
   "settings.models.form.effortUnset": "Not set",
   "settings.models.form.effortUnsupported": "{tier} (not supported by this model)",
   "settings.models.form.advanced": "Advanced",

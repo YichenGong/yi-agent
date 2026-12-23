@@ -65,6 +65,10 @@ pub struct ContextMetadata {
     pub model: String,
     pub context_window: u32,
     pub context_window_is_default: bool,
+    /// 模型条目声明的上下文窗口（`None` = 未声明或 `0`）。只供 `/context`
+    /// 热路径重新合并用户软上限，不改变对外 wire DTO。
+    #[serde(default)]
+    pub model_context_length: Option<u32>,
     pub compact_threshold: Option<u32>,
     pub compact_ratio: Option<u32>,
     pub request_max_images: Option<u32>,
@@ -339,6 +343,7 @@ mod tests {
             model: "test-model".into(),
             context_window: 200_000,
             context_window_is_default: true,
+            model_context_length: None,
             compact_threshold: Some(160_000),
             compact_ratio: Some(80),
             request_max_images: Some(5),

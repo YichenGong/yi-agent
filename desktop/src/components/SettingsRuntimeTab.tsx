@@ -115,6 +115,7 @@ export function fieldLabel(field: RuntimeField, locale: Locale = getActiveLocale
   if (field.key === "power.idle_grace_minutes") return translate("settings.runtime.field.power.idle_grace_minutes.label", undefined, locale);
   if (field.key === "power.remote_touch_minutes") return translate("settings.runtime.field.power.remote_touch_minutes.label", undefined, locale);
   if (field.key === "compact.ratio") return translate("settings.runtime.field.compact.ratio.label", undefined, locale);
+  if (field.key === "compact.max_context_length") return translate("settings.runtime.field.compact.max_context_length.label", undefined, locale);
   if (field.key === "compact.user_budget_tokens") return translate("settings.runtime.field.compact.user_budget_tokens.label", undefined, locale);
   if (field.key === "compact.tool_budget_tokens") return translate("settings.runtime.field.compact.tool_budget_tokens.label", undefined, locale);
   if (field.key === "vision.max_history_images") return translate("settings.runtime.field.vision.max_history_images.label", undefined, locale);
@@ -139,6 +140,7 @@ export function fieldDescription(field: RuntimeField, locale: Locale = getActive
   if (field.key === "power.idle_grace_minutes") return translate("settings.runtime.field.power.idle_grace_minutes.description", undefined, locale);
   if (field.key === "power.remote_touch_minutes") return translate("settings.runtime.field.power.remote_touch_minutes.description", undefined, locale);
   if (field.key === "compact.ratio") return translate("settings.runtime.field.compact.ratio.description", undefined, locale);
+  if (field.key === "compact.max_context_length") return translate("settings.runtime.field.compact.max_context_length.description", undefined, locale);
   if (field.key === "compact.user_budget_tokens") return translate("settings.runtime.field.compact.user_budget_tokens.description", undefined, locale);
   if (field.key === "compact.tool_budget_tokens") return translate("settings.runtime.field.compact.tool_budget_tokens.description", undefined, locale);
   if (field.key === "vision.max_history_images") return translate("settings.runtime.field.vision.max_history_images.description", undefined, locale);

@@ -1,5 +1,12 @@
 # yi-agent-tui
 
+## 最大上下文长度设置（spec 2026-12-23-max-context-length-settings-design）
+
+设计见 [最大上下文长度设置设计](../superpowers/specs/2026-12-23-max-context-length-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-max-context-length-settings.md)。
+
+- [x] TUI `/context` 元数据改由统一合并真源计算 — `crates/yi-agent/src/main.rs:2847` 的 `build_context_metadata` 写入 `model_context_length`（`:2861`）并以 `combine_context_length(user_max, model_window)` 算窗口与 `context_window_is_default`；`:2880` 的 `sync_model_metadata` 在 `/model` 切模型后同步 `model_context_length`、窗口、阈值并保留 `combine_context_length`/`compact_threshold_for` 口径；`/model` 的 `LiveRebuild::apply_selection`（`:2694`）改用 `combine_context_length(effective.max_context_length, effective.model_context_length)` 计算新 `compact_threshold`；`ContextMetadata` 测试字面量补 `model_context_length: None`（`:6093`）。判据：`cargo nextest run --all-features -p yi-agent`（1220 passed，14 skipped）— [spec](../superpowers/specs/2026-12-23-max-context-length-settings-design.md) · [plan](../superpowers/plans/2026-12-23-max-context-length-settings.md) · Task 3
+
+
 ## 模型管理代码复核
 
 - [x] 模型管理的模态与并发边界修复 — `tui/app.rs` 拦截选择器粘贴、空选择器零落盘、重读前固定会话选择，并显式处理首次新增后的切换下发失败；`models.rs::append_model_with_outcome` 返回锁内默认设置结果，避免旧快照误切当前会话；`tui/model_wizard.rs` 统一 Enter/Tab 保留字检查与最终名提示。验收：`cargo test -p yi-agent --bin yi-agent review_`（新增 9 条回归，8 条修复前已观察到失败，1 条保护 CLI 注入优先级）；`cargo test -p yi-agent --bin yi-agent 'tui::'`（794 passed）；`cargo test -p yi-agent-runtime --lib`（460 passed）；`cargo clippy -p yi-agent --all-targets --all-features -- -D warnings`。完整问题与证据见 [代码复核](../superpowers/reviews/2026-11-13-tui-model-management-code-review.md)。

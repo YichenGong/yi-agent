@@ -139,6 +139,7 @@ pub(crate) fn test_config() -> RuntimeConfig {
         compact_threshold: 160_000,
         compact_ratio: 80,
         model_context_length: None,
+        max_context_length: None,
         model_max_images: None,
         max_history_images: None,
         max_image_dimension: yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,

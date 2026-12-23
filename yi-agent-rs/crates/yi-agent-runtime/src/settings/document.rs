@@ -277,7 +277,7 @@ mod tests {
     /// `next_safe_point`，让已有会话被新默认改权限。
     #[test]
     fn every_runtime_field_has_one_apply_policy() {
-        assert_eq!(crate::settings::FIELDS.len(), 18);
+        assert_eq!(crate::settings::FIELDS.len(), 19);
         for field in crate::settings::FIELDS {
             let policy = apply_policy(field.key).expect(field.key);
             assert_eq!(

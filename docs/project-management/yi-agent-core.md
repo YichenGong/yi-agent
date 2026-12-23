@@ -1,5 +1,12 @@
 # yi-agent-core
 
+## 最大上下文长度设置（spec 2026-12-23-max-context-length-settings-design）
+
+设计见 [最大上下文长度设置设计](../superpowers/specs/2026-12-23-max-context-length-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-max-context-length-settings.md)。
+
+- [x] `ContextMetadata` 新增内部字段 `model_context_length: Option<u32>` — `crates/yi-agent-core/src/context_status.rs:71`（`#[serde(default)]`），只服务 `/context` 热路径与实时软上限重新合并；对外 wire DTO `ThreadContextStatus` 形状不变（`context_status.rs:285` 仍只投影 `context_window` / `context_window_is_default` 等既有字段），`ContextMetadata` 测试字面量 `context_status.rs:346` 同步 `model_context_length: None`。判据：`cargo nextest run --all-features -p yi-agent-core -E 'test(context_status)'`（9 passed）；全 crate 567 passed — [spec](../superpowers/specs/2026-12-23-max-context-length-settings-design.md) · [plan](../superpowers/plans/2026-12-23-max-context-length-settings.md) · Task 3
+
+
 ## 模块说明
 
 yi-agent 的核心库，定义消息模型、工具系统、Provider 抽象和 Agent 主循环，不包含任何具体 provider 实现、工具实现或持久化实现。

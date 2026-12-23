@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use yi_agent_core::subagent::SubagentRole;
-use yi_agent_runtime::config::RuntimeConfig;
+use yi_agent_runtime::config::{CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, RuntimeConfig};
 use yi_agent_runtime::models::{
     ModelCatalog, ModelEntry, ModelProvider, effective_entry_for, has_overlay_model,
     load_catalog_from, load_overlay_models_for, mask_key, try_load_catalog_from, update_catalog,
@@ -185,6 +185,7 @@ fn effective_view(catalog: &ModelCatalog, cfg: &RuntimeConfig) -> Value {
             "provider": entry.provider.as_str(),
             "api_url": entry.api_url,
             "model": entry.model,
+            "context_length": entry.context_length,
             "api_style": entry.api_style,
             "reasoning_effort": entry.reasoning_effort,
             "reasoning_capabilities": entry.reasoning_capabilities,
@@ -197,6 +198,7 @@ fn effective_view(catalog: &ModelCatalog, cfg: &RuntimeConfig) -> Value {
             "provider": cfg.provider,
             "api_url": cfg.api_url,
             "model": cfg.model,
+            "context_length": cfg.model_context_length,
             "api_style": cfg.api_style.as_str(),
             "reasoning_effort": cfg.reasoning_effort,
             // env 来源没有能力数据：只有清单条目才有探测记录。
@@ -231,6 +233,7 @@ fn entry_view(entry: &ModelEntry) -> Value {
         "provider": entry.provider.as_str(),
         "api_url": entry.api_url,
         "model": entry.model,
+        "context_length": entry.context_length,
         "api_style": entry.api_style,
         "reasoning_effort": entry.reasoning_effort,
         // `None` = 未探测（或探测失败到无法归因）：UI 据此平铺全部档位，
@@ -286,6 +289,8 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
         return Err(RpcError::invalid_model("unknown reasoning_effort"));
     }
 
+    let context_length_input = context_length_field(params)?;
+
     // Key semantics: absent (or `null`) keeps the stored value; `""` clears it;
     // any other string overwrites. A brand-new entry with no key is keyless.
     let key_input = key_field(params)?;
@@ -333,6 +338,12 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             None => None,
         };
 
+        let context_length = match context_length_input {
+            ContextLengthInput::Keep => existing.and_then(|i| catalog.models[i].context_length),
+            ContextLengthInput::Clear => None,
+            ContextLengthInput::Set(value) => Some(value),
+        };
+
         let entry = ModelEntry {
             name: name.clone(),
             provider,
@@ -342,7 +353,7 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             api_style,
             reasoning_effort,
             reasoning_capabilities,
-            context_length: None,
+            context_length,
             limits,
         };
         match existing {
@@ -540,7 +551,9 @@ fn import_env(path: &Path, cfg: &RuntimeConfig) -> Result<Value, RpcError> {
             api_style: Some(cfg.api_style.as_str().to_string()),
             reasoning_effort: cfg.reasoning_effort.clone(),
             reasoning_capabilities: None,
-            context_length: None,
+            context_length: cfg
+                .model_context_length
+                .filter(|&v| (CONTEXT_LENGTH_MIN..=CONTEXT_LENGTH_MAX).contains(&v)),
             limits: None,
         });
         catalog.default_model = Some(name.clone());
@@ -607,6 +620,45 @@ fn key_field(params: &Value) -> Result<KeyInput, RpcError> {
     })
 }
 
+/// `context_length` 入参的三种形态；见 [`upsert`] 的三态语义。
+#[derive(Clone, Copy)]
+enum ContextLengthInput {
+    /// 键缺失：沿用已有值（新条目则为 `None`）。
+    Keep,
+    /// 显式 `null`：清空为 `None`。
+    Clear,
+    /// 合法范围内的整数：设为该值。
+    Set(u32),
+}
+
+fn context_length_field(params: &Value) -> Result<ContextLengthInput, RpcError> {
+    let Some(obj) = params.as_object() else {
+        return Ok(ContextLengthInput::Keep);
+    };
+    let Some(raw) = obj.get("context_length") else {
+        return Ok(ContextLengthInput::Keep);
+    };
+    if raw.is_null() {
+        return Ok(ContextLengthInput::Clear);
+    }
+    let Some(n) = raw.as_u64() else {
+        return Err(RpcError::invalid_model(format!(
+            "context_length must be an integer between {CONTEXT_LENGTH_MIN} and {CONTEXT_LENGTH_MAX}"
+        )));
+    };
+    let Ok(value) = u32::try_from(n) else {
+        return Err(RpcError::invalid_model(format!(
+            "context_length must be between {CONTEXT_LENGTH_MIN} and {CONTEXT_LENGTH_MAX}"
+        )));
+    };
+    if !(CONTEXT_LENGTH_MIN..=CONTEXT_LENGTH_MAX).contains(&value) {
+        return Err(RpcError::invalid_model(format!(
+            "context_length must be between {CONTEXT_LENGTH_MIN} and {CONTEXT_LENGTH_MAX}"
+        )));
+    }
+    Ok(ContextLengthInput::Set(value))
+}
+
 fn string_field(params: &Value, field: &str) -> Option<String> {
     params
         .get(field)
@@ -662,6 +714,7 @@ mod tests {
             compact_threshold: 160_000,
             compact_ratio: 80,
             model_context_length: None,
+            max_context_length: None,
             model_max_images: None,
             max_history_images: None,
             max_image_dimension: yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,
@@ -2165,5 +2218,292 @@ mod tests {
         let primary = yi_agent_runtime::models::try_load_catalog_from(&path).unwrap();
         assert_eq!(primary.models.len(), 1);
         assert_eq!(primary.models[0].name, "env-model-2");
+    }
+
+    // ---------- 模型级 context_length ----------
+
+    fn context_length_of(path: &Path, name: &str) -> Option<u32> {
+        load_catalog_from(path)
+            .models
+            .into_iter()
+            .find(|m| m.name == name)
+            .and_then(|m| m.context_length)
+    }
+
+    /// 条目视图必须带上 `context_length`：前端据此回显用户设置。
+    #[test]
+    fn entry_view_exposes_context_length() {
+        let (_dir, path) = catalog_path();
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                "context_length": 128_000,
+            }),
+        )
+        .unwrap();
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert_eq!(list["models"][0]["context_length"], json!(128_000));
+        // 未设置时该键仍存在，值为 null。
+        call(&path, "model/upsert", entry_json("B")).unwrap();
+        let list = call(&path, "model/list", json!({})).unwrap();
+        let b = list["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "B")
+            .unwrap();
+        assert!(
+            b.get("context_length").is_some(),
+            "key must be present: {b}"
+        );
+        assert!(b["context_length"].is_null());
+    }
+
+    /// `effective` 的 catalog 分支取默认条目的 `context_length`。
+    #[test]
+    fn effective_catalog_branch_carries_context_length() {
+        let (_dir, path) = catalog_path();
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                "context_length": 64_000,
+            }),
+        )
+        .unwrap();
+        call(&path, "model/setDefault", json!({ "name": "A" })).unwrap();
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert_eq!(list["effective"]["source"], "catalog");
+        assert_eq!(list["effective"]["context_length"], json!(64_000));
+    }
+
+    /// `effective` 的 env 分支取 `cfg.model_context_length`。
+    #[test]
+    fn effective_env_branch_carries_cfg_context_length() {
+        let (_dir, path) = catalog_path();
+        let mut cfg = fallback_cfg();
+        cfg.model_context_length = Some(32_000);
+        let out = handle_model_request_at(&path, "model/list", &json!({}), &cfg).unwrap();
+        assert_eq!(out["effective"]["source"], "env");
+        assert_eq!(out["effective"]["context_length"], json!(32_000));
+    }
+
+    /// upsert：设置合法值会落盘并可读回。
+    #[test]
+    fn upsert_sets_context_length() {
+        let (_dir, path) = catalog_path();
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                "context_length": 128_000,
+            }),
+        )
+        .unwrap();
+        assert_eq!(context_length_of(&path, "A"), Some(128_000));
+    }
+
+    /// 边界值（min / max）必须接受。
+    #[test]
+    fn upsert_accepts_the_context_length_bounds() {
+        for value in [CONTEXT_LENGTH_MIN, CONTEXT_LENGTH_MAX] {
+            let (_dir, path) = catalog_path();
+            call(
+                &path,
+                "model/upsert",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "context_length": value,
+                }),
+            )
+            .unwrap_or_else(|e| panic!("bound {value} must be accepted: {e:?}"));
+            assert_eq!(context_length_of(&path, "A"), Some(value));
+        }
+    }
+
+    /// 显式 `null` 清除已有值。
+    #[test]
+    fn upsert_with_null_clears_context_length() {
+        let (_dir, path) = catalog_path();
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                "context_length": 128_000,
+            }),
+        )
+        .unwrap();
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                "context_length": null,
+            }),
+        )
+        .unwrap();
+        assert_eq!(context_length_of(&path, "A"), None);
+    }
+
+    /// 缺省键保留已有值；新条目缺省即为 `None`。
+    #[test]
+    fn upsert_without_context_length_key_preserves_existing() {
+        let (_dir, path) = catalog_path();
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                "context_length": 128_000,
+            }),
+        )
+        .unwrap();
+        // 后续 upsert 不带该键（例如只改 key）。
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                "api_key": "sk-other",
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            context_length_of(&path, "A"),
+            Some(128_000),
+            "omitting the key must preserve the stored context_length"
+        );
+
+        // 新条目省略该键 = 未设置。
+        call(&path, "model/upsert", entry_json("B")).unwrap();
+        assert_eq!(context_length_of(&path, "B"), None);
+    }
+
+    /// 非法输入一律 `invalid_model`，且文件字节不变（零落盘）。
+    #[test]
+    fn upsert_rejects_invalid_context_length_without_writing() {
+        for bad in [
+            json!("128000"),
+            json!(128_000.5),
+            json!(true),
+            json!([128_000]),
+            json!({"value": 128_000}),
+            json!(0),
+            json!(-1),
+            json!(999),
+            json!(10_000_001),
+            json!(4_294_967_296u64),
+            json!(u64::MAX),
+        ] {
+            let (_dir, path) = catalog_path();
+            call(
+                &path,
+                "model/upsert",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "context_length": 128_000,
+                }),
+            )
+            .unwrap();
+            let before = std::fs::read_to_string(&path).unwrap();
+
+            let err = call(
+                &path,
+                "model/upsert",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "context_length": bad,
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.data.unwrap()["code"],
+                "invalid_model",
+                "input {bad} must be rejected"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                before,
+                "a rejected context_length must not rewrite the file"
+            );
+        }
+    }
+
+    /// 只改 `context_length` 时，已探测的 `reasoning_capabilities` 与 `limits` 必须保留：
+    /// 它们只依赖连接身份，与窗口大小无关；指纹也不含该字段。
+    #[test]
+    fn upsert_changing_only_context_length_preserves_probe_results() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        set_capabilities(&path, "A");
+        set_limits(&path, "A");
+        let before_entry = load_catalog_from(&path).models[0].clone();
+        let fingerprint_before = entry_fingerprint(&before_entry);
+
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A", "provider": "anthropic", "api_url": "https://a", "model": "m",
+                "context_length": 200_000,
+            }),
+        )
+        .unwrap();
+
+        let after_entry = load_catalog_from(&path).models[0].clone();
+        assert_eq!(after_entry.context_length, Some(200_000));
+        assert_eq!(
+            entry_fingerprint(&after_entry),
+            fingerprint_before,
+            "context_length must not enter the probe fingerprint"
+        );
+        assert_eq!(
+            capabilities_of(&path, "A")
+                .and_then(|c| c.anthropic)
+                .map(|c| c.supported),
+            Some(vec!["low".to_string(), "high".to_string()]),
+            "capabilities must survive a context_length-only change"
+        );
+        assert_eq!(
+            limits_of(&path, "A").and_then(|l| l.max_images),
+            Some(10),
+            "limits must survive a context_length-only change"
+        );
+    }
+
+    /// importEnv 继承合法的 `cfg.model_context_length`。
+    #[test]
+    fn import_env_inherits_a_valid_context_length() {
+        let (_dir, path) = catalog_path();
+        let mut cfg = fallback_cfg();
+        cfg.model_context_length = Some(256_000);
+        let out = handle_model_request_at(&path, "model/importEnv", &json!({}), &cfg).unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(
+            context_length_of(&path, "env-model"),
+            Some(256_000),
+            "importEnv must inherit a valid cfg.model_context_length"
+        );
+    }
+
+    /// importEnv 对越界的 `cfg.model_context_length` 静默丢弃（落成 `None`）。
+    #[test]
+    fn import_env_drops_an_out_of_range_context_length() {
+        for bad in [0, 999, 10_000_001] {
+            let (_dir, path) = catalog_path();
+            let mut cfg = fallback_cfg();
+            cfg.model_context_length = Some(bad);
+            handle_model_request_at(&path, "model/importEnv", &json!({}), &cfg).unwrap();
+            assert_eq!(
+                context_length_of(&path, "env-model"),
+                None,
+                "out-of-range cfg value {bad} must be dropped"
+            );
+        }
     }
 }
