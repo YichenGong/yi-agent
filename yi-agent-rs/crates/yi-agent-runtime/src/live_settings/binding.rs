@@ -15,7 +15,10 @@ use yi_agent_core::live_settings::{
     LiveCompactSnapshot, LiveSettingsError, SharedSettingsSource,
 };
 
-use crate::config::{COMPACT_RATIO_DEFAULT, MAX_IMAGE_DIMENSION_DEFAULT, MAX_TURNS_DEFAULT};
+use crate::config::{
+    COMPACT_RATIO_DEFAULT, MAX_IMAGE_DIMENSION_DEFAULT, MAX_TURNS_DEFAULT, combine_context_length,
+    compact_threshold_for,
+};
 use crate::live_settings::LiveSettings;
 use crate::live_settings::prompt::LivePromptComposer;
 use crate::live_settings::sources::{FrozenRuntimeSources, ValueSource};
@@ -92,15 +95,25 @@ impl RuntimeSettingsBinding {
         let snapshot = self.live.refresh();
         resolve_operation(self, &snapshot).max_history_images
     }
+
+    /// 当前生效的全局上下文长度软上限（`compact.max_context_length`）；
+    /// `None` = 用户未设上限（跟随模型声明窗口）。
+    ///
+    /// 与 [`Self::max_history_images`] 同一路径、同一兜底策略。
+    pub fn max_context_length(&self) -> Option<u32> {
+        let snapshot = self.live.refresh();
+        resolve_operation(self, &snapshot).max_context_length
+    }
 }
 
 /// 一个会话的提示词上下文：真实模型上下文长度 + 统一组合器。
 ///
 /// 上下文长度来自本次装配选定的模型（不是 settings 里的目标值），因此阈值的
-/// 分母是真实上下文，而不是某一份文档的默认值。
+/// 分母是真实上下文，而不是某一份文档的默认值。`None` = 模型未声明窗口
+/// （由 [`combine_context_length`] 回落到兜底长度）。
 #[derive(Clone)]
 pub struct AgentSettingsContext {
-    pub model_context_length: u32,
+    pub model_context_length: Option<u32>,
     pub prompt: Arc<LivePromptComposer>,
 }
 
@@ -113,6 +126,7 @@ struct ResolvedOperation {
     max_history_images: Option<u32>,
     max_image_dimension: u32,
     compact_ratio: u32,
+    max_context_length: Option<u32>,
     user_budget_tokens: usize,
     tool_budget_tokens: usize,
 }
@@ -164,6 +178,10 @@ fn resolve_operation(
         compact_ratio: value("compact.ratio")
             .as_u64()
             .unwrap_or(u64::from(COMPACT_RATIO_DEFAULT)) as u32,
+        // `null`（未设置）与「不是数字」都落到 `None`：软上限缺省即跟随模型窗口。
+        max_context_length: value("compact.max_context_length")
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok()),
         user_budget_tokens: value("compact.user_budget_tokens")
             .as_u64()
             .unwrap_or_default() as usize,
@@ -171,16 +189,6 @@ fn resolve_operation(
             .as_u64()
             .unwrap_or_default() as usize,
     }
-}
-
-/// ``model_context_length * ratio / 100``，整数舍入，饱和到 `u32`。
-///
-/// 与 `config.rs` 的启动期计算同一口径；这里只是分母换成该会话真实上下文。
-fn compact_threshold(model_context_length: u32, ratio: u32) -> u32 {
-    if ratio == 0 {
-        return 0;
-    }
-    (u64::from(model_context_length) * u64::from(ratio) / 100).min(u64::from(u32::MAX)) as u32
 }
 
 /// 每会话适配器：读取共享来源，形成 core 需要的窄快照。
@@ -237,8 +245,11 @@ impl SessionSettingsSource {
         operation: &ResolvedOperation,
         prompt: Option<String>,
     ) -> LiveAgentSnapshot {
-        let threshold =
-            compact_threshold(self.context.model_context_length, operation.compact_ratio);
+        let window = combine_context_length(
+            operation.max_context_length,
+            self.context.model_context_length,
+        );
+        let threshold = compact_threshold_for(window, operation.compact_ratio);
         LiveAgentSnapshot {
             revision,
             max_turns: operation.max_turns,
@@ -261,12 +272,13 @@ impl AgentSettingsSource for SessionSettingsSource {
     fn compact_snapshot(&self) -> Result<LiveCompactSnapshot, LiveSettingsError> {
         let snapshot = self.binding.live.refresh();
         let operation = resolve_operation(&self.binding, &snapshot);
+        let window = combine_context_length(
+            operation.max_context_length,
+            self.context.model_context_length,
+        );
         Ok(LiveCompactSnapshot {
             revision: snapshot.revision.clone(),
-            compact_threshold: Some(compact_threshold(
-                self.context.model_context_length,
-                operation.compact_ratio,
-            )),
+            compact_threshold: Some(compact_threshold_for(window, operation.compact_ratio)),
             user_budget_tokens: operation.user_budget_tokens,
             tool_budget_tokens: operation.tool_budget_tokens,
         })
@@ -359,6 +371,185 @@ mod tests {
             crate::live_settings::sources::ValueSource::Override
         );
     }
+
+    /// `compact.max_context_length` 实时生效：软上限与模型窗口取小，未声明窗口时
+    /// 以 200k 兜底，清空后回到模型窗口/兜底长度。
+    #[test]
+    fn live_max_context_length_updates_compact_threshold_for_declared_and_undeclared_models() {
+        use crate::config::sample_config;
+        use crate::live_settings::prompt::{InitialCatalogPolicy, LivePromptComposer, PromptRole};
+        use crate::settings::store::PatchMode;
+        use serde_json::json;
+
+        struct Fixture {
+            _project: tempfile::TempDir,
+            live: Arc<LiveSettings>,
+            source: SharedSettingsSource,
+        }
+
+        fn fixture(model_context_length: Option<u32>) -> Fixture {
+            let project = tempfile::tempdir().unwrap();
+            let mut cfg = sample_config();
+            cfg.workdir = project.path().to_path_buf();
+            let prompt = Arc::new(
+                LivePromptComposer::new(
+                    &cfg,
+                    PromptRole::Normal,
+                    None,
+                    InitialCatalogPolicy::Bounded,
+                )
+                .unwrap(),
+            );
+            let live = LiveSettings::shared(project.path().join("settings.json"));
+            let binding = RuntimeSettingsBinding {
+                live: Arc::clone(&live),
+                sources: Arc::new(FrozenRuntimeSources::default()),
+            };
+            let source = binding.agent_source(AgentSettingsContext {
+                model_context_length,
+                prompt,
+            });
+            Fixture {
+                _project: project,
+                live,
+                source,
+            }
+        }
+
+        // 已声明 200k 窗口：软上限 100k 取小；设 300k 不放大；清空回到窗口。
+        let declared = fixture(Some(200_000));
+        assert_eq!(
+            declared
+                .source
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(160_000),
+            "no soft cap: 200k * 80%"
+        );
+        declared
+            .live
+            .commit(
+                &json!({"compact.max_context_length": 100_000}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(
+            declared.source.snapshot().unwrap().compact_threshold,
+            Some(80_000)
+        );
+        assert_eq!(
+            declared
+                .source
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(80_000)
+        );
+        declared
+            .live
+            .commit(
+                &json!({"compact.max_context_length": 300_000}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(
+            declared
+                .source
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(160_000),
+            "a soft cap larger than the model window must not widen it"
+        );
+        declared
+            .live
+            .commit(
+                &json!({"compact.max_context_length": null}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(
+            declared
+                .source
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(160_000)
+        );
+
+        // 未声明窗口：软上限成为唯一窗口；清空回到 200k 兜底。
+        let undeclared = fixture(None);
+        assert_eq!(
+            undeclared
+                .source
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(160_000),
+            "both unset falls back to 200k * 80%"
+        );
+        undeclared
+            .live
+            .commit(
+                &json!({"compact.max_context_length": 100_000}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(
+            undeclared
+                .source
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(80_000)
+        );
+        undeclared
+            .live
+            .commit(
+                &json!({"compact.max_context_length": 300_000}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(
+            undeclared
+                .source
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(240_000)
+        );
+        undeclared
+            .live
+            .commit(
+                &json!({"compact.max_context_length": null}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(
+            undeclared
+                .source
+                .compact_snapshot()
+                .unwrap()
+                .compact_threshold,
+            Some(160_000)
+        );
+
+        // 绑定层直接暴露实时值。
+        let binding = RuntimeSettingsBinding {
+            live: Arc::clone(&declared.live),
+            sources: Arc::new(FrozenRuntimeSources::default()),
+        };
+        assert_eq!(binding.max_context_length(), None);
+        binding
+            .live
+            .commit(
+                &json!({"compact.max_context_length": 100_000}),
+                PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+        assert_eq!(binding.max_context_length(), Some(100_000));
+    }
 }
 
 #[cfg(test)]
@@ -394,7 +585,7 @@ mod adapter_tests {
         context: AgentSettingsContext,
     }
 
-    fn fixture(with_skills: bool, model_context_length: u32) -> Fixture {
+    fn fixture(with_skills: bool, model_context_length: Option<u32>) -> Fixture {
         let project = tempfile::TempDir::new().unwrap();
         let skills = tempfile::TempDir::new().unwrap();
         std::fs::write(project.path().join("AGENTS.md"), "PROJECT").unwrap();
@@ -438,7 +629,7 @@ mod adapter_tests {
     /// default: 100000 @ 50% and 200000 @ 50% must differ by exactly 2x.
     #[test]
     fn same_snapshot_uses_session_model_context() {
-        let small = fixture(false, 100_000);
+        let small = fixture(false, Some(100_000));
         small
             .live
             .commit(&json!({"compact.ratio": 50}), PatchMode::ReplaceProvided)
@@ -449,7 +640,7 @@ mod adapter_tests {
             .snapshot()
             .unwrap();
 
-        let large = fixture(false, 200_000);
+        let large = fixture(false, Some(200_000));
         large
             .live
             .commit(&json!({"compact.ratio": 50}), PatchMode::ReplaceProvided)
@@ -467,7 +658,7 @@ mod adapter_tests {
     /// An undeclared context length falls back to the same 200k the config uses.
     #[test]
     fn undeclared_context_falls_back_to_the_config_length() {
-        let fx = fixture(false, FALLBACK_MODEL_CONTEXT_LENGTH);
+        let fx = fixture(false, None);
         fx.live
             .commit(&json!({"compact.ratio": 80}), PatchMode::ReplaceProvided)
             .unwrap();
@@ -482,7 +673,7 @@ mod adapter_tests {
     /// Rendered prompt follows the live user segment and budget on each call.
     #[test]
     fn snapshot_renders_the_live_user_segment_and_budget() {
-        let fx = fixture(true, 200_000);
+        let fx = fixture(true, Some(200_000));
         fx.live
             .commit(
                 &json!({"agent.system_prompt": "USER-A"}),
@@ -517,7 +708,7 @@ mod adapter_tests {
     #[test]
     fn compact_snapshot_never_renders_the_prompt() {
         let _serial = test_hooks::serial();
-        let fx = fixture(true, 200_000);
+        let fx = fixture(true, Some(200_000));
         fx.live
             .commit(
                 &json!({
@@ -573,7 +764,7 @@ mod adapter_tests {
     #[test]
     fn catalog_wait_rechecks_the_unstarted_snapshot() {
         let _serial = test_hooks::serial();
-        let fx = fixture(true, 200_000);
+        let fx = fixture(true, Some(200_000));
         fx.live
             .commit(
                 &json!({"agent.system_prompt": "USER-A", "agent.max_turns": 7}),
@@ -635,7 +826,7 @@ mod adapter_tests {
     /// snapshot is consistent.
     #[test]
     fn snapshot_without_skills_reads_once_and_stays_consistent() {
-        let fx = fixture(false, 200_000);
+        let fx = fixture(false, Some(200_000));
         fx.live
             .commit(
                 &json!({"agent.system_prompt": "USER-A", "agent.max_turns": 11}),
@@ -654,7 +845,7 @@ mod adapter_tests {
     /// Admission limits come from the same source and wake subscribers.
     #[test]
     fn admission_source_resolves_live_capacities() {
-        let fx = fixture(false, 200_000);
+        let fx = fixture(false, Some(200_000));
         fx.live
             .commit(
                 &json!({"agent.max_direct_children": 3, "agent.max_resident_subagents": 5}),
@@ -682,7 +873,7 @@ mod adapter_tests {
     /// zeroes: a missing document must not read as "no children allowed".
     #[test]
     fn missing_settings_resolve_to_defaults_not_zero() {
-        let fx = fixture(false, 200_000);
+        let fx = fixture(false, Some(200_000));
         let limits = fx.binding.admission_source().snapshot().unwrap();
         assert_eq!(
             limits.direct_children,
@@ -776,7 +967,7 @@ mod host_tests {
         context: AgentSettingsContext,
     }
 
-    fn harness(model_context_length: u32) -> Harness {
+    fn harness(model_context_length: Option<u32>) -> Harness {
         let project = tempfile::TempDir::new().unwrap();
         let skills = tempfile::TempDir::new().unwrap();
         skill_dir(skills.path(), "alpha-skill");
@@ -841,7 +1032,7 @@ mod host_tests {
         // This test installs a process-global barrier; serialise it, but never
         // hold the guard across an await (clippy::await_holding_lock).
         let serial = test_hooks::serial();
-        let harness = harness(200_000);
+        let harness = harness(Some(200_000));
         harness
             .live
             .commit(
@@ -931,7 +1122,7 @@ mod host_tests {
     /// Clearing the user segment between turns keeps every other block.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn clearing_the_user_prompt_between_turns_keeps_the_other_segments() {
-        let harness = harness(200_000);
+        let harness = harness(Some(200_000));
         harness
             .live
             .commit(
@@ -978,7 +1169,7 @@ mod host_tests {
     /// loop must stop with `MaxTurns` after exactly one completed request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reached_turn_limit_stops_before_the_next_iteration() {
-        let harness = harness(200_000);
+        let harness = harness(Some(200_000));
         harness
             .live
             .commit(&json!({"agent.max_turns": 1}), PatchMode::ReplaceProvided)
@@ -1110,7 +1301,7 @@ mod vision_binding_tests {
             },
             live,
             context: AgentSettingsContext {
-                model_context_length: 200_000,
+                model_context_length: Some(200_000),
                 prompt,
             },
             _project: project,

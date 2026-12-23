@@ -1199,7 +1199,12 @@ pub fn resolve_effective(
                 && length > 0
             {
                 out.model_context_length = Some(length);
-                out.compact_threshold = length.saturating_mul(out.compact_ratio) / 100;
+                // 阈值统一由 `effective_context_length()` 计算（用户软上限与模型窗口取小）；
+                // 条目静默或写 0 时保持 cfg 阈值原样。
+                out.compact_threshold = crate::config::compact_threshold_for(
+                    out.effective_context_length(),
+                    out.compact_ratio,
+                );
             }
             // 图片张数上限来自探测，是**外部事实**而非用户偏好：探测到就照着裁，
             // 没探到（`limits` 缺省、或探测失败而 `max_images` 为 `None`）就保持
@@ -2392,6 +2397,7 @@ mod resolve_tests {
             compact_threshold: 1000,
             compact_ratio: 80,
             model_context_length: None,
+            max_context_length: None,
             model_max_images: None,
             max_history_images: None,
             max_image_dimension: crate::config::MAX_IMAGE_DIMENSION_DEFAULT,
@@ -2807,7 +2813,7 @@ mod resolve_tests {
     }
 
     /// 一个被误写成原始窗口/字符数的超大值不能在 `length * ratio` 上溢出：
-    /// debug 构建会 panic（会话启动路径），release 会静默回绕。饱和乘法必须让它算完。
+    /// debug 构建会 panic（会话启动路径），release 会静默回绕。u64 中间量必须让它算完。
     #[test]
     fn a_huge_context_length_saturates_instead_of_overflowing() {
         let mut cat = catalog();
@@ -2816,7 +2822,7 @@ mod resolve_tests {
         let out = resolve_effective(&cfg(), &cat, Some("B"));
         assert_eq!(
             out.compact_threshold,
-            1_000_000_000u32.saturating_mul(80) / 100
+            (1_000_000_000u64 * 80 / 100).min(u64::from(u32::MAX)) as u32
         );
     }
     #[test]

@@ -110,6 +110,10 @@ pub struct AgentSettings {
 pub struct CompactSettings {
     #[serde(default, deserialize_with = "de_optional_u32")]
     pub ratio: Option<u32>,
+    /// 用户级全局上下文长度软上限（tokens）；`None` = 未设置（跟随模型声明窗口，
+    /// 默认 200_000）。范围 `CONTEXT_LENGTH_MIN..=CONTEXT_LENGTH_MAX`。
+    #[serde(default, deserialize_with = "de_optional_u32")]
+    pub max_context_length: Option<u32>,
     #[serde(default, deserialize_with = "de_optional_usize")]
     pub user_budget_tokens: Option<usize>,
     #[serde(default, deserialize_with = "de_optional_usize")]
@@ -366,6 +370,17 @@ pub static FIELDS: &[FieldSpec] = &[
         options: &[],
         min: Some(1),
         max: Some(100),
+    },
+    FieldSpec {
+        key: "compact.max_context_length",
+        group: "compact",
+        label: "最大上下文长度",
+        field_type: FieldType::Number,
+        default_display: "",
+        description: "全局上下文长度软上限（tokens）；留空跟随模型配置，默认 200000，与模型上下文长度同时设置时取较小值。范围 1000–10000000",
+        options: &[],
+        min: Some(crate::config::CONTEXT_LENGTH_MIN as u64),
+        max: Some(crate::config::CONTEXT_LENGTH_MAX as u64),
     },
     FieldSpec {
         key: "compact.user_budget_tokens",
@@ -728,6 +743,10 @@ impl Settings {
         );
         clamp!("compact.ratio", self.compact.ratio);
         clamp!(
+            "compact.max_context_length",
+            self.compact.max_context_length
+        );
+        clamp!(
             "compact.user_budget_tokens",
             self.compact.user_budget_tokens
         );
@@ -828,6 +847,7 @@ impl Settings {
                 .skills_catalog_budget
                 .map(|v| Value::from(v as u64)),
             "compact.ratio" => self.compact.ratio.map(Value::from),
+            "compact.max_context_length" => self.compact.max_context_length.map(Value::from),
             "compact.user_budget_tokens" => self
                 .compact
                 .user_budget_tokens
@@ -1096,6 +1116,103 @@ pub(super) fn apply_op(
 mod tests {
     use super::*;
 
+    fn temp_settings_path() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.json");
+        (dir, path)
+    }
+
+    /// `compact.max_context_length`：读写往返（嵌套在 compact 分组）、`null` 清空并
+    /// 删掉空分组、边界 1000/10_000_000 接受、越界整批拒绝、`normalized()` 越界清零。
+    #[test]
+    fn compact_max_context_length_roundtrip_clear_and_bounds() {
+        let (_dir, path) = temp_settings_path();
+        write_to(
+            &path,
+            &serde_json::json!({"compact.max_context_length": 100_000}),
+        )
+        .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["compact"],
+            serde_json::json!({"max_context_length": 100_000}),
+            "writes must nest under the `compact` group"
+        );
+        let settings = load_from(&path);
+        assert_eq!(settings.compact.max_context_length, Some(100_000));
+        assert_eq!(
+            settings.field_value("compact.max_context_length"),
+            Some(serde_json::json!(100_000))
+        );
+
+        // `null` 删键，空分组整组移除。
+        write_to(
+            &path,
+            &serde_json::json!({"compact.max_context_length": serde_json::Value::Null}),
+        )
+        .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            raw.get("compact").is_none(),
+            "an emptied group must be removed entirely, got {raw}"
+        );
+        assert_eq!(load_from(&path), Settings::default());
+
+        // 边界值可写。
+        for value in [1_000u64, 10_000_000] {
+            let (_dir, path) = temp_settings_path();
+            write_to(
+                &path,
+                &serde_json::json!({"compact.max_context_length": value}),
+            )
+            .unwrap();
+            assert_eq!(
+                load_from(&path).compact.max_context_length,
+                Some(value as u32),
+                "boundary {value} must be accepted"
+            );
+        }
+
+        // 越界整批拒绝，文件不创建。
+        for value in [0u64, 999, 10_000_001] {
+            let (_dir, path) = temp_settings_path();
+            let error = write_to(
+                &path,
+                &serde_json::json!({"compact.max_context_length": value}),
+            )
+            .unwrap_err();
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains("compact.max_context_length"),
+                "{value} must be rejected with the key in the message, got {rendered}"
+            );
+            assert!(
+                !path.exists(),
+                "{value}: a rejected write must not create the file"
+            );
+        }
+
+        // 宽容加载时 `normalized()` 清零越界值，合法值原样保留。
+        let mut settings = Settings::default();
+        settings.compact.max_context_length = Some(10_000_001);
+        assert_eq!(settings.normalized().compact.max_context_length, None);
+        let mut settings = Settings::default();
+        settings.compact.max_context_length = Some(999);
+        assert_eq!(settings.normalized().compact.max_context_length, None);
+        let mut settings = Settings::default();
+        settings.compact.max_context_length = Some(1_000);
+        assert_eq!(
+            settings.clone().normalized(),
+            settings,
+            "a boundary value must survive normalization"
+        );
+        let mut settings = Settings::default();
+        settings.compact.max_context_length = Some(10_000_000);
+        assert_eq!(settings.clone().normalized(), settings);
+    }
+
     #[test]
     fn plain_key_value() {
         assert_eq!(
@@ -1271,6 +1388,8 @@ malformed line
                 SKILLS_CATALOG_BUDGET_DEFAULT.to_string(),
             ),
             ("compact.ratio", COMPACT_RATIO_DEFAULT.to_string()),
+            // 「未设置」的默认文案是空串：全局软上限未设置时跟随模型声明窗口。
+            ("compact.max_context_length", String::new()),
             (
                 "compact.user_budget_tokens",
                 COMPACT_USER_BUDGET_DEFAULT.to_string(),
@@ -2299,6 +2418,7 @@ mod vision_settings_tests {
         all.agent.system_prompt = Some("you are helpful".to_string());
         all.agent.skills_catalog_budget = Some(8192);
         all.compact.ratio = Some(80);
+        all.compact.max_context_length = Some(100_000);
         all.compact.user_budget_tokens = Some(20_000);
         all.compact.tool_budget_tokens = Some(12_000);
         all.startup.sandbox = Some("workspace-write".to_string());

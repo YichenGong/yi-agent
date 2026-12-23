@@ -116,6 +116,36 @@ pub fn combine_max_images(user: Option<u32>, model: Option<u32>) -> Option<u32> 
     }
 }
 
+/// 上下文长度（模型级窗口与全局软上限）的合法区间下限。
+pub const CONTEXT_LENGTH_MIN: u32 = 1_000;
+/// 上下文长度（模型级窗口与全局软上限）的合法区间上限。
+pub const CONTEXT_LENGTH_MAX: u32 = 10_000_000;
+
+/// 合并「用户全局软上限」与「模型声明窗口」：两者都有取较小值，只有一个就用它，
+/// 都没有则回落到 200_000。
+///
+/// 这是上下文长度语义的唯一真源：`(Some(0))` 视为未设置（防御手写 JSON）。
+pub fn combine_context_length(user_max: Option<u32>, model_window: Option<u32>) -> u32 {
+    let user = user_max.filter(|&v| v > 0);
+    let model = model_window.filter(|&v| v > 0);
+    match (user, model) {
+        (Some(u), Some(m)) => u.min(m),
+        (Some(u), None) => u,
+        (None, Some(m)) => m,
+        (None, None) => crate::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH,
+    }
+}
+
+/// 自动压缩阈值：`effective_window * ratio / 100`，整数舍入，饱和到 `u32`。
+///
+/// `ratio == 0` 返回 0（调用方按「自动压缩关闭」处理）。
+pub fn compact_threshold_for(effective_window: u32, ratio: u32) -> u32 {
+    if ratio == 0 {
+        return 0;
+    }
+    (u64::from(effective_window) * u64::from(ratio) / 100).min(u64::from(u32::MAX)) as u32
+}
+
 /// 运行时配置,由调用方覆盖项和环境变量合并而来。
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -142,6 +172,11 @@ pub struct RuntimeConfig {
     pub compact_ratio: u32,
     /// 显式声明的上下文窗口（tokens）；`None` = 未声明（阈值用兜底长度算出）。
     pub model_context_length: Option<u32>,
+    /// 用户级全局上下文长度软上限（`compact.max_context_length`）；`None` = 未设置。
+    ///
+    /// 与 [`Self::model_context_length`] 的较小值才是实际窗口，见
+    /// [`Self::effective_context_length`]。
+    pub max_context_length: Option<u32>,
     /// 单请求图片张数上限（来自条目探测）；`None` = 未探测，不做张数裁剪。
     ///
     /// 与字节阈值不同：这是**协议**约束。上游网关按张数直接 400，超了请求根本
@@ -295,6 +330,13 @@ impl RuntimeConfig {
         combine_max_images(self.max_history_images, self.model_max_images)
     }
 
+    /// 本次会话实际使用的上下文窗口：用户软上限与模型声明窗口取较小值。
+    ///
+    /// [`combine_context_length`] 是唯一真源；两边都未设置时回落到 200_000。
+    pub fn effective_context_length(&self) -> u32 {
+        combine_context_length(self.max_context_length, self.model_context_length)
+    }
+
     /// 从覆盖项 + 环境变量加载配置；**允许 API key 缺失**（回空串）。
     ///
     /// 优先级:覆盖项 > 真实进程环境变量 > `settings.json` > 默认值。
@@ -426,8 +468,14 @@ impl RuntimeConfig {
         });
 
         let compact_ratio = resolved_u64(&resolved, "compact.ratio") as u32;
-        let effective_context_length = model_context_length.unwrap_or(200_000);
-        let compact_threshold = effective_context_length * compact_ratio / 100;
+        let max_context_length = resolved
+            .values
+            .get("compact.max_context_length")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok());
+        let effective_context_length =
+            combine_context_length(max_context_length, model_context_length);
+        let compact_threshold = compact_threshold_for(effective_context_length, compact_ratio);
 
         let deprecated_keep_turns = overrides.compact_keep_turns.is_some()
             || std::env::var("YI_AGENT_COMPACT_KEEP_TURNS")
@@ -560,6 +608,7 @@ impl RuntimeConfig {
                 compact_threshold,
                 compact_ratio,
                 model_context_length,
+                max_context_length,
                 // 只有 `resolve_effective` 会填它：进程启动时还不知道默认条目
                 // 探测到了什么。缺省即「不限」，与上线前逐字一致。
                 model_max_images: None,
@@ -656,6 +705,7 @@ pub(crate) fn sample_config() -> RuntimeConfig {
         compact_threshold: 160_000,
         compact_ratio: 80,
         model_context_length: None,
+        max_context_length: None,
         model_max_images: None,
         max_history_images: None,
         max_image_dimension: MAX_IMAGE_DIMENSION_DEFAULT,
@@ -757,6 +807,7 @@ mod tests {
             "YI_AGENT_SYSTEM_PROMPT",
             "YI_AGENT_MODEL_CONTEXT_LENGTH",
             "YI_AGENT_COMPACT_RATIO",
+            "YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH",
             "YI_AGENT_COMPACT_KEEP_TURNS",
             "YI_AGENT_COMPACT_USER_BUDGET_TOKENS",
             "YI_AGENT_COMPACT_TOOL_BUDGET_TOKENS",
@@ -787,6 +838,7 @@ mod tests {
             "YI_AGENT_SYSTEM_PROMPT",
             "YI_AGENT_MODEL_CONTEXT_LENGTH",
             "YI_AGENT_COMPACT_RATIO",
+            "YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH",
             "YI_AGENT_COMPACT_KEEP_TURNS",
             "YI_AGENT_COMPACT_USER_BUDGET_TOKENS",
             "YI_AGENT_COMPACT_TOOL_BUDGET_TOKENS",
@@ -1051,6 +1103,9 @@ mod tests {
                 SKILLS_CATALOG_BUDGET_DEFAULT.to_string(),
             ),
             ("compact.ratio", COMPACT_RATIO_DEFAULT.to_string()),
+            // 「未设置」的默认文案是空串：全局软上限未设置时跟随模型声明窗口，
+            // 不是一个固定数字。
+            ("compact.max_context_length", String::new()),
             (
                 "compact.user_budget_tokens",
                 COMPACT_USER_BUDGET_DEFAULT.to_string(),
@@ -2171,6 +2226,69 @@ mod tests {
             DIRECT_CHILDREN_DEFAULT,
             yi_agent_core::subagent::supervisor::MAX_DIRECT_CHILDREN as u16,
             "the runtime config default and the core supervisor default must not diverge"
+        );
+    }
+
+    /// `combine_context_length` 覆盖四种组合 + `Some(0)` 的归一化。
+    #[test]
+    fn combine_context_length_four_combinations_and_zero() {
+        let fallback = crate::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH;
+        assert_eq!(fallback, 200_000);
+
+        let cases = [
+            (None, None, fallback, "both unset falls back"),
+            (Some(100_000), None, 100_000, "only user cap set"),
+            (None, Some(200_000), 200_000, "only model window set"),
+            (Some(300_000), Some(200_000), 200_000, "min picks the model"),
+            (
+                Some(100_000),
+                Some(200_000),
+                100_000,
+                "min picks the user cap",
+            ),
+            (
+                Some(1_000),
+                Some(10_000_000),
+                1_000,
+                "min picks the lower bound",
+            ),
+            (Some(0), None, fallback, "Some(0) user cap is unset"),
+            (None, Some(0), fallback, "Some(0) model window is unset"),
+            (Some(0), Some(0), fallback, "both Some(0) fall back"),
+            (
+                Some(0),
+                Some(120_000),
+                120_000,
+                "Some(0) user cap yields to model",
+            ),
+            (
+                Some(90_000),
+                Some(0),
+                90_000,
+                "Some(0) model window yields to user",
+            ),
+        ];
+        for (user, model, expected, label) in cases {
+            assert_eq!(
+                combine_context_length(user, model),
+                expected,
+                "{label}: user={user:?} model={model:?}"
+            );
+        }
+    }
+
+    /// `compact_threshold_for` 与旧口径一致，且 `ratio == 0` 返回 0、超大值不溢出。
+    #[test]
+    fn compact_threshold_for_percent_semantics_and_zero_ratio() {
+        assert_eq!(compact_threshold_for(200_000, 80), 160_000);
+        assert_eq!(compact_threshold_for(100_000, 50), 50_000);
+        assert_eq!(compact_threshold_for(100_000, 0), 0, "ratio 0 disables");
+        assert_eq!(compact_threshold_for(0, 80), 0);
+        assert_eq!(compact_threshold_for(1_000_000_000, 80), 800_000_000);
+        assert_eq!(compact_threshold_for(u32::MAX, 100), u32::MAX);
+        assert_eq!(
+            compact_threshold_for(u32::MAX, 1),
+            (u64::from(u32::MAX) / 100) as u32
         );
     }
 }

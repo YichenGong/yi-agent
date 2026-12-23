@@ -533,11 +533,9 @@ pub fn live_source_for(
     let prompt = composer_for(cfg, catalog);
     Some(
         binding.agent_source(crate::live_settings::binding::AgentSettingsContext {
-            // The declared window when present; otherwise the same 200k the start-up
-            // threshold computation uses.
-            model_context_length: cfg
-                .model_context_length
-                .unwrap_or(crate::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH),
+            // The declared window when present; `None` lets `combine_context_length`
+            // fall back to the same 200k the start-up threshold computation uses.
+            model_context_length: cfg.model_context_length.filter(|&v| v > 0),
             prompt,
         }),
     )

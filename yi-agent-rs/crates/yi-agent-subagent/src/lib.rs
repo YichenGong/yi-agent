@@ -89,7 +89,7 @@ struct WorkerParts {
     composer: Arc<yi_agent_runtime::live_settings::prompt::LivePromptComposer>,
     /// The declared context window of the model these parts were built for; the
     /// live threshold must divide by the real window, not a default.
-    model_context_length: u32,
+    model_context_length: Option<u32>,
     /// The human-facing model name for this task: the catalog entry the role
     /// resolved to, or the effective model string when nothing was hit. Written
     /// back to `tasks.model` so the task list shows what actually ran.
@@ -119,9 +119,7 @@ impl WorkerParts {
             yi_agent_runtime::bootstrap::build_agent_config(&effective, prompt.system_prompt);
         let composer =
             yi_agent_runtime::bootstrap::composer_for(&effective, prompt.catalog.as_ref());
-        let model_context_length = effective
-            .model_context_length
-            .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+        let model_context_length = effective.model_context_length.filter(|&v| v > 0);
         let display_model = hit.unwrap_or_else(|| effective.model.clone());
         Ok(Self {
             provider,
@@ -244,7 +242,7 @@ pub struct DaemonAgentWorkerFactory {
     /// 绑定时才有值：没有绑定就永远不构造来源，行为与历史逐字一致。
     live_static: Option<(
         Arc<yi_agent_runtime::live_settings::prompt::LivePromptComposer>,
-        u32,
+        Option<u32>,
     )>,
     /// 装了它，worker 启动前会把本次实际解析出的模型名回填到 `tasks.model`。
     /// 未装时行为与历史逐字一致（不回填）。
@@ -349,8 +347,7 @@ impl DaemonAgentWorkerFactory {
     ) -> Self {
         self.live_static = Some((
             yi_agent_runtime::bootstrap::composer_for(&cfg, self.catalog.as_ref()),
-            cfg.model_context_length
-                .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH),
+            cfg.model_context_length.filter(|&v| v > 0),
         ));
         self.live_settings = Some(binding);
         self
@@ -1911,6 +1908,7 @@ mod tests {
             compact_threshold: 160_000,
             compact_ratio: 80,
             model_context_length: None,
+            max_context_length: None,
             model_max_images: None,
             max_history_images: None,
             max_image_dimension: yi_agent_runtime::config::MAX_IMAGE_DIMENSION_DEFAULT,

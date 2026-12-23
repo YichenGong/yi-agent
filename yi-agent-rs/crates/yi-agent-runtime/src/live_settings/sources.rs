@@ -194,6 +194,19 @@ impl FrozenRuntimeSources {
         {
             insert_environment(&mut values, "compact.ratio", Value::from(value));
         }
+        if !values.contains_key("compact.max_context_length")
+            && let Some(value) = env_parse_in_range(
+                "YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH",
+                config::CONTEXT_LENGTH_MIN,
+                config::CONTEXT_LENGTH_MAX,
+            )
+        {
+            insert_environment(
+                &mut values,
+                "compact.max_context_length",
+                Value::from(value),
+            );
+        }
         if !values.contains_key("compact.user_budget_tokens")
             && let Some(value) = env_parse::<usize>("YI_AGENT_COMPACT_USER_BUDGET_TOKENS")
         {
@@ -418,7 +431,9 @@ fn env_parse_in_range(name: &str, min: u32, max: u32) -> Option<u32> {
 /// 取值能否装进该字段的 Rust 宽度。宽度由旧实现的反序列化类型决定。
 fn number_fits_key(key: &str, value: u64) -> bool {
     match key {
-        "agent.max_turns" | "compact.ratio" => u32::try_from(value).is_ok(),
+        "agent.max_turns" | "compact.ratio" | "compact.max_context_length" => {
+            u32::try_from(value).is_ok()
+        }
         "agent.max_direct_children" | "agent.max_resident_subagents" => {
             u16::try_from(value).is_ok()
         }
@@ -462,6 +477,8 @@ fn default_value(key: &str) -> Value {
         "agent.system_prompt" => Value::Null,
         "agent.skills_catalog_budget" => Value::from(config::SKILLS_CATALOG_BUDGET_DEFAULT as u64),
         "compact.ratio" => Value::from(config::COMPACT_RATIO_DEFAULT),
+        // 未设置的软上限在 JSON 里如实表达为 null：跟随模型声明窗口。
+        "compact.max_context_length" => Value::Null,
         "compact.user_budget_tokens" => Value::from(config::COMPACT_USER_BUDGET_DEFAULT as u64),
         "compact.tool_budget_tokens" => Value::from(config::COMPACT_TOOL_BUDGET_DEFAULT as u64),
         "startup.sandbox" => {
@@ -526,6 +543,11 @@ mod tests {
                 "compact.ratio",
                 Value::from(config::COMPACT_RATIO_DEFAULT),
                 Some(Value::from(55u32)),
+            ),
+            (
+                "compact.max_context_length",
+                Value::Null,
+                Some(Value::from(100_000u32)),
             ),
             (
                 "compact.user_budget_tokens",
@@ -789,6 +811,7 @@ mod tests {
             "YI_AGENT_SYSTEM_PROMPT",
             "YI_AGENT_SANDBOX",
             "YI_AGENT_COMPACT_RATIO",
+            "YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH",
             "YI_AGENT_MAX_HISTORY_IMAGES",
             "YI_AGENT_MAX_IMAGE_DIMENSION",
         ]);
@@ -799,6 +822,7 @@ mod tests {
         guard.set("YI_AGENT_COMPACT_RATIO", "0");
         guard.remove("YI_AGENT_SYSTEM_PROMPT");
         guard.remove("YI_AGENT_SANDBOX");
+        guard.remove("YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH");
         let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
         let resolved = frozen.resolve(&Settings::default());
         assert_eq!(
@@ -891,6 +915,9 @@ mod tests {
                 settings.agent.skills_catalog_budget = value.as_u64().map(|v| v as usize)
             }
             "compact.ratio" => settings.compact.ratio = value.as_u64().map(|v| v as u32),
+            "compact.max_context_length" => {
+                settings.compact.max_context_length = value.as_u64().map(|v| v as u32)
+            }
             "compact.user_budget_tokens" => {
                 settings.compact.user_budget_tokens = value.as_u64().map(|v| v as usize)
             }
@@ -932,6 +959,7 @@ mod tests {
             }
             "tui.notification_method" => Value::String("osc9".into()),
             "tui.notification_condition" => Value::String("always".into()),
+            "compact.max_context_length" => Value::from(300_000u64),
             _ => Value::from(1u64),
         }
     }
@@ -970,6 +998,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH`：区间内冻结为 Environment 来源，
+    /// 越界或非数字被丢弃（不冻结），不会把坏值带进表里。
+    #[test]
+    fn capture_freezes_compact_max_context_length_only_within_range() {
+        let _lock = crate::config::test_support::ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = EnvVarGuard::new(["YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH"]);
+        guard.set("YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH", "100000");
+
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
+        frozen.validate().unwrap();
+        let captured = frozen
+            .frozen("compact.max_context_length")
+            .expect("in-range env must be frozen");
+        assert_eq!(captured.value, Value::from(100_000u32));
+        assert_eq!(captured.source, ValueSource::Environment);
+
+        guard.set("YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH", "999");
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
+        assert!(
+            frozen.frozen("compact.max_context_length").is_none(),
+            "below CONTEXT_LENGTH_MIN must not be frozen"
+        );
+
+        guard.set("YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH", "10000001");
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
+        assert!(
+            frozen.frozen("compact.max_context_length").is_none(),
+            "above CONTEXT_LENGTH_MAX must not be frozen"
+        );
     }
 }
 
