@@ -2,6 +2,14 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## 最大上下文长度设置（spec 2026-12-23-max-context-length-settings-design）
+
+设计见 [最大上下文长度设置设计](../superpowers/specs/2026-12-23-max-context-length-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-max-context-length-settings.md)。
+
+- [x] 模型表单与运行参数页暴露最大上下文长度 — `desktop/src/lib/models.ts:58`/`:113`/`:229` 给 `ModelEntryView` / `EffectiveModel` / `ModelUpsertInput` 加 `context_length?: number | null`，导出与宿主一致的 `CONTEXT_LENGTH_MIN = 1000` / `CONTEXT_LENGTH_MAX = 10_000_000`（`:211`/`:212`），`upsertModel` 仅在三态显式给出时带 `context_length` 参数（`:253`，`undefined` 省略、`null` 清空）；`SettingsModelForm.tsx:223` 新增「最大上下文长度（tokens）」数字输入（`min/max/step` 与提示文案）；`SettingsModelsTab.tsx:222` 新增条目初始为空串、`:240` 编辑时从条目回填、`:256-279` 保存前整数与区间校验（非法显示 `settings.models.form.contextLengthInvalid` 阻止提交），空串发送 `context_length: null`、合法值发 `Number`；`SettingsRuntimeTab.tsx:118`/`:143` 补齐 `compact.max_context_length` 的 `fieldLabel` / `fieldDescription`；`desktop/src/lib/i18n/messages/{zh,en}/settings.ts` 成对补齐 5 个 key（`settings.runtime.field.compact.max_context_length.{label,description}`、`settings.models.form.contextLength{,Placeholder,Invalid}`）。判据：`cd desktop && npx vitest run src/components/SettingsModelForm.test.tsx src/components/SettingsModelsTab.test.tsx src/components/SettingsRuntimeTab.test.tsx src/lib/models.test.ts`（123 passed）；全量 `cd desktop && npm test`（240 文件 / 4113 passed）— [spec](../superpowers/specs/2026-12-23-max-context-length-settings-design.md) · [plan](../superpowers/plans/2026-12-23-max-context-length-settings.md) · Task 4
+
+
+
 ## 推理速度 Prefill 扣减缓存命中（spec 2026-12-23-prefill-speed-cache-exclusion-design）
 
 设计见 [Prefill 速度扣减缓存命中口径设计](../superpowers/specs/2026-12-23-prefill-speed-cache-exclusion-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-prefill-speed-cache-exclusion.md)。

@@ -1,5 +1,12 @@
 # yi-agent-subagent（共享子 Agent 运行时装配）
 
+## 最大上下文长度设置（spec 2026-12-23-max-context-length-settings-design）
+
+设计见 [最大上下文长度设置设计](../superpowers/specs/2026-12-23-max-context-length-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-max-context-length-settings.md)。
+
+- [x] worker 侧模型窗口改为 `Option<u32>` 透传软上限合并 — `crates/yi-agent-subagent/src/lib.rs:89`（`WorkerParts.model_context_length: Option<u32>`，不再预折 `200_000`）+ `:119`（`effective.model_context_length.filter(|&v| v > 0)`）+ `:347`（`live_static` 同口径）；`worker_launch.rs:155`/`:162` 的 `AgentSettingsContext` 原样透传，阈值由 runtime 侧 `combine_context_length` 与实时 `compact.max_context_length` 合并；`attach.rs` / `binding.rs` / `attach_lifecycle.rs` 的 `RuntimeConfig` 字面量补 `max_context_length: None`。判据：`just test-crate yi-agent-subagent`（147 passed）— [spec](../superpowers/specs/2026-12-23-max-context-length-settings-design.md) · [plan](../superpowers/plans/2026-12-23-max-context-length-settings.md) · Task 1
+
+
 ## 模块说明
 
 `yi-agent-subagent` 是「应用侧」子 Agent runtime 的共享 crate：它把项目 daemon 的
