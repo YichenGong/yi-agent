@@ -486,26 +486,27 @@ describe("InferenceTelemetryStore live rate 1s throttle", () => {
 });
 
 describe("InferenceTelemetryStore prefill/decode speeds and per-thread retention", () => {
-  it("computes prefillTokPerSec on first delta from prefillEst and settles with authoritative inputTokens on completion", () => {
+  it("waits for authoritative completion usage before updating prefillTokPerSec and uses prefillTokens", () => {
     let now = 1000;
     const store = new InferenceTelemetryStore({ now: () => now, scheduleFrame: (cb) => cb() });
 
     store.onCallStarted("t1", { model: "claude-x", prefillEst: 1000 });
     expect(store.snapshot("t1").prefillTokPerSec).toBeNull();
 
-    now = 1250; // 250ms elapsed => 1000 / 0.25s = 4000 tok/s
+    now = 1250; // First delta: record TTFT preview, but do not estimate prefillTokPerSec from prefillEst.
     store.onDelta("t1", "text", "hello");
     const duringDecode = store.snapshot("t1");
-    expect(duringDecode.prefillTokPerSec).toBeCloseTo(4000, 1);
+    expect(duringDecode.prefillTokPerSec).toBeNull();
     expect(duringDecode.lastTtftMs).toBe(250);
     expect(duringDecode.decodeTokPerSec).toBe(duringDecode.liveTokPerSec);
 
     now = 2250;
     store.onCallCompleted("t1", {
-      inputTokens: 1200,
+      inputTokens: 10000,
+      prefillTokens: 1200,
       outputTokens: 200,
-      ttftMs: 300, // 1200 / 0.3s = 4000 tok/s
-      decodeMs: 1000, // 200 / 1.0s = 200 tok/s
+      ttftMs: 300, // 1200 / 0.3s = 4000 tok/s (not 10000 / 0.3s)
+      decodeMs: 1000,
       totalMs: 1300,
       aborted: false,
     });
@@ -513,6 +514,92 @@ describe("InferenceTelemetryStore prefill/decode speeds and per-thread retention
     expect(settled.prefillTokPerSec).toBeCloseTo(4000, 1);
     expect(settled.decodeTokPerSec).toBeCloseTo(200, 1);
     expect(settled.lastTtftMs).toBe(300);
+  });
+
+  it("skips updating prefillTokPerSec on 100% cache hit (prefillTokens === 0) and keeps previous value", () => {
+    let now = 0;
+    const store = new InferenceTelemetryStore({ now: () => now, scheduleFrame: (cb) => cb() });
+
+    // First call: 100% cache hit when no prior speed exists => stays null, does NOT fall back to prefillEst.
+    store.onCallStarted("t1", { model: "gpt-x", prefillEst: 5000 });
+    now = 200;
+    store.onDelta("t1", "text", "hi");
+    now = 500;
+    store.onCallCompleted("t1", {
+      inputTokens: 5000,
+      prefillTokens: 0,
+      outputTokens: 50,
+      ttftMs: 200,
+      decodeMs: 300,
+      totalMs: 500,
+      aborted: false,
+    });
+    expect(store.snapshot("t1").prefillTokPerSec).toBeNull();
+
+    // Second call: real uncached prefill => updates to 2000 / 0.5s = 4000 tok/s.
+    store.onCallStarted("t1", { model: "gpt-x", prefillEst: 7000 });
+    now = 1500;
+    store.onCallCompleted("t1", {
+      inputTokens: 7000,
+      prefillTokens: 2000,
+      outputTokens: 100,
+      ttftMs: 500,
+      decodeMs: 500,
+      totalMs: 1000,
+      aborted: false,
+    });
+    expect(store.snapshot("t1").prefillTokPerSec).toBeCloseTo(4000, 1);
+
+    // Third call: 100% cache hit => skips update, keeps 4000 tok/s.
+    store.onCallStarted("t1", { model: "gpt-x", prefillEst: 7100 });
+    now = 2000;
+    store.onCallCompleted("t1", {
+      inputTokens: 7100,
+      prefillTokens: 0,
+      outputTokens: 100,
+      ttftMs: 150,
+      decodeMs: 350,
+      totalMs: 500,
+      aborted: false,
+    });
+    expect(store.snapshot("t1").prefillTokPerSec).toBeCloseTo(4000, 1);
+  });
+
+  it("does not fall back to prefillEst when completion has no real usage", () => {
+    let now = 0;
+    const store = new InferenceTelemetryStore({ now: () => now, scheduleFrame: (cb) => cb() });
+
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 4000 });
+    now = 200;
+    store.onDelta("t1", "text", "a");
+    now = 500;
+    store.onCallCompleted("t1", {
+      inputTokens: null,
+      prefillTokens: null,
+      outputTokens: null,
+      ttftMs: 200,
+      decodeMs: 300,
+      totalMs: 500,
+      aborted: false,
+    });
+    expect(store.snapshot("t1").prefillTokPerSec).toBeNull();
+  });
+
+  it("falls back to inputTokens when legacy backend omits prefillTokens", () => {
+    let now = 0;
+    const store = new InferenceTelemetryStore({ now: () => now, scheduleFrame: (cb) => cb() });
+
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 9000 });
+    now = 500;
+    store.onCallCompleted("t1", {
+      inputTokens: 1200,
+      outputTokens: 100,
+      ttftMs: 300, // legacy fallback: 1200 / 0.3s = 4000 tok/s (not 9000 / 0.3s)
+      decodeMs: 500,
+      totalMs: 800,
+      aborted: false,
+    });
+    expect(store.snapshot("t1").prefillTokPerSec).toBeCloseTo(4000, 1);
   });
 
   it("retains last measured prefill/decode speeds within the same thread across turns and resets turn sums on new settlement", () => {

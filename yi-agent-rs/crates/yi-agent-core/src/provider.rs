@@ -105,6 +105,20 @@ impl TokenUsage {
             .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
             .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
     }
+
+    /// 本次请求实际需要 prefill 计算的 token 数（总 prompt 长度减去缓存读取命中）。
+    ///
+    /// - OpenAI 系（`input_tokens_exclude_cache == false`）：
+    ///   `prompt_total_tokens() == input_tokens`，减去 `cache_read_input_tokens`
+    ///   得到未命中缓存的新增 prefill token 数。
+    /// - Anthropic 原生（`input_tokens_exclude_cache == true`）：
+    ///   `prompt_total_tokens() == input_tokens + cache_read + cache_creation`，
+    ///   减去 `cache_read_input_tokens` 得到 `input_tokens + cache_creation`
+    ///   （首次写入缓存的 token 同样需要本次 prefill 计算）。
+    pub fn uncached_prefill_tokens(&self) -> u32 {
+        self.prompt_total_tokens()
+            .saturating_sub(self.cache_read_input_tokens.unwrap_or(0))
+    }
 }
 
 /// Reasoning 增量的种类：完整思考正文 vs 结构化摘要。
@@ -659,6 +673,65 @@ mod tests {
             input_tokens_exclude_cache: true,
         };
         assert_eq!(u.prompt_total_tokens(), 42);
+    }
+
+    #[test]
+    fn uncached_prefill_tokens_subtracts_cache_read_for_openai_and_anthropic() {
+        // OpenAI style: input_tokens includes cache_read
+        let openai_partial = TokenUsage {
+            input_tokens: 10_000,
+            output_tokens: 200,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: Some(8_000),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: false,
+        };
+        assert_eq!(openai_partial.uncached_prefill_tokens(), 2_000);
+
+        // OpenAI 100% cache hit
+        let openai_full_hit = TokenUsage {
+            input_tokens: 10_000,
+            output_tokens: 50,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: Some(10_000),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: false,
+        };
+        assert_eq!(openai_full_hit.uncached_prefill_tokens(), 0);
+
+        // OpenAI malformed cache_read > input_tokens saturates at 0
+        let openai_underflow = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: Some(250),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: false,
+        };
+        assert_eq!(openai_underflow.uncached_prefill_tokens(), 0);
+
+        // Anthropic native: input_tokens excludes cache_read and cache_creation;
+        // cache_creation still requires prefill computation, cache_read does not.
+        let anthropic_mixed = TokenUsage {
+            input_tokens: 500,
+            output_tokens: 100,
+            cache_creation_input_tokens: Some(1_500),
+            cache_read_input_tokens: Some(8_000),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: true,
+        };
+        assert_eq!(anthropic_mixed.uncached_prefill_tokens(), 2_000);
+
+        // Anthropic 100% cache hit (input=0, cache_creation=0, cache_read=8000)
+        let anthropic_full_hit = TokenUsage {
+            input_tokens: 0,
+            output_tokens: 50,
+            cache_creation_input_tokens: Some(0),
+            cache_read_input_tokens: Some(8_000),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: true,
+        };
+        assert_eq!(anthropic_full_hit.uncached_prefill_tokens(), 0);
     }
 
     #[test]

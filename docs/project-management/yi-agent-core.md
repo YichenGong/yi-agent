@@ -16,6 +16,12 @@ yi-agent 的核心库，定义消息模型、工具系统、Provider 抽象和 A
 
 - [x] 旁问快照不再追加 `Role::User` 边界、改裁到末尾 `Role::Assistant`；`SIDE_BOUNDARY` 并入 system prompt；删除 `yi-agent-tools/src/side_read/` — [spec](../superpowers/specs/2026-11-30-side-conversation-simplification-design.md) §3.2 · [plan](../superpowers/plans/2026-11-30-side-conversation-simplification.md) Task 1。`crates/yi-agent-core/src/side_context.rs`：`snapshot_for_side`（`:145`）在 `sanitize_side_blocks` 后裁掉尾部未回答的 `Role::User`，确保旁支首问入栈后严格角色交替（`snapshot_does_not_end_with_user_boundary_or_trailing_unanswered_user`）；`SIDE_BOUNDARY`（`:22`）合并进 `SIDE_SYSTEM_POLICY`，`side_agent_config`（`:76`）/`side_system_prompt`（`:199`）幂等追加（`side_agent_config_includes_boundary_and_policy_in_system_prompt`）。`crates/yi-agent-tools/src/side_read/` 整目录已删除（`ls crates/yi-agent-tools/src/ | grep side` 无输出）。判据：`cargo nextest run --all-features -p yi-agent-core -E 'test(side)'` → 49 passed。
 
+## Prefill 速度扣减缓存命中口径（spec 2026-12-23-prefill-speed-cache-exclusion-design）
+
+设计见 [Prefill 速度扣减缓存命中口径设计](../superpowers/specs/2026-12-23-prefill-speed-cache-exclusion-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-prefill-speed-cache-exclusion.md)。
+
+- [x] `TokenUsage::uncached_prefill_tokens()` 与 `InferenceCallCompleted.prefill_tokens` — `crates/yi-agent-core/src/provider.rs:112` 新增 `prompt_total_tokens().saturating_sub(cache_read_input_tokens.unwrap_or(0))`（OpenAI：`input_tokens - cache_read`；Anthropic 原生：`input_tokens + cache_creation`；`cache_read > input_tokens` 饱和到 0），`crates/yi-agent-core/src/agent.rs:510` 的 `AgentEvent::InferenceCallCompleted` 新增 `prefill_tokens: Option<u64>`，`emit_inference_completed` 在 `agent.rs:3259` 赋 `usage.map(|u| u64::from(u.uncached_prefill_tokens()))`，`input_tokens` 语义不变。判据：`cargo nextest run --all-features -p yi-agent-core -E 'test(uncached_prefill_tokens) | test(inference_call_completed_reports_uncached_prefill_tokens)'`（2 passed）— [spec](../superpowers/specs/2026-12-23-prefill-speed-cache-exclusion-design.md) §3.1-3.2 · [plan](../superpowers/plans/2026-12-23-prefill-speed-cache-exclusion.md) Task 1
+
 ## 范围边界
 
 **做什么：**

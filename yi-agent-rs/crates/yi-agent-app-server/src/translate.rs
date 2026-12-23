@@ -730,6 +730,7 @@ impl Translator {
                 call_seq,
                 model,
                 input_tokens,
+                prefill_tokens,
                 output_tokens,
                 ttft_ms,
                 decode_ms,
@@ -742,6 +743,7 @@ impl Translator {
                         call_seq,
                         model,
                         input_tokens,
+                        prefill_tokens,
                         output_tokens,
                         ttft_ms,
                         decode_ms,
@@ -1098,6 +1100,7 @@ mod tests {
                 call_seq: 1,
                 model: "m".into(),
                 input_tokens: Some(500),
+                prefill_tokens: Some(120),
                 output_tokens: Some(80),
                 ttft_ms: Some(120),
                 decode_ms: 400,
@@ -1146,6 +1149,7 @@ mod tests {
             call_seq: 1,
             model: "chip-model".into(),
             input_tokens: Some(800),
+            prefill_tokens: Some(120),
             output_tokens: Some(100),
             ttft_ms: Some(90),
             decode_ms: 500,
@@ -1157,6 +1161,7 @@ mod tests {
             [Notification::InferenceCompleted {
                 decode_ms: 500,
                 output_tokens: Some(100),
+                prefill_tokens: Some(120),
                 ..
             }]
         ));
@@ -1173,6 +1178,42 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    /// `prefill_tokens` 必须原样透传到线协议，包含 100% 命中缓存（`Some(0)`）
+    /// 与「无 usage」（`None`）两种情况，供前端区分「跳过更新」与「回退兼容」。
+    #[test]
+    fn inference_completed_forwards_prefill_tokens_verbatim() {
+        let mut t = Translator::new("th1".into(), UsageTotals::default())
+            .with_inference_telemetry_gate(Arc::new(|| true));
+
+        for value in [Some(0u64), Some(120), None] {
+            let n = t.on_event(AgentEvent::InferenceCallCompleted {
+                call_seq: 1,
+                model: "m".into(),
+                input_tokens: Some(500),
+                prefill_tokens: value,
+                output_tokens: Some(80),
+                ttft_ms: Some(120),
+                decode_ms: 400,
+                total_ms: 520,
+                aborted: false,
+            });
+            assert!(
+                matches!(
+                    n.as_slice(),
+                    [Notification::InferenceCompleted {
+                        thread_id,
+                        input_tokens: Some(500),
+                        prefill_tokens,
+                        output_tokens: Some(80),
+                        aborted: false,
+                        ..
+                    }] if thread_id == "th1" && *prefill_tokens == value
+                ),
+                "prefill_tokens must be forwarded verbatim for {value:?}: {n:?}"
+            );
+        }
     }
 
     /// 跨 turn 的序号隔离与重试归因。
