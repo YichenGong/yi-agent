@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-updater",
+  "description": "Desktop-only auto-update and restart permissions. Kept out of default.json because tauri-plugin-updater / tauri-plugin-process are target-gated away from iOS/Android, and tauri-build validates capability permissions against compiled plugin ACLs for the current target.",
+  "windows": [
+    "main"
+  ],
+  "platforms": ["macOS", "windows", "linux"],
+  "permissions": [
+    "updater:default",
+    "process:allow-restart"
+  ]
+}
