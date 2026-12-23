@@ -630,6 +630,9 @@ async function main() {
       }
       updaterSigPath = sigPath;
     } else {
+      // Remove a stale signature from a previous signed build so an unsigned
+      // build can never ship a mismatched .sig (mirrors package-npm-app.sh).
+      rmSync(join(releaseDir, `${nsisName}.sig`), { force: true });
       log("updater signing skipped: TAURI_SIGNING_PRIVATE_KEY not set");
     }
 

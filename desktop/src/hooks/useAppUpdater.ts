@@ -56,6 +56,10 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
 
   const updateRef = useRef<UpdateLike | null>(null);
   const mountedRef = useRef(true);
+  // Synchronous "install in flight" flag: stateRef only updates after React
+  // commits, so rapid installUpdate() calls and late-resolving quiet checks
+  // must not rely on reducer state alone.
+  const installingRef = useRef(false);
   const checkRef = useRef(checkFn);
   checkRef.current = checkFn;
   const relaunchRef = useRef(relaunchFn);
@@ -75,7 +79,12 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
     dispatch({ type: "check_start" });
     try {
       const found = await checkRef.current();
-      if (!mountedRef.current) {
+      if (
+        !mountedRef.current ||
+        installingRef.current ||
+        stateRef.current.phase === "downloading" ||
+        stateRef.current.phase === "installing"
+      ) {
         if (found) void found.close().catch(() => {});
         return;
       }
@@ -126,11 +135,15 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
 
   const installUpdate = useCallback(async () => {
     const cur = stateRef.current;
-    if (cur.phase === "downloading" || cur.phase === "installing") return;
+    if (installingRef.current || cur.phase === "downloading" || cur.phase === "installing") {
+      return;
+    }
+    installingRef.current = true;
 
     let target = updateRef.current;
     const fallbackVersion =
       cur.phase === "available" || cur.phase === "error" ? cur.version : "";
+    let relaunched = false;
 
     try {
       if (!target) {
@@ -167,6 +180,7 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
       if (!mountedRef.current) return;
       dispatch({ type: "install_start" });
       await relaunchRef.current();
+      relaunched = true;
     } catch (err) {
       if (!mountedRef.current) return;
       const version = target?.version || fallbackVersion;
@@ -175,6 +189,10 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
         version,
         message: formatError(err),
       });
+    } finally {
+      // Keep the flag set once relaunch succeeded (the process is about to be
+      // replaced); reset on every other path so retry is possible.
+      if (!relaunched) installingRef.current = false;
     }
   }, [replaceUpdateHandle]);
 
