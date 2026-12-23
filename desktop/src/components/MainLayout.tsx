@@ -788,6 +788,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   // 侧栏那行要能标出「当前看的就是这个项目的板」。
                   activeKanbanProject={kanbanProject}
                   isMobile={isMobile}
+                  onCollapseSidebar={isMobile ? undefined : sess.toggleSidebarCollapsed}
                   statusStale={offline || syncStale}
                   leadAgentEnabled={leadAgentEnabled === true}
                   // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
