@@ -466,6 +466,45 @@ describe("InferenceTelemetryStore live rate 1s throttle", () => {
     expect(snap.turnAvgTokPerSec).toBeCloseTo(200, 6);
   });
 
+  it("ignores stray onDelta calls after onCallCompleted until the next onCallStarted", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 400 });
+    clock.now = 100;
+    store.onDelta("t1", "text", "hello");
+    clock.now = 600;
+    store.onCallCompleted("t1", {
+      inputTokens: 400,
+      outputTokens: 100,
+      ttftMs: 100,
+      decodeMs: 500,
+      totalMs: 600,
+      aborted: false,
+    });
+    const afterComplete = store.snapshot("t1");
+    const samplesBefore = afterComplete.samples.length;
+    const waterfallBefore = afterComplete.waterfall.length;
+
+    // Simulate tool output or stray delta arriving during tool phase before next LLM call.
+    clock.now = 800;
+    store.onDelta("t1", "text", "cargo build output line\n".repeat(20));
+    const duringTool = store.snapshot("t1");
+    expect(duringTool.liveTokPerSec).toBeNull();
+    expect(duringTool.samples.length).toBe(samplesBefore);
+    expect(duringTool.waterfall.length).toBe(waterfallBefore);
+
+    // Next LLM call resumes accepting deltas normally.
+    clock.now = 1000;
+    store.onCallStarted("t1", { model: "claude-x", prefillEst: 500 });
+    clock.now = 1100;
+    store.onDelta("t1", "text", "next reply");
+    const nextCall = store.snapshot("t1");
+    expect(nextCall.phase).toBe("decode");
+    expect(nextCall.waterfall.length).toBeGreaterThan(waterfallBefore);
+  });
+
   it("resets throttle timestamp on onCallStarted so a new call displays its first delta immediately", () => {
     const clock = { now: 0 };
     const { store } = makeStore(clock);

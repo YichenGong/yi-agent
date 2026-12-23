@@ -236,6 +236,8 @@ interface ThreadState {
    * 否则等待首字期间会整屏回退成 `--`。
    */
   pendingTurnReset: boolean;
+  /** 本次 LLM 调用是否已结算；为 true 时丢弃后续游离/工具期 delta，直到下一次 `onCallStarted` 或新回合。 */
+  callCompleted: boolean;
 }
 
 function createThreadState(now: number): ThreadState {
@@ -268,6 +270,7 @@ function createThreadState(now: number): ThreadState {
     prefillTokPerSec: null,
     lastDecodeTokPerSec: null,
     pendingTurnReset: false,
+    callCompleted: false,
   };
 }
 
@@ -315,6 +318,7 @@ export class InferenceTelemetryStore {
   onTurnStarted(threadId: string): void {
     const state = this.ensure(threadId);
     state.pendingTurnReset = true;
+    state.callCompleted = false;
     // 回合边界没有正在进行的调用：phase 回到 idle（旧实现靠整份新状态达到同一
     // 效果）。这只影响阶段字段，不动任何已保留的读数。
     state.phase = "idle";
@@ -329,6 +333,7 @@ export class InferenceTelemetryStore {
   onTurnCompleted(threadId: string): void {
     const state = this.threads.get(threadId);
     if (!state) return;
+    state.callCompleted = false;
     state.phase = "idle";
     state.arrivals = [];
     state.displayedLiveTokPerSec = null;
@@ -339,6 +344,7 @@ export class InferenceTelemetryStore {
   onCallStarted(threadId: string, payload: CallStartedPayload): void {
     const state = this.ensure(threadId);
     const now = this.now();
+    state.callCompleted = false;
     state.phase = "prefill";
     state.model = payload.model;
     state.callSeq += 1;
@@ -358,6 +364,7 @@ export class InferenceTelemetryStore {
   onDelta(threadId: string, channel: WaterfallChannel, text: string): void {
     if (!text) return;
     const state = this.ensure(threadId);
+    if (state.callCompleted) return;
     const now = this.now();
 
     if (state.phase !== "tool") {
@@ -488,6 +495,7 @@ export class InferenceTelemetryStore {
 
     // Phase is owned by call lifecycle: the next onCallStarted resets it to
     // "prefill", onToolTiming flips it to "tool", onTurnCompleted to "idle".
+    state.callCompleted = true;
     this.notify();
   }
 
