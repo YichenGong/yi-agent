@@ -177,6 +177,7 @@ function Fixture() {
             onRemoveKanban={noop}
             activeKanbanProject={null}
             isMobile={false}
+            onCollapseSidebar={noop}
             statusStale={false}
             onOpenSettings={noop}
             onLinkFolder={noop}
