@@ -87,6 +87,12 @@
   --stop-bg: rgb(239 68 68 / 0.18);
   --stop-border: rgb(239 68 68 / 0.38);
   --stop-fg: #fca5a5;
+  /* 附件卡片文件类型徽标底色（白字前景） */
+  --attach-badge-pdf: #c94141;
+  --attach-badge-doc: #3b82f6;
+  --attach-badge-sheet: #2ea043;
+  --attach-badge-web: #d97706;
+  --attach-badge-text: #64748b;
   /* 输入卡片与下拉浮层语义阴影 */
   --composer-shadow: 0 4px 14px -2px rgb(0 0 0 / 0.35), 0 1px 3px rgb(0 0 0 / 0.25);
   --composer-shadow-home: 0 6px 20px -4px rgb(0 0 0 / 0.42), 0 2px 6px rgb(0 0 0 / 0.28);
@@ -144,6 +150,11 @@
   --stop-bg: #fee2e2;
   --stop-border: #fecaca;
   --stop-fg: #b91c1c;
+  --attach-badge-pdf: #d94848;
+  --attach-badge-doc: #2f6feb;
+  --attach-badge-sheet: #1f883d;
+  --attach-badge-web: #c26a19;
+  --attach-badge-text: #5a6473;
   --composer-shadow: 0 2px 10px -2px rgb(15 23 42 / 0.06), 0 1px 3px rgb(15 23 42 / 0.04);
   --composer-shadow-home: 0 4px 16px -3px rgb(15 23 42 / 0.08), 0 1px 4px rgb(15 23 42 / 0.04);
   --composer-shadow-focus: 0 4px 18px -2px rgb(15 23 42 / 0.10), 0 1px 4px rgb(15 23 42 / 0.05);
@@ -183,6 +194,11 @@
   --color-stop-bg: var(--stop-bg);
   --color-stop-border: var(--stop-border);
   --color-stop-fg: var(--stop-fg);
+  --color-attach-badge-pdf: var(--attach-badge-pdf);
+  --color-attach-badge-doc: var(--attach-badge-doc);
+  --color-attach-badge-sheet: var(--attach-badge-sheet);
+  --color-attach-badge-web: var(--attach-badge-web);
+  --color-attach-badge-text: var(--attach-badge-text);
 }
 
 /* 输入卡片语义阴影:默认 / 首页变体 / 聚焦态。 */
