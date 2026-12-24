@@ -13,6 +13,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 const step = (n: number, files: string[] = [], skipped = false): PreviewStep => ({
@@ -473,5 +474,45 @@ describe("usePreviewState", () => {
     expect(latest!.detectedUrls).toEqual([
       { url: "http://localhost:5173", processId: "a", processName: "dev-a" },
     ]);
+  });
+});
+
+describe("LiveStageGuide integration", () => {
+  it("shows the guide card by default on first visit and persists dismissal", () => {
+    localStorage.clear();
+    const { unmount } = renderPanel(makeState({ url: "" }));
+
+    expect(screen.getByTestId("live-stage-guide-card")).toBeTruthy();
+    const toggle = screen.getByTestId("preview-guide-toggle");
+    expect(toggle.textContent).toBe("使用说明");
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(screen.getByTestId("live-stage-guide-dismiss"));
+    expect(screen.queryByTestId("live-stage-guide-card")).toBeNull();
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(localStorage.getItem("yi-agent.liveStage.guide.seen")).toBe("v1");
+
+    unmount();
+
+    renderPanel(makeState({ url: "" }));
+    expect(screen.queryByTestId("live-stage-guide-card")).toBeNull();
+    expect(screen.getByTestId("preview-guide-toggle").getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("can be reopened and collapsed via the toolbar button at any time", () => {
+    localStorage.setItem("yi-agent.liveStage.guide.seen", "v1");
+    renderPanel(makeState());
+
+    expect(screen.queryByTestId("live-stage-guide-card")).toBeNull();
+    const toggle = screen.getByTestId("preview-guide-toggle");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("live-stage-guide-card")).toBeTruthy();
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("live-stage-guide-card")).toBeNull();
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
   });
 });
