@@ -919,6 +919,7 @@ mod tests {
         let result = tool(&tmp)
             .call(serde_json::json!({ "path": "budget.xlsx", "rows": "5-1" }))
             .await;
+        assert!(result.is_error, "invalid rows spec must be an error");
         let text = format!("{result:?}");
         assert!(text.contains("invalid rows spec"), "got: {text}");
     }
@@ -933,5 +934,16 @@ mod tests {
         assert_eq!(sheet["type"], "string");
         let rows = props.get("rows").expect("missing rows property");
         assert_eq!(rows["type"], "string");
+    }
+
+    #[test]
+    fn builtin_registration_includes_read_document() {
+        let tmp = TempDir::new().unwrap();
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        crate::register_builtin_tools(&mut registry, tmp.path().to_path_buf());
+        assert!(
+            registry.get("read_document").is_some(),
+            "read_document must be registered for every builtin tool set"
+        );
     }
 }
