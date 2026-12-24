@@ -26,4 +26,10 @@ describe("HomeHero", () => {
     const hero = screen.getByTestId("home-hero");
     expect(hero.querySelector("h1")?.textContent).toBe("开始构建你的想法");
   });
+
+  it("uses mt-auto so home empty layout centers without clipping top overflow", () => {
+    const { container } = render(<HomeHero />);
+    const root = container.firstElementChild as HTMLElement;
+    expect(root.className.split(/\s+/)).toContain("mt-auto");
+  });
 });

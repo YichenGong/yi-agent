@@ -933,7 +933,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               <div
                 className={
                   isHomeEmpty
-                    ? "relative flex min-h-0 flex-1 flex-col items-center justify-center px-6 pb-12"
+                    ? "relative flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 pt-6 pb-12"
                     : "relative flex min-h-0 min-w-0 flex-1 flex-col"
                 }
               >
@@ -1142,7 +1142,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                 {isHomeEmpty ? searchBar : null}
                 <div
                   key="composer"
-                  className={isHomeEmpty ? "w-full max-w-3xl" : "w-full px-4"}
+                  className={isHomeEmpty ? "mb-auto w-full max-w-3xl shrink-0" : "w-full px-4"}
                 >
                   <div
                     data-composer-inner=""
