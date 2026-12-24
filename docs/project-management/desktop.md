@@ -2,6 +2,12 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## CES Demo 模式开关与首轮延迟重命名（spec 2026-12-24-ces-demo-mode-design）
+
+设计见 [CES Demo 模式开关设计](../superpowers/specs/2026-12-24-ces-demo-mode-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-ces-demo-mode.md)。设置 → 特色功能新增「CES Demo 模式」开关（`ces_demo_enabled`，默认关闭，fail-closed）。开启后首轮会话自动重命名推迟到主 turn 正常完成落盘之后再执行；关闭时行为不变。
+
+- [x] 桌面端 CES Demo 开关全链路（`cesDemo` 工具、i18n、设置页与握手采纳）— `desktop/src/lib/cesDemo.ts` 新增 `CES_DEMO_KEY`（`"ces_demo_enabled"`，:4）、`parseCesDemo`（:7，严格 `raw === true`）、`cesDemoFromSettings`（:12，缺省/非对象/非布尔回退 `false`）、`writeCesDemo`（:20，经 `RPC.uiSettingsWrite` 落盘）；i18n 在 `desktop/src/lib/i18n/messages/zh/settings.ts:43-46` 与 `en/settings.ts:33-36` 对称新增 `settings.features.cesDemo` / `.cesDemoToggle` / `.cesDemoHint`（spec §3.5 文案）；`desktop/src/components/SettingsFeaturesTab.tsx:49-50` 新增可选 props `cesDemoEnabled` / `onToggleCesDemo`、`:70-71` 两者任一缺省即不渲染、`:122-137` 渲染开关并在勾选时回调 `onToggleCesDemo`；`SettingsDialog.tsx:155-156`/`:499-500` 透传；`MainLayout.tsx:294-295`/`:437-438`/`:1395-1396` 接线且手机端传 `undefined` 隐藏；`useHandshakeRecovery.ts:461`/`:548-553` 在 `ui/settings/read` 同一趟里以 `cesDemoFromSettings` 采纳（仅用户未拨动时）；`App.tsx:506` 新增 `cesDemoEnabled` 状态（默认 `false`）、`:568` `cesDemoTouchedRef`、`:1656-1665` `onToggleCesDemo`（先 `writeCesDemo`，成功才改本地状态，失败保持原值），并把两回调接入 `createHandshakeRecovery` 与 `MainLayout` 模型（`:2267-2268`、`:3228-3229`）。判据：`cd desktop && npx vitest run src/lib/cesDemo.test.ts src/components/SettingsFeaturesTab.test.tsx src/components/SettingsDialog.test.tsx src/hooks/useHandshakeRecovery.test.ts src/App.test.tsx`（全绿；`App.test.tsx:12867` 起 `describe("App CES Demo 模式开关")` 5 项）；`cd desktop && npm test`（246 文件 / 4185 passed）；`cd desktop && npx tsc --noEmit`（exit 0） — [spec](../superpowers/specs/2026-12-24-ces-demo-mode-design.md) · [plan](../superpowers/plans/2026-12-24-ces-demo-mode.md)
+
 ## 侧栏底栏与主会话状态栏分隔线对齐（spec 2026-12-24-footer-divider-alignment-design）
 
 设计见 [底栏分隔线对齐设计](../superpowers/specs/2026-12-24-footer-divider-alignment-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-footer-divider-alignment.md)。左侧 `ThreadSidebar` 设置区与右侧窗口级 `StatusBar` 上边框原先一高一低（41px vs 33px，右侧还画在窗口底边的 `border-b` 上），现共享同一高度 token，两侧 `border-t border-line` 首尾相接成一条直线。
