@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ATTACHMENT_EXTENSIONS,
   attachmentProblem,
+  classifyDroppedPaths,
   fileNameOf,
   imageAttachmentProblem,
   MAX_ATTACHMENT_BYTES,
@@ -64,5 +65,44 @@ describe("ATTACHMENT_EXTENSIONS", () => {
     for (const ext of ["pdf", "docx", "txt", "md", "csv", "html", "htm", "rtf"]) {
       expect(ATTACHMENT_EXTENSIONS).toContain(ext);
     }
+  });
+});
+
+describe("classifyDroppedPaths", () => {
+  it("routes whitelisted documents and images to attachments and others to textPaths", () => {
+    const res = classifyDroppedPaths([
+      "/tmp/10_ES_2021.PDF",
+      "/tmp/photo.png",
+      "/Users/me/My Docs",
+      "/repo/src/main.rs",
+      "/tmp/notes.md",
+      "/tmp/diagram.WEBP",
+    ]);
+
+    expect(res.attachments).toEqual([
+      { path: "/tmp/10_ES_2021.PDF", name: "10_ES_2021.PDF", size: 0, kind: "document" },
+      { path: "/tmp/photo.png", name: "photo.png", size: 0, kind: "image" },
+      { path: "/tmp/notes.md", name: "notes.md", size: 0, kind: "document" },
+      { path: "/tmp/diagram.WEBP", name: "diagram.WEBP", size: 0, kind: "image" },
+    ]);
+    expect(res.textPaths).toEqual(["/Users/me/My Docs", "/repo/src/main.rs"]);
+  });
+
+  it("deduplicates identical attachment paths within a single drop while keeping order", () => {
+    const res = classifyDroppedPaths([
+      "/tmp/a.pdf",
+      "/tmp/a.pdf",
+      "/tmp/b.jpg",
+      "/tmp/b.jpg",
+    ]);
+    expect(res.attachments).toEqual([
+      { path: "/tmp/a.pdf", name: "a.pdf", size: 0, kind: "document" },
+      { path: "/tmp/b.jpg", name: "b.jpg", size: 0, kind: "image" },
+    ]);
+    expect(res.textPaths).toEqual([]);
+  });
+
+  it("handles empty input", () => {
+    expect(classifyDroppedPaths([])).toEqual({ attachments: [], textPaths: [] });
   });
 });
