@@ -64,6 +64,20 @@ describe("StatusBar", () => {
     expect(container.firstElementChild?.className).toContain("app-statusbar");
   });
 
+  it("uses a top border and shared footer height token to align with the sidebar footer", () => {
+    const { container } = render(
+      bar({ cwd: "/w", status: "connected", totals: null, fallbackUsage: null }),
+    );
+    const root = container.firstElementChild as HTMLElement;
+    const tokens = root.className.split(/\s+/);
+    expect(tokens).toContain("app-statusbar");
+    expect(tokens).toContain("border-t");
+    expect(tokens).toContain("border-line");
+    expect(tokens).toContain("h-[var(--app-footer-height)]");
+    expect(tokens).toContain("shrink-0");
+    expect(tokens).not.toContain("border-b");
+  });
+
   it("offers a re-pair entry only when the host passes one", () => {
     const { rerender } = render(bar({ cwd: "/w", status: "connecting", totals: null, fallbackUsage: null }));
     expect(screen.queryByRole("button", { name: "重新配对" })).toBeNull();

@@ -2757,7 +2757,10 @@ export function ThreadSidebar({
         </div>
       </div>
       {selectionBar}
-      <div className="mt-auto flex items-center gap-1.5 border-t border-line p-2">
+      <div
+        data-sidebar-footer=""
+        className="mt-auto flex h-[var(--app-footer-height)] shrink-0 items-center gap-1.5 border-t border-line px-2"
+      >
         <button
           type="button"
           aria-label={t("sidebar.settings")}

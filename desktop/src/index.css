@@ -92,6 +92,8 @@
   --composer-shadow-home: 0 6px 20px -4px rgb(0 0 0 / 0.42), 0 2px 6px rgb(0 0 0 / 0.28);
   --composer-shadow-focus: 0 6px 22px -2px rgb(0 0 0 / 0.48), 0 1px 4px rgb(0 0 0 / 0.32);
   --popover-shadow: 0 12px 32px -6px rgb(0 0 0 / 0.55), 0 2px 10px -2px rgb(0 0 0 / 0.35);
+  /* 左右底栏（侧栏设置区与主区 StatusBar）共享高度，保证两侧 border-t 严格齐平。 */
+  --app-footer-height: 41px;
 }
 
 [data-theme="light"] {

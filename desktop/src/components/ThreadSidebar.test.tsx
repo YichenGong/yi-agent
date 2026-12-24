@@ -960,6 +960,17 @@ describe("ThreadSidebar pinned section", () => {
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
   });
 
+  it("anchors the footer to the shared footer height token with a top divider", () => {
+    const { container } = renderSidebar();
+    const footer = container.querySelector<HTMLElement>("[data-sidebar-footer]");
+    expect(footer).not.toBeNull();
+    const tokens = footer!.className.split(/\s+/);
+    expect(tokens).toContain("border-t");
+    expect(tokens).toContain("border-line");
+    expect(tokens).toContain("h-[var(--app-footer-height)]");
+    expect(tokens).toContain("shrink-0");
+  });
+
   it("shows the running-session count beside the settings button", () => {
     const statuses = new Map<string, ThreadStatus>([
       ["1", "running"],
