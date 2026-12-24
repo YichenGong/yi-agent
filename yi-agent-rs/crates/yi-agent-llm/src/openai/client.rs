@@ -31,29 +31,6 @@ const TRANSIENT_RETRY_ATTEMPTS: u32 = 2;
 /// 首次重投前的等待；随后指数退避（`base * 2^(attempt-1)`）。
 const TRANSIENT_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 
-#[cfg(test)]
-mod tests {
-    use super::{DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECS, TRANSIENT_RETRY_ATTEMPTS};
-
-    #[test]
-    fn default_stream_timeout_is_five_minutes() {
-        assert_eq!(DEFAULT_TIMEOUT_SECS, 300);
-    }
-
-    #[test]
-    fn transient_rejection_retry_budget_is_bounded() {
-        assert_eq!(TRANSIENT_RETRY_ATTEMPTS, 2);
-    }
-
-    /// base_url 语义 = 含版本段的 API 根：默认值必须自带 `/v1`,
-    /// 否则拼出的路径会缺 `/v1`（这正是本次要修的老问题）。
-    #[test]
-    fn default_base_url_carries_the_version_segment() {
-        assert_eq!(DEFAULT_BASE_URL, "https://api.openai.com/v1");
-        assert!(DEFAULT_BASE_URL.ends_with("/v1"));
-    }
-}
-
 /// Configuration for constructing an [`OpenaiProvider`].
 ///
 /// All fields optional — resolved with the following priority:
@@ -410,5 +387,28 @@ impl Provider for OpenaiProvider {
             Err(PostError::Transport(e)) => Err(e),
             Err(PostError::Status(status, body)) => Err(map_status_error_from(status, &body)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECS, TRANSIENT_RETRY_ATTEMPTS};
+
+    #[test]
+    fn default_stream_timeout_is_five_minutes() {
+        assert_eq!(DEFAULT_TIMEOUT_SECS, 300);
+    }
+
+    #[test]
+    fn transient_rejection_retry_budget_is_bounded() {
+        assert_eq!(TRANSIENT_RETRY_ATTEMPTS, 2);
+    }
+
+    /// base_url 语义 = 含版本段的 API 根：默认值必须自带 `/v1`,
+    /// 否则拼出的路径会缺 `/v1`（这正是本次要修的老问题）。
+    #[test]
+    fn default_base_url_carries_the_version_segment() {
+        assert_eq!(DEFAULT_BASE_URL, "https://api.openai.com/v1");
+        assert!(DEFAULT_BASE_URL.ends_with("/v1"));
     }
 }
