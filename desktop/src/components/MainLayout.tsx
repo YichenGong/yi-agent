@@ -291,6 +291,8 @@ export interface MainLayoutModel {
     onToggleInferenceTelemetry: (next: boolean) => void;
     liveStageEnabled: boolean;
     onToggleLiveStage: (next: boolean) => void;
+    cesDemoEnabled: boolean;
+    onToggleCesDemo: (next: boolean) => void;
     buildKind: "dev" | "release" | "nogit" | null;
     restartSidecar: () => void;
   };
@@ -432,6 +434,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     onToggleInferenceTelemetry,
     liveStageEnabled,
     onToggleLiveStage,
+    cesDemoEnabled,
+    onToggleCesDemo,
     buildKind,
     restartSidecar,
   } = model.misc;
@@ -1387,6 +1391,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         // 「特色功能」页的实时演播台开关：与推理速度可视化同一口径，手机端整项不传。
         liveStageEnabled={isMobile ? undefined : liveStageEnabled}
         onToggleLiveStage={isMobile ? undefined : onToggleLiveStage}
+        // 「特色功能」页的 CES Demo 模式开关：与实时演播台同一口径，手机端整项不传。
+        cesDemoEnabled={isMobile ? undefined : cesDemoEnabled}
+        onToggleCesDemo={isMobile ? undefined : onToggleCesDemo}
         // 看板顶栏来时落到「看板」页；关闭时清掉，下次普通打开仍回通用页。
         initialTab={settingsInitialTab}
         onClose={() => {

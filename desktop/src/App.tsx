@@ -39,6 +39,7 @@ import {
   type ThreadTelemetrySnapshot,
 } from "./lib/inferenceTelemetry";
 import { writeLiveStage } from "./lib/preview";
+import { writeCesDemo } from "./lib/cesDemo";
 import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
@@ -497,6 +498,13 @@ export default function App() {
    */
   const [livePreviewEnabled, setLivePreviewEnabled] = useState<boolean>(false);
   /**
+   * CES Demo 模式开关（`ui/settings/read` 的 `ces_demo_enabled`）。
+   *
+   * 只有 `true` 才算开，其余一律按关处理（fail-closed）。开启后后端把首轮会话
+   * 自动重命名推迟到主 turn 正常完成并落盘之后执行（见后端 `ces_demo_gate`）。
+   */
+  const [cesDemoEnabled, setCesDemoEnabled] = useState<boolean>(false);
+  /**
    * 内存遥测态的唯一实例。**不落盘**：它只描述当前进程里最近发生的推理。
    *
    * 放 ref 而不是 state：`InferenceTelemetryStore` 自己就是订阅源，组件经
@@ -551,6 +559,13 @@ export default function App() {
    * 不能把用户刚拨下的开关悄悄拨回旧值。
    */
   const liveStageTouchedRef = useRef(false);
+  /**
+   * 用户是否已拨过 CES Demo 模式开关。
+   *
+   * 与 `liveStageTouchedRef` 同一理由：在途的 `ui/settings/read` 回来时不能把
+   * 用户刚拨下的开关悄悄拨回旧值。
+   */
+  const cesDemoTouchedRef = useRef(false);
   /**
    * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
    *
@@ -1633,6 +1648,25 @@ export default function App() {
     [hostCall],
   );
 
+  /**
+   * 「特色功能」页的 CES Demo 模式开关。
+   *
+   * 与 `onToggleLiveStage` 同一口径：不做乐观更新，写盘成功才改本地状态。
+   */
+  const onToggleCesDemo = useCallback(
+    (next: boolean) => {
+      cesDemoTouchedRef.current = true;
+      void writeCesDemo(hostCall, next)
+        .then(() => {
+          setCesDemoEnabled(next);
+        })
+        .catch(() => {
+          // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
+        });
+    },
+    [hostCall],
+  );
+
   // Context 里的「宿主能力」表：只放稳定引用（store / registry / 已稳定的接缝）。
   // 依赖数组故意为空——store 与 registry 是 ref 里的可变实例、各接缝都是空依赖的
   // `useCallback`，身份本来就恒定；若把 `sess` 之类每渲染换新的对象放进来，value
@@ -2230,6 +2264,8 @@ export default function App() {
       islandTouchedRef,
       inferenceTelemetryTouchedRef,
       liveStageTouchedRef,
+      setCesDemoEnabled,
+      cesDemoTouchedRef,
       selectThread,
       /**
        * 首屏预取的裁决输入；返回 `null` = 这条会话这一步不需要补读。
@@ -3189,6 +3225,8 @@ export default function App() {
       onToggleInferenceTelemetry,
       liveStageEnabled: livePreviewEnabled,
       onToggleLiveStage,
+      cesDemoEnabled,
+      onToggleCesDemo,
       buildKind,
       restartSidecar,
     },

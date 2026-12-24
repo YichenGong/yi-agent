@@ -34,6 +34,7 @@ import { parseSideCapability, type SideCapabilityRegistry } from "../lib/sideCap
 import { storedRemoteConfig, updateRemoteLanUrls } from "../lib/remoteConfig";
 import { inferenceTelemetryFromSettings } from "../lib/inferenceTelemetry";
 import { liveStageFromSettings } from "../lib/preview";
+import { cesDemoFromSettings } from "../lib/cesDemo";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
@@ -144,6 +145,13 @@ export interface HandshakeRecoveryDeps {
    */
   setLivePreviewEnabled: (v: boolean) => void;
   /**
+   * CES Demo 模式开关（`ui/settings/read` 的 `ces_demo_enabled`）。
+   *
+   * 与实时演播台同一趟 read 就能拿到，release 构建同样可用。读不到 / 非布尔
+   * 一律按关（fail-closed）。
+   */
+  setCesDemoEnabled: (v: boolean) => void;
+  /**
    * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。
    *
    * 它已经从 `yi-agent-flags` 毕业成 `preferences.json` 里的普通偏好，所以与
@@ -171,6 +179,13 @@ export interface HandshakeRecoveryDeps {
    * `ui/settings/read` 迟到时不能把用户刚拨下的开关悄悄拨回去。
    */
   liveStageTouchedRef: React.MutableRefObject<boolean>;
+  /**
+   * 用户是否已拨过 CES Demo 模式开关。
+   *
+   * 与 `liveStageTouchedRef` 同一理由：在途的 `ui/settings/read` 迟到时不能把
+   * 用户刚拨下的开关悄悄拨回去。
+   */
+  cesDemoTouchedRef: React.MutableRefObject<boolean>;
   /**
    * 切会话。返回值是这次首屏选了哪条路（`cache_none` / `running_read` /
    * `full_resume` / `warm` / `unknown`），只用于耗时归因。
@@ -260,6 +275,8 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     islandTouchedRef,
     inferenceTelemetryTouchedRef,
     liveStageTouchedRef,
+    setCesDemoEnabled,
+    cesDemoTouchedRef,
     selectThread,
     prefetchInputs,
     applyPrefetchedTail,
@@ -440,6 +457,8 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           inference_telemetry_enabled?: unknown;
           /** 实时演播台开关：同样已毕业成普通偏好（缺省关）。 */
           live_stage_enabled?: unknown;
+          /** CES Demo 模式开关：同样已毕业成普通偏好（缺省关）。 */
+          ces_demo_enabled?: unknown;
           relay_url?: unknown;
           tag_names?: unknown;
           /** 字号档位：两个平台各一个键，客户端只认自己那个。 */
@@ -525,6 +544,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         // 可能已在屏上。
         if (!liveStageTouchedRef.current) {
           setLivePreviewEnabled(liveStageFromSettings(settings));
+        }
+        // CES Demo 模式：同一趟 read 里就有 `ces_demo_enabled`，缺省关
+        // （fail-closed）。只在用户还没拨过开关时采纳——重启重放握手时设置页
+        // 可能已在屏上。
+        if (!cesDemoTouchedRef.current) {
+          setCesDemoEnabled(cesDemoFromSettings(settings));
         }
         // 标签显示名：服务端只回**用户覆盖项**。默认名不在这里合并——那会把
         // 合并时的 locale 冻结进 state，切语言后标签停在旧语言。存原始值让
