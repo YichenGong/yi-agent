@@ -16,7 +16,34 @@ function formatSize(bytes: number): string {
 }
 
 /**
- * 未发送的附件行：每个附件一个 chip，可单独移除。
+ * 文档卡片左侧的类型徽标：按扩展名给一段短文案与语义底色类。
+ *
+ * 底色类对应 `index.css` 里双主题声明的 `--attach-badge-*` token（经 `@theme inline`
+ * 暴露成 Tailwind 工具类），白字前景在浅深两套主题下都过了 `themeContrast` 门禁。
+ */
+function documentBadgeSpec(label: string): { text: string; bgClass: string } {
+  const dot = label.lastIndexOf(".");
+  const ext = dot < 0 ? "" : label.slice(dot + 1).toLowerCase();
+  switch (ext) {
+    case "pdf":
+      return { text: "PDF", bgClass: "bg-attach-badge-pdf" };
+    case "docx":
+      return { text: "DOCX", bgClass: "bg-attach-badge-doc" };
+    case "csv":
+      return { text: "CSV", bgClass: "bg-attach-badge-sheet" };
+    case "html":
+    case "htm":
+      return { text: "HTML", bgClass: "bg-attach-badge-web" };
+    default:
+      return {
+        text: ext ? ext.slice(0, 4).toUpperCase() : "FILE",
+        bgClass: "bg-attach-badge-text",
+      };
+  }
+}
+
+/**
+ * 未发送的附件行：每个附件一个卡片，可单独移除。
  *
  * 只有本地路径与文件名（服务端元数据要发送后才产生），所以这里显示的就是
  * 用户挑中的那个文件，移除即从待发列表里拿掉——不触碰磁盘。
@@ -56,18 +83,22 @@ export function AttachmentChips({
   const { t } = useI18n();
   if (attachments.length === 0) return null;
   return (
-    <div className="flex flex-wrap gap-1 px-2 pt-2" data-testid="attachment-chips">
+    <div
+      className="flex flex-wrap gap-2.5 border-b border-line px-3.5 pb-2.5 pt-3"
+      data-testid="attachment-chips"
+    >
       {attachments.map((a) => {
         // `name` 来自文件选择器；理论上可能为空（父级给的路径是唯一真相），
         // 那时退回路径的最后一段，而不是留一个没有标题的 chip。
         const label = a.name || fileNameOf(a.path);
+        const badge = a.kind === "image" ? null : documentBadgeSpec(label);
         return (
           <span
             key={a.path}
-            className="flex items-center gap-1 rounded border border-line bg-raised px-2 py-0.5 text-xs text-fg-muted"
+            className="relative inline-flex items-center gap-2 rounded-xl border border-line bg-panel/70 px-2.5 py-1.5 text-xs text-fg shadow-xs"
           >
             {/* 只有图片有缩略图：文档走 `read_document` 清单，本地不必（也不该）
-                去读它的字节。 */}
+                去读它的字节，改用类型徽标标识。 */}
             {a.kind === "image" ? (
               <AttachmentThumb
                 path={a.path}
@@ -75,21 +106,41 @@ export function AttachmentChips({
                 call={call}
                 pending={pending}
               />
-            ) : null}
-            <span className="max-w-[16rem] truncate" title={a.path}>
+            ) : (
+              <span
+                data-testid="attachment-badge"
+                aria-hidden="true"
+                className={`inline-flex h-6 min-w-7 shrink-0 items-center justify-center rounded-md px-1.5 text-[10px] font-bold tracking-wide text-white ${badge!.bgClass}`}
+              >
+                {badge!.text}
+              </span>
+            )}
+            <span className="max-w-[11rem] truncate font-medium text-fg" title={a.path}>
               {label}
             </span>
             {/* `size: 0` 意为「未知」（桌面端 dialog 只给路径），不是 0 字节：
                 此时整段省略，绝不渲染成 "0 B" 假装知道大小。 */}
-            {a.size > 0 ? <span className="text-fg-subtle">{formatSize(a.size)}</span> : null}
+            {a.size > 0 ? (
+              <span className="shrink-0 text-[11px] text-fg-subtle">{formatSize(a.size)}</span>
+            ) : null}
             <button
               type="button"
               // 逐附件定位：多个 chip 时必须说清移除的是哪一个。
               aria-label={t("input.removeAttachment", { name: label })}
-              className="text-fg-subtle hover:text-red-400"
+              className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface text-fg-subtle shadow-sm transition-colors hover:border-fg-subtle hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
               onClick={() => onRemove(a.path)}
             >
-              ×
+              <svg
+                viewBox="0 0 12 12"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.75}
+                strokeLinecap="round"
+                aria-hidden="true"
+                className="h-2.5 w-2.5"
+              >
+                <path d="M3 3l6 6M9 3l-6 6" />
+              </svg>
             </button>
           </span>
         );

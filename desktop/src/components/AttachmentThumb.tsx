@@ -16,6 +16,26 @@ import { useImageData, type ImageReadCall } from "../lib/useImageData";
  * 只有**本该可读**的路径（服务端回显的 workspace 相对引用、工具结果路径）读失败
  * 才升级成失败标记。
  */
+/**
+ * 待发/加载中占位的柔和图片图标：比空白方块更有辨识度，尺寸与文档徽标一致。
+ */
+const placeholderIcon = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.5}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+    className="h-3.5 w-3.5 text-fg-subtle"
+  >
+    <rect x="2" y="3" width="12" height="10" rx="1.5" />
+    <circle cx="5.5" cy="6.5" r="1" fill="currentColor" stroke="none" />
+    <path d="m3.5 11.5 3-3 2.2 2.2 1.8-1.8 2 2.6" />
+  </svg>
+);
+
 export function AttachmentThumb({
   path,
   threadId,
@@ -38,8 +58,10 @@ export function AttachmentThumb({
       <span
         data-testid="attachment-thumb"
         title={t("app.attachmentPendingPreview")}
-        className="h-10 w-10 shrink-0 rounded border border-line bg-surface"
-      />
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-line bg-surface"
+      >
+        {placeholderIcon}
+      </span>
     );
   }
 
@@ -50,7 +72,7 @@ export function AttachmentThumb({
       <span
         data-testid="attachment-thumb-error"
         title={t("app.attachmentImageReadFailed", { error })}
-        className="flex h-10 w-10 shrink-0 items-center justify-center rounded border border-red-400/40 bg-red-500/10 text-[10px] text-red-300"
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-red-400/40 bg-red-500/10 text-[10px] text-red-300"
       >
         ×
       </span>
@@ -62,8 +84,10 @@ export function AttachmentThumb({
     return (
       <span
         data-testid="attachment-thumb"
-        className="h-10 w-10 shrink-0 rounded border border-line bg-surface"
-      />
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-line bg-surface"
+      >
+        {placeholderIcon}
+      </span>
     );
   }
 
@@ -73,7 +97,7 @@ export function AttachmentThumb({
       // 空 alt：文件名就在旁边的 chip 文本里，图片本身只是补充视觉信息。
       alt=""
       data-testid="attachment-thumb"
-      className="h-10 w-10 shrink-0 rounded object-cover"
+      className="h-6 w-6 shrink-0 rounded-md object-cover"
     />
   );
 }
