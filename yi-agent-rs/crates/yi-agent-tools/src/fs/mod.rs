@@ -4,6 +4,7 @@ pub mod grep;
 pub mod path_util;
 pub mod read;
 pub mod read_document;
+pub(crate) mod spreadsheet;
 pub mod view_image;
 pub(crate) mod walk;
 pub mod write;

@@ -54,6 +54,9 @@ unicode-normalization = "0.1"
 # 9.x 只为修 RUSTSEC-2026-0429 而升；我们只用 by_name 读，不碰 extract。
 zip = { version = "9", default-features = false, features = ["deflate"] }
 quick-xml = "0.38"
+# 电子表格读取（.xlsx / .xls / .xlsm / .xlsb / .ods，纯 Rust）
+# 0.40：修 RUSTSEC-2026-0436 / RUSTSEC-2026-0628（>=0.39 修复），依赖 zip 9 / quick-xml 0.42。
+calamine = { version = "0.40", features = ["dates"] }
 
 # tracing
 tracing = "0.1"
