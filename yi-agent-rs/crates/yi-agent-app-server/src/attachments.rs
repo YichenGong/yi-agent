@@ -116,6 +116,11 @@ fn mime_for(path: &Path) -> Option<String> {
         "txt" | "md" | "csv" => "text/plain",
         "html" | "htm" => "text/html",
         "rtf" => "application/rtf",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xls" => "application/vnd.ms-excel",
+        "xlsm" => "application/vnd.ms-excel.sheet.macroEnabled.12",
+        "xlsb" => "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
         // 图片与 `image/read`、`image_prep` 支持的四种格式对齐。桌面图片走
         // `type:"image"` 不进附件清单,故这里主要服务 iOS 分片上传(commit 会把
         // 该 MIME 回给客户端)。
@@ -669,5 +674,29 @@ mod tests {
         assert_eq!(text, "看 @接口文档");
         assert_eq!(paths, vec!["/tmp/report.pdf".to_string()]);
         assert!(links.is_empty(), "{links:?}");
+    }
+
+    #[test]
+    fn mime_for_recognizes_spreadsheet_extensions() {
+        assert_eq!(
+            mime_for(Path::new("budget.xlsx")).as_deref(),
+            Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        );
+        assert_eq!(
+            mime_for(Path::new("legacy.xls")).as_deref(),
+            Some("application/vnd.ms-excel")
+        );
+        assert_eq!(
+            mime_for(Path::new("macro.xlsm")).as_deref(),
+            Some("application/vnd.ms-excel.sheet.macroEnabled.12")
+        );
+        assert_eq!(
+            mime_for(Path::new("binary.xlsb")).as_deref(),
+            Some("application/vnd.ms-excel.sheet.binary.macroEnabled.12")
+        );
+        assert_eq!(
+            mime_for(Path::new("calc.ods")).as_deref(),
+            Some("application/vnd.oasis.opendocument.spreadsheet")
+        );
     }
 }

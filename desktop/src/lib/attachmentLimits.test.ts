@@ -56,13 +56,34 @@ describe("pendingKindFromPath", () => {
     expect(pendingKindFromPath("/tmp/a.jpeg")).toBe("image");
     expect(pendingKindFromPath("/tmp/报告.pdf")).toBe("document");
     expect(pendingKindFromPath("/tmp/notes.md")).toBe("document");
+    expect(pendingKindFromPath("/tmp/a.xlsx")).toBe("document");
+    expect(pendingKindFromPath("/tmp/a.xls")).toBe("document");
+    expect(pendingKindFromPath("/tmp/a.xlsm")).toBe("document");
+    expect(pendingKindFromPath("/tmp/a.xlsb")).toBe("document");
+    expect(pendingKindFromPath("/tmp/a.ods")).toBe("document");
   });
 });
 
 describe("ATTACHMENT_EXTENSIONS", () => {
   it("covers the formats read_document supports", () => {
-    for (const ext of ["pdf", "docx", "txt", "md", "csv", "html", "htm", "rtf"]) {
+    for (const ext of [
+      "pdf",
+      "docx",
+      "xlsx",
+      "xls",
+      "xlsm",
+      "xlsb",
+      "ods",
+      "txt",
+      "md",
+      "csv",
+      "html",
+      "htm",
+      "rtf",
+    ]) {
       expect(ATTACHMENT_EXTENSIONS).toContain(ext);
+      expect(attachmentProblem(`/tmp/sample.${ext}`, 1024)).toBeNull();
+      expect(pendingKindFromPath(`/tmp/sample.${ext}`)).toBe("document");
     }
   });
 });

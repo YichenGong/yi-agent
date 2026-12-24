@@ -14,6 +14,11 @@ export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const ATTACHMENT_EXTENSIONS = [
   "pdf",
   "docx",
+  "xlsx",
+  "xls",
+  "xlsm",
+  "xlsb",
+  "ods",
   "txt",
   "md",
   "csv",
