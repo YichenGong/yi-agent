@@ -2,6 +2,12 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## 侧栏底栏与主会话状态栏分隔线对齐（spec 2026-12-24-footer-divider-alignment-design）
+
+设计见 [底栏分隔线对齐设计](../superpowers/specs/2026-12-24-footer-divider-alignment-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-footer-divider-alignment.md)。左侧 `ThreadSidebar` 设置区与右侧窗口级 `StatusBar` 上边框原先一高一低（41px vs 33px，右侧还画在窗口底边的 `border-b` 上），现共享同一高度 token，两侧 `border-t border-line` 首尾相接成一条直线。
+
+- [x] 共享底栏高度 token 与两栏对齐 — `desktop/src/index.css:96` 的 `:root` 新增 `--app-footer-height: 41px`；`desktop/src/components/ThreadSidebar.tsx:2760-2763` 底栏加 `data-sidebar-footer=""`，`p-2` 改为 `h-[var(--app-footer-height)] shrink-0 px-2`（`mt-auto flex items-center gap-1.5 border-t border-line` 保留）；`desktop/src/components/StatusBar.tsx:207` 根元素 `border-b border-line` → `border-t border-line`，`py-2` → `h-[var(--app-footer-height)] shrink-0`，`.app-statusbar` 类名与 `[data-mobile="true"] .app-statusbar` 单行规则保留（手机端安全区 padding 在 `body` 与 `.app-sidebar aside` 上，无需覆盖）。单测 `desktop/src/components/StatusBar.test.tsx:67`、`desktop/src/components/ThreadSidebar.test.tsx:963` 钉死 `border-t` / `border-line` / `h-[var(--app-footer-height)]` / `shrink-0` 且 `StatusBar` 不含 `border-b`；`desktop/scripts/browser/home-page.tsx:185` 的 `window.homePageProbe.footerAlignment()` 与挂载的真实 `StatusBar`（`:295`）供浏览器几何校验。判据：`cd desktop && npx vitest run src/components/StatusBar.test.tsx src/components/ThreadSidebar.test.tsx`；`npm test`（245 文件 / 4159 passed）；`npx tsc --noEmit`；`npm run build`；`npm run shot -- --page home-page --viewport 1280x800 --theme dark|light` 并与 `homePageProbe.footerAlignment()` 实测（默认/深色/浅色/`UpdateButton`/大字号均 `deltaTop === 0`、两侧高 41px、无裁切） — [spec](../superpowers/specs/2026-12-24-footer-divider-alignment-design.md) · [plan](../superpowers/plans/2026-12-24-footer-divider-alignment.md)
+
 ## 跨渠道占用会话激活提示（spec 2026-12-24-thread-busy-activation-notice-design）
 
 设计见 [跨渠道占用会话的激活提示修复](../superpowers/specs/2026-12-24-thread-busy-activation-notice-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-thread-busy-activation-notice.md)。
