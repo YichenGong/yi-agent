@@ -206,7 +206,7 @@ export function StatusBar({
   return (
     <div className="app-statusbar relative flex h-[var(--app-footer-height)] shrink-0 items-center gap-3 border-t border-line bg-panel px-4 text-xs text-fg-muted">
       <span
-        className={`inline-block h-2 w-2 rounded-full ${connected ? "bg-emerald-500" : "bg-red-500"}`}
+        className={`inline-block h-2 w-2 shrink-0 rounded-full ${connected ? "bg-emerald-500" : "bg-red-500"}`}
         title={status}
       />
       {/*
@@ -214,7 +214,7 @@ export function StatusBar({
         `error: …` 对用户没有意义），排查连接问题时把鼠标放上去仍能看到传输层
         原值，两边各取所需。
       */}
-      <span className="text-fg-muted" title={status}>
+      <span className="shrink-0 whitespace-nowrap text-fg-muted" title={status}>
         {conversationLabel !== undefined && conversationLabel !== null && connected
           ? conversationLabel
           : connectionStatusLabel(status)}
@@ -223,7 +223,7 @@ export function StatusBar({
         // 醒目但不用告警色：这不是故障，只是「你现在在另一台机器上」。
         // 用强调边框 + 等宽宿主名，扫一眼就能与本地路径区分。
         <span
-          className="inline-flex shrink-0 items-center gap-1 rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
           title={`SSH: ${remoteEnvironment.host}`}
           data-remote-badge={remoteEnvironment.label}
         >
@@ -235,11 +235,11 @@ export function StatusBar({
         </span>
       )}
       {cwd && (
-        <span className="truncate font-mono" title={cwd}>
+        <span className="min-w-0 truncate font-mono" title={cwd}>
           {shortenPath(cwd)}
         </span>
       )}
-      <div className="ml-auto flex items-center gap-3">
+      <div className="ml-auto flex shrink-0 items-center gap-3 whitespace-nowrap">
         {inferenceBadge && <InferenceBadge {...inferenceBadge} />}
         {shown && (
           <button

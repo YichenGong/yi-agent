@@ -404,4 +404,41 @@ describe("StatusBar", () => {
     expect(badge.textContent).toContain("构建机");
     expect(badge.textContent).toContain("dev@build-box");
   });
+
+  it("prevents status text, dot, and right cluster from shrinking or wrapping when cwd is long", () => {
+    const longWorktreeCwd =
+      "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/yi-agent/.worktrees/kanban/2026-12-24-footer-divider-alignment-design-2026-12-24-footer-divider-alignment";
+    const { container } = render(
+      bar({
+        cwd: longWorktreeCwd,
+        status: "connected",
+        totals: { input: 1_234_567, output: 8_900, cacheRead: 2_000_000, cacheWrite: 0 },
+        fallbackUsage: null,
+        usageId: "thread-long-cwd",
+        remoteEnvironment: { label: "build-box", host: "dev@build-box.internal" },
+        inferenceBadge: { tokPerSec: 42.3, active: true, onClick: () => {} },
+      }),
+    );
+
+    const root = container.firstElementChild as HTMLElement;
+    const dot = root.querySelector('span.rounded-full[title="connected"]') as HTMLElement;
+    const statusText = screen.getByText("已连接");
+    const cwdEl = root.querySelector(`span[title="${longWorktreeCwd}"]`) as HTMLElement;
+    const remoteBadge = root.querySelector("[data-remote-badge]") as HTMLElement;
+    const rightCluster = root.querySelector("div.ml-auto") as HTMLElement;
+
+    expect(dot.className).toContain("shrink-0");
+
+    expect(statusText.className).toContain("shrink-0");
+    expect(statusText.className).toContain("whitespace-nowrap");
+
+    expect(remoteBadge.className).toContain("shrink-0");
+    expect(remoteBadge.className).toContain("whitespace-nowrap");
+
+    expect(cwdEl.className).toContain("min-w-0");
+    expect(cwdEl.className).toContain("truncate");
+
+    expect(rightCluster.className).toContain("shrink-0");
+    expect(rightCluster.className).toContain("whitespace-nowrap");
+  });
 });
