@@ -1,5 +1,11 @@
 # yi-agent-runtime（共享运行时）
 
+## CES Demo 模式自动启用历史图片上限为 1（spec 2026-12-24-ces-demo-max-history-images-design）
+
+设计见 [CES Demo 模式自动启用历史图片上限为 1 设计](../superpowers/specs/2026-12-24-ces-demo-max-history-images-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-ces-demo-max-history-images.md)。CES Demo 开关开启时在运行期把 `vision.max_history_images` 的生效上限收窄为 1，关闭即还原，**不改写** `settings.json`。
+
+- [x] 进程级闸门下沉 + `resolve_operation()` 运行期收窄 — 新建 `crates/yi-agent-runtime/src/ces_demo_gate.rs`：`:11` `CES_DEMO_MAX_HISTORY_IMAGES = 1`，`:16` `set_ces_demo_enabled` / `:21` `is_process_ces_demo_enabled` 用进程级 `AtomicBool`（默认 `false`，CLI 行为不变），`:30` `effective_max_history_images(configured)`（闸门开 → `Some(1)`；关 → 原样透传 `configured`，不落盘），`#[cfg(test)]` 提供 `CES_DEMO_GATE_TEST_LOCK`（`std::sync::Mutex`）与 RAII `CesDemoGateGuard`；`src/lib.rs:4` 注册 `pub mod ces_demo_gate`。`src/live_settings/binding.rs:145` `resolve_operation()` 在 `:169` 起把解析出的 `vision.max_history_images` 包一层 `crate::ces_demo_gate::effective_max_history_images(...)`，使主会话热快照、委派子代理与 `/context` 全部经同一真源生效；`binding.rs:1688` 的 `ces_demo_mode_caps_effective_max_history_images_to_one_without_mutating_file`（`mod vision_binding_tests`）断言 5 → 1 → 5 且磁盘文件未被改写。判据：`cargo nextest run --all-features -p yi-agent-runtime -E 'test(ces_demo_gate)'` 与 `cargo nextest run --all-features -p yi-agent-runtime -E 'test(ces_demo_mode_caps_effective_max_history_images_to_one_without_mutating_file)'` — [spec](../superpowers/specs/2026-12-24-ces-demo-max-history-images-design.md) · [plan](../superpowers/plans/2026-12-24-ces-demo-max-history-images.md) · Task 1 / Task 2
+
 ## 最大上下文长度设置（spec 2026-12-23-max-context-length-settings-design）
 
 设计见 [最大上下文长度设置设计](../superpowers/specs/2026-12-23-max-context-length-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-max-context-length-settings.md)。两层配置共用唯一合并真源：模型级窗口 `ModelEntry.context_length`（`model/list` / `model/upsert` / `model/importEnv` 经 app-server 暴露与保留）与全局软上限 `compact.max_context_length`（可热更新）。

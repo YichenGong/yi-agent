@@ -2,6 +2,12 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## CES Demo 模式下历史图片上限提示文案（spec 2026-12-24-ces-demo-max-history-images-design）
+
+设计见 [CES Demo 模式自动启用历史图片上限为 1 设计](../superpowers/specs/2026-12-24-ces-demo-max-history-images-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-ces-demo-max-history-images.md)。「设置 → 特色功能」的 CES Demo 开关下方提示（中英文）同步写明历史图片上限会自动设为 1、关闭后恢复且不改写运行参数。
+
+- [x] CES Demo 提示文案补充历史图片上限说明（中文 + 英文）— `desktop/src/lib/i18n/messages/zh/settings.ts:45` 的 `settings.features.cesDemoHint` 追加「且历史图片数量上限自动设为 1（不改写运行参数，关闭后恢复原设置）」；`desktop/src/lib/i18n/messages/en/settings.ts:35` 对称追加 `and automatically caps history images at 1 (without overwriting runtime settings; restores your previous setting when turned off).`；`desktop/src/components/SettingsFeaturesTab.test.tsx:236` 断言完整中文文案并以 `:242` 的 `/历史图片数量上限自动设为 1/` 守住关键句。判据：`cd desktop && npm test -- src/components/SettingsFeaturesTab.test.tsx` — [spec](../superpowers/specs/2026-12-24-ces-demo-max-history-images-design.md) · [plan](../superpowers/plans/2026-12-24-ces-demo-max-history-images.md) · Task 4
+
 ## 主消息输入框随内容自动增高（spec 2026-12-24-composer-auto-grow-design）
 
 设计见 [主消息输入框随内容自动增高设计](../superpowers/specs/2026-12-24-composer-auto-grow-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-composer-auto-grow.md)。`<textarea>` 保持 `rows={3}` 紧凑基线，输入/粘贴长文本后按内容自动增高，并按场景分档封顶：桌面对话 `min(floor(vh*0.36), 320)`、桌面首页 `min(floor(vh*0.50), 460)`、移动对话 `min(floor(vh*0.28), 220)`、移动首页 `min(floor(vh*0.38), 300)`；触顶后转 `overflow-y: auto` 内部滚动，首页容器用 `mt-auto`/`mb-auto` + `overflow-y-auto` 替代 `justify-center`，避免矮视口把 `HomeHero` 裁到负坐标。
