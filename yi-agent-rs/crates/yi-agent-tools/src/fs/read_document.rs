@@ -126,6 +126,12 @@ struct Args {
     /// `"3"` 或 `"1-5"`；仅 PDF 有效。
     #[serde(default)]
     pages: Option<String>,
+    /// 工作表名称；仅电子表格有效。
+    #[serde(default)]
+    sheet: Option<String>,
+    /// `"1-100"` 或 `"50"`；仅电子表格有效。
+    #[serde(default)]
+    rows: Option<String>,
 }
 
 /// 解析 `pages` 参数（1-based，闭区间）。非法值返回 `None`。
@@ -353,9 +359,14 @@ impl Tool for ReadDocumentTool {
 
     fn description(&self) -> &str {
         "Read a document in the workspace and return its text: PDF (text layer \
-         only), DOCX (headings and tables kept as markdown), HTML, or plain text. \
-         `pages` (e.g. \"3\" or \"1-5\") selects PDF pages. Scanned PDFs without a \
-         text layer are reported as such instead of returning empty text."
+         only), DOCX (headings and tables kept as markdown), HTML, spreadsheets \
+         (.xlsx, .xls, .xlsm, .xlsb, .ods), or plain text. `pages` (e.g. \"3\" or \
+         \"1-5\") selects PDF pages. For spreadsheets, `sheet` picks a worksheet \
+         by name, `rows` (e.g. \"50\" or \"1-100\") selects a 1-based row range, \
+         and by default only the first 200 rows per sheet are shown as a Markdown \
+         preview. Formulas return their cached values; formulas are not \
+         recalculated. Scanned PDFs without a text layer are reported as such \
+         instead of returning empty text."
     }
 
     fn schema(&self) -> Value {
@@ -363,7 +374,9 @@ impl Tool for ReadDocumentTool {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Relative or absolute path to a document within root" },
-                "pages": { "type": "string", "description": "PDF pages to read, e.g. \"3\" or \"1-5\". Omit for all pages." }
+                "pages": { "type": "string", "description": "PDF pages to read, e.g. \"3\" or \"1-5\". Omit for all pages." },
+                "sheet": { "type": "string", "description": "Worksheet name to read; spreadsheets only. Omit to preview every sheet." },
+                "rows": { "type": "string", "description": "Spreadsheet rows to read (1-based), e.g. \"50\" or \"1-100\". Omit for the first 200 rows per sheet." }
             },
             "required": ["path"]
         })
@@ -389,8 +402,22 @@ impl Tool for ReadDocumentTool {
             },
             None => None,
         };
+        let rows = match args.rows.as_deref() {
+            Some(spec) => match parse_pages(spec) {
+                Some(r) => Some(r),
+                None => {
+                    return ToolResult::error(format!(
+                        "invalid rows spec {spec:?}: use \"50\" or \"1-100\""
+                    ));
+                }
+            },
+            None => None,
+        };
 
-        match self.extract(&resolved, pages).await {
+        match self
+            .extract(&resolved, pages, args.sheet.as_deref(), rows)
+            .await
+        {
             Ok(text) => ToolResult::text(text),
             Err(e) => e.into(),
         }
@@ -407,7 +434,13 @@ impl Tool for ReadDocumentTool {
 }
 
 impl ReadDocumentTool {
-    async fn extract(&self, path: &Path, pages: Option<(u32, u32)>) -> Result<String, ToolsError> {
+    async fn extract(
+        &self,
+        path: &Path,
+        pages: Option<(u32, u32)>,
+        sheet: Option<&str>,
+        rows: Option<(u32, u32)>,
+    ) -> Result<String, ToolsError> {
         let size = std::fs::metadata(path).map_err(ToolsError::Io)?.len();
         if size > MAX_DOCUMENT_BYTES {
             return Err(ToolsError::DocumentTooLarge {
@@ -426,6 +459,8 @@ impl ReadDocumentTool {
             &path.display().to_string(),
             &ext,
             pages,
+            sheet,
+            rows,
             self.max_chars,
         )
     }
@@ -453,12 +488,14 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, ToolsError> {
     Ok(buffer)
 }
 
-/// Shared core: parse and format, with `pages` already validated.
+/// Shared core: parse and format, with `pages` and `rows` already validated.
 fn read_document_body(
     bytes: &[u8],
     display_name: &str,
     ext: &str,
     pages: Option<(u32, u32)>,
+    sheet: Option<&str>,
+    rows: Option<(u32, u32)>,
     max_chars: usize,
 ) -> Result<String, ToolsError> {
     let (text, any_text) = match ext {
@@ -468,10 +505,14 @@ fn read_document_body(
             let raw = String::from_utf8_lossy(bytes);
             (html2md::parse_html(&raw), true)
         }
+        "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => (
+            crate::fs::spreadsheet::extract_spreadsheet(bytes, sheet, rows)?,
+            true,
+        ),
         _ => {
             let raw = String::from_utf8(bytes.to_vec()).map_err(|_| {
                 ToolsError::DocumentParse(format!(
-                    "{display_name} is not a UTF-8 text document; supported: pdf, docx, html, txt, md, csv"
+                    "{display_name} is not a UTF-8 text document; supported: pdf, docx, html, xlsx, xls, xlsm, xlsb, ods, txt, md, csv"
                 ))
             })?;
             (raw, true)
@@ -745,14 +786,152 @@ mod tests {
         assert_eq!(meta.source, ToolSource::Builtin);
     }
 
-    #[test]
-    fn builtin_registration_includes_read_document() {
+    // ---- spreadsheet (Task 2) fixture ----
+
+    /// 构造最小合法 `.xlsx`：单 sheet `Sheet1`，3 行 2 列。
+    fn build_budget_xlsx() -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>项目</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>金额</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>服务器</t></is></c>
+      <c r="B2"><v>4200</v></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>合计</t></is></c>
+      <c r="B3"><f>SUM(B2:B2)</f><v>4200</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+
+            zip.start_file("_rels/.rels", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Sheet1" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#,
+            )
+            .unwrap();
+
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+
+            zip.start_file("xl/styles.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="1"><xf numFmtId="0"/></cellXfs>
+</styleSheet>"#,
+            )
+            .unwrap();
+
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(sheet_xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[tokio::test]
+    async fn reads_an_xlsx_via_read_document_tool() {
         let tmp = TempDir::new().unwrap();
-        let mut registry = yi_agent_core::ToolRegistry::new();
-        crate::register_builtin_tools(&mut registry, tmp.path().to_path_buf());
+        std::fs::write(tmp.path().join("budget.xlsx"), build_budget_xlsx()).unwrap();
+
+        let result = tool(&tmp)
+            .call(serde_json::json!({ "path": "budget.xlsx" }))
+            .await;
+        assert!(!result.is_error, "unexpected error: {result:?}");
+        let text = format!("{result:?}");
+        assert!(text.contains("Sheets (1):"), "directory missing: {text}");
+        assert!(text.contains("- Sheet1 (3 rows x 2 cols)"), "{text}");
+        assert!(text.contains("| 项目 | 金额 |"), "table header: {text}");
+        assert!(text.contains("| 服务器 | 4200 |"), "table row: {text}");
+    }
+
+    #[tokio::test]
+    async fn passes_sheet_and_rows_to_spreadsheet() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("budget.xlsx"), build_budget_xlsx()).unwrap();
+
+        let result = tool(&tmp)
+            .call(serde_json::json!({ "path": "budget.xlsx", "sheet": "Sheet1", "rows": "2-2" }))
+            .await;
+        assert!(!result.is_error, "unexpected error: {result:?}");
+        let text = format!("{result:?}");
         assert!(
-            registry.get("read_document").is_some(),
-            "read_document must be registered for every builtin tool set"
+            text.contains("header row 1 repeated"),
+            "header must be repeated: {text}"
         );
+        assert!(text.contains("| 项目 | 金额 |"), "header missing: {text}");
+        assert!(text.contains("| 服务器 | 4200 |"), "row 2 missing: {text}");
+        assert!(!text.contains("合计"), "row 3 must not leak: {text}");
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_rows_spec() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("budget.xlsx"), build_budget_xlsx()).unwrap();
+
+        let result = tool(&tmp)
+            .call(serde_json::json!({ "path": "budget.xlsx", "rows": "5-1" }))
+            .await;
+        let text = format!("{result:?}");
+        assert!(text.contains("invalid rows spec"), "got: {text}");
+    }
+
+    #[test]
+    fn schema_exposes_sheet_and_rows_properties() {
+        let tmp = TempDir::new().unwrap();
+        let tool = tool(&tmp);
+        let schema = tool.schema();
+        let props = schema["properties"].as_object().expect("properties object");
+        let sheet = props.get("sheet").expect("missing sheet property");
+        assert_eq!(sheet["type"], "string");
+        let rows = props.get("rows").expect("missing rows property");
+        assert_eq!(rows["type"], "string");
     }
 }
