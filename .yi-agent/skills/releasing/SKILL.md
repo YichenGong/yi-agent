@@ -19,8 +19,8 @@ description: Use when bumping versions, publishing releases to GitLab/GitHub, or
    移动前必须逐条核对：
 
    ```bash
-   # npm（必须 --registry 走官方源）
-   for p in yi-agent yi-agent-darwin-arm64 yi-agent-darwin-x64 yi-agent-linux-x64; do
+   # npm（必须 --registry 走官方源；包名是 @yi-agent/* scope，共 5 个含主包）
+   for p in yi-agent yi-agent-darwin-arm64 yi-agent-darwin-x64 yi-agent-linux-x64 yi-agent-win32-x64; do
      curl -s "https://registry.npmjs.org/@yi-agent%2f$p" | python3 -c "
    import json,sys; d=json.load(sys.stdin)
    print('X.Y.Z' in d.get('versions',{}), d.get('dist-tags',{}).get('latest'))"; done
@@ -38,7 +38,7 @@ description: Use when bumping versions, publishing releases to GitLab/GitHub, or
 2. **判定产物是否存在，查官方源，不查自己机器的 `~/.npmrc`。**
    开发机的 npm 常指向 npmmirror，镜像异步同步会把「已发布」误判成「缺失」。一律显式带
    `--registry=https://registry.npmjs.org`。
-3. **版本号只能前进。** 为了修 CI 而发一个只含修复的新版本，代价是又一轮完整发布（4 个 npm 包 +
+3. **版本号只能前进。** 为了修 CI 而发一个只含修复的新版本，代价是又一轮完整发布（5 个 npm 包 +
    Release + Homebrew）。先确认重跑旧 tag 是否可行，再决定要不要前进一版。
 
 ## 版本真源只有一个
@@ -49,11 +49,11 @@ description: Use when bumping versions, publishing releases to GitLab/GitHub, or
 # 1. 改真源
 [workspace.package] version = "X.Y.Z"
 
-# 2. iOS 三处（project.yml / Info.plist / tauri.conf.json）由脚本同步，别手改
+# 2. iOS 四处（project.yml / Info.plist / tauri.conf.json / remote/profile.rs）由脚本同步，别手改
 bash desktop/scripts/sync-ios-version.sh
 bash desktop/scripts/sync-ios-version.sh --check    # 必须 ok
 
-# 3. 两个 Cargo.lock 里 19 + 2 处 workspace 成员版本
+# 3. 两个 Cargo.lock 里 18 + 2 处 workspace 成员版本
 cd yi-agent-rs && cargo update --workspace --offline
 cd ../desktop/src-tauri && cargo update --workspace --offline
 
@@ -61,8 +61,10 @@ cd ../desktop/src-tauri && cargo update --workspace --offline
 just ios-version-check npm-version-check tag-gate-check
 ```
 
-判据：`git diff --stat` 恰好 6 个文件、27 行；`Cargo.lock` 的改动只落在 `yi-agent*` 包上，
-用 `git diff Cargo.lock | grep -E "^[-+]version" | sort | uniq -c` 应只看到两个计数。
+判据：`git diff --stat` 恰好 7 个文件、27 行（真源 Cargo.toml + 4 个脚本投影 + 2 个 Cargo.lock）；
+`Cargo.lock` 的改动只落在 `yi-agent*` 包上，v0.1.25 实测 `yi-agent-rs/Cargo.lock` 18 处、
+`desktop/src-tauri/Cargo.lock` 2 处；用 `git diff Cargo.lock | grep -E "^[-+]version" | sort | uniq -c`
+应只看到这两个计数。
 
 ## 什么时候可以打 tag
 
@@ -78,7 +80,10 @@ git push origin main && git push github main
 ssh agenticlabs@10.103.132.15 'tail -1 ~/gitlab-runner.err.log | sed "s/\x1b\[[0-9;]*m//g"'
 
 # 3. 打 annotated tag 并本地校验
-git tag -a vX.Y.Z -m "yi-agent X.Y.Z"
+#    注意：不要省略提交参数！本地 main 可能已被别的会话推进（甚至含未推送提交），
+#    `git tag` 默认落 HEAD 会把 tag 打在没经过 pipeline 的提交上，门禁会拦下。
+#    显式指向刚通过 CI 的 origin/main 提交（`git rev-parse origin/main`）。
+git tag -a vX.Y.Z -m "yi-agent X.Y.Z" "$(git rev-parse origin/main)"
 bash yi-agent-rs/scripts/check-tag-on-main.sh vX.Y.Z origin/main   # 必须 ok
 
 # 4. 推 tag，两端各自发版
@@ -88,13 +93,19 @@ git push origin vX.Y.Z && git push github vX.Y.Z
 第 2 步不能省：**tag pipeline 和 main push pipeline 跑的是同一套 script，差别只在环境**
 （detached HEAD、`CI_COMMIT_TAG` 而非分支、`GIT_DEPTH`）。main push 绿了，tag 才有意义。
 
+**并发会话警告**（v0.1.25 实测）：本机常有其它会话同时在 `main` 上合并/跑 `just ci`。
+打 tag 前先看 `git rev-parse --short main origin/main` 是否一致；`main` 比 `origin/main` 前进时
+**不要用裸 `git tag`**——它默认落在本地 HEAD 上，会把 tag 打在没经过 pipeline 的提交，
+`check-tag-on-main.sh` 会以 `not reachable from origin/main` 拦下。若已被拦下，删掉本地 tag
+（`git tag -d vX.Y.Z`）再显式打 `origin/main` 的提交，此时两端的 tag 都还没推出去、零副作用。
+
 ### 修完一个「只在 tag 上暴露」的问题后：移 tag 的完整序列
 
 如果 tag 已经推过、两端都还没产物（判据见第一节），修复合进 main 之后要这样重打。
 **顺序不能变**，中间任何一步失败就停下：
 
 ```bash
-# 1. 先确认三处都没产物（npm 四包 / GitHub Release 404 / Homebrew 旧版本）
+# 1. 先确认三处都没产物（npm 五包 / GitHub Release 404 / Homebrew 旧版本）
 
 # 2. 把 tag 从旧提交移到新的合并提交
 git tag -d vX.Y.Z
@@ -119,8 +130,8 @@ curl -s -X POST --header "PRIVATE-TOKEN: $TOKEN" "$API/projects/102/pipelines/<�
 | | GitHub Actions `release.yml` | GitLab `release:macos-dmg` |
 |---|---|---|
 | 触发 | `v*.*.*` tag | `$CI_COMMIT_TAG` |
-| 产物 | 三平台 tar.gz + `.app` 进 npm + 4 个 npm 包 + GitHub Release + Homebrew tap | macOS arm64 `.dmg` 挂 GitLab Release |
-| 位置 | self-hosted（同一台 mini） | mini 上 shell executor |
+| 产物 | 三平台 tar.gz + Windows zip/NSIS/MSI + `.app` 进 npm + 5 个 `@yi-agent/*` npm 包 + GitHub Release（12 资产）+ Homebrew tap | macOS arm64 `.dmg` 挂 GitLab Release（5 资产） |
+| 位置 | macOS 构建在 self-hosted（同一台 mini），Windows 构建在 `windows-latest` | mini 上 shell executor |
 
 两头都在 macOS 上编同一份桌面 App（一个出 `.app` 进 npm，一个出 `.dmg` 挂 GitLab Release），
 在 14 核机器上串行跑，这是当前流程里最明确的重复劳动。
@@ -232,7 +243,7 @@ ssh agenticlabs@10.103.132.15 'ls -t ~/actions-runner/_diag/Worker_*.log | head 
 这类问题的防复发放在门禁里，不靠人记：
 
 ```bash
-bash yi-agent-rs/scripts/test_release_workflow_env.sh   # 必须 17 passed
+bash yi-agent-rs/scripts/test_release_workflow_env.sh   # 必须 20 passed
 ```
 其中一条专门禁止大写 `HTTP_PROXY`/`HTTPS_PROXY` 与 `http_proxy`/`https_proxy` 并存。
 
@@ -250,6 +261,11 @@ bash yi-agent-rs/scripts/test_release_workflow_env.sh   # 必须 17 passed
 否则 nextest 会先在 180s 杀掉它，失败信息从断言变成「被终止」。
 
 **必须验证断言强度没被削弱**：用变异测试（撤掉被测逻辑，确认仍在该预算下失败）。
+
+**本机并发会话也会复现同一现象**（v0.1.25 实测）：另一个会话的 `just ci` 同时在跑时，
+`read_items_returns_persisted_totals` 在 `process.rs:886` 以 `usage` panic 失败；单跑 0.7s 通过，
+等负载降下来独占重跑完整 `just ci` 也通过。判据同上——**先单跑、再确认没有别的 cargo 进程
+（`pgrep -fl "just ci|cargo-nextest"`），不要在负载下改断言**。
 
 ### 2. 发布脚本的 curl 竞态与协议错误
 
@@ -482,19 +498,33 @@ python3 -c "import json;print([l['name'] for l in json.load(open('/tmp/r.json'))
 把下面的 `X.Y.Z` 换成实际版本号再跑。**不要只看 GitHub workflow 的绿勾**。
 
 ```bash
-# npm：四个包都得有，且 latest 指向新版本
+# npm：五个 @yi-agent/* 包都得有，且 latest 指向新版本
 # 必须显式 --registry：本机 ~/.npmrc 指向 npmmirror，镜像异步同步会把「已发布」
 # 判成「缺失」。（实测本机 `npm config get registry` 就是 registry.npmmirror.com）
-for p in yi-agent yi-agent-darwin-arm64 yi-agent-darwin-x64 yi-agent-linux-x64; do
-  printf '%-28s ' "$p"
+# 注意：包名带 @yi-agent/ scope，裸名 yi-agent 查出来是 404，别误判成「没发出去」。
+for p in yi-agent yi-agent-darwin-arm64 yi-agent-darwin-x64 yi-agent-linux-x64 yi-agent-win32-x64; do
+  printf '%-34s ' "$p"
   curl -s "https://registry.npmjs.org/@yi-agent%2f$p" | python3 -c "
 import json,sys; d=json.load(sys.stdin)
 print('has:', 'X.Y.Z' in d['versions'], '| latest:', d['dist-tags']['latest'])"
 done
 
-# GitHub Release：资产数与 draft 状态
-curl -s "https://api.github.com/repos/YichenGong/yi-agent/releases/tags/vX.Y.Z" | \
-  python3 -c "import json,sys; d=json.load(sys.stdin); print(d['draft'], len(d['assets']))"
+# 五个 tarball 都要 200（注册表传播有延迟，元数据可见 ≠ tarball 可取）
+for p in yi-agent yi-agent-darwin-arm64 yi-agent-darwin-x64 yi-agent-linux-x64 yi-agent-win32-x64; do
+  code=$(curl -s -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/@yi-agent/$p/-/$p-X.Y.Z.tgz")
+  echo "$code $p"
+done
+
+# 实际装一次，CLI 自报版本必须等于 X.Y.Z
+rm -rf /tmp/npmtest && mkdir -p /tmp/npmtest && cd /tmp/npmtest && npm init -y >/dev/null
+npm i @yi-agent/yi-agent@X.Y.Z --registry=https://registry.npmjs.org 2>&1 | tail -3
+./node_modules/.bin/yi-agent --version
+
+# GitHub Release：12 资产（4 平台包 + Windows zip/NSIS/MSI + 各自 .sha256），全部 uploaded
+curl -s "https://api.github.com/repos/YichenGong/yi-agent/releases/tags/vX.Y.Z" -o /tmp/rel.json
+python3 -c "
+import json; d=json.load(open('/tmp/rel.json'))
+print('assets:', len(d['assets']), 'states:', sorted({a['state'] for a in d['assets']}))"
 
 # Homebrew tap 是否真的 bump 了（workflow 里那步最容易红）
 curl -s "https://raw.githubusercontent.com/YichenGong/homebrew-yi-agent/main/Formula/yi-agent.rb" | \
@@ -502,6 +532,18 @@ curl -s "https://raw.githubusercontent.com/YichenGong/homebrew-yi-agent/main/For
 ```
 
 **「GitHub workflow 成功」≠「Homebrew 已更新」**：两者是不同步骤，Homebrew 在最后，最容易半途失败。
+
+### 发版收尾：同一轮把文档记进 `ci-cd.md`
+
+发版完成后，在同一次收尾里更新进度文档（否则下一个人只能从流水线历史里考古）：
+
+- `docs/project-management/ci-cd.md` 最上方（上一条之前）追加 `- [x] vX.Y.Z 发版：...` 条目，
+  写清本次 bump 的提交数、七个投影点、发版顺序与实测验收结果（口径照 v0.1.24/v0.1.25 两条）。
+- `docs/project-management/README.md` 的 `ci-cd` 行计数同步 +1（形如 `58 / 61`，用
+  `grep -c "^- \[x\]" docs/project-management/ci-cd.md` 与 `grep -c "^- \[" ...` 核对）。
+- 纯文档改动仍走 worktree + `git merge --no-ff`；合并回 main 后若本地 main 已有别人未推的提交，
+  提醒/避免把那些提交混进你的推送——先确认 `git log --oneline origin/main..main` 里只有你的提交。
+- 发完文档后确认 `bash yi-agent-rs/scripts/check-tag-on-main.sh vX.Y.Z origin/main` 仍 ok。
 
 ### 本机核对会遇到的三个坑
 
@@ -544,7 +586,7 @@ done
 | 现象 | 真实原因 |
 |---|---|
 | 同一提交 main 绿 / tag 红 | tag pipeline 环境差异（detached HEAD、`CI_COMMIT_TAG`）或全量并跑的负载抖动，先单跑复现 |
-| npm 四包「全缺失」 | 注册表传播延迟；查 `https://registry.npmjs.org` 而非本机 `~/.npmrc` |
+| npm 五包「全缺失」 | 注册表传播延迟；查 `https://registry.npmjs.org` 而非本机 `~/.npmrc`；另注意包名带 `@yi-agent/` scope，裸名查出来必然 404 |
 | `exit 16` | curl HTTP/2 framing error，不是业务失败 |
 | GitHub 日志里到处是 403 | runner 自己往代理传日志失败（已知问题），不影响步骤结果 |
 | GitLab dmg 迟迟不跑 | 同 stage 里有 job 的 `runner` 字段为 null（没有 runner 认领，不是排队慢）；shell executor 的 mini 领不走 `image:` 的 job。**手工补发见上一节** |
@@ -559,3 +601,5 @@ done
 | `api.github.com` 报 `rate limit exceeded` | 本机匿名调用次数用尽，改用 mini 的 `Worker_*.log` 判断结果，或等几分钟 |
 | `raw.githubusercontent.com` curl 报 `(35)` | 本机代理导致 SSL 失败，改 `git clone --depth 1` 查 Homebrew formula |
 | tag 移过之后历史里同名 tag 指向不同提交 | 允许（前提是两端都还没产物），但必须在 commit message 与 `ci-cd.md` 记下原因 |
+| 永不休眠的 runner 上某条 host-clock 测试「随时间」变红 | 固定容差 vs 随 uptime 线性增长的时钟漂移（v0.1.25：mini 开机 28 天，`CLOCK_MONOTONIC_RAW` 与经 NTP 校正的 `CLOCK_MONOTONIC` 差 10.97s ≈ 4.5ppm，撞破 10s 固定容差；而 `boot + MONOTONIC - wall ≈ 0`）。修法是让容差随 uptime 缩放（`30s + uptime/10000`），不是放宽到失去意义；先在 mini 上实测两钟差值确认根因，不要当成负载抖动重跑 |
+| `git tag` 被 `check-tag-on-main.sh` 报 `not reachable from origin/main` | tag 默认打在本地 HEAD 上，而本地 `main` 被别的会话推进了（未推）。删本地 tag，显式 `git tag -a vX.Y.Z -m ... "$(git rev-parse origin/main)"` 重打，此时两端还没推 tag、零副作用 |
