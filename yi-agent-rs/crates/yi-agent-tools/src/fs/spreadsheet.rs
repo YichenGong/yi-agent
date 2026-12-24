@@ -1,7 +1,7 @@
 //! 电子表格（`.xlsx` / `.xls` / `.xlsm` / `.xlsb` / `.ods`）只读解析与 Markdown 渲染。
 
 use crate::error::ToolsError;
-use calamine::{Data, DataType, Error as CalamineError, Range, Reader, open_workbook_auto_from_rs};
+use calamine::{Data, Error as CalamineError, Range, Reader, open_workbook_auto_from_rs};
 use std::io::Cursor;
 
 pub(crate) const DEFAULT_SPREADSHEET_MAX_ROWS: usize = 200;
