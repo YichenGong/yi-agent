@@ -18,16 +18,6 @@ pub const DEFAULT_API_VERSION: &str = "2023-06-01";
 /// 空闲超时；唯一真源在 `yi_agent_core::agent`，与 HTTP `read_timeout` 同值。
 const DEFAULT_TIMEOUT_SECS: u64 = yi_agent_core::agent::DEFAULT_STREAM_TIMEOUT_SECS;
 
-#[cfg(test)]
-mod tests {
-    use super::DEFAULT_TIMEOUT_SECS;
-
-    #[test]
-    fn default_stream_timeout_is_five_minutes() {
-        assert_eq!(DEFAULT_TIMEOUT_SECS, 300);
-    }
-}
-
 /// Configuration for constructing an [`AnthropicProvider`].
 ///
 /// All fields optional — resolved with the following priority:
@@ -172,5 +162,15 @@ impl Provider for AnthropicProvider {
                 std::future::ready(if yield_event { Some(event) } else { None })
             });
         Ok(mapped.boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEFAULT_TIMEOUT_SECS;
+
+    #[test]
+    fn default_stream_timeout_is_five_minutes() {
+        assert_eq!(DEFAULT_TIMEOUT_SECS, 300);
     }
 }
