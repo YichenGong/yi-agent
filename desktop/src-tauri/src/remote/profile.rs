@@ -18,7 +18,7 @@ use std::fmt;
 /// 它是发版 bump 的**第 7 个版本投影点**（另外 6 个由 `sync-ios-version.sh` 与
 /// 两份 lockfile 覆盖）。漏掉它的形态是 `just ci` 全绿、CI 的 `ci-push` 在最后
 /// 一步 `desktop-rust-check` 才红——因为该测试不在 Rust workspace 里。
-pub const DEFAULT_BINARY_VERSION: &str = "0.1.25";
+pub const DEFAULT_BINARY_VERSION: &str = "0.1.26";
 
 /// 一个进程槽的键。本地是唯一的内建槽位，远端的名字来自 `remote.json` 的
 /// server id。

@@ -5263,7 +5263,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-flags"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "serde_json",
  "yi-agent-paths",
@@ -5271,7 +5271,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-paths"
-version = "0.1.25"
+version = "0.1.26"
 
 [[package]]
 name = "yoke"
