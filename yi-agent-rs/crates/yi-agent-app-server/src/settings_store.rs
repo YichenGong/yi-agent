@@ -294,6 +294,26 @@ pub fn save_live_stage_enabled(workdir: &Path, enabled: bool) -> std::io::Result
     set_object_value(workdir, LIVE_STAGE_KEY, serde_json::Value::Bool(enabled))
 }
 
+/// `preferences.json` 里 CES Demo 模式开关的键名（「特色功能」页）。
+pub const CES_DEMO_KEY: &str = "ces_demo_enabled";
+
+/// 读 CES Demo 模式开关。缺文件 / 损坏 / 缺键 / 非布尔值一律回退 `false`（fail-closed）。
+pub fn load_ces_demo_enabled(workdir: &Path) -> bool {
+    let path = preferences_path(workdir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| value.get(CES_DEMO_KEY).and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+/// 写 CES Demo 模式开关：读-改-写，保留其它顶层键，原子替换。
+pub fn save_ces_demo_enabled(workdir: &Path, enabled: bool) -> std::io::Result<()> {
+    set_object_value(workdir, CES_DEMO_KEY, serde_json::Value::Bool(enabled))
+}
+
 /// 颜色标签显示名覆盖（`preferences.json` 的 `tag_names` 键）。
 pub const TAG_NAMES_KEY: &str = "tag_names";
 
@@ -984,6 +1004,39 @@ mod tests {
             std::fs::write(&path, body).unwrap();
             assert!(!load_live_stage_enabled(dir.path()), "body: {body}");
         }
+    }
+
+    #[test]
+    fn ces_demo_defaults_to_false_and_round_trips() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(!load_ces_demo_enabled(dir.path()));
+
+        save_ces_demo_enabled(dir.path(), true).unwrap();
+        assert!(load_ces_demo_enabled(dir.path()));
+
+        save_ces_demo_enabled(dir.path(), false).unwrap();
+        assert!(!load_ces_demo_enabled(dir.path()));
+    }
+
+    #[test]
+    fn ces_demo_fails_closed_on_invalid_json_or_type_and_preserves_other_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = preferences_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        std::fs::write(
+            &path,
+            r#"{"ces_demo_enabled":"yes","live_stage_enabled":true}"#,
+        )
+        .unwrap();
+        assert!(!load_ces_demo_enabled(dir.path()));
+
+        save_ces_demo_enabled(dir.path(), true).unwrap();
+        assert!(load_ces_demo_enabled(dir.path()));
+        assert!(load_live_stage_enabled(dir.path()));
+
+        std::fs::write(&path, "not json").unwrap();
+        assert!(!load_ces_demo_enabled(dir.path()));
     }
 
     #[test]

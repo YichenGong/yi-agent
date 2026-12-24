@@ -40,6 +40,10 @@ export const zhSettings = {
   "settings.features.liveStageToggle": "实时演播台开关",
   "settings.features.liveStageHint":
     "开启后在右侧详情栏提供本地 dev server 热重载预览、多文件变更节点记录与历史快照倒带回放。默认关闭。",
+  "settings.features.cesDemo": "CES Demo 模式",
+  "settings.features.cesDemoToggle": "CES Demo 模式开关",
+  "settings.features.cesDemoHint":
+    "为 CES 现场演示启用专用限制与约束（例如在单并发板卡下，首轮会话自动重命名将推迟到主回复结束后执行）。默认关闭。",
 
   // ─── 项目选择器（技能 / MCP 共用）──────────────────────────────────────
   "settings.projectPicker.label": "项目",

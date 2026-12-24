@@ -515,3 +515,305 @@ async fn a_manual_rename_during_generation_wins_over_the_generated_title() {
     assert_eq!(loaded.title.as_deref(), Some("我的登录排查"));
     h.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// CES Demo 模式：首轮重命名延迟到主 turn 正常完成并落盘之后（单并发板卡）。
+// ---------------------------------------------------------------------------
+
+/// 在途请求计数守卫：`call_stream` 正常返回或 panic 时都会归还计数。
+struct InFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 主 turn 请求延迟 150ms 才返回；标题请求立刻返回「演示标题」。
+/// 同时记录在途请求数与历史最大并发数，用来断言主 turn 与重命名零并发。
+///
+/// 标题请求必须等主 turn 的 `call_stream` 真正进入后才返回（`main_started`）：
+/// 否则在未修复的实现里标题任务可能抢在主 turn 之前跑完，只观察到并发数 1。
+struct DeferredCheckProvider {
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
+    main_started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for DeferredCheckProvider {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
+        let is_title = req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS);
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        let _guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+        };
+        let text = if is_title {
+            // 修复后：主 turn 早已完成，permit 已存，不会真等。
+            // 未修复：主 turn 正在 sleep，这里必然与它并发。
+            self.main_started.notified().await;
+            "演示标题"
+        } else {
+            self.main_started.notify_one();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            "ok"
+        };
+        let events = vec![
+            E::TextDelta(text.into()),
+            E::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+/// 主 turn 立刻失败（非可重试错误，避免重试退避拖慢用例）；标题请求只计数。
+struct FailingMainTurnProvider {
+    title_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for FailingMainTurnProvider {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
+        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
+            self.title_calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(Box::pin(futures::stream::iter(vec![
+                E::TextDelta("t".into()),
+                E::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ])));
+        }
+        Err(yi_agent_core::provider::ProviderError::InvalidRequest(
+            "main turn boom".into(),
+        ))
+    }
+}
+
+/// 主 turn 挂起直到被 `turn/interrupt` 取消；标题请求只计数。
+struct HangingMainTurnProvider {
+    title_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for HangingMainTurnProvider {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
+        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
+            self.title_calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(Box::pin(futures::stream::iter(vec![
+                E::TextDelta("t".into()),
+                E::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ])));
+        }
+        // 主 turn 挂起等待取消：`turn/interrupt` 取消后此 future 被丢弃。
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(Box::pin(futures::stream::iter(vec![
+            E::TextDelta("late".into()),
+            E::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ])))
+    }
+}
+
+fn meta_title(dir: &std::path::Path, tid: &str) -> Option<String> {
+    crate::thread_store::ThreadStore::new(dir)
+        .load(tid)
+        .ok()
+        .flatten()
+        .and_then(|loaded| loaded.meta.title)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ces_demo_defers_first_turn_title_until_after_main_turn_completes() {
+    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let main_started = Arc::new(tokio::sync::Notify::new());
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(DeferredCheckProvider {
+        in_flight: Arc::clone(&in_flight),
+        max_in_flight: Arc::clone(&max_in_flight),
+        main_started: Arc::clone(&main_started),
+    });
+    let mut h = Harness::with_config(
+        cfg,
+        move |session, cwd, mode| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        },
+        PERMISSION_TIMEOUT,
+    );
+    initialize(&mut h).await;
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
+        .await;
+    let tid = read_thread_start_response(&mut h, 2).await;
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"登录页报错了"}}]}}}}"#
+    ))
+    .await;
+
+    let mut saw_completed = false;
+    let mut title_changed: Option<serde_json::Value> = None;
+    for _ in 0..80 {
+        if saw_completed && title_changed.is_some() {
+            break;
+        }
+        let v = h.read_value().await;
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("turn/completed") => saw_completed = true,
+            Some("thread/titleChanged") => title_changed = Some(v),
+            _ => {}
+        }
+    }
+    assert!(saw_completed, "turn/completed must arrive");
+    let ev = title_changed.expect("thread/titleChanged must arrive after the main turn");
+    assert_eq!(ev["params"]["thread_id"], tid);
+    assert_eq!(ev["params"]["title"], "演示标题");
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        1,
+        "with CES Demo on, the title request must never run concurrently with the main turn"
+    );
+    assert_eq!(
+        meta_title(dir.path(), &tid).as_deref(),
+        Some("演示标题"),
+        "meta title must be updated by the deferred rename"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ces_demo_skips_first_turn_title_when_turn_fails() {
+    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let title_calls = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(FailingMainTurnProvider {
+        title_calls: Arc::clone(&title_calls),
+    });
+    let mut h = Harness::with_config(
+        cfg,
+        move |session, cwd, mode| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        },
+        PERMISSION_TIMEOUT,
+    );
+    initialize(&mut h).await;
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
+        .await;
+    let tid = read_thread_start_response(&mut h, 2).await;
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"登录页报错了"}}]}}}}"#
+    ))
+    .await;
+
+    let completed = read_until_method(&mut h, "turn/completed").await;
+    assert_eq!(
+        completed["params"]["status"], "failed",
+        "the main turn must end as failed: {completed}"
+    );
+
+    // 负等待：给（本不该存在的）标题请求一个落地的窗口。
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        title_calls.load(Ordering::SeqCst),
+        0,
+        "a failed first turn must not trigger a title request under CES Demo"
+    );
+    assert_eq!(
+        meta_title(dir.path(), &tid).as_deref(),
+        Some("登录页报错了"),
+        "the fallback truncated title must be kept"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ces_demo_skips_first_turn_title_when_turn_is_interrupted() {
+    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let title_calls = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(HangingMainTurnProvider {
+        title_calls: Arc::clone(&title_calls),
+    });
+    let mut h = Harness::with_config(
+        cfg,
+        move |session, cwd, mode| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        },
+        PERMISSION_TIMEOUT,
+    );
+    initialize(&mut h).await;
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
+        .await;
+    let tid = read_thread_start_response(&mut h, 2).await;
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"登录页报错了"}}]}}}}"#
+    ))
+    .await;
+    let _ = read_until_method(&mut h, "turn/started").await;
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"turn/interrupt","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+
+    let completed = read_until_method(&mut h, "turn/completed").await;
+    assert_eq!(
+        completed["params"]["status"], "interrupted",
+        "turn/interrupt must end the turn as interrupted: {completed}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        title_calls.load(Ordering::SeqCst),
+        0,
+        "an interrupted first turn must not trigger a title request under CES Demo"
+    );
+    assert_eq!(
+        meta_title(dir.path(), &tid).as_deref(),
+        Some("登录页报错了"),
+        "the fallback truncated title must be kept"
+    );
+
+    h.shutdown().await;
+}

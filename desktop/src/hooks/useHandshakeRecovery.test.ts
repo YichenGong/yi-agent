@@ -55,6 +55,8 @@ function harness(
     inferenceTelemetryTouched?: boolean;
     /** 模拟「用户已经拨过实时演播台开关」，此时握手不该覆盖它。 */
     liveStageTouched?: boolean;
+    /** 模拟「用户已经拨过 CES Demo 模式开关」，此时握手不该覆盖它。 */
+    cesDemoTouched?: boolean;
     /** 模拟「用户已经改过界面语言」，此时握手不该覆盖它。 */
     languageTouched?: boolean;
     /**
@@ -198,6 +200,7 @@ function harness(
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
     setInferenceTelemetryEnabled: (v: boolean) => events.push(`inference:${v}`),
     setLivePreviewEnabled: (v: boolean) => events.push(`livePreview:${v}`),
+    setCesDemoEnabled: (v: boolean) => events.push(`cesDemo:${v}`),
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
     islandTouchedRef: { current: options.islandTouched ?? false },
     inferenceTelemetryTouchedRef: {
@@ -205,6 +208,9 @@ function harness(
     },
     liveStageTouchedRef: {
       current: options.liveStageTouched ?? false,
+    },
+    cesDemoTouchedRef: {
+      current: options.cesDemoTouched ?? false,
     },
     selectThread:
       options.selectThread ??
@@ -462,6 +468,41 @@ describe("握手与轨迹就绪的顺序", () => {
     await run;
 
     expect(h.events.filter((e) => e.startsWith("livePreview:"))).toEqual([]);
+  });
+
+  it("从 ui/settings/read 采纳 CES Demo 模式开关，缺省与读失败一律关（fail-closed）", async () => {
+    const on = harness({ settings: { ces_demo_enabled: true } });
+    await on.handshake();
+    expect(on.events).toContain("cesDemo:true");
+
+    const missing = harness();
+    await missing.handshake();
+    expect(missing.events).toContain("cesDemo:false");
+  });
+
+  it("CES Demo 模式开关只认 true，字符串与数字一律按关", async () => {
+    const stringly = harness({ settings: { ces_demo_enabled: "true" } });
+    await stringly.handshake();
+    expect(stringly.events).toContain("cesDemo:false");
+
+    const numbery = harness({ settings: { ces_demo_enabled: 1 } });
+    await numbery.handshake();
+    expect(numbery.events).toContain("cesDemo:false");
+  });
+
+  it("用户已经拨过 CES Demo 模式开关时，迟到的 ui/settings/read 不覆盖它", async () => {
+    const settings = deferred<Record<string, unknown>>();
+    const h = harness({
+      methods: { "ui/settings/read": () => settings.promise },
+      cesDemoTouched: true,
+    });
+    const run = h.handshake();
+    await flush();
+
+    settings.resolve({ theme: "dark", ces_demo_enabled: true });
+    await run;
+
+    expect(h.events.filter((e) => e.startsWith("cesDemo:"))).toEqual([]);
   });
 
   it("读不到 flags 时也不派发看板开关状态", async () => {

@@ -221,6 +221,47 @@ describe("SettingsFeaturesTab (desktop)", () => {
     expect(screen.queryByRole("checkbox", { name: "实时演播台开关" })).toBeNull();
     expect(screen.queryByText("实时演播台")).toBeNull();
   });
+
+  it("renders the CES Demo Mode toggle reflecting the current value", () => {
+    render(
+      <SettingsFeaturesTab
+        cesDemoEnabled={false}
+        onToggleCesDemo={() => {}}
+      />,
+    );
+    const box = screen.getByRole("checkbox", {
+      name: "CES Demo 模式开关",
+    }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(screen.getByText("CES Demo 模式")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "为 CES 现场演示启用专用限制与约束（例如在单并发板卡下，首轮会话自动重命名将推迟到主回复结束后执行）。默认关闭。",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("reports the requested next CES Demo Mode value on change", () => {
+    const onToggle = vi.fn();
+    render(
+      <SettingsFeaturesTab
+        cesDemoEnabled={false}
+        onToggleCesDemo={onToggle}
+      />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "CES Demo 模式开关" }));
+    expect(onToggle).toHaveBeenCalledWith(true);
+  });
+
+  it("does not render the CES Demo Mode toggle when either prop is omitted", () => {
+    const { rerender } = render(<SettingsFeaturesTab cesDemoEnabled />);
+    expect(screen.queryByRole("checkbox", { name: "CES Demo 模式开关" })).toBeNull();
+    expect(screen.queryByText("CES Demo 模式")).toBeNull();
+
+    rerender(<SettingsFeaturesTab onToggleCesDemo={() => {}} />);
+    expect(screen.queryByRole("checkbox", { name: "CES Demo 模式开关" })).toBeNull();
+    expect(screen.queryByText("CES Demo 模式")).toBeNull();
+  });
 });
 
 describe("SettingsFeaturesTab (mobile)", () => {
@@ -234,6 +275,8 @@ describe("SettingsFeaturesTab (mobile)", () => {
         onToggleInferenceTelemetry={() => {}}
         liveStageEnabled
         onToggleLiveStage={() => {}}
+        cesDemoEnabled
+        onToggleCesDemo={() => {}}
       />,
     );
     // 即使宿主误传了开关状态，手机端也不显示灵动岛：它是桌面浮窗。
@@ -242,6 +285,7 @@ describe("SettingsFeaturesTab (mobile)", () => {
       screen.queryByRole("checkbox", { name: "推理速度可视化开关" }),
     ).toBeNull();
     expect(screen.queryByRole("checkbox", { name: "实时演播台开关" })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "CES Demo 模式开关" })).toBeNull();
     expect(screen.queryByText("实时演播台")).toBeNull();
     expect(screen.getByText("当前没有适用于手机端的特色功能。")).toBeTruthy();
   });

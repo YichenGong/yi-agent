@@ -16,6 +16,8 @@ export function SettingsFeaturesTab({
   onToggleInferenceTelemetry,
   liveStageEnabled,
   onToggleLiveStage,
+  cesDemoEnabled,
+  onToggleCesDemo,
 }: {
   /**
    * 手机端：灵动岛是 macOS 桌面上的常驻浮窗，手机端既看不到也拨不动，故整项
@@ -40,6 +42,12 @@ export function SettingsFeaturesTab({
    */
   liveStageEnabled?: boolean;
   onToggleLiveStage?: (next: boolean) => void;
+  /**
+   * CES Demo 模式开关的当前值。缺省 `undefined` 表示宿主没提供该能力：此时
+   * 不渲染这一项，与灵动岛、推理速度可视化、实时演播台同一口径。
+   */
+  cesDemoEnabled?: boolean;
+  onToggleCesDemo?: (next: boolean) => void;
 }) {
   const { t } = useI18n();
   // 手机端没有可用的特色功能；即使宿主误传了开关状态也不渲染。
@@ -59,6 +67,8 @@ export function SettingsFeaturesTab({
     onToggleInferenceTelemetry !== undefined;
   const showLiveStage =
     liveStageEnabled !== undefined && onToggleLiveStage !== undefined;
+  const showCesDemo =
+    cesDemoEnabled !== undefined && onToggleCesDemo !== undefined;
   return (
     <section className="flex flex-col gap-5 p-5">
       {showIsland && (
@@ -106,6 +116,22 @@ export function SettingsFeaturesTab({
           </label>
           <p className="mt-1 text-xs text-fg-subtle">
             {t("settings.features.liveStageHint")}
+          </p>
+        </div>
+      )}
+      {showCesDemo && (
+        <div>
+          <label className="flex items-center gap-3 text-sm">
+            <input
+              type="checkbox"
+              aria-label={t("settings.features.cesDemoToggle")}
+              checked={cesDemoEnabled}
+              onChange={(event) => onToggleCesDemo(event.target.checked)}
+            />
+            <span>{t("settings.features.cesDemo")}</span>
+          </label>
+          <p className="mt-1 text-xs text-fg-subtle">
+            {t("settings.features.cesDemoHint")}
           </p>
         </div>
       )}

@@ -2045,6 +2045,133 @@ async fn ui_settings_write_rejects_non_bool_live_stage() {
     h.shutdown().await;
 }
 
+/// CES Demo 模式开关：缺省返回 `false`（「特色功能」不是默认行为）。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_read_defaults_ces_demo_to_false() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["result"][crate::settings_store::CES_DEMO_KEY],
+        false,
+        "ces demo mode must default to off: {v}"
+    );
+    assert!(
+        v["result"]
+            .get(crate::settings_store::CES_DEMO_KEY)
+            .is_some(),
+        "key must be present even when unset: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 写 `ces_demo_enabled` 后读回 `true`，运行期闸门同步打开，落盘可供下一次启动
+/// 载入；写回 `false` 同样生效。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_ces_demo_round_trips_and_toggles_gate() {
+    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(false);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"ces_demo_enabled":true}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert!(
+        crate::ces_demo_gate::is_process_ces_demo_enabled(),
+        "the runtime gate must flip with the write"
+    );
+    assert!(
+        crate::settings_store::load_ces_demo_enabled(dir.path()),
+        "the switch must be on disk for the next startup"
+    );
+
+    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 3).await;
+    assert_eq!(
+        v["result"][crate::settings_store::CES_DEMO_KEY],
+        true,
+        "{v}"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"ces_demo_enabled":false}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert!(
+        !crate::ces_demo_gate::is_process_ces_demo_enabled(),
+        "writing false must close the gate again"
+    );
+    assert!(
+        !crate::settings_store::load_ces_demo_enabled(dir.path()),
+        "writing false must persist false"
+    );
+
+    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 5).await;
+    assert_eq!(
+        v["result"][crate::settings_store::CES_DEMO_KEY],
+        false,
+        "{v}"
+    );
+    h.shutdown().await;
+}
+
+/// 非布尔值返回 `-32602`（`invalid_params`），且不得把同一请求里的其它键
+/// 写一半（`theme` 仍保持原值），也不得翻转运行期闸门。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_rejects_non_bool_ces_demo_without_partial_write() {
+    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(false);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+    assert_eq!(
+        crate::settings_store::load(dir.path()),
+        crate::settings_store::Theme::Auto,
+        "sanity: theme starts at its default so a partial write is observable"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"ces_demo_enabled":"true","theme":"light"}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(v["error"]["code"], -32602, "got {v}");
+    assert!(
+        !crate::ces_demo_gate::is_process_ces_demo_enabled(),
+        "a rejected write must not flip the gate"
+    );
+    assert!(
+        !crate::settings_store::load_ces_demo_enabled(dir.path()),
+        "a rejected write must not touch disk"
+    );
+    assert_eq!(
+        crate::settings_store::load(dir.path()),
+        crate::settings_store::Theme::Auto,
+        "a rejected write must not partially apply sibling keys (theme)"
+    );
+    h.shutdown().await;
+}
+
 /// 关掉 `live_stage_enabled` 时，已缓存（回放态）的预览快照仓库被还原到 LIVE。
 ///
 /// 走真实 RPC：`thread/start` 建会话 → `preview/checkout { step: 1 }` 进入回放 →

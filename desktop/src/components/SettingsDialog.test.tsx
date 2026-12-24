@@ -648,6 +648,27 @@ describe("SettingsDialog general tab per platform", () => {
     expect(onToggleLiveStage).toHaveBeenCalledWith(true);
   });
 
+  it("renders the 特色功能 panel with the CES Demo Mode toggle", () => {
+    const onToggleCesDemo = vi.fn();
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        cesDemoEnabled={false}
+        onToggleCesDemo={onToggleCesDemo}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "特色功能" }));
+    const box = screen.getByRole("checkbox", {
+      name: "CES Demo 模式开关",
+    }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+    expect(onToggleCesDemo).toHaveBeenCalledWith(true);
+  });
+
   it("keeps 特色功能 on the phone but hides the island toggle inside it", () => {
     // 手机端的分类列表里必须有「特色功能」（与桌面同一份 Tab 表），进子页后
     // 灵动岛整项消失、只剩一句空状态——浮窗是桌面上的东西。

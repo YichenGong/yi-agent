@@ -79,6 +79,8 @@ export function SettingsDialog({
   onToggleInferenceTelemetry,
   liveStageEnabled,
   onToggleLiveStage,
+  cesDemoEnabled,
+  onToggleCesDemo,
   onClose,
   remoteCall: remoteCallProp,
   hostInvoke: hostInvokeProp,
@@ -146,6 +148,12 @@ export function SettingsDialog({
    */
   liveStageEnabled?: boolean;
   onToggleLiveStage?: (next: boolean) => void;
+  /**
+   * 「特色功能」页的 CES Demo 模式开关。缺省 `undefined` 表示宿主没提供该能力：
+   * 此时该页不渲染这一项，与灵动岛同一口径。
+   */
+  cesDemoEnabled?: boolean;
+  onToggleCesDemo?: (next: boolean) => void;
   onClose: () => void;
   /** 「远程访问」Tab 的 RPC 接缝，由宿主注入；缺省时该 Tab 只读。 */
   remoteCall?: RemoteCall;
@@ -488,6 +496,8 @@ export function SettingsDialog({
                 onToggleInferenceTelemetry={onToggleInferenceTelemetry}
                 liveStageEnabled={liveStageEnabled}
                 onToggleLiveStage={onToggleLiveStage}
+                cesDemoEnabled={cesDemoEnabled}
+                onToggleCesDemo={onToggleCesDemo}
               />
             ) : active === "remote" && isTauriRuntime() && !isMobile ? (
               // 手机端整页不显示：「远程访问」配的是**桌面主机侧**的配对
