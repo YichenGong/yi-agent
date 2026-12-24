@@ -598,6 +598,7 @@ done
 | GitHub job 日志几分钟没有新行 | 多半是 `just package-all` 在编译，`ps ax \| grep "just package-all"` 看进程是否还活着。**日志空档不等于 job 死了** |
 | 发布 step 报 `proxy ... 403` | runner 守护进程 plist 里的死代理，只能在 workflow job 级 env 置空。见「反复出现的四类失败」第 3 条 |
 | 修完代理后反而变成零 job | 置空时写了四个大小写重复键，workflow 被判无效。改成只写小写两把 |
+| GitLab 全部 job 3 秒内失败，trace 里 `get_sources` 报 `SSL certificate problem: certificate has expired` | `gitlab-al.xg.auto` 的 `*.xg.auto` 证书过期（`openssl s_client` 看 `notAfter`），**基础设施问题不是代码问题**。runner 的 `url` 写的是 `http://10.79.10.70:1080`，但 job clone 走项目的 `http_url_to_repo`（HTTPS），证书一过期所有 job 都过不去。提醒管理员续期后重跑即可，不要改 workflow 绕过证书校验 |
 | `api.github.com` 报 `rate limit exceeded` | 本机匿名调用次数用尽，改用 mini 的 `Worker_*.log` 判断结果，或等几分钟 |
 | `raw.githubusercontent.com` curl 报 `(35)` | 本机代理导致 SSL 失败，改 `git clone --depth 1` 查 Homebrew formula |
 | tag 移过之后历史里同名 tag 指向不同提交 | 允许（前提是两端都还没产物），但必须在 commit message 与 `ci-cd.md` 记下原因 |
