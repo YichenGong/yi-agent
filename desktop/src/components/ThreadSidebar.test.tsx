@@ -3575,3 +3575,75 @@ describe("ThreadSidebar bottom-right updater button", () => {
     expect(onInstall).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("sidebar collapse button", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  it("places the collapse button inside .app-titlebar on macOS Tauri desktop and triggers callback", () => {
+    vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+    );
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const onCollapseSidebar = vi.fn();
+
+    render(<ThreadSidebar {...sidebarProps({ onCollapseSidebar })} />);
+
+    const btn = document.querySelector<HTMLButtonElement>("[data-sidebar-collapse]");
+    expect(btn).not.toBeNull();
+    expect(btn!.closest(".app-titlebar")).not.toBeNull();
+    expect(btn!.getAttribute("aria-label")).toBe("收起侧边栏");
+    expect(btn!.getAttribute("title")).toBe("收起侧边栏 (⌘B)");
+
+    fireEvent.click(btn!);
+    expect(onCollapseSidebar).toHaveBeenCalledTimes(1);
+  });
+
+  it("places the collapse button in the brand row (outside .app-titlebar) on Windows", () => {
+    vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    );
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const onCollapseSidebar = vi.fn();
+
+    render(<ThreadSidebar {...sidebarProps({ onCollapseSidebar })} />);
+
+    const btn = document.querySelector<HTMLButtonElement>("[data-sidebar-collapse]");
+    expect(btn).not.toBeNull();
+    expect(btn!.closest(".app-titlebar")).toBeNull();
+    expect(btn!.getAttribute("title")).toBe("收起侧边栏 (Ctrl+B)");
+
+    fireEvent.click(btn!);
+    expect(onCollapseSidebar).toHaveBeenCalledTimes(1);
+  });
+
+  it("places the collapse button in the brand row (outside .app-titlebar) in browser Web UI on macOS", () => {
+    vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    );
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    const onCollapseSidebar = vi.fn();
+
+    render(<ThreadSidebar {...sidebarProps({ onCollapseSidebar })} />);
+
+    const btn = document.querySelector<HTMLButtonElement>("[data-sidebar-collapse]");
+    expect(btn).not.toBeNull();
+    expect(btn!.closest(".app-titlebar")).toBeNull();
+
+    fireEvent.click(btn!);
+    expect(onCollapseSidebar).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not render the collapse button on mobile or when onCollapseSidebar is omitted", () => {
+    const onCollapseSidebar = vi.fn();
+    const { rerender } = render(
+      <ThreadSidebar {...sidebarProps({ isMobile: true, onCollapseSidebar })} />,
+    );
+    expect(document.querySelector("[data-sidebar-collapse]")).toBeNull();
+
+    rerender(<ThreadSidebar {...sidebarProps({ isMobile: false })} />);
+    expect(document.querySelector("[data-sidebar-collapse]")).toBeNull();
+  });
+});

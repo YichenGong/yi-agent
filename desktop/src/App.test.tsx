@@ -12861,6 +12861,52 @@ describe("App macOS Command shortcuts", () => {
     await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
   });
 
+  it("collapses the desktop sidebar from the sidebar collapse button and restores it from the expand button", async () => {
+    render(<App />);
+    await settle();
+
+    const collapseBtn = document.querySelector<HTMLButtonElement>("[data-sidebar-collapse]");
+    expect(collapseBtn).not.toBeNull();
+    expect(document.querySelector("[data-sidebar-expand]")).toBeNull();
+
+    fireEvent.click(collapseBtn!);
+
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-expand]")).not.toBeNull(),
+    );
+    expect(document.querySelector("[data-sidebar-top]")).toBeNull();
+    expect(localStorage.getItem("app.sidebarCollapsed")).toBe("1");
+
+    fireEvent.click(document.querySelector("[data-sidebar-expand]")!);
+
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-collapse]")).not.toBeNull(),
+    );
+    expect(document.querySelector("[data-sidebar-expand]")).toBeNull();
+    expect(localStorage.getItem("app.sidebarCollapsed")).toBe("0");
+  });
+
+  it("keeps the sidebar collapse button visible outside .app-titlebar on Windows", async () => {
+    const spy = vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    );
+    try {
+      render(<App />);
+      await settle();
+
+      const collapseBtn = document.querySelector<HTMLButtonElement>("[data-sidebar-collapse]");
+      expect(collapseBtn).not.toBeNull();
+      expect(collapseBtn!.closest(".app-titlebar")).toBeNull();
+
+      fireEvent.click(collapseBtn!);
+      await waitFor(() =>
+        expect(document.querySelector("[data-sidebar-expand]")).not.toBeNull(),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("steps the desktop font scale with Cmd+=, Cmd+-, and Cmd+0", async () => {
     render(<App />);
     await settle();

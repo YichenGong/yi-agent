@@ -791,6 +791,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   // 侧栏那行要能标出「当前看的就是这个项目的板」。
                   activeKanbanProject={kanbanProject}
                   isMobile={isMobile}
+                  onCollapseSidebar={isMobile ? undefined : sess.toggleSidebarCollapsed}
                   statusStale={offline || syncStale}
                   leadAgentEnabled={leadAgentEnabled === true}
                   updater={updater}
