@@ -496,18 +496,28 @@ pub(crate) async fn run_thread_driver(
         // 判据——它返回 `true` 只可能是 meta 的 title 刚由 `None` 变成兜底截断值。
         // 生成放到独立 task:driver 是本 thread 唯一的串行执行者,若在这里 await,
         // 标题模型最慢会把用户首字延迟 TITLE_TIMEOUT（5 秒）。
+        // 首轮标题生成：默认在用户输入落地时立即并发发起；CES Demo 模式开启时
+        // 推迟到本轮主 turn 正常完成并落盘之后再发起（方案 B），避免单并发板卡上
+        // 主 turn 与标题请求互相竞争。是否延迟以此刻的开关状态为准（单轮内一旦
+        // 决定不再改变），避免同一轮重复触发或漏触发。
+        let mut deferred_title_fallback: Option<String> = None;
         if !user_prompt.trim().is_empty() {
             match store.touch(&thread_id, Some(&user_prompt)) {
                 Ok(true) => {
-                    tokio::spawn(generate_title_for_first_input(
-                        thread_id.clone(),
-                        user_prompt.clone(),
-                        crate::thread_store::title_from(&user_prompt),
-                        Arc::clone(&provider),
-                        config.clone(),
-                        Arc::clone(&store),
-                        Arc::clone(&hub),
-                    ));
+                    let fallback = crate::thread_store::title_from(&user_prompt);
+                    if crate::ces_demo_gate::is_process_ces_demo_enabled() {
+                        deferred_title_fallback = Some(fallback);
+                    } else {
+                        tokio::spawn(generate_title_for_first_input(
+                            thread_id.clone(),
+                            user_prompt.clone(),
+                            fallback,
+                            Arc::clone(&provider),
+                            config.clone(),
+                            Arc::clone(&store),
+                            Arc::clone(&hub),
+                        ));
+                    }
                 }
                 Ok(false) => {}
                 Err(e) => eprintln!("[app-server] failed to update meta for {thread_id}: {e}"),
@@ -672,6 +682,9 @@ pub(crate) async fn run_thread_driver(
         // 开关每轮现读一次；关着时整段钩子短路，零磁盘副作用。
         let preview_active = store.preview_enabled();
         let preview_storage_root = crate::server::instance_home_dir();
+        // 本轮主 turn 是否以 `TurnStatus::Completed` 正常收尾。CES Demo 延迟的
+        // 首轮重命名只在正常完成时触发；启动失败 / Failed / Interrupted 一律跳过。
+        let mut turn_completed_normally = false;
 
         loop {
             tokio::select! {
@@ -876,6 +889,13 @@ pub(crate) async fn run_thread_driver(
                                 notifications.extend(translator.on_event(event));
                             }
                             for n in notifications {
+                                if let crate::protocol::Notification::TurnCompleted {
+                                    status: crate::protocol::TurnStatus::Completed,
+                                    ..
+                                } = &n
+                                {
+                                    turn_completed_normally = true;
+                                }
                                 if let crate::protocol::Notification::ItemCompleted { item, .. } = &n {
                                     completed_items.push(item.clone());
                                     checkpoint_dirty = true;
@@ -1166,6 +1186,20 @@ pub(crate) async fn run_thread_driver(
             &mut pending_persistence,
         )
         .await;
+
+        // CES Demo 模式：本轮已正常完成并落盘（`TurnEvent::Finished` 已发出），
+        // 此刻再异步发起首轮会话重命名，主 turn 与标题请求零并发。
+        if turn_completed_normally && let Some(fallback) = deferred_title_fallback.take() {
+            tokio::spawn(generate_title_for_first_input(
+                thread_id.clone(),
+                user_prompt.clone(),
+                fallback,
+                Arc::clone(&provider),
+                config.clone(),
+                Arc::clone(&store),
+                Arc::clone(&hub),
+            ));
+        }
 
         // 本轮已落盘：预览暂存表随之清空。
         //
