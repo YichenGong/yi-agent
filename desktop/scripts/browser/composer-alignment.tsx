@@ -31,6 +31,7 @@
  */
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 
 import { ChatView } from "../../src/components/ChatView";
 import { MessageInput } from "../../src/components/MessageInput";
@@ -65,8 +66,20 @@ const inertImageCall: ImageReadCall = async () => {
 function Fixture() {
   // Controlled draft, exactly as `App` keeps `value` on the session.
   const [draft, setDraft] = useState("");
-  const [attachments] = useState<PendingAttachment[]>([]);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [mode, setMode] = useState<ThreadMode | null>("normal");
+
+  // Screenshot probe: `--probe "probe.setAttachments([...])"` populates the pending
+  // row so `ui-screenshot` can inspect the attachment-card UI. The fixture's default
+  // state stays empty, so the geometry check (`composer-alignment-check.mjs`) is
+  // unaffected. Only for screenshots, not production logic.
+  Object.assign(window, {
+    probe: {
+      setAttachments(list: PendingAttachment[]): void {
+        flushSync(() => setAttachments(list));
+      },
+    },
+  });
 
   return (
     <div className="app-shell flex h-screen flex-col bg-surface text-fg">

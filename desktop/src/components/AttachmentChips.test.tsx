@@ -236,4 +236,49 @@ describe("AttachmentChips", () => {
       expect(hook.calls.map((c) => c.path)).toEqual(["/tmp/截图.png"]);
     });
   });
+
+  it("renders typed file badges for document extensions", () => {
+    render(
+      <AttachmentChips
+        attachments={[
+          { path: "/tmp/a.pdf", name: "a.pdf", size: 0, kind: "document" },
+          { path: "/tmp/b.docx", name: "b.docx", size: 0, kind: "document" },
+          { path: "/tmp/c.csv", name: "c.csv", size: 0, kind: "document" },
+          { path: "/tmp/d.htm", name: "d.htm", size: 0, kind: "document" },
+          { path: "/tmp/e.md", name: "e.md", size: 0, kind: "document" },
+        ]}
+        onRemove={() => {}}
+        call={imageCall}
+      />,
+    );
+
+    const badges = screen.getAllByTestId("attachment-badge");
+    expect(badges.map((el) => el.textContent)).toEqual(["PDF", "DOCX", "CSV", "HTML", "MD"]);
+    expect(badges[0].className).toContain("bg-attach-badge-pdf");
+    expect(badges[1].className).toContain("bg-attach-badge-doc");
+    expect(badges[2].className).toContain("bg-attach-badge-sheet");
+    expect(badges[3].className).toContain("bg-attach-badge-web");
+    expect(badges[4].className).toContain("bg-attach-badge-text");
+  });
+
+  it("renders rounded attachment cards with a layered floating close button", () => {
+    render(
+      <AttachmentChips
+        attachments={[
+          { path: "/tmp/report.pdf", name: "report.pdf", size: 0, kind: "document" },
+        ]}
+        onRemove={() => {}}
+        call={imageCall}
+      />,
+    );
+
+    const row = screen.getByTestId("attachment-chips");
+    expect(row.className).toContain("border-b");
+
+    const closeBtn = screen.getByRole("button", { name: "移除 report.pdf" });
+    expect(closeBtn.className).toContain("rounded-full");
+    expect(closeBtn.className).toContain("absolute");
+    expect(closeBtn.className).toContain("shadow-sm");
+    expect(closeBtn.querySelector("svg")).toBeTruthy();
+  });
 });

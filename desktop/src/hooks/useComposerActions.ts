@@ -156,6 +156,7 @@ export interface ComposerActions {
   pickImagesOnRemote: () => Promise<void>;
   pickAttachments: () => Promise<void>;
   removePendingAttachment: (path: string) => void;
+  addPendingAttachments: (items: PendingAttachment[]) => void;
   installSuperpowers: () => Promise<void>;
   /** 中断在跑的回合（`App` 里原名 `interrupt`）。 */
   stopTurn: () => void;
@@ -824,6 +825,29 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     }
   };
 
+  /** 向指定会话追加待发附件，按 `path` 去重以防重复卡片与重复发送。 */
+  const enqueuePendingAttachments = (id: string, items: PendingAttachment[]): void => {
+    if (items.length === 0) return;
+    setPending((prev) => {
+      const existing = prev[id] ?? [];
+      const seen = new Set(existing.map((a) => a.path));
+      const unique = items.filter((item) => {
+        if (seen.has(item.path)) return false;
+        seen.add(item.path);
+        return true;
+      });
+      if (unique.length === 0) return prev;
+      return { ...prev, [id]: [...existing, ...unique] };
+    });
+  };
+
+  /** 向当前会话追加待发附件（拖拽分流与选择器共用去重语义）。 */
+  const addPendingAttachments = (items: PendingAttachment[]): void => {
+    const id = store.currentId;
+    if (!id) return;
+    enqueuePendingAttachments(id, items);
+  };
+
   /**
    * 附件入口（桌面端）：一次「原生多选 → 逐个预检 → 入待发列表」。
    *
@@ -881,12 +905,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       }
       accepted.push({ path: p, name, size: 0, kind });
     }
-    if (accepted.length > 0) {
-      setPending((prev) => ({
-        ...prev,
-        [id]: [...(prev[id] ?? []), ...accepted],
-      }));
-    }
+    enqueuePendingAttachments(id, accepted);
     if (problems.length > 0) {
       store.setSessionError(id, problems.join("；"));
     }
@@ -1009,6 +1028,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     pickImagesOnRemote,
     pickAttachments,
     removePendingAttachment,
+    addPendingAttachments,
     installSuperpowers,
     stopTurn: interrupt,
   };

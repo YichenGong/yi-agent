@@ -7499,6 +7499,79 @@ describe("拖入路径", () => {
     });
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
   });
+
+  it("拖入白名单文档与图片时直接生成待发附件卡片而不改草稿", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("textbox")).toBeTruthy());
+    const card = screen.getByTestId("composer-card");
+    stubRect(card, { left: 0, top: 0, right: 400, bottom: 120 });
+
+    await act(async () => {
+      dragDrop.fn?.({
+        payload: {
+          type: "drop",
+          paths: ["/tmp/10_ES_2021.pdf", "/tmp/shot.png"],
+          position: { x: 10, y: 10 },
+        },
+      });
+    });
+
+    const ta = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(ta.value).toBe("");
+    const chips = screen.getByTestId("attachment-chips");
+    expect(chips.textContent).toContain("10_ES_2021.pdf");
+    expect(chips.textContent).toContain("shot.png");
+  });
+
+  it("混合拖入 PDF 与目录时：PDF 成附件卡片，目录路径插入草稿", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("textbox")).toBeTruthy());
+    const card = screen.getByTestId("composer-card");
+    stubRect(card, { left: 0, top: 0, right: 400, bottom: 120 });
+
+    await act(async () => {
+      dragDrop.fn?.({
+        payload: {
+          type: "drop",
+          paths: ["/tmp/report.pdf", "/Users/me/My Docs"],
+          position: { x: 10, y: 10 },
+        },
+      });
+    });
+
+    const ta = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(ta.value).toBe('"/Users/me/My Docs"');
+    const chips = screen.getByTestId("attachment-chips");
+    expect(chips.textContent).toContain("report.pdf");
+  });
+
+  it("重复拖入同一文档时按 path 去重只保留一张卡片", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("textbox")).toBeTruthy());
+    const card = screen.getByTestId("composer-card");
+    stubRect(card, { left: 0, top: 0, right: 400, bottom: 120 });
+
+    await act(async () => {
+      dragDrop.fn?.({
+        payload: {
+          type: "drop",
+          paths: ["/tmp/report.pdf"],
+          position: { x: 10, y: 10 },
+        },
+      });
+    });
+    await act(async () => {
+      dragDrop.fn?.({
+        payload: {
+          type: "drop",
+          paths: ["/tmp/report.pdf"],
+          position: { x: 10, y: 10 },
+        },
+      });
+    });
+
+    expect(screen.getAllByRole("button", { name: "移除 report.pdf" })).toHaveLength(1);
+  });
 });
 
 describe("session search (Cmd+F)", () => {

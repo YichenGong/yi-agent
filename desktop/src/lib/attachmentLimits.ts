@@ -122,3 +122,40 @@ export function pendingKindFromPath(path: string): "document" | "image" {
     ? "image"
     : "document";
 }
+
+export interface ClassifiedDrop {
+  attachments: PendingAttachment[];
+  textPaths: string[];
+}
+
+/**
+ * 把拖入输入框的本地路径分流为「可作为附件发送的文件」与「保留插入草稿的路径」。
+ *
+ * 白名单内的图片与文档直接入待发附件列表；目录、无扩展名路径、以及代码等非白名单
+ * 文件保持原有行为，按纯文本路径插进光标处。单次拖入内相同的附件路径自动去重。
+ */
+export function classifyDroppedPaths(paths: readonly string[]): ClassifiedDrop {
+  const attachments: PendingAttachment[] = [];
+  const textPaths: string[] = [];
+  const seenAttachmentPaths = new Set<string>();
+
+  for (const path of paths) {
+    const ext = extensionOf(path);
+    const isImage = (IMAGE_EXTENSIONS as readonly string[]).includes(ext);
+    const isDocument = !isImage && (ATTACHMENT_EXTENSIONS as readonly string[]).includes(ext);
+    if (isImage || isDocument) {
+      if (seenAttachmentPaths.has(path)) continue;
+      seenAttachmentPaths.add(path);
+      attachments.push({
+        path,
+        name: fileNameOf(path),
+        size: 0,
+        kind: isImage ? "image" : "document",
+      });
+    } else {
+      textPaths.push(path);
+    }
+  }
+
+  return { attachments, textPaths };
+}

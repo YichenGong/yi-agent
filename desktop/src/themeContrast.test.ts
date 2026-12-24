@@ -139,6 +139,31 @@ describe("inference & composer pill semantic contrast", () => {
   });
 });
 
+describe("attachment badge contrast", () => {
+  const BADGE_TOKENS = [
+    "--attach-badge-pdf",
+    "--attach-badge-doc",
+    "--attach-badge-sheet",
+    "--attach-badge-web",
+    "--attach-badge-text",
+  ];
+
+  for (const theme of themes) {
+    it(`${theme.name}: attachment badge tokens are 6-digit hex and keep white text legible (>= 3:1)`, () => {
+      for (const token of BADGE_TOKENS) {
+        const bg = theme.tokens[token];
+        expect(bg, `${theme.name} missing ${token}`).toMatch(/^#[0-9a-f]{6}$/);
+        // Bold uppercase 10px badge with white ink: enforce >= 3:1 minimum legibility
+        // (PDF/DOC/SHEET/TEXT reach >= 4.5:1 in light mode).
+        expect(
+          contrast("#ffffff", bg),
+          `${theme.name} #ffffff on ${token}=${bg}`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    });
+  }
+});
+
 /**
  * 焦点环的对比度门禁（WCAG 2.2 SC 1.4.11，非文字 3:1）。
  *
