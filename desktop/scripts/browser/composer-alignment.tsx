@@ -56,6 +56,43 @@ const noop = () => {};
 const noopAsync = async () => true;
 
 /**
+ * Realistic multi-paragraph prompt for `?prompt=long`: paragraphs, a bullet list and a
+ * fenced code block — about 30 wrapped lines at `max-w-3xl`, enough to overflow the chat
+ * cap (`min(36vh, 320px)`) so the textarea switches to internal scroll. Screenshot /
+ * geometry fixture only; keep in sync with `home-page.tsx`.
+ */
+const LONG_PROMPT = [
+  "Refactor the session transcript scroll controller so it stays pinned to the bottom while a turn is streaming, without fighting the user when they scroll up.",
+  "",
+  "Requirements:",
+  "- Keep the sticky-bottom behavior when the user is within 24px of the bottom.",
+  "- Stop auto-scrolling as soon as the user scrolls up, even by one wheel tick.",
+  "- Resume auto-scrolling when the user scrolls back to the bottom, not before.",
+  "- Do not steal scroll position while the textarea auto-grows or shrinks.",
+  "- Preserve the existing `data-transcript-scroller` and `data-transcript-content` hooks.",
+  "- Add unit tests for the pure scroll-state helper and a browser check for geometry.",
+  "",
+  "Acceptance criteria:",
+  "1. Streaming a long tool output never jumps the transcript to the top.",
+  "2. Switching threads resets the scroll position to the bottom of the new thread.",
+  "3. Mobile layout keeps the same behavior with a smaller composer cap.",
+  "",
+  "Reference snippet from the current controller:",
+  "",
+  "```ts",
+  "const distance = el.scrollHeight - el.scrollTop - el.clientHeight;",
+  "if (distance < STICKY_THRESHOLD && !userPinnedUp) {",
+  "  el.scrollTop = el.scrollHeight;",
+  "}",
+  "```",
+  "",
+  "Please keep the diff small and explain any behavior change in the PR description. Do not touch the Rust sidecar or the wire protocol; this is a desktop UI-only change.",
+].join("\n");
+
+/** `?prompt=long` seeds the draft so the textarea has to grow; default stays empty. */
+const promptParam = new URLSearchParams(window.location.search).get("prompt");
+
+/**
  * `image/read` seam. Required by `MessageInput` but never called here: the fixture has
  * no attachments, so no chip ever asks for a thumbnail.
  */
@@ -65,7 +102,8 @@ const inertImageCall: ImageReadCall = async () => {
 
 function Fixture() {
   // Controlled draft, exactly as `App` keeps `value` on the session.
-  const [draft, setDraft] = useState("");
+  // `?prompt=long` starts with the multi-paragraph prompt instead of an empty draft.
+  const [draft, setDraft] = useState(() => (promptParam === "long" ? LONG_PROMPT : ""));
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [mode, setMode] = useState<ThreadMode | null>("normal");
 
@@ -77,6 +115,31 @@ function Fixture() {
     probe: {
       setAttachments(list: PendingAttachment[]): void {
         flushSync(() => setAttachments(list));
+      },
+      /** 运行时填充/清空草稿，供 `--probe "probe.setPrompt(true)"` 截图使用。 */
+      setPrompt(long: boolean): void {
+        flushSync(() => setDraft(long ? LONG_PROMPT : ""));
+      },
+      /**
+       * 输入框自动增高的几何探针（与 `homePageProbe.composerGeometry` 同形）：
+       * textarea 渲染高度、内容滚动高度、`overflow-y`（chat 档触顶应为 `auto`）。
+       * 无 textarea 时返回 `null`。
+       */
+      composerGeometry(): {
+        textareaHeight: number;
+        textareaScrollHeight: number;
+        textareaOverflowY: string;
+        heroTop: number | null;
+      } | null {
+        const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
+        if (!textarea) return null;
+        const hero = document.querySelector<HTMLElement>("h1");
+        return {
+          textareaHeight: textarea.getBoundingClientRect().height,
+          textareaScrollHeight: textarea.scrollHeight,
+          textareaOverflowY: getComputedStyle(textarea).overflowY,
+          heroTop: hero ? hero.getBoundingClientRect().top : null,
+        };
       },
     },
   });

@@ -9,7 +9,7 @@ import { useI18n } from "../lib/i18n";
 export function HomeHero() {
   const { t } = useI18n();
   return (
-    <div data-testid="home-hero" className="mb-7 text-center select-none">
+    <div data-testid="home-hero" className="mt-auto mb-7 shrink-0 text-center select-none">
       <h1 className="text-[28px] leading-tight font-medium tracking-tight text-fg max-md:text-2xl">
         {t("home.headline")}
       </h1>

@@ -18,15 +18,19 @@
  *         ThreadSidebar                             (its own `aside`, fixed width)
  *       div.app-main relative flex min-w-0 flex-1 flex-col bg-surface
  *         div.app-titlebar h-9 shrink-0             (transparent desktop drag strip)
- *         div        flex min-h-0 flex-1 flex-col items-center justify-center px-6 pb-12
- *           HomeHero
- *           div      w-full max-w-3xl
- *             MessageInput variant="home"
+ *         div        relative flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 pt-6 pb-12
+ *           HomeHero                                (its own root carries `mt-auto mb-7 shrink-0`)
+ *           div[key=composer] mb-auto w-full max-w-3xl shrink-0
+ *             div[data-composer-inner] w-full
+ *               MessageInput variant="home"
  *         StatusBar                                 (window-level, `border-t border-line`)
  *
  * `window.homePageProbe` mirrors `compactCardProbe`: `set({ theme })` drives the palette
  * through the same `applyTheme` the app uses, `state()` / `resolvedTheme()` report what
- * is on screen.
+ * is on screen. `composerGeometry()` reports the textarea's rendered height, scroll
+ * height, `overflow-y` and the hero's top edge — the measurements the auto-grow browser
+ * check asserts on. `?prompt=long` (or `homePageProbe.setPrompt(true)` at runtime) seeds
+ * the draft with a multi-paragraph prompt so the textarea has to grow.
  */
 import { useState } from "react";
 import { flushSync } from "react-dom";
@@ -137,10 +141,48 @@ function initialUpdaterFromQuery(): UpdaterState | null {
   }
 }
 
+/**
+ * Realistic multi-paragraph prompt for `?prompt=long` (or `homePageProbe.setPrompt(true)`):
+ * paragraphs, a bullet list and a fenced code block — about 30 wrapped lines at the
+ * composer's `max-w-3xl` width, so it overflows both the home cap (`min(50vh, 460px)`)
+ * and the chat cap (`min(36vh, 320px)`). Screenshot/geometry fixture only; keep in sync
+ * with `composer-alignment.tsx`.
+ */
+const LONG_PROMPT = [
+  "Refactor the session transcript scroll controller so it stays pinned to the bottom while a turn is streaming, without fighting the user when they scroll up.",
+  "",
+  "Requirements:",
+  "- Keep the sticky-bottom behavior when the user is within 24px of the bottom.",
+  "- Stop auto-scrolling as soon as the user scrolls up, even by one wheel tick.",
+  "- Resume auto-scrolling when the user scrolls back to the bottom, not before.",
+  "- Do not steal scroll position while the textarea auto-grows or shrinks.",
+  "- Preserve the existing `data-transcript-scroller` and `data-transcript-content` hooks.",
+  "- Add unit tests for the pure scroll-state helper and a browser check for geometry.",
+  "",
+  "Acceptance criteria:",
+  "1. Streaming a long tool output never jumps the transcript to the top.",
+  "2. Switching threads resets the scroll position to the bottom of the new thread.",
+  "3. Mobile layout keeps the same behavior with a smaller composer cap.",
+  "",
+  "Reference snippet from the current controller:",
+  "",
+  "```ts",
+  "const distance = el.scrollHeight - el.scrollTop - el.clientHeight;",
+  "if (distance < STICKY_THRESHOLD && !userPinnedUp) {",
+  "  el.scrollTop = el.scrollHeight;",
+  "}",
+  "```",
+  "",
+  "Please keep the diff small and explain any behavior change in the PR description. Do not touch the Rust sidecar or the wire protocol; this is a desktop UI-only change.",
+].join("\n");
+
 const queryWidth = Number(new URLSearchParams(window.location.search).get("sidebarWidth"));
 if (Number.isFinite(queryWidth) && queryWidth > 0) {
   saveSidebarWidth(queryWidth);
 }
+
+/** `?prompt=long` seeds the draft so the textarea has to grow; default stays empty. */
+const promptParam = new URLSearchParams(window.location.search).get("prompt");
 
 function Fixture() {
   const [state, setState] = useState<ProbeState>({
@@ -148,7 +190,8 @@ function Fixture() {
     updater: initialUpdaterFromQuery(),
   });
   // Controlled draft so typing works, exactly as `App` keeps `value` on the session.
-  const [draft, setDraft] = useState("");
+  // `?prompt=long` starts with the multi-paragraph prompt instead of an empty draft.
+  const [draft, setDraft] = useState(() => (promptParam === "long" ? LONG_PROMPT : ""));
   const [attachments] = useState<PendingAttachment[]>([]);
   const [mode, setMode] = useState<ThreadMode | null>("normal");
 
@@ -201,6 +244,32 @@ function Fixture() {
           statusBarHeight: b.height,
           deltaTop: Math.abs(s.top - b.top),
         };
+      },
+      /**
+       * 输入框自动增高的几何探针：textarea 渲染高度、内容滚动高度、`overflow-y`
+       * 与首页 `h1` 的顶缘。`textareaHeight` 取值用 `getBoundingClientRect().height`
+       *（含 padding/border），`overflowY` 用于断言触顶后转为内部滚动，`heroTop`
+       * 用于断言极矮视口下首页标题不被裁到负坐标。无 textarea 时返回 `null`。
+       */
+      composerGeometry(): {
+        textareaHeight: number;
+        textareaScrollHeight: number;
+        textareaOverflowY: string;
+        heroTop: number | null;
+      } | null {
+        const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
+        if (!textarea) return null;
+        const hero = document.querySelector<HTMLElement>('[data-testid="home-hero"] h1, h1');
+        return {
+          textareaHeight: textarea.getBoundingClientRect().height,
+          textareaScrollHeight: textarea.scrollHeight,
+          textareaOverflowY: getComputedStyle(textarea).overflowY,
+          heroTop: hero ? hero.getBoundingClientRect().top : null,
+        };
+      },
+      /** 运行时填充/清空草稿，供 `--probe "homePageProbe.setPrompt(true)"` 截图使用。 */
+      setPrompt(long: boolean): void {
+        flushSync(() => setDraft(long ? LONG_PROMPT : ""));
       },
     },
   });
@@ -265,27 +334,34 @@ function Fixture() {
             data-tauri-drag-region
             className="app-titlebar relative flex h-9 shrink-0 items-center justify-end px-3"
           />
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-6 pb-12">
+          {/* Home-empty container, verbatim from `MainLayout` (the `!isHomeEmpty` branch
+              is the chat column). Vertical centering comes from `mt-auto` on HomeHero and
+              `mb-auto` on the composer wrapper instead of `justify-center`, so a short
+              viewport pushes the hero against `pt-6` instead of clipping it at a negative
+              top offset; `overflow-y-auto` keeps the rest reachable. */}
+          <div className="relative flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 pt-6 pb-12">
             <HomeHero />
-            <div className="w-full max-w-3xl">
-              <MessageInput
-                variant="home"
-                turnActive={false}
-                onSend={noopAsync}
-                onInterrupt={noop}
-                mode={mode}
-                onModeChange={setMode}
-                onSlashCommand={() => false}
-                value={draft}
-                onDraftChange={setDraft}
-                attachments={attachments}
-                onPickAttachments={noop}
-                onRemoveAttachment={noop}
-                call={inertImageCall}
-                disabled={false}
-                isMobile={false}
-                dropActive={false}
-              />
+            <div key="composer" className="mb-auto w-full max-w-3xl shrink-0">
+              <div data-composer-inner="" className="w-full">
+                <MessageInput
+                  variant="home"
+                  turnActive={false}
+                  onSend={noopAsync}
+                  onInterrupt={noop}
+                  mode={mode}
+                  onModeChange={setMode}
+                  onSlashCommand={() => false}
+                  value={draft}
+                  onDraftChange={setDraft}
+                  attachments={attachments}
+                  onPickAttachments={noop}
+                  onRemoveAttachment={noop}
+                  call={inertImageCall}
+                  disabled={false}
+                  isMobile={false}
+                  dropActive={false}
+                />
+              </div>
             </div>
           </div>
           {/* Window-level status bar, unconditional just as `MainLayout` renders it

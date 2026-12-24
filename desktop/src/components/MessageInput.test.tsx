@@ -1851,3 +1851,140 @@ describe("inline links", () => {
     expect(screen.getByTestId("link-popover")).toBeTruthy();
   });
 });
+
+describe("MessageInput auto-grow", () => {
+  const originalInnerHeight = window.innerHeight;
+
+  afterEach(() => {
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: originalInnerHeight,
+    });
+    vi.restoreAllMocks();
+  });
+
+  function mockTextareaLayout(
+    textarea: HTMLTextAreaElement,
+    scrollHeight: number,
+    clientHeight = scrollHeight,
+  ) {
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      get: () => scrollHeight,
+    });
+    Object.defineProperty(textarea, "clientHeight", {
+      configurable: true,
+      get: () => clientHeight,
+    });
+  }
+
+  it("expands textarea height for long content and resets when cleared", () => {
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: 900,
+    });
+    const baseProps = {
+      turnActive: false,
+      onSend: vi.fn().mockResolvedValue(true),
+      onInterrupt: vi.fn(),
+      mode: "normal" as const,
+      onModeChange: vi.fn(),
+      onSlashCommand: vi.fn().mockResolvedValue(true),
+      onDraftChange: vi.fn(),
+      attachments: [],
+      onPickAttachments: vi.fn(),
+      onRemoveAttachment: vi.fn(),
+      call: vi.fn().mockResolvedValue({}),
+    };
+
+    const { rerender } = render(<MessageInput {...baseProps} value="" variant="chat" />);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(textarea.style.height).toBe("");
+    expect(textarea.style.overflowY).toBe("hidden");
+
+    mockTextareaLayout(textarea, 200);
+    rerender(<MessageInput {...baseProps} value={"line\n".repeat(10)} variant="chat" />);
+    expect(textarea.style.height).toBe("200px");
+    expect(textarea.style.overflowY).toBe("hidden");
+
+    mockTextareaLayout(textarea, 520);
+    rerender(<MessageInput {...baseProps} value={"line\n".repeat(30)} variant="chat" />);
+    expect(textarea.style.height).toBe("320px");
+    expect(textarea.style.overflowY).toBe("auto");
+
+    mockTextareaLayout(textarea, 0);
+    rerender(<MessageInput {...baseProps} value="" variant="chat" />);
+    expect(textarea.style.height).toBe("");
+    expect(textarea.style.overflowY).toBe("hidden");
+  });
+
+  it("allows a taller cap in home variant and a tighter cap on mobile", () => {
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: 1000,
+    });
+    const baseProps = {
+      turnActive: false,
+      onSend: vi.fn().mockResolvedValue(true),
+      onInterrupt: vi.fn(),
+      mode: "normal" as const,
+      onModeChange: vi.fn(),
+      onSlashCommand: vi.fn().mockResolvedValue(true),
+      onDraftChange: vi.fn(),
+      attachments: [],
+      onPickAttachments: vi.fn(),
+      onRemoveAttachment: vi.fn(),
+      call: vi.fn().mockResolvedValue({}),
+    };
+
+    const { rerender } = render(
+      <MessageInput {...baseProps} value="x" variant="home" isMobile={false} />,
+    );
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    mockTextareaLayout(textarea, 600);
+    rerender(<MessageInput {...baseProps} value={"x\n".repeat(30)} variant="home" isMobile={false} />);
+    expect(textarea.style.height).toBe("460px");
+    expect(textarea.style.overflowY).toBe("auto");
+
+    rerender(<MessageInput {...baseProps} value={"x\n".repeat(30)} variant="chat" isMobile={true} />);
+    expect(textarea.style.height).toBe("220px");
+    expect(textarea.style.overflowY).toBe("auto");
+  });
+
+  it("keeps composer-mirror height synced when textarea grows with inline links", () => {
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: 900,
+    });
+    const baseProps = {
+      turnActive: false,
+      onSend: vi.fn().mockResolvedValue(true),
+      onInterrupt: vi.fn(),
+      mode: "normal" as const,
+      onModeChange: vi.fn(),
+      onSlashCommand: vi.fn().mockResolvedValue(true),
+      onDraftChange: vi.fn(),
+      attachments: [],
+      onPickAttachments: vi.fn(),
+      onRemoveAttachment: vi.fn(),
+      call: vi.fn().mockResolvedValue({}),
+      draftLinks: [
+        { id: "l1", start: 0, end: 5, label: "docs", url: "https://example.com" },
+      ],
+    };
+
+    const { rerender } = render(<MessageInput {...baseProps} value="@docs" variant="chat" />);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    mockTextareaLayout(textarea, 210, 210);
+    rerender(
+      <MessageInput {...baseProps} value={`@docs ${"more\n".repeat(12)}`} variant="chat" />,
+    );
+    const mirror = screen.getByTestId("composer-mirror");
+    expect(textarea.style.height).toBe("210px");
+    expect(mirror.style.height).toBe("210px");
+  });
+});

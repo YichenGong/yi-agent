@@ -24,6 +24,7 @@ import { isRemoteClient, openExternalLink } from "../lib/platform";
 import { filterCommands, parseSlashInput } from "../lib/slash";
 import { sideInputPolicy, type SideCommand } from "../lib/sideCommands";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
+import { computeComposerTextareaMetrics, measureTextareaMinHeight } from "../lib/composerHeight";
 import type { ThreadMode } from "../lib/threadPermissionMode";
 import type { PendingAttachment } from "../lib/attachmentLimits";
 import type { ImageReadCall } from "../lib/useImageData";
@@ -636,8 +637,8 @@ export function MessageInput({
   // After a controlled edit produced by an inline-link action (paste, atomic
   // delete, undo/redo, unlink), put the caret where the engine said it belongs.
   // Keep the mirror's box exactly over the textarea (not the toolbar below it):
-  // the textarea is `rows={3}` with its own internal scroll, so the highlight
-  // layer must be clipped to the same height.
+  // as the textarea auto-grows and eventually switches to internal scroll, the
+  // highlight layer must track its exact clientHeight and scroll offsets.
   const syncMirrorBox = () => {
     const mirror = mirrorRef.current;
     const el = inputRef.current;
@@ -646,15 +647,61 @@ export function MessageInput({
     mirror.scrollTop = el.scrollTop;
     mirror.scrollLeft = el.scrollLeft;
   };
-  useLayoutEffect(() => {
+
+  const lastWidthRef = useRef<number>(0);
+  const syncTextareaHeight = () => {
+    const el = inputRef.current;
+    if (!el) return;
+    const prevScrollTop = el.scrollTop;
+    el.style.height = "auto";
+    const minHeight = measureTextareaMinHeight(el, 3);
+    const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 0;
+    const metrics = computeComposerTextareaMetrics({
+      scrollHeight: el.scrollHeight,
+      minHeight,
+      variant,
+      isMobile,
+      viewportHeight,
+    });
+    el.style.height = metrics.heightPx === null ? "" : `${metrics.heightPx}px`;
+    el.style.overflowY = metrics.overflowY;
+    if (metrics.overflowY === "auto") {
+      el.scrollTop = prevScrollTop;
+    }
     syncMirrorBox();
-  }, [value, links, variant]);
+  };
+
+  const syncTextareaHeightRef = useRef(syncTextareaHeight);
+  syncTextareaHeightRef.current = syncTextareaHeight;
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [value, links, variant, isMobile]);
+
   useEffect(() => {
     const el = inputRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => syncMirrorBox());
+    if (!el) return;
+    lastWidthRef.current = el.clientWidth;
+    const handleWindowResize = () => syncTextareaHeightRef.current();
+    window.addEventListener("resize", handleWindowResize);
+
+    if (typeof ResizeObserver === "undefined") {
+      return () => window.removeEventListener("resize", handleWindowResize);
+    }
+    const observer = new ResizeObserver(() => {
+      const width = el.clientWidth;
+      if (Math.abs(width - lastWidthRef.current) > 0.5) {
+        lastWidthRef.current = width;
+        syncTextareaHeightRef.current();
+      } else {
+        syncMirrorBox();
+      }
+    });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      window.removeEventListener("resize", handleWindowResize);
+      observer.disconnect();
+    };
   }, []);
 
   useLayoutEffect(() => {
