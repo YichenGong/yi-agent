@@ -1,5 +1,11 @@
 # yi-agent-app-server（GUI app-server）
 
+## CES Demo 模式下历史图片上限收窄（spec 2026-12-24-ces-demo-max-history-images-design）
+
+设计见 [CES Demo 模式自动启用历史图片上限为 1 设计](../superpowers/specs/2026-12-24-ces-demo-max-history-images-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-ces-demo-max-history-images.md)。`ces_demo_gate` 的唯一真源下沉到 `yi-agent-runtime`，本 crate 只重导出；`/context` 的无绑定回落路径同样按闸门收窄。
+
+- [x] 闸门统一重导出 + `/context` 热/冷无绑定路径收窄 — `src/ces_demo_gate.rs:8` 改为纯 `pub use yi_agent_runtime::ces_demo_gate::{CES_DEMO_MAX_HISTORY_IMAGES, effective_max_history_images, is_process_ces_demo_enabled, set_ces_demo_enabled};`（不再自建 `AtomicBool`），本地保留 `#[cfg(test)]` 的 tokio `CES_DEMO_GATE_TEST_LOCK` 与 `CesDemoGateGuard`；`:42` 的 `gate_guard_sets_and_resets_to_false` 同时断言本 crate 重导出与 `yi_agent_runtime::ces_demo_gate` 读到同一状态。`src/rpc/thread/content/context_read.rs:125`（热路径无绑定回落 `effective_max_history_images(None)`）与 `:160`（冷路径 `spawn_blocking` 前的无绑定回落 `effective_max_history_images(cfg.max_history_images)`）都经闸门收窄；`src/server/tests/context_read.rs:1015` 的 `ces_demo_toggle_caps_context_request_max_images_to_one_and_restores` 走真实 `ui/settings/write` 拨动开关，断言上限 5 → 1 → 5 且落盘 `settings.json` 仍保持 `vision.max_history_images = 5`。判据：`cargo nextest run --all-features -p yi-agent-app-server -E 'test(ces_demo)'` — [spec](../superpowers/specs/2026-12-24-ces-demo-max-history-images-design.md) · [plan](../superpowers/plans/2026-12-24-ces-demo-max-history-images.md) · Task 3
+
 ## CES Demo 模式开关与首轮延迟重命名（spec 2026-12-24-ces-demo-mode-design）
 
 设计见 [CES Demo 模式开关设计](../superpowers/specs/2026-12-24-ces-demo-mode-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-ces-demo-mode.md)。设置 → 特色功能新增 `ces_demo_enabled` 开关（默认 `false`，fail-closed）。开启后首轮会话自动重命名不再与主 turn 竞争并发槽，而是推迟到主 turn 正常完成落盘之后异步发起；关闭时行为与原先完全一致。

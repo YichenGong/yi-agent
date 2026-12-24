@@ -43,7 +43,7 @@ export const zhSettings = {
   "settings.features.cesDemo": "CES Demo 模式",
   "settings.features.cesDemoToggle": "CES Demo 模式开关",
   "settings.features.cesDemoHint":
-    "为 CES 现场演示启用专用限制与约束（例如在单并发板卡下，首轮会话自动重命名将推迟到主回复结束后执行）。默认关闭。",
+    "为 CES 现场演示启用专用限制与约束：开启后在单并发板卡下首轮会话自动重命名将推迟到主回复结束后执行，且历史图片数量上限自动设为 1（不改写运行参数，关闭后恢复原设置）。默认关闭。",
 
   // ─── 项目选择器（技能 / MCP 共用）──────────────────────────────────────
   "settings.projectPicker.label": "项目",

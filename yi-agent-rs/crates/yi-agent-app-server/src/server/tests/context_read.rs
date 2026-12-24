@@ -1008,3 +1008,140 @@ async fn cold_context_combines_live_max_context_length_with_model_context_length
     assert_eq!(resp["result"]["compact_threshold"], json!(96_000));
     h.shutdown().await;
 }
+
+/// 通过 `ui/settings/write` 打开 CES Demo 模式时，`/context` 上报的历史图片上限
+/// 自动收窄为 1 且不改写 `settings.json`；关闭后立刻恢复用户原配置。
+#[tokio::test(flavor = "multi_thread")]
+async fn ces_demo_toggle_caps_context_request_max_images_to_one_and_restores() {
+    use yi_agent_runtime::live_settings::LiveSettings;
+    use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+    use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(false);
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let settings_dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.model_max_images = Some(10);
+
+    let binding = RuntimeSettingsBinding {
+        live: LiveSettings::shared(settings_dir.path().join("settings.json")),
+        sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+    };
+    binding
+        .live
+        .commit(
+            &serde_json::json!({ "vision.max_history_images": 5 }),
+            yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+        )
+        .expect("5 is in range");
+
+    // 夹具的 `build_test_agent` 用 `AgentConfig::default()`（模型上限 3），
+    // 与 `cfg.model_max_images` 无关；这里要模型上限 10，故自带工厂（与
+    // `set_model_refreshes_the_context_cap_from_live_settings_not_the_boot_value`
+    // 同一做法），并挂上 live source 贴近生产装配。
+    let source_binding = binding.clone();
+    let cfg_for_source = cfg.clone();
+    let build = move |session: Option<yi_agent_core::Session>,
+                      _cwd: &std::path::Path,
+                      _mode: crate::thread_store::ThreadMode| {
+        let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+        let config = yi_agent_core::AgentConfig {
+            model: crate::test_support::TEST_MODEL.to_string(),
+            request_max_images: Some(10),
+            ..yi_agent_core::AgentConfig::default()
+        };
+        let mut agent = yi_agent_core::Agent::new(
+            provider.clone(),
+            Arc::new(yi_agent_core::ToolRegistry::new()),
+            config.clone(),
+        );
+        if let Some(source) = yi_agent_runtime::bootstrap::live_source_for(
+            &cfg_for_source,
+            None,
+            Some(&source_binding),
+        ) {
+            agent.set_live_settings(source);
+        }
+        apply_session(&mut agent, session);
+        Ok(BuiltAgent {
+            agent,
+            provider,
+            config,
+            decision_tx: None,
+            decision_rx: None,
+            catalog: None,
+            yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+            process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+            mcp: None,
+        })
+    };
+    let mut h = Harness::with_live_settings_and_build(cfg, build, binding.clone()).await;
+    initialize(&mut h).await;
+
+    let started = rpc(
+        &mut h,
+        2,
+        "thread/start",
+        serde_json::json!({ "cwd": dir.path().to_string_lossy() }),
+    )
+    .await;
+    let tid = started["result"]["thread_id"].as_str().unwrap().to_string();
+
+    // 默认关闭：按用户配置的 5 生效。
+    let before = rpc(
+        &mut h,
+        3,
+        "thread/context/read",
+        serde_json::json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(before["result"]["request_max_images"], json!(5), "{before}");
+
+    // 打开 CES Demo：立即收窄为 1，但不改写 settings.json。
+    let enable = rpc(
+        &mut h,
+        4,
+        "ui/settings/write",
+        serde_json::json!({ "ces_demo_enabled": true }),
+    )
+    .await;
+    assert_eq!(enable["result"]["ok"], true, "{enable}");
+
+    let during = rpc(
+        &mut h,
+        5,
+        "thread/context/read",
+        serde_json::json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(during["result"]["request_max_images"], json!(1), "{during}");
+    assert_eq!(
+        binding.live.refresh().settings.vision.max_history_images,
+        Some(5),
+        "CES Demo must not overwrite persisted settings.json"
+    );
+
+    // 关闭 CES Demo：立即恢复用户原配置 5。
+    let disable = rpc(
+        &mut h,
+        6,
+        "ui/settings/write",
+        serde_json::json!({ "ces_demo_enabled": false }),
+    )
+    .await;
+    assert_eq!(disable["result"]["ok"], true, "{disable}");
+
+    let after = rpc(
+        &mut h,
+        7,
+        "thread/context/read",
+        serde_json::json!({ "threadId": tid }),
+    )
+    .await;
+    assert_eq!(after["result"]["request_max_images"], json!(5), "{after}");
+
+    h.shutdown().await;
+}
