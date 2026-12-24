@@ -1358,10 +1358,13 @@ export function ThreadSidebar({
             )}
           </div>
         )}
-        {boxExpanded &&
-          members.map((t) =>
-            renderThread(t, { rowAttr: "group", indentLevel, inGroupBox: true }),
-          )}
+        {boxExpanded && (
+          <div className="py-1">
+            {members.map((t) =>
+              renderThread(t, { rowAttr: "group", indentLevel, inGroupBox: true }),
+            )}
+          </div>
+        )}
         <Popover open={menuOpen} onClose={closeMenus}>
           <div
             role="menu"
@@ -1534,7 +1537,7 @@ export function ThreadSidebar({
             openThreadMenu(thread.thread_id, rowKind);
           }
         }}
-        className={`group relative flex items-center justify-between gap-1 ${indent} pr-2 py-2 text-[13px] ${
+        className={`group relative mx-1 flex items-center justify-between gap-1 rounded-lg ${indent} pr-2 py-2 text-[13px] ${
           dragId === thread.thread_id ? "opacity-50" : ""
         } ${isSelected(thread.thread_id) ? "bg-raised ring-1 ring-line-strong ring-inset" : ""} ${
           dropOverThread === thread.thread_id ? "ring-1 ring-amber-400 ring-inset" : ""
@@ -2425,7 +2428,7 @@ export function ThreadSidebar({
             aria-label={t("sidebar.openKanbanAria", { name: basename(g.workspace) })}
             aria-current={activeKanbanProject === g.workspace ? "page" : undefined}
             onClick={() => onOpenKanban?.(g.workspace)}
-            className={`flex w-full items-center gap-1 py-1 pl-7 pr-2 text-left text-xs hover:bg-raised/50 focus:bg-raised/50 focus:outline-none ${
+            className={`mx-1 flex w-[calc(100%-0.5rem)] items-center gap-1 rounded-lg py-1 pl-7 pr-2 text-left text-xs hover:bg-raised/50 focus:bg-raised/50 focus:outline-none ${
               activeKanbanProject === g.workspace
                 ? "bg-raised/40 text-fg"
                 : "text-fg-subtle"

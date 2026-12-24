@@ -3647,3 +3647,75 @@ describe("sidebar collapse button", () => {
     expect(document.querySelector("[data-sidebar-collapse]")).toBeNull();
   });
 });
+
+describe("sidebar row rounded-lg geometry", () => {
+  it("renders selected, multi-selected, pinned, and group-box thread rows with rounded-lg matching workspace headers", () => {
+    const groupsWithBox: WorkspaceGroup[] = [
+      {
+        workspace: "/work/proj",
+        exists: true,
+        threads: [
+          thread("t1", "Alpha", "/work/proj"),
+          thread("t2", "Beta", "/work/proj"),
+          thread("t3", "Grouped", "/work/proj"),
+        ],
+        groups: [{ id: "g1", name: "Core", description: "", threadIds: ["t3"] }],
+      },
+    ];
+    const { container, getByLabelText } = renderSidebar({
+      groups: groupsWithBox,
+      pinned: [pinnedThread("p1", "Pinned")],
+      currentId: "t1",
+    });
+
+    const wsHeader = container.querySelector<HTMLElement>('[data-ws-header="/work/proj"]')!;
+    expect(wsHeader.className).toContain("rounded-lg");
+
+    // Current active row
+    const activeRow = container.querySelector<HTMLElement>('[data-thread-row="t1"]')!;
+    expect(activeRow.getAttribute("aria-current")).toBe("true");
+    expect(activeRow.className).toContain("rounded-lg");
+    expect(activeRow.className).toContain("mx-1");
+    expect(activeRow.className).toContain("bg-raised");
+
+    // Multi-selected row via Ctrl+click
+    const secondRow = container.querySelector<HTMLElement>('[data-thread-row="t2"]')!;
+    fireEvent.click(secondRow, { ctrlKey: true });
+    expect(secondRow.className).toContain("rounded-lg");
+    expect(secondRow.className).toContain("mx-1");
+    expect(secondRow.className).toContain("ring-1");
+
+    // Pinned row
+    const pinnedRow = container.querySelector<HTMLElement>('[data-pinned-row][data-thread-row="p1"]')!;
+    expect(pinnedRow.className).toContain("rounded-lg");
+    expect(pinnedRow.className).toContain("mx-1");
+
+    // Group-box member row
+    fireEvent.click(getByLabelText("展开分组 Core"));
+    const memberRow = container.querySelector<HTMLElement>('[data-thread-row="t3"]')!;
+    expect(memberRow.className).toContain("rounded-lg");
+    expect(memberRow.className).toContain("mx-1");
+    expect(memberRow.parentElement?.className).toContain("py-1");
+  });
+
+  it("renders the project kanban entry row with rounded-lg and inset width without overflowing", () => {
+    const { container } = renderSidebar({
+      groups: [
+        {
+          workspace: "/work/a",
+          exists: true,
+          threads: [thread("t1", "Alpha", "/work/a")],
+        },
+      ],
+      kanbanAdded: ["/work/a"],
+      activeKanbanProject: "/work/a",
+    });
+
+    const kanbanRow = container.querySelector<HTMLElement>('[data-kanban-row="/work/a"]')!;
+    expect(kanbanRow.getAttribute("aria-current")).toBe("page");
+    expect(kanbanRow.className).toContain("rounded-lg");
+    expect(kanbanRow.className).toContain("mx-1");
+    expect(kanbanRow.className).toContain("w-[calc(100%-0.5rem)]");
+    expect(kanbanRow.className.split(/\s+/)).not.toContain("w-full");
+  });
+});
