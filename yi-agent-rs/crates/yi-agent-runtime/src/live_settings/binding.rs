@@ -165,10 +165,13 @@ fn resolve_operation(
             .as_u64()
             .map(|value| value as u32)
             .or(Some(MAX_TURNS_DEFAULT)),
-        // `null`（未设置）与「不是数字」都落到 `None`：张数上限缺省即不限。
-        max_history_images: value("vision.max_history_images")
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok()),
+        // `null`（未设置）与「不是数字」都落到 `None`：张数上限缺省即不限；
+        // CES Demo 模式开启时自动在运行期收窄为 1，不改写 settings.json。
+        max_history_images: crate::ces_demo_gate::effective_max_history_images(
+            value("vision.max_history_images")
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok()),
+        ),
         // 长边永远具体：`resolve` 保证该键存在且是数字（缺省为常量），这里
         // 的 `unwrap_or` 只兜「冻结来源被伪造成非数字」这种构造性错误。
         max_image_dimension: value("vision.max_image_dimension")
@@ -1676,5 +1679,50 @@ mod vision_binding_tests {
             &[512u32],
             "`vision.max_image_dimension` must bound the downscale edge"
         );
+    }
+
+    /// CES Demo 模式开启时，运行期生效的 `max_history_images` 自动收窄为 1
+    /// （无论用户未配置还是已配置更大值），且不改写 `settings.json`；
+    /// 关闭后立即恢复用户原有配置。
+    #[test]
+    fn ces_demo_mode_caps_effective_max_history_images_to_one_without_mutating_file() {
+        let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fixture = fixture();
+        let source = fixture.binding.agent_source(fixture.context.clone());
+
+        // 1. 未配置时：关闭为 None，开启为 Some(1)，关闭恢复 None。
+        assert_eq!(fixture.binding.max_history_images(), None);
+        assert_eq!(source.snapshot().unwrap().max_history_images, None);
+        {
+            let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+            assert_eq!(fixture.binding.max_history_images(), Some(1));
+            assert_eq!(source.snapshot().unwrap().max_history_images, Some(1));
+        }
+        assert_eq!(fixture.binding.max_history_images(), None);
+        assert_eq!(source.snapshot().unwrap().max_history_images, None);
+
+        // 2. 用户已配置为 6 时：开启压为 Some(1)，关闭恢复 Some(6)，磁盘值保持 6。
+        fixture
+            .live
+            .commit(
+                &json!({ "vision.max_history_images": 6 }),
+                PatchMode::ReplaceProvided,
+            )
+            .expect("6 is in range");
+        assert_eq!(fixture.binding.max_history_images(), Some(6));
+        {
+            let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+            assert_eq!(fixture.binding.max_history_images(), Some(1));
+            assert_eq!(source.snapshot().unwrap().max_history_images, Some(1));
+            assert_eq!(
+                fixture.live.refresh().settings.vision.max_history_images,
+                Some(6),
+                "CES Demo must not overwrite persisted settings.json"
+            );
+        }
+        assert_eq!(fixture.binding.max_history_images(), Some(6));
+        assert_eq!(source.snapshot().unwrap().max_history_images, Some(6));
     }
 }
