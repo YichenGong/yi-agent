@@ -83,7 +83,7 @@ import type { ViewAnchor } from "./lib/viewAnchor";
 import type { Watchdog } from "./lib/syncWatchdog";
 import { ConnectionError } from "./lib/connectionError";
 import { formatError } from "./lib/errorMessage";
-import type { PendingAttachment } from "./lib/attachmentLimits";
+import { classifyDroppedPaths, type PendingAttachment } from "./lib/attachmentLimits";
 import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
 import type { ThreadMode } from "./lib/threadPermissionMode";
 import type { SettingsTabId } from "./components/SettingsDialog";
@@ -2099,6 +2099,7 @@ export default function App() {
     handleRetryCompact,
     pickAttachments,
     removePendingAttachment,
+    addPendingAttachments,
     installSuperpowers,
     stopTurn,
   } = useComposerActions({
@@ -2533,23 +2534,30 @@ export default function App() {
   const composerCardRef = useRef<HTMLDivElement | null>(null);
 
   /**
-   * 把拖入的路径插进**当前会话**的草稿。
+   * 拖入的路径落点：白名单内的文档/图片直接进待发附件列表，其余（目录、无扩展名、
+   * 非白名单代码文件）照旧插进**当前会话**的草稿光标处。
    *
-   * 与 `changeDraft` 同一条通路（写 `view(id).draft` + `force`）：草稿属于会话，
-   * 所以切走再切回，路径仍在原会话的输入框里。没有当前会话时无处可放，忽略——
-   * 与输入框的 `disabled` 护栏一致，不留"拖进去却静默丢路径"的死路。
+   * 只改草稿这一支与 `changeDraft` 同一条通路（写 `view(id).draft` + `force`）：草稿
+   * 属于会话，所以切走再切回，路径仍在原会话的输入框里。没有当前会话时无处可放，
+   * 忽略——与输入框的 `disabled` 护栏一致，不留"拖进去却静默丢路径"的死路。
    */
   const dropPathsIntoDraft = (paths: string[]): void => {
     const id = store.currentId;
     if (!id) return;
-    const { text, caret } = insertDroppedPaths(
-      store.view(id).draft,
-      composerCaret.current,
-      paths,
-    );
-    store.setDraft(id, text);
-    composerCaret.current = caret;
-    setCaretSeek({ seq: ++seekSeq.current, pos: caret });
+    const { attachments, textPaths } = classifyDroppedPaths(paths);
+    if (attachments.length > 0) {
+      addPendingAttachments(attachments);
+    }
+    if (textPaths.length > 0) {
+      const { text, caret } = insertDroppedPaths(
+        store.view(id).draft,
+        composerCaret.current,
+        textPaths,
+      );
+      store.setDraft(id, text);
+      composerCaret.current = caret;
+      setCaretSeek({ seq: ++seekSeq.current, pos: caret });
+    }
   };
 
   const dragDrop = useDragDropPaths({
