@@ -14,6 +14,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n, type MessageKey } from "../lib/i18n";
+import { hasSeenLiveStageGuide, markLiveStageGuideSeen } from "../lib/liveStageGuide";
 import { isRemoteClient, openExternalLink } from "../lib/platform";
 import {
   buildIframeSrc,
@@ -24,6 +25,7 @@ import {
 } from "../lib/preview";
 import type { ProcessInfo } from "../lib/protocol";
 import type { PreviewIntervalMs, PreviewState } from "../hooks/usePreviewState";
+import { LiveStageGuideCard } from "./LiveStageGuideCard";
 
 export interface LivePreviewPanelProps {
   state: PreviewState;
@@ -51,6 +53,23 @@ export function LivePreviewPanel({
   onJumpToDiff,
 }: LivePreviewPanelProps) {
   const { t } = useI18n();
+
+  const [guideOpen, setGuideOpen] = useState<boolean>(() => !hasSeenLiveStageGuide());
+
+  const dismissGuide = () => {
+    markLiveStageGuideSeen();
+    setGuideOpen(false);
+  };
+
+  const toggleGuide = () => {
+    setGuideOpen((prev) => {
+      if (prev) {
+        markLiveStageGuideSeen();
+        return false;
+      }
+      return true;
+    });
+  };
 
   const checked = validatePreviewUrl(state.url);
   const liveUrl = checked.ok ? checked.url : null;
@@ -266,6 +285,19 @@ export function LivePreviewPanel({
             >
               {t("app.preview.demoWidth")}
             </button>
+            <button
+              type="button"
+              data-testid="preview-guide-toggle"
+              aria-pressed={guideOpen}
+              onClick={toggleGuide}
+              className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+                guideOpen
+                  ? "bg-raised text-fg"
+                  : "text-fg-subtle hover:text-fg-muted"
+              }`}
+            >
+              {t("app.preview.guide.button")}
+            </button>
           </div>
         </div>
       </div>
@@ -396,6 +428,8 @@ export function LivePreviewPanel({
           )}
         </div>
       )}
+
+      {guideOpen && <LiveStageGuideCard onDismiss={dismissGuide} />}
 
       {/* ── 3. 主预览画布 ─────────────────────────────────────────────── */}
       <div

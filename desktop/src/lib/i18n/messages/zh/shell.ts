@@ -181,6 +181,24 @@ export const zhShell = {
   "app.preview.runningProcesses": "正在运行的后台进程",
   "app.preview.noProcesses": "当前会话还没有后台进程。",
   "app.preview.frameTitle": "实时演播台画面",
+  "app.preview.guide.button": "使用说明",
+  "app.preview.guide.title": "快速上手实时演播台",
+  "app.preview.guide.close": "关闭使用说明",
+  "app.preview.guide.step1Title": "连上本地页面",
+  "app.preview.guide.step1Body":
+    "让 AI 启动项目 dev server（会自动探测本机地址），或在上方地址栏手动填入 http://localhost:...",
+  "app.preview.guide.step2Title": "边改边看",
+  "app.preview.guide.step2Body":
+    "AI 修改文件后画面自动刷新；可按需切换视口宽度，或点击「演示加宽」放大舞台。",
+  "app.preview.guide.step3Title": "时间轴回放",
+  "app.preview.guide.step3Body":
+    "每次文件变更自动留快照，支持拖动进度条或自动回放历史画面、点击文件名跳 Git Diff，随时点「回到 LIVE」切回最新。",
+  "app.preview.guide.promptLabel": "试试对 AI 说",
+  "app.preview.guide.promptText":
+    "帮我启动这个项目的本地 dev server，方便我在右侧实时演播台里预览效果。",
+  "app.preview.guide.copy": "复制",
+  "app.preview.guide.copied": "已复制",
+  "app.preview.guide.gotIt": "知道了",
 
   // ══════════════════════════════════════════════════════════════════════════
   // inference.* —— 推理速度遥测面板（实验特性，默认关闭）

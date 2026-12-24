@@ -162,6 +162,24 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.preview.runningProcesses": "Running background processes",
   "app.preview.noProcesses": "This session has no background processes yet.",
   "app.preview.frameTitle": "Live Stage frame",
+  "app.preview.guide.button": "Guide",
+  "app.preview.guide.title": "Quick start: Live Stage",
+  "app.preview.guide.close": "Close guide",
+  "app.preview.guide.step1Title": "Connect a local page",
+  "app.preview.guide.step1Body":
+    "Ask AI to start your dev server (auto-detected), or enter http://localhost:... in the address bar above.",
+  "app.preview.guide.step2Title": "Live preview as you edit",
+  "app.preview.guide.step2Body":
+    "The preview reloads after file edits. Switch viewport presets or toggle Demo width for a wider stage.",
+  "app.preview.guide.step3Title": "Timeline replay",
+  "app.preview.guide.step3Body":
+    "Each file change saves a snapshot. Scrub or auto-replay history, click files to open Git Diff, or return to LIVE anytime.",
+  "app.preview.guide.promptLabel": "Try asking AI",
+  "app.preview.guide.promptText":
+    "Start this project's local dev server so I can preview it in the Live Stage panel.",
+  "app.preview.guide.copy": "Copy",
+  "app.preview.guide.copied": "Copied",
+  "app.preview.guide.gotIt": "Got it",
 
   // ══════════════════════════════════════════════════════════════════════════
   // inference.* — inference-speed telemetry panel (experimental, off by default)
