@@ -2,6 +2,12 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## 主会话状态栏「已连接」单行防折行（spec 2026-12-24-statusbar-connection-nowrap-design）
+
+设计见 [状态栏连接文案防折行设计](../superpowers/specs/2026-12-24-statusbar-connection-nowrap-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-statusbar-connection-nowrap.md)。看板卡片 worktree 的末级目录名极长（如 90+ 字符）时，`shortenPath` 保留完整末段，状态栏自然宽度超出栏宽，flex 把默认 `flex-shrink: 1` 的「已连接」一起压缩，三字一旦不足 36px 即折成两行。修复：挤压只落在会截断的 `cwd` 上，其余子项一律禁止收缩与折行。
+
+- [x] 状态栏子项防收缩与防折行 — `desktop/src/components/StatusBar.tsx:209` 连接圆点补 `shrink-0`（恒 8×8）；`:217` 连接状态 / `conversationLabel` 文本补 `shrink-0 whitespace-nowrap`；`:226` SSH 徽章补 `whitespace-nowrap`（原有 `shrink-0` 保留，内部 label/host 仍各自 `max-w-* truncate`）；`:238` `cwd` 显式 `min-w-0 truncate font-mono`，成为全栏唯一可弹性压缩并以省略号截断的槽位（完整路径仍在 `title`）；`:242` 右侧用量 / 推理速率 / 操作区容器补 `shrink-0 whitespace-nowrap`。根元素 `.app-statusbar` 的 `border-b` / `py-2` 未改（与 `footer-divider-alignment` 正交），`desktop/src/index.css` 的 `[data-mobile="true"] .app-statusbar { white-space: nowrap; }` 未动，`shortenPath` 与 i18n 文案未动。单测 `desktop/src/components/StatusBar.test.tsx:394` 以超长看板 worktree 路径 + 用量 + SSH 徽章 + 推理徽章渲染，逐项断言上述类名。真实 Chrome（真实组件 + 打包 CSS，桌面视口 480/600/800px）：文本 `getClientRects().length === 1`、圆点 8×8、`cwd` `scrollWidth > clientWidth`（被截断）、右侧区单行；回退 `StatusBar.tsx` 即见 3 段折行、圆点被压到 1–5px。判据：`cd desktop && npx vitest run src/components/StatusBar.test.tsx src/mobileLayout.test.ts`（49 passed）；`npm test`（245 文件 / 4168 passed）；`npm run build` 通过 — [spec](../superpowers/specs/2026-12-24-statusbar-connection-nowrap-design.md) · [plan](../superpowers/plans/2026-12-24-statusbar-connection-nowrap.md)
+
 ## 跨渠道占用会话激活提示（spec 2026-12-24-thread-busy-activation-notice-design）
 
 设计见 [跨渠道占用会话的激活提示修复](../superpowers/specs/2026-12-24-thread-busy-activation-notice-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-thread-busy-activation-notice.md)。
