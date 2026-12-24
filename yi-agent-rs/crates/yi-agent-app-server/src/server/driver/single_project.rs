@@ -158,6 +158,9 @@ pub async fn serve_single_project_driver(
     crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
         &cfg.workdir,
     ));
+    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
+        &cfg.workdir,
+    ));
     let git_diff_handle = crate::git_diff_tool::GitDiffHandle::new();
     let workspaces = Arc::new(crate::workspace_index::WorkspaceIndex::new(
         crate::workspace_index::default_path(),

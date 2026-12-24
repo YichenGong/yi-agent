@@ -239,6 +239,9 @@ pub(crate) async fn serve_ws_body_with_options(
     crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
         &cfg.workdir,
     ));
+    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
+        &cfg.workdir,
+    ));
     // 清单按指纹跟随 `models.json`;工厂闭包逐会话取当前值解析 provider。
     let catalog =
         yi_agent_runtime::models::CatalogWatcher::new(yi_agent_runtime::models::models_path());

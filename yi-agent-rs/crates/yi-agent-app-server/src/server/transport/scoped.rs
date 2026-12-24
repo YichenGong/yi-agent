@@ -94,6 +94,9 @@ where
     crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
         &cfg.workdir,
     ));
+    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
+        &cfg.workdir,
+    ));
     // 清单按指纹跟随 `models.json`:运行期改条目,新建 thread 立刻用上新值。
     let catalog =
         yi_agent_runtime::models::CatalogWatcher::new(yi_agent_runtime::models::models_path());
@@ -204,6 +207,9 @@ where
         crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
     );
     crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
+        &cfg.workdir,
+    ));
+    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
         &cfg.workdir,
     ));
     // 与 `run` 一致:清单按指纹跟随 `models.json`,工厂逐会话取当前值。

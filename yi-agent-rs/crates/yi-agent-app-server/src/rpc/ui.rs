@@ -84,6 +84,9 @@ pub(crate) async fn handle(
             // 实时演播台开关（「特色功能」页）：与 theme/中继同处一个
             // preferences.json，故一并从同一个 workdir 读。缺省 `false`。
             let live_stage_enabled = crate::settings_store::load_live_stage_enabled(workdir);
+            // CES Demo 模式开关（「特色功能」页）：与 theme/中继同处一个
+            // preferences.json，故一并从同一个 workdir 读。缺省 `false`。
+            let ces_demo_enabled = crate::settings_store::load_ces_demo_enabled(workdir);
             // 标签显示名：与 theme/中继同处一个 preferences.json，
             // 故同样从 workdir 读。只回**用户覆盖项**，默认名由前端持有。
             let tag_names = crate::settings_store::load_tag_names(workdir);
@@ -114,6 +117,7 @@ pub(crate) async fn handle(
                         crate::settings_store::DYNAMIC_ISLAND_KEY: dynamic_island_enabled,
                         crate::settings_store::INFERENCE_TELEMETRY_KEY: inference_telemetry_enabled,
                         crate::settings_store::LIVE_STAGE_KEY: live_stage_enabled,
+                        crate::settings_store::CES_DEMO_KEY: ces_demo_enabled,
                         "tag_names": tag_names,
                         crate::settings_store::FONT_SCALE_DESKTOP_KEY: font_scale_desktop
                             .map(crate::settings_store::FontScale::as_str),
@@ -340,6 +344,23 @@ pub(crate) async fn handle(
                     }
                 },
             };
+            // CES Demo 模式开关：仅接受布尔值，非布尔必须立刻报 -32602，
+            // 且不得把同一请求里其它键写一半（与 live_stage 同一口径）。
+            let requested_ces_demo = match req.params.get(crate::settings_store::CES_DEMO_KEY) {
+                None => None,
+                Some(v) => match v.as_bool() {
+                    Some(enabled) => Some(enabled),
+                    None => {
+                        state
+                            .err(
+                                id,
+                                RpcError::invalid_params("ces_demo_enabled must be a boolean"),
+                            )
+                            .await?;
+                        return Ok(Flow::Continue);
+                    }
+                },
+            };
             // 全部校验（font_scale / language / theme / tag_names）通过后，才按原顺序
             // 落盘。校验与落盘必须分开：多键请求里任一键非法都返回 -32602，
             // 此时不允许把同一请求里其它键写一半（部分写盘且不发通知）。
@@ -433,6 +454,17 @@ pub(crate) async fn handle(
                 if !enabled {
                     restore_cached_previews_to_live(state.threads).await;
                 }
+            }
+
+            // CES Demo 模式开关（已在上方校验）：落盘并同步进程级运行期闸门，
+            // 使正在跑的会话立刻跟随，不必重启。
+            if let Some(enabled) = requested_ces_demo {
+                let workdir = state.theme_handle.workdir();
+                if let Err(error) = crate::settings_store::save_ces_demo_enabled(workdir, enabled) {
+                    state.err(id, RpcError::internal(error.to_string())).await?;
+                    return Ok(Flow::Continue);
+                }
+                crate::ces_demo_gate::set_ces_demo_enabled(enabled);
             }
 
             if let Some(theme) = requested_theme {
