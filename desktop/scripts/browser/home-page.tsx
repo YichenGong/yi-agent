@@ -22,6 +22,7 @@
  *           HomeHero
  *           div      w-full max-w-3xl
  *             MessageInput variant="home"
+ *         StatusBar                                 (window-level, `border-t border-line`)
  *
  * `window.homePageProbe` mirrors `compactCardProbe`: `set({ theme })` drives the palette
  * through the same `applyTheme` the app uses, `state()` / `resolvedTheme()` report what
@@ -33,6 +34,7 @@ import { createRoot } from "react-dom/client";
 
 import { HomeHero } from "../../src/components/HomeHero";
 import { MessageInput } from "../../src/components/MessageInput";
+import { StatusBar } from "../../src/components/StatusBar";
 import { ThreadSidebar } from "../../src/components/ThreadSidebar";
 import type { ImageReadCall } from "../../src/lib/useImageData";
 import { DEFAULT_TAG_NAMES } from "../../src/lib/threadTags";
@@ -174,6 +176,32 @@ function Fixture() {
       resolvedTheme(): string {
         return document.documentElement.dataset.theme ?? "";
       },
+      /**
+       * 左右底栏几何：侧栏设置区（`[data-sidebar-footer]`）与主区 `StatusBar`
+       * （`.app-statusbar`）的顶缘与高度。分隔线对齐的验收标准是 `deltaTop === 0`
+       * 且两者高度都是 `--app-footer-height`（41px）；jsdom 量不到几何，只有真实
+       * 浏览器能证明。
+       */
+      footerAlignment(): {
+        sidebarTop: number;
+        sidebarHeight: number;
+        statusBarTop: number;
+        statusBarHeight: number;
+        deltaTop: number;
+      } | null {
+        const sidebar = document.querySelector<HTMLElement>("[data-sidebar-footer]");
+        const statusBar = document.querySelector<HTMLElement>(".app-statusbar");
+        if (!sidebar || !statusBar) return null;
+        const s = sidebar.getBoundingClientRect();
+        const b = statusBar.getBoundingClientRect();
+        return {
+          sidebarTop: s.top,
+          sidebarHeight: s.height,
+          statusBarTop: b.top,
+          statusBarHeight: b.height,
+          deltaTop: Math.abs(s.top - b.top),
+        };
+      },
     },
   });
 
@@ -260,6 +288,18 @@ function Fixture() {
               />
             </div>
           </div>
+          {/* Window-level status bar, unconditional just as `MainLayout` renders it
+              (it stays put under the kanban view too). Mounted here so the sidebar
+              footer's `border-t` and the status bar's `border-t` can be measured
+              together in a real browser. */}
+          <StatusBar
+            cwd="/Users/you/Code/api-server"
+            status="connected"
+            totals={{ input: 12_400, output: 3_200, cacheRead: 48_000, cacheWrite: 0 }}
+            subagentTotals={{ input: 0, output: 0, cacheRead: 0 }}
+            subagentCount={0}
+            fallbackUsage={null}
+          />
         </div>
       </div>
     </div>
