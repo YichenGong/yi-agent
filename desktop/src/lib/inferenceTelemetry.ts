@@ -152,9 +152,14 @@ export const MAX_WATERFALL_LINES = 120;
 export const MAX_WATERFALL_BYTES = 16 * 1024;
 export const MAX_SAMPLES = 60;
 export const MAX_CALLS = 50;
-export const LIVE_WINDOW_MS = 500;
+export const LIVE_WINDOW_MS = 1000;
 export const LIVE_RATE_REFRESH_INTERVAL_MS = 1000;
 export const SAMPLE_INTERVAL_MS = 500;
+export const MAX_LIVE_DELTA_TOKENS = 128;
+export const BURST_MIN_DECODE_MS = 50;
+export const BURST_SMALL_WINDOW_MIN_TOKENS = 32;
+export const BURST_LARGE_DELTA_MIN_TOKENS = 64;
+export const BURST_LARGE_DELTA_MAX_DECODE_MS = 1000;
 
 const encoder = new TextEncoder();
 
@@ -182,6 +187,43 @@ function positiveFinite(v: number | null | undefined): number | null {
   return v;
 }
 
+/**
+ * 识别「上游缓冲整包突发」导致的失真结算调用。
+ *
+ * 上游把整段输出攒成一帧下发时，`decodeMs` 会塌缩成几十毫秒（甚至 0），
+ * 用它做分母会把 3500 token 算成 7000+ tok/s；这样的 rate 只能污染展示。
+ * 两种典型形态：
+ * 1. 极小分母：`decodeMs < 50ms` 却有超过 32 token；
+ * 2. 单帧超大 delta（> 128 token）且后端没能用 ToolUseStart 修正 decodeMs
+ *    （仍 < 1000ms）。
+ * 返回 false 表示正常结算，绝不做任何 tok/s 上限裁剪——真快的流式模型不受影响。
+ */
+function isBufferedBurstCall(
+  outputTokens: number | null,
+  decodeMs: number,
+  callDeltaCount: number,
+  callMaxDeltaTokens: number,
+): boolean {
+  if (outputTokens == null || !Number.isFinite(outputTokens) || outputTokens <= 0) {
+    return false;
+  }
+  if (!Number.isFinite(decodeMs) || decodeMs <= 0) {
+    return false;
+  }
+  if (decodeMs < BURST_MIN_DECODE_MS && outputTokens > BURST_SMALL_WINDOW_MIN_TOKENS) {
+    return true;
+  }
+  if (
+    callDeltaCount > 0 &&
+    callMaxDeltaTokens > MAX_LIVE_DELTA_TOKENS &&
+    outputTokens > BURST_LARGE_DELTA_MIN_TOKENS &&
+    decodeMs < BURST_LARGE_DELTA_MAX_DECODE_MS
+  ) {
+    return true;
+  }
+  return false;
+}
+
 interface Arrival {
   ts: number;
   tokens: number;
@@ -201,7 +243,7 @@ interface ThreadState {
    * 展示用的实时速率与上次刷新时刻。
    *
    * `liveTokPerSec` 是界面上唯一的速度读数（侧边栏与状态栏同源），但它是
-   * 500ms 滑动窗口的瞬时值，每个 delta 都会变——每秒跳动几十次根本读不清。
+   * 滑动窗口的瞬时值，每个 delta 都会变——每秒跳动几十次根本读不清。
    * 这里只在 `LIVE_RATE_REFRESH_INTERVAL_MS` 到期（或首个有效值）时才刷新它，
    * 之后的 `snapshot()` 一直返回同一个数字。
    */
@@ -238,6 +280,10 @@ interface ThreadState {
   pendingTurnReset: boolean;
   /** 本次 LLM 调用是否已结算；为 true 时丢弃后续游离/工具期 delta，直到下一次 `onCallStarted` 或新回合。 */
   callCompleted: boolean;
+  /** 本次 LLM 调用收到的非空 delta 帧数。 */
+  callDeltaCount: number;
+  /** 本次 LLM 调用单帧最大估算 token 数，用于识别上游缓冲突发整包。 */
+  callMaxDeltaTokens: number;
 }
 
 function createThreadState(now: number): ThreadState {
@@ -271,6 +317,8 @@ function createThreadState(now: number): ThreadState {
     lastDecodeTokPerSec: null,
     pendingTurnReset: false,
     callCompleted: false,
+    callDeltaCount: 0,
+    callMaxDeltaTokens: 0,
   };
 }
 
@@ -319,6 +367,8 @@ export class InferenceTelemetryStore {
     const state = this.ensure(threadId);
     state.pendingTurnReset = true;
     state.callCompleted = false;
+    state.callDeltaCount = 0;
+    state.callMaxDeltaTokens = 0;
     // 回合边界没有正在进行的调用：phase 回到 idle（旧实现靠整份新状态达到同一
     // 效果）。这只影响阶段字段，不动任何已保留的读数。
     state.phase = "idle";
@@ -334,6 +384,8 @@ export class InferenceTelemetryStore {
     const state = this.threads.get(threadId);
     if (!state) return;
     state.callCompleted = false;
+    state.callDeltaCount = 0;
+    state.callMaxDeltaTokens = 0;
     state.phase = "idle";
     state.arrivals = [];
     state.displayedLiveTokPerSec = null;
@@ -348,6 +400,8 @@ export class InferenceTelemetryStore {
     state.phase = "prefill";
     state.model = payload.model;
     state.callSeq += 1;
+    state.callDeltaCount = 0;
+    state.callMaxDeltaTokens = 0;
     state.formatter.reset();
     state.openLines = {};
     state.arrivals = [];
@@ -371,7 +425,16 @@ export class InferenceTelemetryStore {
       state.phase = "decode";
     }
 
-    state.arrivals.push({ ts: now, tokens: estimateTokens(text) });
+    const tokens = estimateTokens(text);
+    state.callDeltaCount += 1;
+    if (tokens > state.callMaxDeltaTokens) {
+      state.callMaxDeltaTokens = tokens;
+    }
+
+    const isBurstDelta = tokens > MAX_LIVE_DELTA_TOKENS;
+    if (!isBurstDelta) {
+      state.arrivals.push({ ts: now, tokens });
+    }
     this.pruneArrivals(state, now);
 
     // 首字到达 = Prefill 阶段结束。先记录前端观测到的等待时长供 TTFT 展示；
@@ -392,7 +455,9 @@ export class InferenceTelemetryStore {
       this.pushWaterfall(state, channel, readable);
     }
 
-    this.pushSampleIfDue(state, now, false);
+    if (!isBurstDelta) {
+      this.pushSampleIfDue(state, now, false);
+    }
     this.notify();
   }
 
@@ -402,8 +467,16 @@ export class InferenceTelemetryStore {
     const { outputTokens, decodeMs, ttftMs, totalMs, aborted } = payload;
 
     const estimated = outputTokens == null;
+    const bufferedBurst =
+      !aborted &&
+      isBufferedBurstCall(
+        outputTokens,
+        decodeMs,
+        state.callDeltaCount,
+        state.callMaxDeltaTokens,
+      );
     let tokPerSec: number | null = null;
-    if (!aborted && !estimated && decodeMs > 0 && outputTokens !== 0) {
+    if (!aborted && !bufferedBurst && !estimated && decodeMs > 0 && outputTokens !== 0) {
       const rate = outputTokens / (decodeMs / 1000);
       tokPerSec = Number.isFinite(rate) ? rate : null;
     }
@@ -450,6 +523,7 @@ export class InferenceTelemetryStore {
           : payload.inputTokens;
       const prefillTokens = positiveFinite(rawPrefillTokens);
       if (
+        !bufferedBurst &&
         ttftMs != null &&
         Number.isFinite(ttftMs) &&
         ttftMs > 0 &&
@@ -480,7 +554,7 @@ export class InferenceTelemetryStore {
     // zero would draw a misleading dip at the end of the waveform.
     // 只有真拿到速率才落结算点：`tokPerSec` 与窗口内实测都为 null（解码时长为 0
     // 或输出 token 未知）时补 0 会在波形末端画一个没有依据的深谷。
-    const settled = tokPerSec ?? live;
+    const settled = bufferedBurst ? null : (tokPerSec ?? live);
     if (!aborted && settled != null) {
       this.pushSample(state, now, settled, true);
       // 结算速率是本会话最近一次有效 Decode 速度，新回合/等待首字时用它兜底。
@@ -496,6 +570,8 @@ export class InferenceTelemetryStore {
     // Phase is owned by call lifecycle: the next onCallStarted resets it to
     // "prefill", onToolTiming flips it to "tool", onTurnCompleted to "idle".
     state.callCompleted = true;
+    state.callDeltaCount = 0;
+    state.callMaxDeltaTokens = 0;
     this.notify();
   }
 
@@ -603,7 +679,7 @@ export class InferenceTelemetryStore {
    * 窗口过期（`raw === null`）则立刻清零，不残留过期的实时读数。
    *
    * 每次展示值真的刷新时同步记进 `lastDecodeTokPerSec`：解码中短暂停顿超过
-   * 500ms 会让实时窗口先归空，靠这份「最近测出的解码速率」继续展示，
+   * `LIVE_WINDOW_MS` 会让实时窗口先归空，靠这份「最近测出的解码速率」继续展示，
    * 而不是闪一下空态。
    */
   private resolveDisplayedLiveRate(state: ThreadState, now: number): number | null {

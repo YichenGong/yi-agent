@@ -1,5 +1,11 @@
 # yi-agent-core
 
+## Decode 速度抗缓冲突发：`ToolUseStart` 首字打点（spec 2026-12-25-decode-speed-burst-guard-design）
+
+设计见 [Decode 速度抗缓冲突发与 ToolUseStart 首字打点设计](../superpowers/specs/2026-12-25-decode-speed-burst-guard-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-25-decode-speed-burst-guard.md)。
+
+- [x] `ProviderEvent::ToolUseStart` 即 `mark_first_token` — `crates/yi-agent-core/src/agent.rs:3418-3426` 在 `accumulate_provider_stream` 里对原始流做 `StreamExt::map` tap，遇到 `ToolUseStart` 即 `mark_first_token(&first_token_at, true)`（`mark_first_token` `:3313`，doc 注释同步写明 tool-use start）；不改 `on_event` match：`provider::accumulate_stream_guarded` 内部消费 `ToolUseStart` 开工具条目、从不转发给 `on_event`（`provider.rs:373-391`），故在原始流上打点才是唯一可达点。此后上游缓冲的工具参数直到很晚才 flush `ToolUseDelta`，也不再计入 `ttft_ms`，`decode_ms = total_ms - ttft_ms` 覆盖整个参数生成耗时。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-core -E 'test(tool_use_start_marks_first_token_before_buffered_arguments_arrive)'`（1 passed，`:4090` 起：20ms 后发 `ToolUseStart`、再等 120ms 才发 `ToolUseDelta`，断言 `decode_ms >= 80`） — [spec](../superpowers/specs/2026-12-25-decode-speed-burst-guard-design.md) §3.1 · [plan](../superpowers/plans/2026-12-25-decode-speed-burst-guard.md) Task 1
+
 ## PDF 提取 panic 与 tool_use 修复（spec 2026-12-25-pdf-extract-panic-and-tool-use-repair-design）
 
 设计见 [PDF 单页提取 panic、工具执行隔离与悬垂 `tool_use` 自愈设计](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md)。

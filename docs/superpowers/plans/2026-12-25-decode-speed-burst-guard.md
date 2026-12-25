@@ -110,13 +110,24 @@ Expected: FAIL because `ToolUseStart` does not call `mark_first_token`, so `firs
 
 - [ ] **Step 3: Implement `ToolUseStart` first-token marking in `yi-agent-rs/crates/yi-agent-core/src/agent.rs`**
 
-In `accumulate_provider_stream` (`lines 3298-3324`), add a `ProviderEvent::ToolUseStart` match arm before `_ => {}`:
+**Implementation note (deviation, accepted):** `crate::provider::accumulate_stream_guarded` consumes `ProviderEvent::ToolUseStart` internally (it opens the tool-call entry at `provider.rs:373-391`) and never forwards it to `on_event`, so a `ToolUseStart` arm in the `on_event` match below is unreachable dead code. Tap the raw stream in `accumulate_provider_stream` with `StreamExt::map` instead:
 
 ```rust
-            ProviderEvent::ToolUseStart { .. } => {
+    let stream = stream.map({
+        let first_token_at = Arc::clone(&first_token_at);
+        move |event| {
+            if matches!(event, ProviderEvent::ToolUseStart { .. }) {
                 mark_first_token(&first_token_at, true);
             }
+            event
+        }
+    });
+    let (content, end, last_usage) = crate::provider::accumulate_stream_guarded(
+        stream.boxed(),
+        ...
 ```
+
+(Implemented in `agent.rs:3418-3426`; behavior is identical to the original arm — the tool header is the model's first token — and the scope stays limited to `agent.rs`.)
 
 Also update the doc comment on `mark_first_token` (`lines 3194-3197`) to mention `ToolUseStart`:
 
