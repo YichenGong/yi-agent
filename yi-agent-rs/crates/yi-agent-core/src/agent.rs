@@ -3306,10 +3306,10 @@ async fn maybe_auto_compact(
 
 /// Record the first non-empty streamed delta of one provider call.
 ///
-/// Called for text, reasoning and tool-argument deltas: TTFT means "the model
-/// produced its first token of any kind", not "the first visible answer
-/// character". Only the first hit wins, so re-entering this on every later
-/// delta is a cheap no-op.
+/// Called for text, reasoning, tool-use start and tool-argument deltas: TTFT
+/// means "the model produced its first token of any kind", not "the first
+/// visible answer character". Only the first hit wins, so re-entering this on
+/// every later delta is a cheap no-op.
 fn mark_first_token(first_token_at: &Arc<Mutex<Option<std::time::Instant>>>, produced: bool) {
     if !produced {
         return;
@@ -3408,8 +3408,24 @@ async fn accumulate_provider_stream(
     let frag_leases: Arc<std::sync::Mutex<Vec<crate::run_budget::BudgetLease>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let charge = Arc::clone(&frag_leases);
+    // `accumulate_stream_guarded` consumes `ToolUseStart` internally (it opens
+    // the tool-call entry) and never forwards it to `on_event`, so the match
+    // arms below only ever see text/usage/tool-delta/reasoning events. Tap the
+    // raw stream instead: the tool header IS the model's first token, and
+    // providers that buffer arguments flush `ToolUseDelta` much later. Marking
+    // TTFT here keeps that buffering wait inside `decode_ms` instead of letting
+    // it masquerade as a decode spike.
+    let stream = stream.map({
+        let first_token_at = Arc::clone(&first_token_at);
+        move |event| {
+            if matches!(event, ProviderEvent::ToolUseStart { .. }) {
+                mark_first_token(&first_token_at, true);
+            }
+            event
+        }
+    });
     let (content, end, last_usage) = crate::provider::accumulate_stream_guarded(
-        stream,
+        stream.boxed(),
         move |event| match event {
             ProviderEvent::TextDelta(s) => {
                 mark_first_token(&first_token_at, !s.is_empty());
@@ -4068,6 +4084,83 @@ mod tests {
             completed,
             vec![(Some(10_000), Some(2_000))],
             "prefill_tokens must subtract cache_read_input_tokens from input_tokens: {events:?}"
+        );
+    }
+
+    /// TTFT must stop at `ToolUseStart`, not at the first argument delta.
+    ///
+    /// Providers that buffer tool arguments emit the tool header first and only
+    /// flush `ToolUseDelta` in one chunk much later. Marking the first token
+    /// only on deltas folds that buffering wait into `decode_ms`, where it shows
+    /// up as an absurd 7000+ tok/s decode spike.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_use_start_marks_first_token_before_buffered_arguments_arrive() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx = super::EventTx::plain(tx);
+        let started = std::time::Instant::now();
+        let first_token_at = Arc::new(Mutex::new(None));
+
+        let stream = futures::stream::unfold(0u8, |step| async move {
+            match step {
+                0 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Some((
+                        ProviderEvent::ToolUseStart {
+                            id: "call_1".into(),
+                            name: "write".into(),
+                        },
+                        1,
+                    ))
+                }
+                1 => {
+                    // Simulate provider buffering tool arguments for 120ms before flushing in one chunk.
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    Some((
+                        ProviderEvent::ToolUseDelta {
+                            id: "call_1".into(),
+                            partial_json: r#"{"path":"a.txt","content":"hello"}"#.into(),
+                        },
+                        2,
+                    ))
+                }
+                2 => Some((
+                    ProviderEvent::ToolUseEnd {
+                        id: "call_1".into(),
+                    },
+                    3,
+                )),
+                3 => Some((
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                    4,
+                )),
+                _ => None,
+            }
+        });
+
+        let result = accumulate_provider_stream(
+            stream.boxed(),
+            &tx,
+            "test-model",
+            None,
+            Arc::clone(&first_token_at),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "stream should accumulate cleanly: {result:?}"
+        );
+
+        let completed_at = std::time::Instant::now();
+        let ft = first_token_taken(&first_token_at).expect("first_token_at must be set");
+        let ttft_ms = ft.saturating_duration_since(started).as_millis() as u64;
+        let total_ms = completed_at.saturating_duration_since(started).as_millis() as u64;
+        let decode_ms = total_ms.saturating_sub(ttft_ms);
+
+        assert!(
+            decode_ms >= 80,
+            "decode_ms should include the 120ms argument-buffering delay after ToolUseStart, got decode_ms={decode_ms} ttft_ms={ttft_ms} total_ms={total_ms}"
         );
     }
 
