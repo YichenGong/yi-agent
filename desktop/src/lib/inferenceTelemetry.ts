@@ -152,9 +152,10 @@ export const MAX_WATERFALL_LINES = 120;
 export const MAX_WATERFALL_BYTES = 16 * 1024;
 export const MAX_SAMPLES = 60;
 export const MAX_CALLS = 50;
-export const LIVE_WINDOW_MS = 500;
+export const LIVE_WINDOW_MS = 1000;
 export const LIVE_RATE_REFRESH_INTERVAL_MS = 1000;
 export const SAMPLE_INTERVAL_MS = 500;
+export const MAX_LIVE_DELTA_TOKENS = 128;
 
 const encoder = new TextEncoder();
 
@@ -201,7 +202,7 @@ interface ThreadState {
    * 展示用的实时速率与上次刷新时刻。
    *
    * `liveTokPerSec` 是界面上唯一的速度读数（侧边栏与状态栏同源），但它是
-   * 500ms 滑动窗口的瞬时值，每个 delta 都会变——每秒跳动几十次根本读不清。
+   * 滑动窗口的瞬时值，每个 delta 都会变——每秒跳动几十次根本读不清。
    * 这里只在 `LIVE_RATE_REFRESH_INTERVAL_MS` 到期（或首个有效值）时才刷新它，
    * 之后的 `snapshot()` 一直返回同一个数字。
    */
@@ -238,6 +239,10 @@ interface ThreadState {
   pendingTurnReset: boolean;
   /** 本次 LLM 调用是否已结算；为 true 时丢弃后续游离/工具期 delta，直到下一次 `onCallStarted` 或新回合。 */
   callCompleted: boolean;
+  /** 本次 LLM 调用收到的非空 delta 帧数。 */
+  callDeltaCount: number;
+  /** 本次 LLM 调用单帧最大估算 token 数，用于识别上游缓冲突发整包。 */
+  callMaxDeltaTokens: number;
 }
 
 function createThreadState(now: number): ThreadState {
@@ -271,6 +276,8 @@ function createThreadState(now: number): ThreadState {
     lastDecodeTokPerSec: null,
     pendingTurnReset: false,
     callCompleted: false,
+    callDeltaCount: 0,
+    callMaxDeltaTokens: 0,
   };
 }
 
@@ -319,6 +326,8 @@ export class InferenceTelemetryStore {
     const state = this.ensure(threadId);
     state.pendingTurnReset = true;
     state.callCompleted = false;
+    state.callDeltaCount = 0;
+    state.callMaxDeltaTokens = 0;
     // 回合边界没有正在进行的调用：phase 回到 idle（旧实现靠整份新状态达到同一
     // 效果）。这只影响阶段字段，不动任何已保留的读数。
     state.phase = "idle";
@@ -334,6 +343,8 @@ export class InferenceTelemetryStore {
     const state = this.threads.get(threadId);
     if (!state) return;
     state.callCompleted = false;
+    state.callDeltaCount = 0;
+    state.callMaxDeltaTokens = 0;
     state.phase = "idle";
     state.arrivals = [];
     state.displayedLiveTokPerSec = null;
@@ -348,6 +359,8 @@ export class InferenceTelemetryStore {
     state.phase = "prefill";
     state.model = payload.model;
     state.callSeq += 1;
+    state.callDeltaCount = 0;
+    state.callMaxDeltaTokens = 0;
     state.formatter.reset();
     state.openLines = {};
     state.arrivals = [];
@@ -371,7 +384,16 @@ export class InferenceTelemetryStore {
       state.phase = "decode";
     }
 
-    state.arrivals.push({ ts: now, tokens: estimateTokens(text) });
+    const tokens = estimateTokens(text);
+    state.callDeltaCount += 1;
+    if (tokens > state.callMaxDeltaTokens) {
+      state.callMaxDeltaTokens = tokens;
+    }
+
+    const isBurstDelta = tokens > MAX_LIVE_DELTA_TOKENS;
+    if (!isBurstDelta) {
+      state.arrivals.push({ ts: now, tokens });
+    }
     this.pruneArrivals(state, now);
 
     // 首字到达 = Prefill 阶段结束。先记录前端观测到的等待时长供 TTFT 展示；
@@ -392,7 +414,9 @@ export class InferenceTelemetryStore {
       this.pushWaterfall(state, channel, readable);
     }
 
-    this.pushSampleIfDue(state, now, false);
+    if (!isBurstDelta) {
+      this.pushSampleIfDue(state, now, false);
+    }
     this.notify();
   }
 
@@ -603,7 +627,7 @@ export class InferenceTelemetryStore {
    * 窗口过期（`raw === null`）则立刻清零，不残留过期的实时读数。
    *
    * 每次展示值真的刷新时同步记进 `lastDecodeTokPerSec`：解码中短暂停顿超过
-   * 500ms 会让实时窗口先归空，靠这份「最近测出的解码速率」继续展示，
+   * `LIVE_WINDOW_MS` 会让实时窗口先归空，靠这份「最近测出的解码速率」继续展示，
    * 而不是闪一下空态。
    */
   private resolveDisplayedLiveRate(state: ThreadState, now: number): number | null {
