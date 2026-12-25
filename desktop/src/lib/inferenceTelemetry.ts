@@ -156,6 +156,10 @@ export const LIVE_WINDOW_MS = 1000;
 export const LIVE_RATE_REFRESH_INTERVAL_MS = 1000;
 export const SAMPLE_INTERVAL_MS = 500;
 export const MAX_LIVE_DELTA_TOKENS = 128;
+export const BURST_MIN_DECODE_MS = 50;
+export const BURST_SMALL_WINDOW_MIN_TOKENS = 32;
+export const BURST_LARGE_DELTA_MIN_TOKENS = 64;
+export const BURST_LARGE_DELTA_MAX_DECODE_MS = 1000;
 
 const encoder = new TextEncoder();
 
@@ -181,6 +185,43 @@ function estimateTokens(text: string): number {
 function positiveFinite(v: number | null | undefined): number | null {
   if (v == null || !Number.isFinite(v) || v <= 0) return null;
   return v;
+}
+
+/**
+ * 识别「上游缓冲整包突发」导致的失真结算调用。
+ *
+ * 上游把整段输出攒成一帧下发时，`decodeMs` 会塌缩成几十毫秒（甚至 0），
+ * 用它做分母会把 3500 token 算成 7000+ tok/s；这样的 rate 只能污染展示。
+ * 两种典型形态：
+ * 1. 极小分母：`decodeMs < 50ms` 却有超过 32 token；
+ * 2. 单帧超大 delta（> 128 token）且后端没能用 ToolUseStart 修正 decodeMs
+ *    （仍 < 1000ms）。
+ * 返回 false 表示正常结算，绝不做任何 tok/s 上限裁剪——真快的流式模型不受影响。
+ */
+function isBufferedBurstCall(
+  outputTokens: number | null,
+  decodeMs: number,
+  callDeltaCount: number,
+  callMaxDeltaTokens: number,
+): boolean {
+  if (outputTokens == null || !Number.isFinite(outputTokens) || outputTokens <= 0) {
+    return false;
+  }
+  if (!Number.isFinite(decodeMs) || decodeMs <= 0) {
+    return false;
+  }
+  if (decodeMs < BURST_MIN_DECODE_MS && outputTokens > BURST_SMALL_WINDOW_MIN_TOKENS) {
+    return true;
+  }
+  if (
+    callDeltaCount > 0 &&
+    callMaxDeltaTokens > MAX_LIVE_DELTA_TOKENS &&
+    outputTokens > BURST_LARGE_DELTA_MIN_TOKENS &&
+    decodeMs < BURST_LARGE_DELTA_MAX_DECODE_MS
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface Arrival {
@@ -426,8 +467,16 @@ export class InferenceTelemetryStore {
     const { outputTokens, decodeMs, ttftMs, totalMs, aborted } = payload;
 
     const estimated = outputTokens == null;
+    const bufferedBurst =
+      !aborted &&
+      isBufferedBurstCall(
+        outputTokens,
+        decodeMs,
+        state.callDeltaCount,
+        state.callMaxDeltaTokens,
+      );
     let tokPerSec: number | null = null;
-    if (!aborted && !estimated && decodeMs > 0 && outputTokens !== 0) {
+    if (!aborted && !bufferedBurst && !estimated && decodeMs > 0 && outputTokens !== 0) {
       const rate = outputTokens / (decodeMs / 1000);
       tokPerSec = Number.isFinite(rate) ? rate : null;
     }
@@ -474,6 +523,7 @@ export class InferenceTelemetryStore {
           : payload.inputTokens;
       const prefillTokens = positiveFinite(rawPrefillTokens);
       if (
+        !bufferedBurst &&
         ttftMs != null &&
         Number.isFinite(ttftMs) &&
         ttftMs > 0 &&
@@ -504,7 +554,7 @@ export class InferenceTelemetryStore {
     // zero would draw a misleading dip at the end of the waveform.
     // 只有真拿到速率才落结算点：`tokPerSec` 与窗口内实测都为 null（解码时长为 0
     // 或输出 token 未知）时补 0 会在波形末端画一个没有依据的深谷。
-    const settled = tokPerSec ?? live;
+    const settled = bufferedBurst ? null : (tokPerSec ?? live);
     if (!aborted && settled != null) {
       this.pushSample(state, now, settled, true);
       // 结算速率是本会话最近一次有效 Decode 速度，新回合/等待首字时用它兜底。
@@ -520,6 +570,8 @@ export class InferenceTelemetryStore {
     // Phase is owned by call lifecycle: the next onCallStarted resets it to
     // "prefill", onToolTiming flips it to "tool", onTurnCompleted to "idle".
     state.callCompleted = true;
+    state.callDeltaCount = 0;
+    state.callMaxDeltaTokens = 0;
     this.notify();
   }
 
