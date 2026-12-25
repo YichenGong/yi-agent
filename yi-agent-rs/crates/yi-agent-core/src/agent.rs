@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
 use serde::Serialize;
@@ -671,6 +672,8 @@ pub enum AgentError {
          history images; start a new conversation or compact this one"
     )]
     RequestTooLarge { bytes: usize, limit: usize },
+    #[error("internal agent error: {0}")]
+    Internal(String),
 }
 
 impl Agent {
@@ -1063,6 +1066,21 @@ fn plain_events(events: BoxStream<'static, QueuedEvent>) -> BoxStream<'static, A
 
 pub const INTERRUPTED_TOOL_RESULT_TEXT: &str =
     "Tool execution did not complete (interrupted before returning a result).";
+
+/// Render a caught panic payload as a human-readable message.
+///
+/// Panic payloads are `Box<dyn Any + Send>`; the common shapes are a `&str`
+/// (`panic!("...")`) and a `String` (`panic!("{}", x)`). Anything else falls
+/// back to a fixed placeholder so the result is always non-empty.
+pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        return (*s).to_string();
+    }
+    if let Some(s) = payload.downcast_ref::<String>() {
+        return s.clone();
+    }
+    "unknown panic payload".to_string()
+}
 
 /// Repair any `Assistant` message containing `ToolUse` blocks that lack matching
 /// `ToolResult` blocks in an immediately following `Role::Tool` message.
@@ -2595,7 +2613,16 @@ async fn act_phase(
                 // actually spent; approval waiting is deliberately excluded.
                 let tool_started_at = std::time::Instant::now();
                 let result = tokio::select! {
-                    r = tool.call_stream(input.clone(), event_tx) => r,
+                    r = std::panic::AssertUnwindSafe(tool.call_stream(input.clone(), event_tx)).catch_unwind() => {
+                        match r {
+                            Ok(res) => res,
+                            Err(payload) => {
+                                let msg = panic_payload_message(&*payload);
+                                tracing::error!(tool = %name, id = %id, panic = %msg, "tool call panicked");
+                                ToolResult::error(format!("tool `{name}` panicked: {msg}"))
+                            }
+                        }
+                    }
                     _ = call_token.cancelled() => {
                         info!(tool = %name, "tool call killed by the user");
                         let _ = tx
@@ -10338,6 +10365,313 @@ mod tests {
             persisted.last(),
             Some(&Message::assistant(vec![ContentBlock::Text("ok".into())])),
             "the new assistant reply follows the repaired history"
+        );
+    }
+
+    /// Tool whose execution panics, simulating a crash inside a tool
+    /// implementation (e.g. an unwrap on malformed input). `act_phase` must
+    /// isolate it into an error `ToolResult` instead of killing the run.
+    struct PanickingTool;
+
+    #[async_trait]
+    impl Tool for PanickingTool {
+        fn name(&self) -> &str {
+            "panicking_tool"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn description(&self) -> &str {
+            "Panics during execution"
+        }
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            panic!("simulated tool crash")
+        }
+        async fn call_stream(
+            &self,
+            _args: serde_json::Value,
+            _tx: mpsc::Sender<ToolEvent>,
+        ) -> ToolResult {
+            panic!("simulated tool crash")
+        }
+        fn metadata(&self) -> ToolMetadata {
+            // Read-only on purpose: this test is about panic isolation, not the
+            // post-mutation audit gate, which would add another request.
+            ToolMetadata {
+                read_only: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Sibling tool that succeeds normally; used to prove a panicking tool
+    /// call does not abort the other calls in the same round.
+    struct OkTool;
+
+    #[async_trait]
+    impl Tool for OkTool {
+        fn name(&self) -> &str {
+            "ok_tool"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn description(&self) -> &str {
+            "Always succeeds"
+        }
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            ToolResult::text("ok-tool-output")
+        }
+        fn metadata(&self) -> ToolMetadata {
+            ToolMetadata {
+                read_only: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Collect the text of a `ToolResult` (concatenating text blocks).
+    fn tool_result_text(result: &ToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Round-2 request must carry the error `ToolResult` for `id`.
+    fn request_tool_result<'a>(
+        messages: &'a [Message],
+        id: &str,
+    ) -> Option<(&'a str, bool, String)> {
+        messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } if tool_use_id == id => {
+                    let text = content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    Some((tool_use_id.as_str(), *is_error, text))
+                }
+                _ => None,
+            })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn act_phase_catches_tool_panic_and_returns_error_tool_result() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolUseStart {
+                    id: "p1".into(),
+                    name: "panicking_tool".into(),
+                },
+                ProviderEvent::ToolUseDelta {
+                    id: "p1".into(),
+                    partial_json: "{}".into(),
+                },
+                ProviderEvent::ToolUseEnd { id: "p1".into() },
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+            vec![
+                ProviderEvent::TextDelta("recovered".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(PanickingTool));
+        let mut agent = Agent::new(provider.clone(), Arc::new(tools), AgentConfig::default());
+
+        let stream = agent.run("trigger the crash".into()).await.unwrap();
+        let events = collect_events(stream);
+
+        // The panic was isolated into an error `ToolResult` on the event stream.
+        let result = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolResult { id, result } if id == "p1" => Some(result.clone()),
+                _ => None,
+            })
+            .expect("act_phase must emit a ToolResult for the panicking tool");
+        assert!(
+            result.is_error,
+            "a panicked tool must yield an error result, got: {result:?}"
+        );
+        let text = tool_result_text(&result);
+        assert!(
+            text.contains("simulated tool crash"),
+            "the panic payload must be surfaced in the error result, got: {text}"
+        );
+
+        // The loop survived and finished normally.
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "run_loop must emit Done after an isolated panic, events: {events:?}"
+        );
+        // The post-call bookkeeping still ran.
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::ToolCallTiming { id, .. } if id == "p1"
+            )),
+            "the panic path must still emit ToolCallTiming, events: {events:?}"
+        );
+
+        // Round 2 carried the error result back to the provider.
+        let requests = provider.recorded_requests();
+        assert!(
+            requests.len() >= 2,
+            "the loop must send a second round with the error result, got {}",
+            requests.len()
+        );
+        let (tool_use_id, is_error, round_two_text) =
+            request_tool_result(&requests[1].messages, "p1")
+                .expect("round 2 must carry a ToolResult for p1");
+        assert_eq!(tool_use_id, "p1");
+        assert!(is_error, "round 2 must report p1 as an error");
+        assert!(
+            round_two_text.contains("simulated tool crash"),
+            "round 2 must carry the panic message, got: {round_two_text}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn act_phase_parallel_tool_panic_does_not_abort_sibling_tool() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolUseStart {
+                    id: "p1".into(),
+                    name: "panicking_tool".into(),
+                },
+                ProviderEvent::ToolUseDelta {
+                    id: "p1".into(),
+                    partial_json: "{}".into(),
+                },
+                ProviderEvent::ToolUseEnd { id: "p1".into() },
+                ProviderEvent::ToolUseStart {
+                    id: "p2".into(),
+                    name: "ok_tool".into(),
+                },
+                ProviderEvent::ToolUseDelta {
+                    id: "p2".into(),
+                    partial_json: "{}".into(),
+                },
+                ProviderEvent::ToolUseEnd { id: "p2".into() },
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+            vec![
+                ProviderEvent::TextDelta("both handled".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(PanickingTool));
+        tools.register(Arc::new(OkTool));
+        let mut agent = Agent::new(provider.clone(), Arc::new(tools), AgentConfig::default());
+
+        let stream = agent.run("run two tools in parallel".into()).await.unwrap();
+        let events = collect_events(stream);
+
+        let p1 = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolResult { id, result } if id == "p1" => Some(result.clone()),
+                _ => None,
+            })
+            .expect("a ToolResult must be emitted for p1");
+        assert!(p1.is_error, "p1 (panicking_tool) must be an error result");
+        assert!(
+            tool_result_text(&p1).contains("simulated tool crash"),
+            "p1 must carry the panic payload, got: {:?}",
+            tool_result_text(&p1)
+        );
+
+        let p2 = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolResult { id, result } if id == "p2" => Some(result.clone()),
+                _ => None,
+            })
+            .expect("the sibling ok_tool must still produce a ToolResult");
+        assert!(!p2.is_error, "p2 (ok_tool) must not be an error result");
+        assert!(
+            tool_result_text(&p2).contains("ok-tool-output"),
+            "p2 must keep its output, got: {:?}",
+            tool_result_text(&p2)
+        );
+
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "run_loop must complete normally, events: {events:?}"
+        );
+
+        // Both results land in the same session tool message, in order p1, p2.
+        let session = agent.session();
+        let tool_message = session
+            .messages()
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Tool)
+            .expect("a Tool message must be written to the session");
+        let results: Vec<(String, bool, String)> = tool_message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => {
+                    let text = content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    Some((tool_use_id.clone(), *is_error, text))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .map(|(id, _, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "p2"],
+            "tool results must be recorded in tool_use order"
+        );
+        assert!(results[0].1, "p1 must be recorded as an error");
+        assert!(
+            results[0].2.contains("simulated tool crash"),
+            "p1 must keep the panic message, got: {}",
+            results[0].2
+        );
+        assert!(!results[1].1, "p2 must be recorded as a success");
+        assert!(
+            results[1].2.contains("ok-tool-output"),
+            "p2 must keep its output, got: {}",
+            results[1].2
         );
     }
 }
