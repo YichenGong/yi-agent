@@ -1,5 +1,11 @@
 # yi-agent-tools
 
+## PDF 提取 panic 与 tool_use 修复（spec 2026-12-25-pdf-extract-panic-and-tool-use-repair-design）
+
+设计见 [PDF 单页提取 panic、工具执行隔离与悬垂 `tool_use` 自愈设计](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md)。
+
+- [x] `single_page_pdf` 保留已有对象编号 + `extract_pdf` 捕获 `pdf-extract` panic — `crates/yi-agent-tools/src/fs/read_document.rs:212` 的 `single_page_pdf` 在 `trailer.set("Root", Object::Reference(catalog_id))`（`:244`）之前回填 `out.max_id = catalog_id.0`（`:243`），避免 lopdf 0.45 在 PDF 1.5 下把 XRef Stream 写到 `max_id + 1` 并覆写已有对象（如 `1 0 obj` 的 `/Font` 字典）；`extract_pdf`（`:155`）改经 `catch_pdf_extract_panic(n, || pdf_extract::extract_text_from_mem(&page_bytes))`（`:173`）调用，`catch_pdf_extract_panic`（`:195`）把 panic 转成 `ToolsError::DocumentParse("pdf extract panicked on page {n}: {msg}")`，不再打穿调用方进程。判据：`cargo nextest run --all-features -p yi-agent-tools -E 'test(single_page_pdf_preserves_object_1_font_dictionary_and_extracts_text) | test(run_pdf_extract_catches_panic_as_document_parse_error)'`（2 passed）；全 crate 415 passed（1 skipped） — [spec](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md) §3.1 · [plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md) Task 1
+
 ## 防休眠加固交叉引用（已实现）
 
 显式后台进程保活意图与读回见 [spec](../superpowers/specs/2026-11-03-idle-sleep-hardening-design.md) §7、[plan](../superpowers/plans/2026-11-03-idle-sleep-hardening-impl.md) Tasks 5–6。需求 P4 统一计入 [yi-agent-power](./yi-agent-power.md)，本模块不重复计数。

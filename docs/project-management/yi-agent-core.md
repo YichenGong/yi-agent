@@ -1,5 +1,12 @@
 # yi-agent-core
 
+## PDF 提取 panic 与 tool_use 修复（spec 2026-12-25-pdf-extract-panic-and-tool-use-repair-design）
+
+设计见 [PDF 单页提取 panic、工具执行隔离与悬垂 `tool_use` 自愈设计](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md)。
+
+- [x] `repair_unpaired_tool_uses` 与 `run_loop` 入口自愈 — `crates/yi-agent-core/src/agent.rs:1091` 新增 `pub fn repair_unpaired_tool_uses(messages: Vec<Message>) -> (Vec<Message>, usize)`（同文 `:1067` 导出 `pub const INTERRUPTED_TOOL_RESULT_TEXT` 作为合成结果文案），为缺配对的 assistant `tool_use` 补一条 `is_error: true` 的 `ToolResult`（保留原有 `Thinking` 等块），返回 `(repaired_messages, 合成条数)`；`run_loop` 入口（`:2759`）在首次 provider 请求前调用，`repaired > 0` 时 `tracing::warn!` 并经 `guard.replace_messages`（`:2765`）回写 session；`src/lib.rs:25`/`:27` 重导出两符号。判据：`cargo nextest run --all-features -p yi-agent-core -E 'test(/repair_unpaired_tool_uses/) | test(/run_loop_repairs_unpaired_tool_uses/)'`（5 passed） — [spec](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md) §3.3 · [plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md) Task 2
+- [x] `act_phase` 隔离工具 panic + `AgentError::Internal` — `act_phase`（`crates/yi-agent-core/src/agent.rs:2423`）用 `std::panic::AssertUnwindSafe(tool.call_stream(...)).catch_unwind()`（`:2616`）与既有 `call_token.cancelled()` 分支并排 `tokio::select!`，panic 转成 `ToolResult::error(format!("tool `{name}` panicked: {msg}"))`（`:2622`）并 `tracing::error!`，兄弟工具不受影响；`pub fn panic_payload_message`（`:1075`）渲染 panic payload；新增 `AgentError::Internal(String)`（`:676`，`#[error("internal agent error: {0}")]`），`yi-agent-subagent` 的 `provider_retry_failure`（`crates/yi-agent-subagent/src/lib.rs:838`）把 `AgentError::Internal(_)` 归入 `None`（`:863`），穷尽 match 且不重试。判据：`cargo nextest run --all-features -p yi-agent-core -E 'test(act_phase_catches_tool_panic) | test(act_phase_parallel_tool_panic)'`（2 passed）；全 crate 574 passed — [spec](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md) §3.2 · [plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md) Task 3
+
 ## 最大上下文长度设置（spec 2026-12-23-max-context-length-settings-design）
 
 设计见 [最大上下文长度设置设计](../superpowers/specs/2026-12-23-max-context-length-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-23-max-context-length-settings.md)。
