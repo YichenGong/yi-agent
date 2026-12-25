@@ -685,6 +685,11 @@ pub(crate) async fn run_thread_driver(
         // 本轮主 turn 是否以 `TurnStatus::Completed` 正常收尾。CES Demo 延迟的
         // 首轮重命名只在正常完成时触发；启动失败 / Failed / Interrupted 一律跳过。
         let mut turn_completed_normally = false;
+        // 本轮是否已经发出过任何终结事件（`Done` / `Error` / `Cancelled` 对应的
+        // `TurnCompleted`，状态不限）。流提前关闭但一个终结事件都没发时，收尾兜底
+        // 要补发一条 Failed，避免客户端 `turnActive` 永久卡在运行态、未读口径也
+        // 丢掉这次回合结束。任何状态都置位，避免对已终结的轮次重复补发。
+        let mut saw_terminal_event = false;
 
         loop {
             tokio::select! {
@@ -889,12 +894,12 @@ pub(crate) async fn run_thread_driver(
                                 notifications.extend(translator.on_event(event));
                             }
                             for n in notifications {
-                                if let crate::protocol::Notification::TurnCompleted {
-                                    status: crate::protocol::TurnStatus::Completed,
-                                    ..
-                                } = &n
+                                if let crate::protocol::Notification::TurnCompleted { status, .. } = &n
                                 {
-                                    turn_completed_normally = true;
+                                    saw_terminal_event = true;
+                                    if matches!(status, crate::protocol::TurnStatus::Completed) {
+                                        turn_completed_normally = true;
+                                    }
                                 }
                                 if let crate::protocol::Notification::ItemCompleted { item, .. } = &n {
                                     completed_items.push(item.clone());
@@ -1156,6 +1161,22 @@ pub(crate) async fn run_thread_driver(
                         pending_session_command = Some(command);
                     }
                 }
+            }
+        }
+
+        // 流在本轮未发出任何终结事件的情况下关闭（例如 agent loop 任务异常
+        // 终止）：补发一条 Failed 的 `TurnCompleted`，否则客户端 `turnActive`
+        // 永远停在运行态，这次回合结束也不会进未读口径。`saw_terminal_event`
+        // 覆盖三种状态，已正常/失败/中断收尾的轮次不会重复补发。
+        if !saw_terminal_event {
+            let err = yi_agent_core::AgentError::Internal(
+                "agent loop ended unexpectedly without a terminal event".into(),
+            );
+            for n in translator.on_event(yi_agent_core::AgentEvent::Error(err)) {
+                if let crate::protocol::Notification::ItemCompleted { item, .. } = &n {
+                    completed_items.push(item.clone());
+                }
+                let _ = write_notification(&hub, &n).await;
             }
         }
 
