@@ -1244,6 +1244,312 @@ async fn a_turn_with_default_retention_persists_the_session_verbatim() {
     );
 }
 
+/// 测试用 meta：`title` 已定为 `Some`，避免 driver 首轮再发起标题模型请求。
+fn persist_test_meta(tid: &str, preserve_thinking: bool) -> crate::thread_store::ThreadMeta {
+    crate::thread_store::ThreadMeta {
+        thread_id: tid.into(),
+        cwd: "/tmp".into(),
+        model: "m".into(),
+        created_at: 1,
+        updated_at: 1,
+        title: Some("t".into()),
+        permission_mode: Default::default(),
+        pin_seq: None,
+        driver_project: None,
+        driver_ref: None,
+        model_ref: None,
+        reasoning_effort: None,
+        tag: None,
+        avatar: None,
+        preserve_thinking,
+        content_epoch: 0,
+        last_item_id: None,
+        anchor_sha: None,
+        last_read_at: 0,
+        last_completed_at: 0,
+        last_input_at: 0,
+        forked_from: None,
+        sandbox_baseline: None,
+        extra_roots: Vec::new(),
+        role: None,
+    }
+}
+
+/// 落盘副本必须在写 store 之前修复悬垂 `tool_use`：否则日志末尾会留下
+/// 「有 tool_use 而无 tool_result」的 assistant 消息，重开会话后下一轮请求
+/// 会被所有 provider 拒绝。
+#[tokio::test]
+async fn persist_and_finish_turn_repairs_unpaired_tool_use_before_writing_store() {
+    use yi_agent_core::{ContentBlock, INTERRUPTED_TOOL_RESULT_TEXT, Message, Role};
+
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let config = yi_agent_core::AgentConfig::default();
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tid = "thread-persist-repair";
+    store.create(&persist_test_meta(tid, true)).unwrap();
+
+    let agent = yi_agent_core::Agent::new(
+        provider.clone(),
+        Arc::new(yi_agent_core::ToolRegistry::new()),
+        config.clone(),
+    );
+    agent
+        .session_handle()
+        .lock()
+        .unwrap()
+        .replace_messages(vec![
+            Message::user("q"),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "noop".into(),
+                input: serde_json::json!({}),
+            }]),
+        ]);
+
+    persist_and_finish_turn(
+        tid,
+        None,
+        0,
+        None,
+        &[],
+        &[],
+        &[],
+        &agent,
+        Vec::new(),
+        None,
+        None,
+        &store,
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        &mut Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let loaded = store
+        .load(tid)
+        .expect("load must not fail")
+        .expect("the turn must have been persisted");
+    let messages = loaded.messages;
+    let assistant = messages
+        .iter()
+        .position(|m| m.role == Role::Assistant)
+        .unwrap_or_else(|| panic!("the assistant message must persist: {messages:?}"));
+    assert!(
+        messages[assistant]
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "t1")),
+        "the original assistant tool_use must be preserved: {:?}",
+        messages[assistant]
+    );
+    let next = messages.get(assistant + 1).unwrap_or_else(|| {
+        panic!("a synthetic tool result must follow the assistant: {messages:?}")
+    });
+    assert_eq!(
+        next.role,
+        Role::Tool,
+        "the synthetic result must be a Role::Tool message: {messages:?}"
+    );
+    assert!(
+        next.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: true,
+            } if tool_use_id == "t1"
+                && content.iter().any(
+                    |c| matches!(c, ContentBlock::Text(t) if t == INTERRUPTED_TOOL_RESULT_TEXT)
+                )
+        )),
+        "the synthetic result must be a ToolResult(t1, is_error: true) with the interrupted text: {next:?}"
+    );
+    assert_eq!(
+        yi_agent_core::repair_unpaired_tool_uses(messages).1,
+        0,
+        "the persisted transcript must contain no dangling tool_use"
+    );
+}
+
+/// 发起 provider 时 panic 的 provider：模拟 agent loop 任务异常终止，事件流
+/// 在没有 `Done` / `Error` / `Cancelled` 的情况下直接关闭。
+struct PanicProvider;
+
+#[async_trait]
+impl yi_agent_core::Provider for PanicProvider {
+    async fn call_stream(
+        &self,
+        _req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        panic!("simulated agent loop crash");
+    }
+}
+
+/// 流提前关闭且未发终结事件时，driver 必须补发一条 Failed 的 `TurnCompleted`
+/// （带错误与完成时刻），并正常落盘无悬垂 `tool_use` 的消息。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_driver_emits_failed_completion_when_event_stream_drops_without_terminal_event() {
+    use yi_agent_core::{ContentBlock, Message, Role};
+
+    let (prompt_tx, prompt_rx) = mpsc::channel::<TurnPrompt>(8);
+    let (_interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
+    let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(16);
+    let (_session_tx, session_rx) = mpsc::channel::<SessionCommand>(8);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let (hub, client) = test_hub(server_w);
+
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(crate::thread_store::ThreadStore::new(store_dir.path()));
+    let tid = "thread-abrupt-close";
+    store.create(&persist_test_meta(tid, true)).unwrap();
+
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(PanicProvider);
+    let config = yi_agent_core::AgentConfig {
+        model: crate::test_support::TEST_MODEL.to_string(),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let agent = yi_agent_core::Agent::new(
+        Arc::clone(&provider),
+        Arc::new(yi_agent_core::ToolRegistry::new()),
+        config.clone(),
+    );
+    agent
+        .session_handle()
+        .lock()
+        .unwrap()
+        .replace_messages(vec![
+            Message::user("q"),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "dangling1".into(),
+                name: "noop".into(),
+                input: serde_json::json!({}),
+            }]),
+        ]);
+
+    let handle = tokio::spawn(run_thread_driver(
+        tid.into(),
+        agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(60),
+        Arc::new(AtomicU64::new(1)),
+        None,
+        Arc::clone(&store),
+        ThreadSession::new_status(),
+        provider,
+        config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        std::env::temp_dir(),
+        None,
+        None,
+        crate::session::empty_context_inspector(),
+    ));
+
+    prompt_tx
+        .send(TurnPrompt {
+            turn_id: "turn-1".into(),
+            prompt: "hi".into(),
+            activate: None,
+            attachments: Vec::new(),
+            image_blocks: Vec::new(),
+            image_refs: Vec::new(),
+            display_text: "hi".into(),
+            links: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let mut client_r = BufReader::new(client_r);
+    let completed = loop {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(EVENT_WAIT, client_r.read_line(&mut buf))
+            .await
+            .expect("timed out waiting for a notification")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF while waiting for turn/completed");
+        let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+        if v["method"] == "turn/completed" {
+            break v;
+        }
+    };
+    assert_eq!(completed["params"]["turn_id"], "turn-1");
+    assert_eq!(
+        completed["params"]["status"], "failed",
+        "an abrupt stream close must be reported as failed: {completed}"
+    );
+    let error = completed["params"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a failed completion must carry an error: {completed}"));
+    assert!(
+        error.contains("agent loop ended unexpectedly without a terminal event"),
+        "the error must explain the abrupt close: {error}"
+    );
+    let completed_at = completed["params"]["completed_at"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("turn/completed must carry completed_at: {completed}"));
+    assert!(
+        completed_at > 0,
+        "the terminal time must be recorded: {completed}"
+    );
+
+    let ev = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+        .await
+        .expect("timed out waiting for TurnEvent::Finished")
+        .unwrap();
+    assert!(
+        matches!(ev, TurnEvent::Finished { .. }),
+        "the driver must still finish the turn"
+    );
+
+    let loaded = store
+        .load(tid)
+        .expect("load must not fail")
+        .expect("the abruptly closed turn must be persisted");
+    assert_eq!(
+        yi_agent_core::repair_unpaired_tool_uses(loaded.messages.clone()).1,
+        0,
+        "persisted messages must contain no dangling tool_use: {:?}",
+        loaded.messages
+    );
+    assert!(
+        loaded.messages.iter().any(|m| m.role == Role::Assistant),
+        "the session transcript must persist: {:?}",
+        loaded.messages
+    );
+
+    let meta = store
+        .read_meta(tid)
+        .expect("meta must be readable")
+        .expect("meta must exist");
+    assert_eq!(
+        meta.last_completed_at, completed_at,
+        "the persisted terminal time must match the broadcast one"
+    );
+
+    drop(prompt_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, handle).await;
+}
+
 /// 一个 thread 的 driver 复用同一个 `Translator`,因此 item id 跨 turn 单调
 /// 递增,不会出现两轮都用 `item-1` 的碰撞(回归 Fix #4)。
 #[tokio::test(flavor = "multi_thread")]

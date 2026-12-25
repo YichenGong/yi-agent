@@ -859,7 +859,8 @@ fn provider_retry_failure(error: &AgentError) -> Option<RetryFailure> {
         | AgentError::LiveSettings(_)
         | AgentError::Compact(_)
         | AgentError::Budget(_)
-        | AgentError::RequestTooLarge { .. } => None,
+        | AgentError::RequestTooLarge { .. }
+        | AgentError::Internal(_) => None,
     }
 }
 

@@ -1,5 +1,12 @@
 # yi-agent-app-server（GUI app-server）
 
+## PDF 提取 panic 与 tool_use 修复（spec 2026-12-25-pdf-extract-panic-and-tool-use-repair-design）
+
+设计见 [PDF 单页提取 panic、工具执行隔离与悬垂 `tool_use` 自愈设计](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md)。
+
+- [x] `persist_and_finish_turn` 落盘前修复悬垂 `tool_use` — `src/server/turn/persist.rs:129` 在构造 `TurnLine::Turn` 前调用 `yi_agent_core::repair_unpaired_tool_uses(agent.session().messages().to_vec())`，`repaired > 0` 时打印 `repaired ... unpaired tool_use block(s) before persisting thread ...`，不再把缺 `tool_result` 的历史写进 store。判据：`cargo nextest run --all-features -p yi-agent-app-server -E 'test(persist_and_finish_turn_repairs_unpaired_tool_use)'`（1 passed，`src/server/tests/turn.rs:1282`） — [spec](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md) §3.4 · [plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md) Task 4
+- [x] 事件流无终结事件即关闭时补发失败 `TurnCompleted` — `src/server/driver/turn_driver.rs:692` 新增 `saw_terminal_event`（`:899` 在终结事件处置 `true`），循环结束 `if !saw_terminal_event`（`:1171`）合成 `AgentError::Internal("agent loop ended unexpectedly without a terminal event")`（`:1172`）经 `translator.on_event(AgentEvent::Error(..))` 广播并计入 `completed_items`，避免客户端 `turnActive` 永远停在运行态。判据：`cargo nextest run --all-features -p yi-agent-app-server -E 'test(turn_driver_emits_failed_completion)'`（1 passed，`src/server/tests/turn.rs:1401`）；全 crate 1817 passed（3 skipped） — [spec](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md) §3.4 · [plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md) Task 4
+
 ## CES Demo 模式下历史图片上限收窄（spec 2026-12-24-ces-demo-max-history-images-design）
 
 设计见 [CES Demo 模式自动启用历史图片上限为 1 设计](../superpowers/specs/2026-12-24-ces-demo-max-history-images-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-24-ces-demo-max-history-images.md)。`ces_demo_gate` 的唯一真源下沉到 `yi-agent-runtime`，本 crate 只重导出；`/context` 的无绑定回落路径同样按闸门收窄。

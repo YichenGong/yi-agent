@@ -125,10 +125,17 @@ pub(crate) async fn persist_and_finish_turn(
     // 凭证，重开会话即「复活」（spec §4.1/§7.4）。session 本体（展示与请求的权威）
     // 不受影响：这里只剥**落盘副本**，与请求路径的剥离互不干扰。
     // 默认 `true` 时逐字取会话内容 ⇒ 与今日落盘完全一致（零回归）。
+    let (repaired_messages, repaired) =
+        yi_agent_core::repair_unpaired_tool_uses(agent.session().messages().to_vec());
+    if repaired > 0 {
+        eprintln!(
+            "[app-server] repaired {repaired} unpaired tool_use block(s) before persisting thread {thread_id}"
+        );
+    }
     let persisted_messages = if agent.config().preserve_thinking {
-        agent.session().messages().to_vec()
+        repaired_messages
     } else {
-        yi_agent_core::strip_thinking(agent.session().messages())
+        yi_agent_core::strip_thinking(&repaired_messages)
     };
     let record = crate::thread_store::TurnLine::Turn {
         items,
