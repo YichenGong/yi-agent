@@ -1061,6 +1061,79 @@ fn plain_events(events: BoxStream<'static, QueuedEvent>) -> BoxStream<'static, A
     events.map(|queued| queued.event).boxed()
 }
 
+pub const INTERRUPTED_TOOL_RESULT_TEXT: &str =
+    "Tool execution did not complete (interrupted before returning a result).";
+
+/// Repair any `Assistant` message containing `ToolUse` blocks that lack matching
+/// `ToolResult` blocks in an immediately following `Role::Tool` message.
+///
+/// Missing results are synthesized with `is_error: true` while preserving all
+/// original `Assistant` blocks (including `Thinking` tokens/signatures).
+/// Returns `(repaired_messages, synthetic_result_count)`.
+pub fn repair_unpaired_tool_uses(messages: Vec<Message>) -> (Vec<Message>, usize) {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut repaired = 0usize;
+    let mut iter = messages.into_iter().peekable();
+
+    while let Some(msg) = iter.next() {
+        let expected_ids: Vec<String> = if msg.role == Role::Assistant {
+            msg.content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        out.push(msg);
+        if expected_ids.is_empty() {
+            continue;
+        }
+
+        let next_is_tool = iter.peek().is_some_and(|next| next.role == Role::Tool);
+        if next_is_tool {
+            let mut tool_msg = iter.next().expect("peeked Some");
+            let present: std::collections::HashSet<String> = tool_msg
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            for id in expected_ids {
+                if !present.contains(&id) {
+                    tool_msg.content.push(ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: vec![ContentBlock::Text(INTERRUPTED_TOOL_RESULT_TEXT.to_string())],
+                        is_error: true,
+                    });
+                    repaired += 1;
+                }
+            }
+            out.push(tool_msg);
+        } else {
+            let synthesized: Vec<ContentBlock> = expected_ids
+                .into_iter()
+                .map(|id| {
+                    repaired += 1;
+                    ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: vec![ContentBlock::Text(INTERRUPTED_TOOL_RESULT_TEXT.to_string())],
+                        is_error: true,
+                    }
+                })
+                .collect();
+            out.push(Message::tool_results(synthesized));
+        }
+    }
+
+    (out, repaired)
+}
+
 /// How many leading messages of `session` form a provider-valid transcript:
 /// everything, minus a trailing assistant message whose `tool_use` has no
 /// matching `tool_result` (which the provider would reject).
@@ -2651,12 +2724,27 @@ async fn run_loop(
     effective_config: Arc<Mutex<AgentConfig>>,
     children: crate::managed_run::ChildTasks,
 ) {
+    // Heal any interrupted tool round-trip left in the session before the first
+    // provider request: an assistant `tool_use` without its `tool_result` is
+    // rejected by every provider.
+    let initial_messages = {
+        let mut guard = session.lock().unwrap();
+        let (repaired_msgs, repaired) = repair_unpaired_tool_uses(guard.messages().to_vec());
+        if repaired > 0 {
+            tracing::warn!(
+                repaired_tool_results = repaired,
+                "repaired unpaired tool_use blocks in session before provider request"
+            );
+            guard.replace_messages(repaired_msgs.clone());
+        }
+        repaired_msgs
+    };
     // The run-wide shared state: the transcript under construction, the turn
     // counter, the payload leases charged for it, and the provider-attempt
     // counter. `think_phase`/`act_phase` borrow it instead of taking a dozen
     // positional arguments.
     let mut state = TurnState {
-        messages: session.lock().unwrap().messages().to_vec(),
+        messages: initial_messages,
         turn: 0,
         payload_leases: Vec::new(),
         call_seq: 0,
@@ -10047,5 +10135,209 @@ mod tests {
             .await
             .unwrap();
         assert!(run.control.is_finished());
+    }
+
+    fn tool_use(id: &str, name: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input: serde_json::json!({}),
+        }
+    }
+
+    fn tool_result(id: &str, text: &str, is_error: bool) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: vec![ContentBlock::Text(text.into())],
+            is_error,
+        }
+    }
+
+    fn interrupted_result(id: &str) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: vec![ContentBlock::Text(
+                super::INTERRUPTED_TOOL_RESULT_TEXT.to_string(),
+            )],
+            is_error: true,
+        }
+    }
+
+    #[test]
+    fn repair_unpaired_tool_uses_leaves_valid_transcript_untouched() {
+        let input = vec![
+            Message::user("q1"),
+            Message::assistant(vec![tool_use("t1", "read")]),
+            Message::tool_results(vec![tool_result("t1", "ok", false)]),
+            Message::assistant(vec![ContentBlock::Text("done".into())]),
+        ];
+
+        let (repaired_msgs, repaired) = super::repair_unpaired_tool_uses(input.clone());
+
+        assert_eq!(repaired, 0);
+        assert_eq!(repaired_msgs, input);
+    }
+
+    #[test]
+    fn repair_unpaired_tool_uses_inserts_synthetic_results_for_mid_history_orphan() {
+        let thinking = ContentBlock::Thinking {
+            text: "thinking".into(),
+            token: crate::message::ThinkingToken::None,
+        };
+        let assistant = Message::assistant(vec![
+            thinking.clone(),
+            ContentBlock::Text("let me check".into()),
+            tool_use("t1", "read"),
+            tool_use("t2", "bash"),
+        ]);
+        let input = vec![
+            Message::user("q1"),
+            assistant.clone(),
+            Message::user("一直在执行中"),
+        ];
+
+        let (repaired_msgs, repaired) = super::repair_unpaired_tool_uses(input);
+
+        assert_eq!(repaired, 2);
+        assert_eq!(
+            repaired_msgs.len(),
+            4,
+            "one synthetic Tool message inserted"
+        );
+        assert_eq!(repaired_msgs[0], Message::user("q1"));
+        assert_eq!(
+            repaired_msgs[1], assistant,
+            "assistant keeps every Thinking/Text/ToolUse block"
+        );
+        assert_eq!(repaired_msgs[2].role, Role::Tool);
+        assert_eq!(
+            repaired_msgs[2].content,
+            vec![interrupted_result("t1"), interrupted_result("t2")]
+        );
+        assert_eq!(repaired_msgs[3], Message::user("一直在执行中"));
+
+        // Idempotent: a second pass finds nothing left to synthesize.
+        let (again, repaired_again) = super::repair_unpaired_tool_uses(repaired_msgs);
+        assert_eq!(repaired_again, 0);
+        assert_eq!(again.len(), 4);
+    }
+
+    #[test]
+    fn repair_unpaired_tool_uses_appends_missing_ids_to_partial_tool_message() {
+        let input = vec![
+            Message::user("q1"),
+            Message::assistant(vec![tool_use("t1", "read"), tool_use("t2", "bash")]),
+            Message::tool_results(vec![tool_result("t1", "original t1 output", false)]),
+        ];
+
+        let (repaired_msgs, repaired) = super::repair_unpaired_tool_uses(input);
+
+        assert_eq!(repaired, 1);
+        assert_eq!(repaired_msgs.len(), 3, "no extra Tool message inserted");
+        assert_eq!(
+            repaired_msgs[2].content,
+            vec![
+                tool_result("t1", "original t1 output", false),
+                interrupted_result("t2"),
+            ],
+            "t1 keeps its original result; only t2 is synthesized"
+        );
+    }
+
+    #[test]
+    fn repair_unpaired_tool_uses_handles_trailing_orphan_assistant() {
+        let input = vec![
+            Message::user("q1"),
+            Message::assistant(vec![tool_use("t1", "read")]),
+        ];
+
+        let (repaired_msgs, repaired) = super::repair_unpaired_tool_uses(input);
+
+        assert_eq!(repaired, 1);
+        assert_eq!(repaired_msgs.len(), 3);
+        assert_eq!(repaired_msgs[2].role, Role::Tool);
+        assert_eq!(repaired_msgs[2].content, vec![interrupted_result("t1")]);
+    }
+
+    /// A trailing orphan assistant triggers the repair. The provider must see the
+    /// repaired transcript (assistant tool_use followed by paired Tool results,
+    /// then the new user prompt) and the session must hold the same repaired
+    /// history afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_loop_repairs_unpaired_tool_uses_before_provider_request() {
+        use crate::provider::{ProviderError, ProviderEvent};
+
+        struct CapturingProvider(std::sync::Mutex<Vec<Vec<crate::message::Message>>>);
+
+        #[async_trait]
+        impl Provider for CapturingProvider {
+            async fn call_stream(
+                &self,
+                request: ProviderRequest,
+            ) -> Result<futures::stream::BoxStream<'static, ProviderEvent>, ProviderError>
+            {
+                self.0.lock().unwrap().push(request.messages);
+                Ok(futures::stream::iter(vec![
+                    ProviderEvent::TextDelta("ok".into()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ])
+                .boxed())
+            }
+        }
+
+        let provider = Arc::new(CapturingProvider(std::sync::Mutex::new(Vec::new())));
+        let mut agent = Agent::new(
+            provider.clone() as Arc<dyn Provider>,
+            Arc::new(ToolRegistry::new()),
+            AgentConfig {
+                system_prompt: None,
+                ..Default::default()
+            },
+        );
+        let damaged = vec![
+            Message::user("q1"),
+            Message::assistant(vec![tool_use("t1", "read"), tool_use("t2", "bash")]),
+        ];
+        agent
+            .session_handle()
+            .lock()
+            .unwrap()
+            .replace_messages(damaged);
+
+        // `run` pushes the new user prompt onto the session; the repaired
+        // transcript must sit between the earlier user turn and it.
+        let stream = agent.run("follow-up".into()).await.unwrap();
+        let _ = futures::executor::block_on_stream(stream).collect::<Vec<_>>();
+
+        let last = provider
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("provider was called");
+        let expected_repaired = vec![
+            Message::user("q1"),
+            Message::assistant(vec![tool_use("t1", "read"), tool_use("t2", "bash")]),
+            Message::tool_results(vec![interrupted_result("t1"), interrupted_result("t2")]),
+            Message::user("follow-up"),
+        ];
+        assert_eq!(
+            last, expected_repaired,
+            "provider request must carry the repaired transcript"
+        );
+        let persisted = agent.session().messages().to_vec();
+        assert_eq!(
+            &persisted[..expected_repaired.len()],
+            expected_repaired.as_slice(),
+            "session must be updated to the repaired history"
+        );
+        assert_eq!(
+            persisted.last(),
+            Some(&Message::assistant(vec![ContentBlock::Text("ok".into())])),
+            "the new assistant reply follows the repaired history"
+        );
     }
 }
