@@ -45,6 +45,7 @@ import {
 } from "../lib/workspaceExpansion";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import { useLongPress, type LongPressTarget } from "../lib/useLongPress";
+import { usePullToRefresh, type PullToRefreshState } from "../lib/usePullToRefresh";
 import { resolveSidebarPressTarget } from "../lib/sidebarPress";
 import { formatRelativeTime, RELATIVE_TIME_UNKNOWN } from "../lib/relativeTime";
 import { filterThreadTree } from "../lib/threadSearch";
@@ -291,6 +292,68 @@ function groupLeadId(threads: ThreadSummary[]): string | null {
   return best === null ? null : best.thread_id;
 }
 
+/**
+ * 手机端下拉刷新指示条。
+ *
+ * 高度直接取 hook 给的 `pullPx`：下拉时跟手增长，刷新与反馈态停靠在 hook 定的
+ * 固定高度，回到 `idle` 时收成 0。只有「收拢 / 停靠 / 回弹」这几个阶段加 CSS 高度
+ * 过渡；`pulling` / `armed` 不加——那一段要逐帧跟手，过渡会让它发滞。
+ */
+function PullRefreshIndicator({ state }: { state: PullToRefreshState }) {
+  const { t } = useI18n();
+  const spinnerRef = useRef<HTMLSpanElement>(null);
+  const spinning = state.phase === "refreshing";
+  useSpinPhase(spinnerRef, spinning);
+  const cssFallback = !supportsWaapi();
+  const animateHeight =
+    !prefersReducedMotion() &&
+    (state.phase === "idle" || state.phase === "refreshing" || state.phase === "feedback");
+
+  let label = "";
+  if (state.phase === "pulling") label = t("sidebar.pullToRefresh");
+  else if (state.phase === "armed") label = t("sidebar.releaseToRefresh");
+  else if (state.phase === "refreshing") label = t("sidebar.refreshing");
+  else if (state.phase === "feedback") {
+    label =
+      state.feedback === "offline"
+        ? t("sidebar.refreshOffline")
+        : t("sidebar.refreshFailed");
+  }
+
+  return (
+    <div
+      data-pull-refresh-indicator=""
+      data-phase={state.phase}
+      role="status"
+      aria-live="polite"
+      style={{ height: state.pullPx }}
+      className={`flex items-center justify-center gap-1.5 overflow-hidden text-xs text-fg-subtle select-none ${
+        animateHeight ? "transition-[height] duration-200 ease-out" : ""
+      }`}
+    >
+      {state.phase === "refreshing" ? (
+        <span
+          ref={spinnerRef}
+          aria-hidden="true"
+          className={`shrink-0 rounded-full ${cssFallback ? "animate-spin" : ""} size-3 border-2 border-line-strong border-t-fg`}
+        />
+      ) : state.phase === "pulling" || state.phase === "armed" ? (
+        <svg
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+          fill="currentColor"
+          className={`size-3.5 shrink-0 transition-transform duration-150 ${
+            state.phase === "armed" ? "rotate-180" : ""
+          }`}
+        >
+          <path d="M8 2.5a.75.75 0 0 1 .75.75v7.69l2.72-2.72a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 1 1 1.06-1.06l2.72 2.72V3.25A.75.75 0 0 1 8 2.5Z" />
+        </svg>
+      ) : null}
+      {label !== "" && <span>{label}</span>}
+    </div>
+  );
+}
+
 export function ThreadSidebar({
   groups,
   workspaces,
@@ -335,6 +398,8 @@ export function ThreadSidebar({
   environmentSwitcher = null,
   updater,
   onCollapseSidebar,
+  onRefresh,
+  refreshOffline = false,
 }: {
   groups: WorkspaceGroup[];
   /** Recent dirs for the New-thread dropdown. */
@@ -458,6 +523,10 @@ export function ThreadSidebar({
   environmentSwitcher?: ReactNode;
   /** 自动更新状态与安装回调。缺省时不渲染右下角更新按钮，既有用法行为不变。 */
   updater?: { state: UpdaterState; onInstall: () => void };
+  /** 移动端下拉刷新回调；返回 true 表示成功，false 表示失败。 */
+  onRefresh?: () => Promise<boolean>;
+  /** 移动端下拉刷新时的离线标记；为 true 时不触发 onRefresh 并短暂提示未连接。 */
+  refreshOffline?: boolean;
 }) {
   /**
    * 动作表的来源次序：显式 prop 优先，缺省回落到 `WorkspaceActionsContext`。
@@ -588,6 +657,15 @@ export function ThreadSidebar({
   } | null>(null);
   const lastRevealNonceRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  // 手机端下拉刷新：只在宿主给了 onRefresh 时接管手势，桌面端完全不注册监听。
+  const pullRefreshEnabled = isMobile && Boolean(onRefresh);
+  const noopRefresh = useCallback(async () => true, []);
+  const pullRefresh = usePullToRefresh({
+    enabled: pullRefreshEnabled,
+    containerRef: scrollRef,
+    offline: refreshOffline,
+    onRefresh: onRefresh ?? noopRefresh,
+  });
   /**
    * 是否有修饰键（Cmd/Ctrl/Shift）正被按住。
    *
@@ -2708,6 +2786,7 @@ export function ThreadSidebar({
         </>
       )}
       <div ref={scrollRef} className="flex-1 overflow-y-auto">
+        {pullRefreshEnabled && <PullRefreshIndicator state={pullRefresh} />}
         {isMobile && (
           <>
             {workspacesHeader}
