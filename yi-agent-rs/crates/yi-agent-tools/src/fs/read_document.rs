@@ -170,8 +170,7 @@ fn extract_pdf(bytes: &[u8], pages: Option<(u32, u32)>) -> Result<(String, bool)
     let mut any_text = false;
     for n in from..=to.min(page_count) {
         let page_bytes = single_page_pdf(&doc, n)?;
-        let text = pdf_extract::extract_text_from_mem(&page_bytes)
-            .map_err(|e| ToolsError::DocumentParse(format!("pdf extract failed: {e}")))?;
+        let text = catch_pdf_extract_panic(n, || pdf_extract::extract_text_from_mem(&page_bytes))?;
         let text = repair_cjk(&text);
         if !text.trim().is_empty() {
             any_text = true;
@@ -181,6 +180,32 @@ fn extract_pdf(bytes: &[u8], pages: Option<(u32, u32)>) -> Result<(String, bool)
         out.push('\n');
     }
     Ok((out, any_text))
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+fn catch_pdf_extract_panic<F>(page_num: u32, f: F) -> Result<String, ToolsError>
+where
+    F: FnOnce() -> Result<String, pdf_extract::OutputError>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => Err(ToolsError::DocumentParse(format!(
+            "pdf extract failed: {e}"
+        ))),
+        Err(payload) => Err(ToolsError::DocumentParse(format!(
+            "pdf extract panicked on page {page_num}: {}",
+            panic_payload_message(&*payload)
+        ))),
+    }
 }
 
 /// 复制全部对象 + 新建单页 Catalog/Pages，得到只含第 `n` 页的 PDF。
@@ -213,6 +238,9 @@ fn single_page_pdf(doc: &lopdf::Document, n: u32) -> Result<Vec<u8>, ToolsError>
             "Pages" => Object::Reference(pages_id),
         }),
     );
+    // PDF 1.5 下 `save_to` 会在 `max_id + 1` 处写 XRef Stream；`with_version("1.5")`
+    // 的 `max_id` 是 0，不回填就会覆写已有对象（例如 `1 0 obj` 的 `/Font` 字典）。
+    out.max_id = catalog_id.0;
     out.trailer.set("Root", Object::Reference(catalog_id));
     let mut buf = Vec::new();
     out.save_to(&mut buf)
@@ -945,5 +973,101 @@ mod tests {
             registry.get("read_document").is_some(),
             "read_document must be registered for every builtin tool set"
         );
+    }
+
+    /// 回归测试：`single_page_pdf` 保存时 XRef Stream 不能覆写已有的 `1 0 obj`。
+    ///
+    /// PDF 1.5 下 `save_to` 在 `max_id + 1` 处写 XRef Stream；而
+    /// `Document::with_version("1.5")` 的 `max_id` 是 0，若不回填 `max_id`，
+    /// `1 0 obj`（此例是 `/Font` 资源字典）会被覆写成 `Object::Stream(_)`。
+    #[test]
+    fn single_page_pdf_preserves_object_1_font_dictionary_and_extracts_text() {
+        use lopdf::{Object, Stream, dictionary};
+
+        let mut doc = lopdf::Document::with_version("1.5");
+        let font_id = (1, 0u16);
+        let page_id = (2, 0u16);
+        let pages_id = (3, 0u16);
+        let catalog_id = (4, 0u16);
+        let content_id = (5, 0u16);
+
+        // 1 0 obj 显式是 `/Font` 资源字典（`/F1` -> Helvetica Type1）。
+        doc.objects.insert(
+            font_id,
+            Object::Dictionary(dictionary! {
+                "F1" => Object::Dictionary(dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => "Type1",
+                    "BaseFont" => "Helvetica",
+                }),
+            }),
+        );
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => Object::Dictionary(dictionary! {
+                    "Font" => Object::Reference(font_id),
+                }),
+                "Contents" => Object::Reference(content_id),
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        doc.objects.insert(
+            catalog_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => Object::Reference(pages_id),
+            }),
+        );
+        doc.objects.insert(
+            content_id,
+            Object::Stream(Stream::new(
+                dictionary! {},
+                b"BT /F1 12 Tf 72 720 Td (Hello Object One) Tj ET".to_vec(),
+            )),
+        );
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc.max_id = content_id.0;
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let page_bytes = single_page_pdf(&doc, 1).unwrap();
+        let reloaded = lopdf::Document::load_mem(&page_bytes).unwrap();
+        assert!(
+            matches!(reloaded.get_object(font_id), Ok(Object::Dictionary(_))),
+            "1 0 obj must stay a dictionary, got: {:?}",
+            reloaded.get_object(font_id)
+        );
+
+        let (text, any_text) = extract_pdf(&pdf_bytes, None).unwrap();
+        assert!(any_text, "extracted text layer must be detected");
+        assert!(
+            text.contains("Hello Object One"),
+            "extracted text missing: {text}"
+        );
+    }
+
+    /// pdf-extract 在畸形 PDF 上会 panic；必须转成 `DocumentParse` 错误而不是让进程崩溃。
+    #[test]
+    fn run_pdf_extract_catches_panic_as_document_parse_error() {
+        let result = catch_pdf_extract_panic(3, || panic!("boom"));
+        match result {
+            Err(ToolsError::DocumentParse(msg)) => {
+                assert!(msg.contains("3"), "message must include page number: {msg}");
+                assert!(msg.contains("boom"), "message must include payload: {msg}");
+            }
+            other => panic!("expected DocumentParse error, got: {other:?}"),
+        }
     }
 }
