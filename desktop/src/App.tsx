@@ -516,11 +516,12 @@ export default function App() {
    */
   useEffect(() => {
     setSlashPersistentEnabled(persistentModeFlagEnabled === true);
-    // 卸载时回到模块默认（完整目录）：门控是模块级可变状态，留着上一个 App
-    // 实例的「关」会泄露到下一次挂载，直到新实例拿到 flags/list 为止——那期间
-    // 用户会看到一个少了 `/persistent` 的 `/help`。测试里 App 卸载重挂同样受益。
-    return () => setSlashPersistentEnabled(true);
   }, [persistentModeFlagEnabled]);
+  // 卸载时回到模块默认（完整目录）：门控是模块级可变状态，留着上一个 App
+  // 实例的「关」会泄露到下一次挂载，直到新实例拿到 flags/list 为止——那期间
+  // 用户会看到一个少了 `/persistent` 的 `/help`。测试里 App 卸载重挂同样受益。
+  // 独立成 effect 且依赖为空：清理只在卸载时跑，不能因开关值变化而额外翻转一次。
+  useEffect(() => () => setSlashPersistentEnabled(true), []);
   /**
    * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。`null` = 还不知道。
    *
