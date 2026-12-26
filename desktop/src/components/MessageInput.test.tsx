@@ -331,6 +331,30 @@ describe("MessageInput", () => {
     expect(send.className).toContain("max-md:ml-auto");
   });
 
+  it("wraps and constrains the toolbar at desktop viewports when the main column is squeezed", () => {
+    // 桌面端打开右侧详情栏并拖拽变宽时，视口宽度仍 ≥ 768px（`max-md:` 不生效），
+    // 但中间主会话列会被挤得很窄。工具栏及右组必须无条件支持 `flex-wrap` 与 `min-w-0` /
+    // `max-w-full`，否则右侧按钮会冲出输入卡片边界。
+    renderInput({ turnActive: true });
+    const toolbar = document.querySelector("[data-composer-toolbar]") as HTMLElement;
+    const toolbarClasses = toolbar.className.split(/\s+/);
+    expect(toolbarClasses).toContain("flex-wrap");
+    expect(toolbarClasses).toContain("min-w-0");
+
+    const group = toolbar.querySelector(":scope > div") as HTMLElement;
+    const groupClasses = group.className.split(/\s+/);
+    expect(groupClasses).toContain("flex-wrap");
+    expect(groupClasses).toContain("min-w-0");
+    expect(groupClasses).toContain("max-w-full");
+
+    const attach = toolbar.querySelector("button") as HTMLElement;
+    expect(attach.className.split(/\s+/)).toContain("shrink-0");
+
+    const stop = screen.getByRole("button", { name: /stop/i });
+    expect(stop.className.split(/\s+/)).toContain("shrink-0");
+    expect(stop.className.split(/\s+/)).toContain("whitespace-nowrap");
+  });
+
   it("does not keep a draft of its own: the value prop owns the text", () => {
     const onDraftChange = vi.fn();
     renderInput({ value: "from-thread-a", onDraftChange });
