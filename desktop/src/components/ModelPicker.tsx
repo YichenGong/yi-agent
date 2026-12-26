@@ -228,8 +228,8 @@ export function ModelPicker({
   };
 
   return (
-    <div className="flex items-center gap-1">
-    <div className="relative inline-block">
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+    <div className="relative inline-block min-w-0 max-w-full">
       <button
         ref={triggerRef}
         type="button"
@@ -238,7 +238,7 @@ export function ModelPicker({
         aria-label={t("input.modelAria", { label: current.label })}
         disabled={!rpc || !threadId}
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex max-w-[16rem] max-md:max-w-[8rem] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted hover:bg-raised/70 hover:text-fg disabled:opacity-50"
+        className="inline-flex max-w-[min(16rem,100%)] max-md:max-w-[8rem] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted hover:bg-raised/70 hover:text-fg disabled:opacity-50"
       >
         <span className="truncate">{current.label}</span>
         <svg
@@ -297,7 +297,7 @@ export function ModelPicker({
 
     {/* 会话级 effort 覆盖（与模型下拉同风格的小控件）。改的是**当前会话**的档位，
         显示生效值：会话覆盖 ?? 条目默认 ?? 自动。 */}
-    <div className="relative inline-block">
+    <div className="relative inline-block min-w-0 max-w-full">
       <button
         ref={effortTriggerRef}
         type="button"
@@ -306,7 +306,7 @@ export function ModelPicker({
         aria-label={t("input.effortAria", { label: currentEffortOption.label })}
         disabled={!rpc || !threadId}
         onClick={() => setEffortOpen((v) => !v)}
-        className="inline-flex max-w-[10rem] max-md:max-w-[8rem] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted hover:bg-raised/70 hover:text-fg disabled:opacity-50"
+        className="inline-flex max-w-[min(10rem,100%)] max-md:max-w-[8rem] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted hover:bg-raised/70 hover:text-fg disabled:opacity-50"
       >
         <span className="truncate">{currentEffortOption.label}</span>
         <svg

@@ -263,6 +263,35 @@ describe("ModelPicker", () => {
     expect(trigger.className).toContain("max-md:max-w-[8rem]");
   });
 
+  it("shrinks and wraps inside a narrow desktop composer card without overflowing", async () => {
+    // 桌面端右侧边栏拖宽时，输入卡片可能窄于 256px（16rem），而视口仍 ≥ 768px。
+    // 外层容器与两个触发器都必须允许收缩并受限于父容器宽，防止模型名/档位按钮撑出卡片。
+    const { call } = seam();
+    const { container } = render(
+      <ModelPicker
+        call={call}
+        threadId="t1"
+        currentRef={null}
+        currentModel="very-long-model-identifier-name"
+        onChanged={vi.fn()}
+      />,
+    );
+    const root = container.firstElementChild as HTMLElement;
+    const rootClasses = root.className.split(/\s+/);
+    expect(rootClasses).toContain("min-w-0");
+    expect(rootClasses).toContain("max-w-full");
+    expect(rootClasses).toContain("flex-wrap");
+
+    const modelTrigger = await screen.findByRole("button", { name: /模型/ });
+    const effortTrigger = await screen.findByRole("button", { name: /推理/ });
+    expect(modelTrigger.parentElement?.className.split(/\s+/)).toContain("min-w-0");
+    expect(modelTrigger.parentElement?.className.split(/\s+/)).toContain("max-w-full");
+    expect(effortTrigger.parentElement?.className.split(/\s+/)).toContain("min-w-0");
+    expect(effortTrigger.parentElement?.className.split(/\s+/)).toContain("max-w-full");
+    expect(modelTrigger.className).toContain("max-w-[min(16rem,100%)]");
+    expect(effortTrigger.className).toContain("max-w-[min(10rem,100%)]");
+  });
+
   it("re-reads the catalog when the menu opens, so a model added in settings shows up", async () => {
     // 挂载时清单是 [A, B]；用户随后去设置页新增了 C。下拉只在挂载时读一次的话，
     // 这里就永远看不到 C——正是用户报的「设置里加了模型，输入框里没更新」。
