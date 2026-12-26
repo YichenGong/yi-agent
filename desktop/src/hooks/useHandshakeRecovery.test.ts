@@ -98,6 +98,8 @@ function harness(
      * 「当前活动连接」——远端在跑自己的二进制，它的 flag 值描述的是那台机器。
      */
     registry?: ClientRegistry<RpcClient>;
+    /** `build/info` 报上来的服务端版本（缺省不记录）。 */
+    setServerVersion?: (v: string | null) => void;
   } = {},
 ) {
   const events: string[] = [];
@@ -197,6 +199,7 @@ function harness(
     setTagOverrides: () => {},
     setCurrentError: (msg: string) => events.push(`currentError:${msg}`),
     setBuildKind: () => {},
+    setServerVersion: options.setServerVersion,
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
     setInferenceTelemetryEnabled: (v: boolean) => events.push(`inference:${v}`),
     setLivePreviewEnabled: (v: boolean) => events.push(`livePreview:${v}`),
@@ -1354,5 +1357,43 @@ describe("handshake lanUrls persistence", () => {
 
     const stored = JSON.parse(localStorage.getItem(REMOTE_STORAGE_KEY)!);
     expect(stored.lanUrls).toEqual(["ws://192.168.1.5:19735/ws"]);
+  });
+});
+
+describe("build/info 版本上报", () => {
+  it("reports build/info version via setServerVersion", async () => {
+    const setServerVersion = vi.fn();
+    const h = harness({
+      setServerVersion,
+      methods: {
+        "build/info": () =>
+          Promise.resolve({ build_kind: "dev", version: "0.1.26" }),
+      },
+    });
+    await h.handshake();
+    expect(setServerVersion).toHaveBeenCalledWith("0.1.26");
+  });
+
+  it("clears the server version when build/info fails or omits version", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failed = vi.fn();
+    const failHarness = harness({
+      setServerVersion: failed,
+      methods: {
+        "build/info": () => Promise.reject(new Error("build down")),
+      },
+    });
+    await failHarness.handshake();
+    expect(failed).toHaveBeenCalledWith(null);
+
+    const missing = vi.fn();
+    const missingHarness = harness({
+      setServerVersion: missing,
+      methods: {
+        "build/info": () => Promise.resolve({ build_kind: "release" }),
+      },
+    });
+    await missingHarness.handshake();
+    expect(missing).toHaveBeenCalledWith(null);
   });
 });

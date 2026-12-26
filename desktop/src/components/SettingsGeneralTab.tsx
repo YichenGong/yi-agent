@@ -2,6 +2,7 @@ import type { Theme } from "../lib/theme";
 import { FONT_SCALES, type FontScale } from "../lib/fontScale";
 import type { Language } from "../lib/language";
 import { useI18n, type MessageKey } from "../lib/i18n";
+import { formatAppVersion } from "../lib/appVersion";
 
 // 顺序即优先级：默认档排最前，用户第一眼看到的就是自己现在的状态。
 const THEME_CHOICES: Array<{ value: Theme; key: MessageKey }> = [
@@ -37,6 +38,7 @@ const LANGUAGE_CHOICES: readonly LanguageChoice[] = [
  *
  * 字号与语言都是**可选能力**：宿主没装（例如老壳）时对应小节整段不渲染，
  * 而不是渲染一组点了没反应的按钮。既有只传主题的调用方因此不受影响。
+ * 版本号同理：宿主没给（或给了空白）时「关于」小节整段不渲染。
  */
 export function SettingsGeneralTab({
   theme,
@@ -45,6 +47,8 @@ export function SettingsGeneralTab({
   onFontScaleChange,
   language,
   onLanguageChange,
+  appVersion,
+  buildKind,
 }: {
   theme: Theme;
   onThemeChange: (theme: Theme) => void;
@@ -56,11 +60,16 @@ export function SettingsGeneralTab({
   /** 当前界面语言偏好（三态）。缺省同样表示不提供该能力。 */
   language?: Language;
   onLanguageChange?: (language: Language) => void;
+  /** 应用壳版本原始串；空白或缺省时不渲染「关于」小节。 */
+  appVersion?: string;
+  /** 构建类型：仅 `dev` 在版本号旁显示 `dev` 角标。 */
+  buildKind?: "dev" | "release" | "nogit";
 }) {
   const { t } = useI18n();
   const showFontScale =
     fontScale !== undefined && onFontScaleChange !== undefined;
   const showLanguage = language !== undefined && onLanguageChange !== undefined;
+  const formattedVersion = formatAppVersion(appVersion);
   return (
     <section className="p-5">
       {/* `data-settings-section` 是给测试定位用的锚点：页面上有多处同名按钮
@@ -158,6 +167,31 @@ export function SettingsGeneralTab({
           <p className="mt-4 text-xs text-fg-subtle">
             {t("settings.general.language.hint")}
           </p>
+        </div>
+      )}
+      {formattedVersion !== null && (
+        <div
+          data-settings-section="about"
+          className="mt-8 border-t border-line pt-6"
+        >
+          <h2 className="text-sm font-medium text-fg">
+            {t("settings.general.about")}
+          </h2>
+          <div className="mt-3 flex items-center justify-between gap-4">
+            <span className="text-sm text-fg-muted">
+              {t("settings.general.version")}
+            </span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-sm tabular-nums text-fg select-text">
+                {formattedVersion}
+              </span>
+              {buildKind === "dev" && (
+                <span className="rounded border border-line bg-raised px-1.5 py-0.5 font-mono text-[11px] leading-none text-fg-muted">
+                  dev
+                </span>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </section>

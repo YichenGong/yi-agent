@@ -227,3 +227,55 @@ describe("SettingsGeneralTab language", () => {
     expect(screen.queryByText("字体大小")).toBeNull();
   });
 });
+
+describe("SettingsGeneralTab about / version", () => {
+  const base = {
+    theme: "dark" as const,
+    onThemeChange: () => {},
+  };
+
+  const aboutSection = () => {
+    const el = document.querySelector<HTMLElement>('[data-settings-section="about"]');
+    if (el === null) throw new Error("about section not rendered");
+    return within(el);
+  };
+
+  it("hides the about section when appVersion is omitted or blank", () => {
+    render(<SettingsGeneralTab {...base} />);
+    expect(document.querySelector('[data-settings-section="about"]')).toBeNull();
+
+    cleanup();
+    render(<SettingsGeneralTab {...base} appVersion="   " />);
+    expect(document.querySelector('[data-settings-section="about"]')).toBeNull();
+  });
+
+  it("renders the normalized app version without a build badge on release builds", () => {
+    render(
+      <SettingsGeneralTab {...base} appVersion="0.1.26" buildKind="release" />,
+    );
+    const section = aboutSection();
+    expect(section.getByText("关于")).toBeTruthy();
+    expect(section.getByText("应用版本")).toBeTruthy();
+    expect(section.getByText("v0.1.26")).toBeTruthy();
+    expect(section.queryByText("dev")).toBeNull();
+  });
+
+  it("renders a dev badge when buildKind is dev", () => {
+    render(<SettingsGeneralTab {...base} appVersion="v0.1.26" buildKind="dev" />);
+    const section = aboutSection();
+    expect(section.getByText("v0.1.26")).toBeTruthy();
+    expect(section.getByText("dev")).toBeTruthy();
+  });
+
+  it("renders English labels under an English provider", () => {
+    render(
+      <I18nProvider language="en">
+        <SettingsGeneralTab {...base} appVersion="0.1.26" buildKind="release" />
+      </I18nProvider>,
+    );
+    const section = aboutSection();
+    expect(section.getByText("About")).toBeTruthy();
+    expect(section.getByText("Version")).toBeTruthy();
+    expect(section.getByText("v0.1.26")).toBeTruthy();
+  });
+});

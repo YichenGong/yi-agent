@@ -15,4 +15,6 @@ export const zhSettingsGeneral = {
   "settings.general.language.auto": "跟随系统",
   "settings.general.language.hint":
     "跟随系统时根据操作系统语言自动在简体中文与英文之间切换。",
+  "settings.general.about": "关于",
+  "settings.general.version": "应用版本",
 } as const;

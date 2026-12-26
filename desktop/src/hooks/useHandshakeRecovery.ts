@@ -129,6 +129,12 @@ export interface HandshakeRecoveryDeps {
   setTagOverrides: (v: Record<string, string>) => void;
   setCurrentError: (msg: string) => void;
   setBuildKind: (v: "dev" | "nogit" | "release") => void;
+  /**
+   * `build/info` 报上来的服务端版本（未上报/读失败时为 `null`）。
+   *
+   * 与 `setBuildKind` 同一趟读取、同一降级口径：读不到就当没有，由壳版本兜底。
+   */
+  setServerVersion?: (v: string | null) => void;
   setLeadAgentEnabled: (v: boolean) => void;
   /**
    * 推理速度可视化开关（`ui/settings/read` 的 `inference_telemetry_enabled`）。
@@ -268,6 +274,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setTagOverrides,
     setCurrentError,
     setBuildKind,
+    setServerVersion,
     setLeadAgentEnabled,
     setInferenceTelemetryEnabled,
     setLivePreviewEnabled,
@@ -399,16 +406,20 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // 与 Rust 侧的硬闸同一口径），不让面板因为一次网络抖动冒出来。
       const buildInfoP = timed("build/info", async () => {
         try {
-          const info = await globalReader.request<{ build_kind?: unknown }>(
-            "build/info",
-            {},
-          );
+          const info = await globalReader.request<{
+            build_kind?: unknown;
+            version?: unknown;
+          }>("build/info", {});
           if (isStale()) return;
           const kind = info.build_kind;
           setBuildKind(kind === "dev" || kind === "nogit" ? kind : "release");
+          const rawVersion =
+            typeof info.version === "string" ? info.version.trim() : "";
+          setServerVersion?.(rawVersion || null);
         } catch {
           if (isStale()) return;
           setBuildKind("release");
+          setServerVersion?.(null);
         }
       });
 

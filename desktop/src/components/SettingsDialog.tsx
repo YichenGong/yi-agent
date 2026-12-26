@@ -102,6 +102,7 @@ export function SettingsDialog({
   saveRelayUrl,
   tagNames,
   saveTagName,
+  appVersion,
   buildKind,
   flagsCall: flagsCallProp,
   initialTab,
@@ -215,6 +216,11 @@ export function SettingsDialog({
   tagNames?: Record<TagId, string>;
   /** 「标签」Tab 保存单个颜色显示名的接缝（写 ui/settings/write）。 */
   saveTagName?: (tagId: TagId, name: string) => Promise<void> | void;
+  /**
+   * 应用版本展示串（壳版本优先、后端 `build/info` 版本兜底）。缺省或空白时
+   * 「通用」页不渲染「关于」小节（见 `SettingsGeneralTab`）。
+   */
+  appVersion?: string;
   /**
    * 宿主经 `build/info` 得到的构建类型。只有 `"dev"` 才渲染「实验功能」Tab：
    * stable 上 `flags/*` 这些方法根本不存在（-32601），渲染出来的面板只会报错。
@@ -484,6 +490,8 @@ export function SettingsDialog({
                 onFontScaleChange={onFontScaleChange}
                 language={language}
                 onLanguageChange={onLanguageChange}
+                appVersion={appVersion}
+                buildKind={buildKind}
               />
             ) : active === "features" ? (
               // 桌面端拨灵动岛；手机端由子组件自己按 isMobile 收成空状态

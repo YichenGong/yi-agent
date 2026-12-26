@@ -7,6 +7,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { isIos, isRemoteClient, isTauriRuntime } from "./lib/platform";
+import { resolveAppVersion } from "./lib/appVersion";
 import { storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
 import {
@@ -131,6 +132,7 @@ import { insertDroppedPaths } from "./lib/droppedPaths";
 import { PairingShell } from "./components/PairingShell";
 import { evictIdleTranscripts as evictIdleTranscriptsImpl } from "./lib/evictIdleTranscripts";
 import { adoptReadItems } from "./lib/adoptReadItems";
+import { getVersion } from "@tauri-apps/api/app";
 import { MainLayout, type MainLayoutModel } from "./components/MainLayout";
 
 /**
@@ -457,6 +459,30 @@ export default function App() {
   const [buildKind, setBuildKind] = useState<
     "dev" | "release" | "nogit" | null
   >(null);
+  /**
+   * 应用版本的两个来源：壳版本（Tauri `getVersion()`，仅 Tauri 运行时读）与
+   * 后端 `build/info` 报的版本（握手时读，`setServerVersion` 写入）。
+   *
+   * 展示串由 `resolveAppVersion` 合并：壳版本优先、后端兜底；两者都缺时设置页
+   * 不渲染「关于」小节。它们只在启动/握手时变，故都按普通 state 存。
+   */
+  const [serverVersion, setServerVersion] = useState<string | null>(null);
+  const [shellVersion, setShellVersion] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    void getVersion()
+      .then((v) => {
+        if (!cancelled) setShellVersion(v);
+      })
+      .catch(() => {
+        // 读取壳版本失败时由 `serverVersion`（build/info）兜底。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   /**
    * 组长功能开关（`flags/list` 里的 `lead_agent`）。`null` = 还不知道。
    *
@@ -2257,6 +2283,7 @@ export default function App() {
       setTagOverrides,
       setCurrentError,
       setBuildKind,
+      setServerVersion,
       setLeadAgentEnabled,
       setInferenceTelemetryEnabled,
       setLivePreviewEnabled,
@@ -3081,6 +3108,8 @@ export default function App() {
   // 注意 `composerSection` / `detailPanelToggleButton` / `searchBar` 这三个中间
   // 常量也一并搬走了：它们原是为「两套主布局共用同一段 JSX」而提到外层的，现在
   // 整个 `body` 都是同一个组件，没必要再在 App 里先算一遍。
+  // 版本展示串：壳版本优先、后端 `build/info` 兜底；两处都缺时为 `null`。
+  const appVersion = resolveAppVersion(shellVersion, serverVersion);
   const layoutModel: MainLayoutModel = {
     sess,
     prefs,
@@ -3228,6 +3257,7 @@ export default function App() {
       cesDemoEnabled,
       onToggleCesDemo,
       buildKind,
+      appVersion,
       restartSidecar,
     },
   };
