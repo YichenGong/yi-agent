@@ -21,6 +21,13 @@
 //
 // Not part of `just ci` (it needs a local Chrome). Run:
 //   cd desktop && npm run test:browser:composer-alignment
+//
+// Third bug this guards against: on desktop the main column is squeezed between the
+// left session sidebar and the right detail panel, and with a running turn (extra
+// Stop/queue affordances) plus a long-named model in the composer toolbar, a toolbar
+// row without wrap/min-w-0 constraints pushes buttons past the composer card's edges.
+// The `desktop-squeezed-*` cases pin the button rects inside the card on a 1280px
+// viewport with fixed-width sibling asides.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -206,6 +213,73 @@ try {
         `PASS ${viewport.name} gutter: 16px on each side (content ${content.left}..${content.right})`,
       );
     }
+  }
+
+  // Desktop squeeze: a 1280px window minus a 256px left sidebar and a wide right detail
+  // panel leaves a ~300px main column. A running turn and the long-named model picker
+  // are the widest realistic toolbar contents, so if anything can escape the composer
+  // card horizontally or vertically it happens here.
+  const SQUEEZE_CASES = [
+    { name: "desktop-squeezed-364", leftSidebarWidth: 256, rightPanelWidth: 660 },
+    { name: "desktop-squeezed-304", leftSidebarWidth: 256, rightPanelWidth: 720 },
+  ];
+
+  await cdp.call("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 800,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+
+  for (const sc of SQUEEZE_CASES) {
+    await cdp.evaluate(
+      `window.probe.setDesktopSqueeze({ leftSidebarWidth: ${sc.leftSidebarWidth}, rightPanelWidth: ${sc.rightPanelWidth}, turnActive: true, showModelPicker: true })`,
+    );
+    await delay(150);
+
+    const bounds = await cdp.evaluate(`(() => {
+      const card = document.querySelector("[data-testid='composer-card']");
+      const toolbar = document.querySelector("[data-composer-toolbar]");
+      if (!card || !toolbar) return null;
+      const cr = card.getBoundingClientRect();
+      const buttons = [...toolbar.querySelectorAll("button")].map((b) => {
+        const r = b.getBoundingClientRect();
+        return {
+          label: b.getAttribute("aria-label") || b.textContent?.trim() || "",
+          left: Math.round(r.left),
+          right: Math.round(r.right),
+          top: Math.round(r.top),
+          bottom: Math.round(r.bottom),
+        };
+      });
+      return {
+        card: {
+          left: Math.round(cr.left),
+          right: Math.round(cr.right),
+          top: Math.round(cr.top),
+          bottom: Math.round(cr.bottom),
+        },
+        buttons,
+      };
+    })()`);
+
+    assert.ok(bounds !== null, `${sc.name}: card and toolbar must exist`);
+    assert.ok(bounds.buttons.length >= 4, `${sc.name}: expected at least 4 toolbar buttons, got ${bounds.buttons.length}`);
+    for (const btn of bounds.buttons) {
+      assert.ok(
+        btn.left >= bounds.card.left,
+        `${sc.name}: button "${btn.label}" left (${btn.left}) overflowed card left (${bounds.card.left})`,
+      );
+      assert.ok(
+        btn.right <= bounds.card.right,
+        `${sc.name}: button "${btn.label}" right (${btn.right}) overflowed card right (${bounds.card.right})`,
+      );
+      assert.ok(
+        btn.bottom <= bounds.card.bottom,
+        `${sc.name}: button "${btn.label}" bottom (${btn.bottom}) overflowed card bottom (${bounds.card.bottom})`,
+      );
+    }
+    console.log(`PASS ${sc.name}: all ${bounds.buttons.length} toolbar buttons stay inside composer card`);
   }
 } finally {
   cdp?.close();
