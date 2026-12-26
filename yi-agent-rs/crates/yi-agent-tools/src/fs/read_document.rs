@@ -1170,11 +1170,15 @@ mod tests {
         })
         .await;
 
-        other.await.unwrap();
+        // Check the flag before awaiting `other`: on a current_thread runtime this can only be
+        // set if the sibling task was polled while `run_blocking_with_timeout` was still in
+        // flight. If extraction blocked the worker synchronously, the flag would still be false
+        // here (awaiting `other` afterwards would hide that regression).
         assert!(
             other_task_completed.load(Ordering::SeqCst),
             "sibling async task must make progress while document extraction blocks"
         );
+        other.await.unwrap();
         assert_eq!(result.unwrap(), "done");
     }
 
