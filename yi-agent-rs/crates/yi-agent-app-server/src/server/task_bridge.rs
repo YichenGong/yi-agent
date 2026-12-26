@@ -224,6 +224,7 @@ mod tests {
             cwd: dir.display().to_string(),
             model: "test".to_string(),
             active_turn_id: None,
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
             side_source: None,
             yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
             detected_urls: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

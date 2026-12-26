@@ -93,6 +93,8 @@ pub(crate) struct LeadActionCtx<'a> {
     /// 成功后要清互聊熔断里含该会话的计数(与组长表同口径)。
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
     pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
+    /// 主会话持久模式总开关：每请求现读（与其余实验功能开关同形）。
+    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
     pub(crate) peer_exchange_guard: &'a mut crate::peer_messaging::PeerExchangeGuard,
     pub(crate) live_settings:
         Option<&'a yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
@@ -215,6 +217,7 @@ impl LeadActionCtx<'_> {
             self.live_sessions,
             self.peer_inbox,
             self.peer_gate,
+            self.persistent_gate,
         )
         .await
         .map_err(|error| format!("创建会话失败：{error}"))?;
@@ -556,6 +559,7 @@ impl LeadActionCtx<'_> {
             lead_action_inbox: self.lead_action_inbox,
             peer_inbox: self.peer_inbox,
             peer_gate: self.peer_gate,
+            persistent_gate: self.persistent_gate,
             lead_target: None,
             lead_gate: self.lead_gate,
             #[cfg(test)]

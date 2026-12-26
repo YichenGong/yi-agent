@@ -22,6 +22,7 @@ pub(crate) fn owns(method: &str) -> bool {
         method,
         "thread/rename"
             | "thread/setModel"
+            | "thread/setPersistentMode"
             | "thread/setReasoningEffort"
             | "thread/setPreserveThinking"
             | "thread/setPermissionMode"
@@ -40,7 +41,7 @@ pub(crate) async fn handle(
     id: RequestId,
 ) -> anyhow::Result<Flow> {
     match req.method.as_str() {
-        "thread/setModel" | "thread/setPermissionMode" => {
+        "thread/setModel" | "thread/setPermissionMode" | "thread/setPersistentMode" => {
             return model::handle(state, req, id).await;
         }
         "thread/setReasoningEffort" | "thread/setPreserveThinking" => {

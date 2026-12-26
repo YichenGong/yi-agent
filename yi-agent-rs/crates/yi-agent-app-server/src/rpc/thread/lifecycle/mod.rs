@@ -166,6 +166,7 @@ pub(crate) async fn handle(
                 state.live_sessions,
                 state.peer_inbox,
                 state.peer_gate,
+                state.persistent_gate,
             )
             .await
             {

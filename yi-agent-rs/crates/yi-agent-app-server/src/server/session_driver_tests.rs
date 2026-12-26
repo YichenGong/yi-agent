@@ -35,6 +35,7 @@ struct Host {
     lead_action_inbox: crate::lead::LeadActionInbox,
     peer_inbox: crate::peer_messaging::PeerInbox,
     peer_gate: crate::peer_gate::PeerMessagingGate,
+    persistent_gate: crate::persistent_gate::PersistentGate,
     /// 组长开关的判定函数。默认关 = stable 行为；需要组长工具的用例换成开着的
     /// 判定。给闭包而不是 `bool`：与生产同形状，`start_thread_core` 按它现读。
     lead_gate: crate::lead_gate::LeadGate,
@@ -77,6 +78,7 @@ impl Host {
             lead_action_inbox: crate::lead::LeadActionInbox::new(),
             peer_inbox: crate::peer_messaging::PeerInbox::new(),
             peer_gate: crate::peer_gate::constant(false),
+            persistent_gate: crate::persistent_gate::constant(false),
             lead_gate: crate::lead_gate::constant(false),
             _workdir_dir: workdir_dir,
             _theme_dir: theme_dir,
@@ -98,6 +100,7 @@ impl Host {
             lead_action_inbox: &self.lead_action_inbox,
             peer_inbox: &self.peer_inbox,
             peer_gate: &self.peer_gate,
+            persistent_gate: &self.persistent_gate,
             lead_gate: &self.lead_gate,
             lead_target: None,
             threads: &mut self.threads,

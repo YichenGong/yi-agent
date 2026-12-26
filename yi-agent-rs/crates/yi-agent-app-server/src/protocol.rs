@@ -833,6 +833,39 @@ pub enum Notification {
         thread_id: String,
         step: PreviewStepWire,
     },
+    /// 某会话的 persistent mode 开/关已切换（`thread/setPersistentMode` 或总开关
+    /// 关闭后的自动退场）。
+    ///
+    /// 与 `thread/permissionModeChanged` 同族（`Delivery::List`，`thread_key` 为
+    /// 该会话）：运行期临时态，不落盘，切换后所有客户端需立即同步控件。
+    #[serde(rename = "thread/persistentModeChanged", rename_all = "camelCase")]
+    ThreadPersistentModeChanged { thread_id: String, enabled: bool },
+    /// `sleep` 工具开始休眠（persistent mode 开启时可达）。
+    ///
+    /// 内容层（`Delivery::Content`），按会话路由；客户端据此显示「休眠中」徽章。
+    /// 字段按线协议约定使用 camelCase；可选 `reason` 缺省时不出现。
+    #[serde(rename = "turn/sleepStarted", rename_all = "camelCase")]
+    TurnSleepStarted {
+        thread_id: String,
+        turn_id: String,
+        #[ts(type = "number")]
+        seconds: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+    },
+    /// `sleep` 工具结束休眠（定时到期或被用户插话提前唤醒）。
+    ///
+    /// 与 `turn/sleepStarted` 成对；客户端用 `wokenByUser` 区分「用户插话唤醒」
+    /// 与「自然到期」，并在 `turn/completed` 时兜底清除休眠态。
+    #[serde(rename = "turn/sleepEnded", rename_all = "camelCase")]
+    TurnSleepEnded {
+        thread_id: String,
+        turn_id: String,
+        #[ts(type = "number")]
+        elapsed_seconds: u64,
+        woken_by_user: bool,
+    },
     #[serde(rename = "error")]
     Error { message: String },
 }
@@ -872,7 +905,10 @@ impl Notification {
             | Notification::InferenceDecodeDelta { thread_id, .. }
             | Notification::InferenceCompleted { thread_id, .. }
             | Notification::InferenceToolTiming { thread_id, .. }
-            | Notification::PreviewSnapshotAdded { thread_id, .. } => Some(thread_id),
+            | Notification::PreviewSnapshotAdded { thread_id, .. }
+            | Notification::ThreadPersistentModeChanged { thread_id, .. }
+            | Notification::TurnSleepStarted { thread_id, .. }
+            | Notification::TurnSleepEnded { thread_id, .. } => Some(thread_id),
             // Side notifications are **directed** (`hub.reply` to the owner), so
             // their thread key is never consulted by a broadcast filter. Reporting
             // the parent here keeps the frame categorised as content if it ever
@@ -920,6 +956,7 @@ impl Notification {
             | Notification::ThreadStatusUpdated { .. }
             | Notification::ModelChanged { .. }
             | Notification::PermissionModeChanged { .. }
+            | Notification::ThreadPersistentModeChanged { .. }
             | Notification::ReasoningEffortChanged { .. }
             | Notification::PreserveThinkingChanged { .. }
             | Notification::TitleChanged { .. }

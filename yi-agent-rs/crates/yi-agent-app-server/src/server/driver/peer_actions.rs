@@ -66,6 +66,8 @@ pub(crate) struct PeerActionCtx<'a> {
     /// 互聊开关。每请求现读（与其余实验功能开关同形），运行期关掉后旧会话也
     /// 不能再经主循环投递——工具侧的门控只是第一道。
     pub(crate) peer_gate: &'a PeerMessagingGate,
+    /// 主会话持久模式总开关：每请求现读（与其余实验功能开关同形）。
+    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
     /// 双向防循环熔断计数表（主循环独占）。
     pub(crate) peer_exchange_guard: &'a mut PeerExchangeGuard,
     /// 主循环共享的互聊信箱。冷启动目标会话时要把它交给 `start_thread_core`，
@@ -158,6 +160,7 @@ impl PeerActionCtx<'_> {
             lead_gate: self.lead_gate,
             peer_inbox: self.peer_inbox,
             peer_gate: self.peer_gate,
+            persistent_gate: self.persistent_gate,
             #[cfg(test)]
             before_prompt_send: None,
         };

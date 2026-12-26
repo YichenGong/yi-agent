@@ -133,6 +133,8 @@ pub(crate) async fn driver_tick<F>(
     // 每请求现读；单项目宿主传恒关判定）。
     peer_inbox: &crate::peer_messaging::PeerInbox,
     peer_gate: &crate::peer_gate::PeerMessagingGate,
+    // 主会话持久模式总开关：交给被驱动会话的装配（每请求现读）。
+    persistent_gate: &crate::persistent_gate::PersistentGate,
 ) where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -171,6 +173,7 @@ pub(crate) async fn driver_tick<F>(
         live_sessions,
         peer_inbox,
         peer_gate,
+        persistent_gate,
     )
     .await;
 }
@@ -216,6 +219,8 @@ pub(crate) async fn driver_tick_for_projects<F>(
     // 每请求现读；单项目宿主传恒关判定）。
     peer_inbox: &crate::peer_messaging::PeerInbox,
     peer_gate: &crate::peer_gate::PeerMessagingGate,
+    // 主会话持久模式总开关：交给被驱动会话的装配（每请求现读）。
+    persistent_gate: &crate::persistent_gate::PersistentGate,
 ) where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -311,6 +316,7 @@ pub(crate) async fn driver_tick_for_projects<F>(
                 lead_action_inbox,
                 peer_inbox,
                 peer_gate,
+                persistent_gate,
                 // 驱动器从不对组长投递:`LeadTarget` 的解析会**落盘**一个组长
                 // meta(见 `resolve_lead_target`),而驱动器每 3s 就要为每个
                 // (项目, 插件) 构造一次 launcher——在这里解析会让每次 tick 都

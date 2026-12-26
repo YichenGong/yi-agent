@@ -183,7 +183,7 @@ pub(crate) use assembly::attach_cwd_runtime;
 #[allow(unused_imports)]
 pub(crate) use assembly::{
     RuntimeTooling, SESSION_EXTRA_ROOTS, SESSION_MODEL_REF, SESSION_REASONING_EFFORT,
-    attach_cwd_runtime_with, attached_runtimes, build_runtime_tooling, current_session_extra_roots,
+    attach_cwd_runtime_with, attached_runtimes, build_runtime_tooling, attach_persistent_mode, current_session_extra_roots,
     current_session_model_ref, current_session_reasoning_effort, detach_unused_runtimes,
     rebuild_thread_agent_with_theme, register_theme_tool, registry_with_theme_tool,
     with_session_extra_roots, with_session_model_ref, with_session_reasoning_effort,
@@ -338,6 +338,10 @@ pub(crate) struct RuntimeAttachments {
     /// 生产构造点统一调 [`crate::peer_gate::from_process_environment`]；测试直接给
     /// [`crate::peer_gate::constant`] 或自己的闭包。
     pub(crate) peer_gate: crate::peer_gate::PeerMessagingGate,
+    /// 主会话持久模式总开关。**判定函数**而不是 `bool`，理由同 `peer_gate`：
+    /// `initialize` 能力位与 `thread/setPersistentMode` 门控、以及每次 `sleep`
+    /// 前的自动退场检查都现读它。
+    pub(crate) persistent_gate: crate::persistent_gate::PersistentGate,
     /// Where `preferences.json` lives, for the `onboarding_dismissed` marker.
     /// Injectable for the same reason `models_path` is: dismissing the first-run
     /// guide must never touch the developer's real preferences file.

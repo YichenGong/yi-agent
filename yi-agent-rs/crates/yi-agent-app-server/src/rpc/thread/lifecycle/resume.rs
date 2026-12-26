@@ -335,6 +335,10 @@ pub(crate) async fn handle(
             // capability is announced after `thread/started`, not turned into a
             // refusal the user can only retry into the same closed daemon.
             let delegation_error = activation.tooling_error;
+            // 根会话专属：挂 persistent_mode controller + SleepTool；subagent 与
+            // side 不挂。resume 每个会话都拿到全新的关闭态 controller，不继承。
+            let (built, persistent_mode) =
+                crate::server::attach_persistent_mode(activation.built, state.persistent_gate);
             let BuiltAgent {
                 agent,
                 provider,
@@ -345,7 +349,7 @@ pub(crate) async fn handle(
                 process_manager,
                 mcp,
                 ..
-            } = activation.built;
+            } = built;
             state
                 .pending_activation
                 .insert(thread_id.clone(), activation.runtime);
@@ -444,6 +448,7 @@ pub(crate) async fn handle(
                     model: model.clone(),
                     active_turn_id: None,
                     yolo,
+                    persistent_mode,
                     detected_urls: Arc::clone(&detected_urls),
                     process_manager: Arc::clone(&process_manager),
                     prompt_tx,

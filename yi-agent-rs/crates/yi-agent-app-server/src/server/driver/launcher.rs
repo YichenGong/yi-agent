@@ -134,6 +134,8 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     /// 的同一通道、且开关按当前值生效。
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
     pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
+    /// 主会话持久模式总开关：交给 `start_thread_core`，每请求现读。
+    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
     /// 该 launcher 对应项目的组长 thread id 与 cwd,由消费方在调用前解析。
     /// 用 owned 值而非从 `threads` 反查:组长可能尚未被打开,不在 `threads` 里。
     /// `None` = 该 launcher 不承载组长投递(目前只有 `driver_tick` 构造的
@@ -331,6 +333,7 @@ where
             self.live_sessions,
             self.peer_inbox,
             self.peer_gate,
+            self.persistent_gate,
         )
         .await?;
 
@@ -690,6 +693,7 @@ where
             self.live_sessions,
             self.peer_inbox,
             self.peer_gate,
+            self.persistent_gate,
         )
         .await?;
 
