@@ -126,7 +126,8 @@ fn handle_onboarding_request_at(
     match method {
         "onboarding/status" => {
             let catalog = yi_agent_runtime::models::load_catalog_from(models_path);
-            let assessment = yi_agent_runtime::onboarding::assess(Some(&catalog));
+            let assessment =
+                yi_agent_runtime::onboarding::assess_with_config(Some(&catalog), Some(fallback));
             let dismissed = yi_agent_runtime::onboarding::load_dismissed(preferences_path);
             let (needed, reasons) = match assessment {
                 yi_agent_runtime::onboarding::Assessment::Ready => (false, Vec::new()),
@@ -358,5 +359,49 @@ mod tests {
         let p = paths();
         let err = call(&p, "onboarding/bogus", json!({})).unwrap_err();
         assert_eq!(err.code, -32601);
+    }
+
+    #[test]
+    fn status_reports_ready_on_blank_machine_when_model_is_injected() {
+        let p = paths();
+        let mut cfg = fallback();
+        cfg.provider = "openai".to_string();
+        cfg.api_url = "http://192.168.111.79:8081/v1".to_string();
+        cfg.api_key = "1".to_string();
+        cfg.model = "DeepSeek-V4.1".to_string();
+        cfg.model_injected = true;
+
+        let out = handle_onboarding_request_at(
+            &p.prefs,
+            &p.models,
+            "onboarding/status",
+            &json!({}),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out["needed"], false);
+        assert_eq!(out["reasons"], json!([]));
+    }
+
+    #[test]
+    fn status_reports_only_model_missing_when_injected_config_omits_model() {
+        let p = paths();
+        let mut cfg = fallback();
+        cfg.provider = "openai".to_string();
+        cfg.api_url = "http://192.168.111.79:8081/v1".to_string();
+        cfg.api_key = "1".to_string();
+        cfg.model = String::new();
+        cfg.model_injected = true;
+
+        let out = handle_onboarding_request_at(
+            &p.prefs,
+            &p.models,
+            "onboarding/status",
+            &json!({}),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out["needed"], true);
+        assert_eq!(out["reasons"], json!(["model"]));
     }
 }
