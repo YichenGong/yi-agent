@@ -53,9 +53,14 @@ pub(crate) async fn handle(
                 None => return Ok(Flow::Continue),
             };
 
-            // 新线程一律以 Normal 起步;同一值既用于建 agent,也落盘 meta,
-            // 抽成局部量避免两处字面量漂移。
-            let mode = crate::thread_store::ThreadMode::Normal;
+            // 新线程默认权限模式跟随启动配置（`--yolo` 开启时以 Yolo 起步，否则 Normal）;
+            // 同一值既用于建 agent,也落盘 meta,抽成局部量避免两处字面量漂移。
+            // 历史会话在 `thread/resume` 仍按各自落盘的 `permission_mode` 恢复,不受此影响。
+            let mode = if state.cfg.yolo {
+                crate::thread_store::ThreadMode::Yolo
+            } else {
+                crate::thread_store::ThreadMode::Normal
+            };
 
             // 可选的会话级模型覆盖(清单显示名)。wire 用 camelCase
             // `modelRef`,兼容 snake_case `model_ref`;二者都缺省即

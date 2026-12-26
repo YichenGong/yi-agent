@@ -3153,6 +3153,174 @@ async fn set_permission_mode_toggles_and_persists() {
     h.shutdown().await;
 }
 
+/// `thread/start` 新会话的默认权限模式跟随启动配置 `cfg.yolo`：`--yolo`
+/// 开启时以 Yolo 起步（响应、运行期开关、磁盘 meta 三处一致），且仍可经
+/// `thread/setPermissionMode` 切回 normal。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_start_defaults_to_yolo_when_config_yolo_is_true_and_can_switch_back_to_normal() {
+    use crate::thread_store::{ThreadMode, ThreadStore};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.yolo = true;
+
+    let seen: Arc<std::sync::Mutex<Vec<yi_agent_core::autonomy::YoloSwitch>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen);
+    let build =
+        move |session: Option<yi_agent_core::Session>, cwd: &std::path::Path, mode: ThreadMode| {
+            let sw = yi_agent_core::autonomy::YoloSwitch::new(mode == ThreadMode::Yolo);
+            seen_c.lock().unwrap().push(sw.clone());
+            let mut built = build_test_agent(session, cwd, mode)?;
+            built.yolo = sw;
+            Ok(built)
+        };
+    let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
+
+    initialize(&mut h).await;
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
+        .await;
+    let resp = read_response(&mut h, 2).await;
+    assert!(
+        resp.get("error").is_none(),
+        "thread/start must succeed: {resp}"
+    );
+    let tid = resp["result"]["thread_id"]
+        .as_str()
+        .expect("thread/start must return thread_id")
+        .to_string();
+    assert_eq!(
+        resp["result"]["permission_mode"].as_str(),
+        Some("yolo"),
+        "thread/start must inherit cfg.yolo as permission_mode: {resp}"
+    );
+
+    let sw = seen.lock().unwrap().last().cloned().unwrap();
+    assert!(sw.get(), "the new thread's YoloSwitch must start on");
+
+    let store = ThreadStore::new(dir.path());
+    assert_eq!(
+        store
+            .load(&tid)
+            .unwrap()
+            .expect("thread meta must exist")
+            .meta
+            .permission_mode,
+        ThreadMode::Yolo,
+        "cfg.yolo must persist as the new thread's mode"
+    );
+
+    // 切回 normal：响应成功、运行期开关关闭、落盘回到 normal。
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"thread/setPermissionMode","params":{{"threadId":"{tid}","mode":"normal"}}}}"#
+    ))
+    .await;
+    let v = read_response(&mut h, 3).await;
+    assert!(
+        v.get("error").is_none(),
+        "setPermissionMode must succeed: {v}"
+    );
+    assert!(
+        !sw.get(),
+        "the thread's YoloSwitch must turn off immediately"
+    );
+    assert_eq!(
+        store
+            .load(&tid)
+            .unwrap()
+            .expect("thread meta must exist")
+            .meta
+            .permission_mode,
+        ThreadMode::Normal,
+        "normal must persist to disk"
+    );
+
+    h.shutdown().await;
+}
+
+/// `thread/resume` 必须按历史会话各自落盘的 `permission_mode` 恢复：即便本次
+/// 进程以 `cfg.yolo = true` 启动，历史 Normal 会话也不被强行提权。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_resume_preserves_normal_mode_even_when_config_yolo_is_true() {
+    use crate::thread_store::{ThreadMode, ThreadStore};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.yolo = true;
+
+    // 冷会话：盘上只有 meta，permission_mode 为 Normal。
+    let tid = "thread-cold-normal";
+    let store = ThreadStore::new(dir.path());
+    store
+        .create(&crate::thread_store::ThreadMeta {
+            thread_id: tid.into(),
+            cwd: dir.path().to_string_lossy().to_string(),
+            model: "m".into(),
+            created_at: 1,
+            updated_at: 1,
+            title: None,
+            permission_mode: ThreadMode::Normal,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            preserve_thinking: true,
+            avatar: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+            extra_roots: Vec::new(),
+            role: None,
+        })
+        .unwrap();
+
+    let seen: Arc<std::sync::Mutex<Vec<yi_agent_core::autonomy::YoloSwitch>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen);
+    let build =
+        move |session: Option<yi_agent_core::Session>, cwd: &std::path::Path, mode: ThreadMode| {
+            let sw = yi_agent_core::autonomy::YoloSwitch::new(mode == ThreadMode::Yolo);
+            seen_c.lock().unwrap().push(sw.clone());
+            let mut built = build_test_agent(session, cwd, mode)?;
+            built.yolo = sw;
+            Ok(built)
+        };
+    let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
+
+    initialize(&mut h).await;
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"thread/resume","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+    let resp = read_response(&mut h, 5).await;
+    assert!(
+        resp.get("error").is_none(),
+        "thread/resume must succeed: {resp}"
+    );
+    assert_eq!(
+        resp["result"]["permission_mode"].as_str(),
+        Some("normal"),
+        "thread/resume must preserve the persisted mode: {resp}"
+    );
+
+    let sw = seen.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        !sw.get(),
+        "a historical normal thread must not be elevated by cfg.yolo"
+    );
+
+    h.shutdown().await;
+}
+
 /// Task 10:非法 `mode` 报 `-32602`(且优先于 thread 存在性校验);未知
 /// `threadId` 报 `-32011`。两者分别用独立请求覆盖。
 #[tokio::test(flavor = "multi_thread")]
