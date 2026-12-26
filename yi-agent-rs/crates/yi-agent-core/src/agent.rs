@@ -145,7 +145,7 @@ impl Session {
 }
 
 /// Agent configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentConfig {
     /// Model identifier passed to the provider (e.g. "claude-sonnet-4-5").
     pub model: String,
@@ -222,6 +222,15 @@ pub struct AgentConfig {
     /// request copy while keeping the **last** assistant message's (the in-round
     /// hard guarantee: the current tool loop's credentials must round-trip).
     pub preserve_thinking: bool,
+    /// Session-scoped persistent mode controller (`/persistent`). `None` =
+    /// ordinary conversation: no injection, no `sleep` schema, no `max_turns`
+    /// exemption. Subagents and side conversations always leave it `None`.
+    pub persistent_mode: Option<crate::persistent_mode::PersistentModeController>,
+    /// Process-level `persistent_mode` flag gate, sampled before each
+    /// `think_phase`. When it returns `false` while the controller is enabled,
+    /// the loop auto-disables the controller and emits
+    /// `AgentEvent::PersistentModeChanged { enabled: false }`.
+    pub persistent_mode_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// 视觉图片默认最大长边（像素）；与 `vision.max_image_dimension` 的默认值一致。
@@ -267,7 +276,51 @@ impl Default for AgentConfig {
             max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
             image_downscaler: None,
             preserve_thinking: true,
+            persistent_mode: None,
+            persistent_mode_gate: None,
         }
+    }
+}
+
+/// Hand-written because `persistent_mode_gate` is a trait object (`dyn Fn`)
+/// without a `Debug` impl. Every other field prints with its own `Debug`.
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("model", &self.model)
+            .field("system_prompt", &self.system_prompt)
+            .field("max_turns", &self.max_turns)
+            .field("gen_params", &self.gen_params)
+            .field("compact_threshold", &self.compact_threshold)
+            .field(
+                "compact_user_budget_tokens",
+                &self.compact_user_budget_tokens,
+            )
+            .field(
+                "compact_tool_budget_tokens",
+                &self.compact_tool_budget_tokens,
+            )
+            .field("think_idle_timeout", &self.think_idle_timeout)
+            .field("think_stall_retry_limit", &self.think_stall_retry_limit)
+            .field("think_stall_backoff_base", &self.think_stall_backoff_base)
+            .field(
+                "provider_error_retry_limit",
+                &self.provider_error_retry_limit,
+            )
+            .field("request_body_soft_limit", &self.request_body_soft_limit)
+            .field("request_body_hard_limit", &self.request_body_hard_limit)
+            .field("request_keep_full_images", &self.request_keep_full_images)
+            .field("request_max_images", &self.request_max_images)
+            .field("user_max_history_images", &self.user_max_history_images)
+            .field("max_image_dimension", &self.max_image_dimension)
+            .field("image_downscaler", &self.image_downscaler)
+            .field("preserve_thinking", &self.preserve_thinking)
+            .field("persistent_mode", &self.persistent_mode)
+            .field(
+                "persistent_mode_gate",
+                &self.persistent_mode_gate.as_ref().map(|_| "<gate>"),
+            )
+            .finish()
     }
 }
 
@@ -521,6 +574,23 @@ pub enum AgentEvent {
         id: String,
         name: String,
         duration_ms: u64,
+    },
+    /// `sleep` 工具开始休眠（仅主会话且 persistent mode 开启时可达）。
+    SleepStarted {
+        call_id: String,
+        seconds: u64,
+        reason: Option<String>,
+    },
+    /// `sleep` 工具结束休眠（定时到期或被用户插话提前唤醒）。
+    SleepEnded {
+        call_id: String,
+        elapsed_seconds: u64,
+        reason: Option<String>,
+        woken_by_user: bool,
+    },
+    /// 会话级 persistent mode 状态发生变化（`/persistent` 切换或总开关关闭后的自动退场）。
+    PersistentModeChanged {
+        enabled: bool,
     },
 }
 
@@ -991,6 +1061,9 @@ impl Agent {
         // Each run gets a fresh inbox: a handle from the previous run must not
         // feed the next one.
         self.inbox = Some(InboxHandle::new());
+        if let Some(controller) = &self.config.persistent_mode {
+            controller.on_turn_start();
+        }
         if let Some(blocks) = blocks {
             self.session.lock().unwrap().push(Message {
                 role: Role::User,
@@ -1400,6 +1473,51 @@ enum SendFailed {
     Closed,
     /// The managed queue had no room; the run was cancelled.
     Full,
+}
+
+/// Whether persistent mode is currently active on this config: a controller is
+/// attached **and** enabled. Every `max_turns` exemption and the `sleep` schema
+/// filter key off this single predicate so they can never disagree.
+fn persistent_mode_active(config: &AgentConfig) -> bool {
+    config
+        .persistent_mode
+        .as_ref()
+        .is_some_and(|controller| controller.is_enabled())
+}
+
+/// Tool schemas to advertise in a provider request. The `sleep` tool is hidden
+/// unless persistent mode is active, so toggling `/persistent` takes effect on
+/// the very next request without rebuilding the `ToolRegistry`.
+fn visible_tool_schemas(
+    tools: &ToolRegistry,
+    persistent_active: bool,
+) -> Vec<crate::tool::ToolSchema> {
+    tools
+        .schemas()
+        .into_iter()
+        .filter(|schema| {
+            persistent_active || schema.name != crate::persistent_mode::SLEEP_TOOL_NAME
+        })
+        .collect()
+}
+
+/// Append the persistent-mode incremental instruction (if any) to both the
+/// in-memory transcript and the session. Injection lives in the message stream,
+/// never in `system_prompt`, so the prompt prefix stays cacheable.
+async fn inject_persistent_mode(
+    config: &AgentConfig,
+    messages: &mut Vec<Message>,
+    session: &Arc<Mutex<Session>>,
+) {
+    let Some(controller) = &config.persistent_mode else {
+        return;
+    };
+    let Some(injection) = controller.next_injection() else {
+        return;
+    };
+    let content = injection.content().to_string();
+    messages.push(Message::user(content.clone()));
+    session.lock().unwrap().push(Message::user(content));
 }
 
 /// Move every queued interjection into the transcript, announcing each one.
@@ -1908,7 +2026,8 @@ async fn prepare_think_request(
     // The turn index was already counted by the caller, so this neither adds nor
     // rewinds a turn.
     let turn = state.turn;
-    if let Some(max) = effective.max_turns
+    if !persistent_mode_active(ctx.config)
+        && let Some(max) = effective.max_turns
         && u64::from(turn) > u64::from(max)
     {
         info!(turn, max, "live max turns reached after admission wait");
@@ -1990,7 +2109,7 @@ async fn prepare_think_request(
         model: effective.model.clone(),
         system: effective.system_prompt.clone(),
         messages: projected.messages,
-        tools: ctx.tools.schemas(),
+        tools: visible_tool_schemas(ctx.tools, persistent_mode_active(ctx.config)),
         params: effective.gen_params.clone(),
     };
     // Emit a heuristic prefill estimate so the status bar shows activity before
@@ -2594,6 +2713,23 @@ async fn act_phase(
                             },
                             ToolEvent::Timeout => AgentEvent::ToolTimeout { id: fwd_id.clone() },
                             ToolEvent::Truncated { .. } => continue,
+                            ToolEvent::SleepStarted { seconds, reason } => {
+                                AgentEvent::SleepStarted {
+                                    call_id: fwd_id.clone(),
+                                    seconds,
+                                    reason,
+                                }
+                            }
+                            ToolEvent::SleepEnded {
+                                elapsed_seconds,
+                                reason,
+                                woken_by_user,
+                            } => AgentEvent::SleepEnded {
+                                call_id: fwd_id.clone(),
+                                elapsed_seconds,
+                                reason,
+                                woken_by_user,
+                            },
                         };
                         let _ = fwd_tx.send(agent_ev).await;
                     }
@@ -2848,10 +2984,29 @@ async fn run_loop(
         };
         let effective = merge_static_and_live(&config, live.as_ref());
 
+        // The experimental flag can be turned off in Settings while a session is
+        // still in persistent mode. Sample the live gate before anything else
+        // this iteration: a session whose flag is gone retires itself and tells
+        // every client, instead of running on a disabled feature.
+        if let Some(controller) = &config.persistent_mode
+            && controller.is_enabled()
+            && config
+                .persistent_mode_gate
+                .as_ref()
+                .is_some_and(|gate| !gate())
+        {
+            controller.set_enabled(false);
+            let _ = tx
+                .send(AgentEvent::PersistentModeChanged { enabled: false })
+                .await;
+        }
+
         // Check the cap *before* compaction: an iteration that will not run must
         // not spend a summary request. `u64` avoids overflow at `u32::MAX`.
+        // Persistent mode exempts the cap for this turn.
         let next = u64::from(state.turn) + 1;
-        if let Some(max) = effective.max_turns
+        if !persistent_mode_active(&config)
+            && let Some(max) = effective.max_turns
             && next > u64::from(max)
         {
             info!(turn = state.turn, max, "agent loop reached max turns");
@@ -2910,6 +3065,11 @@ async fn run_loop(
             // Compaction replaced the history, so the incremental request-log
             // cursor no longer refers to this message vector.
             last_logged = 0;
+            // The persistent-mode instructions lived in the dropped prefix;
+            // mark them gone so the next think re-injects the full block.
+            if let Some(controller) = &config.persistent_mode {
+                controller.on_compaction();
+            }
             // 压缩常态触发时会释放历史轮的推理凭证。用户显式选择跨轮保留
             // （`preserve_thinking = true`）时，这次释放不得静默——发一条 Info 级
             // 状态提示（与 §7 的降级提示同级：不弹窗、不进对话卡片）。关闭保留时
@@ -2953,6 +3113,7 @@ async fn run_loop(
             effective
         };
         if compaction_waited
+            && !persistent_mode_active(&config)
             && let Some(max) = effective.max_turns
             && u64::from(state.turn) + 1 > u64::from(max)
         {
@@ -2975,6 +3136,12 @@ async fn run_loop(
         // Placed after the max_turns check (so an interjection consumes a turn)
         // and before the request-delta log (so it shows up there).
         inject_pending(ctx.tx, ctx.inbox, &mut state.messages, ctx.session).await;
+
+        // Persistent mode injects its instructions / rolling deadline into the
+        // *message stream* here, after the user's interjections and before the
+        // request-delta log — never by mutating `system_prompt`, so the prompt
+        // prefix (and its KV cache) stays intact across renewals and rejects.
+        inject_persistent_mode(&config, &mut state.messages, ctx.session).await;
 
         info!(
             turn = state.turn,
@@ -3247,7 +3414,8 @@ async fn maybe_auto_compact(
                 None => None,
             };
             let after = merge_static_and_live(static_config, refreshed.as_ref());
-            if let Some(max) = after.max_turns
+            if !persistent_mode_active(static_config)
+                && let Some(max) = after.max_turns
                 && u64::from(next_turn) > u64::from(max)
             {
                 // Nothing was swapped out, so no lease is held to release: the
@@ -8561,6 +8729,8 @@ mod tests {
             max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
             image_downscaler: None,
             preserve_thinking: true,
+            persistent_mode: None,
+            persistent_mode_gate: None,
         };
         assert_eq!(config.model, "custom-model");
         assert_eq!(config.max_turns, Some(50));
@@ -10765,6 +10935,458 @@ mod tests {
             results[1].2.contains("ok-tool-output"),
             "p2 must keep its output, got: {}",
             results[1].2
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Persistent mode integration (Task 3)
+    // ---------------------------------------------------------------------
+
+    /// A provider turn that asks for one tool call and stops.
+    fn tool_call_turn(id: &str, name: &str, input: serde_json::Value) -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::ToolUseStart {
+                id: id.into(),
+                name: name.into(),
+            },
+            ProviderEvent::ToolUseDelta {
+                id: id.into(),
+                partial_json: input.to_string(),
+            },
+            ProviderEvent::ToolUseEnd { id: id.into() },
+            ProviderEvent::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    /// A provider turn that answers with plain text and stops.
+    fn text_turn(text: &str) -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::TextDelta(text.into()),
+            ProviderEvent::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    /// Whether any message in `req` carries `needle` as text.
+    fn request_contains_text(req: &crate::provider::ProviderRequest, needle: &str) -> bool {
+        req.messages.iter().any(|m| {
+            m.content.iter().any(|b| match b {
+                ContentBlock::Text(t) => t.contains(needle),
+                _ => false,
+            })
+        })
+    }
+
+    /// A tool that does nothing; registered under a chosen name so a test can
+    /// control which schema the provider request advertises.
+    struct NamedNoopTool {
+        name: String,
+    }
+
+    #[async_trait]
+    impl Tool for NamedNoopTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn description(&self) -> &str {
+            "no-op test tool"
+        }
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            ToolResult::text("noop")
+        }
+        fn metadata(&self) -> ToolMetadata {
+            ToolMetadata {
+                read_only: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Tool that advances the shared manual clock by a fixed delta, so a turn
+    /// can cross the rolling refresh interval deterministically.
+    struct AdvanceClockTool {
+        clock: Arc<crate::persistent_mode::ManualPersistentClock>,
+        seconds: i64,
+    }
+
+    #[async_trait]
+    impl Tool for AdvanceClockTool {
+        fn name(&self) -> &str {
+            "advance_clock"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn description(&self) -> &str {
+            "advances the manual clock"
+        }
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            self.clock.advance(self.seconds);
+            ToolResult::text("advanced")
+        }
+        fn metadata(&self) -> ToolMetadata {
+            ToolMetadata {
+                read_only: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Tool that turns persistent mode off, so the next think emits Retire.
+    struct DisablePersistentTool {
+        controller: crate::PersistentModeController,
+    }
+
+    #[async_trait]
+    impl Tool for DisablePersistentTool {
+        fn name(&self) -> &str {
+            "disable_persistent"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn description(&self) -> &str {
+            "disables persistent mode"
+        }
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            self.controller.set_enabled(false);
+            ToolResult::text("disabled")
+        }
+        fn metadata(&self) -> ToolMetadata {
+            ToolMetadata {
+                read_only: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Tool that flips the process-level persistent gate off mid-run.
+    struct FlipGateTool {
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for FlipGateTool {
+        fn name(&self) -> &str {
+            "flip_gate"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn description(&self) -> &str {
+            "flips the persistent mode gate off"
+        }
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            ToolResult::text("flipped")
+        }
+        fn metadata(&self) -> ToolMetadata {
+            ToolMetadata {
+                read_only: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Tool whose stream emits the sleep lifecycle events, so `act_phase`'s
+    /// forwarding can be asserted without depending on `yi-agent-tools`.
+    struct SleepEventTool;
+
+    #[async_trait]
+    impl Tool for SleepEventTool {
+        fn name(&self) -> &str {
+            crate::SLEEP_TOOL_NAME
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn description(&self) -> &str {
+            "emits sleep tool events"
+        }
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            ToolResult::text("slept")
+        }
+        async fn call_stream(
+            &self,
+            _args: serde_json::Value,
+            tx: tokio::sync::mpsc::Sender<ToolEvent>,
+        ) -> ToolResult {
+            let _ = tx
+                .send(ToolEvent::SleepStarted {
+                    seconds: 30,
+                    reason: Some("waiting for build".into()),
+                })
+                .await;
+            let _ = tx
+                .send(ToolEvent::SleepEnded {
+                    elapsed_seconds: 5,
+                    reason: Some("waiting for build".into()),
+                    woken_by_user: true,
+                })
+                .await;
+            ToolResult::text("slept")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn persistent_mode_exempts_max_turns() {
+        let script = || {
+            vec![
+                tool_call_turn("t1", "upper", serde_json::json!({"text": "a"})),
+                tool_call_turn("t2", "upper", serde_json::json!({"text": "b"})),
+                tool_call_turn("t3", "upper", serde_json::json!({"text": "c"})),
+                text_turn("done"),
+            ]
+        };
+        let tools = || {
+            let mut r = ToolRegistry::new();
+            r.register(Arc::new(UpperEchoTool));
+            Arc::new(r)
+        };
+
+        // Enabled: the turn cap is exempt, three tool rounds + final answer all run.
+        let controller =
+            crate::PersistentModeController::new(crate::PersistentBudgetConfig::default());
+        controller.set_enabled(true);
+        let provider = Arc::new(ScriptedProvider::new(script()));
+        let config = AgentConfig {
+            max_turns: Some(2),
+            persistent_mode: Some(controller),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), tools(), config);
+        let events = collect_events_async(agent.run("go".into()).await.unwrap()).await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Done {
+                    reason: DoneReason::EndTurn
+                })
+            ),
+            "persistent mode must exempt max_turns, got: {events:?}"
+        );
+        assert_eq!(provider.calls(), 4, "all four provider turns must run");
+
+        // Disabled: the same script stops at max_turns = 2.
+        let provider = Arc::new(ScriptedProvider::new(script()));
+        let config = AgentConfig {
+            max_turns: Some(2),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), tools(), config);
+        let events = collect_events_async(agent.run("go".into()).await.unwrap()).await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Done {
+                    reason: DoneReason::MaxTurns
+                })
+            ),
+            "without persistent mode the cap still applies, got: {events:?}"
+        );
+        assert_eq!(provider.calls(), 2, "the cap must stop after two turns");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sleep_tool_schema_only_exposed_when_persistent_enabled() {
+        let make_tools = || {
+            let mut r = ToolRegistry::new();
+            r.register(Arc::new(NamedNoopTool {
+                name: crate::SLEEP_TOOL_NAME.to_string(),
+            }));
+            r.register(Arc::new(UpperEchoTool));
+            Arc::new(r)
+        };
+
+        // Disabled controller: the sleep schema is filtered out.
+        let controller =
+            crate::PersistentModeController::new(crate::PersistentBudgetConfig::default());
+        let provider = Arc::new(ScriptedProvider::new(vec![text_turn("ok")]));
+        let config = AgentConfig {
+            persistent_mode: Some(controller.clone()),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), make_tools(), config);
+        let _ = collect_events_async(agent.run("go".into()).await.unwrap()).await;
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].tools.iter().all(|t| t.name != "sleep"),
+            "sleep must be hidden while disabled"
+        );
+        assert!(requests[0].tools.iter().any(|t| t.name == "upper"));
+
+        // Enabled controller: the sleep schema appears.
+        controller.set_enabled(true);
+        let provider = Arc::new(ScriptedProvider::new(vec![text_turn("ok")]));
+        let config = AgentConfig {
+            persistent_mode: Some(controller),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), make_tools(), config);
+        let _ = collect_events_async(agent.run("go".into()).await.unwrap()).await;
+        let requests = provider.recorded_requests();
+        assert!(
+            requests[0].tools.iter().any(|t| t.name == "sleep"),
+            "sleep must be exposed while persistent mode is enabled"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn persistent_mode_injects_full_and_retire_messages_without_touching_system_prompt() {
+        let clock = Arc::new(crate::persistent_mode::ManualPersistentClock::new(
+            1_700_000_000,
+        ));
+        let controller = crate::PersistentModeController::new_with_clock(
+            crate::PersistentBudgetConfig {
+                budget_seconds: 86_400,
+                refresh_interval_seconds: 3_600,
+            },
+            Arc::clone(&clock) as Arc<dyn crate::PersistentClock>,
+        );
+        controller.set_enabled(true);
+
+        // turn 1: full injection; call advance_clock to cross the refresh
+        // interval. turn 2: renewed deadline; call disable_persistent.
+        // turn 3: retire; final answer.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_turn("t1", "advance_clock", serde_json::json!({})),
+            tool_call_turn("t2", "disable_persistent", serde_json::json!({})),
+            text_turn("done"),
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(AdvanceClockTool {
+            clock: Arc::clone(&clock),
+            seconds: 7_200,
+        }));
+        tools.register(Arc::new(DisablePersistentTool {
+            controller: controller.clone(),
+        }));
+        let config = AgentConfig {
+            system_prompt: Some("static system prompt".into()),
+            persistent_mode: Some(controller),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(tools), config);
+        let _ = collect_events_async(agent.run("go".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 3, "three provider turns expected");
+        for (i, req) in requests.iter().enumerate() {
+            assert_eq!(
+                req.system.as_deref(),
+                Some("static system prompt"),
+                "request {i} must keep the system prompt untouched"
+            );
+        }
+        assert!(
+            request_contains_text(&requests[0], "<persistent_mode>"),
+            "first request must carry the full instructions: {:?}",
+            requests[0].messages
+        );
+        assert!(
+            request_contains_text(&requests[1], "<persistent_mode_update>The task deadline is"),
+            "renewal request must carry the deadline update: {:?}",
+            requests[1].messages
+        );
+        assert!(
+            request_contains_text(&requests[2], "Persistent mode has been disabled"),
+            "retire must be injected after disabling: {:?}",
+            requests[2].messages
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn persistent_mode_gate_shutdown_auto_retires() {
+        let gate_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate_flag_clone = Arc::clone(&gate_flag);
+        let gate: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || gate_flag_clone.load(std::sync::atomic::Ordering::SeqCst));
+        let controller =
+            crate::PersistentModeController::new(crate::PersistentBudgetConfig::default());
+        controller.set_enabled(true);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_turn("t1", "flip_gate", serde_json::json!({})),
+            text_turn("done"),
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(FlipGateTool {
+            flag: Arc::clone(&gate_flag),
+        }));
+        let config = AgentConfig {
+            persistent_mode: Some(controller.clone()),
+            persistent_mode_gate: Some(gate),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(tools), config);
+        let events = collect_events_async(agent.run("go".into()).await.unwrap()).await;
+
+        assert!(
+            !controller.is_enabled(),
+            "the gate dropping must auto-disable the controller"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::PersistentModeChanged { enabled: false })),
+            "PersistentModeChanged(false) must be emitted: {events:?}"
+        );
+        let requests = provider.recorded_requests();
+        assert!(
+            requests
+                .last()
+                .is_some_and(|req| request_contains_text(req, "Persistent mode has been disabled")),
+            "Retire must be injected after the gate drops"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sleep_tool_events_are_forwarded_as_agent_events() {
+        let controller =
+            crate::PersistentModeController::new(crate::PersistentBudgetConfig::default());
+        controller.set_enabled(true);
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_turn("t1", crate::SLEEP_TOOL_NAME, serde_json::json!({})),
+            text_turn("done"),
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(SleepEventTool));
+        let config = AgentConfig {
+            persistent_mode: Some(controller),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(tools), config);
+        let events = collect_events_async(agent.run("go".into()).await.unwrap()).await;
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::SleepStarted {
+                    call_id,
+                    seconds: 30,
+                    reason: Some(r),
+                } if call_id == "t1" && r == "waiting for build"
+            )),
+            "SleepStarted must be forwarded: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::SleepEnded {
+                    call_id,
+                    elapsed_seconds: 5,
+                    reason: Some(r),
+                    woken_by_user: true,
+                } if call_id == "t1" && r == "waiting for build"
+            )),
+            "SleepEnded must be forwarded: {events:?}"
         );
     }
 }
