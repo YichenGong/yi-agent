@@ -9,6 +9,7 @@ pub mod live_settings;
 pub mod managed_run;
 pub mod message;
 pub mod permission;
+pub mod persistent_mode;
 pub mod provider;
 pub mod run_budget;
 pub mod side_context;
@@ -42,6 +43,10 @@ pub use managed_run::{
     BudgetedAgentEvent, ManagedAgentRun, ManagedRunControl, ManagedRunLimits, TrackedAgentRun,
 };
 pub use message::{ContentBlock, ImageDetail, ImageSource, Message, Role, ThinkingToken};
+pub use persistent_mode::{
+    DEFAULT_PERSISTENT_BUDGET_SECONDS, DEFAULT_PERSISTENT_REFRESH_SECONDS, PersistentBudgetConfig,
+    PersistentClock, PersistentInjection, PersistentModeController, SLEEP_TOOL_NAME,
+};
 pub use provider::{
     ApiStyle, GenParams, NoticeLevel, Provider, ProviderError, ProviderEvent, ProviderNotice,
     ProviderRequest, ProviderResponse, ReasoningKind, StopReason, StreamEnd, TokenUsage,
