@@ -510,5 +510,54 @@ bash "$SCRIPT" --auto --target "$t13" --min-age 0 >/dev/null 2>&1 || fail "--aut
 [ -d "$b13/ring-$bh2" ] && [ -d "$b13/ring-$bh3" ] || fail "D6 deleted top-2 build dirs"
 [ -f "$d13/orphan-bbbbbbbbbbbbbbbb.0.rcgu.o" ] || fail "--auto did not skip .rcgu.o"
 n=$((n + 1)); pass "D6 and --auto preserve stable/top-2/fresh libs and clean expired old generations"
+[ -d "$f13/stable-dep-$h_st" ] || fail "D6 deleted the stable dependency's fingerprint dir"
+n=$((n + 1)); pass "D6 keeps the stable dependency's fingerprint dir"
+
+# ---- D6a .d 活跃性：.rlib/.rmeta 过期但同前缀 .d 仍在 7 天内 -> 该 hash 必须保留 ----
+# spec §3.1 D6a：hash 的活跃时间取 .rlib/.rmeta/.d 的最大 mtime。若不折叠 .d，
+# df3（排名第 3）会被判成过期旧世代而连同仍新鲜的 .d 一起删掉。
+# 排序必须让 df3 排第 3：df1/df2 都更新，df3 的 .d 虽在 7 天内但早于 df1/df2。
+t15="$tmp/t15"; d15="$t15/debug/deps"; mkdir -p "$d15"
+df1="1111000000000001"; df2="1111000000000002"; df3="1111000000000003"
+for h in "$df1" "$df2" "$df3"; do
+  printf 'r%.0s' {1..1000} >"$d15/libdfresh-$h.rlib"
+  printf 'm%.0s' {1..500}  >"$d15/libdfresh-$h.rmeta"
+  printf 'd'               >"$d15/libdfresh-$h.d"
+done
+touch -t 202501010000 \
+  "$d15/libdfresh-$df1.rlib" "$d15/libdfresh-$df1.rmeta" "$d15/libdfresh-$df1.d" \
+  "$d15/libdfresh-$df2.rlib" "$d15/libdfresh-$df2.rmeta" "$d15/libdfresh-$df2.d" \
+  "$d15/libdfresh-$df3.rlib" "$d15/libdfresh-$df3.rmeta" "$d15/libdfresh-$df3.d"
+python3 - "$d15" "$df1" "$df2" "$df3" <<'PY'
+import os, sys, time
+d, h1, h2, h3 = sys.argv[1:]
+now = time.time()
+# df1=10 分钟前, df2=20 分钟前, df3 的 .d=40 分钟前（均 < 7 天）；df3 的 .rlib/.rmeta 仍是 2025 年
+for h, delta, exts in [(h1, -600, (".rlib", ".rmeta", ".d")),
+                       (h2, -1200, (".rlib", ".rmeta", ".d")),
+                       (h3, -2400, (".d",))]:
+    for ext in exts:
+        os.utime(os.path.join(d, f"libdfresh-{h}{ext}"), (now + delta, now + delta))
+PY
+bash "$SCRIPT" --apply --target "$t15" --max-age-days 7 --min-age 0 >/dev/null 2>&1 \
+  || fail "D6 .d liveness apply failed"
+for h in "$df1" "$df2" "$df3"; do
+  [ -f "$d15/libdfresh-$h.rlib" ] && [ -f "$d15/libdfresh-$h.rmeta" ] && [ -f "$d15/libdfresh-$h.d" ] \
+    || fail "D6 deleted hash $h whose fresh .d should protect it"
+done
+n=$((n + 1)); pass "D6 folds .d mtime into hash liveness (fresh .d protects stale rlib/rmeta)"
+
+# ---- --skip-deps 必须同时抑制 D6（即使传了 --max-age-days）----
+t16="$tmp/t16"; d16="$t16/debug/deps"; mkdir -p "$d16"
+for h in 2222000000000001 2222000000000002 2222000000000003; do
+  printf 'r%.0s' {1..500} >"$d16/libskipdep-$h.rlib"
+done
+touch -t 202501010000 "$d16/libskipdep-2222000000000001.rlib"
+touch -t 202501020000 "$d16/libskipdep-2222000000000002.rlib"
+touch -t 202601020000 "$d16/libskipdep-2222000000000003.rlib"
+bash "$SCRIPT" --apply --skip-deps --max-age-days 7 --target "$t16" --min-age 0 >/dev/null 2>&1 \
+  || fail "--skip-deps --max-age-days failed"
+[ -f "$d16/libskipdep-2222000000000001.rlib" ] || fail "--skip-deps did not suppress D6"
+n=$((n + 1)); pass "--skip-deps suppresses D6 even when --max-age-days is set"
 
 printf '\n%d passed\n' "$n"

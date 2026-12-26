@@ -387,6 +387,13 @@ if max_days > 0:
                         rec["latest"] = st.st_mtime
 
             for stem, by_hash in groups.items():
+                # spec §3.1 D6a：hash 的活跃时间取同前缀 .rlib/.rmeta/.d 的最大 mtime，
+                # 因此排序前必须把 .d 的 mtime 也折叠进 rec["latest"] —— 否则刚写出的
+                # .d 保护不了它所属的 hash，该 hash 会被当作过期旧世代连 .d 一起删掉。
+                for h, rec in by_hash.items():
+                    for _dp, _dsz, dmt in d_files.get((stem, h), []):
+                        if dmt > rec["latest"]:
+                            rec["latest"] = dmt
                 ranked = sorted(by_hash.items(), key=lambda kv: -kv[1]["latest"])
                 for h, rec in ranked[KEEP_HASHES:]:
                     latest = rec["latest"]
@@ -408,15 +415,18 @@ if max_days > 0:
                                 rm_any = True
                             except OSError:
                                 pass
-                        for fpd in fp_dirs:
-                            if os.path.isdir(fpd):
-                                _l, fsz = dir_stats(fpd)
-                                try:
-                                    shutil.rmtree(fpd)
-                                    files_bytes += fsz
-                                except OSError:
-                                    pass
+                        # 只有真的删掉了至少一个 deps 产物才删 .fingerprint：全失败时
+                        # 保留 fingerprint，避免留下「rlib 还在但 fingerprint 没了」的
+                        # 半删状态与计数不一致。
                         if rm_any:
+                            for fpd in fp_dirs:
+                                if os.path.isdir(fpd):
+                                    _l, fsz = dir_stats(fpd)
+                                    try:
+                                        shutil.rmtree(fpd)
+                                        files_bytes += fsz
+                                    except OSError:
+                                        pass
                             hashes_cnt += 1
                     else:
                         hashes_cnt += 1
