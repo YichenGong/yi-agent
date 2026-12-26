@@ -716,18 +716,21 @@ for t in "${TARGETS[@]}"; do
   fi
 
   if [ "$MODE" = "apply" ]; then
+    # D5 必须先于 D1 执行：D1 的 rmtree 会从 <unit>/ 下删掉旧会话目录，
+    # POSIX 上这会刷新 <unit>/ 自身的 mtime 为 now；若先跑 D1，D5 随后读取
+    # 单元目录的 mtime 会误判为活跃，导致「2+ 会话的过期单元」一个都删不掉。
+    if [ "$d5_dirs" -gt 0 ]; then
+      res="$(apply_expired_units "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D5 清理失败：$t"; res=$'0\t0'; }
+      IFS=$'\t' read -r rm5 fr5 <<<"$res"
+      say "   D5 已删除       : $rm5 个过期增量单元，回收 $(human "$fr5")"
+      grand_freed=$((grand_freed + fr5))
+    fi
     if [ "$d1_dirs" -gt 0 ]; then
       res="$(apply_incremental "$t")" || { say "!! D1 清理失败：$t"; res=$'0\t0'; }
       IFS=$'\t' read -r rm1 fr1 <<<"$res"
       say "   D1 已删除       : $rm1 个会话目录，回收 $(human "$fr1")"
       grand_freed=$((grand_freed + fr1))
       grand_d1_dirs=$((grand_d1_dirs + rm1))
-    fi
-    if [ "$d5_dirs" -gt 0 ]; then
-      res="$(apply_expired_units "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D5 清理失败：$t"; res=$'0\t0'; }
-      IFS=$'\t' read -r rm5 fr5 <<<"$res"
-      say "   D5 已删除       : $rm5 个过期增量单元，回收 $(human "$fr5")"
-      grand_freed=$((grand_freed + fr5))
     fi
     if [ "$of" -gt 0 ] || [ "$uf" -gt 0 ]; then
       res="$(apply_clean "$t" "$MIN_AGE")" || { say "!! 清理失败：$t"; res=$'0\t0'; }

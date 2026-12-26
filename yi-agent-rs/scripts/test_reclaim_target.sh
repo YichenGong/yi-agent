@@ -416,4 +416,18 @@ n=$((n + 1)); pass "--skip-rcgu-o skips D2 while keeping D4 active"
 bash "$SCRIPT" --max-age-days abc >/dev/null 2>&1 && fail "accepted non-integer --max-age-days"
 n=$((n + 1)); pass "--max-age-days rejects non-integer values"
 
+# ---- D5 顺序回归：过期单元含多个会话时仍必须整目录删除 ----
+# 若 D1 apply 先于 D5 apply，D1 从 <unit>/ 下删掉旧会话会刷新 <unit>/ 的 mtime
+# 为 now，D5 随后把该单元判成活跃而跳过删除 —— 预演报 1 个目录却 0 个删除。
+t14="$tmp/t14"; inc14="$t14/debug/incremental"
+mkdir -p "$inc14/old_multi-4444/s-1" "$inc14/old_multi-4444/s-2"
+printf 'a%.0s' {1..1000} >"$inc14/old_multi-4444/s-1/work.bin"
+printf 'b%.0s' {1..2000} >"$inc14/old_multi-4444/s-2/work.bin"
+touch -t 202501010000 "$inc14/old_multi-4444/s-1/work.bin" "$inc14/old_multi-4444/s-1" \
+  "$inc14/old_multi-4444/s-2/work.bin" "$inc14/old_multi-4444/s-2" "$inc14/old_multi-4444"
+bash "$SCRIPT" --apply --target "$t14" --max-age-days 7 --min-age 0 >/dev/null 2>&1 \
+  || fail "D5 multi-session apply failed"
+[ -d "$inc14/old_multi-4444" ] && fail "D5 kept an expired multi-session unit (D1 bumped its mtime)"
+n=$((n + 1)); pass "D5 removes expired unit even when it has multiple sessions (D1 order regression)"
+
 printf '\n%d passed\n' "$n"
