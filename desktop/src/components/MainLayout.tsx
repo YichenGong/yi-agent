@@ -294,6 +294,8 @@ export interface MainLayoutModel {
     cesDemoEnabled: boolean;
     onToggleCesDemo: (next: boolean) => void;
     buildKind: "dev" | "release" | "nogit" | null;
+    /** 应用版本展示串（壳版本优先、后端 `build/info` 兜底）；`null` = 尚未读到。 */
+    appVersion: string | null;
     restartSidecar: () => void;
   };
 
@@ -437,6 +439,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     cesDemoEnabled,
     onToggleCesDemo,
     buildKind,
+    appVersion,
     restartSidecar,
   } = model.misc;
 
@@ -1439,6 +1442,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         saveTagName={saveTagName}
         // `null`（尚未读到）按 undefined 传：Tab 不出现，读回来是 dev 才出现。
         buildKind={buildKind ?? undefined}
+        appVersion={appVersion ?? undefined}
       />
     </>
   );

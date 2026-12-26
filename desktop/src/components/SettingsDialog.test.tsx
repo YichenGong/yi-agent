@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { SettingsDialog } from "./SettingsDialog";
 import { I18nProvider, setActiveLocale } from "../lib/i18n";
 import {
@@ -330,6 +330,23 @@ describe("SettingsDialog", () => {
     fireEvent.click(screen.getByRole("tab", { name: "实验功能" }));
     expect(await screen.findByText("a_flag")).toBeTruthy();
     expect(call).toHaveBeenCalledWith("flags/list");
+  });
+
+  it("passes appVersion and buildKind down to the general tab", () => {
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        appVersion="0.1.26"
+        buildKind="dev"
+      />,
+    );
+    const about = document.querySelector<HTMLElement>('[data-settings-section="about"]');
+    expect(about).not.toBeNull();
+    expect(within(about!).getByText("v0.1.26")).toBeTruthy();
+    expect(within(about!).getByText("dev")).toBeTruthy();
   });
 });
 
