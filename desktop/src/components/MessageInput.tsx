@@ -1313,7 +1313,10 @@ export function MessageInput({
           {/*
            * 手机端工具栏：**两行**——第一行「附加文件」，第二行 Mode / 模型 / Send，
            * 其中 Send 贴右缘（`max-md:ml-auto`，见下）。桌面端不匹配任何 `max-md:`，
-           * 仍是「附加文件靠左、mode 组靠右」的一行，逐字节不变。
+           * 常规宽度下仍是「附加文件靠左、mode 组靠右」的一行；但右侧详情栏拖宽会把
+           * 主列挤窄（视口仍 ≥ 768px，`max-md:` 不生效），故工具栏与右组**无条件**带
+           * `flex-wrap`/`min-w-0`/`max-w-full`，附加文件与 Stop 带 `shrink-0`，让按钮
+           * 换行而不是冲出输入卡片。
            *
            * 为什么不能给整组 `max-md:justify-end`：这三颗控件都有「不可压缩」的内容
            * ——模型名可长到 `max-w-[16rem]`（256px）、Send 是 `px-4` 的实心按钮——而
@@ -1327,7 +1330,7 @@ export function MessageInput({
            */}
           <div
             data-composer-toolbar
-            className={`flex items-center justify-between gap-2 max-md:flex-wrap max-md:justify-start ${
+            className={`flex min-w-0 flex-wrap items-center justify-between gap-2 max-md:flex-wrap max-md:justify-start ${
               isHome ? "px-3.5 pb-3" : "px-3 pb-2.5"
             }`}
           >
@@ -1342,7 +1345,7 @@ export function MessageInput({
               // 在 App 与发送端照旧。
               aria-label={t("input.attach")}
               title={t("input.attach")}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-fg-subtle hover:bg-raised/70 hover:text-fg disabled:opacity-50"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-fg-subtle hover:bg-raised/70 hover:text-fg disabled:opacity-50"
               onClick={onPickAttachments}
               disabled={disabled}
             >
@@ -1360,7 +1363,7 @@ export function MessageInput({
               </svg>
               <span className="sr-only">{t("input.attach")}</span>
             </button>
-            <div className="flex items-center gap-2 max-md:flex-wrap max-md:min-w-0 max-md:basis-full">
+            <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 max-md:ml-0 max-md:basis-full max-md:min-w-0 max-md:flex-wrap max-md:justify-start">
               <ModeChip mode={mode} onChange={onModeChange} disabled={mode === null} />
               {modelPicker}
               {/*
@@ -1418,7 +1421,7 @@ export function MessageInput({
                       type="button"
                       onClick={onInterrupt}
                       disabled={stopDisabled}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-stop-border bg-stop-bg px-3 py-1.5 text-xs font-medium text-stop-fg hover:brightness-95 disabled:opacity-50 max-md:ml-auto"
+                      className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border border-stop-border bg-stop-bg px-3 py-1.5 text-xs font-medium text-stop-fg hover:brightness-95 disabled:opacity-50 max-md:ml-auto"
                     >
                       <svg
                         viewBox="0 0 12 12"
