@@ -515,8 +515,9 @@ pub struct TuiConfigSnapshot {
     pub focus_degraded: bool,
     /// 进程级运行期设置句柄。`None` 表示这是个不消费热更新的宿主（旧行为）。
     pub live: Option<TuiLiveSettings>,
-    /// `persistent_mode` 实验开关（`yi_agent_flags`）在启动时的值。
-    /// 关闭时 `/persistent` 不可补全、不进 `/help` 列表，执行时直接提示未启用。
+    /// `persistent_mode` 实验开关（`yi_agent_flags`）在启动时的快照值。
+    /// 只用于启动期接线与测试构造；运行期 `/persistent` 的可见性与执行门控读
+    /// 实时闭包 `AppEnv.persistent_flag_gate`（不重启也能反映开关变化）。
     pub persistent_mode_flag_enabled: bool,
 }
 

@@ -3476,6 +3476,13 @@ fn run_tui_agent(
                                 Arc::clone(&handle),
                             );
                             handle.lock().unwrap().replace_messages(Vec::new());
+                            // 手动清空丢掉了历史里已注入的持久模式指令块：通知控制器
+                            // 复位，下一轮推理重新注入完整的 `<persistent_mode>` 块
+                            // （spec §3.2.4）。`live.rebuild` 克隆配置，controller 内部
+                            // 状态共享，故这里拿到的是同一个实例。
+                            if let Some(controller) = agent.config().persistent_mode.as_ref() {
+                                controller.on_compaction();
+                            }
                             handle.lock().unwrap().clear_token_tracking();
                             // 持久化也要清：否则 resume 回来历史还在，与屏幕不符。
                             if let Some(store) = session_store_for_driver.as_ref()
@@ -3536,6 +3543,14 @@ fn run_tui_agent(
                                     handle.lock().unwrap().replace_messages(
                                         new_session.messages().to_vec(),
                                     );
+                                    // 手动压缩同样丢掉了已注入的持久模式指令块：复位
+                                    // 控制器，下一轮推理重新注入完整的 `<persistent_mode>`
+                                    // 块（spec §3.2.4）。上面 `live.rebuild` 克隆配置，
+                                    // controller 内部状态共享，故是同一个实例。
+                                    if let Some(controller) = agent.config().persistent_mode.as_ref()
+                                    {
+                                        controller.on_compaction();
+                                    }
                                     // The replaced session used to be brand new,
                                     // so its token count meant "no measurement
                                     // yet". Keep that: a stale pre-compaction

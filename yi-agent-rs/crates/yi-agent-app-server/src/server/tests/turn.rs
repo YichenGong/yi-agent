@@ -6326,3 +6326,149 @@ async fn turn_interject_with_inline_links_keeps_display_text_and_links() {
 
     h.shutdown().await;
 }
+
+/// 手动 `/clear` 与 `/compact` 都必须通知持久模式控制器「历史已被压缩」
+/// （`PersistentModeController::on_compaction`，spec §3.2.2/§3.2.4）。
+///
+/// 这两条路径直接替换消息（不经由自动压缩），若不复位控制器，它会以为已注入的
+/// `<persistent_mode>` 指令块还在历史里，之后永远只发增量更新——指令块早已随
+/// 旧历史一起消失。测试先让控制器「已注入」一次，再驱动生产函数
+/// `apply_session_command`，断言下一次 `next_injection()` 重新给出 `Full`。
+#[tokio::test]
+async fn manual_clear_and_compact_reset_persistent_mode_injection_state() {
+    use yi_agent_core::{Message, PersistentBudgetConfig, PersistentInjection};
+
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r); // 本测试不看 writer 输出
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+
+    for (label, thread_id) in [
+        ("/clear", "thread-persistent-clear"),
+        ("/compact", "thread-persistent-compact"),
+    ] {
+        let controller =
+            yi_agent_core::PersistentModeController::new(PersistentBudgetConfig::default());
+        controller.set_enabled(true);
+        let config = yi_agent_core::AgentConfig {
+            persistent_mode: Some(controller.clone()),
+            ..Default::default()
+        };
+
+        let mut agent = yi_agent_core::Agent::new(
+            provider.clone(),
+            Arc::new(yi_agent_core::ToolRegistry::new()),
+            config.clone(),
+        );
+        // 可压缩的历史（两条 user 消息 + 一条 assistant）让 /compact 走到
+        // `Ok(Some(compacted))` 分支。
+        agent
+            .session_handle()
+            .lock()
+            .unwrap()
+            .replace_messages(vec![
+                Message::user("first"),
+                Message::assistant(vec![yi_agent_core::ContentBlock::Text("reply".into())]),
+                Message::user("second"),
+            ]);
+
+        // 模拟「指令块已在历史里」：这是自动压缩路径之外唯一会置位的时机。
+        controller.on_turn_start();
+        assert!(
+            matches!(
+                controller.next_injection(),
+                Some(PersistentInjection::Full { .. })
+            ),
+            "{label}: fixture must start with the instruction block already injected"
+        );
+        // 已注入后再要一次不该再给 Full（否则上面的前置断言没有区分力）。
+        assert!(
+            !matches!(
+                controller.next_injection(),
+                Some(PersistentInjection::Full { .. })
+            ),
+            "{label}: a second request must be incremental, not a fresh Full block"
+        );
+
+        let status = ThreadSession::new_status();
+        if label == "/clear" {
+            let (reply, answer) = oneshot::channel();
+            agent = apply_session_command(
+                agent,
+                SessionCommand::Clear { reply },
+                &provider,
+                &config,
+                &store,
+                thread_id,
+                &hub,
+                &turn_tx,
+                &status,
+                None,
+                &std::env::temp_dir(),
+                &mut Default::default(),
+                None,
+            )
+            .await
+            .0;
+            answer
+                .await
+                .expect("the clear reply channel must be fulfilled")
+                .expect("/clear on a never-written log must succeed");
+        } else {
+            let (reply, answer) = oneshot::channel();
+            agent = apply_session_command(
+                agent,
+                SessionCommand::Compact { reply },
+                &provider,
+                &config,
+                &store,
+                thread_id,
+                &hub,
+                &turn_tx,
+                &status,
+                None,
+                &std::env::temp_dir(),
+                &mut Default::default(),
+                None,
+            )
+            .await
+            .0;
+            assert!(
+                matches!(
+                    answer
+                        .await
+                        .expect("the compact reply channel must be fulfilled"),
+                    CompactOutcome::Compacted(_)
+                ),
+                "/compact must compact the two-user-turn history"
+            );
+        }
+
+        assert!(
+            matches!(
+                controller.next_injection(),
+                Some(PersistentInjection::Full { .. })
+            ),
+            "{label}: manual compaction must reset the controller so the next inference \
+             re-injects the full instruction block"
+        );
+        // `agent.config().persistent_mode` 与 `controller` 是同一份共享状态（clone 只
+        // 复制 Arc），所以上面观察到的复位正是生产代码通过 agent 配置触发的那一次。
+        assert!(
+            agent
+                .config()
+                .persistent_mode
+                .as_ref()
+                .is_some_and(|c| c.is_enabled()),
+            "{label}: the agent must still carry the same enabled controller"
+        );
+    }
+
+    assert!(
+        turn_rx.try_recv().is_err(),
+        "a session command with no turn must not report a turn as finished"
+    );
+}

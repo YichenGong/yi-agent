@@ -177,6 +177,11 @@ pub(crate) async fn apply_session_command(
         }
         SessionCommand::Clear { reply } => {
             agent.set_session_messages(Vec::new());
+            // 手动清空丢掉了历史里已注入的持久模式指令块：通知控制器复位，
+            // 下一轮推理才会重新注入完整的 `<persistent_mode>` 块（spec §3.2.4）。
+            if let Some(controller) = agent.config().persistent_mode.as_ref() {
+                controller.on_compaction();
+            }
             // `set_session_messages` 只换消息，不碰三项用量追踪；若不在此清零，
             // 清空后仍留着一个陈旧的（可能很大的）计数，`maybe_auto_compact` 会在
             // 下一轮立刻误触发一次压缩。旧实现换的是全新 `Session`（计数为 `None`），
@@ -265,6 +270,11 @@ pub(crate) async fn apply_session_command(
                     // Replace the contents in place so the session `Arc` — and
                     // any `CallerContext` bound to it — stays valid.
                     agent.set_session_messages(compacted.messages().to_vec());
+                    // 手动压缩同样丢掉了已注入的持久模式指令块：复位控制器，
+                    // 下一轮推理重新注入完整的 `<persistent_mode>` 块（spec §3.2.4）。
+                    if let Some(controller) = agent.config().persistent_mode.as_ref() {
+                        controller.on_compaction();
+                    }
                     // The replaced session used to be brand new, so its token
                     // tracking meant "no measurement yet". Keep that: a stale
                     // pre-compaction count would re-trigger auto-compaction on
