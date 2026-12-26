@@ -23,6 +23,9 @@ pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 /// 普通会话跨项目异步互聊的总开关。dev-only，默认关闭。
 pub const SESSION_MESSAGING_FLAG: &str = "session_messaging";
 
+/// 对话流中将每轮 Agent 执行过程收进可折叠区域并展示耗时的实验开关。dev-only，默认关闭。
+pub const COLLAPSIBLE_TURN_PROCESS_FLAG: &str = "collapsible_turn_process";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -41,6 +44,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: SESSION_MESSAGING_FLAG,
         summary: "会话互聊：允许不同项目的普通会话互相发现并异步发送消息",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: COLLAPSIBLE_TURN_PROCESS_FLAG,
+        summary: "折叠执行过程：执行中展开完整过程，完成后自动折叠并展示本轮开发耗时，仅保留用户输入与最终报告",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -230,5 +240,17 @@ mod tests {
             find("superpowers_kanban").is_none(),
             "superpowers_kanban graduated to a default feature; do not re-register it"
         );
+    }
+
+    #[test]
+    fn the_collapsible_turn_process_flag_is_registered() {
+        let def = find(COLLAPSIBLE_TURN_PROCESS_FLAG)
+            .expect("collapsible_turn_process must be in the registry");
+        assert!(
+            !def.default,
+            "collapsible_turn_process must default to off (experimental only)"
+        );
+        assert!(!def.summary.is_empty());
+        assert!(!def.owner.is_empty());
     }
 }
