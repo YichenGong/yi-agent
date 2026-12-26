@@ -13521,4 +13521,89 @@ describe("App 新建会话草稿态", () => {
     expect(draftTextBox().value).toBe("keep me");
     expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false);
   });
+
+  it("Cmd+N enters draft using the §2.2 cwd priority instead of a precomputed fallback", async () => {
+    // 记忆的 cwd（/remembered）必须优先于 workspaces[0]（/first）。修复前
+    // useAppShortcuts 把 fallbackWorkspaceCwd=/first 当 preferredCwd 传进来，会跳过记忆值。
+    state.groupWorkspaces = ["/first", "/remembered"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [
+        { path: "/first", exists: true },
+        { path: "/remembered", exists: true },
+      ],
+    });
+    state.threads = [];
+    localStorage.setItem(
+      DEFAULTS_KEY,
+      JSON.stringify({ cwd: "/remembered" }),
+    );
+    render(<App />);
+    await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
+
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "n", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+
+    await screen.findByTestId("workspace-bubble");
+    expect(
+      screen.getByRole("button", { name: "选择工作区" }).getAttribute("title"),
+    ).toBe("/remembered");
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+  });
+
+  it("opening kanban exits draft and clears draft-only state", async () => {
+    seedThread();
+    defaultWorkspaces();
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/w"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/w"]')).not.toBeNull(),
+    );
+
+    await clickNewThread();
+    expect(screen.getByTestId("workspace-bubble")).toBeTruthy();
+
+    fireEvent.click(document.querySelector('[data-kanban-row="/w"]')!);
+
+    await waitFor(() => expect(screen.queryByTestId("workspace-bubble")).toBeNull());
+    expect(await screen.findByText("项目卡")).toBeTruthy();
+    // 退出草稿且没有建出会话行。
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+    expect(document.querySelectorAll("[data-thread-row]").length).toBe(1);
+  });
+
+  it("re-entering draft (workspace right-click New thread here) clears previous draft attachments", async () => {
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: "/proj", exists: true }],
+    });
+    seedThread();
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    await clickNewThread();
+    // 在草稿态拖入一份白名单文档 → 进 __draft__ 待发附件。
+    const card = screen.getByTestId("composer-card");
+    stubRect(card, { left: 0, top: 0, right: 400, bottom: 120 });
+    await act(async () => {
+      dragDrop.fn?.({
+        payload: { type: "drop", paths: ["/tmp/10_ES_2021.pdf"], position: { x: 10, y: 10 } },
+      });
+    });
+    expect(screen.getByTestId("attachment-chips").textContent).toContain("10_ES_2021.pdf");
+
+    // 从工作区右键「新建会话」重进草稿：旧草稿的附件必须被清掉。
+    fireEvent.contextMenu(document.querySelector<HTMLElement>('[data-ws-header="/proj"]')!);
+    fireEvent.click(screen.getByText("New thread here"));
+
+    await waitFor(() => expect(screen.queryByTestId("attachment-chips")).toBeNull());
+  });
 });

@@ -488,7 +488,7 @@ describe("useComposerActions draft submit", () => {
     const store = seedStore();
     store.select(null as unknown as string);
     // 让 store.currentId 回到 null（草稿态没有选中会话）。
-    (store as unknown as { currentId: string | null }).currentId = null;
+    store.clearSelection();
     const attachment: PendingAttachment = {
       path: "/tmp/doc.txt",
       name: "doc.txt",
@@ -557,7 +557,7 @@ describe("useComposerActions draft submit", () => {
 
   it("picks a directory when the draft has no cwd and cancels cleanly without creating a thread", async () => {
     const store = seedStore();
-    (store as unknown as { currentId: string | null }).currentId = null;
+    store.clearSelection();
     const ensureDraftCwd = vi.fn(async () => null);
     const deps = makeDeps({
       store,
@@ -582,14 +582,19 @@ describe("useComposerActions draft submit", () => {
     expect(deps.clearDraft).not.toHaveBeenCalled();
   });
 
-  it("keeps the draft, text and attachments when thread/start fails, and surfaces the draft error", async () => {
+  it("keeps the draft, text and attachments when thread/start fails", async () => {
     const store = seedStore();
-    (store as unknown as { currentId: string | null }).currentId = null;
+    store.clearSelection();
     const setDraftError = vi.fn();
     const deps = makeDeps({
       store,
       pending: { __draft__: [] },
-      newThread: vi.fn(async () => null),
+      // 真实 `newThread` 在 thread/start 抛错时会 `setCurrentError`（草稿态路由到
+      // `setDraftError`）并返回 null；此处模拟同一失败路径。
+      newThread: vi.fn(async () => {
+        setDraftError("thread/start failed");
+        return null;
+      }),
       draftThread: draft(),
       updateDraft: vi.fn(),
       persistNewThreadDefaults: vi.fn(),
@@ -606,14 +611,14 @@ describe("useComposerActions draft submit", () => {
 
     expect(ok).toBe(false);
     expect(deps.clearDraft).not.toHaveBeenCalled();
-    expect(setDraftError).toHaveBeenLastCalledWith(null);
+    expect(setDraftError).toHaveBeenLastCalledWith("thread/start failed");
     // 没有 turn/start
     expect(requestSpy(deps)).not.toHaveBeenCalledWith("turn/start", expect.anything());
   });
 
   it("degrades a stale modelRef / unsupported effort per the catalog before thread/start", async () => {
     const store = seedStore();
-    (store as unknown as { currentId: string | null }).currentId = null;
+    store.clearSelection();
     const deps = makeDeps({
       store,
       pending: {},
@@ -643,7 +648,7 @@ describe("useComposerActions draft submit", () => {
 
   it("degrades a remembered modelRef missing from the catalog to null", async () => {
     const store = seedStore();
-    (store as unknown as { currentId: string | null }).currentId = null;
+    store.clearSelection();
     const deps = makeDeps({
       store,
       pending: {},
@@ -668,7 +673,7 @@ describe("useComposerActions draft submit", () => {
 
   it("targets the __draft__ key for pending attachments while in draft mode", () => {
     const store = seedStore();
-    (store as unknown as { currentId: string | null }).currentId = null;
+    store.clearSelection();
     const deps = makeDeps({
       store,
       pending: {},
@@ -702,7 +707,7 @@ describe("useComposerActions draft submit", () => {
 
   it("refuses remote image upload in draft mode instead of uploading under a fake thread id", async () => {
     const store = seedStore();
-    (store as unknown as { currentId: string | null }).currentId = null;
+    store.clearSelection();
     const setDraftError = vi.fn();
     const deps = makeDeps({
       store,

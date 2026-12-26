@@ -1787,6 +1787,12 @@ export default function App() {
     draftThreadRef.current = draft;
     setDraftThread(draft);
     setDraftError(null);
+    // 草稿态重入（如草稿 A 里挂了附件，又从工作区 B 右键「新建会话」）：旧草稿的
+    // 文本/链接随新 draft 重置，待发附件也必须一并清掉，否则 A 的附件会带给 B。
+    setPending((prev) => {
+      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
+      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
+    });
     store.clearSelection();
     sess.setCurrentId(null);
     sess.setPanelOpen(false);
@@ -2981,7 +2987,11 @@ export default function App() {
     ),
     fontScale: prefs.fontScale,
     onOpenSettings: () => prefs.setSettingsOpen(true),
-    onNewThread: (cwd) => void onNew(cwd),
+    // Cmd/Ctrl+N 必须与侧栏「+ 新建会话」完全同一条路径：不传 `preferredCwd`，
+    // 交给 `enterDraftThread` 按 §2.2 的优先级（当前会话 cwd → 记忆 cwd →
+    // 第一个可用 workspace）解析。`useAppShortcuts` 预计算的 cwd 会跳过记忆值且
+    // 绕过「仍在 workspaces 中」的校验。
+    onNewThread: () => void onNew(),
     onOpenWorkspace: () => void onBrowse(),
     onToggleSidebar: sess.toggleSidebarCollapsed,
     onChangeFontScale: prefs.changeFontScale,
