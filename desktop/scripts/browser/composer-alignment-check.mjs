@@ -98,6 +98,34 @@ const setOverflow = (overflow) => `(() => {
   }
 })()`;
 
+// Measures the composer card and every toolbar button's rect. Shared by the wide
+// single-row case and the desktop squeeze cases.
+const MEASURE_TOOLBAR = `(() => {
+  const card = document.querySelector("[data-testid='composer-card']");
+  const toolbar = document.querySelector("[data-composer-toolbar]");
+  if (!card || !toolbar) return null;
+  const cr = card.getBoundingClientRect();
+  const buttons = [...toolbar.querySelectorAll("button")].map((b) => {
+    const r = b.getBoundingClientRect();
+    return {
+      label: b.getAttribute("aria-label") || b.textContent?.trim() || "",
+      left: Math.round(r.left),
+      right: Math.round(r.right),
+      top: Math.round(r.top),
+      bottom: Math.round(r.bottom),
+    };
+  });
+  return {
+    card: {
+      left: Math.round(cr.left),
+      right: Math.round(cr.right),
+      top: Math.round(cr.top),
+      bottom: Math.round(cr.bottom),
+    },
+    buttons,
+  };
+})()`;
+
 let cdp;
 try {
   const { base } = await startVite(children);
@@ -215,6 +243,60 @@ try {
     }
   }
 
+  // Wide desktop (1280x800, unsqueezed): the toolbar has room to spare, so all its
+  // buttons must sit on one row inside the card, and the card/transcript alignment
+  // above must not regress when the widest realistic toolbar (long model name + running
+  // turn) is rendered. This runs before the squeeze cases because those leave the probe
+  // in a squeezed state; it explicitly resets the side asides to zero via
+  // `setDesktopSqueeze` while keeping the widest toolbar contents active.
+  await cdp.call("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 800,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await cdp.evaluate(
+    `window.probe.setDesktopSqueeze({ leftSidebarWidth: 0, rightPanelWidth: 0, turnActive: true, showModelPicker: true })`,
+  );
+  await delay(150);
+  {
+    const wide = await cdp.evaluate(MEASURE_TOOLBAR);
+    assert.ok(wide !== null, "desktop-wide: card and toolbar must exist");
+    assert.ok(
+      wide.buttons.length >= 5,
+      `desktop-wide: expected at least 5 toolbar buttons, got ${wide.buttons.length}`,
+    );
+    for (const btn of wide.buttons) {
+      assert.ok(
+        btn.left >= wide.card.left,
+        `desktop-wide: button "${btn.label}" left (${btn.left}) overflowed card left (${wide.card.left})`,
+      );
+      assert.ok(
+        btn.top >= wide.card.top,
+        `desktop-wide: button "${btn.label}" top (${btn.top}) overflowed card top (${wide.card.top})`,
+      );
+      assert.ok(
+        btn.right <= wide.card.right,
+        `desktop-wide: button "${btn.label}" right (${btn.right}) overflowed card right (${wide.card.right})`,
+      );
+      assert.ok(
+        btn.bottom <= wide.card.bottom,
+        `desktop-wide: button "${btn.label}" bottom (${btn.bottom}) overflowed card bottom (${wide.card.bottom})`,
+      );
+    }
+    const tops = wide.buttons.map((b) => b.top);
+    const bottoms = wide.buttons.map((b) => b.bottom);
+    const maxTop = Math.max(...tops);
+    const minBottom = Math.min(...bottoms);
+    assert.ok(
+      maxTop < minBottom,
+      `desktop-wide: all toolbar buttons must share one row (max top ${maxTop} vs min bottom ${minBottom})`,
+    );
+    console.log(
+      `PASS desktop-wide: ${wide.buttons.length} toolbar buttons stay inside composer card and share one row (max top ${maxTop} < min bottom ${minBottom})`,
+    );
+  }
+
   // Desktop squeeze: a 1280px window minus a 256px left sidebar and a wide right detail
   // panel leaves a ~300px main column. A running turn and the long-named model picker
   // are the widest realistic toolbar contents, so if anything can escape the composer
@@ -237,31 +319,7 @@ try {
     );
     await delay(150);
 
-    const bounds = await cdp.evaluate(`(() => {
-      const card = document.querySelector("[data-testid='composer-card']");
-      const toolbar = document.querySelector("[data-composer-toolbar]");
-      if (!card || !toolbar) return null;
-      const cr = card.getBoundingClientRect();
-      const buttons = [...toolbar.querySelectorAll("button")].map((b) => {
-        const r = b.getBoundingClientRect();
-        return {
-          label: b.getAttribute("aria-label") || b.textContent?.trim() || "",
-          left: Math.round(r.left),
-          right: Math.round(r.right),
-          top: Math.round(r.top),
-          bottom: Math.round(r.bottom),
-        };
-      });
-      return {
-        card: {
-          left: Math.round(cr.left),
-          right: Math.round(cr.right),
-          top: Math.round(cr.top),
-          bottom: Math.round(cr.bottom),
-        },
-        buttons,
-      };
-    })()`);
+    const bounds = await cdp.evaluate(MEASURE_TOOLBAR);
 
     assert.ok(bounds !== null, `${sc.name}: card and toolbar must exist`);
     assert.ok(bounds.buttons.length >= 4, `${sc.name}: expected at least 4 toolbar buttons, got ${bounds.buttons.length}`);
@@ -269,6 +327,10 @@ try {
       assert.ok(
         btn.left >= bounds.card.left,
         `${sc.name}: button "${btn.label}" left (${btn.left}) overflowed card left (${bounds.card.left})`,
+      );
+      assert.ok(
+        btn.top >= bounds.card.top,
+        `${sc.name}: button "${btn.label}" top (${btn.top}) overflowed card top (${bounds.card.top})`,
       );
       assert.ok(
         btn.right <= bounds.card.right,
@@ -281,6 +343,8 @@ try {
     }
     console.log(`PASS ${sc.name}: all ${bounds.buttons.length} toolbar buttons stay inside composer card`);
   }
+  // The squeeze cases run last and leave the probe squeezed; nothing measures after
+  // them, so that residual state cannot leak into another assertion.
 } finally {
   cdp?.close();
   for (const child of children) {
