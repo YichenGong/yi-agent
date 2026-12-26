@@ -1,5 +1,11 @@
 # yi-agent-tools
 
+## 实验功能：持久模式（长跑持久模式）（spec 2026-12-26-persistent-mode-experimental-design）
+
+设计见 [实验功能：Persistent Mode（长跑持久模式）设计](../superpowers/specs/2026-12-26-persistent-mode-experimental-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-26-persistent-mode-experimental.md)。本 crate 提供持久模式专用工具 `sleep`（仅主会话注册；是否暴露给模型由 core 按 `persistent_mode_active` 过滤）：
+
+- [x] **`SleepTool` 与 `register_sleep_tool`** — 新增 `crates/yi-agent-tools/src/sleep.rs`：`SleepTool`（`:49`，`new` `:56`、`MAX_SLEEP_SECONDS = 3600` `:20`，`#[cfg(test)] with_scaled_sleeper` `:67` 把秒数缩放为毫秒墙钟等待）；参数 `seconds` ∈ `1..=3600` + 可选 `reason`；服务端校验禁用态（`rejects_when_persistent_mode_disabled`）、越界（`validates_seconds_bounds`）、正常完成发 `SleepStarted`/`SleepEnded` 事件（`completes_and_emits_sleep_events` `:314`）、插话提前唤醒（`wakes_early_on_interjection_signal`）、忽略休眠前的陈旧唤醒（`ignores_stale_wake_signal_before_sleep_starts` `:406`）、future 被 drop 时干净取消（`dropping_future_cancels_cleanly`）；`lib.rs:14` 导出 `pub mod sleep`、`lib.rs:54` 提供 `pub fn register_sleep_tool(registry, controller)`（工具始终注册，暴露由 core 过滤）。判据：`cargo nextest run --all-features -p yi-agent-tools -E 'test(sleep::tests::)'`（6 个测试，`sleep.rs` 内 `mod tests`）；`just test-crate yi-agent-tools`（421 passed / 1 skipped）
+
 ## PDF 提取 panic 与 tool_use 修复（spec 2026-12-25-pdf-extract-panic-and-tool-use-repair-design）
 
 设计见 [PDF 单页提取 panic、工具执行隔离与悬垂 `tool_use` 自愈设计](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md)。
