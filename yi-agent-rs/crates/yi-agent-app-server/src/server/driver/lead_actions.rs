@@ -204,6 +204,7 @@ impl LeadActionCtx<'_> {
             self.workspaces,
             model.clone(),
             resolved.model_ref.clone(),
+            resolved.reasoning_effort.clone(),
             None,
             None,
             self.lead_inbox,
@@ -227,29 +228,22 @@ impl LeadActionCtx<'_> {
             }
         }
 
-        // `start_thread_core` 建 meta 时固定写 `reasoning_effort: None` 与
-        // `preserve_thinking: true`。继承路径若与之不同,必须补写落盘,否则重启后
-        // `thread/resume` 读回的值与创建时不一致。仅在确有差异时写(默认值不重复
-        // 落盘);失败只记日志,不阻断——会话已经建好,展示层参数不该让它失败。
-        if let Some(session) = self.threads.get(&thread_id) {
-            if resolved.reasoning_effort.is_some()
-                && let Err(error) = session
-                    .store
-                    .set_reasoning_effort(&thread_id, resolved.reasoning_effort.as_deref())
-            {
-                tracing::warn!(%thread_id, %error, "could not persist inherited reasoning_effort");
-            }
-            if !resolved.preserve_thinking
-                && let Err(error) = session
-                    .store
-                    .set_preserve_thinking(&thread_id, resolved.preserve_thinking)
-            {
-                tracing::warn!(
-                    %thread_id,
-                    %error,
-                    "could not persist inherited preserve_thinking"
-                );
-            }
+        // `start_thread_core` 写 meta 时已带上 `resolved.reasoning_effort` 并固定
+        // `preserve_thinking: true`。这里仍按需补写 `preserve_thinking`:继承路径若
+        // 与之不同必须落盘,否则重启后 `thread/resume` 读回的值与创建时不一致。
+        // 仅在确有差异时写(默认值不重复落盘);失败只记日志,不阻断——会话已经
+        // 建好,展示层参数不该让它失败。
+        if let Some(session) = self.threads.get(&thread_id)
+            && !resolved.preserve_thinking
+            && let Err(error) = session
+                .store
+                .set_preserve_thinking(&thread_id, resolved.preserve_thinking)
+        {
+            tracing::warn!(
+                %thread_id,
+                %error,
+                "could not persist inherited preserve_thinking"
+            );
         }
 
         // 标题:只在给定非空值时改;`rename` 对组长 meta 是空操作,而这里本就是普通会话。

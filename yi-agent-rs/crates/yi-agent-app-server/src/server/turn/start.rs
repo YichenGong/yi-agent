@@ -65,6 +65,10 @@ pub(crate) async fn start_thread_core(
     // 并写进 ThreadSession,与 `thread/start`/`thread/resume` 同一来源。
     model: String,
     model_ref: Option<String>,
+    // 本会话的推理档位覆盖（已过白名单与能力过滤）。`thread/start` 消费它，
+    // 并原样落进 meta；`None` 表示跟随模型默认。resume/委派路径传 `None`
+    // 或自身的恢复值。
+    reasoning_effort_override: Option<String>,
     // 被驱动会话的所属项目根与驱动方给的不透明句柄(通用名;旧名见
     // `ThreadMeta` 的 `serde(alias)`)。两者都只为 worktree 判定与侧栏归组落盘。
     driver_project: Option<&str>,
@@ -179,7 +183,7 @@ pub(crate) async fn start_thread_core(
         driver_project: driver_project.map(str::to_string),
         driver_ref: driver_ref.map(str::to_string),
         model_ref: model_ref.clone(),
-        reasoning_effort: None,
+        reasoning_effort: reasoning_effort_override,
         tag: None,
         avatar: None,
         // 新会话默认开启跨轮保留(与 `ThreadMeta` 的缺省语义一致)。

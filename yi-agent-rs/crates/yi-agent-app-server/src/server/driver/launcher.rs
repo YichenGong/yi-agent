@@ -318,6 +318,8 @@ where
             // `thread/start`/`thread/resume` 同口径。
             model,
             None,
+            // 驱动会话没有 effort 覆盖。
+            None,
             // 通用化的两个 meta 字段:项目根,以及「驱动方给的不透明句柄」。
             driver_project,
             driver_ref,
@@ -677,6 +679,8 @@ where
             self.git_diff,
             self.workspaces,
             model,
+            None,
+            // 已有会话的 meta 已存在，这里不覆盖 effort。
             None,
             None,
             None,
