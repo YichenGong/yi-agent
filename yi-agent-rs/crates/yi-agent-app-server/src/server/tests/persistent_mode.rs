@@ -403,7 +403,14 @@ fn tools_recording_factory(
     }
 }
 
-/// Run one turn on `thread_id` and wait until its `turn/completed` arrives.
+/// Run one turn on `thread_id` and wait until it is really over: the
+/// `turn/completed` notification has arrived **and** the main loop has released
+/// the turn placeholder.
+///
+/// The broadcast is not the release (`tests/mod.rs` `wait_until_turn_released`):
+/// `active_turn_id` is only cleared after the driver's `persist_and_finish_turn`
+/// and the main loop's `TurnEvent::Finished` handling, so an RPC that requires
+/// an idle thread (like `thread/fork`) would race the completion window.
 async fn run_turn_and_wait(h: &mut Harness, id: u64, thread_id: &str, text: &str) {
     let resp = rpc_keep_pending(
         h,
@@ -421,9 +428,10 @@ async fn run_turn_and_wait(h: &mut Harness, id: u64, thread_id: &str, text: &str
         if v.get("method").and_then(|m| m.as_str()) == Some("turn/completed")
             && v["params"]["thread_id"] == json!(thread_id)
         {
-            return;
+            break;
         }
     }
+    wait_until_turn_released(h, thread_id).await;
 }
 
 /// A newly started thread and a fork both begin with persistent mode disabled,
