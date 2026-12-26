@@ -560,4 +560,69 @@ bash "$SCRIPT" --apply --skip-deps --max-age-days 7 --target "$t16" --min-age 0 
 [ -f "$d16/libskipdep-2222000000000001.rlib" ] || fail "--skip-deps did not suppress D6"
 n=$((n + 1)); pass "--skip-deps suppresses D6 even when --max-age-days is set"
 
+# ---- auto-reclaim-main.sh 守卫与容错测试 ----
+AUTO_SCRIPT="$HERE/auto-reclaim-main.sh"
+[ -x "$AUTO_SCRIPT" ] || fail "$AUTO_SCRIPT not executable"
+
+make_auto_fixture() {
+  local dir="$1"
+  mkdir -p "$dir/debug/incremental/stale_unit-1111/s-1"
+  printf 'x%.0s' {1..1000} >"$dir/debug/incremental/stale_unit-1111/s-1/work.bin"
+  touch -t 202501010000 "$dir/debug/incremental/stale_unit-1111/s-1/work.bin" \
+    "$dir/debug/incremental/stale_unit-1111/s-1" "$dir/debug/incremental/stale_unit-1111"
+}
+
+# 1) 非 main 分支跳过
+a1="$tmp/a1"; make_auto_fixture "$a1"
+env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="feat/demo" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a1" \
+  YI_AUTO_RECLAIM_MIN_AGE_OVERRIDE="0" \
+  bash "$AUTO_SCRIPT" >/dev/null || fail "auto-reclaim non-main exited nonzero"
+[ -d "$a1/debug/incremental/stale_unit-1111" ] || fail "auto-reclaim ran on non-main branch"
+n=$((n + 1)); pass "auto-reclaim-main skips non-main branches"
+
+# 2) CI=true 跳过
+a2="$tmp/a2"; make_auto_fixture "$a2"
+env -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM CI=true \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="main" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a2" \
+  YI_AUTO_RECLAIM_MIN_AGE_OVERRIDE="0" \
+  bash "$AUTO_SCRIPT" >/dev/null || fail "auto-reclaim under CI exited nonzero"
+[ -d "$a2/debug/incremental/stale_unit-1111" ] || fail "auto-reclaim ran under CI=true"
+n=$((n + 1)); pass "auto-reclaim-main skips when CI env is set"
+
+# 3) YI_SKIP_AUTO_RECLAIM=1 跳过
+a3="$tmp/a3"; make_auto_fixture "$a3"
+env -u CI -u GITHUB_ACTIONS -u GITLAB_CI YI_SKIP_AUTO_RECLAIM=1 \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="main" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a3" \
+  YI_AUTO_RECLAIM_MIN_AGE_OVERRIDE="0" \
+  bash "$AUTO_SCRIPT" >/dev/null || fail "auto-reclaim opt-out exited nonzero"
+[ -d "$a3/debug/incremental/stale_unit-1111" ] || fail "auto-reclaim ran despite YI_SKIP_AUTO_RECLAIM=1"
+n=$((n + 1)); pass "auto-reclaim-main honours YI_SKIP_AUTO_RECLAIM=1"
+
+# 4) 本地 main 分支真实清理
+a4="$tmp/a4"; make_auto_fixture "$a4"
+env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="main" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a4" \
+  YI_AUTO_RECLAIM_MIN_AGE_OVERRIDE="0" \
+  bash "$AUTO_SCRIPT" >/dev/null || fail "auto-reclaim on local main exited nonzero"
+[ -d "$a4/debug/incremental/stale_unit-1111" ] && fail "auto-reclaim did not clean stale unit on local main"
+n=$((n + 1)); pass "auto-reclaim-main runs cleanup on local main"
+
+# 5) 底层清理返回非零（如持锁）时，auto-reclaim-main 仍必须返回 0
+fake_fail="$tmp/fake_fail.sh"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$fake_fail"
+chmod +x "$fake_fail"
+a5="$tmp/a5"; make_auto_fixture "$a5"
+out="$(env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="main" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a5" \
+  YI_AUTO_RECLAIM_SCRIPT_OVERRIDE="$fake_fail" \
+  bash "$AUTO_SCRIPT" 2>&1)" || fail "auto-reclaim propagated non-zero exit code"
+grep -q "skipped" <<<"$out" || fail "auto-reclaim did not report skip on underlying failure"
+n=$((n + 1)); pass "auto-reclaim-main never fails CI when reclaim exits non-zero"
+
 printf '\n%d passed\n' "$n"
