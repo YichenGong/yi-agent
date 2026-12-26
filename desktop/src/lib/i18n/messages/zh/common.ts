@@ -72,6 +72,7 @@ export const zhCommon = {
   "common.slash.side": "打开临时旁问（基于创建时上下文，只读）",
   "common.slash.back": "从旁问返回主会话",
   "common.slash.sideClose": "关闭当前旁问",
+  "common.slash.persistent": "开启/关闭当前会话的长跑持久模式",
   "common.slash.group.session": "会话",
   "common.slash.group.side": "旁问",
   "common.slash.group.status": "状态",
@@ -249,6 +250,7 @@ export const zhCommon = {
   "common.misc.trace.waitingPreview": "预览请求尚未返回，结果尚未确定。",
   "common.misc.trace.waitingConfirm": "取消请求尚未返回，结果尚未确定。",
   "common.slash.sideUsage": "[问题]",
+  "common.slash.persistentUsage": "[on|off]",
   "common.image.missingUploadId": "image/upload/begin 的响应缺少 uploadId",
   "common.image.missingCommittedPath": "image/upload/commit 的响应缺少 path",
 } as const;

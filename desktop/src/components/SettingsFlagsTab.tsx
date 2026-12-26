@@ -181,6 +181,16 @@ export function SettingsFlagsTab({ call }: { call: FlagsCall }) {
                 </div>
               </>
             )}
+            {/*
+              持久模式开关本身只决定 `/persistent` 能不能用：真正的开启/关闭
+              在对话输入框里按会话做，本页拨开关不会立刻改任何会话。不写清这层
+              关系，用户会以为拨了就等于已经开了持久模式。
+            */}
+            {row.name === "persistent_mode" && (
+              <div data-persistent-flag-hint="" className="mt-1 text-xs text-fg-subtle">
+                {t("settings.flags.persistentModeHint")}
+              </div>
+            )}
           </div>
           <input
             type="checkbox"

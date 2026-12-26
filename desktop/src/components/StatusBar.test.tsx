@@ -442,3 +442,59 @@ describe("StatusBar", () => {
     expect(rightCluster.className).toContain("whitespace-nowrap");
   });
 });
+
+/**
+ * 长跑持久模式徽章（spec §3.5.1）。
+ *
+ * 与 `InferenceBadge` 同一约定：`null` 或不传时整块不渲染，所以不共享状态栏
+ * 的会话必须逐像素不变。
+ */
+describe("StatusBar persistent badge", () => {
+  const base = { cwd: "/w", status: "connected", totals: null, fallbackUsage: null } as const;
+
+  it("renders nothing when the host passes null or omits the prop", () => {
+    render(bar({ ...base, persistentBadge: null }));
+    expect(screen.queryByTestId("persistent-badge")).toBeNull();
+    expect(screen.queryByText(/Persistent/)).toBeNull();
+
+    cleanup();
+    render(bar({ ...base }));
+    expect(screen.queryByTestId("persistent-badge")).toBeNull();
+  });
+
+  it("renders the persistent badge when persistent mode is on", () => {
+    render(bar({ ...base, persistentBadge: { mode: "persistent" } }));
+    const badge = screen.getByTestId("persistent-badge");
+    expect(badge.getAttribute("data-persistent-mode")).toBe("persistent");
+    expect(badge.textContent).toContain("Persistent");
+    expect(badge.getAttribute("title")).toBe("∞ Persistent");
+  });
+
+  it("renders the sleeping badge with target duration and reason in its tooltip", () => {
+    render(
+      bar({ ...base, persistentBadge: { mode: "sleeping", seconds: 30, reason: "wait for build" } }),
+    );
+    const badge = screen.getByTestId("persistent-badge");
+    expect(badge.getAttribute("data-persistent-mode")).toBe("sleeping");
+    expect(badge.textContent).toContain("Sleeping");
+    const title = badge.getAttribute("title") ?? "";
+    // tooltip 必须同时带上目标时长与原因：`∞ Sleeping` 本身解释不了在等什么。
+    expect(title).toContain("30");
+    expect(title).toContain("wait for build");
+  });
+
+  it("omits the reason in the tooltip when the host gives only a duration", () => {
+    render(bar({ ...base, persistentBadge: { mode: "sleeping", seconds: 5 } }));
+    const badge = screen.getByTestId("persistent-badge");
+    const title = badge.getAttribute("title") ?? "";
+    expect(title).toContain("5");
+    // 没有 reason 时不能留一个空的 `()`。
+    expect(title).not.toContain("(");
+  });
+
+  it("falls back to the plain sleeping label when neither duration nor reason is given", () => {
+    render(bar({ ...base, persistentBadge: { mode: "sleeping" } }));
+    const badge = screen.getByTestId("persistent-badge");
+    expect(badge.getAttribute("title")).toBe("∞ Sleeping");
+  });
+});

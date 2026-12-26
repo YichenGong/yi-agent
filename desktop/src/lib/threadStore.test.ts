@@ -920,3 +920,159 @@ describe("activationErrorKind", () => {
     expect(s.view("a").activationErrorKind).toBeNull();
   });
 });
+
+/**
+ * 长跑持久模式：会话态与休眠展示（spec §3.5.1）。
+ *
+ * 三条通知各管一件事，且清理必须有多条路径：`sleep` 被异常中断时
+ * `turn/sleepEnded` 可能收不到，所以 `turn/completed` 与 `status === "idle"`
+ * 也必须清掉 `sleeping`，否则状态栏会一直挂着 `∞ Sleeping`。
+ */
+describe("persistent mode session state", () => {
+  it("defaults to off with no sleeping state", () => {
+    const s = new ThreadStore();
+    const v = s.view("a");
+    expect(v.persistentMode).toBe(false);
+    expect(v.sleeping).toBeNull();
+  });
+
+  it("tracks thread/persistentModeChanged and emits a change", () => {
+    const s = new ThreadStore();
+    const spy = vi.fn();
+    s.subscribeThread("a", spy);
+    s.applyNotification({
+      method: "thread/persistentModeChanged",
+      params: { threadId: "a", enabled: true },
+    });
+    expect(s.view("a").persistentMode).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    s.applyNotification({
+      method: "thread/persistentModeChanged",
+      params: { threadId: "a", enabled: false },
+    });
+    expect(s.view("a").persistentMode).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("records sleeping details from turn/sleepStarted, with optional reason", () => {
+    const s = new ThreadStore();
+    s.applyNotification({
+      method: "thread/persistentModeChanged",
+      params: { threadId: "a", enabled: true },
+    });
+    const before = Date.now();
+    s.applyNotification({
+      method: "turn/sleepStarted",
+      params: { threadId: "a", turnId: "u1", seconds: 30, reason: "wait for build" },
+    });
+    const sleeping = s.view("a").sleeping;
+    expect(sleeping).not.toBeNull();
+    expect(sleeping!.seconds).toBe(30);
+    expect(sleeping!.reason).toBe("wait for build");
+    // 本地到达时刻只用于 tooltip，不必精确相等。
+    expect(sleeping!.startedAt).toBeGreaterThanOrEqual(before);
+    expect(sleeping!.startedAt).toBeLessThanOrEqual(Date.now());
+
+    // 不带 reason 也是合法形态（`reason` 在协议里可缺省）。
+    s.applyNotification({
+      method: "turn/sleepStarted",
+      params: { threadId: "a", turnId: "u1", seconds: 5 },
+    });
+    const bare = s.view("a").sleeping;
+    expect(bare).not.toBeNull();
+    expect(bare!.seconds).toBe(5);
+    expect("reason" in bare!).toBe(false);
+  });
+
+  it("clears sleeping on turn/sleepEnded", () => {
+    const s = new ThreadStore();
+    s.applyNotification({
+      method: "turn/sleepStarted",
+      params: { threadId: "a", turnId: "u1", seconds: 30 },
+    });
+    expect(s.view("a").sleeping).not.toBeNull();
+    s.applyNotification({
+      method: "turn/sleepEnded",
+      params: { threadId: "a", turnId: "u1", elapsedSeconds: 12, wokenByUser: true },
+    });
+    expect(s.view("a").sleeping).toBeNull();
+  });
+
+  it("clears sleeping when persistent mode is turned off", () => {
+    const s = new ThreadStore();
+    s.applyNotification({
+      method: "thread/persistentModeChanged",
+      params: { threadId: "a", enabled: true },
+    });
+    s.applyNotification({
+      method: "turn/sleepStarted",
+      params: { threadId: "a", turnId: "u1", seconds: 30 },
+    });
+    expect(s.view("a").sleeping).not.toBeNull();
+    // 关掉持久模式就不可能还在睡：休眠展示一并清掉，否则徽章会指向一个
+    // 已经不存在的状态。
+    s.applyNotification({
+      method: "thread/persistentModeChanged",
+      params: { threadId: "a", enabled: false },
+    });
+    expect(s.view("a").sleeping).toBeNull();
+  });
+
+  it("clears sleeping when the thread goes idle", () => {
+    const s = new ThreadStore();
+    s.applyNotification({
+      method: "thread/persistentModeChanged",
+      params: { threadId: "a", enabled: true },
+    });
+    s.applyNotification({
+      method: "turn/sleepStarted",
+      params: { threadId: "a", turnId: "u1", seconds: 30 },
+    });
+    s.applyNotification({
+      method: "thread/status/updated",
+      params: { thread_id: "a", status: "idle" },
+    });
+    // `turn/sleepEnded` 可能被丢弃：idle 是「已经不在睡」的更强证据。
+    expect(s.view("a").sleeping).toBeNull();
+    // 持久模式本身仍是会话态，不因 idle 清掉。
+    expect(s.view("a").persistentMode).toBe(true);
+  });
+
+  it("clears sleeping on turn/completed", () => {
+    const s = new ThreadStore();
+    s.applyNotification({
+      method: "thread/persistentModeChanged",
+      params: { threadId: "a", enabled: true },
+    });
+    s.applyNotification({
+      method: "turn/sleepStarted",
+      params: { threadId: "a", turnId: "u1", seconds: 30 },
+    });
+    s.applyNotification({
+      method: "turn/completed",
+      params: { thread_id: "a", turn_id: "u1", status: "completed" },
+    });
+    expect(s.view("a").sleeping).toBeNull();
+    expect(s.view("a").persistentMode).toBe(true);
+  });
+
+  it("keeps sleeping while the thread is still running or awaiting approval", () => {
+    const s = new ThreadStore();
+    s.applyNotification({
+      method: "thread/persistentModeChanged",
+      params: { threadId: "a", enabled: true },
+    });
+    s.applyNotification({
+      method: "turn/sleepStarted",
+      params: { threadId: "a", turnId: "u1", seconds: 30 },
+    });
+    for (const status of ["running", "awaiting_approval"] as const) {
+      s.applyNotification({
+        method: "thread/status/updated",
+        params: { thread_id: "a", status },
+      });
+      expect(s.view("a").sleeping).not.toBeNull();
+    }
+  });
+});

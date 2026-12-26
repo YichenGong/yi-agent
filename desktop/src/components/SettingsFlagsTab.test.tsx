@@ -194,3 +194,49 @@ describe("SettingsFlagsTab (en)", () => {
     ).toBeTruthy();
   });
 });
+
+/**
+ * 持久模式开关的说明行（spec §3.5.1）。
+ *
+ * 开关本身只决定 `/persistent` 能不能用，真正的开启/关闭在对话输入框里按会话
+ * 做。说明行必须把这条关系说清楚，否则用户拨完开关发现会话没变，会以为开关
+ * 没生效。
+ */
+describe("SettingsFlagsTab persistent_mode hint", () => {
+  const persistentRows = [
+    { name: "persistent_mode", summary: "长跑持久模式", enabled: false, expires_on: "2026-12-31", source: "default" },
+    { name: "other_flag", summary: "别的实验", enabled: false, expires_on: "2026-12-31", source: "default" },
+  ];
+
+  it("renders the /persistent usage hint under the persistent_mode row only", async () => {
+    const call = vi.fn().mockResolvedValue({ flags: persistentRows });
+    // 显式指定语言：模块级 locale 会被上一个 en 用例写走，靠渲染期同步
+    // 不稳（同一文件内的用例顺序不保证）。
+    render(
+      <I18nProvider language="zh-CN">
+        <SettingsFlagsTab call={call} />
+      </I18nProvider>,
+    );
+    await screen.findByText("persistent_mode");
+    const hints = document.querySelectorAll("[data-persistent-flag-hint]");
+    expect(hints).toHaveLength(1);
+    // 提示必须点明「用 /persistent 开启」且「只对当前会话生效」。
+    expect(hints[0].textContent).toContain("/persistent");
+    expect(hints[0].textContent).toContain("当前会话");
+    // 别的行不该长出这条说明。
+    expect(screen.getByText("other_flag")).toBeTruthy();
+  });
+
+  it("localizes the hint in English", async () => {
+    const call = vi.fn().mockResolvedValue({ flags: persistentRows });
+    render(
+      <I18nProvider language="en">
+        <SettingsFlagsTab call={call} />
+      </I18nProvider>,
+    );
+    await screen.findByText("persistent_mode");
+    const hint = document.querySelector("[data-persistent-flag-hint]");
+    expect(hint?.textContent).toContain("/persistent");
+    expect(hint?.textContent).toContain("that session only");
+  });
+});

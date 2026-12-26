@@ -138,6 +138,14 @@ export interface ComposerActionsDeps {
   imageCall: ImageReadCall;
   maybePrewarmRuntime: (id: string) => void;
   tr: TranslateFn;
+  /**
+   * `persistent_mode` 实验开关（`null` = 还没读到 → 按关处理，fail-closed）。
+   *
+   * 关着时 `/persistent` 拒绝受理并发一条明确提示：需先在设置 → 实验功能中开启。
+   * 它只在展示层（补全/帮助）经 `slash.ts` 的模块级门控隐藏，直接输入仍需给出
+   * 可解释的反馈，所以这里必须拿到权威值。
+   */
+  persistentModeFlagEnabled: boolean | null;
 }
 
 export interface ComposerActions {
@@ -191,6 +199,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     imageCall,
     maybePrewarmRuntime,
     tr,
+    persistentModeFlagEnabled,
   } = deps;
 
   /**
@@ -496,6 +505,55 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         // 不落到共享末尾——那句「accepted 就按 submittedDraft 清稿」会在压缩结束后
         // 二次执行，把用户在压缩期间新敲的草稿一并清掉。
         return await runCompact(id, { submittedDraft });
+      case "persistent": {
+        // 长跑持久模式：只对当前（主）会话生效，不写全局默认、不跨会话继承。
+        // 旁支里不可用（旁支只读、没有自己的权限/模式状态）；实验开关关着时给出
+        // 明确提示，而不是当作未知命令或静默失败。
+        if (sideSessionRef.current.active !== null) {
+          accepted = false;
+          session.notice(tr("app.persistentInSide"));
+          break;
+        }
+        if (persistentModeFlagEnabled !== true) {
+          accepted = false;
+          session.notice(tr("app.persistentFlagOff"));
+          break;
+        }
+        const rawArg = (args ?? "").trim().toLowerCase();
+        let want: boolean;
+        if (rawArg === "") {
+          // 无参 = 切换当前会话的持久模式。
+          want = !view.persistentMode;
+        } else if (rawArg === "on") {
+          want = true;
+        } else if (rawArg === "off") {
+          want = false;
+        } else {
+          accepted = false;
+          session.notice(tr("app.persistentInvalidArg"));
+          break;
+        }
+        try {
+          const r = await c.request<{ enabled?: boolean }>(
+            "thread/setPersistentMode",
+            { threadId: id, enabled: want },
+          );
+          // 服务端回包 `{ enabled }` 是权威值：立刻落进本地视图，避免在
+          // `thread/persistentModeChanged` 推送到达前徽章/flags 仍是旧状态。
+          const enabled = typeof r?.enabled === "boolean" ? r.enabled : want;
+          store.mutateThread(id, (v) => {
+            v.persistentMode = enabled;
+            if (!enabled) v.sleeping = null;
+          });
+          session.notice(
+            enabled ? tr("app.persistentEnabled") : tr("app.persistentDisabled"),
+          );
+        } catch (e) {
+          accepted = false;
+          session.notice(tr("app.persistentFailed", { error: formatError(e) }));
+        }
+        break;
+      }
       default:
         accepted = false;
         // 与 `/help <unknown>` 同一张卡：错误行 + 完整目录。

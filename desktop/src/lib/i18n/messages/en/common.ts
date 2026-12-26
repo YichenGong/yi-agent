@@ -76,6 +76,7 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
     "Open a temporary aside (read-only, based on the context when it was created)",
   "common.slash.back": "Return from the aside to the main conversation",
   "common.slash.sideClose": "Close the current aside",
+  "common.slash.persistent": "Toggle persistent long-running mode for this session",
   "common.slash.group.session": "Session",
   "common.slash.group.side": "Aside",
   "common.slash.group.status": "Status",
@@ -259,6 +260,7 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
   "common.misc.trace.waitingPreview": "The preview has not returned yet; the result is undetermined.",
   "common.misc.trace.waitingConfirm": "The cancel request has not returned yet; the result is undetermined.",
   "common.slash.sideUsage": "[question]",
+  "common.slash.persistentUsage": "[on|off]",
   "common.image.missingUploadId": "The image/upload/begin response is missing uploadId",
   "common.image.missingCommittedPath": "The image/upload/commit response is missing path",
 };

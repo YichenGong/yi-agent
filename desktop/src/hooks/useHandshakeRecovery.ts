@@ -137,6 +137,13 @@ export interface HandshakeRecoveryDeps {
   setServerVersion?: (v: string | null) => void;
   setLeadAgentEnabled: (v: boolean) => void;
   /**
+   * 长跑持久模式实验开关（`flags/list` 的 `persistent_mode` 行）。
+   *
+   * 读不到 / 非布尔一律按关（fail-closed）：关着时 `/persistent` 不进补全与帮助
+   * 目录，输入也不发 `thread/setPersistentMode`（服务端同样会以 `-32601` 拒绝）。
+   */
+  setPersistentModeFlagEnabled: (v: boolean) => void;
+  /**
    * 推理速度可视化开关（`ui/settings/read` 的 `inference_telemetry_enabled`）。
    *
    * 已从实验开关毕业成 `preferences.json` 里的普通偏好：与灵动岛同一趟 read
@@ -276,6 +283,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setBuildKind,
     setServerVersion,
     setLeadAgentEnabled,
+    setPersistentModeFlagEnabled,
     setInferenceTelemetryEnabled,
     setLivePreviewEnabled,
     setIslandEnabled,
@@ -449,11 +457,13 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
             rows.find((f) => f.name === name)?.enabled === true;
           leadOn = read("lead_agent");
           setLeadAgentEnabled(leadOn);
+          setPersistentModeFlagEnabled(read("persistent_mode"));
         } catch {
           if (isStale()) return;
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
           setLeadAgentEnabled(false);
+          setPersistentModeFlagEnabled(false);
         }
       });
 

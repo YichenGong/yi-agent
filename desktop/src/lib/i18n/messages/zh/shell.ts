@@ -60,6 +60,12 @@ export const zhShell = {
   "app.cleared": "对话已清空",
   "app.clearFailed": "清空失败: {error}",
   "app.unknownCommand": "未知命令: /{name}",
+  "app.persistentEnabled": "已开启持久模式（仅对当前会话生效）",
+  "app.persistentDisabled": "已关闭持久模式",
+  "app.persistentFlagOff": "需先在设置 → 实验功能中开启 persistent_mode",
+  "app.persistentInvalidArg": "用法: /persistent [on|off]",
+  "app.persistentFailed": "切换持久模式失败: {error}",
+  "app.persistentInSide": "旁问里不能执行 /persistent，先返回主会话",
 
   // —— 发送前的闸门 ——
   "app.connectingWait": "正在连接，请稍候",
@@ -375,6 +381,10 @@ export const zhShell = {
   // status.*
   // ══════════════════════════════════════════════════════════════════════════
   "status.repair": "重新配对",
+  "status.persistent": "∞ Persistent", // [both-en]
+  "status.sleeping": "∞ Sleeping", // [both-en]
+  "status.sleepingFor": "∞ Sleeping — {seconds}s", // [both-en]
+  "status.sleepingWithReason": "∞ Sleeping — {seconds}s ({reason})", // [both-en]
   "status.usageAria": "Token usage details", // [both-en]
   "status.usageIn": "in", // [both-en]
   "status.usageCache": "cache", // [both-en]

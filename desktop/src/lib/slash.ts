@@ -20,16 +20,51 @@ export interface SlashCommandSpec {
 }
 
 /**
- * 命令目录，每次调用按**当前 locale** 取描述（`name` / `usage` 是协议，不翻译）。
+ * `/persistent` 的实验开关门控（`persistent_mode`）。
  *
- * 组件在 render 里调用它即可随语言切换即时更新；{@link SLASH_COMMANDS} 是兼容
- * 导出，只在模块加载时求值。
+ * 只在开关开启（宿主 state 为 `true`）时，`/persistent` 才出现在补全弹窗与
+ * `/help` 目录里；关着时与其它命令逻辑无关，只影响这两处**展示**。命令本身
+ * 是否受理由 `useComposerActions` 的 `case "persistent"` 判定（会给出明确提示）。
+ *
+ * 默认 `true`：模块加载时的兼容导出 {@link SLASH_COMMANDS} / {@link HELP_GROUPS}
+ * 与既有单测期望的是**完整目录**；真正运行时由 `App` 在拿到 `flags/list` 后
+ * 调 {@link setSlashPersistentEnabled} 按权威值对齐（`null` = 未读到 → 关）。
  */
-export function getSlashCommands(): SlashCommandSpec[] {
+let persistentEnabled = true;
+const persistentListeners = new Set<() => void>();
+
+/** 设置 `/persistent` 是否可见（供 `App` 在 flag 变化时调用）。值没变不通知。 */
+export function setSlashPersistentEnabled(enabled: boolean): void {
+  if (persistentEnabled === enabled) return;
+  persistentEnabled = enabled;
+  for (const fn of [...persistentListeners]) fn();
+}
+
+/** 当前门控值，供 `useSyncExternalStore` 读快照。 */
+export function getSlashPersistentEnabled(): boolean {
+  return persistentEnabled;
+}
+
+/** 订阅门控变化，供组件在开关翻转后重渲染（`MessageInput` / `HelpCard`）。 */
+export function subscribeSlashPersistentEnabled(fn: () => void): () => void {
+  persistentListeners.add(fn);
+  return () => {
+    persistentListeners.delete(fn);
+  };
+}
+
+/** 受实验开关 `persistent_mode` 门控的命令名。 */
+const PERSISTENT_COMMAND = "persistent";
+
+/** 完整命令目录（含受门控的 `/persistent`），按当前 locale 取描述。 */
+function fullCatalog(): SlashCommandSpec[] {
   return [
     { name: "clear", description: t("common.slash.clear"), usage: null, needsArg: false, availableDuringTurn: false },
     { name: "compact", description: t("common.slash.compact"), usage: null, needsArg: false, availableDuringTurn: false },
     { name: "fork", description: t("common.slash.fork"), usage: "[message]", needsArg: false, availableDuringTurn: false },
+    // 长跑持久模式：按会话临时开关，不写全局默认、不跨会话继承（spec §3.5.1）。
+    // 回合中允许切换，所以 `availableDuringTurn: true`。
+    { name: PERSISTENT_COMMAND, description: t("common.slash.persistent"), usage: t("common.slash.persistentUsage"), needsArg: false, availableDuringTurn: true },
     { name: "config", description: t("common.slash.config"), usage: null, needsArg: false, availableDuringTurn: true },
     { name: "usage", description: t("common.slash.usage"), usage: null, needsArg: false, availableDuringTurn: true },
     // `/context` 是纯只读快照：turn 运行中也能立刻查看（spec §5.1 / §7）。
@@ -42,6 +77,18 @@ export function getSlashCommands(): SlashCommandSpec[] {
     { name: "back", description: t("common.slash.back"), usage: null, needsArg: false, availableDuringTurn: true },
     { name: "side-close", description: t("common.slash.sideClose"), usage: null, needsArg: false, availableDuringTurn: true },
   ];
+}
+
+/**
+ * 命令目录，每次调用按**当前 locale** 取描述（`name` / `usage` 是协议，不翻译）。
+ *
+ * 组件在 render 里调用它即可随语言切换即时更新；{@link SLASH_COMMANDS} 是兼容
+ * 导出，只在模块加载时求值。`persistent_mode` 开关关闭时 `/persistent` 被滤掉。
+ */
+export function getSlashCommands(): SlashCommandSpec[] {
+  const all = fullCatalog();
+  if (persistentEnabled) return all;
+  return all.filter((c) => c.name !== PERSISTENT_COMMAND);
 }
 
 /** 兼容导出：模块加载时的目录。渲染路径请改用 {@link getSlashCommands}。 */
@@ -69,8 +116,10 @@ export function canonicalCommandName(name: string): string {
  * 却忘了分组时，`slash.test.ts` 直接红。
  */
 export function getHelpGroups(): { title: string; commands: string[] }[] {
+  const session = ["clear", "compact", "fork"];
+  if (persistentEnabled) session.push(PERSISTENT_COMMAND);
   return [
-    { title: t("common.slash.group.session"), commands: ["clear", "compact", "fork"] },
+    { title: t("common.slash.group.session"), commands: session },
     { title: t("common.slash.group.side"), commands: ["side", "back", "side-close"] },
     { title: t("common.slash.group.status"), commands: ["config", "usage", "context"] },
     { title: t("common.slash.group.help"), commands: ["help"] },
@@ -125,5 +174,9 @@ export function parseSlashInput(text: string): ParsedSlashInput {
 /** Unknown commands are never implicitly allowed to mutate an active turn. */
 export function canRunSlashDuringTurn(name: string): boolean {
   const canonical = canonicalCommandName(name);
-  return getSlashCommands().some((c) => c.name === canonical && c.availableDuringTurn);
+  // 用**完整**目录判策略，不用被实验开关过滤后的视图：`/persistent` 的
+  // 「回合中可切换」是命令自身的属性，与当前开关是否开启无关。否则开关关着时
+  // 运行中输入 `/persistent` 会先撞上「请等待当前任务结束」，而不是「需先在设置
+  // 中开启」这条真正该给的提示。
+  return fullCatalog().some((c) => c.name === canonical && c.availableDuringTurn);
 }

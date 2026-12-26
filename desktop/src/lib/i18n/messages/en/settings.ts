@@ -416,6 +416,7 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.flags.sourceExpiry": "Source {source} · expires {expires}",
   "settings.flags.leadHint":
     "Takes effect for new conversations and list refreshes immediately; open conversations refresh their tool set on the next switch.",
+  "settings.flags.persistentModeHint": "When enabled, use /persistent in a root conversation to turn on persistent long-running mode for that session only (not inherited across sessions).",
   "settings.flags.leadLimitLabel": "Max bidirectional auto exchanges (times)",
   "settings.flags.leadLimitAria": "Max bidirectional auto exchanges",
   "settings.flags.leadLimitHelp":
