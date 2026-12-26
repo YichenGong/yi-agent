@@ -11,6 +11,7 @@ pub mod process_group;
 mod sandbox;
 pub mod shell;
 mod skill_tool;
+pub mod sleep;
 mod web;
 
 pub mod image_downscale;
@@ -44,6 +45,18 @@ pub use web::{
     BochaSearchProvider, SearchResult, UnconfiguredProvider, WebFetchTool, WebSearchProvider,
     WebSearchTool,
 };
+
+/// Register the persistent-mode `sleep` tool bound to a session controller.
+///
+/// The tool is always registered; exposure to the model is filtered by
+/// `yi-agent-core` (`SLEEP_TOOL_NAME` is only sent while persistent mode is
+/// enabled) and a disabled-mode call is rejected by the tool itself.
+pub fn register_sleep_tool(
+    registry: &mut ToolRegistry,
+    controller: yi_agent_core::PersistentModeController,
+) {
+    registry.register(Arc::new(sleep::SleepTool::new(controller)));
+}
 
 /// Register managed background process tools with a shared process manager.
 pub fn register_process_tools(registry: &mut ToolRegistry, manager: Arc<ProcessManager>) {
