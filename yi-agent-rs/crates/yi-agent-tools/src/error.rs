@@ -62,6 +62,9 @@ pub enum ToolsError {
 
     #[error("document too large: {size} bytes (max {max})")]
     DocumentTooLarge { size: u64, max: u64 },
+
+    #[error("document parse timed out after {seconds}s")]
+    DocumentTimeout { seconds: u64 },
 }
 
 impl From<ToolsError> for ToolResult {
