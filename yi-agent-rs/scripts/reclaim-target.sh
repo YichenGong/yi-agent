@@ -288,6 +288,182 @@ PY
 scan_expired_units() { _run_expired_units "$1" "${2:-0}" "${3:-0}" dry; }
 apply_expired_units() { _run_expired_units "$1" "${2:-0}" "${3:-0}" apply; }
 
+# D6：--max-age-days N —— 清理旧世代库产物（deps/*.rlib|*.rmeta|*.d 及对应 .fingerprint）
+# 与 build/<pkg>-<hash>/。
+#
+# 安全规则：同一 crate 前缀下按最大 mtime 降序，无条件保留最新 2 个 hash（覆盖
+# `cargo build` 与 `cargo test --all-features` 双组合，并 100% 保护稳定第三方依赖），
+# 仅删除排名第 3 及之后且超过 N 天的旧世代。
+_run_expired_libs() { python3 - "$1" "$2" "$3" "$4" <<'PY'
+import os, shutil, sys, time
+root, max_days, min_age, mode = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+now = time.time()
+cutoff = now - max_days * 86400
+KEEP_HASHES = 2
+HEX = set("0123456789abcdef")
+
+def is_hash16(s):
+    return len(s) == 16 and all(c in HEX for c in s)
+
+def dir_stats(d):
+    latest = 0.0
+    tot = 0
+    try:
+        latest = os.lstat(d).st_mtime
+    except OSError:
+        pass
+    for r, _ds, fs in os.walk(d):
+        try:
+            rmt = os.lstat(r).st_mtime
+            if rmt > latest:
+                latest = rmt
+        except OSError:
+            pass
+        for f in fs:
+            p = os.path.join(r, f)
+            try:
+                st = os.lstat(p)
+                tot += st.st_size
+                if st.st_mtime > latest:
+                    latest = st.st_mtime
+            except OSError:
+                pass
+    return latest, tot
+
+hashes_cnt = files_cnt = files_bytes = bdirs_cnt = bdirs_bytes = 0
+if max_days > 0:
+    for prof in sorted(os.listdir(root)):
+        pdir = os.path.join(root, prof)
+        if not os.path.isdir(pdir):
+            continue
+
+        # D6a: deps/ 下的 .rlib / .rmeta（连带同前缀 .d 及 .fingerprint/<pkg>-<hash>）
+        deps = os.path.join(pdir, "deps")
+        froot = os.path.join(pdir, ".fingerprint")
+        if os.path.isdir(deps):
+            # 索引 fingerprint 目录：hash -> [dir_path, ...]
+            fp_by_hash = {}
+            if os.path.isdir(froot):
+                for ent in os.scandir(froot):
+                    if not ent.is_dir(follow_symlinks=False) or "-" not in ent.name:
+                        continue
+                    _, _, h = ent.name.rpartition("-")
+                    if is_hash16(h):
+                        fp_by_hash.setdefault(h, []).append(ent.path)
+
+            # 收集库产物分组：stem -> hash -> {"latest": float, "files": [(path, size)]}
+            groups = {}
+            d_files = {}
+            for e in os.scandir(deps):
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                name = e.name
+                if name.endswith(".rlib"):
+                    base = name[:-5]
+                    kind = "lib"
+                elif name.endswith(".rmeta"):
+                    base = name[:-6]
+                    kind = "lib"
+                elif name.endswith(".d"):
+                    base = name[:-2]
+                    kind = "d"
+                else:
+                    continue
+                if "-" not in base:
+                    continue
+                stem, _, h = base.rpartition("-")
+                if not stem or not is_hash16(h):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if kind == "d":
+                    d_files.setdefault((stem, h), []).append((e.path, st.st_size, st.st_mtime))
+                else:
+                    rec = groups.setdefault(stem, {}).setdefault(h, {"latest": 0.0, "files": []})
+                    rec["files"].append((e.path, st.st_size))
+                    if st.st_mtime > rec["latest"]:
+                        rec["latest"] = st.st_mtime
+
+            for stem, by_hash in groups.items():
+                ranked = sorted(by_hash.items(), key=lambda kv: -kv[1]["latest"])
+                for h, rec in ranked[KEEP_HASHES:]:
+                    latest = rec["latest"]
+                    if latest > cutoff:
+                        continue
+                    if min_age > 0 and now - latest < min_age:
+                        continue
+                    victims = list(rec["files"])
+                    for dp, dsz, _dmt in d_files.get((stem, h), []):
+                        victims.append((dp, dsz))
+                    fp_dirs = fp_by_hash.get(h, [])
+                    if mode == "apply":
+                        rm_any = False
+                        for vp, vsz in victims:
+                            try:
+                                os.unlink(vp)
+                                files_cnt += 1
+                                files_bytes += vsz
+                                rm_any = True
+                            except OSError:
+                                pass
+                        for fpd in fp_dirs:
+                            if os.path.isdir(fpd):
+                                _l, fsz = dir_stats(fpd)
+                                try:
+                                    shutil.rmtree(fpd)
+                                    files_bytes += fsz
+                                except OSError:
+                                    pass
+                        if rm_any:
+                            hashes_cnt += 1
+                    else:
+                        hashes_cnt += 1
+                        files_cnt += len(victims)
+                        files_bytes += sum(vsz for _vp, vsz in victims)
+                        for fpd in fp_dirs:
+                            if os.path.isdir(fpd):
+                                _l, fsz = dir_stats(fpd)
+                                files_bytes += fsz
+
+        # D6b: build/<pkg>-<hash>/
+        broot = os.path.join(pdir, "build")
+        if os.path.isdir(broot):
+            bgroups = {}
+            for e in os.scandir(broot):
+                if not e.is_dir(follow_symlinks=False) or "-" not in e.name:
+                    continue
+                pkg, _, h = e.name.rpartition("-")
+                if not pkg or not is_hash16(h):
+                    continue
+                latest, sz = dir_stats(e.path)
+                bgroups.setdefault(pkg, []).append((latest, sz, e.path))
+            for pkg, items in bgroups.items():
+                items.sort(key=lambda x: -x[0])
+                for latest, sz, path in items[KEEP_HASHES:]:
+                    if latest > cutoff:
+                        continue
+                    if min_age > 0 and now - latest < min_age:
+                        continue
+                    if mode == "apply":
+                        try:
+                            shutil.rmtree(path)
+                            bdirs_cnt += 1
+                            bdirs_bytes += sz
+                        except OSError:
+                            pass
+                    else:
+                        bdirs_cnt += 1
+                        bdirs_bytes += sz
+
+print(f"{hashes_cnt}\t{files_cnt}\t{files_bytes}\t{bdirs_cnt}\t{bdirs_bytes}")
+PY
+}
+
+scan_expired_libs() { _run_expired_libs "$1" "${2:-0}" "${3:-0}" dry; }
+apply_expired_libs() { _run_expired_libs "$1" "${2:-0}" "${3:-0}" apply; }
+
 # D3：--prune-units=N —— 每个 crate 前缀下只保留 mtime 最新的 N 个单元目录。
 #
 # 为什么默认关闭（spec §7.3 实测）：把 yi_agent_core 的 27 个单元目录删到只剩
@@ -715,6 +891,14 @@ for t in "${TARGETS[@]}"; do
     say "   陈旧二进制      : $sb 个（含 dSYM $sd 个），$(human $((sby + sdy)))"
   fi
 
+  # ---- D6: 旧世代库产物 + build/ ----
+  d6_hashes=0; d6_files=0; d6_fbytes=0; d6_bdirs=0; d6_bbytes=0
+  if [ "$SKIP_DEPS" = "0" ] && [ "$MAX_AGE_DAYS" -gt 0 ]; then
+    line="$(scan_expired_libs "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D6 扫描失败：$t"; line=$'0\t0\t0\t0\t0'; }
+    IFS=$'\t' read -r d6_hashes d6_files d6_fbytes d6_bdirs d6_bbytes <<<"$line"
+    say "   过期旧世代库    : $d6_hashes 个 hash（$d6_files 个文件）+ $d6_bdirs 个 build 目录，$(human $((d6_fbytes + d6_bbytes)))"
+  fi
+
   if [ "$MODE" = "apply" ]; then
     # D5 必须先于 D1 执行：D1 的 rmtree 会从 <unit>/ 下删掉旧会话目录，
     # POSIX 上这会刷新 <unit>/ 自身的 mtime 为 now；若先跑 D1，D5 随后读取
@@ -744,6 +928,12 @@ for t in "${TARGETS[@]}"; do
       say "   D4 已删除       : $rm4 个二进制 + $d4n 个 dSYM，回收 $(human $((fr4 + d4b)))"
       grand_freed=$((grand_freed + fr4 + d4b))
     fi
+    if [ "$d6_hashes" -gt 0 ] || [ "$d6_bdirs" -gt 0 ]; then
+      res="$(apply_expired_libs "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D6 清理失败：$t"; res=$'0\t0\t0\t0\t0'; }
+      IFS=$'\t' read -r rm6 rm6f fr6 d6bn d6bb <<<"$res"
+      say "   D6 已删除       : $rm6 个 hash（$rm6f 个文件）+ $d6bn 个 build 目录，回收 $(human $((fr6 + d6bb)))"
+      grand_freed=$((grand_freed + fr6 + d6bb))
+    fi
     if [ "$PRUNE_UNITS" -gt 0 ]; then
       res="$(prune_units "$t" "$PRUNE_UNITS")" || { say "!! D3 清理失败：$t"; res=$'0\t0'; }
       IFS=$'\t' read -r rm3 fr3 <<<"$res"
@@ -752,7 +942,7 @@ for t in "${TARGETS[@]}"; do
         grand_freed=$((grand_freed + fr3))
       fi
     fi
-    if [ "$d1_dirs" -eq 0 ] && [ "$d5_dirs" -eq 0 ] && [ "$of" -eq 0 ] && [ "$uf" -eq 0 ] && [ "$PRUNE_UNITS" -eq 0 ] && [ "$sb" -eq 0 ]; then
+    if [ "$d1_dirs" -eq 0 ] && [ "$d5_dirs" -eq 0 ] && [ "$of" -eq 0 ] && [ "$uf" -eq 0 ] && [ "$PRUNE_UNITS" -eq 0 ] && [ "$sb" -eq 0 ] && [ "$d6_hashes" -eq 0 ] && [ "$d6_bdirs" -eq 0 ]; then
       say "   结论            : 无需清理"
     else
       after="$(du -sm "$t" 2>/dev/null | cut -f1)"

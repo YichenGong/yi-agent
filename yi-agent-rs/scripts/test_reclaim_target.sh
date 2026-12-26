@@ -430,4 +430,85 @@ bash "$SCRIPT" --apply --target "$t14" --max-age-days 7 --min-age 0 >/dev/null 2
 [ -d "$inc14/old_multi-4444" ] && fail "D5 kept an expired multi-session unit (D1 bumped its mtime)"
 n=$((n + 1)); pass "D5 removes expired unit even when it has multiple sessions (D1 order regression)"
 
+# ---- D6: --max-age-days 清理旧世代 rlib/rmeta/d + fingerprint + build/ ----
+t13="$tmp/t13"
+d13="$t13/debug/deps"
+f13="$t13/debug/.fingerprint"
+b13="$t13/debug/build"
+mkdir -p "$d13" "$f13" "$b13"
+
+# 1) 稳定第三方依赖 stable_dep：只有 1 个 hash 且远超 7 天 -> 必须保留
+h_st="aaaaaaaaaaaaaaaa"
+printf 's%.0s' {1..1000} >"$d13/libstable_dep-$h_st.rlib"
+printf 'm%.0s' {1..500}  >"$d13/libstable_dep-$h_st.rmeta"
+mkdir -p "$f13/stable-dep-$h_st"
+: >"$f13/stable-dep-$h_st/lib-stable_dep.json"
+touch -t 202501010000 "$d13/libstable_dep-$h_st.rlib" "$d13/libstable_dep-$h_st.rmeta" "$f13/stable-dep-$h_st"
+
+# 2) 双活跃组合 dual_dep：2 个 hash 且都超 7 天 -> 必须全部保留（KEEP_HASHES=2）
+for h in 1111111111111111 2222222222222222; do
+  printf 'd%.0s' {1..1000} >"$d13/libdual_dep-$h.rlib"
+  touch -t 202501010000 "$d13/libdual_dep-$h.rlib"
+done
+
+# 3) 多世代 crate churn_dep：4 个 hash
+#    - h4（最新）与 h3（次新）：保留
+#    - h2（第 3，但 mtime 为今天，未满 7 天）：保留
+#    - h1（第 4，mtime 2025-01-01，超 7 天）：删除 rlib/rmeta/d + fingerprint
+h1="0000000000000001"; h2="0000000000000002"; h3="0000000000000003"; h4="0000000000000004"
+for h in "$h1" "$h2" "$h3" "$h4"; do
+  printf 'r%.0s' {1..1000} >"$d13/libchurn_dep-$h.rlib"
+  printf 'm%.0s' {1..500}  >"$d13/libchurn_dep-$h.rmeta"
+  printf 'd'               >"$d13/libchurn_dep-$h.d"
+  mkdir -p "$f13/churn-dep-$h"
+  : >"$f13/churn-dep-$h/lib-churn_dep.json"
+done
+touch -t 202501010000 "$d13/libchurn_dep-$h1.rlib" "$d13/libchurn_dep-$h1.rmeta" "$d13/libchurn_dep-$h1.d" "$f13/churn-dep-$h1"
+# h2 保持当前时间（未满 7 天）；h3、h4 设为比 h2 更晚的未来/当前顺序，这里用显式 mtime 确保 h4 > h3 > h2 > h1
+python3 - "$d13" "$h2" "$h3" "$h4" <<'PY'
+import os, sys, time
+d, h2, h3, h4 = sys.argv[1:]
+now = time.time()
+for h, delta in [(h2, -3600), (h3, -1800), (h4, -600)]:
+    t = now + delta
+    for ext in (".rlib", ".rmeta", ".d"):
+        os.utime(os.path.join(d, f"libchurn_dep-{h}{ext}"), (t, t))
+PY
+
+# 4) build/ 目录：同 crate 3 个 hash，最旧的超 7 天 -> 删最旧，留最新 2 个
+bh1="aaaa000000000001"; bh2="aaaa000000000002"; bh3="aaaa000000000003"
+for bh in "$bh1" "$bh2" "$bh3"; do
+  mkdir -p "$b13/ring-$bh/out"
+  printf 'b%.0s' {1..1000} >"$b13/ring-$bh/out/lib.a"
+done
+touch -t 202501010000 "$b13/ring-$bh1/out/lib.a" "$b13/ring-$bh1/out" "$b13/ring-$bh1"
+touch -t 202601020000 "$b13/ring-$bh2/out/lib.a" "$b13/ring-$bh2/out" "$b13/ring-$bh2"
+touch -t 202601030000 "$b13/ring-$bh3/out/lib.a" "$b13/ring-$bh3/out" "$b13/ring-$bh3"
+
+# 预演只报告不删
+out="$(bash "$SCRIPT" --target "$t13" --max-age-days 7 --min-age 0 2>/dev/null)" || fail "D6 dry-run failed"
+grep -q "过期旧世代库    : 1 个 hash.*1 个 build 目录" <<<"$out" \
+  || { printf '%s\n' "$out" >&2; fail "D6 dry-run did not report 1 stale hash + 1 build dir"; }
+[ -f "$d13/libchurn_dep-$h1.rlib" ] || fail "D6 dry-run deleted rlib"
+n=$((n + 1)); pass "D6 dry-run reports stale lib hashes and build dirs without deleting"
+
+# 使用 --auto 执行（同时验证 --auto 启用 apply + skip-rcgu-o + max-age-days 7）
+printf 'o' >"$d13/orphan-bbbbbbbbbbbbbbbb.0.rcgu.o"
+touch -t 202501010000 "$d13/orphan-bbbbbbbbbbbbbbbb.0.rcgu.o"
+bash "$SCRIPT" --auto --target "$t13" --min-age 0 >/dev/null 2>&1 || fail "--auto failed"
+
+[ -f "$d13/libstable_dep-$h_st.rlib" ] || fail "D6 deleted single-hash stable dependency"
+[ -f "$d13/libdual_dep-1111111111111111.rlib" ] && [ -f "$d13/libdual_dep-2222222222222222.rlib" ] \
+  || fail "D6 deleted one of the top-2 hashes"
+[ -f "$d13/libchurn_dep-$h4.rlib" ] && [ -f "$d13/libchurn_dep-$h3.rlib" ] && [ -f "$d13/libchurn_dep-$h2.rlib" ] \
+  || fail "D6 deleted recent or top-2 churn_dep hash"
+[ -e "$d13/libchurn_dep-$h1.rlib" ] && fail "D6 kept expired 4th hash rlib"
+[ -e "$d13/libchurn_dep-$h1.rmeta" ] && fail "D6 kept expired 4th hash rmeta"
+[ -e "$d13/libchurn_dep-$h1.d" ] && fail "D6 kept expired 4th hash .d"
+[ -d "$f13/churn-dep-$h1" ] && fail "D6 kept expired 4th hash fingerprint dir"
+[ -d "$b13/ring-$bh1" ] && fail "D6 kept expired 3rd build dir"
+[ -d "$b13/ring-$bh2" ] && [ -d "$b13/ring-$bh3" ] || fail "D6 deleted top-2 build dirs"
+[ -f "$d13/orphan-bbbbbbbbbbbbbbbb.0.rcgu.o" ] || fail "--auto did not skip .rcgu.o"
+n=$((n + 1)); pass "D6 and --auto preserve stable/top-2/fresh libs and clean expired old generations"
+
 printf '\n%d passed\n' "$n"
