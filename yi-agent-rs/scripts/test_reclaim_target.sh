@@ -357,7 +357,7 @@ h="$(bash "$SCRIPT" --help 2>&1)" || fail "--help exited nonzero"
 grep -q "set -uo\|pipefail" <<<"$h" && fail "--help leaks script source"
 n=$((n + 1)); pass "--help does not leak script source"
 for flag in --apply --include-worktrees --target --skip-incremental --skip-deps \
-            --prune-units --min-age --force; do
+            --prune-units --min-age --force --skip-rcgu-o --max-age-days --auto; do
   grep -q -- "$flag" <<<"$h" || fail "--help omits $flag"
 done
 n=$((n + 1)); pass "--help documents every accepted option"
@@ -365,5 +365,55 @@ n=$((n + 1)); pass "--help documents every accepted option"
 # 参数校验。
 bash "$SCRIPT" --bogus >/dev/null 2>&1 && fail "accepted an unknown option"
 n=$((n + 1)); pass "rejects unknown options"
+
+# ---- D5: --max-age-days 清理过期 incremental 单元目录 ----
+t11="$tmp/t11"; inc11="$t11/debug/incremental"
+mkdir -p "$inc11/old_crate-1111/s-1" "$inc11/active_inner-2222/s-1" "$inc11/fresh_crate-3333/s-1"
+printf 'x%.0s' {1..4000} >"$inc11/old_crate-1111/s-1/work.bin"
+printf 'y%.0s' {1..2000} >"$inc11/active_inner-2222/s-1/work.bin"
+printf 'z%.0s' {1..1000} >"$inc11/fresh_crate-3333/s-1/work.bin"
+# old_crate 整体置为 2025-01-01（远超 7 天）
+touch -t 202501010000 "$inc11/old_crate-1111/s-1/work.bin" "$inc11/old_crate-1111/s-1" "$inc11/old_crate-1111"
+# active_inner 目录 mtime 很旧，但内部文件是刚刚写的，必须判定为活跃
+touch -t 202501010000 "$inc11/active_inner-2222" "$inc11/active_inner-2222/s-1"
+
+# 不传 --max-age-days 时不得删除过期单元
+bash "$SCRIPT" --apply --target "$t11" --min-age 0 >/dev/null 2>&1 || fail "D5 default apply failed"
+[ -d "$inc11/old_crate-1111" ] || fail "D5 deleted expired unit without --max-age-days"
+n=$((n + 1)); pass "D5 is off by default when --max-age-days is omitted"
+
+# 预演报告过期单元但不删
+out="$(bash "$SCRIPT" --target "$t11" --max-age-days 7 --min-age 0 2>/dev/null)" || fail "D5 dry-run failed"
+grep -q "过期增量单元    : 1 个目录" <<<"$out" \
+  || { printf '%s\n' "$out" >&2; fail "D5 dry-run did not report 1 expired unit"; }
+[ -d "$inc11/old_crate-1111" ] || fail "D5 dry-run deleted expired unit"
+n=$((n + 1)); pass "D5 dry-run reports expired unit without deleting"
+
+# --apply 删除过期单元，保留活跃单元（含目录旧但内部文件新）
+bash "$SCRIPT" --apply --target "$t11" --max-age-days 7 --min-age 0 >/dev/null 2>&1 || fail "D5 apply failed"
+[ -d "$inc11/old_crate-1111" ] && fail "D5 kept expired incremental unit"
+[ -d "$inc11/active_inner-2222" ] || fail "D5 deleted unit whose inner file is fresh"
+[ -d "$inc11/fresh_crate-3333" ] || fail "D5 deleted fresh incremental unit"
+n=$((n + 1)); pass "D5 removes expired units and preserves units with fresh inner files"
+
+# --skip-rcgu-o 跳过 D2 但仍执行 D4
+t12="$tmp/t12"; d12="$t12/debug/deps"; f12="$t12/debug/.fingerprint"
+mkdir -p "$d12" "$f12/app-1111111111111111" "$f12/app-2222222222222222"
+printf 'o%.0s' {1..500} >"$d12/orphan-aaaaaaaaaaaaaaaa.0.rcgu.o"
+: >"$f12/app-1111111111111111/bin-app.json"
+: >"$f12/app-2222222222222222/bin-app.json"
+printf 'old' >"$d12/app-1111111111111111"; chmod +x "$d12/app-1111111111111111"
+printf 'new' >"$d12/app-2222222222222222"; chmod +x "$d12/app-2222222222222222"
+touch -t 202501010000 "$d12/app-1111111111111111"
+touch -t 202601020000 "$d12/app-2222222222222222"
+bash "$SCRIPT" --apply --skip-rcgu-o --target "$t12" --min-age 0 >/dev/null 2>&1 || fail "--skip-rcgu-o failed"
+[ -f "$d12/orphan-aaaaaaaaaaaaaaaa.0.rcgu.o" ] || fail "--skip-rcgu-o still deleted .rcgu.o"
+[ -e "$d12/app-1111111111111111" ] && fail "--skip-rcgu-o skipped D4 stale binary"
+[ -x "$d12/app-2222222222222222" ] || fail "--skip-rcgu-o deleted newest binary"
+n=$((n + 1)); pass "--skip-rcgu-o skips D2 while keeping D4 active"
+
+# --max-age-days 参数校验
+bash "$SCRIPT" --max-age-days abc >/dev/null 2>&1 && fail "accepted non-integer --max-age-days"
+n=$((n + 1)); pass "--max-age-days rejects non-integer values"
 
 printf '\n%d passed\n' "$n"

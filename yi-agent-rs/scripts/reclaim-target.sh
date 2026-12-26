@@ -22,12 +22,14 @@
 # 注意：这个脚本本身不是必需的修复。`[profile.dev] split-debuginfo = "packed"`
 # 让新构建不再产生 `.o`；本脚本负责清理历史上已经堆积的存量。
 #
-# 四项判据：
+# 六项判据：
 #   D1 旧增量会话 —— incremental/ 下每个单元目录只留最新会话
 #   D2 孤儿与未被引用 `.o` —— 无同名 rlib 即孤儿；否则按二进制 N_OSO 引用集判定
 #   D3 `--prune-units=N` —— 每个 crate 只留最新 N 个单元目录（默认关：
 #                           实测 27→1 会让重编从 0.85s 变 3.22s）
 #   D4 陈旧二进制与 dSYM —— 同一 (crate, 目标类型) 只留最新一个
+#   D5 `--max-age-days N` —— 过期增量单元目录（目录及内部文件最大 mtime >= N 天）
+#   D6 `--max-age-days N` —— 旧世代 `.rlib`/`.rmeta`/`build/`（同 crate 保留最新 2 个 hash）
 #
 # 用法：
 #   bash scripts/reclaim-target.sh                 # 预演（默认，只报告不删）
@@ -35,7 +37,10 @@
 #   --include-worktrees     同时清 .worktrees/* 的 target
 #   --target DIR            只清指定 target 目录
 #   --skip-incremental      跳过 D1
-#   --skip-deps             跳过 D2 与 D4
+#   --skip-deps             跳过 D2、D4 与 D6
+#   --skip-rcgu-o           仅跳过 D2（.rcgu.o 扫描），保留 D4 与 D6
+#   --max-age-days N        启用 D5/D6，清理超过 N 天的过期单元与旧世代库产物（默认 0 关闭）
+#   --auto                  自动回收预设：等价于 --apply --skip-rcgu-o --max-age-days 7
 #   --prune-units N         启用 D3，每个 crate 留最新 N 个单元目录
 #   --min-age N             跳过 mtime 在 N 秒以内的候选（默认 600）
 #   --force                 编译锁被持有时仍执行
@@ -51,12 +56,26 @@ SKIP_INCREMENTAL=0
 PRUNE_UNITS=0
 MIN_AGE=600
 FORCE=0
+SKIP_RCGU_O=0
+MAX_AGE_DAYS=0
+EXPLICIT_MAX_AGE_DAYS=0
+AUTO_MODE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) MODE="apply" ;;
     --include-worktrees) INCLUDE_WORKTREES=1 ;;
     --skip-deps) SKIP_DEPS=1 ;;
     --skip-incremental) SKIP_INCREMENTAL=1 ;;
+    --skip-rcgu-o) SKIP_RCGU_O=1 ;;
+    --max-age-days)
+      shift
+      MAX_AGE_DAYS="${1:-}"
+      EXPLICIT_MAX_AGE_DAYS=1
+      case "$MAX_AGE_DAYS" in
+        ''|*[!0-9]*) echo "reclaim-target: --max-age-days 需要一个非负整数（得到 '${MAX_AGE_DAYS:-}'）" >&2; exit 1 ;;
+      esac
+      ;;
+    --auto) AUTO_MODE=1 ;;
     --prune-units)
       shift
       PRUNE_UNITS="${1:-}"
@@ -81,6 +100,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+if [ "$AUTO_MODE" = "1" ]; then
+  MODE="apply"
+  SKIP_RCGU_O=1
+  if [ "$EXPLICIT_MAX_AGE_DAYS" = "0" ]; then
+    MAX_AGE_DAYS=7
+  fi
+fi
 
 RS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$RS_DIR/.." && pwd)"
@@ -195,6 +222,71 @@ for prof in os.listdir(root):
 print(f"{removed}\t{freed}")
 PY
 }
+
+# D5：--max-age-days N —— 清理超过 N 天未更新的 incremental/<unit>/ 整个单元目录。
+# 活跃时间取目录本身及其全部子文件的最大 mtime，避免误删仍在写入的单元。
+_run_expired_units() { python3 - "$1" "$2" "$3" "$4" <<'PY'
+import os, shutil, sys, time
+root, max_days, min_age, mode = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+now = time.time()
+cutoff = now - max_days * 86400
+dirs = files = size = 0
+if max_days > 0:
+    for prof in sorted(os.listdir(root)):
+        inc = os.path.join(root, prof, "incremental")
+        if not os.path.isdir(inc):
+            continue
+        for unit in os.scandir(inc):
+            if not unit.is_dir(follow_symlinks=False):
+                continue
+            try:
+                latest = unit.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                continue
+            u_files = 0
+            u_bytes = 0
+            for r, _ds, fs in os.walk(unit.path):
+                try:
+                    rmt = os.lstat(r).st_mtime
+                    if rmt > latest:
+                        latest = rmt
+                except OSError:
+                    pass
+                for f in fs:
+                    p = os.path.join(r, f)
+                    try:
+                        st = os.lstat(p)
+                        u_files += 1
+                        u_bytes += st.st_size
+                        if st.st_mtime > latest:
+                            latest = st.st_mtime
+                    except OSError:
+                        pass
+            if latest > cutoff:
+                continue
+            if min_age > 0 and now - latest < min_age:
+                continue
+            if mode == "apply":
+                try:
+                    shutil.rmtree(unit.path)
+                    dirs += 1
+                    files += u_files
+                    size += u_bytes
+                except OSError:
+                    pass
+            else:
+                dirs += 1
+                files += u_files
+                size += u_bytes
+if mode == "apply":
+    print(f"{dirs}\t{size}")
+else:
+    print(f"{dirs}\t{files}\t{size}")
+PY
+}
+
+scan_expired_units() { _run_expired_units "$1" "${2:-0}" "${3:-0}" dry; }
+apply_expired_units() { _run_expired_units "$1" "${2:-0}" "${3:-0}" apply; }
 
 # D3：--prune-units=N —— 每个 crate 前缀下只保留 mtime 最新的 N 个单元目录。
 #
@@ -588,9 +680,17 @@ for t in "${TARGETS[@]}"; do
     say "   incremental 旧会话: 已跳过（--skip-incremental）"
   fi
 
+  # ---- D5: incremental 过期单元目录 ----
+  d5_dirs=0; d5_files=0; d5_bytes=0
+  if [ "$SKIP_INCREMENTAL" = "0" ] && [ "$MAX_AGE_DAYS" -gt 0 ]; then
+    line="$(scan_expired_units "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D5 扫描失败：$t"; line=$'0\t0\t0'; }
+    IFS=$'\t' read -r d5_dirs d5_files d5_bytes <<<"$line"
+    say "   过期增量单元    : $d5_dirs 个目录 / $d5_files 个文件，$(human "$d5_bytes")"
+  fi
+
   # ---- D2: deps 孤儿 + 未被引用的 .o ----
   oc=0; of=0; ob=0; uf=0; ub=0; tk=0; tf=0; skipped=0
-  if [ "$SKIP_DEPS" = "0" ]; then
+  if [ "$SKIP_DEPS" = "0" ] && [ "$SKIP_RCGU_O" = "0" ]; then
     line="$(scan_deps "$t" "$MIN_AGE" 2>/dev/null)" || { say "!! 扫描失败：$t"; line=$'0\t0\t0\t0\t0\t0\t0\t0'; }
     IFS=$'\t' read -r oc of ob uf ub tk tf skipped <<<"$line"
     say "   .rcgu.o 文件数  : ${tf}（属 ${tk} 个编译单元）"
@@ -601,6 +701,8 @@ for t in "${TARGETS[@]}"; do
     else
       say "   未被引用的 .o   : $uf 个文件，$(human "$ub")"
     fi
+  elif [ "$SKIP_DEPS" = "0" ]; then
+    say "   .rcgu.o         : 已跳过（--skip-rcgu-o）"
   else
     say "   deps            : 已跳过（--skip-deps）"
   fi
@@ -620,6 +722,12 @@ for t in "${TARGETS[@]}"; do
       say "   D1 已删除       : $rm1 个会话目录，回收 $(human "$fr1")"
       grand_freed=$((grand_freed + fr1))
       grand_d1_dirs=$((grand_d1_dirs + rm1))
+    fi
+    if [ "$d5_dirs" -gt 0 ]; then
+      res="$(apply_expired_units "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D5 清理失败：$t"; res=$'0\t0'; }
+      IFS=$'\t' read -r rm5 fr5 <<<"$res"
+      say "   D5 已删除       : $rm5 个过期增量单元，回收 $(human "$fr5")"
+      grand_freed=$((grand_freed + fr5))
     fi
     if [ "$of" -gt 0 ] || [ "$uf" -gt 0 ]; then
       res="$(apply_clean "$t" "$MIN_AGE")" || { say "!! 清理失败：$t"; res=$'0\t0'; }
@@ -641,7 +749,7 @@ for t in "${TARGETS[@]}"; do
         grand_freed=$((grand_freed + fr3))
       fi
     fi
-    if [ "$d1_dirs" -eq 0 ] && [ "$of" -eq 0 ] && [ "$uf" -eq 0 ] && [ "$PRUNE_UNITS" -eq 0 ] && [ "$sb" -eq 0 ]; then
+    if [ "$d1_dirs" -eq 0 ] && [ "$d5_dirs" -eq 0 ] && [ "$of" -eq 0 ] && [ "$uf" -eq 0 ] && [ "$PRUNE_UNITS" -eq 0 ] && [ "$sb" -eq 0 ]; then
       say "   结论            : 无需清理"
     else
       after="$(du -sm "$t" 2>/dev/null | cut -f1)"
