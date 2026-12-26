@@ -1113,6 +1113,10 @@ async fn resume_replays_every_item_for_long_threads() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2950,6 +2954,10 @@ async fn gated_resume_fixture(
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -3209,6 +3217,10 @@ async fn history_first_fixture_with_usage_and_partial(
                 usage: Some(usage.clone()),
                 usage_total: Some(usage.clone()),
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -3221,6 +3233,7 @@ async fn history_first_fixture_with_usage_and_partial(
                 messages: Vec::new(),
                 usage: Some(usage.clone()),
                 usage_total: Some(usage),
+                started_at: None,
             },
         )
         .unwrap();
@@ -3375,6 +3388,10 @@ async fn a_failed_activation_keeps_the_recovered_partial_on_disk() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -3400,6 +3417,7 @@ async fn a_failed_activation_keeps_the_recovered_partial_on_disk() {
                 messages: Vec::new(),
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -3582,6 +3600,10 @@ fn seed_cold_thread_with_history(dir: &std::path::Path, tid: &str, n: usize) -> 
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -3814,6 +3836,10 @@ async fn compact_tool_calls_can_be_rehydrated_with_thread_read_item() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();

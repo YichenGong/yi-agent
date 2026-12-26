@@ -586,6 +586,7 @@ mod read_items_tests {
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
             },
+            turn_timings: Vec::new(),
         }
     }
 
@@ -680,6 +681,10 @@ mod read_items_tests {
                     usage: None,
                     usage_total: None,
                     messages: vec![],
+                    turn_id: None,
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
                 },
             )
             .unwrap();

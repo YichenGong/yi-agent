@@ -2446,6 +2446,10 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2470,6 +2474,7 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
                 messages: vec![],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -2569,6 +2574,10 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2594,6 +2603,7 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
                 messages: vec![],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();

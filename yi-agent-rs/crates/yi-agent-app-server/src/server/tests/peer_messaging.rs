@@ -565,6 +565,10 @@ async fn send_to_session_delivers_across_projects_for_hot_idle_and_cold_targets(
                 usage: None,
                 usage_total: None,
                 messages: vec![prior_user, prior_assistant],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();

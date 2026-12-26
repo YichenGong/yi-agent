@@ -66,6 +66,7 @@ pub(crate) fn build_partial(
         messages,
         usage,
         usage_total,
+        started_at: None,
     }
 }
 /// 尽力写一次 checkpoint：失败只记 stderr，绝不打断 turn。
@@ -142,6 +143,10 @@ pub(crate) async fn persist_and_finish_turn(
         usage: last_usage,
         usage_total,
         messages: persisted_messages,
+        turn_id: None,
+        started_at: None,
+        completed_at: None,
+        duration_ms: None,
     };
     // append 失败则跳过 meta 维护：避免出现"幽灵" thread。
     let persisted = store
@@ -158,6 +163,7 @@ pub(crate) async fn persist_and_finish_turn(
                 messages,
                 usage,
                 usage_total,
+                ..
             },
         ) = (turn_id, &record)
         {
@@ -170,6 +176,7 @@ pub(crate) async fn persist_and_finish_turn(
                     messages: messages.clone(),
                     usage: usage.clone(),
                     usage_total: usage_total.clone(),
+                    started_at: None,
                 },
             );
         }

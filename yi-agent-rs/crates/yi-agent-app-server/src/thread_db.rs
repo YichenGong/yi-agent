@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use yi_agent_core::Message;
 
 use crate::protocol::{Item, item_id};
-use crate::thread_store::{TurnLine, TurnUsage, UsageTotals};
+use crate::thread_store::{TurnLine, TurnTimingRecord, TurnUsage, UsageTotals};
 
 /// How many newest rows [`ThreadDb::scan`] will walk looking for the last
 /// non-empty agent message before giving up.
@@ -107,6 +107,7 @@ pub(crate) struct DbPageResult {
     pub anchor_missing: bool,
     pub usage: Option<TurnUsage>,
     pub totals: UsageTotals,
+    pub turn_timings: Vec<TurnTimingRecord>,
 }
 
 #[derive(Debug)]
@@ -116,6 +117,7 @@ pub(crate) struct DbFullThread {
     pub usage: Option<TurnUsage>,
     pub totals: UsageTotals,
     pub has_rows: bool,
+    pub turn_timings: Vec<TurnTimingRecord>,
 }
 
 impl DbFullThread {
@@ -127,6 +129,7 @@ impl DbFullThread {
             usage: None,
             totals: UsageTotals::default(),
             has_rows: false,
+            turn_timings: Vec::new(),
         }
     }
 }
@@ -317,6 +320,14 @@ impl ThreadDb {
                  messages_json TEXT NOT NULL,
                  usage_json TEXT,
                  totals_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS thread_turn_timings (
+                 thread_id TEXT NOT NULL,
+                 turn_id TEXT NOT NULL,
+                 started_at INTEGER NOT NULL,
+                 completed_at INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 PRIMARY KEY (thread_id, turn_id)
              );",
         )
         .map_err(db_err)?;
@@ -331,6 +342,10 @@ impl ThreadDb {
             usage,
             usage_total,
             messages,
+            turn_id,
+            started_at,
+            completed_at,
+            duration_ms,
         } = turn;
 
         let mut next_seq: i64 = tx
@@ -403,7 +418,112 @@ impl ThreadDb {
         )
         .map_err(db_err)?;
 
+        // 只有 `turn_id` 与三份计时字段齐全才落库：`thread_turn_timings` 的三列是
+        // `NOT NULL`，半份计时（老日志 / 尚未收尾的回合）一律不插行。
+        if let Some(rec) = crate::thread_store::TurnTimingRecord::from_turn_fields(
+            turn_id.as_deref(),
+            *started_at,
+            *completed_at,
+            *duration_ms,
+        ) {
+            let completed_at = rec
+                .completed_at
+                .expect("from_turn_fields guarantees completed_at");
+            let duration_ms = rec
+                .duration_ms
+                .expect("from_turn_fields guarantees duration_ms");
+            tx.execute(
+                "INSERT OR REPLACE INTO thread_turn_timings
+                 (thread_id, turn_id, started_at, completed_at, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    thread_id,
+                    rec.turn_id,
+                    rec.started_at,
+                    completed_at,
+                    duration_ms as i64,
+                ],
+            )
+            .map_err(db_err)?;
+        }
+
         tx.commit().map_err(db_err)
+    }
+
+    /// 该会话所有已落盘的每回合耗时，按 `started_at ASC` 排序。
+    ///
+    /// 库里没有这个会话（甚至还没有 `threads.db` 文件）时返回空 `Vec`——冷读
+    /// 不该因为查一个可选扩展而创建数据库文件。
+    ///
+    /// 热路径（`read_items_page` / `load` / `restore_for_driver`）不自开连接：
+    /// 它们直接用同一连接里 `DbPageResult` / `DbFullThread` 的 `turn_timings`。
+    /// 这个入口留给测试与 `test-support` 观察，与同文件的 `observe_*` 同口径。
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn read_turn_timings(&self, thread_id: &str) -> io::Result<Vec<TurnTimingRecord>> {
+        if !self.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = self.open_conn()?;
+        Self::read_turn_timings_on(&conn, thread_id)
+    }
+
+    fn read_turn_timings_on(
+        conn: &Connection,
+        thread_id: &str,
+    ) -> io::Result<Vec<TurnTimingRecord>> {
+        // 老库（本特性之前的 `threads.db`）没有这张表，且只读连接不会跑
+        // `CREATE TABLE IF NOT EXISTS`：缺表等同「没有任何 timing」，不是错误。
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'thread_turn_timings')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if !has_table {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT turn_id, started_at, completed_at, duration_ms
+                 FROM thread_turn_timings
+                 WHERE thread_id = ?1
+                 ORDER BY started_at ASC, turn_id ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                let duration_ms: i64 = r.get(3)?;
+                Ok(TurnTimingRecord {
+                    turn_id: r.get(0)?,
+                    started_at: r.get(1)?,
+                    completed_at: Some(r.get(2)?),
+                    duration_ms: Some(duration_ms.max(0) as u64),
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    /// 分叉会话：把源会话的 `thread_turn_timings` 原样复制到新 `thread_id` 下。
+    ///
+    /// `thread_turn_timings` 以 `thread_id` 为键，不随 `thread_items` 一起复制，
+    /// 必须显式搬一次；单事务 `INSERT OR REPLACE` 保证幂等。
+    pub(crate) fn copy_turn_timings(&self, from: &str, to: &str) -> io::Result<usize> {
+        let mut conn = self.open_conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let copied = tx
+            .execute(
+                "INSERT OR REPLACE INTO thread_turn_timings
+                     (thread_id, turn_id, started_at, completed_at, duration_ms)
+                 SELECT ?2, turn_id, started_at, completed_at, duration_ms
+                 FROM thread_turn_timings WHERE thread_id = ?1",
+                params![from, to],
+            )
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(copied)
     }
 
     /// Idempotent migration write: inserts legacy turns only if this thread
@@ -538,6 +658,7 @@ impl ThreadDb {
             .query_map(params![thread_id, fetch], |r| r.get::<_, String>(0))
             .map_err(db_err)?;
         let (items, has_older) = decode_desc_page(rows, thread_id, limit)?;
+        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
         Ok(DbPageResult {
             items,
             has_older,
@@ -545,6 +666,7 @@ impl ThreadDb {
             anchor_missing: false,
             usage,
             totals,
+            turn_timings,
         })
     }
 
@@ -565,6 +687,7 @@ impl ThreadDb {
                 anchor_missing: true,
                 usage,
                 totals,
+                turn_timings: Self::read_turn_timings_on(&conn, thread_id)?,
             });
         };
         let fetch = (limit as i64).saturating_add(1);
@@ -582,6 +705,7 @@ impl ThreadDb {
             })
             .map_err(db_err)?;
         let (items, has_older) = decode_desc_page(rows, thread_id, limit)?;
+        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
         Ok(DbPageResult {
             items,
             has_older,
@@ -589,6 +713,7 @@ impl ThreadDb {
             anchor_missing: false,
             usage,
             totals,
+            turn_timings,
         })
     }
 
@@ -618,6 +743,7 @@ impl ThreadDb {
             .query_map(params![thread_id, anchor_seq], |r| r.get::<_, String>(0))
             .map_err(db_err)?;
         let items = decode_items(rows, thread_id, false)?;
+        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
         Ok(DbPageResult {
             items,
             has_older: false,
@@ -625,6 +751,7 @@ impl ThreadDb {
             anchor_missing: false,
             usage,
             totals,
+            turn_timings,
         })
     }
 
@@ -643,6 +770,7 @@ impl ThreadDb {
             .map_err(db_err)?;
         let items = decode_items(rows, thread_id, false)?;
         let total_count = items.len();
+        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
         Ok(DbPageResult {
             items,
             has_older: false,
@@ -650,6 +778,7 @@ impl ThreadDb {
             anchor_missing: false,
             usage,
             totals,
+            turn_timings,
         })
     }
 
@@ -663,6 +792,7 @@ impl ThreadDb {
         let conn = self.open_conn()?;
         let (usage, totals) = Self::read_usage_and_totals(&conn, thread_id)?;
         let total_count = Self::count_items(&conn, thread_id)?;
+        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
         Ok(DbPageResult {
             items: Vec::new(),
             has_older: false,
@@ -670,6 +800,7 @@ impl ThreadDb {
             anchor_missing: false,
             usage,
             totals,
+            turn_timings,
         })
     }
 
@@ -743,12 +874,15 @@ impl ThreadDb {
             None => (Vec::new(), None, UsageTotals::default()),
         };
 
+        let turn_timings = Self::read_turn_timings_on(conn, thread_id)?;
+
         Ok(DbFullThread {
             items,
             messages,
             usage,
             totals,
             has_rows,
+            turn_timings,
         })
     }
 
@@ -846,8 +980,14 @@ impl ThreadDb {
                 params![thread_id],
             )
             .map_err(db_err)?;
+        let n3 = tx
+            .execute(
+                "DELETE FROM thread_turn_timings WHERE thread_id = ?1",
+                params![thread_id],
+            )
+            .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
-        Ok(n1 > 0 || n2 > 0)
+        Ok(n1 > 0 || n2 > 0 || n3 > 0)
     }
 }
 
@@ -882,6 +1022,10 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text(msg_text.into())],
             }],
+            turn_id: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
         }
     }
 

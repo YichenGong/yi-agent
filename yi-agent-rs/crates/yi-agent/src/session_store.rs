@@ -192,6 +192,10 @@ impl TuiSessionStore {
                 usage,
                 usage_total,
                 messages: messages.to_vec(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
     }
@@ -253,6 +257,10 @@ impl TuiSessionStore {
                 usage: None,
                 usage_total: None,
                 messages: new_messages.to_vec(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
     }

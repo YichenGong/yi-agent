@@ -50,6 +50,10 @@ fn seed_cold_thread(
                 usage: None,
                 usage_total: None,
                 messages,
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();

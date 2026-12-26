@@ -79,6 +79,10 @@ fn seed(store: &ThreadStore, id: &str, question: &str, answer: &str) {
                         answer.into(),
                     )]),
                 ],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
