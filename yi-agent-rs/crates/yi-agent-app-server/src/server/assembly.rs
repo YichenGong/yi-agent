@@ -519,8 +519,9 @@ pub(crate) fn attach_persistent_mode(
     let decision = agent.decision_rx();
     let live_settings = agent.live_settings_source();
     let provider_turn_gate = agent.provider_turn_gate();
-    let mut rebuilt = yi_agent_core::Agent::new(provider.clone(), Arc::new(registry), config.clone())
-        .with_session_arc(session_handle);
+    let mut rebuilt =
+        yi_agent_core::Agent::new(provider.clone(), Arc::new(registry), config.clone())
+            .with_session_arc(session_handle);
     if let (Some(checker), Some(rx)) = (permission, decision) {
         rebuilt = rebuilt.with_permission(checker, rx);
     }

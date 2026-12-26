@@ -1330,7 +1330,8 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
         let peer_inbox = crate::peer_messaging::PeerInbox::new();
         let peer_gate: crate::peer_gate::PeerMessagingGate = crate::peer_gate::constant(false);
-        let persistent_gate: crate::persistent_gate::PersistentGate = crate::persistent_gate::constant(false);
+        let persistent_gate: crate::persistent_gate::PersistentGate =
+            crate::persistent_gate::constant(false);
         let flow = {
             let mut state = crate::rpc::AppState {
                 hub: &hub,

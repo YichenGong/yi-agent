@@ -183,11 +183,11 @@ pub(crate) use assembly::attach_cwd_runtime;
 #[allow(unused_imports)]
 pub(crate) use assembly::{
     RuntimeTooling, SESSION_EXTRA_ROOTS, SESSION_MODEL_REF, SESSION_REASONING_EFFORT,
-    attach_cwd_runtime_with, attached_runtimes, build_runtime_tooling, attach_persistent_mode, current_session_extra_roots,
-    current_session_model_ref, current_session_reasoning_effort, detach_unused_runtimes,
-    rebuild_thread_agent_with_theme, register_theme_tool, registry_with_theme_tool,
-    with_session_extra_roots, with_session_model_ref, with_session_reasoning_effort,
-    wrap_for_delegation,
+    attach_cwd_runtime_with, attach_persistent_mode, attached_runtimes, build_runtime_tooling,
+    current_session_extra_roots, current_session_model_ref, current_session_reasoning_effort,
+    detach_unused_runtimes, rebuild_thread_agent_with_theme, register_theme_tool,
+    registry_with_theme_tool, with_session_extra_roots, with_session_model_ref,
+    with_session_reasoning_effort, wrap_for_delegation,
 };
 
 /// 决定「这个项目的 runtime 现在能不能回收」所需的全部事实。
