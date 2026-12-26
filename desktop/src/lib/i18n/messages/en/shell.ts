@@ -397,6 +397,9 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   // home.* — empty-session home view (centered main canvas)
   // ══════════════════════════════════════════════════════════════════════════
   "home.headline": "Build your future.",
+  "home.workspace.pick": "Choose workspace…",
+  "home.workspace.aria": "Select workspace",
+  "home.workspace.browse": "Browse another folder…",
 
   // ══════════════════════════════════════════════════════════════════════════
   // updater.* — sidebar bottom-right auto-update button
