@@ -1,5 +1,11 @@
 # yi-agent-core
 
+## `act_phase` 跨 await span guard 清理（spec 2026-12-26-read-document-blocking-isolation-design）
+
+设计见 [`read_document` 异步阻塞隔离、超时保护与 `act_phase` Span 修复设计](../superpowers/specs/2026-12-26-read-document-blocking-isolation-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-26-read-document-blocking-isolation.md)。
+
+- [x] 删除 `act_phase` 工具调用 future 内的同步 span guard — `act_phase`（`crates/yi-agent-core/src/agent.rs:2423`）的 `checked_uses` 映射（`:2540`）内曾用 `let _enter = info_span!("tool_call", ...).enter();` 持有跨 `.await` 的同步 guard（跨 `await` 悬挂会把 span 带到其他任务，易触发 "tracing span entered across await" 类误归属）；现该段（`:2547` `tool call start`）只依赖外层 `.instrument(info_span!("tool", name = %name, id = %id))`（`:2667`）驱动正确 span，不再有本地 `enter()`。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-core`（575 passed） — [spec](../superpowers/specs/2026-12-26-read-document-blocking-isolation-design.md) §3.3 · [plan](../superpowers/plans/2026-12-26-read-document-blocking-isolation.md) Task 2
+
 ## Decode 速度抗缓冲突发：`ToolUseStart` 首字打点（spec 2026-12-25-decode-speed-burst-guard-design）
 
 设计见 [Decode 速度抗缓冲突发与 ToolUseStart 首字打点设计](../superpowers/specs/2026-12-25-decode-speed-burst-guard-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-25-decode-speed-burst-guard.md)。

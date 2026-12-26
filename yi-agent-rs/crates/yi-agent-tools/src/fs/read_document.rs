@@ -31,9 +31,14 @@ const EQUIV_TABLE: &str = include_str!("unicode/EquivalentUnifiedIdeograph.txt")
 const DEFAULT_MAX_CHARS: usize = 100_000;
 const MAX_CHARS_ENV: &str = "YI_AGENT_READ_DOCUMENT_MAX_CHARS";
 
+/// 单次文档读取与解析的默认超时（秒）。
+const DEFAULT_EXTRACT_TIMEOUT_SECS: u64 = 60;
+const TIMEOUT_SECS_ENV: &str = "YI_AGENT_READ_DOCUMENT_TIMEOUT_SECS";
+
 pub struct ReadDocumentTool {
     ctx: Arc<ToolsContext>,
     max_chars: usize,
+    timeout: std::time::Duration,
 }
 
 impl ReadDocumentTool {
@@ -41,8 +46,27 @@ impl ReadDocumentTool {
         Self {
             ctx,
             max_chars: resolve_max_chars(),
+            timeout: resolve_extract_timeout(),
         }
     }
+
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+fn parse_timeout_secs(raw: Option<&str>) -> std::time::Duration {
+    let secs = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_EXTRACT_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+fn resolve_extract_timeout() -> std::time::Duration {
+    let raw = std::env::var(TIMEOUT_SECS_ENV).ok();
+    parse_timeout_secs(raw.as_deref())
 }
 
 fn resolve_max_chars() -> usize {
@@ -469,29 +493,64 @@ impl ReadDocumentTool {
         sheet: Option<&str>,
         rows: Option<(u32, u32)>,
     ) -> Result<String, ToolsError> {
-        let size = std::fs::metadata(path).map_err(ToolsError::Io)?.len();
-        if size > MAX_DOCUMENT_BYTES {
-            return Err(ToolsError::DocumentTooLarge {
-                size,
-                max: MAX_DOCUMENT_BYTES,
-            });
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let bytes = read_bounded(path, MAX_DOCUMENT_BYTES as usize)?;
-        read_document_body(
-            &bytes,
-            &path.display().to_string(),
-            &ext,
-            pages,
-            sheet,
-            rows,
-            self.max_chars,
-        )
+        let path = path.to_path_buf();
+        let sheet = sheet.map(str::to_owned);
+        let max_chars = self.max_chars;
+        run_blocking_with_timeout(self.timeout, move || {
+            extract_sync(&path, pages, sheet.as_deref(), rows, max_chars)
+        })
+        .await
     }
+}
+
+async fn run_blocking_with_timeout<F>(
+    timeout: std::time::Duration,
+    work: F,
+) -> Result<String, ToolsError>
+where
+    F: FnOnce() -> Result<String, ToolsError> + Send + 'static,
+{
+    let handle = tokio::task::spawn_blocking(work);
+    match tokio::time::timeout(timeout, handle).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(join_err)) => Err(ToolsError::DocumentParse(format!(
+            "document parse task failed: {join_err}"
+        ))),
+        Err(_elapsed) => Err(ToolsError::DocumentTimeout {
+            seconds: timeout.as_secs().max(1),
+        }),
+    }
+}
+
+fn extract_sync(
+    path: &Path,
+    pages: Option<(u32, u32)>,
+    sheet: Option<&str>,
+    rows: Option<(u32, u32)>,
+    max_chars: usize,
+) -> Result<String, ToolsError> {
+    let size = std::fs::metadata(path).map_err(ToolsError::Io)?.len();
+    if size > MAX_DOCUMENT_BYTES {
+        return Err(ToolsError::DocumentTooLarge {
+            size,
+            max: MAX_DOCUMENT_BYTES,
+        });
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes = read_bounded(path, MAX_DOCUMENT_BYTES as usize)?;
+    read_document_body(
+        &bytes,
+        &path.display().to_string(),
+        &ext,
+        pages,
+        sheet,
+        rows,
+        max_chars,
+    )
 }
 
 /// Read at most `limit` bytes, failing when the file is larger.
@@ -708,6 +767,7 @@ mod tests {
         let tool = ReadDocumentTool {
             ctx: Arc::new(ToolsContext::new(tmp.path().to_path_buf())),
             max_chars: 10,
+            timeout: std::time::Duration::from_secs(60),
         };
 
         let result = tool.call(serde_json::json!({ "path": "long.txt" })).await;
@@ -1069,5 +1129,123 @@ mod tests {
             }
             other => panic!("expected DocumentParse error, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_timeout_secs_uses_default_on_missing_or_invalid_values() {
+        assert_eq!(parse_timeout_secs(None), std::time::Duration::from_secs(60));
+        assert_eq!(
+            parse_timeout_secs(Some("")),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_timeout_secs(Some("0")),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_timeout_secs(Some("abc")),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_timeout_secs(Some(" 120 ")),
+            std::time::Duration::from_secs(120)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_blocking_with_timeout_does_not_block_async_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let other_task_completed = Arc::new(AtomicBool::new(false));
+        let flag = other_task_completed.clone();
+
+        let other = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let result = run_blocking_with_timeout(std::time::Duration::from_secs(5), || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            Ok("done".to_string())
+        })
+        .await;
+
+        // Check the flag before awaiting `other`: on a current_thread runtime this can only be
+        // set if the sibling task was polled while `run_blocking_with_timeout` was still in
+        // flight. If extraction blocked the worker synchronously, the flag would still be false
+        // here (awaiting `other` afterwards would hide that regression).
+        assert!(
+            other_task_completed.load(Ordering::SeqCst),
+            "sibling async task must make progress while document extraction blocks"
+        );
+        other.await.unwrap();
+        assert_eq!(result.unwrap(), "done");
+    }
+
+    #[tokio::test]
+    async fn run_blocking_with_timeout_returns_document_timeout_error() {
+        let err = run_blocking_with_timeout(std::time::Duration::from_millis(50), || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Ok("too late".to_string())
+        })
+        .await
+        .expect_err("slow extraction must time out");
+
+        match &err {
+            ToolsError::DocumentTimeout { seconds } => {
+                assert_eq!(*seconds, 1);
+            }
+            other => panic!("expected DocumentTimeout, got: {other:?}"),
+        }
+        let tool_res: ToolResult = err.into();
+        assert!(tool_res.is_error);
+        assert!(
+            matches!(
+                tool_res.content.first(),
+                Some(yi_agent_core::ContentBlock::Text(t)) if t.contains("document parse timed out after 1s")
+            ),
+            "unexpected tool result content: {:?}",
+            tool_res.content
+        );
+    }
+
+    #[tokio::test]
+    async fn run_blocking_with_timeout_turns_join_panic_into_document_parse_error() {
+        let err = run_blocking_with_timeout(
+            std::time::Duration::from_secs(5),
+            || -> Result<String, ToolsError> {
+                panic!("worker boom");
+            },
+        )
+        .await
+        .expect_err("panicking blocking task must become DocumentParse error");
+
+        match err {
+            ToolsError::DocumentParse(msg) => {
+                assert!(
+                    msg.contains("document parse task failed"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("expected DocumentParse, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_blocking_with_timeout_can_be_cancelled_promptly() {
+        let started = std::time::Instant::now();
+        let outcome = tokio::select! {
+            _ = run_blocking_with_timeout(std::time::Duration::from_secs(5), || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                Ok("slow".to_string())
+            }) => "completed",
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => "cancelled",
+        };
+        assert_eq!(outcome, "cancelled");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "cancellation should not wait for blocking extraction; elapsed={:?}",
+            started.elapsed()
+        );
     }
 }
