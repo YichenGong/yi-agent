@@ -1,5 +1,11 @@
 # yi-agent-app-server（GUI app-server）
 
+## `thread/start` 接受 `permissionMode` 与 `reasoningEffort`（spec 2026-12-26-new-thread-draft-workspace-design）
+
+设计见 [新建会话草稿态、默认配置记忆与工作区选择气泡设计](../superpowers/specs/2026-12-26-new-thread-draft-workspace-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-26-new-thread-draft-workspace.md)。草稿态提交首条消息时一次性把用户当前权限模式、模型与推理档位带进 `thread/start`，服务端校验后生效并落盘，未知 `modelRef` 沿用既有的回退默认模型行为，非法/不受支持的 `reasoningEffort` 优雅降级为模型默认。
+
+- [x] `thread/start` 解析 `permissionMode`（兼容 `permission_mode`）并严格校验为 `"normal" | "yolo"`，其余值或非字符串返回 `-32602`；解析 `reasoningEffort`（兼容 `reasoning_effort`），非字符串报 `-32602`，字符串按 7 档白名单 + 目标模型 `supported_efforts` 过滤，不支持则回退 `None`；解析结果传入 `with_session_reasoning_effort` 建 agent，并经 `start_thread_core` 落盘 `ThreadMeta.reasoning_effort`（resume 保持）；响应字段回带实际生效的 `permission_mode` / `reasoning_effort` — `yi-agent-rs/crates/yi-agent-app-server/src/rpc/thread/lifecycle/mod.rs:60`（mode 解析）、`:98`（effort 解析）、`:166`（`with_session_reasoning_effort`）、`:202`（`start_thread_core` 传 `reasoning_effort_override`）、`:276-279`（响应回带）；`yi-agent-rs/crates/yi-agent-app-server/src/server/turn/start.rs:71`（`reasoning_effort_override: Option<String>` 参数）、`:186`（写入 `ThreadMeta.reasoning_effort`）。单测 `yi-agent-rs/crates/yi-agent-app-server/src/server/tests/model_settings.rs:4009`（yolo/high 生效且 resume 保持）、`:4065`（非法 permissionMode → `-32602`）、`:4086`（不支持的 effort 回退）；判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(thread_start_applies_permission_mode_and_reasoning_effort) | test(thread_start_rejects_invalid_permission_mode) | test(thread_start_falls_back_when_reasoning_effort_unsupported)'` — [spec](../superpowers/specs/2026-12-26-new-thread-draft-workspace-design.md) §4 · [plan](../superpowers/plans/2026-12-26-new-thread-draft-workspace.md) Task 1
+
 ## PDF 提取 panic 与 tool_use 修复（spec 2026-12-25-pdf-extract-panic-and-tool-use-repair-design）
 
 设计见 [PDF 单页提取 panic、工具执行隔离与悬垂 `tool_use` 自愈设计](../superpowers/specs/2026-12-25-pdf-extract-panic-and-tool-use-repair-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-25-pdf-extract-panic-and-tool-use-repair.md)。
