@@ -274,8 +274,8 @@ pub(crate) async fn handle(
                         "model": model,
                         "model_ref": model_ref,
                         "permission_mode": mode,
-                        // 新会话无覆盖 ⇒ 上报实际运行值(解析出的条目默认
-                        // 或 cfg;都没有则 null),与实际建出的 agent 同源。
+                        // 上报实际生效值：传入的覆盖（若受支持）或解析出的
+                        // 条目默认/配置值，与实际建出的 agent 同源。
                         "reasoning_effort": reasoning_effort,
                         "preserve_thinking": preserve_thinking,
                     }),

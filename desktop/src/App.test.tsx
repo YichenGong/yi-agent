@@ -13303,6 +13303,37 @@ describe("App 新建会话草稿态", () => {
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
   };
 
+  it("closes an active side conversation when entering the draft from the sidebar", async () => {
+    seedThread();
+    state.sideSupported = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 先进入活动旁支（/side 是唯一入口）。
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/side" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "side/open")).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+
+    clients[0].requests.length = 0;
+    await clickNewThread();
+
+    // 旁支必须被关闭（否则 conversation.kind 仍是 side，草稿首页不出现）。
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "side/close")).toBe(true),
+    );
+    expect(screen.queryByText(/^\/side · /)).toBeNull();
+    expect(screen.getByTestId("workspace-bubble")).toBeTruthy();
+    expect(await screen.findByText("开始构建你的想法")).toBeTruthy();
+    // 草稿不因这次导航建会话。
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+  });
+
   it("enters draft home without calling thread/start and without adding a thread row", async () => {
     seedThread();
     render(<App />);
@@ -13539,6 +13570,12 @@ describe("App 新建会话草稿态", () => {
     );
     render(<App />);
     await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
+    // 记忆 cwd 的优先级要对照 `workspace/list`（spec §2.2）：必须先等工作区列表
+    // 落到侧栏再按快捷键，否则草稿在 workspaces 尚空时解析，记忆值被当作
+    // 「不在列表中」丢弃，结果取决于该 RPC 回包与按键谁先到。
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/remembered"]')).not.toBeNull(),
+    );
 
     act(() => {
       document.dispatchEvent(

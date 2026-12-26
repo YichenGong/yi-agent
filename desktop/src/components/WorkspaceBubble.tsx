@@ -85,7 +85,7 @@ export function WorkspaceBubble({
         <div
           id={menuId}
           role="menu"
-          className="absolute top-full left-0 z-20 mt-1.5 min-w-[240px] max-w-[340px] rounded-xl border border-line-strong bg-raised p-1 shadow-xl"
+          className="absolute top-full left-0 z-20 mt-1.5 max-h-[min(20rem,60vh)] min-w-[240px] max-w-[340px] overflow-y-auto rounded-xl border border-line-strong bg-raised p-1 shadow-xl"
         >
           {workspaces.map((workspace) => {
             const selected = workspace.path === cwd;
@@ -134,10 +134,13 @@ export function WorkspaceBubble({
             );
           })}
 
-          <div className="my-1 border-t border-line/70" />
+          {workspaces.length > 0 && (
+            <div className="my-1 border-t border-line/70" />
+          )}
 
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               close();
               onBrowse();

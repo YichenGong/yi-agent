@@ -486,7 +486,6 @@ describe("useComposerActions draft submit", () => {
 
   it("creates the thread with all draft options, migrates attachments, clears draft and starts the turn", async () => {
     const store = seedStore();
-    store.select(null as unknown as string);
     // 让 store.currentId 回到 null（草稿态没有选中会话）。
     store.clearSelection();
     const attachment: PendingAttachment = {

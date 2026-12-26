@@ -122,4 +122,23 @@ describe("newThreadDefaults", () => {
       mode: "yolo",
     });
   });
+
+  it("does not throw when touching the localStorage getter itself throws", () => {
+    // 沙箱 iframe / 隐私模式下光读 `globalThis.localStorage` 就可能抛
+    // SecurityError：默认 storage 的解析也必须吞掉。
+    const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get: () => {
+        throw new Error("SecurityError");
+      },
+    });
+    try {
+      expect(readNewThreadDefaults("local")).toEqual({});
+      expect(patchNewThreadDefaults("local", { mode: "yolo" })).toEqual({ mode: "yolo" });
+    } finally {
+      if (original) Object.defineProperty(globalThis, "localStorage", original);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  });
 });

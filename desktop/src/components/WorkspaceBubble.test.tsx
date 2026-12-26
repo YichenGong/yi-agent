@@ -85,9 +85,28 @@ describe("WorkspaceBubble", () => {
   it("calls onBrowse and closes the menu when the browse action is clicked", () => {
     const { onBrowse } = renderBubble();
     fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
-    fireEvent.click(screen.getByRole("button", { name: "浏览其他文件夹…" }));
+    const browse = screen.getByRole("menuitem", { name: "浏览其他文件夹…" });
+    fireEvent.click(browse);
 
     expect(onBrowse).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("renders no divider above browse when there are no workspaces", () => {
+    renderBubble({ workspaces: [] });
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+
+    const menu = screen.getByRole("menu");
+    // 空列表时不出现孤立的顶部分隔线。
+    expect(menu.querySelector(".border-t")).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "浏览其他文件夹…" })).toBeTruthy();
+  });
+
+  it("caps the menu height and scrolls so many workspaces stay in the viewport", () => {
+    renderBubble();
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    const classes = screen.getByRole("menu").className.split(/\s+/);
+    expect(classes).toContain("max-h-[min(20rem,60vh)]");
+    expect(classes).toContain("overflow-y-auto");
   });
 });

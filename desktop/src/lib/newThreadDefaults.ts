@@ -22,7 +22,13 @@ function storageKey(slot: Slot): string {
 }
 
 function defaultStorage(): StorageLike | undefined {
-  return globalThis.localStorage as StorageLike | undefined;
+  // 沙箱 iframe / 隐私模式下光是对 `localStorage` 的 getter 就可能抛
+  // SecurityError，故这里也吞掉，兑现「从不抛」契约。
+  try {
+    return globalThis.localStorage as StorageLike | undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function isThreadMode(value: unknown): value is ThreadMode {

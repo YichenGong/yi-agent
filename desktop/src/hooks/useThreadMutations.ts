@@ -208,6 +208,18 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   // 路径，`closeRemotePicker` resolve `null`（取消）。同一时刻只允许一个等待者。
   const pendingDirPickRef = useRef<((path: string | null) => void) | null>(null);
 
+  /**
+   * 以「取消」结束等待中的 `ensureDraftCwd`（若有），并清掉 resolver。
+   *
+   * 同一时刻只允许一个等待者：再次打开远端选择器（浏览 / 关联文件夹 / 再提交
+   * 一次草稿）时，旧的等待者必须先收到 `null`，否则那条 Promise 永远悬着。
+   */
+  const cancelPendingDirPick = (): void => {
+    const stale = pendingDirPickRef.current;
+    pendingDirPickRef.current = null;
+    stale?.(null);
+  };
+
   const maybePrewarmRuntime = (id: string): void => {
     if (!isRemoteClient()) return;
     if (offline || !listSyncedRef.current || !clientRef.current) return;
@@ -248,12 +260,13 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
           // 回包带的是实际生效的模型引用（旧服务端可能缺省 ⇒ null 跟随默认）。
           model_ref: t.model_ref ?? null,
         };
-        // 新会话无覆盖 ⇒ 回包报的是实际**生效值**（解析出的条目默认，或条目/配置都没有
-        // 时的 null）。与 resume 同款：值本身分不出「覆盖」与「条目默认」，交给控件按
-        // 清单条目默认比对折回覆盖。
+        // `thread/start` 也接受 `reasoningEffort` 覆盖；回包报的是实际**生效值**
+        // （传入的覆盖、解析出的条目默认，或条目/配置都没有时的 null）。与 resume 同款：
+        // 值本身分不出「覆盖」与「条目默认」，交给控件按清单条目默认比对折回覆盖。
         fresh.reasoningEffort =
           typeof t.reasoning_effort === "string" ? t.reasoning_effort : null;
-        // 新会话恒 normal，但以响应字段为准（服务端是权威），缺失时回退 normal。
+        // `thread/start` 也接受 `permissionMode` 覆盖；以响应字段为准（服务端是权威），
+        // 缺失时回退 normal。
         fresh.mode = permissionMode;
         store.mutateThread(t.thread_id, () => {});
       });
@@ -384,6 +397,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   const onBrowse = async () => {
     if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current) || isRemoteClient()) {
       remotePickerLinkPrimaryRef.current = null;
+      cancelPendingDirPick();
       setRemotePickerOpen(true);
       return;
     }
@@ -408,11 +422,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     }
     remotePickerLinkPrimaryRef.current = null;
     // 同一时刻只留一个等待者：已有等待者时先以「取消」结束它。
-    if (pendingDirPickRef.current) {
-      const stale = pendingDirPickRef.current;
-      pendingDirPickRef.current = null;
-      stale(null);
-    }
+    cancelPendingDirPick();
     setRemotePickerOpen(true);
     return new Promise<string | null>((resolve) => {
       pendingDirPickRef.current = resolve;
@@ -445,6 +455,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     // 先记下主根，选择器确认后走 `selectRemoteDir` 发 `workspace/link`。
     if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current)) {
       remotePickerLinkPrimaryRef.current = primary;
+      cancelPendingDirPick();
       setRemotePickerOpen(true);
       return;
     }

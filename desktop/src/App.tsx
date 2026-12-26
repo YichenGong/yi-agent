@@ -1765,7 +1765,9 @@ export default function App() {
    * - 默认值按优先级解析：显式 `preferredCwd` → 当前会话 cwd → 记忆 cwd →
    *   第一个可用 workspace → null；
    * - mode / modelRef / reasoningEffort 取本槽位记忆，mode 回退 `"normal"`；
-   * - 清选中并收起会话附属视图（看板/旁支/轨迹/diff），发首条消息时才真正建线。
+   * - 清选中并收起会话附属视图（看板/旁支/轨迹/diff），发首条消息时才真正建线；
+   *   离开活动的旁问必须先 closeSide，否则 `conversation.kind === "side"` 会让用户
+   *   停在旁支视图里，既看不到草稿首页也看不到工作区气泡。
    */
   const enterDraftThread = (preferredCwd?: string | null): void => {
     const currentThreadCwd = current?.info?.cwd ?? null;
@@ -1795,6 +1797,9 @@ export default function App() {
     });
     store.clearSelection();
     sess.setCurrentId(null);
+    // 与切会话同款：新建草稿也是导航，活动旁问要退出并销毁（迟到的 `side/open`
+    // 回包不得把用户拽回旁支，且草稿首页要求 `conversation.kind === "main"`）。
+    sideSessionRef.current.closeSide("new-draft");
     sess.setPanelOpen(false);
     trace.controller.close();
     diff.resetThreadDiff();
