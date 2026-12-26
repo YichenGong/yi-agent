@@ -18,6 +18,33 @@ describe("threadStartParams", () => {
   it("sends the chosen remote directory as cwd (remote slots take cwd too)", () => {
     expect(threadStartParams("/home/me/proj")).toEqual({ cwd: "/home/me/proj" });
   });
+
+  it("sends draft config fields when provided", () => {
+    expect(
+      threadStartParams({
+        cwd: "/p",
+        permissionMode: "yolo",
+        modelRef: "sonnet",
+        reasoningEffort: "high",
+      }),
+    ).toEqual({
+      cwd: "/p",
+      permissionMode: "yolo",
+      modelRef: "sonnet",
+      reasoningEffort: "high",
+    });
+  });
+
+  it("omits null and undefined draft config fields", () => {
+    expect(
+      threadStartParams({
+        cwd: "/p",
+        modelRef: null,
+        reasoningEffort: null,
+      }),
+    ).toEqual({ cwd: "/p" });
+    expect(threadStartParams({})).toEqual({});
+  });
 });
 
 describe("usesLocalPaths", () => {

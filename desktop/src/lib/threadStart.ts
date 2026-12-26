@@ -1,4 +1,12 @@
 import { LOCAL_SLOT, type Slot } from "./slots";
+import type { ThreadMode } from "./threadPermissionMode";
+
+export interface ThreadStartOptions {
+  cwd?: string;
+  permissionMode?: ThreadMode;
+  modelRef?: string | null;
+  reasoningEffort?: string | null;
+}
 
 /**
  * params for `thread/start`.
@@ -9,10 +17,23 @@ import { LOCAL_SLOT, type Slot } from "./slots";
  * 路径只属于本机」时代的规则；服务器模型下它反过来会让新建会话落进 ssh 会话
  * 自己的 `$HOME`，而不是用户明确选中的工作区。
  *
- * `cwd` 缺省时省略该字段，服务端退回 `cfg.workdir`。
+ * `cwd` 缺省时省略该字段，服务端退回 `cfg.workdir`。草稿态还会带上权限模式、
+ * 模型引用与推理档位；`null` / `undefined` 的字段一律省略，交给服务端默认值。
+ * 兼容旧的字符串调用（等价于 `{ cwd }`）。
  */
-export function threadStartParams(cwd?: string): Record<string, string> {
-  return cwd ? { cwd } : {};
+export function threadStartParams(
+  input?: string | ThreadStartOptions,
+): Record<string, string> {
+  if (typeof input === "string") return input ? { cwd: input } : {};
+  if (!input) return {};
+  const out: Record<string, string> = {};
+  if (input.cwd) out.cwd = input.cwd;
+  if (input.permissionMode !== undefined) out.permissionMode = input.permissionMode;
+  if (input.modelRef !== undefined && input.modelRef !== null) out.modelRef = input.modelRef;
+  if (input.reasoningEffort !== undefined && input.reasoningEffort !== null) {
+    out.reasoningEffort = input.reasoningEffort;
+  }
+  return out;
 }
 
 /**
