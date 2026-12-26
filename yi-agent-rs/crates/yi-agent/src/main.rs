@@ -1181,6 +1181,7 @@ fn detach_headless_runtime_root(runtime: &HeadlessRuntimeSession) {
     detach_tui_runtime_root(&runtime.socket_path, &runtime.attached_root);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tui_root_tools(
     base_registry: &yi_agent_core::ToolRegistry,
     config: &config::Config,
@@ -1191,8 +1192,12 @@ fn build_tui_root_tools(
     // `/config` 的进程级绑定：`view_image` 的长边要从这里现读，否则换根重建会
     // 把启动时接好的解析器换成写死的 2048。
     settings_binding: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    // 会话级 persistent mode 控制器：根工具集重建时 `sleep` 必须跟着补回,
+    // 否则切根/attach 之后模型就没有 `sleep` 可用了。
+    persistent_mode: &yi_agent_core::PersistentModeController,
 ) -> yi_agent_core::ToolRegistry {
     let mut registry = base_registry.clone();
+    yi_agent_tools::register_sleep_tool(&mut registry, persistent_mode.clone());
     // `base_registry` 只有 skills,`mcp_reload` 是在主注册表上登记的;切根目录
     // 重建时必须补回来,否则用户换根之后就再也改不了 MCP 配置了。
     let blocklist_fn: yi_agent_core::permission::BlocklistFn = std::sync::Arc::new(|cmd: &str| {
@@ -1882,6 +1887,13 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
     );
     yi_agent_tools::register_process_tools(&mut registry, process_manager.clone());
 
+    // 会话级 persistent mode 控制器：TUI 的 `/persistent`、driver 的插话唤醒与
+    // core 引擎共享同一份状态。这里只创建并挂上，是否开启由用户在本会话内决定。
+    let persistent_controller = yi_agent_core::PersistentModeController::new(
+        yi_agent_core::PersistentBudgetConfig::from_env(),
+    );
+    yi_agent_tools::register_sleep_tool(&mut registry, persistent_controller.clone());
+
     // Register MCP tools and keep the manager so the TUI can toggle servers and
     // the driver can refresh the registry at runtime. A bad MCP config must never
     // block the agent: warn and continue with an empty manager.
@@ -1914,8 +1926,14 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
     // 它当成 `entry_effort`，`/effort default` 将永远回落到旧覆盖。静态守卫
     // `the_resumed_override_never_reaches_live_rebuild_as_the_entry_default`
     // 钉住这一点。
-    let agent_config =
+    let mut agent_config =
         yi_agent_runtime::bootstrap::build_agent_config(&config, prompt.system_prompt);
+    // 根主会话挂载 persistent mode 控制器与 flag 门控（关闭态零注入、天然隔离：
+    // subagent / side conversation 不继承这两项）。
+    agent_config.persistent_mode = Some(persistent_controller.clone());
+    agent_config.persistent_mode_gate = Some(Arc::new(|| {
+        yi_agent_flags::is_enabled(yi_agent_flags::registry::PERSISTENT_MODE_FLAG)
+    }));
 
     // Build the source once from the same composer the static prompt came from;
     // every driver rebuild carries this `Arc` forward.
@@ -1944,6 +1962,7 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
         restored_effort,
         live_settings,
         Some(settings_binding),
+        persistent_controller,
     )
 }
 
@@ -2996,6 +3015,8 @@ fn run_tui_agent(
     // `/config` 要展示**当前**有效值与来源，所以这里需要绑定本身，而不是
     // 只有 agent 用的窄 source。
     settings_binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    // 与根 agent / core 引擎共享的 persistent mode 控制器：`/persistent` 改的就是它。
+    persistent_controller: yi_agent_core::PersistentModeController,
 ) -> Result<()> {
     use futures::StreamExt;
     use std::sync::atomic::AtomicBool;
@@ -3054,6 +3075,8 @@ fn run_tui_agent(
         let runtime_detach_for_driver = Arc::clone(&runtime_detach);
         let mcp_for_driver = Arc::clone(&mcp);
         let mcp_for_teardown = Arc::clone(&mcp);
+        // 驱动侧持有同一控制器的克隆：插话被接受后立即唤醒 `sleep`。
+        let persistent_for_driver = persistent_controller.clone();
 
         // One caller for the whole TUI session. It is handed to
         // `build_tui_root_tools` while assembling the runtime-attached registry
@@ -3116,6 +3139,9 @@ fn run_tui_agent(
             live: settings_binding
                 .clone()
                 .map(crate::tui::slash::TuiLiveSettings::new),
+            persistent_mode_flag_enabled: yi_agent_flags::is_enabled(
+                yi_agent_flags::registry::PERSISTENT_MODE_FLAG,
+            ),
         };
 
         // 会话存储：resume/fork 用调用方已打开的那份（它已持锁），
@@ -3366,6 +3392,7 @@ fn run_tui_agent(
                         caller_for_attach.clone(),
                         &mcp_for_driver,
                         settings_binding.as_ref(),
+                        &persistent_for_driver,
                     );
                     mcp_for_driver.refresh_registry(&mut next_registry);
                     let next_tools = Arc::new(next_registry);
@@ -3921,7 +3948,15 @@ fn run_tui_agent(
                                     // inbox 为 None 的窗口（attach/重建 agent 与首次
                                     // run() 之间）走回推分支，TUI 收到后把文本还给输入框。
                                     let outcome = match &inbox {
-                                        Some(handle) => handle.interject(text.clone(), None),
+                                        Some(handle) => {
+                                            let outcome = handle.interject(text.clone(), None);
+                                            if outcome.is_ok() {
+                                                // 用户插话被接受：立即唤醒正在 `sleep`
+                                                // 的工具，让模型转向新要求。
+                                                persistent_for_driver.notify_sleep_wake();
+                                            }
+                                            outcome
+                                        }
                                         None => Err(yi_agent_core::InterjectError::NotRunning),
                                     };
                                     if let Err(error) = outcome {
@@ -4019,6 +4054,7 @@ fn run_tui_agent(
                 side_runtime,
                 context_inspector: Some(Arc::clone(&context_inspector)),
                 session_seed: initial_seed,
+                persistent_mode: Some(persistent_controller.clone()),
             })
         });
 
@@ -6245,6 +6281,9 @@ mod tests {
             crate::tui::subagents::CallerContext::unbound(),
             &mcp,
             None,
+            &yi_agent_core::PersistentModeController::new(
+                yi_agent_core::PersistentBudgetConfig::default(),
+            ),
         );
         let names = registry
             .schemas()

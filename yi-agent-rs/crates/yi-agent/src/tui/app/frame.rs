@@ -509,6 +509,14 @@ impl TuiApp {
             }
 
             // Status bar.
+            let persistent_badge = match (&self.session.sleeping, self.session.persistent_mode) {
+                (Some(sleep), _) => Some(PersistentBadge::Sleeping {
+                    seconds: sleep.seconds,
+                    reason: sleep.reason.clone(),
+                }),
+                (None, true) => Some(PersistentBadge::Persistent),
+                (None, false) => None,
+            };
             let statusbar_line = render_statusbar_with_side_activity(
                 &self.session.statusbar_state,
                 &self.loop_bk.task_registry,
@@ -519,6 +527,7 @@ impl TuiApp {
                 self.env.theme,
                 side_label.as_ref(),
                 self.popups.subagent_children.activity(),
+                persistent_badge.as_ref(),
             );
             f.render_widget(statusbar_line, chunks[2]);
 

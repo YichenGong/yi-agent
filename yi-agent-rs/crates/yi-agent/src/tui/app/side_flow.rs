@@ -264,7 +264,7 @@ pub(crate) fn handle_side_paste(
     popup: &mut Option<CommandPopup>,
 ) {
     side.input.insert_str(&text);
-    sync_popup(popup, &side.input.buffer, PopupScope::Side);
+    sync_popup(popup, &side.input.buffer, PopupScope::Side, false);
 }
 
 /// 是否是一条「管理命令」（主会话的斜杠命令）。

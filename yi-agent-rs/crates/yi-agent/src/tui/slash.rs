@@ -45,6 +45,7 @@ pub enum SlashCommand {
     Daemon,
     Mcp,
     Kanban,
+    Persistent,
 }
 
 impl SlashCommand {
@@ -76,7 +77,8 @@ impl SlashCommand {
             | Self::Compact
             | Self::Config
             | Self::Context
-            | Self::Kanban => {
+            | Self::Kanban
+            | Self::Persistent => {
                 return None;
             }
         };
@@ -98,6 +100,7 @@ impl SlashCommand {
             SlashCommand::Config => "config",
             SlashCommand::Context => "context",
             SlashCommand::Kanban => "kanban",
+            SlashCommand::Persistent => "persistent",
             // 其余变体都由上面的 `control_spec()` 提前返回。
             _ => unreachable!("control commands return their name from the catalog"),
         }
@@ -118,6 +121,7 @@ impl SlashCommand {
             SlashCommand::Config => "显示当前配置",
             SlashCommand::Context => "查看当前上下文占用与组成",
             SlashCommand::Kanban => "查看或控制项目看板",
+            SlashCommand::Persistent => "开启或关闭当前会话的长跑持久模式（实验）",
             // 其余变体都由上面的 `control_spec()` 提前返回。
             _ => unreachable!("control commands return their name from the catalog"),
         }
@@ -138,6 +142,7 @@ impl SlashCommand {
             SlashCommand::Kanban => Some(
                 "[list [--all]|start|stop|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]",
             ),
+            SlashCommand::Persistent => Some("[on|off]"),
             // 其余变体的 usage 由 `control_spec()` 提供；没有 usage 的返回 `None`。
             _ => None,
         }
@@ -179,6 +184,7 @@ impl SlashCommand {
             SlashCommand::Daemon,
             SlashCommand::Mcp,
             SlashCommand::Kanban,
+            SlashCommand::Persistent,
         ]
     }
 
@@ -221,11 +227,10 @@ impl SlashCommand {
     }
 }
 
-/// Render the same command catalog used by slash completion and dispatch.
-///
-/// 旁问自 2026-12-02 起是默认功能，因此这里**无条件**渲染「旁问」目录段与
-/// `/side`、`/btw`、`/back`、`/side-close` 的上下文帮助，不再按实验开关隐藏。
-pub fn help_text(target: Option<&str>) -> String {
+/// Render the same command catalog used by slash completion and dispatch,
+/// with the `persistent_mode` flag gate. When the flag is off the full listing
+/// omits `/persistent`; a targeted `/help persistent` still answers.
+pub fn help_text_with_flag(target: Option<&str>, persistent_enabled: bool) -> String {
     match target
         .map(|name| name.trim_start_matches('/'))
         .filter(|name| !name.is_empty())
@@ -258,6 +263,9 @@ pub fn help_text(target: Option<&str>) -> String {
         None => {
             let mut text = String::from("可用命令:\n");
             for command in SlashCommand::completable() {
+                if !persistent_enabled && *command == SlashCommand::Persistent {
+                    continue;
+                }
                 let usage = command
                     .argument_usage()
                     .map(|usage| format!(" {usage}"))
@@ -507,6 +515,9 @@ pub struct TuiConfigSnapshot {
     pub focus_degraded: bool,
     /// 进程级运行期设置句柄。`None` 表示这是个不消费热更新的宿主（旧行为）。
     pub live: Option<TuiLiveSettings>,
+    /// `persistent_mode` 实验开关（`yi_agent_flags`）在启动时的值。
+    /// 关闭时 `/persistent` 不可补全、不进 `/help` 列表，执行时直接提示未启用。
+    pub persistent_mode_flag_enabled: bool,
 }
 
 impl TuiConfigSnapshot {
@@ -673,6 +684,22 @@ pub fn parse_daemon_args(args: &str) -> Result<DaemonAction, String> {
         [] | ["status"] => Ok(DaemonAction::Status),
         ["stop"] => Ok(DaemonAction::Stop),
         _ => Err("用法: /daemon [status|stop]".into()),
+    }
+}
+
+/// Usage line shared by `/persistent` parse errors.
+pub const PERSISTENT_USAGE: &str = "用法: /persistent [on|off]";
+
+/// Parse `/persistent` arguments.
+///
+/// `None` means "toggle" (no argument or blank); `Some(true)` = `on`;
+/// `Some(false)` = `off`. Anything else is a usage error.
+pub fn parse_persistent_args(args: Option<&str>) -> Result<Option<bool>, String> {
+    match args.map(str::trim).unwrap_or("") {
+        "" => Ok(None),
+        "on" => Ok(Some(true)),
+        "off" => Ok(Some(false)),
+        _ => Err(PERSISTENT_USAGE.into()),
     }
 }
 
@@ -937,6 +964,8 @@ pub struct CommandPopup {
     /// The view this popup belongs to; filters candidates and is checked by the
     /// Enter handler before executing anything.
     scope: PopupScope,
+    /// `persistent_mode` 实验开关：关闭时 `/persistent` 不出现在候选里。
+    persistent_enabled: bool,
 }
 
 impl CommandPopup {
@@ -949,18 +978,46 @@ impl CommandPopup {
     /// this view, so the visible candidates can never disagree with what the
     /// Enter handler is willing to execute.
     pub fn with_scope(scope: PopupScope) -> Self {
-        Self {
-            filtered: scope.completions().to_vec(),
+        Self::with_scope_and_flag(scope, true)
+    }
+
+    /// Popup for a given view with the `persistent_mode` flag gate applied.
+    ///
+    /// `persistent_enabled == false` hides `/persistent` from the candidates;
+    /// the side view never lists it regardless (side conversations have no
+    /// persistent mode).
+    pub fn with_scope_and_flag(scope: PopupScope, persistent_enabled: bool) -> Self {
+        let mut popup = Self {
+            filtered: Vec::new(),
             selected: 0,
             offset: 0,
             last_filter: String::new(),
             scope,
-        }
+            persistent_enabled,
+        };
+        popup.filtered = popup.candidates();
+        popup
+    }
+
+    /// Candidates after the flag gate. Rebuilt per call (the popup already
+    /// to_vecs in `filter`, so there is no extra allocation class).
+    fn candidates(&self) -> Vec<Completion> {
+        self.scope
+            .completions()
+            .iter()
+            .copied()
+            .filter(|c| self.persistent_enabled || c.name() != SlashCommand::Persistent.name())
+            .collect()
     }
 
     /// Which view this popup was built for.
     pub fn scope(&self) -> PopupScope {
         self.scope
+    }
+
+    /// Whether the popup was built with the `persistent_mode` flag enabled.
+    pub fn persistent_enabled(&self) -> bool {
+        self.persistent_enabled
     }
 
     /// Filter the command list by a prefix string (the text after `/`).
@@ -972,13 +1029,11 @@ impl CommandPopup {
         }
         self.last_filter = text.to_string();
         if text.is_empty() {
-            self.filtered = self.scope.completions().to_vec();
+            self.filtered = self.candidates();
         } else {
             self.filtered = self
-                .scope
-                .completions()
-                .iter()
-                .copied()
+                .candidates()
+                .into_iter()
                 .filter(|cmd| cmd.name().starts_with(text))
                 .collect();
         }
@@ -1104,6 +1159,11 @@ impl Default for CommandPopup {
 
 #[cfg(test)]
 mod tests {
+    /// 测试辅助：默认按 flag 打开渲染目录（与 `help_text_with_flag(_, true)` 等价）。
+    fn help_text(target: Option<&str>) -> String {
+        help_text_with_flag(target, true)
+    }
+
     use super::*;
     use proptest::prelude::*;
 
@@ -1579,6 +1639,72 @@ mod tests {
     }
 
     #[test]
+    fn persistent_command_registered_in_catalog_and_help() {
+        assert_eq!(
+            SlashCommand::from_name("persistent"),
+            Some(SlashCommand::Persistent)
+        );
+        assert_eq!(SlashCommand::Persistent.name(), "persistent");
+        assert_eq!(SlashCommand::Persistent.argument_usage(), Some("[on|off]"));
+        assert!(
+            SlashCommand::completable().contains(&SlashCommand::Persistent),
+            "flag on 时 /persistent 必须可补全"
+        );
+        // 目录唯一性：名字不重复（与 `all_commands_have_unique_names` 同口径）。
+        let count = SlashCommand::all()
+            .iter()
+            .filter(|c| c.name() == "persistent")
+            .count();
+        assert_eq!(count, 1, "persistent 必须在目录中恰好出现一次");
+        assert!(help_text(Some("persistent")).contains("/persistent"));
+        assert!(help_text(None).contains("/persistent"));
+    }
+
+    #[test]
+    fn parse_persistent_args_toggles_sets_and_rejects_unknown() {
+        assert_eq!(parse_persistent_args(None), Ok(None));
+        assert_eq!(parse_persistent_args(Some("")), Ok(None));
+        assert_eq!(parse_persistent_args(Some("   ")), Ok(None));
+        assert_eq!(parse_persistent_args(Some("on")), Ok(Some(true)));
+        assert_eq!(parse_persistent_args(Some(" on ")), Ok(Some(true)));
+        assert_eq!(parse_persistent_args(Some("off")), Ok(Some(false)));
+        let err = parse_persistent_args(Some("bogus")).unwrap_err();
+        assert_eq!(err, PERSISTENT_USAGE);
+        assert!(err.contains("on|off"));
+    }
+
+    #[test]
+    fn persistent_command_visibility_is_gated_by_flag_and_scope() {
+        // 开关关闭：主视图候选里没有 /persistent，/help 全量列表也不列它。
+        let mut off = CommandPopup::with_scope_and_flag(PopupScope::Main, false);
+        off.filter("per");
+        assert!(off.filtered().is_empty(), "flag off 时不得补全 /persistent");
+        let help_off = help_text_with_flag(None, false);
+        assert!(
+            !help_off.contains("/persistent"),
+            "flag off 时 /help 不得列它"
+        );
+        // 但显式 `/help persistent` 仍然能查到说明。
+        assert!(help_text_with_flag(Some("persistent"), false).contains("/persistent"));
+
+        // 开关打开：主视图候选里出现 /persistent。
+        let mut on = CommandPopup::with_scope_and_flag(PopupScope::Main, true);
+        on.filter("per");
+        let names: Vec<&str> = on.filtered().iter().map(|c| c.name()).collect();
+        assert!(
+            names.contains(&"persistent"),
+            "flag on 时应补全 /persistent"
+        );
+
+        // 旁支视图永远不暴露 /persistent（即使 flag 打开）。
+        let side = CommandPopup::with_scope_and_flag(PopupScope::Side, true);
+        assert!(
+            !side.filtered().iter().any(|c| c.name() == "persistent"),
+            "旁支视图不得列出 /persistent"
+        );
+    }
+
+    #[test]
     fn kanban_command_registered_in_catalog_and_help() {
         assert_eq!(
             SlashCommand::from_name("kanban"),
@@ -1931,6 +2057,7 @@ mod tests {
             title_status: "on".into(),
             focus_degraded: false,
             live: None,
+            persistent_mode_flag_enabled: false,
         };
         let text = snap.render("claude-sonnet-4-5");
         assert!(text.contains("anthropic"));
@@ -2082,6 +2209,7 @@ mod tests {
             title_status: "on".into(),
             focus_degraded: false,
             live: None,
+            persistent_mode_flag_enabled: false,
         }
     }
 

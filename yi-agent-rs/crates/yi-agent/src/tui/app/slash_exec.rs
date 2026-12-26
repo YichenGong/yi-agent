@@ -35,7 +35,8 @@ impl TuiApp {
             | SlashCommand::Budget
             | SlashCommand::Priority
             | SlashCommand::Mcp
-            | SlashCommand::Kanban => self.exec_local_slash(cmd, args, width),
+            | SlashCommand::Kanban
+            | SlashCommand::Persistent => self.exec_local_slash(cmd, args, width),
             // Selections that are validated against the live catalog.
             SlashCommand::Model | SlashCommand::Effort => {
                 self.exec_model_or_effort_slash(cmd, args, width)
@@ -63,6 +64,7 @@ impl TuiApp {
         args: Option<String>,
         width: u16,
     ) -> KeyOutcome {
+        let persistent_enabled = self.persistent_enabled();
         let history = &mut self.main_history;
         let control_tx = &self.env.channels.control;
         let queued = &mut self.loop_bk.queued;
@@ -74,6 +76,45 @@ impl TuiApp {
         let workdir = self.env.workdir.as_path();
         match cmd {
             SlashCommand::Quit => KeyOutcome::Quit,
+            SlashCommand::Persistent => {
+                // 实验开关：先看进程级实时值（启动后改 flag 也立即生效），
+                // 关闭时明确提示而不是把命令当成未知命令。
+                if !persistent_enabled {
+                    history.push(
+                        HistoryCell::Separator {
+                            label: Some(
+                                "persistent_mode 实验开关未启用（dev 构建下可用 yi-agent flags set persistent_mode on）"
+                                    .to_string(),
+                            ),
+                        },
+                        width,
+                    );
+                    return KeyOutcome::None;
+                }
+                match crate::tui::slash::parse_persistent_args(args.as_deref()) {
+                    Ok(desired) => {
+                        let target = desired.unwrap_or(!self.env.persistent_mode.is_enabled());
+                        self.env.persistent_mode.set_enabled(target);
+                        self.session.persistent_mode = target;
+                        let label = if target {
+                            "∞ 已开启 Persistent 模式（仅当前会话生效）"
+                        } else {
+                            "已关闭 Persistent 模式"
+                        };
+                        history.push(
+                            HistoryCell::Separator {
+                                label: Some(label.to_string()),
+                            },
+                            width,
+                        );
+                        KeyOutcome::None
+                    }
+                    Err(usage) => {
+                        history.push(HistoryCell::Separator { label: Some(usage) }, width);
+                        KeyOutcome::None
+                    }
+                }
+            }
             SlashCommand::Clear => {
                 // 本地清空 history 显示,TUI 不等 driver 确认。
                 // 通过 control channel 通知 driver 重建 agent(空 session)。
@@ -100,7 +141,7 @@ impl TuiApp {
             SlashCommand::Help => {
                 history.push(
                     HistoryCell::UserMessage {
-                        text: help_text(args.as_deref()),
+                        text: help_text_with_flag(args.as_deref(), persistent_enabled),
                     },
                     width,
                 );

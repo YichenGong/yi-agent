@@ -36,11 +36,13 @@ use super::side::{
     SideOperation, TuiSideView, TuiSideViews, classify_conversation_input,
 };
 use super::slash::{
-    CommandPopup, McpAction, PopupScope, SlashCommand, TuiConfigSnapshot, help_text,
+    CommandPopup, McpAction, PopupScope, SlashCommand, TuiConfigSnapshot, help_text_with_flag,
     parse_mcp_args, render_mcp_status,
 };
 use super::state::RunningTaskRegistry;
-use super::statusbar::{SideStatusLabel, StatusBarState, render_statusbar_with_side_activity};
+use super::statusbar::{
+    PersistentBadge, SideStatusLabel, StatusBarState, render_statusbar_with_side_activity,
+};
 use super::subagent_tree::{
     TreeNodeSource, build_subagent_tree, format_role_badge, format_tokens_compact, short_task_id,
     task_state_presentation, tree_prefix,
@@ -231,6 +233,7 @@ fn snapshot_for_tests() -> TuiConfigSnapshot {
         title_status: "on".into(),
         focus_degraded: false,
         live: None,
+        persistent_mode_flag_enabled: false,
     }
 }
 
@@ -369,6 +372,7 @@ impl<'a> TuiTestHarness<'a> {
             self.title,
             None,
             &TuiSessionSeed::default(),
+            None,
         );
         if let Some(history) = self.history {
             app.main_history = history;
@@ -1023,6 +1027,9 @@ pub struct TuiLaunchParams {
     pub context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
     /// resume 带回来的会话初始状态（模型选择 / effort 覆盖 / 状态栏 token）。
     pub session_seed: TuiSessionSeed,
+    /// 与 driver / core 共享的会话级 persistent mode 控制器。`None` 时新建
+    /// 一个未开启的默认控制器（测试与不接 persistent 的宿主）。
+    pub persistent_mode: Option<yi_agent_core::PersistentModeController>,
 }
 
 /// Everything this session owns, gathered under one owner.
@@ -1055,6 +1062,12 @@ pub(crate) struct AppEnv {
     pub(crate) config: TuiConfigSnapshot,
     pub(crate) theme: TuiTheme,
     pub(crate) context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
+    /// 与 driver / core 共享的会话级 persistent mode 控制器。
+    pub(crate) persistent_mode: yi_agent_core::PersistentModeController,
+    /// `persistent_mode` 实验开关的实时判定（`/persistent` 执行前的门控）。
+    /// 生产传 `yi_agent_flags::is_enabled(PERSISTENT_MODE_FLAG)` 的闭包；
+    /// 测试可替换为固定值，避免依赖进程级 build kind。
+    pub(crate) persistent_flag_gate: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Input receiver, the settings-observer lease, and the terminal title handle.
@@ -1072,6 +1085,11 @@ pub(crate) struct AppIo {
 }
 
 impl TuiApp {
+    /// `persistent_mode` 实验开关的实时值（`/persistent` 与补全弹窗共用）。
+    pub(super) fn persistent_enabled(&self) -> bool {
+        (self.env.persistent_flag_gate)()
+    }
+
     /// Production constructor from the launch bundle.
     pub(crate) fn new(
         params: TuiLaunchParams,
@@ -1092,6 +1110,7 @@ impl TuiApp {
             side_runtime,
             context_inspector,
             session_seed,
+            persistent_mode,
         } = params;
         Self::build(
             agent_rx,
@@ -1109,6 +1128,7 @@ impl TuiApp {
             title,
             context_inspector,
             &session_seed,
+            persistent_mode,
         )
     }
 
@@ -1129,6 +1149,7 @@ impl TuiApp {
         title: crate::tui::title::TitleHandle,
         context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
         session_seed: &TuiSessionSeed,
+        persistent_mode: Option<yi_agent_core::PersistentModeController>,
     ) -> TuiApp {
         let SideRuntime {
             commands: side_commands,
@@ -1189,6 +1210,14 @@ impl TuiApp {
                 config: config.clone(),
                 theme,
                 context_inspector,
+                persistent_mode: persistent_mode.unwrap_or_else(|| {
+                    yi_agent_core::PersistentModeController::new(
+                        yi_agent_core::PersistentBudgetConfig::from_env(),
+                    )
+                }),
+                persistent_flag_gate: std::sync::Arc::new(|| {
+                    yi_agent_flags::is_enabled(yi_agent_flags::registry::PERSISTENT_MODE_FLAG)
+                }),
             },
             io: AppIo {
                 agent_rx,
@@ -1599,10 +1628,12 @@ impl TuiApp {
                         ) {
                             KeyOutcome::Quit => break,
                             _ => {
+                                let persistent_enabled = self.persistent_enabled();
                                 sync_popup(
                                     &mut self.popups.popup,
                                     &self.side.input.buffer,
                                     PopupScope::Side,
+                                    persistent_enabled,
                                 );
                                 continue;
                             }
@@ -1629,10 +1660,12 @@ impl TuiApp {
                         // 弹窗是按输入缓冲算的:缓冲刚被 `self.main_input.clear()` 清空,
                         // 不在这里同步一次,补全面板就会一直挂在屏幕上,看起来
                         // 像命令没执行。旁支命令同样要遵守「弹窗跟随输入」。
+                        let persistent_enabled = self.persistent_enabled();
                         sync_popup(
                             &mut self.popups.popup,
                             &self.main_input.buffer,
                             PopupScope::Main,
+                            persistent_enabled,
                         );
                         continue;
                     }
@@ -1748,10 +1781,12 @@ impl TuiApp {
                         KeyOutcome::None => {}
                     }
                     // After any key, sync popup state with the (possibly modified) buffer
+                    let persistent_enabled = self.persistent_enabled();
                     sync_popup(
                         &mut self.popups.popup,
                         &self.main_input.buffer,
                         PopupScope::Main,
+                        persistent_enabled,
                     );
                 }
                 Some(Event::Paste(text)) => {
@@ -1779,6 +1814,7 @@ impl TuiApp {
                     if self.side.in_side() {
                         handle_side_paste(text, &mut self.side, &mut self.popups.popup);
                     } else {
+                        let persistent_enabled = self.persistent_enabled();
                         handle_paste(
                             text,
                             &mut self.main_input,
@@ -1787,6 +1823,7 @@ impl TuiApp {
                             &mut self.loop_bk.pending_quit,
                             &mut self.popups.popup,
                             self.loop_bk.approval_mode,
+                            persistent_enabled,
                         );
                     }
                 }
@@ -1849,6 +1886,7 @@ fn apply_interjection_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_paste(
     text: String,
     input: &mut InputLine,
@@ -1857,6 +1895,7 @@ fn handle_paste(
     pending_quit: &mut bool,
     popup: &mut Option<CommandPopup>,
     approval_mode: crate::tui::side::ApprovalInputMode,
+    persistent_enabled: bool,
 ) {
     // 审批提示可见时，裁决模式不接受文字（粘贴等于没发生），但**命令模式
     // 必须接受**：那个模式的全部意义就是让用户敲一条命令。把粘贴一并挡掉，
@@ -1871,16 +1910,24 @@ fn handle_paste(
 
     input.insert_str(&text);
     *pending_quit = false;
-    sync_popup(popup, &input.buffer, PopupScope::Main);
+    sync_popup(popup, &input.buffer, PopupScope::Main, persistent_enabled);
 }
 
 /// Synchronize popup state with the current input buffer.
 /// Shows popup when buffer starts with '/' and cursor is in command name region.
 /// Hides popup otherwise.
-fn sync_popup(popup: &mut Option<CommandPopup>, buffer: &str, scope: PopupScope) {
-    // 切视图后旧候选必须作废：候选是按视图生成的，留着上一份就等于「显示的
-    // 候选来自另一个输入分支」。`scope()` 不同就直接重建。
-    if popup.as_ref().is_some_and(|p| p.scope() != scope) {
+fn sync_popup(
+    popup: &mut Option<CommandPopup>,
+    buffer: &str,
+    scope: PopupScope,
+    persistent_enabled: bool,
+) {
+    // 切视图或实验开关翻转后旧候选必须作废：候选是按视图 + 开关生成的，
+    // 留着上一份就等于「显示的候选来自另一个输入分支」。
+    if popup
+        .as_ref()
+        .is_some_and(|p| p.scope() != scope || p.persistent_enabled() != persistent_enabled)
+    {
         *popup = None;
     }
     if let Some(filter_text) = buffer.strip_prefix('/') {
@@ -1890,7 +1937,7 @@ fn sync_popup(popup: &mut Option<CommandPopup>, buffer: &str, scope: PopupScope)
             if let Some(p) = popup.as_mut() {
                 p.filter(filter_text);
             } else {
-                let mut p = CommandPopup::with_scope(scope);
+                let mut p = CommandPopup::with_scope_and_flag(scope, persistent_enabled);
                 p.filter(filter_text);
                 *popup = Some(p);
             }

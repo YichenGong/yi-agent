@@ -842,6 +842,44 @@ impl TuiApp {
             &mut self.session.cost_tracker,
             event,
         );
+        route_persistent_event(
+            event,
+            &mut self.session.persistent_mode,
+            &mut self.session.sleeping,
+        );
+    }
+}
+
+/// Update the persistent-mode / sleeping display state from an agent event.
+///
+/// Kept separate from [`route_event`] so the task-registry tests keep their
+/// existing call shape. `sleeping` is cleared on any turn-end event: a
+/// cancelled turn drops the `sleep` future without a `SleepEnded`, and a stale
+/// `∞ Sleeping` would otherwise stick forever.
+pub(super) fn route_persistent_event(
+    event: &AgentEvent,
+    persistent_mode: &mut bool,
+    sleeping: &mut Option<SleepDisplay>,
+) {
+    match event {
+        AgentEvent::SleepStarted {
+            seconds, reason, ..
+        } => {
+            *sleeping = Some(SleepDisplay {
+                seconds: *seconds,
+                reason: reason.clone(),
+            });
+        }
+        AgentEvent::SleepEnded { .. } => {
+            *sleeping = None;
+        }
+        AgentEvent::PersistentModeChanged { enabled } => {
+            *persistent_mode = *enabled;
+        }
+        AgentEvent::Done { .. } | AgentEvent::Cancelled | AgentEvent::Error(_) => {
+            *sleeping = None;
+        }
+        _ => {}
     }
 }
 
