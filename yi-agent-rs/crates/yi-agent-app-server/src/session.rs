@@ -315,17 +315,18 @@ impl ThreadSession {
     }
 }
 
+/// 测试专用：初始关闭的 persistent mode 控制器。
+#[cfg(test)]
+pub(crate) fn empty_persistent_mode_controller() -> yi_agent_core::PersistentModeController {
+    yi_agent_core::PersistentModeController::new(yi_agent_core::PersistentBudgetConfig::default())
+}
+
 /// 测试专用：一个「什么都没有」的 `ContextInspector`。
 ///
 /// 绝大多数构造 `ThreadSession` 的测试从不读上下文快照，只需要这个字段存在。
 /// 用一个空 `Session` + 默认元数据即可——`snapshot()` 在这种配置下给出 0 token 的
 /// 合法结果，不会 panic。生产路径（`thread/start`、`resume`、冷恢复）各自用真实
 /// agent 的 `session_handle()` 与 `build_context_metadata` 构造，不用这个。
-#[cfg(test)]
-pub(crate) fn empty_persistent_mode_controller() -> yi_agent_core::PersistentModeController {
-    yi_agent_core::PersistentModeController::new(yi_agent_core::PersistentBudgetConfig::default())
-}
-
 #[cfg(test)]
 pub(crate) fn empty_context_inspector() -> Arc<yi_agent_core::ContextInspector> {
     Arc::new(yi_agent_core::ContextInspector::new(

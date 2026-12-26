@@ -149,6 +149,46 @@ async fn persistent_mode_rpc_returns_method_not_found_when_gate_disabled() {
     h.shutdown().await;
 }
 
+/// With the gate off, even a low-scope client (`Observe`) gets `-32601`, not a
+/// scope error: the capability check must run before the `Scope::Control` check
+/// (spec §3.1.3). With the gate on the same Observe client is refused with
+/// `-32014` (insufficient scope), proving the two checks swapped order cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn persistent_mode_rpc_gate_check_precedes_scope() {
+    let mut off = (Harness::with_scope(Scope::Observe)).await;
+    initialize(&mut off).await;
+    let resp = rpc(
+        &mut off,
+        2,
+        "thread/setPersistentMode",
+        json!({ "threadId": "any", "enabled": true }),
+    )
+    .await;
+    assert_eq!(
+        resp["error"]["code"], -32601,
+        "gate off must win over the scope check (Observe client): {resp}"
+    );
+    off.shutdown().await;
+
+    let mut on_observe = (Harness::with_scope(Scope::Observe)).await;
+    on_observe
+        .persistent_switch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    initialize(&mut on_observe).await;
+    let resp = rpc(
+        &mut on_observe,
+        2,
+        "thread/setPersistentMode",
+        json!({ "threadId": "any", "enabled": true }),
+    )
+    .await;
+    assert_eq!(
+        resp["error"]["code"], -32014,
+        "gate on must fall through to the Control scope check: {resp}"
+    );
+    on_observe.shutdown().await;
+}
+
 /// The `initialize` capability reflects the live gate (off by default, on when
 /// the harness's persistent switch is flipped).
 #[tokio::test(flavor = "multi_thread")]

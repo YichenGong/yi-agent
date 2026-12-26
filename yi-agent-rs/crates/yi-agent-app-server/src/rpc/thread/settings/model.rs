@@ -188,17 +188,17 @@ pub(crate) async fn handle(
             state.ok(id, json!({})).await?;
         }
         "thread/setPersistentMode" => {
-            // 与 `thread/setModel` 同档:Control 起。
-            if !state.require_scope(&id, Scope::Control).await? {
-                return Ok(Flow::Continue);
-            }
-            // 总开关关闭时统一 `-32601`（spec §3.1.3），与旁支 RPC 的门禁顺序一致：
-            // 能力不存在时权限档不构成回答。
+            // 总开关关闭时统一 `-32601`（spec §3.1.3）：能力不存在时权限档不构成回答，
+            // 所以门禁必须先于作用域检查。
             let gate: Option<&crate::persistent_gate::PersistentGate> = Some(state.persistent_gate);
             if !crate::persistent_gate::is_persistent_mode_enabled(gate) {
                 state
                     .err(id, RpcError::method_not_found("thread/setPersistentMode"))
                     .await?;
+                return Ok(Flow::Continue);
+            }
+            // 与 `thread/setModel` 同档:Control 起。
+            if !state.require_scope(&id, Scope::Control).await? {
                 return Ok(Flow::Continue);
             }
             let Some(thread_id) =
