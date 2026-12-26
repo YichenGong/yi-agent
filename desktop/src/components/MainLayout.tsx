@@ -796,6 +796,21 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   activeKanbanProject={kanbanProject}
                   isMobile={isMobile}
                   onCollapseSidebar={isMobile ? undefined : sess.toggleSidebarCollapsed}
+                  // 手机端下拉刷新：线程列表拉到 `null`（未知/失败）算这次刷新失败，
+                  // 让指示条给出失败反馈，而不是无声地当作成功。
+                  refreshOffline={offline}
+                  onRefresh={
+                    isMobile
+                      ? async () => {
+                          const [threads] = await Promise.all([
+                            sess.refreshThreads(),
+                            sess.refreshWorkspaces(),
+                            refreshKanbanAdded().catch(() => null),
+                          ]);
+                          return threads !== null;
+                        }
+                      : undefined
+                  }
                   statusStale={offline || syncStale}
                   leadAgentEnabled={leadAgentEnabled === true}
                   updater={updater}

@@ -248,6 +248,11 @@ export const zhShell = {
   "sidebar.settings": "设置",
   "sidebar.chooseDirectory": "选择一个目录开始",
   "sidebar.noMatches": "无匹配会话",
+  "sidebar.pullToRefresh": "下拉刷新",
+  "sidebar.releaseToRefresh": "松手刷新",
+  "sidebar.refreshing": "刷新中…",
+  "sidebar.refreshOffline": "未连接",
+  "sidebar.refreshFailed": "刷新失败",
   "sidebar.pinned": "Pinned", // [both-en]
   "sidebar.collapse": "Collapse", // [both-en]
   "sidebar.expand": "Expand", // [both-en]

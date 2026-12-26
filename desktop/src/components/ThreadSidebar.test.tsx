@@ -5,6 +5,11 @@ import type { ComponentProps } from "react";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { LONG_PRESS_MS } from "../lib/useLongPress";
 import {
+  PULL_START_DEADZONE_PX,
+  PULL_THRESHOLD_PX,
+  MIN_REFRESH_DURATION_MS,
+} from "../lib/usePullToRefresh";
+import {
   WorkspaceActionsProvider,
   useOptionalWorkspaceActions,
   type WorkspaceActions,
@@ -3728,5 +3733,76 @@ describe("sidebar row rounded-lg geometry", () => {
     expect(kanbanRow.className).toContain("mx-1");
     expect(kanbanRow.className).toContain("w-[calc(100%-0.5rem)]");
     expect(kanbanRow.className.split(/\s+/)).not.toContain("w-full");
+  });
+});
+
+describe("mobile pull-to-refresh", () => {
+  function fireTouch(
+    el: HTMLElement,
+    type: "touchstart" | "touchmove" | "touchend",
+    clientY: number,
+  ) {
+    const touch = { clientX: 50, clientY, identifier: 0, target: el };
+    const ev = new Event(type, { bubbles: true, cancelable: true }) as Event & {
+      touches: unknown[];
+      changedTouches: unknown[];
+    };
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] });
+    Object.defineProperty(ev, "changedTouches", { value: [touch] });
+    el.dispatchEvent(ev);
+  }
+
+  it("does not render indicator on desktop", () => {
+    const { container } = render(
+      <ThreadSidebar {...sidebarProps({ isMobile: false, onRefresh: vi.fn(async () => true) })} />,
+    );
+    expect(container.querySelector("[data-pull-refresh-indicator]")).toBeNull();
+  });
+
+  it("triggers onRefresh when pulled past threshold on mobile", async () => {
+    vi.useFakeTimers();
+    const onRefresh = vi.fn(async () => true);
+    const { container } = render(
+      <ThreadSidebar {...sidebarProps({ isMobile: true, onRefresh, refreshOffline: false })} />,
+    );
+    const indicator = container.querySelector<HTMLElement>("[data-pull-refresh-indicator]");
+    expect(indicator).not.toBeNull();
+    const scroller = indicator!.parentElement as HTMLElement;
+    const pullRaw = PULL_START_DEADZONE_PX + PULL_THRESHOLD_PX * 2 + 12;
+
+    act(() => {
+      fireTouch(scroller, "touchstart", 100);
+      fireTouch(scroller, "touchmove", 100 + pullRaw);
+    });
+    expect(indicator!.getAttribute("data-phase")).toBe("armed");
+
+    act(() => {
+      fireTouch(scroller, "touchend", 100 + pullRaw);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(indicator!.getAttribute("data-phase")).toBe("refreshing");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MIN_REFRESH_DURATION_MS);
+    });
+    expect(indicator!.getAttribute("data-phase")).toBe("idle");
+  });
+
+  it("shows offline feedback without calling onRefresh when refreshOffline is true", () => {
+    const onRefresh = vi.fn(async () => true);
+    const { container } = render(
+      <ThreadSidebar {...sidebarProps({ isMobile: true, onRefresh, refreshOffline: true })} />,
+    );
+    const indicator = container.querySelector<HTMLElement>("[data-pull-refresh-indicator]");
+    const scroller = indicator!.parentElement as HTMLElement;
+    const pullRaw = PULL_START_DEADZONE_PX + PULL_THRESHOLD_PX * 2 + 12;
+
+    act(() => {
+      fireTouch(scroller, "touchstart", 100);
+      fireTouch(scroller, "touchmove", 100 + pullRaw);
+      fireTouch(scroller, "touchend", 100 + pullRaw);
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(indicator!.getAttribute("data-phase")).toBe("feedback");
   });
 });
