@@ -17,4 +17,6 @@ export const enSettingsGeneral: Record<keyof typeof zhSettingsGeneral, string> =
   "settings.general.language.auto": "System",
   "settings.general.language.hint":
     "When set to System, switches automatically between Simplified Chinese and English based on your OS language.",
+  "settings.general.about": "About",
+  "settings.general.version": "Version",
 };
