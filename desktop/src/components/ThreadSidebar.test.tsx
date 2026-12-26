@@ -120,7 +120,7 @@ function renderSidebar(
 }
 
 const newThreadTrigger = (container: HTMLElement) =>
-  container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+  container.querySelector<HTMLButtonElement>('[data-sidebar-top] button')!;
 
 /**
  * 取侧栏搜索输入框，必要时先展开。
@@ -186,36 +186,45 @@ describe("ThreadSidebar", () => {
     expect(container.textContent).toContain("alpha-thread");
   });
 
-  it("lists recent workspaces in the New-thread dropdown and disables missing ones", () => {
+  it("calls onNew directly on the New-thread button without opening a workspace menu", () => {
     const onNew = vi.fn();
+    const onBrowse = vi.fn();
     const workspaces: Workspace[] = [
       { path: "/a/alpha", exists: true },
       { path: "/b/beta", exists: false },
     ];
-    const { container } = renderSidebar({ workspaces, onNew });
+    const { container } = renderSidebar({ workspaces, onNew, onBrowse });
+    const button = newThreadTrigger(container);
+    expect(button.getAttribute("aria-haspopup")).toBeNull();
+    expect(button.getAttribute("aria-expanded")).toBeNull();
 
-    fireEvent.click(newThreadTrigger(container));
-    const menu = container.querySelector('[role="menu"]');
-    expect(menu).not.toBeNull();
-    expect(menu!.textContent).toContain("alpha");
-    expect(menu!.textContent).toContain("beta");
-    expect(menu!.textContent).toContain("Browse…");
-
-    const items = Array.from(menu!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
-    const alpha = items.find((el) => el.textContent === "alpha")!;
-    const beta = items.find((el) => el.textContent === "beta")!;
-    expect(alpha.disabled).toBe(false);
-    expect(beta.disabled).toBe(true);
-
-    fireEvent.click(alpha);
-    expect(onNew).toHaveBeenCalledWith("/a/alpha");
+    fireEvent.click(button);
+    expect(onNew).toHaveBeenCalledTimes(1);
+    expect(onNew).toHaveBeenCalledWith();
+    expect(onBrowse).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="menu"]')).toBeNull();
   });
 
-  it("calls onBrowse directly when there are no recent workspaces", () => {
+  it("calls onNew directly when there are no recent workspaces", () => {
+    const onNew = vi.fn();
     const onBrowse = vi.fn();
-    const { container } = renderSidebar({ workspaces: [], onBrowse });
+    const { container } = renderSidebar({ workspaces: [], onNew, onBrowse });
     fireEvent.click(newThreadTrigger(container));
-    expect(onBrowse).toHaveBeenCalledTimes(1);
+    expect(onNew).toHaveBeenCalledTimes(1);
+    expect(onBrowse).not.toHaveBeenCalled();
+  });
+
+  it("calls onNew(workspace) from the group context menu New thread here item", () => {
+    const onNew = vi.fn();
+    const { container } = renderSidebar({ onNew });
+    const header = container.querySelector<HTMLElement>("[data-ws-header]")!;
+    fireEvent.keyDown(header, { key: "Enter" });
+    const items = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+    );
+    const item = items.find((el) => el.textContent === "New thread here")!;
+    fireEvent.click(item);
+    expect(onNew).toHaveBeenCalledWith("/work/projA");
   });
 
   it("opens a group's context menu with the keyboard and closes it on Escape", () => {
@@ -1146,14 +1155,14 @@ describe("ThreadSidebar pinned section", () => {
   });
 
   it("keeps the click behaviour intact alongside the ripple", () => {
-    const onBrowse = vi.fn();
-    const { container } = renderSidebar({ workspaces: [], onBrowse });
+    const onNew = vi.fn();
+    const { container } = renderSidebar({ workspaces: [], onNew });
     const button = newThreadTrigger(container);
 
-    // 无最近目录：点击仍然直接走原生选择器，涟漪不改变这条路径。
+    // 点击直接调 onNew（草稿态由上层处理目录选择），涟漪不改变这条路径。
     fireEvent.pointerDown(button, { clientX: 2, clientY: 2 });
     fireEvent.click(button);
-    expect(onBrowse).toHaveBeenCalledTimes(1);
+    expect(onNew).toHaveBeenCalledTimes(1);
     expect(button.querySelectorAll("[data-ripple]")).toHaveLength(1);
   });
 });

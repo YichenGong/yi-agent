@@ -21,7 +21,9 @@ import { permissionModeFromResponse, setPermissionModeParams, type ThreadMode } 
 import { writeSelectedThread } from "../lib/selectedThread";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import { applyAvatarChange } from "../lib/threadListUpdate";
-import { threadStartParams, usesLocalPaths } from "../lib/threadStart";
+import { threadStartParams, usesLocalPaths, type ThreadStartOptions } from "../lib/threadStart";
+import { patchNewThreadDefaults } from "../lib/newThreadDefaults";
+import { clearUnsupportedRememberedEffort } from "../lib/newThreadEffort";
 import type { ThreadStore } from "../lib/threadStore";
 import type { ClientRegistry } from "../lib/clientRegistry";
 import type { RpcClient } from "../lib/rpc";
@@ -101,10 +103,18 @@ export interface ThreadMutationsDeps {
   tr: TranslateFn;
   warm: { current: Set<string> };
   serverBindingGeneration: (slot: Slot) => number;
+  /**
+   * 进入草稿态（`App` 的 `enterDraftThread`）。
+   *
+   * 侧栏新建、右键工作区新建、以及「浏览目录并加入工作区」完成后都走它：只建
+   * 客户端草稿，直到发首条消息才真正 `thread/start`。未注入时退回旧行为
+   * （立即 `newThread`），便于只测本 hook 的旧用例继续成立。
+   */
+  onEnterDraft?: (preferredCwd?: string | null) => void;
 }
 
 export interface ThreadMutations {
-  newThread: (cwd?: string) => Promise<string | null>;
+  newThread: (input?: string | ThreadStartOptions) => Promise<string | null>;
   deleteThreadInternal: (
     id: string,
   ) => Promise<
@@ -137,8 +147,14 @@ export interface ThreadMutations {
   selectRemoteDir: (path: string) => Promise<void>;
   /** 关上远端目录选择器，并清掉待关联主根（取消不留下副作用）。 */
   closeRemotePicker: () => void;
-  /** 带 cwd 直接新建；无 cwd 退化为目录选择器（侧栏入口）。 */
+  /** 带上 cwd 直接新建；没有 cwd 时退化为目录选择器（侧栏入口）。未注入草稿入口时的回退。 */
   onNew: (cwd?: string) => Promise<void>;
+  /**
+   * 草稿提交时若 `cwd === null`：本机弹原生目录选择器 / 远端打开
+   * `RemoteDirPicker`，等到用户选定（或取消）后 resolve 选中路径或 `null`。
+   * 选中目录会先 `workspace/add` 并刷新工作区列表。取消不影响草稿内容。
+   */
+  ensureDraftCwd: () => Promise<string | null>;
   linkFolder: (primary: string) => Promise<void>;
   unlinkFolder: (child: string) => Promise<void>;
   /**
@@ -183,10 +199,14 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     tr,
     warm,
     serverBindingGeneration,
+    onEnterDraft,
   } = deps;
   // 「关联文件夹」先弹远端目录选择器时要记住主根，等选择器回调里再发
   // `workspace/link`；选择器关掉或普通浏览时清空，避免串到下一次浏览。
   const remotePickerLinkPrimaryRef = useRef<string | null>(null);
+  // 草稿提交时等待远端目录选择结果的 resolver：`selectRemoteDir` resolve 选中
+  // 路径，`closeRemotePicker` resolve `null`（取消）。同一时刻只允许一个等待者。
+  const pendingDirPickRef = useRef<((path: string | null) => void) | null>(null);
 
   const maybePrewarmRuntime = (id: string): void => {
     if (!isRemoteClient()) return;
@@ -200,7 +220,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     void ensureRuntimeActive(id);
   };
 
-  const newThread = async (cwd?: string): Promise<string | null> => {
+  const newThread = async (
+    input?: string | ThreadStartOptions,
+  ): Promise<string | null> => {
     const c = clientRef.current;
     if (!c) return null;
     try {
@@ -208,9 +230,10 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
         thread_id: string;
         cwd: string;
         model: string;
+        model_ref?: string | null;
         permission_mode?: ThreadMode;
         reasoning_effort?: string | null;
-      }>("thread/start", threadStartParams(cwd));
+      }>("thread/start", threadStartParams(input));
       warm.current.add(t.thread_id);
       // 新建即已建出运行环境 ⇒ 免激活（spec §3.5 触发点清单）。四个字段一次
       // `batch` 落地：这本来就是一次「新会话就绪」的原子状态，分开写会白白多
@@ -222,7 +245,8 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
         fresh.info = {
           cwd: t.cwd,
           model: t.model,
-          model_ref: null,
+          // 回包带的是实际生效的模型引用（旧服务端可能缺省 ⇒ null 跟随默认）。
+          model_ref: t.model_ref ?? null,
         };
         // 新会话无覆盖 ⇒ 回包报的是实际**生效值**（解析出的条目默认，或条目/配置都没有
         // 时的 null）。与 resume 同款：值本身分不出「覆盖」与「条目默认」，交给控件按
@@ -333,32 +357,74 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   };
 
   /**
-   * 打开目录选择器 → 加入最近目录 → 在该目录新建对话。
+   * 目录选择（本地原生对话框）→ 加入最近目录 → 刷新工作区列表。
+   * 取消或加入失败返回 null。草稿浏览与草稿提交补 cwd 共用这一条。
+   */
+  const pickLocalDirAndAdd = async (): Promise<string | null> => {
+    try {
+      const dir = await pickDirectory();
+      if (!dir) return null;
+      // add 失败(-32602 等)时不再继续,错误已写入 lastError。
+      if (!(await addWorkspace(dir))) return null;
+      await sess.refreshWorkspaces();
+      return dir;
+    } catch (e) {
+      setCurrentError(formatError(e));
+      return null;
+    }
+  };
+
+  /**
+   * 打开目录选择器 → 加入最近目录 → 进入草稿态（预选该目录）。
    *
    * 远端槽位**不能**弹本机对话框：它列的是这台机器的磁盘，选出的绝对路径在
    * SSH 那台机器上并不存在，用户看到的是「新建会话失败」。所以远端改开
    * `RemoteDirPicker`，由服务端 `fs/listDir` 浏览它自己的目录。
    */
   const onBrowse = async () => {
-    if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current)) {
+    if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current) || isRemoteClient()) {
       remotePickerLinkPrimaryRef.current = null;
       setRemotePickerOpen(true);
       return;
     }
-    try {
-      const dir = await pickDirectory();
-      if (!dir) return;
-      // add 失败(-32602 等)时不再建对话,错误已写入 lastError。
-      if (!(await addWorkspace(dir))) return;
-      await newThread(dir);
-      await sess.refreshWorkspaces();
-    } catch (e) {
-      setCurrentError(formatError(e));
+    const dir = await pickLocalDirAndAdd();
+    if (!dir) return;
+    // 有草稿入口：只进草稿并预选目录，发首条消息时才建会话（spec §3.1）。
+    if (onEnterDraft) {
+      onEnterDraft(dir);
+      return;
     }
+    // 未注入草稿入口时的回退（旧行为：立即新建）。
+    await newThread(dir);
   };
 
-  /** 侧栏入口:带 cwd 直接在该目录新建;无 cwd 时退化为弹原生选择器。 */
+  /**
+   * 草稿提交时确保有目标目录：本机弹原生选择器；远端/浏览器打开
+   * `RemoteDirPicker` 并等待用户选定。选定路径先加入工作区并刷新；取消返回 null。
+   */
+  const ensureDraftCwd = async (): Promise<string | null> => {
+    if (isTauriRuntime() && usesLocalPaths(activeSlotRef.current) && !isRemoteClient()) {
+      return pickLocalDirAndAdd();
+    }
+    remotePickerLinkPrimaryRef.current = null;
+    // 同一时刻只留一个等待者：已有等待者时先以「取消」结束它。
+    if (pendingDirPickRef.current) {
+      const stale = pendingDirPickRef.current;
+      pendingDirPickRef.current = null;
+      stale(null);
+    }
+    setRemotePickerOpen(true);
+    return new Promise<string | null>((resolve) => {
+      pendingDirPickRef.current = resolve;
+    });
+  };
+
+  /** 侧栏入口：进入草稿态（带 cwd 则预选该目录）；无草稿入口时回退旧行为。 */
   const onNew = async (cwd?: string) => {
+    if (onEnterDraft) {
+      onEnterDraft(cwd ?? undefined);
+      return;
+    }
     if (cwd) {
       await newThread(cwd);
       // thread/start 会顺带把该目录写入最近目录索引。
@@ -396,7 +462,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     await sess.refreshWorkspaces();
   };
 
-  /** `RemoteDirPicker` 的确认回调：有关联主根时关联，否则加入并新建。 */
+  /** `RemoteDirPicker` 的确认回调：有关联主根时关联，否则加入工作区并进入草稿。 */
   const selectRemoteDir = async (path: string): Promise<void> => {
     const primary = remotePickerLinkPrimaryRef.current;
     if (primary !== null) {
@@ -410,12 +476,26 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       return;
     }
     await clientRef.current?.request("workspace/add", { path });
-    await newThread(path);
     await sess.refreshWorkspaces();
+    // 草稿提交在等目录：把选中路径交回调用方，不在此处另起草稿/会话。
+    const resolver = pendingDirPickRef.current;
+    if (resolver) {
+      pendingDirPickRef.current = null;
+      resolver(path);
+      return;
+    }
+    if (onEnterDraft) {
+      onEnterDraft(path);
+      return;
+    }
+    await newThread(path);
   };
 
-  /** 关掉 `RemoteDirPicker` 并清掉待关联主根。 */
+  /** 关掉 `RemoteDirPicker`：清掉待关联主根，并把等待中的草稿目录请求以取消结束。 */
   const closeRemotePicker = (): void => {
+    const resolver = pendingDirPickRef.current;
+    pendingDirPickRef.current = null;
+    resolver?.(null);
     remotePickerLinkPrimaryRef.current = null;
     setRemotePickerOpen(false);
   };
@@ -786,6 +866,8 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
         setPermissionModeParams(id, next),
       );
       store.setMode(id, next);
+      // 实时记忆：新建会话沿用最近一次成功切换的模式（spec §2.3）。
+      patchNewThreadDefaults(activeSlotRef.current, { mode: next });
     } catch (e) {
       setCurrentError(formatError(e));
     }
@@ -813,6 +895,18 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
         model: model ?? prevInfo.model,
       });
     }
+    const slot = activeSlotRef.current;
+    patchNewThreadDefaults(slot, { modelRef: ref });
+    // 新模型不支持原记忆的 reasoning effort 时，记忆同步清成 null（spec §2.3）。
+    // 能力在 `model/list` 里，读不到或能力未知时不清理。
+    const c = clientRef.current;
+    if (c) {
+      void clearUnsupportedRememberedEffort(
+        (method, params) => c.request(method, params),
+        slot,
+        ref,
+      ).catch(() => {});
+    }
   };
 
   /**
@@ -825,6 +919,8 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   const changeThreadEffort = (id: string, effort: string | null) => {
     if (!store.peek(id)) return;
     store.setReasoningEffort(id, effort);
+    // 实时记忆：新建会话沿用最近一次成功切换的 effort（spec §2.3）。
+    patchNewThreadDefaults(activeSlotRef.current, { reasoningEffort: effort });
   };
 
   return {
@@ -853,5 +949,6 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     linkFolder,
     unlinkFolder,
     maybePrewarmRuntime,
+    ensureDraftCwd,
   };
 }

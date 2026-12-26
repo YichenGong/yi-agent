@@ -427,3 +427,131 @@ describe("useThreadMutations", () => {
     expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", { path: "/other" });
   });
 });
+
+describe("useThreadMutations draft entry & real-time defaults", () => {
+  const DEFAULTS_KEY = "yi-agent.newThreadDefaults:local";
+
+  const defaults = () =>
+    JSON.parse(localStorage.getItem(DEFAULTS_KEY) ?? "{}") as Record<string, unknown>;
+
+  it("newThread 接受 ThreadStartOptions 并把回包的 model_ref/effort 落到视图", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({
+      thread_id: "t-opt",
+      cwd: "/tmp/p",
+      model: "gpt-5",
+      model_ref: "B",
+      permission_mode: "yolo",
+      reasoning_effort: "high",
+    });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.newThread({
+        cwd: "/tmp/p",
+        permissionMode: "yolo",
+        modelRef: "B",
+        reasoningEffort: "high",
+      });
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/start", {
+      cwd: "/tmp/p",
+      permissionMode: "yolo",
+      modelRef: "B",
+      reasoningEffort: "high",
+    });
+    const view = store.peek("t-opt");
+    expect(view?.info?.model_ref).toBe("B");
+    expect(view?.mode).toBe("yolo");
+    expect(view?.reasoningEffort).toBe("high");
+  });
+
+  it("setThreadMode / changeThreadModel / changeThreadEffort 成功后写入槽位记忆", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({});
+    store.seed([summary("t1")]);
+    store.select("t1");
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.setThreadMode("yolo");
+    });
+    expect(defaults().mode).toBe("yolo");
+
+    act(() => {
+      result.current.changeThreadModel("t1", "B", "model-b");
+    });
+    expect(defaults().modelRef).toBe("B");
+
+    act(() => {
+      result.current.changeThreadEffort("t1", "high");
+    });
+    expect(defaults().reasoningEffort).toBe("high");
+  });
+
+  it("onNew 有 onEnterDraft 时进入草稿而不建会话", async () => {
+    const deps = makeDeps({ onEnterDraft: vi.fn() });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.onNew();
+    });
+    expect(deps.onEnterDraft).toHaveBeenCalledWith(undefined);
+    await act(async () => {
+      await result.current.onNew("/w");
+    });
+    expect(deps.onEnterDraft).toHaveBeenCalledWith("/w");
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("thread/start", expect.anything());
+  });
+
+  it("onBrowse 本机选中目录后进入草稿预选该目录并加入工作区", async () => {
+    vi.mocked(pluginDialogOpen).mockResolvedValueOnce("/picked");
+    const onEnterDraft = vi.fn();
+    const deps = makeDeps({ onEnterDraft });
+    requestSpy(deps).mockResolvedValue({ ok: true });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.browseWorkspace();
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", { path: "/picked" });
+    expect(onEnterDraft).toHaveBeenCalledWith("/picked");
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("thread/start", expect.anything());
+  });
+
+  it("ensureDraftCwd 远端路径等待 RemoteDirPicker 选择；取消返回 null 且结束等待", async () => {
+    restoreTauriHost();
+    const deps = makeDeps({ activeSlotRef: { current: LOCAL_SLOT } });
+    requestSpy(deps).mockResolvedValue({ ok: true });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    let pending: Promise<string | null> | null = null;
+    act(() => {
+      pending = result.current.ensureDraftCwd();
+    });
+    expect(deps.setRemotePickerOpen).toHaveBeenCalledWith(true);
+
+    await act(async () => {
+      await result.current.selectRemoteDir("/remote/dir");
+    });
+    await expect(pending).resolves.toBe("/remote/dir");
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", { path: "/remote/dir" });
+
+    // 取消：以 null 结束等待，不触发 add/thread/start。
+    requestSpy(deps).mockClear();
+    let cancelled: Promise<string | null> | null = null;
+    act(() => {
+      cancelled = result.current.ensureDraftCwd();
+    });
+    act(() => {
+      result.current.closeRemotePicker();
+    });
+    await expect(cancelled).resolves.toBeNull();
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("workspace/add", expect.anything());
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("thread/start", expect.anything());
+  });
+});

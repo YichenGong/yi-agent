@@ -415,6 +415,8 @@ export const zhShell = {
   "home.workspace.pick": "选择工作区…",
   "home.workspace.aria": "选择工作区",
   "home.workspace.browse": "浏览其他文件夹…",
+  "home.draftRemoteImageUnsupported":
+    "新建会话草稿态暂不支持从手机上传图片，请先发送消息创建会话后再添加图片",
 
   // ══════════════════════════════════════════════════════════════════════════
   // updater.* —— 侧边栏右下角自动更新按钮

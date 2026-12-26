@@ -53,6 +53,8 @@ export interface UseSlotSwitchingDeps {
   ) => void;
   setRemoteNeedsModels: (next: boolean) => void;
   setCurrentError: (message: string) => void;
+  /** 切槽位时退出新建草稿态（可选，省略时等同无草稿）。 */
+  onClearDraft?: () => void;
 }
 
 export function useSlotSwitching({
@@ -73,10 +75,12 @@ export function useSlotSwitching({
   setPendingApprovalsBySlot,
   setRemoteNeedsModels,
   setCurrentError,
+  onClearDraft,
 }: UseSlotSwitchingDeps): (target: Slot) => Promise<void> {
   return useCallback(
     async (target: Slot): Promise<void> => {
       if (target === activeSlotRef.current) return;
+      onClearDraft?.();
       const previous = activeSlotRef.current;
       // 本次切换的序号。建连/握手都要 `await`（远端可能等安装），期间用户完全
       // 可能又切到第三个槽位。没有这个序号的话，先发起的那一次会在 await 之后

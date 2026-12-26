@@ -632,13 +632,8 @@ export function ThreadSidebar({
   } | null>(null);
   /** 是否已越过阈值（越过之后才是拖拽，之前仍算点击）。 */
   const [dragActive, setDragActive] = useState(false);
-  // Self-drawn menus: the top "New thread" dropdown and the per-group context
-  // menu. A fixed transparent backdrop (rendered with each menu) closes them on
-  // an outside click; the two are mutually exclusive.
-  const [newMenuOpen, setNewMenuOpen] = useState(false);
-  // 侧栏自绘菜单：新建下拉（newMenuOpen）与长按/右键菜单（menu）三者互斥。
-  // menu 用联合类型：`group` 是桌面右键那份工作区菜单，`thread` 是手机长按新增的
-  // 会话菜单——同一个槽位保证两种菜单不会同时开着。
+  // Self-drawn per-group / per-thread context menu. A fixed transparent backdrop
+  // (rendered with each menu) closes it on an outside click.
   const [menu, setMenu] = useState<
     | { kind: "group"; ws: string }
     | { kind: "child"; ws: string }
@@ -780,7 +775,6 @@ export function ThreadSidebar({
   useEffect(() => () => cleanupDrag.current?.(), []);
 
   const closeMenus = useCallback(() => {
-    setNewMenuOpen(false);
     setMenu(null);
   }, []);
 
@@ -803,7 +797,6 @@ export function ThreadSidebar({
       return { kind: "group", ws: el.dataset.wsHeader ?? "", el };
     },
     onLongPress: (t) => {
-      setNewMenuOpen(false);
       setMenu(
         t.kind === "thread"
           ? {
@@ -868,13 +861,8 @@ export function ThreadSidebar({
   };
 
   const onNewThreadClick = () => {
-    // No recent dirs to offer: go straight to the native picker.
-    if (workspaces.length === 0) {
-      onBrowse();
-      return;
-    }
     setMenu(null);
-    setNewMenuOpen((v) => !v);
+    onNew();
   };
 
   const commit = (id: string) => {
@@ -1242,7 +1230,6 @@ export function ThreadSidebar({
       visibleThreadIds,
     );
     if (clear) clearSelection();
-    setNewMenuOpen(false);
     setMenu({ kind: "thread", anchorId: clickedId, anchorRowKind, targetIds });
   };
 
@@ -1395,7 +1382,6 @@ export function ThreadSidebar({
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
-                setNewMenuOpen(false);
                 setMenu({ kind: "groupBox", ws: workspace, groupId: group.id });
               }}
             >
@@ -2054,7 +2040,6 @@ export function ThreadSidebar({
     setSelected(new Set());
     setSelectionAnchor(null);
     setMenu(null);
-    setNewMenuOpen(false);
     setEditingId(null);
 
     const inPinned = pinned.some((t) => t.thread_id === threadId);
@@ -2313,7 +2298,6 @@ export function ThreadSidebar({
           aria-expanded={menuOpen}
           onContextMenu={(e) => {
             e.preventDefault();
-            setNewMenuOpen(false);
             setMenu({ kind: menuKind, ws: g.workspace });
           }}
           /*
@@ -2328,7 +2312,6 @@ export function ThreadSidebar({
             if (e.target !== e.currentTarget) return;
             if (e.key !== "Enter" && e.key !== " ") return;
             e.preventDefault();
-            setNewMenuOpen(false);
             setMenu((cur) =>
               cur?.kind === menuKind && cur.ws === g.workspace
                 ? null
@@ -2720,8 +2703,6 @@ export function ThreadSidebar({
         <div className="relative px-2.5 pb-3">
           <button
             type="button"
-            aria-haspopup="menu"
-            aria-expanded={newMenuOpen}
             onPointerDown={onNewThreadPointerDown}
             onKeyDown={onNewThreadKeyDown}
             onClick={onNewThreadClick}
@@ -2739,44 +2720,6 @@ export function ThreadSidebar({
             ))}
             <span className="relative">{t("sidebar.newThreadButton")}</span>
           </button>
-          <Popover open={newMenuOpen} onClose={closeMenus}>
-            <div
-              role="menu"
-              className="absolute right-2 left-2 top-full z-20 -mt-1 rounded-md border border-line-strong bg-raised py-1 shadow-xl"
-            >
-              {workspaces.map((w) => (
-                <button
-                  key={w.path}
-                  type="button"
-                  role="menuitem"
-                  disabled={!w.exists}
-                  title={w.path}
-                  onClick={() => {
-                    closeMenus();
-                    onNew(w.path);
-                  }}
-                  className={`block w-full truncate px-3 py-1.5 text-left text-xs ${
-                    w.exists
-                      ? "text-fg hover:bg-raised"
-                      : "cursor-not-allowed text-fg-faint"
-                  }`}
-                >
-                  {basename(w.path)}
-                </button>
-              ))}
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  closeMenus();
-                  onBrowse();
-                }}
-                className="block w-full px-3 py-1.5 text-left text-xs text-fg-muted hover:bg-raised"
-              >
-                {t("sidebar.browse")}
-              </button>
-            </div>
-          </Popover>
         </div>
       </div>
       {!isMobile && (

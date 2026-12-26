@@ -45,6 +45,10 @@ import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import type { DraftInlineLink } from "./lib/inlineLinks";
+import { reconcileLinksAfterTextChange } from "./lib/inlineLinks";
+import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "./lib/draftThread";
+import { patchNewThreadDefaults, readNewThreadDefaults, resolveDraftCwd } from "./lib/newThreadDefaults";
+import { clearUnsupportedRememberedEffort } from "./lib/newThreadEffort";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
 import { useAppUpdater } from "./hooks/useAppUpdater";
@@ -416,10 +420,20 @@ export default function App() {
   // 才会在下一帧读到新能力（否则要多等一次无关的重渲染才生效）。
   const [, setSideCapTick] = useState(0);
   // 每个会话待发送的附件。按会话隔离，与草稿同理：切走时留在原会话、切回时
-  // 原样出现，绝不会把 A 的附件发到 B 上。
+  // 原样出现，绝不会把 A 的附件发到 B 上。草稿态用 `DRAFT_ATTACHMENT_KEY`。
   const [pending, setPending] = useState<Record<string, PendingAttachment[]>>(
     {},
   );
+  /**
+   * 新建会话草稿态（null = 不在草稿态）。
+   *
+   * 发首条消息前只存在于客户端：不调 `thread/start`、不占侧栏会话行。
+   */
+  const [draftThread, setDraftThread] = useState<DraftThread | null>(null);
+  /** 最新的草稿态（供异步回调/闭包读，避免陈旧渲染值）。 */
+  const draftThreadRef = useRef<DraftThread | null>(null);
+  /** 草稿态错误（`current` 为 null，不能用 `store.setSessionError` 写）。 */
+  const [draftError, setDraftError] = useState<string | null>(null);
   const [status, setStatus] = useState<string>("connecting");
   /**
    * 服务端列表是否已对账（`thread/listAll` 成功过一次）。
@@ -941,6 +955,11 @@ export default function App() {
    * 通知该会话的订阅者，故错误始终能上屏。
    */
   const setCurrentError = (msg: string) => {
+    // 草稿态没有真实线程：错误进 draft error banner，不往 fake id 写。
+    if (draftThreadRef.current !== null) {
+      setDraftError(msg);
+      return;
+    }
     if (store.currentId) store.setSessionError(store.currentId, msg);
   };
 
@@ -1483,7 +1502,7 @@ export default function App() {
       // 首次装配看板是最自然的上手时机：板子刚建好、下一眼就要看到四列。
       // 只在**成功之后**弹，失败时用户该先看错误，不该再叠一层引导。
       if (!hasSeenKanbanGuide()) {
-        setKanbanProject(cwd);
+        setKanbanProjectSafe(cwd);
         setKanbanGuideOpen(true);
       }
     } catch (e) {
@@ -1722,6 +1741,132 @@ export default function App() {
   );
 
   const current = sess.currentId ? store.view(sess.currentId) : null;
+
+  /**
+   * 退出新建草稿态：清 `draftThread`、草稿错误与 `__draft__` 附件。
+   *
+   * 注意不能先调 `store.view`/`setDraftState` 之类去「清空」草稿——草稿没有
+   * 真实 thread id，不往 store 写任何东西。
+   */
+  const clearDraftState = (): void => {
+    draftThreadRef.current = null;
+    setDraftThread(null);
+    setDraftError(null);
+    setPending((prev) => {
+      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
+      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
+    });
+  };
+
+  /**
+   * 进入新建会话草稿态（spec §2.1 / §3.1）。
+   *
+   * - 先抓当前会话的工作区（清选中后就读不到了）；
+   * - 默认值按优先级解析：显式 `preferredCwd` → 当前会话 cwd → 记忆 cwd →
+   *   第一个可用 workspace → null；
+   * - mode / modelRef / reasoningEffort 取本槽位记忆，mode 回退 `"normal"`；
+   * - 清选中并收起会话附属视图（看板/旁支/轨迹/diff），发首条消息时才真正建线。
+   */
+  const enterDraftThread = (preferredCwd?: string | null): void => {
+    const currentThreadCwd = current?.info?.cwd ?? null;
+    const defaults = readNewThreadDefaults(activeSlotRef.current);
+    const cwd = resolveDraftCwd({
+      preferredCwd: preferredCwd ?? undefined,
+      currentThreadCwd,
+      rememberedCwd: defaults.cwd ?? undefined,
+      workspaces: sess.workspaces,
+    });
+    const draft: DraftThread = {
+      cwd,
+      mode: defaults.mode ?? "normal",
+      modelRef: defaults.modelRef ?? null,
+      reasoningEffort: defaults.reasoningEffort ?? null,
+      text: "",
+      links: [],
+    };
+    draftThreadRef.current = draft;
+    setDraftThread(draft);
+    setDraftError(null);
+    store.clearSelection();
+    sess.setCurrentId(null);
+    sess.setPanelOpen(false);
+    trace.controller.close();
+    diff.resetThreadDiff();
+    setKanbanProject(null);
+  };
+
+  const dismissDraftError = (): void => setDraftError(null);
+
+  /** 当前草稿对象的更新（同步 ref，保证连续调用读到最新值）。 */
+  const updateDraft = (updater: (draft: DraftThread) => DraftThread): void => {
+    const prev = draftThreadRef.current;
+    if (prev === null) return;
+    const next = updater(prev);
+    draftThreadRef.current = next;
+    setDraftThread(next);
+  };
+
+  /** 草稿工作区切换：记住新工作区并更新草稿。 */
+  const changeDraftWorkspace = (cwd: string | null): void => {
+    if (cwd !== null) {
+      patchNewThreadDefaults(activeSlotRef.current, { cwd });
+    }
+    updateDraft((d) => ({ ...d, cwd: cwd ?? d.cwd }));
+  };
+
+  /** 草稿权限模式切换：实时记忆（spec §2.3）。 */
+  const changeDraftMode = (mode: ThreadMode): void => {
+    patchNewThreadDefaults(activeSlotRef.current, { mode });
+    updateDraft((d) => ({ ...d, mode }));
+  };
+
+  const changeDraftModel = (ref: string | null, _model: string | null): void => {
+    const slot = activeSlotRef.current;
+    patchNewThreadDefaults(slot, { modelRef: ref });
+    updateDraft((d) => ({ ...d, modelRef: ref }));
+    // 规格 §2.3：切模型后若记忆的 reasoningEffort 不被新模型支持，同步清掉；
+    // 草稿仍在同一模型时一并清空（与已有会话路径共用同一条清理口径）。
+    const call = clientRef.current;
+    if (call === null) return;
+    void clearUnsupportedRememberedEffort((m, params) => call.request(m, params), slot, ref)
+      .then((res) => {
+        if (!res.cleared) return;
+        updateDraft((d) => (d.modelRef === ref ? { ...d, reasoningEffort: null } : d));
+      })
+      .catch(() => {});
+  };
+
+  const changeDraftEffort = (effort: string | null): void => {
+    patchNewThreadDefaults(activeSlotRef.current, { reasoningEffort: effort });
+    updateDraft((d) => ({ ...d, reasoningEffort: effort }));
+  };
+
+  /**
+   * 草稿态从 WorkspaceBubble 浏览目录或提交时补 cwd：走目录选择（本机原生 /
+   * 远端 picker），选中后加入工作区、刷新列表并更新草稿。
+   */
+  const browseDraftWorkspace = (): void => {
+    void ensureDraftCwd().then((picked) => {
+      if (picked === null) return;
+      changeDraftWorkspace(picked);
+    });
+  };
+
+  /** 草稿态选工作区（WorkspaceBubble 菜单项）：只改草稿 + 记忆。 */
+  const selectDraftWorkspace = (cwd: string): void => {
+    changeDraftWorkspace(cwd);
+  };
+
+  /** 记忆补丁：供 composer 草稿提交与切换时清理使用。 */
+  const persistNewThreadDefaults = (patch: Parameters<typeof patchNewThreadDefaults>[1]): void => {
+    patchNewThreadDefaults(activeSlotRef.current, patch);
+  };
+
+  /** 打开看板时退出草稿态；关闭看板（null）不动草稿。 */
+  const setKanbanProjectSafe = (cwd: string | null): void => {
+    if (cwd !== null) clearDraftState();
+    setKanbanProject(cwd);
+  };
 
   /**
    * 会话内搜索（Cmd+F）的三份状态。
@@ -2070,7 +2215,8 @@ export default function App() {
     revealNonce,
     selectionRevision,
     sess,
-    setKanbanProject,
+    setKanbanProject: setKanbanProjectSafe,
+    onClearDraft: clearDraftState,
     setRevealRequest,
     sideSessionRef,
     store,
@@ -2116,6 +2262,7 @@ export default function App() {
     linkFolder,
     unlinkFolder,
     maybePrewarmRuntime,
+    ensureDraftCwd,
   } = useThreadMutations({
     activeSlotRef,
     bumpNavRev,
@@ -2139,7 +2286,8 @@ export default function App() {
     sess,
     setRemotePickerOpen,
     setCurrentError,
-    setKanbanProject,
+    setKanbanProject: setKanbanProjectSafe,
+    onEnterDraft: enterDraftThread,
     setRevealRequest,
     sideSession: sideSessionRef.current,
     store,
@@ -2190,6 +2338,12 @@ export default function App() {
     imageCall,
     maybePrewarmRuntime,
     tr,
+    draftThread,
+    ensureDraftCwd,
+    persistNewThreadDefaults,
+    updateDraft,
+    clearDraft: clearDraftState,
+    setDraftError,
   });
 
 
@@ -2554,6 +2708,16 @@ export default function App() {
    * 没有当前会话时无处可放，直接忽略（此时输入框由 `disabled` 置灰）。
    */
   const changeDraft = (text: string, id: string | null = store.currentId) => {
+    // 草稿态（无真实会话 id）：写 draftThread；带 id 的异步清稿（提交成功后）若
+    // 草稿已退出/已换成别的草稿则忽略。
+    if (draftThreadRef.current !== null && id === null) {
+      updateDraft((d) => ({
+        ...d,
+        text,
+        links: text === "" ? [] : reconcileLinksAfterTextChange(d.text, text, d.links),
+      }));
+      return;
+    }
     if (!id) return;
     store.setDraft(id, text);
     // 冷态远端会话：第一个非空字符就后台预热运行环境，把唤醒开销挪到打字阶段
@@ -2573,6 +2737,10 @@ export default function App() {
     links: DraftInlineLink[],
     id: string | null = store.currentId,
   ) => {
+    if (draftThreadRef.current !== null && id === null) {
+      updateDraft((d) => ({ ...d, text, links }));
+      return;
+    }
     if (!id) return;
     store.setDraftState(id, text, links);
     if (text.trim().length > 0) {
@@ -2605,9 +2773,25 @@ export default function App() {
    * 忽略——与输入框的 `disabled` 护栏一致，不留"拖进去却静默丢路径"的死路。
    */
   const dropPathsIntoDraft = (paths: string[]): void => {
+    const { attachments, textPaths } = classifyDroppedPaths(paths);
+    // 草稿态：附件进 `__draft__`（composer 按草稿态定向），文本插进草稿正文。
+    if (draftThreadRef.current !== null && store.currentId === null) {
+      if (attachments.length > 0) addPendingAttachments(attachments);
+      if (textPaths.length > 0) {
+        const draftNow = draftThreadRef.current;
+        const { text, caret } = insertDroppedPaths(
+          draftNow.text,
+          composerCaret.current,
+          textPaths,
+        );
+        changeDraft(text);
+        composerCaret.current = caret;
+        setCaretSeek({ seq: ++seekSeq.current, pos: caret });
+      }
+      return;
+    }
     const id = store.currentId;
     if (!id) return;
-    const { attachments, textPaths } = classifyDroppedPaths(paths);
     if (attachments.length > 0) {
       addPendingAttachments(attachments);
     }
@@ -2742,7 +2926,11 @@ export default function App() {
   const composerConversationKey =
     activeSide !== null
       ? JSON.stringify(["side", activeSide.sideId])
-      : JSON.stringify(["main", activeSlotRef.current, sess.currentId]);
+      : JSON.stringify([
+          "main",
+          activeSlotRef.current,
+          sess.currentId ?? (draftThread !== null ? DRAFT_ATTACHMENT_KEY : null),
+        ]);
 
   /**
    * 当前会话的**单一判别投影**（spec §5.1）。
@@ -3017,6 +3205,7 @@ export default function App() {
     setPendingApprovalsBySlot,
     setRemoteNeedsModels,
     setCurrentError,
+    onClearDraft: clearDraftState,
   });
 
   const switchSlotRef = useRef<(slot: Slot) => Promise<void>>(async () => {});
@@ -3093,7 +3282,7 @@ export default function App() {
     selection: { selectThread },
     prefs,
     setCurrentError,
-    setKanbanProject,
+    setKanbanProject: setKanbanProjectSafe,
     setKanbanGuideOpen,
     hasSeenKanbanGuide,
     addKanban,
@@ -3169,7 +3358,7 @@ export default function App() {
     },
     kanban: {
       project: kanbanProject,
-      setProject: setKanbanProject,
+      setProject: setKanbanProjectSafe,
       added: kanbanAdded,
       guideOpen: kanbanGuideOpen,
       setGuideOpen: setKanbanGuideOpen,
@@ -3231,6 +3420,14 @@ export default function App() {
       sideParentTitle,
       statusConversationLabel,
       sideUsageTotals,
+      draftThread,
+      draftError,
+      onDismissDraftError: dismissDraftError,
+      onDraftModeChange: changeDraftMode,
+      onDraftModelChange: changeDraftModel,
+      onDraftEffortChange: changeDraftEffort,
+      onDraftWorkspaceSelect: selectDraftWorkspace,
+      onDraftWorkspaceBrowse: browseDraftWorkspace,
     },
     searchbar: { open: searchOpen, input: searchInput, setInput: setSearchInput, query: searchQuery, close: closeSearch },
     sidebar: {

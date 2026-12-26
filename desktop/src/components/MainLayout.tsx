@@ -29,6 +29,9 @@ import type { TranscriptWindowApi } from "../hooks/useTranscriptWindow";
 import type { ViewAnchor } from "../lib/viewAnchor";
 import type { ThreadStore, ThreadView } from "../lib/threadStore";
 import type { DraftInlineLink } from "../lib/inlineLinks";
+import type { ThreadMode } from "../lib/threadPermissionMode";
+import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
+import { WorkspaceBubble } from "./WorkspaceBubble";
 import type { SubagentRailStore } from "../lib/subagents";
 import type { UseSideSession } from "../hooks/useSideSession";
 import type { ClientRegistry } from "../lib/clientRegistry";
@@ -265,6 +268,16 @@ export interface MainLayoutModel {
       cacheRead: number;
       cacheWrite: number;
     } | null;
+    /** 新建会话草稿态（null = 不在草稿态）。 */
+    draftThread?: DraftThread | null;
+    /** 草稿态错误提示（`current` 为 null 时 banner 从这里取）。 */
+    draftError?: string | null;
+    onDismissDraftError?: () => void;
+    onDraftModeChange?: (mode: ThreadMode) => void;
+    onDraftModelChange?: (ref: string | null, model: string | null) => void;
+    onDraftEffortChange?: (effort: string | null) => void;
+    onDraftWorkspaceSelect?: (cwd: string) => void;
+    onDraftWorkspaceBrowse?: () => void;
   };
 
   /** 侧栏数据。 */
@@ -413,7 +426,16 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     sideParentTitle,
     statusConversationLabel,
     sideUsageTotals,
+    draftThread = null,
+    draftError = null,
+    onDismissDraftError,
+    onDraftModeChange,
+    onDraftModelChange,
+    onDraftEffortChange,
+    onDraftWorkspaceSelect,
+    onDraftWorkspaceBrowse,
   } = model.composerView;
+  const draftActive = draftThread !== null;
   const {
     open: searchOpen,
     input: searchInput,
@@ -584,17 +606,21 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                 conversation.view.error.reason ||
                 tr("app.side.turnFailed")
               : null
-            : (current?.session.lastError ?? null)
+            : draftActive
+              ? draftError
+              : (current?.session.lastError ?? null)
         }
         onDismiss={
           conversation.kind === "side" && conversation.view.error !== null
             ? () => sideSessionRef.current.dismissError()
-            : conversation.kind === "main" && current?.session.lastError
-              ? () => {
-                  // `current` 就是当前会话的视图；id 取「此刻选中谁」。
-                  if (sess.currentId) store.setSessionError(sess.currentId, null);
-                }
-              : undefined
+            : draftActive
+              ? (draftError !== null ? () => onDismissDraftError?.() : undefined)
+              : conversation.kind === "main" && current?.session.lastError
+                ? () => {
+                    // `current` 就是当前会话的视图；id 取「此刻选中谁」。
+                    if (sess.currentId) store.setSessionError(sess.currentId, null);
+                  }
+                : undefined
         }
       />
       <MessageInput
@@ -602,9 +628,11 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         variant={isHomeEmpty ? "home" : "chat"}
         // 侧栏里「这一轮在跑」指**当前显示的那条**会话在跑。
         turnActive={
-          conversation.kind === "side"
-            ? conversation.view.running
-            : (current?.session.turnActive ?? false)
+          draftActive
+            ? false
+            : conversation.kind === "side"
+              ? conversation.view.running
+              : (current?.session.turnActive ?? false)
         }
         onSend={send}
         onInterrupt={
@@ -614,8 +642,14 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         }
         // 模式属于父会话的权限设置。旁支只读、没有自己的权限模式，
         // 传 `null` 让 chip 自身置灰（不是「继承父的 YOLO」）。
-        mode={conversation.kind === "side" ? null : (current?.mode ?? null)}
-        onModeChange={setThreadMode}
+        mode={
+          draftActive
+            ? draftThread.mode
+            : conversation.kind === "side"
+              ? null
+              : (current?.mode ?? null)
+        }
+        onModeChange={draftActive ? (m) => onDraftModeChange?.(m) : setThreadMode}
         onSlashCommand={onSlashCommand}
         // 主视图也要接旁支命令：`/btw`、`/side`、`/back`、
         // `/side-close` 必须能与 Enter/Send/按钮走同一条策略。
@@ -633,22 +667,34 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         // 正文身份与输入身份来自同一份投影：旁支读它自己的草稿，
         // 主会话读父的。失效目标保留空白且不可发送。
         value={
-          conversation.kind === "side"
-            ? conversation.view.draft
-            : (current?.draft ?? "")
+          draftActive
+            ? draftThread.text
+            : conversation.kind === "side"
+              ? conversation.view.draft
+              : (current?.draft ?? "")
         }
         onDraftChange={
-          conversation.kind === "side"
-            ? (text) => sideSessionRef.current.setDraft(text)
-            : changeDraft
+          draftActive
+            ? (text) => changeDraft(text, null)
+            : conversation.kind === "side"
+              ? (text) => sideSessionRef.current.setDraft(text)
+              : changeDraft
         }
         // 行内链接与草稿同属主会话：旁支没有链接编辑，传空数组且不接回调，
         // 避免把父会话的链接串进旁支输入框。
-        draftLinks={conversation.kind === "side" ? [] : (current?.draftLinks ?? [])}
+        draftLinks={
+          draftActive
+            ? draftThread.links
+            : conversation.kind === "side"
+              ? []
+              : (current?.draftLinks ?? [])
+        }
         onDraftStateChange={
-          conversation.kind === "side"
-            ? undefined
-            : (text, links, id) => changeDraftState(text, links, id ?? sess.currentId)
+          draftActive
+            ? (text, links) => changeDraftState(text, links, null)
+            : conversation.kind === "side"
+              ? undefined
+              : (text, links, id) => changeDraftState(text, links, id ?? sess.currentId)
         }
         cardRef={composerCardRef}
         // 拖放落点判定的是父输入卡片的矩形；旁支没有附件入口，
@@ -661,32 +707,50 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         // 待发附件按会话取：切会话时 chip 行随当前会话变，绝不会串。
         // 旁支**不显示任何附件**（spec §4.2），父的保持原位。
         attachments={
-          conversation.kind === "side"
-            ? []
-            : sess.currentId
-              ? (pending[sess.currentId] ?? [])
-              : []
+          draftActive
+            ? (pending[DRAFT_ATTACHMENT_KEY] ?? [])
+            : conversation.kind === "side"
+              ? []
+              : sess.currentId
+                ? (pending[sess.currentId] ?? [])
+                : []
         }
         onPickAttachments={() => void pickAttachments()}
         onRemoveAttachment={removePendingAttachment}
-        threadId={conversation.kind === "side" ? null : sess.currentId}
+        threadId={draftActive ? null : conversation.kind === "side" ? null : sess.currentId}
         // 稳定的 `imageCall`（见上）：待发图片 chip 的缩略图也经它读取，
         // 内联箭头会让每张缩略图每次渲染都重拉。
         call={imageCall}
-        disabled={conversation.kind === "main" && current === null}
+        disabled={conversation.kind === "main" && current === null && !draftActive}
         isMobile={isMobile}
         // 本会话压缩中时把 Send 切成「压缩中…」并拦提交；旁支没有压缩，
         // 恒为 false（否则旁支里会借父会话的锁把自己锁住）。
         compacting={
-          conversation.kind === "main"
-            ? (current?.compacting ?? false)
-            : false
+          draftActive
+            ? false
+            : conversation.kind === "main"
+              ? (current?.compacting ?? false)
+              : false
         }
         // 模型切换改的是父会话的落盘配置，旁支里不提供（spec §4.2）。
         modelPicker={
-          conversation.kind === "main" &&
-          current !== null &&
-          sess.currentId !== null ? (
+          draftActive ? (
+            <ModelPicker
+              call={modelCall}
+              threadId={null}
+              draftMode
+              currentRef={draftThread.modelRef}
+              currentModel={null}
+              currentEffort={draftThread.reasoningEffort}
+              onChanged={() => {}}
+              onDraftModelChange={(ref, model) =>
+                onDraftModelChange?.(ref, model)
+              }
+              onDraftEffortChange={(effort) => onDraftEffortChange?.(effort)}
+            />
+          ) : conversation.kind === "main" &&
+            current !== null &&
+            sess.currentId !== null ? (
             <ModelPicker
               call={modelCall}
               threadId={sess.currentId}
@@ -1166,6 +1230,17 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                     data-composer-inner=""
                     className={isHomeEmpty ? "w-full" : "mx-auto w-full max-w-3xl"}
                   >
+                    {isHomeEmpty && draftActive ? (
+                      <div className="mb-2 flex justify-start">
+                        <WorkspaceBubble
+                          cwd={draftThread.cwd}
+                          workspaces={sess.workspaces}
+                          onSelect={(cwd) => onDraftWorkspaceSelect?.(cwd)}
+                          onBrowse={() => onDraftWorkspaceBrowse?.()}
+                          disabled={false}
+                        />
+                      </div>
+                    ) : null}
                     {composerSection}
                   </div>
                 </div>
@@ -1183,7 +1258,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
             />
             {/* StatusBar 保持无条件渲染：看板只覆盖会话区，状态栏是窗口级的。 */}
             <StatusBar
-              cwd={current?.info?.cwd ?? null}
+              cwd={current?.info?.cwd ?? (draftActive ? draftThread.cwd : null)}
               status={status}
               // 远端槽位上常驻一句「你在哪台机器」：会话区与本地一模一样，
               // 不标出来用户会把发往远端的指令当成在本机跑。
