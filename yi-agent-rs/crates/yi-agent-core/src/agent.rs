@@ -2544,8 +2544,6 @@ async fn act_phase(
             let tx = tx.clone();
             let tool_calls = tool_call_tokens.clone();
             async move {
-                let tool_span = info_span!("tool_call", tool = %name, id = %id);
-                let _enter = tool_span.enter();
                 info!(input = %input, "tool call start");
 
                 if tx
