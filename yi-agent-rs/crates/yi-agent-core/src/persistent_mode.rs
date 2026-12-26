@@ -303,7 +303,7 @@ impl PersistentModeController {
         }
 
         if !state.instructions_active_in_history {
-            let anchor = state.anchor_unix_secs.unwrap_or(now);
+            let anchor = *state.anchor_unix_secs.get_or_insert(now);
             let deadline = deadline_unix(anchor, self.budget.budget_seconds);
             state.instructions_active_in_history = true;
             state.injected_turn_seq = Some(state.current_turn_seq);
@@ -316,7 +316,7 @@ impl PersistentModeController {
         }
 
         if state.injected_turn_seq != Some(state.current_turn_seq) {
-            let anchor = state.anchor_unix_secs.unwrap_or(now);
+            let anchor = *state.anchor_unix_secs.get_or_insert(now);
             let deadline = deadline_unix(anchor, self.budget.budget_seconds);
             state.injected_turn_seq = Some(state.current_turn_seq);
             state.last_announced_deadline_unix_secs = Some(deadline);
@@ -330,7 +330,7 @@ impl PersistentModeController {
         if self.budget.refresh_interval_seconds == 0 {
             return None;
         }
-        let anchor = state.anchor_unix_secs.unwrap_or(now);
+        let anchor = *state.anchor_unix_secs.get_or_insert(now);
         let refresh = i64::try_from(self.budget.refresh_interval_seconds).unwrap_or(i64::MAX);
         if now.saturating_sub(anchor) < refresh {
             return None;
@@ -528,6 +528,46 @@ mod tests {
             controller.next_injection().is_none(),
             "long sleep collapses into a single renewal"
         );
+    }
+
+    #[test]
+    fn renewal_fires_after_enable_without_turn_start() {
+        let (clock, dyn_clock) = clock_at(T0);
+        let controller =
+            PersistentModeController::new_with_clock(PersistentBudgetConfig::default(), dyn_clock);
+        // Deliberately no `on_turn_start()`: the controller is enabled and driven
+        // directly (e.g. a session toggled on before its first turn starts).
+        assert!(controller.set_enabled(true));
+
+        let first = controller
+            .next_injection()
+            .expect("first enable emits full");
+        match &first {
+            PersistentInjection::Full { deadline_utc, .. } => {
+                assert_eq!(deadline_utc, "2023-11-15 22:13:20 UTC");
+            }
+            other => panic!("expected Full, got {other:?}"),
+        }
+        assert!(controller.next_injection().is_none(), "same turn dedupes");
+
+        clock.advance(43_199);
+        assert!(
+            controller.next_injection().is_none(),
+            "one second short of the refresh interval does not renew"
+        );
+        clock.advance(1);
+        let renewed = controller
+            .next_injection()
+            .expect("renewal must fire even without an explicit turn start");
+        match &renewed {
+            PersistentInjection::RenewedDeadline { deadline_utc, .. } => {
+                assert_eq!(
+                    deadline_utc, "2023-11-16 10:13:20 UTC",
+                    "the fallback anchor must be persisted so renewal rolls the deadline"
+                );
+            }
+            other => panic!("expected RenewedDeadline, got {other:?}"),
+        }
     }
 
     #[test]
