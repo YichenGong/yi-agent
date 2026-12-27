@@ -119,6 +119,7 @@ impl TuiTheme {
 ///
 /// `Color::Reset` and the ANSI palette slots have no fixed sRGB value; they are
 /// approximated as mid-gray so the math stays total instead of panicking.
+#[cfg_attr(windows, allow(dead_code))] // OSC 11 path is unix-only
 pub(crate) fn relative_luminance(color: Color) -> f32 {
     fn channel(v: u8) -> f32 {
         let v = v as f32 / 255.0;
@@ -155,6 +156,7 @@ fn override_kind(value: &str) -> Option<TuiThemeKind> {
 ///
 /// Pure so the decision table is testable without a terminal. Precedence:
 /// valid env override, then the reply's luminance, then `Dark`.
+#[cfg_attr(windows, allow(dead_code))] // OSC 11 path is unix-only
 pub fn detect_theme_kind(env_override: Option<&str>, reply: Option<&str>) -> TuiThemeKind {
     let normalized = env_override.map(str::trim).map(str::to_ascii_lowercase);
     let normalized = normalized.as_deref();
@@ -187,6 +189,7 @@ pub fn detect_theme_kind(env_override: Option<&str>, reply: Option<&str>) -> Tui
 /// The `ESC ] 11 ;` preamble is optional: callers that only keep the `rgb:`
 /// tail can pass that too, so the decision is made on the `rgb:` marker
 /// (`rgba:` also accepted) rather than on the wire preamble.
+#[cfg_attr(windows, allow(dead_code))] // OSC 11 path is unix-only
 pub fn parse_osc11_reply(bytes: &[u8]) -> Option<(u8, u8, u8)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let body = text
