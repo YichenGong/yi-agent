@@ -133,10 +133,23 @@ describe("inference & composer pill semantic contrast", () => {
     });
   }
 
-  it("light: YOLO and Stop pill foreground/background reach 4.5:1", () => {
+  it("light: YOLO pill foreground/background reaches 4.5:1", () => {
     expect(contrast(light["--yolo-fg"], light["--yolo-bg"])).toBeGreaterThanOrEqual(FLOOR);
-    expect(contrast(light["--stop-fg"], light["--stop-bg"])).toBeGreaterThanOrEqual(FLOOR);
   });
+
+  for (const theme of themes) {
+    it(`${theme.name}: Stop icon button reaches ${FLOOR}:1 on bg, hover, and --surface`, () => {
+      const bg = theme.tokens["--stop-bg"];
+      const hover = theme.tokens["--stop-hover"];
+      const fg = theme.tokens["--stop-fg"];
+      expect(bg, `${theme.name} missing --stop-bg`).toMatch(/^#[0-9a-f]{6}$/);
+      expect(hover, `${theme.name} missing --stop-hover`).toMatch(/^#[0-9a-f]{6}$/);
+      expect(fg, `${theme.name} missing --stop-fg`).toMatch(/^#[0-9a-f]{6}$/);
+      expect(contrast(fg, bg)).toBeGreaterThanOrEqual(FLOOR);
+      expect(contrast(fg, hover)).toBeGreaterThanOrEqual(FLOOR);
+      expect(contrast(bg, theme.tokens["--surface"])).toBeGreaterThanOrEqual(FLOOR);
+    });
+  }
 });
 
 describe("attachment badge contrast", () => {
