@@ -245,6 +245,8 @@ pub(crate) async fn run_thread_driver(
             image_refs,
             display_text,
             links: turn_links,
+            started_at: turn_started_at,
+            started_instant: turn_started_instant,
         }) = turn_prompt
         else {
             break; // prompt_rx 关闭:driver 收尾退出
@@ -269,6 +271,9 @@ pub(crate) async fn run_thread_driver(
                         status: crate::protocol::TurnStatus::Failed,
                         error: Some(error.clone()),
                         completed_at: None,
+                        // 上一轮落盘失败的收口不属于本次计时范围。
+                        started_at: None,
+                        duration_ms: None,
                     },
                 )
                 .await;
@@ -470,7 +475,7 @@ pub(crate) async fn run_thread_driver(
         if blocks.is_empty() {
             blocks.push(yi_agent_core::ContentBlock::Text(String::new()));
         }
-        translator.set_turn(turn_id.clone());
+        translator.set_turn(turn_id.clone(), turn_started_at, turn_started_instant);
 
         // turn 开始就把提问落进 checkpoint：即使这一轮随后立刻崩溃，
         // 至少提问不会丢。
@@ -484,6 +489,7 @@ pub(crate) async fn run_thread_driver(
                     user_attachments: &user_attachments,
                     user_image_refs: &user_image_refs,
                     user_links: &user_links,
+                    started_at: turn_started_at,
                 },
                 &[],
                 agent.session().messages().to_vec(),
@@ -619,6 +625,8 @@ pub(crate) async fn run_thread_driver(
                     &thread_id,
                     Some(&turn_id),
                     failed_at,
+                    turn_started_at,
+                    translator.duration_ms(),
                     Some(&user_prompt),
                     &user_attachments,
                     &user_image_refs,
@@ -1036,6 +1044,7 @@ pub(crate) async fn run_thread_driver(
                                 user_attachments: &user_attachments,
                                 user_image_refs: &user_image_refs,
                                 user_links: &user_links,
+                                started_at: turn_started_at,
                             },
                             &completed_items,
                             agent.session().messages().to_vec(),
@@ -1198,6 +1207,9 @@ pub(crate) async fn run_thread_driver(
             &thread_id,
             Some(&turn_id),
             turn_completed_at,
+            turn_started_at,
+            // 与广播出去的 `turn/completed.duration_ms` 严格同源（spec §3.2.3）。
+            translator.duration_ms(),
             Some(&user_prompt),
             &user_attachments,
             &user_image_refs,

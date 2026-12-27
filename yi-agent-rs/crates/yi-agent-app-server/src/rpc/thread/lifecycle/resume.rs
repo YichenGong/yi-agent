@@ -586,20 +586,23 @@ pub(crate) async fn handle(
                     eprintln!("[app-server] failed to promote recovered turn ({thread_id}): {e}");
                 }
             }
-            state
-                .ok(
-                    id,
-                    json!({
-                        "thread_id": thread_id,
-                        "cwd": cwd,
-                        "model": model,
-                        "model_ref": loaded.meta.model_ref,
-                        "permission_mode": loaded.meta.permission_mode,
-                        "reasoning_effort": reasoning_effort,
-                        "preserve_thinking": preserve_thinking,
-                    }),
-                )
-                .await?;
+            let mut result = json!({
+                "thread_id": thread_id,
+                "cwd": cwd,
+                "model": model,
+                "model_ref": loaded.meta.model_ref,
+                "permission_mode": loaded.meta.permission_mode,
+                "reasoning_effort": reasoning_effort,
+                "preserve_thinking": preserve_thinking,
+            });
+            // 每回合耗时与 `thread/readItems` 同口径「有才给」：没有 timing 记录
+            // （空会话 / 旧会话）时整键省略，响应与老服务端逐字节一致；桌面端
+            // 冷开/回收后重开只走 resume，不带上它耗时列就永远是空的。
+            if !loaded.turn_timings.is_empty() {
+                result["turnTimings"] =
+                    serde_json::to_value(&loaded.turn_timings).unwrap_or(serde_json::Value::Null);
+            }
+            state.ok(id, result).await?;
         }
         _ => return Ok(Flow::Unknown),
     }
@@ -704,6 +707,9 @@ async fn replay_history(
                 // 崩溃那轮从未走到收尾，meta 里没有它的完成时间；
                 // 回放这一刻即客户端「得知它结束」的时刻。
                 completed_at: Some(crate::thread_store::now_millis()),
+                // 崩溃那轮没有可信的计时：不伪造 started_at / duration_ms。
+                started_at: None,
+                duration_ms: None,
             },
             false,
         )

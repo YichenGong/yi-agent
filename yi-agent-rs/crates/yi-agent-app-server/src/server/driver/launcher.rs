@@ -80,6 +80,8 @@ pub(crate) struct PartialTurnInput<'a> {
     pub(crate) user_attachments: &'a [crate::protocol::Attachment],
     pub(crate) user_image_refs: &'a [crate::protocol::ImageRef],
     pub(crate) user_links: &'a [crate::protocol::InlineLink],
+    /// 本轮开始时刻（墙钟 epoch 毫秒），写进 `.partial.json` 供重连恢复实时计时。
+    pub(crate) started_at: Option<i64>,
 }
 /// 驱动器起会话的真实实现:复用无帧内核(`start_thread_core` +
 /// `prepare_turn_core`),**不**调用会向客户端发帧的 `start_turn_core`。
@@ -425,6 +427,7 @@ where
             &Notification::TurnStarted {
                 thread_id: prepared.thread_id.clone(),
                 turn_id: prepared.turn_id.clone(),
+                started_at: Some(prepared.started_at),
             },
         )
         .await;
@@ -494,6 +497,8 @@ where
                 image_refs: prepared.image_refs,
                 display_text: prepared.display_text,
                 links: prepared.links,
+                started_at: Some(prepared.started_at),
+                started_instant: Some(prepared.started_instant),
             })
             .await
         {
@@ -735,6 +740,9 @@ where
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
         // 与 `thread/resume` 同款:激活只在本 thread 首次起 driver 时做。
         let activate = self.pending_activation.get(thread_id).cloned().flatten();
+        // 这条热路径绕过 `prepare_turn_core`，计时锚点在这里现取（spec §3.2.3）。
+        let started_at = crate::thread_store::now_millis();
+        let started_instant = std::time::Instant::now();
         match session.prompt_tx.try_send(TurnPrompt {
             turn_id,
             prompt: text.clone(),
@@ -744,6 +752,8 @@ where
             image_refs: Vec::new(),
             display_text: text,
             links: Vec::new(),
+            started_at: Some(started_at),
+            started_instant: Some(started_instant),
         }) {
             Ok(()) => {
                 // 热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
@@ -879,6 +889,7 @@ where
                 &Notification::TurnStarted {
                     thread_id: prepared.thread_id.clone(),
                     turn_id: prepared.turn_id.clone(),
+                    started_at: Some(prepared.started_at),
                 },
             )
             .await
@@ -940,6 +951,8 @@ where
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
             links: prepared.links,
+            started_at: Some(prepared.started_at),
+            started_instant: Some(prepared.started_instant),
         };
         let send_result: Result<(), String> =
             prepared

@@ -829,6 +829,10 @@ async fn a_cold_parent_opens_through_load_for_activation() {
                         "收到".into(),
                     )]),
                 ],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();

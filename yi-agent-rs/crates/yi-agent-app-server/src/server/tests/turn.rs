@@ -625,6 +625,8 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();
@@ -1109,6 +1111,8 @@ async fn a_turn_while_off_persists_without_credentials() {
         None,
         0,
         None,
+        None,
+        None,
         &[],
         &[],
         &[],
@@ -1217,6 +1221,8 @@ async fn a_turn_with_default_retention_persists_the_session_verbatim() {
         None,
         0,
         None,
+        None,
+        None,
         &[],
         &[],
         &[],
@@ -1315,6 +1321,8 @@ async fn persist_and_finish_turn_repairs_unpaired_tool_use_before_writing_store(
         tid,
         None,
         0,
+        None,
+        None,
         None,
         &[],
         &[],
@@ -1475,6 +1483,8 @@ async fn turn_driver_emits_failed_completion_when_event_stream_drops_without_ter
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();
@@ -1613,6 +1623,8 @@ async fn driver_uses_unique_item_ids_across_turns() {
                 image_refs: Vec::new(),
                 display_text: "hi".into(),
                 links: Vec::new(),
+                started_at: None,
+                started_instant: None,
             })
             .await
             .unwrap();
@@ -1892,6 +1904,8 @@ async fn approval_request_survives_a_full_outbound_queue() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();
@@ -1996,6 +2010,8 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();
@@ -2446,6 +2462,10 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2470,6 +2490,7 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
                 messages: vec![],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -2569,6 +2590,10 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2594,6 +2619,7 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
                 messages: vec![],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -2764,6 +2790,8 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();
@@ -4097,6 +4125,127 @@ async fn turn_completed_carries_its_completion_time() {
     h.shutdown().await;
 }
 
+/// 一轮完整 turn：`turn/started` 带 `started_at > 0`、`turn/completed` 带
+/// 同一个 `started_at` 与非负 `duration_ms`，落盘后 `thread/readItems` 回传包含
+/// 该 `turn_id` 的 `turnTimings`。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_emits_started_at_duration_ms_and_read_items_returns_turn_timings() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1201, "method": "turn/start",
+            "params": { "threadId": tid, "input": [{ "type": "text", "text": "hi" }] },
+        })
+        .to_string(),
+    )
+    .await;
+
+    let mut turn_id: Option<String> = None;
+    let mut started: Option<serde_json::Value> = None;
+    let mut completed: Option<serde_json::Value> = None;
+    for _ in 0..40 {
+        let v = h.read_value().await;
+        if v.get("id") == Some(&serde_json::json!(1201)) {
+            turn_id = v["result"]["turn_id"].as_str().map(|s| s.to_string());
+        }
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("turn/started") => started = Some(v),
+            Some("turn/completed") => {
+                completed = Some(v);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let turn_id = turn_id.expect("turn/start must return turn_id");
+    let started = started.expect("turn/started must be emitted");
+    let completed = completed.expect("turn/completed must be emitted");
+
+    let started_at = started["params"]["started_at"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("turn/started must carry started_at: {started}"));
+    assert!(
+        started_at > 0,
+        "started_at must be a positive epoch ms: {started}"
+    );
+    assert_eq!(
+        completed["params"]["started_at"].as_u64(),
+        Some(started_at),
+        "turn/completed must carry the same started_at: {completed}"
+    );
+    let duration_ms = completed["params"]["duration_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("turn/completed must carry duration_ms: {completed}"));
+    assert!(
+        duration_ms < 3_600_000,
+        "duration_ms must be a small non-negative duration, got {duration_ms}"
+    );
+
+    // 等落盘完成（回合释放回 Idle），再读回 `turnTimings`。
+    wait_until_turn_released(&mut h, &tid).await;
+    let read = rpc(
+        &mut h,
+        1202,
+        "thread/readItems",
+        serde_json::json!({ "threadId": tid }),
+    )
+    .await;
+    assert!(
+        read.get("error").is_none(),
+        "readItems must succeed: {read}"
+    );
+    let timings = read["result"]["turnTimings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("readItems must carry turnTimings after a turn: {read}"));
+    let entry = timings
+        .iter()
+        .find(|t| t["turn_id"] == serde_json::json!(turn_id))
+        .unwrap_or_else(|| panic!("turnTimings must contain {turn_id}: {timings:?}"));
+    assert_eq!(entry["started_at"].as_u64(), Some(started_at));
+    assert!(
+        entry["completed_at"].as_u64().unwrap_or(0) > 0,
+        "a finished turn's timing must carry completed_at: {entry}"
+    );
+    assert_eq!(
+        entry["duration_ms"].as_u64(),
+        Some(duration_ms),
+        "the persisted duration_ms must match the broadcast one: {entry}"
+    );
+
+    h.shutdown().await;
+}
+
+/// 空会话没有 timing 记录：`thread/readItems` 响应不得包含 `turnTimings` 键
+/// （老响应逐字节不变）。
+#[tokio::test(flavor = "multi_thread")]
+async fn read_items_omits_turn_timings_key_when_empty() {
+    let mut h = Harness::new();
+    let tid = start_thread(&mut h).await;
+
+    let read = rpc(
+        &mut h,
+        1301,
+        "thread/readItems",
+        serde_json::json!({ "threadId": tid }),
+    )
+    .await;
+    assert!(
+        read.get("error").is_none(),
+        "readItems must succeed: {read}"
+    );
+    assert!(
+        read["result"].get("turnTimings").is_none(),
+        "turnTimings must be omitted when there is no timing record: {read}"
+    );
+
+    h.shutdown().await;
+}
+
 /// 广播的完成时刻必须与落盘的是**同一个值**（而不是「广播一个、随后落盘另一个」）。
 ///
 /// 这是一条容易漏掉、且只会在跨端场景暴露的顺序约束：`turn/completed` 在流循环
@@ -4868,6 +5017,8 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
                     image_refs: Vec::new(),
                     display_text: "hi".into(),
                     links: Vec::new(),
+                    started_at: None,
+                    started_instant: None,
                 })
                 .await
                 .unwrap();
@@ -5412,6 +5563,8 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
             image_refs: Vec::new(),
             display_text: "run tools".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();
@@ -5830,6 +5983,8 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
             image_refs: Vec::new(),
             display_text: "run bash".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();
@@ -6161,6 +6316,8 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
             image_refs: Vec::new(),
             display_text: "write a file".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();

@@ -33,8 +33,8 @@ pub use policy::{
 };
 pub(crate) use policy::{assign_pin_seqs, title_from};
 pub use turns::{
-    LoadedThread, PartialTurn, ReadItemLookup, ReadItemsPage, ReadItemsQuery, TurnLine, TurnUsage,
-    UsageTotals,
+    LoadedThread, PartialTurn, ReadItemLookup, ReadItemsPage, ReadItemsQuery, TurnLine,
+    TurnTimingRecord, TurnUsage, UsageTotals,
 };
 // 只在 `turns` 内部使用，但历史上是模块级 `pub(crate)` 路径，保留以免下游路径失效。
 #[allow(unused_imports)]

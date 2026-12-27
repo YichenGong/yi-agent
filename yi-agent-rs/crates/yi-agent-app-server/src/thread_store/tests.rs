@@ -52,6 +52,10 @@ fn turn(items: Vec<Item>, messages: Vec<Message>) -> TurnLine {
         usage: None,
         usage_total: None,
         messages,
+        turn_id: None,
+        started_at: None,
+        completed_at: None,
+        duration_ms: None,
     }
 }
 
@@ -272,6 +276,7 @@ fn driver_restore_accepts_a_valid_partial_only_session() {
                 messages: vec![Message::user("hi")],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -351,6 +356,7 @@ fn driver_restore_does_not_duplicate_the_append_when_only_the_clear_failed() {
                 messages: vec![Message::user("hi")],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -417,6 +423,7 @@ fn driver_restore_leaves_the_partial_when_the_append_fails() {
                 messages: vec![Message::user("hi")],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -1145,6 +1152,10 @@ fn totals_sum_usage_total_across_turns() {
             prompt_total_tokens: None,
         }),
         messages: Vec::new(),
+        turn_id: None,
+        started_at: None,
+        completed_at: None,
+        duration_ms: None,
     };
     s.append_turn("t1", &with_totals(100, 50)).unwrap();
     s.append_turn("t1", &with_totals(200, 60)).unwrap();
@@ -1184,6 +1195,10 @@ fn totals_ignore_rows_without_usage() {
             usage: None,
             usage_total: None,
             messages: Vec::new(),
+            turn_id: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
         },
     )
     .unwrap();
@@ -1519,6 +1534,10 @@ fn fork_copies_items_and_messages() {
                 usage: None,
                 usage_total: None,
                 messages: messages.clone(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1554,6 +1573,10 @@ fn fork_keeps_the_marker_when_the_source_title_is_at_the_limit() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1598,6 +1621,10 @@ fn fork_falls_back_to_the_first_user_message_for_an_untitled_source() {
                     role: yi_agent_core::Role::User,
                     content: vec![yi_agent_core::ContentBlock::Text("帮我改仓库".into())],
                 }],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1635,6 +1662,10 @@ fn fork_clears_fields_that_would_break_the_desktop() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1668,6 +1699,10 @@ fn fork_does_not_touch_the_source_thread() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1715,6 +1750,10 @@ fn fork_carries_usage_totals() {
                     prompt_total_tokens: None,
                 }),
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1781,6 +1820,10 @@ fn fork_copies_the_attachment_directory_and_rewrites_paths() {
                         path: Some(".yi-agent/attachments/thread-with-files/deadbeef-a.png".into()),
                     }],
                 }],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1854,6 +1897,10 @@ fn fork_does_not_rewrite_paths_that_merely_share_the_id_prefix() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1921,6 +1968,10 @@ fn fork_rewrites_tool_call_and_interjection_image_paths() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1964,6 +2015,10 @@ fn fork_creates_no_attachment_dir_when_the_source_has_none() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2065,6 +2120,10 @@ fn load_without_partial_is_unchanged() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2094,6 +2153,10 @@ fn thinking_item_round_trips_and_stays_credential_free() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2129,6 +2192,10 @@ fn load_merges_an_uncommitted_partial_turn() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2148,6 +2215,7 @@ fn load_merges_an_uncommitted_partial_turn() {
                 messages: vec![],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -2176,6 +2244,10 @@ fn load_ignores_a_partial_whose_turn_is_already_committed() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2188,6 +2260,7 @@ fn load_ignores_a_partial_whose_turn_is_already_committed() {
                 messages: vec![],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -2214,6 +2287,10 @@ fn promote_partial_appends_the_recovered_turn_and_clears_it() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2232,6 +2309,7 @@ fn promote_partial_appends_the_recovered_turn_and_clears_it() {
                 messages: vec![yi_agent_core::Message::user("carried")],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -2281,6 +2359,10 @@ fn promote_partial_clears_without_appending_when_already_committed() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2293,6 +2375,7 @@ fn promote_partial_clears_without_appending_when_already_committed() {
                 messages: vec![],
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -2332,6 +2415,10 @@ fn load_ignores_a_corrupt_partial() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2390,6 +2477,10 @@ fn truncate_removes_the_partial_checkpoint() {
                 usage: None,
                 usage_total: None,
                 messages: vec![],
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2720,6 +2811,10 @@ fn role_round_trips_and_legacy_meta_reads_as_none() {
                 usage: None,
                 usage_total: None,
                 messages: Vec::new(),
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2805,6 +2900,10 @@ fn find_lead_is_stable_when_more_than_one_exists() {
                     usage: None,
                     usage_total: None,
                     messages: Vec::new(),
+                    turn_id: None,
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
                 },
             )
             .unwrap();
@@ -3461,6 +3560,7 @@ fn a_crash_mid_turn_loses_none_of_the_completed_items() {
                 messages: Vec::new(),
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -3499,6 +3599,7 @@ fn the_opening_prompt_survives_an_immediate_crash() {
                 messages: Vec::new(),
                 usage: None,
                 usage_total: None,
+                started_at: None,
             },
         )
         .unwrap();
@@ -4286,4 +4387,318 @@ fn purge_preview_store_removes_cache_and_snapshot_dir() {
         !Arc::ptr_eq(&snapshot, &fresh),
         "purge must drop the cached store so a re-created thread starts clean"
     );
+}
+
+// -----------------------------------------------------------------
+// 每回合耗时（`thread_turn_timings` 表 + `TurnLine` / `PartialTurn` 扩展）
+// -----------------------------------------------------------------
+
+/// 带完整 timing 的 `TurnLine::Turn`。
+fn timed_turn(
+    items: Vec<Item>,
+    turn_id: &str,
+    started_at: i64,
+    completed_at: i64,
+    duration_ms: u64,
+) -> TurnLine {
+    TurnLine::Turn {
+        items,
+        usage: None,
+        usage_total: None,
+        messages: Vec::new(),
+        turn_id: Some(turn_id.into()),
+        started_at: Some(started_at),
+        completed_at: Some(completed_at),
+        duration_ms: Some(duration_ms),
+    }
+}
+
+fn timing(
+    turn_id: &str,
+    started_at: i64,
+    completed_at: Option<i64>,
+    duration_ms: Option<u64>,
+) -> TurnTimingRecord {
+    TurnTimingRecord {
+        turn_id: turn_id.into(),
+        started_at,
+        completed_at,
+        duration_ms,
+    }
+}
+
+#[test]
+fn append_turn_persists_and_reads_turn_timings() {
+    let (_d, s) = store();
+    s.create(&meta("thread-timing")).unwrap();
+    s.append_turn(
+        "thread-timing",
+        &timed_turn(vec![user_item("item-0", "q0")], "turn-0", 1_000, 1_250, 250),
+    )
+    .unwrap();
+    s.append_turn(
+        "thread-timing",
+        &timed_turn(vec![user_item("item-1", "q1")], "turn-1", 2_000, 2_400, 400),
+    )
+    .unwrap();
+
+    let expected = vec![
+        timing("turn-0", 1_000, Some(1_250), Some(250)),
+        timing("turn-1", 2_000, Some(2_400), Some(400)),
+    ];
+
+    let page = s
+        .read_items_page(
+            "thread-timing",
+            &ReadItemsQuery {
+                after: None,
+                before: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.turn_timings, expected);
+
+    let loaded = s.load("thread-timing").unwrap().unwrap();
+    assert_eq!(loaded.turn_timings, expected);
+
+    // 直接读库：按 `started_at ASC` 返回。
+    assert_eq!(s.turn_timings_for_test("thread-timing").unwrap(), expected);
+}
+
+#[test]
+fn partial_turn_started_at_is_exposed_in_read_items_page() {
+    let (_d, s) = store();
+    s.create(&meta("thread-partial")).unwrap();
+    s.append_turn(
+        "thread-partial",
+        &timed_turn(vec![user_item("item-0", "q0")], "turn-0", 1_000, 1_250, 250),
+    )
+    .unwrap();
+    let mut partial = PartialTurn {
+        turn_id: "turn-live".into(),
+        items: vec![user_item("partial-0", "live")],
+        started_at: Some(9_000),
+        ..Default::default()
+    };
+    partial.messages = Vec::new();
+    s.write_partial("thread-partial", &partial).unwrap();
+
+    let page = s
+        .read_items_page(
+            "thread-partial",
+            &ReadItemsQuery {
+                after: None,
+                before: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        page.turn_timings,
+        vec![
+            timing("turn-0", 1_000, Some(1_250), Some(250)),
+            // 未落库的进行中轮次：只暴露 turn_id + started_at。
+            timing("turn-live", 9_000, None, None),
+        ]
+    );
+}
+
+#[test]
+fn legacy_turn_line_and_partial_without_timing_fields_deserialize() {
+    // 旧版 JSON：完全不含 turn_id / started_at / completed_at / duration_ms。
+    let legacy_line = r#"{"type":"turn","items":[{"type":"agentMessage","id":"old-1","text":"hi"}],"messages":[]}"#;
+    let TurnLine::Turn {
+        turn_id,
+        started_at,
+        completed_at,
+        duration_ms,
+        ..
+    } = serde_json::from_str::<TurnLine>(legacy_line).unwrap();
+    assert_eq!(turn_id, None);
+    assert_eq!(started_at, None);
+    assert_eq!(completed_at, None);
+    assert_eq!(duration_ms, None);
+
+    let legacy_partial = r#"{"turn_id":"turn-old","items":[]}"#;
+    let partial: PartialTurn = serde_json::from_str(legacy_partial).unwrap();
+    assert_eq!(partial.started_at, None);
+
+    // 同理：`read_items_page` 对旧数据的会话返回空 `turn_timings`。
+    let (_d, s) = store();
+    s.create(&meta("thread-legacy")).unwrap();
+    s.append_turn(
+        "thread-legacy",
+        &turn(vec![user_item("item-0", "q")], Vec::new()),
+    )
+    .unwrap();
+    let page = s
+        .read_items_page(
+            "thread-legacy",
+            &ReadItemsQuery {
+                after: None,
+                before: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(page.turn_timings.is_empty());
+}
+
+#[test]
+fn delete_and_fork_thread_maintain_turn_timings() {
+    let (_d, s) = store();
+    s.create(&meta("thread-src")).unwrap();
+    s.append_turn(
+        "thread-src",
+        &timed_turn(vec![user_item("item-0", "q0")], "turn-0", 1_000, 1_250, 250),
+    )
+    .unwrap();
+    s.append_turn(
+        "thread-src",
+        &timed_turn(vec![user_item("item-1", "q1")], "turn-1", 2_000, 2_400, 400),
+    )
+    .unwrap();
+
+    // fork：新 id 下保留同样的历史 turn_timings，源 session 不受影响。
+    s.fork_thread("thread-src", "thread-forked").unwrap();
+    let copied = s
+        .read_items_page(
+            "thread-forked",
+            &ReadItemsQuery {
+                after: None,
+                before: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        copied.turn_timings,
+        vec![
+            timing("turn-0", 1_000, Some(1_250), Some(250)),
+            timing("turn-1", 2_000, Some(2_400), Some(400)),
+        ]
+    );
+    assert_eq!(
+        s.turn_timings_for_test("thread-src").unwrap().len(),
+        2,
+        "fork must not disturb the source session's timings"
+    );
+
+    // delete：清理该会话的 timing 行。
+    assert!(s.delete("thread-src").unwrap());
+    assert!(s.turn_timings_for_test("thread-src").unwrap().is_empty());
+    // 另一会话的 timing 不受影响。
+    assert_eq!(s.turn_timings_for_test("thread-forked").unwrap().len(), 2);
+}
+
+/// 老库（本特性之前创建、没有 `thread_turn_timings` 表）读到空 timing，不报错。
+#[test]
+fn legacy_db_without_turn_timings_table_reads_empty_timings() {
+    let (_d, s) = store();
+    s.create(&meta("thread-old-db")).unwrap();
+    // 直接用旧 schema 建库并写入一条 item，模拟升级前已有的 `threads.db`。
+    std::fs::create_dir_all(s.root()).unwrap();
+    let conn = rusqlite::Connection::open(s.root().join("threads.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE thread_items (
+             thread_id TEXT NOT NULL,
+             seq INTEGER NOT NULL,
+             item_id TEXT,
+             item_json TEXT NOT NULL,
+             PRIMARY KEY (thread_id, seq)
+         );
+         CREATE TABLE thread_context (
+             thread_id TEXT PRIMARY KEY,
+             messages_json TEXT NOT NULL,
+             usage_json TEXT,
+             totals_json TEXT NOT NULL
+         );",
+    )
+    .unwrap();
+    let item = serde_json::to_string(&user_item("item-0", "old")).unwrap();
+    conn.execute(
+        "INSERT INTO thread_items (thread_id, seq, item_id, item_json) VALUES (?1, 1, ?2, ?3)",
+        rusqlite::params!["thread-old-db", "item-0", item],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO thread_context (thread_id, messages_json, usage_json, totals_json)
+         VALUES (?1, '[]', NULL, '{}')",
+        rusqlite::params!["thread-old-db"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let page = s
+        .read_items_page(
+            "thread-old-db",
+            &ReadItemsQuery {
+                after: None,
+                before: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(page.turn_timings.is_empty());
+    let loaded = s.load("thread-old-db").unwrap().unwrap();
+    assert!(loaded.turn_timings.is_empty());
+}
+
+/// 不全的计时（缺 `completed_at` 或 `duration_ms`）不落 `thread_turn_timings`
+/// 行：该表三列 `NOT NULL`，半份计时只留在 `TurnLine` 里。
+#[test]
+fn partial_timing_fields_do_not_insert_a_timings_row() {
+    let (_d, s) = store();
+    s.create(&meta("thread-half")).unwrap();
+    s.append_turn(
+        "thread-half",
+        &TurnLine::Turn {
+            items: vec![user_item("item-0", "q")],
+            usage: None,
+            usage_total: None,
+            messages: Vec::new(),
+            turn_id: Some("turn-half".into()),
+            started_at: Some(1_000),
+            completed_at: None,
+            duration_ms: None,
+        },
+    )
+    .unwrap();
+    assert!(s.turn_timings_for_test("thread-half").unwrap().is_empty());
+
+    // 无 turn_id 也不落库。
+    s.append_turn(
+        "thread-half",
+        &TurnLine::Turn {
+            items: vec![user_item("item-1", "q")],
+            usage: None,
+            usage_total: None,
+            messages: Vec::new(),
+            turn_id: None,
+            started_at: Some(1_000),
+            completed_at: Some(1_100),
+            duration_ms: Some(100),
+        },
+    )
+    .unwrap();
+    assert!(s.turn_timings_for_test("thread-half").unwrap().is_empty());
+
+    let page = s
+        .read_items_page(
+            "thread-half",
+            &ReadItemsQuery {
+                after: None,
+                before: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(page.turn_timings.is_empty());
 }

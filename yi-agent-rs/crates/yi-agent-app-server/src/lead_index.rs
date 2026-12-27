@@ -668,6 +668,10 @@ mod tests {
                     usage: None,
                     usage_total: None,
                     messages: Vec::new(),
+                    turn_id: None,
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
                 },
             )
             .unwrap();
@@ -699,6 +703,10 @@ mod tests {
                         usage: None,
                         usage_total: None,
                         messages: Vec::new(),
+                        turn_id: None,
+                        started_at: None,
+                        completed_at: None,
+                        duration_ms: None,
                     },
                 )
                 .unwrap();
@@ -794,6 +802,10 @@ mod tests {
                     usage: None,
                     usage_total: None,
                     messages: Vec::new(),
+                    turn_id: None,
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
                 },
             )
             .unwrap();

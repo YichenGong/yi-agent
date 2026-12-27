@@ -65,6 +65,60 @@ impl UsageTotals {
     }
 }
 
+/// 一轮对话的耗时。与 `chrome` 展示的「本轮耗时」同口径：
+/// `started_at` 为墙钟 epoch 毫秒，`duration_ms` 优先取单调时钟差（防墙钟回拨）。
+///
+/// 已完成轮次的记录来自 SQLite 的 `thread_turn_timings`；进行中轮次的记录由
+/// 未提交 `.partial.json` 的 `turn_id` + `started_at` 合成，`completed_at` /
+/// `duration_ms` 为 `None`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTimingRecord {
+    pub turn_id: String,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+impl TurnTimingRecord {
+    /// 由 `TurnLine::Turn` 的计时字段构造已完成记录。
+    ///
+    /// 只有 `turn_id` 非空且 `started_at` / `completed_at` / `duration_ms` 三者齐全
+    /// 才返回 `Some`：`thread_turn_timings` 的这三列是 `NOT NULL`，半份计时不可落库
+    /// （老日志缺字段一律 `None`）。
+    pub fn from_turn_fields(
+        turn_id: Option<&str>,
+        started_at: Option<i64>,
+        completed_at: Option<i64>,
+        duration_ms: Option<u64>,
+    ) -> Option<Self> {
+        let turn_id = turn_id.filter(|id| !id.is_empty())?;
+        Some(Self {
+            turn_id: turn_id.to_string(),
+            started_at: started_at?,
+            completed_at: Some(completed_at?),
+            duration_ms: Some(duration_ms?),
+        })
+    }
+
+    /// 未提交 `.partial.json` 的进行中记录（`completed_at` / `duration_ms` 为 `None`）。
+    ///
+    /// 只有 `turn_id` 非空且 `started_at` 有值才合成：老 partial 没有该字段，不该
+    /// 凭空造一个时间。
+    pub fn in_progress(turn_id: &str, started_at: Option<i64>) -> Option<Self> {
+        if turn_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            turn_id: turn_id.to_string(),
+            started_at: started_at?,
+            completed_at: None,
+            duration_ms: None,
+        })
+    }
+}
+
 /// `.jsonl` 里的一行。用带 tag 的枚举,便于日后扩展其它行类型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -78,6 +132,18 @@ pub enum TurnLine {
         usage_total: Option<TurnUsage>,
         #[serde(default)]
         messages: Vec<Message>,
+        /// 回合标识；老日志缺失时 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        /// 回合开始时刻（墙钟 epoch 毫秒）；老日志缺失时 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<i64>,
+        /// 回合结束时刻（墙钟 epoch 毫秒）；老日志缺失时 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed_at: Option<i64>,
+        /// 回合耗时（毫秒，优先单调时钟差）；老日志缺失时 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
 }
 
@@ -96,6 +162,9 @@ pub struct PartialTurn {
     pub usage: Option<TurnUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_total: Option<TurnUsage>,
+    /// 本轮开始时刻（墙钟 epoch 毫秒）；老 checkpoint 缺失时 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
 }
 
 /// `load` 的结果:meta + 拼接后的 items + 最后一条记录的 messages/usage。
@@ -110,6 +179,9 @@ pub struct LoadedThread {
     /// 末尾是否是一段崩溃残留的、未收尾的 turn（来自 `.partial.json`）。
     /// `true` 时调用方（`thread/resume`）应在回放后补发 interrupted 标记。
     pub pending_turn: bool,
+    /// 该 thread 已落盘的每回合耗时（按 `started_at ASC`），外加未提交 partial
+    /// 的进行中记录（若其带 `started_at`）。
+    pub turn_timings: Vec<TurnTimingRecord>,
 }
 
 /// `thread/readItems` 的入参:四种分页模式互斥,优先级 `after` > `before` > `limit` > 全量。
@@ -133,6 +205,9 @@ pub struct ReadItemsPage {
     pub anchor_missing: bool,
     pub usage: Option<TurnUsage>,
     pub totals: UsageTotals,
+    /// 该 thread 已落盘的每回合耗时（按 `started_at ASC`），外加未提交 partial
+    /// 的进行中记录（若其带 `started_at`）。
+    pub turn_timings: Vec<TurnTimingRecord>,
 }
 
 /// [`ThreadStore::read_item`] 的结果。
@@ -206,6 +281,7 @@ impl ThreadStore {
                             usage: turn_usage,
                             usage_total: turn_total,
                             messages: turn_messages,
+                            ..
                         }) => {
                             items.extend(turn_items);
                             if !turn_messages.is_empty() {
@@ -372,6 +448,7 @@ impl ThreadStore {
         let mut usage: Option<TurnUsage> = None;
         let mut totals = UsageTotals::default();
         let mut has_log = log_text.is_some();
+        let mut turn_timings: Vec<TurnTimingRecord> = Vec::new();
         if log_text.is_none() {
             let full = self.db().load_full(id, true)?;
             // `has_rows` 含 `thread_context` 单行(空会话只写了上下文、没有 item)。
@@ -380,6 +457,7 @@ impl ThreadStore {
             messages = full.messages;
             usage = full.usage;
             totals = full.totals;
+            turn_timings = full.turn_timings;
         }
         if let Some(text) = &log_text {
             for line in text.lines() {
@@ -393,7 +471,19 @@ impl ThreadStore {
                         usage: turn_usage,
                         usage_total: turn_total,
                         messages: turn_messages,
+                        turn_id: line_turn_id,
+                        started_at: line_started_at,
+                        completed_at: line_completed_at,
+                        duration_ms: line_duration_ms,
                     } => {
+                        if let Some(rec) = TurnTimingRecord::from_turn_fields(
+                            line_turn_id.as_deref(),
+                            line_started_at,
+                            line_completed_at,
+                            line_duration_ms,
+                        ) {
+                            turn_timings.push(rec);
+                        }
                         items.extend(turn_items);
                         if !turn_messages.is_empty() {
                             messages = turn_messages;
@@ -413,6 +503,7 @@ impl ThreadStore {
 
         // partial：存在就必须是合法的，而且要先可靠升格，再交出新 turn。
         let mut pending_turn = false;
+        let mut pending_timing: Option<TurnTimingRecord> = None;
         if let Some(text) = &partial_text {
             let partial: PartialTurn = serde_json::from_str(text).map_err(io_err)?;
             if !partial.items.is_empty() {
@@ -420,6 +511,8 @@ impl ThreadStore {
                 // 已收尾只清 partial，绝不重复 append。
                 let committed = Self::partial_is_committed(&partial, &items);
                 if !committed {
+                    pending_timing =
+                        TurnTimingRecord::in_progress(&partial.turn_id, partial.started_at);
                     for item in partial.items {
                         // 防御性去重：正常不与已落盘 items 重叠。
                         if !items.iter().any(|it| {
@@ -443,6 +536,15 @@ impl ThreadStore {
                 }
                 self.promote_partial_strict(id, committed)?;
             }
+        }
+
+        // SQLite 路径的已落盘计时已在 `load_full` 的 `DbFullThread.turn_timings`
+        // 中取回；legacy `.jsonl` 路径则已在逐行解析时收集。未提交 partial 的
+        // 进行中记录接在已落盘记录之后（按 `started_at` 它最新）。
+        if let Some(rec) = pending_timing
+            && !turn_timings.iter().any(|t| t.turn_id == rec.turn_id)
+        {
+            turn_timings.push(rec);
         }
 
         // meta-only（没有 log、没有可采纳的 partial）拒绝：`/clear` 后的冷会话
@@ -469,6 +571,7 @@ impl ThreadStore {
             usage,
             totals,
             pending_turn,
+            turn_timings,
         }))
     }
 
@@ -496,6 +599,10 @@ impl ThreadStore {
                 usage: partial.usage,
                 usage_total: partial.usage_total,
                 messages: partial.messages,
+                turn_id: (!partial.turn_id.is_empty()).then_some(partial.turn_id),
+                started_at: partial.started_at,
+                completed_at: None,
+                duration_ms: None,
             },
         )?;
         // append 成功才清；clear 失败时返回错误，调用方不得投递新轮。
@@ -548,6 +655,7 @@ impl ThreadStore {
         let full = self.db().load_full(id, false)?;
         let (mut items, mut messages, mut usage, mut totals) =
             (full.items, full.messages, full.usage, full.totals);
+        let mut turn_timings = full.turn_timings;
         // `rebuild_meta` 只在 meta 缺失/损坏时用到 log 的 mtime 兜底;迁移后该
         // 文件已不存在,此时退回 `now_millis`,与旧实现的兜底同属尽力而为。
         let log = self.log_path(id);
@@ -594,6 +702,11 @@ impl ThreadStore {
             if partial.usage.is_some() {
                 usage = partial.usage;
             }
+            if let Some(rec) = TurnTimingRecord::in_progress(&partial.turn_id, partial.started_at)
+                && !turn_timings.iter().any(|t| t.turn_id == rec.turn_id)
+            {
+                turn_timings.push(rec);
+            }
             pending_turn = true;
         }
 
@@ -604,6 +717,7 @@ impl ThreadStore {
             usage,
             totals,
             pending_turn,
+            turn_timings,
         }))
     }
 
@@ -734,6 +848,10 @@ impl ThreadStore {
                 usage: partial.usage,
                 usage_total: partial.usage_total,
                 messages: partial.messages,
+                turn_id: (!partial.turn_id.is_empty()).then_some(partial.turn_id),
+                started_at: partial.started_at,
+                completed_at: None,
+                duration_ms: None,
             },
         )?;
         self.clear_partial(id)?;
@@ -803,9 +921,12 @@ impl ThreadStore {
         self.ensure_migrated(id)?;
 
         // 未提交的 partial(有 items 且首个 id 尚未进库)。已提交却残留的忽略。
-        let (p_items, p_usage, p_usage_total) = match self.uncommitted_partial(id)? {
-            Some((partial, true)) => (partial.items, partial.usage, partial.usage_total),
-            _ => (Vec::new(), None, None),
+        let (p_items, p_usage, p_usage_total, p_timing) = match self.uncommitted_partial(id)? {
+            Some((partial, true)) => {
+                let timing = TurnTimingRecord::in_progress(&partial.turn_id, partial.started_at);
+                (partial.items, partial.usage, partial.usage_total, timing)
+            }
+            _ => (Vec::new(), None, None, None),
         };
         let p_len = p_items.len();
 
@@ -893,6 +1014,15 @@ impl ThreadStore {
         }
         let usage = p_usage.or(db_page.usage);
 
+        // 已落盘的每回合耗时来自同一个连接（`DbPageResult.turn_timings`，按
+        // `started_at ASC`）+ 未提交 partial 的进行中记录。
+        let mut turn_timings = db_page.turn_timings;
+        if let Some(rec) = p_timing
+            && !turn_timings.iter().any(|t| t.turn_id == rec.turn_id)
+        {
+            turn_timings.push(rec);
+        }
+
         let oldest_item_id = items
             .first()
             .and_then(crate::protocol::item_id)
@@ -905,6 +1035,7 @@ impl ThreadStore {
             anchor_missing,
             usage,
             totals,
+            turn_timings,
         }))
     }
 }

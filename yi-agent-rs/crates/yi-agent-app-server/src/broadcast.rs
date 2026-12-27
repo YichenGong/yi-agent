@@ -674,6 +674,8 @@ mod tests {
                         status: crate::protocol::TurnStatus::Completed,
                         error: None,
                         completed_at: None,
+                        started_at: None,
+                        duration_ms: None,
                     },
                 )
                 .await

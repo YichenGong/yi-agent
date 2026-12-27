@@ -253,6 +253,8 @@ async fn driver_reports_finished_when_writer_fails() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            started_at: None,
+            started_instant: None,
         })
         .await
         .unwrap();
@@ -454,7 +456,8 @@ fn notification_thread_key_matches_the_wire() {
     assert_eq!(
         Notification::TurnStarted {
             thread_id: "t1".into(),
-            turn_id: "x".into()
+            turn_id: "x".into(),
+            started_at: None,
         }
         .thread_key(),
         Some("t1")

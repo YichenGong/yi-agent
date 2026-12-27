@@ -742,6 +742,10 @@ fn persist_turn(
                 usage: Some(usage),
                 usage_total: None,
                 messages,
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -2006,6 +2010,8 @@ async fn deliver_to_lead_does_not_block_when_queue_is_full() {
                 image_refs: Vec::new(),
                 display_text: "filler".into(),
                 links: Vec::new(),
+                started_at: None,
+                started_instant: None,
             })
             .await
             .expect("the queue has room for exactly eight");

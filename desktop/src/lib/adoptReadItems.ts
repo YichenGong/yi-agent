@@ -12,6 +12,7 @@ import { derivePaginationFromRead, type ReadItemsResponse } from "./remoteHistor
 import {
   wireSubagentTotalsToTotals,
   wireTotalsToTotals,
+  wireTurnTimingsToTurnTimings,
   wireUsageToUsage,
 } from "./protocol";
 import type { ThreadStore, ThreadView } from "./threadStore";
@@ -33,6 +34,10 @@ export function adoptReadItems(
   v.session.adoptPersistedSubagentTotals(
     wireSubagentTotalsToTotals(r.subagentTotals),
   );
+  // 每回合耗时：老服务端与空会话不带该键（`null`），什么都不做；带的话合入
+  // 历史耗时，已有 live 终态记录不会被旧快照覆盖（见 `adoptTurnTimings`）。
+  const turnTimings = wireTurnTimingsToTurnTimings(r.turnTimings);
+  if (turnTimings !== null) v.session.adoptTurnTimings(turnTimings);
   if (mode === "after") {
     // 差量补齐命中时服务端只回增量，分页状态不动（与 `silentTopUp` 同口径）；
     // 只有它明确退化成了尾部窗口才重建。

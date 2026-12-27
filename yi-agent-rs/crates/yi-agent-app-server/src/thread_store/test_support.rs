@@ -46,6 +46,14 @@ impl ThreadStore {
         Ok((items, full.messages))
     }
 
+    /// 该 thread 已落盘的每回合耗时。**仅供测试**：timing 由 `read_items_page` /
+    /// `load` 经同一连接带回，这条直接探库的入口用来独立验证 `thread_turn_timings`
+    /// 表的行（例如 `delete` / `fork` 之后）。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn turn_timings_for_test(&self, id: &str) -> io::Result<Vec<super::TurnTimingRecord>> {
+        self.db().read_turn_timings(id)
+    }
+
     /// 把 SQLite 里某 thread 的全部行改挂到另一个 id 下。**仅供测试**：迁移后
     /// 「把一份已落盘的历史挪到另一个 thread 名」不能再靠改名 `.jsonl`，需要一个
     /// 与 `append_turn` 同构、但不经过 `ensure_migrated` 的搬移手段（播种用例要
@@ -69,6 +77,23 @@ impl ThreadStore {
             rusqlite::params![from, to],
         )
         .map_err(db_err)?;
+        // `thread_turn_timings` 以 `thread_id` 为键，搬移会话行时计时行要一起跟走。
+        // 老库可能还没有这张表：缺表即无行可搬，不该让搬移失败。
+        let has_timings_table: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'thread_turn_timings')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if has_timings_table {
+            tx.execute(
+                "UPDATE thread_turn_timings SET thread_id = ?2 WHERE thread_id = ?1",
+                rusqlite::params![from, to],
+            )
+            .map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)?;
         Ok(())
     }

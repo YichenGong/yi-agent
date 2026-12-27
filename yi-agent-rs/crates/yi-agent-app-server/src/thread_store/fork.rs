@@ -238,8 +238,15 @@ impl ThreadStore {
                 usage: loaded.usage,
                 usage_total: Some(usage_total),
                 messages: loaded.messages,
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
             },
         )?;
+        // `thread_turn_timings` 以 `thread_id` 为键，不随 `thread_items` 的复制
+        // 自动跟过去：显式把源会话的历史计时复制给分叉会话，保持两侧展示一致。
+        self.db().copy_turn_timings(from, new_id)?;
 
         Ok(new_id.to_string())
     }

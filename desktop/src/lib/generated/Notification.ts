@@ -17,7 +17,14 @@ export type Notification = { "method": "thread/started", "params": { thread_id: 
  * 该会话选中的清单条目显示名(`None`＝跟随全局默认)。`model` 是解析后的
  * 生效串,`model_ref` 是用户在清单里选中的那一条,客户端据此回显。
  */
-model_ref?: string | null, } } | { "method": "thread/historyReady", "params": { thread_id: string, request_token: string, } } | { "method": "turn/started", "params": { thread_id: string, turn_id: string, } } | { "method": "thread/status/updated", "params": { thread_id: string, status: ThreadStatus, } } | { "method": "thread/delegationStatus/updated", "params": { thread_id: string, turn_id: string, ready: boolean, failure?: DelegationFailurePayload | null, } } | { "method": "thread/modelChanged", "params": { thread_id: string, model: string, } } | { "method": "thread/permissionModeChanged", "params": { thread_id: string, mode: "normal" | "yolo", } } | { "method": "thread/readStateChanged", "params": { thread_id: string, last_read_at: number, last_completed_at: number, } } | { "method": "side/itemUpdated", "params": { side_id: string, seq: number, item: Item, } } | { "method": "side/turnCompleted", "params": { side_id: string, seq: number, turn_id: string, status: SideStatusWire, error?: string, usage: SideUsageWire, } } | { "method": "side/closed", "params": { side_id: string, parent_thread_id: string, 
+model_ref?: string | null, } } | { "method": "thread/historyReady", "params": { thread_id: string, request_token: string, } } | { "method": "turn/started", "params": { thread_id: string, turn_id: string, 
+/**
+ * 本轮开始时刻（墙钟 epoch 毫秒），与落盘的 `started_at` 同源。
+ *
+ * 可选：旧服务端不发这个字段，客户端退回自己的墙钟（实时计时仍可工作），
+ * 不构成破坏性协议变更。
+ */
+started_at?: number | null, } } | { "method": "thread/status/updated", "params": { thread_id: string, status: ThreadStatus, } } | { "method": "thread/delegationStatus/updated", "params": { thread_id: string, turn_id: string, ready: boolean, failure?: DelegationFailurePayload | null, } } | { "method": "thread/modelChanged", "params": { thread_id: string, model: string, } } | { "method": "thread/permissionModeChanged", "params": { thread_id: string, mode: "normal" | "yolo", } } | { "method": "thread/readStateChanged", "params": { thread_id: string, last_read_at: number, last_completed_at: number, } } | { "method": "side/itemUpdated", "params": { side_id: string, seq: number, item: Item, } } | { "method": "side/turnCompleted", "params": { side_id: string, seq: number, turn_id: string, status: SideStatusWire, error?: string, usage: SideUsageWire, } } | { "method": "side/closed", "params": { side_id: string, parent_thread_id: string, 
 /**
  * `CloseReason::as_str()` 的稳定串。
  */
@@ -33,7 +40,20 @@ reason: string, } } | { "method": "thread/reasoningEffortChanged", "params": { t
  * 可选：旧服务端不发这个字段，客户端退回自己的墙钟（只会多亮一次蓝点，
  * 不会漏），故不必为一个「更好一点」的时间戳把线协议变成破坏性变更。
  */
-completed_at?: number | null, } } | { "method": "turn/interjectionsReturned", "params": { thread_id: string, turn_id: string, items: Array<string>, } } | { "method": "turn/interjectionQueued", "params": { thread_id: string, turn_id: string, interjection_id: string, text: string, } } | { "method": "turn/retry", "params": { thread_id: string, turn_id: string, attempt: number, max: number, 
+completed_at?: number | null, 
+/**
+ * 本轮开始时刻（epoch 毫秒），与 `turn/started.started_at` 同源。
+ *
+ * 可选：旧服务端不发这个字段，客户端退回 `turn/started` 或墙钟。
+ */
+started_at?: number | null, 
+/**
+ * 本轮耗时（毫秒），优先取单调时钟差以防墙钟回拨。
+ *
+ * 可选：旧服务端不发这个字段，客户端按 `completed_at - started_at`
+ * 饱和兜底；永不出现负值。
+ */
+duration_ms?: number | null, } } | { "method": "turn/interjectionsReturned", "params": { thread_id: string, turn_id: string, items: Array<string>, } } | { "method": "turn/interjectionQueued", "params": { thread_id: string, turn_id: string, interjection_id: string, text: string, } } | { "method": "turn/retry", "params": { thread_id: string, turn_id: string, attempt: number, max: number, 
 /**
  * Why the turn is being retried: `"idle_stall"` or `"request_timeout"`.
  */

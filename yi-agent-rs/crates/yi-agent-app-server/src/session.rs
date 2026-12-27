@@ -78,6 +78,13 @@ pub struct TurnPrompt {
     /// 只用于回显与落盘；送给模型的 `prompt` 已由 `rewrite_links_for_prompt`
     /// 按位置改写成 Markdown 链接。
     pub links: Vec<crate::protocol::InlineLink>,
+    /// 本轮开始时刻（墙钟 epoch 毫秒），供 `turn/completed`、checkpoint 与落盘。
+    ///
+    /// `None` 表示调用方未提供计时（既有测试路径）；此时下游不发 `started_at` /
+    /// `duration_ms`，协议保持可选语义。
+    pub started_at: Option<i64>,
+    /// 本轮开始的单调时钟，用于防墙钟回拨的耗时计算（spec §3.2.3）。
+    pub started_instant: Option<std::time::Instant>,
 }
 
 /// 一条中途追加的用户消息,投递给该 thread 的 driver。

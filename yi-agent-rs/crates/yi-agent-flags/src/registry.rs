@@ -26,6 +26,9 @@ pub const SESSION_MESSAGING_FLAG: &str = "session_messaging";
 /// 长跑持久模式（`/persistent`）的总开关。dev-only，默认关闭。
 pub const PERSISTENT_MODE_FLAG: &str = "persistent_mode";
 
+/// 对话流中将每轮 Agent 执行过程收进可折叠区域并展示耗时的实验开关。dev-only，默认关闭。
+pub const COLLAPSIBLE_TURN_PROCESS_FLAG: &str = "collapsible_turn_process";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -51,6 +54,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: PERSISTENT_MODE_FLAG,
         summary: "长跑持久模式：允许在主会话中通过 /persistent 临时开启滚动时间预算与 sleep 工具",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: COLLAPSIBLE_TURN_PROCESS_FLAG,
+        summary: "折叠执行过程：执行中展开完整过程，完成后自动折叠并展示本轮开发耗时，仅保留用户输入与最终报告",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -248,5 +258,17 @@ mod tests {
             find("superpowers_kanban").is_none(),
             "superpowers_kanban graduated to a default feature; do not re-register it"
         );
+    }
+
+    #[test]
+    fn the_collapsible_turn_process_flag_is_registered() {
+        let def = find(COLLAPSIBLE_TURN_PROCESS_FLAG)
+            .expect("collapsible_turn_process must be in the registry");
+        assert!(
+            !def.default,
+            "collapsible_turn_process must default to off (experimental only)"
+        );
+        assert!(!def.summary.is_empty());
+        assert!(!def.owner.is_empty());
     }
 }

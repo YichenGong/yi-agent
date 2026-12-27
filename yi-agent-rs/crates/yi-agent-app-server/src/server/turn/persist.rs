@@ -66,6 +66,7 @@ pub(crate) fn build_partial(
         messages,
         usage,
         usage_total,
+        started_at: input.started_at,
     }
 }
 /// 尽力写一次 checkpoint：失败只记 stderr，绝不打断 turn。
@@ -92,6 +93,11 @@ pub(crate) async fn persist_and_finish_turn(
     // 墙钟：广播发生在落盘之前，各取一次会让落盘值更晚，另一端的客户端收到广播
     // 立刻 markRead 时写下的已读水位就盖不住它，重连后蓝点复活。
     completed_at: i64,
+    // 本轮开始时刻（epoch 毫秒）与本轮耗时（毫秒，单调时钟优先，spec §3.2.3）。
+    // 两者都随 `TurnLine::Turn` 落盘，供 `thread_turn_timings` 与 `thread/readItems`
+    // 的 `turnTimings` 使用。`None`（命令收尾 / 老路径）时整组计时字段省略。
+    started_at: Option<i64>,
+    duration_ms: Option<u64>,
     user_prompt: Option<&str>,
     user_attachments: &[crate::protocol::Attachment],
     user_image_refs: &[crate::protocol::ImageRef],
@@ -137,11 +143,17 @@ pub(crate) async fn persist_and_finish_turn(
     } else {
         yi_agent_core::strip_thinking(&repaired_messages)
     };
+    // 计时只在**确实是回合收尾**（`turn_id` 有值）时落盘：`/clear`、`/compact`
+    // 这类会话命令传 `None`，不该给它们造一条 timing 记录。
     let record = crate::thread_store::TurnLine::Turn {
         items,
         usage: last_usage,
         usage_total,
         messages: persisted_messages,
+        turn_id: turn_id.map(str::to_string),
+        started_at,
+        completed_at: turn_id.map(|_| completed_at),
+        duration_ms,
     };
     // append 失败则跳过 meta 维护：避免出现"幽灵" thread。
     let persisted = store
@@ -158,6 +170,7 @@ pub(crate) async fn persist_and_finish_turn(
                 messages,
                 usage,
                 usage_total,
+                ..
             },
         ) = (turn_id, &record)
         {
@@ -170,6 +183,7 @@ pub(crate) async fn persist_and_finish_turn(
                     messages: messages.clone(),
                     usage: usage.clone(),
                     usage_total: usage_total.clone(),
+                    started_at,
                 },
             );
         }

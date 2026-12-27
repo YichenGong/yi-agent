@@ -4549,6 +4549,7 @@ mod tests {
                     messages: vec![yi_agent_core::Message::user("crash prompt")],
                     usage: None,
                     usage_total: None,
+                    started_at: None,
                 },
             )
             .unwrap();

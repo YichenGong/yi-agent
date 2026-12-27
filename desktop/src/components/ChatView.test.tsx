@@ -17,11 +17,31 @@ vi.mock("./ToolCallCard", () => ({
 }));
 
 vi.mock("./MarkdownText", () => ({
-  AgentMessage: ({ text }: { text: string }) => {
+  AgentMessage: ({ text, query = "" }: { text: string; query?: string }) => {
     // Counted so a streamed delta on the tail cannot hide a re-render of the
     // settled messages above it.
     calls.text += 1;
-    return <div>{text}</div>;
+    if (!query) return <div>{text}</div>;
+    // 真实 `AgentMessage` 经 rehype 插件产出 `mark.search-hit`；这里对非空 query
+    // 复刻同样的最小契约，供「折叠区内的搜索命中自动展开并标亮」等用例断言。
+    const parts: React.ReactNode[] = [];
+    const hay = text.toLowerCase();
+    const needle = query.toLowerCase();
+    let from = 0;
+    let key = 0;
+    for (;;) {
+      const at = hay.indexOf(needle, from);
+      if (at === -1) break;
+      if (at > from) parts.push(text.slice(from, at));
+      parts.push(
+        <mark key={key++} className="search-hit">
+          {text.slice(at, at + needle.length)}
+        </mark>,
+      );
+      from = at + needle.length;
+    }
+    if (from < text.length) parts.push(text.slice(from));
+    return <div>{parts}</div>;
   },
 }));
 
@@ -2446,5 +2466,308 @@ describe("ChatView centered content column", () => {
     expect(content!.querySelector('[data-spacer="bottom"]')).not.toBeNull();
     expect(content!.querySelector('[data-item-id="u1"]')).not.toBeNull();
     expect(content!.querySelector('[data-item-id="a1"]')).not.toBeNull();
+  });
+});
+
+describe("collapsibleTurnProcess experimental mode", () => {
+  type AnyItem = Item | NoticeItem | ReasoningItem;
+
+  /** 一轮带过程的对话：用户请求 + 思考 + 工具调用 + 中间播报 + 最终报告。 */
+  function processTurn(): AnyItem[] {
+    return [
+      { type: "userMessage", id: "user-t1", text: "重构这个模块" },
+      { type: "thinking", id: "th1", text: "先看看依赖关系", redacted: false },
+      {
+        type: "toolCall",
+        id: "tc1",
+        call_id: "c1",
+        name: "bash",
+        input: { cmd: "ls" },
+        status: "completed",
+        result: "ok",
+      },
+      { type: "agentMessage", id: "mid1", text: "先做一半，中间进度播报" },
+      { type: "agentMessage", id: "final1", text: "最终报告：全部完成" },
+    ] as AnyItem[];
+  }
+
+  const foldOf = (container: HTMLElement, groupKey: string): HTMLElement | null =>
+    container.querySelector<HTMLElement>(`[data-turn-process-fold="${groupKey}"]`);
+  const mountedIds = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll<HTMLElement>("[data-item-id]")).map(
+      (n) => n.getAttribute("data-item-id"),
+    );
+
+  it("flag off (default) renders legacy flat transcript with zero TurnProcessFold nodes", () => {
+    const list = processTurn();
+    const { container } = render(<ChatView items={list} threadId="t1" />);
+    expect(container.querySelectorAll("[data-turn-process-fold]").length).toBe(0);
+    // 与主线完全一致：全部条目平铺，绝对下标连续。
+    expect(mountedIds(container)).toEqual(["user-t1", "th1", "tc1", "mid1", "final1"]);
+    const indices = Array.from(container.querySelectorAll<HTMLElement>("[data-item-index]")).map(
+      (n) => n.getAttribute("data-item-index"),
+    );
+    expect(indices).toEqual(["0", "1", "2", "3", "4"]);
+
+    // 显式 `false` 也是一样：不渲染折叠区，不新增任何节点。
+    const explicit = render(
+      <ChatView
+        items={list}
+        threadId="t1"
+        collapsibleTurnProcess={false}
+        turnActive={false}
+        turnTimings={new Map([["t1", { turnId: "t1", startedAt: 0, durationMs: 92_000 }]])}
+      />,
+    );
+    expect(explicit.container.querySelectorAll("[data-turn-process-fold]").length).toBe(0);
+    expect(mountedIds(explicit.container)).toEqual(["user-t1", "th1", "tc1", "mid1", "final1"]);
+  });
+
+  it("active turn expands process items and auto-collapses when turn finishes", () => {
+    const list = processTurn();
+    const { container, rerender } = render(
+      <ChatView
+        items={list}
+        threadId="t1"
+        collapsibleTurnProcess
+        turnActive
+        activeTurnId="t1"
+        turnTimings={new Map([["t1", { turnId: "t1", startedAt: 1_700_000_000_000 }]])}
+      />,
+    );
+
+    // 进行中：折叠区展开，思考块与工具卡可见；全部过程项都归入过程区（连同
+    // 那条中间播报——进行中尚不知道哪条是最终报告）。
+    const fold = foldOf(container, "user-t1");
+    expect(fold).not.toBeNull();
+    expect(fold!.getAttribute("data-collapsed")).toBe("false");
+    expect(fold!.querySelectorAll("[data-item-id]").length).toBe(4);
+    expect(mountedIds(container)).toEqual(["user-t1", "th1", "tc1", "mid1", "final1"]);
+    expect(fold!.querySelector('[data-item-id="th1"]')).not.toBeNull();
+    expect(fold!.querySelector('[data-item-id="tc1"]')).not.toBeNull();
+    expect(screen.getByTestId("tool").textContent).toBe("bash");
+    // 折叠外壳本身不得输出三件行属性（唯一来源仍是 ChatItem）。
+    expect(fold!.hasAttribute("data-item-id")).toBe(false);
+    expect(fold!.hasAttribute("data-item-index")).toBe(false);
+    expect(fold!.hasAttribute("data-transcript-region")).toBe(false);
+    // 用户气泡不进折叠区。
+    expect(fold!.querySelector('[data-item-id="user-t1"]')).toBeNull();
+    expect(container.querySelector('[data-item-id="user-t1"]')).not.toBeNull();
+
+    // 回合结束：自动折叠；工具卡/思考块不再挂载；耗时出现在折叠栏；用户气泡与
+    // 最终报告清晰可见。
+    rerender(
+      <ChatView
+        items={list}
+        threadId="t1"
+        collapsibleTurnProcess
+        turnActive={false}
+        turnTimings={
+          new Map([
+            [
+              "t1",
+              { turnId: "t1", startedAt: 1_700_000_000_000, durationMs: 92_000 },
+            ],
+          ])
+        }
+      />,
+    );
+    const settled = foldOf(container, "user-t1");
+    expect(settled).not.toBeNull();
+    expect(settled!.getAttribute("data-collapsed")).toBe("true");
+    // 过程项（思考 / 工具卡 / 中间播报）不再挂载。
+    expect(settled!.querySelectorAll("[data-item-id]").length).toBe(0);
+    expect(mountedIds(container)).toEqual(["user-t1", "final1"]);
+    expect(screen.queryByTestId("tool")).toBeNull();
+    // 折叠栏显示本轮开发耗时（92s）。
+    expect(settled!.textContent).toContain("已完成开发工作 · 耗时 1 分 32 秒");
+    expect(screen.getByText("最终报告：全部完成")).toBeTruthy();
+    expect(screen.getByText("重构这个模块")).toBeTruthy();
+
+    // 点击折叠栏标题展开：完整过程项重新挂载。
+    const toggle = settled!.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(toggle).not.toBeNull();
+    fireEvent.click(toggle!);
+    const expanded = foldOf(container, "user-t1");
+    expect(expanded!.getAttribute("data-collapsed")).toBe("false");
+    expect(mountedIds(container)).toEqual(["user-t1", "th1", "tc1", "mid1", "final1"]);
+    expect(screen.getByTestId("tool").textContent).toBe("bash");
+    // 展开后最终报告仍在折叠区之外（只渲染一次，不重复）。
+    expect(container.querySelectorAll('[data-item-id="final1"]').length).toBe(1);
+
+    // 再次点击收起。
+    fireEvent.click(foldOf(container, "user-t1")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!);
+    expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("true");
+    expect(mountedIds(container)).toEqual(["user-t1", "final1"]);
+  });
+
+  it("simple single-reply turn without process items renders no fold chrome", () => {
+    const list: AnyItem[] = [
+      { type: "userMessage", id: "user-t2", text: "你好" },
+      { type: "agentMessage", id: "a2", text: "你好，有什么可以帮你？" },
+    ] as AnyItem[];
+    const { container } = render(
+      <ChatView items={list} threadId="t1" collapsibleTurnProcess turnActive={false} />,
+    );
+    expect(container.querySelectorAll("[data-turn-process-fold]").length).toBe(0);
+    // 两条都平铺可见，无多余节点。
+    expect(mountedIds(container)).toEqual(["user-t2", "a2"]);
+    expect(screen.getByText("你好")).toBeTruthy();
+    expect(screen.getByText("你好，有什么可以帮你？")).toBeTruthy();
+  });
+
+  it("activeHit inside collapsed process auto-expands that turn fold", async () => {
+    // 被折叠的中间播报：已完结回合里 `mid1` 落在 `processIndices`（中间 agentMessage），
+    // 搜索命中它时应自动展开该回合并给目标 mark 打 `data-search-active`。
+    const list = processTurn();
+    const { container, rerender } = render(
+      <ChatView
+        items={list}
+        threadId="t1"
+        collapsibleTurnProcess
+        turnActive={false}
+        query="播报"
+        activeHit={{ itemId: "mid1", offset: 0 }}
+      />,
+    );
+
+    // 自动展开后目标过程项挂载并标亮当前命中。
+    await waitFor(() =>
+      expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("false"),
+    );
+    const target = container.querySelector<HTMLElement>('[data-item-id="mid1"]');
+    expect(target).not.toBeNull();
+    expect(target!.querySelector("mark.search-hit[data-search-active='true']")).not.toBeNull();
+    expect(target!.querySelector("mark.search-hit")?.textContent).toBe("播报");
+
+    // 用户手动收起后不得再次被顶开（自动展开每个命中只生效一次）。
+    fireEvent.click(
+      foldOf(container, "user-t1")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!,
+    );
+    expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("true");
+    rerender(
+      <ChatView
+        items={list}
+        threadId="t1"
+        collapsibleTurnProcess
+        turnActive={false}
+        query="播报"
+        activeHit={{ itemId: "mid1", offset: 0 }}
+      />,
+    );
+    expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("true");
+    expect(container.querySelector('[data-item-id="mid1"]')).toBeNull();
+
+    // 命中切换到另一条过程项时重新展开并标亮新的命中。
+    rerender(
+      <ChatView
+        items={list}
+        threadId="t1"
+        collapsibleTurnProcess
+        turnActive={false}
+        query="依赖关系"
+        activeHit={{ itemId: "th1", offset: 0 }}
+      />,
+    );
+    await waitFor(() =>
+      expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("false"),
+    );
+    expect(container.querySelector('[data-item-id="th1"]')).not.toBeNull();
+  });
+
+  it("anchor inside collapsed process auto-expands that turn fold", async () => {
+    const list = processTurn();
+    const { container } = render(
+      <ChatView
+        items={list}
+        threadId="t1"
+        collapsibleTurnProcess
+        turnActive={false}
+        anchor={{ itemId: "mid1", offset: 0 }}
+      />,
+    );
+    // 锚点指向被折叠的过程项：自动展开后该行挂载，阅读位置才有节点可对。
+    await waitFor(() =>
+      expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("false"),
+    );
+    expect(container.querySelector('[data-item-id="mid1"]')).not.toBeNull();
+  });
+
+  it("manual overrides are isolated per thread", () => {
+    const list = processTurn();
+    const renderFor = (threadId: string) => (
+      <ChatView
+        items={list}
+        threadId={threadId}
+        collapsibleTurnProcess
+        turnActive={false}
+      />
+    );
+    const { container, rerender } = render(renderFor("A"));
+    expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("true");
+    fireEvent.click(
+      foldOf(container, "user-t1")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!,
+    );
+    expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("false");
+
+    // 换会话：上一条会话的手动展开不带过去（同一个 groupKey 也回到默认收起）。
+    rerender(renderFor("B"));
+    expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("true");
+    expect(container.querySelector('[data-item-id="mid1"]')).toBeNull();
+  });
+
+  it("switching into an active thread still auto-collapses it when the turn finishes", () => {
+    const list = processTurn();
+    const { container, rerender } = render(
+      <ChatView items={list} threadId="A" collapsibleTurnProcess turnActive={false} />,
+    );
+    expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("true");
+
+    // 切进一条执行中的会话：该回合默认展开。
+    rerender(
+      <ChatView
+        items={list}
+        threadId="B"
+        collapsibleTurnProcess
+        turnActive
+        activeTurnId="t1"
+      />,
+    );
+    const fold = () => foldOf(container, "user-t1")!;
+    expect(fold().getAttribute("data-collapsed")).toBe("false");
+
+    // 用户在执行中手动收起再展开（留下 `expanded=true` 的显式覆盖）。
+    const toggle = () => fireEvent.click(fold().querySelector<HTMLButtonElement>("button[aria-expanded]")!);
+    toggle();
+    expect(fold().getAttribute("data-collapsed")).toBe("true");
+    toggle();
+    expect(fold().getAttribute("data-collapsed")).toBe("false");
+
+    // 回合结束：显式覆盖被清掉，按「已完结 → 收起」自动折叠。
+    rerender(
+      <ChatView items={list} threadId="B" collapsibleTurnProcess turnActive={false} />,
+    );
+    expect(fold().getAttribute("data-collapsed")).toBe("true");
+    expect(container.querySelector('[data-item-id="th1"]')).toBeNull();
+  });
+
+  it("windowing only mounts the trailing window with the fold grouping active", () => {
+    // 1500 个简单问答回合（3000 条）：分组渲染必须沿用既有窗口化，不能一次全挂。
+    const list = Array.from({ length: 1500 }, (_, i) => [
+      { type: "userMessage", id: `user-t${i}`, text: `q${i}` },
+      { type: "agentMessage", id: `a${i}`, text: `r${i}` },
+    ]).flat() as AnyItem[];
+    const { container } = render(
+      <ChatView items={list} threadId="t1" collapsibleTurnProcess turnActive={false} />,
+    );
+    const ids = mountedIds(container);
+    expect(ids).toHaveLength(60);
+    expect(ids[ids.length - 1]).toBe("a1499");
+    expect(new Set(ids).size).toBe(ids.length);
+    // 上方 spacer 撑起未挂载区间，下方为 0（贴底冷启动）。
+    const top = container.querySelector("[data-spacer='top']") as HTMLElement;
+    expect(parseFloat(top.style.height)).toBeGreaterThan(0);
+    // 过程项为空，不产生任何折叠外壳（不制造视觉噪音）。
+    expect(container.querySelectorAll("[data-turn-process-fold]").length).toBe(0);
   });
 });
