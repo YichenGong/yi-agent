@@ -53,7 +53,10 @@ impl std::error::Error for SocketPathError {}
 ///
 /// 哈希输入是**直接路径**，两边因此能对上（见模块文档）。
 pub fn plugin_socket_for(direct: &Path) -> Result<PathBuf, SocketPathError> {
-    resolve(
+    resolve_for_platform(
+        // `sun_path` is a Unix address limit. On Windows the path is mapped onto
+        // a Named Pipe by hashing, so its length is not a binding constraint.
+        cfg!(unix),
         direct,
         direct.as_os_str().as_encoded_bytes(),
         "plugin-",
@@ -77,13 +80,18 @@ pub fn daemon_socket_for(
 ///
 /// `hash_input` 与 `direct` 分开传：宿主规则哈希的是**目录**，插件通道哈希的是
 /// **直接路径**。把差异集中在调用处，内核只做一件事。
-fn resolve(
+///
+/// `enforce_unix_limit` 为假时不施加任何长度约束（Windows 的 Named Pipe 不
+/// 受 `sun_path` 限制），直接路径原样返回——与 [`crate::daemon_socket`] 的
+/// `#[cfg(unix)]` 判据一致，但做成参数就能在任意平台上测到两条分支。
+fn resolve_for_platform(
+    enforce_unix_limit: bool,
     direct: &Path,
     hash_input: &[u8],
     prefix: &str,
     temp_dir: &Path,
 ) -> Result<PathBuf, SocketPathError> {
-    if direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+    if !enforce_unix_limit || direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
         return Ok(direct.to_path_buf());
     }
 
@@ -101,6 +109,16 @@ fn resolve(
     }
 
     Ok(fallback)
+}
+
+#[cfg(test)]
+fn resolve(
+    direct: &Path,
+    hash_input: &[u8],
+    prefix: &str,
+    temp_dir: &Path,
+) -> Result<PathBuf, SocketPathError> {
+    resolve_for_platform(true, direct, hash_input, prefix, temp_dir)
 }
 
 #[cfg(test)]
@@ -133,6 +151,30 @@ mod tests {
         assert_eq!(plugin_socket_for(direct).expect("resolves"), direct);
     }
 
+    /// `sun_path` 是 Unix 的地址长度上限；Windows 上路径会被哈希映射到 Named
+    /// Pipe，长度不再是约束。限额关闭时，长路径必须原样返回，不能回退。
+    #[test]
+    fn a_long_direct_path_is_not_truncated_when_the_sun_path_limit_is_off() {
+        let direct = long_query_socket();
+        assert!(
+            direct.as_os_str().len() > MAX_SOCKET_PATH_BYTES,
+            "precondition: 直接路径必须越界"
+        );
+
+        let resolved = resolve_for_platform(
+            false,
+            &direct,
+            direct.as_os_str().as_encoded_bytes(),
+            "plugin-",
+            &std::env::temp_dir(),
+        )
+        .expect("no limit applies off Unix");
+
+        assert_eq!(resolved, direct, "限额关闭时长路径必须原样保留");
+    }
+
+    /// Unix 上深路径必须回退到 `$TMPDIR/plugin-<hash>.sock`。
+    /// Windows 上 Named Pipe 不受 `sun_path` 限制，直接路径原样保留。
     #[test]
     fn a_long_direct_path_falls_back_under_the_temp_dir() {
         let direct = long_query_socket();
@@ -143,15 +185,22 @@ mod tests {
 
         let socket = plugin_socket_for(&direct).expect("falls back");
 
-        assert!(socket.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
-        assert_eq!(socket.parent().unwrap(), std::env::temp_dir());
-        assert_eq!(
-            socket.file_name().unwrap().to_string_lossy(),
-            contract_str("expected_fallback_file_name"),
-            "规则漂移了：宿主转发表会指向别的地方"
-        );
+        if cfg!(unix) {
+            assert!(socket.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+            assert_eq!(socket.parent().unwrap(), std::env::temp_dir());
+            assert_eq!(
+                socket.file_name().unwrap().to_string_lossy(),
+                contract_str("expected_fallback_file_name"),
+                "规则漂移了：宿主转发表会指向别的地方"
+            );
+        } else {
+            assert_eq!(socket, direct, "非 Unix 上长路径必须原样保留");
+        }
     }
 
+    /// 只有 Unix 的回退行为才会生成 `plugin-` 前缀；Windows 不截断，前缀规则
+    /// 由 [`resolve_for_platform`] 单测与宿主侧测试覆盖。
+    #[cfg(unix)]
     #[test]
     fn the_plugin_channel_never_reuses_the_daemon_namespace() {
         let socket = plugin_socket_for(&long_query_socket()).expect("falls back");

@@ -133,6 +133,9 @@ impl SupervisorManifest {
     /// 答「服务不可用」。规则是哈希**展开后的直接路径**（不是目录），前缀
     /// `plugin-`：插件侧的 `yi-agent-kanban-ipc::socket::plugin_socket_for` 用
     /// 同一套规则，两边拿到同一个字符串才谈得上互通。
+    ///
+    /// `sun_path` 是 Unix 的地址长度上限；Windows 上路径会被映射到 Named Pipe，
+    /// 长度不构成约束，因此限额只在 Unix 上施加（与插件侧 `cfg!(unix)` 一致）。
     pub fn query_socket_path(
         &self,
         workdir: &Path,
@@ -191,13 +194,27 @@ pub const MAX_SOCKET_PATH_BYTES: usize = 103;
 /// **不要**把它和 `yi-agent-store::ipc::socket_path_for` 合并：后者是 daemon 自己的
 /// socket，前缀 `yi-agent-`、哈希 `runtime_dir`，用途不同。
 fn resolve_plugin_socket(direct: &Path) -> Result<PathBuf, SocketPathTooLong> {
-    if direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+    // `sun_path` is a Unix address limit. On Windows the path is mapped onto
+    // a Named Pipe by hashing, so its length is not a binding constraint.
+    resolve_plugin_socket_for_platform(cfg!(unix), direct, &std::env::temp_dir())
+}
+
+/// 共用内核：`enforce_unix_limit` 为假时不施加任何长度约束，直接路径原样返回。
+///
+/// 与插件侧 `yi-agent-kanban-ipc::socket::plugin_socket_for` 的 `cfg!(unix)`
+/// 判据一致；做成参数就能在任意平台上测到两条分支。
+fn resolve_plugin_socket_for_platform(
+    enforce_unix_limit: bool,
+    direct: &Path,
+    temp_dir: &Path,
+) -> Result<PathBuf, SocketPathTooLong> {
+    if !enforce_unix_limit || direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
         return Ok(direct.to_path_buf());
     }
 
     let digest = Sha256::digest(direct.as_os_str().as_encoded_bytes());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    let fallback = std::env::temp_dir().join(format!("plugin-{}.sock", &hex[..16]));
+    let fallback = temp_dir.join(format!("plugin-{}.sock", &hex[..16]));
 
     if fallback.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
         return Err(SocketPathTooLong {
@@ -369,8 +386,8 @@ mod tests {
     /// 运行时读取而非 `include_str!`：看得是「两侧文件是否一致」，不是宿主的
     /// 构建前提；文件缺失就跳过，不把这条对照测试变成 supervisors 的编译依赖。
     fn contract() -> Option<String> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../kanban/contract/plugin-socket.json");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kanban/contract/plugin-socket.json");
         std::fs::read_to_string(path).ok()
     }
 
@@ -419,15 +436,73 @@ mod tests {
                 Path::new("/proj/.yi-agent/runtime"),
             )
             .expect("declared")
-            .expect("falls back");
+            .expect("resolves");
 
-        assert!(socket.as_os_str().len() <= contract_usize(&contract, "max_socket_path_bytes"));
-        assert_eq!(socket.parent().unwrap(), std::env::temp_dir());
+        // 限额关闭（非 Unix）时原样返回直接路径。
+        let expanded_path = PathBuf::from(&expanded);
         assert_eq!(
-            socket.file_name().unwrap().to_string_lossy(),
-            contract_str(&contract, "expected_fallback_file_name"),
-            "宿主转发表与插件将用不同的名字：这条路修了等于没修"
+            resolve_plugin_socket_for_platform(false, &expanded_path, &std::env::temp_dir())
+                .expect("no limit applies off Unix"),
+            expanded_path,
+            "限额关闭时长路径必须原样保留"
         );
+
+        if cfg!(unix) {
+            assert!(socket.as_os_str().len() <= contract_usize(&contract, "max_socket_path_bytes"));
+            assert_eq!(socket.parent().unwrap(), std::env::temp_dir());
+            assert_eq!(
+                socket.file_name().unwrap().to_string_lossy(),
+                contract_str(&contract, "expected_fallback_file_name"),
+                "宿主转发表与插件将用不同的名字：这条路修了等于没修"
+            );
+        } else {
+            // Windows：Named Pipe 不受 `sun_path` 限制，与插件侧一样原样返回。
+            assert_eq!(
+                socket, expanded_path,
+                "非 Unix 上宿主与插件都必须原样使用直接路径"
+            );
+        }
+    }
+
+    /// 两条分支都能在任意平台上测到：限额开 → 回退到 `$TMPDIR/plugin-<hash>.sock`；
+    /// 限额关（Windows）→ 直接路径原样返回。与插件侧 `resolve_for_platform` 同构。
+    #[test]
+    fn the_platform_limit_controls_whether_a_long_path_falls_back() {
+        let direct = PathBuf::from(contract_str(
+            &contract().expect("contract file is present"),
+            "expected_direct_path",
+        ));
+        assert!(
+            direct.as_os_str().len() > MAX_SOCKET_PATH_BYTES,
+            "precondition: 直接路径必须越界"
+        );
+
+        // 短 temp dir 才能让回退结果落在 103 字节内（macOS 的 `$TMPDIR` 很长）。
+        #[cfg(unix)]
+        let temp = tempfile::Builder::new()
+            .prefix("ms")
+            .tempdir_in("/tmp")
+            .unwrap();
+        #[cfg(not(unix))]
+        let temp = tempfile::tempdir().unwrap();
+        let short_temp = temp.path();
+
+        let with_limit = resolve_plugin_socket_for_platform(true, &direct, short_temp)
+            .expect("fallback fits under short temp");
+        assert_ne!(with_limit, direct);
+        assert_eq!(with_limit.parent().unwrap(), short_temp);
+        assert!(with_limit.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        assert!(
+            with_limit
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("plugin-")
+        );
+
+        let without_limit = resolve_plugin_socket_for_platform(false, &direct, short_temp)
+            .expect("no limit applies off Unix");
+        assert_eq!(without_limit, direct, "限额关闭时长路径必须原样保留");
     }
 
     #[test]
