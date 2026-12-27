@@ -314,7 +314,13 @@ impl Supervisor {
             &self.layout.runtime_dir,
         ) {
             Some(Ok(socket)) => {
-                yi_agent_store::ipc::transport::LocalStream::connect(&socket).is_ok()
+                // 探活不能无限等：一个只 bind 不应答的进程会让整个 tick 卡住。
+                let deadline =
+                    yi_agent_store::deadline::Deadline::after(Duration::from_millis(200));
+                yi_agent_store::ipc::transport::LocalStream::connect_with_deadline(
+                    &socket, &deadline,
+                )
+                .is_ok()
             }
             _ => false,
         }

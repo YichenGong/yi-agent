@@ -11,6 +11,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -37,7 +38,22 @@ pub trait Dispatch: Send + Sync {
 }
 
 /// 单条连接的读超时：比 daemon 侧的 5s 转发超时更短，避免占用不必要的线程。
-const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(4);
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// 同时在处理的连接上限。每条连接一个工作线程，超过上限就直接关掉新连接，
+/// 免得一堆卡住的客户端无限量长线程。
+///
+/// 宿主最多每 500ms 探活一次、每次查询都在 ~1ms 内收尾，8 是平时用量的
+/// 十倍以上；只有对端集体不发声时才会碰到上限。
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+/// 占着一个并发名额的任务守卫：线程结束（无论成败）即归还名额。
+struct SlotGuard(Arc<AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// `keep_going` 的检查粒度，兼作 accept 的等待上限。
 ///
 /// 连接到达时 [`LocalListener::accept_with_timeout`] 立刻返回，故这个值**不再**
@@ -93,6 +109,25 @@ fn frame(value: &Value) -> Vec<u8> {
 
 fn error_frame(message: &str) -> Vec<u8> {
     frame(&json!({ "type": "plugin.error", "error": message }))
+}
+
+/// 占一个并发名额；满了返回 `None`。
+fn try_acquire_slot(active: &Arc<AtomicUsize>) -> Option<SlotGuard> {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_CONCURRENT_CONNECTIONS {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(SlotGuard(Arc::clone(active))),
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 /// 处理一条已接受的连接：读一行、回一行。
@@ -167,12 +202,33 @@ where
     // 仍设非阻塞：Unix 下 accept 只在 poll 报告可读之后调用，但两者之间对端可能已
     // 断开，那时我们要拿到 `WouldBlock` 而不是卡住。
     listener.set_nonblocking(true)?;
+    let active = Arc::new(AtomicUsize::new(0));
     while keep_going() {
         match listener.accept_with_timeout(ACCEPT_POLL) {
             Ok(Some(stream)) => {
-                // 单条连接的失败不得拖垮监听：记下就走，继续服务下一个。
-                if let Err(error) = serve_connection(dispatch.as_ref(), stream) {
-                    eprintln!("yi-agent kanban: query connection failed: {error}");
+                // 有界并发：占不到名额说明已经积了 8 条卡住的连接，宁可丢掉新的
+                // 也不无限长线程。`drop` 会立刻关掉这条连接，宿主下次探活重试。
+                let Some(guard) = try_acquire_slot(&active) else {
+                    eprintln!(
+                        "yi-agent kanban: dropping query connection: {MAX_CONCURRENT_CONNECTIONS} \
+                         connections already in flight"
+                    );
+                    continue;
+                };
+                let dispatch = Arc::clone(&dispatch);
+                // 单条连接放工作线程里跑：慢/卡住的客户端不得阻塞 `accept`。
+                // 线程 spawn 失败时 `guard` 随闭包被丢弃，名额自动归还。
+                if let Err(error) = std::thread::Builder::new()
+                    .name("kanban-query".to_string())
+                    .spawn(move || {
+                        let _guard = guard;
+                        // 单条连接的失败不得拖垮监听：记下就走，继续服务下一个。
+                        if let Err(error) = serve_connection(dispatch.as_ref(), stream) {
+                            eprintln!("yi-agent kanban: query connection failed: {error}");
+                        }
+                    })
+                {
+                    eprintln!("yi-agent kanban: could not spawn query worker: {error}");
                 }
             }
             Ok(None) => {}
@@ -554,6 +610,60 @@ mod tests {
         assert!(
             elapsed < ACCEPT_POLL,
             "three back-to-back queries took {elapsed:?}; the accept path is still sleeping"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    /// 回归：一个连上来却不说话的客户端不得阻塞 `accept`。
+    ///
+    /// 旧实现把 `serve_connection` 直接跑在 accept 循环里，于是空闲连接会占住
+    /// 整个服务端直到读超时（4s），期间所有正常查询都排队。这里先开一条沉默的
+    /// 连接，再在第二条连接上发真正查询：必须远快于读超时。
+    #[cfg(unix)]
+    #[test]
+    fn an_idle_client_does_not_block_a_concurrent_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = socket_path(dir.path()).expect("temp dir fits");
+        let dispatch = fake();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let path = socket.clone();
+        let handle = std::thread::spawn(move || {
+            serve_with(&path, dispatch, || {
+                !flag.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap()
+        });
+
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 第一条连接：连上但不发换行符，模拟慢/卡住的客户端。
+        let _idle = UnixStream::connect(&socket).expect("idle client connects");
+        std::thread::sleep(Duration::from_millis(50));
+
+        let start = std::time::Instant::now();
+        let mut stream = UnixStream::connect(&socket).expect("query connects");
+        stream
+            .write_all(br#"{"type":"plugin.query","method":"list","params":{}}"#)
+            .unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let elapsed = start.elapsed();
+
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["type"], "plugin.result", "{reply}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the query waited {elapsed:?} behind an idle connection"
         );
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
