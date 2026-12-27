@@ -838,9 +838,55 @@ mark.search-hit[data-search-active="true"] {
   animation: cot-char-pop 75ms ease-out both;
 }
 
+/* 设置界面 Checkbox：勾选轻弹（spring pop）+ SVG 路径描边绘勾。 */
+@keyframes ui-checkbox-pop {
+  0% {
+    transform: scale(1);
+  }
+  30% {
+    transform: scale(0.88);
+  }
+  65% {
+    transform: scale(1.08);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.ui-checkbox-box {
+  transition:
+    background-color 160ms ease-out,
+    border-color 160ms ease-out,
+    transform 100ms ease-out;
+}
+
+.ui-checkbox-pop {
+  animation: ui-checkbox-pop 240ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.ui-checkbox-check {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  transition: stroke-dashoffset 120ms ease-out;
+}
+
+.ui-checkbox-check[data-checked="true"] {
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 220ms cubic-bezier(0.65, 0, 0.35, 1) 40ms;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cot-char-pop {
     animation: none;
+  }
+
+  .ui-checkbox-box,
+  .ui-checkbox-pop,
+  .ui-checkbox-check,
+  .ui-checkbox-check[data-checked="true"] {
+    animation: none;
+    transition: none;
   }
 }
 
