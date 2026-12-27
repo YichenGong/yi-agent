@@ -3,6 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ThreadStore } from "../lib/threadStore";
+import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import type { ThreadSummary } from "../lib/protocol";
 import type { RpcClient } from "../lib/rpc";
 import type { PendingAttachment } from "../lib/attachmentLimits";
@@ -608,6 +609,142 @@ describe("useComposerActions optimistic draft clearing", () => {
     expect(pendingState.t1).toEqual([file]);
     expect(store.peek("t1")?.session.items.some((i) => i.type === "userMessage")).toBe(false);
   });
+
+  it("does not overwrite draftLinks or pending attachments added while turn/start is in flight on failure", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraftState("t1", "请看 @文档 吧", [draftLink]);
+    const file: PendingAttachment = {
+      path: "/tmp/a.txt",
+      name: "a.txt",
+      size: 12,
+      kind: "document",
+    };
+    const addedFile: PendingAttachment = {
+      path: "/tmp/b.txt",
+      name: "b.txt",
+      size: 20,
+      kind: "document",
+    };
+    const addedLink = {
+      id: "l2",
+      start: 3,
+      end: 6,
+      label: "新链",
+      url: "https://example.com/new",
+    };
+    let pendingState: Record<string, PendingAttachment[]> = { t1: [file] };
+    const setPending = vi.fn(
+      (updater: (prev: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>) => {
+        pendingState = updater(pendingState);
+      },
+    );
+    let rejectRpc!: (e: unknown) => void;
+    const deps = makeDeps({ store, pending: pendingState, setPending });
+    requestSpy(deps).mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectRpc = reject; }),
+    );
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let sendPromise!: Promise<boolean>;
+    act(() => {
+      sendPromise = result.current.send("请看 @文档 吧");
+    });
+
+    // Cleared synchronously before the RPC settles.
+    expect(store.peek("t1")?.draftLinks).toEqual([]);
+    expect(pendingState.t1).toEqual([]);
+
+    // User adds a new link and a new attachment while the send is in flight.
+    act(() => {
+      store.setDraftState("t1", "请看 @新链 吧", [addedLink]);
+      pendingState = { ...pendingState, t1: [addedFile] };
+    });
+
+    await act(async () => {
+      rejectRpc({ code: -32000, message: "boom" });
+      expect(await sendPromise).toBe(false);
+    });
+
+    // The rollback guards keep the user's new content instead of restoring the sent draft.
+    expect(store.peek("t1")?.session.items.some((i) => i.type === "userMessage")).toBe(false);
+    expect(store.peek("t1")?.draft).toBe("请看 @新链 吧");
+    expect(store.peek("t1")?.draftLinks).toEqual([addedLink]);
+    expect(pendingState.t1).toEqual([addedFile]);
+  });
+
+  it("rolls back optimistic clear and restores draft on stale_context (remote client)", async () => {
+    // 远端客户端：在 Tauri 宿主上写入中继绑定，`isRemoteClient()` 才为真，从而
+    // 走到 `stale_context` 分支（需要锚点）。
+    const originalTauri = (window as unknown as { __TAURI_INTERNALS__?: unknown })
+      .__TAURI_INTERNALS__;
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example/ws", token: "yia_x" }),
+    );
+    try {
+      const store = new ThreadStore();
+      seedIdle(store);
+      store.setDraftState("t1", "请看 @文档 吧", [draftLink]);
+      const file: PendingAttachment = {
+        path: "/tmp/a.txt",
+        name: "a.txt",
+        size: 12,
+        kind: "document",
+      };
+      let pendingState: Record<string, PendingAttachment[]> = { t1: [file] };
+      const setPending = vi.fn(
+        (updater: (prev: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>) => {
+          pendingState = updater(pendingState);
+        },
+      );
+      let rejectRpc!: (e: unknown) => void;
+      const deps = makeDeps({ store, pending: pendingState, setPending });
+      requestSpy(deps).mockImplementationOnce(
+        () => new Promise((_, reject) => { rejectRpc = reject; }),
+      );
+      const { result } = renderHook(() => useComposerActions(deps));
+
+      let sendPromise!: Promise<boolean>;
+      act(() => {
+        sendPromise = result.current.send("请看 @文档 吧");
+      });
+
+      // Optimistic clear happened before the RPC settled.
+      expect(store.peek("t1")?.draft).toBe("");
+      expect(store.peek("t1")?.draftLinks).toEqual([]);
+      expect(pendingState.t1).toEqual([]);
+
+      await act(async () => {
+        rejectRpc({
+          code: -32000,
+          message: "stale context",
+          data: { code: "stale_context" },
+        });
+        expect(await sendPromise).toBe(false);
+      });
+
+      // RPC was a real turn/start (not a method-mismatch retry).
+      expect(requestSpy(deps)).toHaveBeenCalledTimes(1);
+      expect(requestSpy(deps)).toHaveBeenCalledWith(
+        "turn/start",
+        expect.objectContaining({ threadId: "t1" }),
+      );
+      // Optimistic bubble dropped; draft/links/attachments restored.
+      expect(store.peek("t1")?.session.items.some((i) => i.type === "userMessage")).toBe(false);
+      expect(store.peek("t1")?.draft).toBe("请看 @文档 吧");
+      expect(store.peek("t1")?.draftLinks).toEqual([draftLink]);
+      expect(pendingState.t1).toEqual([file]);
+    } finally {
+      if (originalTauri === undefined) {
+        delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      } else {
+        (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ =
+          originalTauri;
+      }
+    }
+  });
 });
 
 describe("useComposerActions draft submit", () => {
@@ -911,7 +1048,21 @@ describe("useComposerActions draft submit", () => {
 });
 
 describe("useComposerActions draft-thread optimistic clearing", () => {
-  it("clears draft text and __draft__ attachments before listModels/newThread resolves", async () => {
+  const makeFile = (name: string, size = 10): PendingAttachment => ({
+    path: `/tmp/${name}`,
+    name,
+    size,
+    kind: "document",
+  });
+
+  function makeDraftHarness(
+    init: {
+      text?: string;
+      files?: PendingAttachment[];
+      offline?: boolean;
+      newThread?: (input: unknown) => Promise<string | null>;
+    } = {},
+  ) {
     const store = new ThreadStore();
     store.clearSelection();
     let draftState: DraftThread = {
@@ -919,19 +1070,13 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
       mode: "normal",
       modelRef: null,
       reasoningEffort: null,
-      text: "hello draft",
+      text: init.text ?? "",
       links: [],
     };
-    const file: PendingAttachment = {
-      path: "/tmp/doc.md",
-      name: "doc.md",
-      size: 10,
-      kind: "document",
-    };
-    let pendingState: Record<string, PendingAttachment[]> = {
-      [DRAFT_ATTACHMENT_KEY]: [file],
-    };
-    let resolveNewThread!: (id: string | null) => void;
+    let pendingState: Record<string, PendingAttachment[]> = init.files
+      ? { [DRAFT_ATTACHMENT_KEY]: init.files }
+      : {};
+    const setDraftError = vi.fn();
     const deps = makeDeps({
       store,
       pending: pendingState,
@@ -944,21 +1089,42 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
       }),
       persistNewThreadDefaults: vi.fn(),
       clearDraft: vi.fn(),
-      setDraftError: vi.fn(),
-      newThread: vi.fn(() => new Promise<string | null>((r) => { resolveNewThread = r; })),
+      setDraftError,
+      ...(init.offline ? { offline: true } : {}),
+      ...(init.newThread ? { newThread: vi.fn(init.newThread) } : {}),
     });
-    requestSpy(deps).mockResolvedValueOnce({ models: [] }).mockResolvedValueOnce({});
     const { result } = renderHook(() => useComposerActions(deps));
+    return {
+      store,
+      deps,
+      result,
+      setDraftError,
+      draft: () => draftState,
+      pending: () => pendingState,
+      setPendingRaw: (next: Record<string, PendingAttachment[]>) => {
+        pendingState = next;
+      },
+    };
+  }
 
+  it("clears draft text and __draft__ attachments before listModels/newThread resolves", async () => {
+    const file = makeFile("doc.md");
+    let resolveNewThread!: (id: string | null) => void;
+    const h = makeDraftHarness({
+      text: "hello draft",
+      files: [file],
+      newThread: () => new Promise<string | null>((r) => { resolveNewThread = r; }),
+    });
+    requestSpy(h.deps).mockResolvedValueOnce({ models: [] }).mockResolvedValueOnce({});
     let p!: Promise<boolean>;
     act(() => {
-      p = result.current.send("hello draft");
+      p = h.result.current.send("hello draft");
     });
 
     // Cleared synchronously before newThread resolves
-    expect(draftState.text).toBe("");
-    expect(draftState.links).toEqual([]);
-    expect(pendingState[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+    expect(h.draft().text).toBe("");
+    expect(h.draft().links).toEqual([]);
+    expect(h.pending()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
 
     // Let `await listModels(...)` settle so `newThread` is actually invoked.
     await act(async () => {
@@ -973,191 +1139,71 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
   });
 
   it("restores draft text and __draft__ attachments when newThread returns null", async () => {
-    const store = new ThreadStore();
-    store.clearSelection();
-    let draftState: DraftThread = {
-      cwd: "/repo",
-      mode: "normal",
-      modelRef: null,
-      reasoningEffort: null,
+    const file = makeFile("doc.md");
+    const h = makeDraftHarness({
       text: "keep draft",
-      links: [],
-    };
-    const file: PendingAttachment = {
-      path: "/tmp/doc.md",
-      name: "doc.md",
-      size: 10,
-      kind: "document",
-    };
-    let pendingState: Record<string, PendingAttachment[]> = {
-      [DRAFT_ATTACHMENT_KEY]: [file],
-    };
-    const deps = makeDeps({
-      store,
-      pending: pendingState,
-      setPending: vi.fn((updater) => {
-        pendingState = updater(pendingState);
-      }),
-      draftThread: draftState,
-      updateDraft: vi.fn((updater) => {
-        draftState = updater(draftState);
-      }),
-      persistNewThreadDefaults: vi.fn(),
-      clearDraft: vi.fn(),
-      setDraftError: vi.fn(),
-      newThread: vi.fn(async () => null),
+      files: [file],
+      newThread: async () => null,
     });
-    requestSpy(deps).mockResolvedValueOnce({ models: [] });
-    const { result } = renderHook(() => useComposerActions(deps));
+    requestSpy(h.deps).mockResolvedValueOnce({ models: [] });
 
     await act(async () => {
-      expect(await result.current.send("keep draft")).toBe(false);
+      expect(await h.result.current.send("keep draft")).toBe(false);
     });
 
-    expect(draftState.text).toBe("keep draft");
-    expect(pendingState[DRAFT_ATTACHMENT_KEY]).toEqual([file]);
+    expect(h.draft().text).toBe("keep draft");
+    expect(h.pending()[DRAFT_ATTACHMENT_KEY]).toEqual([file]);
   });
 
   it("restores text and attachments to the newly created thread if turn/start fails", async () => {
-    const store = new ThreadStore();
-    store.clearSelection();
-    let draftState: DraftThread = {
-      cwd: "/repo",
-      mode: "normal",
-      modelRef: null,
-      reasoningEffort: null,
-      text: "first turn",
-      links: [],
-    };
-    const file: PendingAttachment = {
-      path: "/tmp/doc.md",
-      name: "doc.md",
-      size: 10,
-      kind: "document",
-    };
-    let pendingState: Record<string, PendingAttachment[]> = {
-      [DRAFT_ATTACHMENT_KEY]: [file],
-    };
-    const deps = makeDeps({
-      store,
-      pending: pendingState,
-      setPending: vi.fn((updater) => {
-        pendingState = updater(pendingState);
-      }),
-      draftThread: draftState,
-      updateDraft: vi.fn((updater) => {
-        draftState = updater(draftState);
-      }),
-      persistNewThreadDefaults: vi.fn(),
-      clearDraft: vi.fn(),
-      setDraftError: vi.fn(),
-      newThread: vi.fn(async () => "t-new"),
-    });
-    requestSpy(deps)
+    const file = makeFile("doc.md");
+    const h = makeDraftHarness({ text: "first turn", files: [file] });
+    requestSpy(h.deps)
       .mockResolvedValueOnce({ models: [] })
       .mockRejectedValueOnce({ code: -32000, message: "failed" });
-    const { result } = renderHook(() => useComposerActions(deps));
 
     await act(async () => {
-      expect(await result.current.send("first turn")).toBe(false);
+      expect(await h.result.current.send("first turn")).toBe(false);
     });
 
-    expect(store.peek("t-new")?.draft).toBe("first turn");
-    expect(pendingState["t-new"]).toEqual([file]);
+    expect(h.store.peek("t-new")?.draft).toBe("first turn");
+    expect(h.pending()["t-new"]).toEqual([file]);
   });
 
   it("does not clear the draft when a pre-send guard rejects (offline)", async () => {
-    const store = new ThreadStore();
-    store.clearSelection();
-    let draftState: DraftThread = {
-      cwd: "/repo",
-      mode: "normal",
-      modelRef: null,
-      reasoningEffort: null,
-      text: "guard me",
-      links: [],
-    };
-    const file: PendingAttachment = {
-      path: "/tmp/doc.md",
-      name: "doc.md",
-      size: 10,
-      kind: "document",
-    };
-    let pendingState: Record<string, PendingAttachment[]> = {
-      [DRAFT_ATTACHMENT_KEY]: [file],
-    };
-    const setDraftError = vi.fn();
-    const deps = makeDeps({
-      store,
-      offline: true,
-      pending: pendingState,
-      setPending: vi.fn((updater) => {
-        pendingState = updater(pendingState);
-      }),
-      draftThread: draftState,
-      updateDraft: vi.fn((updater) => {
-        draftState = updater(draftState);
-      }),
-      persistNewThreadDefaults: vi.fn(),
-      clearDraft: vi.fn(),
-      setDraftError,
-    });
-    const { result } = renderHook(() => useComposerActions(deps));
+    const file = makeFile("doc.md");
+    const h = makeDraftHarness({ text: "guard me", files: [file], offline: true });
 
     await act(async () => {
-      expect(await result.current.send("guard me")).toBe(false);
+      expect(await h.result.current.send("guard me")).toBe(false);
     });
 
-    expect(setDraftError).toHaveBeenLastCalledWith("app.connectingWait");
-    expect(draftState.text).toBe("guard me");
-    expect(pendingState[DRAFT_ATTACHMENT_KEY]).toEqual([file]);
-    expect(deps.newThread).not.toHaveBeenCalled();
-    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(h.setDraftError).toHaveBeenLastCalledWith("app.connectingWait");
+    expect(h.draft().text).toBe("guard me");
+    expect(h.pending()[DRAFT_ATTACHMENT_KEY]).toEqual([file]);
+    expect(h.deps.newThread).not.toHaveBeenCalled();
+    expect(requestSpy(h.deps)).not.toHaveBeenCalled();
   });
 
   it("does not overwrite new draft text typed while newThread is in flight when it fails", async () => {
-    const store = new ThreadStore();
-    store.clearSelection();
-    let draftState: DraftThread = {
-      cwd: "/repo",
-      mode: "normal",
-      modelRef: null,
-      reasoningEffort: null,
-      text: "first",
-      links: [],
-    };
-    let pendingState: Record<string, PendingAttachment[]> = {};
     let resolveNewThread!: (id: string | null) => void;
-    const deps = makeDeps({
-      store,
-      pending: pendingState,
-      setPending: vi.fn((updater) => {
-        pendingState = updater(pendingState);
-      }),
-      draftThread: draftState,
-      updateDraft: vi.fn((updater) => {
-        draftState = updater(draftState);
-      }),
-      persistNewThreadDefaults: vi.fn(),
-      clearDraft: vi.fn(),
-      setDraftError: vi.fn(),
-      newThread: vi.fn(() => new Promise<string | null>((r) => { resolveNewThread = r; })),
+    const h = makeDraftHarness({
+      text: "first",
+      newThread: () => new Promise<string | null>((r) => { resolveNewThread = r; }),
     });
-    requestSpy(deps).mockResolvedValueOnce({ models: [] });
-    const { result } = renderHook(() => useComposerActions(deps));
-
+    requestSpy(h.deps).mockResolvedValueOnce({ models: [] });
     let p!: Promise<boolean>;
     act(() => {
-      p = result.current.send("first");
+      p = h.result.current.send("first");
     });
     // Cleared synchronously before newThread is even invoked.
-    expect(draftState.text).toBe("");
+    expect(h.draft().text).toBe("");
 
     await act(async () => {
       await Promise.resolve();
     });
     // User types new content while newThread is pending.
-    draftState = { ...draftState, text: "second" };
+    h.draft().text = "second";
 
     await act(async () => {
       resolveNewThread(null);
@@ -1165,65 +1211,30 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
     });
 
     // The new text must survive the failure rollback.
-    expect(draftState.text).toBe("second");
+    expect(h.draft().text).toBe("second");
   });
 
   it("does not overwrite a newly added attachment while newThread is in flight when it fails", async () => {
-    const store = new ThreadStore();
-    store.clearSelection();
-    let draftState: DraftThread = {
-      cwd: "/repo",
-      mode: "normal",
-      modelRef: null,
-      reasoningEffort: null,
-      text: "first",
-      links: [],
-    };
-    const file: PendingAttachment = {
-      path: "/tmp/doc.md",
-      name: "doc.md",
-      size: 10,
-      kind: "document",
-    };
-    const newFile: PendingAttachment = {
-      path: "/tmp/other.md",
-      name: "other.md",
-      size: 20,
-      kind: "document",
-    };
-    let pendingState: Record<string, PendingAttachment[]> = {
-      [DRAFT_ATTACHMENT_KEY]: [file],
-    };
+    const file = makeFile("doc.md", 10);
+    const newFile = makeFile("other.md", 20);
     let resolveNewThread!: (id: string | null) => void;
-    const deps = makeDeps({
-      store,
-      pending: pendingState,
-      setPending: vi.fn((updater) => {
-        pendingState = updater(pendingState);
-      }),
-      draftThread: draftState,
-      updateDraft: vi.fn((updater) => {
-        draftState = updater(draftState);
-      }),
-      persistNewThreadDefaults: vi.fn(),
-      clearDraft: vi.fn(),
-      setDraftError: vi.fn(),
-      newThread: vi.fn(() => new Promise<string | null>((r) => { resolveNewThread = r; })),
+    const h = makeDraftHarness({
+      text: "first",
+      files: [file],
+      newThread: () => new Promise<string | null>((r) => { resolveNewThread = r; }),
     });
-    requestSpy(deps).mockResolvedValueOnce({ models: [] });
-    const { result } = renderHook(() => useComposerActions(deps));
-
+    requestSpy(h.deps).mockResolvedValueOnce({ models: [] });
     let p!: Promise<boolean>;
     act(() => {
-      p = result.current.send("first");
+      p = h.result.current.send("first");
     });
-    expect(pendingState[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+    expect(h.pending()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
 
     await act(async () => {
       await Promise.resolve();
     });
     // User attaches another file while newThread is pending.
-    pendingState = { ...pendingState, [DRAFT_ATTACHMENT_KEY]: [newFile] };
+    h.setPendingRaw({ ...h.pending(), [DRAFT_ATTACHMENT_KEY]: [newFile] });
 
     await act(async () => {
       resolveNewThread(null);
@@ -1231,7 +1242,7 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
     });
 
     // The newly added attachment must survive the failure rollback.
-    expect(pendingState[DRAFT_ATTACHMENT_KEY]).toEqual([newFile]);
+    expect(h.pending()[DRAFT_ATTACHMENT_KEY]).toEqual([newFile]);
   });
 });
 

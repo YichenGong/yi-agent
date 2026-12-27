@@ -1895,6 +1895,30 @@ describe("inline links", () => {
       expect(screen.queryByTestId("link-popover")).toBeNull();
       expect(latest().links).toEqual([]);
     });
+
+    it("clears hovered link state and its tooltip when the parent clears value", () => {
+      const value = "请看 @接口文档";
+      const link = token(value, "接口文档", "https://example.com/api");
+      const { setParentDraft } = renderOptimisticClearHarness(value, [link]);
+      const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+      const span = document.querySelector(
+        `[data-inline-link-id="${link.id}"]`,
+      ) as HTMLElement;
+      // jsdom has no layout: give the mirror span a hit box so `linkAtPoint`
+      // resolves the hover onto this link.
+      span.getClientRects = () => [] as unknown as DOMRectList;
+      span.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20 }) as DOMRect;
+
+      fireEvent.mouseMove(textarea, { clientX: 5, clientY: 5 });
+      expect(screen.getByRole("tooltip").textContent).toBe("https://example.com/api");
+
+      act(() => setParentDraft("", []));
+
+      // `hoveredLinkId` is reset alongside the popover/undo state on parent clear.
+      expect(textarea.value).toBe("");
+      expect(screen.queryByRole("tooltip")).toBeNull();
+    });
   });
 
   const sideConversation = { view: "side" as const, supported: true, canControl: true };
