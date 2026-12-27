@@ -1601,12 +1601,16 @@ export function ThreadSidebar({
             openThreadMenu(thread.thread_id, rowKind);
           }
         }}
-        className={`group relative mx-1 flex items-center justify-between gap-1 rounded-lg ${indent} pr-2 py-2 text-[13px] ${
+        className={`group relative mx-1 flex items-center justify-between gap-1 rounded-lg ${indent} pr-2 py-2 text-[13px] transition-colors ${
           dragId === thread.thread_id ? "opacity-50" : ""
-        } ${isSelected(thread.thread_id) ? "bg-raised ring-1 ring-line-strong ring-inset" : ""} ${
+        } ${
           dropOverThread === thread.thread_id ? "ring-1 ring-amber-400 ring-inset" : ""
         } ${
-          active ? "bg-raised text-fg" : "text-fg-muted hover:bg-raised/50"
+          active
+            ? "bg-accent-tint font-medium text-accent-fg"
+            : isSelected(thread.thread_id)
+              ? "bg-accent-tint/70 text-fg ring-1 ring-accent-border ring-inset"
+              : "text-fg-muted hover:bg-raised/60"
         } cursor-pointer`}
       >
         {editingId === thread.thread_id ? (
@@ -1707,7 +1711,9 @@ export function ThreadSidebar({
                   {thread.title ?? "(untitled)"}
                 </div>
               </div>
-              <div className="text-xs text-fg-faint">{sidebarAge(thread)}</div>
+              <div className={`text-xs ${active ? "text-accent-fg/80" : "text-fg-faint"}`}>
+                {sidebarAge(thread)}
+              </div>
             </div>
             {un && !active && (
               <span
@@ -2671,7 +2677,7 @@ export function ThreadSidebar({
        * 还原参考稿里「顶部品牌区 + 下方列表」的冷暖层次。整块不滚走——品牌、
        * 环境切换器与「新建会话」都是回答「这个侧栏是什么」的前提。
        */}
-      <div data-sidebar-top="" className="shrink-0 border-b border-line bg-panel-top">
+      <div data-sidebar-top="" className="shrink-0 border-b border-line/70 bg-panel-top">
         {/* 桌面端给 macOS 交通灯留出拖拽净空；手机端/Windows/Web 由 CSS 隐藏。 */}
         <div
           data-tauri-drag-region
