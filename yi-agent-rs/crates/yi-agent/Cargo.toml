@@ -32,6 +32,7 @@ yi-agent-kanban-runner = { path = "../yi-agent-kanban-runner" }
 # path rules and socket resolver are production dependencies now.
 yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
 yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
+yi-agent-paths = { workspace = true }
 
 tokio = { workspace = true }
 url = { workspace = true }
@@ -63,6 +64,15 @@ async-trait = "0.1"
 # `libc::poll` bounds the OSC 11 probe to 200ms; crossterm's `event::read`
 # would consume the reply byte before a plain `Read` could see it.
 libc = "0.2"
+
+# Windows TUI theme detection (`RegGetValueW`) and daemon console signal handler.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
 
 [features]
 default = ["embed-web-ui"]

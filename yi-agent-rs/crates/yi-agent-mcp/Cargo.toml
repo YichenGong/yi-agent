@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 yi-agent-core = { workspace = true }
+yi-agent-paths = { workspace = true }
 rmcp = { version = "3.9", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 http = "1"
 tokio = { workspace = true }
