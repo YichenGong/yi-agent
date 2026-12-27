@@ -86,6 +86,19 @@ targets:
         CFBundleDisplayName: Yi-Agent
 YML
 
+  # 桌面壳 crate 自身（第 8 个投影点）：不在 workspace 里，cargo update 看不到；
+  # 它的 build.rs / window.rs 断言与 tauri.conf.json 相等，0.1.27 漏 bump 过。
+  cat > "$dir/desktop/src-tauri/Cargo.toml" <<'TOML'
+[package]
+name = "desktop"
+version = "0.1.0"
+description = "A Tauri App"
+edition = "2021"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+TOML
+
   # 远端默认二进制版本：曾是「第 7 个版本投影点」，0.1.21 bump 时漏掉，
   # 而唯一守着它的 Tauri 单元测试不在 workspace 里，just ci 看不见。
   cat > "$dir/desktop/src-tauri/src/remote/profile.rs" <<'RUST'
@@ -132,6 +145,7 @@ info="$f/desktop/src-tauri/gen/apple/desktop_iOS/Info.plist"
 yml="$f/desktop/src-tauri/gen/apple/project.yml"
 conf="$f/desktop/src-tauri/tauri.conf.json"
 profile="$f/desktop/src-tauri/src/remote/profile.rs"
+tauri_cargo="$f/desktop/src-tauri/Cargo.toml"
 
 # 1. 注入后三处都对
 "$s" >/dev/null 2>&1
@@ -141,15 +155,16 @@ check_contains "1b. project.yml ShortVersionString"     "$yml"  'CFBundleShortVe
 check_contains "1c. project.yml CFBundleVersion"        "$yml"  'CFBundleVersion: "9.9.9"'
 check_contains "1d. Info.plist ShortVersionString"      "$info" '<string>9.9.9</string>'
 check_contains "1g. remote/profile.rs DEFAULT_BINARY_VERSION" "$profile" 'pub const DEFAULT_BINARY_VERSION: &str = "9.9.9";'
+check_contains "1h. src-tauri/Cargo.toml [package] version" "$tauri_cargo" 'version = "9.9.9"'
 
 # 1e. Info.plist 两处版本都写成 9.9.9（不是只有第一处）
 got="$(grep -c '<string>9.9.9</string>' "$info")"
 check_eq "1e. Info.plist has both version strings bumped" "2" "$got"
 
 # 2. 幂等：再跑一次，字节完全不变
-before="$(shasum -a 256 "$info" "$yml" "$conf" "$profile" | awk '{print $1}' | tr '\n' ' ')"
+before="$(shasum -a 256 "$info" "$yml" "$conf" "$profile" "$tauri_cargo" | awk '{print $1}' | tr '\n' ' ')"
 "$s" >/dev/null 2>&1
-after="$(shasum -a 256 "$info" "$yml" "$conf" "$profile" | awk '{print $1}' | tr '\n' ' ')"
+after="$(shasum -a 256 "$info" "$yml" "$conf" "$profile" "$tauri_cargo" | awk '{print $1}' | tr '\n' ' ')"
 check_eq "2. idempotent (second run changes nothing)" "$before" "$after"
 
 # 3. 只动目标键：同文件里其它内容保持原样
@@ -160,6 +175,8 @@ check_contains "3d. keeps productName"                  "$conf" '"productName": 
 check_contains "3e. keeps PRODUCT_NAME"                 "$yml"  'PRODUCT_NAME: yi-agent'
 check_contains "3g. keeps profile.rs comments"          "$profile" '本机桌面壳对齐的 yi-agent CLI 版本'
 check_contains "3h. keeps profile.rs enum"              "$profile" 'pub enum ProfileKey {'
+check_contains "3i. keeps src-tauri dep version"        "$tauri_cargo" 'tauri = { version = "2", features = [] }'
+check_contains "3j. keeps src-tauri package name"       "$tauri_cargo" 'name = "desktop"'
 
 # 3f. Info.plist 仍是合法 plist
 if command -v plutil >/dev/null 2>&1; then
@@ -196,6 +213,22 @@ check "5b. --check catches a profile.rs-only drift" 1 "$rc"
 case "$out" in
   *DEFAULT_BINARY_VERSION*) ok "5b1. drift message names DEFAULT_BINARY_VERSION" ;;
   *) bad "5b1. drift message names DEFAULT_BINARY_VERSION (got: $out)" ;;
+esac
+
+# 5c. --check 必须能单独抓到 desktop/src-tauri/Cargo.toml 的漂移：这正是 0.1.27
+#     bump 漏掉它、ci-push 在 desktop-rust-check 才变红的形态。
+k2="$work/drift-tauri-cargo"
+fixture "$k2" 9.9.9
+k2s="$k2/desktop/scripts/sync-ios-version.sh"
+"$k2s" >/dev/null 2>&1
+k2cargo="$k2/desktop/src-tauri/Cargo.toml"
+sed -i.bak -E 's/^version = "[^"]*"/version = "0.1.26"/' "$k2cargo"
+rm -f "$k2cargo.bak"
+out="$("$k2s" --check 2>&1)"; rc=$?
+check "5c. --check catches a src-tauri/Cargo.toml-only drift" 1 "$rc"
+case "$out" in
+  *"src-tauri/Cargo.toml"*) ok "5c1. drift message names src-tauri/Cargo.toml" ;;
+  *) bad "5c1. drift message names src-tauri/Cargo.toml (got: $out)" ;;
 esac
 
 # 6. 非法版本（prerelease / 非语义化）exit 2，且不写坏任何文件

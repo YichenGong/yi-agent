@@ -22,6 +22,13 @@
 # 只改产物的话下一次 init 就被重生成抹掉（CFBundleDisplayName 已踩过这个坑，
 # 见 docs/superpowers/specs/2026-10-11-ios-app-display-name-design.md）。
 #
+# 第五个投影点是桌面壳 crate 自身：
+#   desktop/src-tauri/Cargo.toml                   （[package] version）
+# 它不在 yi-agent-rs workspace 里，所以 `cargo update --workspace` 根本看不到它。
+# 该 crate 的 build.rs 与 window.rs 都断言它与 `tauri.conf.json` 的 version 相等
+# （version drift 直接 panic）。0.1.27 bump 时正因漏了它，`just ci` 全绿而 GitLab
+# 的 `ci-push` 在最后一步 `desktop-rust-check` 变红，才把它并进本脚本。
+#
 # 用法：
 #   desktop/scripts/sync-ios-version.sh            # 从 Cargo.toml 读版本并写入三处
 #   desktop/scripts/sync-ios-version.sh --check    # 只比对不改；一致 exit 0
@@ -40,6 +47,7 @@ TAURI_CONF="$DESKTOP/src-tauri/tauri.conf.json"
 PROJECT_YML="$DESKTOP/src-tauri/gen/apple/project.yml"
 INFO_PLIST="$DESKTOP/src-tauri/gen/apple/desktop_iOS/Info.plist"
 REMOTE_PROFILE="$DESKTOP/src-tauri/src/remote/profile.rs"
+TAURI_CARGO="$DESKTOP/src-tauri/Cargo.toml"
 
 CHECK=0
 case "${1:-}" in
@@ -63,7 +71,7 @@ VERSION="$(grep '^version' "$CARGO_TOML" 2>/dev/null | head -1 | awk -F'"' '{pri
 printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
   || die "版本 '$VERSION' 不是 X.Y.Z 三段整数，iOS 的 CFBundleShortVersionString 不接受 prerelease"
 
-for f in "$TAURI_CONF" "$PROJECT_YML" "$INFO_PLIST" "$REMOTE_PROFILE"; do
+for f in "$TAURI_CONF" "$PROJECT_YML" "$INFO_PLIST" "$REMOTE_PROFILE" "$TAURI_CARGO"; do
   [ -f "$f" ] || die "缺文件: $f"
 done
 
@@ -93,6 +101,10 @@ remote_binary_version() { # DEFAULT_BINARY_VERSION 的字符串字面量
   sed -n 's/^pub const DEFAULT_BINARY_VERSION: &str = "\([^"]*\)";.*/\1/p' "$REMOTE_PROFILE" | head -1
 }
 
+tauri_cargo_version() { # desktop/src-tauri/Cargo.toml 的第一个顶层 version
+  sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$TAURI_CARGO" | head -1
+}
+
 # --- 3. --check：逐处比对 -------------------------------------------------
 if [ "$CHECK" = 1 ]; then
   drift=0
@@ -110,6 +122,7 @@ if [ "$CHECK" = 1 ]; then
   report "Info.plist CFBundleShortVersionString"       "$(plist_both)"
   report "Info.plist CFBundleVersion"                  "$(plist_build_version)"
   report "remote/profile.rs DEFAULT_BINARY_VERSION"    "$(remote_binary_version)"
+  report "src-tauri/Cargo.toml [package] version"       "$(tauri_cargo_version)"
 
   if [ "$drift" != 0 ]; then
     echo "" >&2
@@ -172,6 +185,17 @@ plutil -lint "$INFO_PLIST" >/dev/null || die "Info.plist 被写坏了（plutil -
 sed -i.bak -E "s|^(pub const DEFAULT_BINARY_VERSION: &str = \")[^\"]*(\";).*|\1$VERSION\2|" "$REMOTE_PROFILE"
 rm -f "$REMOTE_PROFILE.bak"
 
+# src-tauri/Cargo.toml：只替换 [package] 下的首个顶层 `version = "..."` 行，其余不动。
+# 用 awk 限定在第一个 `[` section 内替换，避免误改 [dependencies] 里的 `version =`。
+awk -v ver="$VERSION" '
+  /^\[/ && !done_section { in_package = ($0 == "[package]"); done_section = 1 }
+  in_package && /^version[[:space:]]*=[[:space:]]*"[^"]*"/ && !done_v {
+    sub(/"[^"]*"/, "\"" ver "\"")
+    done_v = 1
+  }
+  { print }
+' "$TAURI_CARGO" > "$TAURI_CARGO.tmp" && mv "$TAURI_CARGO.tmp" "$TAURI_CARGO"
+
 # --- 5. 回读校验：写完必须真的是这个值，否则静默失败 ---------------------------------
 fail=0
 [ "$(conf_version)"        = "$VERSION" ] || { echo "ERROR: tauri.conf.json 未写成 $VERSION" >&2; fail=1; }
@@ -180,8 +204,9 @@ fail=0
 [ "$(plist_both)"          = "$VERSION" ] || { echo "ERROR: Info.plist CFBundleShortVersionString 未写成 $VERSION" >&2; fail=1; }
 [ "$(plist_build_version)" = "$VERSION" ] || { echo "ERROR: Info.plist CFBundleVersion 未写成 $VERSION" >&2; fail=1; }
 [ "$(remote_binary_version)" = "$VERSION" ] || { echo "ERROR: remote/profile.rs DEFAULT_BINARY_VERSION 未写成 $VERSION" >&2; fail=1; }
+[ "$(tauri_cargo_version)" = "$VERSION" ] || { echo "ERROR: src-tauri/Cargo.toml [package] version 未写成 $VERSION" >&2; fail=1; }
 if [ "$fail" != 0 ]; then
   die "写入后回读不一致，拒绝以「成功」退出"
 fi
 
-echo "iOS 版本已同步到 ${VERSION}：tauri.conf.json / project.yml / Info.plist / remote/profile.rs"
+echo "iOS 版本已同步到 ${VERSION}：tauri.conf.json / project.yml / Info.plist / remote/profile.rs / src-tauri/Cargo.toml"
