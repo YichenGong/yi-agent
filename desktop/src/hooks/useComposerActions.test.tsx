@@ -405,6 +405,49 @@ describe("useComposerActions", () => {
     }
   });
 
+  it("切走期间另一条会话停下后，切回时清除其 stopping", () => {
+    const store = new ThreadStore();
+    seedIdle(store, "t1");
+    store.seed([summary("t2")]);
+    store.select("t2");
+    store.setSyncState("t2", "synced");
+    store.setRuntimeState("t2", "active", null);
+    store.mutateSession("t2", (s) => {
+      s.syncTurnActiveFromStatus("running");
+    });
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockReturnValueOnce(new Promise(() => {}));
+    const { result, rerender } = renderHook(() => useComposerActions(deps));
+
+    act(() => {
+      result.current.stopTurn();
+    });
+    expect(result.current.stopping).toBe(true);
+
+    // 切到空闲的 t1：t2 的 stopping 仍在后台挂着。
+    act(() => {
+      store.select("t1");
+      deps.current = store.peek("t1") ?? null;
+      rerender();
+    });
+    expect(result.current.stopping).toBe(false);
+
+    // t2 在用户看不到它的时候已经停下。
+    act(() => {
+      store.mutateSession("t2", (s) => {
+        s.clearTurn();
+      });
+    });
+
+    // 切回 t2：stopping 必须已被清掉，否则 Stop 会永久置灰。
+    act(() => {
+      store.select("t2");
+      deps.current = store.peek("t2") ?? null;
+      rerender();
+    });
+    expect(result.current.stopping).toBe(false);
+  });
+
   it("stopTurn 的 stopping 在 turnActive 变为 false 时自动清除", () => {
     const store = new ThreadStore();
     seedIdle(store);

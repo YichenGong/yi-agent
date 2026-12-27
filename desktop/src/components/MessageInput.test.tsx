@@ -479,7 +479,9 @@ describe("MessageInput", () => {
         stopping: true,
         onInterrupt,
       });
-      const stop = screen.getByRole("button", { name: /停止中/i }) as HTMLButtonElement;
+      const stop = screen.getByRole("button", {
+        name: /停止中|stopping/i,
+      }) as HTMLButtonElement;
       expect(stop.disabled).toBe(true);
       expect(stop.getAttribute("aria-busy")).toBe("true");
       expect(stop.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");

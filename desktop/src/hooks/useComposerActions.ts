@@ -1182,7 +1182,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     if (store.currentId && current?.session.turnActive === false) {
       clearStopping(store.currentId);
     }
-  }, [store, current?.session.turnActive, clearStopping]);
+  }, [store.currentId, current?.session.turnActive, clearStopping]);
 
   const interrupt = () => {
     const id = store.currentId;
