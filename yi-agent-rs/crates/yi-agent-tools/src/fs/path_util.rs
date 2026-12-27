@@ -10,11 +10,18 @@ pub fn canonicalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 /// 平台参数化版 [`canonicalize_roots`]：`windows = true` 时按 Windows 语义
 /// （剥 verbatim、`/` 转 `\`、大小写折叠）判重，否则按字节身份判重。
+///
+/// `windows = true` 时对 canonicalize 的结果剥掉 `\\?\` verbatim 前缀，
+/// 从源头保证 `roots[0]`（主根）不是 `\\?\` 路径——否则 `primary.join(path)`
+/// 会产出一个拆不开 verbatim 段、且 Win32 不转换 `/` 的路径。
 pub(crate) fn canonicalize_roots_with(roots: &[PathBuf], windows: bool) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::with_capacity(roots.len());
     let mut seen: Vec<PathBuf> = Vec::with_capacity(roots.len());
     for root in roots {
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let mut canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if windows {
+            canonical = yi_agent_paths::strip_verbatim_prefix(&canonical);
+        }
         let key = normalize_key_for_compare_with(&canonical, windows);
         if !seen.contains(&key) {
             seen.push(key);
@@ -115,7 +122,7 @@ pub fn display_path(path: &Path) -> String {
 /// `lexical_normalize` 的结果），因此不可能借由它逃逸；祖先的规范路径是操作系统的真实答案。
 /// 真实逃逸仍然被拒绝——`/etc/passwd` 规范为 `/private/etc/passwd`，
 /// `<primary>/../..` 规范为 `/private/var`，都不在根集内。
-fn lexical_contained_in_any(normalized: &Path, roots: &[PathBuf]) -> bool {
+fn lexical_contained_in_any_with(normalized: &Path, roots: &[PathBuf], windows: bool) -> bool {
     let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
     let mut cursor = normalized;
     loop {
@@ -124,7 +131,7 @@ fn lexical_contained_in_any(normalized: &Path, roots: &[PathBuf]) -> bool {
                 .iter()
                 .rev()
                 .fold(canonical, |acc, component| acc.join(component));
-            return contained_in_any(&resolved, roots);
+            return contained_in_any_with(&resolved, roots, windows);
         }
         match (cursor.file_name(), cursor.parent()) {
             (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
@@ -132,8 +139,117 @@ fn lexical_contained_in_any(normalized: &Path, roots: &[PathBuf]) -> bool {
                 cursor = parent;
             }
             // 连根都没有可 canonicalize 的祖先（或尾部是特殊组件）：退回纯词法比较。
-            _ => return contained_in_any(normalized, roots),
+            _ => return contained_in_any_with(normalized, roots, windows),
         }
+    }
+}
+
+/// Windows 路径形态分类（纯函数，跨平台可测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsPathKind {
+    /// `C:\foo`、`C:/foo`、`\\server\share\a` 或 `\\?\C:\foo`。
+    Absolute,
+    /// `D:foo`、`D:` —— 依赖进程隐式"每盘 cwd"，必须拒绝。
+    DriveRelative,
+    /// `\Windows\System32`（单个 `\` 开头、不是 UNC `\\...`）—— 需要与主根盘符结合后再判定。
+    RootRelative,
+    /// `src/main.rs`、`src\main.rs` 等普通相对路径。
+    Relative,
+}
+
+/// 按 Windows 规则给路径字符串分类。
+///
+/// 注意:对 `\\?\C:\foo` 这类 verbatim 路径,先剥前缀再分类,避免把 `\\?`
+/// 误读成 UNC。`C:\foo` / `\\server\share\a` 归 `Absolute`,即"已带完整根、
+/// 按原样解释后仍须过包含检查"的路径。
+pub(crate) fn classify_windows_path(path: &str) -> WindowsPathKind {
+    let classified = yi_agent_paths::strip_verbatim_prefix_str(path);
+    let bytes = classified.as_bytes();
+    // UNC `\\server\share` 的形式是两枚同类分隔符起头（Windows 也接受 `//server/share`），属绝对路径。
+    if bytes.len() >= 2 && (bytes[0] == b'\\' || bytes[0] == b'/') && bytes[1] == bytes[0] {
+        return WindowsPathKind::Absolute;
+    }
+    // 盘符:`<alpha>:` 且其后不是分隔符(或根本没有第三字节)→ 驱动相对 `D:foo`。
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 2 || (bytes[2] != b'/' && bytes[2] != b'\\') {
+            return WindowsPathKind::DriveRelative;
+        }
+        return WindowsPathKind::Absolute;
+    }
+    // 单个 `\` 或单个 `/` 起头:根相对(如 `\Windows\System32`、`/Windows/System32`)。
+    if bytes.first().is_some_and(|b| *b == b'\\' || *b == b'/') {
+        return WindowsPathKind::RootRelative;
+    }
+    WindowsPathKind::Relative
+}
+
+/// 把 Windows 根相对路径（`\foo` 或 `/foo`）挂到主根的盘符/UNC 前缀上。
+///
+/// 直接在根相对路径前拼 `C:`（盘符）或 `\\server\share`（UNC）前缀，
+/// 而不是 `primary.join(_)`——后者会在 `primary.last` 为盘符时丢失盘符上下文。
+/// 前缀取不到时保留原路径:后续包含检查必然判其为逃逸。
+fn join_windows_root_relative(primary: &Path, path: &str) -> PathBuf {
+    let normalized = path.replace('/', "\\");
+    let primary_str = yi_agent_paths::strip_verbatim_prefix_str(&primary.to_string_lossy());
+    let bytes = primary_str.as_bytes();
+    // UNC: `\\server\share\...` → 取前两段作为根。
+    if bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\' {
+        let rest = &primary_str[2..];
+        if let Some((server, tail)) = rest.split_once('\\')
+            && let Some((share, _)) = tail.split_once('\\')
+        {
+            return PathBuf::from(format!(r"\\{server}\{share}{normalized}"));
+        }
+        return PathBuf::from(&normalized);
+    }
+    // 盘符: `C:\...` → 取 `C:` 前缀。
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return PathBuf::from(format!(r"{}{normalized}", &primary_str[..2]));
+    }
+    PathBuf::from(&normalized)
+}
+
+/// 针对 `windows` 语义构造候选绝对路径（拼主根 / 拒绝驱动相对 / 挂根相对）。
+///
+/// 抽成纯逻辑以便跨平台测试:macOS 上 `Path::new("C:\\x").is_absolute()` 为
+/// `false`、`components()` 也不按 `\` 切,只有显式走字符串规则才能测到 Windows 行为。
+pub(crate) fn build_candidate(
+    primary: &Path,
+    path: &str,
+    windows: bool,
+) -> Result<PathBuf, ToolsError> {
+    if !windows {
+        return Ok(if Path::new(path).is_absolute() {
+            PathBuf::from(path)
+        } else {
+            primary.join(path)
+        });
+    }
+    match classify_windows_path(path) {
+        WindowsPathKind::DriveRelative => Err(ToolsError::PathEscapesRoot(PathBuf::from(path))),
+        WindowsPathKind::Absolute => Ok(yi_agent_paths::strip_verbatim_prefix(Path::new(path))),
+        WindowsPathKind::RootRelative => Ok(join_windows_root_relative(primary, path)),
+        WindowsPathKind::Relative => {
+            // `primary.join("sub/file.txt")` 在 Windows 上会把 `/` 原样带进路径,
+            // 部分 Win32 调用不转换混合分隔符,统一先归一为 `\`。
+            // 用字符串拼接而非 `Path::join`:`join` 会用**宿主**分隔符,
+            // 在非 Windows 主机上测试时插入 `/`、行为与 Windows 不一致。
+            Ok(join_windows_relative(primary, path))
+        }
+    }
+}
+
+/// 把 Windows 相对路径拼到主根之后（统一 `\` 分隔符，不走 `Path::join`）。
+fn join_windows_relative(primary: &Path, path: &str) -> PathBuf {
+    let normalized = path.replace('/', "\\");
+    let primary_str = yi_agent_paths::strip_verbatim_prefix_str(&primary.to_string_lossy());
+    if primary_str.is_empty() {
+        return PathBuf::from(normalized);
+    }
+    if primary_str.ends_with('\\') {
+        PathBuf::from(format!("{primary_str}{normalized}"))
+    } else {
+        PathBuf::from(format!("{primary_str}\\{normalized}"))
     }
 }
 
@@ -145,31 +261,43 @@ fn lexical_contained_in_any(normalized: &Path, roots: &[PathBuf]) -> bool {
 /// - Parent directories that don't exist yet cause an error (callers should
 ///   create them first when writing).
 pub fn resolve_and_check_roots(roots: &[PathBuf], path: &str) -> Result<PathBuf, ToolsError> {
-    let roots = canonicalize_roots(roots);
+    resolve_and_check_roots_with(roots, path, cfg!(windows))
+}
+
+/// 平台参数化版 [`resolve_and_check_roots`]（`windows` 可显式注入以便跨平台测试）。
+pub(crate) fn resolve_and_check_roots_with(
+    roots: &[PathBuf],
+    path: &str,
+    windows: bool,
+) -> Result<PathBuf, ToolsError> {
+    let roots = canonicalize_roots_with(roots, windows);
     let primary = roots
         .first()
         .cloned()
         .ok_or_else(|| ToolsError::PathEscapesRoot(PathBuf::from(path)))?;
 
-    let candidate = if Path::new(path).is_absolute() {
-        PathBuf::from(path)
-    } else {
-        primary.join(path)
-    };
+    let candidate = build_candidate(&primary, path, windows)?;
 
     // For paths that don't exist yet, canonicalize the parent.
     let (parent, file_name) = match candidate.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => (parent, candidate.file_name()),
         _ => {
             // Root path bypass: candidate.parent() is None or empty
-            // (e.g. path == "/"). Canonicalize and verify containment.
+            // (e.g. path == "/" or an unexistent drive root like "Z:\").
+            // Canonicalize and verify containment; if it cannot be canonicalized
+            // (missing drive/UNC root), fall back to lexical containment so a
+            // nonexistent root can never slip through as `Ok`.
             if let Ok(full_canonical) = candidate.canonicalize() {
-                if !contained_in_any(&full_canonical, &roots) {
+                if !contained_in_any_with(&full_canonical, &roots, windows) {
                     return Err(ToolsError::PathEscapesRoot(candidate));
                 }
-                return Ok(full_canonical);
+                return Ok(clean_returned(full_canonical, windows));
             }
-            return Ok(candidate);
+            let normalized = lexical_normalize_with(&candidate, windows);
+            if !contained_in_any_with(&normalized, &roots, windows) {
+                return Err(ToolsError::PathEscapesRoot(candidate));
+            }
+            return Err(ToolsError::NotFound(candidate));
         }
     };
 
@@ -179,8 +307,8 @@ pub fn resolve_and_check_roots(roots: &[PathBuf], path: &str) -> Result<PathBuf,
             // Parent doesn't exist. Before returning NotFound, check lexically
             // whether the path escapes root (catches `../` escapes even when
             // the resolved parent doesn't exist on disk).
-            let normalized = lexical_normalize(&candidate);
-            if !contained_in_any(&normalized, &roots) {
+            let normalized = lexical_normalize_with(&candidate, windows);
+            if !contained_in_any_with(&normalized, &roots, windows) {
                 return Err(ToolsError::PathEscapesRoot(candidate));
             }
             return Err(ToolsError::NotFound(candidate));
@@ -188,7 +316,7 @@ pub fn resolve_and_check_roots(roots: &[PathBuf], path: &str) -> Result<PathBuf,
         Err(e) => return Err(ToolsError::Io(e)),
     };
 
-    if !contained_in_any(&canonical_parent, &roots) {
+    if !contained_in_any_with(&canonical_parent, &roots, windows) {
         return Err(ToolsError::PathEscapesRoot(candidate));
     }
 
@@ -201,13 +329,22 @@ pub fn resolve_and_check_roots(roots: &[PathBuf], path: &str) -> Result<PathBuf,
     // The parent-canonicalize above only checks the parent directory; a
     // symlink as the final component could still point outside the root set.
     if let Ok(full_canonical) = resolved.canonicalize() {
-        if !contained_in_any(&full_canonical, &roots) {
+        if !contained_in_any_with(&full_canonical, &roots, windows) {
             return Err(ToolsError::PathEscapesRoot(candidate));
         }
-        return Ok(full_canonical);
+        return Ok(clean_returned(full_canonical, windows));
     }
 
-    Ok(resolved)
+    Ok(clean_returned(resolved, windows))
+}
+
+/// 返回值统一剥掉 `\\?\` 前缀（仅 `windows == true` 时），避免下游工具收到 verbatim 路径。
+fn clean_returned(path: PathBuf, windows: bool) -> PathBuf {
+    if windows {
+        yi_agent_paths::strip_verbatim_prefix(&path)
+    } else {
+        path
+    }
 }
 
 /// 多根版 [`resolve_for_write_roots`]。
@@ -218,25 +355,30 @@ pub fn resolve_and_check_roots(roots: &[PathBuf], path: &str) -> Result<PathBuf,
 /// still rejected, and if the path *does* exist, symlink escapes are caught via
 /// canonicalize.
 pub fn resolve_for_write_roots(roots: &[PathBuf], path: &str) -> Result<PathBuf, ToolsError> {
-    let roots = canonicalize_roots(roots);
+    resolve_for_write_roots_with(roots, path, cfg!(windows))
+}
+
+/// 平台参数化版 [`resolve_for_write_roots`]（`windows` 可显式注入以便跨平台测试）。
+pub(crate) fn resolve_for_write_roots_with(
+    roots: &[PathBuf],
+    path: &str,
+    windows: bool,
+) -> Result<PathBuf, ToolsError> {
+    let roots = canonicalize_roots_with(roots, windows);
     let primary = roots
         .first()
         .cloned()
         .ok_or_else(|| ToolsError::PathEscapesRoot(PathBuf::from(path)))?;
 
-    let candidate = if Path::new(path).is_absolute() {
-        PathBuf::from(path)
-    } else {
-        primary.join(path)
-    };
+    let candidate = build_candidate(&primary, path, windows)?;
 
     // If the full path already exists, canonicalize and verify containment.
     // This catches symlink escapes on the final component.
     if let Ok(full_canonical) = candidate.canonicalize() {
-        if !contained_in_any(&full_canonical, &roots) {
+        if !contained_in_any_with(&full_canonical, &roots, windows) {
             return Err(ToolsError::PathEscapesRoot(candidate));
         }
-        return Ok(full_canonical);
+        return Ok(clean_returned(full_canonical, windows));
     }
 
     // Path doesn't exist - try canonicalizing parent to catch symlink escapes
@@ -246,27 +388,27 @@ pub fn resolve_for_write_roots(roots: &[PathBuf], path: &str) -> Result<PathBuf,
         && !parent.as_os_str().is_empty()
         && let Ok(canonical_parent) = parent.canonicalize()
     {
-        if !contained_in_any(&canonical_parent, &roots) {
+        if !contained_in_any_with(&canonical_parent, &roots, windows) {
             return Err(ToolsError::PathEscapesRoot(candidate));
         }
         // Parent exists and is inside a root - safe to write here
         let file_name = candidate.file_name().unwrap_or_default();
-        return Ok(canonical_parent.join(file_name));
+        return Ok(clean_returned(canonical_parent.join(file_name), windows));
     }
 
     // Parent doesn't exist either - use lexical normalization as last resort
     // to verify the path stays within the root set without touching the fs.
     // 词法兜底前先把"最深已存在祖先"的规范路径拼回来，避免 `/var` 这类系统级
     // 符号链接造成的词法前缀误判（详见 `lexical_contained_in_any`）。
-    let normalized = lexical_normalize(&candidate);
-    if !lexical_contained_in_any(&normalized, &roots) {
+    let normalized = lexical_normalize_with(&candidate, windows);
+    if !lexical_contained_in_any_with(&normalized, &roots, windows) {
         return Err(ToolsError::PathEscapesRoot(candidate));
     }
 
     // 返回值与单根版有差异（brief 要求记录）：原单根 `resolve_for_write` 的最后一步是
     // `Ok(candidate)`（未归一化），多根版返回 `normalized`；多根版更严格——归一化后的路径
     // 仍须落在根集之内，因此这里的归一化不是放宽而是收紧。
-    Ok(normalized)
+    Ok(clean_returned(normalized, windows))
 }
 
 /// 单根包装（**仅测试**）：等价于把 `root` 当作唯一根。
@@ -298,30 +440,35 @@ pub fn resolve_for_write(root: &Path, path: &str) -> Result<PathBuf, ToolsError>
 
 /// Strip the Windows extended-length verbatim prefix from a path for display.
 ///
-/// `\\?\C:\repo` becomes `C:\repo` and `\\?\UNC\srv\share` becomes
-/// `\\srv\share`. Other paths are returned unchanged. The input is treated as
-/// text rather than a `Path` because on non-Windows hosts the separator and
-/// prefix are not parsed as Windows path components, and tests for this
-/// normalization must run on every platform.
+/// Delegates to [`yi_agent_paths::strip_verbatim_prefix`] (single source of
+/// truth, also preserves device paths such as `\\?\Volume{...}`).
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    PathBuf::from(strip_verbatim_prefix_str(&path.to_string_lossy()))
+    yi_agent_paths::strip_verbatim_prefix(path)
 }
 
 /// String form of [`strip_verbatim_prefix`].
 pub fn strip_verbatim_prefix_str(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    if let Some(rest) = path.strip_prefix(r"\\?\") {
-        return rest.to_string();
-    }
-    path.to_string()
+    yi_agent_paths::strip_verbatim_prefix_str(path)
 }
 
 /// Lexically normalize a path by resolving `.` and `..` components
 /// without touching the filesystem. Used as a fallback check when
 /// `canonicalize()` fails because the path doesn't exist.
 fn lexical_normalize(path: &Path) -> PathBuf {
+    lexical_normalize_with(path, cfg!(windows))
+}
+
+/// 平台参数化版 [`lexical_normalize`]。
+///
+/// `windows = true` 时按**字符串**规则解析（剥 `\\?\`、`/` 转 `\`、保留盘符
+/// `C:\` 或 UNC `\\server\share` 前缀后逐段折叠 `.` / `..`）——不能依赖
+/// `Path::components()`：它在非 Windows 主机上不把 `\` 当分隔符、也不识别
+/// 盘符/UNC，verbatim 前缀会把整条路径吞成一个普通组件，`..` 就永远折不上去，
+/// 从而让 `\\?\C:\workspace\..\..\outside` 通过前缀包含判定。
+pub fn lexical_normalize_with(path: &Path, windows: bool) -> PathBuf {
+    if windows {
+        return lexical_normalize_windows(path);
+    }
     let mut components = Vec::new();
     for component in path.components() {
         match component {
@@ -336,6 +483,76 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     components.iter().collect()
+}
+
+/// Windows 字符串级词法规范化（见 [`lexical_normalize_with`]）。
+fn lexical_normalize_windows(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = yi_agent_paths::strip_verbatim_prefix_str(&raw);
+    let unified = stripped.replace('/', "\\");
+    let (prefix, rest) = split_windows_prefix(&unified);
+
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in rest.split('\\') {
+        match segment {
+            "" | "." => {}
+            // 不允许弹出前缀（盘符 / UNC 根 / 根相对 `/`）；相对路径保留前导 `..`。
+            ".." => match segments.last() {
+                Some(last) if *last != ".." => {
+                    segments.pop();
+                }
+                _ if prefix.is_empty() => segments.push(".."),
+                _ => {}
+            },
+            other => segments.push(other),
+        }
+    }
+
+    let joined = segments.join("\\");
+    if prefix.is_empty() {
+        return PathBuf::from(joined);
+    }
+    if joined.is_empty() {
+        return PathBuf::from(prefix);
+    }
+    if prefix.ends_with('\\') {
+        PathBuf::from(format!("{prefix}{joined}"))
+    } else {
+        PathBuf::from(format!("{prefix}\\{joined}"))
+    }
+}
+
+/// 把 Windows 路径（已 `/` → `\`）切成 `(前缀, 余下部分)`。
+///
+/// 前缀可能是 `C:\`（盘符根）、`C:`（驱动相对，理论上不该走到这里）、
+/// `\\server\share`（UNC 根）、`\`（根相对）或空（普通相对路径）。
+fn split_windows_prefix(path: &str) -> (&str, &str) {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\' {
+        // UNC: `\\server\share\rest` → 前缀取 `\\server\share`。
+        let body = &path[2..];
+        let mut parts = body.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        if let Some(share) = parts.next() {
+            let prefix_len = 2 + server.len() + 1 + share.len();
+            if prefix_len <= path.len() {
+                let prefix = &path[..prefix_len];
+                let rest = path[prefix_len..].strip_prefix('\\').unwrap_or("");
+                return (prefix, rest);
+            }
+        }
+        return (path, "");
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() >= 3 && bytes[2] == b'\\' {
+            return (&path[..3], &path[3..]);
+        }
+        return (&path[..2], &path[2..]);
+    }
+    if bytes.first() == Some(&b'\\') {
+        return (&path[..1], &path[1..]);
+    }
+    ("", path)
 }
 
 #[cfg(test)]
@@ -732,5 +949,254 @@ mod tests {
         let roots = vec![PathBuf::from("/tmp/Repo"), PathBuf::from("/tmp/repo")];
         let out = canonicalize_roots_with(&roots, false);
         assert_eq!(out.len(), 2, "Unix 大小写不同是不同目录: {out:?}");
+    }
+
+    // ---- Windows 路径安全:verbatim / 盘符相对 / 根相对 / 混合斜杠 ----
+
+    #[test]
+    fn lexical_normalize_with_windows_collapses_parent_dir_on_verbatim_and_mixed_slashes() {
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"\\?\C:\workspace\..\..\outside\file.txt"), true),
+            PathBuf::from(r"C:\outside\file.txt")
+        );
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"\\?\C:\workspace\sub/file.txt"), true),
+            PathBuf::from(r"C:\workspace\sub\file.txt")
+        );
+    }
+
+    #[test]
+    fn contained_in_any_rejects_verbatim_parent_traversal() {
+        let roots = vec![PathBuf::from(r"\\?\C:\workspace")];
+        let normalized =
+            lexical_normalize_with(Path::new(r"\\?\C:\workspace\..\..\outside\file.txt"), true);
+        assert!(
+            !contained_in_any_with(&normalized, &roots, true),
+            "verbatim .. 逃逸必须被拒: {normalized:?}"
+        );
+        // 正例:同一根内、经混合斜杠与 verbatim 前缀的路径仍应判为在根内。
+        let inside = lexical_normalize_with(Path::new(r"\\?\C:\workspace\sub/file.txt"), true);
+        assert!(contained_in_any_with(&inside, &roots, true));
+    }
+
+    #[test]
+    fn classify_windows_path_detects_drive_relative_and_root_relative() {
+        assert_eq!(
+            classify_windows_path("D:foo"),
+            WindowsPathKind::DriveRelative
+        );
+        assert_eq!(classify_windows_path("D:"), WindowsPathKind::DriveRelative);
+        assert_eq!(
+            classify_windows_path(r"\Windows\System32"),
+            WindowsPathKind::RootRelative
+        );
+        assert_eq!(
+            classify_windows_path("/Windows/System32"),
+            WindowsPathKind::RootRelative
+        );
+        assert_eq!(classify_windows_path(r"C:\foo"), WindowsPathKind::Absolute);
+        assert_eq!(classify_windows_path("C:/foo"), WindowsPathKind::Absolute);
+        assert_eq!(
+            classify_windows_path(r"\\server\share\a"),
+            WindowsPathKind::Absolute
+        );
+        assert_eq!(
+            classify_windows_path("//server/share/a"),
+            WindowsPathKind::Absolute
+        );
+        assert_eq!(
+            classify_windows_path(r"\\?\C:\foo"),
+            WindowsPathKind::Absolute
+        );
+        assert_eq!(
+            classify_windows_path("src/main.rs"),
+            WindowsPathKind::Relative
+        );
+        assert_eq!(
+            classify_windows_path(r"src\main.rs"),
+            WindowsPathKind::Relative
+        );
+    }
+
+    #[test]
+    fn resolve_and_check_roots_rejects_nonexistent_root_without_parent() {
+        // `Z:\` 在 Windows 上 `parent()` 为 None 且 `canonicalize()` 失败;
+        // 旧实现在该分支直接 `Ok(candidate)`,让不存在的盘符 / 不可达 UNC 根绕过包含检查。
+        let roots = [PathBuf::from(r"C:\workspace")];
+        let result = resolve_and_check_roots_with(&roots, r"Z:\", true);
+        assert!(
+            matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+            "不存在的根路径必须被拒,实际:{result:?}"
+        );
+    }
+
+    #[test]
+    fn lexical_normalize_with_windows_preserves_drive_and_unc_prefixes() {
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"C:\foo\..\..\bar"), true),
+            PathBuf::from(r"C:\bar")
+        );
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"C:\"), true),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"\\server\share\a\..\..\b"), true),
+            PathBuf::from(r"\\server\share\b")
+        );
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"\Windows\System32"), true),
+            PathBuf::from(r"\Windows\System32")
+        );
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"src/./main.rs"), true),
+            PathBuf::from(r"src\main.rs")
+        );
+        // 相对路径的前导 `..` 不得被静默吞掉。
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"..\..\outside\file.txt"), true),
+            PathBuf::from(r"..\..\outside\file.txt")
+        );
+        assert_eq!(
+            lexical_normalize_with(Path::new(r"sub\..\..\x"), true),
+            PathBuf::from(r"..\x")
+        );
+    }
+
+    #[test]
+    fn lexical_normalize_with_unix_keeps_unix_semantics() {
+        assert_eq!(
+            lexical_normalize_with(Path::new("/a/b/../c"), false),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            lexical_normalize_with(Path::new("/.."), false),
+            PathBuf::from("/")
+        );
+    }
+
+    #[test]
+    fn windows_candidate_rejects_drive_relative_paths() {
+        let primary = Path::new(r"C:\workspace");
+        for raw in ["D:foo", "D:"] {
+            let result = build_candidate(primary, raw, true);
+            assert!(
+                matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+                "{raw}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_candidate_combines_root_relative_with_primary_drive() {
+        assert_eq!(
+            build_candidate(Path::new(r"C:\workspace"), r"\Windows\System32", true).unwrap(),
+            PathBuf::from(r"C:\Windows\System32")
+        );
+        // 同一盘符下、确实落在根内时仍解析到根内。
+        assert_eq!(
+            build_candidate(Path::new(r"C:\workspace"), r"\workspace\src\main.rs", true).unwrap(),
+            PathBuf::from(r"C:\workspace\src\main.rs")
+        );
+    }
+
+    #[test]
+    fn windows_candidate_normalizes_forward_slashes_for_relative_paths() {
+        assert_eq!(
+            build_candidate(Path::new(r"C:\workspace"), "src/main.rs", true).unwrap(),
+            PathBuf::from(r"C:\workspace\src\main.rs")
+        );
+        // 绝对 verbatim 路径在拼候选前就剥掉 `\\?\`,避免下游收到 verbatim。
+        assert_eq!(
+            build_candidate(Path::new(r"C:\workspace"), r"\\?\C:\other\file.txt", true).unwrap(),
+            PathBuf::from(r"C:\other\file.txt")
+        );
+        assert_eq!(
+            build_candidate(Path::new(r"C:\workspace"), r"C:\other\file.txt", true).unwrap(),
+            PathBuf::from(r"C:\other\file.txt")
+        );
+    }
+
+    #[test]
+    fn unix_candidate_keeps_absolute_and_relative_semantics() {
+        // Windows 候选构造不得影响 Unix 分支。
+        assert_eq!(
+            build_candidate(Path::new("/workspace"), "/etc/passwd", false).unwrap(),
+            PathBuf::from("/etc/passwd")
+        );
+        assert_eq!(
+            build_candidate(Path::new("/workspace"), "src/main.rs", false).unwrap(),
+            PathBuf::from("/workspace/src/main.rs")
+        );
+    }
+
+    #[test]
+    fn canonicalize_roots_strips_verbatim_prefix_on_windows() {
+        // 使用极不可能存在的路径,保证 canonicalize 回退原样保留,测试不依赖宿主文件系统。
+        let roots = vec![PathBuf::from(r"\\?\C:\YiAgentPathUtilTestNonexistent")];
+        let out = canonicalize_roots_with(&roots, true);
+        assert_eq!(
+            out,
+            vec![PathBuf::from(r"C:\YiAgentPathUtilTestNonexistent")],
+            "主根不得携带 \\\\?\\ 前缀"
+        );
+    }
+
+    #[test]
+    fn resolve_and_check_roots_strips_verbatim_and_rejects_parent_escape_on_windows() {
+        let roots = [PathBuf::from(r"\\?\C:\workspace")];
+        let result =
+            resolve_and_check_roots_with(&roots, r"\\?\C:\workspace\..\..\outside\file.txt", true);
+        assert!(
+            matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_and_check_roots_windows_rejects_root_relative_escape() {
+        let roots = [PathBuf::from(r"C:\workspace")];
+        let result = resolve_and_check_roots_with(&roots, r"\Windows\System32", true);
+        assert!(
+            matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_and_check_roots_windows_accepts_missing_file_inside_root() {
+        // 词法上在根内、但尚不存在的文件仍报 NotFound(而非放行 Ok 或误报逃逸)。
+        let roots = [PathBuf::from(r"C:\workspace")];
+        let result = resolve_and_check_roots_with(&roots, "src/main.rs", true);
+        assert!(matches!(result, Err(ToolsError::NotFound(_))), "{result:?}");
+    }
+
+    #[test]
+    fn resolve_for_write_roots_windows_rejects_drive_relative() {
+        let roots = [PathBuf::from(r"C:\workspace")];
+        for raw in ["D:foo", "D:"] {
+            let result = resolve_for_write_roots_with(&roots, raw, true);
+            assert!(
+                matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+                "{raw}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_for_write_roots_windows_rejects_dotdot_escape_with_forward_slashes() {
+        let roots = [PathBuf::from(r"C:\workspace")];
+        let result = resolve_for_write_roots_with(&roots, "sub/../../outside.txt", true);
+        assert!(
+            matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_for_write_roots_windows_accepts_relative_path_and_normalizes_slashes() {
+        let roots = [PathBuf::from(r"C:\workspace")];
+        let resolved = resolve_for_write_roots_with(&roots, "new/dir/file.txt", true).unwrap();
+        assert_eq!(resolved, PathBuf::from(r"C:\workspace\new\dir\file.txt"));
     }
 }
