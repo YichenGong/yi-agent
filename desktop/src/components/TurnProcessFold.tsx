@@ -33,7 +33,7 @@ export interface TurnProcessFoldProps {
  * 初始值在挂载/`startedAt` 变化时按 `Date.now()` 现算；计时器只读它并整秒刷新，
  * 所以第一次渲染就与真实开始时刻对齐（重连后从服务端 `started_at` 续接不归零）。
  */
-function useLiveElapsed(startedAt: number | null, enabled: boolean): number | null {
+function useLiveElapsed(startedAt: number | null): number | null {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -41,10 +41,9 @@ function useLiveElapsed(startedAt: number | null, enabled: boolean): number | nu
     // 立即对齐一次：`startedAt` 变化后到下一个 tick 之前也不该显示旧读数。
     // 文本读数不跟随 `prefers-reduced-motion`：减少动态只关动画，不冻结耗时。
     setNow(Date.now());
-    if (!enabled) return;
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [startedAt, enabled]);
+  }, [startedAt]);
 
   if (startedAt === null) return null;
   return Math.max(0, now - startedAt);
@@ -64,11 +63,10 @@ export function TurnProcessFold({
   const reduced = prefersReducedMotion();
 
   const startedAt = isActive && timing?.startedAt != null ? timing.startedAt : null;
-  const liveElapsed = useLiveElapsed(startedAt, startedAt !== null);
+  const liveElapsed = useLiveElapsed(startedAt);
 
-  // 实时耗时优先用本地读数（仅在 `isActive` 且 `startedAt` 可用时存在）；
-  // 静态和活跃共用同一个来源，避免 `isActive` 在 `turn/completed` 翻转的那一帧
-  // 出现「实时值 -> 旧静态值」的回跳。
+  // 实时读数只在 `isActive` 且有 `startedAt` 时存在（非活跃态 `startedAt` 恒为 null）；
+  // 静态耗时另取自 `timing.durationMs` / `completedAt - startedAt`，两者互不覆盖。
   const liveText =
     liveElapsed !== null ? formatWorkDuration(liveElapsed, locale) : null;
 
@@ -79,23 +77,24 @@ export function TurnProcessFold({
       : null);
 
   let title: string;
+  let titleIsStepsOnly = false;
   if (isActive) {
     title =
       liveText !== null
         ? t("chat.turnProcess.working", { duration: liveText })
         : t("chat.turnProcess.workingNoTimer");
-  } else if (liveText !== null) {
-    title = t("chat.turnProcess.completedWithDuration", { duration: liveText });
   } else if (settledDurationMs !== null) {
     title = t("chat.turnProcess.completedWithDuration", {
       duration: formatWorkDuration(settledDurationMs, locale),
     });
   } else {
     title = t("chat.turnProcess.completedStepsOnly", { count: stepCount });
+    titleIsStepsOnly = true;
   }
 
-  // 步数副标签：进行中时可能还在增长，只在有工具调用时显示，避免零信息噪声。
-  const showStepsMeta = toolCallCount > 0;
+  // 步数副标签：标题已是步数兜底时不再重复；进行中时可能还在增长，
+  // 只在有工具调用时显示，避免零信息噪声。
+  const showStepsMeta = !titleIsStepsOnly && toolCallCount > 0;
   const stepsMeta = t("chat.turnProcess.stepsMeta", { count: toolCallCount });
 
   return (
@@ -107,7 +106,6 @@ export function TurnProcessFold({
       <button
         type="button"
         aria-expanded={expanded}
-        aria-label={t("chat.turnProcess.toggleAria")}
         onClick={onToggle}
         className="flex w-full max-w-full items-center gap-1.5 rounded-md border border-line bg-raised/40 px-2.5 py-1 text-left text-xs text-fg-muted transition-colors hover:bg-raised/70"
       >
