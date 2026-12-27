@@ -88,7 +88,6 @@ describe("parseIncomingSessionMessage", () => {
 describe("shiftLinksForBody", () => {
   it("shifts UTF-8 byte offsets and drops links inside prefix", () => {
     const prefix = "[来自会话 t1 | 标题 @ app] ";
-    const body = "看这里文档";
     const offset = encoder.encode(prefix).length;
     const docStart = offset + encoder.encode("看这里").length;
     const docEnd = docStart + encoder.encode("文档").length;
