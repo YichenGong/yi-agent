@@ -184,7 +184,8 @@ export interface ComposerActions {
     threadIdOverride?: string,
     draftLinks?: DraftInlineLink[],
     attachmentsOverride?: PendingAttachment[],
-  ) => Promise<boolean>;  onSlashCommand: (name: string, args: string | null) => Promise<boolean>;
+  ) => Promise<boolean>;
+  onSlashCommand: (name: string, args: string | null) => Promise<boolean>;
   runCompact: (
     id: string,
     opts?: { submittedDraft?: string; retryNoticeId?: string },
@@ -637,8 +638,9 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     if (!c) return false;
     const connecting = !isRemoteClient() && status !== "connected";
 
-    // 草稿态提交首条消息：确保 cwd、校验记忆配置、thread/start 成功后迁移附件并
-    // 退出草稿，再沿现有发送链路把文本/链接/附件发给新会话。
+    // 草稿态提交首条消息：确保 cwd、校验记忆配置、thread/start 成功后退出草稿，
+    // 再沿现有发送链路把文本/链接/附件发给新会话；cwd 一旦确定就立刻乐观清空
+    // 草稿输入与 __draft__ 附件（不等 listModels/newThread 往返），失败时再恢复。
     if (threadIdOverride === undefined && draftThread !== null) {
       if (offline || connecting) {
         setDraftError(tr("app.connectingWait"));
@@ -656,6 +658,24 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         const picked = ensureDraftCwd ? await ensureDraftCwd() : null;
         if (picked === null) return false; // 取消：留在草稿态，文本/附件原样保留
         cwd = picked;
+      }
+      // 乐观清稿：只清确实等于本次提交文本的草稿，旁路程序化发送不动用户正在
+      // 编辑的其他文本；附件只在没有显式 override 时清 __draft__。
+      const submittedLinks = draftLinks ?? draftThread.links;
+      const optimisticClearDraftText = draftThread.text === text;
+      const optimisticClearDraftFiles =
+        attachmentsOverride === undefined && files.length > 0;
+      if (optimisticClearDraftText) {
+        updateDraft?.((d) => ({ ...d, cwd, text: "", links: [] }));
+      } else {
+        updateDraft?.((d) => ({ ...d, cwd }));
+      }
+      if (optimisticClearDraftFiles) {
+        setPending((prev) =>
+          prev[DRAFT_ATTACHMENT_KEY]?.length
+            ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
+            : prev,
+        );
       }
       // 规格 §2.3：记住的 modelRef 不在清单中 → 视为 null；remembered effort 不被
       // 当前模型支持 → 视为 null。清单读不到时保持原值，交给服务端降级。
@@ -684,21 +704,31 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         modelRef,
         reasoningEffort,
       });
-      if (!newId) return false; // thread/start 失败：草稿、文本、附件全部保留
-      // 把草稿附件迁移到新会话；成功时清空 __draft__。
-      setPending((prev) => {
-        const next: Record<string, PendingAttachment[]> = {
-          ...prev,
-          [DRAFT_ATTACHMENT_KEY]: [],
-        };
-        if (files.length > 0) next[newId] = files;
-        return next;
-      });
+      if (!newId) {
+        // thread/start 失败：把乐观清掉的文本/链接/附件恢复到草稿（仅当用户在此
+        // 期间没有重新输入内容时），保住「失败可重试」。
+        if (optimisticClearDraftText) {
+          updateDraft?.((d) =>
+            d.text === "" && d.links.length === 0
+              ? { ...d, cwd, modelRef, reasoningEffort, text, links: submittedLinks }
+              : { ...d, cwd, modelRef, reasoningEffort },
+          );
+        }
+        if (optimisticClearDraftFiles) {
+          setPending((prev) =>
+            (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
+              ? { ...prev, [DRAFT_ATTACHMENT_KEY]: files }
+              : prev,
+          );
+        }
+        return false;
+      }
       clearDraft?.();
-      // 预写新会话草稿：turn/start 失败时文本仍可恢复，重试不丢。
-      const links = draftLinks ?? draftThread.links;
-      store.setDraftState(newId, text, links);
-      return sendInner(text, newId, links, files);
+      // 不预写新会话的 pending/草稿：新会话输入框不该闪回已提交的文本与附件；
+      // 若 turn/start 失败，由 sendInner 的 restoreDraftOnFailure 负责恢复。
+      return sendInner(text, newId, submittedLinks, files, {
+        restoreDraftOnFailure: true,
+      });
     }
 
     const id = threadIdOverride ?? store.currentId;
