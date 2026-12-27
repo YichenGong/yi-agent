@@ -16,7 +16,8 @@ export type DownloadEventLike =
 export interface UpdateLike {
   version: string;
   body?: string | null;
-  downloadAndInstall: (onEvent?: (event: DownloadEventLike) => void) => Promise<void>;
+  download: (onEvent?: (event: DownloadEventLike) => void) => Promise<void>;
+  install: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -179,11 +180,12 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
       const version = target.version;
       dispatch({ type: "download_start", version, totalBytes: null });
 
-      // 先让宿主停掉 sidecar / ssh 槽位，再开始下载安装：顺序反了会在旧进程
-      // 还在写盘时替换可执行文件（Windows 上文件被占用会直接失败）。
-      await prepareForUpdate();
-
-      await target.downloadAndInstall((ev) => {
+      // 必须严格按 download（含验签）→ prepare_for_update → install 的顺序执行：
+      // - 先下载并验签：若在下载前就停掉 sidecar，网络中断或验签失败会让
+      //   sidecar 处于永久 shutting_down 状态、桌面端彻底失联且无法恢复；
+      // - 下载就绪后再让宿主停掉 sidecar / ssh 槽位，随后再调用 install()：
+      //   Windows 上旧进程若仍占用可执行文件，安装器替换会直接失败。
+      await target.download((ev) => {
         if (!mountedRef.current) return;
         if (ev.event === "Started") {
           dispatch({
@@ -193,13 +195,16 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
           });
         } else if (ev.event === "Progress") {
           dispatch({ type: "download_progress", chunkBytes: ev.data.chunkLength });
-        } else if (ev.event === "Finished") {
-          dispatch({ type: "install_start" });
         }
       });
 
       if (!mountedRef.current) return;
+      await prepareForUpdate();
+      if (!mountedRef.current) return;
       dispatch({ type: "install_start" });
+      await target.install();
+
+      if (!mountedRef.current) return;
       await relaunchRef.current();
       relaunched = true;
     } catch (err) {

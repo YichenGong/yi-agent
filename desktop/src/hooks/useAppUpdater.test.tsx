@@ -5,9 +5,10 @@ import { useAppUpdater, type UpdateLike, type DownloadEventLike } from "./useApp
 import { CHECK_INTERVAL_MS, INITIAL_CHECK_DELAY_MS } from "../lib/appUpdater";
 
 /**
- * `installUpdate` 在下载前要经 Tauri 命令 `prepare_for_update` 清理子进程
- * （Windows 上更新退出时若留着 sidecar / ssh，会变成孤儿进程）。这里观察
- * 命令的**顺序**：清理必须先于下载安装，否则新版本装了、旧进程还在跑。
+ * `installUpdate` 在下载并验签成功后，才经 Tauri 命令 `prepare_for_update`
+ * 清理子进程，最后再执行 `install()`（Windows 上更新退出时若留着 sidecar / ssh，
+ * 会占用旧可执行文件或变成孤儿进程；但若下载前就清理，网络/验签失败会让桌面端永久失联）。
+ * 这里观察三步的**顺序**：`download` → `prepare_for_update` → `install`。
  */
 const { invokeSpy, order } = vi.hoisted(() => {
   const order: string[] = [];
@@ -19,24 +20,18 @@ const { invokeSpy, order } = vi.hoisted(() => {
 });
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeSpy }));
 
-/** 冲掉 `installUpdate` 里 `prepare_for_update` 那几跳微任务（动态 import + invoke）。 */
-async function flushMicrotasks(steps = 5) {
-  await act(async () => {
-    for (let i = 0; i < steps; i += 1) await Promise.resolve();
-  });
-}
-
 function makeUpdate(
   version: string,
   opts?: {
     body?: string | null;
     onDownload?: (cb: (ev: DownloadEventLike) => void) => Promise<void>;
+    onInstall?: () => Promise<void>;
   },
 ): UpdateLike {
   return {
     version,
     body: opts?.body ?? null,
-    downloadAndInstall: vi.fn(async (cb) => {
+    download: vi.fn(async (cb) => {
       if (opts?.onDownload) {
         await opts.onDownload(cb ?? (() => {}));
         return;
@@ -45,6 +40,11 @@ function makeUpdate(
       cb?.({ event: "Progress", data: { chunkLength: 60 } });
       cb?.({ event: "Progress", data: { chunkLength: 40 } });
       cb?.({ event: "Finished" });
+    }),
+    install: vi.fn(async () => {
+      if (opts?.onInstall) {
+        await opts.onInstall();
+      }
     }),
     close: vi.fn(async () => {}),
   };
@@ -151,8 +151,6 @@ describe("useAppUpdater", () => {
     act(() => {
       installPromise = result.current.installUpdate();
     });
-    // 下载前先过一道 `prepare_for_update`（异步 IPC）。
-    await flushMicrotasks();
 
     act(() => {
       emit?.({ event: "Started", data: { contentLength: 200 } });
@@ -166,6 +164,7 @@ describe("useAppUpdater", () => {
       totalBytes: 200,
       percent: 50,
     });
+    expect(invokeSpy).not.toHaveBeenCalled();
 
     await act(async () => {
       emit?.({ event: "Finished" });
@@ -174,10 +173,13 @@ describe("useAppUpdater", () => {
     });
 
     expect(result.current.state).toEqual({ phase: "installing", version: "0.1.26" });
+    expect(upd.download).toHaveBeenCalledTimes(1);
+    expect(invokeSpy).toHaveBeenCalledWith("prepare_for_update");
+    expect(upd.install).toHaveBeenCalledTimes(1);
     expect(relaunch).toHaveBeenCalledTimes(1);
   });
 
-  it("enters error phase when downloadAndInstall rejects and allows retry", async () => {
+  it("enters error phase when download rejects without calling prepare_for_update and allows retry", async () => {
     const upd = makeUpdate("0.1.26", {
       onDownload: async () => {
         throw new Error("signature mismatch");
@@ -203,16 +205,20 @@ describe("useAppUpdater", () => {
       version: "0.1.26",
       message: "signature mismatch",
     });
+    expect(invokeSpy).not.toHaveBeenCalled();
+    expect(upd.install).not.toHaveBeenCalled();
     expect(relaunch).not.toHaveBeenCalled();
-    expect(upd.downloadAndInstall).toHaveBeenCalledTimes(1);
+    expect(upd.download).toHaveBeenCalledTimes(1);
 
-    // A retry after failure must re-run downloadAndInstall (the in-flight
+    // A retry after failure must re-run download (the in-flight
     // guard must have been reset on the error path).
     await act(async () => {
       await result.current.installUpdate();
     });
 
-    expect(upd.downloadAndInstall).toHaveBeenCalledTimes(2);
+    expect(upd.download).toHaveBeenCalledTimes(2);
+    expect(invokeSpy).not.toHaveBeenCalled();
+    expect(upd.install).not.toHaveBeenCalled();
     expect(result.current.state).toEqual({
       phase: "error",
       version: "0.1.26",
@@ -266,8 +272,6 @@ describe("useAppUpdater", () => {
     act(() => {
       installPromise = result.current.installUpdate();
     });
-    // 下载前先过一道 `prepare_for_update`（异步 IPC）。
-    await flushMicrotasks();
     act(() => {
       emit?.({ event: "Started", data: { contentLength: 200 } });
       emit?.({ event: "Progress", data: { chunkLength: 50 } });
@@ -307,7 +311,7 @@ describe("useAppUpdater", () => {
     expect(result.current.state).toEqual({ phase: "installing", version: "0.1.26" });
   });
 
-  it("runs downloadAndInstall only once for back-to-back installUpdate calls", async () => {
+  it("runs download and install only once for back-to-back installUpdate calls", async () => {
     let resolveDownload!: () => void;
     const upd = makeUpdate("0.1.26", {
       onDownload: () =>
@@ -333,29 +337,30 @@ describe("useAppUpdater", () => {
       first = result.current.installUpdate();
       second = result.current.installUpdate();
     });
-    // 下载前先过一道 `prepare_for_update`（异步 IPC）。
-    await flushMicrotasks();
 
-    expect(upd.downloadAndInstall).toHaveBeenCalledTimes(1);
+    expect(upd.download).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       resolveDownload();
       await Promise.all([first, second]);
     });
 
-    expect(upd.downloadAndInstall).toHaveBeenCalledTimes(1);
+    expect(upd.download).toHaveBeenCalledTimes(1);
+    expect(upd.install).toHaveBeenCalledTimes(1);
     expect(relaunch).toHaveBeenCalledTimes(1);
     expect(result.current.state).toEqual({ phase: "installing", version: "0.1.26" });
   });
 
-  it("runs prepare_for_update before downloading the update", async () => {
-    const upd = makeUpdate("0.1.26");
-    // 记录下载开始的时刻，与清理命令排同一条时间线比先后。
-    const original = upd.downloadAndInstall as ReturnType<typeof vi.fn>;
-    original.mockImplementationOnce(async (cb?: (ev: DownloadEventLike) => void) => {
-      order.push("downloadAndInstall");
-      cb?.({ event: "Started", data: { contentLength: 100 } });
-      cb?.({ event: "Finished" });
+  it("runs download, then prepare_for_update, then install in strict order", async () => {
+    const upd = makeUpdate("0.1.26", {
+      onDownload: async (cb) => {
+        order.push("download");
+        cb({ event: "Started", data: { contentLength: 100 } });
+        cb({ event: "Finished" });
+      },
+      onInstall: async () => {
+        order.push("install");
+      },
     });
     const check = vi.fn(async () => upd);
     const relaunch = vi.fn(async () => {});
@@ -369,10 +374,7 @@ describe("useAppUpdater", () => {
     });
 
     expect(invokeSpy).toHaveBeenCalledWith("prepare_for_update");
-    expect(order.indexOf("prepare_for_update")).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf("prepare_for_update")).toBeLessThan(
-      order.indexOf("downloadAndInstall"),
-    );
+    expect(order).toEqual(["download", "prepare_for_update", "install"]);
     expect(result.current.state).toEqual({ phase: "installing", version: "0.1.26" });
   });
 
@@ -392,7 +394,8 @@ describe("useAppUpdater", () => {
       await result.current.installUpdate();
     });
 
-    expect(upd.downloadAndInstall).toHaveBeenCalledTimes(1);
+    expect(upd.download).toHaveBeenCalledTimes(1);
+    expect(upd.install).toHaveBeenCalledTimes(1);
     expect(result.current.state).toEqual({ phase: "installing", version: "0.1.26" });
     expect(relaunch).toHaveBeenCalledTimes(1);
   });
@@ -420,6 +423,8 @@ describe("useAppUpdater", () => {
       version: "0.1.26",
       message: "signature verification failed: missing .sig",
     });
+    expect(invokeSpy).not.toHaveBeenCalled();
+    expect(upd.install).not.toHaveBeenCalled();
     expect(errorSpy).toHaveBeenCalled();
     const logged = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
     expect(logged).toContain("signature verification failed: missing .sig");
