@@ -136,6 +136,14 @@ pub(crate) async fn run_thread_driver(
     // 切模型就会被回「另有一个会话命令待执行」——一个后台行为不该有能力拒绝
     // 用户的显式操作。同一条目重复探测只留最新的一个值。
     let mut pending_image_limit: Option<u32> = None;
+    // 模型热刷新（`model/upsert` 后投递）同样不占用户的槽：它是配置变更驱动的
+    // 后台热生效，没有回执，也绝不该让用户同时点的操作被回「另有一个会话命令
+    // 待执行」。与 `pending_image_limit` 一样后到的覆盖先到的，保留最新一次。
+    let mut pending_model_refresh: Option<(
+        Box<yi_agent_runtime::config::RuntimeConfig>,
+        Option<String>,
+        bool,
+    )> = None;
     // Execution completion alone is not evidence that the final snapshot was saved.
     let mut last_persist: Result<(), String> = Ok(());
     let mut pending_persistence = crate::server::turn::persist::PendingPersistence::default();
@@ -1148,7 +1156,15 @@ pub(crate) async fn run_thread_driver(
                 Some(command) = session_rx.recv() => {
                     // 探测投递的上限先进自己的槽：它没有回执、也不该和用户的命令
                     // 争那唯一的暂存位置。后到的覆盖先到的，只保留最新值。
-                    if let SessionCommand::HotApplyImageLimit { max_images } = command {
+                    // 模型热刷新同理走自己的槽，绝不占用户的槽位。
+                    if let SessionCommand::HotRefreshModel {
+                        effective,
+                        model_ref,
+                        preserve_session_effort,
+                    } = command
+                    {
+                        pending_model_refresh = Some((effective, model_ref, preserve_session_effort));
+                    } else if let SessionCommand::HotApplyImageLimit { max_images } = command {
                         pending_image_limit = Some(max_images);
                     } else if pending_session_command.is_some() {
                         match command {
@@ -1176,7 +1192,9 @@ pub(crate) async fn run_thread_driver(
                                 let _ = reply.send(Err("另有一个会话命令待执行".into()));
                             }
                             // 已在上面单独接走，进不到这里；列出来只为 match 完整。
-                            SessionCommand::HotApplyImageLimit { .. } => {}                        }
+                            SessionCommand::HotApplyImageLimit { .. } => {}
+                            SessionCommand::HotRefreshModel { .. } => {}
+                        }
                     } else {
                         pending_session_command = Some(command);
                     }
@@ -1273,9 +1291,36 @@ pub(crate) async fn run_thread_driver(
 
         // 暂存命令可以安全地变更上下文了。
         //
-        // 探测的上限先应用：它是纯配置改动、无回执、不影响历史，且必须在本轮
-        // 落盘之后（否则正在跑的这轮会被改写语义）。用户命令若也在排队，随后
-        // 执行并以它为准——用户的选择永远覆盖后台探测值。
+        // 顺序：先模型热刷新（配置变更驱动的后台热生效，无回执），再探测的上限，
+        // 最后是用户命令。三者都是纯配置改动、不影响历史，且必须在本轮落盘之后
+        // （否则正在跑的这轮会被改写语义）。用户命令若也在排队，最后执行并以它
+        // 为准——用户的选择永远覆盖后台值。
+        if let Some((effective, model_ref, preserve_session_effort)) = pending_model_refresh.take()
+            && last_persist.is_ok()
+        {
+            let (next_agent, applied) = apply_session_command(
+                agent,
+                SessionCommand::HotRefreshModel {
+                    effective,
+                    model_ref,
+                    preserve_session_effort,
+                },
+                &mut provider,
+                &mut config,
+                &store,
+                &thread_id,
+                &hub,
+                &turn_tx,
+                &status,
+                mcp.as_ref(),
+                &mcp_workdir,
+                &mut pending_persistence,
+                Some(&context_inspector),
+            )
+            .await;
+            agent = next_agent;
+            last_persist = last_persist.and(applied);
+        }
         if let Some(max_images) = pending_image_limit.take()
             && last_persist.is_ok()
         {

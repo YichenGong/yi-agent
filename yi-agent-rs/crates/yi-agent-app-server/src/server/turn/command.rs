@@ -635,6 +635,33 @@ pub(crate) async fn apply_session_command(
             agent = rebuilt;
             *config = agent.config().clone();
         }
+        SessionCommand::HotRefreshModel {
+            effective,
+            model_ref,
+            preserve_session_effort,
+        } => {
+            // 条目在设置里被改过（URL / key / 模型等）：用新条目重建 provider 与
+            // agent。构造失败（例如用户临时清空了 key）就保留旧 agent / 旧
+            // provider——这是后台热生效，绝不能让一个坏配置把活会话打崩或半重建。
+            //
+            // **没有 reply**：和 `HotApplyImageLimit` 同类，失败无从报告，也不该报告。
+            match rebuild_agent_for_model(&agent, &effective, preserve_session_effort) {
+                Ok((new_provider, rebuilt)) => {
+                    tracing::info!(model = %effective.model, ?model_ref, "live session model refreshed");
+                    // `/context`：窗口 / 阈值 / 比例 / 图片上限这组跟随模型的元数据
+                    // 必须同步，否则仍按旧条目报余量。
+                    if let Some(inspector) = inspector {
+                        sync_model_metadata(inspector, &effective, rebuilt.config());
+                    }
+                    *provider = new_provider;
+                    agent = rebuilt;
+                    *config = agent.config().clone();
+                }
+                Err(error) => {
+                    tracing::warn!(%error, ?model_ref, "live session model refresh failed; keeping previous agent");
+                }
+            }
+        }
     }
     (agent, persisted)
 }

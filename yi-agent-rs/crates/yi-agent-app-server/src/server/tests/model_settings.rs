@@ -4295,3 +4295,148 @@ async fn set_model_updates_driver_provider_for_subsequent_rebuilds() {
     assert_eq!(agent.config().request_max_images, Some(8));
     assert_eq!(config.request_max_images, Some(8));
 }
+
+/// `model/upsert` 保存后发来的 `SessionCommand::HotRefreshModel` 必须在
+/// 下一个轮次边界重建 `Agent` 与 `provider`，并正确处理会话级 effort 覆盖：
+/// - `preserve_session_effort = true`（会话有显式 effort 覆盖）时保留当前
+///   `gen_params.reasoning_effort`，不被条目默认值冲掉；
+/// - `preserve_session_effort = false`（会话跟随条目默认）时采用 `effective`
+///   里的新档位；
+/// - `build_provider` 失败（如未知 provider）时不崩溃、原样保留旧 agent 与旧
+///   provider，绝不半重建。
+#[tokio::test]
+async fn hot_refresh_model_updates_provider_and_respects_effort_override() {
+    let initial_provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider = Arc::clone(&initial_provider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools = Arc::new(yi_agent_core::ToolRegistry::new());
+
+    // 起点：会话当前带一个用户显式设置的 effort 覆盖（"high"）。
+    let mut config = yi_agent_core::AgentConfig {
+        model: "old-model".into(),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    config.gen_params.reasoning_effort = Some("high".into());
+    let agent = yi_agent_core::Agent::new(Arc::clone(&provider), tools, config.clone());
+    let status = ThreadSession::new_status();
+    let mut pending = crate::server::turn::persist::PendingPersistence::default();
+
+    // effective 指向新条目：model 与 effort 默认值都变了。
+    let mut effective = crate::test_support::test_config();
+    effective.model = "new-model".into();
+    effective.api_url = "https://new.example/v1".into();
+    effective.reasoning_effort = Some("low".into());
+
+    // (1) preserve_session_effort = true：保留会话的 "high"。
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotRefreshModel {
+            effective: Box::new(effective.clone()),
+            model_ref: Some("M".into()),
+            preserve_session_effort: true,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-hot-refresh",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok(), "hot refresh must not report an error: {res:?}");
+    assert!(
+        !Arc::ptr_eq(&provider, &initial_provider),
+        "HotRefreshModel must rebuild the provider from effective"
+    );
+    assert_eq!(agent.config().model, "new-model");
+    assert_eq!(
+        agent.config().gen_params.reasoning_effort.as_deref(),
+        Some("high"),
+        "a session-level effort override must survive a hot model refresh"
+    );
+    assert_eq!(config.model, "new-model");
+
+    // 模拟会话没有 effort 覆盖：另建一个 effort 为 None 的 agent，再以
+    // preserve_session_effort = false 派发，应改用 effective 的 "low"。
+    let mut config2 = yi_agent_core::AgentConfig {
+        model: "new-model".into(),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    config2.gen_params.reasoning_effort = None;
+    let agent = yi_agent_core::Agent::new(
+        Arc::clone(&provider),
+        Arc::new(yi_agent_core::ToolRegistry::new()),
+        config2,
+    );
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotRefreshModel {
+            effective: Box::new(effective.clone()),
+            model_ref: Some("M".into()),
+            preserve_session_effort: false,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-hot-refresh",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok());
+    assert_eq!(
+        agent.config().gen_params.reasoning_effort.as_deref(),
+        Some("low"),
+        "without a session override the entry's default effort must apply"
+    );
+
+    // (3) build_provider 失败：保留旧 provider 与旧 agent，不崩溃也不半重建。
+    let provider_before = Arc::clone(&provider);
+    let mut invalid = effective.clone();
+    invalid.provider = "unknown".into();
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotRefreshModel {
+            effective: Box::new(invalid),
+            model_ref: Some("M".into()),
+            preserve_session_effort: false,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-hot-refresh",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok(), "a failed hot refresh is not an error: {res:?}");
+    assert!(
+        Arc::ptr_eq(&provider, &provider_before),
+        "a failed hot refresh must keep the previous provider handle"
+    );
+    assert_eq!(
+        agent.config().model,
+        "new-model",
+        "a failed hot refresh must keep the previous agent intact"
+    );
+}
