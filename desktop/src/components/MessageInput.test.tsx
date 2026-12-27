@@ -1789,6 +1789,114 @@ describe("inline links", () => {
     span = null;
   });
 
+  describe("parent-driven draft clear on send", () => {
+    function renderOptimisticClearHarness(
+      initialValue: string,
+      initialLinks: DraftInlineLink[],
+    ) {
+      let resolveSend: ((ok: boolean) => void) | null = null;
+      let setParentText: ((next: string) => void) | null = null;
+      let setParentLinks: ((next: DraftInlineLink[]) => void) | null = null;
+      let latestText = initialValue;
+      let latestLinks = initialLinks;
+
+      function Harness() {
+        const [text, setText] = useState(initialValue);
+        const [links, setLinks] = useState<DraftInlineLink[]>(initialLinks);
+        setParentText = setText;
+        setParentLinks = setLinks;
+        latestText = text;
+        latestLinks = links;
+        return (
+          <MessageInput
+            turnActive={false}
+            onSend={() => {
+              // Mirror useComposerActions.send: the parent clears the controlled
+              // draft (text + links) synchronously on send, before the receipt.
+              setText("");
+              setLinks([]);
+              return new Promise<boolean>((resolve) => {
+                resolveSend = resolve;
+              });
+            }}
+            onInterrupt={vi.fn()}
+            mode="normal"
+            onModeChange={vi.fn()}
+            onSlashCommand={vi.fn(() => true)}
+            value={text}
+            draftLinks={links}
+            onDraftChange={(next) => setText(next)}
+            onDraftStateChange={(next, nextLinks) => {
+              setText(next);
+              setLinks(nextLinks);
+            }}
+            attachments={[]}
+            onPickAttachments={vi.fn()}
+            onRemoveAttachment={vi.fn()}
+            call={vi.fn(async () => ({}))}
+          />
+        );
+      }
+
+      render(<Harness />);
+      return {
+        resolveSend: (ok: boolean) => resolveSend?.(ok),
+        setParentDraft: (next: string, nextLinks: DraftInlineLink[]) => {
+          setParentText?.(next);
+          setParentLinks?.(nextLinks);
+        },
+        latest: () => ({ text: latestText, links: latestLinks }),
+      };
+    }
+
+    it("resets undo history when the parent clears value synchronously on send", async () => {
+      const value = "请看 @接口文档";
+      const link = token(value, "接口文档", "https://example.com/api");
+      const { resolveSend, latest } = renderOptimisticClearHarness(value, [link]);
+      const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+      textarea.focus();
+      textarea.setSelectionRange(link.end, link.end);
+      fireEvent.select(textarea);
+
+      // Atomic Backspace leaves an undo snapshot that still holds the token.
+      fireEvent.keyDown(textarea, { key: "Backspace" });
+      expect(textarea.value).toBe("请看 ");
+      expect(latest().links).toEqual([]);
+
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      // Optimistically cleared by the parent before the send resolves.
+      expect(textarea.value).toBe("");
+
+      // Cmd+Z must not undo already-submitted text back into the composer.
+      fireEvent.keyDown(textarea, { key: "z", metaKey: true });
+      expect(textarea.value).toBe("");
+      expect(latest().links).toEqual([]);
+
+      // Typing while the send is in flight must survive the receipt.
+      fireEvent.change(textarea, { target: { value: "next msg" } });
+      await act(async () => {
+        resolveSend(true);
+      });
+      expect(textarea.value).toBe("next msg");
+    });
+
+    it("closes an open link popover when the parent clears value", () => {
+      const { setParentDraft, latest } = renderOptimisticClearHarness("请看 接口文档", []);
+      const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+      textarea.focus();
+      textarea.setSelectionRange(3, 7);
+      fireEvent.select(textarea);
+      fireEvent.keyDown(textarea, { key: "k", metaKey: true });
+      expect(screen.getByTestId("link-popover")).toBeTruthy();
+
+      act(() => setParentDraft("", []));
+
+      expect(textarea.value).toBe("");
+      expect(screen.queryByTestId("link-popover")).toBeNull();
+      expect(latest().links).toEqual([]);
+    });
+  });
+
   const sideConversation = { view: "side" as const, supported: true, canControl: true };
 
   it("side conversation: Cmd+K / Ctrl+K does not open the link popover or mutate the draft", () => {

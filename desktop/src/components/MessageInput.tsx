@@ -728,6 +728,17 @@ export function MessageInput({
     compositionRef.current = null;
   }, [threadId]);
 
+  // When the parent clears the controlled draft (e.g. optimistic clear on send),
+  // drop stale undo history and link popover/hover state so Cmd+Z cannot resurrect
+  // already-submitted text.
+  useEffect(() => {
+    if (value === "" && links.length === 0) {
+      setLinkPopover(null);
+      setHoveredLinkId(null);
+      undoRef.current.reset();
+    }
+  }, [value, links.length]);
+
   // Uncontrolled fallback (`draftLinks` omitted): when the parent changes
   // `value` outside our own emit path (slash completion, drop insertion,
   // parent clear, thread switch), translate the stale offsets or drop them.
