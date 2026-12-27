@@ -107,6 +107,20 @@ describe("ModeChip", () => {
     expect(normalItem().className).toContain("bg-accent-soft");
   });
 
+  it("sizes the dropdown menu tightly to its labels without excess trailing whitespace", () => {
+    render(<ModeChip mode="normal" onChange={() => {}} />);
+    fireEvent.click(trigger());
+    const menu = screen.getByRole("menu");
+    const menuClasses = menu.className.split(/\s+/);
+    expect(menuClasses).not.toContain("min-w-[8rem]");
+    expect(menuClasses).toContain("w-max");
+    for (const item of [normalItem(), yoloItem()]) {
+      const itemClasses = item.className.split(/\s+/);
+      expect(itemClasses).toContain("gap-1.5");
+      expect(itemClasses).toContain("px-2");
+    }
+  });
+
   it("disables YOLO immediately without confirmation", () => {
     const onChange = vi.fn();
     render(<ModeChip mode="yolo" onChange={onChange} />);
