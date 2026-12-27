@@ -375,6 +375,9 @@ export const zhShell = {
   // status.*
   // ══════════════════════════════════════════════════════════════════════════
   "status.repair": "重新配对",
+  "status.cwdCopy": "复制路径",
+  "status.cwdCopied": "已复制",
+  "status.cwdReveal": "在文件管理器中显示",
   "status.usageAria": "Token usage details", // [both-en]
   "status.usageIn": "in", // [both-en]
   "status.usageCache": "cache", // [both-en]

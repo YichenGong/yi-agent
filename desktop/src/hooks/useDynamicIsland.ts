@@ -15,7 +15,7 @@ import { collectIslandInputs } from "../lib/islandBridge";
 import { buildIslandModel, type IslandModel } from "../lib/island/model";
 import { islandModelsEqual } from "../lib/island/report";
 import { writeDynamicIsland } from "../lib/dynamicIsland";
-import { isTauriRuntime } from "../lib/platform";
+import { isTauriRuntime, isWindows } from "../lib/platform";
 import type { HostSettingsCall } from "../lib/dynamicIsland";
 import type { Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
@@ -124,7 +124,9 @@ export function useDynamicIsland({
     // 但浮窗在主机上，手机没有任何 IPC 可发——每帧白试一次 `island_report`。
     // 纯浏览器宿主同理：本地侧车可能报 `dynamic_island_enabled=true`，但页面
     // 没有 Tauri IPC，每帧重试只会白烧。
-    if (!isTauriRuntime() || isMobile || islandEnabled !== true) {
+    // Windows 同属「没有浮窗」：灵动岛是 macOS 专属浮窗（系统刘海），Windows
+    // 上前端即便读到偏好为 true 也不该发上报，否则每帧白烧 IPC 且日志刷错。
+    if (!isTauriRuntime() || isMobile || isWindows() || islandEnabled !== true) {
       islandModelRef.current = null;
       return;
     }
@@ -158,6 +160,9 @@ export function useDynamicIsland({
    * （设计文档 §5）。
    */
   useEffect(() => {
+    // 灵动岛是 macOS 专属浮窗：Windows 上连监听都不注册（否则 `island://open-thread`
+    // 永远不会有事件，白挂一个回调）。
+    if (isWindows()) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void (async () => {
