@@ -27,12 +27,18 @@
   --raised: #242933;
   /*
    * 侧栏「新建会话」按钮的柔和表面色：
-   * 浅色主题取参考原图 #eff1f3（略亮于 --panel-top #dfe1e8），
+   * 浅色主题取参考原图 #ffffff（略亮于 --panel-top #f6f7f9），
    * 深色主题取同构冷炭灰 #242933（悬停 #2a303b），均通过 WCAG 4.5:1 门禁。
    */
   --accent-soft: #242933;
   --accent-soft-hover: #2a303b;
   --accent-soft-border: #39414f;
+  /* 青蓝主强调色（侧栏选中态、Tab 激活线、LiveStage 交互激活态） */
+  --accent-tint: #12333b;
+  --accent-fg: #67e8f9;
+  --accent-border: #1f5a67;
+  --accent-solid: #22d3ee;
+  --accent-track: #0e7490;
   --line: #262b34;
   --line-strong: #39414f;
   --fg: #f3f5f8;
@@ -104,24 +110,29 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --surface: #fefefe;
-  --panel: #eef0f3;
+  --surface: #ffffff;
+  --panel: #f6f7f9;
   /*
-   * 浅色主题同样多一档：侧栏顶部比列表区再深一点（#dfe1e8 vs --panel #eef0f3），
-   * 顶栏因此有独立层次。它比 --panel 更深，是小字最难读的背景之一，故必须
-   * 进 themeContrast 的 BACKGROUNDS 门禁。
+   * 浅色主题清爽表面体系：侧栏顶部与列表区同色（--panel-top = --panel），
+   * 再用 --raised / --line 拉开容器层次。它仍是正文可能落到的背景之一，
+   * 故必须进 themeContrast 的 BACKGROUNDS 门禁。
    */
-  --panel-top: #dfe1e8;
-  --raised: #e4e6eb;
+  --panel-top: #f6f7f9;
+  --raised: #eceff3;
   /*
-   * 与深色主题同构的柔和表面色：略亮于 --panel-top(#dfe1e8) 的冷灰白，
-   * 悬停再提亮一档（#f6f7f9），边框 #d2d3d6。取自参考原图。
+   * 与深色主题同构的柔和表面色：略亮于 --panel-top(#f6f7f9) 的纯白卡片，
+   * 悬停再略提一档（#f9fafb），边框 #e2e6ec。取自参考原图。
    */
-  --accent-soft: #eff1f3;
-  --accent-soft-hover: #f6f7f9;
-  --accent-soft-border: #d2d3d6;
-  --line: #e2e4e9;
-  --line-strong: #cdd1da;
+  --accent-soft: #ffffff;
+  --accent-soft-hover: #f9fafb;
+  --accent-soft-border: #e2e6ec;
+  --accent-tint: #dff3f6;
+  --accent-fg: #0b6b7d;
+  --accent-border: #8cd0dc;
+  --accent-solid: #0d94a8;
+  --accent-track: #74c7d5;
+  --line: #e6e9ef;
+  --line-strong: #d3d9e2;
   --fg: #121417;
   --fg-muted: #525760;
   /*
@@ -172,6 +183,11 @@
   --color-accent-soft: var(--accent-soft);
   --color-accent-soft-hover: var(--accent-soft-hover);
   --color-accent-soft-border: var(--accent-soft-border);
+  --color-accent-tint: var(--accent-tint);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-border: var(--accent-border);
+  --color-accent-solid: var(--accent-solid);
+  --color-accent-track: var(--accent-track);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);
   --color-fg: var(--fg);
