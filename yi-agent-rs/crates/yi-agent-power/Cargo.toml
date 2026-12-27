@@ -12,7 +12,7 @@ authors.workspace = true
 libc = "0.2"
 
 # Windows 原生电源 API：`SetThreadExecutionState` / `GetSystemPowerStatus`
-# （Win32_System_Power）与 `QueryUnbiasedInterruptTime`（Win32_System_WindowsProgramming）。
+# （Win32_System_Power）与 `GetTickCount64`（Win32_System_SystemInformation，含睡眠的单调时钟）。
 # 版本与 Cargo.lock 中已有的 windows-sys 0.59 对齐，不引入新依赖树。
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -21,5 +21,5 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_System_Power",
-    "Win32_System_WindowsProgramming",
+    "Win32_System_SystemInformation",
 ] }
