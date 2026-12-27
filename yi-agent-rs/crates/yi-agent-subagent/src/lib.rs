@@ -685,9 +685,7 @@ impl DaemonWorkspaceService {
         // A coding position must be a git worktree *with a HEAD*. `git init`
         // alone passes `--show-toplevel` while `rev-parse HEAD` fails, so
         // accepting it would defer the failure to delivery, after the child has
-        // already run its whole task. Checked before the cache lookup so a
-        // position can never be admitted once and then reused after it stopped
-        // qualifying.
+        // already run its whole task.
         let toplevel =
             git_output(&canonical, &["rev-parse", "--show-toplevel"]).ok_or_else(|| {
                 WorkerError::Startup(format!(
@@ -701,15 +699,11 @@ impl DaemonWorkspaceService {
                 workdir.display()
             ))
         })?;
-        if let Some(existing) = self
-            .prepared
-            .lock()
-            .expect("prepared workspace mutex poisoned")
-            .get(&canonical)
-            .cloned()
-        {
-            return Ok(existing);
-        }
+        // Always rebuild the position from the current checkout, even when this
+        // workdir was registered before: a serial coding child reusing a
+        // worktree must compare its delivery against the *current* HEAD, so a
+        // cached `base_commit` from the previous child would make its commits
+        // look like no delivery (or worse, include the previous child's work).
         let workspace = WorkerWorkspace {
             lease_id: WorkspaceLeaseId::new(),
             repository_root: PathBuf::from(toplevel),
@@ -735,7 +729,7 @@ impl DaemonWorkspaceService {
         let delivery = self
             .service
             .inspect_workdir(&workspace.path, &workspace.base_commit)
-            .map_err(|error| WorkerError::Startup(format!("Git workspace error: {error}")))?;
+            .map_err(|error| WorkerError::Delivery(format!("Git workspace error: {error}")))?;
         let head_commit = delivery.head_commit.clone();
         // The base ref is the branch the workdir is on: a delivery is `that
         // branch` at `head_commit`. `parent_branch` is empty for an observed
@@ -3243,6 +3237,74 @@ mod tests {
         let error = service.register_workdir(&empty).unwrap_err().to_string();
         assert!(error.contains(CODING_REQUIRES_GIT_PREFIX), "{error}");
         assert!(error.contains("no_initial_commit"), "{error}");
+    }
+
+    #[test]
+    fn inspect_delivery_reports_delivery_error_not_startup_error_when_dirty() {
+        let directory = TempDir::new().unwrap();
+        let repository = directory.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        initialize_git_repository(&repository);
+        let service = DaemonWorkspaceService::new(repository.clone());
+        let workspace = service.register_workdir(&repository).unwrap();
+
+        std::fs::write(repository.join("uncommitted.txt"), "dirty\n").unwrap();
+        let error = service.inspect_delivery(&workspace).unwrap_err();
+        let rendered = error.to_string();
+        assert!(
+            matches!(error, WorkerError::Delivery(_)),
+            "expected WorkerError::Delivery, got {error:?}"
+        );
+        assert!(
+            rendered.starts_with("worker delivery failed: "),
+            "must not say worker startup failed: {rendered}"
+        );
+        assert!(
+            is_dirty_delivery_error(&error),
+            "retry matcher must still recognize dirty delivery: {rendered}"
+        );
+        assert!(
+            rendered.contains("uncommitted.txt"),
+            "dirty summary must reach the worker error: {rendered}"
+        );
+    }
+
+    #[test]
+    fn register_workdir_refreshes_base_commit_for_serial_reuse() {
+        let directory = TempDir::new().unwrap();
+        let repository = directory.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        initialize_git_repository(&repository);
+        let service = DaemonWorkspaceService::new(repository.clone());
+        let first = service.register_workdir(&repository).unwrap();
+
+        std::fs::write(repository.join("step1.txt"), "done\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "step1.txt"])
+                .current_dir(&repository)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-q", "-m", "first child commit"])
+                .current_dir(&repository)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let second = service.register_workdir(&repository).unwrap();
+        assert_ne!(
+            second.base_commit, first.base_commit,
+            "serial reuse must record the new HEAD as base_commit"
+        );
+        assert_ne!(
+            second.lease_id, first.lease_id,
+            "serial reuse must mint a fresh lease id"
+        );
     }
 
     #[test]
