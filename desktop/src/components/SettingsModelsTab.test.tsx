@@ -81,6 +81,55 @@ describe("SettingsModelsTab", () => {
     expect(callsTo(call, "model/upsert")[0][1]).not.toHaveProperty("api_key");
   });
 
+  it("sends original_name when renaming an existing model entry", async () => {
+    const oldEntry: ModelEntryView = { ...ENTRY, name: "OldName" };
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? payload({
+            models: [oldEntry],
+            default_model: "OldName",
+            effective: { ...payload().effective!, model_ref: "OldName" },
+          })
+        : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "NewName" } });
+    fireEvent.change(screen.getByLabelText("API 地址"), {
+      target: { value: "https://new.example/v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "model/upsert",
+        expect.objectContaining({
+          original_name: "OldName",
+          name: "NewName",
+          api_url: "https://new.example/v1",
+        }),
+      ),
+    );
+    expect(callsTo(call, "model/upsert")[0][1]).not.toHaveProperty("api_key");
+  });
+
+  it("does not send original_name when the name is unchanged", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText("API 地址"), { target: { value: "https://b" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(callsTo(call, "model/upsert")).toHaveLength(1));
+    expect(callsTo(call, "model/upsert")[0][1]).not.toHaveProperty("original_name");
+  });
+
   it("sends the key only after the user actually edits it", async () => {
     const call = vi.fn(async (method: string, _params: unknown) =>
       method === "model/list" ? payload() : { ok: true },
