@@ -3,6 +3,27 @@ use std::process::Command;
 
 use thiserror::Error;
 
+/// Configure a `git` subprocess for non-interactive, windowless execution.
+///
+/// Sets `stdin(Stdio::null())`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat` and
+/// `CREATE_NO_WINDOW` on Windows (delegated to
+/// [`yi_agent_paths::process_util::configure_git_command`]).
+pub fn configure_git_command(cmd: &mut std::process::Command) {
+    yi_agent_paths::process_util::configure_git_command(cmd);
+}
+
+/// Tokio counterpart of [`configure_git_command`].
+pub fn configure_tokio_git_command(cmd: &mut tokio::process::Command) {
+    configure_git_command(cmd.as_std_mut());
+}
+
+/// A `std::process::Command` for `git` with the shared isolation flags applied.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    configure_git_command(&mut cmd);
+    cmd
+}
+
 #[derive(Debug, Error)]
 pub enum WorktreeError {
     #[error(
@@ -140,7 +161,7 @@ impl WorktreeService {
     /// itself: spawning a process in a missing directory fails outright.
     fn containing_worktree_root(&self, path: &Path) -> Result<Option<PathBuf>, WorktreeError> {
         let working_directory = deepest_existing_directory(path);
-        let output = Command::new("git")
+        let output = git_command()
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(&working_directory)
             .output()
@@ -272,7 +293,7 @@ fn append_exclude_entry(repository_root: &Path, entry: &str) -> Result<(), Workt
 }
 
 fn git(workdir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(args)
         .current_dir(workdir)
         .output()

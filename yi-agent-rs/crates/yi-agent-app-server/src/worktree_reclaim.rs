@@ -10,6 +10,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// A `git` command with the shared isolation flags
+/// (null stdin, no terminal prompt, no pager, no console window).
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    yi_agent_tools::worktree::configure_git_command(&mut cmd);
+    cmd
+}
+
 /// worktree slug：与插件 `worktree::slugify` 逐字一致。
 ///
 /// 只保留 ASCII 字母数字（小写化），其余折叠为单个 `-`，首尾 `-` 去掉；
@@ -39,7 +47,7 @@ pub fn slugify(driver_ref: &str) -> String {
 
 /// 项目默认分支：`origin/HEAD` 退化到 `main`（与插件 `merge::default_branch` 同口径）。
 pub fn default_branch(project: &Path) -> String {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(project)
         .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
@@ -174,7 +182,7 @@ pub fn decide(
 
 /// 删除一块 worktree：`git -C <project> worktree remove [--force] <path>`。
 pub fn remove(path: &Path, project: &Path, force: bool) -> Result<(), String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C").arg(project).args(["worktree", "remove"]);
     if force {
         cmd.arg("--force");
@@ -192,12 +200,7 @@ pub fn remove(path: &Path, project: &Path, force: bool) -> Result<(), String> {
 
 /// `git -C <dir> <args>` 成功时返回 stdout（失败/未安装 → None）。
 fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = git_command().arg("-C").arg(dir).args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -206,7 +209,7 @@ fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// 只看退出码（不关心输出）。
 fn git_status_ok(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+    git_command()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -237,13 +240,12 @@ mod tests {
     // 测试里用简名 `Reclaim` 指代 `WorktreeReclaim`，与 spec 措辞一致。
     use super::WorktreeReclaim as Reclaim;
     use super::*;
-    use std::process::Command;
 
     /// 建一个真 git 仓库（main 分支，一次提交），返回其 canonical 路径。
     fn init_repo(dir: &Path) -> PathBuf {
         let run = |args: &[&str]| {
             assert!(
-                Command::new("git")
+                git_command()
                     .arg("-C")
                     .arg(dir)
                     .args(args)
@@ -273,7 +275,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let branch = crate::driver_worktree::branch_name(&slug);
         assert!(
-            Command::new("git")
+            git_command()
                 .arg("-C")
                 .arg(project)
                 .args(["worktree", "add", "-q"])
@@ -288,7 +290,7 @@ mod tests {
 
     fn git(project: &Path, args: &[&str]) {
         assert!(
-            Command::new("git")
+            git_command()
                 .arg("-C")
                 .arg(project)
                 .args(args)

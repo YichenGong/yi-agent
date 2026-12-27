@@ -22,6 +22,14 @@ use yi_agent_kanban_core::switch::{SwitchValue, read_layer, resolve, write_layer
 use yi_agent_kanban_ipc::server::socket_path;
 use yi_agent_supervisors::query_client::{QueryError, query};
 
+/// A `git` command with the shared isolation flags
+/// (null stdin, no terminal prompt, no pager, no console window).
+fn git_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    yi_agent_tools::worktree::configure_git_command(&mut cmd);
+    cmd
+}
+
 /// 「已完成」列默认最多展示的卡片数；超出时由界面提供展开 / 收起。
 pub const DONE_COLLAPSED_LIMIT: usize = 10;
 
@@ -770,7 +778,7 @@ fn resident_key(workdir: &Path) -> PathBuf {
 /// `workdir` 是否在 git 工作树里。用 `git` 而不是 `.git` 探测：worktree、
 /// 子模块目录里 `.git` 是文件不是目录，裸目录探测会误判。
 fn is_inside_git_work_tree(workdir: &Path) -> bool {
-    std::process::Command::new("git")
+    git_command()
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(workdir)
         .output()

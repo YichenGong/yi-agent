@@ -11,9 +11,11 @@ use tokio::process::Command;
 use tokio::sync::broadcast;
 use tokio::time;
 
+use crate::fs::path_util;
 use crate::process_group::WinJobHandle;
 #[cfg(windows)]
 use crate::process_group::configure_process_group;
+use crate::process_group::configure_tokio_no_window;
 #[cfg(not(windows))]
 use crate::process_group::{self, configure_process_group, signal_process_group};
 use crate::sandbox::{SandboxController, SandboxMode, SandboxPolicy};
@@ -327,10 +329,13 @@ impl SpawnedChild {
         #[cfg(windows)]
         {
             // Job Object termination takes the whole tree, including
-            // grandchildren. Fall back to the direct child when no job could be
-            // created (e.g. restricted host job forbids breakaway).
+            // grandchildren. Fall back to `taskkill /T` when no job could be
+            // created (e.g. restricted host job forbids breakaway) before
+            // killing the direct child.
             if let Some(job) = &self.job {
                 let _ = job.terminate(1);
+            } else {
+                crate::process_group::terminate_process_tree_fallback(pid);
             }
             let _ = child.start_kill();
             local_group_drained(child, pid, self.job.as_ref(), KILL_REAP_WAIT).await;
@@ -351,6 +356,16 @@ impl SpawnedChild {
     }
 }
 
+/// A Job Object's active-process count only means "drained" when the query
+/// succeeds and returns 0. A failed query is `false`, never optimistic: the
+/// earlier `.unwrap_or(true)` treated an error as drained and could leave
+/// grandchildren running. The direct child's `try_wait()` (the `reaped` half
+/// of the loop) still tracks the leader independently.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn job_reports_drained(count: Result<u32, std::io::Error>) -> bool {
+    matches!(count, Ok(0))
+}
+
 /// Waits until the direct child has been reaped *and* the process group is empty.
 ///
 /// Both conditions are needed: reaping the leader says nothing about its
@@ -369,10 +384,18 @@ async fn local_group_drained(
             {
                 let _ = pid;
                 // The job's active-process count drops to zero once every
-                // descendant has exited; an unreadable count is treated as gone
-                // so a broken query never stalls kill forever.
+                // descendant has exited. A failed query is NOT "gone": it
+                // keeps the loop waiting (the leader is still tracked by the
+                // `try_wait` above); if the query never recovers the wait ends
+                // at the timeout rather than returning early.
                 match job {
-                    Some(job) => job.active_process_count().map(|n| n == 0).unwrap_or(true),
+                    Some(job) => {
+                        let count = job.active_process_count();
+                        if let Err(error) = &count {
+                            tracing::warn!(%error, "process: job accounting query failed; falling back to try_wait");
+                        }
+                        job_reports_drained(count)
+                    }
                     None => true,
                 }
             }
@@ -389,6 +412,62 @@ async fn local_group_drained(
             return false;
         }
         time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// RAII guard for the window between `spawn()` and registration in the
+/// process table.
+///
+/// If the start future is cancelled, or an error returns before the child is
+/// stored in its `ManagedProcess`, dropping the guard kills whatever tree was
+/// just created so the child cannot leak. Registration calls `take()` to move
+/// the child into the record and `disarm()`; the rejection branch takes the
+/// child and terminates it asynchronously instead.
+struct SpawnCleanupGuard {
+    child: Option<SpawnedChild>,
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl SpawnCleanupGuard {
+    fn new(child: SpawnedChild, pid: Option<u32>) -> Self {
+        Self {
+            child: Some(child),
+            pid,
+            armed: true,
+        }
+    }
+
+    fn take(&mut self) -> Option<SpawnedChild> {
+        self.child.take()
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SpawnCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            if let Some(job) = &child.job {
+                let _ = job.terminate(1);
+            } else if let Some(pid) = self.pid {
+                crate::process_group::terminate_process_tree_fallback(pid);
+            }
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            crate::process_group::signal_process_group(pid, crate::process_group::SIGKILL);
+        }
+        let _ = child.child.start_kill();
     }
 }
 
@@ -557,6 +636,7 @@ impl ProcessManager {
             .kill_on_drop(false);
         cmd.envs(opts.env.iter());
         configure_process_group(&mut cmd);
+        configure_tokio_no_window(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -588,9 +668,14 @@ impl ProcessManager {
         #[cfg(not(windows))]
         let child = SpawnedChild { child };
 
+        // From here until the child is stored in its `ManagedProcess`, a
+        // cancelled start future (or any early return) must not leak the just
+        // spawned child/tree. The guard kills on drop; registration or the
+        // explicit rejection path disarms it.
+        let mut cleanup = SpawnCleanupGuard::new(child, pid);
+
         // The child is moved out so both branches can own it: the rejection path
         // has to terminate it, and the accepted path hands it to the record.
-        let mut pending = Some(child);
         let rejected = {
             let mut processes = self.lock_processes();
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -602,14 +687,16 @@ impl ProcessManager {
                     .ok_or_else(|| format!("process reservation missing: {process_id}"))?;
                 process.pid = pid;
                 process.status = ProcessStatus::Running;
-                process.child = pending.take();
+                process.child = cleanup.take();
+                cleanup.disarm();
                 false
             }
         };
         if rejected {
             // Nothing was recorded, so this is only cleanup: stop whatever was just
             // started, through whichever authority owns it.
-            if let Some(child) = pending.take() {
+            if let Some(child) = cleanup.take() {
+                cleanup.disarm();
                 child.terminate(pid).await;
             }
             return Err("process manager is shutting down".into());
@@ -833,18 +920,45 @@ impl ProcessManager {
     }
 
     fn resolve_cwd(&self, cwd: Option<&PathBuf>) -> Result<PathBuf, String> {
-        let path = match cwd {
-            Some(path) if path.is_absolute() => path.clone(),
-            Some(path) => self.root.join(path),
-            None => self.root.clone(),
+        // Enforce that the working directory stays inside the configured roots.
+        // `resolve_and_check_roots` resolves relative paths against the primary
+        // root, canonicalizes, and rejects `../`/absolute/symlink escapes.
+        let roots = self.sandbox.writable_roots();
+        let requested = match cwd {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => {
+                return self
+                    .root
+                    .canonicalize()
+                    .map_err(|err| format!("invalid cwd {}: {err}", self.root.display()));
+            }
         };
-        let canonical = path
-            .canonicalize()
-            .map_err(|err| format!("invalid cwd {}: {err}", path.display()))?;
-        if !canonical.is_dir() {
-            return Err(format!("cwd is not a directory: {}", canonical.display()));
+        let resolved = match path_util::resolve_and_check_roots(roots, &requested) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                // `resolve_and_check_roots` is file-oriented: it checks the
+                // candidate's parent, so a cwd that *is* a configured root has
+                // its parent outside the root set. Accept it only when the
+                // canonical directory itself is contained in a root.
+                let candidate = if std::path::Path::new(&requested).is_absolute() {
+                    PathBuf::from(&requested)
+                } else {
+                    self.root.join(&requested)
+                };
+                let canonical = candidate
+                    .canonicalize()
+                    .map_err(|_| format!("invalid cwd {requested}: {err}"))?;
+                if path_util::contained_in_any(&canonical, roots) {
+                    canonical
+                } else {
+                    return Err(format!("invalid cwd {requested}: {err}"));
+                }
+            }
+        };
+        if !resolved.is_dir() {
+            return Err(format!("cwd is not a directory: {}", resolved.display()));
         }
-        Ok(canonical)
+        Ok(resolved)
     }
 
     fn selector_to_id(&self, selector: &ProcessSelector) -> Result<String, String> {
@@ -880,7 +994,7 @@ impl ProcessManager {
             name: process.name.clone(),
             pid: process.pid,
             command: process.command.clone(),
-            cwd: process.cwd.to_string_lossy().into_owned(),
+            cwd: path_util::display_path(&process.cwd),
             status: process.status.clone(),
             ready: process.ready,
             on_exit: process.on_exit,
@@ -2192,5 +2306,95 @@ mod sleep_hardening_tests {
             "an opted-out process must never count as busy"
         );
         manager.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn resolve_cwd_accepts_configured_root_and_descendant() {
+        let temp = tempfile::tempdir().unwrap();
+        let subdir = temp.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+
+        let root = manager.resolve_cwd(None).expect("root cwd is allowed");
+        assert_eq!(root, temp.path().canonicalize().unwrap());
+
+        let resolved = manager
+            .resolve_cwd(Some(&subdir))
+            .expect("descendant cwd is allowed");
+        assert_eq!(resolved, subdir.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn resolve_cwd_rejects_paths_outside_configured_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let outside = outside.path().canonicalize().unwrap();
+
+        let err = manager
+            .resolve_cwd(Some(&outside))
+            .expect_err("cwd outside configured roots must be rejected");
+        assert!(
+            err.contains("escape") || err.contains("cwd"),
+            "error should name the rejected cwd, got: {err}"
+        );
+
+        let relative_escape = PathBuf::from("../outside");
+        assert!(
+            manager.resolve_cwd(Some(&relative_escape)).is_err(),
+            "relative ../ escape must be rejected"
+        );
+    }
+
+    #[test]
+    fn resolve_cwd_accepts_extra_configured_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let sandbox = SandboxPolicy::new(
+            SandboxMode::WorkspaceWrite,
+            temp.path(),
+            vec![extra.path().to_path_buf()],
+        );
+        let manager = ProcessManager::with_sandbox(temp.path().to_path_buf(), sandbox);
+        let extra = extra.path().canonicalize().unwrap();
+
+        let resolved = manager
+            .resolve_cwd(Some(&extra))
+            .expect("extra writable root is a configured cwd root");
+        assert_eq!(resolved, extra);
+    }
+
+    #[test]
+    fn snapshot_cwd_strips_verbatim_prefix() {
+        let process = ManagedProcess {
+            process_id: "proc_1".into(),
+            name: None,
+            pid: Some(1),
+            command: "x".into(),
+            cwd: PathBuf::from(r"\\?\C:\repo"),
+            status: ProcessStatus::Running,
+            ready: false,
+            on_exit: OnExitPolicy::Kill,
+            exit_code: None,
+            start_time: Instant::now(),
+            end_time: None,
+            output_cursor: 0,
+            stdout: StreamRingBuffer::new(1024),
+            stderr: StreamRingBuffer::new(1024),
+            child: None,
+            prevent_idle_sleep: false,
+        };
+        let snapshot = ProcessManager::snapshot_process(&process);
+        assert_eq!(snapshot.cwd, r"C:\repo");
+    }
+
+    #[test]
+    fn job_active_count_drained_requires_ok_zero() {
+        assert!(job_reports_drained(Ok(0)));
+        assert!(!job_reports_drained(Ok(1)));
+        assert!(
+            !job_reports_drained(Err(std::io::Error::other("query failed"))),
+            "a failed job query must not be treated as drained"
+        );
     }
 }

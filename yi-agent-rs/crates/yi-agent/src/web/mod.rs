@@ -156,7 +156,34 @@ fn open_browser_best_effort(url: String) {
     });
 }
 
+/// Validate a URL before handing it to the system browser launcher.
+///
+/// Only `http` / `https` URLs are accepted. Shell metacharacters and
+/// whitespace / control characters are rejected even though the Windows
+/// launcher does not go through a shell, so a URL that would be dangerous in
+/// a shell can never reach any launcher.
+pub(crate) fn validate_browser_url(url: &str) -> Result<url::Url> {
+    if url.is_empty()
+        || url.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '&' | ';' | '|' | '$' | '`' | '<' | '>' | '"' | '\'' | '\\' | '^' | '%'
+                )
+        })
+    {
+        anyhow::bail!("refusing to open unsafe browser URL: {url:?}");
+    }
+    let parsed = url::Url::parse(url).with_context(|| format!("invalid browser URL: {url:?}"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(parsed),
+        scheme => anyhow::bail!("refusing to open non-http(s) browser URL scheme {scheme:?}"),
+    }
+}
+
 fn spawn_browser(url: &str) -> Result<()> {
+    validate_browser_url(url)?;
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("open");
@@ -165,8 +192,8 @@ fn spawn_browser(url: &str) -> Result<()> {
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -175,6 +202,7 @@ fn spawn_browser(url: &str) -> Result<()> {
         c.arg(url);
         c
     };
+    yi_agent_paths::process_util::configure_no_window(&mut cmd);
 
     cmd.spawn()
         .map(|_child| ())
@@ -193,7 +221,7 @@ mod tests {
 
     use crate::config::{Cli, Command};
     use crate::web::assets::{AssetSource, static_router};
-    use crate::web::{banner_lines, open_target_url, scope_for_addr};
+    use crate::web::{banner_lines, open_target_url, scope_for_addr, validate_browser_url};
     use yi_agent_app_server::protocol::Scope;
 
     async fn get(app: &axum::Router, path: &str) -> (StatusCode, HeaderMap, String) {
@@ -438,5 +466,31 @@ mod tests {
             err.to_string().contains("npm run build"),
             "error should guide user to build frontend: {err}"
         );
+    }
+
+    #[test]
+    fn validate_browser_url_accepts_http_loopback_pair_url() {
+        assert!(validate_browser_url("http://127.0.0.1:8080/?pair=abc").is_ok());
+        assert!(validate_browser_url("https://example.com/path?pair=abc").is_ok());
+    }
+
+    #[test]
+    fn validate_browser_url_rejects_shell_metacharacters_and_non_http_schemes() {
+        for url in [
+            "http://127.0.0.1:8080/?pair=abc&x=1",
+            "http://127.0.0.1:8080/;rm -rf /",
+            "http://127.0.0.1:8080/|calc",
+            "http://127.0.0.1:8080/$(whoami)",
+            "http://127.0.0.1:8080/`whoami`",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/",
+            "http://127.0.0.1:8080/\nfoo",
+        ] {
+            assert!(
+                validate_browser_url(url).is_err(),
+                "browser URL {url:?} must be rejected"
+            );
+        }
     }
 }

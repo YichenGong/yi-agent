@@ -146,6 +146,14 @@ impl SandboxPolicy {
         self.controller.effective()
     }
 
+    /// The canonicalized roots this policy allows writes inside.
+    ///
+    /// Used by `ProcessManager::resolve_cwd` to reject a working directory
+    /// outside the configured workspace/extra roots.
+    pub fn writable_roots(&self) -> &[PathBuf] {
+        &self.writable_roots
+    }
+
     /// Whether the session gets a write/edit tool surface.
     ///
     /// Based on the construction-time `base` mode: tool registration is fixed
