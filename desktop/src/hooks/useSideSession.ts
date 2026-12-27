@@ -344,6 +344,16 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
       }));
       return;
     }
+    // 记录这次 stop 所属的会话代数、旁问 id 与轮 id：回包或超时到达时，若
+    // 用户已经进入新一轮或另一条旁问，迟到结果绝不能改写当前状态。
+    const myRev = rev.current;
+    const mySideId = current.sideId;
+    const myTurnId = turnId.current;
+    const isStale = () =>
+      rev.current !== myRev ||
+      activeRef.current?.sideId !== mySideId ||
+      turnId.current !== myTurnId ||
+      !activeRef.current?.running;
     // 同步镜像 stopping，避免同一 tick 的第二次点击读到未刷新的
     // `activeRef.current` 而重发一次请求。
     activeRef.current = { ...current, stopping: true };
@@ -361,12 +371,13 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
           "side/turnInterrupt",
           {
             sideId: current.sideId,
-            turnId: turnId.current ?? undefined,
+            turnId: myTurnId ?? undefined,
           },
         ),
         timeout,
       ]);
       if (resp?.alreadyIdle) {
+        if (isStale()) return;
         turnId.current = null;
         patch((prev) => ({
           ...prev,
@@ -376,6 +387,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         }));
       }
     } catch (e) {
+      if (isStale()) return;
       patch((prev) => ({
         ...prev,
         stopping: false,
