@@ -197,7 +197,7 @@ pub fn save(state_dir: &Path, file: &ObservationFile) -> std::io::Result<()> {
     let target = path(state_dir);
     let tmp = target.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(tmp, target)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &target)
 }
 
 /// 这张卡的执行会话属于哪个 ID（只认非空 `thread_id`，**不**用来源会话）。

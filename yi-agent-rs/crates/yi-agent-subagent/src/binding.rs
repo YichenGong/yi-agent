@@ -499,6 +499,7 @@ mod tests {
             sandbox_promotable: true,
             sandbox: yi_agent_tools::SandboxMode::default(),
             sandbox_writable_roots: Vec::new(),
+            windows_strict_sandbox: false,
             skills_catalog_budget: 8192,
             skills_catalog_budget_explicit: true,
             model_injected: false,

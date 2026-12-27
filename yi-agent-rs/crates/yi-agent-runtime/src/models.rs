@@ -1094,7 +1094,7 @@ pub fn save_catalog_to(path: &Path, catalog: &ModelCatalog) -> std::io::Result<(
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!("models.json.{}.{}.tmp", std::process::id(), seq));
     write_owner_only(&tmp, &text)?;
-    std::fs::rename(&tmp, path)?;
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)?;
     // rename 保留 tmp 的权限位；显式再设一次以防既有文件权限更宽。
     set_owner_only(path)?;
     Ok(())
@@ -2407,6 +2407,7 @@ mod resolve_tests {
             sandbox_promotable: false,
             sandbox: yi_agent_tools::SandboxMode::WorkspaceWrite,
             sandbox_writable_roots: Vec::new(),
+            windows_strict_sandbox: false,
             skills_catalog_budget: 0,
             skills_catalog_budget_explicit: false,
             model_injected: false,

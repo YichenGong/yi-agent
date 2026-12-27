@@ -218,6 +218,10 @@ pub struct DaemonAgentWorkerFactory {
     runtime_socket: PathBuf,
     sandbox: yi_agent_tools::SandboxMode,
     sandbox_writable_roots: Vec<PathBuf>,
+    /// Whether restricted sandbox modes may run unsandboxed on Windows for this
+    /// worker's shell tools. Mirrors the opt-in wired into every root assembly
+    /// site so delegated workers do not fail closed on Windows out of the box.
+    windows_allow_unsandboxed: bool,
     /// The single service the coordinator registers a parent-prepared workdir
     /// into and workers read it back from. One instance, one map: the register
     /// and the read must reach the same state or a spawn resolves no workspace.
@@ -318,6 +322,7 @@ impl DaemonAgentWorkerFactory {
             runtime_socket,
             sandbox: yi_agent_tools::SandboxMode::WorkspaceWrite,
             sandbox_writable_roots: Vec::new(),
+            windows_allow_unsandboxed: false,
             workspace_service: None,
             recovery_workspace: None,
             catalog: None,
@@ -371,6 +376,21 @@ impl DaemonAgentWorkerFactory {
         self.sandbox = sandbox;
         self.sandbox_writable_roots = writable_roots;
         self
+    }
+
+    /// Opt this worker's shell tools into running restricted modes unsandboxed
+    /// on Windows (the same flag the root assembly sites derive from
+    /// `windows_strict_sandbox`).
+    pub fn with_windows_allow_unsandboxed(mut self, allow: bool) -> Self {
+        self.windows_allow_unsandboxed = allow;
+        self
+    }
+
+    /// Whether this factory opts its workers into running restricted modes
+    /// unsandboxed on Windows.
+    #[cfg(test)]
+    pub(crate) fn windows_allow_unsandboxed_for_test(&self) -> bool {
+        self.windows_allow_unsandboxed
     }
 
     /// 让工厂按指纹跟随 `models.json`：`cfg` 是 `resolve_effective` 的基准，
@@ -535,7 +555,8 @@ impl DaemonAgentWorkerFactory {
             yi_agent_core::autonomy::YoloSwitch::new(false),
             sandbox,
             false,
-        );
+        )
+        .with_windows_allow_unsandboxed(self.windows_allow_unsandboxed);
         yi_agent_tools::register_builtin_tools_with_controller_and_env(
             &mut tools,
             fs_roots,
@@ -1142,7 +1163,9 @@ fn git_output(directory: &std::path::Path, args: &[&str]) -> Option<String> {
 }
 
 fn git_command_output(directory: &std::path::Path, args: &[&str]) -> Result<String, ()> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    yi_agent_tools::worktree::configure_git_command(&mut cmd);
+    let output = cmd
         .args(args)
         .current_dir(directory)
         .output()
@@ -1919,6 +1942,7 @@ mod tests {
             sandbox_promotable: true,
             sandbox: yi_agent_tools::SandboxMode::default(),
             sandbox_writable_roots: Vec::new(),
+            windows_strict_sandbox: false,
             skills_catalog_budget: 8192,
             skills_catalog_budget_explicit: true,
             model_injected: false,

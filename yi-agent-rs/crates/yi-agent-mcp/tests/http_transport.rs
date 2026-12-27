@@ -78,6 +78,7 @@ fn http_server(url: &str) -> ServerConfig {
         command: None,
         args: vec![],
         env: BTreeMap::new(),
+        cwd: None,
         url: Some(url.to_string()),
         headers: BTreeMap::new(),
         enabled: true,

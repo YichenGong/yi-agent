@@ -534,6 +534,9 @@ fn read_write_key(
     let dir = workdir.join(".yi-agent");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("preferences.json");
+    // 跨进程排他锁覆盖整个读-改-写：`preferences.json` 同时被桌面侧车、
+    // kanban 插件与其它实例读写，只靠进程内串行化会互相覆盖掉顶层键。
+    let _lock = acquire_cross_process_lock(&path)?;
     let mut object = match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
             .ok()
@@ -556,7 +559,37 @@ fn read_write_key(
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = temp_path_for(&dir, seq);
     std::fs::write(&tmp_path, &text)?;
-    std::fs::rename(&tmp_path, &path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp_path, &path)
+}
+
+/// 跨进程排他锁：打开 sibling `.<filename>.lock` 并阻塞取 `flock`。
+///
+/// `preferences.json` 同时被桌面侧车、kanban 插件与其它实例读写，只靠进程内
+/// 串行化会互相覆盖掉顶层键；`pairing.json` / `local-device.json` 同理。
+/// 锁文件永不 unlink（删文件会让旧 inode 与新 inode 同时被两个进程持有）。
+/// 返回的 `File` 只用于保活，drop 关闭描述符即释放锁。
+pub(crate) fn acquire_cross_process_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("preferences.json");
+    let lock_path = path.with_file_name(format!(".{file_name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// 写入一个顶层键（保留其余键），[`read_write_key`] 的薄封装。
@@ -731,7 +764,7 @@ mod relay_tests {
         let stray: Vec<String> = std::fs::read_dir(dir.path().join(".yi-agent"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "preferences.json")
+            .filter(|name| name != "preferences.json" && name != ".preferences.json.lock")
             .collect();
         assert!(
             stray.is_empty(),
@@ -807,7 +840,7 @@ mod tests {
         let stray: Vec<String> = std::fs::read_dir(dir.path().join(".yi-agent"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "preferences.json")
+            .filter(|name| name != "preferences.json" && name != ".preferences.json.lock")
             .collect();
         assert!(
             stray.is_empty(),
@@ -1402,6 +1435,36 @@ mod language_tests {
             std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
             std::fs::write(preferences_path(dir.path()), body).unwrap();
             assert_eq!(load_language(dir.path()), Language::Auto, "body: {body}");
+        }
+    }
+
+    #[test]
+    fn concurrent_read_write_key_preserves_all_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                read_write_key(&root, &format!("k{i}"), Some(serde_json::json!(i)))
+                    .expect("read_write_key must succeed");
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let text = std::fs::read_to_string(preferences_path(&root)).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let doc = doc.as_object().expect("preferences.json must be an object");
+        for i in 0..8 {
+            assert_eq!(
+                doc.get(&format!("k{i}")),
+                Some(&serde_json::json!(i)),
+                "key k{i} was lost"
+            );
         }
     }
 }

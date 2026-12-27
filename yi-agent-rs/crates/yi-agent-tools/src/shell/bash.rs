@@ -18,6 +18,77 @@ use crate::shell::blocklist::is_blocked;
 const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_OUTPUT_BYTES: usize = 100 * 1024; // 100KB
 
+/// Streaming UTF-8 decoder that retains up to three trailing bytes of an
+/// incomplete multi-byte character across chunks.
+///
+/// A reader chunk boundary can fall inside a multi-byte code point (common for
+/// Chinese text and emoji). Decoding each chunk independently with
+/// `from_utf8_lossy` would turn those split bytes into U+FFFD. This decoder
+/// withholds the incomplete tail until the next chunk completes it.
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    /// Decode `data`, returning complete text and retaining any incomplete
+    /// trailing UTF-8 sequence for the next call.
+    fn push(&mut self, data: &[u8]) -> String {
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.extend_from_slice(data);
+        let split = incomplete_tail_start(&combined);
+        self.pending = combined.split_off(split);
+        String::from_utf8_lossy(&combined).into_owned()
+    }
+
+    /// Flush any retained bytes at EOF (invalid trailing bytes become U+FFFD).
+    fn finish(&mut self) -> String {
+        let rest = std::mem::take(&mut self.pending);
+        if rest.is_empty() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&rest).into_owned()
+        }
+    }
+}
+
+/// Return the index at which an incomplete trailing UTF-8 sequence begins, or
+/// `bytes.len()` when the buffer ends on a valid character boundary.
+fn incomplete_tail_start(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len == 0 {
+        return 0;
+    }
+    // ASCII or a complete sequence ending in a lead/ASCII byte: walk back over
+    // continuation bytes (at most 3) to locate the candidate lead byte.
+    let mut start = len - 1;
+    let mut continuation = 0;
+    while start > 0 && continuation < 3 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+        continuation += 1;
+    }
+    let lead = bytes[start];
+    if lead < 0x80 {
+        return len;
+    }
+    let expected = if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        // Invalid lead byte (stray continuation or 0xF8+): let lossy emit it.
+        return len;
+    };
+    if len - start < expected { start } else { len }
+}
+
 /// 保证异常退出时回收整个进程组；正常结束时由调用方 `disarm()`。
 ///
 /// 只在未被 disarm 时于 `Drop` 中对整组发 `SIGKILL`。
@@ -254,6 +325,7 @@ impl Tool for BashTool {
         // 上 tokio 无此方法，进程树回收走 Job Object（设计 §3.5）。
         #[cfg(unix)]
         cmd.process_group(0);
+        crate::process_group::configure_tokio_no_window(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -336,6 +408,8 @@ impl Tool for BashTool {
         let mut stderr_skipped: usize = 0;
         let mut exit_code: Option<i32> = None;
         let mut timed_out = false;
+        let mut stdout_decoder = Utf8StreamDecoder::new();
+        let mut stderr_decoder = Utf8StreamDecoder::new();
 
         let now = tokio::time::Instant::now();
         let hard_deadline = now + hard_timeout;
@@ -370,8 +444,8 @@ impl Tool for BashTool {
                     match chunk {
                         Some(data) => {
                             let streamed = stdout_stream_filter.push(&data);
-                            if !streamed.is_empty() {
-                                let text = String::from_utf8_lossy(&streamed).into_owned();
+                            let text = stdout_decoder.push(&streamed);
+                            if !text.is_empty() {
                                 let _ = tx.send(ToolEvent::OutputDelta {
                                     stream: OutputStream::Stdout,
                                     text,
@@ -403,11 +477,13 @@ impl Tool for BashTool {
                 chunk = stderr_recv => {
                     match chunk {
                         Some(data) => {
-                            let text = String::from_utf8_lossy(&data).into_owned();
-                            let _ = tx.send(ToolEvent::OutputDelta {
-                                stream: OutputStream::Stderr,
-                                text,
-                            }).await;
+                            let text = stderr_decoder.push(&data);
+                            if !text.is_empty() {
+                                let _ = tx.send(ToolEvent::OutputDelta {
+                                    stream: OutputStream::Stderr,
+                                    text,
+                                }).await;
+                            }
 
                             let was_truncated = stderr_truncated;
                             append_with_truncation(
@@ -502,8 +578,8 @@ impl Tool for BashTool {
         if let Some(rx) = stdout_rx.as_mut() {
             while let Ok(data) = rx.try_recv() {
                 let streamed = stdout_stream_filter.push(&data);
-                if !streamed.is_empty() {
-                    let text = String::from_utf8_lossy(&streamed).into_owned();
+                let text = stdout_decoder.push(&streamed);
+                if !text.is_empty() {
                     let _ = tx
                         .send(ToolEvent::OutputDelta {
                             stream: OutputStream::Stdout,
@@ -530,13 +606,15 @@ impl Tool for BashTool {
         }
         if let Some(rx) = stderr_rx.as_mut() {
             while let Ok(data) = rx.try_recv() {
-                let text = String::from_utf8_lossy(&data).into_owned();
-                let _ = tx
-                    .send(ToolEvent::OutputDelta {
-                        stream: OutputStream::Stderr,
-                        text,
-                    })
-                    .await;
+                let text = stderr_decoder.push(&data);
+                if !text.is_empty() {
+                    let _ = tx
+                        .send(ToolEvent::OutputDelta {
+                            stream: OutputStream::Stderr,
+                            text,
+                        })
+                        .await;
+                }
                 let was_truncated = stderr_truncated;
                 append_with_truncation(
                     &mut stderr_buf,
@@ -555,16 +633,25 @@ impl Tool for BashTool {
             }
         }
 
-        // Flush any withheld non-sentinel stdout remainder before Exit.
+        // Flush any withheld non-sentinel stdout remainder before Exit, then
+        // flush decoder tails (incomplete UTF-8 at EOF becomes U+FFFD).
         let flushed = stdout_stream_filter.finish();
-        if !flushed.is_empty() {
-            let text = String::from_utf8_lossy(&flushed).into_owned();
+        let flushed_text = stdout_decoder.push(&flushed);
+        if !flushed_text.is_empty() {
             let _ = tx
                 .send(ToolEvent::OutputDelta {
                     stream: OutputStream::Stdout,
-                    text,
+                    text: flushed_text,
                 })
                 .await;
+        }
+        for (stream, tail) in [
+            (OutputStream::Stdout, stdout_decoder.finish()),
+            (OutputStream::Stderr, stderr_decoder.finish()),
+        ] {
+            if !tail.is_empty() {
+                let _ = tx.send(ToolEvent::OutputDelta { stream, text: tail }).await;
+            }
         }
 
         // Emit Exit event.
@@ -629,6 +716,14 @@ async fn stop_local(child: &mut tokio::process::Child, job: Option<&WinJobHandle
     if let Some(job) = job {
         let _ = job.terminate(1);
     }
+    #[cfg(windows)]
+    if job.is_none() {
+        // No Job Object could own the tree; `taskkill /T` is the fallback that
+        // still reaps grandchildren before we kill the direct child.
+        if let Some(pid) = child.id() {
+            crate::process_group::terminate_process_tree_fallback(pid);
+        }
+    }
     if let Some(pgid) = child.id() {
         crate::process_group::signal_process_group(pgid, crate::process_group::SIGKILL);
     }
@@ -691,20 +786,30 @@ fn append_with_truncation(
         buf.extend_from_slice(data);
         if buf.len() > MAX_OUTPUT_BYTES {
             let excess = buf.len() - MAX_OUTPUT_BYTES;
-            *skipped += excess;
-            buf.drain(..excess);
+            let start = snap_to_char_boundary(buf, excess);
+            *skipped += start;
+            buf.drain(..start);
         }
     } else if buf.len() + data.len() > MAX_OUTPUT_BYTES {
         // Crossing the threshold for the first time.
-        let total = buf.len() + data.len();
-        *skipped = total - MAX_OUTPUT_BYTES;
-        *truncated = true;
         buf.extend_from_slice(data);
-        let start = buf.len() - MAX_OUTPUT_BYTES;
+        let start = snap_to_char_boundary(buf, buf.len() - MAX_OUTPUT_BYTES);
+        *skipped = start;
+        *truncated = true;
         buf.drain(..start);
     } else {
         buf.extend_from_slice(data);
     }
+}
+
+/// Move `offset` forward to the next UTF-8 character boundary so a truncation
+/// drain never starts in the middle of a multi-byte code point.
+fn snap_to_char_boundary(buf: &[u8], offset: usize) -> usize {
+    let mut start = offset.min(buf.len());
+    while start < buf.len() && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    start
 }
 
 /// Parse the last `cd <dir>` target from a command string.
@@ -1706,5 +1811,106 @@ mod tests {
         let text = text_result(&result);
         assert!(text.starts_with("cwd: "), "got: {text}");
         assert!(text.contains("exit: 1"), "got: {text}");
+    }
+
+    #[test]
+    fn utf8_stream_decoder_preserves_multibyte_chars_split_across_chunk_boundaries() {
+        let payload = "中文测试✓🚀".repeat(600);
+        let mut decoder = Utf8StreamDecoder::new();
+        let mut out = String::new();
+        for chunk in payload.as_bytes().chunks(4096) {
+            out.push_str(&decoder.push(chunk));
+        }
+        out.push_str(&decoder.finish());
+        assert_eq!(out, payload);
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn utf8_stream_decoder_handles_single_byte_chunks() {
+        let payload = "你好世界，中文";
+        let mut decoder = Utf8StreamDecoder::new();
+        let mut out = String::new();
+        for byte in payload.as_bytes() {
+            out.push_str(&decoder.push(std::slice::from_ref(byte)));
+        }
+        out.push_str(&decoder.finish());
+        assert_eq!(out, payload);
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn utf8_stream_decoder_keeps_at_most_three_trailing_bytes() {
+        let mut decoder = Utf8StreamDecoder::new();
+        assert_eq!(decoder.push(&[0xE4]), "");
+        assert_eq!(decoder.pending.len(), 1);
+        assert_eq!(decoder.push(&[0xB8]), "");
+        assert_eq!(decoder.pending.len(), 2);
+        assert_eq!(decoder.push(&[0xAD]), "中");
+        assert!(decoder.pending.is_empty());
+    }
+
+    #[test]
+    fn append_with_truncation_never_splits_a_multibyte_character() {
+        let payload = "中".repeat(40_000);
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        let mut skipped = 0usize;
+        append_with_truncation(&mut buf, &mut truncated, &mut skipped, payload.as_bytes());
+        assert!(truncated);
+        assert!(buf.len() <= MAX_OUTPUT_BYTES);
+        assert_eq!(skipped + buf.len(), payload.len());
+        assert!(skipped > 0);
+        let text = std::str::from_utf8(&buf).expect("retained tail must be valid UTF-8");
+        assert!(payload.ends_with(text));
+        assert!(!text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn append_with_truncation_incremental_drains_on_char_boundaries() {
+        // "汉字x" is 3 + 3 + 1 = 7 bytes; 1022 is divisible by 7 so every
+        // input chunk is itself valid UTF-8.
+        let payload = "汉字x".repeat(20_000);
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        let mut skipped = 0usize;
+        for chunk in payload.as_bytes().chunks(1022) {
+            append_with_truncation(&mut buf, &mut truncated, &mut skipped, chunk);
+        }
+        assert!(truncated);
+        assert!(buf.len() <= MAX_OUTPUT_BYTES);
+        assert_eq!(skipped + buf.len(), payload.len());
+        let text = std::str::from_utf8(&buf).expect("retained tail must be valid UTF-8");
+        assert!(payload.ends_with(text));
+        assert!(!text.contains('\u{FFFD}'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_delta_utf8_split_across_reader_chunks_has_no_replacement_char() {
+        let tmp = TempDir::new().unwrap();
+        let payload = "中文测试".repeat(2_000);
+        fs::write(tmp.path().join("payload.txt"), &payload).unwrap();
+        let tool = make_tool(&tmp);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ToolEvent>(64);
+        let result = tool
+            .call_stream(serde_json::json!({"command": "cat payload.txt"}), tx)
+            .await;
+        assert!(!result.is_error);
+        let mut streamed = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ToolEvent::OutputDelta {
+                stream: OutputStream::Stdout,
+                text,
+            } = event
+            {
+                streamed.push_str(&text);
+            }
+        }
+        assert_eq!(streamed, payload);
+        assert!(
+            !streamed.contains('\u{FFFD}'),
+            "split multi-byte UTF-8 must not produce replacement characters"
+        );
     }
 }

@@ -140,15 +140,17 @@ test('run: 安装器不存在时跳过，标记非静默（会 warn）', () => {
 test('run: 安装器执行失败时返回 failed 而不是抛出', () => {
   let seenArgs = null;
   let seenPath = null;
+  let seenOptions = null;
   const r = run({
     env: { npm_config_global: 'true' },
     platform: 'win32',
     arch: 'x64',
     pkgDir: '/tmp/pkg',
     readdir: () => ['yi-agent_0.1.8_x64-setup.exe'],
-    exec: (p, args) => {
+    exec: (p, args, options) => {
       seenPath = p;
       seenArgs = args;
+      seenOptions = options;
       throw new Error('injected installer failure');
     },
   });
@@ -156,22 +158,35 @@ test('run: 安装器执行失败时返回 failed 而不是抛出', () => {
   assert.match(r.reason, /injected installer failure/);
   assert.equal(seenArgs[0], '/S');
   assert.equal(path.basename(seenPath), 'yi-agent_0.1.8_x64-setup.exe');
+  // 超时防止安装器卡死拖挂 npm i -g；windowsHide 不弹黑窗。
+  assert.deepEqual(seenOptions, {
+    stdio: 'ignore',
+    timeout: 120_000,
+    windowsHide: true,
+  });
 });
 
 test('run: 安装成功时返回 installed 并带上安装器路径', () => {
   let seenArgs = null;
+  let seenOptions = null;
   const r = run({
     env: { npm_config_global: 'true' },
     platform: 'win32',
     arch: 'x64',
     pkgDir: '/tmp/pkg',
     readdir: () => ['yi-agent_0.1.8_x64-setup.exe'],
-    exec: (_p, args) => {
+    exec: (_p, args, options) => {
       seenArgs = args;
+      seenOptions = options;
     },
   });
   assert.equal(r.action, 'installed');
   assert.deepEqual(seenArgs, ['/S']);
+  assert.deepEqual(seenOptions, {
+    stdio: 'ignore',
+    timeout: 120_000,
+    windowsHide: true,
+  });
   assert.equal(
     r.installer,
     path.join('/tmp/pkg', 'installer', 'yi-agent_0.1.8_x64-setup.exe')

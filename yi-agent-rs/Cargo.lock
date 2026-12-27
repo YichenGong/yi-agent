@@ -4955,6 +4955,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "url",
  "uuid",
+ "windows-sys 0.59.0",
  "yi-agent-app-server",
  "yi-agent-core",
  "yi-agent-flags",
@@ -4962,6 +4963,7 @@ dependencies = [
  "yi-agent-kanban-ipc",
  "yi-agent-kanban-runner",
  "yi-agent-mcp",
+ "yi-agent-paths",
  "yi-agent-relay",
  "yi-agent-runtime",
  "yi-agent-store",
@@ -5032,6 +5034,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "yi-agent-paths",
 ]
 
 [[package]]
@@ -5119,6 +5122,7 @@ dependencies = [
  "tracing",
  "wiremock",
  "yi-agent-core",
+ "yi-agent-paths",
 ]
 
 [[package]]
@@ -5175,6 +5179,7 @@ dependencies = [
  "yi-agent-flags",
  "yi-agent-llm",
  "yi-agent-mcp",
+ "yi-agent-paths",
  "yi-agent-skills",
  "yi-agent-store",
  "yi-agent-supervisors",
@@ -5254,6 +5259,7 @@ dependencies = [
  "tracing",
  "windows-sys 0.59.0",
  "yi-agent-flags",
+ "yi-agent-paths",
  "yi-agent-store",
 ]
 

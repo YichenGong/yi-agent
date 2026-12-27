@@ -245,7 +245,7 @@ pub fn save_dismissed(preferences_path: &Path, value: bool) -> std::io::Result<(
     }
     let tmp = preferences_path.with_extension(format!("tmp-onboarding-{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(&object)?)?;
-    std::fs::rename(&tmp, preferences_path)?;
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, preferences_path)?;
     Ok(())
 }
 

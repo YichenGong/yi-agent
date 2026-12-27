@@ -12,6 +12,8 @@ authors.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+# Shared Windows home/atomic-replace/process primitives (zero external deps).
+yi-agent-paths = { workspace = true }
 async-trait = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }

@@ -3,6 +3,14 @@ use std::process::Command;
 
 use yi_agent_kanban_core::card::CardId;
 
+/// A `git` command with the shared isolation flags
+/// (null stdin, no terminal prompt, no pager, no console window).
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    yi_agent_paths::process_util::configure_git_command(&mut cmd);
+    cmd
+}
+
 #[derive(Debug)]
 pub enum WorktreeError {
     /// `git worktree add` 退出码非零。
@@ -66,7 +74,7 @@ pub fn ensure_worktree(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(WorktreeError::Spawn)?;
     }
-    let output = Command::new("git")
+    let output = git_command()
         .arg("-C")
         .arg(project_root)
         .arg("worktree")
@@ -111,7 +119,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            let status = Command::new("git")
+            let status = git_command()
                 .arg("-C")
                 .arg(root)
                 .args(args)

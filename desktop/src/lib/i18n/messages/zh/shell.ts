@@ -393,6 +393,9 @@ export const zhShell = {
   "status.sleeping": "∞ Sleeping", // [both-en]
   "status.sleepingFor": "∞ Sleeping — {seconds}s", // [both-en]
   "status.sleepingWithReason": "∞ Sleeping — {seconds}s ({reason})", // [both-en]
+  "status.cwdCopy": "复制路径",
+  "status.cwdCopied": "已复制",
+  "status.cwdReveal": "在文件管理器中显示",
   "status.usageAria": "Token usage details", // [both-en]
   "status.usageIn": "in", // [both-en]
   "status.usageCache": "cache", // [both-en]

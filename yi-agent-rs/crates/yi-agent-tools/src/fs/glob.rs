@@ -25,7 +25,7 @@ const DEADLINE_NOTICE: &str =
 /// `require_literal_leading_dot: false` keeps the previous behaviour, where
 /// `*` also matched dot-files such as `.gitignore`.
 pub(crate) const MATCH: glob::MatchOptions = glob::MatchOptions {
-    case_sensitive: true,
+    case_sensitive: !cfg!(windows),
     require_literal_separator: true,
     require_literal_leading_dot: false,
 };
@@ -112,12 +112,17 @@ impl Tool for GlobTool {
             // could report truncation after less than 10 s of real work. Do not
             // hoist this back out of the closure.
             let deadline = walk::deadline_from_now();
-            let (paths, timed_out) = scan(&walk_base_for_scan, &pattern_for_scan, Some(deadline));
+            let (paths, timed_out) = scan(
+                &walk_base_for_scan,
+                &pattern_for_scan,
+                &roots,
+                Some(deadline),
+            );
             let shown: Vec<String> = paths
                 .iter()
                 .map(|path| {
                     crate::context::relative_to_roots(&roots, path)
-                        .unwrap_or_else(|| path.to_string_lossy().to_string())
+                        .unwrap_or_else(|| crate::fs::path_util::display_path(path))
                 })
                 .collect();
             (shown, timed_out)
@@ -183,8 +188,32 @@ fn static_prefix(pattern: &str) -> Option<PathBuf> {
 /// the caller's job: only it has the root set.
 ///
 /// Uses `MATCH_TARGETS`, not `FILES`: the `glob()` this replaces returned
-/// directories as matches and crossed symlinks. Both are load-bearing.
-fn scan(base: &Path, pattern: &glob::Pattern, deadline: Option<Instant>) -> (Vec<PathBuf>, bool) {
+/// directories as matches. 命中结果逐条做根包含性过滤：`path` 或绝对 pattern
+/// 可以指向根集之外，但结果绝不能把根外文件报回来。
+fn scan(
+    base: &Path,
+    pattern: &glob::Pattern,
+    roots: &[PathBuf],
+    deadline: Option<Instant>,
+) -> (Vec<PathBuf>, bool) {
+    // 根包含性必须在**规范路径**上判定：`path` 可以是相对路径（如 `../outside`），
+    // 词法前缀会因为 `..` 而看起来落在根内；根集与 base 也可能一侧走了符号链接
+    // （macOS 的 `/var` → `/private/var`），不统一 canonicalize 就会把根内命中
+    // 误判成逃逸。
+    let roots = crate::fs::path_util::canonicalize_roots(roots);
+    // 只 canonicalize 一次 base 再拼回相对后缀：命中路径是 walker 在 base 下按
+    // 字面组件拼出来的（`follow_links` 关闭，子目录/文件都不会是链接跳转），
+    // 这样既消除了 `..` 与符号链接差异，也不必对每个命中各做一次 syscall。
+    // 匹配本身仍用调用方传入的原始 `base`/`path`，保持绝对 pattern 的既有语义。
+    let canonical_base = crate::fs::path_util::canonicalize_for_containment(base);
+    let contained = |path: &Path| -> bool {
+        let candidate = match path.strip_prefix(base) {
+            Ok(rel) => canonical_base.join(rel),
+            Err(_) => crate::fs::path_util::canonicalize_for_containment(path),
+        };
+        crate::fs::path_util::contained_in_any(&candidate, &roots)
+    };
+
     let walked = walk::walk_with_deadline(base, walk::MATCH_TARGETS, deadline);
     let timed_out = matches!(walked.truncated, walk::Truncated::Deadline);
     // `glob::Pattern` has no `is_absolute()`, but it does keep the original
@@ -193,6 +222,9 @@ fn scan(base: &Path, pattern: &glob::Pattern, deadline: Option<Instant>) -> (Vec
 
     let mut matches: Vec<PathBuf> = Vec::new();
     for path in walked.paths {
+        if !contained(&path) {
+            continue;
+        }
         // Absolute patterns match the absolute path; relative ones are matched
         // component-by-component against the path relative to `base`.
         let matched = if pattern_is_absolute {
@@ -498,6 +530,7 @@ mod tests {
         let (matches, timed_out) = scan(
             tmp.path(),
             &pattern,
+            &[tmp.path().to_path_buf()],
             // `Instant` 由模块顶部的 `use std::time::Instant` 带入；
             // `Duration` 这里用全路径，避免测试模块再加一行 import。
             Some(
@@ -511,6 +544,154 @@ mod tests {
         assert!(
             matches.is_empty(),
             "expired deadline must not collect paths, got {matches:?}"
+        );
+    }
+
+    // ---- Windows 路径 / glob 安全 ----
+
+    #[test]
+    fn match_options_are_case_insensitive_only_on_windows() {
+        assert_eq!(
+            MATCH.case_sensitive,
+            !cfg!(windows),
+            "Windows 文件系统大小写不敏感,glob 匹配必须跟随"
+        );
+        const { assert!(MATCH.require_literal_separator) };
+    }
+
+    #[test]
+    fn match_targets_does_not_follow_symlinks() {
+        // Windows junction / 符号链接会把遍历带出根之外并可能成环;
+        // glob 与 grep 统一不跟随链接。
+        const { assert!(!walk::MATCH_TARGETS.follow_links) };
+        const { assert!(!walk::FILES.follow_links) };
+    }
+
+    /// 根内链接指向根外文件时:不跟随,所以链接目标与链接本身都不得出现在结果里。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_does_not_report_symlinks_that_escape_the_root() {
+        let tmp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.rs"), "").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.rs"),
+            tmp.path().join("escape.rs"),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("inside.rs"), "").unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool.call(serde_json::json!({"pattern": "**/*.rs"})).await;
+
+        let text = text_result(&result);
+        assert!(text.contains("inside.rs"), "got: {text}");
+        assert!(
+            !text.contains("secret.rs") && !text.contains("escape.rs"),
+            "escaping symlink must be filtered out, got: {text}"
+        );
+    }
+
+    /// `path` 本身在根集之外(例如 `/etc`)时,任何命中都必须被根包含性过滤掉——
+    /// 之前的实现会照样把根外文件报成绝对路径。
+    #[tokio::test]
+    async fn glob_filters_out_matches_outside_the_roots() {
+        let tmp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("leak.rs"), "").unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool
+            .call(serde_json::json!({
+                "pattern": "*.rs",
+                "path": outside.path().to_string_lossy()
+            }))
+            .await;
+
+        let text = text_result(&result);
+        assert!(
+            !text.contains("leak.rs"),
+            "matches outside the root set must be filtered out, got: {text}"
+        );
+    }
+
+    /// 相对 `path` 里的 `..`（`../outside`）必须在**规范路径**上判定包含性：
+    /// 词法前缀（`<root>/../outside/...`）看起来仍以 `<root>` 开头，但解析后
+    /// 落在根集之外，任何命中都不得返回。
+    #[tokio::test]
+    async fn glob_rejects_parent_dir_path_escapes_the_root() {
+        let parent = TempDir::new().unwrap();
+        let root = parent.path().join("root");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("leak.rs"), "").unwrap();
+        fs::write(root.join("inside.rs"), "").unwrap();
+
+        let tool = GlobTool::new(Arc::new(ToolsContext::new(root.clone())));
+        let result = tool
+            .call(serde_json::json!({"pattern": "*.rs", "path": "../outside"}))
+            .await;
+
+        let text = text_result(&result);
+        assert!(!result.is_error);
+        assert!(
+            !text.contains("leak.rs"),
+            "`../outside` must not leak out-of-root matches, got: {text}"
+        );
+        assert_eq!(
+            text, "no matches",
+            "nothing inside root matches `*.rs` at ../outside"
+        );
+    }
+
+    /// 根集与 `path` 一侧走符号链接、另一侧走真实路径时不得误拒根内命中。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_accepts_matches_when_root_is_given_via_symlink() {
+        let real = TempDir::new().unwrap();
+        fs::write(real.path().join("ok.rs"), "").unwrap();
+        let holder = TempDir::new().unwrap();
+        let link = holder.path().join("link");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+
+        let ctx = Arc::new(ToolsContext::with_roots(vec![link]));
+        let tool = GlobTool::new(ctx);
+        let result = tool
+            .call(serde_json::json!({
+                "pattern": "*.rs",
+                "path": real.path().to_string_lossy()
+            }))
+            .await;
+
+        let text = text_result(&result);
+        assert!(
+            text.contains("ok.rs"),
+            "a symlinked root must still contain the real path, got: {text}"
+        );
+    }
+
+    #[test]
+    fn scan_filters_paths_outside_the_roots() {
+        let inside = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(inside.path().join("ok.rs"), "").unwrap();
+        fs::write(outside.path().join("leak.rs"), "").unwrap();
+        let pattern = glob::Pattern::new("*.rs").unwrap();
+        let roots = vec![inside.path().to_path_buf()];
+
+        // 以根外目录为 base 扫描:即使命中也不得返回。
+        let (leaked, _) = scan(outside.path(), &pattern, &roots, None);
+        assert!(
+            !leaked.iter().any(|p| p.ends_with("leak.rs")),
+            "root-outside hits must be filtered out, got {leaked:?}"
+        );
+
+        // 以根内目录为 base:命中保留。
+        let (kept, _) = scan(inside.path(), &pattern, &roots, None);
+        assert!(
+            kept.iter().any(|p| p.ends_with("ok.rs")),
+            "root-internal hit must survive, got {kept:?}"
         );
     }
 }

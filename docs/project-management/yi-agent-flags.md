@@ -60,3 +60,9 @@
 
 - [x] `collapsible_turn_process` 进注册表 — `registry.rs` 的 `COLLAPSIBLE_TURN_PROCESS_FLAG` 与 `REGISTRY` 条目：`summary` 说明「折叠执行过程：执行中展开完整过程，完成后自动折叠并展示本轮开发耗时，仅保留用户输入与最终报告」，`owner: "yichen"`，`expires_on: "2027-06-30"`，`default: false`；dev-only（`store.rs` 的 `status_at` 对 `build_kind != "dev"` 返回 `(false, Source::BuildKind)` 强制 fail-closed）。判据：`cargo test -p yi-agent-flags --lib the_collapsible_turn_process_flag_is_registered`；`cargo test -p yi-agent-flags --lib`（含 `every_flag_defaults_to_off`、`no_flag_is_past_its_expiry_date`）
 - [x] 前端全链路接线（desktop）— 握手从**本机槽位** `flags/list` 读 `collapsible_turn_process`（活动槽位即本机时复用同一次 `flags/list` 响应，不多发 RPC；活动槽位是远端时单独问本机槽位一次；失败 / `-32601` 一律 fail-closed 为 `false`；`collapsibleTurnProcessTouchedRef` 防迟到的握手回包覆盖用户拨动）→ `App.collapsibleTurnProcessEnabled`（默认 `false`）→ `MainLayout` → 仅主 `ChatView`（传 `collapsibleTurnProcess` / `turnActive` / `activeTurnId` / `turnTimings`；旁支 `ChatView` 不启用）；设置「实验功能」拨动后 `flagsCall` 写后重读 `flags/list` 回灌，主对话流热切换进入/退出折叠，无需重启。判据：`cd desktop && npx vitest run src/hooks/useHandshakeRecovery.test.ts -t collapsible_turn_process`；`cd desktop && npx vitest run src/App.test.tsx -t collapsible_turn_process`；`cd desktop && npx tsc --noEmit`
+
+## Windows 平台优化：`flags.json` 写盘走 `replace_file_atomic`（spec 2026-12-27-windows-optimization-design Task 10）
+
+设计见 [Windows 平台全面优化设计](../superpowers/specs/2026-12-27-windows-optimization-design.md) 模块 A.2，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-optimization.md)。
+
+- [x] **`flags.json` 原子替换迁移** — `crates/yi-agent-flags/src/store.rs:170` 写盘改调 `yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)`。判据：`cargo test -p yi-agent-flags --lib store`

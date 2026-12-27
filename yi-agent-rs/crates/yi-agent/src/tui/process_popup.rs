@@ -256,7 +256,14 @@ fn process_detail_lines_with(
         Style::new().fg(status_color_with(&process.status, theme)),
         &mut lines,
     );
-    fold(format!(" cwd: {}", process.cwd), Style::new(), &mut lines);
+    fold(
+        format!(
+            " cwd: {}",
+            yi_agent_tools::path_util::display_path(std::path::Path::new(&process.cwd))
+        ),
+        Style::new(),
+        &mut lines,
+    );
     fold(
         format!(" cmd: {}", process.command),
         Style::new(),
@@ -494,6 +501,28 @@ mod tests {
         for ch in cjk.chars().filter(|c| !c.is_whitespace()) {
             assert!(squashed.contains(ch), "detail output lost {ch:?}");
         }
+    }
+
+    /// Windows `canonicalize` 产出的 `\\?\C:\...` 前缀不得直接给用户看。
+    #[test]
+    fn detail_lines_display_cwd_without_verbatim_prefix() {
+        let mut process = snapshot("proc_1", Some("dev"), ProcessStatus::Running);
+        process.cwd = r"\\?\C:\Users\me\proj".into();
+
+        let lines = process_detail_lines(&process, None, 120);
+        let rendered: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect();
+
+        assert!(
+            rendered.contains(r"cwd: C:\Users\me\proj"),
+            "verbatim prefix must be stripped for display, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains(r"\\?\"),
+            "no verbatim prefix may leak to the UI, got: {rendered}"
+        );
     }
 
     #[test]

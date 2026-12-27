@@ -34,3 +34,9 @@ yi-agent 的 skills 系统，提供可发现的 skill 目录（类似 Claude Cod
 - [x] 项目级 `report-to-user` skill 随仓库分发 — `.yi-agent/skills/report-to-user/SKILL.md`，约束面向用户的汇报方式：默认按「问题 → 怎么办 → 收益」三段、结论先出，默认不写路径/函数名/行号/commit/diff/工具流水（方案 A：极简，追问才下钻），并保留影响面、风险、待拍板项、代价、未做到的部分；用户明确要技术细节、审代码、复现步骤或细节本身构成决策依据时才展开。带反模式清单与三组「流水账 vs 高管汇报」改写对照。判据：真实 `SkillsService` 以 `SkillScope::Project` 发现并渲染该条目（name/description/body 均加载，description 613 字节 < 1024 上限）；`git check-ignore --no-index -v .yi-agent/skills/report-to-user/SKILL.md` 无输出
 - [x] 内置 `superpowers-kanban` skill — 看板 CLI 已并入主二进制（命令面 `yi-agent kanban <verb>`），不再有独立二进制；该 skill 由 `yi-agent-skills` 在 dev 与 release 下统一释放（不区分构建类型），教模型正确调用全部 17 个看板动词并保持数据路径、环境变量与状态枚举名不变。资产：`crates/yi-agent-skills/src/assets/superpowers-kanban/SKILL.md`；判据：`cargo test -p yi-agent-skills --lib installs_the_superpowers_kanban_skill`
 - [x] 收紧 6 个仓库自有 skill 的 catalog 摘要 — 仅改 YAML frontmatter `description`（正文不动）：`.yi-agent/skills/{releasing,report-to-user,ui-screenshot}/SKILL.md` 与 `crates/yi-agent-skills/src/assets/{superpowers-kanban,git-diff-review,mcp-setup}/SKILL.md`，每条 <= 260 字符并保留核心触发词与适用边界（releasing 182 / report-to-user 238 / ui-screenshot 150 / superpowers-kanban 235 / git-diff-review 158 / mcp-setup 142）。判据：`cargo nextest run --all-features -p yi-agent-skills` → 44 passed — [设计](../superpowers/specs/2026-12-19-system-prompt-simplification-design.md) §3.4
+
+## Windows 平台优化：BOM/CRLF `SKILL.md` 加载（spec 2026-12-27-windows-optimization-design Task 4）
+
+设计见 [Windows 平台全面优化设计](../superpowers/specs/2026-12-27-windows-optimization-design.md) 模块 B.3.2，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-optimization.md)。
+
+- [x] **frontmatter 解析前剥离 UTF-8 BOM 与 CRLF** — `src/loader.rs:55` 先在 `split_frontmatter` 入口 `strip_prefix('\u{FEFF}')` 并归一 `\r\n` → `\n`，再解析 YAML；BOM+CRLF 的 `SKILL.md` 能正常发现与加载。判据：`cargo test -p yi-agent-skills --lib`（含读取 `\u{FEFF}---\r\n...` 的 loader 用例）

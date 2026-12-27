@@ -255,6 +255,8 @@ impl ThreadStore {
             let (items, messages, usage, totals) = self.read_log(id);
             self.db()
                 .migrate_if_empty(id, &items, &messages, usage.as_ref(), &totals)?;
+            // 源文件迁移（`.jsonl` → `.jsonl.migrated`）：失败要保留源日志，
+            // 不用会在失败时删源的 `replace_file_atomic`。
             match std::fs::rename(&log, self.migrated_log_path(id)) {
                 Ok(()) => {}
                 // 并发进程/线程已先迁移并改名:不是错误。
@@ -445,7 +447,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }

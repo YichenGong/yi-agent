@@ -3,6 +3,27 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+/// Fail fast when the app config has no updater public key.
+///
+/// `.sig` files produced by `tauri signer sign` are only verifiable against the
+/// pubkey embedded in the app (`tauri.conf.json` -> `plugins.updater.pubkey`).
+/// Emitting `latest.json` while that key is empty ships an update every client
+/// will reject (and advertises an unverifiable artifact). Accepts the parsed
+/// tauri config object; throws with operator instructions otherwise.
+export function assertUpdaterPubkeyConfigured(tauriConf) {
+  const pubkey = tauriConf?.plugins?.updater?.pubkey;
+  if (typeof pubkey !== "string" || pubkey.trim() === "") {
+    throw new Error(
+      "desktop/src-tauri/tauri.conf.json plugins.updater.pubkey is empty; " +
+        "refusing to emit an unverifiable latest.json. Mint a minisign keypair " +
+        "with `npx tauri signer generate`, store the private key in GitHub " +
+        "Actions secret TAURI_SIGNING_PRIVATE_KEY, and paste the base64 public " +
+        "key into plugins.updater.pubkey."
+    );
+  }
+  return pubkey.trim();
+}
+
 export function buildUpdaterManifest({ version, repo, pubDate, notes, platforms }) {
   const entries = Object.entries(platforms ?? {});
   if (entries.length === 0) {
@@ -49,6 +70,9 @@ function main() {
   const version = String(args.version ?? "").replace(/^v/, "");
   const distDir = resolve(args.dist ?? "yi-agent-rs/dist");
   const outFile = resolve(args.out ?? join(distDir, "latest.json"));
+  const tauriConfPath = resolve(
+    args["tauri-conf"] ?? "desktop/src-tauri/tauri.conf.json"
+  );
   const repo = args.repo ?? "YichenGong/yi-agent";
   if (!version) {
     throw new Error("--version is required");
@@ -68,6 +92,19 @@ function main() {
         signature: readFileSync(sigPath, "utf8"),
       };
     }
+  }
+
+  // Gate: never write a latest.json whose signatures cannot be verified by the
+  // pubkey shipped in the app. Checked whenever at least one platform entry
+  // (i.e. a `.sig`) was collected above.
+  if (Object.keys(platforms).length > 0) {
+    let tauriConf = {};
+    try {
+      tauriConf = JSON.parse(readFileSync(tauriConfPath, "utf8"));
+    } catch (e) {
+      throw new Error(`cannot read ${tauriConfPath}: ${e.message}`);
+    }
+    assertUpdaterPubkeyConfigured(tauriConf);
   }
 
   const manifest = buildUpdaterManifest({

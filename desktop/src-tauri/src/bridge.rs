@@ -320,6 +320,14 @@ impl Sidecar {
         }
     }
 
+    /// 当前被标记为「希望连着」的全部槽位键。
+    fn desired_keys(&self) -> Vec<ProfileKey> {
+        match self.desired.lock() {
+            Ok(guard) => guard.iter().cloned().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// 是否仍然希望连着。监督循环每次重试前都问一次。
     fn is_desired(&self, key: &ProfileKey) -> bool {
         self.desired
@@ -843,6 +851,9 @@ fn load_relay_url(instance_home: &Path) -> Option<String> {
 ///
 /// 偏好已从 `yi-agent-flags` 的实验开关毕业为 `preferences.json` 里的正式键
 /// （设置 → 特色功能），因此这里直接读文件，不再问 flags 注册表。
+///
+/// 非 macOS 平台不读（`lib.rs` 的 setup 也只在 macOS 调它）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn load_dynamic_island_enabled() -> bool {
     let Some(home) = instance_home() else {
         return false;
@@ -870,11 +881,15 @@ fn load_dynamic_island_enabled_in(instance_home: &Path) -> bool {
 
 /// Write (or, for `None`/blank, remove) `relay_url` in the preferences
 /// file: read-modify-write so `theme` / `board_watchman_enabled` /
-/// `subagent_runtime` survive, temp-file + rename so the replace is atomic.
+/// `subagent_runtime` survive. The whole read-modify-write runs under the
+/// cross-process `.preferences.json.lock` (other processes — the sidecar, the
+/// CLI — write the same file) and lands through `fs_atomic` so a concurrent
+/// reader sees only the old or the new document.
 fn save_relay_url(instance_home: &Path, url: Option<&str>) -> std::io::Result<()> {
     let dir = instance_home;
     std::fs::create_dir_all(dir)?;
     let path = dir.join("preferences.json");
+    let _lock = crate::fs_atomic::acquire_exclusive_lock(&dir.join(".preferences.json.lock"))?;
     let mut object = std::fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -893,19 +908,8 @@ fn save_relay_url(instance_home: &Path, url: Option<&str>) -> std::io::Result<()
     }
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(object))
         .map_err(std::io::Error::other)?;
-    // 唯一临时名 + rename:与 app-server 的 settings_store 同一约定,避免并发
-    // 写者(runtime_prefs/kanban)互相截断。
-    let tmp = dir.join(format!(
-        "preferences.json.{}.{}.tmp",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::write(&tmp, &text)?;
-    std::fs::rename(&tmp, &path)
+    crate::fs_atomic::write_file_atomic(&path, text.as_bytes())
 }
-
-/// Per-write suffix so concurrent writers never share a temp name.
-static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Settings page → host: persist the sidecar's relay URL and restart the
 /// sidecar so the new setting takes effect without restarting the app.
@@ -967,7 +971,14 @@ pub fn begin_shutdown<R: tauri::Runtime>(app: &AppHandle<R>) {
         .shutting_down
         .store(true, std::sync::atomic::Ordering::SeqCst);
     // 撤销全部意图，让已经进入 `sleep` 等待重试的那一轮也不再继续。
-    let keys = state.keys();
+    // 不能只遍历已登记槽位：`Local` 从构造起就是 desired 但首轮 `spawn`
+    // 之前没有槽位，只按 `keys()` 清会把它漏掉。
+    let mut keys = state.keys();
+    for key in state.desired_keys() {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     for key in keys {
         state.unmark_desired(&key);
     }
@@ -981,6 +992,123 @@ pub fn kill_all_slots<R: tauri::Runtime>(app: &AppHandle<R>) {
     for key in app.state::<Sidecar>().keys() {
         kill_sidecar(app, &key);
     }
+}
+
+/// 更新安装前等待 sidecar / ssh 槽位退出的上限。超时只记日志，绝不让更新卡住。
+pub const UPDATE_CLEANUP_WAIT: Duration = Duration::from_secs(2);
+
+/// 收集所有槽位当前子进程的 pid。必须在 `kill_all_slots` **之前**调用：
+/// `kill_sidecar` 会把句柄从槽位拿走，之后就拿不到 pid 了。
+fn live_slot_pids(state: &Sidecar) -> Vec<u32> {
+    let mut keys = state.keys();
+    for key in state.known_state_keys() {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys.into_iter()
+        .filter_map(|key| state.slot(&key))
+        .filter_map(|cell| {
+            cell.lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|child| child.pid()))
+        })
+        .collect()
+}
+
+/// `pid` 是否仍存活。Unix 用 `kill(pid, 0)`（`EPERM` 也算存在）；Windows 用
+/// 打开句柄 + 零超时等待（与 `yi-agent-kanban-runner::merge_lock` 同一手法）。
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let outcome = unsafe { libc::kill(pid, 0) };
+    if outcome == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+    if pid == 0 {
+        return false;
+    }
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    // SAFETY: `OpenProcess` 只读内核状态；句柄非空时由本函数 `CloseHandle` 关闭。
+    unsafe {
+        let handle = OpenProcess(access, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
+}
+
+/// 等到 `pids` 全部退出，或到达 `deadline`。返回 `true` 表示都已退出。
+async fn wait_for_pids_exit_with(
+    pids: &[u32],
+    deadline: std::time::Instant,
+    alive: &(dyn Fn(u32) -> bool + Send + Sync),
+) -> bool {
+    loop {
+        if pids.iter().all(|pid| !alive(*pid)) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// 更新前清理：禁止重生、杀掉全部槽位，并等它们真正退出（带上限）。
+pub async fn prepare_for_update_impl<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    wait: Duration,
+) -> Result<(), String> {
+    // Freeze supervisors first so a slot killed below cannot be respawned
+    // while we wait for its child to exit.
+    begin_shutdown(app);
+    let Some(state) = app.try_state::<Sidecar>() else {
+        return Ok(());
+    };
+    let pids = live_slot_pids(&state);
+    kill_all_slots(app);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + wait;
+    let all_exited = wait_for_pids_exit_with(&pids, deadline, &pid_alive).await;
+    if !all_exited {
+        eprintln!(
+            "[update] cleanup wait capped at {}s; {} child(ren) still alive",
+            wait.as_secs(),
+            pids.iter().filter(|pid| pid_alive(**pid)).count()
+        );
+    }
+    Ok(())
+}
+
+/// 前端在 `update.download`（含验签）成功之后、`update.install` 之前调用：
+/// 停掉监督循环并杀掉全部 sidecar/ssh 进程，防止更新替换二进制时留下孤儿进程
+/// （Windows 上尤其重要）。不能提前到下载之前调用——下载或验签失败会让
+/// sidecar 永久处于 shutting_down 状态，桌面端彻底失联。
+#[tauri::command]
+pub async fn prepare_for_update(app: AppHandle) -> Result<(), String> {
+    prepare_for_update_impl(&app, UPDATE_CLEANUP_WAIT).await
 }
 
 /// 关 `remote_ssh` 时调用：杀掉**全部**远端槽位，不留孤儿。
@@ -1929,19 +2057,28 @@ mod tests {
         );
     }
 
-    /// 落盘不留临时文件(临时文件 + rename 原子替换的既有约定)。
+    /// 落盘不留临时文件，且跨进程锁文件 `.preferences.json.lock` 留在同目录。
     #[test]
     fn saving_the_relay_url_leaves_no_temp_file_behind() {
         let dir = tempfile::TempDir::new().unwrap();
         save_relay_url(dir.path(), Some("wss://r/connect?session=x")).unwrap();
-        let stray: Vec<String> = std::fs::read_dir(dir.path())
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "preferences.json")
+            .collect();
+        let stray: Vec<&String> = entries
+            .iter()
+            .filter(|name| {
+                name.as_str() != "preferences.json" && name.as_str() != ".preferences.json.lock"
+            })
             .collect();
         assert!(
             stray.is_empty(),
             "no temp file may survive a save: {stray:?}"
+        );
+        assert!(
+            dir.path().join(".preferences.json.lock").is_file(),
+            "the cross-process lock file must live beside preferences.json"
         );
     }
 
@@ -2230,6 +2367,63 @@ mod tests {
         assert_eq!(next_restart_delay_for(&key, 1_000), Duration::from_secs(60));
     }
 
+    /// 更新前清理的等待必须有上限：进程迟迟不退时也不能把更新卡死。
+    #[test]
+    fn prepare_for_update_wait_returns_true_when_processes_exit() {
+        let app = tauri::test::mock_app();
+        app.manage(Sidecar::new());
+        let pids = [4242u32];
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let alive = |_: u32| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2;
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let exited =
+            tauri::async_runtime::block_on(wait_for_pids_exit_with(&pids, deadline, &alive));
+        assert!(exited, "must report exit once the process is gone");
+    }
+
+    #[test]
+    fn prepare_for_update_wait_caps_at_the_deadline() {
+        let pids = [4242u32];
+        let alive = |_: u32| true;
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(80);
+        let exited =
+            tauri::async_runtime::block_on(wait_for_pids_exit_with(&pids, deadline, &alive));
+        assert!(!exited, "still-alive process must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(70) && elapsed < Duration::from_secs(1),
+            "the wait must cap at the deadline, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn prepare_for_update_is_a_noop_without_a_sidecar_state() {
+        let app = tauri::test::mock_app();
+        tauri::async_runtime::block_on(prepare_for_update_impl(
+            app.handle(),
+            Duration::from_millis(50),
+        ))
+        .expect("no sidecar state must still succeed");
+    }
+
+    /// `prepare_for_update` 必须先置位 `shutting_down`，否则被杀进程会被监督循环
+    /// 立刻拉回来（与退出路径同一顺序保证）。
+    #[test]
+    fn prepare_for_update_stops_supervisors_before_killing() {
+        let app = tauri::test::mock_app();
+        app.manage(Sidecar::new());
+        tauri::async_runtime::block_on(prepare_for_update_impl(
+            app.handle(),
+            Duration::from_millis(50),
+        ))
+        .expect("must succeed");
+        let state = app.state::<Sidecar>();
+        assert!(state.is_shutting_down());
+        assert!(!state.is_desired(&ProfileKey::Local));
+    }
+
+    /// 远端连续失败这么多次后停止自动重试，转「断线」让人手动重连（spec §4.3）。
     #[test]
     fn remote_gives_up_after_five_consecutive_failures() {
         let key = ProfileKey::Remote("p".into());

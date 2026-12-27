@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.1.0"
+version = "0.1.26"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -59,6 +59,11 @@ yi-agent-paths = { path = "../../yi-agent-rs/crates/yi-agent-paths" }
 # flock 用于跨进程的读-改-写互斥（仅 Unix）。
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# `prepare_for_update` 用 `OpenProcess` + `WaitForSingleObject` 探测 child 是否仍存活。
+# 版本与 Cargo.lock 已有的 windows-sys 0.61 对齐，不引入新依赖树。
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # 物理刘海探测与 NSWindow 层级：必须直接持有 AppKit 绑定，Tauri 的
 # `always_on_top` 只到 `NSFloatingWindowLevel`(3)，压不住菜单栏(24)。
@@ -72,6 +77,8 @@ objc2-foundation = { version = "0.3", features = ["NSGeometry", "objc2-core-foun
 # 仅桌面端启用应用内自动更新与重启；iOS 走 App Store / TestFlight，不编译 updater。
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+# 单实例锁：第二次启动的进程退出并把参数交给已运行的实例（Windows 上尤其重要）。
+tauri-plugin-single-instance = "2"
 
 [dev-dependencies]
 # Bridge tests write/read `preferences.json` in a throwaway home.

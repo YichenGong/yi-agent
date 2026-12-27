@@ -71,6 +71,11 @@ pub struct Daemon {
     /// accept and the client blocks until its reply deadline -- a 30s stall
     /// instead of an immediate reset. Unix keeps the historical
     /// self-connection wake below, which needs no extra fd.
+    ///
+    /// On Windows this clone shares the listener's `pending` pipe pool, so the
+    /// listener thread calls [`LocalListener::close`] before releasing the
+    /// instance lock (see the teardown ordering invariant there); after that
+    /// this handle holds only the wake event, never a pipe instance.
     #[cfg(windows)]
     listener_wake: Option<LocalListener>,
     /// Orphaned tasks the startup sweep reclaimed, reported to the caller
@@ -79,9 +84,19 @@ pub struct Daemon {
     /// embedded daemon shares the process (and therefore the terminal) with the
     /// front end that started it.
     reclaimed_orphans: usize,
-    /// Held for the daemon's whole lifetime. Dropping it releases the kernel
-    /// lock, so a crashed daemon can never leave a lock behind.
-    _instance_lock: InstanceLock,
+    /// Held for as long as this daemon *listens*, not for as long as the
+    /// `Daemon` value happens to be alive.
+    ///
+    /// The advisory lock is the kernel's record that a live daemon serves a
+    /// runtime directory. Once the listening socket is gone -- after
+    /// `IpcRequest::Stop`, `Daemon::stop`, or a listener that exited on its own --
+    /// that record must go with it, or a replacement started in the same process
+    /// (a self-healing attach, a test, a peer) reads `WouldBlock`, concludes
+    /// "another daemon owns this directory", and tries to connect to a socket that
+    /// no longer exists. The slot is shared with the listener thread so whichever
+    /// side finishes teardown last releases the lock exactly once; dropping the
+    /// `Daemon` releases it too, so a crashed daemon cannot leave a lock behind.
+    instance_lock: Arc<Mutex<Option<InstanceLock>>>,
 }
 
 impl Daemon {
@@ -111,7 +126,10 @@ impl Daemon {
 
         let socket_path = socket_path_for(runtime_dir)?;
         let lock_path = runtime_dir.join("runtime.lock");
-        let instance_lock = InstanceLock::acquire(runtime_dir, &lock_path)?;
+        let instance_lock = Arc::new(Mutex::new(Some(InstanceLock::acquire(
+            runtime_dir,
+            &lock_path,
+        )?)));
         // Before any recovery, orphan reclamation or `RuntimeCoordinator::open`,
         // which all write. A database written by a newer build must be refused
         // read-only up front: `RuntimeRepository::open` would otherwise migrate
@@ -189,8 +207,8 @@ impl Daemon {
         let request_context = Arc::new(RequestContext::new(&database_path)?);
         let watched_runtime_dir = runtime_dir.to_path_buf();
         let cleanup_socket = socket_path.clone();
-        let cleanup_lock = lock_path.clone();
         let cleanup_socket_identity = socket_identity;
+        let listener_instance_lock = Arc::clone(&instance_lock);
         let listener = thread::spawn(move || {
             // Worker facts arrive independently of client traffic. Reconcile
             // them here so a parent blocked in wait_agent is always woken.
@@ -284,6 +302,15 @@ impl Daemon {
                         "daemon worker reconciliation failed; retrying next tick"
                     );
                 }
+                // A stop that landed while reconciliation ran must not be
+                // followed by the minute maintenance: schedule evaluation and
+                // watchdog termination can take far longer than the caller's
+                // stop budget (Windows' console close grace is ~5s). Exit now
+                // so teardown closes the listener and releases the instance
+                // lock promptly.
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let now = Local::now();
                 let minute = now
                     .with_second(0)
@@ -291,6 +318,22 @@ impl Daemon {
                 if minute != last_schedule_minute {
                     Daemon::run_minute_maintenance(&runtime, &coordinator, now);
                     last_schedule_minute = minute;
+                }
+                // Bound the live client handler set before accepting another
+                // connection. A handler that has finished still holds its stack
+                // until its `JoinHandle` drops, so reap those first; if live
+                // handlers are still at the cap, back off briefly instead of
+                // accepting a connection the daemon cannot serve yet.
+                {
+                    let mut handlers = listener_handlers
+                        .lock()
+                        .expect("client handler list mutex poisoned");
+                    handlers.retain(|handle| !handle.is_finished());
+                    if handlers.len() >= MAX_CONCURRENT_CLIENTS {
+                        drop(handlers);
+                        thread::sleep(DAEMON_SATURATED_BACKOFF);
+                        continue;
+                    }
                 }
                 // Block until a connection arrives or the wait times out. This
                 // keeps `thread_stop` on a fixed cadence without adding the
@@ -358,7 +401,29 @@ impl Daemon {
             if let Some(socket_dir) = cleanup_socket.parent() {
                 let _ = fs::remove_dir(socket_dir);
             }
-            let _ = remove_if_exists(&cleanup_lock);
+            // Close the listener before releasing the lock, not after: on Windows
+            // the listener owns the pending Named Pipe instances, and the owning
+            // `Daemon`'s `listener_wake` clone keeps the struct -- and therefore
+            // the pipe handles -- alive until `stop_listener`/Drop. Closing here
+            // removes the pipe instances from the namespace first, so a
+            // replacement daemon (which can only bind after acquiring the lock)
+            // cannot race clients that would connect to an old instance nobody
+            // accepts. `drop(listener)` then releases the listener's own reference;
+            // `listener_wake`'s remaining reference no longer holds any pipe.
+            listener.close();
+            drop(listener);
+            // The listening socket is gone, so this daemon no longer serves the
+            // runtime directory: release the instance lock *now*, not when the
+            // owning `Daemon` value is eventually dropped. A `Stop` request (or
+            // the runtime directory vanishing) exits this thread while the
+            // in-process `Daemon` -- and any `AttachedProjectRuntime` holding it
+            // -- stays alive; leaving the lock held would make the self-healing
+            // attach path see `AlreadyRunning` and dial a dead socket.
+            release_instance_lock(&listener_instance_lock);
+            // `runtime.lock` is deliberately left in place: the advisory lock is
+            // released when the holding handle closes, and unlinking the file
+            // would race a concurrent acquirer that already opened the same
+            // inode (see `InstanceLock`).
         });
         Ok(Self {
             socket_path,
@@ -368,7 +433,7 @@ impl Daemon {
             #[cfg(windows)]
             listener_wake: Some(listener_wake),
             reclaimed_orphans,
-            _instance_lock: instance_lock,
+            instance_lock,
         })
     }
 
@@ -455,9 +520,16 @@ impl Daemon {
         {
             let _ = LocalStream::connect(&self.socket_path);
         }
-        if let Some(listener) = self.listener.take() {
-            listener.join().map_err(|_| IpcError::ListenerPanicked)?;
-        }
+        let joined = if let Some(listener) = self.listener.take() {
+            listener.join()
+        } else {
+            Ok(())
+        };
+        // Release even when the join failed (a panicked listener): the thread is
+        // gone either way, so the lock must not outlive the listening socket it
+        // guarded. Idempotent with the listener's own release at exit.
+        release_instance_lock(&self.instance_lock);
+        joined.map_err(|_| IpcError::ListenerPanicked)?;
         Ok(())
     }
 
@@ -466,8 +538,24 @@ impl Daemon {
         if let Some(listener) = self.listener.take() {
             listener.join().map_err(|_| IpcError::ListenerPanicked)?;
         }
+        release_instance_lock(&self.instance_lock);
         Ok(())
     }
+}
+
+/// Releases the instance lock held in `slot`, if it is still there.
+///
+/// Both the listener thread's exit path and [`Daemon::stop_listener`] call this;
+/// whichever runs second finds `None` and does nothing, so the lock is dropped
+/// exactly once. Dropping the `InstanceLock` closes its file handle and the
+/// kernel releases the advisory lock with it -- the lock file itself stays on
+/// disk (see [`InstanceLock`]).
+fn release_instance_lock(slot: &Mutex<Option<InstanceLock>>) {
+    let taken = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(taken);
 }
 
 /// Resolves the Unix-domain socket for a runtime directory.
@@ -618,6 +706,10 @@ fn yi_agent_store_schema_preflight(database_path: &Path) -> Result<(), IpcError>
     .map_err(|error| IpcError::SchemaIncompatible(error.to_string()))
 }
 
+/// Removes a stale socket node if one is present. Unix-only now: Windows Named
+/// Pipes have no filesystem node to unlink, and the daemon exit path no longer
+/// touches `runtime.lock`.
+#[cfg(unix)]
 pub(crate) fn remove_if_exists(path: &Path) -> Result<(), std::io::Error> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -659,6 +751,17 @@ pub(crate) fn remove_socket_if_same_inode(path: &Path, expected: Option<(u64, u6
 /// accept wait granularity: it only decides how often `thread_stop` is checked,
 /// it is no longer a per-request latency floor.
 pub(crate) const DAEMON_ACCEPT_POLL: Duration = Duration::from_millis(10);
+
+/// Upper bound on concurrently live client handler threads.
+///
+/// Every accepted connection spawns a handler thread with its own stack. Without
+/// a cap a misbehaving or simply busy client set grows that count unboundedly.
+/// The accept loop reaps finished handlers before checking this bound; when it is
+/// reached it back offs briefly rather than accept work it cannot serve.
+pub(crate) const MAX_CONCURRENT_CLIENTS: usize = 64;
+
+/// How long a saturated accept loop waits before re-checking for free slots.
+const DAEMON_SATURATED_BACKOFF: Duration = Duration::from_millis(5);
 
 /// How often the accept loop asks whether the runtime directory it serves still
 /// exists. A missing runtime directory is terminal and unrecoverable -- this
@@ -795,7 +898,7 @@ pub(crate) fn handle_client(
                 );
             }
             IpcRequest::PreviewCancel { task_id, recursive } => {
-                match preview_cancel(database_path, confirmations, task_id, recursive) {
+                match preview_cancel(context, confirmations, task_id, recursive) {
                     Ok(response) => response,
                     Err(error) => {
                         log_request_failure(&envelope.request_id, &error);
@@ -808,7 +911,7 @@ pub(crate) fn handle_client(
                 recursive,
                 confirmation_token,
             } => match confirm_cancel(
-                database_path,
+                context,
                 coordinator,
                 confirmations,
                 task_id,
@@ -857,14 +960,14 @@ pub(crate) fn respond_to_subscription_result(
 }
 
 pub(crate) fn preview_cancel(
-    database_path: &Path,
+    context: &RequestContext,
     confirmations: &ConfirmationStore,
     task_id: String,
     recursive: bool,
 ) -> Result<IpcResponse, IpcError> {
-    let repository = RuntimeRepository::open(database_path)?;
     let task = parse_id::<TaskId>(&task_id)?;
-    let scope = cancellation_scope(&repository, &task, recursive)?;
+    let scope =
+        context.with_repository(|repository| cancellation_scope(repository, &task, recursive))?;
     let confirmation_token = confirmations.issue(task_id, recursive, scope.clone());
     Ok(IpcResponse::CancelPreview {
         confirmation_token,
@@ -915,17 +1018,19 @@ pub(crate) fn cancellation_scope(
 }
 
 pub(crate) fn confirm_cancel(
-    database_path: &Path,
+    context: &RequestContext,
     coordinator: &RuntimeCoordinator,
     confirmations: &ConfirmationStore,
     task_id: String,
     recursive: bool,
     confirmation_token: String,
 ) -> Result<IpcResponse, IpcError> {
-    let repository = RuntimeRepository::open(database_path)?;
     let task = parse_id::<TaskId>(&task_id)?;
-    let detail = repository.task_detail(&task)?;
-    let scope = cancellation_scope(&repository, &task, recursive)?;
+    let (detail, scope) = context.with_repository(|repository| {
+        let detail = repository.task_detail(&task)?;
+        let scope = cancellation_scope(repository, &task, recursive)?;
+        Ok((detail, scope))
+    })?;
     if !confirmations.consume(&confirmation_token, &task_id, recursive, &scope) {
         return Ok(IpcResponse::Error {
             code: IpcErrorCode::ConfirmationRequired,
@@ -2387,5 +2492,172 @@ mod schema_preflight_tests {
             !socket_path_for(&runtime_dir).unwrap().exists(),
             "a refused start must not leave a socket behind"
         );
+    }
+
+    /// The instance lock file is never unlinked, even on a clean stop.
+    ///
+    /// `InstanceLock` documents the invariant: removing the file would race a
+    /// concurrent acquirer that already opened the same inode, letting a third
+    /// process create a fresh file and hand out a second "exclusive" lock. The
+    /// kernel releases the advisory lock when the holding handle closes, so the
+    /// file itself must survive teardown.
+    #[test]
+    fn a_clean_stop_leaves_the_instance_lock_file_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let mut daemon = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+        let lock_path = runtime_dir.join("runtime.lock");
+        assert!(
+            lock_path.exists(),
+            "the lock file must exist while the daemon runs"
+        );
+
+        daemon.stop().expect("daemon stops cleanly");
+
+        assert!(
+            lock_path.exists(),
+            "a clean stop must leave runtime.lock in place, not unlink it"
+        );
+    }
+
+    /// Regression: a `Daemon` stopped in-process no longer blocks a replacement.
+    ///
+    /// `IpcRequest::Stop` exits the listener thread while the owning `Daemon`
+    /// value (inside an `AttachedProjectRuntime`) stays alive. Before the fix the
+    /// `Daemon` kept its `flock` on `runtime.lock`, so a self-healing attach read
+    /// `WouldBlock` -> `AlreadyRunning`, assumed another daemon owned the
+    /// directory, and dialed a socket that was already unlinked (ENOENT).
+    #[test]
+    fn a_stopped_daemon_releases_the_instance_lock_while_still_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let first = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+        let lock_path = runtime_dir.join("runtime.lock");
+
+        let response = send_request(first.socket_path(), IpcRequest::Stop).expect("stop answered");
+        assert!(matches!(response, IpcResponse::Stopping));
+
+        // Wait until the listener thread has finished teardown (it unlinks the
+        // socket node before releasing the lock). `first` is deliberately kept
+        // alive: that is the shape the self-healing path hits.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while first.socket_path().exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the stopped daemon must unlink its socket"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The socket is unlinked a few instructions before the lock is dropped;
+        // a short bounded retry makes the assertion about the lock, not the
+        // interleaving of two adjacent statements in the listener thread.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let replacement = loop {
+            match Daemon::start(&runtime_dir, &database) {
+                Ok(daemon) => break daemon,
+                Err(IpcError::AlreadyRunning { .. }) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("a stopped daemon must not block a replacement: {error:?}"),
+            }
+        };
+        assert!(
+            lock_path.exists(),
+            "the replacement must still find runtime.lock on disk"
+        );
+        // Two live daemons would be a real regression; the replacement holds the
+        // lock and the first value must not have released it a second time.
+        assert!(matches!(
+            Daemon::start(&runtime_dir, &database),
+            Err(IpcError::AlreadyRunning { .. })
+        ));
+        drop(replacement);
+        // Dropping the long-lived first `Daemon` after its listener already
+        // released must be harmless (no double release).
+        drop(first);
+        let after_drop = Daemon::start(&runtime_dir, &database);
+        assert!(
+            after_drop.is_ok(),
+            "both daemons gone must free the runtime directory: {:?}",
+            after_drop.err()
+        );
+    }
+
+    /// The explicit `Daemon::stop` path releases the lock while the value lives.
+    #[test]
+    fn an_explicitly_stopped_daemon_releases_the_instance_lock_before_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let mut first = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+
+        first.stop().expect("daemon stops cleanly");
+        assert!(runtime_dir.join("runtime.lock").exists());
+        let replacement = Daemon::start(&runtime_dir, &database)
+            .expect("a stopped daemon must not block a replacement");
+        drop(first);
+        drop(replacement);
+    }
+
+    /// Teardown ordering: the listener is closed before the instance lock is
+    /// released, so a replacement that acquires the lock can never inherit a
+    /// listener that is still open.
+    ///
+    /// This is the Unix shape of the Windows-only finding the listener thread's
+    /// `close` + `drop(listener)` call fixes: on Windows the daemon's
+    /// `listener_wake` clone keeps the `WindowsListener` -- and its pending
+    /// `CreateNamedPipeW` instances -- alive after the accept thread exits, so
+    /// the instances must be closed *before* the lock frees. Here the observable
+    /// consequence is that the moment a replacement acquires the lock it can
+    /// bind and answer a request while the first `Daemon` value (and any
+    /// listener handle it still owns) is alive.
+    #[test]
+    fn a_stopped_daemon_closes_its_listener_before_releasing_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let first = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+
+        let response = send_request(first.socket_path(), IpcRequest::Stop).expect("stop answered");
+        assert!(matches!(response, IpcResponse::Stopping));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let replacement = loop {
+            match Daemon::start(&runtime_dir, &database) {
+                Ok(daemon) => break daemon,
+                Err(IpcError::AlreadyRunning { .. }) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("a stopped daemon must not block a replacement: {error:?}"),
+            }
+        };
+        let status = send_request(replacement.socket_path(), IpcRequest::Status)
+            .expect("replacement serves requests");
+        assert!(
+            matches!(status, IpcResponse::Status { .. }),
+            "replacement must serve requests as soon as it owns the lock: {status:?}"
+        );
+        drop(replacement);
+        drop(first);
+    }
+
+    /// While the first daemon is still running, a second start is refused.
+    #[test]
+    fn a_second_start_while_the_first_daemon_runs_returns_already_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let first = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+
+        let second = Daemon::start(&runtime_dir, &database);
+        assert!(
+            matches!(second, Err(IpcError::AlreadyRunning { .. })),
+            "a running daemon must keep the instance lock: {:?}",
+            second.err()
+        );
+        assert!(runtime_dir.join("runtime.lock").exists());
+        drop(first);
     }
 }

@@ -150,7 +150,7 @@ fn save_config(path: &Path, cfg: &WebSearchConfig) -> std::io::Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     std::fs::write(&tmp, serde_json::to_vec_pretty(&Value::Object(object))?)?;
-    std::fs::rename(&tmp, path)?;
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)?;
     Ok(())
 }
 

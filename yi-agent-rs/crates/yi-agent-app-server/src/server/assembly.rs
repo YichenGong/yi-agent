@@ -232,7 +232,11 @@ pub(crate) fn build_runtime_tooling(
     // One controller, one truth: it backs the root's builtin tools AND the
     // subagent spawn tools, and it reads the thread's live YOLO switch.
     let controller =
-        yi_agent_tools::SandboxController::new(yolo.clone(), cfg.sandbox, cfg.sandbox_promotable);
+        yi_agent_tools::SandboxController::new(yolo.clone(), cfg.sandbox, cfg.sandbox_promotable)
+            .with_windows_allow_unsandboxed(
+                yi_agent_runtime::config::windows_default_allow_unsandboxed()
+                    && !cfg.windows_strict_sandbox,
+            );
     // 本函数**替换**掉 `bootstrap_agent` 建的那份工具集，所以 `view_image` 的
     // 长边解析器必须在这里重新接上：漏接就让 `vision.max_image_dimension` 在
     // 委派/挂根之后退回写死的 2048。绑定经 thread-local 传入（见

@@ -186,6 +186,21 @@ pub enum RepositoryError {
     InvalidTaskFact { root: String, reason: String },
 }
 
+impl RepositoryError {
+    /// Whether this failure is SQLite reporting writer contention.
+    ///
+    /// Only contention is retryable: a poller that backs off and retries must
+    /// not swallow a constraint violation or a corrupt page as if it were a
+    /// lock wait.
+    pub fn is_sqlite_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sql(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+        )
+    }
+}
+
 #[derive(Debug, Error)]
 #[error("controlled recovery transition failed: cleanup={cleanup:?}; recovery={recovery:?}")]
 pub struct ControlledRecoveryTransitionError {
@@ -652,8 +667,29 @@ pub struct RuntimeRepository {
 impl RuntimeRepository {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
         let connection = Connection::open(path)?;
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        // `busy_timeout` first: the two PRAGMAs after it can each need a lock
+        // (`journal_mode = WAL` rewrites the header), and without a timeout a
+        // concurrent daemon or poller turns those into an immediate SQLITE_BUSY.
+        connection.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
         migrate(&connection)?;
+        Ok(Self { connection })
+    }
+
+    /// Opens an already-migrated database for a reader that only polls it.
+    ///
+    /// Deliberately does *not* touch `journal_mode` or run `migrate`: a
+    /// subscription producer reuses one of these for the whole stream, and
+    /// re-running schema work on every poll tick was the per-tick cost this
+    /// constructor removes. The database must already exist and be migrated by
+    /// the daemon; callers that may open a fresh file keep using [`Self::open`].
+    pub fn open_existing(path: &Path) -> Result<Self, RepositoryError> {
+        let connection = Connection::open(path)?;
+        connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
         Ok(Self { connection })
     }
 
@@ -1416,6 +1452,89 @@ mod extra_roots_tests {
             None,
             "a row written before v21 must read as the generic subagent"
         );
+    }
+
+    /// Every connection waits up to five seconds for another writer instead of
+    /// failing the write immediately with `SQLITE_BUSY`.
+    #[test]
+    fn open_sets_a_five_second_busy_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.sqlite");
+        let repository = RuntimeRepository::open(&path).unwrap();
+        let busy_timeout: i64 = repository
+            .connection_for_test()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+    }
+
+    /// A poller's connection is opened against a database the daemon already
+    /// migrated: `open_existing` must keep those pragmas without re-running
+    /// migrations, and must see rows another connection commits while it is open.
+    #[test]
+    fn open_existing_skips_migrations_and_reads_events_from_another_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.sqlite");
+        let session = RootSessionId::new();
+        let task = TaskId::new();
+        let mut writer = RuntimeRepository::open(&path).unwrap();
+        let attempt = AttemptId::new();
+        writer
+            .create_task_with_attempt(&task, &session, &attempt, 1, "running")
+            .unwrap();
+        writer
+            .transition_task(&task, "running", RuntimeEvent::TaskStarted)
+            .unwrap();
+
+        // Roll the database back to the v20 shape: `open_existing` must not
+        // migrate, so the missing column and the deleted version row must stay.
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE tasks DROP COLUMN subagent_role;
+                     DELETE FROM schema_migrations WHERE version >= 21;",
+                )
+                .unwrap();
+        }
+
+        let reader = RuntimeRepository::open_existing(&path).unwrap();
+        assert_eq!(reader.schema_version().unwrap(), 20);
+        let busy_timeout: i64 = reader
+            .connection_for_test()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+        let foreign_keys: i64 = reader
+            .connection_for_test()
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+
+        // The writer commits while the reader is already open; the reused
+        // connection sees the new row without SQLITE_BUSY.
+        writer
+            .transition_task(&task, "paused", RuntimeEvent::TaskPaused)
+            .unwrap();
+        let events = reader.event_records_after(0).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].event, RuntimeEvent::TaskPaused);
+    }
+
+    /// Only contention is retryable: a constraint violation must not be
+    /// mistaken for a lock wait.
+    #[test]
+    fn sqlite_busy_errors_are_recognised_as_contention() {
+        let busy = RepositoryError::Sql(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        assert!(busy.is_sqlite_busy());
+        let constraint = RepositoryError::Sql(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            None,
+        ));
+        assert!(!constraint.is_sqlite_busy());
     }
 
     /// `subagent_role` and `model` round-trip through the row: both are metadata

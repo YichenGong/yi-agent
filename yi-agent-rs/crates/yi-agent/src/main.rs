@@ -837,13 +837,15 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
             // A manually started daemon creates the same project-local state
             // root the embedded runtimes do, so it must self-ignore it too.
             ignore_project_local_runtime_state(&workdir);
-            let mut child = std::process::Command::new(std::env::current_exe()?)
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
                 .args(["daemon", "serve"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .current_dir(&workdir)
-                .spawn()?;
+                .current_dir(&workdir);
+            let mut child =
+                yi_agent_paths::process_util::spawn_new_process_group_no_window(&mut command)?;
             match wait_for_daemon(
                 || daemon_answers(&runtime),
                 || child.try_wait().ok().flatten(),
@@ -888,6 +890,12 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
             // so keeps the historical line.
             let supervisor = yi_agent_runtime::supervise::serve(&workdir, &runtime_dir);
             report_reclaimed_orphans_to_stderr(daemon.reclaimed_orphans());
+            // The console daemon is a console process: on Windows, Ctrl+C,
+            // console close, logoff and shutdown would otherwise terminate it
+            // without a graceful stop. Route those events to the daemon's
+            // existing IPC `Stop` request.
+            #[cfg(windows)]
+            console_ctrl::install(Some(runtime.clone()));
             let result = daemon
                 .wait()
                 .map_err(|error| anyhow::anyhow!("runtime daemon failed: {error}"));
@@ -897,6 +905,10 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
             if let Some(lease) = settings_lease.take() {
                 lease.shutdown_blocking();
             }
+            // Wake a close/logoff/shutdown console handler that is holding the
+            // process alive for this teardown.
+            #[cfg(windows)]
+            console_ctrl::mark_teardown_complete();
             result
         }
         DaemonAction::Status | DaemonAction::Stop => control_daemon_client(action, &runtime),
@@ -1048,6 +1060,10 @@ fn build_headless_root_tools(
             yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
             config.sandbox,
             config.sandbox_promotable,
+        )
+        .with_windows_allow_unsandboxed(
+            yi_agent_runtime::config::windows_default_allow_unsandboxed()
+                && !config.windows_strict_sandbox,
         ),
         Vec::new(),
         // Headless has no runtime settings binding, so the dimension is frozen at
@@ -1062,6 +1078,10 @@ fn build_headless_root_tools(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
         config.sandbox_promotable,
+    )
+    .with_windows_allow_unsandboxed(
+        yi_agent_runtime::config::windows_default_allow_unsandboxed()
+            && !config.windows_strict_sandbox,
     );
     crate::tui::subagents::register_attached_root_tools(
         &mut registry,
@@ -1214,6 +1234,10 @@ fn build_tui_root_tools(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
         config.sandbox_promotable,
+    )
+    .with_windows_allow_unsandboxed(
+        yi_agent_runtime::config::windows_default_allow_unsandboxed()
+            && !config.windows_strict_sandbox,
     );
     let image_max_dim = yi_agent_runtime::bootstrap::image_dim_resolver(config, settings_binding);
     yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
@@ -1229,6 +1253,10 @@ fn build_tui_root_tools(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
         config.sandbox_promotable,
+    )
+    .with_windows_allow_unsandboxed(
+        yi_agent_runtime::config::windows_default_allow_unsandboxed()
+            && !config.windows_strict_sandbox,
     );
     crate::tui::subagents::register_attached_root_tools(
         &mut registry,
@@ -1872,6 +1900,10 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
             yi_agent_core::autonomy::YoloSwitch::new(false),
             config.sandbox,
             false,
+        )
+        .with_windows_allow_unsandboxed(
+            yi_agent_runtime::config::windows_default_allow_unsandboxed()
+                && !config.windows_strict_sandbox,
         ),
         config.sandbox_writable_roots.clone(),
         Vec::new(),
@@ -1883,6 +1915,10 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
             config.sandbox,
             &config.workdir,
             config.sandbox_writable_roots.clone(),
+        )
+        .with_windows_allow_unsandboxed(
+            yi_agent_runtime::config::windows_default_allow_unsandboxed()
+                && !config.windows_strict_sandbox,
         ),
     );
     yi_agent_tools::register_process_tools(&mut registry, process_manager.clone());
@@ -2189,10 +2225,164 @@ async fn shutdown_signal() -> Option<&'static str> {
             _ = term.recv() => Some("SIGTERM"),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        tokio::signal::ctrl_c().await.ok()?;
-        Some("Ctrl+C")
+        console_ctrl::wait_for_stop().await
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::future::pending().await
+    }
+}
+
+/// Windows console control events mapped onto the process's graceful stop.
+///
+/// Windows has no POSIX signals: `SIGINT`/`SIGTERM` do not exist, and the
+/// default console disposition kills the process before any in-flight work is
+/// cancelled or any daemon can stop cleanly. A `SetConsoleCtrlHandler` routine
+/// receives Ctrl+C, Ctrl+Break, console close, logoff and shutdown; each one is
+/// routed to the same graceful stop the process already answers on Unix.
+#[cfg(windows)]
+mod console_ctrl {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{FALSE, TRUE};
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+        SetConsoleCtrlHandler,
+    };
+
+    /// Signal names indexed by the handler's event tag; index 0 means "none".
+    const NAMES: [&str; 6] = [
+        "",
+        "Ctrl+C",
+        "Ctrl+Break",
+        "Ctrl+Close",
+        "Ctrl+Logoff",
+        "Ctrl+Shutdown",
+    ];
+
+    /// The daemon socket a console-hosted daemon answers `Stop` on, if any.
+    static DAEMON_SOCKET: OnceLock<PathBuf> = OnceLock::new();
+    /// Whether a console event has already been claimed by the headless path.
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    /// The tag of the last console event, indexing [`NAMES`].
+    static EVENT: AtomicU8 = AtomicU8::new(0);
+    /// Wakes [`wait_for_stop`] when an event arrives.
+    static NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    /// Guards the one-time `SetConsoleCtrlHandler` registration.
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    /// Set once the console daemon has finished its teardown (`supervisor.stop()`
+    /// and the settings lease shutdown), so a close/logoff/shutdown handler can
+    /// hold the process alive until cleanup is really done.
+    static TEARDOWN_DONE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+
+    /// Reply budget for the `Stop` request the handler issues. Bounded well
+    /// below the 30s `CLIENT_REQUEST_TIMEOUT`: the OS gives a close/logoff/
+    /// shutdown handler only a few seconds before killing the process.
+    const STOP_BUDGET: Duration = Duration::from_secs(3);
+    /// Total wall-clock budget the handler may spend (stop request plus waiting
+    /// for teardown), kept under the ~5s Windows allows before it terminates
+    /// the process.
+    const HANDLER_BUDGET: Duration = Duration::from_millis(4500);
+
+    fn teardown_state() -> &'static (Mutex<bool>, Condvar) {
+        TEARDOWN_DONE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+    }
+
+    /// Marks the daemon teardown complete and wakes any handler waiting on it.
+    pub(super) fn mark_teardown_complete() {
+        let (lock, ready) = teardown_state();
+        *lock.lock().expect("teardown mutex poisoned") = true;
+        ready.notify_all();
+    }
+
+    /// Blocks until teardown completes or `budget` elapses.
+    fn wait_for_teardown(budget: Duration) {
+        if budget.is_zero() {
+            return;
+        }
+        let (lock, ready) = teardown_state();
+        let done = lock.lock().expect("teardown mutex poisoned");
+        let _ = ready.wait_timeout_while(done, budget, |done| !*done);
+    }
+
+    fn event_index(ctrl_type: u32) -> u8 {
+        match ctrl_type {
+            CTRL_C_EVENT => 1,
+            CTRL_BREAK_EVENT => 2,
+            CTRL_CLOSE_EVENT => 3,
+            CTRL_LOGOFF_EVENT => 4,
+            CTRL_SHUTDOWN_EVENT => 5,
+            _ => 0,
+        }
+    }
+
+    unsafe extern "system" fn routine(ctrl_type: u32) -> windows_sys::Win32::Foundation::BOOL {
+        let index = event_index(ctrl_type);
+        if index == 0 {
+            return FALSE;
+        }
+        // A console daemon answers the stop request itself, synchronously: a
+        // close/logoff/shutdown event ends in the process being terminated as
+        // soon as handlers return, so handing the work to another thread would
+        // lose the graceful stop.
+        if let Some(socket) = DAEMON_SOCKET.get() {
+            let started = Instant::now();
+            let client = yi_agent_store::ipc::DaemonClient::with_socket(socket.clone());
+            // `Stop` answers with `Stopping` before the daemon has finished
+            // tearing down, and the default 30s reply budget would outlive the
+            // OS's close wait, so bound the request.
+            let _ = client.send_bounded(yi_agent_store::ipc::IpcRequest::Stop, STOP_BUDGET);
+            // Close/logoff/shutdown kill the process the moment the handler
+            // returns, so hold it here until the main thread's teardown
+            // (`supervisor.stop()`, settings lease shutdown) reports completion
+            // or the handler budget runs out. (Indices 3..=5 are close, logoff,
+            // shutdown.)
+            if index >= event_index(CTRL_CLOSE_EVENT) {
+                let remaining = HANDLER_BUDGET.saturating_sub(started.elapsed());
+                wait_for_teardown(remaining);
+            }
+            return TRUE;
+        }
+        // Headless/TUI process: hand the event to `shutdown_signal`. Only the
+        // first event is claimed; a second one falls through to the default
+        // disposition so an impatient Ctrl+C still terminates the process.
+        if CLAIMED.swap(true, Ordering::AcqRel) {
+            return FALSE;
+        }
+        EVENT.store(index, Ordering::Release);
+        NOTIFY.notify_one();
+        TRUE
+    }
+
+    /// Registers the console handler once. With `Some(socket)` every stop event
+    /// sends the daemon's IPC `Stop` request against that socket.
+    pub(super) fn install(socket: Option<PathBuf>) {
+        if let Some(socket) = socket {
+            let _ = DAEMON_SOCKET.set(socket);
+        }
+        REGISTERED.get_or_init(|| {
+            // SAFETY: `routine` has the `PHANDLER_ROUTINE` signature and lives
+            // for the whole process; `add = TRUE` registers it with the system.
+            unsafe {
+                SetConsoleCtrlHandler(Some(routine), TRUE);
+            }
+        });
+    }
+
+    /// Installs the handler and waits for the first stop event's name.
+    pub(super) async fn wait_for_stop() -> Option<&'static str> {
+        install(None);
+        NOTIFY.notified().await;
+        let index = EVENT.load(Ordering::Acquire);
+        if index == 0 {
+            return None;
+        }
+        Some(NAMES[index as usize])
     }
 }
 
@@ -6153,6 +6343,7 @@ mod tests {
             sandbox_promotable: true,
             sandbox: yi_agent_tools::SandboxMode::WorkspaceWrite,
             sandbox_writable_roots: Vec::new(),
+            windows_strict_sandbox: false,
             skills_catalog_budget: 8192,
             skills_catalog_budget_explicit: false,
             model_injected: false,

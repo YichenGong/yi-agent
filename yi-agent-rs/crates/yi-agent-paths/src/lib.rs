@@ -25,12 +25,40 @@ fn non_blank_path(value: Option<&Path>) -> Option<&Path> {
     non_blank_os(Some(p.as_os_str())).map(|_| p)
 }
 
-fn os_home_from(
+fn is_windows_absolute_path(raw: &OsStr) -> bool {
+    let s = raw.to_string_lossy();
+    let bytes = s.as_bytes();
+    let has_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc = s.starts_with("\\\\") || s.starts_with("//");
+    has_drive || is_unc
+}
+
+pub fn os_home_from_for_platform(
+    is_windows: bool,
     home: Option<&OsStr>,
     userprofile: Option<&OsStr>,
     homedrive: Option<&OsStr>,
     homepath: Option<&OsStr>,
 ) -> Option<PathBuf> {
+    if is_windows {
+        if let Some(val) = non_blank_os(home)
+            && is_windows_absolute_path(val)
+        {
+            return Some(PathBuf::from(val));
+        }
+        if let Some(val) = non_blank_os(userprofile) {
+            return Some(PathBuf::from(val));
+        }
+        if let (Some(drive), Some(path)) = (non_blank_os(homedrive), non_blank_os(homepath)) {
+            let mut combined = OsString::from(drive);
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+        return non_blank_os(home).map(PathBuf::from);
+    }
     if let Some(val) = non_blank_os(home) {
         return Some(PathBuf::from(val));
     }
@@ -50,7 +78,8 @@ pub fn os_home() -> Option<PathBuf> {
     let userprofile = std::env::var_os("USERPROFILE");
     let homedrive = std::env::var_os("HOMEDRIVE");
     let homepath = std::env::var_os("HOMEPATH");
-    os_home_from(
+    os_home_from_for_platform(
+        cfg!(windows),
         home.as_deref(),
         userprofile.as_deref(),
         homedrive.as_deref(),
@@ -99,6 +128,9 @@ pub fn instance_home_for_sockets() -> Option<PathBuf> {
 pub fn home_join(rel: impl AsRef<Path>) -> Option<PathBuf> {
     instance_home().map(|dir| dir.join(rel))
 }
+
+pub mod fs_atomic;
+pub mod process_util;
 
 #[cfg(test)]
 mod tests {
@@ -172,7 +204,8 @@ mod tests {
     #[test]
     fn os_home_falls_back_to_userprofile_then_homedrive_homepath() {
         assert_eq!(
-            os_home_from(
+            os_home_from_for_platform(
+                false,
                 Some(OsStr::new("/home/alice")),
                 Some(OsStr::new(r"C:\Users\alice")),
                 None,
@@ -181,11 +214,12 @@ mod tests {
             Some(PathBuf::from("/home/alice"))
         );
         assert_eq!(
-            os_home_from(None, Some(OsStr::new(r"C:\Users\alice")), None, None),
+            os_home_from_for_platform(false, None, Some(OsStr::new(r"C:\Users\alice")), None, None),
             Some(PathBuf::from(r"C:\Users\alice"))
         );
         assert_eq!(
-            os_home_from(
+            os_home_from_for_platform(
+                false,
                 Some(OsStr::new("   ")),
                 None,
                 Some(OsStr::new("C:")),
@@ -193,7 +227,66 @@ mod tests {
             ),
             Some(PathBuf::from(r"C:\Users\alice"))
         );
-        assert_eq!(os_home_from(None, None, Some(OsStr::new("C:")), None), None);
+        assert_eq!(
+            os_home_from_for_platform(false, None, None, Some(OsStr::new("C:")), None),
+            None
+        );
+    }
+
+    #[test]
+    fn os_home_on_windows_ignores_git_bash_posix_home() {
+        assert_eq!(
+            os_home_from_for_platform(
+                true,
+                Some(OsStr::new("/c/Users/alice")),
+                Some(OsStr::new(r"C:\Users\alice")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+    }
+
+    #[test]
+    fn os_home_on_windows_keeps_windows_absolute_home() {
+        assert_eq!(
+            os_home_from_for_platform(
+                true,
+                Some(OsStr::new(r"D:\custom-home")),
+                Some(OsStr::new(r"C:\Users\alice")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from(r"D:\custom-home"))
+        );
+    }
+
+    #[test]
+    fn os_home_on_windows_keeps_unc_home() {
+        assert_eq!(
+            os_home_from_for_platform(
+                true,
+                Some(OsStr::new(r"\\server\share\alice")),
+                Some(OsStr::new(r"C:\Users\alice")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from(r"\\server\share\alice"))
+        );
+    }
+
+    #[test]
+    fn os_home_on_unix_keeps_posix_home() {
+        assert_eq!(
+            os_home_from_for_platform(
+                false,
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new(r"C:\Users\alice")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
     }
 
     #[test]

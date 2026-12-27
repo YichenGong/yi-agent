@@ -1,9 +1,22 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, cleanup, fireEvent } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { StatusBar } from "./StatusBar";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 
-afterEach(cleanup);
+/**
+ * 在资源管理器中显示 cwd：桌面壳才有的 native opener。静态 import 在模块顶层
+ * 被 mock 掉，用例按调用参数断言。
+ */
+const { revealSpy } = vi.hoisted(() => ({ revealSpy: vi.fn(async () => {}) }));
+vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: revealSpy }));
+
+afterEach(() => {
+  cleanup();
+  restoreTauriHost();
+  vi.unstubAllGlobals();
+  revealSpy.mockClear();
+});
 
 /**
  * 默认「没有 subagent」的 StatusBar。
@@ -440,6 +453,106 @@ describe("StatusBar", () => {
 
     expect(rightCluster.className).toContain("shrink-0");
     expect(rightCluster.className).toContain("whitespace-nowrap");
+  });
+
+  describe("cwd 路径动作", () => {
+    it("copies the full cwd to the clipboard and confirms it", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal("navigator", { clipboard: { writeText } });
+      render(
+        bar({
+          cwd: "/Users/dev/proj",
+          status: "connected",
+          totals: null,
+          fallbackUsage: null,
+        }),
+      );
+
+      const copy = screen.getByRole("button", { name: "复制路径" });
+      fireEvent.click(copy);
+
+      expect(writeText).toHaveBeenCalledWith("/Users/dev/proj");
+      await waitFor(() => expect(copy.getAttribute("title")).toBe("已复制"));
+    });
+
+    it("reveals the cwd in the file manager on the Tauri desktop", () => {
+      stubTauriHost();
+      render(
+        bar({
+          cwd: "/Users/dev/proj",
+          status: "connected",
+          totals: null,
+          fallbackUsage: null,
+        }),
+      );
+      const reveal = screen.getByRole("button", { name: "在文件管理器中显示" });
+      fireEvent.click(reveal);
+      expect(revealSpy).toHaveBeenCalledWith("/Users/dev/proj");
+    });
+
+    it("hides the reveal action outside the Tauri desktop (browser/iOS)", () => {
+      restoreTauriHost();
+      render(
+        bar({
+          cwd: "/Users/dev/proj",
+          status: "connected",
+          totals: null,
+          fallbackUsage: null,
+        }),
+      );
+      expect(screen.queryByRole("button", { name: "在文件管理器中显示" })).toBeNull();
+    });
+
+    it("hides the reveal action on a remote (SSH) session, whose cwd is not a local path", () => {
+      stubTauriHost();
+      render(
+        bar({
+          cwd: "/remote/build/proj",
+          status: "connected",
+          totals: null,
+          fallbackUsage: null,
+          remoteEnvironment: { label: "构建机", host: "dev@build-box" },
+        }),
+      );
+      // 复制仍然可用（远端路径文本有意义），但本机资源管理器打不开远端路径。
+      expect(screen.getByRole("button", { name: "复制路径" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "在文件管理器中显示" })).toBeNull();
+    });
+
+    it("reveals the cwd again once the session is local on the Tauri desktop", () => {
+      stubTauriHost();
+      render(
+        bar({
+          cwd: "/Users/dev/proj",
+          status: "connected",
+          totals: null,
+          fallbackUsage: null,
+          remoteEnvironment: null,
+        }),
+      );
+      const reveal = screen.getByRole("button", { name: "在文件管理器中显示" });
+      fireEvent.click(reveal);
+      expect(revealSpy).toHaveBeenCalledWith("/Users/dev/proj");
+    });
+
+    it("renders a Windows cwd with native backslashes on the Windows desktop", () => {
+      const spy = vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      );
+      try {
+        render(
+          bar({
+            cwd: "D:\\work\\project\\src",
+            status: "connected",
+            totals: null,
+            fallbackUsage: null,
+          }),
+        );
+        expect(screen.getByText("D:\\work\\project\\src")).toBeTruthy();
+      } finally {
+        spy.mockRestore();
+      }
+    });
   });
 });
 

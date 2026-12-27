@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use yi_agent_power::clock::{Clock, Stamp};
 use yi_agent_subagent::binding::RuntimeBinding;
@@ -61,6 +61,12 @@ pub(crate) fn power_inputs(settings: &yi_agent_runtime::settings::Settings) -> P
 
 /// 查 daemon 的回复截止时间。**必须**远小于 10s tick。
 pub(crate) const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 一轮 `daemon_sample` 覆盖**全部** binding 的总预算（P2-2）。
+///
+/// 单 binding 的上限仍是 `DAEMON_PROBE_TIMEOUT`（500ms），但已挂载项目多时
+/// 逐个累加会拖慢 10s tick 与退出流程；超过总预算后立即返回已汇总结果。
+pub(crate) const DAEMON_SAMPLE_BUDGET: Duration = Duration::from_millis(1000);
 
 /// 一个任务状态是否意味着「会自己继续推进」。
 ///
@@ -174,7 +180,15 @@ pub(crate) fn daemon_sample(runtimes: &ProjectRuntimes) -> DaemonSample {
     // 确保每个 daemon 每轮只查一次、不重复累加同一批 subagent。
     let mut sample = DaemonSample::default();
     let mut seen_sockets: HashSet<PathBuf> = HashSet::new();
+    let budget_deadline = Instant::now() + DAEMON_SAMPLE_BUDGET;
     for binding in &bindings {
+        // 总预算：超时即停手并返回已汇总的结果，剩余 binding 下一拍再说。
+        // 单个 binding 的超时也按剩余预算收紧，最后一跳不会越过总上限。
+        let remaining = budget_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout = DAEMON_PROBE_TIMEOUT.min(remaining);
         // 关键：`current_handle_no_touch` 而不是 `current()`。
         let Ok(handle) = binding.current_handle_no_touch() else {
             continue;
@@ -192,7 +206,7 @@ pub(crate) fn daemon_sample(runtimes: &ProjectRuntimes) -> DaemonSample {
                     active_only: true,
                     thread_id: None,
                 },
-                DAEMON_PROBE_TIMEOUT,
+                timeout,
             );
         if let Ok(yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks }) = response {
             // `active_only: true` 的 SQL 口径比我们需要的宽：它只排除
@@ -457,6 +471,131 @@ mod tests {
             "probe must be bounded by its 500ms timeout, took {elapsed:?}"
         );
         let _ = server.join();
+    }
+
+    // ---- 全部 binding 的总采样预算（P2-2） --------------------------------
+
+    /// 一组「收下请求但永不回复」的假 daemon：每个连接只读请求、绝不回帧，
+    /// 让客户端的读超时成为唯一出路。用于测量总预算是否提前截断遍历。
+    #[cfg(unix)]
+    struct SilentDaemons {
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl SilentDaemons {
+        fn spawn(sockets: &[PathBuf]) -> Self {
+            use std::io::Read;
+            use std::os::unix::net::UnixListener;
+
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut threads = Vec::new();
+            for socket in sockets {
+                let listener = UnixListener::bind(socket).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let hits = Arc::clone(&hits);
+                let stop = Arc::clone(&stop);
+                threads.push(std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                hits.fetch_add(1, Ordering::Relaxed);
+                                stream.set_nonblocking(false).unwrap();
+                                let conn_stop = Arc::clone(&stop);
+                                let _ = std::thread::Builder::new()
+                                    .name("silent-daemon-conn".to_string())
+                                    .spawn(move || {
+                                        let mut stream = stream;
+                                        let mut buf = [0u8; 1024];
+                                        let _ = stream.read(&mut buf);
+                                        // 收下请求后既不回帧也不关连接：客户端只能等到读超时。
+                                        while !conn_stop.load(Ordering::Relaxed) {
+                                            std::thread::sleep(Duration::from_millis(20));
+                                        }
+                                        drop(stream);
+                                    });
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }));
+            }
+            Self {
+                hits,
+                stop,
+                threads,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SilentDaemons {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for handle in self.threads.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// 总预算 1000ms：一批静默 daemon 里，超预算后剩余的 binding 必须被跳过。
+    ///
+    /// 旧实现每个 binding 各花 500ms（6 个 ≈ 3s、全部被探测）；新实现到
+    /// 1000ms 就停手（命中数 < 6，耗时 ~1s）。两条判据分别钉住「不再发起
+    /// 剩余探测」与「整体不拖慢 10s tick」。
+    #[test]
+    #[cfg(unix)]
+    fn daemon_sample_stops_probing_remaining_bindings_once_the_total_budget_is_exhausted() {
+        assert_eq!(
+            DAEMON_SAMPLE_BUDGET,
+            Duration::from_millis(1000),
+            "the total sampling budget is fixed at 1000ms"
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let sockets: Vec<PathBuf> = (0..6)
+            .map(|i| dir.path().join(format!("silent-{i}.sock")))
+            .collect();
+        let daemons = SilentDaemons::spawn(&sockets);
+
+        let runtimes: ProjectRuntimes = Arc::new(StdMutex::new(HashMap::new()));
+        {
+            let mut guard = runtimes.lock().unwrap();
+            for (i, socket) in sockets.iter().enumerate() {
+                let ws = dir.path().join(format!("ws-{i}"));
+                let binding = RuntimeBinding::fixed(yi_agent_subagent::binding::RuntimeHandle {
+                    socket_path: socket.clone(),
+                    workspace_root: ws.clone(),
+                    session_id: String::new(),
+                    task_id: String::new(),
+                    capability: String::new(),
+                });
+                guard.insert(ws, Ok(binding));
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let sample = daemon_sample(&runtimes);
+        let elapsed = started.elapsed();
+
+        assert!(!sample.busy, "silent daemons never prove busy");
+        let hits = daemons.hits.load(Ordering::Relaxed);
+        assert!(
+            hits < sockets.len(),
+            "once the 1000ms budget is exhausted the remaining bindings must be skipped \
+             (probed {hits} of {})",
+            sockets.len()
+        );
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "daemon_sample must stop at the 1000ms budget, took {elapsed:?}"
+        );
     }
 
     // ---- Task: running subagents 口径（严格 `running`、仅非 root） ----

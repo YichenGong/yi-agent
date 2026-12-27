@@ -348,7 +348,7 @@ where
     // 局域网直连地址：监听在非环回地址上才通告 `lanUrls`（`app-server --listen
     // ws://0.0.0.0:<port>` 是真实的纯 ws 生产入口）。取 `!is_loopback()` 也正好让
     // 本函数作为测试接缝时恒为 `None`——所有测试调用方都绑 `127.0.0.1:0`。
-    // listener 随后被 move 进 `attach_ws_frontend`,故先取地址。
+    // listener 随后被 move 进 `attach_ws_frontend_with_options`,故先取地址。
     let lan_ws_port = listener
         .local_addr()
         .ok()
@@ -443,13 +443,13 @@ where
     Ok(())
 }
 
-/// `Drop` 即 [`tokio::task::AbortHandle::abort`]:把 [`attach_ws_frontend`] spawn 出的
+/// `Drop` 即 [`tokio::task::AbortHandle::abort`]:把 [`attach_ws_frontend_with_options`] spawn 出的
 /// 监听任务绑到持有者(此处 [`serve_ws_inner`])的生命周期上。
 ///
 /// 需要的理由:tokio 的 `JoinHandle` 在 drop 时**不会**取消任务,而 `serve_ws_inner`
 /// 里的 `serve_task.abort()` 处在唯一可达路径之外(`frontend.await??` 的 `?` 会先
 /// 传播,且 `axum::serve` 的 `Ok(())` 分支不可达)。裸等 `?` 传播、或外层任务被 abort
-/// 时,若不额外持有取消句柄,`attach_ws_frontend` spawn 出的前端会脱离外层任务、继续
+/// 时,若不额外持有取消句柄,`attach_ws_frontend_with_options` spawn 出的前端会脱离外层任务、继续
 /// 接受连接——正是抽取后新出现的那条「abort 不停前端」路径。这个守卫在**所有**离开
 /// 作用域的路径(drop)上 abort 它,把 teardown 钉回可达路径。
 struct AbortOnDrop(tokio::task::AbortHandle);
@@ -460,48 +460,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// 把一个 ws 前端挂到一个**已构建**的 hub / 入站 channel / scope 表上。
-///
-/// 抽取自 [`serve_ws_inner`],负责:构造 axum `Router` 的 `/ws` 路由(握手准入
-/// ——配对码兑现、token 认证、升级后登记 scope/设备并交给 [`handle_ws`])并用
-/// `axum::serve` 服务该 listener。主循环 `serve(...)` 不在此函数内:调用方用
-/// 同一个 `inbound_rx` 驱动它,故本函数可复用来给已有主循环再挂一个前端。
-///
-/// 返回值与生命周期契约(**重要**,与抽取前内联 `axum::serve(...).await?` 的语义
-/// 有一处真实差异):
-/// - 返回的 `JoinHandle<anyhow::Result<()>>` 已 spawn 在**独立任务**上。监听错误
-///   (如 `listener.local_addr()` 失败)落在 `JoinHandle` 的 `Result` 里,**不会**
-///   自动冒泡:调用方必须 `await` 并展平(如 `handle.await??`)才能观测到它;
-///   不 await 就完全丢弃该错误。
-/// - 该任务**脱离调用方的生命周期**:tokio 在 `JoinHandle` 被 drop 时**不取消**
-///   任务。因此调用方被 abort 或提前返回,并**不会**停掉已 spawn 的前端——它会
-///   继续 accept 连接。
-/// - 要停掉前端,调用方必须持有取消柄并 abort:直接用返回的 `JoinHandle::abort()`,
-///   或先 `let h = handle.abort_handle();`(再用 `handle.await??` 观测错误)后 abort
-///   `h`。若只是 `await` 到结束,则只在监听器自身出错(罕见)时才收尾。
-pub(crate) fn attach_ws_frontend(
-    listener: tokio::net::TcpListener,
-    hub: Arc<Broadcaster>,
-    inbound_tx: mpsc::Sender<(ClientId, anyhow::Result<String>)>,
-    client_scopes: ClientScopes,
-    client_initialized: ClientInitialized,
-    device_clients: WsDeviceRegistry,
-    pairing: Arc<PairingState>,
-) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    attach_ws_frontend_with_options(
-        listener,
-        hub,
-        inbound_tx,
-        client_scopes,
-        client_initialized,
-        device_clients,
-        pairing,
-        WsFrontendOptions::default(),
-        None,
-    )
-}
-
-/// [`attach_ws_frontend`] 的可组合版本：附带同源校验开关与 fallback 路由。
+/// [`attach_ws_frontend_with_options`] 的完整版本：附带同源校验开关与 fallback 路由。
 ///
 /// `fallback` 为 `Some(r)` 时合并为 `app.fallback_service(r)`：`/ws` 路由仍优先
 /// 匹配，其余请求交给 `r`（如静态资源/SPA 前端）。当 `require_same_origin` 为

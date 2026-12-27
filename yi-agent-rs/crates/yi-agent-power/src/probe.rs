@@ -101,6 +101,16 @@ pub fn network_state(interfaces: &[InterfaceSnapshot]) -> NetworkState {
     }
 }
 
+/// `GetSystemPowerStatus` 的 `ACLineStatus` → 是否接交流电。
+///
+/// 取值约定：`0` = 电池供电，`1` = 交流电，`255` = 未知。未知不是电池：
+/// 台式机 / VM / 无电池主机常报 `255`，把它当成电池会让「插电即保活」
+/// 永久失效。所以这里只把 `0` 判成电池，其余（含 `255`）一律按接电处理。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn ac_line_status_is_on_ac(status: u8) -> bool {
+    status != 0
+}
+
 pub struct SystemPowerProbe;
 
 impl SystemPowerProbe {
@@ -186,13 +196,11 @@ mod mac {
     }
 }
 
-/// Windows 电源状态探测：`GetSystemPowerStatus` 的 `ACLineStatus == 1` 表示接交流电。
+/// Windows 电源状态探测：`GetSystemPowerStatus`，仅 `ACLineStatus == 0` 算电池。
 #[cfg(windows)]
 mod windows_impl {
+    use super::ac_line_status_is_on_ac;
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-
-    /// `ACLineStatus` 取值：0 = 电池供电，1 = 交流电，255 = 未知。
-    const AC_LINE_ONLINE: u8 = 1;
 
     pub(super) fn on_ac() -> bool {
         let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
@@ -202,7 +210,7 @@ mod windows_impl {
             // 查询失败按「接电」处理：宁可不因电池误判而放弃保活。
             return true;
         }
-        status.ACLineStatus == AC_LINE_ONLINE
+        ac_line_status_is_on_ac(status.ACLineStatus)
     }
 }
 
@@ -361,7 +369,293 @@ fn collect_interfaces() -> Option<Vec<InterfaceSnapshot>> {
     Some(snapshot_from_head(owned.head()))
 }
 
-#[cfg(not(unix))]
+/// Windows 网络接口快照：被动调用 `GetAdaptersAddresses`，不发起任何连接。
+///
+/// 过滤 `IF_TYPE_SOFTWARE_LOOPBACK` 与 `IF_TYPE_TUNNEL`；只有
+/// `OperStatus == IfOperStatusUp` 的适配器才置 `UP | RUNNING`，候选资格仍由
+/// 共享的 [`network_state`] 用「非 link-local 单播地址」判定。
+#[cfg(windows)]
+mod windows_net {
+    use super::{IFF_RUNNING_FLAG, IFF_UP_FLAG, InterfaceSnapshot};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+        IP_ADAPTER_UNICAST_ADDRESS_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
+    };
+
+    const GAA_FLAGS: u32 =
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+
+    pub(super) fn collect_interfaces() -> Option<Vec<InterfaceSnapshot>> {
+        // 两次调用协议：size = 0 的首调返回 ERROR_BUFFER_OVERFLOW 并把所需
+        // 字节数写回 `size`；第二次用足够大的缓冲区取数据。最多两轮——适配器
+        // 列表若在两次调用间变化导致再次溢出，宁可返回 `None`（Unknown）也不无限重试。
+        let mut size: u32 = 0;
+        for _ in 0..2 {
+            let mut buffer: Vec<u64> = if size == 0 {
+                Vec::new()
+            } else {
+                // `u64` 元素给缓冲区 8 字节对齐：`IP_ADAPTER_ADDRESSES_LH` 含指针与
+                // `u64` 字段，按字节 `Vec<u8>` 分配可能不对齐。
+                vec![0u64; size as usize / std::mem::size_of::<u64>() + 1]
+            };
+            let ptr = if buffer.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()
+            };
+            // SAFETY: `ptr` 为 null 或指向按 8 字节对齐、`size` 字节可写的本地缓冲；
+            // `size` 是可写变量，`GetAdaptersAddresses` 负责写入所需大小或填充缓冲。
+            let rc = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_UNSPEC),
+                    GAA_FLAGS,
+                    std::ptr::null(),
+                    ptr,
+                    &mut size,
+                )
+            };
+            match rc {
+                ERROR_SUCCESS => return Some(snapshot_from_buffer(&buffer)),
+                // 没有任何适配器是一个确定结论（Offline），不是采样失败。
+                ERROR_NO_DATA => return Some(Vec::new()),
+                ERROR_BUFFER_OVERFLOW => continue,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// 沿 `Next` 链表遍历适配器。调用方保证 `buffer` 的生命周期覆盖整个遍历：
+    /// `IP_ADAPTER_ADDRESSES_LH` 内部的指针都指向同一块缓冲。
+    fn snapshot_from_buffer(buffer: &[u64]) -> Vec<InterfaceSnapshot> {
+        let mut out = Vec::new();
+        if buffer.is_empty() {
+            return out;
+        }
+        let mut cursor = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !cursor.is_null() {
+            // SAFETY: `cursor` 指向 API 填充的链表节点，位于 `buffer` 内。
+            let adapter = unsafe { &*cursor };
+            cursor = adapter.Next;
+            if adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter.IfType == IF_TYPE_TUNNEL {
+                continue;
+            }
+            let up = adapter.OperStatus == IfOperStatusUp;
+            out.push(InterfaceSnapshot {
+                name: friendly_name(adapter),
+                flags: if up {
+                    IFF_UP_FLAG | IFF_RUNNING_FLAG
+                } else {
+                    0
+                },
+                addresses: unicast_addresses(adapter.FirstUnicastAddress),
+            });
+        }
+        out
+    }
+
+    /// 优先用 `FriendlyName`（如 "Wi-Fi"、"Ethernet"），退回到 `AdapterName`（GUID）。
+    fn friendly_name(adapter: &IP_ADAPTER_ADDRESSES_LH) -> String {
+        if !adapter.FriendlyName.is_null() {
+            let mut len = 0usize;
+            // SAFETY: 非空时 `FriendlyName` 是 NUL 结尾 UTF-16 串。
+            while unsafe { *adapter.FriendlyName.add(len) } != 0 {
+                len += 1;
+            }
+            // SAFETY: 前 len 个元素已确认可读且在 NUL 之前。
+            let units = unsafe { std::slice::from_raw_parts(adapter.FriendlyName, len) };
+            return String::from_utf16_lossy(units);
+        }
+        if !adapter.AdapterName.is_null() {
+            // SAFETY: 非空时 `AdapterName` 是 NUL 结尾 ANSI 串。
+            return unsafe { std::ffi::CStr::from_ptr(adapter.AdapterName.cast()) }
+                .to_string_lossy()
+                .into_owned();
+        }
+        String::new()
+    }
+
+    fn unicast_addresses(mut node: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> Vec<IpAddr> {
+        let mut out = Vec::new();
+        while !node.is_null() {
+            // SAFETY: `node` 是 API 填充的单播地址链表节点。
+            let entry = unsafe { &*node };
+            if let Some(ip) = socket_address_to_ip(&entry.Address) {
+                out.push(ip);
+            }
+            node = entry.Next;
+        }
+        out
+    }
+
+    /// 一条 `SOCKET_ADDRESS` → `IpAddr`。地址族不是 v4/v6 或长度不足时返回 `None`。
+    fn socket_address_to_ip(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
+        let len = usize::try_from(address.iSockaddrLength).ok()?;
+        // 至少要能容纳 `sa_family` 才能读取地址族，否则不得解引用。
+        if address.lpSockaddr.is_null() || len < std::mem::size_of::<u16>() {
+            return None;
+        }
+        // SAFETY: 非空且长度至少覆盖 `sa_family`（`ADDRESS_FAMILY` = u16）；
+        // `lpSockaddr` 来自 API 填充的 `SOCKET_ADDRESS`，不保证按结构体对齐，
+        // 因此用 `read_unaligned` 只读首字段。
+        let family = unsafe {
+            std::ptr::read_unaligned(std::ptr::addr_of!((*address.lpSockaddr).sa_family))
+        };
+        match family {
+            AF_INET => {
+                if len < std::mem::size_of::<SOCKADDR_IN>() {
+                    return None;
+                }
+                // SAFETY: 族已确认是 AF_INET 且长度足够；`read_unaligned` 拷贝一份
+                // `SOCKADDR_IN`，不要求指针对齐，读取范围也不超过长度校验。
+                let addr =
+                    unsafe { std::ptr::read_unaligned(address.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                // SAFETY: `sin_addr` 的联合体视图按网络字节序存放四个 IP 段；
+                // 地址族已确认为 AF_INET，该视图有效。
+                let octets = unsafe { addr.sin_addr.S_un.S_un_b };
+                Some(IpAddr::V4(Ipv4Addr::new(
+                    octets.s_b1,
+                    octets.s_b2,
+                    octets.s_b3,
+                    octets.s_b4,
+                )))
+            }
+            AF_INET6 => {
+                if len < std::mem::size_of::<SOCKADDR_IN6>() {
+                    return None;
+                }
+                // SAFETY: 族已确认是 AF_INET6 且长度足够；`read_unaligned` 拷贝一份
+                // `SOCKADDR_IN6`，不要求指针对齐。
+                let addr =
+                    unsafe { std::ptr::read_unaligned(address.lpSockaddr.cast::<SOCKADDR_IN6>()) };
+                // SAFETY: 地址族已确认为 AF_INET6，`u.Byte` 是 16 字节地址视图。
+                let bytes = unsafe { addr.sin6_addr.u.Byte };
+                Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+            }
+            _ => None,
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use windows_sys::Win32::Networking::WinSock::{
+            IN_ADDR, IN_ADDR_0, IN_ADDR_0_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR, SOCKADDR_IN,
+            SOCKADDR_IN6, SOCKADDR_IN6_0,
+        };
+
+        #[test]
+        fn sockaddr_in_bytes_round_trip() {
+            let mut raw = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 0,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_un_b: IN_ADDR_0_0 {
+                            s_b1: 192,
+                            s_b2: 0,
+                            s_b3: 2,
+                            s_b4: 1,
+                        },
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            let address = SOCKET_ADDRESS {
+                lpSockaddr: std::ptr::from_mut(&mut raw).cast::<SOCKADDR>(),
+                iSockaddrLength: std::mem::size_of::<SOCKADDR_IN>() as i32,
+            };
+            assert_eq!(
+                socket_address_to_ip(&address),
+                Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+            );
+        }
+
+        #[test]
+        fn sockaddr_in6_bytes_round_trip() {
+            let bytes: [u8; 16] = [
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34,
+            ];
+            let mut raw = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: bytes },
+                },
+                Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+            };
+            let address = SOCKET_ADDRESS {
+                lpSockaddr: std::ptr::from_mut(&mut raw).cast::<SOCKADDR>(),
+                iSockaddrLength: std::mem::size_of::<SOCKADDR_IN6>() as i32,
+            };
+            assert_eq!(
+                socket_address_to_ip(&address),
+                Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+            );
+        }
+
+        #[test]
+        fn null_and_short_addresses_are_skipped() {
+            let null = SOCKET_ADDRESS {
+                lpSockaddr: std::ptr::null_mut(),
+                iSockaddrLength: 0,
+            };
+            assert_eq!(socket_address_to_ip(&null), None);
+
+            // 非空指针，但长度连 `sa_family` 都装不下：读取前就必须拒绝。
+            let mut too_short: [u8; 1] = [0];
+            let short_header = SOCKET_ADDRESS {
+                lpSockaddr: std::ptr::from_mut(&mut too_short).cast::<SOCKADDR>(),
+                iSockaddrLength: 1,
+            };
+            assert_eq!(socket_address_to_ip(&short_header), None);
+
+            // 族字段可读且是 AF_INET，但长度不足以容纳整个 `SOCKADDR_IN`。
+            let mut raw = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 0,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_un_b: IN_ADDR_0_0 {
+                            s_b1: 192,
+                            s_b2: 0,
+                            s_b3: 2,
+                            s_b4: 1,
+                        },
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            let truncated = SOCKET_ADDRESS {
+                lpSockaddr: std::ptr::from_mut(&mut raw).cast::<SOCKADDR>(),
+                iSockaddrLength: 4,
+            };
+            assert_eq!(socket_address_to_ip(&truncated), None);
+
+            // 负长度同样拒绝（`usize::try_from` 失败）。
+            let negative = SOCKET_ADDRESS {
+                lpSockaddr: std::ptr::from_mut(&mut raw).cast::<SOCKADDR>(),
+                iSockaddrLength: -1,
+            };
+            assert_eq!(socket_address_to_ip(&negative), None);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn collect_interfaces() -> Option<Vec<InterfaceSnapshot>> {
+    windows_net::collect_interfaces()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn collect_interfaces() -> Option<Vec<InterfaceSnapshot>> {
     None
 }
@@ -387,6 +681,16 @@ mod tests {
 
     fn state_of(name: &str, flags: u32, addresses: &[&str]) -> NetworkState {
         network_state(&[interface(name, flags, addresses)])
+    }
+
+    #[test]
+    fn ac_line_status_treats_only_zero_as_battery() {
+        assert!(!ac_line_status_is_on_ac(0), "0 means battery");
+        assert!(ac_line_status_is_on_ac(1), "1 means AC");
+        assert!(
+            ac_line_status_is_on_ac(255),
+            "255 (unknown, typical on desktops/VMs) must count as AC, not battery"
+        );
     }
 
     #[test]

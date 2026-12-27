@@ -10,6 +10,14 @@ use std::process::Command;
 
 use yi_agent_kanban_core::card_id::slug;
 
+/// A `git` command with the shared isolation flags
+/// (null stdin, no terminal prompt, no pager, no console window).
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    yi_agent_paths::process_util::configure_git_command(&mut cmd);
+    cmd
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum MergeOutcome {
     Merged,
@@ -24,7 +32,7 @@ pub struct BaseWorktree {
 }
 
 pub fn default_branch(project_root: &Path) -> String {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(project_root)
         .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
@@ -44,7 +52,7 @@ pub fn default_branch(project_root: &Path) -> String {
 
 /// `source` 是否已并入 `base`（即 base 是 source 的祖先，或两者相等）。
 pub fn branch_merged_into(project_root: &Path, source: &str, base: &str) -> bool {
-    Command::new("git")
+    git_command()
         .arg("-C")
         .arg(project_root)
         .args(["merge-base", "--is-ancestor", source, base])
@@ -54,7 +62,7 @@ pub fn branch_merged_into(project_root: &Path, source: &str, base: &str) -> bool
 }
 
 pub fn source_branch_exists(project_root: &Path, source: &str) -> bool {
-    Command::new("git")
+    git_command()
         .arg("-C")
         .arg(project_root)
         .args([
@@ -70,7 +78,7 @@ pub fn source_branch_exists(project_root: &Path, source: &str) -> bool {
 
 /// base 已被检出的 worktree 路径（通常是主检出）。
 fn worktree_for_branch(project_root: &Path, base: &str) -> Option<PathBuf> {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(project_root)
         .args(["worktree", "list", "--porcelain"])
@@ -112,7 +120,7 @@ pub fn prepare(project_root: &Path, base: &str) -> Result<BaseWorktree, String> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(project_root)
         .args(["worktree", "add"])
@@ -134,7 +142,7 @@ pub fn prepare(project_root: &Path, base: &str) -> Result<BaseWorktree, String> 
 
 pub fn run(wt: &Path, source: &str, base: &str) -> MergeOutcome {
     let message = format!("merge {source} into {base} (kanban)");
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(wt)
         .args(["merge", "--no-ff", source, "-m", &message])
@@ -147,14 +155,14 @@ pub fn run(wt: &Path, source: &str, base: &str) -> MergeOutcome {
         return MergeOutcome::Merged;
     }
     // 失败：有未合并路径 = 冲突；一律先 abort 复原，保持 base worktree 干净可重试。
-    let unmerged = Command::new("git")
+    let unmerged = git_command()
         .arg("-C")
         .arg(wt)
         .args(["diff", "--name-only", "--diff-filter=U"])
         .output()
         .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false);
-    let _ = Command::new("git")
+    let _ = git_command()
         .arg("-C")
         .arg(wt)
         .args(["merge", "--abort"])
@@ -171,7 +179,7 @@ pub fn cleanup(wt: &BaseWorktree) {
     if !wt.created {
         return;
     }
-    let _ = Command::new("git")
+    let _ = git_command()
         .arg("-C")
         .arg(&wt.path)
         .args(["worktree", "remove", "--force"])
@@ -212,7 +220,7 @@ const IN_PROGRESS_GIT_MARKERS: [&str; 7] = [
 /// 刻意**不**看 `git status` 是否干净：用户临时笔记、未跟踪文件都不代表合并
 /// 出了事，把它们当阻塞只会制造噪音。
 pub fn check_target_git_clean(project_root: &Path) -> Result<TargetGitState, String> {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(project_root)
         .args(["rev-parse", "--git-dir"])
@@ -263,7 +271,7 @@ mod tests {
     fn repo(dir: &Path) {
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git")
+                git_command()
                     .arg("-C")
                     .arg(dir)
                     .args(args)
@@ -286,7 +294,7 @@ mod tests {
     /// 已随「合并在会话里由模型执行」一并删除（spec D11），故这里不再对外暴露。
     /// 留着它只为下面两条断言：合并/冲突中止之后 base worktree 必须干净可重试。
     fn is_dirty(wt: &Path) -> bool {
-        Command::new("git")
+        git_command()
             .arg("-C")
             .arg(wt)
             .args(["status", "--porcelain"])
@@ -301,7 +309,7 @@ mod tests {
         repo(dir.path());
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git")
+                git_command()
                     .arg("-C")
                     .arg(dir.path())
                     .args(args)
@@ -336,7 +344,7 @@ mod tests {
         repo(dir.path());
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git")
+                git_command()
                     .arg("-C")
                     .arg(dir.path())
                     .args(args)
@@ -378,7 +386,7 @@ mod tests {
 
         // Initialize a real git repo.
         assert!(
-            Command::new("git")
+            git_command()
                 .arg("-C")
                 .arg(dir.path())
                 .args(["init", "-q"])

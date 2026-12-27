@@ -48,6 +48,10 @@ pub struct SandboxController {
     switch: YoloSwitch,
     base: SandboxMode,
     promotable: bool,
+    /// Carry-along opt-in flag for `SandboxPolicy::with_controller`, so every
+    /// assembly site that builds a controller can wire the Windows opt-in once
+    /// and have it reach both the shell tool and the process manager.
+    windows_allow_unsandboxed: bool,
 }
 
 impl SandboxController {
@@ -58,7 +62,22 @@ impl SandboxController {
             switch,
             base,
             promotable,
+            windows_allow_unsandboxed: false,
         }
+    }
+
+    /// Opt in (or back out) to running restricted modes unsandboxed on Windows.
+    ///
+    /// Carried into every [`SandboxPolicy::with_controller`] built from this
+    /// controller, including the shell tool and the process manager.
+    pub fn with_windows_allow_unsandboxed(mut self, allow: bool) -> Self {
+        self.windows_allow_unsandboxed = allow;
+        self
+    }
+
+    /// Whether restricted modes may run unsandboxed on Windows.
+    pub fn windows_allow_unsandboxed(&self) -> bool {
+        self.windows_allow_unsandboxed
     }
 
     /// The construction-time baseline as `(mode, promotable)`.
@@ -112,6 +131,7 @@ impl SandboxPolicy {
         extra_writable_roots: Vec<PathBuf>,
         controller: SandboxController,
     ) -> Self {
+        let windows_allow_unsandboxed = controller.windows_allow_unsandboxed();
         let mut writable_roots = Vec::with_capacity(1 + extra_writable_roots.len());
         writable_roots.push(canonicalize_root(workspace_root));
         writable_roots.extend(
@@ -124,7 +144,7 @@ impl SandboxPolicy {
         Self {
             controller,
             writable_roots,
-            windows_allow_unsandboxed: false,
+            windows_allow_unsandboxed,
         }
     }
 
@@ -144,6 +164,33 @@ impl SandboxPolicy {
 
     pub fn mode(&self) -> SandboxMode {
         self.controller.effective()
+    }
+
+    /// Whether the running command is actually backed by an OS-level sandbox.
+    ///
+    /// Windows has no filesystem/network sandbox backend in this build (the Job
+    /// Object only guards process-tree lifetime), so it is never effectively
+    /// sandboxed there. On Unix only `DangerFullAccess` is unsandboxed.
+    pub fn is_effectively_sandboxed(&self) -> bool {
+        is_effectively_sandboxed_for_platform(cfg!(windows), self.controller.effective())
+    }
+
+    /// A clear warning when commands run without OS-level isolation on Windows
+    /// because the unsandboxed opt-in is active. `None` everywhere else.
+    pub fn windows_unsandboxed_notice(&self) -> Option<&'static str> {
+        windows_unsandboxed_notice_for_platform(
+            cfg!(windows),
+            self.controller.effective(),
+            self.windows_allow_unsandboxed,
+        )
+    }
+
+    /// The canonicalized roots this policy allows writes inside.
+    ///
+    /// Used by `ProcessManager::resolve_cwd` to reject a working directory
+    /// outside the configured workspace/extra roots.
+    pub fn writable_roots(&self) -> &[PathBuf] {
+        &self.writable_roots
     }
 
     /// Whether the session gets a write/edit tool surface.
@@ -207,6 +254,25 @@ impl SandboxPolicy {
 
 fn canonicalize_root(root: &Path) -> PathBuf {
     root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn is_effectively_sandboxed_for_platform(is_windows: bool, mode: SandboxMode) -> bool {
+    !is_windows && mode != SandboxMode::DangerFullAccess
+}
+
+const WINDOWS_UNSANDBOXED_NOTICE: &str = "Windows has no OS-level filesystem/network sandbox backend; \
+     commands run without file or network isolation. Set windows_strict_sandbox = true to fail closed.";
+
+fn windows_unsandboxed_notice_for_platform(
+    is_windows: bool,
+    mode: SandboxMode,
+    allow_unsandboxed: bool,
+) -> Option<&'static str> {
+    if is_windows && mode != SandboxMode::DangerFullAccess && allow_unsandboxed {
+        Some(WINDOWS_UNSANDBOXED_NOTICE)
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -539,5 +605,85 @@ mod tests {
                 "got {program}"
             );
         }
+    }
+
+    #[test]
+    fn is_effectively_sandboxed_reflects_platform_and_mode() {
+        let ww = SandboxPolicy::new(SandboxMode::WorkspaceWrite, Path::new("/tmp"), vec![]);
+        let ro = SandboxPolicy::new(SandboxMode::ReadOnly, Path::new("/tmp"), vec![]);
+        let full = SandboxPolicy::new(SandboxMode::DangerFullAccess, Path::new("/tmp"), vec![]);
+        assert_eq!(ww.is_effectively_sandboxed(), !cfg!(windows));
+        assert_eq!(ro.is_effectively_sandboxed(), !cfg!(windows));
+        assert!(!full.is_effectively_sandboxed());
+        // Windows 分支用平台参数化辅助函数钉住:`cfg!(windows)` 是编译期常量,
+        // 该套件在 macOS 上跑,只能这样覆盖 Windows 语义。
+        assert!(!is_effectively_sandboxed_for_platform(
+            true,
+            SandboxMode::WorkspaceWrite
+        ));
+        assert!(!is_effectively_sandboxed_for_platform(
+            true,
+            SandboxMode::ReadOnly
+        ));
+        assert!(is_effectively_sandboxed_for_platform(
+            false,
+            SandboxMode::WorkspaceWrite
+        ));
+        assert!(is_effectively_sandboxed_for_platform(
+            false,
+            SandboxMode::ReadOnly
+        ));
+        assert!(!is_effectively_sandboxed_for_platform(
+            false,
+            SandboxMode::DangerFullAccess
+        ));
+    }
+
+    #[test]
+    fn windows_unsandboxed_notice_only_warns_for_restricted_opted_in_windows() {
+        let opted = SandboxPolicy::new(SandboxMode::WorkspaceWrite, Path::new("/tmp"), vec![])
+            .with_windows_allow_unsandboxed(true);
+        assert_eq!(opted.windows_unsandboxed_notice().is_some(), cfg!(windows));
+        let closed = SandboxPolicy::new(SandboxMode::WorkspaceWrite, Path::new("/tmp"), vec![]);
+        assert!(closed.windows_unsandboxed_notice().is_none());
+        assert!(
+            windows_unsandboxed_notice_for_platform(true, SandboxMode::WorkspaceWrite, true)
+                .is_some()
+        );
+        assert!(
+            windows_unsandboxed_notice_for_platform(true, SandboxMode::ReadOnly, true).is_some()
+        );
+        assert!(
+            windows_unsandboxed_notice_for_platform(true, SandboxMode::DangerFullAccess, true)
+                .is_none()
+        );
+        assert!(
+            windows_unsandboxed_notice_for_platform(true, SandboxMode::WorkspaceWrite, false)
+                .is_none()
+        );
+        assert!(
+            windows_unsandboxed_notice_for_platform(false, SandboxMode::WorkspaceWrite, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn controller_opt_in_propagates_to_policy() {
+        let sw = yi_agent_core::autonomy::YoloSwitch::new(false);
+        let ctrl = SandboxController::new(sw, SandboxMode::WorkspaceWrite, false)
+            .with_windows_allow_unsandboxed(true);
+        assert!(ctrl.windows_allow_unsandboxed());
+        let policy = SandboxPolicy::with_controller(Path::new("/tmp"), vec![], ctrl);
+        assert!(policy.windows_allow_unsandboxed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn production_like_windows_policy_runs_commands_once_opted_in() {
+        let dir = TempDir::new().unwrap();
+        let policy = SandboxPolicy::new(SandboxMode::WorkspaceWrite, dir.path(), vec![])
+            .with_windows_allow_unsandboxed(true);
+        assert!(policy.command("echo ok", dir.path()).is_ok());
+        assert!(policy.process_command("echo ok", dir.path()).is_ok());
     }
 }

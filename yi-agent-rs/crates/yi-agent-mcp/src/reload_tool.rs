@@ -51,12 +51,11 @@ impl McpReloadTool {
         if let Some(reason) = self.blocklist.as_ref().and_then(|f| f(cmd)) {
             return Err(format!("command {cmd:?} 被安全策略拒绝: {reason}"));
         }
-        if cmd.contains('/') {
-            let p = Path::new(cmd);
-            if !p.is_absolute() {
-                return Err(format!("command {cmd:?} 含 '/' 但不是绝对路径"));
+        if is_path_form(cmd) {
+            if !is_absolute_path_form(cmd) {
+                return Err(format!("command {cmd:?} 是路径形态但不是绝对路径"));
             }
-            if !p.exists() {
+            if !Path::new(cmd).exists() {
                 return Err(format!("command {cmd:?} 不存在"));
             }
         }
@@ -143,6 +142,10 @@ impl Tool for McpReloadTool {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
                     "description": "stdio：环境变量；可用 ${VAR} 引用已存在的环境变量"
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "stdio：子进程工作目录；缺省继承当前项目目录"
                 },
                 "url": {
                     "type": "string",
@@ -234,10 +237,48 @@ fn parse_spec(args: &Value) -> Result<ServerConfig, String> {
             })
             .unwrap_or_default(),
         env: str_map(args.get("env")),
+        cwd: args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(PathBuf::from),
         url: args.get("url").and_then(Value::as_str).map(str::to_string),
         headers: str_map(args.get("headers")),
         enabled: true,
     })
+}
+
+/// 路径形态：含 `/` 或 `\`，或带 Windows 盘符前缀（`C:`）。
+///
+/// 裸命令名（`npx`、`uvx`）走 PATH 解析，不在此列。
+fn is_path_form(cmd: &str) -> bool {
+    cmd.contains('/') || cmd.contains('\\') || has_windows_drive_prefix(cmd)
+}
+
+/// `X:` 开头（X 为 ASCII 字母）。
+fn has_windows_drive_prefix(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// 绝对路径形态：本机 `Path::is_absolute`，或 Windows 盘符绝对路径
+/// (`C:\...` / `C:/...`)，或 UNC (`\\server\share...` / `//server/...`)。
+///
+/// 跨平台判定：在 macOS 上也要把 `C:\x` 认成绝对路径，才能走到「存在性检查失败」
+/// 这条正确报错，而不是误报「不是绝对路径」。
+fn is_absolute_path_form(cmd: &str) -> bool {
+    if Path::new(cmd).is_absolute() {
+        return true;
+    }
+    let bytes = cmd.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    cmd.starts_with("\\\\") || cmd.starts_with("//")
 }
 
 fn str_map(v: Option<&Value>) -> BTreeMap<String, String> {
@@ -329,6 +370,7 @@ mod tests {
             command: Some("npx".into()),
             args: vec![],
             env: BTreeMap::new(),
+            cwd: None,
             url: None,
             headers: BTreeMap::new(),
             enabled: true,
@@ -441,6 +483,7 @@ mod tests {
             command: Some("npx".into()),
             args: vec!["-y".into(), "pkg".into()],
             env: BTreeMap::new(),
+            cwd: None,
             url: None,
             headers: BTreeMap::new(),
             enabled: true,
@@ -659,5 +702,72 @@ mod tests {
         assert_eq!(report.skipped_backoff_names(), vec!["alpha", "zeta"]);
         let empty = crate::manager::ReloadReport { servers: vec![] };
         assert!(empty.skipped_backoff_names().is_empty());
+    }
+
+    // ---- check_command:Windows 路径形态 ----
+
+    fn spec_with_command(cmd: &str) -> ServerConfig {
+        ServerConfig {
+            command: Some(cmd.into()),
+            ..dummy_spec()
+        }
+    }
+
+    #[test]
+    fn check_command_rejects_relative_windows_path_forms() {
+        let dir = TempDir::new().unwrap();
+        let tool = McpReloadTool::new(empty_manager(), dir.path());
+        // 反斜杠、正斜杠、盘符相对路径都算「路径形态」,必须绝对且存在。
+        for cmd in [r"sub\bin.exe", r"sub/bin.exe", r"C:relative\bin.exe"] {
+            let err = tool
+                .check_command(&spec_with_command(cmd))
+                .expect_err(&format!("{cmd} must be rejected as a relative path"));
+            assert!(
+                err.contains("不是绝对路径"),
+                "{cmd} must be rejected as non-absolute, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_command_treats_windows_absolute_path_as_path_and_requires_existence() {
+        let dir = TempDir::new().unwrap();
+        let tool = McpReloadTool::new(empty_manager(), dir.path());
+        // 盘符绝对路径与 UNC 路径都不得走「裸命令名」放行通道。
+        for cmd in [
+            r"C:\nonexistent-yi-agent\mcp.exe",
+            r"\\server\share\bin.exe",
+        ] {
+            let err = tool
+                .check_command(&spec_with_command(cmd))
+                .expect_err(&format!("{cmd} must be rejected as missing"));
+            assert!(
+                err.contains("不存在"),
+                "{cmd} must fail the existence check, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_command_accepts_existing_absolute_path() {
+        let dir = TempDir::new().unwrap();
+        let exe = dir.path().join("server.sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let tool = McpReloadTool::new(empty_manager(), dir.path());
+        let spec = spec_with_command(&exe.to_string_lossy());
+        assert_eq!(tool.check_command(&spec), Ok(()));
+    }
+
+    #[test]
+    fn check_command_accepts_bare_command_names() {
+        let dir = TempDir::new().unwrap();
+        let tool = McpReloadTool::new(empty_manager(), dir.path());
+        for cmd in ["npx", "uvx", "node"] {
+            assert_eq!(
+                tool.check_command(&spec_with_command(cmd)),
+                Ok(()),
+                "bare command {cmd} must be allowed"
+            );
+        }
     }
 }

@@ -55,7 +55,7 @@ pub fn deliver_card_with_deps(
     let text = serde_json::to_string_pretty(&body).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &path)
 }
 
 /// 投递一张合并卡：`{"id","kind":"merge","source","base"[,"origin_card"]}`。
@@ -76,7 +76,7 @@ pub fn deliver_merge_card(
     let text = serde_json::to_string_pretty(&body).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &path)
 }
 
 /// 提升投递的文件路径：`<state_dir>/inbox/<id>.promote.json`。
@@ -104,7 +104,7 @@ pub fn deliver_prequeued_card(
     let text = serde_json::to_string_pretty(&body).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &path)
 }
 
 /// 投递一次提升：`{"kind":"promote","id","spec_path","plan_path"[,"title"]}`。
@@ -148,7 +148,7 @@ pub fn deliver_promote_card_with_deps(
     let text = serde_json::to_string_pretty(&body).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &path)
 }
 
 /// `inbox/` 里**尚未被消费**、且将来会是一张可被依赖的卡的 id 集合。

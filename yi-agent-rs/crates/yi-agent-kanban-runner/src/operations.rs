@@ -328,7 +328,8 @@ impl OperationLedger {
             file.sync_all()
                 .map_err(|error| LedgerError::Io(error.to_string()))?;
         }
-        std::fs::rename(&temp, &self.path).map_err(|error| LedgerError::Io(error.to_string()))
+        yi_agent_paths::fs_atomic::replace_file_atomic(&temp, &self.path)
+            .map_err(|error| LedgerError::Io(error.to_string()))
     }
 
     /// 账本自己的锁。与 `board.lock` 分开：两者保护的是不同文件，共用一个
