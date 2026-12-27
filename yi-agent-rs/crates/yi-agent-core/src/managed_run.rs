@@ -279,6 +279,9 @@ pub(crate) fn queue_event_bytes(event: &AgentEvent) -> usize {
     match event {
         AgentEvent::AssistantText(text)
         | AgentEvent::DecodeDelta(text)
+        | AgentEvent::ToolCallInputDelta {
+            partial_json: text, ..
+        }
         | AgentEvent::ReasoningDelta { text, .. }
         | AgentEvent::Notice { text, .. }
         | AgentEvent::ToolOutputDelta { text, .. } => OVERHEAD + text.len(),
@@ -316,6 +319,15 @@ pub(crate) fn split_event_for_queue(event: AgentEvent, max_bytes: usize) -> Vec<
             .into_iter()
             .map(AgentEvent::DecodeDelta)
             .collect(),
+        AgentEvent::ToolCallInputDelta { id, partial_json } if partial_json.len() > max => {
+            split_utf8(&partial_json, max)
+                .into_iter()
+                .map(|chunk| AgentEvent::ToolCallInputDelta {
+                    id: id.clone(),
+                    partial_json: chunk,
+                })
+                .collect()
+        }
         AgentEvent::ToolOutputDelta { id, stream, text } if text.len() > max => {
             split_utf8(&text, max)
                 .into_iter()

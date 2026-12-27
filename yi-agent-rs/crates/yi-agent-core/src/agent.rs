@@ -483,6 +483,16 @@ pub enum AgentEvent {
     /// assistant-visible text (e.g. tool-call argument JSON). Used by the
     /// status bar for flow-style decode estimation during tool-call turns.
     DecodeDelta(String),
+    /// Model started streaming a tool call header (before arguments finish).
+    ToolCallStart {
+        id: String,
+        name: String,
+    },
+    /// Incremental JSON argument chunk for an in-flight streaming tool call.
+    ToolCallInputDelta {
+        id: String,
+        partial_json: String,
+    },
     Done {
         reason: DoneReason,
     },
@@ -3722,13 +3732,11 @@ async fn accumulate_provider_stream(
     let frag_leases: Arc<std::sync::Mutex<Vec<crate::run_budget::BudgetLease>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let charge = Arc::clone(&frag_leases);
-    // `accumulate_stream_guarded` consumes `ToolUseStart` internally (it opens
-    // the tool-call entry) and never forwards it to `on_event`, so the match
-    // arms below only ever see text/usage/tool-delta/reasoning events. Tap the
-    // raw stream instead: the tool header IS the model's first token, and
-    // providers that buffer arguments flush `ToolUseDelta` much later. Marking
-    // TTFT here keeps that buffering wait inside `decode_ms` instead of letting
-    // it masquerade as a decode spike.
+    // The tool header IS the model's first token, and providers that buffer
+    // arguments flush `ToolUseDelta` much later. Marking TTFT here keeps that
+    // buffering wait inside `decode_ms` instead of letting it masquerade as a
+    // decode spike. Tapping the raw stream covers fragments `accumulate_stream_guarded`
+    // drops (empty id/name); valid ones are also forwarded to the callback below.
     let stream = stream.by_ref().map({
         let first_token_at = Arc::clone(&first_token_at);
         move |event| {
@@ -3751,8 +3759,16 @@ async fn accumulate_provider_stream(
                     usage: u,
                 });
             }
-            ProviderEvent::ToolUseDelta { partial_json, .. } => {
+            ProviderEvent::ToolUseStart { id, name } => {
+                mark_first_token(&first_token_at, true);
+                let _ = tx.try_send(AgentEvent::ToolCallStart { id, name });
+            }
+            ProviderEvent::ToolUseDelta { id, partial_json } => {
                 mark_first_token(&first_token_at, !partial_json.is_empty());
+                let _ = tx.try_send(AgentEvent::ToolCallInputDelta {
+                    id,
+                    partial_json: partial_json.clone(),
+                });
                 let _ = tx.try_send(AgentEvent::DecodeDelta(partial_json));
             }
             ProviderEvent::ReasoningDelta { text, kind } => {
