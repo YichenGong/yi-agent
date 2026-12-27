@@ -190,7 +190,7 @@ impl McpConfig {
         body.push('\n');
         let tmp = dir.join(format!(".mcp.json.tmp.{}", std::process::id()));
         std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
-        if let Err(e) = std::fs::rename(&tmp, &path) {
+        if let Err(e) = yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &path) {
             // 别把临时文件留在用户项目里。
             let _ = std::fs::remove_file(&tmp);
             return Err(e).with_context(|| format!("rename into {}", path.display()));

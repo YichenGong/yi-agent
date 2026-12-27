@@ -84,7 +84,7 @@ fn write(dir: &Path, registry: &Registry) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(registry).map_err(std::io::Error::other)?;
     let tmp = dir.join("resident-daemons.json.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(tmp, registry_path(dir))
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &registry_path(dir))
 }
 
 /// 登记「`project` 需要常驻 daemon，请求者 `requester`」。幂等：重复登记只把

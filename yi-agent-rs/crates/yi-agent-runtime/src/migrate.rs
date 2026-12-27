@@ -322,7 +322,7 @@ fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
     {
         std::fs::write(&tmp, text)?;
     }
-    std::fs::rename(&tmp, path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)
 }
 
 /// A 类键迁移的结果。与 [`MigrationOutcome`] 分开：模型键与运行参数是两条独立
@@ -448,6 +448,9 @@ pub fn migrate_env_settings(
                 "YI_AGENT_YOLO is no longer read; pass --yolo on every launch instead"
             );
         }
+        // 源文件迁移（`.env` → `.env.migrated`）刻意不用 `replace_file_atomic`：
+        // 该 helper 失败时会删除第一个参数，而这里第一个参数是用户唯一的明文
+        // key 副本；rename 失败必须原样保留 `.env`。
         return match std::fs::rename(env_path, env_path.with_file_name(".env.migrated")) {
             Ok(()) => EnvMigrationOutcome::DroppedOnly,
             Err(error) => EnvMigrationOutcome::SettingsNotWritable {
@@ -531,6 +534,7 @@ pub fn migrate_env_settings(
     }
 
     // 3) 最后改名 `.env`：保留唯一一份明文 key 供用户取回。
+    // 源文件迁移同上：失败时保留 `.env` 而不是删掉它。
     let renamed = env_path.with_file_name(".env.migrated");
     if let Err(error) = std::fs::rename(env_path, &renamed) {
         return EnvMigrationOutcome::EnvUnreadable {
@@ -602,7 +606,7 @@ fn save_websearch_config(
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!("websearch.json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)
 }
 
 /// 把 A 类迁移结果记成日志。`NothingToDo` 是常态，静默。

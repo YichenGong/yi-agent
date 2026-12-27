@@ -315,7 +315,7 @@ fn cancelled_reason(command: &str) -> String {
 fn write_atomic(dir: &Path, file: &str, contents: &str) -> std::io::Result<()> {
     let tmp = dir.join(format!(".{file}.refresh.tmp"));
     std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, dir.join(file)).inspect_err(|_| {
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &dir.join(file)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }

@@ -72,6 +72,34 @@ pub fn read_layer(path: &Path) -> Option<SwitchValue> {
     parse_switch_json(&text)
 }
 
+/// 跨进程排他锁：打开 sibling `.<filename>.lock` 并阻塞取 `flock`。
+///
+/// `preferences.json` 同时被桌面侧车与 kanban 插件读写，只靠进程内串行化会
+/// 互相覆盖掉顶层键。锁文件永不 unlink，drop 关闭描述符即释放。
+fn acquire_cross_process_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("preferences.json");
+    let lock_path = path.with_file_name(format!(".{file_name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// 写一层偏好：读-改-写整个 JSON 对象（保留 `subagent_runtime` 等其他键），
 /// 只设置新键 `superpowers_kanban`；temp + rename 原子替换。
 ///
@@ -80,6 +108,7 @@ pub fn write_layer(path: &Path, value: SwitchValue) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _lock = acquire_cross_process_lock(path)?;
     let mut object = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -93,7 +122,7 @@ pub fn write_layer(path: &Path, value: SwitchValue) -> std::io::Result<()> {
         .map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)
 }
 
 /// 读任意布尔偏好键（如 `board_auto_merge`）。缺失/损坏/类型不符一律 `None`。
@@ -108,6 +137,7 @@ pub fn write_bool(path: &Path, key: &str, value: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _lock = acquire_cross_process_lock(path)?;
     let mut object = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -118,7 +148,7 @@ pub fn write_bool(path: &Path, key: &str, value: bool) -> std::io::Result<()> {
         .map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)
 }
 
 #[cfg(test)]

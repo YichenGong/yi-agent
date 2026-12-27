@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::device_store::{Device, DeviceStore};
 use crate::protocol::Scope;
+use crate::settings_store::acquire_cross_process_lock;
 
 /// 配对码有效期。
 pub const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
@@ -163,7 +164,7 @@ impl PairingState {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &self.codes_path)
+        yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &self.codes_path)
     }
 
     fn read_local_devices(&self) -> LocalDeviceIndex {
@@ -192,7 +193,7 @@ impl PairingState {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        std::fs::rename(&tmp, &self.local_device_path)
+        yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &self.local_device_path)
     }
 
     /// 铸一枚一次性配对码(默认 `Control` scope)。桌面端拿到后渲染二维码/明文。
@@ -210,6 +211,16 @@ impl PairingState {
         let code = short_code();
         let expires_at = now_epoch_secs() + PAIR_CODE_TTL.as_secs() as i64;
         let _guard = self.codes_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = match acquire_cross_process_lock(&self.codes_path) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to lock pairing.json; the pairing code may not persist"
+                );
+                None
+            }
+        };
         let mut file = self.read_codes();
         file.codes.push(StoredCode {
             code: code.clone(),
@@ -230,6 +241,8 @@ impl PairingState {
     pub fn redeem(&self, code: &str, device_name: &str) -> Result<(Device, String), PairError> {
         let scope = {
             let _guard = self.codes_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let _file_lock =
+                acquire_cross_process_lock(&self.codes_path).map_err(|_| PairError::InvalidCode)?;
             // `read_codes` 已剪掉过期项:命中即未过期。
             let mut file = self.read_codes();
             let Some(pos) = file.codes.iter().position(|c| c.code == code) else {
@@ -292,6 +305,16 @@ impl PairingState {
     /// 无界增长。明文 token 记在 [`LocalDeviceIndex`] 里正是为了能原样复取。
     pub fn seed_local_device(&self, name: &str) -> String {
         let _guard = self.local_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = match acquire_cross_process_lock(&self.local_device_path) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to lock local-device.json; a restart may mint a new bridge token"
+                );
+                None
+            }
+        };
         let mut index = self.read_local_devices();
 
         // 已铸过:确认设备表里那台设备还在(未被 revoke),在则复用其 token。
@@ -331,6 +354,7 @@ impl PairingState {
     #[cfg(test)]
     fn insert_expired_code(&self, code: &str) {
         let _guard = self.codes_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = acquire_cross_process_lock(&self.codes_path).expect("lock pairing file");
         let mut file = self.read_codes();
         file.codes.push(StoredCode {
             code: code.to_string(),
@@ -614,6 +638,40 @@ mod tests {
         let state = PairingState::new(DeviceStore::new(devices_path));
         let (device, _) = state.redeem("LEGACY01", "Legacy").unwrap();
         assert_eq!(device.scope, Scope::Control);
+    }
+
+    /// 跨实例并发铸码：8 个各自独立的 `PairingState`（模拟 8 个进程）同时对同一份
+    /// `pairing.json` 做读-改-写。跨进程文件锁必须覆盖整个读-改-写，否则后写者会
+    /// 用自己读到的旧快照覆盖掉别人刚铸的码——8 枚码必须全部幸存。
+    #[test]
+    fn concurrent_create_code_preserves_all_codes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let devices = dir.path().join("devices.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let devices = devices.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let state = PairingState::new(DeviceStore::new(devices));
+                barrier.wait();
+                state.create_code().code
+            }));
+        }
+        let codes: Vec<String> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let file: CodesFile = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("pairing.json")).unwrap(),
+        )
+        .unwrap();
+        for code in &codes {
+            assert!(
+                file.codes.iter().any(|stored| &stored.code == code),
+                "pairing code {code} was lost"
+            );
+        }
     }
 
     fn device_file_contains_code(path: &std::path::Path, code: &str) -> bool {

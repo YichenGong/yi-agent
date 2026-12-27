@@ -316,7 +316,29 @@ fn writer_registry() -> &'static Mutex<std::collections::HashMap<PathBuf, &'stat
 
 /// 规范化绝对路径：同一文件的不同写法必须映射到同一把锁、同一个实例。
 pub(crate) fn lock_key(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if cfg!(windows) {
+        PathBuf::from(normalize_lock_key_str(
+            true,
+            absolute.to_string_lossy().as_ref(),
+        ))
+    } else {
+        // 非 Windows 保持原样（避免 `to_string_lossy` 往返丢非 UTF-8 字节）。
+        absolute
+    }
+}
+
+/// 平台参数化的 `lock_key` 规范化：Windows 剥 `\\?\` 前缀并转小写。
+///
+/// 同一文件在 Windows 上可能写成 `\\?\C:\Users\Alice\settings.json` 与
+/// `c:\users\alice\settings.json`；两者必须映射到同一把进程内锁。非 Windows
+/// 原样返回（区分大小写）。
+pub(crate) fn normalize_lock_key_str(is_windows: bool, raw: &str) -> String {
+    if !is_windows {
+        return raw.to_string();
+    }
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    stripped.to_ascii_lowercase()
 }
 
 /// 本进程内该路径的 writer 锁。
@@ -530,7 +552,7 @@ fn write_prepared_temp_then_rename(path: &Path, raw: &Value) -> Result<(), Setti
     }
     drop(file);
 
-    replace_file_atomic(&tmp_path, path).map_err(|error| {
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp_path, path).map_err(|error| {
         let _ = std::fs::remove_file(&tmp_path);
         SettingsError::Io(error.to_string())
     })?;
@@ -543,36 +565,6 @@ fn write_prepared_temp_then_rename(path: &Path, raw: &Value) -> Result<(), Setti
         );
     }
     Ok(())
-}
-
-/// 原子替换：Unix 直接 `fs::rename`；Windows 上杀软/索引器可能短暂占用目标
-/// 文件，`rename` 会瞬时返回 `PermissionDenied` / `AlreadyExists`，按
-/// 10/20/30/40/50 ms 退避重试。
-fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(tmp, dst)
-    }
-    #[cfg(windows)]
-    {
-        const BACKOFF_MS: [u64; 5] = [10, 20, 30, 40, 50];
-        let mut attempt = 0;
-        loop {
-            match std::fs::rename(tmp, dst) {
-                Ok(()) => return Ok(()),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
-                    ) && attempt < BACKOFF_MS.len() =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
 }
 
 /// 排他创建本次唯一的临时文件；0600 由创建模式给定，umask 只会更严。
@@ -738,7 +730,7 @@ mod tests {
 
     use super::{
         CommitFault, MAX_DOCUMENT_BYTES, PatchMode, commit_patch, inject_commit_fault,
-        lock_file_path, timed_out_stage,
+        lock_file_path, normalize_lock_key_str, timed_out_stage,
     };
     use crate::settings::{SettingsError, load_from};
 
@@ -1245,5 +1237,20 @@ mod tests {
             "no lock file on a rejected patch"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn normalize_lock_key_windows_strips_verbatim_prefix_and_lowercases() {
+        assert_eq!(
+            normalize_lock_key_str(true, r"\\?\C:\Users\Alice\settings.json"),
+            normalize_lock_key_str(true, r"c:\users\alice\settings.json")
+        );
+        assert_eq!(
+            normalize_lock_key_str(true, r"C:\Users\Alice\settings.json"),
+            normalize_lock_key_str(true, r"c:\users\alice\settings.json")
+        );
+        assert_eq!(
+            normalize_lock_key_str(false, r"C:\Users\Alice\settings.json"),
+            r"C:\Users\Alice\settings.json"
+        );
     }
 }

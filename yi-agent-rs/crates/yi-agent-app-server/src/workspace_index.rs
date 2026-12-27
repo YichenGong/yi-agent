@@ -136,6 +136,7 @@ impl WorkspaceIndex {
             // 解析失败时把原文件挪到 .bak,避免随后的 add/remove 覆盖丢失内容。
             let mut bak = self.path.as_os_str().to_owned();
             bak.push(".bak");
+            // 损坏文件挪到 `.bak`（源移动）：失败时保留原文件，不用会删源的 helper。
             let _ = std::fs::rename(&self.path, PathBuf::from(bak));
             WorkspacesFile::default()
         })

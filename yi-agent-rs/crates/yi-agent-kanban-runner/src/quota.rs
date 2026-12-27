@@ -130,7 +130,7 @@ impl QuotaDomain {
         let tmp = target.with_extension("json.tmp");
         std::fs::write(&tmp, bytes)
             .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
-        std::fs::rename(&tmp, &target)
+        yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &target)
             .map_err(|error| format!("could not publish {}: {error}", target.display()))
     }
 }
