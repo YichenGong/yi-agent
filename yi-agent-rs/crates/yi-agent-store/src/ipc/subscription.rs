@@ -314,6 +314,20 @@ impl PendingFrameWrite {
     }
 }
 
+/// Finishes a subscription write end: flushes whatever is buffered and then
+/// signals EOF to the peer.
+///
+/// `Shutdown::Write` is a no-op on the Windows Named Pipe transport (byte-mode
+/// pipe writes are unbuffered and the peer only observes EOF when the last
+/// handle closes), so relying on it alone left a Windows client waiting for a
+/// frame that would never arrive. `Shutdown::Both` disconnects the pipe on
+/// Windows and half-closes the socket on Unix, which the peer reads as EOF.
+fn finish_subscription_write(stream: &mut LocalStream) -> Result<(), IpcError> {
+    stream.flush().map_err(IpcError::Io)?;
+    stream.shutdown(Shutdown::Both)?;
+    Ok(())
+}
+
 pub(crate) fn write_subscription_frames(
     stream: &mut LocalStream,
     pending: &PendingSubscriptionFrames,
@@ -327,12 +341,12 @@ pub(crate) fn write_subscription_frames(
         if close_reason == SubscriptionQueueClose::ProducerClosed
             || (stop.load(Ordering::Acquire) && close_reason != SubscriptionQueueClose::Overflowed)
         {
-            stream.shutdown(Shutdown::Write)?;
+            finish_subscription_write(stream)?;
             return Ok(());
         }
         if current.is_none() {
             let Some(envelope) = pending.pop_wait() else {
-                stream.shutdown(Shutdown::Write)?;
+                finish_subscription_write(stream)?;
                 return Ok(());
             };
             current = Some(PendingFrameWrite::new(&envelope)?);
@@ -355,7 +369,7 @@ pub(crate) fn write_subscription_frames(
                     let sent_resync = frame.is_resync;
                     current = None;
                     if sent_resync {
-                        stream.shutdown(Shutdown::Write)?;
+                        finish_subscription_write(stream)?;
                         return Ok(());
                     }
                 }

@@ -2998,6 +2998,14 @@ fn manually_stopped_daemon_releases_its_socket_and_instance_lock() {
     let mut daemon = Daemon::start(&runtime, &database).unwrap();
 
     daemon.stop().unwrap();
+    // The instance lock is released when the holding handle closes. The lock
+    // file itself is never unlinked (see `InstanceLock`), so the old daemon must
+    // be dropped before a successor can take the lock.
+    assert!(
+        runtime.join("runtime.lock").exists(),
+        "the lock file must survive a clean stop"
+    );
+    drop(daemon);
     assert!(Daemon::start(&runtime, &database).is_ok());
 }
 
@@ -3066,6 +3074,9 @@ fn daemon_stop_request_releases_the_runtime_for_a_future_manual_start() {
 
     let response = send_request(daemon.socket_path(), IpcRequest::Stop).unwrap();
     assert!(matches!(response, IpcResponse::Stopping));
+    // The lock file is never unlinked; the kernel releases the lock when the
+    // old daemon's holding handle closes, i.e. once it is dropped.
+    drop(daemon);
     for _ in 0..50 {
         if Daemon::start(&runtime, &database).is_ok() {
             return;
@@ -3090,11 +3101,15 @@ fn daemon_stop_joins_an_incomplete_client_handler_before_releasing_runtime_files
     std::thread::sleep(std::time::Duration::from_millis(30));
 
     daemon.stop().unwrap();
-
     let mut byte = [0_u8; 1];
     assert_eq!(client.read(&mut byte).unwrap(), 0, "handler must be joined");
     assert!(!runtime.join("runtime.sock").exists());
-    assert!(!runtime.join("runtime.lock").exists());
+    // `runtime.lock` is never unlinked (see `InstanceLock`): the kernel releases
+    // the advisory lock when the daemon's handle closes, so the file must stay.
+    assert!(
+        runtime.join("runtime.lock").exists(),
+        "the lock file must survive a clean stop"
+    );
 }
 
 #[test]

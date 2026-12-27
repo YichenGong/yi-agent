@@ -86,6 +86,20 @@ pub struct LocalListener {
     inner: Arc<win::WindowsListener>,
 }
 
+/// How many Named Pipe instances are kept waiting for a connection at once.
+///
+/// One pending instance serialises concurrent clients behind `ERROR_PIPE_BUSY`;
+/// a small pool lets several clients be accepted without waiting for the accept
+/// loop to refill the single slot. Each accepted connection is replaced
+/// immediately so the pool never drains below this size.
+#[cfg(windows)]
+pub(crate) const PENDING_PIPE_POOL_SIZE: usize = 4;
+
+/// Default budget for a `deadline: None` Named Pipe connect to find a free
+/// instance (`ERROR_PIPE_BUSY` retries). An explicit deadline overrides it.
+#[cfg(windows)]
+const DEFAULT_PIPE_BUSY_BUDGET: Duration = Duration::from_secs(2);
+
 impl LocalListener {
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
@@ -333,7 +347,7 @@ impl LocalStream {
         }
         #[cfg(windows)]
         {
-            Ok(self.clone())
+            self.inner.try_clone().map(Self::from_windows)
         }
     }
 
@@ -527,14 +541,23 @@ mod win {
     use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
-        ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ,
-        GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
+        ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_NOT_FOUND,
+        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+        ERROR_SEM_TIMEOUT, FALSE, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
@@ -543,10 +566,122 @@ mod win {
         WaitNamedPipeW,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+        CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent,
+        WaitForMultipleObjects, WaitForSingleObject,
     };
 
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+
+    /// The SDDL for the pipe's DACL: full access for the current user's SID
+    /// and for SYSTEM, nobody else.
+    ///
+    /// A Named Pipe created with null security attributes gets the default
+    /// DACL, which grants every local user access. The Unix socket this
+    /// replaces is `0600` inside a `0700` directory, so the pipe must be
+    /// equally narrow. Built from the process token rather than `OW` so the
+    /// ACE names the concrete user SID.
+    pub(crate) fn current_user_pipe_sddl() -> io::Result<Vec<u16>> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` is a pseudo-handle for this process and
+        // `token` is a valid out pointer.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 {
+            return Err(last_error());
+        }
+        // Owned from here so every early return closes the token handle.
+        let token = OwnedHandle(token);
+        // A null buffer with length 0 asks only for the required size.
+        let mut needed: u32 = 0;
+        // SAFETY: null information pointer and zero length is the documented
+        // size query; `needed` is a valid out pointer.
+        let sized = unsafe {
+            GetTokenInformation(token.raw(), TokenUser, std::ptr::null_mut(), 0, &mut needed)
+        };
+        if sized != 0 || needed == 0 {
+            return Err(io::Error::other(
+                "GetTokenInformation(TokenUser) did not report a buffer size",
+            ));
+        }
+        // `Vec<usize>` rather than `Vec<u8>`: `TOKEN_USER` holds a pointer and
+        // must be 8-aligned on 64-bit targets.
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0_usize; words.max(1)];
+        // SAFETY: `buffer` is at least `needed` bytes and outlives the call.
+        let filled = unsafe {
+            GetTokenInformation(
+                token.raw(),
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if filled == 0 {
+            return Err(last_error());
+        }
+        // SAFETY: the kernel wrote a `TOKEN_USER` into the aligned buffer whose
+        // `User.Sid` points into the same allocation.
+        let user_sid = unsafe { (*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        let mut sid_string: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: `user_sid` is a valid SID inside `buffer`; `sid_string` is a
+        // valid out pointer that receives a LocalAlloc'd string.
+        let converted = unsafe { ConvertSidToStringSidW(user_sid, &mut sid_string) };
+        if converted == 0 || sid_string.is_null() {
+            return Err(last_error());
+        }
+        // SAFETY: the returned string is nul-terminated UTF-16; read until the
+        // terminator, then release it with LocalFree.
+        let sid = unsafe {
+            let mut len = 0_usize;
+            while *sid_string.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_string, len);
+            let sid = String::from_utf16_lossy(slice);
+            LocalFree(sid_string as HLOCAL);
+            sid
+        };
+        if sid.is_empty() {
+            return Err(io::Error::other(
+                "the process token carried an empty user SID",
+            ));
+        }
+        Ok(wide(&format!("D:(A;;GA;;;{sid})(A;;GA;;;SY)")))
+    }
+
+    /// Owns a `PSECURITY_DESCRIPTOR` built from an SDDL string.
+    ///
+    /// `ConvertStringSecurityDescriptorToSecurityDescriptorW` allocates with
+    /// `LocalAlloc`, so the descriptor must be released with `LocalFree` once
+    /// `CreateNamedPipeW` has copied it.
+    struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: the pointer came from the SSDL converter (LocalAlloc).
+            unsafe {
+                LocalFree(self.0 as HLOCAL);
+            }
+        }
+    }
+
+    fn pipe_security_descriptor(sddl: &[u16]) -> io::Result<OwnedSecurityDescriptor> {
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `sddl` is a nul-terminated UTF-16 string that outlives the
+        // call; `descriptor` is a valid out pointer.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || descriptor.is_null() {
+            return Err(last_error());
+        }
+        Ok(OwnedSecurityDescriptor(descriptor))
+    }
 
     /// Owns a Win32 `HANDLE` and closes it on drop.
     struct OwnedHandle(HANDLE);
@@ -614,6 +749,18 @@ mod win {
         // SAFETY: null security attributes, manual-reset event, initially
         // unsignaled, unnamed. A null return means failure.
         let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let handle = check_handle(handle, "CreateEventW")?;
+        Ok(OwnedHandle(handle))
+    }
+
+    /// An auto-reset event: `WaitForSingleObject`/`WaitForMultipleObjects`
+    /// atomically consumes the signal when the waiter observes it, so no
+    /// `ResetEvent` bookkeeping is needed and a concurrent `SetEvent` can never
+    /// be cleared by a racing reset.
+    fn create_auto_reset_event() -> io::Result<OwnedHandle> {
+        // SAFETY: null security attributes, auto-reset event (manual reset
+        // FALSE), initially unsignaled, unnamed. A null return means failure.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         let handle = check_handle(handle, "CreateEventW")?;
         Ok(OwnedHandle(handle))
     }
@@ -735,7 +882,7 @@ mod win {
     /// Connects a client end.
     ///
     /// `deadline: None` means a plain blocking connect that retries
-    /// `ERROR_PIPE_BUSY` for up to five seconds. With a deadline, busy retries
+    /// `ERROR_PIPE_BUSY` for up to two seconds. With a deadline, busy retries
     /// stop at the budget and a missing pipe fails immediately with `NotFound`.
     pub(super) fn connect(
         name: &str,
@@ -744,19 +891,23 @@ mod win {
     ) -> io::Result<WindowsStream> {
         let wide_name = wide(name);
         let started = Instant::now();
-        let hard_deadline = deadline.or_else(|| started.checked_add(Duration::from_secs(5)));
+        let hard_deadline = deadline.or_else(|| started.checked_add(DEFAULT_PIPE_BUSY_BUDGET));
+        let mut retries: u32 = 0;
         loop {
             if let Some(deadline) = deadline
                 && Instant::now() >= deadline
             {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("{peer} did not answer within the budget"),
+                    format!(
+                        "{peer} did not answer within the budget (after {retries} pipe-busy retries)"
+                    ),
                 ));
             }
             match open_client_pipe(&wide_name) {
                 Ok(handle) => return Ok(WindowsStream::new(OwnedHandle(handle))),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    retries = retries.saturating_add(1);
                     // ERROR_PIPE_BUSY: every instance is busy. WaitNamedPipeW
                     // sleeps until an instance is free or the slice elapses.
                     let slice = match hard_deadline {
@@ -772,12 +923,16 @@ mod win {
                         if deadline.is_none() {
                             return Err(io::Error::new(
                                 io::ErrorKind::TimedOut,
-                                "timed out waiting for a free pipe instance",
+                                format!(
+                                    "timed out waiting for a free pipe instance after {retries} retries"
+                                ),
                             ));
                         }
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            format!("{peer} did not answer within the budget"),
+                            format!(
+                                "{peer} did not answer within the budget (after {retries} pipe-busy retries)"
+                            ),
                         ));
                     }
                     // SAFETY: name pointer is valid for the call.
@@ -836,33 +991,52 @@ mod win {
 
     pub(super) struct WindowsListener {
         name: Vec<u16>,
+        /// Wide SDDL (`D:(A;;GA;;;<USER_SID>)(A;;GA;;;SY)`) every pipe instance is
+        /// created with, so a new instance never falls back to the permissive
+        /// default DACL.
+        sddl: Vec<u16>,
+        /// Auto-reset wake event. The kernel consumes the signal when the accept
+        /// wait observes it, so a wake is one-shot with no manual reset.
         wake: OwnedHandle,
-        woken: AtomicBool,
-        pending: Mutex<Option<PendingInstance>>,
+        pending: Mutex<Vec<PendingInstance>>,
     }
 
     impl WindowsListener {
         pub(super) fn bind(name: &str) -> io::Result<Self> {
             let wide_name = wide(name);
-            let wake = create_event()?;
+            let sddl = current_user_pipe_sddl()?;
+            let wake = create_auto_reset_event()?;
             let listener = Self {
                 name: wide_name,
+                sddl,
                 wake,
-                woken: AtomicBool::new(false),
-                pending: Mutex::new(None),
+                pending: Mutex::new(Vec::new()),
             };
-            // Create the first listening instance immediately so a client that
-            // connects right after `bind` never sees a missing pipe.
-            let instance = listener.create_instance()?;
-            *listener
-                .pending
-                .lock()
-                .expect("listener pending mutex poisoned") = Some(instance);
+            // Fill the pool immediately so a client that connects right after
+            // `bind` never sees a missing pipe, and several concurrent clients
+            // can connect without tripping `ERROR_PIPE_BUSY`.
+            {
+                let mut guard = listener
+                    .pending
+                    .lock()
+                    .expect("listener pending mutex poisoned");
+                listener.fill_pool(&mut guard)?;
+            }
             Ok(listener)
         }
 
         fn create_instance(&self) -> io::Result<PendingInstance> {
-            // SAFETY: `self.name` is nul-terminated UTF-16 and outlives the call.
+            // Build the descriptor before the pipe so a failure here is
+            // fail-closed: no pipe exists under the permissive default DACL.
+            let descriptor = pipe_security_descriptor(&self.sddl)?;
+            let security = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: FALSE,
+            };
+            // SAFETY: `self.name` and `security` outlive the call; the kernel
+            // copies the descriptor, so it is freed with LocalFree when
+            // `descriptor` drops at the end of this function.
             let handle = unsafe {
                 CreateNamedPipeW(
                     self.name.as_ptr(),
@@ -872,7 +1046,7 @@ mod win {
                     PIPE_BUFFER_BYTES,
                     PIPE_BUFFER_BYTES,
                     0,
-                    std::ptr::null(),
+                    &security,
                 )
             };
             let handle = check_handle(handle, "CreateNamedPipeW")?;
@@ -885,6 +1059,35 @@ mod win {
                 connect_issued: false,
                 connected: false,
             })
+        }
+
+        /// Ensures `PENDING_PIPE_POOL_SIZE` instances exist and all have a
+        /// pending `ConnectNamedPipe` issued.
+        fn fill_pool(&self, pool: &mut Vec<PendingInstance>) -> io::Result<()> {
+            while pool.len() < PENDING_PIPE_POOL_SIZE {
+                let instance = self.create_instance()?;
+                pool.push(instance);
+            }
+            for instance in pool.iter_mut() {
+                if !instance.connect_issued {
+                    Self::issue_connect(instance)?;
+                }
+            }
+            Ok(())
+        }
+
+        /// Best-effort refill after a connection was handed out. A failure here
+        /// leaves the pool short, and the next accept fills it again.
+        fn refill_best_effort(&self, pool: &mut Vec<PendingInstance>) {
+            while pool.len() < PENDING_PIPE_POOL_SIZE {
+                let Ok(mut instance) = self.create_instance() else {
+                    break;
+                };
+                if Self::issue_connect(&mut instance).is_err() {
+                    break;
+                }
+                pool.push(instance);
+            }
         }
 
         fn issue_connect(instance: &mut PendingInstance) -> io::Result<()> {
@@ -935,49 +1138,64 @@ mod win {
             timeout: Duration,
         ) -> io::Result<Option<LocalStream>> {
             let deadline = Instant::now() + timeout;
-            if self.woken.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            let mut guard = self
+            // Wake handling lives entirely in the kernel event below: it is
+            // auto-reset, so `WaitForMultipleObjects` consumes an already
+            // pending wake (returning immediately) or blocks until one arrives,
+            // and the next accept waits normally again.
+            let mut pool = self
                 .pending
                 .lock()
                 .expect("listener pending mutex poisoned");
-            if guard.is_none() {
-                *guard = Some(self.create_instance()?);
+            self.fill_pool(&mut pool)?;
+            // A client may already be connected on an instance whose connect
+            // completed synchronously or between accepts.
+            if let Some(index) = pool.iter().position(|instance| instance.connected) {
+                let handle = pool.remove(index).take_connected()?;
+                self.refill_best_effort(&mut pool);
+                drop(pool);
+                return Ok(Some(LocalStream::from_windows(WindowsStream::new(handle))));
             }
-            let instance = guard.as_mut().expect("pending instance just ensured");
-            if !instance.connect_issued {
-                Self::issue_connect(instance)?;
+            let mut handles: Vec<HANDLE> = pool.iter().map(|i| i.event.raw()).collect();
+            let wake_index = handles.len();
+            handles.push(self.wake.raw());
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let millis = remaining.as_millis().min((u32::MAX - 1) as u128) as u32;
+            // SAFETY: every handle is a live event; `wake_index` identifies the
+            // wake event in the returned index.
+            let wait = unsafe {
+                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, millis)
+            };
+            if wait == WAIT_TIMEOUT {
+                return Ok(None);
             }
-            if !instance.connected {
-                let event = instance.event.raw();
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let millis = remaining.as_millis().min((u32::MAX - 1) as u128) as u32;
-                let handles = [event, self.wake.raw()];
-                // SAFETY: two valid HANDLEs; `WAIT_OBJECT_0 + 1` identifies wake.
-                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) };
-                if wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0 + 1 {
-                    return Ok(None);
-                }
-                if wait != WAIT_OBJECT_0 {
-                    let error = last_error();
+            if wait == WAIT_OBJECT_0 + wake_index as u32 {
+                // The wait already consumed the auto-reset wake event; nothing
+                // to clear, and a wake that raced in afterwards stays signaled
+                // for the next accept instead of being lost.
+                return Ok(None);
+            }
+            if wait >= WAIT_OBJECT_0 && wait < WAIT_OBJECT_0 + wake_index as u32 {
+                let index = (wait - WAIT_OBJECT_0) as usize;
+                let mut instance = pool.remove(index);
+                if let Err(error) = Self::complete_connect(&mut instance) {
+                    drop(instance);
+                    self.refill_best_effort(&mut pool);
                     return Err(error);
                 }
-                Self::complete_connect(instance)?;
+                let handle = instance.take_connected()?;
+                self.refill_best_effort(&mut pool);
+                drop(pool);
+                drop(instance);
+                return Ok(Some(LocalStream::from_windows(WindowsStream::new(handle))));
             }
-            let mut connected = guard.take().expect("connected instance is present");
-            let handle = connected.take_connected()?;
-            // Eagerly create the next listening instance before returning the
-            // stream so concurrent clients always see a connectable pipe.
-            *guard = self.create_instance().ok();
-            drop(guard);
-            drop(connected);
-            Ok(Some(LocalStream::from_windows(WindowsStream::new(handle))))
+            let error = last_error();
+            Err(error)
         }
 
         pub(super) fn wake_accept(&self) {
-            self.woken.store(true, Ordering::Release);
-            // SAFETY: `wake` is a live manual-reset event handle.
+            // SAFETY: `wake` is a live auto-reset event handle. A wake racing
+            // the accept wait either wakes it or stays signaled for the next
+            // wait, so it is never lost.
             unsafe {
                 SetEvent(self.wake.raw());
             }
@@ -987,7 +1205,7 @@ mod win {
     impl Drop for WindowsListener {
         fn drop(&mut self) {
             if let Ok(mut guard) = self.pending.lock() {
-                drop(guard.take());
+                guard.clear();
             }
         }
     }
@@ -1015,6 +1233,57 @@ mod win {
             self.nonblocking.store(nonblocking, Ordering::Release);
         }
 
+        /// Duplicates this stream's kernel pipe handle so the clone owns an
+        /// independent HANDLE.
+        ///
+        /// Sharing one `Arc<WindowsStream>` (the old behaviour) means closing or
+        /// disconnecting either end tears down the other: a reader on a cloned
+        /// handle would see EOF the moment the writer's clone dropped. A true
+        /// `DuplicateHandle` closes only when every duplicate is closed, matching
+        /// Unix `try_clone`.
+        pub(super) fn try_clone(&self) -> io::Result<Self> {
+            let process = unsafe { GetCurrentProcess() };
+            let mut duplicate: HANDLE = std::ptr::null_mut();
+            // SAFETY: `process` is a pseudo-handle valid in this process, `self.handle`
+            // is a live pipe handle, and `duplicate` is a valid out pointer.
+            let ok = unsafe {
+                DuplicateHandle(
+                    process,
+                    self.handle.raw(),
+                    process,
+                    &mut duplicate,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 || duplicate.is_null() {
+                return Err(last_error());
+            }
+            // Share the current timeout/non-blocking settings at clone time: they
+            // are configuration, not I/O state, and handlers set them before the
+            // clone is used.
+            let clone = Self::new(OwnedHandle(duplicate));
+            clone
+                .nonblocking
+                .store(self.nonblocking.load(Ordering::Acquire), Ordering::Release);
+            *clone
+                .read_timeout
+                .lock()
+                .expect("read timeout mutex poisoned") = *self
+                .read_timeout
+                .lock()
+                .expect("read timeout mutex poisoned");
+            *clone
+                .write_timeout
+                .lock()
+                .expect("write timeout mutex poisoned") = *self
+                .write_timeout
+                .lock()
+                .expect("write timeout mutex poisoned");
+            Ok(clone)
+        }
+
         pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) {
             *self
                 .read_timeout
@@ -1035,8 +1304,14 @@ mod win {
                 // when the last handle to this instance is closed.
                 Shutdown::Write | Shutdown::Read => {}
                 Shutdown::Both => {
+                    // `DisconnectNamedPipe` discards bytes the client has not
+                    // read yet, so the final frame would vanish if the peer had
+                    // not drained the pipe. `FlushFileBuffers` blocks until the
+                    // client reads what is buffered; only then is it safe to
+                    // disconnect and signal EOF.
                     // SAFETY: `handle` is a live pipe handle.
                     unsafe {
+                        let _ = FlushFileBuffers(self.handle.raw());
                         DisconnectNamedPipe(self.handle.raw());
                     }
                 }
@@ -1276,6 +1551,61 @@ mod tests {
             "wake_accept must interrupt the wait: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A wake is a one-shot nudge, not a latch: after it is observed the
+    /// listener must go back to accepting new connections.
+    ///
+    /// On Unix the wake is a self-connection consumed by the next `accept`;
+    /// on Windows it is an auto-reset kernel event consumed by the accept wait.
+    /// Without consumption the first stop-path wake would leave
+    /// `accept_with_timeout` returning `Ok(None)` forever, so a listener that
+    /// was woken once could never serve another client.
+    #[test]
+    fn wake_accept_is_one_shot_and_accept_still_works_afterwards() {
+        let path = temp_socket_path("wake-once");
+        let listener = LocalListener::bind(&path).expect("bind");
+
+        // The wake must land while the accept loop is blocked, so drive the
+        // wake from another thread and let the main thread observe it.
+        let waker = listener.clone();
+        let wake = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            waker.wake_accept();
+        });
+        let woke = listener
+            .accept_with_timeout(Duration::from_secs(5))
+            .expect("accept must not error");
+        wake.join().expect("wake thread");
+        // Unix reports the self-connection as a stream and consumes it; Windows
+        // reports `Ok(None)`. Either way the wake has been observed here.
+        let _ = woke;
+
+        // The listener must still accept a genuine client after the wake.
+        let client = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                let mut stream = LocalStream::connect(&path).expect("client connects");
+                stream.write_all(b"after-wake").expect("client writes");
+                stream.flush().expect("client flushes");
+                stream
+            }
+        });
+        let mut accepted = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while accepted.is_none() && Instant::now() < deadline {
+            accepted = listener
+                .accept_with_timeout(Duration::from_millis(200))
+                .expect("accept after wake");
+        }
+        let mut accepted = accepted
+            .expect("a woken listener must accept a new client, not stay latched on the wake");
+        let mut payload = [0_u8; 10];
+        accepted
+            .read_exact(&mut payload)
+            .expect("accepted stream reads the client payload");
+        assert_eq!(&payload, b"after-wake");
+        drop(client.join().expect("client thread"));
     }
 
     #[test]
