@@ -1,6 +1,8 @@
 #[cfg(desktop)]
 mod bridge;
 #[cfg(desktop)]
+mod fs_atomic;
+#[cfg(desktop)]
 pub mod island;
 #[cfg(desktop)]
 pub mod island_macos;
@@ -51,6 +53,11 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // 单实例锁：第二次启动的进程在插件初始化阶段就退出，
+        // 并把参数交给已在运行的实例；回调里把主窗口拉回前台。
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            window::reveal_main_window(app);
+        }))
         .manage(bridge::Sidecar::new())
         // 浮窗的模型快照：`island_open_thread` 用它校验要被打开的会话确实
         // 出现在浮窗当前看到的内容里。
@@ -63,6 +70,7 @@ pub fn run() {
             bridge::set_relay_url,
             bridge::restart_sidecar,
             bridge::kill_remote_slots,
+            bridge::prepare_for_update,
             bridge::remote_connect,
             bridge::remote_disconnect,
             bridge::remote_status,
@@ -80,10 +88,14 @@ pub fn run() {
         ])
         .setup(|app| {
             bridge::spawn(app.handle(), crate::remote::profile::ProfileKey::Local)?;
-            // Sizing is cosmetic: log and continue rather than fail launch.
-            if let Err(err) = window::fit_main_window(app.handle()) {
-                eprintln!("[window] fit failed: {err}");
+            // Restore the saved geometry when it still fits a connected monitor;
+            // only a first launch (or an unusable state file) falls back to the
+            // cosmetic fit. Sizing is cosmetic: log and continue rather than
+            // fail launch.
+            if let Err(err) = window::restore_or_fit_main_window(app.handle()) {
+                eprintln!("[window] restore/fit failed: {err}");
             }
+            window::track_main_window_state(app.handle());
             #[cfg(target_os = "macos")]
             {
                 let mac_menu = menu::build_macos_menu(app.handle())?;
@@ -99,6 +111,9 @@ pub fn run() {
             // 灵动岛已从 `yi-agent-flags` 的实验开关毕业为正式偏好：开关存在
             // `preferences.json` 的 `dynamic_island_enabled` 键（设置 →「特色
             // 功能」写入，默认关闭），因此这里直接读那份文件，不再问 flags 注册表。
+            //
+            // 灵动岛只在 macOS 存在（刘海专属）；其他平台不读偏好也不建窗。
+            #[cfg(target_os = "macos")]
             if bridge::load_dynamic_island_enabled() {
                 if let Err(err) = island::ensure_window(app.handle()) {
                     eprintln!("[island] window creation failed: {err}");

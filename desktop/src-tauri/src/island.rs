@@ -278,47 +278,57 @@ fn show_model<R: tauri::Runtime>(
 /// - `shadow(false)`：系统阴影会画出圆角矩形的边，破坏胶囊形状。
 /// - `visible_on_all_workspaces`：切 Space 时岛不消失。
 pub fn ensure_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
-    use tauri::Manager;
-
-    if app.get_webview_window(ISLAND_WINDOW).is_some() {
-        return Ok(());
+    #[cfg(not(target_os = "macos"))]
+    {
+        // 灵动岛是 macOS 刘海专属能力：其他平台彻底 no-op，不创建窗口。
+        let _ = app;
+        Ok(())
     }
 
-    let window = tauri::WebviewWindowBuilder::new(
-        app,
-        ISLAND_WINDOW,
-        tauri::WebviewUrl::App("island.html".into()),
-    )
-    .title("Dynamic Island")
-    .inner_size(INITIAL_WIDTH, INITIAL_HEIGHT)
-    .transparent(true)
-    .decorations(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .focusable(false)
-    .accept_first_mouse(true)
-    .shadow(false)
-    .visible_on_all_workspaces(true)
-    .resizable(false)
-    .visible(false)
-    .build()?;
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::Manager;
 
-    // 层级必须在这里抬一次：Tauri 的 `always_on_top(true)` 只到
-    // `NSFloatingWindowLevel`(3)，会被菜单栏(24)压住，也盖不住物理刘海
-    // （设计文档 §2.1）。
-    crate::island_macos::configure_notch_window(&window);
+        if app.get_webview_window(ISLAND_WINDOW).is_some() {
+            return Ok(());
+        }
 
-    // 位置：主显示器顶部居中、紧贴 y=0。用主显示器而不是主窗口所在的那块：
-    // 用户把主窗口拖到副屏时，岛不该跟着跑过去（设计文档 §12）。
-    let info = sync_screen_info(app, &window);
-    if info.screen_width > 0.0 {
-        let (x, y) = position_for_notch(info.screen_width, INITIAL_WIDTH);
-        window.set_position(tauri::LogicalPosition::new(x, y))?;
+        let window = tauri::WebviewWindowBuilder::new(
+            app,
+            ISLAND_WINDOW,
+            tauri::WebviewUrl::App("island.html".into()),
+        )
+        .title("Dynamic Island")
+        .inner_size(INITIAL_WIDTH, INITIAL_HEIGHT)
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focusable(false)
+        .accept_first_mouse(true)
+        .shadow(false)
+        .visible_on_all_workspaces(true)
+        .resizable(false)
+        .visible(false)
+        .build()?;
+
+        // 层级必须在这里抬一次：Tauri 的 `always_on_top(true)` 只到
+        // `NSFloatingWindowLevel`(3)，会被菜单栏(24)压住，也盖不住物理刘海
+        // （设计文档 §2.1）。
+        crate::island_macos::configure_notch_window(&window);
+
+        // 位置：主显示器顶部居中、紧贴 y=0。用主显示器而不是主窗口所在的那块：
+        // 用户把主窗口拖到副屏时，岛不该跟着跑过去（设计文档 §12）。
+        let info = sync_screen_info(app, &window);
+        if info.screen_width > 0.0 {
+            let (x, y) = position_for_notch(info.screen_width, INITIAL_WIDTH);
+            window.set_position(tauri::LogicalPosition::new(x, y))?;
+        }
+
+        // 创建即隐藏：等第一份模型来了再显示，避免开关瞬间闪一个空框。
+        window.hide()?;
+        Ok(())
     }
-
-    // 创建即隐藏：等第一份模型来了再显示，避免开关瞬间闪一个空框。
-    window.hide()?;
-    Ok(())
 }
 
 /// 销毁浮窗。flag 关掉时调用。
@@ -525,22 +535,32 @@ pub fn island_set_enabled<R: tauri::Runtime>(
     require_caller(&webview, crate::window::MAIN_WINDOW)?;
     let app = webview.app_handle().clone();
 
-    if enabled {
-        ensure_window(&app).map_err(|e| e.to_string())?;
-    } else {
-        destroy_window(&app);
-        // 快照一起清掉：否则「打开某条会话」的校验会拿旧模型放行，
-        // 而岛的窗口已经不存在了。
-        if let Some(snapshot) = app.try_state::<IslandSnapshot>() {
-            snapshot.record(&IslandModel {
-                awaiting: vec![],
-                running: vec![],
-                finished: vec![],
-                finished_overflow: 0,
-            });
-        }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // 灵动岛是 macOS 专属能力：其他平台即使偏好里开着也只返回 Ok(())。
+        let _ = (app, enabled);
+        return Ok(());
     }
-    Ok(())
+
+    #[cfg(target_os = "macos")]
+    {
+        if enabled {
+            ensure_window(&app).map_err(|e| e.to_string())?;
+        } else {
+            destroy_window(&app);
+            // 快照一起清掉：否则「打开某条会话」的校验会拿旧模型放行，
+            // 而岛的窗口已经不存在了。
+            if let Some(snapshot) = app.try_state::<IslandSnapshot>() {
+                snapshot.record(&IslandModel {
+                    awaiting: vec![],
+                    running: vec![],
+                    finished: vec![],
+                    finished_overflow: 0,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 浮窗当前看到的模型快照。`island_open_thread` 用它校验 id 真实性。

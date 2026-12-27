@@ -1,10 +1,15 @@
-//! Main-window sizing for the desktop app.
+//! Main-window sizing and window-state persistence for the desktop app.
 //!
 //! `tauri.conf.json` carries the default size, but a default tuned for a laptop
 //! is wrong on a 3440x1440 ultrawide (too small) and a default tuned for a
 //! desktop is wrong on a 1280x720 panel (does not fit). This module clamps the
-//! configured size to the monitor's work area once, at startup, so the window
-//! always opens usable and centred.
+//! configured size to the monitor's work area, and persists the user's last
+//! window geometry to `<instance_home>/window-state.json` so a restart reopens
+//! where they left it.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 /// Default opening size in logical pixels. Mirrors `tauri.conf.json`.
 pub const DESIRED: (f64, f64) = (1280.0, 820.0);
@@ -15,6 +20,12 @@ pub const MIN: (f64, f64) = (900.0, 600.0);
 /// Largest fraction of the monitor work area the window may occupy.
 const MAX_FRACTION: f64 = 0.9;
 
+/// File name of the persisted geometry inside the instance home.
+pub const WINDOW_STATE_FILE: &str = "window-state.json";
+
+/// Debounce window for persisting drag/resize events.
+const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Logical-pixel geometry for the main window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fit {
@@ -22,6 +33,108 @@ pub struct Fit {
     pub height: f64,
     pub min_width: f64,
     pub min_height: f64,
+}
+
+/// Logical-pixel work area of one monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkArea {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The main window's last known geometry, in logical pixels.
+///
+/// Persisted to `<instance_home>/window-state.json`. A saved state is only
+/// applied when it is finite, non-degenerate and anchored inside a currently
+/// connected monitor's work area; otherwise the caller falls back to
+/// [`fit_main_window`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowState {
+    pub width: f64,
+    pub height: f64,
+    pub x: f64,
+    pub y: f64,
+    pub maximized: bool,
+}
+
+impl Default for SavedWindowState {
+    fn default() -> Self {
+        Self {
+            width: DESIRED.0,
+            height: DESIRED.1,
+            x: 0.0,
+            y: 0.0,
+            maximized: false,
+        }
+    }
+}
+
+impl SavedWindowState {
+    /// Validate against one monitor's work area and clamp the geometry into it.
+    ///
+    /// Returns `None` when the state cannot be trusted: non-finite or
+    /// non-positive sizes, a work area that is itself unusable, or a window
+    /// rectangle that does not overlap the work area at all (e.g. the monitor
+    /// was unplugged).
+    ///
+    /// Membership is decided by rectangle overlap, not by requiring the
+    /// top-left corner to be inside `work`: on Windows 10/11 DWM's invisible
+    /// resize borders place a maximized window at about `(-8, -8)` and a
+    /// left-edge-snapped window at a negative `x`, so a strict corner check
+    /// would discard exactly the maximized/snapped states we most want to keep.
+    pub fn clamp_to_work_area(
+        &self,
+        work: WorkArea,
+        min_size: (f64, f64),
+    ) -> Option<SavedWindowState> {
+        let finite_positive = |v: f64| v.is_finite() && v > 0.0;
+        if !finite_positive(self.width)
+            || !finite_positive(self.height)
+            || !self.x.is_finite()
+            || !self.y.is_finite()
+        {
+            return None;
+        }
+        if !work.x.is_finite()
+            || !work.y.is_finite()
+            || !finite_positive(work.width)
+            || !finite_positive(work.height)
+        {
+            return None;
+        }
+
+        // The window rectangle must overlap this monitor at all: a saved
+        // position on a disconnected second display is rejected and the caller
+        // re-fits. Overlap (rather than the top-left corner) keeps maximized
+        // and edge-snapped Windows states whose top-left sits at the DWM
+        // invisible-border offset (about `(-8, -8)`).
+        let overlaps =
+            |a_start: f64, a_end: f64, b_start: f64, b_end: f64| a_start < b_end && b_start < a_end;
+        let within_work = overlaps(self.x, self.x + self.width, work.x, work.x + work.width)
+            && overlaps(self.y, self.y + self.height, work.y, work.y + work.height);
+        if !within_work {
+            return None;
+        }
+
+        let min_w = min_size.0.min(work.width);
+        let min_h = min_size.1.min(work.height);
+        let width = self.width.min(work.width).max(min_w);
+        let height = self.height.min(work.height).max(min_h);
+        let max_x = work.x + work.width - width;
+        let max_y = work.y + work.height - height;
+        let x = self.x.clamp(work.x, max_x);
+        let y = self.y.clamp(work.y, max_y);
+
+        Some(SavedWindowState {
+            width,
+            height,
+            x,
+            y,
+            maximized: self.maximized,
+        })
+    }
 }
 
 pub fn fit_to_work_area(
@@ -70,7 +183,7 @@ pub fn fit_to_work_area(
 /// Every "cannot measure" path returns `Ok(())` on purpose: the configured
 /// size is a fine fallback, and a window that is merely smaller than ideal is
 /// not a reason to fail launch.
-pub fn fit_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+pub fn fit_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
     use tauri::{LogicalSize, Manager};
 
     let Some(window) = app.get_webview_window("main") else {
@@ -92,6 +205,200 @@ pub fn fit_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     window.set_size(LogicalSize::new(fit.width, fit.height))?;
     window.center()?;
     Ok(())
+}
+
+/// `<instance home>/window-state.json`.
+pub fn window_state_path(instance_home: &Path) -> PathBuf {
+    instance_home.join(WINDOW_STATE_FILE)
+}
+
+/// Read the persisted window state. Missing, unreadable or malformed files
+/// read as `None` — a bad state file must never stop the app from starting.
+pub fn load_saved_window_state(path: &Path) -> Option<SavedWindowState> {
+    let bytes = std::fs::read(path).ok()?;
+    let state: SavedWindowState = serde_json::from_slice(&bytes).ok()?;
+    let finite_positive = |v: f64| v.is_finite() && v > 0.0;
+    (finite_positive(state.width)
+        && finite_positive(state.height)
+        && state.x.is_finite()
+        && state.y.is_finite())
+    .then_some(state)
+}
+
+/// Persist the window state atomically via [`crate::fs_atomic`].
+pub fn save_saved_window_state(path: &Path, state: &SavedWindowState) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
+    crate::fs_atomic::write_file_atomic(path, text.as_bytes())
+}
+
+/// Convert a physical monitor work area into logical pixels.
+fn logical_work_area(position: (i32, i32), size: (u32, u32), scale: f64) -> Option<WorkArea> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    Some(WorkArea {
+        x: f64::from(position.0) / scale,
+        y: f64::from(position.1) / scale,
+        width: f64::from(size.0) / scale,
+        height: f64::from(size.1) / scale,
+    })
+}
+
+/// Pick the first work area that can hold `saved` (clamped), if any.
+fn resolve_saved_state(
+    saved: SavedWindowState,
+    work_areas: &[WorkArea],
+    min_size: (f64, f64),
+) -> Option<SavedWindowState> {
+    work_areas
+        .iter()
+        .find_map(|work| saved.clamp_to_work_area(*work, min_size))
+}
+
+/// Restore the saved geometry when it is valid for a connected monitor;
+/// otherwise fall back to [`fit_main_window`].
+///
+/// Returns `Ok(true)` when a saved state was applied. Every failure path falls
+/// back to the cosmetic fit rather than failing launch.
+pub fn restore_or_fit_main_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> tauri::Result<bool> {
+    use tauri::{LogicalPosition, LogicalSize, Manager};
+
+    let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
+        return Ok(false);
+    };
+    let Some(home) = crate::bridge::instance_home() else {
+        fit_main_window(app)?;
+        return Ok(false);
+    };
+    let Some(saved) = load_saved_window_state(&window_state_path(&home)) else {
+        fit_main_window(app)?;
+        return Ok(false);
+    };
+    let work_areas: Vec<WorkArea> = window
+        .available_monitors()?
+        .iter()
+        .filter_map(|monitor| {
+            let work = monitor.work_area();
+            logical_work_area(
+                (work.position.x, work.position.y),
+                (work.size.width, work.size.height),
+                monitor.scale_factor(),
+            )
+        })
+        .collect();
+    let Some(clamped) = resolve_saved_state(saved, &work_areas, MIN) else {
+        fit_main_window(app)?;
+        return Ok(false);
+    };
+
+    let min_w = MIN.0.min(clamped.width);
+    let min_h = MIN.1.min(clamped.height);
+    window.set_min_size(Some(LogicalSize::new(min_w, min_h)))?;
+    window.set_size(LogicalSize::new(clamped.width, clamped.height))?;
+    window.set_position(LogicalPosition::new(clamped.x, clamped.y))?;
+    if clamped.maximized {
+        window.maximize()?;
+    }
+    Ok(true)
+}
+
+/// Build a persistable state from raw OS geometry, refusing minimized windows.
+///
+/// Split from [`capture_window_state`] so the minimized guard is testable
+/// without a runtime: on Windows, minimizing emits `Moved`/`Resized` with
+/// `outer_position` around `(-32000, -32000)` while `inner_size` can still be
+/// non-zero, and saving that would wipe the user's real geometry.
+fn state_from_geometry(
+    minimized: bool,
+    scale: Option<f64>,
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+    maximized: bool,
+) -> Option<SavedWindowState> {
+    if minimized {
+        return None;
+    }
+    let scale = scale.filter(|s| *s > 0.0 && s.is_finite())?;
+    let (px, py) = position?;
+    let (sw, sh) = size?;
+    let state = SavedWindowState {
+        width: f64::from(sw) / scale,
+        height: f64::from(sh) / scale,
+        x: f64::from(px) / scale,
+        y: f64::from(py) / scale,
+        maximized,
+    };
+    (state.width > 0.0 && state.height > 0.0).then_some(state)
+}
+
+/// Capture the main window's current geometry in logical pixels.
+fn capture_window_state<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Option<SavedWindowState> {
+    state_from_geometry(
+        window.is_minimized().unwrap_or(false),
+        window.scale_factor().ok(),
+        window.outer_position().ok().map(|p| (p.x, p.y)),
+        window.inner_size().ok().map(|s| (s.width, s.height)),
+        window.is_maximized().unwrap_or(false),
+    )
+}
+
+/// Persist the main window geometry right now (no debounce).
+fn save_main_window_state_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+
+    let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
+        return;
+    };
+    let Some(state) = capture_window_state(&window) else {
+        return;
+    };
+    let Some(home) = crate::bridge::instance_home() else {
+        return;
+    };
+    if let Err(err) = save_saved_window_state(&window_state_path(&home), &state) {
+        eprintln!("[window] failed to save window state: {err}");
+    }
+}
+
+/// Sequence number for coalescing bursty move/resize events into one write.
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Schedule a debounced save: only the last event in a burst writes the file.
+fn schedule_window_state_save<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(SAVE_DEBOUNCE).await;
+        if SAVE_SEQ.load(std::sync::atomic::Ordering::Relaxed) == seq {
+            save_main_window_state_now(&app);
+        }
+    });
+}
+
+/// Watch the main window and persist its geometry on move / resize / close.
+///
+/// Move and resize events are debounced (400 ms) so dragging does not write on
+/// every frame; closing flushes immediately so the last position is not lost.
+pub fn track_main_window_state<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+
+    let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
+        return;
+    };
+    let app = app.clone();
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+            schedule_window_state_save(&app);
+        }
+        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+            save_main_window_state_now(&app);
+        }
+        _ => {}
+    });
 }
 
 /// The label of the one window that hides instead of closing.
@@ -136,20 +443,22 @@ pub fn hide_on_close<R: tauri::Runtime>(
     }
 }
 
-/// Bring the main window back after the user clicks the Dock icon.
+/// Bring the main window back: Dock click on macOS, a second launch elsewhere.
 ///
-/// Called only when macOS reports no visible windows, so this never fights a
-/// window the user already has in front. `show` and `set_focus` failures are
-/// logged, not propagated: `App::run`'s callback has no way to surface them and
-/// a window that is visible but unfocused is still usable.
-#[cfg(target_os = "macos")]
+/// `unminimize` first so a minimized window actually returns; `show` and
+/// `set_focus` failures are logged, not propagated: the single-instance
+/// callback and `App::run`'s callback have no way to surface them and a window
+/// that is visible but unfocused is still usable.
 pub fn reveal_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Manager;
 
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
-        eprintln!("[window] reopen: no {MAIN_WINDOW} window to show");
+        eprintln!("[window] reveal: no {MAIN_WINDOW} window to show");
         return;
     };
+    if let Err(err) = window.unminimize() {
+        eprintln!("[window] unminimize failed: {err}");
+    }
     if let Err(err) = window.show() {
         eprintln!("[window] show failed: {err}");
     }
@@ -303,6 +612,267 @@ mod tests {
         assert!(
             win.get("backgroundColor").is_none(),
             "hardcoding a dark backgroundColor flashes black under light OS appearance"
+        );
+    }
+
+    /// Saved state must survive the JSON round trip with every field present;
+    /// the file format is user-visible and must stay stable across upgrades.
+    #[test]
+    fn saved_window_state_round_trips_through_json() {
+        let state = SavedWindowState {
+            width: 1200.0,
+            height: 800.0,
+            x: 120.0,
+            y: 80.0,
+            maximized: true,
+        };
+        let text = serde_json::to_string(&state).expect("must serialize");
+        let parsed: SavedWindowState = serde_json::from_str(&text).expect("must parse");
+        assert_eq!(parsed, state);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for key in ["width", "height", "x", "y", "maximized"] {
+            assert!(value.get(key).is_some(), "missing `{key}`: {text}");
+        }
+    }
+
+    #[test]
+    fn saved_window_state_clamps_to_a_smaller_work_area() {
+        let work = WorkArea {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 875.0,
+        };
+        let saved = SavedWindowState {
+            width: 1600.0,
+            height: 1000.0,
+            x: 100.0,
+            y: 100.0,
+            maximized: false,
+        };
+        let clamped = saved
+            .clamp_to_work_area(work, MIN)
+            .expect("overlapping state must be accepted");
+        assert_eq!(clamped.width, work.width);
+        assert_eq!(clamped.height, work.height);
+        assert_eq!(clamped.x, 0.0);
+        assert_eq!(clamped.y, 25.0);
+        assert!(!clamped.maximized);
+    }
+
+    #[test]
+    fn saved_window_state_clamps_position_into_the_work_area() {
+        let work = WorkArea {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 875.0,
+        };
+        let saved = SavedWindowState {
+            width: 1200.0,
+            height: 800.0,
+            x: 400.0,
+            y: 200.0,
+            maximized: false,
+        };
+        let clamped = saved.clamp_to_work_area(work, MIN).expect("must fit");
+        assert_eq!(clamped.width, 1200.0);
+        assert_eq!(clamped.height, 800.0);
+        assert_eq!(clamped.x, 240.0);
+        assert_eq!(clamped.y, 100.0);
+    }
+
+    #[test]
+    fn saved_window_state_keeps_a_fitting_state_untouched() {
+        let work = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 3440.0,
+            height: 1410.0,
+        };
+        let saved = SavedWindowState {
+            width: 1280.0,
+            height: 820.0,
+            x: 100.0,
+            y: 100.0,
+            maximized: true,
+        };
+        let clamped = saved.clamp_to_work_area(work, MIN).expect("must fit");
+        assert_eq!(clamped, saved);
+    }
+
+    /// Windows maximized/left-snapped windows report a negative top-left corner
+    /// (DWM invisible resize borders, about `(-8, -8)`). The overlap check must
+    /// keep them and clamp the restored position into the work area instead of
+    /// rejecting them and falling back to `fit_main_window`.
+    #[test]
+    fn saved_window_state_accepts_maximized_and_snapped_negative_coordinates() {
+        let work = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let maximized = SavedWindowState {
+            width: 1456.0,
+            height: 916.0,
+            x: -8.0,
+            y: -8.0,
+            maximized: true,
+        };
+        let clamped = maximized
+            .clamp_to_work_area(work, MIN)
+            .expect("maximized state at (-8, -8) must be accepted");
+        assert_eq!(clamped.x, 0.0);
+        assert_eq!(clamped.y, 0.0);
+        assert_eq!(clamped.width, work.width);
+        assert_eq!(clamped.height, work.height);
+        assert!(clamped.maximized, "maximized flag must survive restore");
+
+        let snapped = SavedWindowState {
+            width: 720.0,
+            height: 900.0,
+            x: -8.0,
+            y: 0.0,
+            maximized: false,
+        };
+        let clamped = snapped
+            .clamp_to_work_area(work, MIN)
+            .expect("left-snapped state at x = -8 must be accepted");
+        assert_eq!(clamped.x, 0.0);
+        assert!(!clamped.maximized);
+    }
+
+    /// Windows reports `outer_position` around `(-32000, -32000)` while
+    /// minimized; that geometry must never be captured or persisted.
+    #[test]
+    fn minimized_window_state_is_not_captured() {
+        assert_eq!(
+            state_from_geometry(
+                true,
+                Some(1.0),
+                Some((-32000, -32000)),
+                Some((1200, 800)),
+                false
+            ),
+            None,
+            "minimized window must not overwrite the saved geometry"
+        );
+        let normal =
+            state_from_geometry(false, Some(2.0), Some((240, 160)), Some((2400, 1600)), true)
+                .expect("visible window must be captured");
+        assert_eq!(
+            normal,
+            SavedWindowState {
+                width: 1200.0,
+                height: 800.0,
+                x: 120.0,
+                y: 80.0,
+                maximized: true,
+            }
+        );
+    }
+
+    #[test]
+    fn saved_window_state_rejects_off_screen_coordinates() {
+        let work = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        for (x, y) in [(5000.0, 100.0), (-2000.0, 100.0), (100.0, 4000.0)] {
+            let saved = SavedWindowState {
+                width: 1200.0,
+                height: 800.0,
+                x,
+                y,
+                maximized: false,
+            };
+            assert!(
+                saved.clamp_to_work_area(work, MIN).is_none(),
+                "off-screen coordinate ({x}, {y}) must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_window_state_rejects_non_finite_and_empty_geometry() {
+        let work = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        for saved in [
+            SavedWindowState {
+                width: f64::NAN,
+                ..SavedWindowState::default()
+            },
+            SavedWindowState {
+                height: f64::INFINITY,
+                ..SavedWindowState::default()
+            },
+            SavedWindowState {
+                width: 0.0,
+                ..SavedWindowState::default()
+            },
+            SavedWindowState {
+                x: f64::NEG_INFINITY,
+                ..SavedWindowState::default()
+            },
+        ] {
+            assert!(
+                saved.clamp_to_work_area(work, MIN).is_none(),
+                "invalid geometry must be rejected: {saved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_state_file_round_trips_through_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = window_state_path(dir.path());
+        let state = SavedWindowState {
+            width: 1280.0,
+            height: 820.0,
+            x: 40.0,
+            y: 60.0,
+            maximized: false,
+        };
+        save_saved_window_state(&path, &state).expect("save must succeed");
+        assert!(path.is_file());
+        assert_eq!(load_saved_window_state(&path), Some(state));
+
+        let stray: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != WINDOW_STATE_FILE)
+            .collect();
+        assert!(stray.is_empty(), "temp files leaked: {stray:?}");
+    }
+
+    #[test]
+    fn corrupt_window_state_file_reads_as_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = window_state_path(dir.path());
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_saved_window_state(&path), None);
+        assert_eq!(
+            load_saved_window_state(&dir.path().join("missing.json")),
+            None
+        );
+    }
+
+    /// 两个版本号的唯一真源：`Cargo.toml` 与 `tauri.conf.json`。漂移时这里直接变红。
+    #[test]
+    fn crate_version_matches_tauri_conf() {
+        let raw = include_str!("../tauri.conf.json");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
+        assert_eq!(
+            config["version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION")),
+            "Cargo.toml version must match tauri.conf.json"
         );
     }
 

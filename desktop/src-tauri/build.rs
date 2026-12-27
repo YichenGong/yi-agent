@@ -50,6 +50,7 @@ const APP_COMMANDS: &[&str] = &[
     "island_state",
     "island_screen_info",
     "island_set_enabled",
+    "prepare_for_update",
 ];
 
 fn main() {
@@ -78,4 +79,28 @@ fn main() {
         "cargo:rerun-if-changed={}",
         Path::new("tauri.conf.json").display()
     );
+
+    // `tauri.conf.json` 的 `version` 是发版版本的唯一真源；Cargo.toml 的
+    // `CARGO_PKG_VERSION` 必须逐字相等，否则 updater 里写入的版本与安装包
+    // 自报版本会漂移（曾出现 0.1.0 vs 0.1.26）。这里不走 serde（build 脚本
+    // 不引额外依赖），只抓第一个顶层 `"version"` 字面量即可。
+    let tauri_conf = std::fs::read_to_string("tauri.conf.json").expect("read tauri.conf.json");
+    let conf_version = tauri_conf
+        .split('"')
+        .skip_while(|part| *part != "version")
+        .nth(2)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    assert!(
+        !conf_version.is_empty(),
+        "tauri.conf.json must declare a top-level version"
+    );
+    println!("cargo:rustc-env=YI_AGENT_TAURI_CONF_VERSION={conf_version}");
+    if conf_version != version {
+        panic!(
+            "version drift: Cargo.toml is {version} but tauri.conf.json is {conf_version}; \
+             align them (release scripts rewrite both)"
+        );
+    }
 }
