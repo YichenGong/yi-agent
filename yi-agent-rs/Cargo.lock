@@ -5069,6 +5069,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "yi-agent-paths",
+ "yi-agent-plugin-wire",
  "yi-agent-store",
 ]
 
@@ -5087,6 +5088,7 @@ dependencies = [
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
  "yi-agent-paths",
+ "yi-agent-plugin-wire",
  "yi-agent-store",
 ]
 
@@ -5268,6 +5270,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "yi-agent-flags",
  "yi-agent-paths",
+ "yi-agent-plugin-wire",
  "yi-agent-store",
 ]
 
