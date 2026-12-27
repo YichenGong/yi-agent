@@ -690,13 +690,9 @@ pub(crate) fn record_last_item_id(record: &crate::thread_store::TurnLine) -> Opt
     }
 }
 /// 把 thread meta 渲染成 wire 上的 ThreadSummary（含 `pinned`）。
-pub(crate) fn thread_summary_json(
-    m: &crate::thread_store::ThreadMeta,
-    threads: &HashMap<String, ThreadSession>,
-) -> serde_json::Value {
-    thread_summary_json_with_status(m, thread_status(threads, &m.thread_id))
-}
-/// 与 [`thread_summary_json`] 同形，但状态由调用方给。
+///
+/// 状态由调用方给：`thread/listAll` 用主循环快照，`thread/list` 直接用实时状态表
+/// 构造 `ThreadSummary::from_meta`（不再经过本函数）。
 ///
 /// `thread/listAll` 把目录扫描搬出了主循环（否则一次长扫描会把
 /// `turn/interrupt` 一起堵住）。扫描任务拿不到 `&mut threads`，所以主循环先

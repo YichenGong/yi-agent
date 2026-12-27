@@ -107,8 +107,7 @@ pub(crate) use thread_index::{
     notify_delegation_unavailable, parse_client_decision, parse_resume_hints, plan_sync,
     plan_sync_lazy, record_last_item_id, require_known_thread, require_thread_id,
     resolve_thread_cwd, snapshot_for_watch, socket_for_thread, store_for, store_lookup, thread_cwd,
-    thread_status, thread_summary_json, thread_summary_json_with_status, update_status,
-    worktree_json,
+    thread_status, thread_summary_json_with_status, update_status, worktree_json,
 };
 
 // `saturate_u32` 在拆分前就是 `pub fn`：`yi-agent` crate 的 `turn_log.rs` 跨 crate

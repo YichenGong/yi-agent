@@ -421,6 +421,109 @@ impl From<crate::protocol::SubagentTotals> for WireSubagentTotals {
     }
 }
 
+/// `thread/readItems` 里的一轮计时（线形状，snake_case）。
+///
+/// 镜像 `thread_store::turns::TurnTimingRecord` 的既有序列化：已完成回合四键齐全，
+/// 进行中回合省略 `completed_at` / `duration_ms`（`skip_serializing_if`）。
+/// 等价性由 `wire_turn_timing_matches_turn_timing_record_json` 锁定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct WireTurnTiming {
+    pub turn_id: String,
+    #[ts(type = "number")]
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    #[ts(type = "number | null")]
+    pub completed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    #[ts(type = "number | null")]
+    pub duration_ms: Option<u64>,
+}
+
+impl From<&crate::thread_store::TurnTimingRecord> for WireTurnTiming {
+    fn from(t: &crate::thread_store::TurnTimingRecord) -> Self {
+        Self {
+            turn_id: t.turn_id.clone(),
+            started_at: t.started_at,
+            completed_at: t.completed_at,
+            duration_ms: t.duration_ms,
+        }
+    }
+}
+
+/// `thread/readItems` 的应答体。
+///
+/// 与旧 `read_items_result` 的 `json!` 输出逐字节等价：
+/// - 六个契约键（`items` / `usage` / `totals` / `hasOlder` / `oldestItemId` / `totalCount`）
+///   **总是**发出（`None` 即 `null`）；
+/// - `anchorMissing` 仅在 `Some(true)` 时发出（`false` 省略）；
+/// - `subagentTotals` / `turnTimings` 仅在 `Some` 时发出。
+///
+/// TS 侧的可选性对齐旧 `remoteHistory.ts` 的 `ReadItemsResponse`（旧服务端 / 测试可缺省）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadReadItemsResult {
+    pub items: Vec<crate::protocol::Item>,
+    #[ts(optional = nullable)]
+    pub usage: Option<WireUsage>,
+    #[ts(optional = nullable)]
+    pub totals: Option<WireTotals>,
+    /// Present from stage-2 servers: there is history older than this window.
+    // 常发；`?` 只为容忍旧服务端缺省该键。
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub has_older: bool,
+    /// Id of the oldest item in this window; the `beforeItemId` cursor for paging.
+    #[ts(optional = nullable)]
+    pub oldest_item_id: Option<String>,
+    /// Total items the server holds for this thread (diagnostics only).
+    // 常发；`?` 只为容忍旧服务端缺省该键。`u32` 只是 TS 视图（`number`），
+    // 运行时字段仍是 `usize`（`as` 不影响 serde）。
+    #[ts(as = "Option<u32>")]
+    #[ts(optional)]
+    pub total_count: usize,
+    /// The `beforeItemId` we sent no longer exists in the server's log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub anchor_missing: Option<bool>,
+    /// Best-effort subagent usage total for the conversation.
+    ///
+    /// Optional: a server that cannot reach the store daemon omits the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub subagent_totals: Option<WireSubagentTotals>,
+    /// 已落盘的每回合耗时与进行中回合的 `started_at`。
+    ///
+    /// 可选：老服务端与空会话整键省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub turn_timings: Option<Vec<WireTurnTiming>>,
+}
+
+/// `thread/readItem` 的应答体。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadReadItemResult {
+    pub item: crate::protocol::Item,
+}
+
+/// `thread/list` 的应答体。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadListResult {
+    pub threads: Vec<ThreadSummary>,
+}
+
+/// `thread/subscribe` 的应答体：本次实测生效的订阅集合。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadSubscribeResult {
+    pub subscribed: Vec<String>,
+}
+
 // ===========================================================================
 // 第二层：`yi-agent-core` / `yi-agent-tools` 源类型在 `app-server` 的 `*Wire` 镜像
 // ===========================================================================
@@ -1206,5 +1309,205 @@ mod tests {
         };
         // 仅验证它可以构造（TS 侧 `state: string` + 可选 code/reason）。
         assert_eq!(unknown.state, "quantum_flux");
+    }
+
+    // ---- 组 1：thread/readItems、readItem、list、subscribe -----------------
+
+    /// `WireTurnTiming` 与 `TurnTimingRecord` 的既有序列化逐字段相等：
+    /// 已完成回合四键齐全，进行中回合省略 `completed_at` / `duration_ms`。
+    #[test]
+    fn wire_turn_timing_matches_turn_timing_record_json() {
+        let done = crate::thread_store::TurnTimingRecord {
+            turn_id: "turn-done".into(),
+            started_at: 1_000,
+            completed_at: Some(2_500),
+            duration_ms: Some(1_500),
+        };
+        assert_eq!(
+            serde_json::to_value(WireTurnTiming::from(&done)).unwrap(),
+            serde_json::to_value(&done).unwrap(),
+            "WireTurnTiming 必须与 TurnTimingRecord 的既有序列化逐字段相等"
+        );
+        assert_eq!(
+            serde_json::to_value(WireTurnTiming::from(&done)).unwrap(),
+            json!({
+                "turn_id": "turn-done",
+                "started_at": 1_000,
+                "completed_at": 2_500,
+                "duration_ms": 1_500,
+            })
+        );
+
+        let live = crate::thread_store::TurnTimingRecord {
+            turn_id: "turn-live".into(),
+            started_at: 3_000,
+            completed_at: None,
+            duration_ms: None,
+        };
+        let live_json = serde_json::to_value(WireTurnTiming::from(&live)).unwrap();
+        assert_eq!(live_json, serde_json::to_value(&live).unwrap());
+        assert!(
+            live_json.get("completed_at").is_none(),
+            "进行中回合必须省略 completed_at: {live_json}"
+        );
+        assert!(
+            live_json.get("duration_ms").is_none(),
+            "进行中回合必须省略 duration_ms: {live_json}"
+        );
+    }
+
+    fn read_items_sample() -> ThreadReadItemsResult {
+        ThreadReadItemsResult {
+            items: vec![crate::protocol::Item::UserMessage {
+                id: "item-0".into(),
+                text: "hi".into(),
+                attachments: vec![],
+                images: vec![],
+                links: Vec::new(),
+            }],
+            usage: Some(WireUsage {
+                model: "m".into(),
+                input_tokens: 3,
+                output_tokens: 4,
+                cache_creation_input_tokens: Some(0),
+                cache_read_input_tokens: Some(0),
+                prompt_total_tokens: None,
+            }),
+            totals: Some(WireTotals {
+                input_tokens: 30,
+                output_tokens: 40,
+                cache_read_input_tokens: Some(0),
+                cache_creation_input_tokens: Some(0),
+            }),
+            has_older: true,
+            oldest_item_id: Some("item-0".into()),
+            total_count: 9,
+            anchor_missing: None,
+            subagent_totals: None,
+            turn_timings: None,
+        }
+    }
+
+    /// `ThreadReadItemsResult` 的常发键与省略键必须与旧 `read_items_result`
+    /// 的 `json!` 输出逐字节等价：六个契约键常发，三个可选键缺省即省略。
+    #[test]
+    fn thread_read_items_result_matches_legacy_read_items_json() {
+        let v = serde_json::to_value(read_items_sample()).unwrap();
+        let legacy = json!({
+            "items": [{
+                "type": "userMessage",
+                "id": "item-0",
+                "text": "hi",
+            }],
+            "usage": {
+                "model": "m",
+                "input_tokens": 3,
+                "output_tokens": 4,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            },
+            "totals": {
+                "input_tokens": 30,
+                "output_tokens": 40,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            },
+            "hasOlder": true,
+            "oldestItemId": "item-0",
+            "totalCount": 9,
+        });
+        assert_eq!(v, legacy);
+        assert!(
+            v.get("anchorMissing").is_none(),
+            "false 时必须省略 anchorMissing: {v}"
+        );
+        assert!(
+            v.get("subagentTotals").is_none(),
+            "None 时必须省略 subagentTotals: {v}"
+        );
+        assert!(
+            v.get("turnTimings").is_none(),
+            "None 时必须省略 turnTimings: {v}"
+        );
+    }
+
+    /// 三个可选键为 `Some` 时必须用精确的 camelCase 键名发出。
+    #[test]
+    fn thread_read_items_result_emits_optional_keys_when_set() {
+        let mut result = read_items_sample();
+        result.anchor_missing = Some(true);
+        result.subagent_totals = Some(WireSubagentTotals {
+            input_tokens: 120,
+            output_tokens: 34,
+            cache_read_tokens: 56,
+        });
+        result.turn_timings = Some(vec![WireTurnTiming {
+            turn_id: "turn-live".into(),
+            started_at: 3_000,
+            completed_at: None,
+            duration_ms: None,
+        }]);
+        let v = serde_json::to_value(result).unwrap();
+        assert_eq!(v["anchorMissing"], json!(true));
+        assert_eq!(
+            v["subagentTotals"],
+            json!({"input_tokens": 120, "output_tokens": 34, "cache_read_tokens": 56})
+        );
+        assert_eq!(
+            v["turnTimings"],
+            json!([{"turn_id": "turn-live", "started_at": 3_000}])
+        );
+        assert_eq!(v["hasOlder"], json!(true));
+        assert_eq!(v["totalCount"], json!(9));
+    }
+
+    /// 常发的可空键在 `None` 时仍须发出键（值为 `null`），不得省略。
+    #[test]
+    fn thread_read_items_result_keeps_null_for_always_emitted_optionals() {
+        let mut result = read_items_sample();
+        result.usage = None;
+        result.totals = None;
+        result.oldest_item_id = None;
+        let v = serde_json::to_value(result).unwrap();
+        assert_eq!(v["usage"], json!(null));
+        assert_eq!(v["totals"], json!(null));
+        assert_eq!(v["oldestItemId"], json!(null));
+    }
+
+    /// `thread/readItem` 的应答体：`item` 键包裹单条 item。
+    #[test]
+    fn thread_read_item_result_wraps_item_under_item_key() {
+        let item = crate::protocol::Item::AgentMessage {
+            id: "item-1".into(),
+            text: "ok".into(),
+        };
+        let v = serde_json::to_value(ThreadReadItemResult { item: item.clone() }).unwrap();
+        assert_eq!(v, json!({ "item": item }));
+    }
+
+    /// `thread/list` 的应答体：`threads` 键包裹 `ThreadSummary` 数组。
+    #[test]
+    fn thread_list_result_wraps_summaries_under_threads_key() {
+        let m = meta("t1");
+        let summary = ThreadSummary::from_meta(&m, ThreadStatus::Idle);
+        let v = serde_json::to_value(ThreadListResult {
+            threads: vec![summary.clone()],
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({ "threads": [serde_json::to_value(&summary).unwrap()] })
+        );
+        assert!(v["threads"].is_array());
+    }
+
+    /// `thread/subscribe` 的应答体：`subscribed` 键回显本次生效的订阅集合。
+    #[test]
+    fn thread_subscribe_result_echoes_subscribed_ids() {
+        let v = serde_json::to_value(ThreadSubscribeResult {
+            subscribed: vec!["t1".into(), "t2".into()],
+        })
+        .unwrap();
+        assert_eq!(v, json!({ "subscribed": ["t1", "t2"] }));
     }
 }
