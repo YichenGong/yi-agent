@@ -63,9 +63,9 @@ test-affected since="":
     echo "nextest -E '$expr'"
     bash scripts/test-tiers.sh run "$expr"
 
-# 构建（debug）
+# 构建（debug；统一 --all-features，与 lint/test 共享编译缓存，避免二次重编）
 build:
-    cargo build --workspace
+    cargo build --workspace --all-features
 
 # 构建（release）
 build-release:
@@ -253,9 +253,36 @@ audit-deps-check:
 nightly-workflow-check:
     bash ../scripts/test_nightly_workflow.sh
 
-ci: fmt-check lint test build bindings-check secret-check npm-version-check homebrew-formula-check ios-version-check release-env-check tag-gate-check build-env-check release-targets-check-test model-setup-docs-check desktop-target-dir-check tauri-sidecar-dest-check rebuild-install-check msrv-check eval-baseline-check nightly-workflow-check audit-deps-check reclaim-check affected-check audit
+# 依赖类重门禁（msrv-check + audit）：本地仅在 Cargo.toml/Cargo.lock/audit 相关改动时触发，
+# 远端 CI 或 YI_FORCE_DEP_GATES=1 时无条件执行。
+dep-gates:
+    bash scripts/dep-gates.sh
+
+dep-gates-check:
+    bash scripts/test_dep_gates.sh
+
+# 并行执行全部只读脚本门禁（单跑调试仍可调用各自独立 recipe）。
+fast-checks:
+    bash scripts/run-fast-checks.sh
+
+fast-checks-check:
+    bash scripts/test_run_fast_checks.sh
+
+ci-fast-check:
+    bash scripts/test_ci_fast.sh
+
+# 分支内快速提交门禁：增量 fmt + 定向 clippy + test-affected + secret-check。
+ci-fast since="":
+    bash scripts/ci-fast.sh "{{since}}"
+
+# 合并前/合并后/远端 CI 统一入口（已去重 build/bindings/eval-baseline，并并行化只读脚本）。
+ci: fmt-check lint test build bindings-diff-check fast-checks dep-gates
     @echo "CI passed"
     bash scripts/auto-reclaim-main.sh
+
+# 无条件强制跑完整门禁（含 msrv-check 与 audit），供发版前或手动全检使用。
+ci-full:
+    YI_FORCE_DEP_GATES=1 just ci
 
 # Magpie agent 插件检查（需 Node）。刻意不进 `ci`：GitLab MR 的 `rust:latest`
 # 镜像没有 Node，塞进去会把整条流水线拖垮；由 `.github/workflows/magpie-agent-yi-agent.yml`
@@ -317,6 +344,10 @@ kanban-check: kanban-workspace-check kanban-ui-check
 # `export_bindings` 是 ts-rs 自动生成的测试名前缀，按前缀过滤即可覆盖全部类型。
 bindings-check:
     cargo nextest run --all-features -p yi-agent-app-server export_bindings
+    git diff --exit-code -- ../desktop/src/lib/generated
+
+# 仅核对生成物无漂移（供 ci: 复用前置 `just test` 跑完 71 条 export_bindings 的结果）。
+bindings-diff-check:
     git diff --exit-code -- ../desktop/src/lib/generated
 
 # 凭据卫生：挡住真实部署凭据进入跟踪文件。

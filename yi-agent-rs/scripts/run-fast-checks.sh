@@ -20,6 +20,8 @@ DEFAULT_CHECKS=(
   reclaim-check
   affected-check
   dep-gates-check
+  ci-fast-check
+  fast-checks-check
 )
 
 checks=()
