@@ -141,3 +141,22 @@ proptest = "1"
 # `cargo test --no-run`），release 不受影响。
 [profile.dev]
 split-debuginfo = "packed"
+
+# 仅对测试二进制降为行号表：保留 panic backtrace 精确文件与行号，
+# 同时共享 target/debug/ 不额外占用第二套 target 目录，且不降级
+# [profile.dev] 的完整 DWARF（cargo build + lldb 调试体验不变）。
+[profile.test]
+debug = "line-tables-only"
+
+# 图片与压缩依赖在 opt-level = 0 下会导致 view_image / image_downscale 单测
+# 单条耗时 13~31s；只优化这 5 个低频变动第三方依赖，不拖慢业务 crate 增量编译。
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.zune-jpeg]
+opt-level = 2

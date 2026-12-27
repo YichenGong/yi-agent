@@ -24,7 +24,8 @@
 ## Commit 与 CI 规范
 
 - Commit message 用 conventional commits（首行 <= 72 字符），**不要**写 `Co-Authored-By: Claude ...`。
-- 代码改动提交前（在 `yi-agent-rs/` 下）必须跑 `cargo fmt --all` 和 `just ci` 全绿，合并到 `main` 后再跑一次 `just ci`（唯一 CI 入口，清单以 `yi-agent-rs/justfile` 的 `ci:` 行为准）。
+- 分支内 / 任务提交前（在 `yi-agent-rs/` 下）跑 `cargo fmt --all` 和 `just ci-fast` 全绿（增量 fmt + 定向 clippy + `test-affected` + `secret-check`）。
+- 合并到 `main` 前（worktree 内的最终验证）与合并到 `main` 后各跑一次 `just ci` 全绿（唯一 CI 入口，清单以 `yi-agent-rs/justfile` 的 `ci:` 行为准；`msrv-check` 与 `audit` 在 `Cargo.toml`/`Cargo.lock` 有改动时自动触发，远端 CI 无条件执行，要一次强制跑全部门禁用 `just ci-full`）。
 - 改动依赖后同步更新 `rust-version`（取非可选依赖图中的最高值，`msrv-check` 会用该工具链实编）。
 - **纯文档改动**（仅 `docs/`、`CLAUDE.md`、`README.md` 等）免跑 `just ci` / 单测，但仍走 worktree + `git merge --no-ff`。
 
@@ -38,6 +39,8 @@
 | 全量 mock+proc（L3） | `just test`（永不调真实 API） |
 | 真实 LLM（live） | `just test-live [suite]`（无 key 时 `SKIPPED`） |
 | 单个测试 | `cargo nextest run --all-features -p <crate> -E 'test(<name>)'` |
+| 分支内快速门禁 | `just ci-fast`（增量 fmt + 定向 clippy + `test-affected` + `secret-check`） |
+| 完整本地 CI（强制所有门禁） | `just ci-full`（`YI_FORCE_DEP_GATES=1 just ci`，含 `msrv-check` + `audit`） |
 
 - 避免直接跑 `cargo test --workspace`（易 OOM/级联）；优先按 crate 或用上表 `just` 入口。
 - `just test` 并发预检报 WARN 且遇到超时失败时，先独占复跑再判断。

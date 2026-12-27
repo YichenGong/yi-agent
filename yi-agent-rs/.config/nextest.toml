@@ -60,41 +60,24 @@ path = "junit.xml"
 #
 # 用 runner 的 test-group 把这几个二进制的测试串行，正是原注释期待的解法：
 # 一次只 fork 一个子进程，延迟回到几百毫秒，远低于预算。这不放宽任何断言。
-[test-groups.spawn-heavy]
+
+# 拆成两个独立 max-threads = 1 组：各自内部严格串行防止 fork 调度延迟假红，
+# 两组之间并行执行，将串行关键路径从 47.7s 压缩到 28.5s。
+[test-groups.spawn-supervisor]
+max-threads = 1
+
+[test-groups.spawn-kanban-liveness]
 max-threads = 1
 
 [[profile.default.overrides]]
 filter = 'binary_id(yi-agent-supervisors::supervisor)'
-test-group = 'spawn-heavy'
+test-group = 'spawn-supervisor'
 
-# `kanban_daemon_liveness` 是同一类：8 条测试各 fork 一个真实 CLI 子进程，再在
-# 5s 的 `STARTUP_BUDGET` 内等它打出 `daemon probe loop starting`。全量并跑时子进程
-# 排不到 CPU 就会整批红——2026-12-10 实测：`just ci` 里 2/8 红（都是 5.0xs 到期、
-# 日志为空），单独 `-j 1` 复跑 8/8 全绿，耗时最长的一条 10.1s（预算 12s）。
-# 整包只有 8 条，串行代价可忽略，正是本组该收的测试。
+# `kanban_daemon_liveness`：8 条测试各 fork 真实 CLI 子进程，在 5s 的
+# `STARTUP_BUDGET` 内等它打出 `daemon probe loop starting`。组内串行防调度假红。
 [[profile.default.overrides]]
 filter = 'binary_id(yi-agent::kanban_daemon_liveness)'
-test-group = 'spawn-heavy'
-
-# 另有一条「依赖真实 OS 调度、写成固定超时轮询」的测试，在全量并跑时也会红。
-# 它不在上面那个二进制里，所以按 `test()` 精确点名，不整包串行（那个二进制
-# 有近 1800 条，整包串行的代价无法接受）。
-#
-# `yi-agent-app-server::side_conversation::registry::tests::
-#  side_second_turn_is_accepted_after_the_first_completes`
-#   等端口旁边的第一轮跑到 `active_turn_id == None`，窗口 IDLE_WAIT=10s。注释里
-#   已写明「未改动的 main 上 10 次里 4 次失败，窗口放到 6s 后 10/10 通过」——
-#   也就是说这条对宿主机负载一直很敏感，10s 只是当时的余量。
-#   GitLab ci-push 实测（2026-11-28，全量 6954 条并跑、负载 8.75）：10.05s 到期
-#   仍未 idle，报「the first turn must finish before the side is reusable」。
-#   单跑 0.868s。
-#
-# 它红的方式是「到期时状态还没到」，不是断言本身被推翻，与本组上一段记录的
-# 调度延迟同一成因。串行后一次只有一个这样的测试在跑，真实定时器不再和几千个
-# 进程抢 CPU。
-[[profile.default.overrides]]
-filter = 'binary_id(yi-agent-app-server) and test(side_conversation::registry::tests::side_second_turn_is_accepted_after_the_first_completes)'
-test-group = 'spawn-heavy'
+test-group = 'spawn-kanban-liveness'
 
 # ---------------------------------------------------------------------------
 # live：真实 LLM API
