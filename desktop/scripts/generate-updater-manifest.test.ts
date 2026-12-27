@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { buildUpdaterManifest } from "./generate-updater-manifest.mjs";
+import {
+  assertUpdaterPubkeyConfigured,
+  buildUpdaterManifest,
+} from "./generate-updater-manifest.mjs";
 
 describe("buildUpdaterManifest", () => {
   it("builds standard Tauri v2 latest.json for macOS arm64 and Windows x64", () => {
@@ -62,5 +65,27 @@ describe("buildUpdaterManifest", () => {
         },
       }),
     ).toThrow(/empty signature/i);
+  });
+});
+
+describe("assertUpdaterPubkeyConfigured", () => {
+  it("accepts a non-empty updater pubkey", () => {
+    expect(
+      assertUpdaterPubkeyConfigured({
+        plugins: { updater: { pubkey: "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu" } },
+      }),
+    ).toBe("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu");
+  });
+
+  it("throws when pubkey is empty or whitespace, or the config is missing", () => {
+    for (const conf of [
+      { plugins: { updater: { pubkey: "" } } },
+      { plugins: { updater: { pubkey: "  \t\n" } } },
+      { plugins: { updater: {} } },
+      {},
+      null,
+    ]) {
+      expect(() => assertUpdaterPubkeyConfigured(conf)).toThrow(/pubkey/i);
+    }
   });
 });

@@ -14,6 +14,9 @@ pub mod observation;
 pub mod operations;
 pub mod tick;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub mod dispatch;
 pub mod driver_observation;
 pub mod persist;

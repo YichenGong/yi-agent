@@ -94,6 +94,7 @@ pub fn acquire(limit: usize) -> Option<Lease> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
     use std::time::Duration;
 
     #[test]
@@ -170,14 +171,7 @@ mod tests {
         }
         assert!(held, "子进程必须在时限内占住唯一的名额");
 
-        let status = std::process::Command::new("kill")
-            .args(["-9", &holder.id().to_string()])
-            .status()
-            .expect("kill -9 the holder");
-        assert!(status.success(), "kill -9 必须成功");
-        // 收尸：`kill -9` 之后必须 `wait()`，否则子进程成为僵尸，clippy 也会报
-        // 「spawned process is never waited on」。
-        let _ = holder.wait();
+        test_support::terminate_hard(&mut holder);
 
         // Kernel releases the flock asynchronously with process teardown.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
