@@ -1,8 +1,13 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
 import type { Item, RetryCause } from "../lib/protocol";
 import { fileNameOf } from "../lib/attachmentLimits";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
+import {
+  groupTranscriptByTurn,
+  type TranscriptBlock,
+  type TurnTiming,
+} from "../lib/turnProcessGroup";
 import { useImageData, type ImageReadCall } from "../lib/useImageData";
 import { useTranscriptScroll } from "../hooks/useTranscriptScroll";
 import { measureTranscript, type WindowMeasurement } from "../lib/transcriptGeometry";
@@ -25,6 +30,7 @@ import { SEARCH_HIT_SELECTOR } from "../hooks/useTranscriptSearch";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { useI18n } from "../lib/i18n";
 import { ReasoningBlock } from "./ReasoningBlock";
+import { TurnProcessFold } from "./TurnProcessFold";
 
 /**
  * 一张图片引用（path → 分片读取 → 对象 URL）。`refs` 由服务端下发、长度固定，
@@ -453,6 +459,150 @@ const HistoryWindow = memo(
     prev.compactRetryDisabled === next.compactRetryDisabled,
 );
 
+/**
+ * 按回合块渲染的已挂载窗口（仅 `collapsibleTurnProcess === true` 时启用）。
+ *
+ * 与 `HistoryWindow` 的窗口口径完全一致：挂载区间 `[from, stop)`，其中
+ * `stop = min(end, total - 1)`；尾部那条（`total - 1`）恒以 `LiveTail` 形态渲染
+ * 以保留流式节流，所以它**不受窗口边界约束**（与主线一致：LiveTail 永远挂载）。
+ *
+ * 与 `HistoryWindow` 的差异只在块的排布：`turn` 块把 `processIndices` 收进
+ * `TurnProcessFold`，`standalone` / 用户气泡 / 最终报告 / trailing 仍平铺。
+ * 折叠态由 `TurnProcessFold` 自己条件不挂载 children，这里只决定是否渲染外壳。
+ *
+ * 这里**刻意不 memo**：与 `HistoryWindow` 不同，`LiveTail` 就在这棵子树里，
+ * 纯文本 delta 必须能穿透到它（否则流式文本会冻结）。每个 `ChatItem` 自身
+ * 仍按 `(item, text, index, ...)` memo，settled 行不会因为 tail 增长而重渲染。
+ */
+function GroupedHistoryWindow({
+  items,
+  total,
+  start,
+  end,
+  blocks,
+  manualOverrides,
+  onToggleFold,
+  turnTimings,
+  threadId,
+  call,
+  onLoadFullItem,
+  query,
+  onRetryCompact,
+  compactRetryDisabled,
+  activeReasoningId,
+}: {
+  items: (Item | NoticeItem | ReasoningItem)[];
+  total: number;
+  start: number;
+  end: number;
+  blocks: readonly TranscriptBlock[];
+  manualOverrides: ReadonlyMap<string, boolean>;
+  onToggleFold: (groupKey: string, expanded: boolean) => void;
+  turnTimings?: ReadonlyMap<string, TurnTiming>;
+  threadId: string | null;
+  call: ImageReadCall;
+  onLoadFullItem?: (itemId: string) => Promise<void>;
+  query: string;
+  onRetryCompact?: (noticeId: string) => void;
+  compactRetryDisabled?: boolean;
+  activeReasoningId?: string | null;
+}) {
+  const stop = Math.min(end, total - 1);
+  const from = Math.min(start, stop);
+  // 与 `HistoryWindow` 同口径的挂载区；尾部那条恒挂载（LiveTail）。
+  const visible = (index: number) =>
+    (index >= from && index < stop) || index === total - 1;
+
+  const renderRow = (index: number): ReactNode => {
+    const it = items[index];
+    if (!it) return null;
+    if (index === total - 1) {
+      return (
+        <LiveTail
+          key={it.id ?? "tail"}
+          item={it}
+          index={index}
+          threadId={threadId}
+          call={call}
+          onLoadFullItem={onLoadFullItem}
+          query={query}
+          onRetryCompact={onRetryCompact}
+          compactRetryDisabled={compactRetryDisabled}
+          activeReasoningId={activeReasoningId}
+        />
+      );
+    }
+    return (
+      <ChatItem
+        key={it.id ?? index}
+        item={it}
+        text={itemText(it)}
+        threadId={threadId}
+        call={call}
+        onLoadFullItem={onLoadFullItem}
+        query={query}
+        index={index}
+        region="history"
+        onRetryCompact={onRetryCompact}
+        compactRetryDisabled={compactRetryDisabled}
+      />
+    );
+  };
+
+  const out: ReactNode[] = [];
+  for (const block of blocks) {
+    if (block.kind === "standalone") {
+      if (visible(block.index)) out.push(renderRow(block.index));
+      continue;
+    }
+
+    const { groupKey, userIndex, processIndices, finalReportIndex, trailingIndices } = block;
+
+    if (visible(userIndex)) out.push(renderRow(userIndex));
+
+    // 过程区：用户气泡或任一过程项落在挂载区就渲染折叠外壳（块可横跨窗口边界，
+    // 只裁剪到区间内的下标，不整块丢弃）。默认展开态由 `isActive` 决定：
+    // 进行中回合展开、已完结回合收起；`manualOverrides`（用户点击 / 搜索或锚点
+    // 自动展开）优先。
+    if (processIndices.length > 0) {
+      const visibleProcess = processIndices.filter(visible);
+      const showFold = visible(userIndex) || visibleProcess.length > 0;
+      if (showFold) {
+        const expanded = manualOverrides.get(groupKey) ?? block.isActive;
+        out.push(
+          <TurnProcessFold
+            key={`__fold__:${groupKey}`}
+            groupKey={groupKey}
+            isActive={block.isActive}
+            expanded={expanded}
+            onToggle={() => onToggleFold(groupKey, !expanded)}
+            timing={block.turnId !== null ? (turnTimings?.get(block.turnId) ?? null) : null}
+            stepCount={processIndices.length}
+            toolCallCount={block.toolCallCount}
+          >
+            {visibleProcess.map(renderRow)}
+          </TurnProcessFold>,
+        );
+      }
+    }
+
+    if (finalReportIndex !== null && visible(finalReportIndex)) {
+      out.push(renderRow(finalReportIndex));
+    }
+    for (const index of trailingIndices) {
+      if (visible(index)) out.push(renderRow(index));
+    }
+  }
+
+  return <>{out}</>;
+}
+
+/**
+ * 空的折叠覆盖表。模块级常量，保证「本会话没有手动覆盖」时引用稳定，
+ * 不会每次渲染换新 Map 把依赖它的 effect 抖成每帧重跑。
+ */
+const EMPTY_FOLD_OVERRIDES: ReadonlyMap<string, boolean> = new Map();
+
 /// How each retry cause is worded in the amber retry banner. Kept as a lookup so
 /// adding a cause is a one-line change instead of another ternary branch.
 /**
@@ -501,6 +651,10 @@ export function ChatView({
   olderError = null,
   onLoadOlder,
   activeReasoningId = null,
+  collapsibleTurnProcess = false,
+  turnActive = false,
+  activeTurnId = null,
+  turnTimings,
 }: {
   items: (Item | NoticeItem | ReasoningItem)[];
   error?: string | null;
@@ -621,6 +775,18 @@ export function ChatView({
    * 只有尾部这一条拿到 `streaming = true`；历史窗口恒为 `false`，保持冻结不重绘。
    */
   activeReasoningId?: string | null;
+  /**
+   * 实验开关 `collapsible_turn_process`（默认 `false`）：
+   * `true` 时按回合分组渲染（进行中展开执行过程、结束后自动折叠），`false` 时
+   * 完全走既有 `<HistoryWindow>` + `<LiveTail>` 路径，不调用归组函数、不加任何节点。
+   */
+  collapsibleTurnProcess?: boolean;
+  /** 当前是否有回合在执行中（`Session.turnActive`）。仅实验模式下参与归组。 */
+  turnActive?: boolean;
+  /** 当前活跃回合的服务端 id（`Session.activeTurnId`），用于绑定本地乐观气泡。 */
+  activeTurnId?: string | null;
+  /** 按 `turnId` 索引的耗时表（`Session.turnTimings`）。无记录时折叠区降级为步数文案。 */
+  turnTimings?: ReadonlyMap<string, TurnTiming>;
 }) {
   const { t } = useI18n();
   // 布局归属 = **只有会话身份**。换会话时上一条的位置不属于这一条（继承它正是
@@ -677,6 +843,209 @@ export function ChatView({
   // otherwise never see it move.
   const tail = items.length > 0 ? items[items.length - 1] : undefined;
   const effectiveCall = call ?? NO_CALL;
+
+  // ---- 实验模式：可折叠执行过程（`collapsible_turn_process`）------------------
+  //
+  // 以下整段只在 `collapsibleTurnProcess === true` 时生效。`false`（默认）时：
+  // - `blocks` 恒为 `null`（不调用 `groupTranscriptByTurn`，归组零开销）；
+  // - 渲染走原 `<HistoryWindow>` + `<LiveTail>` 分支，不新增任何 DOM 节点。
+  //
+  // 折叠状态机（spec §3.5.1）：
+  // - 默认展开态由块的 `isActive` 决定（进行中展开、已完结收起）；
+  // - `manualOverrides` 保存用户点击 / 搜索自动展开这类显式覆盖，按 `threadId`
+  //   隔离（换会话清空）；
+  // - `turnActive` 从 `true -> false` 时清除当前活跃回合的手动覆盖，让回合结束
+  //   自动收起，并 `followIfAtBottom()`（贴底时保持看到最终报告）后 `planLayout()`。
+  const [overrideState, setOverrideState] = useState<{
+    owner: string | null;
+    overrides: Map<string, boolean>;
+  }>(() => ({ owner: threadId, overrides: new Map() }));
+  // 换会话重置：用 `threadId` 归属而非 effect，保证渲染期就读到本会话的覆盖表，
+  // 不会闪现上一条会话的展开态。空表是模块级常量，保证换成空表时引用稳定。
+  const manualOverrides: ReadonlyMap<string, boolean> =
+    overrideState.owner === threadId ? overrideState.overrides : EMPTY_FOLD_OVERRIDES;
+
+  const setFoldExpanded = useCallback(
+    (groupKey: string, expanded: boolean) => {
+      setOverrideState((prev) => {
+        const next = prev.owner === threadId ? new Map(prev.overrides) : new Map<string, boolean>();
+        next.set(groupKey, expanded);
+        return { owner: threadId, overrides: next };
+      });
+    },
+    [threadId],
+  );
+
+  const toggleFold = useCallback(
+    (groupKey: string, expanded: boolean) => {
+      setFoldExpanded(groupKey, expanded);
+    },
+    [setFoldExpanded],
+  );
+
+  const blocks = useMemo(
+    () =>
+      collapsibleTurnProcess
+        ? groupTranscriptByTurn(items, { turnActive, activeTurnId })
+        : null,
+    // `items` 原地变更（`Session.apply` 直接改它），引用不变；`items.length` 与
+    // `structuralVersion` 覆盖结构性增删换槽。纯文本增长不改块结构，不需要重算。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [collapsibleTurnProcess, items, items.length, structuralVersion, turnActive, activeTurnId],
+  );
+
+  const prevTurnActiveRef = useRef(turnActive);
+  const prevBlocksRef = useRef<TranscriptBlock[] | null>(null);
+  // 换会话：上一条会话的 `manualOverrides` 不属于这条会话（spec §3.5.1 按
+  // threadId 隔离）。渲染期已用 `owner === threadId` 回退为空表兜底（首帧不会
+  // 闪现旧会话的展开态）；这里只在实验模式打开时把归属表重置到新会话，避免
+  // 切回旧会话时复活旧覆盖。flag 关闭时**不做任何 state 更新**（spec §3.5.3）。
+  // 注意这里**不再**清 `prevBlocksRef`：它在下面的 layout effect 里统一推进，
+  // 否则 owner 变化触发的第二轮 effect 会把刚记下的块列表抹成 null，切进活跃
+  // 会话后回合结束时找不到 `ended` 组、自动折叠失效。
+  useLayoutEffect(() => {
+    if (!collapsibleTurnProcess) return;
+    if (overrideState.owner === threadId) return;
+    setOverrideState({ owner: threadId, overrides: new Map() });
+  }, [collapsibleTurnProcess, threadId, overrideState.owner]);
+
+  const prevThreadForFoldRef = useRef(threadId);
+  useLayoutEffect(() => {
+    const wasActive = prevTurnActiveRef.current;
+    prevTurnActiveRef.current = turnActive;
+    const prevBlocks = prevBlocksRef.current;
+    prevBlocksRef.current = blocks;
+    const threadChanged = prevThreadForFoldRef.current !== threadId;
+    prevThreadForFoldRef.current = threadId;
+    if (!collapsibleTurnProcess) return;
+    // 换会话不是「回合结束」，不触发自动折叠分支（那属于上一条会话）。
+    if (threadChanged) return;
+    // 只有 `true -> false` 才需要「清除当前活跃回合的手动覆盖」：执行完毕自动收起。
+    if (!(wasActive && !turnActive)) return;
+    // 上一个块列表里 `isActive` 的回合（可能是本地乐观气泡、其 turnId 为空）就是
+    // 刚结束的回合。清掉它残留的手动覆盖（用户执行中手动收起留下的 `false` 清掉后
+    // 仍按默认的「已完结 → 收起」渲染；搜索或锚点自动展开留下的 `true` 则被收起）。
+    const ended =
+      prevBlocks?.filter(
+        (b): b is Extract<TranscriptBlock, { kind: "turn" }> => b.kind === "turn" && b.isActive,
+      ) ?? [];
+    // 当前搜索命中/锚点若正落在某回合的过程项里，保留它已被自动展开的覆盖：
+    // 回合结束时若一并清掉，命中所在的 `ChatItem` 会立刻卸载、当前命中标记随之消失。
+    // 下标的归属按**当前**块列表（与当前 `items` 同代）判定：`prevBlocks` 的下标
+    // 可能因两次渲染之间的加载前置/重放而失效。
+    const endedKeys = new Set(ended.map((b) => b.groupKey));
+    const protectedTargets = new Set<string>();
+    for (const targetId of [activeHit?.itemId, anchor?.itemId]) {
+      if (!targetId) continue;
+      const index = items.findIndex((it) => it.id === targetId);
+      if (index === -1) continue;
+      for (const b of blocks ?? []) {
+        if (b.kind !== "turn") continue;
+        if (endedKeys.has(b.groupKey) && b.processIndices.includes(index)) {
+          protectedTargets.add(b.groupKey);
+        }
+      }
+    }
+    const endedToClear = ended.filter((b) => !protectedTargets.has(b.groupKey));
+    if (endedToClear.length > 0) {
+      setOverrideState((prev) => {
+        const next = prev.owner === threadId ? new Map(prev.overrides) : new Map<string, boolean>();
+        let changed = false;
+        for (const b of endedToClear) {
+          if (next.delete(b.groupKey)) changed = true;
+        }
+        if (!changed) return prev;
+        return { owner: threadId, overrides: next };
+      });
+    }
+    // 回合结束内容高度骤降：贴底时保持跟随到最终报告，再由布局 effect 校正 spacer。
+    // 用 layout effect 而非 passive effect：覆盖表清除与贴底必须在绘制前落定，
+    // 否则会先闪一帧「展开的旧回合」，下一帧才收起。
+    followIfAtBottom();
+    planLayout();
+    // `items.length`：回合结束的同一提交里可能又追加了尾项，需要最新的下标。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    turnActive,
+    blocks,
+    collapsibleTurnProcess,
+    threadId,
+    followIfAtBottom,
+    planLayout,
+    activeHit,
+    anchor,
+    items.length,
+  ]);
+
+  // 搜索命中 / 锚点恢复落在某折叠回合的 `processIndices` 内：自动展开该回合。
+  // 只展开「当前折叠」的回合；展开判断与渲染公式一致（manualOverrides 优先，
+  // 默认取块的 isActive）。
+  //
+  // 回调经 ref 读取最新的 blocks/items/overrides，调用点（effect）只按「目标变了 /
+  // 内容到了」触发，不把回调身份放进依赖——否则用户手动收起后，任何一次渲染
+  // （override 变化）都会再次触发自动展开，收起永远生效不了。
+  const foldDataRef = useRef<{
+    blocks: TranscriptBlock[] | null;
+    items: (Item | NoticeItem | ReasoningItem)[];
+    overrides: ReadonlyMap<string, boolean>;
+  }>({ blocks: null, items: [], overrides: EMPTY_FOLD_OVERRIDES });
+  foldDataRef.current = { blocks, items, overrides: manualOverrides };
+
+  const expandGroupForItem = useCallback(
+    (itemId: string | null | undefined) => {
+      if (!collapsibleTurnProcess || !itemId) return;
+      const { blocks: currentBlocks, items: currentItems, overrides } = foldDataRef.current;
+      if (!currentBlocks) return;
+      const index = currentItems.findIndex((it) => it.id === itemId);
+      if (index === -1) return;
+      for (const block of currentBlocks) {
+        if (block.kind !== "turn") continue;
+        if (!block.processIndices.includes(index)) continue;
+        const current = overrides.get(block.groupKey) ?? block.isActive;
+        if (!current) setFoldExpanded(block.groupKey, true);
+        return;
+      }
+    },
+    [collapsibleTurnProcess, setFoldExpanded],
+  );
+
+  // `activeHit` 指向折叠回合内的过程项 → 展开（每个命中只主动展开一次，用户随后
+  // 手动收起不会被再次顶开；切到下一个命中 offset 时才重新判定）。
+  const activeHitRevealedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!collapsibleTurnProcess) return;
+    if (!activeHit) {
+      activeHitRevealedRef.current = null;
+      return;
+    }
+    const key = `${threadId ?? ""}:${activeHit.itemId}:${activeHit.offset}`;
+    if (activeHitRevealedRef.current === key) return;
+    // 目标还没到（分帧/冷启动）：不锁定，等内容到了再试。
+    if (!items.some((it) => it.id === activeHit.itemId)) return;
+    activeHitRevealedRef.current = key;
+    expandGroupForItem(activeHit.itemId);
+    // `items.length`：内容后到时要重试；不依赖 `items` 引用（原地变更）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collapsibleTurnProcess, activeHit, items.length, threadId, expandGroupForItem]);
+
+  // `anchor` 落在折叠回合内的过程项 → 展开（每条会话的锚点只主动展开一次）。
+  // key 里带 `threadId`，换会话天然换 key，无需额外的重置 effect（重置 effect 会在
+  // 挂载时晚于本 effect 运行，把刚记下的 key 抹掉，导致下一次渲染又展开一遍）。
+  const anchorRevealedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!collapsibleTurnProcess) return;
+    if (!anchor) {
+      anchorRevealedRef.current = null;
+      return;
+    }
+    const key = `${threadId ?? ""}:${anchor.itemId}`;
+    if (anchorRevealedRef.current === key) return;
+    // 锚点还没到（冷会话分帧回放）：不锁定，等内容到了再试。
+    if (!items.some((it) => it.id === anchor.itemId)) return;
+    anchorRevealedRef.current = key;
+    expandGroupForItem(anchor.itemId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collapsibleTurnProcess, anchor, items.length, threadId, expandGroupForItem]);
 
   // 未挂载区的高度估算（Spec §4.4 第 1 条）。
   //
@@ -776,7 +1145,10 @@ export function ChatView({
     pendingJumpRef.current = null;
     requestRestore({ itemId: target.id, offset: 0 });
     planLayout();
-  }, [win.start, win.end, items, requestRestore, planLayout]);
+    // `manualOverrides`：搜索跳转目标若落在折叠回合的过程项内，会被自动展开，
+    // 节点在那次提交才挂载，需要再推进一次对位。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [win.start, win.end, items, requestRestore, planLayout, manualOverrides]);
 
   // **翻页必须由滚动驱动。** 滚动既不改变 `itemCount` 也不改变 `focus`，hook 内部
   // 没有任何 React 依赖会因此变化——不在这里接上滚动事件，窗口会永远停在首屏那
@@ -846,7 +1218,9 @@ export function ChatView({
     if (!row) return;
     const marks = row.querySelectorAll<HTMLElement>(SEARCH_HIT_SELECTOR);
     marks[activeHit.offset]?.setAttribute("data-search-active", "true");
-  }, [activeHit, query, win.start, win.end]);
+    // `manualOverrides`：折叠回合被执行过程内的命中自动展开时，目标 `ChatItem`
+    // 在这一提交才挂载；窗口区间没变，只依赖它会漏掉这次打标。
+  }, [activeHit, query, win.start, win.end, manualOverrides]);
 
   // 窗口变化会改变内容高度，而 WKWebView **不实现 scroll anchoring**：视口上方多挂
   // 200 条，用户看到的内容就整体位移；从下方卸载则让 `scrollHeight` 变小、
@@ -1016,6 +1390,9 @@ export function ChatView({
     planLayout,
     releaseFollow,
     hasPendingRestore,
+    // `manualOverrides`：锚点落在折叠回合的过程项内时会被自动展开，目标行在
+    // 这次提交才挂载，需要再推进一次 `requestRestore` + `planLayout`。
+    manualOverrides,
   ]);
 
   useEffect(() => {
@@ -1251,24 +1628,18 @@ export function ChatView({
           className="shrink-0"
           style={{ height: spacerTop }}
         />
-        <HistoryWindow
-          items={items}
-          total={items.length}
-          start={win.start}
-          end={win.end}
-          structuralVersion={structuralVersion}
-          threadId={threadId}
-          call={effectiveCall}
-          onLoadFullItem={onLoadFullItem}
-          query={query}
-          onRetryCompact={onRetryCompact}
-          compactRetryDisabled={compactRetryDisabled}
-        />
-        {tail && (
-          <LiveTail
-            key={tail.id ?? "tail"}
-            item={tail}
-            index={items.length - 1}
+        {/* 实验模式 `collapsibleTurnProcess === true`：按回合块渲染；`false`（默认）
+            时走原 `<HistoryWindow>` + `<LiveTail>`，零 DOM/零行为变更（spec §3.5.3）。 */}
+        {collapsibleTurnProcess && blocks ? (
+          <GroupedHistoryWindow
+            items={items}
+            total={items.length}
+            start={win.start}
+            end={win.end}
+            blocks={blocks}
+            manualOverrides={manualOverrides}
+            onToggleFold={toggleFold}
+            turnTimings={turnTimings}
             threadId={threadId}
             call={effectiveCall}
             onLoadFullItem={onLoadFullItem}
@@ -1277,6 +1648,36 @@ export function ChatView({
             compactRetryDisabled={compactRetryDisabled}
             activeReasoningId={activeReasoningId}
           />
+        ) : (
+          <>
+            <HistoryWindow
+              items={items}
+              total={items.length}
+              start={win.start}
+              end={win.end}
+              structuralVersion={structuralVersion}
+              threadId={threadId}
+              call={effectiveCall}
+              onLoadFullItem={onLoadFullItem}
+              query={query}
+              onRetryCompact={onRetryCompact}
+              compactRetryDisabled={compactRetryDisabled}
+            />
+            {tail && (
+              <LiveTail
+                key={tail.id ?? "tail"}
+                item={tail}
+                index={items.length - 1}
+                threadId={threadId}
+                call={effectiveCall}
+                onLoadFullItem={onLoadFullItem}
+                query={query}
+                onRetryCompact={onRetryCompact}
+                compactRetryDisabled={compactRetryDisabled}
+                activeReasoningId={activeReasoningId}
+              />
+            )}
+          </>
         )}
         <div
           ref={spacerBottomRef}
