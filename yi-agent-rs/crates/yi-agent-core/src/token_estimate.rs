@@ -244,6 +244,7 @@ mod tests {
                 input_schema: serde_json::json!({"type": "object"}),
             }],
             params: GenParams::default(),
+            request_id: None,
         };
         let expected = 100 // 360 ASCII = ceil(360*5/18) = 100
             + 100

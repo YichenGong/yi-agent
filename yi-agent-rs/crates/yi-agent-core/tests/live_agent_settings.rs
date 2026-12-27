@@ -30,6 +30,13 @@ fn static_config() -> AgentConfig {
     }
 }
 
+/// Clear the per-attempt correlation id so two recorded requests can be
+/// compared as semantic snapshots (each attempt must carry a fresh id).
+fn without_request_id(mut req: ProviderRequest) -> ProviderRequest {
+    req.request_id = None;
+    req
+}
+
 async fn drain(mut stream: futures::stream::BoxStream<'static, AgentEvent>) -> Vec<AgentEvent> {
     use futures::StreamExt;
     timeout(Duration::from_secs(10), async move {
@@ -510,9 +517,9 @@ async fn transport_retry_keeps_its_request_when_settings_change_during_backoff()
         "a backoff save must not leak into the retried request"
     );
     assert_eq!(
-        format!("{:?}", recorded[1]),
-        format!("{:?}", recorded[0]),
-        "the whole retried request, not just the prompt, must be unchanged"
+        format!("{:?}", without_request_id(recorded[1].clone())),
+        format!("{:?}", without_request_id(recorded[0].clone())),
+        "the whole retried request, not just the prompt, must be unchanged (modulo the per-attempt request_id)"
     );
 }
 

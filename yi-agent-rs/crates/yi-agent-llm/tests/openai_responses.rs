@@ -31,6 +31,7 @@ fn simple_request() -> ProviderRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     }
 }
 
@@ -41,6 +42,7 @@ fn provider_with_style(server: &MockServer, style: &str) -> OpenaiProvider {
         timeout: Some(Duration::from_secs(5)),
         api_style: Some(style.into()),
         reasoning_effort: None,
+        server_abort_enabled: None,
     })
     .expect("provider construction")
 }
@@ -56,6 +58,7 @@ fn provider_with_style_and_effort(
         timeout: Some(Duration::from_secs(5)),
         api_style: Some(style.into()),
         reasoning_effort: Some(effort.into()),
+        server_abort_enabled: None,
     })
     .expect("provider construction")
 }

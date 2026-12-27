@@ -112,6 +112,7 @@ pub async fn generate_title(
             ))],
             tools: vec![],
             params,
+            request_id: None,
         })
         .await
         .map_err(AgentError::Provider)?;

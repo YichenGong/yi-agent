@@ -93,6 +93,7 @@ fn request(tools: Vec<ToolSchema>) -> ProviderRequest {
         messages: vec![Message::user("go")],
         tools,
         params: GenParams::default(),
+        request_id: None,
     }
 }
 

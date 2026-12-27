@@ -380,6 +380,7 @@ mod tests {
             messages: vec![Message::user("hello")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         assert_eq!(o.model, "gpt-4o");
@@ -397,6 +398,7 @@ mod tests {
             messages: vec![Message::system("be helpful"), Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         assert_eq!(o.messages.len(), 2);
@@ -415,6 +417,7 @@ mod tests {
             messages: vec![Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         assert_eq!(o.messages.len(), 2);
@@ -437,6 +440,7 @@ mod tests {
             }])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         assert_eq!(o.messages.len(), 1);
@@ -465,6 +469,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         assert_eq!(o.messages.len(), 1);
@@ -491,6 +496,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -513,6 +519,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -545,6 +552,7 @@ mod tests {
             ],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let request: OpenaiRequest = req.into();
         let json = serde_json::to_value(request).unwrap();
@@ -571,6 +579,7 @@ mod tests {
                 max_tokens: Some(1024),
                 ..Default::default()
             },
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -600,6 +609,7 @@ mod tests {
                 disable_thinking: Some(true),
                 ..Default::default()
             },
+            request_id: None,
         };
         let json = serde_json::to_value(OpenaiRequest::from(req)).unwrap();
         assert_eq!(
@@ -617,6 +627,7 @@ mod tests {
             messages: vec![Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let json = serde_json::to_value(OpenaiRequest::from(req)).unwrap();
         assert!(json.get("reasoning_effort").is_none(), "{json}");
@@ -633,6 +644,7 @@ mod tests {
                 stop_sequences: Some(vec!["END".into()]),
                 ..Default::default()
             },
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -660,6 +672,7 @@ mod tests {
             }],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -684,6 +697,7 @@ mod tests {
             messages: vec![Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -713,6 +727,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -768,6 +783,7 @@ mod tests {
             ])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -809,6 +825,7 @@ mod tests {
             messages: vec![mk("c1", "AAA"), mk("c2", "BBB"), Message::user("next")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -837,6 +854,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let o: OpenaiRequest = req.into();
         let json = serde_json::to_value(&o).unwrap();
@@ -853,6 +871,7 @@ mod tests {
             messages: vec![Message::assistant(blocks)],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
 
         // 有 tool_calls：reasoning_content 必须回传。

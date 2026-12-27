@@ -655,6 +655,7 @@ mod tests {
                 reasoning_effort: Some("low".into()),
                 ..Default::default()
             },
+            request_id: None,
         };
         let body = serde_json::to_value(responses_request_from(req)).unwrap();
         assert_eq!(body["instructions"], "be brief");
@@ -683,6 +684,7 @@ mod tests {
                 disable_thinking: Some(true),
                 ..Default::default()
             },
+            request_id: None,
         };
         let body = serde_json::to_value(responses_request_from(req)).unwrap();
         assert!(
@@ -699,6 +701,7 @@ mod tests {
             messages: vec![Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let body = serde_json::to_value(responses_request_from(req)).unwrap();
         assert!(body.get("reasoning").is_none());
@@ -729,6 +732,7 @@ mod tests {
             ],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let body = serde_json::to_value(responses_request_from(req)).unwrap();
         let input = body["input"].as_array().unwrap();

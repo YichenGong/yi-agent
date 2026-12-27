@@ -255,6 +255,7 @@ mod tests {
             messages,
             tools: Vec::<ToolSchema>::new(),
             params: GenParams::default(),
+            request_id: None,
         }
     }
 
@@ -510,6 +511,7 @@ mod tests {
             ])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let body = serde_json::to_value(responses_request_from(req)).unwrap();
         let input = body["input"].as_array().unwrap();

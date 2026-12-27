@@ -170,6 +170,7 @@ async fn channel_detection_is_shared_across_providers() {
             max_tokens: Some(8),
             ..Default::default()
         },
+        request_id: None,
     };
 
     for _ in 0..2 {

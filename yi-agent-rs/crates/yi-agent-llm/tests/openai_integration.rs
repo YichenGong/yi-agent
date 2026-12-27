@@ -65,6 +65,7 @@ fn simple_request() -> ProviderRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     }
 }
 
@@ -387,6 +388,7 @@ async fn sends_system_message_as_role_system() {
         messages: vec![Message::system("be helpful"), Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     };
     let _ = provider.call_stream(req).await.expect("stream ok");
 }
@@ -464,6 +466,7 @@ async fn user_image_reaches_request_body_as_image_url() {
         }],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     };
     let _ = provider.call_stream(req).await.expect("stream ok");
 }
@@ -509,6 +512,7 @@ async fn tool_result_image_reaches_request_body_as_image_url() {
         }])],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     };
     let _ = provider.call_stream(req).await.expect("stream ok");
 }
@@ -530,6 +534,7 @@ async fn chat_request_carries_reasoning_effort_when_set() {
         timeout: Some(Duration::from_secs(5)),
         api_style: Some("chat".into()),
         reasoning_effort: Some("none".into()),
+        server_abort_enabled: None,
     })
     .unwrap();
     let mut req = simple_request();
@@ -557,6 +562,7 @@ async fn chat_request_omits_reasoning_effort_when_unset() {
         timeout: Some(Duration::from_secs(5)),
         api_style: Some("chat".into()),
         reasoning_effort: None,
+        server_abort_enabled: None,
     })
     .unwrap();
     let _ = provider.call(simple_request()).await.expect("call ok");

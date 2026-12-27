@@ -32,6 +32,7 @@ fn request() -> ProviderRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     }
 }
 
@@ -45,6 +46,7 @@ fn anthropic_at(base_url: String) -> AnthropicProvider {
         api_key: Some("test-key".to_string()),
         api_version: None,
         timeout: Some(Duration::from_secs(5)),
+        server_abort_enabled: None,
     })
     .expect("anthropic provider")
 }

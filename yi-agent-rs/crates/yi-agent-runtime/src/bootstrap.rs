@@ -15,11 +15,16 @@ pub fn build_provider(cfg: &RuntimeConfig) -> Result<Arc<dyn yi_agent_core::Prov
     if cfg.model.trim().is_empty() {
         anyhow::bail!("模型未配置：请在设置中完成模型配置");
     }
+    // CES Demo 闸门是进程级热切换开关：把读取函数（而非当前布尔值）交给
+    // provider，后续请求与取消调用都会实时读取它。
+    let server_abort_enabled: Option<yi_agent_llm::server_abort::ServerAbortGate> =
+        Some(Arc::new(crate::ces_demo_gate::is_process_ces_demo_enabled));
     match cfg.provider.as_str() {
         "anthropic" => Ok(Arc::new(yi_agent_llm::AnthropicProvider::new(
             yi_agent_llm::AnthropicProviderOpts {
                 base_url: Some(cfg.api_url.clone()),
                 api_key: Some(cfg.api_key.clone()),
+                server_abort_enabled,
                 ..Default::default()
             },
         )?)),
@@ -29,6 +34,7 @@ pub fn build_provider(cfg: &RuntimeConfig) -> Result<Arc<dyn yi_agent_core::Prov
                 api_key: Some(cfg.api_key.clone()),
                 api_style: Some(cfg.api_style.as_str().to_string()),
                 reasoning_effort: cfg.reasoning_effort.clone(),
+                server_abort_enabled,
                 ..Default::default()
             },
         )?)),
@@ -1035,6 +1041,115 @@ mod tests {
             Err(error) => error.to_string(),
         };
         assert!(err.contains("模型未配置"), "got {err}");
+    }
+
+    /// CES Demo 闸门必须在 provider 每次请求 / 取消时实时读取，而不是在
+    /// `build_provider` 时快照：设置里热切换后，同一个 provider 实例要能
+    /// 立刻开始附带 `X-Request-Id` 并派发服务端取消。
+    #[tokio::test]
+    // The CES Demo gate is process-global (and the capability cache is keyed by
+    // base_url): hold the serialisation lock across the awaits for the whole
+    // test, otherwise a sibling test flipping the gate would race this one.
+    #[allow(clippy::await_holding_lock)]
+    async fn build_provider_enables_server_abort_only_when_ces_demo_gate_is_on() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::ces_demo_gate::set_ces_demo_enabled(false);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/abort_requests"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let mut cfg = sample_config();
+        cfg.provider = "openai".to_string();
+        cfg.api_style = yi_agent_core::ApiStyle::Chat;
+        cfg.api_url = format!("{}/v1", server.uri());
+        cfg.model = "test-model".to_string();
+        cfg.api_key = "k".to_string();
+        let provider = build_provider(&cfg).expect("provider builds");
+
+        let request = |request_id: &str| yi_agent_core::ProviderRequest {
+            model: "test-model".to_string(),
+            system: None,
+            messages: vec![yi_agent_core::Message::user("hi")],
+            tools: vec![],
+            params: yi_agent_core::GenParams::default(),
+            request_id: Some(request_id.to_string()),
+        };
+
+        // 1. 闸门关闭：不带 X-Request-Id，取消直接返回 false 且不派发。
+        let _off_stream = provider
+            .call_stream(request("rt-1"))
+            .await
+            .expect("gate-off stream ok");
+        assert!(
+            !provider.abort_request("rt-1").await,
+            "gate-off abort must return false"
+        );
+        let received = server.received_requests().await.expect("received requests");
+        let chat = received
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .collect::<Vec<_>>();
+        assert_eq!(chat.len(), 1, "one chat request so far");
+        assert!(
+            chat[0].headers.get("x-request-id").is_none(),
+            "gate-off chat request must not carry X-Request-Id: {:?}",
+            chat[0].headers
+        );
+        assert!(
+            received.iter().all(|r| r.url.path() != "/abort_requests"),
+            "gate-off abort must not hit /abort_requests"
+        );
+
+        // 2. 热切换为开启，**不重建 provider**：同一实例立即生效。
+        let _guard = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+        let _on_stream = provider
+            .call_stream(request("rt-2"))
+            .await
+            .expect("gate-on stream ok");
+        let received = server.received_requests().await.expect("received requests");
+        let chat = received
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .collect::<Vec<_>>();
+        assert_eq!(chat.len(), 2, "a second chat request was sent");
+        assert_eq!(
+            chat[1]
+                .headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("rt-2"),
+            "gate-on chat request must carry X-Request-Id: rt-2"
+        );
+        assert!(
+            provider.abort_request("rt-2").await,
+            "gate-on abort must be acknowledged (204) and return true"
+        );
+        let aborts = server
+            .received_requests()
+            .await
+            .expect("received requests")
+            .into_iter()
+            .filter(|r| r.url.path() == "/abort_requests")
+            .count();
+        assert_eq!(aborts, 1, "exactly one abort request must be dispatched");
     }
 
     fn write_skills(dir: &std::path::Path, count: usize, desc_len: usize) {

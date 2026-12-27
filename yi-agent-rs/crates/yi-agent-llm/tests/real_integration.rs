@@ -28,6 +28,7 @@ fn simple_request(model: &str) -> ProviderRequest {
         messages: vec![Message::user("Reply with exactly: hello world")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     }
 }
 
@@ -111,6 +112,7 @@ async fn real_anthropic_tool_use() {
             }),
         }],
         params: GenParams::default(),
+        request_id: None,
     };
 
     let stream = provider.call_stream(req).await.expect("stream ok");
@@ -229,6 +231,7 @@ async fn real_openai_tool_use() {
             }),
         }],
         params: GenParams::default(),
+        request_id: None,
     };
 
     let events = collect_events(provider.call_stream(req).await.expect("stream ok")).await;

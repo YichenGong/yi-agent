@@ -11,6 +11,7 @@ use yi_agent_core::{Provider, ProviderError, ProviderEvent, ProviderRequest};
 use crate::anthropic::error::map_status_error;
 use crate::anthropic::stream::AnthropicStream;
 use crate::anthropic::types::AnthropicRequest;
+use crate::server_abort::{InflightTracker, ServerAbortGate};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// Anthropic API 版本 header 唯一真源。`probe` 与正式请求都从这里取值。
@@ -33,6 +34,8 @@ pub struct AnthropicProviderOpts {
     pub api_key: Option<String>,
     pub api_version: Option<String>,
     pub timeout: Option<Duration>,
+    /// 服务端取消开关(热切换);`None` = 关闭。
+    pub server_abort_enabled: Option<ServerAbortGate>,
 }
 
 pub struct AnthropicProvider {
@@ -41,6 +44,10 @@ pub struct AnthropicProvider {
     api_key: String,
     api_version: String,
     timeout: Duration,
+    /// 服务端取消开关(热切换);`None` = 关闭。
+    server_abort_enabled: Option<ServerAbortGate>,
+    /// 在飞请求映射:`request_id` → 服务端 `wire_id`。
+    inflight: InflightTracker,
 }
 
 impl std::fmt::Debug for AnthropicProvider {
@@ -92,6 +99,8 @@ impl AnthropicProvider {
             api_key,
             api_version,
             timeout,
+            inflight: InflightTracker::new(),
+            server_abort_enabled: opts.server_abort_enabled,
         })
     }
 }
@@ -106,27 +115,53 @@ impl Provider for AnthropicProvider {
         let msg_count = req.messages.len();
         tracing::info!(provider = "anthropic", model = %model, msg_count, "sending request");
 
+        let request_id = req.request_id.clone();
         let body: AnthropicRequest = req.into();
 
-        let resp = crate::auth::anthropic_headers(
+        // 仅在开关打开且网关未被判定为不支持时附带 `X-Request-Id`。
+        let attach_id = request_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .filter(|_| {
+                crate::server_abort::should_attach_request_id(
+                    self.server_abort_enabled.as_ref(),
+                    &self.base_url,
+                )
+            });
+
+        let mut builder = crate::auth::anthropic_headers(
             self.client.post(format!("{}/v1/messages", self.base_url)),
             &self.api_key,
             &self.api_version,
         )
-        .header("content-type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::warn!(provider = "anthropic", error = %e, "request failed");
-            ProviderError::Network(e.to_string())
-        })?;
+        .header("content-type", "application/json");
+
+        // 在飞映射由 RAII 守卫持有：future 在 `.send().await` 处被 drop（取消）、
+        // 传输错误、非 2xx 都由守卫 Drop 兜底摘除；2xx 后把守卫转交给事件流。
+        // 开关关闭时（`attach_id == None`）不构造守卫，零开销。
+        let mut guard = None;
+        if let Some(id) = attach_id {
+            // 先登记在飞映射再发出请求：即使服务器在 prefill 阶段就被取消，
+            // 也能找到对应的服务端 `wire_id`。
+            guard = Some(self.inflight.record_guard(id, format!("msg_{id}")));
+            builder = builder.header("X-Request-Id", id);
+        }
+
+        let resp = match builder.json(&body).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                tracing::warn!(provider = "anthropic", error = %e, "request failed");
+                // 守卫在此 drop：摘除刚登记的在飞映射。
+                return Err(ProviderError::Network(e.to_string()));
+            }
+        };
 
         let status = resp.status();
         tracing::info!(provider = "anthropic", status = %status, "response received");
 
         if !resp.status().is_success() {
             tracing::warn!(provider = "anthropic", status = %status, "error response");
+            // 守卫在此 drop：摘除本次登记的在飞映射。
             return Err(map_status_error(resp).await);
         }
 
@@ -161,7 +196,27 @@ impl Provider for AnthropicProvider {
                 }
                 std::future::ready(if yield_event { Some(event) } else { None })
             });
-        Ok(mapped.boxed())
+        let guarded = mapped.boxed();
+        let stream = match guard {
+            Some(guard) => guard.wrap_stream(guarded),
+            None => guarded,
+        };
+        Ok(stream)
+    }
+
+    async fn abort_request(&self, request_id: &str) -> bool {
+        crate::server_abort::dispatch_abort(
+            &self.client,
+            &self.base_url,
+            crate::server_abort::AbortAuth::Anthropic {
+                api_key: &self.api_key,
+                api_version: &self.api_version,
+            },
+            self.server_abort_enabled.as_ref(),
+            &self.inflight,
+            request_id,
+        )
+        .await
     }
 }
 
