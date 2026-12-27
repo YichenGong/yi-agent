@@ -57,6 +57,9 @@ pub struct ServerConfig {
     /// stdio:追加到子进程的环境变量。
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// stdio:子进程的工作目录;缺省继承当前进程 cwd。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
     /// http:远端 MCP endpoint 的 URL。`kind = Http` 时必填(校验期)。
     #[serde(default)]
     pub url: Option<String>,
@@ -75,6 +78,7 @@ pub enum Transport {
         command: String,
         args: Vec<String>,
         env: BTreeMap<String, String>,
+        cwd: Option<PathBuf>,
     },
     Http {
         url: String,
@@ -100,6 +104,7 @@ impl ServerConfig {
                     command,
                     args: self.args.clone(),
                     env: self.env.clone(),
+                    cwd: self.cwd.clone(),
                 })
             }
             ServerKind::Http => {
@@ -227,6 +232,7 @@ mod tests {
                     command: Some("npx".into()),
                     args: vec!["-y".into(), "pkg".into()],
                     env: Default::default(),
+                    cwd: None,
                     url: None,
                     headers: Default::default(),
                     enabled: true,
@@ -368,5 +374,31 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("mcp.json"), "{ not json").unwrap();
         assert!(McpConfig::load(dir.path()).is_err());
+    }
+
+    // ---- cwd ----
+
+    #[test]
+    fn stdio_config_parses_optional_cwd_and_passes_it_to_transport() {
+        let raw = r#"{"mcpServers":{"fs":{"command":"npx","cwd":"/tmp/proj"}}}"#;
+        let cfg: McpConfig = serde_json::from_str(raw).unwrap();
+        let fs = cfg.mcp_servers.get("fs").unwrap();
+        assert_eq!(fs.cwd, Some(PathBuf::from("/tmp/proj")));
+        match fs.transport().unwrap() {
+            Transport::Stdio { cwd, .. } => {
+                assert_eq!(cwd, Some(PathBuf::from("/tmp/proj")));
+            }
+            other => panic!("expected Stdio, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cwd_defaults_to_none_and_is_not_serialized() {
+        let raw = r#"{"mcpServers":{"fs":{"command":"npx"}}}"#;
+        let cfg: McpConfig = serde_json::from_str(raw).unwrap();
+        let fs = cfg.mcp_servers.get("fs").unwrap();
+        assert_eq!(fs.cwd, None);
+        let out = serde_json::to_string(&cfg).unwrap();
+        assert!(!out.contains("cwd"), "None cwd must be omitted: {out}");
     }
 }

@@ -5,10 +5,19 @@ use std::path::{Path, PathBuf};
 /// 相同项去重。根不存在时回退原始路径——与 `SandboxPolicy::canonicalize_root` 同口径，
 /// 保证"删除中的根"不会让所有路径解析直接报 IO 错。
 pub fn canonicalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    canonicalize_roots_with(roots, cfg!(windows))
+}
+
+/// 平台参数化版 [`canonicalize_roots`]：`windows = true` 时按 Windows 语义
+/// （剥 verbatim、`/` 转 `\`、大小写折叠）判重，否则按字节身份判重。
+pub(crate) fn canonicalize_roots_with(roots: &[PathBuf], windows: bool) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    let mut seen: Vec<PathBuf> = Vec::with_capacity(roots.len());
     for root in roots {
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        if !out.contains(&canonical) {
+        let key = normalize_key_for_compare_with(&canonical, windows);
+        if !seen.contains(&key) {
+            seen.push(key);
             out.push(canonical);
         }
     }
@@ -16,11 +25,73 @@ pub fn canonicalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// 路径是否落在根集中任一根之内。
-fn contained_in_any(candidate: &Path, roots: &[PathBuf]) -> bool {
-    let candidate = normalize_for_containment(candidate);
-    roots
-        .iter()
-        .any(|root| candidate.starts_with(normalize_for_containment(root)))
+pub(crate) fn contained_in_any(candidate: &Path, roots: &[PathBuf]) -> bool {
+    contained_in_any_with(candidate, roots, cfg!(windows))
+}
+
+/// 平台参数化版 [`contained_in_any`]。
+///
+/// Windows 下用规范化后的字符串做包含判定（`Path::starts_with` 在非 Windows
+/// 主机上不把 `\` 当分隔符，且大小写敏感，无法表达 Windows 语义），并显式
+/// 要求组件边界，避免 `C:\Repo` 误吞 `C:\Repository`。
+pub(crate) fn contained_in_any_with(candidate: &Path, roots: &[PathBuf], windows: bool) -> bool {
+    if windows {
+        let candidate = windows_path_key(candidate);
+        roots.iter().any(|root| {
+            let root = windows_path_key(root);
+            if root.is_empty() {
+                return false;
+            }
+            if candidate == root {
+                return true;
+            }
+            let prefix = if root.ends_with('\\') {
+                root
+            } else {
+                format!("{root}\\")
+            };
+            candidate.starts_with(&prefix)
+        })
+    } else {
+        let candidate = normalize_for_containment(candidate);
+        roots
+            .iter()
+            .any(|root| candidate.starts_with(normalize_for_containment(root)))
+    }
+}
+
+/// Windows 语义的路径比较键：剥 verbatim 前缀、`/` 转 `\`、去尾部重复分隔符、
+/// 整条小写化。只用于比较/去重，不得用于回显或打开文件（会丢原始大小写）。
+fn windows_path_key(path: &Path) -> String {
+    let stripped = strip_verbatim_prefix_str(&path.to_string_lossy());
+    let mut text = stripped.replace('/', "\\");
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text.to_lowercase()
+}
+
+/// 供比较/去重使用的路径键。
+///
+/// Windows 下剥 verbatim 前缀、`/` 转 `\`、整条路径小写折叠；
+/// 其他平台是身份映射，保持原有字节级语义。
+pub fn normalize_key_for_compare(path: &Path) -> PathBuf {
+    normalize_key_for_compare_with(path, cfg!(windows))
+}
+
+pub(crate) fn normalize_key_for_compare_with(path: &Path, windows: bool) -> PathBuf {
+    if windows {
+        PathBuf::from(windows_path_key(path))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// 给人/模型看的路径文本：统一剥掉 Windows verbatim 前缀
+/// （`\\?\C:\foo` → `C:\foo`，`\\?\UNC\srv\share` → `\\srv\share`）。
+/// 其他路径原样返回。
+pub fn display_path(path: &Path) -> String {
+    strip_verbatim_prefix_str(&path.to_string_lossy())
 }
 
 /// Normalize a path for containment comparison.
@@ -567,5 +638,119 @@ mod tests {
     fn strip_verbatim_prefix_leaves_regular_paths_unchanged() {
         assert_eq!(strip_verbatim_prefix_str("/tmp/repo"), "/tmp/repo");
         assert_eq!(strip_verbatim_prefix_str(r"C:\repo"), r"C:\repo");
+    }
+
+    // ---- display_path / normalize_key_for_compare ----
+
+    #[test]
+    fn display_path_strips_verbatim_prefixes() {
+        assert_eq!(display_path(Path::new(r"\\?\C:\foo")), r"C:\foo");
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\srv\share\repo")),
+            r"\\srv\share\repo"
+        );
+        assert_eq!(display_path(Path::new(r"C:\foo")), r"C:\foo");
+        assert_eq!(display_path(Path::new("/tmp/repo")), "/tmp/repo");
+    }
+
+    #[test]
+    fn normalize_key_for_compare_matches_platform_semantics() {
+        let raw = Path::new(r"\\?\C:\Repo\Src");
+        let key = normalize_key_for_compare(raw);
+        if cfg!(windows) {
+            assert_eq!(key, PathBuf::from(r"c:\repo\src"));
+        } else {
+            // Unix 路径区分大小写:身份映射,原有字节级行为不变。
+            assert_eq!(key, raw.to_path_buf());
+        }
+    }
+
+    #[test]
+    fn normalize_key_for_compare_windows_folds_case_and_separators() {
+        // Windows 语义:剥 verbatim、`/` 转 `\`、整条 lowercase。
+        assert_eq!(
+            normalize_key_for_compare_with(Path::new(r"C:/Repo/Src"), true),
+            PathBuf::from(r"c:\repo\src")
+        );
+        assert_eq!(
+            normalize_key_for_compare_with(Path::new(r"\\?\C:\Repo\Src"), true),
+            PathBuf::from(r"c:\repo\src")
+        );
+        assert_eq!(
+            normalize_key_for_compare_with(Path::new(r"\\?\UNC\Srv\Share\X"), true),
+            PathBuf::from(r"\\srv\share\x")
+        );
+    }
+
+    #[test]
+    fn windows_containment_is_case_insensitive() {
+        let roots = vec![PathBuf::from(r"C:\Repo")];
+        assert!(contained_in_any_with(
+            Path::new(r"c:\repo\src\lib.rs"),
+            &roots,
+            true
+        ));
+        assert!(contained_in_any_with(Path::new(r"C:\Repo"), &roots, true));
+        // 正斜杠与 verbatim 前缀不应妨碍包含判定。
+        assert!(contained_in_any_with(
+            Path::new(r"c:/repo/src/lib.rs"),
+            &roots,
+            true
+        ));
+        assert!(contained_in_any_with(
+            Path::new(r"\\?\C:\Repo\src\lib.rs"),
+            &roots,
+            true
+        ));
+        // 组件边界:同前缀但是兄弟目录,必须拒绝。
+        assert!(!contained_in_any_with(
+            Path::new(r"C:\Repository\lib.rs"),
+            &roots,
+            true
+        ));
+        assert!(!contained_in_any_with(
+            Path::new(r"D:\Repo\lib.rs"),
+            &roots,
+            true
+        ));
+    }
+
+    #[test]
+    fn unix_containment_stays_case_sensitive() {
+        let roots = vec![PathBuf::from("/tmp/Repo")];
+        assert!(contained_in_any_with(
+            Path::new("/tmp/Repo/src/lib.rs"),
+            &roots,
+            false
+        ));
+        assert!(!contained_in_any_with(
+            Path::new("/tmp/repo/src/lib.rs"),
+            &roots,
+            false
+        ));
+    }
+
+    #[test]
+    fn canonicalize_roots_dedupes_case_insensitively_on_windows() {
+        // 不存在的路径会回退原样保留,因此不依赖真实文件系统大小写。
+        let roots = vec![
+            PathBuf::from(r"C:\Repo"),
+            PathBuf::from(r"c:\repo"),
+            PathBuf::from(r"C:/REPO/"),
+            PathBuf::from(r"D:\Other"),
+        ];
+        let out = canonicalize_roots_with(&roots, true);
+        assert_eq!(
+            out,
+            vec![PathBuf::from(r"C:\Repo"), PathBuf::from(r"D:\Other")],
+            "大小写/分隔符不同的同一路径必须去重,且保留首次出现的写法"
+        );
+    }
+
+    #[test]
+    fn canonicalize_roots_keeps_case_variants_on_unix() {
+        let roots = vec![PathBuf::from("/tmp/Repo"), PathBuf::from("/tmp/repo")];
+        let out = canonicalize_roots_with(&roots, false);
+        assert_eq!(out.len(), 2, "Unix 大小写不同是不同目录: {out:?}");
     }
 }

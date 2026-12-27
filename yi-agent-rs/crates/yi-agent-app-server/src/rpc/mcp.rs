@@ -487,6 +487,7 @@ mod tests {
             command: Some("npx".into()),
             args: Vec::new(),
             env: std::collections::BTreeMap::new(),
+            cwd: None,
             url: None,
             headers: std::collections::BTreeMap::new(),
             enabled: true,
@@ -521,6 +522,7 @@ mod tests {
             command: Some("uvx".into()), // 与文件里的 command 不同 ⇒ 指纹不匹配
             args: Vec::new(),
             env: std::collections::BTreeMap::new(),
+            cwd: None,
             url: None,
             headers: std::collections::BTreeMap::new(),
             enabled: true,

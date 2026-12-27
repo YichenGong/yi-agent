@@ -20,7 +20,7 @@ use yi_agent_core::ToolRegistry;
 
 pub use cache::CachedTool;
 pub use config::{McpConfig, ServerConfig, ServerKind, Transport, config_path};
-pub use manager::{McpManager, now_unix};
+pub use manager::{McpManager, now_unix, resolve_windows_stdio_command};
 pub use reload_tool::{McpReloadTool, TOOL_NAME as MCP_RELOAD_TOOL_NAME};
 pub use tool::McpTool;
 
@@ -192,6 +192,7 @@ mod tests {
             command: Some("/nonexistent/definitely-not-here".into()),
             args: Vec::new(),
             env: BTreeMap::new(),
+            cwd: None,
             url: None,
             headers: BTreeMap::new(),
             enabled: true,
@@ -252,6 +253,7 @@ mod tests {
             command: Some(command.into()),
             args: Vec::new(),
             env: BTreeMap::new(),
+            cwd: None,
             url: None,
             headers: BTreeMap::new(),
             enabled: true,

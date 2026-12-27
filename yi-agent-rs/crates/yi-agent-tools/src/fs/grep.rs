@@ -152,15 +152,45 @@ impl Tool for GrepTool {
     }
 }
 
-fn is_binary(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut buf = [0u8; 1024];
-    let n = file.read(&mut buf).unwrap_or(0);
-    buf[..n].contains(&0)
+/// 一次文件读取的解码结果。
+enum DecodedContent {
+    /// 可搜索文本（UTF-8，或按 UTF-16 BOM 解码后的文本）。
+    Text(String),
+    /// 二进制（前缀含 NUL 且无 UTF-16 BOM）：静默跳过，不计入编码提示。
+    Binary,
+    /// 看起来是文本但不是合法 UTF-8（如 GBK）：计入 `skipped_non_utf8`。
+    NonUtf8,
+}
+
+/// 把原始字节解码成可搜索文本。
+///
+/// 规则：
+/// 1. UTF-16LE/BE BOM（`FF FE` / `FE FF`）先解码——PowerShell `>` 重定向的默认
+///    产物，其中 ASCII 字符天然带 NUL，必须先于二进制判定。
+/// 2. 前缀 1024 字节含 NUL ⇒ 二进制（图片/编译产物），跳过且不算编码问题。
+/// 3. 其余按 UTF-8 解码；失败则算非 UTF-8 文本（GBK 等），由调用方汇总提示。
+fn decode_for_search(bytes: &[u8]) -> DecodedContent {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return DecodedContent::Text(decode_utf16(rest, u16::from_le_bytes));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return DecodedContent::Text(decode_utf16(rest, u16::from_be_bytes));
+    }
+    let prefix = &bytes[..bytes.len().min(1024)];
+    if prefix.contains(&0) {
+        return DecodedContent::Binary;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => DecodedContent::Text(text.to_string()),
+        Err(_) => DecodedContent::NonUtf8,
+    }
+}
+
+fn decode_utf16(bytes: &[u8], to_u16: fn([u8; 2]) -> u16) -> String {
+    let units: Vec<u16> = (0..bytes.len() / 2)
+        .map(|i| to_u16([bytes[2 * i], bytes[2 * i + 1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// The number of bytes available to rendered entries.
@@ -197,6 +227,7 @@ fn grep_search(
     let mut found_any = false;
     let mut entry_count = 0;
     let mut truncated = false;
+    let mut skipped_non_utf8 = 0usize;
 
     let walked = walk::walk_with_deadline(base, walk::FILES, deadline);
     let timed_out = matches!(walked.truncated, walk::Truncated::Deadline);
@@ -212,13 +243,17 @@ fn grep_search(
             }
         }
 
-        if is_binary(path) {
-            continue;
-        }
-
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
             Err(_) => continue,
+        };
+        let content = match decode_for_search(&bytes) {
+            DecodedContent::Text(c) => c,
+            DecodedContent::Binary => continue,
+            DecodedContent::NonUtf8 => {
+                skipped_non_utf8 += 1;
+                continue;
+            }
         };
 
         let lines: Vec<&str> = content.lines().collect();
@@ -238,7 +273,7 @@ fn grep_search(
         // 命中哪个根就相对哪个根报，避免副根的匹配被报成主根下的路径；任一含它的
         // 根都没有时退回绝对路径（例如 `path` 直接传了根集之外的目录）。
         let rel = crate::context::relative_to_roots(roots, path)
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
+            .unwrap_or_else(|| crate::fs::path_util::display_path(path));
         let shown = rel.as_str();
 
         match mode {
@@ -296,15 +331,31 @@ fn grep_search(
         output.push_str(DEADLINE_NOTICE);
     }
 
+    // 非 UTF-8 文本文件不得静默丢弃：扫到过就明确告知跳过了多少，
+    // 否则用户会把「解码失败」误读为「不存在匹配」。
+    let non_utf8_notice = if skipped_non_utf8 > 0 {
+        format!(
+            "[notice: skipped_non_utf8={skipped_non_utf8} non-UTF-8 file(s) could not be decoded; convert to UTF-8 to search them]\n"
+        )
+    } else {
+        String::new()
+    };
+
     if !found_any {
-        // 即使一条都没找到，只要扫描被 deadline 截断，也必须说明，
-        // 否则 "no matches" 会被误读为「确实没有」。
-        Ok(if timed_out {
-            (DEADLINE_NOTICE.to_string(), true)
+        // 即使一条都没找到，只要扫描被 deadline 截断或跳过了非 UTF-8 文件，
+        // 也必须说明，否则 "no matches" 会被误读为「确实没有」。
+        Ok(if !non_utf8_notice.is_empty() || timed_out {
+            let mut notice = String::new();
+            if timed_out {
+                notice.push_str(DEADLINE_NOTICE);
+            }
+            notice.push_str(&non_utf8_notice);
+            (notice, timed_out)
         } else {
             (String::new(), false)
         })
     } else {
+        output.push_str(&non_utf8_notice);
         Ok((output, timed_out))
     }
 }
@@ -605,6 +656,106 @@ mod tests {
         assert!(
             total <= MAX_OUTPUT_BYTES,
             "content plus both notices must fit in {MAX_OUTPUT_BYTES} bytes, got {total}"
+        );
+    }
+
+    // ---- 编码:UTF-16 BOM 可搜 / 非 UTF-8 不静默丢弃 ----
+
+    /// UTF-16LE BOM(`FF FE`)文件:PowerShell `>` 重定向的默认产物。
+    /// 必须能按文本搜索,而不是被当成二进制静默跳过。
+    #[tokio::test]
+    async fn grep_searches_utf16le_bom_files() {
+        let tmp = TempDir::new().unwrap();
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "hello needle world\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(tmp.path().join("win.ps1.txt"), bytes).unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool
+            .call(serde_json::json!({"pattern": "needle", "output_mode": "files_with_matches"}))
+            .await;
+
+        let text = text_result(&result);
+        assert!(
+            text.contains("win.ps1.txt"),
+            "UTF-16LE BOM file must be searchable, got: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_searches_utf16be_bom_files() {
+        let tmp = TempDir::new().unwrap();
+        let mut bytes = vec![0xFE, 0xFF];
+        for unit in "hello needle world\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        fs::write(tmp.path().join("be.txt"), bytes).unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool
+            .call(serde_json::json!({"pattern": "needle", "output_mode": "files_with_matches"}))
+            .await;
+
+        assert!(
+            text_result(&result).contains("be.txt"),
+            "UTF-16BE BOM file must be searchable, got: {result:?}"
+        );
+    }
+
+    /// 非 UTF-8(GBK 等)文本文件不得静默丢弃:若扫到过这类文件,结果里要
+    /// 明确告知跳过了多少个,否则用户会以为「不存在匹配」。
+    #[tokio::test]
+    async fn grep_reports_skipped_non_utf8_files() {
+        let tmp = TempDir::new().unwrap();
+        // "错" 的 GBK 编码字节,不是合法 UTF-8,但也不是二进制(无 NUL)。
+        fs::write(tmp.path().join("gbk.txt"), b"\xb4\xed\xce\xf3\n").unwrap();
+        fs::write(tmp.path().join("plain.txt"), "needle\n").unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool
+            .call(serde_json::json!({"pattern": "needle", "output_mode": "files_with_matches"}))
+            .await;
+
+        let text = text_result(&result);
+        assert!(text.contains("plain.txt"), "got: {text}");
+        assert!(
+            text.contains("skipped_non_utf8=1"),
+            "must report the non-UTF-8 file it skipped, got: {text:?}"
+        );
+    }
+
+    /// 纯二进制(含 NUL)仍按二进制跳过,不计入 `skipped_non_utf8`——
+    /// 那是图片/编译产物,不是编码问题。
+    #[tokio::test]
+    async fn grep_binary_files_are_not_counted_as_non_utf8() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("blob.bin"), b"needle\x00\xff\xfe").unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool.call(serde_json::json!({"pattern": "needle"})).await;
+
+        let text = text_result(&result);
+        assert!(
+            !text.contains("skipped_non_utf8"),
+            "binary must not be reported as an encoding skip, got: {text:?}"
+        );
+    }
+
+    /// 干净的 UTF-8 仓库不追加任何编码提示:无事发生就不打扰。
+    #[tokio::test]
+    async fn grep_does_not_emit_non_utf8_notice_when_all_files_decode() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("ok.txt"), "needle\n").unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool.call(serde_json::json!({"pattern": "needle"})).await;
+
+        let text = text_result(&result);
+        assert!(
+            !text.contains("skipped_non_utf8"),
+            "all-UTF-8 tree must not carry the notice, got: {text:?}"
         );
     }
 }

@@ -58,11 +58,13 @@ pub(crate) const FILES: WalkOptions = WalkOptions {
     follow_links: false,
 };
 
-/// `glob`'s policy: directories count as matches and links are crossed, which
-/// is what `glob::glob()` did before this rewrite.
+/// `glob`'s policy: directories count as matches; links are **not** crossed.
+///
+/// 关闭 `follow_links` 与 `FILES` 一致：Windows junction / 符号链接会把遍历带出
+/// 根之外并可能成环。根包含性由 `glob::scan` 逐条命中再兜底。
 pub(crate) const MATCH_TARGETS: WalkOptions = WalkOptions {
     include_dirs: true,
-    follow_links: true,
+    follow_links: false,
 };
 
 /// What one walk produced.
@@ -388,21 +390,27 @@ mod tests {
         assert_eq!(outcome.paths.len(), 2);
     }
 
-    /// `glob` 也要能穿过符号链接，否则链接进来的源码整条消失。
+    /// `MATCH_TARGETS` 与 `FILES` 一样不跟随符号链接：Windows junction / 链接
+    /// 会把遍历带出根之外并可能成环。
     #[cfg(unix)]
     #[test]
-    fn match_targets_mode_follows_symlinked_files() {
+    fn match_targets_mode_does_not_follow_symlinked_files() {
         let tmp = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         fs::write(outside.path().join("real.rs"), "").unwrap();
         std::os::unix::fs::symlink(outside.path().join("real.rs"), tmp.path().join("link.rs"))
             .unwrap();
+        fs::write(tmp.path().join("plain.rs"), "").unwrap();
 
         let files = rel(&walk(tmp.path(), MATCH_TARGETS));
 
         assert!(
-            files.iter().any(|p| p.ends_with("link.rs")),
-            "symlinked files must be visited, got {files:?}"
+            files.iter().any(|p| p.ends_with("plain.rs")),
+            "real files must still be found, got {files:?}"
+        );
+        assert!(
+            !files.iter().any(|p| p.ends_with("link.rs")),
+            "MATCH_TARGETS must not follow symlinks, got {files:?}"
         );
     }
 
@@ -431,10 +439,9 @@ mod tests {
         );
     }
 
-    /// 已知 parity 缺口：旧 `glob()` 会把断链当作一条匹配返回，而
-    /// `MATCH_TARGETS`（follow_links = true）解析链接时 `fs::metadata` 失败，
-    /// 该条目以 `Err` 形式产出，被 walker 跳过。这里把「跳过且不中断整趟遍历」
-    /// 钉成明确契约：断链本身不可读，报告它只会让调用方读到错误。
+    /// 断链不得中断整趟遍历，也不该作为一条匹配返回。
+    /// 旧 `glob()` 会把断链当作一条匹配返回；walker 解析不到目标时以 `Err`
+    /// 产出该条目，这里把「跳过且不中断」钉成明确契约。
     #[cfg(unix)]
     #[test]
     fn a_broken_symlink_is_skipped_without_aborting_the_walk() {

@@ -4665,6 +4665,7 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
             command: Some("true".into()),
             args: Vec::new(),
             env: BTreeMap::new(),
+            cwd: None,
             url: None,
             headers: BTreeMap::new(),
             enabled: true,

@@ -47,11 +47,24 @@ pub fn parse_skill_md(
 
 /// Split content into (frontmatter_text, body_text).
 /// Returns None if no valid frontmatter delimiters found.
+///
+/// Notepad / PowerShell 保存的 SKILL.md 常带 UTF-8 BOM 与 CRLF：先剥 BOM，
+/// 再接受 LF 或 CRLF 的定界符。返回的切片仍借用原始内容，正文里的原始换行
+/// （CRLF）保持不变。
 pub(crate) fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
-    let content = content.strip_prefix("---\n")?;
-    let end = content.find("\n---\n")?;
-    let frontmatter = &content[..end];
-    let body = &content[end + "\n---\n".len()..];
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let rest = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))?;
+    // 结束定界符：单独一行的 `---`，LF 与 CRLF 两种写法都接受，取最先出现的。
+    let (end, delim_len) = match (rest.find("\n---\n"), rest.find("\r\n---\r\n")) {
+        (Some(lf), Some(crlf)) if crlf < lf => (crlf, "\r\n---\r\n".len()),
+        (Some(lf), _) => (lf, "\n---\n".len()),
+        (None, Some(crlf)) => (crlf, "\r\n---\r\n".len()),
+        (None, None) => return None,
+    };
+    let frontmatter = &rest[..end];
+    let body = &rest[end + delim_len..];
     Some((frontmatter, body))
 }
 
@@ -143,6 +156,35 @@ mod tests {
     #[test]
     fn yaml_syntax_error() {
         let content = "---\nname: foo\ndescription: [unclosed\n---\nbody";
+        assert!(matches!(
+            parse(content, SkillScope::User),
+            Err(SkillError::ParseError(_, _))
+        ));
+    }
+
+    /// Notepad / PowerShell 保存的 SKILL.md:UTF-8 BOM + CRLF。
+    /// 目前 `strip_prefix("---\n")` 直接失败,整个 skill 被判成「缺 frontmatter」。
+    #[test]
+    fn parses_bom_and_crlf_frontmatter() {
+        let content = "\u{FEFF}---\r\nname: demo\r\ndescription: Win skill.\r\n---\r\nbody";
+        let m =
+            parse(content, SkillScope::User).expect("BOM + CRLF frontmatter must parse like LF");
+        assert_eq!(m.name, "demo");
+        assert_eq!(m.description, "Win skill.");
+        assert_eq!(m.body, "body");
+    }
+
+    #[test]
+    fn parses_crlf_frontmatter_without_bom() {
+        let content = "---\r\nname: demo\r\ndescription: x\r\n---\r\nline1\r\nline2";
+        let m = parse(content, SkillScope::User).expect("CRLF-only frontmatter must parse");
+        assert_eq!(m.name, "demo");
+        assert_eq!(m.body, "line1\r\nline2");
+    }
+
+    #[test]
+    fn bom_only_content_without_frontmatter_still_errors() {
+        let content = "\u{FEFF}# No frontmatter";
         assert!(matches!(
             parse(content, SkillScope::User),
             Err(SkillError::ParseError(_, _))
