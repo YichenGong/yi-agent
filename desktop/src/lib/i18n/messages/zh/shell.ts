@@ -345,6 +345,14 @@ export const zhShell = {
   "chat.side.backTitle": "退出旁问并回到主会话：{title}",
   "chat.side.backTitleNoParent": "退出旁问并回到主会话",
 
+  // —— 可折叠执行过程（experimental `collapsible_turn_process`） ——
+  "chat.turnProcess.working": "正在执行 · 已耗时 {duration}",
+  "chat.turnProcess.workingNoTimer": "正在执行",
+  "chat.turnProcess.completedWithDuration": "已完成开发工作 · 耗时 {duration}",
+  "chat.turnProcess.completedStepsOnly": "查看执行过程（{count} 步）",
+  "chat.turnProcess.stepsMeta": "{count} 次工具调用",
+  "chat.turnProcess.toggleAria": "展开或收起执行过程",
+
   // ══════════════════════════════════════════════════════════════════════════
   // input.* —— 输入区、模型 / 档位选择、附件 chip
   // ══════════════════════════════════════════════════════════════════════════
