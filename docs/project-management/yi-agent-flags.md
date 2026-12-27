@@ -47,3 +47,9 @@
 - [x] `live_preview` 已从注册表毕业（2026-12-21）— 原 `LIVE_PREVIEW_FLAG` 常量与 `REGISTRY` 条目（及正向用例 `the_live_preview_flag_is_registered`）已删除，改由 `registry.rs:81` 的 `live_preview_is_not_a_flag` 反向断言 `find("live_preview").is_none()`（`! grep -rn "LIVE_PREVIEW_FLAG" yi-agent-rs/` 无命中），因此设置页「实验功能」Tab 不再出现这一项（`flags/list` 由 `REGISTRY` 动态产出）；既有 `flags.json` 里的残留 `"live_preview"` 键读时被忽略、不阻断启动。功能转为正式版内建可选功能：偏好持久化在 `preferences.json` 的 `live_stage_enabled`（默认关、fail-closed，dev 与 release 同等可用），入口在设置页「特色功能」Tab，宿主侧落点见 app-server 与 desktop 模块文档。历史注册形态：原条目 `default: false`、`expires_on: "2027-06-30"`、`owner: "yichen"`，由 `store.rs` 的 `status_at` 对 `build_kind != "dev"` 返回 `(false, Source::BuildKind)` 强制 fail-closed。设计见 [实时演播台毕业设计](../superpowers/specs/2026-12-21-live-stage-features-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-21-live-stage-features.md)。判据：`cargo test -p yi-agent-flags --lib live_preview_is_not_a_flag`；`cargo test -p yi-agent-flags --lib`（28 passed，含 `every_flag_defaults_to_off`、`no_flag_is_past_its_expiry_date`）；`! grep -rn "LIVE_PREVIEW_FLAG" yi-agent-rs/`。
 
 - [x] `live_preview` 进注册表（历史，2026-12-21 已毕业，见上条）— `registry.rs` 原 `pub const LIVE_PREVIEW_FLAG: &str = "live_preview"`（经 `yi_agent_flags` re-export）与 `REGISTRY` 条目：`summary` 说明「右侧详情栏本地 dev server 热重载预览 / 多文件快照节点 / 历史倒带回放」，`owner: "yichen"`，`expires_on: "2027-06-30"`，`default: false`。原判据 `the_live_preview_flag_is_registered` 已随毕业改为 `live_preview_is_not_a_flag`。
+
+## Windows 平台优化：`flags.json` 写盘走 `replace_file_atomic`（spec 2026-12-27-windows-optimization-design Task 10）
+
+设计见 [Windows 平台全面优化设计](../superpowers/specs/2026-12-27-windows-optimization-design.md) 模块 A.2，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-optimization.md)。
+
+- [x] **`flags.json` 原子替换迁移** — `crates/yi-agent-flags/src/store.rs:170` 写盘改调 `yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)`。判据：`cargo test -p yi-agent-flags --lib store`

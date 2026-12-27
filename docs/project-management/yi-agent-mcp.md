@@ -70,3 +70,9 @@ yi-agent 的 Model Context Protocol（MCP）客户端 crate。目标是连接 MC
   - 验证：`cargo test -p yi-agent-mcp --lib`（121 个，全绿）；关键回归测试 `reload_refreshes_a_renamed_tool_after_the_ttl`（本 bug）、`a_permanently_dead_server_is_probed_once_per_backoff_window`（10 轮只探 1~2 次）
   - 手工验收：`scripts/verify/mcp-cache-ttl.sh {status|expire|backoff|restore}` + 发一条消息；流程与实测数据见 spec「手工验收流程」。**注意自愈在下一轮对话前触发，启动时不会**（`manager.rs` 的 `load_and_probe` 刻意不校验 TTL）；headless `yi-agent run` 不走这段，只能用 TUI/桌面端验收
 - [-] 可注入的 stdio 启动接缝（`StdioLauncher`） — 托管运行时移除后全仓恒传 `None`，已清理为直接 `TokioChildProcess::new(cmd)`（2026-12-13）；接缝本身及其测试替身 `RecordingLauncher` 一并删除
+
+## Windows 平台优化：`.cmd`/`.bat` 启动与路径校验（spec 2026-12-27-windows-optimization-design Task 4）
+
+设计见 [Windows 平台全面优化设计](../superpowers/specs/2026-12-27-windows-optimization-design.md) 模块 B.3.4，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-optimization.md)。
+
+- [x] **Windows stdio 命令解析与 `cmd.exe` 启动** — `src/manager.rs:883` 的 `resolve_windows_stdio_command(command, args, path_env, pathext_env)` 按 `PATH` + `PATHEXT` 解析 `.exe/.cmd/.bat`；`:983` 的 `cmd_shim_parts` 拆出 `cmd.exe /D /S /C` 前缀，连接处 `:827` 用 `Command::raw_arg` 原样追加命令行；`src/reload_tool.rs:47` 的 `check_command` 把含 `/` 或 `\` 或盘符前缀的串按路径形态校验（要求绝对且存在）；`src/config.rs:62` 可选 `cwd: Option<PathBuf>`（默认继承项目工作目录）。判据：`cargo test -p yi-agent-mcp --lib`（156 passed，含 `cmd_shim_parts_splits_prefix_and_raw_command_line`、`check_command_rejects_relative_windows_path_forms`、`resolve_windows_stdio_command` 矩阵）

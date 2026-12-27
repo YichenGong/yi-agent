@@ -214,3 +214,10 @@
 
 - [x] **`settings/store.rs` 跨进程锁迁到 `std::fs::File`** — `acquire_writer_lock`（`src/settings/store.rs:340`）的进程内 `Mutex` 之后改用 `file.try_lock()`（`:361`），`TryLockError::WouldBlock` 按 5 秒 deadline 轮询、`ErrorKind::Interrupted` `continue` 重试（`:371`）、其它错误返回 `SettingsError::Io`；不再依赖 `libc::flock`，Windows 上由 `std::fs::File::lock` 走 `LockFileEx`。判据：`cargo test -p yi-agent-runtime --lib writer_lock_is_enforced_across_file_handles`（1 passed，用两个独立 `File` 句柄证明第二个 `try_lock` 得到 `WouldBlock`）
 - [x] **Windows 原子替换的瞬时占用退避重试** — `replace_file_atomic`（`src/settings/store.rs:551`）：Unix 直接 `fs::rename`；Windows 上杀软/索引器会短暂占用目标，`rename` 瞬时返回 `PermissionDenied` / `AlreadyExists` 时按 `[10, 20, 30, 40, 50]` ms 退避重试最多 5 次，其余错误原样返回。判据：`cargo test -p yi-agent-runtime --lib settings::store`（含 `first_save_creates_private_parent_and_lock`、`a_pre_commit_fault_changes_nothing`、`a_post_commit_fault_does_not_masquerade_as_zero_commit` 等）
+
+## Windows 平台优化：strict 沙箱配置与原子替换统一（spec 2026-12-27-windows-optimization-design Task 2 / Task 10）
+
+设计见 [Windows 平台全面优化设计](../superpowers/specs/2026-12-27-windows-optimization-design.md) 模块 B.1 / F，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-optimization.md)。
+
+- [x] **`windows_strict_sandbox` 配置与默认 opt-in 装配** — `src/config.rs:206` 新增 `RuntimeConfig::windows_strict_sandbox`（默认 `false`），`:512` 支持 `YI_AGENT_WINDOWS_STRICT_SANDBOX=true` 切回 fail-closed，`:709` 的 `windows_default_allow_unsandboxed()` 供全仓装配；`src/bootstrap.rs:242`/`:634` 控制器按 `windows_default_allow_unsandboxed() && !cfg.windows_strict_sandbox` opt-in。判据：`cargo test -p yi-agent-runtime --lib config`（含 `windows_strict_sandbox_is_false_by_default`、`windows_strict_sandbox_true_via_environment_switches_off_the_opt_in`）
+- [x] **持久化写盘统一 `replace_file_atomic` 与 `lock_key` Windows 归一** — `src/settings/store.rs:555`、`src/onboarding.rs:214`、`src/models.rs`、`src/migrate.rs` 的临时文件替换改调 `yi_agent_paths::fs_atomic::replace_file_atomic`；`src/settings/store.rs:336` 的 `normalize_lock_key_str(is_windows, raw)` 在 Windows 下剥 `\\?\` 并小写化，消除同文件不同拼写拿到不同进程内锁。判据：`cargo test -p yi-agent-runtime --lib normalize_lock_key_windows_strips_verbatim_prefix_and_lowercases`
