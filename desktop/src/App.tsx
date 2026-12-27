@@ -531,6 +531,15 @@ export default function App() {
    */
   const [cesDemoEnabled, setCesDemoEnabled] = useState<boolean>(false);
   /**
+   * 可折叠执行过程开关（实验 flag `collapsible_turn_process`）。
+   *
+   * UI 实验开关：默认**关**（fail-closed），只认本机槽位 `flags/list` 的答案。
+   * 开启后主对话流按回合折叠过程项（思考/工具调用等）；在设置「实验功能」里
+   * 拨动后 `flagsCall` 写后重读 `flags/list` 热回灌，无需重启。
+   */
+  const [collapsibleTurnProcessEnabled, setCollapsibleTurnProcessEnabled] =
+    useState<boolean>(false);
+  /**
    * 内存遥测态的唯一实例。**不落盘**：它只描述当前进程里最近发生的推理。
    *
    * 放 ref 而不是 state：`InferenceTelemetryStore` 自己就是订阅源，组件经
@@ -592,6 +601,13 @@ export default function App() {
    * 用户刚拨下的开关悄悄拨回旧值。
    */
   const cesDemoTouchedRef = useRef(false);
+  /**
+   * 用户是否已拨过可折叠执行过程开关。
+   *
+   * 与 `cesDemoTouchedRef` 同一理由：在途的 `flags/list`（握手那条）回来时不能把
+   * 用户刚拨下的开关悄悄拨回旧值。
+   */
+  const collapsibleTurnProcessTouchedRef = useRef(false);
   /**
    * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
    *
@@ -1580,6 +1596,11 @@ export default function App() {
         const read = (name: string) =>
           rows.find((row) => row.name === name)?.enabled === true;
         setLeadAgentEnabled(read("lead_agent"));
+        // 可折叠执行过程（实验 flag）：写后重读的权威值立即回灌，主对话流热切换
+        // 进入/退出折叠，无需重启（spec §3.5.1）。记下「用户已拨过」，在途握手
+        // 的迟到 `flags/list` 不得再覆盖它。
+        collapsibleTurnProcessTouchedRef.current = true;
+        setCollapsibleTurnProcessEnabled(read("collapsible_turn_process"));
         // 推理速度可视化**不再**在这里处理：它已从实验开关毕业成
         // preferences.json 里的普通偏好，由「特色功能」页走 `ui/settings/write`
         // + `onToggleInferenceTelemetry`，release 构建同样可用。
@@ -2285,6 +2306,7 @@ export default function App() {
       setBuildKind,
       setServerVersion,
       setLeadAgentEnabled,
+      setCollapsibleTurnProcessEnabled,
       setInferenceTelemetryEnabled,
       setLivePreviewEnabled,
       setIslandEnabled,
@@ -2293,6 +2315,7 @@ export default function App() {
       liveStageTouchedRef,
       setCesDemoEnabled,
       cesDemoTouchedRef,
+      collapsibleTurnProcessTouchedRef,
       selectThread,
       /**
        * 首屏预取的裁决输入；返回 `null` = 这条会话这一步不需要补读。
@@ -3256,6 +3279,7 @@ export default function App() {
       onToggleLiveStage,
       cesDemoEnabled,
       onToggleCesDemo,
+      collapsibleTurnProcessEnabled,
       buildKind,
       appVersion,
       restartSidecar,

@@ -46,7 +46,7 @@ function harness(
   options: {
     failInitialize?: boolean;
     initializeDeferred?: boolean;
-    flags?: Array<{ name: string; enabled: boolean }>;
+    flags?: Array<{ name: string; enabled: unknown }>;
     /** `ui/settings/read` 的额外字段（如 `dynamic_island_enabled`）。 */
     settings?: Record<string, unknown>;
     /** 模拟「用户已经拨过灵动岛开关」，此时握手不该覆盖它。 */
@@ -57,6 +57,8 @@ function harness(
     liveStageTouched?: boolean;
     /** 模拟「用户已经拨过 CES Demo 模式开关」，此时握手不该覆盖它。 */
     cesDemoTouched?: boolean;
+    /** 模拟「用户已经拨过可折叠执行过程开关」，此时握手不该覆盖它。 */
+    collapsibleTurnProcessTouched?: boolean;
     /** 模拟「用户已经改过界面语言」，此时握手不该覆盖它。 */
     languageTouched?: boolean;
     /**
@@ -204,6 +206,8 @@ function harness(
     setInferenceTelemetryEnabled: (v: boolean) => events.push(`inference:${v}`),
     setLivePreviewEnabled: (v: boolean) => events.push(`livePreview:${v}`),
     setCesDemoEnabled: (v: boolean) => events.push(`cesDemo:${v}`),
+    setCollapsibleTurnProcessEnabled: (v: boolean) =>
+      events.push(`collapsibleTurnProcess:${v}`),
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
     islandTouchedRef: { current: options.islandTouched ?? false },
     inferenceTelemetryTouchedRef: {
@@ -214,6 +218,9 @@ function harness(
     },
     cesDemoTouchedRef: {
       current: options.cesDemoTouched ?? false,
+    },
+    collapsibleTurnProcessTouchedRef: {
+      current: options.collapsibleTurnProcessTouched ?? false,
     },
     selectThread:
       options.selectThread ??
@@ -301,16 +308,23 @@ describe("握手与轨迹就绪的顺序", () => {
     expect(events.filter((e) => e.startsWith("kanban:"))).toEqual([]);
   });
 
-  it("flags/list 问当前槽位而不是本地全局读取器，且不再补建组长", async () => {
-    // 本地槽位与活动槽位是两个不同的 client：只有「活动槽位」那个才反映用户
-    // 眼下所在项目的宿主。旧实现用 `forGlobalReads()`（恒本地）读组长开关，
-    // 于是连远端项目时侧栏会按本机的开关值渲染组长样式。
+  it("flags/list 问当前槽位而不是本地全局读取器（collapsible_turn_process 只认本机槽位），且不再补建组长", async () => {
+    // 本地槽位与活动槽位是两个不同的 client：组长开关（`lead_agent`）只有
+    // 「活动槽位」那个才反映用户眼下所在项目的宿主。旧实现用 `forGlobalReads()`
+    // （恒本地）读组长开关，于是连远端项目时侧栏会按本机的开关值渲染组长样式。
+    // 可折叠执行过程（`collapsible_turn_process`）是 UI 实验开关，反过来只认
+    // 本机槽位：所以本地槽位也会被 `flags/list` 问一次（且只问一次）。
     const seen = { local: 0, active: 0 };
     const local = {
       request: (method: string) => {
         if (method === "flags/list") {
           seen.local += 1;
-          return Promise.resolve({ flags: [{ name: "lead_agent", enabled: false }] });
+          return Promise.resolve({
+            flags: [
+              { name: "lead_agent", enabled: false },
+              { name: "collapsible_turn_process", enabled: false },
+            ],
+          });
         }
         return Promise.reject(new Error("local must only serve flags/list here"));
       },
@@ -332,10 +346,132 @@ describe("握手与轨迹就绪的顺序", () => {
 
     // 活动槽位的答案胜出（true），本地那份不被采用。
     expect(seen.active).toBe(1);
-    expect(seen.local).toBe(0);
+    expect(seen.local).toBe(1);
     expect(events).toContain("lead:true");
+    // 可折叠执行过程开关只认本机槽位的答案（false），活动槽位（远端）那份不参与。
+    expect(events).toContain("collapsibleTurnProcess:false");
+    expect(events).not.toContain("collapsibleTurnProcess:true");
     // 组长由服务端 listAll 懒建，客户端不再补建：一个 thread/lead 都不该发出。
     expect(requests.filter((m) => m === "thread/lead")).toHaveLength(0);
+  });
+
+  it("本机槽位 flags/list 返回 collapsible_turn_process=true 时回调 setCollapsibleTurnProcessEnabled(true)，且复用同一次 flags/list", async () => {
+    // 只有本机槽位是活动槽位（空 registry → globalReader 回落成活动 client）：
+    // 握手那条 `flags/list` 已经带回了这个 UI 实验开关，不能再多发一次 RPC。
+    const { handshake, events, requests } = harness({
+      flags: [
+        { name: "lead_agent", enabled: true },
+        { name: "collapsible_turn_process", enabled: true },
+      ],
+    });
+    await handshake();
+
+    expect(requests.filter((m) => m === "flags/list")).toHaveLength(1);
+    expect(events).toContain("collapsibleTurnProcess:true");
+    expect(events).toContain("lead:true");
+  });
+
+  it("collapsible_turn_process 缺省或不流行时回调 false（fail-closed）", async () => {
+    const missing = harness({ flags: [{ name: "lead_agent", enabled: true }] });
+    await missing.handshake();
+    expect(missing.events).toContain("collapsibleTurnProcess:false");
+
+    // 只认布尔 true：字符串 / 数字一律按关。
+    const stringly = harness({
+      flags: [{ name: "collapsible_turn_process", enabled: "true" }],
+    });
+    await stringly.handshake();
+    expect(stringly.events).toContain("collapsibleTurnProcess:false");
+  });
+
+  it("活动槽位为远端时 collapsible_turn_process 仍从本机槽位（globalReader）读", async () => {
+    const seen = { local: 0, active: 0 };
+    const local = {
+      request: (method: string) => {
+        if (method === "flags/list") {
+          seen.local += 1;
+          return Promise.resolve({
+            flags: [{ name: "collapsible_turn_process", enabled: true }],
+          });
+        }
+        return Promise.reject(new Error("local must only serve flags/list here"));
+      },
+    } as unknown as RpcClient;
+    const registry = new ClientRegistry<RpcClient>();
+    registry.put(LOCAL_SLOT, local);
+
+    const { handshake, events } = harness({
+      registry,
+      methods: {
+        "flags/list": () => {
+          seen.active += 1;
+          // 远端活动槽位的答案：不含 collapsible 行（它描述的是那台机器）。
+          return Promise.resolve({ flags: [{ name: "lead_agent", enabled: true }] });
+        },
+      },
+    });
+    await handshake();
+
+    expect(seen.active).toBe(1);
+    expect(seen.local).toBe(1);
+    // 组长取活动槽位；可折叠执行过程取本机槽位（true）。
+    expect(events).toContain("lead:true");
+    expect(events).toContain("collapsibleTurnProcess:true");
+  });
+
+  it("flags/list 返回 -32601（release 构建）或失败时 collapsible_turn_process 一律 fail-closed 为 false", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // 老宿主 / release 构建没有 flags/list：-32601，本机槽位即活动槽位。
+    const notFound = harness({
+      methods: {
+        "flags/list": () =>
+          Promise.reject(Object.assign(new Error("method not found"), { code: -32601 })),
+      },
+    });
+    await notFound.handshake();
+    expect(notFound.events).toContain("collapsibleTurnProcess:false");
+    expect(notFound.events).not.toContain("collapsibleTurnProcess:true");
+
+    // 网络失败同样按关。
+    const failed = harness({
+      methods: { "flags/list": () => Promise.reject(new Error("flags down")) },
+    });
+    await failed.handshake();
+    expect(failed.events).toContain("collapsibleTurnProcess:false");
+
+    // 活动槽位是远端时，本机槽位那份 flags/list 失败（-32601）同样按关，
+    // 且不影响活动槽位的组长开关。
+    const local = {
+      request: (method: string) => {
+        if (method === "flags/list") {
+          return Promise.reject(
+            Object.assign(new Error("method not found"), { code: -32601 }),
+          );
+        }
+        return Promise.reject(new Error("local must only serve flags/list here"));
+      },
+    } as unknown as RpcClient;
+    const registry = new ClientRegistry<RpcClient>();
+    registry.put(LOCAL_SLOT, local);
+    const remote = harness({
+      registry,
+      methods: {
+        "flags/list": () => Promise.resolve({ flags: [{ name: "lead_agent", enabled: true }] }),
+      },
+    });
+    await remote.handshake();
+    expect(remote.events).toContain("lead:true");
+    expect(remote.events).toContain("collapsibleTurnProcess:false");
+  });
+
+  it("用户已经拨过可折叠执行过程开关时，迟到的 flags/list 不覆盖它", async () => {
+    const { handshake, events } = harness({
+      flags: [{ name: "collapsible_turn_process", enabled: true }],
+      collapsibleTurnProcessTouched: true,
+    });
+    await handshake();
+    // 一次都不该写：在途回包的旧值会让开关弹回去。
+    expect(events.filter((e) => e.startsWith("collapsibleTurnProcess:"))).toEqual([]);
   });
 
   it("从 ui/settings/read 采纳推理速度可视化开关，缺省与读失败一律关（fail-closed）", async () => {
