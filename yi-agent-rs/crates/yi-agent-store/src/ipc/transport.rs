@@ -556,14 +556,12 @@ mod win {
         TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-        ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-        WaitNamedPipeW,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent,
@@ -1174,7 +1172,7 @@ mod win {
                 // for the next accept instead of being lost.
                 return Ok(None);
             }
-            if wait >= WAIT_OBJECT_0 && wait < WAIT_OBJECT_0 + wake_index as u32 {
+            if wait < WAIT_OBJECT_0 + wake_index as u32 {
                 let index = (wait - WAIT_OBJECT_0) as usize;
                 let mut instance = pool.remove(index);
                 if let Err(error) = Self::complete_connect(&mut instance) {
@@ -1213,7 +1211,15 @@ mod win {
     // ---- connected stream -------------------------------------------------
 
     pub(super) struct WindowsStream {
-        handle: OwnedHandle,
+        /// The pipe handle for this stream, or `None` after
+        /// [`Self::shutdown`] with `Shutdown::Both` has released it.
+        ///
+        /// The handle sits behind an `Arc` so in-flight I/O can keep it open
+        /// while `shutdown` releases the stream's own reference without waiting
+        /// for that I/O to finish. Once the last reference drops the kernel
+        /// handle closes; the peer can still drain bytes already in the pipe
+        /// and then observes `ERROR_BROKEN_PIPE` (EOF).
+        handle: Mutex<Option<Arc<OwnedHandle>>>,
         nonblocking: AtomicBool,
         read_timeout: Mutex<Option<Duration>>,
         write_timeout: Mutex<Option<Duration>>,
@@ -1222,11 +1228,21 @@ mod win {
     impl WindowsStream {
         fn new(handle: OwnedHandle) -> Self {
             Self {
-                handle,
+                handle: Mutex::new(Some(Arc::new(handle))),
                 nonblocking: AtomicBool::new(false),
                 read_timeout: Mutex::new(None),
                 write_timeout: Mutex::new(None),
             }
+        }
+
+        /// Takes a reference-counted copy of the pipe handle, or `None` when
+        /// the stream has already been closed by `Shutdown::Both`.
+        fn acquire_handle(&self) -> Option<Arc<OwnedHandle>> {
+            self.handle
+                .lock()
+                .expect("pipe handle mutex poisoned")
+                .as_ref()
+                .map(Arc::clone)
         }
 
         pub(super) fn set_nonblocking(&self, nonblocking: bool) {
@@ -1242,14 +1258,20 @@ mod win {
         /// `DuplicateHandle` closes only when every duplicate is closed, matching
         /// Unix `try_clone`.
         pub(super) fn try_clone(&self) -> io::Result<Self> {
+            // Hold a reference to the source handle for the whole call so a
+            // concurrent `Shutdown::Both` cannot close it while we duplicate it.
+            let source = self
+                .acquire_handle()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "the pipe is closed"))?;
             let process = unsafe { GetCurrentProcess() };
             let mut duplicate: HANDLE = std::ptr::null_mut();
-            // SAFETY: `process` is a pseudo-handle valid in this process, `self.handle`
-            // is a live pipe handle, and `duplicate` is a valid out pointer.
+            // SAFETY: `process` is a pseudo-handle valid in this process,
+            // `source` keeps the live pipe handle open, and `duplicate` is a
+            // valid out pointer.
             let ok = unsafe {
                 DuplicateHandle(
                     process,
-                    self.handle.raw(),
+                    source.raw(),
                     process,
                     &mut duplicate,
                     0,
@@ -1300,20 +1322,41 @@ mod win {
 
         pub(super) fn shutdown(&self, how: Shutdown) {
             match how {
-                // Byte-mode pipe writes are unbuffered; the peer observes EOF
-                // when the last handle to this instance is closed.
+                // A Named Pipe has no half-close: there is no way to shut down
+                // only one direction. Both directions stay usable until the
+                // handle closes, so `Shutdown::Write` and `Shutdown::Read` are
+                // no-ops. Callers that need the peer to observe EOF must use
+                // `Shutdown::Both`.
                 Shutdown::Write | Shutdown::Read => {}
                 Shutdown::Both => {
-                    // `DisconnectNamedPipe` discards bytes the client has not
-                    // read yet, so the final frame would vanish if the peer had
-                    // not drained the pipe. `FlushFileBuffers` blocks until the
-                    // client reads what is buffered; only then is it safe to
-                    // disconnect and signal EOF.
-                    // SAFETY: `handle` is a live pipe handle.
-                    unsafe {
-                        let _ = FlushFileBuffers(self.handle.raw());
-                        DisconnectNamedPipe(self.handle.raw());
-                    }
+                    // Signal EOF by releasing this stream's reference to the
+                    // pipe handle; the kernel handle closes as soon as no
+                    // in-flight I/O on this stream still holds a reference.
+                    //
+                    // Do NOT call `FlushFileBuffers` here: on the server end of
+                    // a Named Pipe it blocks unconditionally until the peer has
+                    // read every buffered byte (it ignores overlapped mode and
+                    // stream timeouts). A stalled subscriber would pin the
+                    // writer thread forever and deadlock teardown.
+                    //
+                    // Do NOT call `DisconnectNamedPipe` instead: it discards
+                    // unread bytes, which loses the final frame whenever the
+                    // peer has not drained the pipe yet.
+                    //
+                    // Closing the handle gives us both properties: the peer can
+                    // drain everything already written to the pipe and then
+                    // observes `ERROR_BROKEN_PIPE` (EOF), and the close itself
+                    // does not wait for the peer. If another `try_clone`d
+                    // handle to this pipe instance is still open, the instance
+                    // stays alive until that duplicate closes too (like `close`
+                    // on a dup'ed descriptor); our call sites drop the
+                    // request-reading clone before streaming.
+                    let handle = self
+                        .handle
+                        .lock()
+                        .expect("pipe handle mutex poisoned")
+                        .take();
+                    drop(handle);
                 }
             }
         }
@@ -1338,6 +1381,11 @@ mod win {
             if buffer.is_empty() {
                 return Ok(0);
             }
+            // A stream closed by `Shutdown::Both` reads as EOF.
+            let Some(handle) = self.acquire_handle() else {
+                return Ok(0);
+            };
+            let raw = handle.raw();
             let len = buffer.len().min(u32::MAX as usize) as u32;
             let event = create_event()?;
             let mut overlapped = new_overlapped(event.raw());
@@ -1346,7 +1394,7 @@ mod win {
             // call; overlapped I/O keeps them alive until completion/cancel.
             let ok = unsafe {
                 ReadFile(
-                    self.handle.raw(),
+                    raw,
                     buffer.as_mut_ptr(),
                     len,
                     &mut transferred,
@@ -1370,7 +1418,7 @@ mod win {
                     } else {
                         io::ErrorKind::TimedOut
                     };
-                    match finish_overlapped(self.handle.raw(), &mut overlapped, millis, || {
+                    match finish_overlapped(raw, &mut overlapped, millis, || {
                         io::Error::new(timed_out_kind, "timed out reading from the pipe")
                     }) {
                         Ok(count) => Ok(count as usize),
@@ -1396,21 +1444,21 @@ mod win {
             if buffer.is_empty() {
                 return Ok(0);
             }
+            let Some(handle) = self.acquire_handle() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the pipe is closed",
+                ));
+            };
+            let raw = handle.raw();
             let len = buffer.len().min(u32::MAX as usize) as u32;
             let event = create_event()?;
             let mut overlapped = new_overlapped(event.raw());
             let mut transferred: u32 = 0;
             // SAFETY: buffer and overlapped are valid for the duration of the
             // call; overlapped I/O keeps them alive until completion/cancel.
-            let ok = unsafe {
-                WriteFile(
-                    self.handle.raw(),
-                    buffer.as_ptr(),
-                    len,
-                    &mut transferred,
-                    &mut overlapped,
-                )
-            };
+            let ok =
+                unsafe { WriteFile(raw, buffer.as_ptr(), len, &mut transferred, &mut overlapped) };
             if ok != 0 {
                 return Ok(transferred as usize);
             }
@@ -1428,10 +1476,9 @@ mod win {
                     } else {
                         io::ErrorKind::TimedOut
                     };
-                    let count =
-                        finish_overlapped(self.handle.raw(), &mut overlapped, millis, || {
-                            io::Error::new(timed_out_kind, "timed out writing to the pipe")
-                        })?;
+                    let count = finish_overlapped(raw, &mut overlapped, millis, || {
+                        io::Error::new(timed_out_kind, "timed out writing to the pipe")
+                    })?;
                     Ok(count as usize)
                 }
                 other => Err(map_error(other)),
@@ -1501,6 +1548,62 @@ mod tests {
         client.read_exact(&mut reply).expect("read reply");
         assert_eq!(&reply, b"pong");
         server.join().expect("server thread");
+    }
+
+    /// `shutdown(Shutdown::Both)` must signal EOF to the peer without blocking
+    /// on a peer that has not read the buffered bytes yet, and it must not
+    /// discard those bytes either.
+    ///
+    /// A previous Windows implementation called `FlushFileBuffers` here, which
+    /// blocks indefinitely until the peer reads, and `DisconnectNamedPipe`,
+    /// which discards unread bytes. Closing the server handle instead lets the
+    /// peer drain everything already written and then observe
+    /// `ERROR_BROKEN_PIPE` (EOF) without the server waiting.
+    #[test]
+    fn shutdown_both_is_bounded_and_lets_the_peer_drain_buffered_bytes() {
+        let path = temp_socket_path("shutdown-drain");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut stream = listener
+                .accept_with_timeout(Duration::from_secs(5))
+                .expect("accept")
+                .expect("a client must connect");
+            stream.write_all(b"final-frame").expect("write");
+            stream.flush().expect("flush");
+            // Signal EOF only through `shutdown`, while this stream is still
+            // alive, so the close cannot be attributed to dropping it.
+            started_tx.send(()).expect("notify start");
+            stream.shutdown(Shutdown::Both).expect("close");
+            done_tx.send(()).expect("notify done");
+            // Keep the stream alive until the main thread has drained the peer.
+            stream
+        });
+
+        let mut client = LocalStream::connect(&path).expect("connect");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server reached shutdown");
+        // Deliberately do NOT read before `shutdown` returns: a stalled peer
+        // must not be able to block the server's shutdown.
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown(Both) must not block on an unread pipe");
+
+        // Buffered bytes written before shutdown must drain, followed by EOF.
+        let mut received = Vec::new();
+        let mut buf = [0_u8; 32];
+        loop {
+            let read = client.read(&mut buf).expect("read");
+            if read == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..read]);
+        }
+        assert_eq!(received, b"final-frame");
+
+        let _server_stream = server.join().expect("server thread");
     }
 
     #[test]

@@ -317,11 +317,13 @@ impl PendingFrameWrite {
 /// Finishes a subscription write end: flushes whatever is buffered and then
 /// signals EOF to the peer.
 ///
-/// `Shutdown::Write` is a no-op on the Windows Named Pipe transport (byte-mode
-/// pipe writes are unbuffered and the peer only observes EOF when the last
-/// handle closes), so relying on it alone left a Windows client waiting for a
-/// frame that would never arrive. `Shutdown::Both` disconnects the pipe on
-/// Windows and half-closes the socket on Unix, which the peer reads as EOF.
+/// `Shutdown::Write` is a no-op on the Windows Named Pipe transport (a pipe
+/// has no half-close; the peer only observes EOF when the server handle
+/// closes), so relying on it alone left a Windows client waiting for a frame
+/// that would never arrive. `Shutdown::Both` closes the stream's pipe handle
+/// on Windows -- letting the client drain already-buffered frames before it
+/// sees EOF, without blocking the writer on a stalled peer -- and
+/// half-closes the socket on Unix, which the peer reads as EOF.
 fn finish_subscription_write(stream: &mut LocalStream) -> Result<(), IpcError> {
     stream.flush().map_err(IpcError::Io)?;
     stream.shutdown(Shutdown::Both)?;
