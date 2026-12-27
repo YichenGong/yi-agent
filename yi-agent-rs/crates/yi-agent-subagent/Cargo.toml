@@ -4,7 +4,7 @@ description = "Application-owned subagent runtime construction shared by the CLI
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 

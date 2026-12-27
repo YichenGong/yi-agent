@@ -47,7 +47,7 @@ class YiAgent < Formula
   desc "A coding agent CLI"
   homepage "https://github.com/$repo"
   head "https://github.com/$repo.git", branch: "main"
-  license "MIT"
+  license :cannot_represent
   version "$version"
 
   on_macos do

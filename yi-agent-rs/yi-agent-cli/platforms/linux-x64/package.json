@@ -2,7 +2,7 @@
   "name": "@yi-agent/yi-agent-linux-x64",
   "version": "0.1.0",
   "description": "yi-agent binary for linux-x64",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "os": ["linux"],
   "cpu": ["x64"],
   "files": ["binaries/"]

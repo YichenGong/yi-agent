@@ -2,7 +2,7 @@
   "name": "@yi-agent/yi-agent-darwin-arm64",
   "version": "0.1.0",
   "description": "yi-agent binary for darwin-arm64",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "os": ["darwin"],
   "cpu": ["arm64"],
   "scripts": {

@@ -2,7 +2,7 @@
   "name": "@yi-agent/yi-agent-win32-x64",
   "version": "0.1.0",
   "description": "yi-agent binary for win32-x64",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "os": ["win32"],
   "cpu": ["x64"],
   "scripts": {
