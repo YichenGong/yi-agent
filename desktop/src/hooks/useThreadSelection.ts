@@ -143,6 +143,8 @@ export interface ThreadSelectionDeps {
   ) => ThreadMode | null;
   trace: { controller: { close: () => void } };
   warm: { current: Set<string> };
+  /** 选中已有会话时退出新建草稿态（可选，省略时等同无草稿）。 */
+  onClearDraft?: () => void;
 }
 
 export interface ThreadSelection {
@@ -188,6 +190,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     proc, residencyRef, revealNonce, selectionRevision, sess, setKanbanProject,
     setRevealRequest, sideSessionRef, store, subWindow, syncMetaIndex,
     modeForThread, syncPlanRef, syncWatchdogs, toppedUp, tr, trace, warm,
+    onClearDraft,
   } = deps;
 
   const selectThread = async (
@@ -209,6 +212,9 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     // 放在这个唯一入口而不是侧栏每个点击处：旁支切换、搜索跳转、看板卡片跳转
     // 都复用 `selectThread`，不会漏掉某条路径。
     if (kanbanProject !== null) setKanbanProject(null);
+    // 草稿态没有真实当前会话（`prevId === null`）：选中已有会话必须显式退出草稿，
+    // 否则草稿会盖在刚选中的会话上。
+    onClearDraft?.();
     const prevId = store.currentId;
     if (prevId !== id) {
       selectionRevision.current += 1;

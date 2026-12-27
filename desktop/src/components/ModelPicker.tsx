@@ -55,12 +55,21 @@ export function ModelPicker({
   currentRef,
   currentModel,
   currentEffort = null,
+  draftMode = false,
   onChanged,
   onEffortChanged,
+  onDraftModelChange,
+  onDraftEffortChange,
 }: {
   call?: ModelPickerCall;
   /** 当前会话 id；`null`（无会话）时置灰，避免对空会话发写。 */
   threadId: string | null;
+  /**
+   * 草稿态（新建会话尚未 `thread/start`）：没有 `threadId` 也允许操作，
+   * 选择结果走 {@link onDraftModelChange} / {@link onDraftEffortChange} 回调，
+   * 不发 `thread/setModel` / `thread/setReasoningEffort`。
+   */
+  draftMode?: boolean;
   /** 会话当前的模型引用（模型名）；`null` = 跟随全局默认。 */
   currentRef: string | null;
   /** 会话当前实际生效的模型标识（宿主解析后）；未知为 `null`。 */
@@ -90,12 +99,21 @@ export function ModelPicker({
    * **已应用**档位（`null` = 已清除覆盖）。父级据此更新该会话的 effort 值。
    */
   onEffortChanged?: (threadId: string, effort: string | null) => void;
+  /** 草稿态选模型回调：`ref` 是选中的条目名（`null` = 跟随全局默认），`model` 是该条目的模型标识。 */
+  onDraftModelChange?: (ref: string | null, model: string | null) => void;
+  /** 草稿态选档位回调：`effort` 是所选档位（`null` = 自动/跟随模型默认）。 */
+  onDraftEffortChange?: (effort: string | null) => void;
 }) {
   const { t } = useI18n();
   // 接缝在运行时就是 ModelRpc 的形状；一次性补回调用方自选返回类型的泛型能力。
   const rpc = call as ModelRpc | undefined;
+  // 草稿态没有会话，但同样可以操作两个下拉。
+  const interactive = draftMode || threadId !== null;
 
   const [catalog, setCatalog] = useState<ModelList>(EMPTY);
+  // 清单是否已成功读过至少一次：草稿态用它判断「记住的 modelRef 是否已失效」，
+  // 避免首次清单还没回来就把合法引用当成失效而闪回默认。
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -124,13 +142,17 @@ export function ModelPicker({
   useEffect(() => {
     if (!rpc) {
       setCatalog(EMPTY);
+      setCatalogLoaded(false);
       return;
     }
     let cancelled = false;
     void (async () => {
       try {
         const next = await listModels(rpc);
-        if (!cancelled) setCatalog(next);
+        if (!cancelled) {
+          setCatalog(next);
+          setCatalogLoaded(true);
+        }
       } catch {
         // 读不到清单下拉就只有「跟随全局默认」一项可用，不打断对话。
         if (!cancelled) setCatalog(EMPTY);
@@ -153,7 +175,10 @@ export function ModelPicker({
     if (!rpc) return;
     try {
       const next = await listModels(rpc);
-      if (alive.current) setCatalog(next);
+      if (alive.current) {
+        setCatalog(next);
+        setCatalogLoaded(true);
+      }
     } catch {
       // 保留现状：一次读失败不该把选项清空。
     }
@@ -176,25 +201,54 @@ export function ModelPicker({
     });
   }, [rpc, refreshCatalog]);
 
-  const options = buildModelOptions(catalog, currentRef, currentModel);
+  // 草稿态记忆的 `modelRef` 若已不在清单里（模型被删）就按 `null`（跟随全局默认）
+  // 展示与计算档位；清单还没读到前先保持原值，避免首次加载时闪回默认。
+  const unknownDraftRef =
+    draftMode &&
+    catalogLoaded &&
+    currentRef !== null &&
+    !catalog.models.some((m) => m.name === currentRef);
+  const effectiveRef = unknownDraftRef ? null : currentRef;
+
+  const options = buildModelOptions(catalog, effectiveRef, unknownDraftRef ? null : currentModel);
   const current = options.find((o) => o.selected) ?? options[0];
   // 条目默认档由本组件读到的清单现算（与模型下拉同一份 catalog、同一个引用选择
   // 口径）：无覆盖时控件显示「继承 X」，正是请求会带的那一档。
-  const entryDefault = entryEffortOf(catalog, currentRef);
+  const entryDefault = entryEffortOf(catalog, effectiveRef);
+  // 只列该模型实测支持的档位；能力未知（`null`）时平铺七档。
+  const supportedEfforts = entrySupportedEfforts(catalog, effectiveRef);
   // 回包/推送带来的是**生效值**：无覆盖时它恰好等于条目默认，故先折回「覆盖」，
   // 否则冷启动会把条目默认档错误地打勾。`thread/reasoningEffortChanged` 的推送
   // 本身就是覆盖值，若它也恰好等于条目默认，同样按「无覆盖」显示——两种情形在
   // 控件上等价（「继承 X」的 X 与生效值同字面）。
-  const effortOverride = overrideFromEffective(currentEffort, entryDefault);
-  // 只列该模型实测支持的档位；能力未知（`null`）时平铺七档。
-  const supportedEfforts = entrySupportedEfforts(catalog, currentRef);
+  const rawEffortOverride = overrideFromEffective(currentEffort, entryDefault);
+  // 草稿态记忆的档位不被当前生效模型支持时视为 `null`（跟随模型默认）；已有会话
+  // 仍按旧规保留并标「不支持」，等用户自己换档。
+  const unsupportedDraftEffort =
+    draftMode &&
+    rawEffortOverride !== null &&
+    supportedEfforts !== null &&
+    !supportedEfforts.includes(rawEffortOverride);
+  const effortOverride = unsupportedDraftEffort ? null : rawEffortOverride;
   const effortOptions = buildEffortOptions(effortOverride, entryDefault, supportedEfforts);
   const currentEffortOption = effortOptions.find((o) => o.selected) ?? effortOptions[0];
+
+  /** 草稿态把所选引用解析成条目模型标识（`null` 引用 = 全局默认条目）。 */
+  const draftModelForRef = (ref: string | null): string | null => {
+    const name = ref ?? catalog.default_model;
+    if (name === null) return null;
+    return catalog.models.find((m) => m.name === name)?.model ?? null;
+  };
 
   const choose = async (value: string | null) => {
     setOpen(false);
     triggerRef.current?.focus();
-    if (!rpc || !threadId || busy) return;
+    if (!rpc) return;
+    if (draftMode && threadId === null) {
+      onDraftModelChange?.(value, draftModelForRef(value));
+      return;
+    }
+    if (!threadId || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -213,7 +267,12 @@ export function ModelPicker({
   const chooseEffort = async (value: string | null) => {
     setEffortOpen(false);
     effortTriggerRef.current?.focus();
-    if (!rpc || !threadId || effortBusy) return;
+    if (!rpc) return;
+    if (draftMode && threadId === null) {
+      onDraftEffortChange?.(value);
+      return;
+    }
+    if (!threadId || effortBusy) return;
     setEffortBusy(true);
     setEffortError(null);
     try {
@@ -236,7 +295,7 @@ export function ModelPicker({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={t("input.modelAria", { label: current.label })}
-        disabled={!rpc || !threadId}
+        disabled={!rpc || !interactive}
         onClick={() => setOpen((v) => !v)}
         className="inline-flex max-w-[min(16rem,100%)] max-md:max-w-[8rem] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted hover:bg-raised/70 hover:text-fg disabled:opacity-50"
       >
@@ -304,7 +363,7 @@ export function ModelPicker({
         aria-haspopup="menu"
         aria-expanded={effortOpen}
         aria-label={t("input.effortAria", { label: currentEffortOption.label })}
-        disabled={!rpc || !threadId}
+        disabled={!rpc || !interactive}
         onClick={() => setEffortOpen((v) => !v)}
         className="inline-flex max-w-[min(10rem,100%)] max-md:max-w-[8rem] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted hover:bg-raised/70 hover:text-fg disabled:opacity-50"
       >

@@ -425,3 +425,301 @@ describe("useComposerActions inline links", () => {
     );
   });
 });
+
+describe("useComposerActions draft submit", () => {
+  const DRAFT_KEY = "__draft__";
+
+  const draft = (overrides: Partial<Parameters<typeof makeDraft>[0]> = {}) =>
+    makeDraft(overrides);
+
+  function makeDraft(init: {
+    cwd?: string | null;
+    mode?: "normal" | "yolo";
+    modelRef?: string | null;
+    reasoningEffort?: string | null;
+  } = {}) {
+    return {
+      cwd: init.cwd === undefined ? "/w" : init.cwd,
+      mode: init.mode ?? "normal",
+      modelRef: init.modelRef ?? null,
+      reasoningEffort: init.reasoningEffort ?? null,
+      text: "",
+      links: [],
+    };
+  }
+
+  const seedStore = () => {
+    const store = new ThreadStore();
+    store.select("t1");
+    store.seed([summary("t1")]);
+    store.setSyncState("t1", "synced");
+    store.setRuntimeState("t1", "active", null);
+    return store;
+  };
+
+  const catalog = {
+    models: [
+      {
+        name: "A",
+        provider: "anthropic",
+        api_url: "u1",
+        model: "model-a",
+        has_key: true,
+        api_key_masked: "••••",
+      },
+      {
+        name: "B",
+        provider: "openai",
+        api_url: "u2",
+        model: "model-b",
+        has_key: true,
+        api_key_masked: "••••",
+        reasoning_capabilities: {
+          responses: { supported: ["low", "high"], probed_at: 1 },
+        },
+      },
+    ],
+    default_model: "A",
+    subagent_model: null,
+    effective: null,
+  };
+
+  it("creates the thread with all draft options, migrates attachments, clears draft and starts the turn", async () => {
+    const store = seedStore();
+    // 让 store.currentId 回到 null（草稿态没有选中会话）。
+    store.clearSelection();
+    const attachment: PendingAttachment = {
+      path: "/tmp/doc.txt",
+      name: "doc.txt",
+      size: 0,
+      kind: "document",
+    };
+    const deps = makeDeps({
+      store,
+      pending: { __draft__: [attachment] },
+      newThread: vi.fn(async () => "t-new"),
+      draftThread: draft({
+        cwd: "/w",
+        mode: "yolo",
+        modelRef: "B",
+        reasoningEffort: "low",
+      }),
+      updateDraft: vi.fn(),
+      persistNewThreadDefaults: vi.fn(),
+      clearDraft: vi.fn(),
+      setDraftError: vi.fn(),
+    });
+    requestSpy(deps)
+      .mockResolvedValueOnce(catalog) // model/list
+      .mockResolvedValueOnce({}); // turn/start
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.send("hello draft");
+    });
+
+    expect(ok).toBe(true);
+    expect(deps.persistNewThreadDefaults).toHaveBeenCalledWith({
+      cwd: "/w",
+      mode: "yolo",
+      modelRef: "B",
+      reasoningEffort: "low",
+    });
+    expect(deps.newThread).toHaveBeenCalledWith({
+      cwd: "/w",
+      permissionMode: "yolo",
+      modelRef: "B",
+      reasoningEffort: "low",
+    });
+    expect(deps.clearDraft).toHaveBeenCalled();
+    // __draft__ 附件迁移到新会话并清空
+    const setPending = deps.setPending as unknown as ReturnType<typeof vi.fn>;
+    const migrator = setPending.mock.calls[0]?.[0] as
+      | ((p: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>)
+      | undefined;
+    const migrated = migrator?.({ __draft__: [attachment] });
+    expect(migrated?.__draft__).toEqual([]);
+    expect(migrated?.["t-new"]).toEqual([attachment]);
+    // turn/start 带文本（附件 block 在前、文本 block 在后）
+    const turn = requestSpy(deps).mock.calls.find(([m]) => m === "turn/start");
+    expect(turn?.[1]).toMatchObject({ threadId: "t-new" });
+    expect((turn?.[1] as { input: unknown[] }).input).toContainEqual({
+      type: "text",
+      text: "hello draft",
+    });
+    expect((turn?.[1] as { input: unknown[] }).input).toContainEqual({
+      type: "attachment",
+      path: "/tmp/doc.txt",
+    });
+  });
+
+  it("picks a directory when the draft has no cwd and cancels cleanly without creating a thread", async () => {
+    const store = seedStore();
+    store.clearSelection();
+    const ensureDraftCwd = vi.fn(async () => null);
+    const deps = makeDeps({
+      store,
+      newThread: vi.fn(async () => "t-new"),
+      draftThread: draft({ cwd: null }),
+      ensureDraftCwd,
+      updateDraft: vi.fn(),
+      persistNewThreadDefaults: vi.fn(),
+      clearDraft: vi.fn(),
+      setDraftError: vi.fn(),
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.send("hello");
+    });
+
+    expect(ok).toBe(false);
+    expect(ensureDraftCwd).toHaveBeenCalledTimes(1);
+    expect(deps.newThread).not.toHaveBeenCalled();
+    expect(deps.clearDraft).not.toHaveBeenCalled();
+  });
+
+  it("keeps the draft, text and attachments when thread/start fails", async () => {
+    const store = seedStore();
+    store.clearSelection();
+    const setDraftError = vi.fn();
+    const deps = makeDeps({
+      store,
+      pending: { __draft__: [] },
+      // 真实 `newThread` 在 thread/start 抛错时会 `setCurrentError`（草稿态路由到
+      // `setDraftError`）并返回 null；此处模拟同一失败路径。
+      newThread: vi.fn(async () => {
+        setDraftError("thread/start failed");
+        return null;
+      }),
+      draftThread: draft(),
+      updateDraft: vi.fn(),
+      persistNewThreadDefaults: vi.fn(),
+      clearDraft: vi.fn(),
+      setDraftError,
+    });
+    requestSpy(deps).mockResolvedValueOnce(catalog);
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.send("keep me");
+    });
+
+    expect(ok).toBe(false);
+    expect(deps.clearDraft).not.toHaveBeenCalled();
+    expect(setDraftError).toHaveBeenLastCalledWith("thread/start failed");
+    // 没有 turn/start
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("turn/start", expect.anything());
+  });
+
+  it("degrades a stale modelRef / unsupported effort per the catalog before thread/start", async () => {
+    const store = seedStore();
+    store.clearSelection();
+    const deps = makeDeps({
+      store,
+      pending: {},
+      newThread: vi.fn(async () => "t-new"),
+      draftThread: draft({
+        modelRef: "B",
+        reasoningEffort: "max",
+      }),
+      updateDraft: vi.fn(),
+      persistNewThreadDefaults: vi.fn(),
+      clearDraft: vi.fn(),
+      setDraftError: vi.fn(),
+    });
+    requestSpy(deps)
+      .mockResolvedValueOnce(catalog)
+      .mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("hello");
+    });
+
+    expect(deps.newThread).toHaveBeenCalledWith(
+      expect.objectContaining({ modelRef: "B", reasoningEffort: null }),
+    );
+  });
+
+  it("degrades a remembered modelRef missing from the catalog to null", async () => {
+    const store = seedStore();
+    store.clearSelection();
+    const deps = makeDeps({
+      store,
+      pending: {},
+      newThread: vi.fn(async () => "t-new"),
+      draftThread: draft({ modelRef: "gone-model" }),
+      updateDraft: vi.fn(),
+      persistNewThreadDefaults: vi.fn(),
+      clearDraft: vi.fn(),
+      setDraftError: vi.fn(),
+    });
+    requestSpy(deps).mockResolvedValueOnce(catalog).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("hello");
+    });
+
+    expect(deps.newThread).toHaveBeenCalledWith(
+      expect.objectContaining({ modelRef: null }),
+    );
+  });
+
+  it("targets the __draft__ key for pending attachments while in draft mode", () => {
+    const store = seedStore();
+    store.clearSelection();
+    const deps = makeDeps({
+      store,
+      pending: {},
+      draftThread: draft(),
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    const item: PendingAttachment = {
+      path: "/tmp/a.txt",
+      name: "a.txt",
+      size: 0,
+      kind: "document",
+    };
+    act(() => {
+      result.current.addPendingAttachments([item]);
+    });
+    const setPending = deps.setPending as unknown as ReturnType<typeof vi.fn>;
+    const updater = setPending.mock.calls[0]?.[0] as
+      | ((p: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>)
+      | undefined;
+    expect(updater?.({})).toEqual({ [DRAFT_KEY]: [item] });
+
+    act(() => {
+      result.current.removePendingAttachment("/tmp/a.txt");
+    });
+    const remover = setPending.mock.calls[1]?.[0] as
+      | ((p: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>)
+      | undefined;
+    expect(remover?.({ [DRAFT_KEY]: [item] })).toEqual({ [DRAFT_KEY]: [] });
+  });
+
+  it("refuses remote image upload in draft mode instead of uploading under a fake thread id", async () => {
+    const store = seedStore();
+    store.clearSelection();
+    const setDraftError = vi.fn();
+    const deps = makeDeps({
+      store,
+      draftThread: draft(),
+      setDraftError,
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.pickImagesOnRemote();
+    });
+
+    expect(setDraftError).toHaveBeenCalledWith("home.draftRemoteImageUnsupported");
+    expect(deps.imageCall).not.toHaveBeenCalled();
+  });
+});

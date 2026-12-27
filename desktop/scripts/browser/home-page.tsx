@@ -22,6 +22,8 @@
  *           HomeHero                                (its own root carries `mt-auto mb-7 shrink-0`)
  *           div[key=composer] mb-auto w-full max-w-3xl shrink-0
  *             div[data-composer-inner] w-full
+ *               div.mb-2 flex justify-start         (draft-state WorkspaceBubble row)
+ *                 WorkspaceBubble
  *               MessageInput variant="home"
  *         StatusBar                                 (window-level, `border-t border-line`)
  *
@@ -40,6 +42,7 @@ import { HomeHero } from "../../src/components/HomeHero";
 import { MessageInput } from "../../src/components/MessageInput";
 import { StatusBar } from "../../src/components/StatusBar";
 import { ThreadSidebar } from "../../src/components/ThreadSidebar";
+import { WorkspaceBubble } from "../../src/components/WorkspaceBubble";
 import type { ImageReadCall } from "../../src/lib/useImageData";
 import { DEFAULT_TAG_NAMES } from "../../src/lib/threadTags";
 import type { PendingAttachment } from "../../src/lib/attachmentLimits";
@@ -194,6 +197,11 @@ function Fixture() {
   const [draft, setDraft] = useState(() => (promptParam === "long" ? LONG_PROMPT : ""));
   const [attachments] = useState<PendingAttachment[]>([]);
   const [mode, setMode] = useState<ThreadMode | null>("normal");
+  // 草稿态工作区（作业同 App.tsx 的 `draftThread.cwd`）：默认沿用上次窗口所在
+  // 工作区（与 StatusBar cwd 一致），点开气泡可切到另一个工作区。
+  const [draftCwd, setDraftCwd] = useState<string | null>(
+    WORKSPACES[0]?.path ?? null,
+  );
 
   const mutate = (patch: Partial<ProbeState>) => {
     flushSync(() => setState((old) => ({ ...old, ...patch })));
@@ -271,6 +279,10 @@ function Fixture() {
       setPrompt(long: boolean): void {
         flushSync(() => setDraft(long ? LONG_PROMPT : ""));
       },
+      /** 运行时切换草稿工作区（传 `null` 看未选工作区的虚线气泡态）。 */
+      setWorkspace(cwd: string | null): void {
+        flushSync(() => setDraftCwd(cwd));
+      },
     },
   });
 
@@ -343,6 +355,14 @@ function Fixture() {
             <HomeHero />
             <div key="composer" className="mb-auto w-full max-w-3xl shrink-0">
               <div data-composer-inner="" className="w-full">
+                <div className="mb-2 flex justify-start">
+                  <WorkspaceBubble
+                    cwd={draftCwd}
+                    workspaces={WORKSPACES}
+                    onSelect={setDraftCwd}
+                    onBrowse={noop}
+                  />
+                </div>
                 <MessageInput
                   variant="home"
                   turnActive={false}

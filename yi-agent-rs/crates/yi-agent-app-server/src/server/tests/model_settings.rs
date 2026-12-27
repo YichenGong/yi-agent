@@ -3941,3 +3941,276 @@ async fn hot_apply_image_limit_reports_the_model_cap_when_it_is_smaller() {
         "the model limit is the binding one here"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `thread/start` permissionMode / reasoningEffort (new-thread draft workspace)
+// ---------------------------------------------------------------------------
+
+/// 造一份带模型能力的单条目清单：`supported` 为生效通道（Anthropic → anthropic）
+/// 的探测结论。`thread/start` 的校验读 serve-loop 的 `models_path`（隔离目录），
+/// 工厂 watcher 用同一份固定快照，故两处读者看到的条目一致。
+fn capability_catalog(
+    name: &str,
+    model: &str,
+    supported: &[&str],
+) -> yi_agent_runtime::models::ModelCatalog {
+    use yi_agent_runtime::models::{
+        ChannelCapability, ModelCatalog, ModelEntry, ModelProvider, ReasoningCapabilities,
+    };
+    ModelCatalog {
+        models: vec![ModelEntry {
+            name: name.to_string(),
+            provider: ModelProvider::Anthropic,
+            api_url: "https://cap.example".into(),
+            model: model.into(),
+            api_key: "k".into(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: Some(ReasoningCapabilities {
+                anthropic: Some(ChannelCapability {
+                    supported: supported.iter().map(|s| s.to_string()).collect(),
+                    probed_at: 1,
+                    error: None,
+                }),
+                ..Default::default()
+            }),
+            context_length: None,
+            limits: None,
+        }],
+        default_model: Some(name.to_string()),
+        ..Default::default()
+    }
+}
+
+/// 带真实 `production_factory` 的 harness：只有这个工厂会读取
+/// `with_session_reasoning_effort` 槽位，故 effort 覆盖真的进入 agent 配置。
+async fn harness_with_catalog(
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+) -> (Harness, tempfile::TempDir) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.provider = "openai".to_string();
+    cfg.api_key = "k".to_string();
+    let factory = production_factory(
+        cfg.clone(),
+        test_theme(),
+        fixed_watcher(Arc::new(catalog.clone())),
+    );
+    let h = Harness::with_config(cfg, factory, PERMISSION_TIMEOUT);
+    yi_agent_runtime::models::save_catalog_to(&h._models_dir.path().join("models.json"), catalog)
+        .unwrap();
+    (h, dir)
+}
+
+/// `thread/start` 必须接受 `permissionMode` / `reasoningEffort`，把它们用于建出
+/// 的 agent、写进 `ThreadMeta`，并在响应与随后的 `thread/resume` 中回显。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_start_applies_permission_mode_and_reasoning_effort() {
+    let catalog = model_catalog_entries(Some("A"));
+    let (mut h, dir) = harness_with_catalog(&catalog).await;
+    initialize(&mut h).await;
+
+    let res = rpc(
+        &mut h,
+        2,
+        "thread/start",
+        serde_json::json!({
+            "permissionMode": "yolo",
+            "reasoningEffort": "high",
+        }),
+    )
+    .await;
+    assert!(res.get("error").is_none(), "got {res}");
+    assert_eq!(res["result"]["permission_mode"], "yolo", "got {res}");
+    assert_eq!(res["result"]["reasoning_effort"], "high", "got {res}");
+
+    let tid = res["result"]["thread_id"].as_str().unwrap().to_string();
+    let meta = crate::thread_store::ThreadStore::new(dir.path())
+        .read_meta(&tid)
+        .expect("read_meta must not fail")
+        .expect("thread meta must persist");
+    assert_eq!(
+        meta.permission_mode,
+        crate::thread_store::ThreadMode::Yolo,
+        "permission mode must be persisted"
+    );
+    assert_eq!(
+        meta.reasoning_effort.as_deref(),
+        Some("high"),
+        "reasoning effort override must be persisted"
+    );
+
+    let resumed = rpc(
+        &mut h,
+        3,
+        "thread/resume",
+        serde_json::json!({ "threadId": tid }),
+    )
+    .await;
+    assert!(resumed.get("error").is_none(), "got {resumed}");
+    assert_eq!(
+        resumed["result"]["permission_mode"], "yolo",
+        "got {resumed}"
+    );
+    assert_eq!(
+        resumed["result"]["reasoning_effort"], "high",
+        "got {resumed}"
+    );
+    h.shutdown().await;
+}
+
+/// 非法 `permissionMode`（含非字符串）必须被拒 `-32602`，且错误消息点明合法值。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_start_rejects_invalid_permission_mode() {
+    let mut h = Harness::new();
+    initialize(&mut h).await;
+    let res = rpc(
+        &mut h,
+        2,
+        "thread/start",
+        serde_json::json!({ "permissionMode": "admin" }),
+    )
+    .await;
+    assert_eq!(res["error"]["code"], -32602, "got {res}");
+    assert_eq!(
+        res["error"]["message"], "mode must be \"normal\" or \"yolo\"",
+        "got {res}"
+    );
+    h.shutdown().await;
+}
+
+/// 模型能力明确不支持所传档位时必须优雅回退为 `None`（模型默认），
+/// 不失败 `thread/start`。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_start_falls_back_when_reasoning_effort_unsupported() {
+    let catalog = capability_catalog("L", "model-l", &["low", "medium"]);
+    let (mut h, dir) = harness_with_catalog(&catalog).await;
+    initialize(&mut h).await;
+
+    // A supported tier is applied and persisted — proves the override path is live.
+    let supported = rpc(
+        &mut h,
+        2,
+        "thread/start",
+        serde_json::json!({ "reasoningEffort": "low" }),
+    )
+    .await;
+    assert!(supported.get("error").is_none(), "got {supported}");
+    assert_eq!(
+        supported["result"]["reasoning_effort"], "low",
+        "a supported effort must be applied: {supported}"
+    );
+    let supported_tid = supported["result"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let supported_meta = crate::thread_store::ThreadStore::new(dir.path())
+        .read_meta(&supported_tid)
+        .expect("read_meta must not fail")
+        .expect("thread meta must persist");
+    assert_eq!(
+        supported_meta.reasoning_effort.as_deref(),
+        Some("low"),
+        "a supported override must be persisted"
+    );
+
+    // A model-unsupported tier degrades to None instead of failing thread/start.
+    let unsupported = rpc(
+        &mut h,
+        3,
+        "thread/start",
+        serde_json::json!({ "reasoningEffort": "xhigh" }),
+    )
+    .await;
+    assert!(unsupported.get("error").is_none(), "got {unsupported}");
+    assert_ne!(
+        unsupported["result"]["reasoning_effort"], "xhigh",
+        "got {unsupported}"
+    );
+    assert!(
+        unsupported["result"]["reasoning_effort"].is_null(),
+        "unsupported effort must fall back to None: {unsupported}"
+    );
+    let unsupported_tid = unsupported["result"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unsupported_meta = crate::thread_store::ThreadStore::new(dir.path())
+        .read_meta(&unsupported_tid)
+        .expect("read_meta must not fail")
+        .expect("thread meta must persist");
+    assert_eq!(
+        unsupported_meta.reasoning_effort, None,
+        "a dropped override must not be persisted"
+    );
+
+    // A string outside the 7-tier whitelist also falls back gracefully.
+    let bogus = rpc(
+        &mut h,
+        4,
+        "thread/start",
+        serde_json::json!({ "reasoningEffort": "bogus" }),
+    )
+    .await;
+    assert!(bogus.get("error").is_none(), "got {bogus}");
+    assert!(
+        bogus["result"]["reasoning_effort"].is_null(),
+        "an unknown tier must fall back to None: {bogus}"
+    );
+
+    // A non-string (non-null) value is a params error.
+    let non_string = rpc(
+        &mut h,
+        5,
+        "thread/start",
+        serde_json::json!({ "reasoningEffort": 7 }),
+    )
+    .await;
+    assert_eq!(
+        non_string["error"]["code"], -32602,
+        "non-string effort must be rejected: {non_string}"
+    );
+    h.shutdown().await;
+}
+
+/// 显式 `permissionMode: "normal"` 必须能覆盖启动配置 `cfg.yolo = true`；
+/// 只有缺省/`null` 才跟随 `cfg.yolo`。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_start_explicit_normal_overrides_config_yolo() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.yolo = true;
+    let mut h = Harness::with_cfg(cfg).await;
+    initialize(&mut h).await;
+
+    let res = rpc(
+        &mut h,
+        2,
+        "thread/start",
+        serde_json::json!({ "permissionMode": "normal" }),
+    )
+    .await;
+    assert!(res.get("error").is_none(), "got {res}");
+    assert_eq!(res["result"]["permission_mode"], "normal", "got {res}");
+    let tid = res["result"]["thread_id"].as_str().unwrap().to_string();
+    let meta = crate::thread_store::ThreadStore::new(dir.path())
+        .read_meta(&tid)
+        .expect("read_meta must not fail")
+        .expect("thread meta must persist");
+    assert_eq!(
+        meta.permission_mode,
+        crate::thread_store::ThreadMode::Normal,
+        "explicit normal must override cfg.yolo"
+    );
+
+    // 缺省（不传 permissionMode）仍跟随 cfg.yolo。
+    let res2 = rpc(&mut h, 3, "thread/start", serde_json::json!({})).await;
+    assert!(res2.get("error").is_none(), "got {res2}");
+    assert_eq!(
+        res2["result"]["permission_mode"], "yolo",
+        "omitting permissionMode must inherit cfg.yolo: {res2}"
+    );
+    h.shutdown().await;
+}

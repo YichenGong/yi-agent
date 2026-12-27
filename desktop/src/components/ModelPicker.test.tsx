@@ -446,3 +446,172 @@ describe("ModelPicker effort control", () => {
     expect(document.activeElement).toBe(trigger);
   });
 });
+
+describe("ModelPicker draft mode", () => {
+  it("keeps both triggers enabled without a thread and still loads the model catalog", async () => {
+    const { call, calls } = seam();
+    render(
+      <ModelPicker
+        call={call}
+        threadId={null}
+        currentRef={null}
+        currentModel={null}
+        draftMode
+        onChanged={vi.fn()}
+        onDraftModelChange={vi.fn()}
+        onDraftEffortChange={vi.fn()}
+      />,
+    );
+    const modelTrigger = await screen.findByRole("button", { name: /模型/ });
+    const effortTrigger = await screen.findByRole("button", { name: /推理档位/ });
+    expect((modelTrigger as HTMLButtonElement).disabled).toBe(false);
+    expect((effortTrigger as HTMLButtonElement).disabled).toBe(false);
+    await waitFor(() =>
+      expect(calls.filter((c) => c.method === "model/list").length).toBeGreaterThan(0),
+    );
+  });
+
+  it("reports the picked model through onDraftModelChange without calling thread/setModel", async () => {
+    const { call, calls } = seam();
+    const onDraftModelChange = vi.fn();
+    render(
+      <ModelPicker
+        call={call}
+        threadId={null}
+        currentRef={null}
+        currentModel={null}
+        draftMode
+        onChanged={vi.fn()}
+        onDraftModelChange={onDraftModelChange}
+        onDraftEffortChange={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /模型/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "B" }));
+
+    await waitFor(() => expect(onDraftModelChange).toHaveBeenCalledWith("B", "model-b"));
+    // 草稿态还没有会话：不得对空会话发 thread/setModel。
+    expect(calls.some((c) => c.method === "thread/setModel")).toBe(false);
+  });
+
+  it("reports the global default model when following the default in draft mode", async () => {
+    const { call, calls } = seam();
+    const onDraftModelChange = vi.fn();
+    render(
+      <ModelPicker
+        call={call}
+        threadId={null}
+        currentRef="B"
+        currentModel={null}
+        draftMode
+        onChanged={vi.fn()}
+        onDraftModelChange={onDraftModelChange}
+        onDraftEffortChange={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /模型/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /跟随全局默认/ }));
+
+    await waitFor(() => expect(onDraftModelChange).toHaveBeenCalledWith(null, "model-a"));
+    expect(calls.some((c) => c.method === "thread/setModel")).toBe(false);
+  });
+
+  it("reports the picked effort through onDraftEffortChange without calling thread/setReasoningEffort", async () => {
+    const { call, calls } = seam();
+    const onDraftEffortChange = vi.fn();
+    render(
+      <ModelPicker
+        call={call}
+        threadId={null}
+        currentRef={null}
+        currentModel={null}
+        currentEffort={null}
+        draftMode
+        onChanged={vi.fn()}
+        onDraftModelChange={vi.fn()}
+        onDraftEffortChange={onDraftEffortChange}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /推理档位/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "high" }));
+
+    await waitFor(() => expect(onDraftEffortChange).toHaveBeenCalledWith("high"));
+    // 草稿态还没有会话：不得对空会话发 thread/setReasoningEffort。
+    expect(calls.some((c) => c.method === "thread/setReasoningEffort")).toBe(false);
+  });
+
+  it("reports null when switching back to auto effort in draft mode", async () => {
+    const { call } = seam();
+    const onDraftEffortChange = vi.fn();
+    render(
+      <ModelPicker
+        call={call}
+        threadId={null}
+        currentRef={null}
+        currentModel={null}
+        currentEffort="high"
+        draftMode
+        onChanged={vi.fn()}
+        onDraftModelChange={vi.fn()}
+        onDraftEffortChange={onDraftEffortChange}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /推理档位/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /自动/ }));
+
+    await waitFor(() => expect(onDraftEffortChange).toHaveBeenCalledWith(null));
+  });
+
+  it("degrades an unknown remembered model ref to the global default in draft mode", async () => {
+    const { call } = seam();
+    render(
+      <ModelPicker
+        call={call}
+        threadId={null}
+        // 已从清单里删掉的旧记忆：展示与档位口径都应回落到全局默认。
+        currentRef="Z"
+        currentModel={null}
+        draftMode
+        onChanged={vi.fn()}
+      />,
+    );
+    const trigger = await screen.findByRole("button", { name: /模型/ });
+    await waitFor(() => expect(trigger.textContent).toContain("跟随全局默认"));
+    expect(trigger.textContent).toContain("model-a");
+    fireEvent.click(trigger);
+    const follow = await screen.findByRole("menuitemradio", { name: /跟随全局默认/ });
+    expect(follow.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("treats a remembered effort unsupported by the model as auto in draft mode", async () => {
+    const capped: ModelList = {
+      ...catalog,
+      models: [
+        {
+          ...catalog.models[0],
+          reasoning_capabilities: { anthropic: { supported: ["low", "high"], probed_at: 1 } },
+        },
+        catalog.models[1],
+      ],
+    };
+    const { call } = seam({ catalog: capped });
+    render(
+      <ModelPicker
+        call={call}
+        threadId={null}
+        currentRef={null}
+        currentModel={null}
+        currentEffort="max"
+        draftMode
+        onChanged={vi.fn()}
+      />,
+    );
+    const trigger = await screen.findByRole("button", { name: /推理档位/ });
+    await waitFor(() => expect(trigger.textContent).toBe("自动"));
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("menuitemradio", { name: /不支持/ })).toBeNull();
+    expect(screen.getByRole("menuitemradio", { name: /自动/ }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+  });
+});

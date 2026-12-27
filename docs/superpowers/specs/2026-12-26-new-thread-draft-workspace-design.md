@@ -147,7 +147,7 @@ export interface DraftThread {
 文件：`yi-agent-rs/crates/yi-agent-app-server/src/rpc/thread/lifecycle/mod.rs` 及 `server/turn/start.rs`
 
 1. **`thread/start` 新增可选参数**：
-   - `permissionMode`（兼容 `permission_mode`）：可选字符串，仅接受 `"normal"` / `"yolo"`；缺省为 `"normal"`；传入其他值或非字符串返回 `-32602` (`mode must be "normal" or "yolo"`).
+   - `permissionMode`（兼容 `permission_mode`）：可选字符串，仅接受 `"normal"` / `"yolo"`；缺省/null 跟随启动配置 `cfg.yolo`（`--yolo` 开启时 Yolo，否则 Normal）；传入其他值或非字符串返回 `-32602` (`mode must be "normal" or "yolo"`).
    - `reasoningEffort`（兼容 `reasoning_effort`）：可选字符串或 `null`；缺省或 `null` 为 `None`；非字符串返回 `-32602`。
 2. **安全校验与优雅降级**：
    - 若传入了 `modelRef` 但该条目在当前模型清单中已不存在，回退为 `None`（使用全局默认模型），防止客户端旧记忆导致无法新建会话。（注：显式传入不存在 `modelRef` 时先检查目录是否含该条目；需确认现有测试是否依赖 `thread/start` 传未知 `modelRef` 报错——实现前检查 `model_settings.rs` 测试，如现有测试不测该错误则优雅回退，否则在前端先按清单校验过滤，后端保持严格。）

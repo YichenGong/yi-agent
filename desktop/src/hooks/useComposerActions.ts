@@ -30,6 +30,11 @@ import { isHeic, uploadImage } from "../lib/imageUpload";
 import type { ImageReadCall } from "../lib/useImageData";
 import { superpowersInstallPrompt } from "../lib/kanbanGuide";
 import { draftLinksToWire, type DraftInlineLink } from "../lib/inlineLinks";
+import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
+import { entrySupportedEfforts } from "../lib/modelPicker";
+import { listModels } from "../lib/models";
+import type { NewThreadDefaults } from "../lib/newThreadDefaults";
+import type { ThreadStartOptions } from "../lib/threadStart";
 import { isRemoteClient, isTauriRuntime } from "../lib/platform";
 import type {
   ThreadCompactResult,
@@ -130,7 +135,7 @@ export interface ComposerActionsDeps {
     ) => Record<string, PendingAttachment[]>,
   ) => void;
   sess: { refreshThreads: () => Promise<unknown> };
-  newThread: (cwd?: string) => Promise<string | null>;
+  newThread: (input?: string | ThreadStartOptions) => Promise<string | null>;
   kanbanProject: string | null;
   current: ThreadView | null;
   markKanbanGuideSeen: () => void;
@@ -138,6 +143,18 @@ export interface ComposerActionsDeps {
   imageCall: ImageReadCall;
   maybePrewarmRuntime: (id: string) => void;
   tr: TranslateFn;
+  /** 当前草稿态（null = 不在草稿态）。草稿提交、附件归属都据它分流。 */
+  draftThread?: DraftThread | null;
+  /** 草稿提交时若 cwd 为 null：唤起目录选择并返回选中路径（取消为 null）。 */
+  ensureDraftCwd?: () => Promise<string | null>;
+  /** 记录新建会话默认配置记忆（草稿提交/切模型清理时用）。 */
+  persistNewThreadDefaults?: (patch: Partial<NewThreadDefaults>) => void;
+  /** 更新草稿对象（如提交时补上选定目录，失败后草稿仍保留该目录）。 */
+  updateDraft?: (updater: (draft: DraftThread) => DraftThread) => void;
+  /** 退出草稿态（清 draftThread + __draft__ 附件）。 */
+  clearDraft?: () => void;
+  /** 写/清草稿态错误提示（SessionErrorBanner）。 */
+  setDraftError?: (msg: string | null) => void;
 }
 
 export interface ComposerActions {
@@ -145,6 +162,7 @@ export interface ComposerActions {
     text: string,
     threadIdOverride?: string,
     draftLinks?: DraftInlineLink[],
+    attachmentsOverride?: PendingAttachment[],
   ) => Promise<boolean>;
   onSlashCommand: (name: string, args: string | null) => Promise<boolean>;
   runCompact: (
@@ -191,7 +209,21 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     imageCall,
     maybePrewarmRuntime,
     tr,
+    draftThread = null,
+    ensureDraftCwd,
+    persistNewThreadDefaults,
+    updateDraft,
+    clearDraft,
+    setDraftError = () => {},
   } = deps;
+  /** 写错误：草稿态走 draft error，不往 fake id 写 `setSessionError`。 */
+  const reportError = (targetId: string | null, msg: string | null): void => {
+    if (targetId === DRAFT_ATTACHMENT_KEY) setDraftError(msg);
+    else if (targetId !== null) store.setSessionError(targetId, msg);
+  };
+  /** 附件归属：草稿态进专用键，否则进当前会话。 */
+  const attachmentTarget = (): string | null =>
+    draftThread !== null ? DRAFT_ATTACHMENT_KEY : store.currentId;
 
   /**
    * 执行一次 `/compact`，并把**同一张卡片**从 `running` 就地演进到终态。
@@ -528,17 +560,84 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     text: string,
     threadIdOverride?: string,
     draftLinks?: DraftInlineLink[],
+    attachmentsOverride?: PendingAttachment[],
   ): Promise<boolean> => {
-    const id = threadIdOverride ?? store.currentId;
     const c = clientRef.current;
-    if (!id || !c) return false;
+    if (!c) return false;
+    const connecting = !isRemoteClient() && status !== "connected";
+
+    // 草稿态提交首条消息：确保 cwd、校验记忆配置、thread/start 成功后迁移附件并
+    // 退出草稿，再沿现有发送链路把文本/链接/附件发给新会话。
+    if (threadIdOverride === undefined && draftThread !== null) {
+      if (offline || connecting) {
+        setDraftError(tr("app.connectingWait"));
+        return false;
+      }
+      if (isRemoteClient() && !listSyncedRef.current) {
+        setDraftError(tr("app.syncingWait"));
+        return false;
+      }
+      const files = attachmentsOverride ?? pending[DRAFT_ATTACHMENT_KEY] ?? [];
+      if (!text.trim() && files.length === 0) return false;
+      setDraftError(null);
+      let cwd = draftThread.cwd;
+      if (cwd === null) {
+        const picked = ensureDraftCwd ? await ensureDraftCwd() : null;
+        if (picked === null) return false; // 取消：留在草稿态，文本/附件原样保留
+        cwd = picked;
+      }
+      // 规格 §2.3：记住的 modelRef 不在清单中 → 视为 null；remembered effort 不被
+      // 当前模型支持 → 视为 null。清单读不到时保持原值，交给服务端降级。
+      let modelRef = draftThread.modelRef;
+      let reasoningEffort = draftThread.reasoningEffort;
+      try {
+        const catalog = await listModels((m, p) => c.request(m, p));
+        if (modelRef !== null && !catalog.models.some((m) => m.name === modelRef)) {
+          modelRef = null;
+        }
+        if (reasoningEffort !== null) {
+          const supported = entrySupportedEfforts(catalog, modelRef);
+          if (supported !== null && !supported.includes(reasoningEffort)) {
+            reasoningEffort = null;
+          }
+        }
+      } catch {
+        // 清单读取失败不阻断建会话。
+      }
+      const mode = draftThread.mode;
+      updateDraft?.((d) => ({ ...d, cwd, modelRef, reasoningEffort }));
+      persistNewThreadDefaults?.({ cwd, mode, modelRef, reasoningEffort });
+      const newId = await newThread({
+        cwd: cwd ?? undefined,
+        permissionMode: mode,
+        modelRef,
+        reasoningEffort,
+      });
+      if (!newId) return false; // thread/start 失败：草稿、文本、附件全部保留
+      // 把草稿附件迁移到新会话；成功时清空 __draft__。
+      setPending((prev) => {
+        const next: Record<string, PendingAttachment[]> = {
+          ...prev,
+          [DRAFT_ATTACHMENT_KEY]: [],
+        };
+        if (files.length > 0) next[newId] = files;
+        return next;
+      });
+      clearDraft?.();
+      // 预写新会话草稿：turn/start 失败时文本仍可恢复，重试不丢。
+      const links = draftLinks ?? draftThread.links;
+      store.setDraftState(newId, text, links);
+      return send(text, newId, links, files);
+    }
+
+    const id = threadIdOverride ?? store.currentId;
+    if (!id) return false;
     // 离线时不发：缓存内容可以看，但不能对着它发消息（服务端根本收不到）。
     // 只提示、保留草稿，交给用户连上后再发——不排队、不自动重发。
     // 同样地，会话尚在对账中（syncing）也不能发：屏上可能还是旧缓存，此刻发出去
     // 的上下文与服务端实际上下文可能不一致（spec §5.1）。
     // **失败态（failed）同样要拦**：它比 syncing 更危险——用户以为自己已经看到了
     // 完整上下文，其实一条都没到。这是加 failed 时最容易漏的一处。
-    const connecting = !isRemoteClient() && status !== "connected";
     if (offline || connecting) {
       store.setSessionError(id, tr("app.connectingWait"));
       return false;
@@ -647,7 +746,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       return false;
     }
     // 这个会话待发送的附件。发送前先取快照：成功要清空它，失败要**留着**重试。
-    const files = pending[id] ?? [];
+    const files = attachmentsOverride ?? pending[id] ?? [];
     // 按类别分组：文档走清单 block，图片走内容 block，协议形态不同。
     const images = files.filter((f) => f.kind === "image");
     const documents = files.filter((f) => f.kind !== "image");
@@ -841,9 +940,9 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     });
   };
 
-  /** 向当前会话追加待发附件（拖拽分流与选择器共用去重语义）。 */
+  /** 向当前会话（或草稿态专用键）追加待发附件（拖拽分流与选择器共用去重语义）。 */
   const addPendingAttachments = (items: PendingAttachment[]): void => {
-    const id = store.currentId;
+    const id = attachmentTarget();
     if (!id) return;
     enqueuePendingAttachments(id, items);
   };
@@ -861,7 +960,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
    * 整次选择作废。
    */
   const pickIntoSession = async (): Promise<void> => {
-    const id = store.currentId;
+    const id = attachmentTarget();
     if (!id) return;
     // iOS/远端没有原生选择器：桌面端能力，在别处不假装有。远端图片走自己的路
     // （见 `pickImagesOnRemote`），同样不碰这里。
@@ -907,7 +1006,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     }
     enqueuePendingAttachments(id, accepted);
     if (problems.length > 0) {
-      store.setSessionError(id, problems.join("；"));
+      reportError(id, problems.join("；"));
     }
   };
 
@@ -933,6 +1032,12 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
    * 一个坏文件把整次选择作废。
    */
   const pickImagesOnRemote = async (): Promise<void> => {
+    // 草稿态没有 threadId：`uploadImage` 必须落在一个真实会话的工作区里，不能
+    // 拿 `__draft__` 冒充 id 上传到错误位置。明确提示、拒绝上传，等会话创建后再选。
+    if (draftThread !== null) {
+      setDraftError(tr("home.draftRemoteImageUnsupported"));
+      return;
+    }
     const id = store.currentId;
     if (!id) return;
     // 注意：`pickImageFiles()` 必须在**用户手势的同一个任务**里被调用（它内部
@@ -989,9 +1094,9 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     }
   };
 
-  /** 从当前会话的待发列表里移除一个附件（用户点了 chip 上的叉）。 */
+  /** 从当前会话（或草稿态专用键）的待发列表里移除一个附件（用户点了 chip 上的叉）。 */
   const removePendingAttachment = (path: string): void => {
-    const id = store.currentId;
+    const id = attachmentTarget();
     if (!id) return;
     setPending((prev) => ({
       ...prev,

@@ -4562,9 +4562,13 @@ describe("App 会话详情栏的开合", () => {
     };
     render(<App />);
     await screen.findByText("one");
-    // 侧栏「+ 新建会话」先开目录菜单，条目文案是目录名（basename）。
+    // 侧栏「+ 新建会话」直接进入草稿；发送第一条消息才真正创建会话。
     fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^w$/ }));
+    expect(await screen.findByTestId("workspace-bubble")).toBeTruthy();
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
     );
@@ -9576,12 +9580,14 @@ describe("App desktop history snapshot", () => {
  * invisible cold activation.
  */
 describe("App local runtime wiring", () => {
-  const clickNewThreadHere = async (workspace = "w") => {
-    // 有最近目录时「新建」先开菜单，菜单条目的文案就是目录名（basename）。
+  const clickNewThreadHere = async () => {
+    // 「新建」直接进入草稿（预选上次工作区）；发送第一条消息才创建会话。
     const button = await screen.findByRole("button", { name: /新建会话/ });
     fireEvent.click(button);
-    const item = await screen.findByRole("menuitem", { name: new RegExp(`^${workspace}$`) });
-    fireEvent.click(item);
+    await screen.findByTestId("workspace-bubble");
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
   };
 
   it("resumes a cold local thread without a preparation step", async () => {
@@ -10425,9 +10431,13 @@ describe("App 项目看板入口", () => {
     fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
     expect(await screen.findByText("项目卡")).toBeTruthy();
 
-    // 新建会话（先选目录，再确认走了 thread/start）。
+    // 新建会话直接进入草稿并退出看板；发送第一条消息后才真的 thread/start。
     fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^proj$/ }));
+    expect(await screen.findByTestId("workspace-bubble")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
     );
@@ -12386,9 +12396,12 @@ describe("App 新建会话自动展开所在工作区", () => {
     expect(document.querySelector('[data-thread-row="new-w"]')).toBeNull();
     expect(localStorage.getItem(EXPANDED_WORKSPACES_STORAGE_KEY)).toBeNull();
 
-    // 侧栏「+ 新建会话」先开目录菜单，条目文案是目录名（basename）。
+    // 侧栏「+ 新建会话」直接进入草稿；发送第一条消息才创建会话。
     fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^w$/ }));
+    expect(await screen.findByTestId("workspace-bubble")).toBeTruthy();
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
     );
@@ -13233,5 +13246,401 @@ describe("App macOS Command shortcuts", () => {
     });
     emitMenuAction("toggle-sidebar");
     await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
+  });
+});
+
+describe("App 新建会话草稿态", () => {
+  const DEFAULTS_KEY = "yi-agent.newThreadDefaults:local";
+
+  const seedThread = (thread_id = "t1", title = "one") => {
+    state.threads = [{ thread_id, title, permission_mode: "normal" }];
+  };
+
+  const defaultWorkspaces = () => {
+    state.groupWorkspaces = ["/w"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: "/w", exists: true }],
+    });
+  };
+
+  const catalog = {
+    models: [
+      {
+        name: "A",
+        provider: "anthropic",
+        api_url: "u1",
+        model: "model-a",
+        has_key: true,
+        api_key_masked: "••••",
+        reasoning_effort: "medium",
+      },
+      {
+        name: "B",
+        provider: "openai",
+        api_url: "u2",
+        model: "model-b",
+        has_key: true,
+        api_key_masked: "••••",
+        reasoning_capabilities: {
+          responses: { supported: ["low", "high"], probed_at: 1 },
+        },
+      },
+    ],
+    default_model: "A",
+    subagent_model: null,
+    effort: null,
+  };
+
+  const clickNewThread = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
+    await screen.findByTestId("workspace-bubble");
+  };
+
+  const draftTextBox = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+
+  const submitDraft = async (text = "hello draft") => {
+    fireEvent.change(draftTextBox(), { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+  };
+
+  it("closes an active side conversation when entering the draft from the sidebar", async () => {
+    seedThread();
+    state.sideSupported = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 先进入活动旁支（/side 是唯一入口）。
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/side" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "side/open")).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+
+    clients[0].requests.length = 0;
+    await clickNewThread();
+
+    // 旁支必须被关闭（否则 conversation.kind 仍是 side，草稿首页不出现）。
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "side/close")).toBe(true),
+    );
+    expect(screen.queryByText(/^\/side · /)).toBeNull();
+    expect(screen.getByTestId("workspace-bubble")).toBeTruthy();
+    expect(await screen.findByText("开始构建你的想法")).toBeTruthy();
+    // 草稿不因这次导航建会话。
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+  });
+
+  it("enters draft home without calling thread/start and without adding a thread row", async () => {
+    seedThread();
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    await clickNewThread();
+
+    expect(await screen.findByText("开始构建你的想法")).toBeTruthy();
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+    // 草稿不占侧栏会话行：仍只有 t1 一条。
+    expect(document.querySelectorAll("[data-thread-row]").length).toBe(1);
+  });
+
+  it("renders the workspace bubble above the composer inside the same centered home composer wrapper", async () => {
+    seedThread();
+    defaultWorkspaces();
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    await clickNewThread();
+
+    const bubble = screen.getByTestId("workspace-bubble");
+    // 位于 home 输入卡所在的居中限宽容器内、输入卡之前。
+    const inner = document.querySelector("[data-composer-inner]")!;
+    expect(inner.contains(bubble)).toBe(true);
+    const card = screen.getByTestId("composer-card");
+    expect(
+      inner.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).not.toBe(0);
+    expect(
+      bubble.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).not.toBe(0);
+    // 左对齐、与输入卡之间留 mb-2 间距。
+    expect(bubble.parentElement?.className).toContain("mb-2");
+    expect(bubble.parentElement?.className).toContain("justify-start");
+    // 预选当前会话的工作区。
+    expect(screen.getByRole("button", { name: "选择工作区" }).textContent).toContain("w");
+  });
+
+  it("remembers mode, model and effort changes in an existing thread and seeds the next draft with them", async () => {
+    seedThread();
+    state.dataSources["model/list"] = () => catalog;
+    state.dataSources["thread/setModel"] = (params) => ({
+      ok: true,
+      model: (params as { name: string | null }).name === "B" ? "model-b" : "model-a",
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 已有会话改权限模式
+    fireEvent.click(modeTrigger());
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /yolo/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm/i }));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/setPermissionMode")).toBe(true),
+    );
+
+    // 已有会话改模型
+    fireEvent.click(await screen.findByRole("button", { name: /模型/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^B$/ }));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/setModel")).toBe(true),
+    );
+
+    // 已有会话改推理档位
+    fireEvent.click(await screen.findByRole("button", { name: /推理档位/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^high$/ }));
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "thread/setReasoningEffort",
+        params: { threadId: "t1", effort: "high" },
+      }),
+    );
+
+    await waitFor(() => {
+      const raw = localStorage.getItem(DEFAULTS_KEY);
+      expect(raw).not.toBeNull();
+      const parsed = JSON.parse(raw!) as Record<string, unknown>;
+      expect(parsed.mode).toBe("yolo");
+      expect(parsed.modelRef).toBe("B");
+      expect(parsed.reasoningEffort).toBe("high");
+    });
+
+    // 再新建：草稿继承刚改的值（不立刻建会话）。
+    await clickNewThread();
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+    // ModeChip 显示 YOLO；ModelPicker 显示 B；effort 显示 high。
+    expect(modeTrigger().textContent).toContain("YOLO");
+    const modelBtn = await screen.findByRole("button", { name: /模型/ });
+    await waitFor(() => expect(modelBtn.textContent).toContain("B"));
+    const effortBtn = await screen.findByRole("button", { name: /推理档位/ });
+    await waitFor(() => expect(effortBtn.textContent).toContain("high"));
+  });
+
+  it("updates the draft workspace via the bubble and sends thread/start with all draft options then turn/start", async () => {
+    const permissionModeTrigger = () =>
+      screen.getByRole("button", { name: /Permission mode/ });
+    state.groupWorkspaces = ["/w", "/proj"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [
+        { path: "/w", exists: true },
+        { path: "/proj", exists: true },
+      ],
+    });
+    state.picks = ["/picked"];
+    state.dataSources["model/list"] = () => catalog;
+    seedThread();
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    await clickNewThread();
+    // 在草稿里改模式 + 模型 + effort
+    fireEvent.click(permissionModeTrigger());
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /yolo/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm/i }));
+    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^B$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /推理档位/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^low$/ }));
+
+    // 通过 WorkspaceBubble 切到 /proj
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    const target = await screen.findByRole("menuitemradio", { name: /proj/ });
+    fireEvent.click(target);
+    // 记住新 cwd
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem(DEFAULTS_KEY) ?? "{}").cwd).toBe("/proj"),
+    );
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+
+    await submitDraft("first message");
+
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
+    );
+    const startReq = clients[0].requests.find((r) => r.method === "thread/start")!;
+    expect(startReq.params).toMatchObject({
+      cwd: "/proj",
+      permissionMode: "yolo",
+      modelRef: "B",
+      reasoningEffort: "low",
+    });
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(true),
+    );
+    const turnReq = clients[0].requests.find((r) => r.method === "turn/start")!;
+    expect(turnReq.params).toMatchObject({
+      input: [{ type: "text", text: "first message" }],
+    });
+    // 草稿态已退出：气泡消失。
+    await waitFor(() => expect(screen.queryByTestId("workspace-bubble")).toBeNull());
+  });
+
+  it("right-clicking a workspace folder and choosing New thread here enters draft pre-selected to that workspace", async () => {
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: "/proj", exists: true }],
+    });
+    state.threads = [{ thread_id: "t1", title: "one", permission_mode: "normal" }];
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    fireEvent.contextMenu(document.querySelector<HTMLElement>('[data-ws-header="/proj"]')!);
+    fireEvent.click(screen.getByText("New thread here"));
+
+    await screen.findByTestId("workspace-bubble");
+    const trigger = screen.getByRole("button", { name: "选择工作区" });
+    expect(trigger.getAttribute("title")).toBe("/proj");
+    expect(trigger.textContent).toContain("proj");
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+  });
+
+  it("exits draft when selecting an existing thread, without leaving an empty thread row", async () => {
+    seedThread();
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    await clickNewThread();
+    fireEvent.click(screen.getByText("one"));
+
+    await waitFor(() => expect(screen.queryByTestId("workspace-bubble")).toBeNull());
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+    expect(document.querySelectorAll("[data-thread-row]").length).toBe(1);
+  });
+
+  it("keeps the draft, text and attachments intact and shows the error banner when thread/start fails", async () => {
+    seedThread();
+    defaultWorkspaces();
+    state.dataSources["thread/start"] = () => {
+      throw { code: -32011, message: "start failed boom" };
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    await clickNewThread();
+    await submitDraft("keep me");
+
+    const banner = await screen.findByTestId("session-error-banner");
+    await waitFor(() => expect(banner.textContent).toContain("start failed boom"));
+    // 仍在草稿态，文本保留。
+    expect(screen.getByTestId("workspace-bubble")).toBeTruthy();
+    expect(draftTextBox().value).toBe("keep me");
+    expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false);
+  });
+
+  it("Cmd+N enters draft using the §2.2 cwd priority instead of a precomputed fallback", async () => {
+    // 记忆的 cwd（/remembered）必须优先于 workspaces[0]（/first）。修复前
+    // useAppShortcuts 把 fallbackWorkspaceCwd=/first 当 preferredCwd 传进来，会跳过记忆值。
+    state.groupWorkspaces = ["/first", "/remembered"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [
+        { path: "/first", exists: true },
+        { path: "/remembered", exists: true },
+      ],
+    });
+    state.threads = [];
+    localStorage.setItem(
+      DEFAULTS_KEY,
+      JSON.stringify({ cwd: "/remembered" }),
+    );
+    render(<App />);
+    await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
+    // 记忆 cwd 的优先级要对照 `workspace/list`（spec §2.2）：必须先等工作区列表
+    // 落到侧栏再按快捷键，否则草稿在 workspaces 尚空时解析，记忆值被当作
+    // 「不在列表中」丢弃，结果取决于该 RPC 回包与按键谁先到。
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/remembered"]')).not.toBeNull(),
+    );
+
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "n", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+
+    await screen.findByTestId("workspace-bubble");
+    expect(
+      screen.getByRole("button", { name: "选择工作区" }).getAttribute("title"),
+    ).toBe("/remembered");
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+  });
+
+  it("opening kanban exits draft and clears draft-only state", async () => {
+    seedThread();
+    defaultWorkspaces();
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/w"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/w"]')).not.toBeNull(),
+    );
+
+    await clickNewThread();
+    expect(screen.getByTestId("workspace-bubble")).toBeTruthy();
+
+    fireEvent.click(document.querySelector('[data-kanban-row="/w"]')!);
+
+    await waitFor(() => expect(screen.queryByTestId("workspace-bubble")).toBeNull());
+    expect(await screen.findByText("项目卡")).toBeTruthy();
+    // 退出草稿且没有建出会话行。
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+    expect(document.querySelectorAll("[data-thread-row]").length).toBe(1);
+  });
+
+  it("re-entering draft (workspace right-click New thread here) clears previous draft attachments", async () => {
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: "/proj", exists: true }],
+    });
+    seedThread();
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    await clickNewThread();
+    // 在草稿态拖入一份白名单文档 → 进 __draft__ 待发附件。
+    const card = screen.getByTestId("composer-card");
+    stubRect(card, { left: 0, top: 0, right: 400, bottom: 120 });
+    await act(async () => {
+      dragDrop.fn?.({
+        payload: { type: "drop", paths: ["/tmp/10_ES_2021.pdf"], position: { x: 10, y: 10 } },
+      });
+    });
+    expect(screen.getByTestId("attachment-chips").textContent).toContain("10_ES_2021.pdf");
+
+    // 从工作区右键「新建会话」重进草稿：旧草稿的附件必须被清掉。
+    fireEvent.contextMenu(document.querySelector<HTMLElement>('[data-ws-header="/proj"]')!);
+    fireEvent.click(screen.getByText("New thread here"));
+
+    await waitFor(() => expect(screen.queryByTestId("attachment-chips")).toBeNull());
   });
 });

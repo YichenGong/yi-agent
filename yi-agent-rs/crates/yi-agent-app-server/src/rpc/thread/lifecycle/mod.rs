@@ -53,13 +53,40 @@ pub(crate) async fn handle(
                 None => return Ok(Flow::Continue),
             };
 
-            // 新线程默认权限模式跟随启动配置（`--yolo` 开启时以 Yolo 起步，否则 Normal）;
-            // 同一值既用于建 agent,也落盘 meta,抽成局部量避免两处字面量漂移。
-            // 历史会话在 `thread/resume` 仍按各自落盘的 `permission_mode` 恢复,不受此影响。
-            let mode = if state.cfg.yolo {
-                crate::thread_store::ThreadMode::Yolo
-            } else {
-                crate::thread_store::ThreadMode::Normal
+            // 权限模式：wire 用 camelCase `permissionMode`，兼容 snake_case
+            // `permission_mode`。缺省/null 跟随启动配置（`--yolo` 开启时以
+            // Yolo 起步，否则 Normal）；显式传入时必须是 `normal` / `yolo`，
+            // 否则 `-32602`（与 `thread/setPermissionMode` 同一契约，不静默回落）。
+            // 同一值既用于建 agent，也落盘 meta，抽成局部量避免两处字面量漂移。
+            // 历史会话在 `thread/resume` 仍按各自落盘的 `permission_mode` 恢复,
+            // 不受此影响。
+            let mode = match req
+                .params
+                .get("permissionMode")
+                .or_else(|| req.params.get("permission_mode"))
+            {
+                None | Some(serde_json::Value::Null) => {
+                    if state.cfg.yolo {
+                        crate::thread_store::ThreadMode::Yolo
+                    } else {
+                        crate::thread_store::ThreadMode::Normal
+                    }
+                }
+                Some(serde_json::Value::String(s)) if s == "normal" => {
+                    crate::thread_store::ThreadMode::Normal
+                }
+                Some(serde_json::Value::String(s)) if s == "yolo" => {
+                    crate::thread_store::ThreadMode::Yolo
+                }
+                Some(_) => {
+                    state
+                        .err(
+                            id,
+                            RpcError::invalid_params("mode must be \"normal\" or \"yolo\""),
+                        )
+                        .await?;
+                    return Ok(Flow::Continue);
+                }
             };
 
             // 可选的会话级模型覆盖(清单显示名)。wire 用 camelCase
@@ -71,6 +98,35 @@ pub(crate) async fn handle(
                 .or_else(|| req.params.get("model_ref"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+
+            // 推理档位覆盖：wire 用 camelCase `reasoningEffort`，兼容
+            // snake_case `reasoning_effort`。缺省/null = None；非字符串报
+            // `-32602`；字符串先过七档白名单，再按生效模型的 `supported_efforts`
+            // 过滤。不合法或模型不支持时回退 None（模型默认），**不**让
+            // `thread/start` 失败——旧记忆/换模型不应卡死建会话。
+            let reasoning_effort_override = match req
+                .params
+                .get("reasoningEffort")
+                .or_else(|| req.params.get("reasoning_effort"))
+            {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => {
+                    if yi_agent_runtime::models::REASONING_TIERS.contains(&s.as_str()) {
+                        Some(s.clone())
+                    } else {
+                        None
+                    }
+                }
+                Some(_) => {
+                    state
+                        .err(
+                            id,
+                            RpcError::invalid_params("effort must be a string or null"),
+                        )
+                        .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
 
             // 本次会话的关联根：`thread/start` 从索引快照一次，之后**只**用这个局部量
             // ——既进工厂槽位（决定沙箱/工具/权限的根集），也进 meta（落盘快照）与
@@ -90,13 +146,33 @@ pub(crate) async fn handle(
                 return Ok(Flow::Continue);
             }
 
+            // 能力过滤：只有生效模型明确不支持（探测结论可信且不在列表内）时
+            // 才丢弃覆盖。能力未知（未探测/探测失败）保持七档白名单——与
+            // `thread/setReasoningEffort` 同一口径。
+            let reasoning_effort_override = match reasoning_effort_override {
+                Some(effort) => {
+                    let catalog = yi_agent_runtime::models::load_catalog_from(state.models_path);
+                    let allowed = yi_agent_runtime::models::effective_entry_for(
+                        state.cfg,
+                        &catalog,
+                        model_ref.as_deref(),
+                    )
+                    .and_then(yi_agent_runtime::models::supported_efforts);
+                    match allowed {
+                        Some(list) if !list.iter().any(|s| s == &effort) => None,
+                        _ => Some(effort),
+                    }
+                }
+                None => None,
+            };
+
             // 本次会话的 `model_ref` 经 thread-local 交给工厂解析 provider /
             // api_url / api_key / model(命中清单默认则用条目,否则回退 cfg)。
             // 关联根同路经 thread-local 传入:工厂是按目录构建、被同目录多个
             // 会话共享的,把根集写进共享 `cfg` 会让它泄漏给别的会话。
             let built = match with_session_model_ref(model_ref.clone(), || {
                 with_session_extra_roots(extra_roots.clone(), || {
-                    with_session_reasoning_effort(None, || {
+                    with_session_reasoning_effort(reasoning_effort_override.clone(), || {
                         with_session_preserve_thinking(true, || {
                             // `thread/start` 永远建普通会话:组长只由
                             // `ensure_lead_meta` + `thread/resume` 懒创建。
@@ -159,6 +235,7 @@ pub(crate) async fn handle(
                 state.workspaces,
                 model.clone(),
                 model_ref.clone(),
+                reasoning_effort_override.clone(),
                 None,
                 None,
                 state.lead_inbox,
@@ -206,8 +283,8 @@ pub(crate) async fn handle(
                         "model": model,
                         "model_ref": model_ref,
                         "permission_mode": mode,
-                        // 新会话无覆盖 ⇒ 上报实际运行值(解析出的条目默认
-                        // 或 cfg;都没有则 null),与实际建出的 agent 同源。
+                        // 上报实际生效值：传入的覆盖（若受支持）或解析出的
+                        // 条目默认/配置值，与实际建出的 agent 同源。
                         "reasoning_effort": reasoning_effort,
                         "preserve_thinking": preserve_thinking,
                     }),

@@ -397,6 +397,11 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   // home.* — empty-session home view (centered main canvas)
   // ══════════════════════════════════════════════════════════════════════════
   "home.headline": "Build your future.",
+  "home.workspace.pick": "Choose workspace…",
+  "home.workspace.aria": "Select workspace",
+  "home.workspace.browse": "Browse another folder…",
+  "home.draftRemoteImageUnsupported":
+    "Image upload from a phone isn't available in a new-thread draft yet. Send a message to create the thread first.",
 
   // ══════════════════════════════════════════════════════════════════════════
   // updater.* — sidebar bottom-right auto-update button

@@ -384,6 +384,19 @@ export class ThreadStore {
     }
   }
 
+  /**
+   * 清空「当前选中会话」，回到无选中态（草稿态/空首页）。
+   *
+   * 与 `select(id)` 不同：不创建也不触碰任何视图；与 `reset()` 不同：不清内容。
+   * 只有原本存在选中项时才通知订阅者（`null` 下重复调用是 no-op）。
+   */
+  clearSelection(): void {
+    const prev = this.currentId;
+    if (prev === null) return;
+    this.currentId = null;
+    this.emit(prev);
+  }
+
   /** 返回当前 thread 的 id 列表（供侧栏派生状态用）。 */
   ids(): string[] {
     return [...this.views.keys()];
