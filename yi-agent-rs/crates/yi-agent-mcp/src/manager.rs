@@ -937,12 +937,12 @@ pub fn resolve_windows_stdio_command(
         for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
             let wanted = format!("{command}{ext}");
             if let Some(actual) = find_entry_case_insensitive(dir_path, &wanted) {
+                let full = dir_path.join(&actual).to_string_lossy().into_owned();
                 if is_cmd_or_bat(&actual) {
                     // 用完整路径调用 shim，避免依赖 cmd.exe 自身的 PATH 查找。
-                    let full = dir_path.join(&actual).to_string_lossy().into_owned();
                     return wrap_cmd_shim(&full, args);
                 }
-                return (actual, args.to_vec());
+                return (full, args.to_vec());
             }
         }
     }
@@ -2867,8 +2867,47 @@ mod windows_command_tests {
             Some(OsStr::new(".EXE;.CMD")),
         );
 
-        assert_eq!(program, "npx.exe", "no shell wrapper for a real .exe");
+        let expected = dir.path().join("npx.exe").to_string_lossy().into_owned();
+        assert_eq!(
+            program, expected,
+            "no shell wrapper for a real .exe, and resolved directory must be preserved"
+        );
         assert!(args.is_empty(), "got: {args:?}");
+    }
+
+    #[test]
+    fn resolve_bare_command_keeps_resolved_dir_for_exe_and_com_across_path() {
+        let dir1 = fake_path_dir(&["other.exe"]);
+        let dir2 = fake_path_dir(&["Npx.EXE", "tool.com"]);
+        let path_env = format!(
+            "{};{}",
+            dir1.path().to_string_lossy(),
+            dir2.path().to_string_lossy()
+        );
+
+        let (program, args) = resolve_windows_stdio_command(
+            "npx",
+            &s(&["-y", "pkg"]),
+            Some(OsStr::new(&path_env)),
+            Some(OsStr::new(".COM;.EXE;.CMD")),
+        );
+        assert_eq!(
+            program,
+            dir2.path().join("Npx.EXE").to_string_lossy().into_owned()
+        );
+        assert_eq!(args, s(&["-y", "pkg"]));
+
+        let (program, args) = resolve_windows_stdio_command(
+            "tool",
+            &s(&["--flag"]),
+            Some(OsStr::new(&path_env)),
+            Some(OsStr::new(".COM;.EXE;.CMD")),
+        );
+        assert_eq!(
+            program,
+            dir2.path().join("tool.com").to_string_lossy().into_owned()
+        );
+        assert_eq!(args, s(&["--flag"]));
     }
 
     #[test]
