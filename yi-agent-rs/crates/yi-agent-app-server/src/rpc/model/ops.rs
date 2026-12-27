@@ -294,12 +294,46 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
     // Key semantics: absent (or `null`) keeps the stored value; `""` clears it;
     // any other string overwrites. A brand-new entry with no key is keyless.
     let key_input = key_field(params)?;
+    // 原地重命名（spec §3.3）：`original_name` 缺省、null、空串、纯空白或与
+    // `name` 相等时一律视为未重命名，行为与旧 clients 逐字一致。
+    let original_name = optional_string_field(params, "original_name")
+        .filter(|s| s != &name && !s.trim().is_empty());
+    // 校验失败的原因在锁外记录：`update_catalog_if` 闭包返回 `None` 时它必须
+    // 已被写入，这样校验与落盘在同一把文件锁内原子完成，失败零写盘。
+    enum UpsertReject {
+        ManagedExternally(String),
+        NotFound(String),
+        AlreadyExists(String),
+    }
+    let mut reject: Option<UpsertReject> = None;
     // 读与写必须在同一把锁里：后台探测可能同时在写回能力，分开做会互相覆盖。
     let outcome = update_catalog_if(path, |catalog| {
-        let existing = catalog.models.iter().position(|m| m.name == name);
-        if existing.is_none() && has_overlay_model(path, &name) {
-            return None;
-        }
+        let existing = if let Some(orig) = &original_name {
+            let Some(orig_idx) = catalog.models.iter().position(|m| &m.name == orig) else {
+                reject = Some(if has_overlay_model(path, orig) {
+                    UpsertReject::ManagedExternally(orig.clone())
+                } else {
+                    UpsertReject::NotFound(orig.clone())
+                });
+                return None;
+            };
+            if catalog.models.iter().any(|m| m.name == name) {
+                reject = Some(UpsertReject::AlreadyExists(name.clone()));
+                return None;
+            }
+            if has_overlay_model(path, &name) {
+                reject = Some(UpsertReject::ManagedExternally(name.clone()));
+                return None;
+            }
+            Some(orig_idx)
+        } else {
+            let existing = catalog.models.iter().position(|m| m.name == name);
+            if existing.is_none() && has_overlay_model(path, &name) {
+                reject = Some(UpsertReject::ManagedExternally(name.clone()));
+                return None;
+            }
+            existing
+        };
         let api_key = match key_input {
             KeyInput::Keep => existing
                 .map(|i| catalog.models[i].api_key.clone())
@@ -360,6 +394,21 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             Some(i) => catalog.models[i] = entry,
             None => catalog.models.push(entry),
         }
+        // 原地重命名：把清单内部的引用一并改指新名，否则会留下悬空引用（解析时
+        // 静默回退到上一档，用户看不见自己设过什么）。
+        if let Some(orig) = &original_name {
+            if catalog.default_model.as_deref() == Some(orig.as_str()) {
+                catalog.default_model = Some(name.clone());
+            }
+            if catalog.subagent_model.as_deref() == Some(orig.as_str()) {
+                catalog.subagent_model = Some(name.clone());
+            }
+            for model in catalog.subagent_role_models.values_mut() {
+                if model == orig {
+                    *model = name.clone();
+                }
+            }
+        }
         // 第一个条目成为默认：否则"新增了模型却仍然报未配置"会让人无从理解。
         // 已有默认时不抢：用户显式设过的选择必须保持。
         if catalog.default_model.is_none() {
@@ -369,9 +418,18 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
     })
     .map_err(|error| RpcError::internal(error.to_string()))?;
     let Some(default_model) = outcome else {
-        return Err(RpcError::invalid_model(format!(
-            "model '{name}' is managed externally in magpie.models.json and cannot be edited here"
-        )));
+        return Err(match reject {
+            Some(UpsertReject::ManagedExternally(name)) => RpcError::invalid_model(format!(
+                "model '{name}' is managed externally in magpie.models.json and cannot be edited here"
+            )),
+            Some(UpsertReject::NotFound(orig)) => RpcError::model_not_found(&orig),
+            Some(UpsertReject::AlreadyExists(name)) => {
+                RpcError::invalid_model(format!("model '{name}' already exists"))
+            }
+            // `update_catalog_if` 只在闭包返回 `None` 时返回 `None`，而每条
+            // 拒绝路径都会先记下原因；到这里说明有人在闭包外漏记了。
+            None => unreachable!("a rejected upsert must record its reason"),
+        });
     };
     Ok(json!({ "ok": true, "default_model": default_model }))
 }
@@ -2506,5 +2564,170 @@ mod tests {
                 "out-of-range cfg value {bad} must be dropped"
             );
         }
+    }
+
+    // ---------- `model/upsert` 带 `original_name` 的原地重命名 ----------
+
+    /// 原地重命名：保留原索引顺序、继承 `api_key` 与能力缓存、级联更新
+    /// `default_model` / `subagent_model` / `subagent_role_models`。
+    #[test]
+    fn upsert_with_original_name_renames_in_place_keeps_key_and_updates_references() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call(&path, "model/upsert", entry_json("B")).unwrap();
+        set_capabilities(&path, "A");
+        call(&path, "model/setDefault", json!({"name": "A"})).unwrap();
+        call(&path, "model/setSubagent", json!({"name": "A"})).unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({"role": "explore", "name": "A"}),
+        )
+        .unwrap();
+        let key_before = load_catalog_from(&path).models[0].api_key.clone();
+
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "original_name": "A",
+                "name": "A-renamed",
+                "provider": "anthropic",
+                "api_url": "https://a",
+                "model": "m",
+            }),
+        )
+        .unwrap();
+
+        let catalog = load_catalog_from(&path);
+        let names: Vec<&str> = catalog.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["A-renamed", "B"], "must rename in place");
+        assert_eq!(catalog.models[0].api_key, key_before);
+        assert!(
+            catalog.models[0].reasoning_capabilities.is_some(),
+            "capabilities must survive a pure rename"
+        );
+        assert_eq!(catalog.default_model.as_deref(), Some("A-renamed"));
+        assert_eq!(catalog.subagent_model.as_deref(), Some("A-renamed"));
+        assert_eq!(
+            catalog
+                .subagent_role_models
+                .get(&SubagentRole::Explore)
+                .map(String::as_str),
+            Some("A-renamed")
+        );
+        assert!(
+            !catalog.models.iter().any(|m| m.name == "A"),
+            "the old name must be gone"
+        );
+    }
+
+    /// 目标名与已有条目撞名：`invalid_model` 且零写盘。
+    #[test]
+    fn upsert_with_original_name_rejects_duplicate_target_name() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call(&path, "model/upsert", entry_json("B")).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let err = call(
+            &path,
+            "model/upsert",
+            json!({
+                "original_name": "A",
+                "name": "B",
+                "provider": "anthropic",
+                "api_url": "https://a",
+                "model": "m",
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.data.unwrap()["code"], "invalid_model");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a rejected rename must not rewrite models.json"
+        );
+    }
+
+    /// `original_name` 为空白或等于 `name` 时等同于未传：`name` 不存在就是
+    /// 新增，存在就是普通更新（向后兼容旧客户端）。
+    #[test]
+    fn upsert_treats_blank_or_self_original_name_as_absent() {
+        let (_dir, path) = catalog_path();
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "original_name": "   ",
+                "name": "A",
+                "provider": "anthropic",
+                "api_url": "https://a",
+                "model": "m",
+                "api_key": "sk-secret-1234",
+            }),
+        )
+        .unwrap();
+        let catalog = load_catalog_from(&path);
+        assert_eq!(
+            catalog
+                .models
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A"],
+            "a blank original_name must create a new entry"
+        );
+
+        // original_name == name：普通更新，不报 already_exists、不改名。
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "original_name": "A",
+                "name": "A",
+                "provider": "openai",
+                "api_url": "https://b",
+                "model": "m2",
+            }),
+        )
+        .unwrap();
+        let catalog = load_catalog_from(&path);
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].name, "A");
+        assert_eq!(catalog.models[0].provider.as_str(), "openai");
+        assert_eq!(
+            catalog.models[0].api_key, "sk-secret-1234",
+            "original_name == name must keep the stored key"
+        );
+    }
+
+    /// `original_name` 不在主清单：`model_not_found(original_name)` 且零写盘。
+    #[test]
+    fn upsert_with_original_name_rejects_missing_original() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let err = call(
+            &path,
+            "model/upsert",
+            json!({
+                "original_name": "NonExistent",
+                "name": "A2",
+                "provider": "anthropic",
+                "api_url": "https://a",
+                "model": "m",
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.data.unwrap()["code"], "model_not_found");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a rejected rename must not rewrite models.json"
+        );
     }
 }

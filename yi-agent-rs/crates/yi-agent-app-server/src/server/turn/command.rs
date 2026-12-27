@@ -146,18 +146,93 @@ fn carry_live_bindings(
     rebuilt
 }
 
+/// 按新的生效配置重建 `Agent` 与 `provider`（不更新调用方句柄）。
+///
+/// `SetModel` 与将来的模型热刷新共用：先构造新 `provider`，失败即返回
+/// `Err`，调用方的 `agent` / `provider` / `config` 原样保留（「绝不半重建」）。
+/// 新 `AgentConfig` 只覆盖跟随模型的字段（`model` / `compact_threshold` /
+/// `request_max_images`；`user_max_history_images` 从热快照刷新），其余字段
+/// 沿用 `agent.config()`，避免切模型顺带重置别的设置。
+///
+/// `preserve_session_effort` 为真时保留会话当前的 `gen_params.reasoning_effort`
+/// （由 `thread/setReasoningEffort` 写进 `agent.config()`）；为假时改用
+/// `effective.reasoning_effort`。
+///
+/// 三样必须原样保留：session `Arc`（否则委派 caller 读不到本会话）、工具
+/// 注册表、审批路径（checker + decision_rx），并携带 live 绑定。
+fn rebuild_agent_for_model(
+    agent: &yi_agent_core::Agent,
+    effective: &yi_agent_runtime::config::RuntimeConfig,
+    preserve_session_effort: bool,
+) -> Result<(Arc<dyn yi_agent_core::Provider>, yi_agent_core::Agent), String> {
+    // provider 构造放在最前：失败就在这里短路，`agent` 尚未被消费，原样返回。
+    // 这是「绝不半重建」的关键——绝不在换了 config/句柄之后才发现造不出 provider。
+    let new_provider = yi_agent_runtime::bootstrap::build_provider(effective)
+        .map_err(|error| error.to_string())?;
+    // 新 cfg 覆盖跟随模型的字段（model / compact_threshold / request_max_images；
+    // provider/api_url/api_key 已烤进新 provider；其余 budget/system_prompt 等沿用
+    // 原 config，避免切模型顺带重置别的设置）。
+    let mut next_config = agent.config().clone();
+    next_config.model = effective.model.clone();
+    // 用户上限只来自热快照：`agent.config()` 里的那份可能是启动值，
+    // 用户随后清空/放宽过。不刷新就会让 `/context` 卡在旧值上（热态
+    // 读路径刻意只收紧，放大方向由本装配点负责）。
+    if let Some(live) = live_user_max_history_images(agent) {
+        next_config.user_max_history_images = live.map(|n| n as usize);
+    }
+    // 自动压缩阈值跟模型窗口走：切模型后必须同步到 `AgentConfig`，否则 `/context`
+    // 报新阈值、实际压缩却仍按旧模型阈值触发。窗口口径与装配一致：
+    // `combine_context_length(软上限, 模型窗口)`，未声明时 200k 兜底。
+    next_config.compact_threshold = {
+        let window = yi_agent_runtime::config::combine_context_length(
+            effective.max_context_length,
+            effective.model_context_length,
+        );
+        let threshold =
+            yi_agent_runtime::config::compact_threshold_for(window, effective.compact_ratio);
+        (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
+    };
+    // 图片张数上限是**模型属性**，必须跟着换：不同条目的上限可以不同，
+    // 沿用旧值会让新模型按旧模型的额度裁图（切到更宽松的条目后仍在丢图，
+    // 切到更严的条目则被上游 400 拒）。探测写回的热生效改的也是同一个
+    // 字段，两者必须同源——否则谁后写谁生效，行为取决于时序。
+    next_config.request_max_images = effective.model_max_images.map(|n| n as usize);
+    if !preserve_session_effort {
+        next_config.gen_params.reasoning_effort = effective.reasoning_effort.clone();
+    }
+    // 三样必须原样保留：session `Arc`（否则委派 caller 读不到本会话）、
+    // 工具注册表、审批路径（checker + decision_rx）。与
+    // [`rebuild_thread_agent_with_theme`] 的语义一致。
+    let session_handle = agent.session_handle();
+    let tools = agent.tools();
+    let permission = agent.permission_checker();
+    let decision = agent.decision_rx();
+    let mut rebuilt = yi_agent_core::Agent::new(new_provider.clone(), tools, next_config)
+        .with_session_arc(session_handle);
+    if let (Some(checker), Some(rx)) = (permission, decision) {
+        rebuilt = rebuilt.with_permission(checker, rx);
+    }
+    rebuilt = carry_live_bindings(rebuilt, agent);
+    Ok((new_provider, rebuilt))
+}
+
 /// 在**没有 turn 在跑**的时刻执行一条会话命令，返回（可能被重建过的）agent。
 ///
 /// 清空与压缩都**就地**替换会话内容(`set_session_messages`),不换 `Arc`:同一
 /// 会话句柄可能已被委派工具的 `CallerContext` 绑定,换句柄会让 `fork` 读到被丢弃
-/// 的旧记录。按值传入/返回保留原样——将来若某个命令确实需要换掉 `Agent` 本体,
-/// 这条签名就不必再改。
+/// 的旧记录。
+///
+/// `provider` / `config` 是 driver 持有的「权威句柄」：`SetModel` 成功后会把新
+/// provider 与紧随其后的 `AgentConfig` 写回，后续不换 provider 的重建臂
+/// （`SetReasoningEffort` / `ReloadMcp` / `SetPreserveThinking` /
+/// `HotApplyImageLimit`）也把 `agent.config()` 写回 `config`，确保这些句柄与
+/// 当前 `Agent` 同步，不会在后续再重建时回退旧值。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_session_command(
     mut agent: yi_agent_core::Agent,
     command: SessionCommand,
-    provider: &Arc<dyn yi_agent_core::Provider>,
-    config: &yi_agent_core::AgentConfig,
+    provider: &mut Arc<dyn yi_agent_core::Provider>,
+    config: &mut yi_agent_core::AgentConfig,
     store: &crate::thread_store::ThreadStore,
     thread_id: &str,
     hub: &crate::broadcast::Broadcaster,
@@ -258,8 +333,8 @@ pub(crate) async fn apply_session_command(
             let live_source = agent.live_settings_source();
             let gate = agent.provider_turn_gate();
             let outcome = match yi_agent_core::compact::compact_session_with_live_settings(
-                provider,
-                config,
+                &*provider,
+                &*config,
                 &session,
                 live_source.as_deref(),
                 gate.as_deref(),
@@ -333,57 +408,16 @@ pub(crate) async fn apply_session_command(
         } => {
             // provider 构造放在最前：失败就在这里短路，`agent` 尚未被消费，原样返回。
             // 这是「绝不半重建」的关键——绝不在换了 config/句柄之后才发现造不出 provider。
-            let provider = match yi_agent_runtime::bootstrap::build_provider(&effective) {
-                Ok(provider) => provider,
+            // `preserve_session_effort = true`：effort 覆盖（`thread/setReasoningEffort`）
+            // 存在 `agent.config().gen_params` 里，切模型不该顺带把它重置回条目默认。
+            let (new_provider, rebuilt) = match rebuild_agent_for_model(&agent, &effective, true) {
+                Ok(built) => built,
                 Err(error) => {
                     tracing::warn!(%error, ?model_ref, "session model switch failed; keeping the old agent");
-                    let _ = reply.send(Err(error.to_string()));
+                    let _ = reply.send(Err(error));
                     return (agent, persisted);
                 }
             };
-            // 新 cfg 覆盖跟随模型的字段（model / compact_threshold / request_max_images；
-            // provider/api_url/api_key 已烤进新 provider；其余 budget/system_prompt 等沿用
-            // 原 config，避免切模型顺带重置别的设置）。
-            let mut next_config = agent.config().clone();
-            next_config.model = effective.model.clone();
-            // 用户上限只来自热快照：`agent.config()` 里的那份可能是启动值，
-            // 用户随后清空/放宽过。不刷新就会让 `/context` 卡在旧值上（热态
-            // 读路径刻意只收紧，放大方向由本装配点负责）。
-            if let Some(live) = live_user_max_history_images(&agent) {
-                next_config.user_max_history_images = live.map(|n| n as usize);
-            }
-            // 自动压缩阈值跟模型窗口走：切模型后必须同步到 `AgentConfig`，否则 `/context`
-            // 报新阈值、实际压缩却仍按旧模型阈值触发。窗口口径与装配一致：
-            // `combine_context_length(软上限, 模型窗口)`，未声明时 200k 兜底。
-            next_config.compact_threshold = {
-                let window = yi_agent_runtime::config::combine_context_length(
-                    effective.max_context_length,
-                    effective.model_context_length,
-                );
-                let threshold = yi_agent_runtime::config::compact_threshold_for(
-                    window,
-                    effective.compact_ratio,
-                );
-                (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
-            };
-            // 图片张数上限是**模型属性**，必须跟着换：不同条目的上限可以不同，
-            // 沿用旧值会让新模型按旧模型的额度裁图（切到更宽松的条目后仍在丢图，
-            // 切到更严的条目则被上游 400 拒）。探测写回的热生效改的也是同一个
-            // 字段，两者必须同源——否则谁后写谁生效，行为取决于时序。
-            next_config.request_max_images = effective.model_max_images.map(|n| n as usize);
-            // 三样必须原样保留：session `Arc`（否则委派 caller 读不到本会话）、
-            // 工具注册表、审批路径（checker + decision_rx）。与
-            // [`rebuild_thread_agent_with_theme`] 的语义一致。
-            let session_handle = agent.session_handle();
-            let tools = agent.tools();
-            let permission = agent.permission_checker();
-            let decision = agent.decision_rx();
-            let mut rebuilt = yi_agent_core::Agent::new(provider, tools, next_config)
-                .with_session_arc(session_handle);
-            if let (Some(checker), Some(rx)) = (permission, decision) {
-                rebuilt = rebuilt.with_permission(checker, rx);
-            }
-            rebuilt = carry_live_bindings(rebuilt, &agent);
             tracing::info!(model = %effective.model, ?model_ref, "session model switched");
             // `/context`：切模型后窗口 / 阈值 / 比例 / 图片上限这组跟随模型的元数据
             // 必须同步，否则 `/context` 仍按旧模型的分母报余量。`effective` 是本次
@@ -412,8 +446,10 @@ pub(crate) async fn apply_session_command(
                 },
             )
             .await;
-            let _ = reply.send(persisted.clone());
+            *provider = new_provider;
             agent = rebuilt;
+            *config = agent.config().clone();
+            let _ = reply.send(persisted.clone());
         }
         SessionCommand::SetReasoningEffort { effort, reply } => {
             // effort 不烤进 provider（URL/key 未变），故复用当前 `provider`，
@@ -426,7 +462,7 @@ pub(crate) async fn apply_session_command(
             let tools = agent.tools();
             let permission = agent.permission_checker();
             let decision = agent.decision_rx();
-            let mut rebuilt = yi_agent_core::Agent::new(provider.clone(), tools, next_config)
+            let mut rebuilt = yi_agent_core::Agent::new(Arc::clone(provider), tools, next_config)
                 .with_session_arc(session_handle);
             if let (Some(checker), Some(rx)) = (permission, decision) {
                 rebuilt = rebuilt.with_permission(checker, rx);
@@ -435,6 +471,7 @@ pub(crate) async fn apply_session_command(
             tracing::info!(?effort, "session reasoning effort switched");
             let _ = reply.send(Ok(()));
             agent = rebuilt;
+            *config = agent.config().clone();
         }
         SessionCommand::ReloadMcp { reply } => match mcp {
             // 没有 manager 就没什么可重载的。这不该发生(mcp_reload 工具在
@@ -483,6 +520,7 @@ pub(crate) async fn apply_session_command(
                     });
                 }
                 agent = rebuilt;
+                *config = agent.config().clone();
                 let _ = reply.send(if failures.is_empty() {
                     Ok(())
                 } else {
@@ -512,7 +550,7 @@ pub(crate) async fn apply_session_command(
             let tools = agent.tools();
             let permission = agent.permission_checker();
             let decision = agent.decision_rx();
-            let mut rebuilt = yi_agent_core::Agent::new(provider.clone(), tools, next_config)
+            let mut rebuilt = yi_agent_core::Agent::new(Arc::clone(provider), tools, next_config)
                 .with_session_arc(session_handle);
             if let (Some(checker), Some(rx)) = (permission, decision) {
                 rebuilt = rebuilt.with_permission(checker, rx);
@@ -520,6 +558,7 @@ pub(crate) async fn apply_session_command(
             rebuilt = carry_live_bindings(rebuilt, &agent);
             tracing::info!(preserve, "session preserve-thinking switched");
             agent = rebuilt;
+            *config = agent.config().clone();
             // `/context`：保留思考开关是策略摘要的一项，立即同步。
             if let Some(inspector) = inspector {
                 inspector.update_metadata(|m| m.preserve_thinking = preserve);
@@ -581,7 +620,7 @@ pub(crate) async fn apply_session_command(
             let tools = agent.tools();
             let permission = agent.permission_checker();
             let decision = agent.decision_rx();
-            let mut rebuilt = yi_agent_core::Agent::new(provider.clone(), tools, next_config)
+            let mut rebuilt = yi_agent_core::Agent::new(Arc::clone(provider), tools, next_config)
                 .with_session_arc(session_handle);
             if let (Some(checker), Some(rx)) = (permission, decision) {
                 rebuilt = rebuilt.with_permission(checker, rx);
@@ -594,6 +633,50 @@ pub(crate) async fn apply_session_command(
                 inspector.update_metadata(|m| m.request_max_images = reported);
             }
             agent = rebuilt;
+            *config = agent.config().clone();
+        }
+        SessionCommand::HotRefreshModel {
+            effective,
+            model_ref,
+            preserve_session_effort,
+        } => {
+            // 条目在设置里被改过（URL / key / 模型等）：用新条目重建 provider 与
+            // agent。构造失败（例如用户临时清空了 key）就保留旧 agent / 旧
+            // provider——这是后台热生效，绝不能让一个坏配置把活会话打崩或半重建。
+            //
+            // **没有 reply**：和 `HotApplyImageLimit` 同类，失败无从报告，也不该报告。
+            //
+            // 必须在 `agent = rebuilt` 之前算：一旦赋值就丢了旧 agent 的模型。
+            // 只有模型真的变了才广播 `thread/modelChanged`（例如只改 `api_url`
+            // 不该让客户端重新拉一次模型名）；与 `SetModel` 一样直接广播，
+            // 让所有订阅该 thread 的客户端立刻刷新。
+            let model_changed = agent.config().model != effective.model;
+            match rebuild_agent_for_model(&agent, &effective, preserve_session_effort) {
+                Ok((new_provider, rebuilt)) => {
+                    tracing::info!(model = %effective.model, ?model_ref, "live session model refreshed");
+                    // `/context`：窗口 / 阈值 / 比例 / 图片上限这组跟随模型的元数据
+                    // 必须同步，否则仍按旧条目报余量。
+                    if let Some(inspector) = inspector {
+                        sync_model_metadata(inspector, &effective, rebuilt.config());
+                    }
+                    if model_changed {
+                        let _ = write_notification(
+                            hub,
+                            &Notification::ModelChanged {
+                                thread_id: thread_id.to_string(),
+                                model: effective.model.clone(),
+                            },
+                        )
+                        .await;
+                    }
+                    *provider = new_provider;
+                    agent = rebuilt;
+                    *config = agent.config().clone();
+                }
+                Err(error) => {
+                    tracing::warn!(%error, ?model_ref, "live session model refresh failed; keeping previous agent");
+                }
+            }
         }
     }
     (agent, persisted)

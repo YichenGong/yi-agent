@@ -177,6 +177,24 @@ pub enum SessionCommand {
         /// 上游允许的单请求图片张数。
         max_images: u32,
     },
+    /// 模型条目在设置里被修改后，让本会话在下一个轮次边界用新条目重建
+    /// provider 与 `Agent`。
+    ///
+    /// **没有 `reply`**：与 [`SessionCommand::HotApplyImageLimit`] 同类，是配置
+    /// 变更驱动的尽力而为热生效，不阻塞 `model/upsert` 的响应，也不占
+    /// driver 里用户的 `pending_session_command` 单槽位。
+    ///
+    /// `preserve_session_effort` 为真时保留会话当前的
+    /// `gen_params.reasoning_effort`（会话有显式 effort 覆盖）；为假时采用
+    /// `effective.reasoning_effort`（跟随条目默认）。
+    HotRefreshModel {
+        /// 该会话解析出的完整 cfg（含 provider/api_url/api_key/model）。
+        effective: Box<yi_agent_runtime::config::RuntimeConfig>,
+        /// 生效条目的显示名（仅用于日志）。
+        model_ref: Option<String>,
+        /// 是否保留会话当前的 reasoning effort 覆盖。
+        preserve_session_effort: bool,
+    },
 }
 
 impl SessionCommand {
@@ -197,7 +215,8 @@ impl SessionCommand {
             }
             // 没有回执可送：静默丢弃。图片上限是尽力而为的改进，落盘失败或
             // 已有命令排队时跳过它，比让探测任务拿一个不存在的回执要好。
-            Self::HotApplyImageLimit { .. } => {}
+            // 模型热刷新同属后台投递，同此语义。
+            Self::HotApplyImageLimit { .. } | Self::HotRefreshModel { .. } => {}
         }
     }
 }
@@ -379,6 +398,7 @@ mod tests {
                 panic!("expected Clear")
             }
             SessionCommand::HotApplyImageLimit { .. } => panic!("expected Clear"),
+            SessionCommand::HotRefreshModel { .. } => panic!("expected Clear"),
         }
         assert_eq!(answer.await.unwrap(), Ok(()));
     }

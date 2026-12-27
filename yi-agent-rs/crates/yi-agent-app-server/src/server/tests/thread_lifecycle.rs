@@ -2327,8 +2327,8 @@ async fn compaction_replaces_messages_without_changing_the_handle() {
 /// 而 `Arc` 未变。
 #[tokio::test]
 async fn session_commands_clear_the_stale_input_tokens_without_changing_the_handle() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
-    let config = yi_agent_core::AgentConfig::default();
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut config = yi_agent_core::AgentConfig::default();
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r); // 本测试不看 writer 输出
     let (hub, _client) = test_hub(server_w);
@@ -2366,8 +2366,8 @@ async fn session_commands_clear_the_stale_input_tokens_without_changing_the_hand
             agent = apply_session_command(
                 agent,
                 SessionCommand::Clear { reply },
-                &provider,
-                &config,
+                &mut provider,
+                &mut config,
                 &store,
                 thread_id,
                 &hub,
@@ -2389,8 +2389,8 @@ async fn session_commands_clear_the_stale_input_tokens_without_changing_the_hand
             agent = apply_session_command(
                 agent,
                 SessionCommand::Compact { reply },
-                &provider,
-                &config,
+                &mut provider,
+                &mut config,
                 &store,
                 thread_id,
                 &hub,

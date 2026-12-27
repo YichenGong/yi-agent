@@ -180,7 +180,7 @@ async fn config_read_follows_the_session_model_override() {
 /// 才能拿到重建后的 agent 逐一断言这四项保留语义。
 #[tokio::test]
 async fn set_model_command_rebuilds_with_the_new_model() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r); // 本测试不看 writer 输出
     let (hub, _client) = test_hub(server_w);
@@ -200,7 +200,7 @@ async fn set_model_command_rebuilds_with_the_new_model() {
     ));
     // 起点带一个来自**旧条目**的上限：切模型必须重推它，否则新模型会按旧模型
     // 的额度裁图（切到更宽的条目后仍在丢图）。
-    let config = yi_agent_core::AgentConfig {
+    let mut config = yi_agent_core::AgentConfig {
         request_max_images: Some(3),
         ..yi_agent_core::AgentConfig::default()
     };
@@ -236,8 +236,8 @@ async fn set_model_command_rebuilds_with_the_new_model() {
             model_ref: Some("B".into()),
             reply,
         },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-set-model-1",
         &hub,
@@ -315,8 +315,8 @@ async fn set_model_command_rebuilds_with_the_new_model() {
 /// 审批路径三样必须原样保留（与 SetModel 同款重建语义）。
 #[tokio::test]
 async fn set_reasoning_effort_command_rebuilds_without_a_new_provider() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
-    let config = yi_agent_core::AgentConfig::default();
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut config = yi_agent_core::AgentConfig::default();
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r); // 本测试不看 writer 输出
     let (hub, _client) = test_hub(server_w);
@@ -352,8 +352,8 @@ async fn set_reasoning_effort_command_rebuilds_without_a_new_provider() {
             effort: Some("high".into()),
             reply,
         },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-set-effort-1",
         &hub,
@@ -412,10 +412,10 @@ async fn set_reasoning_effort_command_rebuilds_without_a_new_provider() {
 /// 只能断言「返回 `Ok`」，不能像 effort 那条去 await 一个 reply channel。
 #[tokio::test]
 async fn a_hot_image_limit_command_rebuilds_with_only_the_cap_changed() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     // 起点取 `None`（未探测）：若实现漏了赋值，断言会停在 `None` 上而失败，
     // 不会因为 fixture 自带一个值而蒙对。
-    let config = yi_agent_core::AgentConfig {
+    let mut config = yi_agent_core::AgentConfig {
         request_max_images: None,
         ..yi_agent_core::AgentConfig::default()
     };
@@ -454,8 +454,8 @@ async fn a_hot_image_limit_command_rebuilds_with_only_the_cap_changed() {
     let (agent, result) = apply_session_command(
         agent,
         SessionCommand::HotApplyImageLimit { max_images: 10 },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-hot-image-limit-1",
         &hub,
@@ -525,8 +525,8 @@ async fn a_hot_image_limit_command_rebuilds_with_only_the_cap_changed() {
 /// 绝不留下半重建状态(沿用既有重建的原子性)。
 #[tokio::test]
 async fn set_model_command_keeps_the_agent_when_the_provider_fails() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
-    let config = yi_agent_core::AgentConfig::default();
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut config = yi_agent_core::AgentConfig::default();
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -558,8 +558,8 @@ async fn set_model_command_keeps_the_agent_when_the_provider_fails() {
             model_ref: Some("B".into()),
             reply,
         },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-set-model-fail",
         &hub,
@@ -3346,7 +3346,7 @@ fn inspector_fixture(
 /// 必须一起刷新。
 #[tokio::test]
 async fn set_model_syncs_context_inspector_metadata() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -3366,6 +3366,7 @@ async fn set_model_syncs_context_inspector_metadata() {
     effective.model_max_images = Some(7);
 
     let (reply, answer) = oneshot::channel();
+    let mut cmd_config = yi_agent_core::AgentConfig::default();
     let (_agent, _result) = apply_session_command(
         agent,
         SessionCommand::SetModel {
@@ -3373,8 +3374,8 @@ async fn set_model_syncs_context_inspector_metadata() {
             model_ref: Some("B".into()),
             reply,
         },
-        &provider,
-        &yi_agent_core::AgentConfig::default(),
+        &mut provider,
+        &mut cmd_config,
         &store,
         "thread-ctx-set-model",
         &hub,
@@ -3407,7 +3408,7 @@ async fn set_model_syncs_context_inspector_metadata() {
 /// `HotApplyImageLimit` 成功后只改 `request_max_images`，其余字段原样。
 #[tokio::test]
 async fn hot_apply_image_limit_syncs_context_inspector() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -3418,11 +3419,12 @@ async fn hot_apply_image_limit_syncs_context_inspector() {
     let (agent, inspector, _checker) =
         inspector_fixture(&provider, tools, yi_agent_core::AgentConfig::default());
 
+    let mut cmd_config = yi_agent_core::AgentConfig::default();
     let (_agent, result) = apply_session_command(
         agent,
         SessionCommand::HotApplyImageLimit { max_images: 9 },
-        &provider,
-        &yi_agent_core::AgentConfig::default(),
+        &mut provider,
+        &mut cmd_config,
         &store,
         "thread-ctx-hot-image",
         &hub,
@@ -3446,7 +3448,7 @@ async fn hot_apply_image_limit_syncs_context_inspector() {
 /// `SetPreserveThinking` 成功后同步 `preserve_thinking`。
 #[tokio::test]
 async fn set_preserve_thinking_syncs_context_inspector() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -3454,7 +3456,7 @@ async fn set_preserve_thinking_syncs_context_inspector() {
     let store_dir = tempfile::TempDir::new().unwrap();
     let store = crate::thread_store::ThreadStore::new(store_dir.path());
     let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
-    let config = yi_agent_core::AgentConfig {
+    let mut config = yi_agent_core::AgentConfig {
         preserve_thinking: true,
         ..yi_agent_core::AgentConfig::default()
     };
@@ -3468,8 +3470,8 @@ async fn set_preserve_thinking_syncs_context_inspector() {
             preserve: false,
             reply,
         },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-ctx-preserve",
         &hub,
@@ -3495,7 +3497,7 @@ async fn set_preserve_thinking_syncs_context_inspector() {
 /// reload 不新增工具，但同步逻辑仍应把内置工具的占用写进元数据（0 -> 非 0）。
 #[tokio::test]
 async fn reload_mcp_syncs_tool_buckets() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -3512,11 +3514,12 @@ async fn reload_mcp_syncs_tool_buckets() {
 
     let mcp = yi_agent_mcp::McpManager::empty();
     let (reply, answer) = oneshot::channel();
+    let mut cmd_config = yi_agent_core::AgentConfig::default();
     let (_agent, _result) = apply_session_command(
         agent,
         SessionCommand::ReloadMcp { reply },
-        &provider,
-        &yi_agent_core::AgentConfig::default(),
+        &mut provider,
+        &mut cmd_config,
         &store,
         "thread-ctx-reload-mcp",
         &hub,
@@ -3782,7 +3785,7 @@ async fn ui_settings_write_broadcasts_language_updated() {
 /// 于是「用户设置」在第一次切模型后就永久丢失。
 #[tokio::test]
 async fn set_model_keeps_the_user_image_cap_and_reports_the_minimum() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -3792,7 +3795,7 @@ async fn set_model_keeps_the_user_image_cap_and_reports_the_minimum() {
     let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
 
     // 起点：用户上限 2，模型上限 3。
-    let config = yi_agent_core::AgentConfig {
+    let mut config = yi_agent_core::AgentConfig {
         request_max_images: Some(3),
         user_max_history_images: Some(2),
         ..yi_agent_core::AgentConfig::default()
@@ -3812,8 +3815,8 @@ async fn set_model_keeps_the_user_image_cap_and_reports_the_minimum() {
             model_ref: Some("B".into()),
             reply,
         },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-vision-set-model",
         &hub,
@@ -3850,7 +3853,7 @@ async fn set_model_keeps_the_user_image_cap_and_reports_the_minimum() {
 /// 「我设的 2 没生效」，进而反复重试。
 #[tokio::test]
 async fn hot_apply_image_limit_keeps_the_user_cap_and_reports_the_minimum() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -3859,7 +3862,7 @@ async fn hot_apply_image_limit_keeps_the_user_cap_and_reports_the_minimum() {
     let store = crate::thread_store::ThreadStore::new(store_dir.path());
     let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
 
-    let config = yi_agent_core::AgentConfig {
+    let mut config = yi_agent_core::AgentConfig {
         request_max_images: None,
         user_max_history_images: Some(2),
         ..yi_agent_core::AgentConfig::default()
@@ -3869,8 +3872,8 @@ async fn hot_apply_image_limit_keeps_the_user_cap_and_reports_the_minimum() {
     let (agent, result) = apply_session_command(
         agent,
         SessionCommand::HotApplyImageLimit { max_images: 9 },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-vision-hot-apply",
         &hub,
@@ -3904,7 +3907,7 @@ async fn hot_apply_image_limit_keeps_the_user_cap_and_reports_the_minimum() {
 /// 用户上限更宽松时，模型上限才是真正的约束：卡片报模型值。
 #[tokio::test]
 async fn hot_apply_image_limit_reports_the_model_cap_when_it_is_smaller() {
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -3913,7 +3916,7 @@ async fn hot_apply_image_limit_reports_the_model_cap_when_it_is_smaller() {
     let store = crate::thread_store::ThreadStore::new(store_dir.path());
     let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
 
-    let config = yi_agent_core::AgentConfig {
+    let mut config = yi_agent_core::AgentConfig {
         request_max_images: None,
         user_max_history_images: Some(50),
         ..yi_agent_core::AgentConfig::default()
@@ -3923,8 +3926,8 @@ async fn hot_apply_image_limit_reports_the_model_cap_when_it_is_smaller() {
     let (_agent, result) = apply_session_command(
         agent,
         SessionCommand::HotApplyImageLimit { max_images: 4 },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-vision-hot-apply-min",
         &hub,
@@ -4215,4 +4218,297 @@ async fn thread_start_explicit_normal_overrides_config_yolo() {
         "omitting permissionMode must inherit cfg.yolo: {res2}"
     );
     h.shutdown().await;
+}
+
+/// `SetModel` 成功后会更新 driver 持有的 `provider` / `config` 句柄：后续
+/// 不换 provider 的重建臂（如 `HotApplyImageLimit`）必须从新句柄重建，绝不
+/// 回退到切模型前的旧 provider / 旧配置。
+#[tokio::test]
+async fn set_model_updates_driver_provider_for_subsequent_rebuilds() {
+    let initial_provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider = Arc::clone(&initial_provider);
+    let mut config = yi_agent_core::AgentConfig::default();
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools = Arc::new(yi_agent_core::ToolRegistry::new());
+    let agent = yi_agent_core::Agent::new(Arc::clone(&provider), tools, config.clone());
+    let status = ThreadSession::new_status();
+    let mut pending = crate::server::turn::persist::PendingPersistence::default();
+
+    let mut effective = crate::test_support::test_config();
+    effective.model = "updated-model".into();
+    effective.api_url = "https://updated.example/v1".into();
+
+    let (reply, answer) = oneshot::channel();
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::SetModel {
+            effective: Box::new(effective),
+            model_ref: Some("M".into()),
+            reply,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-provider-sync",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok());
+    assert!(answer.await.unwrap().is_ok());
+    assert!(
+        !Arc::ptr_eq(&provider, &initial_provider),
+        "SetModel must update the driver's provider handle"
+    );
+    assert_eq!(config.model, "updated-model");
+
+    let provider_after_set = Arc::clone(&provider);
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotApplyImageLimit { max_images: 8 },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-provider-sync",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok());
+    assert!(Arc::ptr_eq(&provider, &provider_after_set));
+    assert_eq!(agent.config().model, "updated-model");
+    assert_eq!(agent.config().request_max_images, Some(8));
+    assert_eq!(config.request_max_images, Some(8));
+}
+
+/// `model/upsert` 保存后发来的 `SessionCommand::HotRefreshModel` 必须在
+/// 下一个轮次边界重建 `Agent` 与 `provider`，并正确处理会话级 effort 覆盖：
+/// - `preserve_session_effort = true`（会话有显式 effort 覆盖）时保留当前
+///   `gen_params.reasoning_effort`，不被条目默认值冲掉；
+/// - `preserve_session_effort = false`（会话跟随条目默认）时采用 `effective`
+///   里的新档位；
+/// - `build_provider` 失败（如未知 provider）时不崩溃、原样保留旧 agent 与旧
+///   provider，绝不半重建。
+#[tokio::test]
+async fn hot_refresh_model_updates_provider_and_respects_effort_override() {
+    let initial_provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider = Arc::clone(&initial_provider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let (hub, _client) = test_hub(server_w);
+    let mut frames = BufReader::new(client_r);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools = Arc::new(yi_agent_core::ToolRegistry::new());
+
+    // 起点：会话当前带一个用户显式设置的 effort 覆盖（"high"）。
+    let mut config = yi_agent_core::AgentConfig {
+        model: "old-model".into(),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    config.gen_params.reasoning_effort = Some("high".into());
+    let agent = yi_agent_core::Agent::new(Arc::clone(&provider), tools, config.clone());
+    let status = ThreadSession::new_status();
+    let mut pending = crate::server::turn::persist::PendingPersistence::default();
+
+    // effective 指向新条目：model 与 effort 默认值都变了。
+    let mut effective = crate::test_support::test_config();
+    effective.model = "new-model".into();
+    effective.api_url = "https://new.example/v1".into();
+    effective.reasoning_effort = Some("low".into());
+
+    // (1) preserve_session_effort = true：保留会话的 "high"。
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotRefreshModel {
+            effective: Box::new(effective.clone()),
+            model_ref: Some("M".into()),
+            preserve_session_effort: true,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-hot-refresh",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok(), "hot refresh must not report an error: {res:?}");
+    assert!(
+        !Arc::ptr_eq(&provider, &initial_provider),
+        "HotRefreshModel must rebuild the provider from effective"
+    );
+    assert_eq!(agent.config().model, "new-model");
+    assert_eq!(
+        agent.config().gen_params.reasoning_effort.as_deref(),
+        Some("high"),
+        "a session-level effort override must survive a hot model refresh"
+    );
+    assert_eq!(config.model, "new-model");
+    // 模型确实变了：必须广播 `thread/modelChanged`，否则客户端的模型名会停在旧值。
+    let changed = read_notification_frame(&mut frames).await;
+    assert_eq!(changed["method"], "thread/modelChanged", "got {changed}");
+    assert_eq!(changed["params"]["thread_id"], "t-hot-refresh");
+    assert_eq!(changed["params"]["model"], "new-model");
+
+    // (2) preserve_session_effort = false：沿用上一步的 agent（effort 仍是
+    // "high"），派发后应被 effective 的 "low" 覆盖——证明热刷新确实改写了
+    // 已存在的会话级 effort，而不是只对 effort 为空的 agent 生效。
+    assert_eq!(
+        agent.config().gen_params.reasoning_effort.as_deref(),
+        Some("high"),
+        "precondition: the agent still carries the previous effort"
+    );
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotRefreshModel {
+            effective: Box::new(effective.clone()),
+            model_ref: Some("M".into()),
+            preserve_session_effort: false,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-hot-refresh",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok());
+    assert_eq!(
+        agent.config().gen_params.reasoning_effort.as_deref(),
+        Some("low"),
+        "without a session override the entry default must overwrite the previous effort"
+    );
+    // 模型未变（仍 "new-model"）：不得重复广播。
+    assert!(
+        no_notification_within(&mut frames).await,
+        "no thread/modelChanged when the model did not change"
+    );
+
+    // (2b) 只改 api_url、模型不变：不广播 `thread/modelChanged`。
+    let mut same_model = effective.clone();
+    same_model.api_url = "https://other.example/v1".into();
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotRefreshModel {
+            effective: Box::new(same_model),
+            model_ref: Some("M".into()),
+            preserve_session_effort: true,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-hot-refresh",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok());
+    assert_eq!(agent.config().model, "new-model");
+    assert!(
+        no_notification_within(&mut frames).await,
+        "an api_url-only change must not emit thread/modelChanged"
+    );
+
+    // (3) build_provider 失败：保留旧 provider 与旧 agent，不崩溃也不半重建。
+    let provider_before = Arc::clone(&provider);
+    let mut invalid = effective.clone();
+    invalid.provider = "unknown".into();
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotRefreshModel {
+            effective: Box::new(invalid),
+            model_ref: Some("M".into()),
+            preserve_session_effort: false,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-hot-refresh",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok(), "a failed hot refresh is not an error: {res:?}");
+    assert!(
+        Arc::ptr_eq(&provider, &provider_before),
+        "a failed hot refresh must keep the previous provider handle"
+    );
+    assert_eq!(
+        agent.config().model,
+        "new-model",
+        "a failed hot refresh must keep the previous agent intact"
+    );
+}
+
+/// 读一条出站帧（`test_hub` 的 stdout 泵写出的 JSON-RPC 帧）。
+async fn read_notification_frame(
+    frames: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+) -> serde_json::Value {
+    let mut buf = String::new();
+    let n = tokio::time::timeout(EVENT_WAIT, frames.read_line(&mut buf))
+        .await
+        .expect("timed out waiting for a notification frame")
+        .expect("reading a notification frame failed");
+    assert!(
+        n > 0,
+        "unexpected EOF while waiting for a notification frame"
+    );
+    serde_json::from_str(buf.trim()).expect("notification frame must be JSON")
+}
+
+/// `within` 内没有任何出站帧即返回 true（`thread/modelChanged` 不得发出时用）。
+async fn no_notification_within(
+    frames: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+) -> bool {
+    let mut buf = String::new();
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        frames.read_line(&mut buf),
+    )
+    .await
+    {
+        Err(_) => true,
+        Ok(Ok(0)) => true,
+        Ok(Ok(_)) => {
+            panic!("unexpected outbound frame: {buf}");
+        }
+        Ok(Err(error)) => panic!("reading the outbound stream failed: {error}"),
+    }
 }

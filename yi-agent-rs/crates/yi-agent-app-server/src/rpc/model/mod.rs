@@ -6,6 +6,7 @@
 //! 叫 `method`),以及 `continue` 换成 `return Ok(Flow::Continue)`——后者的语义由
 //! `serve()` 翻回 `continue`,与搬移前逐字一致。
 
+use crate::live_sessions::LiveSessionIndex;
 use crate::protocol::{RequestEnvelope, RequestId, RpcError, Scope};
 use crate::rpc::{AppState, Flow};
 
@@ -59,6 +60,18 @@ pub(crate) async fn handle(
                 Ok(value) => {
                     state.ok(id, value).await?;
                     if let Some(before) = before {
+                        // `before` 只有 upsert 才会读；其余方法走不到这里。
+                        let name = req
+                            .params
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let original_name = req
+                            .params
+                            .get("original_name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty());
+                        refresh_live_sessions_after_upsert(state, name, original_name, &before);
                         maybe_probe_after_upsert(state, &req.params, &before);
                     }
                 }
@@ -281,11 +294,205 @@ fn live_index(
     })
 }
 
+/// 让当前生效条目就是 `entry_name` 的活会话在下一个轮次边界重建 provider。
+///
+/// 配置变更（`model/upsert`）是后台驱动的尽力而为热生效：与探测投递的图片上限
+/// 同属一条路径，不阻塞 RPC 响应，也不占用户的 `pending_session_command` 槽位。
+///
+/// 判定是否需要刷新走 [`upsert_needs_live_refresh`]：只有真正影响运行时的字段
+/// 变了（或发生了重命名 / 新条目恰好成为默认）才投递，否则零开销返回。
+///
+/// 只覆盖**活会话**（`state.live_sessions` 登记表）——冷线程下次装配自然读到
+/// 新清单，不做全仓库扫描。
+fn refresh_live_sessions_after_upsert(
+    state: &mut crate::rpc::AppState<'_>,
+    entry_name: &str,
+    original_name: Option<&str>,
+    before: &yi_agent_runtime::models::ModelCatalog,
+) {
+    if entry_name.is_empty() {
+        return;
+    }
+    let Some(sessions) = state.live_sessions else {
+        return;
+    };
+    let after = yi_agent_runtime::models::load_catalog_from(state.models_path);
+    let Some(after_entry) = after.models.iter().find(|m| m.name == entry_name) else {
+        return;
+    };
+    if !upsert_needs_live_refresh(&after, entry_name, original_name, before, after_entry) {
+        return;
+    }
+    // 命中会话的 `ThreadSession.model` 要同步（与 `thread/setModel` 同源）。
+    // 借用 `state.threads` 之前先把 `sessions` 的 `Arc` 克隆出来，否则下面
+    // 同时持有 `&mut state.threads` 与 `&state` 会冲突。
+    let sessions = std::sync::Arc::clone(sessions);
+    let preserve_effort = |thread_id: &str| -> bool {
+        crate::server::store_lookup(state.threads, state.workspaces, state.cfg, thread_id)
+            .read_meta(thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| meta.reasoning_effort.is_some())
+    };
+    let rename = original_name.filter(|old| *old != entry_name);
+
+    // 重命名：先把恰好指着旧名的**活**会话迁到新名（注册表内 `model_ref` +
+    // 磁盘 meta 原子写 `model_ref` / `model`），再按新名解析并投递。冷线程
+    // 下次装配自然读到新清单——spec 明确不做全仓库扫描。
+    if let Some(old_name) = rename {
+        for (thread_id, model_ref) in sessions.snapshot() {
+            if model_ref.as_deref() != Some(old_name) {
+                continue;
+            }
+            sessions.set_model_ref(&thread_id, Some(entry_name.to_string()));
+            let effective =
+                yi_agent_runtime::models::resolve_effective(state.cfg, &after, Some(entry_name));
+            let store =
+                crate::server::store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
+            if let Err(error) = store.set_model(&thread_id, Some(entry_name), &effective.model) {
+                tracing::warn!(%error, thread_id = %thread_id, "failed to migrate renamed model_ref in thread meta");
+            }
+        }
+    }
+
+    let refreshed = deliver_live_model_refresh(
+        state.cfg,
+        &after,
+        entry_name,
+        rename,
+        sessions.as_ref(),
+        &preserve_effort,
+    );
+    for (thread_id, model) in refreshed {
+        if let Some(session) = state.threads.get_mut(&thread_id) {
+            session.model = model;
+        }
+    }
+}
+
+/// 比较条目的「影响运行时」字段是否变化。
+///
+/// 只比较会改变 provider 构造或 agent 配置的字段：连接三件套、模型串、通道
+/// 风格、默认 effort、上下文声明与探测上限。**不比较** `name`（改名由调用方
+/// 单独判定）与 `reasoning_capabilities`（能力缓存不影响运行时代码路径）。
+fn entry_runtime_changed(
+    old: &yi_agent_runtime::models::ModelEntry,
+    new: &yi_agent_runtime::models::ModelEntry,
+) -> bool {
+    old.provider != new.provider
+        || old.api_url != new.api_url
+        || old.api_key != new.api_key
+        || old.model != new.model
+        || old.api_style != new.api_style
+        || old.reasoning_effort != new.reasoning_effort
+        || old.context_length != new.context_length
+        || old.limits != new.limits
+}
+
+/// `model/upsert` 写盘后是否值得给活会话投一次热刷新。
+///
+/// 触发条件（任一）：重命名了；旧条目存在且影响运行时的字段变了；旧条目不存在
+/// （新建）且它恰好在这次 upsert 后成为默认条目（首个条目自动成默认，原本跟随
+/// 默认的会话也会受影响）。都不满足时返回 `false`，零开销。
+fn upsert_needs_live_refresh(
+    after: &yi_agent_runtime::models::ModelCatalog,
+    entry_name: &str,
+    original_name: Option<&str>,
+    before: &yi_agent_runtime::models::ModelCatalog,
+    after_entry: &yi_agent_runtime::models::ModelEntry,
+) -> bool {
+    let old_name = original_name.unwrap_or(entry_name);
+    if old_name != entry_name {
+        return true;
+    }
+    match before.models.iter().find(|m| m.name == old_name) {
+        Some(old) => entry_runtime_changed(old, after_entry),
+        None => {
+            after.default_model.as_deref() == Some(entry_name)
+                && before.default_model.as_deref() != Some(entry_name)
+        }
+    }
+}
+
+/// 判定命中会话、计算各自的 `effective`、投递 `HotRefreshModel`；返回
+/// `(thread_id, effective.model)` 供调用方同步内存里的 `ThreadSession.model`。
+///
+/// 抽成纯函数（不碰 `AppState`）是为了能在单测里用真实清单 + 真实注册表验证
+/// 归属与投递，而不必装配整个主循环。
+fn deliver_live_model_refresh(
+    cfg: &yi_agent_runtime::config::RuntimeConfig,
+    after: &yi_agent_runtime::models::ModelCatalog,
+    entry_name: &str,
+    rename: Option<&str>,
+    index: &dyn crate::live_sessions::LiveSessionIndex,
+    preserve_effort: &dyn Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut refreshed = Vec::new();
+    for (thread_id, model_ref) in index.snapshot() {
+        // 重命名：把恰好指着旧名的会话先迁到新名，再按新名解析生效配置。
+        let effective_ref = if rename.is_some_and(|old| model_ref.as_deref() == Some(old)) {
+            Some(entry_name.to_string())
+        } else {
+            model_ref.clone()
+        };
+        let on_entry = if model_ref.as_deref() == Some(entry_name)
+            || rename.is_some_and(|old| model_ref.as_deref() == Some(old))
+        {
+            true
+        } else {
+            yi_agent_runtime::models::effective_entry_with_injection(
+                after,
+                model_ref.as_deref(),
+                false,
+            )
+            .is_some_and(|entry| entry.name == entry_name)
+        };
+        if !on_entry {
+            continue;
+        }
+        let effective =
+            yi_agent_runtime::models::resolve_effective(cfg, after, effective_ref.as_deref());
+        let model = effective.model.clone();
+        let _ = index.deliver(
+            &thread_id,
+            crate::session::SessionCommand::HotRefreshModel {
+                effective: Box::new(effective),
+                model_ref: effective_ref,
+                preserve_session_effort: preserve_effort(&thread_id),
+            },
+        );
+        refreshed.push((thread_id, model));
+    }
+    refreshed
+}
+
+/// 旧条目在 `before` 清单里的查找键：重命名时旧条目挂在 `original_name` 下，
+/// 不是新 `name`（按新名查不到会被误判成「新建条目」而触发无谓的重探测）。
+fn probe_old_entry_name(name: &str, original_name: Option<&str>) -> String {
+    original_name.unwrap_or(name).to_string()
+}
+
 /// upsert 成功后的探测判定。
 ///
 /// 触发条件只有两种：**新建条目**（能力必为空），或**连接字段变了**（旧能力
 /// 已被 upsert 清空）。只改密钥、只改 `reasoning_effort` 都不该重测——前者不
-/// 影响档位支持，后者是用户偏好而非模型能力。
+/// 影响档位支持，后者是用户偏好而非模型能力。纯改名（连接字段未变、能力仍在）
+/// 同样不该重测：旧条目按 `original_name` 查找，指纹一致。
+fn probe_needs_run(
+    before: &yi_agent_runtime::models::ModelCatalog,
+    entry: &yi_agent_runtime::models::ModelEntry,
+    name: &str,
+    original_name: Option<&str>,
+) -> bool {
+    let old_name = probe_old_entry_name(name, original_name);
+    let fingerprint_changed = match before.models.iter().find(|m| m.name == old_name) {
+        Some(old) => ops::entry_fingerprint(old) != ops::entry_fingerprint(entry),
+        None => true,
+    };
+    let no_capabilities = entry.reasoning_capabilities.is_none();
+    fingerprint_changed || no_capabilities
+}
+
 fn maybe_probe_after_upsert(
     state: &crate::rpc::AppState<'_>,
     params: &serde_json::Value,
@@ -298,16 +505,15 @@ fn maybe_probe_after_upsert(
     if name.is_empty() {
         return;
     }
+    let original_name = params
+        .get("original_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty() && *s != name);
     let after = yi_agent_runtime::models::load_catalog_from(state.models_path);
     let Some(entry) = after.models.iter().find(|m| m.name == name) else {
         return;
     };
-    let fingerprint_changed = match before.models.iter().find(|m| m.name == name) {
-        Some(old) => ops::entry_fingerprint(old) != ops::entry_fingerprint(entry),
-        None => true,
-    };
-    let no_capabilities = entry.reasoning_capabilities.is_none();
-    if !(fingerprint_changed || no_capabilities) {
+    if !probe_needs_run(before, entry, name, original_name) {
         return;
     }
     // 已经在探测（比如用户刚点了「重新探测」）：别插队，那一轮结果对本条目的
@@ -597,5 +803,157 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    /// 端到端（判定 + 投递）：条目 `"A"` 的 `api_url` 改掉后，只把
+    /// `HotRefreshModel` 投给当前生效条目是 `"A"` 的活会话，且 `effective`
+    /// 带新 URL；条目 `"B"` 上的会话不受影响。
+    ///
+    /// 与 `the_probe_result_is_delivered_only_to_sessions_on_that_entry` 同款：
+    /// 真实活会话注册表 + 真实的判定/投递函数（清单在内存里构造，函数本身不碰磁盘）。
+    #[tokio::test]
+    async fn upsert_url_change_delivers_hot_refresh_to_matching_live_sessions() {
+        let mut before = catalog(&["A", "B"], "B");
+        before.models[0].api_url = "https://old.example/v1".to_string();
+        let mut after = before.clone();
+        after.models[0].api_url = "https://new.example/v1".to_string();
+
+        let sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(8);
+        let _guard_a = crate::live_sessions::LiveSessionRegistration::install(
+            std::sync::Arc::clone(&sessions),
+            "t-a",
+            Some("A".to_string()),
+            tx_a,
+        );
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(8);
+        let _guard_b = crate::live_sessions::LiveSessionRegistration::install(
+            std::sync::Arc::clone(&sessions),
+            "t-b",
+            Some("B".to_string()),
+            tx_b,
+        );
+
+        let after_entry = after.models.iter().find(|m| m.name == "A").unwrap();
+        assert!(
+            upsert_needs_live_refresh(&after, "A", None, &before, after_entry),
+            "an api_url change must trigger a live refresh"
+        );
+
+        let cfg = crate::test_support::test_config();
+        let refreshed =
+            deliver_live_model_refresh(&cfg, &after, "A", None, sessions.as_ref(), &|_| false);
+        assert_eq!(
+            refreshed,
+            vec![("t-a".to_string(), "a".to_string())],
+            "only the session on entry A is refreshed"
+        );
+
+        match rx_a.try_recv().expect("the A session must be told") {
+            crate::session::SessionCommand::HotRefreshModel {
+                effective,
+                model_ref,
+                preserve_session_effort,
+            } => {
+                assert_eq!(effective.api_url, "https://new.example/v1");
+                assert_eq!(model_ref.as_deref(), Some("A"));
+                assert!(!preserve_session_effort);
+            }
+            _ => panic!("expected HotRefreshModel"),
+        }
+        assert!(
+            rx_b.try_recv().is_err(),
+            "a session on another entry must not be touched"
+        );
+    }
+
+    /// 重命名（`original_name = "A"`, `name = "A2"`）也要触发热刷新，且指向旧名
+    /// 的会话被迁到新名：`model_ref` 变成 `"A2"`、`preserve_session_effort` 沿用
+    /// meta 判定。为 Task 3 的 `ops::upsert` 重命名语义备好派发侧证据。
+    #[tokio::test]
+    async fn rename_migrates_session_on_old_name_and_delivers_hot_refresh() {
+        let before = catalog(&["A", "B"], "B");
+        let after = catalog(&["A2", "B"], "B");
+
+        let after_entry = after.models.iter().find(|m| m.name == "A2").unwrap();
+        assert!(upsert_needs_live_refresh(
+            &after,
+            "A2",
+            Some("A"),
+            &before,
+            after_entry
+        ));
+
+        let sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _guard = crate::live_sessions::LiveSessionRegistration::install(
+            std::sync::Arc::clone(&sessions),
+            "t-a",
+            Some("A".to_string()),
+            tx,
+        );
+        let cfg = crate::test_support::test_config();
+        let refreshed =
+            deliver_live_model_refresh(&cfg, &after, "A2", Some("A"), sessions.as_ref(), &|_| true);
+        assert_eq!(refreshed, vec![("t-a".to_string(), "a2".to_string())]);
+        match rx
+            .try_recv()
+            .expect("the renamed session must be refreshed")
+        {
+            crate::session::SessionCommand::HotRefreshModel {
+                effective,
+                model_ref,
+                preserve_session_effort,
+            } => {
+                assert_eq!(effective.model, "a2");
+                assert_eq!(model_ref.as_deref(), Some("A2"));
+                assert!(preserve_session_effort);
+            }
+            _ => panic!("expected HotRefreshModel"),
+        }
+    }
+
+    /// 纯重命名（连接字段未变、能力缓存仍在）时，upsert 后的探测判定不得误触发
+    /// 重探测：`before` 的旧条目必须按 `original_name` 查找，而不是按新 `name`
+    /// 去找（按新名找不到会被误判成「新建条目」）。
+    #[test]
+    fn pure_rename_does_not_require_a_probe() {
+        let mut before = catalog(&["A", "B"], "A");
+        before.models[0].reasoning_capabilities =
+            Some(yi_agent_runtime::models::ReasoningCapabilities {
+                anthropic: Some(yi_agent_runtime::models::ChannelCapability {
+                    supported: vec!["low".into(), "high".into()],
+                    probed_at: 42,
+                    error: None,
+                }),
+                ..Default::default()
+            });
+        let mut after = before.clone();
+        after.models[0].name = "A-renamed".to_string();
+        let after_entry = after.models.iter().find(|m| m.name == "A-renamed").unwrap();
+
+        assert_eq!(
+            probe_old_entry_name("A-renamed", Some("A")),
+            "A",
+            "the old entry must be looked up by original_name"
+        );
+        assert!(
+            !probe_needs_run(&before, after_entry, "A-renamed", Some("A")),
+            "a pure rename must not trigger a re-probe"
+        );
+        // 连接字段变了（即使同时也改了名）仍必须探测。
+        let mut changed = after.clone();
+        changed.models[0].api_url = "https://other.example/v1".to_string();
+        let changed_entry = changed
+            .models
+            .iter()
+            .find(|m| m.name == "A-renamed")
+            .unwrap();
+        assert!(
+            probe_needs_run(&before, changed_entry, "A-renamed", Some("A")),
+            "a rename that also changes connection fields must still probe"
+        );
+        // 没有 original_name（从未命名）时按 name 查找，保持原语义。
+        assert_eq!(probe_old_entry_name("A", None), "A");
     }
 }

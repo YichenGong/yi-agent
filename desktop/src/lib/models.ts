@@ -214,6 +214,8 @@ export const CONTEXT_LENGTH_MAX = 10_000_000;
 /** `model/upsert` 的入参：`api_key` 省略 = 保留宿主里已有的 key。 */
 export type ModelUpsertInput = {
   name: string;
+  /** 重命名既有条目时的旧名；省略 = 按 `name` 匹配既有条目（或新增）。 */
+  original_name?: string;
   provider: "anthropic" | "openai";
   api_url: string;
   model: string;
@@ -244,6 +246,9 @@ export async function upsertModel(rpc: ModelRpc, input: ModelUpsertInput): Promi
     model: input.model,
   };
   if (input.api_key !== undefined) params.api_key = input.api_key;
+  // 同样只在显式给出时才进参数：省略 = 按 `name` 匹配既有条目（或新增），
+  // 显式给出 = 重命名该条目（宿主保留旧条目的 key）。
+  if (input.original_name !== undefined) params.original_name = input.original_name;
   // 同样只在显式给出时才进参数：省略 = 保留宿主里已有的声明。UI 未动这两个
   // 字段时（`undefined`），写入不携带它们，既有条目因此零改动。
   if (input.api_style !== undefined) params.api_style = input.api_style;
