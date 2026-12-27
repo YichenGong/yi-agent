@@ -3,7 +3,7 @@
 //! 桌面壳写盘的三处（`preferences.json`、`remote.json`、`window-state.json`）都必须
 //! 先写唯一临时名、再原子替换：进程被杀在写了一半的位置时，读者只会看到旧文件或
 //! 新文件。Windows 上杀软 / 索引器可能短暂占用目标文件，`rename` 会瞬时返回
-//! `PermissionDenied` / `AlreadyExists`（Win32 5 / 32），必须退避重试。
+//! `PermissionDenied` / `AlreadyExists`（Win32 5 / 32 / 33），必须退避重试。
 //!
 //! 退避表与 [`yi_agent_paths::fs_atomic`] 一致（8 步 10→300 ms），两处必须一起改：
 //! 全仓的原子替换语义只有这一份规则。
@@ -22,13 +22,14 @@ use std::time::Duration;
 #[cfg(windows)]
 const BACKOFF_MS: [u64; 8] = [10, 20, 30, 50, 80, 120, 200, 300];
 
-/// Win32 `ERROR_ACCESS_DENIED` (5) / `ERROR_SHARING_VIOLATION` (32)。
+/// Win32 `ERROR_ACCESS_DENIED` (5) / `ERROR_SHARING_VIOLATION` (32) /
+/// `ERROR_LOCK_VIOLATION` (33)。
 #[cfg(any(windows, test))]
 fn is_retryable_rename_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
-    ) || matches!(err.raw_os_error(), Some(5 | 32))
+    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Atomically replace `dst` with `tmp`.
@@ -174,6 +175,12 @@ mod tests {
             io::ErrorKind::NotFound,
             "missing",
         )));
+    }
+
+    #[test]
+    fn lock_violation_33_is_retryable() {
+        let err = io::Error::from_raw_os_error(33);
+        assert!(is_retryable_rename_error(&err));
     }
 
     #[test]
