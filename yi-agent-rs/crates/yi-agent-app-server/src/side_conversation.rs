@@ -80,6 +80,7 @@ pub fn wire_item(item: &SideItem) -> SideResult<crate::protocol::Item> {
             result: result.clone(),
             images: Vec::new(),
             truncated: false,
+            generating_tokens: None,
         },
         // The truncation note was already charged to the budget when the item was
         // built; only a fixed prefix is added here.

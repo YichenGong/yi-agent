@@ -3828,6 +3828,7 @@ async fn compact_tool_calls_can_be_rehydrated_with_thread_read_item() {
                         result: Some("ok".into()),
                         images: Vec::new(),
                         truncated: false,
+                        generating_tokens: None,
                     },
                     Item::AgentMessage {
                         id: "note-1".into(),

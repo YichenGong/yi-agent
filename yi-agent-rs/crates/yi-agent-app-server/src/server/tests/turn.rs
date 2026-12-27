@@ -1742,7 +1742,12 @@ async fn permission_timeout_defaults_to_deny() {
     .await;
 
     let mut saw_request = false;
-    let mut saw_tool_started = false;
+    // A streaming tool call opens a WIP card (`generating_tokens: Some(..)`)
+    // while the model is still emitting its arguments — i.e. before the
+    // approval dialog. Execution only starts once the full `ToolCall` arrives,
+    // which carries `generating_tokens: None`; a denied tool must never reach it.
+    let mut saw_execution_start = false;
+    let mut closed_denied_as_failed = false;
     for _ in 0..20 {
         let v = h.read_value().await;
         match v.get("method").and_then(|m| m.as_str()) {
@@ -1752,7 +1757,10 @@ async fn permission_timeout_defaults_to_deny() {
                 break;
             }
             Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
-                saw_tool_started = true;
+                let item = &v["params"]["item"];
+                if item.get("generating_tokens").is_none() {
+                    saw_execution_start = true;
+                }
             }
             _ => {}
         }
@@ -1768,7 +1776,20 @@ async fn permission_timeout_defaults_to_deny() {
         let v = h.read_value().await;
         match v.get("method").and_then(|m| m.as_str()) {
             Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
-                saw_tool_started = true;
+                let item = &v["params"]["item"];
+                if item.get("generating_tokens").is_none() {
+                    saw_execution_start = true;
+                }
+            }
+            Some("item/completed")
+                if v["params"]["item"]["type"] == "toolCall"
+                    && v["params"]["item"]["status"] == "failed" =>
+            {
+                assert!(
+                    v["params"]["item"].get("generating_tokens").is_none(),
+                    "completed tool items must not carry generating_tokens: {v}"
+                );
+                closed_denied_as_failed = true;
             }
             Some("turn/completed") => {
                 completed = Some(v);
@@ -1783,8 +1804,12 @@ async fn permission_timeout_defaults_to_deny() {
         "the agent must not hang after a permission timeout"
     );
     assert!(
-        !saw_tool_started,
-        "a denied tool must not emit an item/started toolCall item"
+        !saw_execution_start,
+        "a denied tool must never reach execution start (generating_tokens: None)"
+    );
+    assert!(
+        closed_denied_as_failed,
+        "the streaming WIP card of a denied tool must close as failed"
     );
     h.shutdown().await;
 }
@@ -5631,8 +5656,18 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
         Some("completed"),
         "the turn itself must complete normally"
     );
+    // A streaming tool call emits several `item/started` updates for the same
+    // `call_id` (WIP card opened at ToolCallStart, then summary/token progress,
+    // then the full input). Dedupe preserving first-seen order: the batch must
+    // still appear in order and nothing may be swallowed.
+    let mut ordered_calls: Vec<&str> = Vec::new();
+    for call in &started_calls {
+        if !ordered_calls.contains(&call.as_str()) {
+            ordered_calls.push(call.as_str());
+        }
+    }
     assert_eq!(
-        started_calls,
+        ordered_calls,
         vec!["call-read-1", "call-write-ok", "call-write-err"],
         "live_preview must not swallow ToolCall for write/edit, and must preserve batch order"
     );
@@ -6058,8 +6093,17 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
 
     // Every `bash` call still surfaces as a normal tool card: observing must never
     // swallow the event that produces it.
+    // Streaming emits several `item/started` updates per `call_id` (WIP card +
+    // progress); dedupe preserving first-seen order to check nothing was swallowed
+    // and the batch order held.
+    let mut ordered_calls: Vec<&str> = Vec::new();
+    for call in &started_calls {
+        if !ordered_calls.contains(&call.as_str()) {
+            ordered_calls.push(call.as_str());
+        }
+    }
     assert_eq!(
-        started_calls,
+        ordered_calls,
         vec!["call-bash-readonly", "call-bash-mutate", "call-bash-fail"],
         "live_preview must not swallow bash ToolCall events, and must preserve batch order"
     );

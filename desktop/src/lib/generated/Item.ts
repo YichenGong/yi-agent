@@ -16,7 +16,14 @@ export type Item = { "type": "userMessage", id: string, text: string, attachment
  * `serde(default)` 就自动生成 `truncated?: boolean`，而该属性只接受
  * `Option<T>` 字段（用在 `bool` 上是编译错误）。
  */
-truncated?: boolean, } | { "type": "userInterjection", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, links?: Array<InlineLink>, } | { "type": "thinking", id: string, 
+truncated?: boolean, 
+/**
+ * 模型正在流式生成该工具调用的入参时已累积的估算 token 数。
+ *
+ * 仅在流式生成阶段存在（`Some(n)`）；进入实际执行与终态时恒为 `None`，
+ * `skip_serializing_if = "Option::is_none"` 保证落盘历史与完成态 JSON 逐字节不变。
+ */
+generating_tokens?: number, } | { "type": "userInterjection", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, links?: Array<InlineLink>, } | { "type": "thinking", id: string, 
 /**
  * 展示用明文（`display:"omitted"` 时为空串）。
  */

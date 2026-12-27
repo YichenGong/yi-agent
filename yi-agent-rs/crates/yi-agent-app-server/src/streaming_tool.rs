@@ -5,9 +5,6 @@
 //! running token estimate. Both must be derived from partial JSON fragments
 //! without waiting for the whole payload to arrive.
 
-// TODO(Task 3): remove this allow once `translate.rs` wires the module in.
-#![allow(dead_code)]
-
 use yi_agent_core::token_estimate::IncrementalTokenCounter;
 
 pub(crate) const STREAM_TOKEN_EMIT_STEP: u32 = 32;

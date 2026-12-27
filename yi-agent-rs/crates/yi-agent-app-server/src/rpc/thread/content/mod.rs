@@ -63,6 +63,7 @@ fn compact_tool_call_item(item: Item) -> Item {
         result,
         images,
         truncated,
+        generating_tokens,
     } = item
     else {
         return item;
@@ -117,6 +118,7 @@ fn compact_tool_call_item(item: Item) -> Item {
         result,
         images,
         truncated: changed,
+        generating_tokens,
     }
 }
 
@@ -916,6 +918,7 @@ mod compact_tool_calls_tests {
             result,
             images: Vec::new(),
             truncated: false,
+            generating_tokens: None,
         }
     }
 

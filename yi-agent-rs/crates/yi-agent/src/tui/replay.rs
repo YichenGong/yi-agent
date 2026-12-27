@@ -149,6 +149,7 @@ mod tests {
             result: result.map(str::to_string),
             images: Vec::new(),
             truncated: false,
+            generating_tokens: None,
         }
     }
 

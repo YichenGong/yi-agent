@@ -197,6 +197,21 @@ pub(crate) async fn write_notification(
         let _ = hub.broadcast_await(key, frame).await;
     } else if matches!(
         n,
+        Notification::ItemStarted {
+            item: crate::protocol::Item::ToolCall {
+                generating_tokens: Some(_),
+                ..
+            },
+            ..
+        }
+    ) {
+        // 流式工具入参进度帧：与 `item/delta` 同为可丢的进度（节流到每 32 token
+        // 一帧，后续帧或完整入参的 `ItemStarted` 会覆盖它）。若走
+        // `broadcast_required`，队列满时 driver 会在到达审批/执行前空等背压，
+        // 白白推迟审批与工具执行。
+        hub.broadcast_for(key, frame);
+    } else if matches!(
+        n,
         Notification::ItemStarted { .. }
             | Notification::ItemCompleted { .. }
             | Notification::ItemsCompleted { .. }

@@ -1584,6 +1584,13 @@ pub enum Item {
         /// `Option<T>` 字段（用在 `bool` 上是编译错误）。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         truncated: bool,
+        /// 模型正在流式生成该工具调用的入参时已累积的估算 token 数。
+        ///
+        /// 仅在流式生成阶段存在（`Some(n)`）；进入实际执行与终态时恒为 `None`，
+        /// `skip_serializing_if = "Option::is_none"` 保证落盘历史与完成态 JSON 逐字节不变。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        generating_tokens: Option<u32>,
     },
     /// A user message that arrived mid-turn, rendered as its own bubble so it is
     /// not confused with the message that opened the turn.
@@ -1914,6 +1921,7 @@ mod tests {
             result: None,
             images: Vec::new(),
             truncated: false,
+            generating_tokens: None,
         };
         let v: Value = serde_json::to_value(&item).unwrap();
         assert_eq!(v["type"], "toolCall");
