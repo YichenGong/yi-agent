@@ -3578,6 +3578,80 @@ fn runtime_failure_alert_does_not_swallow_the_dismissing_key() {
     );
 }
 
+/// The failure reaches the user as a non-blocking transcript separator only.
+/// There must be no centered modal: it covered the transcript and demanded a
+/// keypress before the user could keep typing.
+#[test]
+fn runtime_unavailable_renders_transcript_notice_without_modal_popup() {
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    agent_tx
+        .try_send(AgentEvent::SubagentRuntimeUnavailable {
+            stage: "runtime attach".into(),
+            cause: "pipe busy".into(),
+        })
+        .unwrap();
+    drop(agent_tx);
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
+    let events = ScriptedEvents {
+        events: Rc::new(RefCell::new(vec![Event::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        ))])),
+    };
+    let title = crate::tui::title::TitleHandle::disabled();
+
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        &snapshot_for_tests(),
+        &catalog_for_tests(),
+    )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
+    .unwrap();
+
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    let screen: String = screen.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !screen.contains("按任意键继续"),
+        "a centered modal popup is still drawn: {screen}"
+    );
+    assert!(
+        screen.contains("重启yi-agent后即可用"),
+        "the transcript restart notice is missing: {screen}"
+    );
+    assert!(
+        screen.contains(crate::build_info::VERSION),
+        "the transcript notice must carry the running version: {screen}"
+    );
+}
+
 /// Collects every `Separator` label pushed into history.
 fn separator_labels(history: &HistoryState) -> Vec<String> {
     history
@@ -12063,97 +12137,6 @@ mod model_picker {
     }
 }
 
-#[cfg(test)]
-mod runtime_restart_notice_tests {
-    use super::*;
-
-    /// The failure can land many turns into a long session, where a
-    /// transcript separator is appended off-screen and never seen. The alert
-    /// is a popup so it is guaranteed to be on the visible screen.
-    #[test]
-    fn the_failure_alert_is_rendered_into_the_viewport() {
-        use ratatui::backend::TestBackend;
-
-        let backend = TestBackend::new(100, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| {
-                render_runtime_notice_popup(
-                    f,
-                    crate::tui::subagents::RUNTIME_RESTART_NOTICE,
-                    ratatui::layout::Rect::new(0, 0, 100, 30),
-                );
-            })
-            .unwrap();
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        let screen: String = screen.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            screen.contains("重启yi-agent后即可用"),
-            "the restart remedy is not on screen: {screen}"
-        );
-    }
-
-    /// The version must sit on the same line as the remedy it qualifies.
-    ///
-    /// A stale binary and a broken one print the same remedy, so the version is
-    /// the only thing that tells them apart. A fixed width sized for the bare
-    /// remedy wraps the notice, which moves the version onto its own line --
-    /// separated from the "restart" advice it is supposed to qualify. Asserting
-    /// only "the version is somewhere on screen" passes either way, so this
-    /// asserts row equality instead.
-    #[test]
-    fn the_failure_alert_keeps_the_version_on_the_remedys_line() {
-        use ratatui::backend::TestBackend;
-
-        let text = crate::tui::subagents::runtime_restart_notice_text();
-        let backend = TestBackend::new(120, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| {
-                render_runtime_notice_popup(f, &text, ratatui::layout::Rect::new(0, 0, 120, 30));
-            })
-            .unwrap();
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        let screen: String = screen.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            screen.contains(crate::build_info::VERSION),
-            "the version is missing from the popup: {screen}"
-        );
-
-        // Compare rows cell-by-cell instead of by string offset: the notice is
-        // CJK, so one glyph spans two buffer cells and a char-indexed offset
-        // would land on the wrong row.
-        let buffer = terminal.backend().buffer();
-        let width = buffer.area.width as usize;
-        let row_of = |needle: &str| -> Option<usize> {
-            let first = needle.chars().next()?;
-            buffer
-                .content
-                .iter()
-                .position(|cell| cell.symbol().starts_with(first))
-                .map(|index| index / width)
-        };
-        let remedy_row = row_of("重启").expect("the remedy must be rendered");
-        let version_row = row_of(crate::build_info::VERSION).expect("the version must be rendered");
-        assert_eq!(
-            remedy_row, version_row,
-            "the version wrapped onto its own line, away from the remedy it qualifies"
-        );
-    }
-}
-
 /// 终端通知的纯逻辑：事件 → 候选通知、焦点 → 是否发送。
 #[cfg(test)]
 mod notification_tests {
@@ -13802,4 +13785,177 @@ fn route_persistent_event_tracks_sleep_and_mode() {
         &mut sleeping,
     );
     assert!(!persistent);
+}
+
+// ----- Windows KeyEventKind::Release regression tests -----
+
+fn scripted_key(code: KeyCode, mods: KeyModifiers, kind: crossterm::event::KeyEventKind) -> Event {
+    Event::Key(KeyEvent::new_with_kind(code, mods, kind))
+}
+
+/// Windows delivers a `Release` after every `Press`. Typing "hi" + Enter must
+/// submit exactly one turn with "hi": a release must not type its letter a
+/// second time (`"hhii"`), nor submit a second empty turn when Enter is
+/// released.
+#[test]
+fn windows_key_release_events_do_not_duplicate_typed_characters() {
+    use crossterm::event::KeyEventKind::{Press, Release};
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
+    let events = ScriptedEvents {
+        // `ScriptedEvents::poll` pops from the back, so this is the
+        // delivery order: h↓ h↑ i↓ i↑ Enter↓ Enter↑ Ctrl+Q↓.
+        events: Rc::new(RefCell::new(vec![
+            scripted_key(KeyCode::Char('q'), KeyModifiers::CONTROL, Press),
+            scripted_key(KeyCode::Enter, KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Enter, KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('i'), KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Char('i'), KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('h'), KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Char('h'), KeyModifiers::NONE, Press),
+        ])),
+    };
+
+    let title = crate::tui::title::TitleHandle::disabled();
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        &snapshot_for_tests(),
+        &catalog_for_tests(),
+    )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
+    .unwrap();
+
+    assert_eq!(
+        input_rx.try_recv().unwrap(),
+        "hi",
+        "each release must not type its letter a second time"
+    );
+    assert!(
+        input_rx.try_recv().is_err(),
+        "Enter Release must not submit a second (empty) turn"
+    );
+}
+
+/// On Windows a first Ctrl+C arrives as Press then Release. The Release must
+/// not look like a second Ctrl+C that quits; typing must still work and the
+/// Enter submits "ok". Ctrl+Q is what finally exits.
+#[test]
+fn windows_ctrl_c_release_does_not_immediately_quit() {
+    use crossterm::event::KeyEventKind::{Press, Release};
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
+    let events = ScriptedEvents {
+        // `ScriptedEvents::poll` pops from the back, so this is the delivery
+        // order: Ctrl+C↓ ↑, o↓ ↑, k↓ ↑, Enter↓ ↑, Ctrl+Q↓.
+        events: Rc::new(RefCell::new(vec![
+            scripted_key(KeyCode::Char('q'), KeyModifiers::CONTROL, Press),
+            scripted_key(KeyCode::Enter, KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Enter, KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('k'), KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Char('k'), KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('o'), KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Char('o'), KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('c'), KeyModifiers::CONTROL, Release),
+            scripted_key(KeyCode::Char('c'), KeyModifiers::CONTROL, Press),
+        ])),
+    };
+
+    let title = crate::tui::title::TitleHandle::disabled();
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        &snapshot_for_tests(),
+        &catalog_for_tests(),
+    )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
+    .unwrap();
+
+    assert_eq!(
+        input_rx.try_recv().unwrap(),
+        "ok",
+        "Ctrl+C Release must not quit the app before the typed text is submitted"
+    );
+}
+
+/// `side_flow::handle_side_key` is reachable directly (and reusable outside
+/// the main loop), so it must drop `KeyEventKind::Release` itself.
+#[test]
+fn side_flow_ignores_key_release_events() {
+    use crossterm::event::KeyEventKind::{Press, Release};
+
+    let mut side = SideSession::new(TuiTheme::DARK);
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(4);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(4);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(4);
+    let channels = TuiChannels::from_senders(
+        &input_tx,
+        &interrupt_tx,
+        &kill_tx,
+        &control_tx,
+        &decision_tx,
+    );
+    let mut popup = None;
+
+    for (ch, kind) in [('h', Press), ('h', Release), ('i', Press), ('i', Release)] {
+        handle_side_key(
+            KeyEvent::new_with_kind(KeyCode::Char(ch), KeyModifiers::NONE, kind),
+            &mut side,
+            &channels,
+            &mut popup,
+            80,
+        );
+    }
+
+    assert_eq!(
+        side.input.buffer, "hi",
+        "a release must not type its letter a second time into the side input"
+    );
 }

@@ -545,10 +545,6 @@ impl TuiApp {
             );
             f.render_widget(input_line, chunks[INPUT_CHUNK]);
 
-            if let Some(text) = &self.popups.runtime_notice_popup {
-                render_runtime_notice_popup(f, text, chunks[0]);
-            }
-
             if let Some(picker) = &self.popups.model_picker {
                 render_model_picker(f, picker, chunks[0], self.env.theme);
             }

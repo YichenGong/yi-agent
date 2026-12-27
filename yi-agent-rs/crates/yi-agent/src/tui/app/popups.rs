@@ -275,11 +275,6 @@ pub(crate) struct PopupStack {
     /// The socket cache, background action channel, and snapshot poller behind
     /// the subagent tab.
     pub(crate) trace_runtime: TraceRuntime,
-    /// A one-shot alert shown when the runtime the user asked for fails to come
-    /// up. It must be a popup, not only a history line: the failure can land
-    /// many turns into a long session, where a separator appended to the
-    /// transcript appears off-screen and is never seen.
-    pub(crate) runtime_notice_popup: Option<String>,
     /// `/model add` 的向导。与 `runtime_popup` 平级：都是「吃掉所有按键的
     /// 模态」，但向导只处理自己的状态机。
     pub(crate) model_wizard: Option<crate::tui::model_wizard::ModelWizard>,
@@ -297,7 +292,6 @@ impl PopupStack {
             subagent_children: SubagentListState::default(),
             trace_streams: None,
             trace_runtime: TraceRuntime::default(),
-            runtime_notice_popup: None,
             model_wizard: None,
             model_probe: None,
             model_picker: None,
@@ -644,53 +638,6 @@ pub(crate) fn refresh_process_snapshots(
             }
         }
     }
-}
-
-/// Renders the one-shot "runtime could not start" alert over the transcript.
-///
-/// Deliberately the same shape as the startup dialog: the two report the same
-/// subject (the local runtime) and the user should not have to learn two
-/// visual grammars for it.
-pub(crate) fn render_runtime_notice_popup(
-    f: &mut ratatui::Frame<'_>,
-    text: &str,
-    area: ratatui::layout::Rect,
-) {
-    // Width follows the text so the notice stays on one line. The fixed 58 was
-    // sized for the bare remedy; with the running version appended the text
-    // needs ~63 columns, so 58 wrapped it onto a second line and split the
-    // version away from what it qualifies ("restart" is useless advice for a
-    // stale binary). Wrapping is not truncation, so nothing was lost -- but the
-    // one piece of diagnostic information ended up on a line of its own.
-    // Still capped so a long line cannot cover the screen.
-    // +2 for the block's left/right borders. Display width, not char count:
-    // the notice is Chinese, and a CJK glyph occupies two terminal cells.
-    let text_width: u16 = text
-        .chars()
-        .map(|c| if c.is_ascii() { 1u16 } else { 2u16 })
-        .sum();
-    let needed = text_width + 2;
-    let box_w = needed.max(58).min(area.width.saturating_sub(4));
-    let box_h = 5u16.min(area.height.max(1));
-    let box_x = area.x + (area.width.saturating_sub(box_w)) / 2;
-    let box_y = area.y + (area.height.saturating_sub(box_h)) / 3;
-    let box_area = ratatui::layout::Rect {
-        x: box_x,
-        y: box_y,
-        width: box_w,
-        height: box_h,
-    };
-    f.render_widget(Clear, box_area);
-    f.render_widget(
-        ratatui::widgets::Paragraph::new(ratatui::text::Line::raw(text.to_string()))
-            .wrap(ratatui::widgets::Wrap { trim: true })
-            .block(
-                ratatui::widgets::Block::default()
-                    .borders(ratatui::widgets::Borders::ALL)
-                    .title("子 Agent runtime 未启用（按任意键继续）"),
-            ),
-        box_area,
-    );
 }
 
 pub(crate) fn render_runtime_popup(
