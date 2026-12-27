@@ -1216,7 +1216,9 @@ fn quote_cmd_arg(arg: &str) -> String {
             '%' => {
                 // `%VAR%` 在 cmd 第 1 阶段展开，caret 拦不住；用零长度子串
                 // `%cd:~,%` 打断变量配对（与 Rust std 的批处理参数转义同法）。
-                // 代价：孤立的单个 `%` 也会被展开成空串（与 Rust std 相同 tradeoff）。
+                // 单个 `%` 展开为 `%%cd:~,%`：cmd 先见 `%%` 留下字面量 `%`，
+                // 余下的 `%cd:~,%` 取零长度子串展开为空，故字面 `%` 得以保留
+                // （unit test `quote_cmd_arg_preserves_lone_percent` 断言）。
                 out.push_str("%%cd:~,%");
                 backslashes = 0;
             }
@@ -3609,6 +3611,26 @@ mod windows_command_tests {
             crt_parse_args(&expanded),
             vec![arg.to_string()],
             "the literal %PATH% must survive cmd.exe, got: {expanded:?} (escaped: {escaped:?})"
+        );
+    }
+
+    #[test]
+    fn quote_cmd_arg_preserves_lone_percent() {
+        let arg = "50%";
+        let lookup = |name: &str| match name {
+            "cd" => Some(r"C:\work".to_string()),
+            _ => None,
+        };
+
+        // 未转义的孤立 `%` 在 cmd 第 1 阶段是字面量：模拟器先证明这一点。
+        assert_eq!(cmd_expand_percent(arg, lookup), arg);
+
+        let escaped = quote_cmd_arg(arg);
+        let expanded = cmd_expand_percent(&escaped, lookup);
+        assert_eq!(
+            crt_parse_args(&expanded),
+            vec![arg.to_string()],
+            "a lone % must survive cmd.exe, got: {expanded:?} (escaped: {escaped:?})"
         );
     }
 

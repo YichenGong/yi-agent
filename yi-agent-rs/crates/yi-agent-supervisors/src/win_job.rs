@@ -83,13 +83,15 @@ pub(crate) fn resume_process_threads(pid: u32) -> io::Result<()> {
                 // SAFETY: `thread` is a live thread handle with
                 // THREAD_SUSPEND_RESUME access.
                 let previous = unsafe { ResumeThread(thread) };
-                // SAFETY: `thread` is owned by this call and no longer needed.
-                unsafe { CloseHandle(thread) };
                 if previous == u32::MAX {
+                    // Capture the error before CloseHandle, which may clobber
+                    // the thread-local last error.
                     first_error.get_or_insert_with(io::Error::last_os_error);
                 } else {
                     resumed += 1;
                 }
+                // SAFETY: `thread` is owned by this call and no longer needed.
+                unsafe { CloseHandle(thread) };
             }
         }
         // SAFETY: `snapshot` and `entry` remain valid across iterations.

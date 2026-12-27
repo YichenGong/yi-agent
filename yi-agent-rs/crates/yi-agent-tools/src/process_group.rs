@@ -60,7 +60,7 @@ pub fn suspended_no_window_flags() -> u32 {
 /// Configure a tokio command to spawn a suspended, windowless child on Windows.
 ///
 /// On Unix the command is left untouched: there is no `CREATE_SUSPENDED`, and
-/// `configure_process_group` is its own no-op there.
+/// `configure_no_window_with_flags` is a no-op there.
 pub fn configure_tokio_no_window_suspended(cmd: &mut Command) {
     yi_agent_paths::process_util::configure_no_window_with_flags(
         cmd.as_std_mut(),
@@ -107,12 +107,14 @@ pub fn resume_process_threads(pid: u32) -> std::io::Result<()> {
                 first_error.get_or_insert_with(std::io::Error::last_os_error);
             } else {
                 let previous = unsafe { ResumeThread(thread) };
-                unsafe { CloseHandle(thread) };
                 if previous == u32::MAX {
+                    // Capture the error before CloseHandle, which may clobber
+                    // the thread-local last error.
                     first_error.get_or_insert_with(std::io::Error::last_os_error);
                 } else {
                     resumed += 1;
                 }
+                unsafe { CloseHandle(thread) };
             }
         }
         more = unsafe { Thread32Next(snapshot, &mut entry) };

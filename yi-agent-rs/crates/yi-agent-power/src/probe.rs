@@ -65,6 +65,9 @@ pub fn is_virtual_interface(name: &str) -> bool {
         "km-test loopback",
         "pseudo-interface",
         "nordlynx",
+        "clash",
+        "sing-box",
+        "mihomo",
     ];
     PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || {
         let lower = name.to_lowercase();
@@ -770,6 +773,9 @@ mod tests {
             "Tailscale",
             "ZeroTier One [abc]",
             "Hyper-V Virtual Ethernet Adapter",
+            "Clash",
+            "sing-box",
+            "mihomo",
         ] {
             assert!(
                 is_virtual_interface(name),

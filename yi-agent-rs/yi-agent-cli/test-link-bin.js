@@ -495,6 +495,12 @@ test('entry.js: resolves binaries/yi-agent (no suffix) on darwin-x64', () => {
     const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
     assert.equal(report.file, binPath);
     assert.match(report.file, /yi-agent$/);
+    // Unix 维持分支前默认行为：不安装 SIGINT 监听，让终端把信号照常交给子进程。
+    assert.equal(
+      report.sigintListeners,
+      0,
+      `expected no SIGINT listener on Unix, got ${report.sigintListeners}`
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
