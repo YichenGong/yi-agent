@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { RpcClient } from "../lib/rpc";
+import { t } from "../lib/i18n";
 import { useSideSession, type ResolvedTarget } from "./useSideSession";
 
 afterEach(cleanup);
@@ -328,5 +329,149 @@ describe("useSideSession", () => {
       await first;
     });
     expect(result.current.active?.running).toBe(true);
+  });
+
+  it("stop reports a visible error instead of silently returning when disconnected", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", usage }),
+      "side/turnStart": () => ({ side_id: "s1", turn_id: "turn-1" }),
+    });
+    let connected = true;
+    const { result } = renderHook(() =>
+      useSideSession({
+        resolveTarget: () =>
+          connected ? target(client) : null,
+        parentId: "t1",
+        navRev: 0,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.open("q");
+    });
+    expect(result.current.active?.running).toBe(true);
+    connected = false;
+
+    await act(async () => {
+      await result.current.stop();
+    });
+
+    expect(result.current.active?.error?.message).toBe(t("input.stopUnavailable"));
+    expect(result.current.active?.stopping).toBe(false);
+  });
+
+  it("stop sets stopping while side/turnInterrupt is in flight and ignores duplicate clicks", async () => {
+    const pendingInterrupt = deferred<unknown>();
+    const { client, calls } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", usage }),
+      "side/turnStart": () => ({ side_id: "s1", turn_id: "turn-1" }),
+      "side/turnInterrupt": () => pendingInterrupt.promise,
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+
+    await act(async () => {
+      await result.current.open("q");
+    });
+    expect(result.current.active?.stopping).toBe(false);
+
+    let first!: Promise<void>;
+    act(() => {
+      first = result.current.stop();
+      void result.current.stop();
+    });
+    expect(result.current.active?.stopping).toBe(true);
+    expect(calls.filter((c) => c.method === "side/turnInterrupt")).toHaveLength(1);
+
+    await act(async () => {
+      pendingInterrupt.resolve({ ok: true, alreadyIdle: false });
+      await first;
+    });
+    // The turn is still running until turnCompleted arrives.
+    expect(result.current.active?.running).toBe(true);
+    expect(result.current.active?.stopping).toBe(true);
+  });
+
+  it("stop self-heals running and stopping when side/turnInterrupt reports alreadyIdle", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", usage }),
+      "side/turnStart": () => ({ side_id: "s1", turn_id: "turn-1" }),
+      "side/turnInterrupt": () => ({ ok: true, alreadyIdle: true }),
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+
+    await act(async () => {
+      await result.current.open("q");
+    });
+    expect(result.current.active?.running).toBe(true);
+
+    await act(async () => {
+      await result.current.stop();
+    });
+
+    expect(result.current.active?.running).toBe(false);
+    expect(result.current.active?.stopping).toBe(false);
+    expect(result.current.active?.status).toBe("idle");
+  });
+
+  it("stop clears stopping and reports the error when side/turnInterrupt rejects", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", usage }),
+      "side/turnStart": () => ({ side_id: "s1", turn_id: "turn-1" }),
+      "side/turnInterrupt": () => {
+        throw new Error("boom");
+      },
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+
+    await act(async () => {
+      await result.current.open("q");
+    });
+
+    await act(async () => {
+      await result.current.stop();
+    });
+
+    expect(result.current.active?.stopping).toBe(false);
+    expect(result.current.active?.error?.message).toBe("boom");
+  });
+
+  it("stop times out after 10s and clears stopping with a timeout error", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = fakeClient({
+        "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", usage }),
+        "side/turnStart": () => ({ side_id: "s1", turn_id: "turn-1" }),
+        "side/turnInterrupt": () => new Promise(() => {}),
+      });
+      const { result } = renderHook(() =>
+        useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+      );
+
+      await act(async () => {
+        await result.current.open("q");
+      });
+
+      let stopping!: Promise<void>;
+      act(() => {
+        stopping = result.current.stop();
+      });
+      expect(result.current.active?.stopping).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await stopping;
+      });
+
+      expect(result.current.active?.stopping).toBe(false);
+      expect(result.current.active?.error?.message).toBe(t("input.stopTimeout"));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

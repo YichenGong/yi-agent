@@ -759,7 +759,7 @@ impl SideManager {
         owner: &str,
         side_id: &str,
         turn_id: Option<&str>,
-    ) -> SideResult<()> {
+    ) -> SideResult<bool> {
         let open = match self.locate(side_id) {
             Located::Open(open) => open,
             Located::Closing { owner: slot_owner } => {
@@ -797,13 +797,16 @@ impl SideManager {
         };
         if let Some(id) = target {
             let mut runner = open.runner.lock().await;
-            runner.interrupt(&id).await?;
+            let delivered = runner.interrupt(&id).await?;
             // Only bump the idle clock when an interrupt was actually delivered;
             // otherwise a client looping `interrupt` on an idle side could defeat
             // the 30-minute sweep.
-            self.touch(&open);
+            if delivered {
+                self.touch(&open);
+            }
+            return Ok(!delivered);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Close a side by id or by parent, honoring ownership.

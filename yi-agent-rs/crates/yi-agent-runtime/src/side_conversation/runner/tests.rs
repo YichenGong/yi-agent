@@ -688,3 +688,37 @@ async fn side_close_refuses_to_claim_closed_when_the_join_is_unconfirmed() {
     assert_eq!(runner.status(), SideStatus::Closed);
     drop(events);
 }
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_reports_whether_an_active_turn_was_stopped() {
+    let fixture = Fixture::new();
+
+    // An idle runner has nothing to stop: already idle.
+    let (source, _provider) = source_with_pending_provider();
+    let mut idle = fixture.runner(source).await;
+    assert!(
+        !idle.interrupt("turn-a").await.unwrap(),
+        "no active turn => not delivered (already idle)"
+    );
+
+    // An active runner returns true; a stale turn id returns false and leaves
+    // the newer turn running; a repeat interrupt on the same stopping turn is
+    // idempotent and still reports true.
+    let (source, provider) = source_with_pending_provider();
+    let mut runner = fixture.runner(source).await;
+    let events = runner
+        .start_turn("turn-a".into(), "问题".into())
+        .await
+        .unwrap();
+    provider.entered().await;
+
+    assert!(!runner.interrupt("turn-old").await.unwrap());
+    assert!(runner.interrupt("turn-a").await.unwrap());
+    assert!(
+        runner.interrupt("turn-a").await.unwrap(),
+        "a repeated interrupt on the stopping turn stays true"
+    );
+    runner.wait_quiescent().await.unwrap();
+    assert!(!runner.interrupt("turn-a").await.unwrap());
+    drop(events);
+}

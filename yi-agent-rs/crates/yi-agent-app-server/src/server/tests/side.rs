@@ -356,6 +356,11 @@ async fn open_turn_interrupt_close_delivers_only_to_the_owner() {
     )
     .await;
     assert_eq!(interrupted["result"]["ok"], serde_json::json!(true));
+    assert_eq!(
+        interrupted["result"]["alreadyIdle"],
+        serde_json::json!(true),
+        "an interrupted completed turn reports alreadyIdle"
+    );
 
     // 关闭：拿到 closed，并收到唯一一帧 side/closed。
     let closed = call(
