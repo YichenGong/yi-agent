@@ -13786,3 +13786,176 @@ fn route_persistent_event_tracks_sleep_and_mode() {
     );
     assert!(!persistent);
 }
+
+// ----- Windows KeyEventKind::Release regression tests -----
+
+fn scripted_key(code: KeyCode, mods: KeyModifiers, kind: crossterm::event::KeyEventKind) -> Event {
+    Event::Key(KeyEvent::new_with_kind(code, mods, kind))
+}
+
+/// Windows delivers a `Release` after every `Press`. Typing "hi" + Enter must
+/// submit exactly one turn with "hi": a release must not type its letter a
+/// second time (`"hhii"`), nor submit a second empty turn when Enter is
+/// released.
+#[test]
+fn windows_key_release_events_do_not_duplicate_typed_characters() {
+    use crossterm::event::KeyEventKind::{Press, Release};
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
+    let events = ScriptedEvents {
+        // `ScriptedEvents::poll` pops from the back, so this is the
+        // delivery order: h↓ h↑ i↓ i↑ Enter↓ Enter↑ Ctrl+Q↓.
+        events: Rc::new(RefCell::new(vec![
+            scripted_key(KeyCode::Char('q'), KeyModifiers::CONTROL, Press),
+            scripted_key(KeyCode::Enter, KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Enter, KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('i'), KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Char('i'), KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('h'), KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Char('h'), KeyModifiers::NONE, Press),
+        ])),
+    };
+
+    let title = crate::tui::title::TitleHandle::disabled();
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        &snapshot_for_tests(),
+        &catalog_for_tests(),
+    )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
+    .unwrap();
+
+    assert_eq!(
+        input_rx.try_recv().unwrap(),
+        "hi",
+        "each release must not type its letter a second time"
+    );
+    assert!(
+        input_rx.try_recv().is_err(),
+        "Enter Release must not submit a second (empty) turn"
+    );
+}
+
+/// On Windows a first Ctrl+C arrives as Press then Release. The Release must
+/// not look like a second Ctrl+C that quits; typing must still work and the
+/// Enter submits "ok". Ctrl+Q is what finally exits.
+#[test]
+fn windows_ctrl_c_release_does_not_immediately_quit() {
+    use crossterm::event::KeyEventKind::{Press, Release};
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let project = tempfile::TempDir::new().unwrap();
+    let events = ScriptedEvents {
+        // `ScriptedEvents::poll` pops from the back, so this is the delivery
+        // order: Ctrl+C↓ ↑, o↓ ↑, k↓ ↑, Enter↓ ↑, Ctrl+Q↓.
+        events: Rc::new(RefCell::new(vec![
+            scripted_key(KeyCode::Char('q'), KeyModifiers::CONTROL, Press),
+            scripted_key(KeyCode::Enter, KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Enter, KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('k'), KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Char('k'), KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('o'), KeyModifiers::NONE, Release),
+            scripted_key(KeyCode::Char('o'), KeyModifiers::NONE, Press),
+            scripted_key(KeyCode::Char('c'), KeyModifiers::CONTROL, Release),
+            scripted_key(KeyCode::Char('c'), KeyModifiers::CONTROL, Press),
+        ])),
+    };
+
+    let title = crate::tui::title::TitleHandle::disabled();
+    TuiTestHarness::new(
+        agent_rx,
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        &snapshot_for_tests(),
+        &catalog_for_tests(),
+    )
+    .process_manager(yi_agent_tools::ProcessManager::new(
+        project.path().to_path_buf(),
+    ))
+    .workdir(project.path().to_path_buf())
+    .title(title)
+    .run(&mut terminal, &events)
+    .unwrap();
+
+    assert_eq!(
+        input_rx.try_recv().unwrap(),
+        "ok",
+        "Ctrl+C Release must not quit the app before the typed text is submitted"
+    );
+}
+
+/// `side_flow::handle_side_key` is reachable directly (and reusable outside
+/// the main loop), so it must drop `KeyEventKind::Release` itself.
+#[test]
+fn side_flow_ignores_key_release_events() {
+    use crossterm::event::KeyEventKind::{Press, Release};
+
+    let mut side = SideSession::new(TuiTheme::DARK);
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(4);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(4);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(4);
+    let channels = TuiChannels::from_senders(
+        &input_tx,
+        &interrupt_tx,
+        &kill_tx,
+        &control_tx,
+        &decision_tx,
+    );
+    let mut popup = None;
+
+    for (ch, kind) in [('h', Press), ('h', Release), ('i', Press), ('i', Release)] {
+        handle_side_key(
+            KeyEvent::new_with_kind(KeyCode::Char(ch), KeyModifiers::NONE, kind),
+            &mut side,
+            &channels,
+            &mut popup,
+            80,
+        );
+    }
+
+    assert_eq!(
+        side.input.buffer, "hi",
+        "a release must not type its letter a second time into the side input"
+    );
+}

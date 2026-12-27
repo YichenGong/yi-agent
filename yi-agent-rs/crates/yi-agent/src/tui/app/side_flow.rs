@@ -566,6 +566,13 @@ pub(crate) fn handle_side_key(
     popup: &mut Option<CommandPopup>,
     input_width: u16,
 ) -> KeyOutcome {
+    // Windows delivers a `KeyEventKind::Release` after every `Press`. The main
+    // loop already drops releases, but `handle_side_key` is `pub(crate)` and
+    // reachable directly; a release carries no new intent and must not type
+    // its character twice.
+    if key.kind == crossterm::event::KeyEventKind::Release {
+        return KeyOutcome::None;
+    }
     // 补全弹窗只吃自己那几个键。它读写的是**可见的**旁支输入行：候选按这一行
     // 过滤，Tab 也写回这一行——显示的候选和真正会提交的正文因此不可能分叉
     // （spec §6.1「不能显示候选却由另一套输入分支忽略」）。
