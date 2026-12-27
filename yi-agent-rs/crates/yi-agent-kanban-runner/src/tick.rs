@@ -153,6 +153,40 @@ pub fn queued_merge_objective(
     )
 }
 
+/// 失联实现卡手动「恢复并继续」回合的 objective。
+///
+/// 明确说明这是用户手动触发的续跑：先检查当前 worktree 实际进度，不重复已完成并
+/// 验证通过的工作，继续完成剩余计划并显式用 `--state-dir` 回写卡片状态。
+pub fn stale_resume_objective(
+    card_id: &str,
+    plan_path: &str,
+    spec_path: &str,
+    state_dir: &Path,
+) -> String {
+    let card = shell_quote(card_id);
+    let state = shell_quote(&state_dir.display().to_string());
+    format!(
+        "The user manually requested resuming this stale kanban implementation session \
+         for card {card} (plan: {plan_path}, spec: {spec_path}). The previous host session \
+         was unloaded or interrupted before the card finished.\n\n\
+         First inspect the current worktree state (`git status`, `git log`, and existing \
+         changes) to see what has already been completed and verified. Do not redo work \
+         that is already committed and verified; continue executing the remaining tasks \
+         in {plan_path} following {spec_path}, and run the required verification. Work \
+         only in this worktree. Never merge yourself.\n\n\
+         Before ending your turn, you MUST update the card state via CLI using explicit \
+         card id and state directory (do not rely solely on `--self` after a cold restore):\n\
+         - When implementation and verification are complete and ready for review/merge:\n  \
+           `yi-agent kanban state {card} awaiting_merge --state-dir {state}`\n\
+         - When you need a user decision or intervention:\n  \
+           `yi-agent kanban state {card} needs_you --detail '<reason>' --state-dir {state}`\n\
+         - When an environment blocker prevents progress:\n  \
+           `yi-agent kanban state {card} failed --detail '<reason>' --state-dir {state}`\n\
+         Do not write `done` in this implementation turn. Only this main session updates \
+         card state; spawned subagents must NEVER call `yi-agent kanban state`."
+    )
+}
+
 /// 独立合并卡的 objective：**另一段**文案。
 ///
 /// 与实现轮分开是刻意的（spec §4.6）：同一条「Never merge yourself」若也用在
@@ -412,6 +446,43 @@ mod tests {
         assert!(
             flat.contains("do not delete the development worktree"),
             "{flat}"
+        );
+    }
+
+    #[test]
+    fn stale_resume_objective_includes_continuation_and_explicit_state_commands() {
+        let objective = stale_resume_objective(
+            "card-1",
+            "docs/superpowers/plans/p.md",
+            "docs/superpowers/specs/s.md",
+            Path::new("/repo/.yi-agent/superpowers-kanban"),
+        );
+        assert!(
+            objective.contains("docs/superpowers/plans/p.md"),
+            "{objective}"
+        );
+        assert!(
+            objective.contains("docs/superpowers/specs/s.md"),
+            "{objective}"
+        );
+        assert!(objective.contains("Never merge yourself"), "{objective}");
+        assert!(
+            objective.contains(
+                "yi-agent kanban state 'card-1' awaiting_merge --state-dir '/repo/.yi-agent/superpowers-kanban'"
+            ),
+            "{objective}"
+        );
+        assert!(
+            objective.contains(
+                "yi-agent kanban state 'card-1' needs_you --detail '<reason>' --state-dir '/repo/.yi-agent/superpowers-kanban'"
+            ),
+            "{objective}"
+        );
+        assert!(
+            objective.contains(
+                "yi-agent kanban state 'card-1' failed --detail '<reason>' --state-dir '/repo/.yi-agent/superpowers-kanban'"
+            ),
+            "{objective}"
         );
     }
 
