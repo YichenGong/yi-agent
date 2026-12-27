@@ -32,14 +32,16 @@ impl Command for PostNotification {
 
     #[cfg(windows)]
     fn execute_winapi(&self) -> io::Result<()> {
-        Err(io::Error::other(
-            "tried to execute PostNotification using WinAPI; use ANSI instead",
-        ))
+        // Safe degradation: on a Windows console without ANSI support there is
+        // no WinAPI equivalent for OSC 9, so drop the notification instead of
+        // failing the whole command (which `execute!` would surface as an error
+        // and the notifier would treat as a broken terminal).
+        Ok(())
     }
 
     #[cfg(windows)]
     fn is_ansi_code_supported(&self) -> bool {
-        true
+        crossterm::ansi_support::supports_ansi()
     }
 }
 

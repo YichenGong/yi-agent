@@ -1,10 +1,15 @@
-//! 终端标签页标题（OSC 2）。
+//! 终端标签页标题（OSC 0/OSC 2）。
 //!
 //! 与 `notify/` 平级而非其子模块：通知是离散事件（攒候选、去抖、丢弃
 //! 无所谓），标题是持续状态（有当前值、需 diff、退出必须还原）。两者没有
 //! 共享状态，只复用 `sanitize` 与 `is_multiplexed` 两个纯工具。
 
 use std::path::Path;
+
+// `SetTitle` is described where it was removed: it is crossterm's own command,
+// so its `write_ansi` emits OSC 0 and its Windows `execute_winapi` falls back
+// to `SetConsoleTitleW` instead of returning an error.
+use crossterm::terminal::SetTitle;
 
 /// 标题的显示列宽上限。
 ///
@@ -44,34 +49,6 @@ pub fn compose(project: &str, running: bool) -> String {
     };
     let cleaned = crate::tui::notify::text::sanitize(&raw);
     crate::tui::wrap::truncate_to_width(&cleaned, MAX_COLUMNS)
-}
-
-/// 写 OSC 2 设置终端标题。
-///
-/// 自己实现 `Command` 而不用 crossterm 自带的 `terminal::SetTitle`：本仓已
-/// 确立「自定义 `Command` + 可断言 `write_ansi`」的范式（`notify/osc9.rs`、
-/// `notify/bel.rs`），且单测需要逐字节断言——依赖 crossterm 的类型做不到。
-///
-/// 终止符用 BEL 而非 ST：BEL 是 OSC 的传统终止符，兼容面最广；ST 更规范但
-/// 少部分老终端不认。
-pub struct SetTitle(pub String);
-
-impl crossterm::Command for SetTitle {
-    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
-        write!(f, "\u{1b}]2;{}\u{7}", self.0)
-    }
-
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "tried to execute SetTitle using WinAPI; use ANSI instead",
-        ))
-    }
-
-    #[cfg(windows)]
-    fn is_ansi_code_supported(&self) -> bool {
-        true
-    }
 }
 
 use std::io::{self, stdout};
@@ -148,7 +125,7 @@ impl TitleSink for StdoutSink {
         if !stdout().is_terminal() {
             return Ok(());
         }
-        crossterm::execute!(stdout(), SetTitle(text.to_string()))
+        crossterm::execute!(stdout(), SetTitle(text))
     }
 }
 
@@ -547,14 +524,14 @@ mod tests {
         assert_eq!(project_label(Path::new("")), FALLBACK_PROJECT);
     }
     #[test]
-    fn set_title_writes_exactly_one_osc2() {
+    fn set_title_writes_exactly_one_osc_title() {
         use crossterm::Command;
         let mut out = String::new();
         SetTitle("myproject".to_string())
             .write_ansi(&mut out)
             .unwrap();
-        assert_eq!(out, "\u{1b}]2;myproject\u{7}");
-        assert_eq!(out.as_bytes(), b"\x1b]2;myproject\x07");
+        assert_eq!(out, "\u{1b}]0;myproject\u{7}");
+        assert_eq!(out.as_bytes(), b"\x1b]0;myproject\x07");
     }
 
     #[test]
@@ -562,7 +539,7 @@ mod tests {
         use crossterm::Command;
         let mut out = String::new();
         SetTitle(String::new()).write_ansi(&mut out).unwrap();
-        assert_eq!(out, "\u{1b}]2;\u{7}");
+        assert_eq!(out, "\u{1b}]0;\u{7}");
     }
 
     #[test]
