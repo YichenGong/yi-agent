@@ -745,6 +745,23 @@ describe("ThreadStore explicit mutation methods", () => {
     expect(t1Spy).toHaveBeenCalledTimes(9);
   });
 
+  it("setSessionError clears a stale interruption reason when writing or dismissing", () => {
+    const store = new ThreadStore();
+    store.view("t1").session.lastInterruptedReason = "crashed";
+    store.view("t1").session.lastError = "Turn interrupted: server restarted before completion";
+
+    // 写入新的普通错误：原因码必须清掉，否则横幅仍按 crashed 的本地化文案渲染。
+    store.setSessionError("t1", "a newer failure");
+    expect(store.view("t1").session.lastError).toBe("a newer failure");
+    expect(store.view("t1").session.lastInterruptedReason).toBeNull();
+
+    // 关闭横幅（传 null）：原因码与错误都清掉。
+    store.view("t1").session.lastInterruptedReason = "sidecar_exited";
+    store.setSessionError("t1", null);
+    expect(store.view("t1").session.lastError).toBeNull();
+    expect(store.view("t1").session.lastInterruptedReason).toBeNull();
+  });
+
   it("no-op setters do not notify", () => {
     const store = new ThreadStore();
     const t1Spy = vi.fn();

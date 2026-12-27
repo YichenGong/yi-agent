@@ -774,7 +774,14 @@ export class ThreadStore {
    * `force` 才被看见；现在写入即通知该会话的订阅者。
    */
   setSessionError(id: string, msg: string | null): void {
-    this.view(id).session.lastError = msg;
+    const v = this.view(id);
+    v.session.lastError = msg;
+    // 写新错误或清除提示时一并清掉「意外中断原因」：否则横幅关掉后仍会按
+    // lastInterruptedReason 重新渲染本地化警告，看起来像关不掉；而后续的
+    // 普通业务错误也不该继续沿用旧的 crashed / sidecar_exited 文案。
+    if (msg === null || v.session.lastInterruptedReason !== null) {
+      v.session.lastInterruptedReason = null;
+    }
     this.emit(id);
   }
 

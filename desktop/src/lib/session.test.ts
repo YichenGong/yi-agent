@@ -470,6 +470,67 @@ describe("Session", () => {
     expect(s.lastError).toBe("kaboom");
   });
 
+  it("flags a crashed resume replay as an unexpected interruption", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "crashed",
+        status: "interrupted",
+        error: "Turn interrupted: server restarted before completion",
+      },
+    });
+    expect(s.lastStatus).toBe("interrupted");
+    expect(s.lastInterruptedReason).toBe("crashed");
+    expect(s.lastError).not.toBeNull();
+  });
+
+  it("records a non-empty error on an interrupted turn", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        status: "interrupted",
+        error: "Turn interrupted: client disconnected while awaiting approval",
+      },
+    });
+    expect(s.lastStatus).toBe("interrupted");
+    expect(s.lastError).toBe("Turn interrupted: client disconnected while awaiting approval");
+    expect(s.lastInterruptedReason).toBeNull();
+  });
+
+  it("does not raise an interruption banner on a user-initiated stop", () => {
+    const s = new Session();
+    s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u1" } });
+    s.apply({
+      method: "turn/completed",
+      params: { thread_id: "t", turn_id: "u1", status: "interrupted" },
+    });
+    expect(s.lastStatus).toBe("interrupted");
+    expect(s.lastError).toBeNull();
+    expect(s.lastInterruptedReason).toBeNull();
+  });
+
+  it("clears a previous interruption reason when a new turn starts", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "crashed",
+        status: "interrupted",
+        error: "Turn interrupted: server restarted before completion",
+      },
+    });
+    expect(s.lastInterruptedReason).toBe("crashed");
+    s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u2" } });
+    expect(s.lastInterruptedReason).toBeNull();
+    expect(s.lastError).toBeNull();
+  });
+
   it("clears lastError when a new turn starts", () => {
     const s = new Session();
     s.apply({ method: "error", params: { message: "boom" } });

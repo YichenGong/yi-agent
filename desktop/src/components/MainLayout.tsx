@@ -571,6 +571,28 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     ) : null;
 
   /**
+   * 主会话提示条的文案与色调。
+   *
+   * - 意外中断原因（`lastInterruptedReason`）映射成对应语言的警告文案，
+   *   不直接把服务端原始错误串展示给用户；
+   * - 普通 `lastError` 原样展示；`lastStatus === "interrupted"` 时为 warning 色，
+   *   其余为 error 色（用户主动 Stop 不会写 lastError，因此不会弹横幅）。
+   */
+  const mainBannerMessage: string | null =
+    conversation.kind === "main" && !draftActive
+      ? current?.session.lastInterruptedReason === "crashed"
+        ? tr("chat.interrupted.serverRestarted")
+        : current?.session.lastInterruptedReason === "sidecar_exited"
+          ? tr("chat.interrupted.sidecarExited")
+          : (current?.session.lastError ?? null)
+      : null;
+  const mainBannerTone: "error" | "warning" =
+    current?.session.lastInterruptedReason != null ||
+    (current?.session.lastError != null && current?.session.lastStatus === "interrupted")
+      ? "warning"
+      : "error";
+
+  /**
    * 输入区（反馈行 + 错误条 + 输入卡 + 会话级提示）。
    *
    * 两种主布局共用同一份 JSX：`MessageInput` 的 props 近百行，复制一份就意味着
@@ -614,14 +636,18 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               : null
             : draftActive
               ? draftError
-              : (current?.session.lastError ?? null)
+              : mainBannerMessage
+        }
+        tone={
+          conversation.kind === "main" && !draftActive ? mainBannerTone : undefined
         }
         onDismiss={
           conversation.kind === "side" && conversation.view.error !== null
             ? () => sideSessionRef.current.dismissError()
             : draftActive
               ? (draftError !== null ? () => onDismissDraftError?.() : undefined)
-              : conversation.kind === "main" && current?.session.lastError
+              : conversation.kind === "main" &&
+                  (current?.session.lastError || current?.session.lastInterruptedReason)
                 ? () => {
                     // `current` 就是当前会话的视图；id 取「此刻选中谁」。
                     if (sess.currentId) store.setSessionError(sess.currentId, null);

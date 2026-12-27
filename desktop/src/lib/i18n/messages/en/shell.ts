@@ -302,6 +302,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "sidebar.statusAwaiting": "Awaiting approval",
   "sidebar.statusAria": "Thread status",
   "sidebar.statusStaleTitle": "{label} (possibly stale)",
+  "sidebar.thread.interruptedTooltip": "Previous task was interrupted unexpectedly",
 
   // ══════════════════════════════════════════════════════════════════════════
   // chat.*
@@ -325,6 +326,10 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "chat.error.copied": "Copied",
   "chat.error.close": "Close",
   "chat.error.dismissAria": "Dismiss error",
+  "chat.interrupted.serverRestarted":
+    "This turn was interrupted unexpectedly because the server restarted before completion.",
+  "chat.interrupted.sidecarExited":
+    "The background service restarted unexpectedly and interrupted the running task.",
   "chat.retryCause.idle_stall": "Provider stalled",
   "chat.retryCause.request_timeout": "Provider request timed out",
   "chat.retryCause.rate_limited": "Provider rate limited (429)",
