@@ -98,6 +98,20 @@ describe("UserMessageText", () => {
     expect(container.textContent).toBe(text);
   });
 
+  it("uses surface-readable link styling when tone is surface", () => {
+    const text = "see doc";
+    const { getByTestId } = render(
+      <UserMessageText
+        text={text}
+        links={[{ start: 4, end: 7, url: "https://example.com" }]}
+        tone="surface"
+      />,
+    );
+    const link = getByTestId("user-inline-link");
+    expect(link.className).toContain("bg-raised/80");
+    expect(link.className).not.toContain("bg-white/20");
+  });
+
   it("degrades safely on out-of-range, overlapping, and disallowed-scheme links", () => {
     const text = "hello @Doc world";
     const doc = wireLink(text, "@Doc", "https://example.com/doc");
