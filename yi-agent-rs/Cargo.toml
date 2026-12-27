@@ -19,6 +19,7 @@ members = [
     "crates/yi-agent-kanban-core",
     "crates/yi-agent-kanban-ipc",
     "crates/yi-agent-kanban-runner",
+    "crates/yi-agent-plugin-wire",
 ]
 
 [workspace.package]
@@ -48,11 +49,14 @@ yi-agent-power = { path = "crates/yi-agent-power" }
 yi-agent-kanban-core = { path = "crates/yi-agent-kanban-core" }
 yi-agent-kanban-ipc = { path = "crates/yi-agent-kanban-ipc" }
 yi-agent-kanban-runner = { path = "crates/yi-agent-kanban-runner" }
+# `plugin.query` 线格式的唯一真相源，仅依赖 serde / serde_json。
+yi-agent-plugin-wire = { path = "crates/yi-agent-plugin-wire" }
 
 # 共享公共依赖
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 futures = "0.3"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"

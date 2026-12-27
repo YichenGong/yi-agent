@@ -5130,6 +5130,14 @@ name = "yi-agent-paths"
 version = "0.1.27"
 
 [[package]]
+name = "yi-agent-plugin-wire"
+version = "0.1.27"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "yi-agent-power"
 version = "0.1.27"
 dependencies = [
