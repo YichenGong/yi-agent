@@ -142,3 +142,9 @@ Ctrl+C——而第二次是退出；现两处都提示「旁支正在启动，�
 
 - [x] **过滤 `KeyEventKind::Release`** — `src/tui/app/mod.rs:1554` 主事件循环遇到 `Release` 直接 `continue`（Windows 每次 key-up 都会发）；`src/tui/app/input_routing.rs:46`/`:436`/`:784` 的 `decide_exit_key`、`handle_key`、`handle_key_intercepts` 防御性返回未消费，单次 `Ctrl+C` 的 `Press → Release` 只进入确认态不清 `pending_quit`。判据：`cargo test -p yi-agent --bin yi-agent tui::app::input_routing`（含 `decide_exit_key_ignores_ctrl_c_release_between_presses`、`handle_key_ignores_character_release_and_keeps_pending_quit`、`handle_key_intercepts_ignores_release_events`）
 - [x] **标题/通知 ANSI 降级与 Windows 主题探测** — `src/tui/title.rs:12` 改走 `crossterm::terminal::SetTitle`（Windows 内部回退 `SetConsoleTitleW`）；`src/tui/notify/osc9.rs:43` 与 `src/tui/notify/bel.rs:27` 的 `is_ansi_code_supported` 委派 `crossterm::ansi_support::supports_ansi()`；`src/tui/theme.rs:242` 的 `detect_theme_windows` 顺序为注册表 `AppsUseLightTheme`（`:266` `theme_from_apps_use_light_theme`）→ `COLORFGBG`（`:282` `theme_from_colorfgbg`）→ `Dark`。判据：`cargo nextest run --all-features -p yi-agent -E 'test(tui::theme)'`（22 passed，含 `apps_use_light_theme_maps_nonzero_to_light`）
+
+## Windows 全仓审计缺陷修复：无 ANSI 控制台退出清理（spec 2026-12-27-windows-audit-bugfixes-design M7 Task 10）
+
+设计见 [Windows 全仓审计缺陷修复设计](../superpowers/specs/2026-12-27-windows-audit-bugfixes-design.md) M7，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-audit-bugfixes.md) Task 10。
+
+- [x] **无 ANSI 控制台退出清理不再报错** — `src/tui/app/mod.rs:234` 的 `paste_enabled`（Windows 上 `EnableBracketedPaste` 失败降级而非中止）与 `:249` 的 `focus_degraded`（`EnableFocusChange` 失败降级为 always）；`:124` 的 `run_cleanup_steps` 仅在 `paste_enabled` 为真时才发 `DisableBracketedPaste`、仅 `!focus_degraded` 才发 `DisableFocusChange`。判据：`cargo test -p yi-agent --bin yi-agent tui::app`（`cleanup_skips_focus_disable_when_focus_was_degraded` `:185`、`cleanup_skips_bracketed_paste_disable_when_paste_was_disabled` `:198`、`cleanup_keeps_other_steps_when_capabilities_degraded` `:211`）

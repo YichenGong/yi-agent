@@ -48,3 +48,9 @@
 设计见 [2026-12-11-vision-image-settings-design.md](../superpowers/specs/2026-12-11-vision-image-settings-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-11-vision-image-settings.md)。
 
 - [x] **`--max-history-images` 与 `--max-image-dimension`** — `Cli` 新增两个 `Option<u32>`（`crates/yi-agent/src/config.rs:97`、`:107`），范围校验直接引用 runtime 的 `MAX_HISTORY_IMAGES_{MIN,MAX}` / `MAX_IMAGE_DIMENSION_{MIN,MAX}` 常量而不复刻字面量，避免两处漂移；两者经 `impl From<&Cli> for ConfigOverrides`（`:392`、`:393`）转发，因此与 `settings.json`、env 走同一套「CLI > env > settings」来源优先级。判据：`cargo test -p yi-agent --bin yi-agent config::tests::cli_parses_vision_image_limits`、`cargo test -p yi-agent --bin yi-agent config::tests::cli_rejects_out_of_range_vision_image_limits`、`cargo test -p yi-agent --bin yi-agent config::tests::vision_flag_ranges_match_documented_values` — [spec](../superpowers/specs/2026-12-11-vision-image-settings-design.md) §4
+
+## Windows 全仓审计缺陷修复：headless 控制台事件等待 teardown（spec 2026-12-27-windows-audit-bugfixes-design M7 Task 10）
+
+设计见 [Windows 全仓审计缺陷修复设计](../superpowers/specs/2026-12-27-windows-audit-bugfixes-design.md) M7，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-audit-bugfixes.md) Task 10。
+
+- [x] **headless 控制台事件等待 teardown** — `src/main.rs:2377` 的 `handle_headless_event` 对 `index >= event_index(CTRL_CLOSE_EVENT)`（`:2361` 的 `event_index`）在通知后调 `:2352` 的 `wait_for_teardown(remaining)`（上限 `HANDLER_BUDGET`）；`:2329` 的 `signal_teardown_done` 由 `:2342` 的 `TeardownSignal` drop guard（安装点 `:2558`）在 headless 主流程任何返回路径触发。判据：`cargo test -p yi-agent --bin yi-agent console_ctrl`（`headless_close_event_waits_for_teardown_within_handler_budget` `:2474`）
