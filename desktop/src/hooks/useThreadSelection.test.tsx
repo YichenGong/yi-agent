@@ -266,6 +266,103 @@ describe("useThreadSelection", () => {
     expect(result.current.selectionRevisionRef.current).toBe(1);
   });
 
+  it("全量 thread/resume 把回包里的 turnTimings 合入会话", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValue({
+      turnTimings: [
+        { turn_id: "u1", started_at: 1_000, completed_at: 2_000, duration_ms: 1_000 },
+        { turn_id: "u2", started_at: 3_000, completed_at: null, duration_ms: null },
+      ],
+    });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    await act(async () => {
+      await result.current.selectThread("t1");
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "thread/resume",
+      expect.objectContaining({ threadId: "t1" }),
+    );
+    const session = store.peek("t1")!.session;
+    expect(session.turnTimings.get("u1")).toEqual({
+      turnId: "u1",
+      startedAt: 1_000,
+      completedAt: 2_000,
+      durationMs: 1_000,
+    });
+    // 未收尾的记录只带 startedAt（`completed_at`/`duration_ms` 为 null 时不写键）。
+    expect(session.turnTimings.get("u2")).toEqual({ turnId: "u2", startedAt: 3_000 });
+    expect(session.turnTimings.get("u2")?.durationMs).toBeUndefined();
+  });
+
+  it("老服务端 resume 回包缺 turnTimings 键时不改动已有耗时", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValue({});
+    const view = store.view("t1");
+    view.session.apply({
+      method: "turn/started",
+      params: { thread_id: "t1", turn_id: "u1", started_at: 1_000 },
+    });
+    view.session.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t1",
+        turn_id: "u1",
+        status: "completed",
+        completed_at: 2_000,
+        duration_ms: 1_000,
+      },
+    });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    await act(async () => {
+      await result.current.selectThread("t1");
+    });
+
+    expect(view.session.turnTimings.size).toBe(1);
+    expect(view.session.turnTimings.get("u1")).toEqual({
+      turnId: "u1",
+      startedAt: 1_000,
+      completedAt: 2_000,
+      durationMs: 1_000,
+    });
+  });
+
+  it("桌面端运行中会话的只读 readItems 快照把 turnTimings 合入会话", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    const view = store.view("t1");
+    store.setStatus("t1", "running");
+    requestSpy(deps).mockResolvedValue({
+      items: [],
+      turnTimings: [
+        { turn_id: "u1", started_at: 1_000, completed_at: 2_000, duration_ms: 1_000 },
+      ],
+    });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    await act(async () => {
+      await result.current.selectThread("t1");
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "thread/readItems",
+      expect.objectContaining({ threadId: "t1" }),
+    );
+    expect(view.session.turnTimings.get("u1")).toEqual({
+      turnId: "u1",
+      startedAt: 1_000,
+      completedAt: 2_000,
+      durationMs: 1_000,
+    });
+  });
+
   it("返回的 ref 与调用方传进来的同一份引用（所有权仍在 App）", () => {
     const store = new ThreadStore();
     const deps = makeDeps({ store });

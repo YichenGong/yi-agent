@@ -580,7 +580,7 @@ function GroupedHistoryWindow({
             stepCount={processIndices.length}
             toolCallCount={block.toolCallCount}
           >
-            {visibleProcess.map(renderRow)}
+            {expanded ? visibleProcess.map(renderRow) : null}
           </TurnProcessFold>,
         );
       }

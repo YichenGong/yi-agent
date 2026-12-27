@@ -3946,3 +3946,113 @@ async fn compact_tool_calls_can_be_rehydrated_with_thread_read_item() {
 
     h.shutdown().await;
 }
+
+/// 全量 `thread/resume` 必须把已落盘的每回合耗时随响应带回。
+///
+/// 桌面端冷开与「回收后重开」只走 `thread/resume`（不走 `thread/readItems`），
+/// 而回收会清空本地 `turnTimings`；响应若不带上它，重开的会话耗时列永远是空的
+/// （规格 §1.1 目标 3：刷新/重开历史会话后也要有准确耗时）。
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_returns_turn_timings_after_a_completed_turn() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1401, "method": "turn/start",
+            "params": { "threadId": tid, "input": [{ "type": "text", "text": "hi" }] },
+        })
+        .to_string(),
+    )
+    .await;
+
+    let mut turn_id: Option<String> = None;
+    let mut started_at: Option<u64> = None;
+    let mut duration_ms: Option<u64> = None;
+    for _ in 0..40 {
+        let v = h.read_value().await;
+        if v.get("id") == Some(&serde_json::json!(1401)) {
+            turn_id = v["result"]["turn_id"].as_str().map(|s| s.to_string());
+        }
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("turn/started") => started_at = v["params"]["started_at"].as_u64(),
+            Some("turn/completed") => {
+                duration_ms = v["params"]["duration_ms"].as_u64();
+                break;
+            }
+            _ => {}
+        }
+    }
+    let turn_id = turn_id.expect("turn/start must return turn_id");
+    let started_at = started_at.expect("turn/started must carry started_at");
+    let duration_ms = duration_ms.expect("turn/completed must carry duration_ms");
+
+    wait_until_turn_released(&mut h, &tid).await;
+    let resumed = rpc(
+        &mut h,
+        1402,
+        "thread/resume",
+        serde_json::json!({ "threadId": tid }),
+    )
+    .await;
+    assert!(
+        resumed.get("error").is_none(),
+        "resume must succeed: {resumed}"
+    );
+    assert_eq!(resumed["result"]["thread_id"], tid);
+    let timings = resumed["result"]["turnTimings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("resume must carry turnTimings after a turn: {resumed}"));
+    let entry = timings
+        .iter()
+        .find(|t| t["turn_id"] == serde_json::json!(turn_id))
+        .unwrap_or_else(|| panic!("turnTimings must contain {turn_id}: {timings:?}"));
+    assert_eq!(entry["started_at"].as_u64(), Some(started_at));
+    assert!(
+        entry["completed_at"].as_u64().unwrap_or(0) > 0,
+        "a finished turn's timing must carry completed_at: {entry}"
+    );
+    assert_eq!(
+        entry["duration_ms"].as_u64(),
+        Some(duration_ms),
+        "resume must report the same persisted duration as the broadcast: {entry}"
+    );
+
+    h.shutdown().await;
+}
+
+/// 没有 timing 记录（空会话 / 旧历史）时 `thread/resume` 响应不得包含
+/// `turnTimings` 键：省略即老响应，逐字节不变。
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_omits_turn_timings_key_when_there_are_no_records() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    // 旧历史：有一轮 item，但落盘行不带 turn_id / started_at / duration_ms。
+    let tid = "cold-legacy-no-timings";
+    seed_cold_thread_with_history(dir.path(), tid, 3);
+
+    let resumed = rpc(
+        &mut h,
+        1403,
+        "thread/resume",
+        serde_json::json!({ "threadId": tid }),
+    )
+    .await;
+    assert!(
+        resumed.get("error").is_none(),
+        "resume of legacy history must succeed: {resumed}"
+    );
+    assert!(
+        resumed["result"].get("turnTimings").is_none(),
+        "turnTimings must be omitted when there is no timing record: {resumed}"
+    );
+
+    h.shutdown().await;
+}

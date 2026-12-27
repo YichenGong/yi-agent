@@ -13,22 +13,11 @@ import type { Item } from "./protocol";
 import type { NoticeItem, ReasoningItem } from "./session";
 
 /**
- * 单个回合的耗时记录（spec §3.3 的 `Session.turnTimings` 值形状）。
- *
- * 这里重新声明一份，而不是从 `session.ts` 导入：
- * - `session.ts` 由并行任务（Task 4）扩展 `TurnTiming`，而本模块（Task 5）的
- *   归组投影本身并不消费耗时——分组只关心 `item.type` 与 `userMessage.id`；
- * - 若这里 `import type { TurnTiming } from "./session"`，本模块的编译就会反向
- *   依赖 Task 4 的合入进度。结构相同的接口在 TypeScript 里可互换赋值，因此
- *   Task 4 落地后 `Session.turnTimings` 的值可以直接传给消费 `TurnTiming` 的
- *   组件（`TurnProcessFold`），TypeScript 结构类型自动对齐。
+ * 单个回合的耗时记录由 `protocol.ts` 拥有（与线形状转换器
+ * `wireTurnTimingsToTurnTimings` 同处一文件，避免反向依赖 `session.ts`）；
+ * 这里只原样再导出，消费方（`TurnProcessFold` / `ChatView`）的导入路径不变。
  */
-export interface TurnTiming {
-  turnId: string;
-  startedAt: number;
-  completedAt?: number;
-  durationMs?: number;
-}
+export type { TurnTiming } from "./protocol";
 
 /**
  * 一个可渲染的顶层块。

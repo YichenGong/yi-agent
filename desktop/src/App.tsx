@@ -67,6 +67,7 @@ import type {
 import {
   wireSubagentTotalsToTotals,
   wireTotalsToTotals,
+  wireTurnTimingsToTurnTimings,
   wireUsageToUsage,
 } from "./lib/protocol";
 import {
@@ -2499,6 +2500,9 @@ export default function App() {
               view2.session.adoptPersistedSubagentTotals(
                 wireSubagentTotalsToTotals(r.subagentTotals),
               );
+              // 静默补齐同样带回每回合耗时：老服务端 / 空会话缺键 ⇒ 不动现有状态。
+              const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
+              if (timings !== null) view2.session.adoptTurnTimings(timings);
             });
           } catch {
             // 静默：补齐是附加能力，读失败就保留已有内容。

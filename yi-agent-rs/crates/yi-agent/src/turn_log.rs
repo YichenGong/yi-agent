@@ -50,8 +50,12 @@ impl TurnLog {
         let Some(t) = self.translator.as_mut() else {
             return;
         };
-        // 与 app-server 的 driver 同口径：用同一套 epoch 毫秒 + `Instant` 锚点，
-        // 让 TUI / headless 落盘的一轮同样带 `started_at` 与 `duration_ms`。
+        // 与 app-server 的 driver 同口径：用同一套 epoch 毫秒 + `Instant` 锚点
+        // 调 `set_turn`，让 `Translator` 发出的 `turn/started` / `turn/completed`
+        // 带上 `started_at` 与 `duration_ms`。注意 TUI / headless 的落盘并不带
+        // 这两项（`TurnLog::finish` 丢弃它们，`SessionStore::append_turn` 硬编码
+        // `None`），那是 spec §1.2 明确不做的范围；这里的锚点只为满足
+        // `Translator::set_turn` 的签名。
         t.set_turn(
             format!("turn-{}", uuid::Uuid::new_v4()),
             Some(yi_agent_app_server::thread_store::now_millis()),
