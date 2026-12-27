@@ -2877,6 +2877,150 @@ describe("collapsibleTurnProcess experimental mode", () => {
     fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
     expect(fold.getAttribute("data-collapsed")).toBe("false");
   });
+
+  it("keeps following at the bottom when an active turn is collapsed from the bottom button", () => {
+    const { container } = render(
+      <ChatView
+        items={processTurn()}
+        error={null}
+        threadId="t-bottom-follow"
+        collapsibleTurnProcess={true}
+        turnActive
+        activeTurnId="t1"
+      />,
+    );
+
+    const scroller = container.querySelector<HTMLDivElement>("[data-transcript-scroller]")!;
+    const fold = foldOf(container, "user-t1")!;
+    expect(fold.getAttribute("data-collapsed")).toBe("false");
+    const bottomBtn = fold.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+    expect(bottomBtn).not.toBeNull();
+
+    const writes: number[] = [];
+    const state = { scrollTop: 0, scrollHeight: 2400, clientHeight: 400 };
+    Object.defineProperty(scroller, "scrollHeight", {
+      configurable: true,
+      get: () => state.scrollHeight,
+    });
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      get: () => state.clientHeight,
+    });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => state.scrollTop,
+      set: (v: number) => {
+        writes.push(v);
+        state.scrollTop = Math.min(Math.max(0, v), state.scrollHeight - state.clientHeight);
+      },
+    });
+
+    // User is following at the bottom (active stream output).
+    state.scrollTop = state.scrollHeight - state.clientHeight;
+    fireEvent.scroll(scroller);
+    writes.length = 0;
+
+    fireEvent.click(bottomBtn);
+
+    expect(fold.getAttribute("data-collapsed")).toBe("true");
+    expect(fold.querySelector("[data-turn-process-bottom-toggle]")).toBeNull();
+    // Keep-bottom path writes scrollHeight through the coordinator's following write.
+    expect(writes).toContain(state.scrollHeight);
+    expect(state.scrollTop).toBe(state.scrollHeight - state.clientHeight);
+  });
+
+  it("requestFocus-remounts the turn user message when bottom collapse finds it clipped out of the window", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+    const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+    const savedRect = proto.getBoundingClientRect;
+    const rect = (top: number, height = 0) =>
+      ({ top, left: 0, bottom: top + height, right: 0, width: 0, height, x: 0, y: top, toJSON() {} }) as DOMRect;
+    const state = { scrollTop: 500, scrollHeight: 3000, clientHeight: 400 };
+    let scroller: HTMLElement | null = null;
+    proto.getBoundingClientRect = function (this: HTMLElement) {
+      if (this === scroller || this.hasAttribute("data-transcript-scroller")) return rect(0, 400);
+      if (this.dataset.itemId === "user-t0") return rect(300 - state.scrollTop, 40);
+      return rect(0, 0);
+    };
+    try {
+      const items: Item[] = [
+        { type: "userMessage", id: "user-t0", text: "very long turn" },
+        ...Array.from({ length: 70 }, (_, i) => ({
+          type: "agentMessage" as const,
+          id: `mid-${i}`,
+          text: `progress ${i}`,
+        })),
+        { type: "agentMessage", id: "final-t0", text: "final report" },
+      ];
+      const { container } = render(
+        <ChatView
+          items={items}
+          error={null}
+          threadId="t-bottom-focus"
+          collapsibleTurnProcess={true}
+          turnActive={false}
+        />,
+      );
+      scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+      Object.defineProperty(scroller, "scrollHeight", {
+        configurable: true,
+        get: () => state.scrollHeight,
+      });
+      Object.defineProperty(scroller, "clientHeight", {
+        configurable: true,
+        get: () => state.clientHeight,
+      });
+      Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get: () => state.scrollTop,
+        set: (v: number) => {
+          state.scrollTop = Math.min(Math.max(0, v), state.scrollHeight - state.clientHeight);
+        },
+      });
+
+      // The trailing window mounts the tail 60 items: user-t0 is clipped out while
+      // the turn's process items (mid-12..mid-69) remain mounted, so the fold shows.
+      expect(container.querySelector('[data-item-id="user-t0"]')).toBeNull();
+      const fold = foldOf(container, "user-t0")!;
+      expect(fold).not.toBeNull();
+      expect(fold.getAttribute("data-collapsed")).toBe("true");
+
+      // Reader scrolled away from the bottom.
+      fireEvent.scroll(scroller);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+
+      // Expand from the top button so the bottom collapse button exists.
+      fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+      expect(fold.getAttribute("data-collapsed")).toBe("false");
+      expect(container.querySelector('[data-item-id="user-t0"]')).toBeNull();
+      const bottomBtn = fold.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+      expect(bottomBtn).not.toBeNull();
+
+      fireEvent.click(bottomBtn);
+      expect(fold.getAttribute("data-collapsed")).toBe("true");
+
+      // requestFocus remounts the turn's opening user message and pendingJump
+      // restores the viewport to it.
+      await waitFor(
+        () => expect(container.querySelector('[data-item-id="user-t0"]')).not.toBeNull(),
+        { timeout: 3000 },
+      );
+      expect(state.scrollTop).toBe(300);
+      // The focus window is `[0, 61)` (after = 3*buffer): after expanding the fold
+      // the mounted history is user-t0 + mid-0..mid-59 (mid-60 excluded), so an
+      // unrelated upward page-fill cannot satisfy this test.
+      fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+      expect(mountedIds(container)).toContain("user-t0");
+      expect(mountedIds(container)).toContain("mid-59");
+      expect(mountedIds(container)).not.toContain("mid-60");
+    } finally {
+      proto.getBoundingClientRect = savedRect;
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("ChatView incoming session messages", () => {

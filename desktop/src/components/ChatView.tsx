@@ -1224,7 +1224,13 @@ export function ChatView({
     const target = items[index];
     if (!target?.id || elRef.current === null) return;
     // 还查不到节点说明这一帧节点尚未提交，等下一次。
-    if (elRef.current.querySelector(`[data-item-id="${CSS.escape(target.id)}"]`) === null) return;
+    // 扫描而非属性选择器：id 来自服务端，引号/逗号会破坏选择器语法，且
+    // `CSS.escape` 在 jsdom 下不存在（与 activeHit 打标处同一做法）。
+    const el = elRef.current;
+    const mounted = Array.from(el.querySelectorAll<HTMLElement>("[data-item-id]")).some(
+      (node) => node.dataset.itemId === target.id,
+    );
+    if (!mounted) return;
     pendingJumpRef.current = null;
     requestRestore({ itemId: target.id, offset: 0 });
     planLayout();
