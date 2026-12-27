@@ -1,14 +1,12 @@
 /**
  * Browser-only fixture for the inference telemetry panel.
  *
- * Renders the **real** `InferencePanel` at the two widths the shipped panel can
- * take: the everyday restrained layout at a normal sidebar width, and the demo
- * layout at the 520px the panel widens to when the user hits 演示模式. Nothing
- * here fakes the layout — the panel reads only its `snapshot` / `demoMode` props,
- * so these two views are exactly what `ThreadDetailPanel` shows.
+ * Renders the **real** `InferencePanel` at the everyday sidebar width (340px).
+ * Nothing here fakes the layout — the panel reads only its `snapshot` prop, so
+ * this view is exactly what `ThreadDetailPanel` shows.
  *
- * `window.inferenceProbe` drives mode and theme so the screenshot CLI can reach
- * every combination without a fixture reload.
+ * `window.inferenceProbe` drives theme / estimated / layout so the screenshot
+ * CLI can reach every combination without a fixture reload.
  */
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -19,7 +17,6 @@ import type { ThreadTelemetrySnapshot } from "../../src/lib/inferenceTelemetry";
 import { applyTheme, type Theme } from "../../src/lib/theme";
 import "../../src/index.css";
 
-type Mode = "restrained" | "demo";
 type Layout = "gallery" | "single";
 
 /** A mid-turn snapshot: streaming decode, one settled call, a real waterfall. */
@@ -94,36 +91,23 @@ function estimatedSnapshot(): ThreadTelemetrySnapshot {
   };
 }
 
-function Panel({
-  mode,
-  layout,
-  estimated,
-}: {
-  mode: Mode;
-  layout: Layout;
-  estimated: boolean;
-}) {
+function Panel({ layout, estimated }: { layout: Layout; estimated: boolean }) {
   const snapshot = estimated ? estimatedSnapshot() : activeSnapshot();
-  const width = mode === "demo" ? 520 : 340;
   return (
     <div
       className="h-full overflow-hidden border-x border-line bg-surface"
-      style={{ width }}
-      data-inference-fixture={mode}
+      style={{ width: 340 }}
+      data-inference-fixture="default"
     >
-      <InferencePanel
-        snapshot={snapshot}
-        demoMode={mode === "demo"}
-        onToggleDemoMode={() => {}}
-      />
+      <InferencePanel snapshot={snapshot} />
     </div>
   );
 }
 
-function Gallery({ mode, estimated }: { mode: Mode; estimated: boolean }) {
+function Gallery({ estimated }: { estimated: boolean }) {
   return (
     <div className="flex h-full items-stretch gap-4 p-4">
-      <Panel mode={mode} layout="gallery" estimated={estimated} />
+      <Panel layout="gallery" estimated={estimated} />
     </div>
   );
 }
@@ -131,7 +115,6 @@ function Gallery({ mode, estimated }: { mode: Mode; estimated: boolean }) {
 declare global {
   interface Window {
     inferenceProbe?: {
-      select: (mode: Mode) => void;
       theme: (theme: Theme) => void;
       estimated: (on: boolean) => void;
       layout: (layout: Layout) => void;
@@ -140,19 +123,15 @@ declare global {
 }
 
 function App() {
-  const [mode, setMode] = useState<Mode>("restrained");
   const [layout, setLayout] = useState<Layout>("single");
   const [estimated, setEstimated] = useState(false);
-  const modeRef = useRef(mode);
   const layoutRef = useRef(layout);
   const estimatedRef = useRef(estimated);
-  modeRef.current = mode;
   layoutRef.current = layout;
   estimatedRef.current = estimated;
 
   useEffect(() => {
     window.inferenceProbe = {
-      select: (next) => flushSync(() => setMode(next)),
       theme: (theme) => applyTheme(theme),
       estimated: (on) => flushSync(() => setEstimated(on)),
       layout: (next) => flushSync(() => setLayout(next)),
@@ -161,10 +140,10 @@ function App() {
   }, []);
 
   return layout === "gallery" ? (
-    <Gallery mode={mode} estimated={estimated} />
+    <Gallery estimated={estimated} />
   ) : (
     <div className="h-full p-4">
-      <Panel mode={mode} layout="single" estimated={estimated} />
+      <Panel layout="single" estimated={estimated} />
     </div>
   );
 }

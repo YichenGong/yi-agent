@@ -594,13 +594,6 @@ export default function App() {
   }
   const telemetryStore = telemetryStoreRef.current;
   /**
-   * 推理面板的演示态（临时把右栏扩到演示宽度）。
-   *
-   * 进程级 UI 态、**不持久化**：重启即回到日常克制态。也不随会话切换而保留在
-   * 别的 Tab 上——`changeDetailTab` 切走推理 Tab 时会关掉它。
-   */
-  const [inferenceDemoMode, setInferenceDemoMode] = useState(false);
-  /**
    * 路由闭包读的活门控：路由只建一次，用户运行中拨开关必须立刻生效。
    */
   const inferenceTelemetryEnabledRef = useRef(inferenceTelemetryEnabled);
@@ -1373,9 +1366,6 @@ export default function App() {
     (tab: ThreadDetailTab) => {
       trace.controller.tabChanged(tab === "subagents");
       sess.setDetailTab(tab);
-      // 演示态只属于「推理速度」Tab：切走它就退出演示（连带把临时宽度还原），
-      // 否则用户会在 diff/子 agent 这些日常视图里看到一个被放大的侧栏。
-      if (tab !== "inference") setInferenceDemoMode(false);
       if (tab === "diff" && sess.currentIdRef.current !== null) {
         void diff.loadThreadDiff(sess.currentIdRef.current, diff.diffBase);
       }
@@ -1716,7 +1706,6 @@ export default function App() {
           setInferenceTelemetryEnabled(next);
           if (!next) {
             telemetryStoreRef.current?.clearAll();
-            setInferenceDemoMode(false);
             if (detailTabRef.current === "inference") {
               changeDetailTabRef.current("subagents");
             }
@@ -3447,8 +3436,6 @@ export default function App() {
     },
     inference: {
       enabled: inferenceTelemetryEnabled,
-      demoMode: inferenceDemoMode,
-      setDemoMode: setInferenceDemoMode,
       openInferenceTab,
     },
     preview: {

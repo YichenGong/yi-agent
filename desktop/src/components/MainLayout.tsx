@@ -190,11 +190,9 @@ export interface MainLayoutModel {
     setSettingsInitialTab: (tab: SettingsTabId | undefined) => void;
   };
 
-  /** 推理遥测开关与演示态。 */
+  /** 推理遥测开关与入口。 */
   inference: {
     enabled: boolean;
-    demoMode: boolean;
-    setDemoMode: (updater: (v: boolean) => boolean) => void;
     openInferenceTab: () => void;
   };
 
@@ -394,8 +392,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   } = model.kanban;
   const {
     enabled: inferenceTelemetryEnabled,
-    demoMode: inferenceDemoMode,
-    setDemoMode: setInferenceDemoMode,
     openInferenceTab,
   } = model.inference;
   const {
@@ -1353,7 +1349,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               tab={sess.detailTab}
               onTabChange={changeDetailTab}
               onClose={() => closeSubagentPanel()}
-              // 开关与演示态都在这里一次性交给面板：面板本身不持有开关，
+              // 开关与快照都在这里一次性交给面板：面板本身不持有开关，
               // 也不决定何时可用——门控只有一个来源。
               inferenceTelemetryEnabled={inferenceTelemetryEnabled}
               inferenceProps={
@@ -1362,10 +1358,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                       // 旁支没有自己的遥测：快照是主会话的，旁支视图下同样
                       // 不给（与状态栏徽章同一判据，两处不能各说一套）。
                       // `telemetrySnapshot` 在开关刚开、快照还没到时可能为
-                      // null：空快照让面板渲染 `--` 空态，而不是崩溃。
+                      // null：空快照让面板渲染空态，而不是崩溃。
                       snapshot: telemetrySnapshot ?? EMPTY_INFERENCE_SNAPSHOT,
-                      demoMode: inferenceDemoMode,
-                      onToggleDemoMode: () => setInferenceDemoMode((v) => !v),
                     }
                   : undefined
               }
