@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { Session } from "./session";
 import type { Item, Notification } from "./protocol";
+import { adoptReadItems } from "./adoptReadItems";
+import { ThreadStore } from "./threadStore";
 
 describe("Session", () => {
   it("appends a user message locally", () => {
@@ -2072,5 +2074,226 @@ describe("Session inline links", () => {
       { type: "userInterjection", id: "i-1", text: "请看 @接口文档 吧", links },
     ] as Item[]);
     expect(s.items[0]).toMatchObject({ type: "userMessage", id: "i-1", links });
+  });
+});
+
+describe("Session.turnTimings", () => {
+  it("records turn timing from turn/started and turn/completed", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/started",
+      params: { thread_id: "t", turn_id: "u1", started_at: 1_700_000_000_000 },
+    });
+    expect(s.activeTurnId).toBe("u1");
+    expect(s.turnTimings.get("u1")).toEqual({
+      turnId: "u1",
+      startedAt: 1_700_000_000_000,
+    });
+
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        status: "completed",
+        completed_at: 1_700_000_092_000,
+        duration_ms: 92_000,
+      },
+    });
+    expect(s.activeTurnId).toBeNull();
+    expect(s.turnTimings.get("u1")).toEqual({
+      turnId: "u1",
+      startedAt: 1_700_000_000_000,
+      completedAt: 1_700_000_092_000,
+      durationMs: 92_000,
+    });
+  });
+
+  it("falls back to client elapsed duration when server omits duration_ms", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/started",
+      params: { thread_id: "t", turn_id: "u1", started_at: 1_000 },
+    });
+    // 老服务端：不发 duration_ms，按 completed_at - startedAt 兜底。
+    s.apply({
+      method: "turn/completed",
+      params: { thread_id: "t", turn_id: "u1", status: "completed", completed_at: 4_500 },
+    });
+    expect(s.turnTimings.get("u1")).toEqual({
+      turnId: "u1",
+      startedAt: 1_000,
+      completedAt: 4_500,
+      durationMs: 3_500,
+    });
+  });
+
+  it("clamps the fallback duration at zero when the wall clock went backwards", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/started",
+      params: { thread_id: "t", turn_id: "u1", started_at: 5_000 },
+    });
+    s.apply({
+      method: "turn/completed",
+      params: { thread_id: "t", turn_id: "u1", status: "completed", completed_at: 4_000 },
+    });
+    expect(s.turnTimings.get("u1")?.durationMs).toBe(0);
+  });
+
+  it("falls back to the client clock when turn/started omits started_at", () => {
+    const s = new Session();
+    const before = Date.now();
+    s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u1" } });
+    const timing = s.turnTimings.get("u1");
+    expect(timing?.startedAt).toBeGreaterThanOrEqual(before);
+    expect(timing?.startedAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("records a settled timing from turn/completed alone when the server supplies started_at", () => {
+    const s = new Session();
+    // 中途加入（从没收到本轮 turn/started）：服务端补了 started_at，仍可还原。
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "u9",
+        status: "completed",
+        started_at: 2_000,
+        completed_at: 5_000,
+        duration_ms: 3_000,
+      },
+    });
+    expect(s.turnTimings.get("u9")).toEqual({
+      turnId: "u9",
+      startedAt: 2_000,
+      completedAt: 5_000,
+      durationMs: 3_000,
+    });
+  });
+
+  it("does not fabricate a timing for a turn it never saw start without server timing", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/completed",
+      params: { thread_id: "t", turn_id: "u9", status: "completed" },
+    });
+    expect(s.turnTimings.has("u9")).toBe(false);
+    expect(s.activeTurnId).toBeNull();
+  });
+
+  it("adoptTurnTimings merges historical timings without overwriting settled live timing", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/started",
+      params: { thread_id: "t", turn_id: "u1", started_at: 1_000 },
+    });
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        status: "completed",
+        completed_at: 2_000,
+        duration_ms: 1_000,
+      },
+    });
+    // 本地只有进行中的 live 记录（未收尾），历史快照带了收尾信息：该补全。
+    s.apply({
+      method: "turn/started",
+      params: { thread_id: "t", turn_id: "u3", started_at: 3_000 },
+    });
+
+    s.adoptTurnTimings([
+      { turnId: "u0", startedAt: 100, completedAt: 400, durationMs: 300 },
+      { turnId: "u1", startedAt: 1_000, completedAt: 9_000, durationMs: 8_000 },
+      { turnId: "u2", startedAt: 5_000 },
+      { turnId: "u3", startedAt: 3_000, completedAt: 4_000, durationMs: 1_000 },
+    ]);
+
+    expect(s.turnTimings.get("u0")).toEqual({
+      turnId: "u0",
+      startedAt: 100,
+      completedAt: 400,
+      durationMs: 300,
+    });
+    // 已收尾的 live 记录是权威：旧快照不得覆盖。
+    expect(s.turnTimings.get("u1")).toEqual({
+      turnId: "u1",
+      startedAt: 1_000,
+      completedAt: 2_000,
+      durationMs: 1_000,
+    });
+    // 历史里未收尾的进行中记录照样合入；adopt 不碰 activeTurnId。
+    expect(s.turnTimings.get("u2")).toEqual({ turnId: "u2", startedAt: 5_000 });
+    expect(s.turnTimings.get("u3")).toEqual({
+      turnId: "u3",
+      startedAt: 3_000,
+      completedAt: 4_000,
+      durationMs: 1_000,
+    });
+    expect(s.activeTurnId).toBe("u3");
+
+    s.reset();
+    expect(s.turnTimings.size).toBe(0);
+    expect(s.activeTurnId).toBeNull();
+  });
+
+  it("evictTranscript drops turn timings along with the transcript", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/started",
+      params: { thread_id: "t", turn_id: "u1", started_at: 1_000 },
+    });
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        status: "completed",
+        completed_at: 2_000,
+        duration_ms: 1_000,
+      },
+    });
+    s.items.push({ type: "agentMessage", id: "item-1", text: "hello" });
+    s.activeTurnId = "u9";
+
+    expect(s.evictTranscript()).toBe(true);
+    expect(s.turnTimings.size).toBe(0);
+    expect(s.activeTurnId).toBeNull();
+  });
+});
+
+describe("adoptReadItems turnTimings wiring", () => {
+  it("maps snake_case turnTimings from thread/readItems into Session.turnTimings", () => {
+    const store = new ThreadStore();
+    const v = store.view("t");
+    adoptReadItems(store, "t", v, "tail", {
+      items: [{ type: "userMessage", id: "user-u1", text: "hi" }],
+      turnTimings: [
+        { turn_id: "u1", started_at: 1_000, completed_at: 2_000, duration_ms: 1_000 },
+        { turn_id: "u2", started_at: 3_000, completed_at: null, duration_ms: null },
+      ],
+    });
+
+    expect(v.session.turnTimings.get("u1")).toEqual({
+      turnId: "u1",
+      startedAt: 1_000,
+      completedAt: 2_000,
+      durationMs: 1_000,
+    });
+    const inProgress = v.session.turnTimings.get("u2");
+    expect(inProgress).toEqual({ turnId: "u2", startedAt: 3_000 });
+    expect(inProgress?.completedAt).toBeUndefined();
+    expect(inProgress?.durationMs).toBeUndefined();
+  });
+
+  it("is a no-op when an old server omits turnTimings", () => {
+    const store = new ThreadStore();
+    const v = store.view("t");
+    adoptReadItems(store, "t", v, "tail", {
+      items: [{ type: "userMessage", id: "user-u1", text: "hi" }],
+    });
+    expect(v.session.turnTimings.size).toBe(0);
   });
 });

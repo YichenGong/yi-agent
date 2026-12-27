@@ -13,7 +13,13 @@
  * `hasOlder` is the only non-obvious part of the response, so it lives here
  * (with tests) instead of being re-derived inline in `App.tsx`.
  */
-import type { Item, WireSubagentTotals, WireTotals, WireUsage } from "./protocol";
+import type {
+  Item,
+  WireSubagentTotals,
+  WireTotals,
+  WireTurnTiming,
+  WireUsage,
+} from "./protocol";
 
 /**
  * Mobile/remote client paging bounds.
@@ -48,6 +54,14 @@ export interface ReadItemsResponse {
    * state, which starts at zero.
    */
   subagentTotals?: WireSubagentTotals | null;
+  /**
+   * 已落盘的每回合耗时（`thread_turn_timings`）与进行中回合的 `started_at`。
+   *
+   * 可选：老服务端与空会话（没有 timing 记录）整键省略。客户端把缺失当作
+   * 「没有可合入的历史」，保持自己从通知流攒下的 `Session.turnTimings`。
+   * 条目为 snake_case 线形状（见 `WireTurnTiming`）。
+   */
+  turnTimings?: WireTurnTiming[] | null;
 }
 
 /**

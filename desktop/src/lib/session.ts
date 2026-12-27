@@ -8,10 +8,13 @@ import {
   type SubagentTotals,
   type ThreadContextStatus,
   type TurnStatus,
+  type TurnTiming,
   type Usage,
   type UsageTotals,
 } from "./protocol";
 import type { UsageReport } from "./usageCommand";
+
+export type { TurnTiming } from "./protocol";
 
 /**
  * `Notification` 的 `turn/retry` 载荷里 `cause` 的类型是 `string`——那就是线形状
@@ -169,6 +172,24 @@ export class Session {
   returnedInterjections: string[] = [];
   items: (Item | NoticeItem | ReasoningItem)[] = [];
   turnActive = false;
+  /**
+   * 当前进行中回合的服务端 id（`turn/started.turn_id`），没有进行中回合时为
+   * `null`。`TurnProcessFold` 分组时用它把本地乐观用户气泡绑定到活跃回合
+   * （见 `turnProcessGroup.ts` 的 `activeTurnId`）。
+   */
+  activeTurnId: string | null = null;
+  /**
+   * 按 `turn_id` 索引的每回合耗时表（实时通知与 `thread/readItems` 历史快照
+   * 汇合于此）。
+   *
+   * **写时复制**：每次写入换一个新 `Map`。`ThreadStore` 只靠 `emit()` 让
+   * React 重渲染，而组件侧对耗时表做 `useMemo`/`memo` 依赖时比较的是引用；
+   * 原地 `set` 会让同一引用看起来"没变"，折叠栏的耗时就不会刷新。每回合
+   * 最多写两次（started / completed），拷贝开销可忽略。
+   *
+   * 属于**转录层**内存：`reset()` 与 `evictTranscript()` 都清空（spec §3.3）。
+   */
+  turnTimings: Map<string, TurnTiming> = new Map();
   lastStatus: TurnStatus | null = null;
   lastError: string | null = null;
   usage: Usage | null = null;
@@ -443,6 +464,7 @@ export class Session {
    */
   clearTurn(): void {
     this.turnActive = false;
+    this.activeTurnId = null;
     this.retrying = null;
     this.breakReasoningRun();
   }
@@ -451,6 +473,9 @@ export class Session {
     this.items = [];
     this.textVersion = 0;
     this.turnActive = false;
+    this.activeTurnId = null;
+    // 写时复制：已交给旧渲染帧的引用保持原样，新帧看到空表。
+    this.turnTimings = new Map();
     this.lastStatus = null;
     this.lastError = null;
     this.usage = null;
@@ -487,7 +512,9 @@ export class Session {
       this.items.length === 0 &&
       this.openReasoning === null &&
       this.lastServerItemId === null &&
-      this.replayIds === null
+      this.replayIds === null &&
+      this.turnTimings.size === 0 &&
+      this.activeTurnId === null
     ) {
       return false;
     }
@@ -496,6 +523,10 @@ export class Session {
     this.structuralVersion += 1;
     this.openReasoning = null;
     this.lastServerItemId = null;
+    // 耗时表与转录正文同生命周期（spec §3.3）：回收后切回按冷开重读
+    // `thread/readItems.turnTimings` 重新垫底，留着旧表只会让内存回收打折扣。
+    this.turnTimings = new Map();
+    this.activeTurnId = null;
     // 置 null 而不是保留：下次切回由缓存预填时，`cached.contentEpoch` 会重新
     // 播种，保留旧值反而可能在那一刻被误判成「同代」而跳过应有的全量回放。
     this.contentEpoch = null;
@@ -701,6 +732,107 @@ export class Session {
     ) {
       this.subagentTotals = s;
     }
+  }
+
+  /**
+   * 用 `thread/readItems` 捎带的每回合耗时垫底（历史与进行中记录合并进
+   * `turnTimings`）。规则（spec §3.3）：
+   * - 已有 live **终态**记录（`durationMs` 已定）一律不改：它是实时通知算出的
+   *   权威值，落盘/快照只是旧副本；
+   * - 本地已有进行中记录（未收尾）而历史带着收尾信息时，用历史补全（等值覆盖
+   *   或补字段）；两边都只带 `startedAt` 时以历史为准（服务端 `started_at`）。
+   *
+   * 不碰 `activeTurnId`：活跃回合由 `turn/started` 宣告，快照无法区分「正在跑」
+   * 与「上次异常中断留下的未收尾记录」。
+   */
+  adoptTurnTimings(timings: readonly TurnTiming[]): void {
+    if (timings.length === 0) return;
+    let next: Map<string, TurnTiming> | null = null;
+    for (const incoming of timings) {
+      const existing = this.turnTimings.get(incoming.turnId);
+      if (existing?.durationMs !== undefined) continue;
+      const completedAt = incoming.completedAt ?? existing?.completedAt;
+      const merged: TurnTiming = {
+        turnId: incoming.turnId,
+        startedAt: incoming.startedAt,
+        ...(completedAt !== undefined ? { completedAt } : {}),
+        ...(incoming.durationMs !== undefined ? { durationMs: incoming.durationMs } : {}),
+      };
+      if (existing && Session.sameTiming(existing, merged)) continue;
+      if (next === null) next = new Map(this.turnTimings);
+      next.set(merged.turnId, merged);
+    }
+    if (next !== null) this.turnTimings = next;
+  }
+
+  /** 两个耗时记录是否逐字段相等（决定写时复制要不要换新 Map）。 */
+  private static sameTiming(a: TurnTiming, b: TurnTiming): boolean {
+    return (
+      a.turnId === b.turnId &&
+      a.startedAt === b.startedAt &&
+      a.completedAt === b.completedAt &&
+      a.durationMs === b.durationMs
+    );
+  }
+
+  /** 写一条耗时记录：写时复制换新 `Map`，让 React 依赖比较能看见变化。 */
+  private setTurnTiming(timing: TurnTiming): void {
+    const next = new Map(this.turnTimings);
+    next.set(timing.turnId, timing);
+    this.turnTimings = next;
+  }
+
+  /**
+   * `turn/started`：记下本轮开始时刻。老服务端不发 `started_at` 时退回客户端
+   * 墙钟；同一 `turn_id` 若已有终态记录（收尾通知先到）则不回退。
+   */
+  private recordTurnStarted(turnId: string, startedAt: number | null | undefined): void {
+    const existing = this.turnTimings.get(turnId);
+    if (existing?.durationMs !== undefined) return;
+    const resolved = startedAt ?? existing?.startedAt ?? Date.now();
+    if (existing && existing.startedAt === resolved) return;
+    this.setTurnTiming({
+      turnId,
+      startedAt: resolved,
+      ...(existing?.completedAt !== undefined ? { completedAt: existing.completedAt } : {}),
+    });
+  }
+
+  /**
+   * `turn/completed`：补全 `completedAt` 与 `durationMs`。
+   *
+   * - `durationMs` 优先用服务端 `duration_ms`（单调时钟差，防墙钟回拨）；
+   * - 老服务端不发时按 `Math.max(0, completedAt - startedAt)` 兜底（墙钟回拨
+   *   只会得到 0，绝不为负）；
+   * - `completedAt` 缺失时退回客户端墙钟；
+   * - 没收到过本轮 `turn/started`（中途加入 / 重连）且服务端也没带 `started_at`
+   *   时**不伪造**记录——宁缺勿造，UI 按「无耗时可展示」降级；
+   * - 已有终态记录不覆盖（重复 `turn/completed` 保持首个值）。
+   */
+  private settleTurnTiming(
+    turnId: string,
+    startedAt: number | null | undefined,
+    completedAt: number | null | undefined,
+    durationMs: number | null | undefined,
+  ): void {
+    const existing = this.turnTimings.get(turnId);
+    if (existing?.durationMs !== undefined) return;
+    const resolvedStart =
+      existing?.startedAt ?? (typeof startedAt === "number" ? startedAt : undefined);
+    if (resolvedStart === undefined) return;
+    const resolvedCompletedAt = completedAt ?? existing?.completedAt ?? Date.now();
+    const resolvedDuration =
+      typeof durationMs === "number"
+        ? Math.max(0, durationMs)
+        : Math.max(0, resolvedCompletedAt - resolvedStart);
+    const merged: TurnTiming = {
+      turnId,
+      startedAt: resolvedStart,
+      completedAt: resolvedCompletedAt,
+      durationMs: resolvedDuration,
+    };
+    if (existing && Session.sameTiming(existing, merged)) return;
+    this.setTurnTiming(merged);
   }
 
   /** Append a command-output line (never sent to the agent). */
@@ -1077,11 +1209,26 @@ export class Session {
         // 新轮开始也一定断开。
         this.breakReasoningRun();
         this.turnActive = true;
+        this.activeTurnId = notification.params.turn_id;
+        this.recordTurnStarted(
+          notification.params.turn_id,
+          notification.params.started_at,
+        );
         this.lastError = null;
         visible = true;
         break;
       case "turn/completed":
         this.turnActive = false;
+        this.settleTurnTiming(
+          notification.params.turn_id,
+          notification.params.started_at,
+          notification.params.completed_at,
+          notification.params.duration_ms,
+        );
+        // 只清自己那一轮：迟到的旧轮 `turn/completed` 不该解绑新回合。
+        if (this.activeTurnId === notification.params.turn_id) {
+          this.activeTurnId = null;
+        }
         this.retrying = null;
         this.breakReasoningRun();
         this.lastStatus = notification.params.status;

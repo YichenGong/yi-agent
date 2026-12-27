@@ -159,6 +159,55 @@ export interface SubagentTotals {
 /** 没有 subagent 时的零值。常量而非每次新建，便于 `===` 之外的浅比较稳定。 */
 export const NO_SUBAGENTS: SubagentTotals = { input: 0, output: 0, cacheRead: 0 };
 
+/**
+ * 单回合耗时的线形状（`thread/readItems` 回包里 `turnTimings` 数组的条目，
+ * Rust 侧 `TurnTimingRecord` 的镜像）。
+ *
+ * 字段沿用 snake_case；`completed_at` / `duration_ms` 只会在回合收尾后出现。
+ * 老服务端整键省略 `turnTimings`：调用方把缺失当作「没有可合入的历史」。
+ */
+export interface WireTurnTiming {
+  turn_id: string;
+  started_at: number;
+  completed_at?: number | null;
+  duration_ms?: number | null;
+}
+
+/**
+ * 单个回合的耗时记录（前端形状，`Session.turnTimings` 的 value）。
+ *
+ * 定义放在这里而不是 `session.ts`：本文件是手写前端视图状态形状与线→前端
+ * 转换器的归属地（`Usage` / `UsageTotals` / `SubagentTotals` 也在此），转换器
+ * `wireTurnTimingsToTurnTimings` 与本形状同处一文件，避免 `protocol.ts` 反向
+ * 依赖 `session.ts` 造成循环导入。`session.ts` 原样再导出本类型，消费方仍可
+ * `import type { TurnTiming } from "./session"`。
+ */
+export interface TurnTiming {
+  turnId: string;
+  startedAt: number;
+  completedAt?: number;
+  durationMs?: number;
+}
+
+/**
+ * 线形状 → 客户端形状。缺失 `turnTimings` 键（老服务端 / 空会话）返回 `null`，
+ * 调用方据此跳过合入，而不是写进一个空数组干扰判断。
+ *
+ * `completed_at` / `duration_ms` 为 `null` 或缺失时不写该键（保持可选字段的
+ * 「缺省即未收尾」语义，避免下游把 `undefined` 当数值参与运算）。
+ */
+export function wireTurnTimingsToTurnTimings(
+  w: readonly WireTurnTiming[] | null | undefined,
+): TurnTiming[] | null {
+  if (!Array.isArray(w)) return null;
+  return w.map((t) => ({
+    turnId: t.turn_id,
+    startedAt: t.started_at,
+    ...(typeof t.completed_at === "number" ? { completedAt: t.completed_at } : {}),
+    ...(typeof t.duration_ms === "number" ? { durationMs: t.duration_ms } : {}),
+  }));
+}
+
 /** 三项之和是否为正——即「这个会话到底有没有 subagent 用量」。 */
 export function hasSubagentUsage(t: SubagentTotals | null | undefined): boolean {
   if (!t) return false;
