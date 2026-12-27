@@ -135,6 +135,16 @@ pub enum RuntimeCoordinatorError {
         workdir: PathBuf,
         reason: CodingRequiresGitReason,
     },
+    #[error(
+        "coding workdir is already in use by active task {occupying_task} at {workdir} — \
+         create a separate git worktree (`git worktree add <path> -b <branch>`) for each \
+         concurrent coding child, or wait for {occupying_task} to finish before reusing this directory",
+        workdir = workdir.display()
+    )]
+    CodingWorkdirInUse {
+        workdir: PathBuf,
+        occupying_task: TaskId,
+    },
 }
 
 /// Stable wire prefix for "a coding child needs a git worktree with a HEAD".
@@ -266,6 +276,11 @@ pub struct RuntimeCoordinator {
     /// Nothing durable owns it: this replaces the retired `task_workspaces` row.
     task_positions: Mutex<HashMap<TaskId, WorkerWorkspace>>,
     application_root_attach_lock: Mutex<()>,
+    /// Serializes the coding-workdir conflict check through the supervisor spawn
+    /// and the durable row insert. Without it two simultaneous coding spawns
+    /// targeting one directory can both pass the check before either registers
+    /// as an occupant.
+    coding_workdir_admission: AsyncMutex<()>,
     /// In-flight fork payloads, keyed by their opaque upload token. Nothing
     /// durable owns them: an abandoned upload simply vanishes with the process.
     fork_uploads: Mutex<HashMap<String, ForkUpload>>,
@@ -791,6 +806,7 @@ impl RuntimeCoordinator {
             recovery_contexts: Mutex::new(recovery_contexts),
             task_positions: Mutex::new(HashMap::new()),
             application_root_attach_lock: Mutex::new(()),
+            coding_workdir_admission: AsyncMutex::new(()),
             fork_uploads: Mutex::new(HashMap::new()),
             fork_max_bytes,
             max_direct_children,

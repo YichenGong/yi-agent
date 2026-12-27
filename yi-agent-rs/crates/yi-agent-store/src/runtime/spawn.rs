@@ -170,6 +170,36 @@ impl RuntimeCoordinator {
                 }
             })?;
         }
+        // A coding child must own its workdir exclusively while it is live:
+        // two concurrent coding children in one directory clobber each other's
+        // index and build artifacts and then fail at delivery on the sibling's
+        // uncommitted files. The refusal happens here, before the supervisor
+        // entry or the task row exists, so it cannot leave a ghost task.
+        //
+        // The admission guard is taken BEFORE the check and held until the row
+        // is committed: without it two simultaneous spawns could both pass the
+        // check before either registered as an occupant.
+        let _coding_workdir_guard = if workspace_mode == ChildWriteMode::Coding {
+            Some(self.coding_workdir_admission.lock().await)
+        } else {
+            None
+        };
+        if workspace_mode == ChildWriteMode::Coding
+            && let Some(target) = target.as_deref()
+        {
+            let canonical_target = target
+                .canonicalize()
+                .unwrap_or_else(|_| target.to_path_buf());
+            if let Some(occupying_task) = self
+                .find_active_coding_workdir_occupant(&canonical_target)
+                .await
+            {
+                return Err(RuntimeCoordinatorError::CodingWorkdirInUse {
+                    workdir: canonical_target,
+                    occupying_task,
+                });
+            }
+        }
         // Validate a parent-prepared workdir BEFORE anything is mutated.
         //
         // The parent prepares the directory (`git worktree add`) and hands over
@@ -335,6 +365,9 @@ impl RuntimeCoordinator {
                 .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             return Err(RuntimeCoordinatorError::Repository(error));
         }
+        // The row exists: the new child is now the directory's durable occupant,
+        // so the admission guard has served its purpose.
+        drop(_coding_workdir_guard);
         // Persisted beside the row above: an inherited set that lived only in
         // memory would be lost on restart while the row survived, and the two
         // would silently disagree. Skipped when empty so a no-roots spawn
@@ -397,6 +430,54 @@ impl RuntimeCoordinator {
             }
         }
         Ok(child)
+    }
+
+    /// An active coding child anywhere in the daemon that already occupies
+    /// `canonical_target`, if any.
+    ///
+    /// Only a live coding child can conflict: settled (and recovery-parked)
+    /// tasks no longer write the directory, so serial reuse stays allowed.
+    /// Roots are excluded because a root never runs exclusive-worktree
+    /// delivery; counting one would refuse a child that reuses its own
+    /// project directory.
+    ///
+    /// Supervisors are locked one at a time and released before the next, so
+    /// this never holds two supervisor guards at once and cannot deadlock
+    /// against a caller that already owns one.
+    async fn find_active_coding_workdir_occupant(&self, canonical_target: &Path) -> Option<TaskId> {
+        let supervisors: Vec<Arc<AsyncMutex<AgentSupervisor>>> = lock_unpoisoned(&self.supervisors)
+            .values()
+            .cloned()
+            .collect();
+        for supervisor_arc in supervisors {
+            let supervisor = supervisor_arc.lock().await;
+            for task_id in supervisor.task_ids() {
+                let Some(task) = supervisor.task(&task_id) else {
+                    continue;
+                };
+                if task.parent_id.is_none() {
+                    continue;
+                }
+                if supervisor.workspace_mode(&task_id) != ChildWriteMode::Coding {
+                    continue;
+                }
+                if classify_terminal(task.state()) != TerminalKind::NonTerminal {
+                    continue;
+                }
+                let occupant_dir = supervisor.spawn_workdir(&task_id).or_else(|| {
+                    self.remembered_task_position(&task_id)
+                        .map(|workspace| workspace.path)
+                });
+                let Some(occupant_dir) = occupant_dir else {
+                    continue;
+                };
+                let canonical_occupant = occupant_dir.canonicalize().unwrap_or(occupant_dir);
+                if canonical_occupant == canonical_target {
+                    return Some(task_id);
+                }
+            }
+        }
+        None
     }
 
     /// Resolves a spawn `workdir` the way the parent meant it: an absolute path
