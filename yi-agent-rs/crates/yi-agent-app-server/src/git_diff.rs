@@ -1653,6 +1653,10 @@ mod tests {
     /// `fs::read` 返回 `Ok(vec![])` → `Some(vec![])`，新代码返回 `None`。
     /// 这才是真 RED——实测：删掉 `is_file()` 后本测试失败，且探到的旧返回值
     /// 就是 `Some([])`；同样的删除下「只测目录」的临时用例仍然绿。
+    ///
+    /// 仅 Unix：`/dev/null` 是 POSIX 设备节点；跨平台的可替代样本是目录
+    /// （见 `read_untracked_capped_refuses_a_directory`）。
+    #[cfg(unix)]
     #[test]
     fn read_untracked_capped_refuses_a_non_regular_file() {
         let dev_null = Path::new("/dev/null");
@@ -1676,11 +1680,23 @@ mod tests {
             read_untracked_capped(dev_null).is_none(),
             "/dev/null must never be read as file content"
         );
+    }
 
-        // 目录也拒绝，但它单独不能证明这道闸（见上面的理由）。
+    /// 目录在所有平台都必须被拒绝（`is_file() == false`）。
+    ///
+    /// 目录的 `metadata().len()` 非 0（本机实测 64），下单靠随后的 `read` 也能
+    /// 拦下（macOS 上 `EISDIR`）；真正独立承重的是 `!meta.is_file()` 这道闸，
+    /// 由 Unix 上的 `/dev/null` 测试证明（见上一条）。这里钉住的是跨平台一致行为。
+    #[test]
+    fn read_untracked_capped_refuses_a_directory() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("subdir");
         std::fs::create_dir(&sub).unwrap();
+        let meta = std::fs::metadata(&sub).unwrap();
+        assert!(
+            !meta.is_file(),
+            "premise: a directory must not look like a regular file"
+        );
         assert!(
             read_untracked_capped(&sub).is_none(),
             "a directory must never be read as file content"

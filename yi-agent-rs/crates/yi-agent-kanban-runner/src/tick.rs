@@ -416,6 +416,9 @@ mod tests {
     }
 
     /// 单引号、空格、`$` 都必须原样到达 shell,不能被解释或截断。
+    ///
+    /// 仅 Unix：`sh` 与 POSIX 单引号引用语法都是 Unix 约定。
+    #[cfg(unix)]
     #[test]
     fn shell_quoting_survives_a_real_shell_round_trip() {
         for value in [
@@ -442,6 +445,10 @@ mod tests {
     }
 
     /// 一条含注入内容的参数不能真的执行里面的命令。
+    ///
+    /// 仅 Unix：需要真实 `sh` 来验证引用；`shell_quote` 本身的纯函数性质在
+    /// 各平台都仍被其他测试覆盖。
+    #[cfg(unix)]
     #[test]
     fn shell_quoting_does_not_execute_injected_commands() {
         let dir = tempfile::tempdir().unwrap();
