@@ -111,8 +111,8 @@ export function useSessionState({
   // ETag，冷启第一次刷新即可命中；重配后必须清空（见下方 pairingVersion effect）。
   const listEtagRef = useRef<string | null>(initialListCache?.etag ?? null);
   // 通知回调在 `wireClient` 的闭包里只注册一次，读不到渲染期最新的 currentId；
-  // `ui/gitDiff/focus` 允许 threadId 为 null（"聚焦当前会话"），此时必须知道此刻
-  // 选中的是谁，故与 `groupsRef` 一样放进 ref。
+  // 通知里 `threadId` 为 null（"当前会话"）时需要知道此刻选中的是谁，故与
+  // `groupsRef` 一样放进 ref。
   const currentIdRef = useRef<string | null>(null);
   useEffect(() => {
     currentIdRef.current = currentId;
@@ -127,15 +127,15 @@ export function useSessionState({
   useEffect(() => {
     pinnedRef.current = pinned;
   }, [pinned]);
-  // 右侧会话详情栏的开合与当前 Tab。栏由状态栏那颗图标开合；Tab 还受两条外部
-  // 路径驱动——点子 agent 卡片（回到「子 agent」Tab 的轨迹）与模型推送的
-  // `ui/gitDiff/focus`（切到 diff）。
+  // 右侧会话详情栏的开合与当前 Tab。栏由主区顶部拖拽条右端的图标开合；Tab 还
+  // 受外部路径驱动——点子 agent 卡片（回到「子 agent」Tab 的轨迹）与快捷键 /
+  // 菜单动作。
   const [panelOpen, setPanelOpen] = useState(false);
   // `truthy` 以外的 Tab 只由开关门控决定是否可达：`"inference"` / `"preview"`
   // 在各自的实验开关关着时连按钮都不渲染，但类型上仍是合法目标（关开关的那一刻
   // 要先能把它切回去）。
   const [detailTab, setDetailTab] = useState<
-    "subagents" | "diff" | "processes" | "inference" | "preview"
+    "subagents" | "processes" | "inference" | "preview"
   >("subagents");
 
   /**
@@ -403,7 +403,7 @@ export function useSessionState({
     toggleSidebarCollapsed,
     setPanelOpen,
     setDetailTab,
-    // refs：App 的一次性通知闭包直接读——`ui/gitDiff/focus` 认领当前会话，
+    // refs：App 的一次性通知闭包直接读——通知里的空 `threadId` 认领当前会话，
     // `thread/titleChanged` 认领当前列表。子 agent 详情不再经过这里：它的归属
     // 判据在 `useSubagentTrace` 的控制器里，闭包读不到 React state 也照样安全。
     currentIdRef,

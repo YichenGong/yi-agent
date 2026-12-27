@@ -212,7 +212,7 @@ describe("ProcessDetail start failure", () => {
       info: makeInfo({ status: { state: "failed_to_start" }, pid: null }),
     });
     // 只有状态词染红；没有 reason 就没有那条 danger 背景横幅（空横幅只会占地方）。
-    expect(container.querySelector(".bg-diff-del-bg")).toBeNull();
+    expect(container.querySelector(".bg-stop-bg")).toBeNull();
     expect(screen.getByText("启动失败")).toBeTruthy();
   });
 });

@@ -45,7 +45,6 @@ export interface ThreadMutationsDeps {
    * 原样注入，避免在这里再造一份缓存键。
    */
   deleteCachedContent: (id: string) => void;
-  diff: { resetThreadDiff: () => void };
   dismissedApprovals: { current: Set<string> };
   evictedTranscripts: { current: Set<string> };
   /** 从 `thread/listAll` 的列表里读回某会话的权限模式（`App.tsx` 的同名模块函数）。 */
@@ -175,7 +174,6 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     captureTranscriptRef,
     clientRef,
     deleteCachedContent,
-    diff,
     dismissedApprovals,
     evictedTranscripts,
     modeForThread,
@@ -274,10 +272,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       store.select(t.thread_id);
       sess.setCurrentId(t.thread_id);
       writeSelectedThread(localStorage, t.thread_id);
-      // 新会话同样是「当前会话变了」：旧 diff 与旧轨迹都必须退场。
+      // 新会话同样是「当前会话变了」：旧轨迹必须退场。
       trace.controller.close();
       sess.setPanelOpen(false);
-      diff.resetThreadDiff();
       // 新建会话也是导航：用户要看到的是新会话，而不是仍占满主区域的看板。
       // `newThread` 与 `deleteThread` 都不经过 `selectThread`（那里是清看板的
       // 唯一入口），所以这两条路径必须各自显式退出看板。
@@ -666,10 +663,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       sess.setCurrentId(null);
       // 记住值也一并清掉：否则下次冷启动会去找一个已经不存在的会话。
       writeSelectedThread(localStorage, null);
-      // 没有当前会话了，面板与它的 diff 也必须退场：留着就是一片无主的旧内容。
+      // 没有当前会话了，面板也必须退场：留着就是一片无主的旧内容。
       trace.controller.close();
       sess.setPanelOpen(false);
-      diff.resetThreadDiff();
       // 删掉当前会话也是导航：主区域若还占着项目看板，用户会以为删除没生效。
       // 与 `newThread` 同理，这条路径不经过 `selectThread`。
       setKanbanProject(null);

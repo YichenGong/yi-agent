@@ -164,7 +164,7 @@ const READY_STDERR = [
   `  imported by /Users/someone/Documents/TechnicalStuff/projects/personalProjects/yi-agent/desktop/src/App.tsx`,
   "10:02:31 [tailwind] source scan skipped (outside content globs):",
   `  ${LONG_PATH}`,
-  "10:04:18 [tailwind] 2 candidates ignored: text-[11px], bg-diff-del-bg/40",
+  "10:04:18 [tailwind] 2 candidates ignored: text-[11px], bg-raised/40",
   "",
 ].join("\n");
 
@@ -285,17 +285,6 @@ function panelProps(view: View) {
     selectedTaskId: null,
     onOpenTask: () => {},
     traceProps: null,
-    // Never rendered (the tab is always `processes`) but required by the prop type.
-    diffProps: {
-      diff: null,
-      loading: false,
-      error: null,
-      activeCommit: null,
-      onRefresh: () => {},
-      onOpenCommit: () => {},
-      onCloseCommit: () => {},
-      note: null,
-    },
     processProps: {
       processes,
       selectedProcessId,

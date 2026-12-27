@@ -4606,7 +4606,7 @@ describe("relay handshake recovery wiring", () => {
   });
 });
 
-// 状态栏图标管的是**右侧会话详情栏**（子 agent + Git Diff）的开合。它是与左侧
+// 状态栏图标管的是**右侧会话详情栏**（子 agent / 后台进程 / 实时演播台 / 推理速度）的开合。它是与左侧
 // 会话侧栏同级的独立列，取代了此前的「底部详情面板 + 独立子 agent 栏」两处：
 //  - 栏：状态栏图标开，栏页眉的「关闭」关——两条路都作用于同一个 `panelOpen`；
 //  - 子 agent 的卡片列表与轨迹详情都收在该栏的「子 agent」Tab 内（点卡片下钻、
@@ -4644,7 +4644,8 @@ describe("App 会话详情栏的开合", () => {
     fireEvent.click(toggle);
     expect(await screen.findByLabelText("会话详情")).toBeTruthy();
     expect(screen.getByRole("tab", { name: "子 agent" })).toBeTruthy();
-    expect(screen.getByRole("tab", { name: "Git Diff" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /后台进程/ })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "Git Diff" })).toBeNull();
     expect(screen.getByLabelText("会话详情面板").getAttribute("aria-expanded")).toBe("true");
 
     fireEvent.click(screen.getByRole("button", { name: "关闭详情" }));
@@ -4795,158 +4796,6 @@ describe("App 会话详情栏的开合", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByLabelText("会话列表")).toBeTruthy());
     expect(screen.queryByLabelText("会话详情面板")).toBeNull();
-  });
-
-  it("ui/gitDiff/focus 打开面板并切到 Git Diff，读出该会话的 diff", async () => {
-    state.dataSources["thread/diff/read"] = () => ({
-      base: "origin/main",
-      baseKind: "origin-default",
-      mergeBase: "abc1234",
-      commits: [{ sha: "c1", short: "c1", subject: "add feature", author: "T", timestamp: 0 }],
-      files: [{ path: "a.txt", status: "M", additions: 1, deletions: 1, binary: false }],
-      unifiedDiff: "diff --git a/a.txt b/a.txt\n",
-      truncated: false,
-    });
-    render(<App />);
-    await screen.findByLabelText("会话详情面板");
-
-    act(() => {
-      for (const cb of state.notifHandlers) {
-        cb({ method: "ui/gitDiff/focus", params: { threadId: "t1", note: "看这里" } });
-      }
-    });
-
-    // 面板自己出现（不必先点图标），且停在 diff Tab。
-    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
-    expect(screen.getByRole("tab", { name: "Git Diff" }).getAttribute("aria-selected")).toBe("true");
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "thread/diff/read",
-        params: { threadId: "t1" },
-      }),
-    );
-    // 推送里带来的提示语渲染在 diff 视图里。
-    expect(await screen.findByText("看这里")).toBeTruthy();
-  });
-
-  it("ui/gitDiff/focus 同时取该会话的视图帧，并渲染模型给的命令输出", async () => {
-    // 结构化快照给得出 commits/files（汇总行要它），但正文由**帧**说了算。
-    state.dataSources["thread/diff/read"] = () => ({
-      base: "origin/main",
-      baseKind: "origin-default",
-      mergeBase: "abc1234",
-      commits: [],
-      files: [{ path: "a.txt", status: "M", additions: 1, deletions: 1, binary: false }],
-      unifiedDiff: "",
-      truncated: false,
-    });
-    state.dataSources["thread/view/read"] = () => ({
-      command: "git log --oneline -2",
-      asKind: "log",
-      exitCode: 0,
-      stdout: "abc1234 fix a\ndef5678 add b\n",
-      stderr: "",
-      truncated: false,
-      timedOut: false,
-      note: null,
-      base: null,
-      baseKind: "",
-    });
-    render(<App />);
-    await screen.findByLabelText("会话详情面板");
-
-    act(() => {
-      for (const cb of state.notifHandlers) {
-        cb({ method: "ui/gitDiff/focus", params: { threadId: "t1", note: null } });
-      }
-    });
-
-    await screen.findByLabelText("会话详情");
-    // 帧被真的取了。
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "thread/view/read",
-        params: { threadId: "t1" },
-      }),
-    );
-    // 命令条（命令 + 退出码）与 log 原语（提交列表）都画出来了。
-    expect(await screen.findByText(/git log --oneline -2/)).toBeTruthy();
-    expect(await screen.findByText("fix a")).toBeTruthy();
-    expect(screen.getByText("add b")).toBeTruthy();
-  });
-
-  it("只有帧、没有结构化快照时，帧仍然渲染（不回落到空态）", async () => {
-    // 帧路径与结构化快照是两条独立请求：这一条钉死「快照缺席不得吞掉帧」——
-    // 否则 Task 8 的整条帧渲染路径在真实接线里永远走不到。
-    state.dataSources["thread/diff/read"] = () => {
-      throw { code: -1, message: "no structured diff" };
-    };
-    state.dataSources["thread/view/read"] = () => ({
-      command: "git diff --stat",
-      asKind: "text",
-      exitCode: 0,
-      stdout: " a.txt | 2 +-\n",
-      stderr: "",
-      truncated: false,
-      timedOut: false,
-      note: null,
-      base: null,
-      baseKind: "",
-    });
-    render(<App />);
-    await screen.findByLabelText("会话详情面板");
-
-    act(() => {
-      for (const cb of state.notifHandlers) {
-        cb({ method: "ui/gitDiff/focus", params: { threadId: "t1", note: null } });
-      }
-    });
-
-    // 帧的文本原样可见，且不是「尚无 diff 数据」的空态。
-    expect(await screen.findByText(/a\.txt \| 2 \+-/)).toBeTruthy();
-    expect(screen.queryByText(/尚无 diff 数据/)).toBeNull();
-  });
-
-  it("单文件正文缺席时点标注补一次带 path 的 thread/diff/read（D1）", async () => {
-    state.dataSources["thread/view/read"] = () => null; // 无帧：走结构化路径
-    state.dataSources["thread/diff/read"] = (params) => {
-      const p = params as { threadId: string; path?: string };
-      if (p.path) {
-        // 懒加载的 path 分支：给该文件的正文。
-        return {
-          unifiedDiff: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
-          truncated: false,
-        };
-      }
-      // 会话级快照：文件列在 files[] 里，但正文被截断（unifiedDiff 空）。
-      return {
-        base: "origin/main",
-        baseKind: "origin-default",
-        mergeBase: "abc1234",
-        commits: [],
-        files: [{ path: "a.txt", status: "M", additions: 1, deletions: 1, binary: false }],
-        unifiedDiff: "",
-        truncated: true,
-      };
-    };
-    render(<App />);
-    await screen.findByLabelText("会话详情面板");
-
-    act(() => {
-      for (const cb of state.notifHandlers) {
-        cb({ method: "ui/gitDiff/focus", params: { threadId: "t1", note: null } });
-      }
-    });
-    await screen.findByLabelText("会话详情");
-
-    // 正文缺席 -> 标注可点；点它触发一次带 path 的懒加载。
-    fireEvent.click(await screen.findByRole("button", { name: /正文已截断/ }));
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "thread/diff/read",
-        params: { threadId: "t1", path: "a.txt" },
-      }),
-    );
   });
 
   it("点子 agent 卡片在栏内下钻到轨迹，可返回列表", async () => {
@@ -5146,23 +4995,14 @@ describe("App 会话详情栏的开合", () => {
       taskIds: ["task-1"],
       expiresInSecs: 30,
     });
-    state.dataSources["thread/diff/read"] = () => ({
-      base: null,
-      baseKind: "none",
-      mergeBase: null,
-      commits: [],
-      files: [],
-      unifiedDiff: "",
-      truncated: false,
-    });
     render(<App />);
     fireEvent.click(await screen.findByLabelText("会话详情面板"));
     fireEvent.click(await screen.findByRole("button", { name: /查看子 agent task-1/ }));
     fireEvent.click(await screen.findByRole("button", { name: "停止任务" }));
     expect(await screen.findByRole("button", { name: "确认停止" })).toBeTruthy();
 
-    // 切到 Git Diff：确认区必须消失（它只属于可见的那一栏）。
-    fireEvent.click(screen.getByRole("tab", { name: "Git Diff" }));
+    // 切到「后台进程」：确认区必须消失（它只属于可见的那一栏）。
+    fireEvent.click(screen.getByRole("tab", { name: /后台进程/ }));
     expect(screen.queryByRole("button", { name: "确认停止" })).toBeNull();
 
     // 回到子 agent Tab：不残留旧令牌，需要重新预览。Tab 名带活跃计数，故用匹配式。
@@ -5171,177 +5011,6 @@ describe("App 会话详情栏的开合", () => {
     expect(screen.queryByRole("button", { name: "确认停止" })).toBeNull();
   });
 
-  it("threadId 为 null 的 focus 落在当前会话上", async () => {
-    state.dataSources["thread/diff/read"] = () => ({
-      base: null,
-      baseKind: "none",
-      mergeBase: null,
-      commits: [],
-      files: [],
-      unifiedDiff: "",
-      truncated: false,
-    });
-    render(<App />);
-    await screen.findByLabelText("会话详情面板");
-
-    act(() => {
-      for (const cb of state.notifHandlers) {
-        cb({ method: "ui/gitDiff/focus", params: { threadId: null, note: null } });
-      }
-    });
-
-    // 没有 threadId 时按 ref 回退到当前选中的 t1，而不是静默丢弃这次聚焦。
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "thread/diff/read",
-        params: { threadId: "t1" },
-      }),
-    );
-  });
-
-  // 推送的 diff 属于**哪条**会话，必须和它一起进画面。这两条覆盖同一个洞：
-  // `ui/gitDiff/focus` 指名了另一条会话时，不能劫持用户正看着的这条——
-  //  - 推送当下就切走当前会话？不，一条也不发、面板不动；
-  //  - 更隐蔽的是「发出去时还是当前会话，回来时已经不是」（切走之后才到），
-  //    此时快照一旦落盘，用户看到的既不是他选的那条，提示语也解释不了它。
-  it("指名别的会话的 focus 不改动当前视图，也不发那次读", async () => {
-    state.threads = [
-      { thread_id: "t1", title: "one", permission_mode: "normal" },
-      { thread_id: "t2", title: "two", permission_mode: "normal" },
-    ];
-    // 每条会话给得出可区分的 diff：万一真画上了，断言能指认是谁的。
-    state.dataSources["thread/diff/read"] = (params) => ({
-      base: null,
-      baseKind: "none",
-      mergeBase: null,
-      commits: [],
-      files: [
-        {
-          path: (params as { threadId: string }).threadId === "t2" ? "b.txt" : "a.txt",
-          status: "M",
-          additions: 1,
-          deletions: 1,
-          binary: false,
-        },
-      ],
-      unifiedDiff: "",
-      truncated: false,
-    });
-    render(<App />);
-    await screen.findByLabelText("会话详情面板");
-    // 启动自动选中 t1。先由用户自己把面板停在 Git Diff：这就有了「一个当前会话、
-    // 一个可观察的面板状态」，投影来的外人改动必须一动不动。
-    fireEvent.click(screen.getByLabelText("会话详情面板"));
-    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "Git Diff" }));
-    expect(screen.getByRole("tab", { name: "Git Diff" }).getAttribute("aria-selected")).toBe(
-      "true",
-    );
-    expect(
-      clients[0].requests.filter(
-        (r) => r.method === "thread/diff/read" && (r.params as { threadId?: string }).threadId === "t1",
-      ).length,
-    ).toBeGreaterThan(0);
-    // 用户看的是 t1——t1 的 diff 已经画在这儿了（用它自己的文件名指认）。
-    expect(await screen.findByText("a.txt")).toBeTruthy();
-
-    act(() => {
-      for (const cb of state.notifHandlers) {
-        cb({
-          method: "ui/gitDiff/focus",
-          params: { threadId: "t2", note: "这是 t2 的提示" },
-        });
-      }
-    });
-
-    // 面板状态原封不动：还开着、还在 Git Diff，当前会话仍是 t1，提示语没落。
-    expect(screen.getByLabelText("会话详情")).toBeTruthy();
-    expect(screen.getByRole("tab", { name: "Git Diff" }).getAttribute("aria-selected")).toBe(
-      "true",
-    );
-    expect(screen.queryByText("这是 t2 的提示")).toBeNull();
-    // 外人那条会话的 diff 一次都没读（推送当场就该被丢掉，别等写入时再拦）。
-    expect(
-      clients[0].requests.some(
-        (r) => r.method === "thread/diff/read" && (r.params as { threadId?: string }).threadId === "t2",
-      ),
-    ).toBe(false);
-    // 没被切会话：t2 的 resume 不该出现。
-    expect(
-      clients[0].requests.some(
-        (r) => r.method === "thread/resume" && (r.params as { threadId?: string }).threadId === "t2",
-      ),
-    ).toBe(false);
-  });
-
-  it("在途读响应回来时用户已切走：不落盘、不挂提示语", async () => {
-    state.threads = [
-      { thread_id: "t1", title: "one", permission_mode: "normal" },
-      { thread_id: "t2", title: "two", permission_mode: "normal" },
-    ];
-    // 两条会话的读都由测试自己放行：只有这样才能让 t1 的响应**恰好**落在
-    // 用户切到 t2 之后，构造出那个「迟到响应」的窗口。
-    const release: Record<string, (() => void) | null> = { t1: null, t2: null };
-    state.dataSources["thread/diff/read"] = (params) => {
-      const { threadId } = params as { threadId: string };
-      return new Promise((resolve) => {
-        release[threadId] = () =>
-          resolve({
-            base: null,
-            baseKind: "none",
-            mergeBase: null,
-            commits: [],
-            files: [
-              {
-                path: `${threadId}-diff.txt`,
-                status: "M",
-                additions: 1,
-                deletions: 1,
-                binary: false,
-              },
-            ],
-            unifiedDiff: "",
-            truncated: false,
-          });
-      });
-    };
-    render(<App />);
-    await screen.findByLabelText("会话详情面板");
-    // 用户打开面板并停在 Git Diff：对 t1 的读取发出去，一直悬着。
-    fireEvent.click(screen.getByLabelText("会话详情面板"));
-    fireEvent.click(await screen.findByRole("tab", { name: "Git Diff" }));
-    await waitFor(() => expect(release.t1).toBeTruthy());
-
-    // 其间用户切到 t2：t1 的读取还在途。
-    fireEvent.click(screen.getByText("two"));
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "thread/resume",
-        params: expect.objectContaining({ threadId: "t2", historyFirst: true, historyToken: expect.any(String) }),
-      }),
-    );
-    expect(screen.queryByLabelText("会话详情")).toBeNull();
-
-    // t1 的响应此刻才回来：必须被丢弃——不许把 t1 的改动画进 t2 的视图。
-    await act(async () => {
-      release.t1!();
-    });
-    expect(screen.queryByText("t1-diff.txt")).toBeNull();
-
-    // 重新打开面板并停在 Git Diff：读的是 t2，且在 t2 的响应回来之前，
-    // 那块地方绝不能显示 t1 那份迟到内容（t2 的读这里同样挂着）。
-    fireEvent.click(screen.getByLabelText("会话详情面板"));
-    fireEvent.click(await screen.findByRole("tab", { name: "Git Diff" }));
-    await waitFor(() => expect(release.t2).toBeTruthy());
-    expect(screen.queryByText("t1-diff.txt")).toBeNull();
-
-    // 放行 t2：画出来的该是 t2 自己的改动。
-    await act(async () => {
-      release.t2!();
-    });
-    expect(await screen.findByText("t2-diff.txt")).toBeTruthy();
-    expect(screen.queryByText("t1-diff.txt")).toBeNull();
-  });
 });
 
 describe("App 关联文件夹接线", () => {
@@ -11600,32 +11269,21 @@ describe("App remote stage2 paged history + lazy activation", () => {
     }
   });
 
-  it("resets runtimeState on reconnect and activates before reading the diff", async () => {
+  it("resets runtimeState on reconnect so the next send activates again", async () => {
     asRemote();
     state.dataSources["thread/readItems"] = () => ({
       items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
     });
     state.dataSources["thread/resume"] = (params) => resumeOk((params as { threadId: string }).threadId);
-    state.dataSources["thread/diff/read"] = () => ({
-      base: null, baseKind: "none", mergeBase: null, commits: [], files: [],
-      unifiedDiff: "", truncated: false,
-    });
     render(<App />);
     await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+    expect(resumes()).toHaveLength(0);
 
-    // 在只读态打开 Git Diff（手机端没有那个常驻图标，走既有的程序化聚焦入口，
-    // 它与用户点 Tab 共用 `changeDetailTab` → `diff.loadThreadDiff`）。
-    // 必须先轻量激活，再读 diff。
-    act(() => {
-      for (const cb of state.notifHandlers) {
-        cb({ method: "ui/gitDiff/focus", params: { threadId: "t1", note: null } });
-      }
-    });
-    await waitFor(() => expect(requests("thread/diff/read").length).toBeGreaterThan(0));
-    expect(resumes()).toHaveLength(1);
+    // 冷态首次发送：先轻量激活（skipHistory），再发。
+    typeMobile("hello there");
+    clickSend();
+    await waitFor(() => expect(resumes()).toHaveLength(1));
     expect((resumes()[0].params as { skipHistory?: boolean }).skipHistory).toBe(true);
-    const methods = clients[0].requests.map((r) => r.method);
-    expect(methods.indexOf("thread/resume")).toBeLessThan(methods.indexOf("thread/diff/read"));
 
     // 断线重连：新客户端把 runtimeState 保守重置为 cold，
     // 于是下一次发送又要激活一次。
@@ -13445,16 +13103,7 @@ describe("App macOS Command shortcuts", () => {
     );
   });
 
-  it("opens the detail panel on Git Diff with Cmd+2", async () => {
-    state.dataSources["thread/diff/read"] = () => ({
-      base: "origin/main",
-      baseKind: "origin-default",
-      mergeBase: "abc1234",
-      commits: [],
-      files: [{ path: "a.txt", status: "M", additions: 1, deletions: 1, binary: false }],
-      unifiedDiff: "diff --git a/a.txt b/a.txt\n",
-      truncated: false,
-    });
+  it("opens the detail panel on the Processes tab with Cmd+2", async () => {
     render(<App />);
     await settle();
     expect(screen.queryByLabelText("会话详情")).toBeNull();
@@ -13463,14 +13112,21 @@ describe("App macOS Command shortcuts", () => {
 
     expect(await screen.findByLabelText("会话详情")).toBeTruthy();
     expect(
-      screen.getByRole("tab", { name: "Git Diff" }).getAttribute("aria-selected"),
+      screen.getByRole("tab", { name: /后台进程/ }).getAttribute("aria-selected"),
     ).toBe("true");
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "thread/diff/read",
-        params: { threadId: "t1" },
-      }),
-    );
+  });
+
+  it("leaves Cmd+3 unbound (no detail panel opens)", async () => {
+    render(<App />);
+    await settle();
+    expect(screen.queryByLabelText("会话详情")).toBeNull();
+
+    pressKey({ key: "3", metaKey: true });
+    // 让可能的 setState 落地，再断言面板仍关着。
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(screen.queryByLabelText("会话详情")).toBeNull();
   });
 
   it("interrupts the active turn with Cmd+.", async () => {

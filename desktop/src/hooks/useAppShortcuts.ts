@@ -111,10 +111,6 @@ export function useAppShortcuts(deps: UseAppShortcutsDeps): void {
           if (d.isMobile || d.settingsOpen || !d.currentThreadId) return false;
           d.onOpenDetailTab("subagents");
           return true;
-        case "detail-tab-diff":
-          if (d.isMobile || d.settingsOpen || !d.currentThreadId) return false;
-          d.onOpenDetailTab("diff");
-          return true;
         case "detail-tab-processes":
           if (d.isMobile || d.settingsOpen || !d.currentThreadId) return false;
           d.onOpenDetailTab("processes");

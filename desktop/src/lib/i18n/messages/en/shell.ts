@@ -121,7 +121,6 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.detail.close": "Close details",
   "app.detail.tab.subagents": "Subagents",
   "app.detail.tab.processes": "Background processes",
-  "app.detail.tab.diff": "Git Diff",
   "app.detail.tab.inference": "Inference speed",
   "app.detail.tab.preview": "Live Stage",
 
@@ -161,7 +160,6 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.preview.hotReload": "Hot Reload",
   "app.preview.skipStep": "Skip this step",
   "app.preview.unskipStep": "Restore this step",
-  "app.preview.jumpToDiff": "Show {file} in Git Diff",
   "app.preview.noUrl": "No preview address yet",
   "app.preview.waiting": "Waiting for a local dev server…",
   "app.preview.startHint": "Start a local dev server, or type a local address above.",
@@ -179,7 +177,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
     "The preview reloads after file edits. Switch viewport presets or toggle Demo width for a wider stage.",
   "app.preview.guide.step3Title": "Timeline replay",
   "app.preview.guide.step3Body":
-    "Each file change saves a snapshot. Scrub or auto-replay history, click files to open Git Diff, or return to LIVE anytime.",
+    "Each file change saves a snapshot. Scrub or auto-replay history, or return to LIVE anytime.",
   "app.preview.guide.promptLabel": "Try asking AI",
   "app.preview.guide.promptText":
     "Start this project's local dev server so I can preview it in the Live Stage panel.",

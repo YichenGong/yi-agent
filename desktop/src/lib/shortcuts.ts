@@ -12,7 +12,6 @@ export const APP_SHORTCUT_ACTIONS = [
   "zoom-reset",
   "stop-turn",
   "detail-tab-subagents",
-  "detail-tab-diff",
   "detail-tab-processes",
 ] as const;
 
@@ -49,8 +48,7 @@ export function matchShortcutKeydown(e: ShortcutKeyEvent): AppShortcutAction | n
   if (key === "0" && !e.shiftKey) return "zoom-reset";
   if (key === "." && !e.shiftKey) return "stop-turn";
   if (key === "1" && !e.shiftKey) return "detail-tab-subagents";
-  if (key === "2" && !e.shiftKey) return "detail-tab-diff";
-  if (key === "3" && !e.shiftKey) return "detail-tab-processes";
+  if (key === "2" && !e.shiftKey) return "detail-tab-processes";
   return null;
 }
 

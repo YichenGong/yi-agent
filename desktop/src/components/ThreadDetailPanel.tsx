@@ -1,8 +1,8 @@
 /**
- * 右侧的会话详情栏：`[子 agent | Git Diff]` 两个 Tab，整列高。
+ * 右侧的会话详情栏：`[子 agent | 后台进程 | 实时演播台 | 推理速度]` 各 Tab，整列高。
  *
  * 它与**左侧会话侧栏同级**（都是主体行的独立列），而不是聊天区下方的一块内容——
- * Git Diff 是会话级的视图，本就不该跟"聊天流"挤在同一列里。子 agent 的列表与
+ * 子 agent 轨迹等附属视图是会话级的视图，本就不该跟"聊天流"挤在同一列里。子 agent 的列表与
  * 它的轨迹详情也收在「子 agent」这个 Tab 内，故轨迹不再单独占一处。
  *
  * 宽度可拖拽调整，持久化在 `lib/panelWidth.ts`（与左侧栏同一套约定）。
@@ -12,7 +12,6 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { SubagentTrace } from "./SubagentTrace";
-import { GitDiffView } from "./GitDiffView";
 import { SubagentRail } from "./SubagentRail";
 import { ProcessRail } from "./ProcessRail";
 import { ProcessDetail } from "./ProcessDetail";
@@ -32,7 +31,7 @@ import { InferencePanel } from "./InferencePanel";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
 import { LivePreviewPanel, type LivePreviewPanelProps } from "./LivePreviewPanel";
 
-export type Tab = "subagents" | "diff" | "processes" | "inference" | "preview";
+export type Tab = "subagents" | "processes" | "inference" | "preview";
 
 /**
  * 实时预览台的演示加宽（px）。
@@ -71,7 +70,6 @@ export function ThreadDetailPanel({
   selectedTaskId,
   onOpenTask,
   traceProps,
-  diffProps,
   processProps,
   isMobile,
   inferenceTelemetryEnabled = false,
@@ -97,7 +95,6 @@ export function ThreadDetailPanel({
   onOpenTask: (taskId: string) => void;
   /** 选中任务时的轨迹详情 props；`selectedTaskId` 为 null 时该位为 null。 */
   traceProps: ComponentProps<typeof SubagentTrace> | null;
-  diffProps: ComponentProps<typeof GitDiffView>;
   /** 「后台进程」Tab 的全部 props；列表/详情二选一由 `selectedProcessId` 决定。 */
   processProps: {
     processes: ProcessInfo[];
@@ -303,15 +300,6 @@ export function ThreadDetailPanel({
               <span className="tabular-nums"> {processProps.processes.length}</span>
             ) : null}
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "diff"}
-            className={tabClass("diff")}
-            onClick={() => onTabChange("diff")}
-          >
-            {t("app.detail.tab.diff")}
-          </button>
           {/*
             实时预览 Tab 沿用实验开关（`live_preview`）：实验开关关着时连按钮都不渲染。
           */}
@@ -401,8 +389,6 @@ export function ThreadDetailPanel({
           inferenceProps ? (
             <InferencePanel {...inferenceProps} />
           ) : null
-        ) : tab === "diff" ? (
-          <GitDiffView {...diffProps} />
         ) : processProps.selectedProcessId &&
           processProps.processes.some((p) => p.process_id === processProps.selectedProcessId) ? (
           <ProcessDetail

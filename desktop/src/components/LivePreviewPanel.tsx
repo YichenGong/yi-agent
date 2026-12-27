@@ -34,8 +34,6 @@ export interface LivePreviewPanelProps {
   state: PreviewState;
   /** 本会话的后台进程：探测地址与空态列表都读它。 */
   processes: ProcessInfo[];
-  /** 文件芯片跳转：切到右侧栏的「Git Diff」Tab。 */
-  onJumpToDiff: () => void;
 }
 
 /** 仍在运行（或即将可用）的进程——空态只列这些，已退出的不占版面。 */
@@ -284,7 +282,6 @@ function ChevronDownIcon({ className = "size-3" }: IconProps) {
 export function LivePreviewPanel({
   state,
   processes,
-  onJumpToDiff,
 }: LivePreviewPanelProps) {
   const { t } = useI18n();
 
@@ -361,7 +358,7 @@ export function LivePreviewPanel({
   const stepPct = (stepNo: number) =>
     lastStep > firstStep ? ((stepNo - firstStep) / (lastStep - firstStep)) * 100 : 100;
 
-  /** 当前步骤（或 LIVE 的最新一步）改动的文件：点芯片跳 Git Diff。 */
+  /** 当前步骤（或 LIVE 的最新一步）改动的文件：只读徽标，仅作展示。 */
   const currentFiles =
     currentStep === null
       ? []
@@ -742,17 +739,13 @@ export function LivePreviewPanel({
           {currentFiles.length > 0 && (
             <div className="flex flex-wrap items-center gap-1">
               {currentFiles.map((file) => (
-                <button
+                <span
                   key={file}
-                  type="button"
                   data-testid={`preview-file-${file}`}
-                  aria-label={t("app.preview.jumpToDiff", { file })}
-                  title={t("app.preview.jumpToDiff", { file })}
-                  onClick={onJumpToDiff}
-                  className="max-w-[12rem] truncate rounded-lg border border-line bg-surface px-2 py-0.5 font-mono text-[10px] text-fg-subtle hover:border-accent-border hover:text-accent-fg"
+                  className="max-w-[12rem] truncate rounded-lg border border-line bg-surface px-2 py-0.5 font-mono text-[10px] text-fg-subtle"
                 >
                   {file}
-                </button>
+                </span>
               ))}
             </div>
           )}

@@ -48,7 +48,6 @@ function makeDeps(
     captureTranscriptRef: { current: null },
     clientRef: { current: client },
     confirmedHistory: { current: new WeakSet() },
-    diff: { resetThreadDiff: vi.fn() },
     evictIdleTranscripts: vi.fn(),
     evictedTranscripts: { current: new Set<string>() },
     failSync: vi.fn(),
