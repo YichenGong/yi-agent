@@ -896,16 +896,18 @@ export function ChatView({
 
   const prevTurnActiveRef = useRef(turnActive);
   const prevBlocksRef = useRef<TranscriptBlock[] | null>(null);
-  // 换会话：上一条会话的 `manualOverrides` 与上一轮的块列表不属于这条会话
-  // （spec §3.5.1 按 threadId 隔离）。这里用 layout effect 同步重置，保证新会话
-  // 首帧就没有旧会话的覆盖值；渲染期已用 `owner === threadId` 回退为空表兜底。
-  // 只清归属相关状态，**不碰** `prevTurnActiveRef`（它属于 turnActive 迁移检测，
-  // 由下面的被动 effect 自己推进，提前改写会把 `true -> false` 吞掉）。
+  // 换会话：上一条会话的 `manualOverrides` 不属于这条会话（spec §3.5.1 按
+  // threadId 隔离）。渲染期已用 `owner === threadId` 回退为空表兜底（首帧不会
+  // 闪现旧会话的展开态）；这里只在实验模式打开时把归属表重置到新会话，避免
+  // 切回旧会话时复活旧覆盖。flag 关闭时**不做任何 state 更新**（spec §3.5.3）。
+  // 注意这里**不再**清 `prevBlocksRef`：它在下面的 layout effect 里统一推进，
+  // 否则 owner 变化触发的第二轮 effect 会把刚记下的块列表抹成 null，切进活跃
+  // 会话后回合结束时找不到 `ended` 组、自动折叠失效。
   useLayoutEffect(() => {
-    prevBlocksRef.current = null;
+    if (!collapsibleTurnProcess) return;
     if (overrideState.owner === threadId) return;
     setOverrideState({ owner: threadId, overrides: new Map() });
-  }, [threadId, overrideState.owner]);
+  }, [collapsibleTurnProcess, threadId, overrideState.owner]);
 
   const prevThreadForFoldRef = useRef(threadId);
   useLayoutEffect(() => {
@@ -929,13 +931,19 @@ export function ChatView({
       ) ?? [];
     // 当前搜索命中/锚点若正落在某回合的过程项里，保留它已被自动展开的覆盖：
     // 回合结束时若一并清掉，命中所在的 `ChatItem` 会立刻卸载、当前命中标记随之消失。
+    // 下标的归属按**当前**块列表（与当前 `items` 同代）判定：`prevBlocks` 的下标
+    // 可能因两次渲染之间的加载前置/重放而失效。
+    const endedKeys = new Set(ended.map((b) => b.groupKey));
     const protectedTargets = new Set<string>();
     for (const targetId of [activeHit?.itemId, anchor?.itemId]) {
       if (!targetId) continue;
       const index = items.findIndex((it) => it.id === targetId);
       if (index === -1) continue;
-      for (const b of ended) {
-        if (b.processIndices.includes(index)) protectedTargets.add(b.groupKey);
+      for (const b of blocks ?? []) {
+        if (b.kind !== "turn") continue;
+        if (endedKeys.has(b.groupKey) && b.processIndices.includes(index)) {
+          protectedTargets.add(b.groupKey);
+        }
       }
     }
     const endedToClear = ended.filter((b) => !protectedTargets.has(b.groupKey));

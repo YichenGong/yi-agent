@@ -2716,6 +2716,41 @@ describe("collapsibleTurnProcess experimental mode", () => {
     expect(container.querySelector('[data-item-id="mid1"]')).toBeNull();
   });
 
+  it("switching into an active thread still auto-collapses it when the turn finishes", () => {
+    const list = processTurn();
+    const { container, rerender } = render(
+      <ChatView items={list} threadId="A" collapsibleTurnProcess turnActive={false} />,
+    );
+    expect(foldOf(container, "user-t1")!.getAttribute("data-collapsed")).toBe("true");
+
+    // 切进一条执行中的会话：该回合默认展开。
+    rerender(
+      <ChatView
+        items={list}
+        threadId="B"
+        collapsibleTurnProcess
+        turnActive
+        activeTurnId="t1"
+      />,
+    );
+    const fold = () => foldOf(container, "user-t1")!;
+    expect(fold().getAttribute("data-collapsed")).toBe("false");
+
+    // 用户在执行中手动收起再展开（留下 `expanded=true` 的显式覆盖）。
+    const toggle = () => fireEvent.click(fold().querySelector<HTMLButtonElement>("button[aria-expanded]")!);
+    toggle();
+    expect(fold().getAttribute("data-collapsed")).toBe("true");
+    toggle();
+    expect(fold().getAttribute("data-collapsed")).toBe("false");
+
+    // 回合结束：显式覆盖被清掉，按「已完结 → 收起」自动折叠。
+    rerender(
+      <ChatView items={list} threadId="B" collapsibleTurnProcess turnActive={false} />,
+    );
+    expect(fold().getAttribute("data-collapsed")).toBe("true");
+    expect(container.querySelector('[data-item-id="th1"]')).toBeNull();
+  });
+
   it("windowing only mounts the trailing window with the fold grouping active", () => {
     // 1500 个简单问答回合（3000 条）：分组渲染必须沿用既有窗口化，不能一次全挂。
     const list = Array.from({ length: 1500 }, (_, i) => [
