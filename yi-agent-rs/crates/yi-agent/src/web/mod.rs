@@ -53,6 +53,7 @@ pub async fn serve(cli: Cli, opts: WebServeOptions) -> Result<()> {
     let workspaces = std::sync::Arc::new(workspace_index::WorkspaceIndex::new(
         workspace_index::default_path(),
     ));
+    register_explicit_workdir(&workspaces, cli.workdir.as_deref());
     // 与桌面/既有 ws 入口共享 `~/.yi-agent/devices.json`。
     let pairing = std::sync::Arc::new(PairingState::new(device_store::DeviceStore::new(
         device_store::default_path(),
@@ -90,6 +91,25 @@ pub async fn serve(cli: Cli, opts: WebServeOptions) -> Result<()> {
         Some(assets::static_router(source)),
     )
     .await
+}
+
+/// 命令行显式指定了 `--workdir` 时，将该目录规范化并置顶登记到全局工作区索引，
+/// 令浏览器 Web UI 打开后即可在侧栏/目录列表中直接看到它；未显式指定时不动索引。
+fn register_explicit_workdir(
+    workspaces: &workspace_index::WorkspaceIndex,
+    explicit_workdir: Option<&std::path::Path>,
+) {
+    let Some(dir) = explicit_workdir else {
+        return;
+    };
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Err(error) = workspaces.add(&canonical) {
+        tracing::warn!(
+            %error,
+            workdir = %canonical.display(),
+            "failed to register explicit --workdir into workspace index"
+        );
+    }
 }
 
 /// 计算横幅中的 URL：`(首次登录 URL, 常规 URL, 0.0.0.0 时的本机访问 URL)`。
@@ -437,6 +457,38 @@ mod tests {
         assert!(
             err.to_string().contains("npm run build"),
             "error should guide user to build frontend: {err}"
+        );
+    }
+
+    #[test]
+    fn register_explicit_workdir_adds_and_promotes_canonical_path_only_when_specified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index_path = tmp.path().join("workspaces.json");
+        let existing = tmp.path().join("existing");
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        let workspaces = yi_agent_app_server::workspace_index::WorkspaceIndex::new(index_path);
+        let existing_canon = std::fs::canonicalize(&existing).unwrap();
+        workspaces.add(&existing_canon).unwrap();
+
+        // 未显式传 `--workdir`：不改写既有工作区列表。
+        super::register_explicit_workdir(&workspaces, None);
+        assert_eq!(
+            workspaces.list(),
+            vec![existing_canon.to_string_lossy().to_string()]
+        );
+
+        // 显式传 `--workdir`：规范化并置顶写入工作区列表。
+        super::register_explicit_workdir(&workspaces, Some(&target));
+        let target_canon = std::fs::canonicalize(&target).unwrap();
+        assert_eq!(
+            workspaces.list(),
+            vec![
+                target_canon.to_string_lossy().to_string(),
+                existing_canon.to_string_lossy().to_string(),
+            ]
         );
     }
 }

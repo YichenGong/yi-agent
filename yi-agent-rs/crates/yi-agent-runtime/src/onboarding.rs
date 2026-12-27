@@ -66,6 +66,40 @@ pub fn assess(catalog: Option<&ModelCatalog>) -> Assessment {
     }
 }
 
+/// 结合进程运行配置判定是否足以跑起一次对话。
+///
+/// 当进程以整包注入方式启动（`cfg.model_injected == true`）时，注入配置本身压过
+/// `models.json` 默认条目，因此直接校验注入的四个字段；未注入时委托给 [`assess`]，
+/// 保持「无注入时以 `models.json` 为唯一真相源」的既有语义。
+pub fn assess_with_config(
+    catalog: Option<&ModelCatalog>,
+    cfg: Option<&crate::config::RuntimeConfig>,
+) -> Assessment {
+    if let Some(cfg) = cfg
+        && cfg.model_injected
+    {
+        let mut reasons = Vec::new();
+        if crate::models::ModelProvider::parse(cfg.provider.as_str()).is_none() {
+            reasons.push(Missing::Provider);
+        }
+        if cfg.model.trim().is_empty() {
+            reasons.push(Missing::Model);
+        }
+        if cfg.api_key.trim().is_empty() {
+            reasons.push(Missing::ApiKey);
+        }
+        if !cfg.api_url.trim().is_empty() && !is_valid_api_url(cfg.api_url.trim()) {
+            reasons.push(Missing::ApiUrl);
+        }
+        return if reasons.is_empty() {
+            Assessment::Ready
+        } else {
+            Assessment::Needed { reasons }
+        };
+    }
+    assess(catalog)
+}
+
 use std::path::Path;
 
 /// 引导收敛出的模型配置（写入 `models.json` 的一条条目）。
@@ -528,5 +562,63 @@ mod tests {
             "operation timed out".into(),
         ));
         assert_eq!(outcome.reason.as_deref(), Some("连接超时"));
+    }
+
+    fn injected_cfg(
+        provider: &str,
+        api_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> crate::config::RuntimeConfig {
+        let mut cfg = crate::config::sample_config();
+        cfg.provider = provider.to_string();
+        cfg.api_url = api_url.to_string();
+        cfg.api_key = api_key.to_string();
+        cfg.model = model.to_string();
+        cfg.model_injected = true;
+        cfg
+    }
+
+    #[test]
+    fn assess_with_config_is_ready_when_model_injected_and_complete_even_with_empty_catalog() {
+        let cfg = injected_cfg("openai", "http://127.0.0.1:8081/v1", "sk-1", "deepseek-v4");
+        assert_eq!(
+            assess_with_config(Some(&ModelCatalog::default()), Some(&cfg)),
+            Assessment::Ready
+        );
+    }
+
+    #[test]
+    fn assess_with_config_reports_only_missing_model_when_injected_without_model() {
+        let cfg = injected_cfg("openai", "http://127.0.0.1:8081/v1", "sk-1", "");
+        assert_eq!(
+            assess_with_config(Some(&ModelCatalog::default()), Some(&cfg)),
+            Assessment::Needed {
+                reasons: vec![Missing::Model]
+            }
+        );
+    }
+
+    #[test]
+    fn assess_with_config_reports_invalid_api_url_when_injected_url_is_malformed() {
+        let cfg = injected_cfg("openai", "not-a-url", "sk-1", "deepseek-v4");
+        assert_eq!(
+            assess_with_config(Some(&ModelCatalog::default()), Some(&cfg)),
+            Assessment::Needed {
+                reasons: vec![Missing::ApiUrl]
+            }
+        );
+    }
+
+    #[test]
+    fn assess_with_config_falls_back_to_catalog_when_not_injected() {
+        let mut cfg = injected_cfg("openai", "http://127.0.0.1:8081/v1", "sk-1", "deepseek-v4");
+        cfg.model_injected = false;
+        assert_eq!(
+            assess_with_config(Some(&ModelCatalog::default()), Some(&cfg)),
+            Assessment::Needed {
+                reasons: vec![Missing::Provider, Missing::Model, Missing::ApiKey]
+            }
+        );
     }
 }
