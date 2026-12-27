@@ -689,12 +689,17 @@ pub(crate) fn record_last_item_id(record: &crate::thread_store::TurnLine) -> Opt
         }
     }
 }
-/// 把 thread meta 渲染成 wire 上的 ThreadSummary（含 `pinned`）。
+/// 把 thread meta 渲染成 wire 上的 ThreadSummary（含 `pinned` / `has_interrupted_turn`）。
+///
+/// `has_pending_turn` 是调用方从 `ThreadStore::has_pending_turn` 读到的磁盘事实；
+/// 只有状态为 `Idle` 时它才成为 `has_interrupted_turn: true`（运行中的
+/// `.partial.json` 是正常 checkpoint，不能误报为中断）。
 pub(crate) fn thread_summary_json(
     m: &crate::thread_store::ThreadMeta,
     threads: &HashMap<String, ThreadSession>,
+    has_pending_turn: bool,
 ) -> serde_json::Value {
-    thread_summary_json_with_status(m, thread_status(threads, &m.thread_id))
+    thread_summary_json_with_status(m, thread_status(threads, &m.thread_id), has_pending_turn)
 }
 /// 与 [`thread_summary_json`] 同形，但状态由调用方给。
 ///
@@ -705,12 +710,18 @@ pub(crate) fn thread_summary_json(
 pub(crate) fn thread_summary_json_with_status(
     m: &crate::thread_store::ThreadMeta,
     status: ThreadStatus,
+    has_pending_turn: bool,
 ) -> serde_json::Value {
     // 形状的唯一源头是 `crate::protocol::ThreadSummary`（含 `role` / `avatar`
-    // 的「有才发」语义与全部常发键）。`serde_json::Value::Object` 是 BTreeMap，
+    // 的「有才发」语义与全部常发键、以及仅在 Idle 且有 `.partial.json` 时才发的
+    // `has_interrupted_turn`）。`serde_json::Value::Object` 是 BTreeMap，
     // 与旧 `json!` 的键序一致，故 ETag 与快照测试均不受影响。
-    serde_json::to_value(crate::protocol::ThreadSummary::from_meta(m, status))
-        .unwrap_or(serde_json::Value::Null)
+    let has_interrupted_turn = matches!(status, ThreadStatus::Idle) && has_pending_turn;
+    serde_json::to_value(
+        crate::protocol::ThreadSummary::from_meta(m, status)
+            .with_interrupted_turn(has_interrupted_turn),
+    )
+    .unwrap_or(serde_json::Value::Null)
 }
 /// wire 上的决定标签,与 `parse_client_decision` 接受的取值互逆。
 ///

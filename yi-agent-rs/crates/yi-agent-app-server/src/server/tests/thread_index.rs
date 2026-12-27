@@ -3939,3 +3939,87 @@ async fn thread_list_all_if_none_match_returns_unchanged_until_list_changes() {
 
     h.shutdown().await;
 }
+
+/// Task 4：`ThreadSummary.has_interrupted_turn` 的端到端形状。
+///
+/// 一个 Idle 会话在盘上留有非空 `.partial.json` 时，`thread/list` 与
+/// `thread/listAll` 都把它标成 `has_interrupted_turn: true`；没有 partial 时
+/// 该键完全不出现（保持普通会话 JSON/ETag 字节级兼容）。用一条 `thread/start`
+/// 之后手工写 partial 来模拟「崩溃残留、尚未 resume」——这正是冷启动后侧栏要
+/// 提醒用户的那种会话。
+#[tokio::test(flavor = "multi_thread")]
+async fn list_and_list_all_expose_has_interrupted_turn_for_idle_pending_sessions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_cfg(cfg).await;
+    let tid = start_thread(&mut h).await;
+
+    // 新建会话是 Idle 且无 partial：两个列表都不该出现该键。
+    let resp = rpc(&mut h, 900, "thread/list", serde_json::json!({})).await;
+    let row = resp["result"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["thread_id"].as_str() == Some(&tid))
+        .unwrap_or_else(|| panic!("thread {tid} missing from thread/list: {resp}"))
+        .clone();
+    assert!(
+        row.get("has_interrupted_turn").is_none(),
+        "a fresh idle thread has no partial and must omit the key: {row}"
+    );
+
+    // 手工落一份非空 `.partial.json`，模拟崩溃残留。
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    store
+        .write_partial(
+            &tid,
+            &crate::thread_store::PartialTurn {
+                turn_id: "turn-crashed".into(),
+                items: vec![crate::protocol::Item::AgentMessage {
+                    id: "item-crashed-1".into(),
+                    text: "half".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let resp = rpc(&mut h, 901, "thread/list", serde_json::json!({})).await;
+    let row = resp["result"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["thread_id"].as_str() == Some(&tid))
+        .unwrap_or_else(|| panic!("thread {tid} missing from thread/list: {resp}"))
+        .clone();
+    assert_eq!(
+        row["has_interrupted_turn"],
+        serde_json::json!(true),
+        "thread/list must flag an idle session with a leftover partial: {row}"
+    );
+
+    let all = list_all(&mut h).await;
+    let all_row = find_listed(&all, &tid).clone();
+    assert_eq!(
+        all_row["has_interrupted_turn"],
+        serde_json::json!(true),
+        "thread/listAll must flag the same session: {all_row}"
+    );
+
+    // 清掉 partial（模拟 resume 采纳）：键重新消失。
+    store.clear_partial(&tid).unwrap();
+    let resp = rpc(&mut h, 902, "thread/list", serde_json::json!({})).await;
+    let row = resp["result"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["thread_id"].as_str() == Some(&tid))
+        .unwrap();
+    assert!(
+        row.get("has_interrupted_turn").is_none(),
+        "after the partial is cleared the key must vanish: {row}"
+    );
+
+    h.shutdown().await;
+}

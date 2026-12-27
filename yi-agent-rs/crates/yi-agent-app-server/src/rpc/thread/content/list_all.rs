@@ -4,7 +4,9 @@
 
 use crate::protocol::{RequestEnvelope, RequestId, ThreadStatus};
 use crate::rpc::{AppState, Flow};
-use crate::server::{collect_pinned, ok_response, thread_summary_json_with_status, write_response};
+use crate::server::{
+    collect_pinned, find_thread_dir, ok_response, thread_summary_json_with_status, write_response,
+};
 use crate::workspace_index::WorkspaceIndex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -102,10 +104,23 @@ pub(crate) async fn handle(
     }
 }
 
+/// 一条扫描到的 meta 及它所在目录的「未恢复 partial」探测结果。
+///
+/// `has_pending_turn` 必须用扫描该 meta 的目录的 [`ThreadStore`] 判定
+/// （见 [`scan_workspace_metas`] 注释）；是否真的对外报为中断再由
+/// `thread_summary_json_with_status` 按内存状态（仅 `Idle`）决定。
+pub(crate) struct ScannedMeta {
+    pub meta: crate::thread_store::ThreadMeta,
+    pub has_pending_turn: bool,
+}
+
 /// 扫描索引里的每个工作目录，产出 `(目录, metas)`。
 ///
-/// `None` 表示「这个目录不该有内容」：路径不可用，或读取失败（权限、IO 抖动）。
-/// 调用方据此把该组留成空组——与改造前「读错误降级为空组」的可见性一致。
+/// 每条 meta 随附它所在目录的 `.partial.json` 探测结果（[`ScannedMeta`]）。
+/// `pending` 在**扫描该 meta 的目录**的 store 上算：`ThreadMeta.cwd` 可能为空
+/// （重建的 meta），目录才是可靠的 store 根。`None` 表示「这个目录不该有内容」：
+/// 路径不可用，或读取失败（权限、IO 抖动）。调用方据此把该组留成空组——与改造前
+/// 「读错误降级为空组」的可见性一致。
 ///
 /// 每个**空**项目目录顺便确保有组长（`ensure_lead_meta`）：侧栏里本就没有任何
 /// 条目的项目也应有组长入口。限定「没有任何会话」的理由见 `thread/listAll` 臂内
@@ -120,7 +135,7 @@ pub(crate) fn scan_workspace_metas(
     dirs: &[String],
     seed_lead: bool,
     seed_baseline: crate::session_sandbox::SandboxBaseline,
-) -> Vec<(String, Option<Vec<crate::thread_store::ThreadMeta>>)> {
+) -> Vec<(String, Option<Vec<ScannedMeta>>)> {
     let mut out = Vec::with_capacity(dirs.len());
     for dir in dirs {
         let path = Path::new(dir);
@@ -157,7 +172,18 @@ pub(crate) fn scan_workspace_metas(
                 metas = fresh;
             }
         }
-        out.push((dir.clone(), Some(metas)));
+        out.push((
+            dir.clone(),
+            Some(
+                metas
+                    .into_iter()
+                    .map(|meta| ScannedMeta {
+                        has_pending_turn: store.has_pending_turn(&meta.thread_id),
+                        meta,
+                    })
+                    .collect(),
+            ),
+        ));
     }
     out
 }
@@ -173,14 +199,14 @@ fn build_list_all_response(
     seed_lead: bool,
     seed_baseline: crate::session_sandbox::SandboxBaseline,
 ) -> serde_json::Value {
-    let summary = |m: &crate::thread_store::ThreadMeta| {
-        thread_summary_json_with_status(
-            m,
-            statuses
-                .get(&m.thread_id)
-                .copied()
-                .unwrap_or(ThreadStatus::Idle),
-        )
+    let status_of = |m: &crate::thread_store::ThreadMeta| {
+        statuses
+            .get(&m.thread_id)
+            .copied()
+            .unwrap_or(ThreadStatus::Idle)
+    };
+    let summary = |m: &crate::thread_store::ThreadMeta, has_pending_turn: bool| {
+        thread_summary_json_with_status(m, status_of(m), has_pending_turn)
     };
     // 组顺序:先索引目录(保持最近在前),再追加索引外的新项目组。
     let mut order: Vec<String> = Vec::new();
@@ -190,12 +216,13 @@ fn build_list_all_response(
     let mut cards: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     let mut stale_driver_worktrees: Vec<String> = Vec::new();
     let mut fold_driver_cards =
-        |metas: &[crate::thread_store::ThreadMeta],
+        |metas: &[ScannedMeta],
          seen: &mut HashSet<String>,
          order: &mut Vec<String>,
          exists_of: &mut HashMap<String, bool>| {
             // 驱动会话:归入 driver_project 指定的组(可为索引外的项目)。
-            for m in metas.iter().filter(|m| m.driver_project.is_some()) {
+            for s in metas.iter().filter(|s| s.meta.driver_project.is_some()) {
+                let m = &s.meta;
                 let target = m.driver_project.clone().unwrap();
                 if seen.insert(target.clone()) {
                     order.push(target.clone());
@@ -204,7 +231,10 @@ fn build_list_all_response(
                 exists_of
                     .entry(target.clone())
                     .or_insert_with(|| Path::new(&target).is_dir());
-                cards.entry(target).or_default().push(summary(m));
+                cards
+                    .entry(target)
+                    .or_default()
+                    .push(summary(m, s.has_pending_turn));
             }
         };
 
@@ -235,15 +265,18 @@ fn build_list_all_response(
         let Some(metas) = metas else {
             continue;
         };
-        let own: Vec<_> = metas
+        let own: Vec<&ScannedMeta> = metas
             .iter()
-            .filter(|m| m.driver_project.is_none())
+            .filter(|s| s.meta.driver_project.is_none())
             .collect();
         // 该目录有「自己的」普通会话(或本就为空)才作为顶层组保留;
         // 否则只含驱动会话，归拢后被抑制。
         if !own.is_empty() || metas.is_empty() {
-            for m in own {
-                plain.entry(dir.clone()).or_default().push(summary(m));
+            for s in own {
+                plain
+                    .entry(dir.clone())
+                    .or_default()
+                    .push(summary(&s.meta, s.has_pending_turn));
             }
         } else {
             seen.remove(&dir);
@@ -281,7 +314,17 @@ fn build_list_all_response(
             })
         })
         .collect();
-    let pinned: Vec<serde_json::Value> = collect_pinned(workspaces).iter().map(summary).collect();
+    // `collect_pinned` 只回 meta，不带它来自哪个目录；用索引重新定位该 thread 的
+    // store（meta 的 cwd 可能为空，目录才是可靠的 store 根）再探测未恢复 partial。
+    let pinned: Vec<serde_json::Value> = collect_pinned(workspaces)
+        .iter()
+        .map(|m| {
+            let has_pending_turn = find_thread_dir(workspaces, &m.thread_id).is_some_and(|dir| {
+                crate::thread_store::ThreadStore::new(&dir).has_pending_turn(&m.thread_id)
+            });
+            summary(m, has_pending_turn)
+        })
+        .collect();
     json!({ "groups": groups, "pinned": pinned })
 }
 /// 某目录的分组表，供 `thread/listAll` 随目录一起下发。
@@ -451,6 +494,133 @@ mod tests {
         let res_bad = apply_list_etag(payload, Some("not-an-etag"));
         assert!(res_bad.get("unchanged").is_none());
         assert!(res_bad["groups"].is_array());
+    }
+
+    fn store_meta(id: &str, pin_seq: Option<i64>) -> crate::thread_store::ThreadMeta {
+        crate::thread_store::ThreadMeta {
+            thread_id: id.into(),
+            cwd: String::new(),
+            model: "m".into(),
+            created_at: 1,
+            updated_at: 2,
+            title: Some(id.into()),
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            avatar: None,
+            preserve_thinking: true,
+            extra_roots: Vec::new(),
+            role: None,
+            anchor_sha: None,
+            content_epoch: 0,
+            last_item_id: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+        }
+    }
+
+    fn non_empty_partial() -> crate::thread_store::PartialTurn {
+        crate::thread_store::PartialTurn {
+            turn_id: "turn-1".into(),
+            items: vec![crate::protocol::Item::AgentMessage {
+                id: "item-1".into(),
+                text: "half".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn build_for(
+        dir: &std::path::Path,
+        statuses: &HashMap<String, ThreadStatus>,
+    ) -> serde_json::Value {
+        let workspaces = Arc::new(WorkspaceIndex::new(dir.join("workspaces.json")));
+        workspaces.add(dir).unwrap();
+        let dirs = vec![dir.to_string_lossy().to_string()];
+        build_list_all_response(
+            &dirs,
+            &workspaces,
+            statuses,
+            false,
+            crate::session_sandbox::SandboxBaseline::from_parts(
+                yi_agent_tools::SandboxMode::WorkspaceWrite,
+                false,
+            ),
+        )
+    }
+
+    #[test]
+    fn list_all_flags_idle_sessions_with_a_pending_partial_and_omits_the_key_otherwise() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::thread_store::ThreadStore::new(dir.path());
+        store.create(&store_meta("t-idle", None)).unwrap();
+        store.create(&store_meta("t-running", None)).unwrap();
+        store.create(&store_meta("t-pinned", Some(7))).unwrap();
+        store.write_partial("t-idle", &non_empty_partial()).unwrap();
+        store
+            .write_partial("t-running", &non_empty_partial())
+            .unwrap();
+        store
+            .write_partial("t-pinned", &non_empty_partial())
+            .unwrap();
+
+        let statuses = HashMap::from([
+            ("t-idle".to_string(), ThreadStatus::Idle),
+            ("t-running".to_string(), ThreadStatus::Running),
+        ]);
+        let payload = build_for(dir.path(), &statuses);
+
+        let threads: Vec<&serde_json::Value> = payload["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["threads"].as_array().unwrap().iter())
+            .collect();
+        let find = |id: &str| {
+            threads
+                .iter()
+                .find(|t| t["thread_id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("{id} missing: {payload}"))
+        };
+
+        assert_eq!(
+            find("t-idle")["has_interrupted_turn"],
+            json!(true),
+            "idle + non-empty partial must flag the session"
+        );
+        assert!(
+            find("t-running").get("has_interrupted_turn").is_none(),
+            "a running session's partial is a normal checkpoint, not an interruption: {payload}"
+        );
+
+        let pinned = &payload["pinned"][0];
+        assert_eq!(pinned["thread_id"], json!("t-pinned"));
+        assert_eq!(
+            pinned["has_interrupted_turn"],
+            json!(true),
+            "pinned rows must carry the same flag: {payload}"
+        );
+    }
+
+    #[test]
+    fn list_all_omits_has_interrupted_turn_when_no_partial_exists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::thread_store::ThreadStore::new(dir.path());
+        store.create(&store_meta("t1", None)).unwrap();
+        let payload = build_for(dir.path(), &HashMap::new());
+        let row = &payload["groups"][0]["threads"][0];
+        assert_eq!(row["thread_id"], json!("t1"));
+        assert!(
+            row.get("has_interrupted_turn").is_none(),
+            "normal sessions must stay byte-identical: {payload}"
+        );
     }
 
     /// `running_subagents` 是**展示快照**，不进 ETag：否则每个 subagent 启停

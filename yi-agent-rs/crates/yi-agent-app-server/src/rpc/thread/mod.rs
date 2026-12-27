@@ -55,7 +55,10 @@ pub(crate) async fn handle(
 pub(crate) fn scan_workspace_metas_for_test(
     dirs: &[String],
     seed_lead: bool,
-) -> Vec<(String, Option<Vec<crate::thread_store::ThreadMeta>>)> {
+) -> Vec<(
+    String,
+    Option<Vec<crate::rpc::thread::content::list_all::ScannedMeta>>,
+)> {
     crate::rpc::thread::content::list_all::scan_workspace_metas(
         dirs,
         seed_lead,
