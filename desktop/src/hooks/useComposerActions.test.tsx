@@ -76,6 +76,16 @@ function requestSpy(deps: ComposerActionsDeps): ReturnType<typeof vi.fn> {
     .request;
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 /** 播种一条已同步、已激活的空闲会话并选中它。 */
 function seedIdle(store: ThreadStore, id = "t1"): void {
   store.seed([summary(id)]);
@@ -301,6 +311,122 @@ describe("useComposerActions", () => {
       threadId: "t1",
     });
     expect(store.peek("t1")?.session.turnActive).toBe(false);
+  });
+
+  it("stopTurn 在无连接时写入错误提示而不是静默返回", () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store, clientRef: { current: null } });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    act(() => {
+      result.current.stopTurn();
+    });
+
+    expect(store.peek("t1")?.session.lastError).toBe("input.stopUnavailable");
+    expect(result.current.stopping).toBe(false);
+  });
+
+  it("stopTurn 在请求在途时置 stopping、忽略重复点击，alreadyIdle 后清除", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.mutateSession("t1", (s) => {
+      s.syncTurnActiveFromStatus("running");
+    });
+    const deps = makeDeps({ store });
+    const pending = deferred<{ alreadyIdle?: boolean }>();
+    requestSpy(deps).mockReturnValueOnce(pending.promise);
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    act(() => {
+      result.current.stopTurn();
+    });
+    expect(result.current.stopping).toBe(true);
+
+    // 在途期间重复点击不应再发一次请求。
+    act(() => {
+      result.current.stopTurn();
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pending.resolve({ alreadyIdle: true });
+      await pending.promise;
+    });
+
+    expect(result.current.stopping).toBe(false);
+    expect(store.peek("t1")?.session.turnActive).toBe(false);
+  });
+
+  it("stopTurn 请求被拒绝时清除 stopping 并写入错误", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.mutateSession("t1", (s) => {
+      s.syncTurnActiveFromStatus("running");
+    });
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockRejectedValueOnce(new Error("boom"));
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      result.current.stopTurn();
+      await Promise.resolve();
+    });
+
+    expect(result.current.stopping).toBe(false);
+    expect(store.peek("t1")?.session.lastError).toBe("boom");
+  });
+
+  it("stopTurn 超时后清除 stopping 并写入超时错误", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = new ThreadStore();
+      seedIdle(store);
+      store.mutateSession("t1", (s) => {
+        s.syncTurnActiveFromStatus("running");
+      });
+      const deps = makeDeps({ store });
+      requestSpy(deps).mockReturnValueOnce(new Promise(() => {}));
+      const { result } = renderHook(() => useComposerActions(deps));
+
+      act(() => {
+        result.current.stopTurn();
+      });
+      expect(result.current.stopping).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+
+      expect(result.current.stopping).toBe(false);
+      expect(store.peek("t1")?.session.lastError).toBe("input.stopTimeout");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stopTurn 的 stopping 在 turnActive 变为 false 时自动清除", () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.mutateSession("t1", (s) => {
+      s.syncTurnActiveFromStatus("running");
+    });
+    const deps = makeDeps({ store, current: store.peek("t1") ?? null });
+    requestSpy(deps).mockReturnValueOnce(new Promise(() => {}));
+    const { result, rerender } = renderHook(() => useComposerActions(deps));
+
+    act(() => {
+      result.current.stopTurn();
+    });
+    expect(result.current.stopping).toBe(true);
+
+    act(() => {
+      store.mutateSession("t1", (s) => {
+        s.clearTurn();
+      });
+      rerender();
+    });
+    expect(result.current.stopping).toBe(false);
   });
 
   it("send 在离线时不发请求，只写等待提示并保留草稿", async () => {

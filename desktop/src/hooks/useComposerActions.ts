@@ -11,7 +11,7 @@
  * 依赖数组与搬移前一致：它们作为回调传进 `ChatView`，每次渲染换身份会击穿
  * `ChatItem` 的 memo。
  */
-import { useCallback } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import {
   ATTACHMENT_EXTENSIONS,
@@ -50,6 +50,9 @@ import { buildUsageReport } from "../lib/usageCommand";
 
 /** 延迟多久才把「正在准备运行环境」的长提示摆出来（多数唤醒在 100ms 量级）。 */
 const PREPARING_NOTICE_DELAY_MS = 400;
+
+/** `turn/interrupt` 的请求级超时：连接半开时不能让按钮永远停在 stopping。 */
+const STOP_REQUEST_TIMEOUT_MS = 10_000;
 
 /**
  * `-32013` means `turn/interject` arrived with no turn running; `-32012` means
@@ -186,6 +189,8 @@ export interface ComposerActions {
   installSuperpowers: () => Promise<void>;
   /** 中断在跑的回合（`App` 里原名 `interrupt`）。 */
   stopTurn: () => void;
+  /** 当前会话的停止请求是否在途。 */
+  stopping: boolean;
 }
 
 export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
@@ -1162,11 +1167,43 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     }));
   };
 
+  const [stoppingByThread, setStoppingByThread] = useState<Record<string, boolean>>({});
+  const clearStopping = useCallback((id: string) => {
+    setStoppingByThread((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+  // `turnActive` 由服务端状态驱动（turn/completed 或 thread/status/updated）。
+  // 它一变为 false，说明这一轮已经停下（或本地被纠正），stopping 过渡态就该结束。
+  useEffect(() => {
+    if (store.currentId && current?.session.turnActive === false) {
+      clearStopping(store.currentId);
+    }
+  }, [store, current?.session.turnActive, clearStopping]);
+
   const interrupt = () => {
     const id = store.currentId;
     if (!id) return;
-    clientRef.current
-      ?.request<{ alreadyIdle?: boolean }>("turn/interrupt", { threadId: id })
+    if (stoppingByThread[id]) return;
+    const client = clientRef.current;
+    if (!client) {
+      store.setSessionError(id, tr("input.stopUnavailable"));
+      return;
+    }
+    setStoppingByThread((prev) => ({ ...prev, [id]: true }));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(tr("input.stopTimeout")));
+      }, STOP_REQUEST_TIMEOUT_MS);
+    });
+    Promise.race([
+      client.request<{ alreadyIdle?: boolean }>("turn/interrupt", { threadId: id }),
+      timeout,
+    ])
       .then((resp) => {
         // 服务端说「本来就没在跑」：本地那枚 Stop 是过期状态（`turn/completed`
         // 在出站队列被灌满时丢了）。立刻纠正，否则按钮会一直显示 Stop，用户
@@ -1175,10 +1212,17 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
           store.mutateSession(id, (sess2) => {
             sess2.clearTurn();
           });
+          clearStopping(id);
         }
+        // 正常受理（alreadyIdle: false）时保持 stopping，等 turnActive 变 false
+        // 或 turn/completed 清掉它。
       })
       .catch((e) => {
         store.setSessionError(id, formatError(e));
+        clearStopping(id);
+      })
+      .finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
       });
   };
 
@@ -1194,5 +1238,6 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     addPendingAttachments,
     installSuperpowers,
     stopTurn: interrupt,
+    stopping: Boolean(store.currentId && stoppingByThread[store.currentId]),
   };
 }

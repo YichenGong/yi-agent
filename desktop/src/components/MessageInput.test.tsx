@@ -456,6 +456,35 @@ describe("MessageInput", () => {
       expect(stop.className).toContain("max-md:ml-auto");
     });
 
+    it("renders a disabled Stopping state with a spinner while stopping", () => {
+      const onInterrupt = vi.fn();
+      renderInput({ turnActive: true, value: "", stopping: true, onInterrupt });
+      const stop = screen.getByRole("button", {
+        name: /停止中|stopping/i,
+      }) as HTMLButtonElement;
+      expect(stop.disabled).toBe(true);
+      expect(stop.getAttribute("aria-busy")).toBe("true");
+      expect(stop.querySelector("svg")).not.toBeNull();
+      expect(stop.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");
+      fireEvent.click(stop);
+      expect(onInterrupt).not.toHaveBeenCalled();
+    });
+
+    it("renders the disabled Stopping state on mobile too", () => {
+      const onInterrupt = vi.fn();
+      renderInput({
+        isMobile: true,
+        turnActive: true,
+        value: "",
+        stopping: true,
+        onInterrupt,
+      });
+      const stop = screen.getByRole("button", { name: /停止中/i }) as HTMLButtonElement;
+      expect(stop.disabled).toBe(true);
+      expect(stop.getAttribute("aria-busy")).toBe("true");
+      expect(stop.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");
+    });
+
     it("does nothing on an empty Enter and disables only Send", () => {
       const onInterrupt = vi.fn();
       const onSend = vi.fn(async () => true);

@@ -2367,6 +2367,7 @@ export default function App() {
     addPendingAttachments,
     installSuperpowers,
     stopTurn,
+    stopping,
   } = useComposerActions({
     clientRef,
     store,
@@ -3394,6 +3395,7 @@ export default function App() {
       removePendingAttachment,
       installSuperpowers,
       stopTurn,
+      stopping,
     },
     live: {
       status,

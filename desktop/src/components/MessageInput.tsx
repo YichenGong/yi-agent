@@ -105,6 +105,7 @@ export function MessageInput({
   onSubmitSide = null,
   conversationKey = "",
   compacting = false,
+  stopping = false,
   variant = "chat",
 }: {
   turnActive: boolean;
@@ -240,6 +241,10 @@ export function MessageInput({
    * 按钮文案换成「压缩中…」并挡掉点击与 Enter（Enter 也走 `handleSendClick`）。
    */
   compacting?: boolean;
+  /**
+   * 本会话的停止请求正在途：Stop 按钮禁用重复点击并显示环形加载动画。
+   */
+  stopping?: boolean;
   /**
    * 输入框的两种形态。
    *
@@ -937,7 +942,26 @@ export function MessageInput({
   // 与「服务端这一轮是否在跑」无关——turn/started 可能早已到达、bash 可能已经在
   // 输出，而 Promise 仍挂着。把它算进来会让 Stop 在这段时间里点不动（真机上常见
   // 的「点了没反应」）。同理内容为空也不该灰：打断与有没有内容无关。
-  const stopDisabled = disabled;
+  // `stopping` 是另一回事：停止请求已发出，禁用重复点击并给出进度反馈。
+  const stopDisabled = disabled || stopping;
+  const stopLabel = stopping ? t("input.stopping") : t("input.stop");
+  const stopIcon = stopping ? (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      aria-hidden="true"
+      className="h-3 w-3 shrink-0 animate-spin"
+    >
+      <circle cx="8" cy="8" r="5.5" className="opacity-30" />
+      <path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" strokeLinecap="round" />
+    </svg>
+  ) : (
+    <svg viewBox="0 0 12 12" aria-hidden="true" className="h-3 w-3 shrink-0">
+      <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
+    </svg>
+  );
   const isHome = variant === "home";
 
   // 发送按钮是**圆形向上箭头图标按钮**（桌面与手机同一形态）。图标没有可见文字，
@@ -1394,16 +1418,11 @@ export function MessageInput({
                     type="button"
                     onClick={onInterrupt}
                     disabled={stopDisabled}
+                    aria-busy={stopping || undefined}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-stop-border bg-stop-bg px-3 py-1.5 text-xs font-medium text-stop-fg hover:brightness-95 disabled:opacity-50 max-md:ml-auto"
                   >
-                    <svg
-                      viewBox="0 0 12 12"
-                      aria-hidden="true"
-                      className="h-3 w-3 shrink-0"
-                    >
-                      <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
-                    </svg>
-                    {t("input.stop")}
+                    {stopIcon}
+                    {stopLabel}
                   </button>
                 ) : hasSideCommand ? (
                   <button
@@ -1424,16 +1443,11 @@ export function MessageInput({
                       type="button"
                       onClick={onInterrupt}
                       disabled={stopDisabled}
+                      aria-busy={stopping || undefined}
                       className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border border-stop-border bg-stop-bg px-3 py-1.5 text-xs font-medium text-stop-fg hover:brightness-95 disabled:opacity-50 max-md:ml-auto"
                     >
-                      <svg
-                        viewBox="0 0 12 12"
-                        aria-hidden="true"
-                        className="h-3 w-3 shrink-0"
-                      >
-                        <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
-                      </svg>
-                      {t("input.stop")}
+                      {stopIcon}
+                      {stopLabel}
                     </button>
                   )}
                   {!(isSideView && turnActive) && (
