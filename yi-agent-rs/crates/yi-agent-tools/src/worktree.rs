@@ -130,10 +130,11 @@ impl WorktreeService {
     ) -> Result<(), WorktreeError> {
         let root = canonicalize_deepest_existing(repository_root);
         let resolved_target = canonicalize_deepest_existing(target);
-        let Ok(relative) = resolved_target.strip_prefix(&root) else {
+        let Some(relative) = strip_prefix_for_platform(&resolved_target, &root, cfg!(windows))
+        else {
             return Ok(());
         };
-        let Some(entry) = repository_relative_ignore_entry(relative) else {
+        let Some(entry) = repository_relative_ignore_entry(&relative) else {
             return Ok(());
         };
         append_exclude_entry(&root, &entry)
@@ -200,11 +201,55 @@ fn repository_relative_ignore_entry(relative: &Path) -> Option<String> {
     if relative.as_os_str().is_empty() {
         return None;
     }
-    let mut entry = format!("/{}", relative.to_string_lossy());
+    let normalized = relative.to_string_lossy().replace('\\', "/");
+    let mut entry = format!("/{normalized}");
     if !entry.ends_with('/') {
         entry.push('/');
     }
     Some(entry)
+}
+
+/// Strips `root` from `path`, comparing components case-insensitively when
+/// `windows` is true.
+///
+/// Windows filesystems are case-insensitive but `Path::strip_prefix` compares
+/// bytes exactly: a repository canonicalized with one casing (`C:\Repo`) and a
+/// target spelled with another (`c:\repo\packages\app`) would fail to strip and
+/// silently skip writing the `.git/info/exclude` entry. `windows` is a plain
+/// parameter so the Windows branch is testable on every host.
+fn strip_prefix_for_platform(path: &Path, root: &Path, windows: bool) -> Option<PathBuf> {
+    if !windows {
+        return path.strip_prefix(root).ok().map(Path::to_path_buf);
+    }
+    let path_components = windows_components(path);
+    let root_components = windows_components(root);
+    if root_components.len() > path_components.len() {
+        return None;
+    }
+    let matches = root_components
+        .iter()
+        .zip(path_components.iter())
+        .all(|(root_part, path_part)| root_part.to_lowercase() == path_part.to_lowercase());
+    if !matches {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for component in &path_components[root_components.len()..] {
+        relative.push(component);
+    }
+    Some(relative)
+}
+
+/// Splits `path` into components treating both `/` and `\` as separators.
+///
+/// `Path::components` only recognizes the host platform's separator, so a
+/// Windows-shaped path inspected on Unix (`c:\repo\app`) would be one component.
+fn windows_components(path: &Path) -> Vec<String> {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .filter(|component| !component.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Walks up from `path` until an existing directory is found.
@@ -237,7 +282,10 @@ fn canonicalize_deepest_existing(path: &Path) -> PathBuf {
     loop {
         match std::fs::canonicalize(&existing) {
             Ok(resolved) => {
-                let mut resolved = resolved;
+                // Windows `canonicalize` yields `\\?\C:\...`; left unstripped it
+                // never matches the caller's plain root/target paths and would
+                // read every in-repo path as "outside the repository".
+                let mut resolved = yi_agent_paths::strip_verbatim_prefix(&resolved);
                 for component in remainder.iter().rev() {
                     resolved.push(component);
                 }
@@ -266,12 +314,7 @@ fn append_exclude_entry(repository_root: &Path, entry: &str) -> Result<(), Workt
         repository_root,
         &["rev-parse", "--git-path", "info/exclude"],
     )?;
-    let exclude_path = PathBuf::from(exclude_path.trim());
-    let exclude_path = if exclude_path.is_absolute() {
-        exclude_path
-    } else {
-        repository_root.join(exclude_path)
-    };
+    let exclude_path = resolve_git_exclude_path(repository_root, &exclude_path);
     if let Some(info_dir) = exclude_path.parent() {
         std::fs::create_dir_all(info_dir).map_err(|error| WorktreeError::Git {
             message: error.to_string(),
@@ -292,6 +335,32 @@ fn append_exclude_entry(repository_root: &Path, entry: &str) -> Result<(), Workt
     })
 }
 
+/// Resolves the path git reported for `info/exclude` into a usable filesystem path.
+///
+/// Git prints paths with `/` separators; mapping them to the platform separator
+/// keeps the path valid on Windows. A relative report (a normal repository
+/// prints `.git/info/exclude`) is joined onto `repository_root`, which is
+/// already verbatim-prefix free.
+fn resolve_git_exclude_path(repository_root: &Path, reported: &str) -> PathBuf {
+    let normalized: String = reported
+        .trim()
+        .chars()
+        .map(|c| {
+            if c == '/' {
+                std::path::MAIN_SEPARATOR
+            } else {
+                c
+            }
+        })
+        .collect();
+    let exclude_path = yi_agent_paths::strip_verbatim_prefix(Path::new(&normalized));
+    if exclude_path.is_absolute() {
+        exclude_path
+    } else {
+        repository_root.join(exclude_path)
+    }
+}
+
 fn git(workdir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     let output = git_command()
         .args(args)
@@ -306,4 +375,68 @@ fn git(workdir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_relative_ignore_entry_converts_backslashes_to_forward_slashes() {
+        assert_eq!(
+            repository_relative_ignore_entry(Path::new(r"packages\app\.yi-agent")),
+            Some("/packages/app/.yi-agent/".to_string())
+        );
+    }
+
+    #[test]
+    fn strip_prefix_case_insensitive_windows() {
+        assert_eq!(
+            strip_prefix_for_platform(
+                Path::new(r"c:\repo\packages\app"),
+                Path::new(r"C:\Repo"),
+                true,
+            ),
+            Some(PathBuf::from("packages/app"))
+        );
+    }
+
+    #[test]
+    fn strip_prefix_windows_rejects_partial_component_match() {
+        // `c:\repository` must not be treated as living under `C:\Repo`.
+        assert_eq!(
+            strip_prefix_for_platform(Path::new(r"c:\repository\app"), Path::new(r"C:\Repo"), true,),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_git_exclude_path_joins_relative_reports() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            resolve_git_exclude_path(root, ".git/info/exclude\n"),
+            root.join(".git").join("info").join("exclude")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_git_exclude_path_strips_verbatim_prefix_from_absolute_report() {
+        assert_eq!(
+            resolve_git_exclude_path(Path::new(r"C:\repo"), r"\\?\C:\repo\.git\info\exclude"),
+            PathBuf::from(r"C:\repo\.git\info\exclude")
+        );
+    }
+
+    #[test]
+    fn strip_prefix_non_windows_stays_case_sensitive() {
+        assert_eq!(
+            strip_prefix_for_platform(Path::new("/repo/app"), Path::new("/Repo"), false),
+            None
+        );
+        assert_eq!(
+            strip_prefix_for_platform(Path::new("/repo/app"), Path::new("/repo"), false),
+            Some(PathBuf::from("app"))
+        );
+    }
 }
