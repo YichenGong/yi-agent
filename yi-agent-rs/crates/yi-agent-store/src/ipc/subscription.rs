@@ -101,12 +101,24 @@ pub(crate) fn stream_subscription(
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
+            // One connection for the whole stream: reopening and re-migrating
+            // the database on every 10ms poll tick was the per-tick cost this
+            // producer paid for a pure read.
+            let repository = RuntimeRepository::open_existing(&database_path)?;
             while !producer_daemon_stop.load(Ordering::Acquire)
                 && !producer_stop.load(Ordering::Acquire)
             {
                 runtime.block_on(coordinator.reconcile_worker_events())?;
-                let repository = RuntimeRepository::open(&database_path)?;
-                let events = repository.event_records_after(cursor)?;
+                let events = match repository.event_records_after(cursor) {
+                    Ok(events) => events,
+                    // A transient writer lock must not kill the subscription:
+                    // the event is still there on the next tick.
+                    Err(error) if error.is_sqlite_busy() => {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 for event in events {
                     cursor = event.id;
                     let event = ipc_event(event);

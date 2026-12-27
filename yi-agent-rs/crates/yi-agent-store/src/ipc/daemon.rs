@@ -795,7 +795,7 @@ pub(crate) fn handle_client(
                 );
             }
             IpcRequest::PreviewCancel { task_id, recursive } => {
-                match preview_cancel(database_path, confirmations, task_id, recursive) {
+                match preview_cancel(context, confirmations, task_id, recursive) {
                     Ok(response) => response,
                     Err(error) => {
                         log_request_failure(&envelope.request_id, &error);
@@ -808,7 +808,7 @@ pub(crate) fn handle_client(
                 recursive,
                 confirmation_token,
             } => match confirm_cancel(
-                database_path,
+                context,
                 coordinator,
                 confirmations,
                 task_id,
@@ -857,14 +857,14 @@ pub(crate) fn respond_to_subscription_result(
 }
 
 pub(crate) fn preview_cancel(
-    database_path: &Path,
+    context: &RequestContext,
     confirmations: &ConfirmationStore,
     task_id: String,
     recursive: bool,
 ) -> Result<IpcResponse, IpcError> {
-    let repository = RuntimeRepository::open(database_path)?;
     let task = parse_id::<TaskId>(&task_id)?;
-    let scope = cancellation_scope(&repository, &task, recursive)?;
+    let scope =
+        context.with_repository(|repository| cancellation_scope(repository, &task, recursive))?;
     let confirmation_token = confirmations.issue(task_id, recursive, scope.clone());
     Ok(IpcResponse::CancelPreview {
         confirmation_token,
@@ -915,17 +915,19 @@ pub(crate) fn cancellation_scope(
 }
 
 pub(crate) fn confirm_cancel(
-    database_path: &Path,
+    context: &RequestContext,
     coordinator: &RuntimeCoordinator,
     confirmations: &ConfirmationStore,
     task_id: String,
     recursive: bool,
     confirmation_token: String,
 ) -> Result<IpcResponse, IpcError> {
-    let repository = RuntimeRepository::open(database_path)?;
     let task = parse_id::<TaskId>(&task_id)?;
-    let detail = repository.task_detail(&task)?;
-    let scope = cancellation_scope(&repository, &task, recursive)?;
+    let (detail, scope) = context.with_repository(|repository| {
+        let detail = repository.task_detail(&task)?;
+        let scope = cancellation_scope(repository, &task, recursive)?;
+        Ok((detail, scope))
+    })?;
     if !confirmations.consume(&confirmation_token, &task_id, recursive, &scope) {
         return Ok(IpcResponse::Error {
             code: IpcErrorCode::ConfirmationRequired,
