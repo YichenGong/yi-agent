@@ -19,11 +19,17 @@ export function UserMessageText({
   text,
   links,
   query = "",
+  tone = "user",
 }: {
   text: string;
   links?: InlineLink[];
   query?: string;
+  tone?: "user" | "surface";
 }) {
+  const linkClassName =
+    tone === "surface"
+      ? "rounded bg-raised/80 px-1 text-fg underline decoration-fg-subtle hover:bg-raised"
+      : "rounded bg-white/20 px-1 underline decoration-white/60 hover:bg-white/30";
   const ranges = wireLinksToUtf16(text, links);
   if (ranges.length === 0) {
     return <HighlightText text={text} query={query} />;
@@ -43,7 +49,7 @@ export function UserMessageText({
         href={seg.url}
         title={seg.url}
         data-testid="user-inline-link"
-        className="rounded bg-white/20 px-1 underline decoration-white/60 hover:bg-white/30"
+        className={linkClassName}
         onClick={(e) => {
           e.preventDefault();
           void openExternalLink(seg.url, {

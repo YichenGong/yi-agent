@@ -333,6 +333,11 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "chat.side.back": "Back to main session",
   "chat.side.backTitle": "Exit the side conversation and return to the main session: {title}",
   "chat.side.backTitleNoParent": "Exit the side conversation and return to the main session",
+  // —— Incoming session message bubble ——
+  "chat.incoming.leadLabel": "Project Lead",
+  "chat.incoming.peerAria": "Message from session {target}",
+  "chat.incoming.jumpToSessionTitle": "Jump to session: {target}",
+  "chat.incoming.jumpToSessionAria": "Jump to sender session {target}",
 
   // —— Collapsible turn process (experimental `collapsible_turn_process`) ——
   "chat.turnProcess.working": "Working · {duration}",

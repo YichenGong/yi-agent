@@ -350,6 +350,11 @@ export const zhShell = {
   "chat.side.back": "返回主会话",
   "chat.side.backTitle": "退出旁问并回到主会话：{title}",
   "chat.side.backTitleNoParent": "退出旁问并回到主会话",
+  // —— 跨会话来信气泡 ——
+  "chat.incoming.leadLabel": "项目组长",
+  "chat.incoming.peerAria": "来自会话 {target} 的消息",
+  "chat.incoming.jumpToSessionTitle": "跳转到会话：{target}",
+  "chat.incoming.jumpToSessionAria": "跳转到发送方会话 {target}",
 
   // —— 可折叠执行过程（experimental `collapsible_turn_process`） ——
   "chat.turnProcess.working": "正在执行 · 已耗时 {duration}",

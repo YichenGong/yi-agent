@@ -26,6 +26,8 @@ import { UsageCard } from "./UsageCard";
 import { CompactCard } from "./CompactCard";
 import { ToolCallCard } from "./ToolCallCard";
 import { UserMessageText } from "./UserMessageText";
+import { IncomingSessionBubble } from "./IncomingSessionBubble";
+import { parseIncomingSessionMessage } from "../lib/incomingSessionMessage";
 import { SEARCH_HIT_SELECTOR } from "../hooks/useTranscriptSearch";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { useI18n } from "../lib/i18n";
@@ -116,6 +118,7 @@ const ChatItem = memo(
     threadId,
     call,
     onLoadFullItem,
+    onOpenThread,
     query,
     index = -1,
     region = "history",
@@ -129,6 +132,8 @@ const ChatItem = memo(
     call: ImageReadCall;
     /** 展开被截断的 toolCall 时取全文；无会话/桌面端为 `undefined`。 */
     onLoadFullItem?: (itemId: string) => Promise<void>;
+    /** 点击跨会话来信气泡的来源徽标时跳转到对应会话。 */
+    onOpenThread?: (threadId: string) => void;
     /** 搜索关键词。空串表示未在搜索，不产生任何 mark。 */
     query: string;
     /**
@@ -205,7 +210,24 @@ const ChatItem = memo(
         return <ReasoningBlock text={text} streaming={streaming} />;
       case "thinking":
         return <ReasoningBlock text={text} redacted={item.redacted} streaming={streaming} />;
-      case "userMessage":
+      case "userMessage": {
+        const incoming = parseIncomingSessionMessage(item.text);
+        if (incoming) {
+          return (
+            <IncomingSessionBubble
+              item={item}
+              parsed={incoming}
+              threadId={threadId}
+              call={call}
+              query={query}
+              onOpenThread={onOpenThread}
+              renderImage={(path) => (
+                <BubbleImage path={path} threadId={threadId} call={call} />
+              )}
+              fileNameOf={fileNameOf}
+            />
+          );
+        }
         return (
           <div className="my-1 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap text-white">
             {item.attachments && item.attachments.length > 0 && (
@@ -232,6 +254,7 @@ const ChatItem = memo(
             <UserMessageText text={item.text} links={item.links} query={query} />
           </div>
         );
+      }
       case "agentMessage":
         return <AgentMessage text={text} query={query} />;
       case "toolCall":
@@ -281,6 +304,8 @@ const ChatItem = memo(
     // 稳定引用（`App` 的 `useCallback`），比较它不会削弱 memo，却能保证
     // 换绑定时旧卡片拿不到新回调。
     prev.onLoadFullItem === next.onLoadFullItem &&
+    // 跨会话来信跳转回调（宿主 `useCallback`，稳定引用）。
+    prev.onOpenThread === next.onOpenThread &&
     // 重试回调与它的禁用位：禁用位会在压缩开始/结束、turn 起止时翻转，不比较就
     // 会让失败卡上的「重试」按钮停在旧的可点/不可点状态。
     prev.onRetryCompact === next.onRetryCompact &&
@@ -321,6 +346,7 @@ function LiveTail({
   threadId,
   call,
   onLoadFullItem,
+  onOpenThread,
   query,
   onRetryCompact,
   compactRetryDisabled,
@@ -332,6 +358,7 @@ function LiveTail({
   threadId: string | null;
   call: ImageReadCall;
   onLoadFullItem?: (itemId: string) => Promise<void>;
+  onOpenThread?: (threadId: string) => void;
   query: string;
   onRetryCompact?: (noticeId: string) => void;
   compactRetryDisabled?: boolean;
@@ -347,6 +374,7 @@ function LiveTail({
       threadId={threadId}
       call={call}
       onLoadFullItem={onLoadFullItem}
+      onOpenThread={onOpenThread}
       query={query}
       index={index}
       region="tail"
@@ -390,6 +418,7 @@ const HistoryWindow = memo(
     threadId,
     call,
     onLoadFullItem,
+    onOpenThread,
     query,
     onRetryCompact,
     compactRetryDisabled,
@@ -404,6 +433,7 @@ const HistoryWindow = memo(
     threadId: string | null;
     call: ImageReadCall;
     onLoadFullItem?: (itemId: string) => Promise<void>;
+    onOpenThread?: (threadId: string) => void;
     /**
      * Not read by the component body — it exists so the memo comparator below
      * can see the bump and re-render this subtree in place. It is a prop rather
@@ -434,6 +464,7 @@ const HistoryWindow = memo(
           threadId={threadId}
           call={call}
           onLoadFullItem={onLoadFullItem}
+          onOpenThread={onOpenThread}
           query={query}
           index={i}
           region="history"
@@ -454,6 +485,7 @@ const HistoryWindow = memo(
     prev.threadId === next.threadId &&
     prev.call === next.call &&
     prev.onLoadFullItem === next.onLoadFullItem &&
+    prev.onOpenThread === next.onOpenThread &&
     prev.query === next.query &&
     prev.onRetryCompact === next.onRetryCompact &&
     prev.compactRetryDisabled === next.compactRetryDisabled,
@@ -486,6 +518,7 @@ function GroupedHistoryWindow({
   threadId,
   call,
   onLoadFullItem,
+  onOpenThread,
   query,
   onRetryCompact,
   compactRetryDisabled,
@@ -502,6 +535,7 @@ function GroupedHistoryWindow({
   threadId: string | null;
   call: ImageReadCall;
   onLoadFullItem?: (itemId: string) => Promise<void>;
+  onOpenThread?: (threadId: string) => void;
   query: string;
   onRetryCompact?: (noticeId: string) => void;
   compactRetryDisabled?: boolean;
@@ -525,6 +559,7 @@ function GroupedHistoryWindow({
           threadId={threadId}
           call={call}
           onLoadFullItem={onLoadFullItem}
+          onOpenThread={onOpenThread}
           query={query}
           onRetryCompact={onRetryCompact}
           compactRetryDisabled={compactRetryDisabled}
@@ -540,6 +575,7 @@ function GroupedHistoryWindow({
         threadId={threadId}
         call={call}
         onLoadFullItem={onLoadFullItem}
+        onOpenThread={onOpenThread}
         query={query}
         index={index}
         region="history"
@@ -631,6 +667,7 @@ export function ChatView({
   threadId = null,
   call,
   onLoadFullItem,
+  onOpenThread,
   structuralVersion = 0,
   textVersion = 0,
   query = "",
@@ -673,6 +710,8 @@ export function ChatView({
    * 不传——桌面端从不发 `compactToolCalls`，条目不会带 `truncated`。
    */
   onLoadFullItem?: (itemId: string) => Promise<void>;
+  /** 点击跨会话来信气泡的来源徽标时跳转到对应会话（宿主用 `selectThread`）。 */
+  onOpenThread?: (threadId: string) => void;
   /**
    * Bumped by `Session` when the transcript's *structure* changes (a slot is
    * replaced, an item inserted or removed). Passed into the frozen prefix as a
@@ -1643,6 +1682,7 @@ export function ChatView({
             threadId={threadId}
             call={effectiveCall}
             onLoadFullItem={onLoadFullItem}
+            onOpenThread={onOpenThread}
             query={query}
             onRetryCompact={onRetryCompact}
             compactRetryDisabled={compactRetryDisabled}
@@ -1659,6 +1699,7 @@ export function ChatView({
               threadId={threadId}
               call={effectiveCall}
               onLoadFullItem={onLoadFullItem}
+              onOpenThread={onOpenThread}
               query={query}
               onRetryCompact={onRetryCompact}
               compactRetryDisabled={compactRetryDisabled}
@@ -1671,6 +1712,7 @@ export function ChatView({
                 threadId={threadId}
                 call={effectiveCall}
                 onLoadFullItem={onLoadFullItem}
+                onOpenThread={onOpenThread}
                 query={query}
                 onRetryCompact={onRetryCompact}
                 compactRetryDisabled={compactRetryDisabled}

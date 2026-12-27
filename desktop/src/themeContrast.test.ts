@@ -164,6 +164,51 @@ describe("attachment badge contrast", () => {
   }
 });
 
+describe("incoming session bubble semantic contrast", () => {
+  const INCOMING_TOKENS = [
+    "--incoming-peer-bg",
+    "--incoming-peer-border",
+    "--incoming-peer-accent",
+    "--incoming-peer-chip-bg",
+    "--incoming-lead-bg",
+    "--incoming-lead-border",
+    "--incoming-lead-accent",
+    "--incoming-lead-chip-bg",
+  ];
+
+  for (const theme of themes) {
+    it(`${theme.name}: incoming bubble tokens are 6-digit hex and reach ${FLOOR}:1 text contrast`, () => {
+      for (const token of INCOMING_TOKENS) {
+        expect(theme.tokens[token], `${theme.name} missing ${token}`).toMatch(/^#[0-9a-f]{6}$/);
+      }
+      expect(
+        contrast(theme.tokens["--fg"], theme.tokens["--incoming-peer-bg"]),
+        `${theme.name} --fg on --incoming-peer-bg`,
+      ).toBeGreaterThanOrEqual(FLOOR);
+      expect(
+        contrast(theme.tokens["--fg"], theme.tokens["--incoming-lead-bg"]),
+        `${theme.name} --fg on --incoming-lead-bg`,
+      ).toBeGreaterThanOrEqual(FLOOR);
+      expect(
+        contrast(theme.tokens["--incoming-peer-accent"], theme.tokens["--incoming-peer-bg"]),
+        `${theme.name} --incoming-peer-accent on --incoming-peer-bg`,
+      ).toBeGreaterThanOrEqual(FLOOR);
+      expect(
+        contrast(theme.tokens["--incoming-lead-accent"], theme.tokens["--incoming-lead-bg"]),
+        `${theme.name} --incoming-lead-accent on --incoming-lead-bg`,
+      ).toBeGreaterThanOrEqual(FLOOR);
+      expect(
+        contrast(theme.tokens["--fg-muted"], theme.tokens["--incoming-peer-chip-bg"]),
+        `${theme.name} --fg-muted on --incoming-peer-chip-bg`,
+      ).toBeGreaterThanOrEqual(FLOOR);
+      expect(
+        contrast(theme.tokens["--fg-muted"], theme.tokens["--incoming-lead-chip-bg"]),
+        `${theme.name} --fg-muted on --incoming-lead-chip-bg`,
+      ).toBeGreaterThanOrEqual(FLOOR);
+    });
+  }
+});
+
 /**
  * 焦点环的对比度门禁（WCAG 2.2 SC 1.4.11，非文字 3:1）。
  *
