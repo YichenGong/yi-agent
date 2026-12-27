@@ -849,12 +849,14 @@ mod win {
             // disconnect, and only `ERROR_OPERATION_ABORTED` means "timed out".
             return match cancel_and_drain(handle, overlapped) {
                 Ok(transferred) => Ok(transferred),
+                // `map_error` already folds `ERROR_OPERATION_ABORTED` into
+                // `Interrupted` and `ERROR_SEM_TIMEOUT` into `TimedOut`, so the
+                // kind match is the whole condition.
                 Err(error)
-                    if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32)
-                        || matches!(
-                            error.kind(),
-                            io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
-                        ) =>
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+                    ) =>
                 {
                     Err(timeout_error())
                 }
@@ -1114,6 +1116,13 @@ mod win {
         /// Ensures `PENDING_PIPE_POOL_SIZE` instances exist and all have a
         /// pending `ConnectNamedPipe` issued.
         fn fill_pool(&self, pool: &mut Vec<PendingInstance>) -> io::Result<()> {
+            // Never re-create instances after `close`: the pipe name is gone,
+            // and a replacement daemon may already own it. This is gated here
+            // (not only at the accept call sites) so no path can re-create an
+            // instance under a closed listener's name.
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(());
+            }
             while pool.len() < PENDING_PIPE_POOL_SIZE {
                 let instance = self.create_instance()?;
                 pool.push(instance);
@@ -1206,6 +1215,19 @@ mod win {
                 .pending
                 .lock()
                 .expect("listener pending mutex poisoned");
+            // Re-check under the lock. `close` may have run after the fast-path
+            // check above -- either between that check and this lock, or while
+            // this accept blocked on the mutex behind another accept. Without
+            // this re-check `fill_pool` would re-create pipe instances under the
+            // name `close` just released, and the accept would then block its
+            // full budget holding the mutex, stalling teardown.
+            if self.closed.load(Ordering::Acquire) {
+                // Drop the stale instances outside the lock, mirroring `close`.
+                let stale = std::mem::take(&mut *pool);
+                drop(pool);
+                drop(stale);
+                return Ok(None);
+            }
             self.fill_pool(&mut pool)?;
             // A client may already be connected on an instance whose connect
             // completed synchronously or between accepts.
@@ -1513,6 +1535,11 @@ mod win {
                     } else {
                         io::ErrorKind::TimedOut
                     };
+                    // Unlike the write path below, a nonblocking read gets no
+                    // 1 ms grace before cancelling: a `ReadFile` that returned
+                    // `ERROR_IO_PENDING` has no data buffered yet, so
+                    // `WouldBlock` is the right answer (a peer disconnect still
+                    // surfaces as the real error from `cancel_and_drain`).
                     match finish_overlapped(raw, &mut overlapped, millis, || {
                         io::Error::new(timed_out_kind, "timed out reading from the pipe")
                     }) {
@@ -1663,6 +1690,83 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "accept must return promptly after close: {:?}",
             started.elapsed()
+        );
+    }
+
+    /// A `close` that lands after an accept passed its pre-lock `closed` check
+    /// must still be honoured once that accept (or a second accept queued on
+    /// the pool mutex behind it) takes the lock: the accept returns `Ok(None)`
+    /// promptly instead of refilling the pool and blocking its full 30 s budget
+    /// while holding the mutex, and no pipe instance is left under the name.
+    #[cfg(windows)]
+    #[test]
+    fn close_raced_with_a_queued_accept_recreates_no_pipe_instances() {
+        let path = temp_socket_path("close-queued-accept");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let first = listener.clone();
+        let first_accept = std::thread::spawn(move || {
+            first
+                .accept_with_timeout(Duration::from_secs(30))
+                .expect("a closed listener must not error the first accept")
+        });
+        // Let the first accept block in its kernel wait while holding the pool
+        // lock, so the second accept queues on that mutex.
+        std::thread::sleep(Duration::from_millis(100));
+        let second = listener.clone();
+        let second_accept = std::thread::spawn(move || {
+            second
+                .accept_with_timeout(Duration::from_secs(30))
+                .expect("a closed listener must not error the second accept")
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        listener.close();
+        assert!(
+            first_accept.join().expect("first accept thread").is_none(),
+            "the first accept must report no connection after close"
+        );
+        assert!(
+            second_accept
+                .join()
+                .expect("second accept thread")
+                .is_none(),
+            "an accept queued on the pool lock must report no connection after close"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "neither the queued accept nor close may wait out the 30 s budget: {:?}",
+            started.elapsed()
+        );
+
+        // The pipe name must be gone: a client connect finds no instance, and
+        // a later accept on the closed listener is a prompt no-op that does not
+        // re-create one.
+        let error =
+            LocalStream::connect(&path).expect_err("no pipe instance may exist after close");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::NotFound,
+            "a closed listener must leave no pipe instance behind, got {error:?}"
+        );
+        let again = Instant::now();
+        assert!(
+            listener
+                .accept_with_timeout(Duration::from_secs(30))
+                .expect("an accept on a closed listener must not error")
+                .is_none(),
+            "a closed listener must report no connection"
+        );
+        assert!(
+            again.elapsed() < Duration::from_millis(500),
+            "an accept on a closed listener must return promptly: {:?}",
+            again.elapsed()
+        );
+        let error = LocalStream::connect(&path)
+            .expect_err("an accept after close must not re-create a pipe instance");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::NotFound,
+            "an accept after close must leave no pipe instance behind, got {error:?}"
         );
     }
 
