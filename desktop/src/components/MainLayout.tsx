@@ -210,6 +210,7 @@ export interface MainLayoutModel {
           state: PreviewState;
           processes: ProcessState["processes"];
           onJumpToDiff: () => void;
+          turnRunning?: boolean;
         }
       | undefined;
   };

@@ -70,10 +70,20 @@ function makeState(over: Partial<PreviewState> = {}): PreviewState {
   };
 }
 
-function renderPanel(state: PreviewState, processes: ProcessInfo[] = [], onJumpToDiff = vi.fn()) {
+function renderPanel(
+  state: PreviewState,
+  processes: ProcessInfo[] = [],
+  onJumpToDiff = vi.fn(),
+  turnRunning = false,
+) {
   const utils = render(
     <I18nProvider language="zh-CN">
-      <LivePreviewPanel state={state} processes={processes} onJumpToDiff={onJumpToDiff} />
+      <LivePreviewPanel
+        state={state}
+        processes={processes}
+        onJumpToDiff={onJumpToDiff}
+        turnRunning={turnRunning}
+      />
     </I18nProvider>,
   );
   return { ...utils, onJumpToDiff };
@@ -358,6 +368,47 @@ describe("LivePreviewPanel", () => {
     const activeCapsule = screen.getByTestId("preview-capsule-2").parentElement!;
     expect(activeCapsule.className).toContain("bg-accent-tint");
     expect(activeCapsule.className).toContain("border-accent-border");
+  });
+
+  it("disables replay controls and explains why while a turn is running", () => {
+    const state = makeState({ steps: [step(1, ["a.ts"]), step(2, ["b.ts"])] });
+    renderPanel(state, [], vi.fn(), true);
+
+    const playBtn = screen.getByTestId("preview-play") as HTMLButtonElement;
+    const progress = screen.getByTestId("preview-progress") as HTMLInputElement;
+    const capsule = screen.getByTestId("preview-capsule-1") as HTMLButtonElement;
+
+    expect(playBtn.disabled).toBe(true);
+    expect(playBtn.title).toContain("任务运行中");
+    expect(progress.disabled).toBe(true);
+    expect(capsule.disabled).toBe(true);
+    expect(screen.getByTestId("preview-replay-hint").textContent).toContain("任务运行中");
+
+    fireEvent.click(playBtn);
+    fireEvent.click(capsule);
+    expect(state.play).not.toHaveBeenCalled();
+    expect(state.checkout).not.toHaveBeenCalled();
+  });
+
+  it("disables auto replay and explains why when all steps are skipped", () => {
+    const state = makeState({ steps: [step(1, ["a.ts"], true), step(2, ["b.ts"], true)] });
+    renderPanel(state);
+
+    const playBtn = screen.getByTestId("preview-play") as HTMLButtonElement;
+    expect(playBtn.disabled).toBe(true);
+    expect(playBtn.title).toContain("跳过");
+    expect(screen.getByTestId("preview-replay-hint").textContent).toContain("跳过");
+
+    fireEvent.click(playBtn);
+    expect(state.play).not.toHaveBeenCalled();
+  });
+
+  it("renders preview errors outside the scrollable preview canvas so they stay visible", () => {
+    renderPanel(makeState({ steps: [step(1)], error: "cannot rewind preview while a turn is running" }));
+    const err = screen.getByTestId("preview-error");
+    const canvas = screen.getByTestId("preview-canvas");
+    expect(err.textContent).toContain("cannot rewind preview while a turn is running");
+    expect(canvas.contains(err)).toBe(false);
   });
 });
 
