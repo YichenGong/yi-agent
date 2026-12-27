@@ -4615,7 +4615,7 @@ describe("relay handshake recovery wiring", () => {
 describe("App 会话详情栏的开合", () => {
   it("keeps the detail panel open when the same thread is selected again", async () => {
     // 重连与「点已选中的那一行」都会走 selectThread；会话没变就不该把右侧
-    // 面板、diff、进程详情当成"上一个会话的残留"清掉。
+    // 面板、进程详情当成"上一个会话的残留"清掉。
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),

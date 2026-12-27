@@ -36,7 +36,6 @@ describe("shortcuts pure helpers", () => {
   it("validates known menu actions and rejects unknown values", () => {
     expect(parseAppShortcutAction("open-settings")).toBe("open-settings");
     expect(parseAppShortcutAction("detail-tab-processes")).toBe("detail-tab-processes");
-    expect(parseAppShortcutAction("detail-tab-diff")).toBeNull();
     expect(parseAppShortcutAction("unknown-action")).toBeNull();
     expect(parseAppShortcutAction(42)).toBeNull();
     expect(parseAppShortcutAction(null)).toBeNull();
