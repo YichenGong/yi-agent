@@ -420,12 +420,6 @@ impl TuiApp {
             }
             return true;
         }
-        // Dismiss the failure notice on any key. Deliberately no
-        // `continue`: a popup that consumed the first character typed
-        // would silently corrupt what the user was writing, far worse
-        // than the nuisance it reports, so the key clears the alert and
-        // still reaches the input handling below.
-        popup_stack.runtime_notice_popup = None;
         false
     }
 

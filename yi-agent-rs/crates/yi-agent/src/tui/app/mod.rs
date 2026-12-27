@@ -1372,15 +1372,15 @@ impl TuiApp {
                 );
                 if let AgentEvent::SubagentRuntimeUnavailable { stage, cause } = &event {
                     // The raw stage/cause pair is logged by the emitter; the user
-                    // only needs the remedy, which never varies. See
-                    // `runtime_restart_notice`.
+                    // only needs the remedy, which never varies. The transcript
+                    // separator (`runtime_restart_notice`) carries it; there is
+                    // deliberately no centered modal -- it covered the transcript
+                    // and demanded a keypress before the user could keep typing.
                     tracing::warn!(
                         stage = %stage,
                         cause = %cause,
                         "subagent runtime unavailable for this session"
                     );
-                    self.popups.runtime_notice_popup =
-                        Some(crate::tui::subagents::runtime_restart_notice_text());
                 }
                 self.route_event(&event);
                 // 先应用收据/回推，再处理回合结束。核心保证 `InterjectionsReturned`
