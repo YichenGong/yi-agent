@@ -279,7 +279,7 @@ export function ToolCallCard({
           item.generating_tokens > 0 && (
             <span
               data-testid="tool-generating-tokens"
-              className="shrink-0 font-mono text-fg-subtle tabular-nums"
+              className={`${summary ? "" : "flex-1 text-right "}shrink-0 font-mono text-fg-subtle tabular-nums`}
             >
               {t("tool.generatingTokens", {
                 count: formatGeneratingTokens(item.generating_tokens),
