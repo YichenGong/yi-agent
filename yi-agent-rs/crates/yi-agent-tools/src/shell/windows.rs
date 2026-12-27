@@ -66,7 +66,12 @@ pub fn wrap_powershell_script(command: &str) -> String {
 /// exit-code-preserving wrapper (`emit_cwd_sentinel == false`).
 pub fn wrap_powershell_script_with(command: &str, emit_cwd_sentinel: bool) -> String {
     let sentinel = if emit_cwd_sentinel {
-        format!(" [Console]::Out.WriteLine(\"{CWD_SENTINEL_PREFIX}\" + (Get-Location).Path);")
+        // Only the FileSystem provider yields a real filesystem path; other
+        // providers (Env:, HKLM:, HKCU:, Cert:, ...) would hand back a PSDrive
+        // path like `Env:\` that bricks the session cwd if persisted.
+        format!(
+            " if ((Get-Location).Provider.Name -eq 'FileSystem') {{ [Console]::Out.WriteLine(\"{CWD_SENTINEL_PREFIX}\" + (Get-Location).ProviderPath) }}"
+        )
     } else {
         String::new()
     };
@@ -86,67 +91,126 @@ pub fn wrap_powershell_script_with(command: &str, emit_cwd_sentinel: bool) -> St
     )
 }
 
-/// Streaming filter that keeps the internal cwd sentinel line out of
+/// Whether `path` is a real filesystem directory, so it is safe to persist as
+/// the session cwd.
+///
+/// PowerShell's `Get-Location` can point at a non-filesystem PSDrive
+/// (`Env:\`, `HKLM:\`, `Cert:\`, ...) whose provider path is not a real
+/// directory. `is_dir()` rejects those and any stale/deleted path, preventing
+/// the session cwd from being bricked.
+pub fn is_valid_filesystem_cwd(path: &std::path::Path) -> bool {
+    path.is_dir()
+}
+
+/// Streaming filter that keeps the internal cwd sentinel out of
 /// `ToolEvent::OutputDelta` on Windows.
 ///
 /// PowerShell writes the sentinel as the final stdout line after the wrapped
-/// command finishes. The raw captured buffer is stripped by
-/// [`extract_cwd_sentinel`], but streaming consumers see chunks before EOF, so
-/// this filter withholds a trailing line that starts with (or is a prefix of)
-/// [`CWD_SENTINEL_PREFIX`] and drops it when it completes. Lines whose prefix
-/// only appears mid-line (ordinary user output) are passed through unchanged.
+/// command finishes, but when the user command ends without a trailing newline
+/// it is appended to the same line as the final output. The raw captured buffer
+/// is stripped by [`extract_cwd_sentinel`], but streaming consumers see chunks
+/// before EOF, so this filter scans each line for [`CWD_SENTINEL_PREFIX`]: any
+/// line (or unterminated tail) containing the prefix emits everything before
+/// `pos` and drops the rest of that line. Up to `CWD_SENTINEL_PREFIX.len() - 1`
+/// trailing bytes are retained in `pending` across partial chunks so a prefix
+/// split across chunk boundaries is still caught; the remainder is resolved at
+/// the next newline or `finish()`.
 #[derive(Default)]
 pub struct CwdSentinelFilter {
     pending: Vec<u8>,
+    /// Set once the sentinel prefix was seen in an unterminated line; all
+    /// following bytes are dropped until the next newline or `finish()`.
+    dropping_line: bool,
 }
 
 impl CwdSentinelFilter {
     pub fn new() -> Self {
         Self {
             pending: Vec::new(),
+            dropping_line: false,
         }
     }
 
     /// Feed one raw stdout chunk and return the bytes safe to stream now.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let prefix = CWD_SENTINEL_PREFIX.as_bytes();
         self.pending.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(newline) = self.pending.iter().position(|&byte| byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=newline).collect();
-            if !line.starts_with(CWD_SENTINEL_PREFIX.as_bytes()) {
-                out.extend_from_slice(&line);
+        loop {
+            if self.dropping_line {
+                // Remainder of a sentinel line: drop through the next newline.
+                match self.pending.iter().position(|&byte| byte == b'\n') {
+                    Some(newline) => {
+                        self.pending.drain(..=newline);
+                        self.dropping_line = false;
+                        continue;
+                    }
+                    None => {
+                        self.pending.clear();
+                        break;
+                    }
+                }
             }
-        }
-        // Keep a trailing partial line only while it could still grow into the
-        // sentinel line; anything else is safe to stream immediately.
-        if self.pending.starts_with(CWD_SENTINEL_PREFIX.as_bytes()) {
-            // Candidate sentinel: withhold until the newline or EOF resolves it.
-        } else if CWD_SENTINEL_PREFIX
-            .as_bytes()
-            .starts_with(self.pending.as_slice())
-        {
-            // Partial prefix (e.g. "__YI_AG"): could become the sentinel line.
-        } else {
-            out.extend_from_slice(&self.pending);
-            self.pending.clear();
+            // Complete line: emit everything before the sentinel prefix (if
+            // any) and drop the rest of the line.
+            if let Some(newline) = self.pending.iter().position(|&byte| byte == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=newline).collect();
+                if let Some(pos) = find_subslice(&line, prefix) {
+                    out.extend_from_slice(&line[..pos]);
+                } else {
+                    out.extend_from_slice(&line);
+                }
+                continue;
+            }
+            // Unterminated tail: if it already holds the full prefix, emit the
+            // part before it and drop the rest of the line until the newline.
+            if let Some(pos) = find_subslice(&self.pending, prefix) {
+                out.extend_from_slice(&self.pending[..pos]);
+                self.pending.clear();
+                self.dropping_line = true;
+                break;
+            }
+            // No full prefix yet: keep at most `prefix.len() - 1` trailing
+            // bytes (a prefix split across chunks); earlier bytes are safe.
+            let keep = prefix.len() - 1;
+            if self.pending.len() > keep {
+                let emit = self.pending.len() - keep;
+                out.extend_from_slice(&self.pending[..emit]);
+                self.pending.drain(..emit);
+            }
+            break;
         }
         out
     }
 
-    /// Flush at EOF: any remaining non-sentinel remainder is returned; a
-    /// candidate sentinel (complete or truncated) is discarded.
+    /// Flush at EOF: a leftover sentinel line or truncated prefix is dropped;
+    /// ordinary output is returned.
     pub fn finish(&mut self) -> Vec<u8> {
         let pending = std::mem::take(&mut self.pending);
-        if pending.starts_with(CWD_SENTINEL_PREFIX.as_bytes())
-            || CWD_SENTINEL_PREFIX
-                .as_bytes()
-                .starts_with(pending.as_slice())
-        {
-            Vec::new()
-        } else {
-            pending
+        let dropping = std::mem::take(&mut self.dropping_line);
+        let prefix = CWD_SENTINEL_PREFIX.as_bytes();
+        if dropping {
+            return Vec::new();
         }
+        if let Some(pos) = find_subslice(&pending, prefix) {
+            return pending[..pos].to_vec();
+        }
+        if prefix.starts_with(&pending) {
+            // Truncated sentinel prefix at EOF.
+            return Vec::new();
+        }
+        pending
     }
+}
+
+/// First index of `needle` in `haystack`, if any.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// Strip the trailing cwd sentinel line from captured stdout.
@@ -205,6 +269,48 @@ mod tests {
         let (body, cwd) = extract_cwd_sentinel(raw);
         assert_eq!(body, "just output\n");
         assert_eq!(cwd, None);
+    }
+
+    #[test]
+    fn wrap_command_checks_filesystem_provider() {
+        let wrapped = wrap_powershell_script("Write-Output 'hi'");
+        assert!(
+            wrapped.contains("(Get-Location).Provider.Name -eq 'FileSystem'"),
+            "wrapped script must gate the sentinel on the FileSystem provider: {wrapped}"
+        );
+        assert!(
+            wrapped.contains("(Get-Location).ProviderPath"),
+            "wrapped script must report the filesystem provider path: {wrapped}"
+        );
+    }
+
+    #[test]
+    fn cwd_sentinel_filter_strips_inline_sentinel_without_trailing_newline() {
+        let mut filter = CwdSentinelFilter::new();
+        let mut out = filter.push(b"hi__YI_AGENT_CWD_SENTINEL__:C:\\tmp\\repo\r\n");
+        out.extend(filter.finish());
+        assert_eq!(out, b"hi");
+    }
+
+    #[test]
+    fn cwd_sentinel_filter_handles_sentinel_split_across_chunks() {
+        let mut filter = CwdSentinelFilter::new();
+        let mut out = filter.push(b"hi__YI_AGENT_");
+        out.extend(filter.push(b"CWD_SENTINEL__:C:\\repo\r\n"));
+        out.extend(filter.finish());
+        assert_eq!(out, b"hi");
+    }
+
+    #[test]
+    fn should_persist_cwd_rejects_nonexistent_psdrive_path() {
+        assert!(!is_valid_filesystem_cwd(std::path::Path::new("Env:\\")));
+        assert!(!is_valid_filesystem_cwd(std::path::Path::new("HKLM:\\")));
+        assert!(!is_valid_filesystem_cwd(std::path::Path::new(
+            "HKCU:\\Software"
+        )));
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(is_valid_filesystem_cwd(tmp.path()));
+        assert!(!is_valid_filesystem_cwd(&tmp.path().join("missing")));
     }
 
     #[test]
@@ -315,11 +421,13 @@ mod tests {
     }
 
     #[test]
-    fn sentinel_filter_keeps_prefix_appearing_mid_line() {
+    fn sentinel_filter_truncates_prefix_appearing_mid_line() {
+        // Per the new contract, any line containing the sentinel prefix emits
+        // only `&line[..pos]` and drops the rest, even mid-line.
         let mut filter = CwdSentinelFilter::new();
         let mut out = filter.push(b"prefix __YI_AGENT_CWD_SENTINEL__:C:\\repo\n");
         out.extend(filter.finish());
-        assert_eq!(out, b"prefix __YI_AGENT_CWD_SENTINEL__:C:\\repo\n");
+        assert_eq!(out, b"prefix ");
     }
 
     #[test]

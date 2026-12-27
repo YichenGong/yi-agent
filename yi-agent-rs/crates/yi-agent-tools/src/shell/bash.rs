@@ -682,7 +682,14 @@ impl Tool for BashTool {
             // command may move the persistent session cwd.
             if exit == 0 {
                 if let Some(new_cwd) = sentinel_cwd {
-                    self.ctx.set_cwd(new_cwd);
+                    if crate::shell::windows::is_valid_filesystem_cwd(&new_cwd) {
+                        self.ctx.set_cwd(new_cwd);
+                    } else {
+                        tracing::warn!(
+                            path = %new_cwd.display(),
+                            "ignoring non-filesystem cwd from shell sentinel"
+                        );
+                    }
                 } else if let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd) {
                     self.ctx.set_cwd(new_cwd);
                 }
