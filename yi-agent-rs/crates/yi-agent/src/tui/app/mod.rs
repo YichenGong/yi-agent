@@ -1545,6 +1545,15 @@ impl TuiApp {
                     apply_focus_event(&event, &self.focused);
                 }
                 Some(Event::Key(key)) => {
+                    // Windows emits `KeyEventKind::Release` on every key-up
+                    // (crossterm only reports it there; Unix stays Press-only
+                    // unless enhancement flags are on). The release carries no
+                    // new intent and would double every key: the second Ctrl+C
+                    // release would quit on the first Ctrl+C, and a character
+                    // release would type its letter twice.
+                    if key.kind == crossterm::event::KeyEventKind::Release {
+                        continue;
+                    }
                     // 退出优先于一切：runtime popup、父审批、旁支补全都不能吞掉
                     // Ctrl+Q / Ctrl+C。判定放在 intercept 之前，是因为 intercept
                     // 一遇到打开的 popup 就整键消费。

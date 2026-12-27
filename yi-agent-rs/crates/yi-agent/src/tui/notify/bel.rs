@@ -17,14 +17,15 @@ impl Command for PostNotification {
 
     #[cfg(windows)]
     fn execute_winapi(&self) -> io::Result<()> {
-        Err(io::Error::other(
-            "tried to execute PostNotification using WinAPI; use ANSI instead",
-        ))
+        // Safe degradation: BEL has no WinAPI equivalent; a console without
+        // ANSI support simply gets no audible notification rather than a
+        // command error.
+        Ok(())
     }
 
     #[cfg(windows)]
     fn is_ansi_code_supported(&self) -> bool {
-        true
+        crossterm::ansi_support::supports_ansi()
     }
 }
 

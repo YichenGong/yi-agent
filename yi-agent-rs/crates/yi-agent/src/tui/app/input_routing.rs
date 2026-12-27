@@ -40,6 +40,12 @@ pub(super) fn starts_with_multi_segment_absolute_path(text: &str) -> bool {
 
 impl TuiApp {
     pub(super) fn handle_key_intercepts(&mut self, key: KeyEvent, frame: &FramePlan) -> bool {
+        // Windows reports key-up as `KeyEventKind::Release` (crossterm never
+        // emits it on Unix). Every key is handled on press; a release must not
+        // open popups, pick menu entries, or be reported as consumed.
+        if key.kind == crossterm::event::KeyEventKind::Release {
+            return false;
+        }
         let layout = &frame.layout;
         let popup_stack = &mut self.popups;
         let loop_bk = &mut self.loop_bk;
@@ -424,6 +430,12 @@ impl TuiApp {
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent, frame: &FramePlan) -> KeyOutcome {
+        // See `handle_key_intercepts`: a key-up event carries no new user
+        // intent, so it must not clear `pending_quit` or type a duplicate
+        // character into the input line.
+        if key.kind == crossterm::event::KeyEventKind::Release {
+            return KeyOutcome::None;
+        }
         let input = &mut self.main_input;
         let history = &mut self.main_history;
         let popup = &mut self.popups.popup;
@@ -765,6 +777,13 @@ pub(super) enum ExitKeyVerdict {
 /// 只维护 `pending_quit` **一个**状态：主视图与旁支各存一份，切视图后就会
 /// 出现「旁支里按过 Ctrl+C，回主会话按一次就退出」这种莫名其妙的行为。
 pub(super) fn decide_exit_key(key: KeyEvent, pending_quit: &mut bool) -> ExitKeyVerdict {
+    // Windows delivers Ctrl+C as Press followed by Release (and `pending_quit`
+    // only ever arms on Press). Without this guard the Release would look like
+    // a second press and quit on the first Ctrl+C. A release is neither a quit
+    // key nor a "regular key" that clears the confirm state.
+    if key.kind == crossterm::event::KeyEventKind::Release {
+        return ExitKeyVerdict::PassThrough;
+    }
     if matches!(key.code, KeyCode::Char('q')) && key.modifiers.contains(KeyModifiers::CONTROL) {
         return ExitKeyVerdict::Quit;
     }
@@ -1059,5 +1078,138 @@ pub(super) fn route_event(
         | AgentEvent::InferenceCallCompleted { .. }
         | AgentEvent::ToolCallTiming { .. } => {}
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEventKind;
+
+    fn key_with_kind(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
+        KeyEvent::new_with_kind(code, modifiers, kind)
+    }
+
+    #[test]
+    fn decide_exit_key_ignores_ctrl_c_release_between_presses() {
+        let press = key_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        );
+        let release = key_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        );
+        let mut pending_quit = false;
+
+        assert_eq!(
+            decide_exit_key(press, &mut pending_quit),
+            ExitKeyVerdict::ArmConfirm
+        );
+        assert!(pending_quit, "the first press arms the confirm state");
+
+        assert_eq!(
+            decide_exit_key(release, &mut pending_quit),
+            ExitKeyVerdict::PassThrough,
+            "the Windows key-up event must not count as a second press"
+        );
+        assert!(pending_quit, "a release event must not clear pending_quit");
+
+        assert_eq!(
+            decide_exit_key(press, &mut pending_quit),
+            ExitKeyVerdict::Quit
+        );
+    }
+
+    #[test]
+    fn decide_exit_key_ignores_ctrl_q_release() {
+        // Ctrl+Q quits unconditionally on press; its Windows key-up must not.
+        let release = key_with_kind(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        );
+        let mut pending_quit = false;
+        assert_eq!(
+            decide_exit_key(release, &mut pending_quit),
+            ExitKeyVerdict::PassThrough
+        );
+        assert!(!pending_quit);
+    }
+
+    #[test]
+    fn decide_exit_key_ignores_regular_key_release() {
+        let release = key_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        let mut pending_quit = true;
+        assert_eq!(
+            decide_exit_key(release, &mut pending_quit),
+            ExitKeyVerdict::PassThrough
+        );
+        assert!(
+            pending_quit,
+            "a regular release event must not clear pending_quit"
+        );
+    }
+
+    fn frame_for_keys() -> FramePlan {
+        FramePlan {
+            area: ratatui::layout::Rect::new(0, 0, 80, 24),
+            layout: LayoutInfo {
+                chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 20)],
+            },
+            history_width: 80,
+            history_height: 20,
+            input_width: 80,
+            history_text_width: 80,
+            max_scroll_offset: 0,
+            queued_lines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn handle_key_ignores_character_release_and_keeps_pending_quit() {
+        let (mut app, _handles) = super::super::tests::test_tui_app();
+        app.loop_bk.pending_quit = true;
+        let release = key_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+
+        let outcome = app.handle_key(release, &frame_for_keys());
+
+        assert_eq!(outcome, KeyOutcome::None);
+        assert!(
+            app.loop_bk.pending_quit,
+            "release must not clear pending_quit"
+        );
+        assert_eq!(
+            app.main_input.buffer, "",
+            "release must not insert duplicate text"
+        );
+    }
+
+    #[test]
+    fn handle_key_intercepts_ignores_release_events() {
+        let (mut app, _handles) = super::super::tests::test_tui_app();
+        let release = key_with_kind(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        );
+
+        let consumed = app.handle_key_intercepts(release, &frame_for_keys());
+
+        assert!(!consumed, "a release event must not be consumed");
+        assert!(
+            matches!(app.popups.runtime_popup, RuntimePopup::None),
+            "a release of Ctrl+P must not open the runtime popup"
+        );
     }
 }

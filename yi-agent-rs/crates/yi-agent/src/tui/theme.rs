@@ -225,8 +225,97 @@ pub fn detect_theme_from_terminal() -> TuiThemeKind {
         // A valid override needs no probe: skip the 200ms wait entirely.
         return kind;
     }
-    let reply = query_osc11();
-    detect_theme_kind(env_override.as_deref(), reply.as_deref())
+    #[cfg(windows)]
+    {
+        detect_theme_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        let reply = query_osc11();
+        detect_theme_kind(env_override.as_deref(), reply.as_deref())
+    }
+}
+
+/// Windows system-theme detection: registry `AppsUseLightTheme`, then
+/// `COLORFGBG`, then `Dark`.
+///
+/// Windows has no OSC 11 probe (`poll_readable` is unix-only), so ask the
+/// system instead: `AppsUseLightTheme` is the DWORD the Windows light/dark
+/// toggle writes, and `COLORFGBG` covers terminals that export it (mintty,
+/// WSL interop shells). `Dark` is the last resort, matching the historical
+/// default.
+#[cfg(windows)]
+fn detect_theme_windows() -> TuiThemeKind {
+    if let Some(value) = windows_apps_use_light_theme() {
+        return theme_from_apps_use_light_theme(value);
+    }
+    std::env::var("COLORFGBG")
+        .ok()
+        .and_then(|value| theme_from_colorfgbg(&value))
+        .unwrap_or(TuiThemeKind::Dark)
+}
+
+/// Map the Windows `AppsUseLightTheme` DWORD to a theme kind.
+///
+/// `1` = light, `0` = dark. Any non-zero value counts as light so a future
+/// boolean encoding cannot silently flip a light system to dark.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn theme_from_apps_use_light_theme(value: u32) -> TuiThemeKind {
+    if value != 0 {
+        TuiThemeKind::Light
+    } else {
+        TuiThemeKind::Dark
+    }
+}
+
+/// Parse `COLORFGBG` (`"fg;bg"`, e.g. `"15;0"` or `"0;15"`) into a theme kind.
+///
+/// The de-facto convention (urxvt, konsole, mintty) puts the background index
+/// last. Of the 16 xterm palette slots, `7` (light gray) and the bright
+/// `9..=15` are light backgrounds; `0..=6` and `8` (dark gray) are dark
+/// backgrounds. An unparseable value yields `None` so the caller falls back
+/// to `Dark`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn theme_from_colorfgbg(value: &str) -> Option<TuiThemeKind> {
+    let background = value.rsplit(';').next()?.trim();
+    let index: u8 = background.parse().ok()?;
+    Some(if index == 7 || index >= 9 {
+        TuiThemeKind::Light
+    } else {
+        TuiThemeKind::Dark
+    })
+}
+
+/// Read `HKCU\...\Themes\Personalize\AppsUseLightTheme`, or `None` when the
+/// key is missing / unreadable (e.g. older Windows builds).
+#[cfg(windows)]
+fn windows_apps_use_light_theme() -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `subkey` / `value` are live NUL-terminated UTF-16 buffers, `data`
+    // is a live DWORD and `size` states its exact byte length, so the API
+    // writes at most that DWORD; `pdwtype` is null (we don't need the type).
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(data)
 }
 
 /// `poll` for readability on a raw fd, bounded to `timeout_ms`.
@@ -576,6 +665,32 @@ mod tests {
             parse_osc11_reply(b"\x1b]11;rgb:ff/ff/ff\x1b\\"),
             Some((0xff, 0xff, 0xff))
         );
+    }
+
+    #[test]
+    fn apps_use_light_theme_maps_nonzero_to_light() {
+        // Windows writes 1 for the light toggle and 0 for dark; any non-zero
+        // counts as light so a future encoding cannot flip a light system.
+        assert_eq!(theme_from_apps_use_light_theme(1), TuiThemeKind::Light);
+        assert_eq!(theme_from_apps_use_light_theme(0), TuiThemeKind::Dark);
+        assert_eq!(theme_from_apps_use_light_theme(2), TuiThemeKind::Light);
+    }
+
+    #[test]
+    fn colorfgbg_reads_the_background_index() {
+        // The convention puts the background index last.
+        assert_eq!(theme_from_colorfgbg("15;0"), Some(TuiThemeKind::Dark));
+        assert_eq!(theme_from_colorfgbg("0;15"), Some(TuiThemeKind::Light));
+        assert_eq!(theme_from_colorfgbg("0;7"), Some(TuiThemeKind::Light));
+        assert_eq!(theme_from_colorfgbg("0;8"), Some(TuiThemeKind::Dark));
+        assert_eq!(theme_from_colorfgbg("0;9"), Some(TuiThemeKind::Light));
+    }
+
+    #[test]
+    fn unparseable_colorfgbg_yields_none() {
+        assert_eq!(theme_from_colorfgbg(""), None);
+        assert_eq!(theme_from_colorfgbg("garbage"), None);
+        assert_eq!(theme_from_colorfgbg("0;not-a-number"), None);
     }
 
     #[test]
