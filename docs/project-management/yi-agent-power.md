@@ -190,3 +190,10 @@
   `runtime.sock` 会把 10s tick 撑坏。
 - `state_counts_as_busy` 用白名单（只认 `running` / `waiting_for_*`），未知新状态
   一律按「不算」——判错的代价是睡一觉（醒来可续），反过来是整夜不睡且无人察觉。
+
+## Windows 平台优化：网络探测、`ACLineStatus=255` 与 `!Send` 断言（spec 2026-12-27-windows-optimization-design Task 9）
+
+设计见 [Windows 平台全面优化设计](../superpowers/specs/2026-12-27-windows-optimization-design.md) 模块 E，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-optimization.md)。
+
+- [x] **Windows 网络探测与 `ACLineStatus` 判据** — `src/probe.rs:372` 的 `collect_interfaces` 调用 `GetAdaptersAddresses`（过滤 loopback/tunnel、要求 `IfOperStatusUp` 且非 link-local 单播）；`src/probe.rs:110` 的 `ac_line_status_is_on_ac(status)` 仅 `0` 视为电池，`255`（未知）按接电处理。判据：`cargo test -p yi-agent-power --lib probe`（全 crate 68 passed，含 `ac_line_status_treats_only_zero_as_battery`）
+- [x] **`WindowsAssertion` 去 `Send` 与采样总预算** — `src/assertion.rs:65` 的 `WindowsAssertion` 不再 `unsafe impl Send`，编译期断言 `!Send` 与 `!Sync`（`windows_assertion_is_thread_affine` 等两个测试）；`yi-agent-app-server/src/power_busy.rs:65` 为全量 binding 探测加总预算（超预算即返回已汇总结果）。判据：`cargo test -p yi-agent-power --lib assertion`；`cargo nextest run --all-features -p yi-agent-app-server -E 'test(power_busy)'`（26 passed）
