@@ -656,3 +656,188 @@ describe("KanbanCardDrawer dependency section — card switch while a submit is 
     expect(onSetDeps).toHaveBeenLastCalledWith("beta", ["dep-b", "spare"]);
   });
 });
+
+describe("KanbanCardDrawer resume stale", () => {
+  /**
+   * 只有「实现卡 + 仍 running + 未合并 + 已失联 + 有原会话」才够格手动恢复。
+   * 每一档缺失都要单独验：恢复会往原会话里热追加指令，多给一个按钮就是多在
+   * 一条不该续跑的会话上开洞。
+   */
+  it("失联的 running 实现卡渲染「恢复并继续」，点击回调带上 card.id", () => {
+    const onResumeStale = vi.fn();
+    const [card] = toCards({
+      cards: [
+        {
+          id: "stale-1",
+          title: "失联卡",
+          state: "running",
+          kind: "implementation",
+          stale: true,
+          thread_id: "t-stale",
+        },
+      ],
+    });
+    render(
+      <KanbanCardDrawer
+        card={card}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onResumeStale={onResumeStale}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "恢复并继续" });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button);
+    expect(onResumeStale).toHaveBeenCalledWith("stale-1");
+  });
+
+  it.each([
+    [
+      "非 stale 的 running 卡",
+      { id: "c1", title: "在跑", state: "running", kind: "implementation", thread_id: "t-1" },
+    ],
+    [
+      "非 running 的卡",
+      {
+        id: "c2",
+        title: "待合并",
+        state: "awaiting_merge",
+        kind: "implementation",
+        stale: true,
+        thread_id: "t-2",
+      },
+    ],
+    [
+      "正在合并的卡",
+      {
+        id: "c3",
+        title: "合并中",
+        state: "running",
+        kind: "implementation",
+        stale: true,
+        merging: true,
+        thread_id: "t-3",
+      },
+    ],
+    [
+      "合并任务卡",
+      {
+        id: "c4",
+        title: "合并任务",
+        state: "running",
+        kind: "merge",
+        stale: true,
+        thread_id: "t-4",
+      },
+    ],
+    [
+      "缺 threadId 的失联卡",
+      {
+        id: "c5",
+        title: "无会话",
+        state: "running",
+        kind: "implementation",
+        stale: true,
+      },
+    ],
+  ])("%s不渲染恢复按钮", (_label, payload) => {
+    const [card] = toCards({ cards: [payload] });
+    render(
+      <KanbanCardDrawer
+        card={card}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onResumeStale={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /恢复/ })).toBeNull();
+  });
+
+  it("未提供 onResumeStale 时不渲染恢复按钮", () => {
+    const [card] = toCards({
+      cards: [
+        {
+          id: "stale-1",
+          title: "失联卡",
+          state: "running",
+          kind: "implementation",
+          stale: true,
+          thread_id: "t-stale",
+        },
+      ],
+    });
+    render(
+      <KanbanCardDrawer
+        card={card}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /恢复/ })).toBeNull();
+  });
+
+  const staleResumeCard = () =>
+    toCards({
+      cards: [
+        {
+          id: "stale-1",
+          title: "失联卡",
+          state: "running",
+          kind: "implementation",
+          stale: true,
+          thread_id: "t-stale",
+        },
+      ],
+    })[0];
+
+  it("pendingAction=resume 时按钮禁用并显示「恢复中…」", () => {
+    render(
+      <KanbanCardDrawer
+        card={staleResumeCard()}
+        pendingAction="resume"
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onResumeStale={vi.fn()}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "恢复中…" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "恢复并继续" })).toBeNull();
+  });
+
+  it("card.resumePending 为 true 时按钮同样禁用并显示「恢复中…」", () => {
+    const [card] = toCards({
+      cards: [
+        {
+          id: "stale-1",
+          title: "失联卡",
+          state: "running",
+          kind: "implementation",
+          stale: true,
+          thread_id: "t-stale",
+          resume_pending: true,
+        },
+      ],
+    });
+    render(
+      <KanbanCardDrawer
+        card={card}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onResumeStale={vi.fn()}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "恢复中…" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+});

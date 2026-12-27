@@ -27,8 +27,8 @@ import { KanbanCardDependencySection } from "./KanbanCardDependencySection";
 export interface KanbanCardDrawerProps {
   /** 当前选中的卡；`null` 表示抽屉关闭。 */
   card: KanbanCard | null;
-  /** 这张卡正在进行的合并动作，用于切换按钮文案并挡住重复点击。 */
-  pendingAction?: "request" | "cancel";
+  /** 这张卡正在进行的动作（合并 / 取消 / 恢复），用于切换按钮文案并挡住重复点击。 */
+  pendingAction?: "request" | "cancel" | "resume";
   /** 整块板是否已有卡在合并 / 排队：决定按钮说「合并」还是「加入合并队列」。 */
   mergeBusy: boolean;
   isMobile?: boolean;
@@ -52,6 +52,12 @@ export interface KanbanCardDrawerProps {
   onOpenThread?: (threadId: string) => void;
   onMergeRequest: (cardId: string) => void;
   onMergeCancel: (cardId: string) => void;
+  /**
+   * 手动恢复一张失联的实现卡（续跑原会话）。
+   *
+   * 不传时抽屉不渲染该按钮：恢复是显式人工动作，调用方必须自己接上才出现。
+   */
+  onResumeStale?: (cardId: string) => void;
 }
 
 /** 「已复制」停留时长：够看清，又不会一直挂着让人以为还能再点。 */
@@ -111,6 +117,7 @@ export function KanbanCardDrawer({
   onOpenThread,
   onMergeRequest,
   onMergeCancel,
+  onResumeStale,
 }: KanbanCardDrawerProps) {
   const { t, locale } = useI18n();
   /** 正在显示「已复制」的那一行；同一时刻只会有一行。 */
@@ -191,6 +198,18 @@ export function KanbanCardDrawer({
   const meta = cardStatusMeta(card);
   const pendingRequest = pendingAction === "request";
   const pendingCancel = pendingAction === "cancel";
+  // 恢复只对「实现卡 + 仍 running + 未合并 + 已失联 + 有原会话」开放——与看板
+  // 侧 `resume_stale` 的准入判据同构，先在这里挡住必然被拒的按钮。
+  const canResumeStale = Boolean(
+    onResumeStale &&
+      card.kind === "implementation" &&
+      card.state === "running" &&
+      !card.merging &&
+      card.stale &&
+      card.threadId,
+  );
+  const pendingResume =
+    pendingAction === "resume" || card.resumePending === true;
   const canOpenThread = Boolean(card.threadId && onOpenThread);
   // 合并中的卡不给任何合并动作——判据与 `KanbanCardItem` / `MobileKanbanView`
   // 一致：先判 `merging`。否则 payload 万一同时给出 `merging` 与
@@ -303,7 +322,11 @@ export function KanbanCardDrawer({
           </div>
         </header>
 
-        {(canOpenThread || canOpenOrigin || canMergeRequest || canMergeCancel) && (
+        {(canOpenThread ||
+          canOpenOrigin ||
+          canMergeRequest ||
+          canMergeCancel ||
+          canResumeStale) && (
           // 主操作条吸顶在正文之上：滚到时间线底部时，「合并」「打开会话」仍
           // 在拇指够得着的地方，不必先滚回顶部。
           <div className="shrink-0 border-b border-line px-4 py-2">
@@ -315,6 +338,18 @@ export function KanbanCardDrawer({
                   className={primaryButton}
                 >
                   {t("kanban.drawer.openExec")}
+                </button>
+              )}
+              {canResumeStale && (
+                <button
+                  type="button"
+                  disabled={pendingResume}
+                  onClick={() => onResumeStale?.(card.id)}
+                  className={primaryButton}
+                >
+                  {pendingResume
+                    ? t("kanban.drawer.resumingStale")
+                    : t("kanban.drawer.resumeStale")}
                 </button>
               )}
               {canOpenOrigin && (

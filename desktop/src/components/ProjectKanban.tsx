@@ -69,7 +69,7 @@ function Diagnostics({ detail }: { detail: string }) {
 }
 
 /** 某张卡正在进行的动作，用于挡住重复点击并切换按钮文案。 */
-type PendingAction = "request" | "cancel";
+type PendingAction = "request" | "cancel" | "resume";
 
 /** 合并动作的应答形状：被拒时后端给 `reason`，用来解释为什么不能合并。 */
 type MergeActionResult = { status?: string; reason?: string } | null | undefined;
@@ -282,7 +282,7 @@ export function ProjectKanban({
     async (
       cardId: string,
       kind: PendingAction,
-      method: "kanban/mergeRequest" | "kanban/mergeCancel",
+      method: "kanban/mergeRequest" | "kanban/mergeCancel" | "kanban/resumeStale",
       deniedFallback: string,
     ) => {
       if (pendingCards[cardId]) return;
@@ -337,6 +337,25 @@ export function ProjectKanban({
     },
     [runAction, t],
   );
+
+  const handleResumeStale = useCallback(
+    (cardId: string) => {
+      void runAction(cardId, "resume", "kanban/resumeStale", t("kanban.resume.failed"));
+    },
+    [runAction, t],
+  );
+
+  /**
+   * 卡片列表与手机端只认识合并两态；「恢复中」对它们等同「没在忙」。
+   * 抽屉拿完整的 `pendingCards`，才能把恢复按钮切到「恢复中…」并禁用。
+   */
+  const mergePendingCards = useMemo(() => {
+    const next: Record<string, "request" | "cancel"> = {};
+    for (const [cardId, action] of Object.entries(pendingCards)) {
+      if (action === "request" || action === "cancel") next[cardId] = action;
+    }
+    return next;
+  }, [pendingCards]);
 
   /**
    * 提交某张卡的整份依赖列表。
@@ -523,7 +542,7 @@ export function ProjectKanban({
           selectedCardId={selectedCardId}
           onSelectCard={setSelectedCardId}
           relatedCardIds={relatedCardIds}
-          pendingCards={pendingCards}
+          pendingCards={mergePendingCards}
           mergeBusy={mergeBusy}
           doneExpanded={doneExpanded}
           onToggleDoneExpanded={() => setDoneExpanded((prev) => !prev)}
@@ -676,7 +695,7 @@ export function ProjectKanban({
                                 card={card}
                                 selected={card.id === selectedCardId}
                                 related={relatedCardIds[card.id] ?? null}
-                                pendingAction={pendingCards[card.id]}
+                                pendingAction={mergePendingCards[card.id]}
                                 mergeBusy={mergeBusy}
                                 onSelect={setSelectedCardId}
                                 onOpenThread={onOpenThread}
@@ -720,6 +739,7 @@ export function ProjectKanban({
         onOpenThread={onOpenThread}
         onMergeRequest={handleMergeRequest}
         onMergeCancel={handleMergeCancel}
+        onResumeStale={handleResumeStale}
       />
     </section>
   );

@@ -502,6 +502,90 @@ describe("ProjectKanban", () => {
     expect(screen.queryByText("旧项目的错误")).toBeNull();
   });
 
+  it("打开失联卡的抽屉并点「恢复并继续」：调用 resumeStale 并立刻重读板面", async () => {
+    const call = boardWith([
+      {
+        id: "s1",
+        title: "失联卡",
+        state: "running",
+        kind: "implementation",
+        stale: true,
+        thread_id: "t-stale",
+      },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("失联卡"));
+    const dialog = await screen.findByRole("dialog");
+    const before = boardReads(call).length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "恢复并继续" }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/resumeStale", {
+        project: "/proj/a",
+        cardId: "s1",
+      }),
+    );
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+  });
+
+  it("resumeStale 被 denied 时给出局部错误条，可关闭，并重读板面", async () => {
+    const call = boardWith(
+      [
+        {
+          id: "s1",
+          title: "失联卡",
+          state: "running",
+          kind: "implementation",
+          stale: true,
+          thread_id: "t-stale",
+        },
+      ],
+      () => ({ status: "denied", reason: "card session is not stale" }),
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("失联卡"));
+    const dialog = await screen.findByRole("dialog");
+    const before = boardReads(call).length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "恢复并继续" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("card session is not stale")).toBeTruthy();
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    expect(screen.queryByText("card session is not stale")).toBeNull();
+  });
+
+  it("resumeStale 传输出错时把错误放进局部错误条，并立刻重读板面", async () => {
+    const call = boardWith(
+      [
+        {
+          id: "s1",
+          title: "失联卡",
+          state: "running",
+          kind: "implementation",
+          stale: true,
+          thread_id: "t-stale",
+        },
+      ],
+      () => {
+        throw new Error("socket closed");
+      },
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("失联卡"));
+    const dialog = await screen.findByRole("dialog");
+    const before = boardReads(call).length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "恢复并继续" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("socket closed")).toBeTruthy();
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+  });
+
   /**
    * 一次重启后卡住的合并：卡已 `done`、`merging` 为 false，顶层带着 `uncertain`
    * 的记录。这正是「明明已完成却顶着合并中标签、且队列全停」的那种状态。

@@ -107,6 +107,18 @@ describe("toCards", () => {
     expect(cards.map((c) => c.merging)).toEqual([true, false, false, false]);
   });
 
+  it("resume_pending 只认 true，其余一律 false", () => {
+    const cards = toCards({
+      cards: [
+        { id: "a", state: "running", resume_pending: true },
+        { id: "b", state: "running", resume_pending: false },
+        { id: "c", state: "running", resume_pending: "true" },
+        { id: "d", state: "running" },
+      ],
+    });
+    expect(cards.map((c) => c.resumePending)).toEqual([true, false, false, false]);
+  });
+
   it("merge_queue_position 只保留正整数，并映到 mergeQueuePosition", () => {
     const cards = toCards({
       cards: [
