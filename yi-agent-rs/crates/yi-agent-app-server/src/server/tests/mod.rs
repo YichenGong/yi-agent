@@ -610,9 +610,8 @@ pub(crate) struct Harness {
     /// 测试经 `send_and_wait` 投递的动作必须被主循环收到，自造第二份会投进没人
     /// 听的通道。
     pub(crate) lead_action_inbox: crate::lead::LeadActionInbox,
-    pub(crate) view_frames: crate::server::ViewFrames,
     pub(crate) thread_roots: crate::server::ThreadRoots,
-    /// 项目运行时登记表，与宿主共享同一实例（同一手法：`view_frames`）。
+    /// 项目运行时登记表，与宿主共享同一实例（同一手法：`lead_inbox`）。
     ///
     /// 降级用例靠它注入一条缓存的非重试失败，等价于真实的「该项目起不来」。
     pub(crate) runtimes: ProjectRuntimes,
@@ -620,7 +619,7 @@ pub(crate) struct Harness {
     pub(crate) workdir: PathBuf,
     /// 本进程正在驱动的父会话表，与宿主共享同一实例。
     ///
-    /// 同一手法（`view_frames`）：服务端发布，测试观察。自造一份
+    /// 同一手法（`live_side_parents`）：服务端发布，测试观察。自造一份
     /// 会让「`thread/start` 之后旁问能立刻读到活跃父」这条断言在空表上永远
     /// 失败得莫名其妙。
     #[allow(dead_code)]
@@ -1269,11 +1268,6 @@ impl Harness {
         let lead_inbox = crate::lead::LeadInbox::new();
         // 组长动作信箱:同一手法,与主循环共享。
         let lead_action_inbox = crate::lead::LeadActionInbox::new();
-        // 视图帧表:与主循环共享同一 `Arc`(注入进 `RuntimeAttachments`)。测试据此
-        // 直接注入帧,断言 `thread/view/read` 读的是同一张表。
-        let view_frames: crate::server::ViewFrames =
-            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        // 与 `view_frames` 同一手法：宿主写入、测试观察。
         let live_side_parents = live_side_parents
             .unwrap_or_else(|| Arc::new(crate::side_conversation::LiveSideParents::new()));
         // 桥接产物记进槽:用例要能直接持父屏障,见 `side_bridge_slot` 的注释。
@@ -1327,10 +1321,6 @@ impl Harness {
                     )
                 }),
                 theme,
-                git_diff: crate::git_diff_tool::GitDiffHandle::new(),
-                // 与 `Harness::view_frames` 是**同一个** `Arc`(见上方 `lead_inbox`
-                // 的同一手法):自造一份,测试注入的帧就没人读。
-                view_frames: Arc::clone(&view_frames),
                 // 与主循环**共享**同一份信箱(clone 共用同一个 broadcast
                 // sender):测试经 `lead_inbox` 直接投递的消息必须被主循环
                 // 收到,自造第二份会投进没人听的通道。
@@ -1356,7 +1346,6 @@ impl Harness {
             hub,
             lead_inbox,
             lead_action_inbox,
-            view_frames,
             thread_roots,
             runtimes,
             workdir: harness_workdir,
@@ -1649,74 +1638,6 @@ fn summary(
         model: None,
         last_step: None,
     }
-}
-
-struct GitDiffToolProvider {
-    calls: AtomicUsize,
-}
-
-#[async_trait]
-impl yi_agent_core::Provider for GitDiffToolProvider {
-    async fn call_stream(
-        &self,
-        req: yi_agent_core::provider::ProviderRequest,
-    ) -> Result<
-        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
-        yi_agent_core::provider::ProviderError,
-    > {
-        // 标题请求不是对话轮：不参与下方按次数脚本化的计数，否则首轮会把
-        // 「第 0 次」让给标题调用，脚本化序列整体错位。
-        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
-            return Ok(futures::stream::iter(vec![
-                yi_agent_core::provider::ProviderEvent::TextDelta("t".into()),
-                yi_agent_core::provider::ProviderEvent::Stop {
-                    reason: yi_agent_core::provider::StopReason::EndTurn,
-                },
-            ])
-            .boxed());
-        }
-        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
-        let n = self.calls.fetch_add(1, Ordering::SeqCst);
-        let events = if n == 0 {
-            vec![
-                E::ToolUseStart {
-                    id: "g1".into(),
-                    name: "show_git_diff".into(),
-                },
-                E::ToolUseDelta {
-                    id: "g1".into(),
-                    partial_json: "{}".into(),
-                },
-                E::ToolUseEnd { id: "g1".into() },
-                E::Stop {
-                    reason: StopReason::EndTurn,
-                },
-            ]
-        } else {
-            vec![
-                E::TextDelta("done".into()),
-                E::Stop {
-                    reason: StopReason::EndTurn,
-                },
-            ]
-        };
-        Ok(futures::stream::iter(events).boxed())
-    }
-}
-
-fn build_git_diff_tool_agent(
-    session: Option<yi_agent_core::Session>,
-    cwd: &std::path::Path,
-    mode: crate::thread_store::ThreadMode,
-) -> anyhow::Result<BuiltAgent> {
-    build_test_agent_with_provider(
-        Arc::new(GitDiffToolProvider {
-            calls: AtomicUsize::new(0),
-        }),
-        session,
-        cwd,
-        mode,
-    )
 }
 
 async fn rpc(
@@ -2119,7 +2040,6 @@ fn write_meta(
         avatar: None,
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -2155,7 +2075,6 @@ fn write_lead_meta(dir: &Path, id: &str) {
         last_item_id: None,
         extra_roots: Vec::new(),
         role: Some(crate::thread_store::LEAD_ROLE.to_string()),
-        anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -2253,14 +2172,11 @@ fn tooling_registry_for(
         thread_id,
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         project_key,
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
-        // 这些用例钉的是工具注册表，不涉 git diff 起点。
-        None,
         lead_gate.as_ref(),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
@@ -3005,8 +2921,6 @@ impl MergedHarness {
                 side_gate: Arc::new(|| true),
                 kanban_gate: Arc::new(|| false),
                 theme,
-                git_diff: crate::git_diff_tool::GitDiffHandle::new(),
-                view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 // 测试注入:同上,不拉起真实 daemon。
                 lead_inbox: crate::lead::LeadInbox::new(),
                 lead_action_inbox: crate::lead::LeadActionInbox::new(),

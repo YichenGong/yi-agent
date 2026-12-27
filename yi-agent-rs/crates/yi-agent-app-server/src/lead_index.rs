@@ -601,7 +601,6 @@ mod tests {
             pin_seq: None,
             driver_project: None,
             driver_ref: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: 0,

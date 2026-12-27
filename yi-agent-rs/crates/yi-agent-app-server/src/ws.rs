@@ -393,8 +393,6 @@ where
                 live_side_parents: None,
                 side_bridge: None,
                 theme,
-                git_diff: crate::git_diff_tool::GitDiffHandle::new(),
-                view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 lead_inbox: crate::lead::LeadInbox::new(),
                 lead_action_inbox: crate::lead::LeadActionInbox::new(),
             },

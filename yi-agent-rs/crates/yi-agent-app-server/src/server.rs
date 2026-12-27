@@ -145,8 +145,8 @@ pub(crate) mod transport;
 // 这条链路必须是 `pub`。
 #[allow(unused_imports)]
 pub(crate) use transport::{
-    parse_relay_url, pump_git_diff_notifications, pump_settings_notifications, pump_stdout,
-    pump_theme_notifications, read_lines, serve, serve_scoped, serve_scoped_core, serve_stdio,
+    parse_relay_url, pump_settings_notifications, pump_stdout, pump_theme_notifications,
+    read_lines, serve, serve_scoped, serve_scoped_core, serve_stdio,
 };
 // `lib.rs` 以 `pub use server::{run, serve_stdio_with_relay}` 把它们交给 CLI，
 // 这条链路必须一路 `pub`。`cargo fix` 会把它当"未用"删掉（lib target 里确实没
@@ -268,13 +268,6 @@ pub(crate) type ProjectRuntimes =
 /// 一份预算,这正是桌面端「一个会话满了、全目录都满」的成因。
 pub(crate) type ThreadRoots = Arc<StdMutex<HashMap<String, Arc<ThreadRoot>>>>;
 
-/// 模型驱动的视图帧表：每会话一帧，**内存态**（不落盘，重启即空）。
-///
-/// 与 `git_diff` 句柄并列为 [`RuntimeAttachments`] 字段，理由同 `theme` /
-/// `lead_inbox`：`thread/view/read` 在主循环里读它，而写帧的 watcher 是另一个
-/// task，自造一份就会读写两张不相干的表。
-pub(crate) type ViewFrames = Arc<tokio::sync::Mutex<HashMap<String, crate::git_diff::ViewFrame>>>;
-
 /// 本进程的 runtime 接线:daemon 按项目共享,root 按会话持有。
 ///
 /// 两者成对传递,调用点无法只更新一半——只换了 daemon 映射、忘了 root 映射,
@@ -375,15 +368,8 @@ pub(crate) struct RuntimeAttachments {
     /// 桌面主题句柄：`ui/settings/read|write` 维护它，每个 thread 的
     /// `set_theme` 工具也持同一实例，故任一路径改主题都会落盘 + 广播。
     pub(crate) theme: crate::theme_tool::ThemeHandle,
-    /// Git Diff 焦点句柄：`show_git_diff` 工具持它广播，watcher 翻译成
-    /// `ui/gitDiff/focus` 通知。每个 thread 的工具与 watcher 共用同一实例。
-    pub(crate) git_diff: crate::git_diff_tool::GitDiffHandle,
-    /// 模型驱动的视图帧表（每会话一帧，内存态）。与 `git_diff` 句柄并列。可
-    /// 注入的理由同 `lead_inbox`：`thread/view/read` 读它与写它的 watcher 必须
-    /// 是**同一个** `Arc`，测试也要能在主循环之外往同一张表里塞帧。
-    pub(crate) view_frames: ViewFrames,
     /// 组长信箱:普通会话经 `ask_lead` 投递的消息进这里,主循环的
-    /// `select!` 分支消费它。与 `theme`/`git_diff` 同样的注入理由——测试要在
+    /// `select!` 分支消费它。与 `theme` 同样的注入理由——测试要在
     /// 主循环之外拿到**同一个**实例投递,自造一份会投进没人听的通道。
     pub(crate) lead_inbox: crate::lead::LeadInbox,
     /// 组长动作信箱:组长经四个编排工具(`lead_create_thread` 等)投递的动作进这里,
@@ -490,9 +476,6 @@ mod session_driver_tests;
 pub(crate) mod tests;
 #[cfg(test)]
 mod theme_watcher_tests;
-
-#[cfg(test)]
-mod git_diff_watcher_tests;
 
 #[cfg(test)]
 mod evict_idle_tests;

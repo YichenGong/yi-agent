@@ -41,9 +41,7 @@ pub(crate) mod scoped;
 pub(crate) mod stdio;
 
 #[allow(unused_imports)]
-pub(crate) use notifications::{
-    pump_git_diff_notifications, pump_settings_notifications, pump_theme_notifications,
-};
+pub(crate) use notifications::{pump_settings_notifications, pump_theme_notifications};
 // `run` 与 `serve_stdio_with_relay` 由 `lib.rs` 以 `pub use` 再导出给 CLI，故这里
 // 必须同样是 `pub`；其余仅在 crate 内使用。
 pub(crate) use scoped::{parse_relay_url, serve_scoped, serve_scoped_core, serve_stdio};
@@ -137,8 +135,6 @@ where
         resident_dir,
         skills_home,
         theme,
-        git_diff,
-        view_frames,
         lead_inbox,
         lead_action_inbox,
         // 活跃父来源表:注入优先(测试可观察),否则本函数自建。
@@ -367,16 +363,6 @@ where
     ));
     // 写路径仍需 theme 句柄;`set` 会落盘 + 广播,由上面的 watcher 推通知。
     let theme_handle = theme.clone();
-    // Git Diff 焦点 → ui/gitDiff/focus。与主题守望者同构：Lagged 继续，
-    // 只有 Closed 才结束。
-    tokio::spawn(pump_git_diff_notifications(
-        git_diff.subscribe(),
-        Arc::clone(&hub),
-        Arc::clone(&view_frames),
-    ));
-    // 建 thread 的工具仍需该句柄(与 watcher 同一实例,故通知不落空)。
-    let git_diff_handle = git_diff.clone();
-
     // 运行期设置的主动观察:本宿主存活期间一直持租约。
     //
     // 为什么必须由「真正持有宿主生命周期」的这一层持有:观察线程要跨进程看见
@@ -720,8 +706,6 @@ where
                             turn_rx: &mut turn_rx,
                             turn_tx: &turn_tx,
                             build_agent: &build_agent,
-                            git_diff_handle: &git_diff_handle,
-                            view_frames: &view_frames,
                             skills_home: &skills_home,
                             lead_inbox: &lead_inbox,
                             lead_action_inbox: &lead_action_inbox,
@@ -1013,7 +997,6 @@ where
                             permission_timeout,
                             perm_seq: &perm_seq,
                             theme: &theme,
-                            git_diff: &git_diff_handle,
                             workspaces: &workspaces,
                             live_side_parents: Some(&live_parents),
                             live_sessions: Some(&live_sessions),
@@ -1088,7 +1071,6 @@ where
                     permission_timeout,
                     &perm_seq,
                     &theme,
-                    &git_diff_handle,
                     &workspaces,
                     &build_agent,
                     live_settings.as_ref(),
@@ -1150,7 +1132,6 @@ where
                     permission_timeout,
                     perm_seq: &perm_seq,
                     theme: &theme_handle,
-                    git_diff: &git_diff_handle,
                     workspaces: &workspaces,
                     live_side_parents: Some(&live_parents),
                     live_sessions: Some(&live_sessions),
@@ -1196,7 +1177,6 @@ where
                     process_watches: &mut process_watches,
                     children_watches: &mut children_watches,
                     trace_watches: &mut trace_watches,
-                    view_frames: &view_frames,
                     runtimes: &runtimes,
                     thread_roots: &thread_roots,
                     turn_rx: &mut turn_rx,
@@ -1213,7 +1193,6 @@ where
                     permission_timeout,
                     perm_seq: &perm_seq,
                     theme: &theme_handle,
-                    git_diff: &git_diff_handle,
                     lead_inbox: &lead_inbox,
                     lead_action_inbox: &lead_action_inbox,
                     lead_gate: &lead_gate,
@@ -1300,7 +1279,6 @@ where
                     permission_timeout,
                     perm_seq: &perm_seq,
                     theme: &theme,
-                    git_diff: &git_diff_handle,
                     workspaces: &workspaces,
                     live_side_parents: Some(&live_parents),
                     live_sessions: Some(&live_sessions),

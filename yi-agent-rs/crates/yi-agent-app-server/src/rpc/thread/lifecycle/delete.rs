@@ -47,7 +47,6 @@ pub(crate) async fn handle(
                 process_watches: state.process_watches,
                 children_watches: state.children_watches,
                 trace_watches: state.trace_watches,
-                view_frames: state.view_frames,
                 runtimes: state.runtimes,
                 thread_roots: state.thread_roots,
                 turn_rx: state.turn_rx,
@@ -273,7 +272,6 @@ pub(crate) struct ThreadLifecycleCtx<'a> {
     pub(crate) children_watches:
         &'a mut std::collections::HashMap<String, crate::server::ChildrenWatch>,
     pub(crate) trace_watches: &'a mut std::collections::HashMap<String, crate::server::TraceWatch>,
-    pub(crate) view_frames: &'a crate::server::ViewFrames,
     pub(crate) runtimes: &'a crate::server::ProjectRuntimes,
     pub(crate) thread_roots: &'a crate::server::ThreadRoots,
     pub(crate) turn_rx: &'a mut tokio::sync::mpsc::Receiver<crate::server::TurnEvent>,
@@ -334,8 +332,8 @@ pub(crate) async fn delete_thread_core(
     // 到执行删除时再读只会失败，故必须在此刻留下。
     //
     // 用 `read_meta` 而不是 `load`：这里只要 meta 的三个字段，
-    // 而 `load` 会把整份对话 jsonl 解析一遍（主循环上的无谓阻塞 IO，
-    // 与 `thread/diff/read` 同类）。计数语义不变：`load` 在 meta 缺失
+    // 而 `load` 会把整份对话 jsonl 解析一遍（主循环上的无谓阻塞 IO）。
+    // 计数语义不变：`load` 在 meta 缺失
     // 时走 `rebuild_meta`，其对 `driver_ref` / `driver_project` 都填
     // `None`，与 `read_meta` 返回 `None` 落到同一分支。
     let mut driver_project: Option<String> = None;
@@ -442,10 +440,6 @@ pub(crate) async fn delete_thread_core(
         ctx.process_watches,
     )
     .await;
-    // 视图帧与 thread 同生命周期:帧表按 thread_id 索引,不清理就永久驻留。
-    // `thread/view/read` 有 `require_known_thread` 前置检查,故此处不影响
-    // 正确性,只是不让已删会话的帧继续占内存。
-    ctx.view_frames.lock().await.remove(thread_id);
     let live_cwds = ctx
         .threads
         .values()
@@ -600,7 +594,6 @@ pub(crate) async fn close_thread_runtime(
         ctx.process_watches,
     )
     .await;
-    ctx.view_frames.lock().await.remove(thread_id);
     let live_cwds = ctx
         .threads
         .values()

@@ -47,7 +47,6 @@ fn meta(id: &str, cwd: &std::path::Path) -> crate::thread_store::ThreadMeta {
         preserve_thinking: true,
         extra_roots: Vec::new(),
         role: None,
-        anchor_sha: None,
         content_epoch: 0,
         last_item_id: None,
         last_read_at: 0,

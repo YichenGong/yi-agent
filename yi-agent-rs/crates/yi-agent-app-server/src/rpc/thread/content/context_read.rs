@@ -12,7 +12,7 @@
 //!   现算。**不**拉起工具 / MCP 实例，故 `builtin_tools` / `mcp_tools` 记 0；会话
 //!   没有 `last_input_tokens`，故 `used_source` 恒为 `estimated`。
 //!
-//! 与 `diff_read.rs` 的守卫不同，这里**不能**用 `require_known_thread`——它只查
+//! 与依赖内存表的存在性校验不同，这里**不能**用 `require_known_thread`——它只查
 //! 内存表，会拒掉冷态会话。存在性改由两条路径各自证明：活跃路径天然存在，冷态
 //! 路径以 `ThreadStore::load` 返回 `Some` 为准；两处都说不存在才报 unknown-thread。
 

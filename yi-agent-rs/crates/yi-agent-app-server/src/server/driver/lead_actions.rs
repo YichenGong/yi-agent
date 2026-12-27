@@ -33,7 +33,7 @@ use crate::server::driver::lead::{
 };
 use crate::server::turn::failure::rollback_turn;
 use crate::server::{
-    ChildrenWatch, ProcessWatch, ProjectRuntimes, ThreadRoots, TraceWatch, TurnEvent, ViewFrames,
+    ChildrenWatch, ProcessWatch, ProjectRuntimes, ThreadRoots, TraceWatch, TurnEvent,
     linked_extra_roots, prepare_turn_core, resolve_max_image_dimension, start_thread_core,
     turn_prepare_rpc_error, write_notification,
 };
@@ -62,7 +62,6 @@ pub(crate) struct LeadActionCtx<'a> {
     pub(crate) process_watches: &'a mut HashMap<String, ProcessWatch>,
     pub(crate) children_watches: &'a mut HashMap<String, ChildrenWatch>,
     pub(crate) trace_watches: &'a mut HashMap<String, TraceWatch>,
-    pub(crate) view_frames: &'a ViewFrames,
     pub(crate) runtimes: &'a ProjectRuntimes,
     pub(crate) thread_roots: &'a ThreadRoots,
     pub(crate) turn_rx: &'a mut mpsc::Receiver<TurnEvent>,
@@ -79,7 +78,6 @@ pub(crate) struct LeadActionCtx<'a> {
     pub(crate) permission_timeout: Duration,
     pub(crate) perm_seq: &'a Arc<AtomicU64>,
     pub(crate) theme: &'a ThemeHandle,
-    pub(crate) git_diff: &'a crate::git_diff_tool::GitDiffHandle,
     pub(crate) lead_inbox: &'a LeadInbox,
     /// 组长动作信箱。`send_message` 冷启动一个普通会话时要把它交给
     /// `start_thread_core`——该会话装配后同样需要四个编排工具(若它是组长)与
@@ -202,7 +200,6 @@ impl LeadActionCtx<'_> {
             self.permission_timeout,
             self.perm_seq,
             self.theme,
-            self.git_diff,
             self.workspaces,
             model.clone(),
             resolved.model_ref.clone(),
@@ -425,7 +422,6 @@ impl LeadActionCtx<'_> {
             process_watches: self.process_watches,
             children_watches: self.children_watches,
             trace_watches: self.trace_watches,
-            view_frames: self.view_frames,
             runtimes: self.runtimes,
             thread_roots: self.thread_roots,
             turn_rx: self.turn_rx,
@@ -477,7 +473,6 @@ impl LeadActionCtx<'_> {
             process_watches: self.process_watches,
             children_watches: self.children_watches,
             trace_watches: self.trace_watches,
-            view_frames: self.view_frames,
             runtimes: self.runtimes,
             thread_roots: self.thread_roots,
             turn_rx: self.turn_rx,
@@ -547,7 +542,6 @@ impl LeadActionCtx<'_> {
             permission_timeout: self.permission_timeout,
             perm_seq: self.perm_seq,
             theme: self.theme,
-            git_diff: self.git_diff,
             workspaces: self.workspaces,
             live_side_parents: self.live_side_parents,
             live_sessions: self.live_sessions,
@@ -678,7 +672,6 @@ mod tests {
             role: Some(crate::thread_store::LEAD_ROLE.to_string()),
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: 0,

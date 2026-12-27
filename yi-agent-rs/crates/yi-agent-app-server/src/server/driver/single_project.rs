@@ -161,7 +161,6 @@ pub async fn serve_single_project_driver(
     crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
         &cfg.workdir,
     ));
-    let git_diff_handle = crate::git_diff_tool::GitDiffHandle::new();
     let workspaces = Arc::new(crate::workspace_index::WorkspaceIndex::new(
         crate::workspace_index::default_path(),
     ));
@@ -325,7 +324,6 @@ pub async fn serve_single_project_driver(
                         permission_timeout,
                         &perm_seq,
                         &theme,
-                        &git_diff_handle,
                         &workspaces,
                         &build_agent,
                         live_settings.as_ref(),
@@ -386,7 +384,6 @@ pub async fn serve_single_project_driver(
                             permission_timeout,
                             perm_seq: &perm_seq,
                             theme: &theme,
-                            git_diff: &git_diff_handle,
                             workspaces: &workspaces,
                             live_side_parents: Some(&live_side_parents),
                             live_sessions: Some(&live_sessions),

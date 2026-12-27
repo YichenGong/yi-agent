@@ -309,15 +309,11 @@ pub(crate) async fn handle(
                 &cwd,
                 &thread_id,
                 state.theme_handle,
-                state.git_diff_handle,
                 // 与工厂槽位**同一个值**：resume 侧的委派路径必须与
                 // 重建 agent 时下发到工厂的根集一致。
                 extra_roots.clone(),
                 state.lead_inbox,
                 state.lead_action_inbox,
-                // resume 路径：meta 已在盘上，起点取已落盘的 `anchor_sha`。
-                // 旧会话没有该字段时是 `None`——那表示「无起点」，按方案 1 不回填。
-                loaded.meta.anchor_sha.clone(),
                 Some(state.lead_gate),
                 // resume 不重注环境变量：`session_env` 在会话装配期定值，
                 // 重开时沿用同一口径（空集），与 `thread/start` 一致。

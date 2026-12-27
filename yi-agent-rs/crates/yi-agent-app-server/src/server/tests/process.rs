@@ -1291,8 +1291,6 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
             dir.path().join("devices.json"),
         )));
-        let git_diff = crate::git_diff_tool::GitDiffHandle::new();
-        let view_frames: crate::server::ViewFrames = Arc::new(Mutex::new(HashMap::new()));
         let lead_inbox = crate::lead::LeadInbox::new();
         let lead_action_inbox = crate::lead::LeadActionInbox::new();
         let build_agent = build_test_agent;
@@ -1365,8 +1363,6 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 turn_rx: &mut turn_rx,
                 turn_tx: &turn_tx,
                 build_agent: &build_agent,
-                git_diff_handle: &git_diff,
-                view_frames: &view_frames,
                 skills_home: dir.path(),
                 lead_inbox: &lead_inbox,
                 lead_action_inbox: &lead_action_inbox,

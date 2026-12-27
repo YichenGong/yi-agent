@@ -37,7 +37,6 @@ fn meta(id: &str) -> ThreadMeta {
         role: None,
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -2088,7 +2087,6 @@ fn sample_meta(id: &str) -> ThreadMeta {
         role: None,
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -2525,7 +2523,6 @@ fn driver_fields_round_trip() {
         role: None,
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -2581,7 +2578,6 @@ fn the_new_keys_are_the_only_ones_written() {
         role: None,
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -2663,7 +2659,6 @@ fn set_model_ref_round_trips() {
         role: None,
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -2795,7 +2790,6 @@ fn role_round_trips_and_legacy_meta_reads_as_none() {
         role: Some(LEAD_ROLE.to_string()),
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -2884,7 +2878,6 @@ fn find_lead_is_stable_when_more_than_one_exists() {
                 role: Some(LEAD_ROLE.to_string()),
                 content_epoch: 0,
                 last_item_id: None,
-                anchor_sha: None,
                 last_read_at: 0,
                 last_completed_at: 0,
                 last_input_at: 0,
@@ -3835,22 +3828,22 @@ fn a_fork_inherits_the_source_baseline() {
 }
 
 #[test]
-fn old_meta_without_anchor_reads_as_none() {
+fn legacy_meta_with_removed_anchor_sha_still_deserializes() {
     let (_dir, s) = store();
-    // 旧 meta 没有 anchor_sha 字段：必须零迁移地读成 None。
-    // 路径用 store 自己的布局（`<root>/<id>.meta.json`），与既有的
-    // `legacy_meta_without_pin_seq_deserializes_unpinned` 同形。
+    // `anchor_sha` 字段已从 `ThreadMeta` 删除，但盘上旧 meta 仍带着它。
+    // 必须零迁移、不报错地读进来（`ThreadMeta` 没有 `deny_unknown_fields`）。
     std::fs::create_dir_all(&s.root).unwrap();
     std::fs::write(
         s.meta_path("thread-old"),
         r#"{"thread_id":"thread-old","cwd":"/tmp","model":"m","created_at":1,"updated_at":1,
                 "title":null,"permission_mode":"normal","pin_seq":null,"board_project":null,
                 "card_id":null,"model_ref":null,"reasoning_effort":null,"tag":null,
-                "preserve_thinking":true,"extra_roots":[],"role":null}"#,
+                "preserve_thinking":true,"extra_roots":[],"role":null,
+                "anchor_sha":"deadbeef"}"#,
     )
     .unwrap();
     let loaded = s.load("thread-old").unwrap().expect("meta must parse");
-    assert_eq!(loaded.meta.anchor_sha, None);
+    assert_eq!(loaded.meta.thread_id, "thread-old");
 }
 
 // --- 跨进程会话写锁（Task 1）---

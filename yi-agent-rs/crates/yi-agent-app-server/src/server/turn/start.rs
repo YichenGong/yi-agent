@@ -59,7 +59,6 @@ pub(crate) async fn start_thread_core(
     permission_timeout: Duration,
     perm_seq: &Arc<AtomicU64>,
     theme: &crate::theme_tool::ThemeHandle,
-    git_diff: &crate::git_diff_tool::GitDiffHandle,
     workspaces: &Arc<WorkspaceIndex>,
     // 该会话的生效模型串与覆盖名(由调用方按清单解析后传入),落进 ThreadMeta
     // 并写进 ThreadSession,与 `thread/start`/`thread/resume` 同一来源。
@@ -103,13 +102,6 @@ pub(crate) async fn start_thread_core(
 ) -> anyhow::Result<Option<String>> {
     let thread_store = Arc::new(crate::thread_store::ThreadStore::new(Path::new(cwd)));
 
-    // 会话起点（默认 diff 基准）。**必须在 `attach_delegation` 之前算好并传进去**：
-    // 该函数要把起点交给 `show_git_diff`，而 meta 要到本函数后半段才 `create`；
-    // 若让 `attach_delegation` 自己读盘，新建路径永远读到 `None`，工具的默认基准
-    // 就落不到「本次会话起点」，只剩未提交改动——与它自己的描述不符。
-    // 取值口径不变：仍是「建 meta 时取 HEAD」（此后 HEAD 随会话推进）。
-    let anchor_sha = crate::git_diff::session_anchor(std::path::Path::new(cwd));
-
     // The baseline is computed once and used twice: recorded in the meta below,
     // and applied to the tool surface via `attach_delegation`. Two separate
     // derivations could disagree if configuration changed between them.
@@ -128,14 +120,11 @@ pub(crate) async fn start_thread_core(
         cwd,
         &thread_id,
         theme,
-        git_diff,
         // 调用方捕获的同一根集：落进 meta 的与交给委派路径的必须是同一个值，
         // 否则「meta 说有一根、实际工具集里没有」这类不一致无从察觉。
         extra_roots.clone(),
         lead_inbox,
         lead_action_inbox,
-        // 新建路径：起点就是刚刚取的 HEAD。
-        anchor_sha.clone(),
         lead_gate,
         extra_session_env,
         workspaces,
@@ -175,8 +164,6 @@ pub(crate) async fn start_thread_core(
     let (session_tx, session_rx) = mpsc::channel::<SessionCommand>(8);
 
     let now = crate::thread_store::now_millis();
-    // 会话起点已在上面算好并交给 `attach_delegation`（同一个值也落进 meta）：
-    // 两处必须是同一个 sha，否则「meta 里的起点」与「工具用的起点」会分叉。
     let meta = crate::thread_store::ThreadMeta {
         thread_id: thread_id.clone(),
         cwd: cwd.to_string(),
@@ -209,7 +196,6 @@ pub(crate) async fn start_thread_core(
         sandbox_baseline: Some(sandbox_baseline),
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha,
         // 新会话：从未被读过、也从未完成过回合 ⇒ 0/0，不亮蓝点。
         last_read_at: 0,
         last_completed_at: 0,
