@@ -357,7 +357,7 @@ h="$(bash "$SCRIPT" --help 2>&1)" || fail "--help exited nonzero"
 grep -q "set -uo\|pipefail" <<<"$h" && fail "--help leaks script source"
 n=$((n + 1)); pass "--help does not leak script source"
 for flag in --apply --include-worktrees --target --skip-incremental --skip-deps \
-            --prune-units --min-age --force; do
+            --prune-units --min-age --force --skip-rcgu-o --max-age-days --auto; do
   grep -q -- "$flag" <<<"$h" || fail "--help omits $flag"
 done
 n=$((n + 1)); pass "--help documents every accepted option"
@@ -365,5 +365,264 @@ n=$((n + 1)); pass "--help documents every accepted option"
 # 参数校验。
 bash "$SCRIPT" --bogus >/dev/null 2>&1 && fail "accepted an unknown option"
 n=$((n + 1)); pass "rejects unknown options"
+
+# ---- D5: --max-age-days 清理过期 incremental 单元目录 ----
+t11="$tmp/t11"; inc11="$t11/debug/incremental"
+mkdir -p "$inc11/old_crate-1111/s-1" "$inc11/active_inner-2222/s-1" "$inc11/fresh_crate-3333/s-1"
+printf 'x%.0s' {1..4000} >"$inc11/old_crate-1111/s-1/work.bin"
+printf 'y%.0s' {1..2000} >"$inc11/active_inner-2222/s-1/work.bin"
+printf 'z%.0s' {1..1000} >"$inc11/fresh_crate-3333/s-1/work.bin"
+# old_crate 整体置为 2025-01-01（远超 7 天）
+touch -t 202501010000 "$inc11/old_crate-1111/s-1/work.bin" "$inc11/old_crate-1111/s-1" "$inc11/old_crate-1111"
+# active_inner 目录 mtime 很旧，但内部文件是刚刚写的，必须判定为活跃
+touch -t 202501010000 "$inc11/active_inner-2222" "$inc11/active_inner-2222/s-1"
+
+# 不传 --max-age-days 时不得删除过期单元
+bash "$SCRIPT" --apply --target "$t11" --min-age 0 >/dev/null 2>&1 || fail "D5 default apply failed"
+[ -d "$inc11/old_crate-1111" ] || fail "D5 deleted expired unit without --max-age-days"
+n=$((n + 1)); pass "D5 is off by default when --max-age-days is omitted"
+
+# 预演报告过期单元但不删
+out="$(bash "$SCRIPT" --target "$t11" --max-age-days 7 --min-age 0 2>/dev/null)" || fail "D5 dry-run failed"
+grep -q "过期增量单元    : 1 个目录" <<<"$out" \
+  || { printf '%s\n' "$out" >&2; fail "D5 dry-run did not report 1 expired unit"; }
+[ -d "$inc11/old_crate-1111" ] || fail "D5 dry-run deleted expired unit"
+n=$((n + 1)); pass "D5 dry-run reports expired unit without deleting"
+
+# --apply 删除过期单元，保留活跃单元（含目录旧但内部文件新）
+bash "$SCRIPT" --apply --target "$t11" --max-age-days 7 --min-age 0 >/dev/null 2>&1 || fail "D5 apply failed"
+[ -d "$inc11/old_crate-1111" ] && fail "D5 kept expired incremental unit"
+[ -d "$inc11/active_inner-2222" ] || fail "D5 deleted unit whose inner file is fresh"
+[ -d "$inc11/fresh_crate-3333" ] || fail "D5 deleted fresh incremental unit"
+n=$((n + 1)); pass "D5 removes expired units and preserves units with fresh inner files"
+
+# --skip-rcgu-o 跳过 D2 但仍执行 D4
+t12="$tmp/t12"; d12="$t12/debug/deps"; f12="$t12/debug/.fingerprint"
+mkdir -p "$d12" "$f12/app-1111111111111111" "$f12/app-2222222222222222"
+printf 'o%.0s' {1..500} >"$d12/orphan-aaaaaaaaaaaaaaaa.0.rcgu.o"
+: >"$f12/app-1111111111111111/bin-app.json"
+: >"$f12/app-2222222222222222/bin-app.json"
+printf 'old' >"$d12/app-1111111111111111"; chmod +x "$d12/app-1111111111111111"
+printf 'new' >"$d12/app-2222222222222222"; chmod +x "$d12/app-2222222222222222"
+touch -t 202501010000 "$d12/app-1111111111111111"
+touch -t 202601020000 "$d12/app-2222222222222222"
+bash "$SCRIPT" --apply --skip-rcgu-o --target "$t12" --min-age 0 >/dev/null 2>&1 || fail "--skip-rcgu-o failed"
+[ -f "$d12/orphan-aaaaaaaaaaaaaaaa.0.rcgu.o" ] || fail "--skip-rcgu-o still deleted .rcgu.o"
+[ -e "$d12/app-1111111111111111" ] && fail "--skip-rcgu-o skipped D4 stale binary"
+[ -x "$d12/app-2222222222222222" ] || fail "--skip-rcgu-o deleted newest binary"
+n=$((n + 1)); pass "--skip-rcgu-o skips D2 while keeping D4 active"
+
+# --max-age-days 参数校验
+bash "$SCRIPT" --max-age-days abc >/dev/null 2>&1 && fail "accepted non-integer --max-age-days"
+n=$((n + 1)); pass "--max-age-days rejects non-integer values"
+
+# ---- D5 顺序回归：过期单元含多个会话时仍必须整目录删除 ----
+# 若 D1 apply 先于 D5 apply，D1 从 <unit>/ 下删掉旧会话会刷新 <unit>/ 的 mtime
+# 为 now，D5 随后把该单元判成活跃而跳过删除 —— 预演报 1 个目录却 0 个删除。
+t14="$tmp/t14"; inc14="$t14/debug/incremental"
+mkdir -p "$inc14/old_multi-4444/s-1" "$inc14/old_multi-4444/s-2"
+printf 'a%.0s' {1..1000} >"$inc14/old_multi-4444/s-1/work.bin"
+printf 'b%.0s' {1..2000} >"$inc14/old_multi-4444/s-2/work.bin"
+touch -t 202501010000 "$inc14/old_multi-4444/s-1/work.bin" "$inc14/old_multi-4444/s-1" \
+  "$inc14/old_multi-4444/s-2/work.bin" "$inc14/old_multi-4444/s-2" "$inc14/old_multi-4444"
+bash "$SCRIPT" --apply --target "$t14" --max-age-days 7 --min-age 0 >/dev/null 2>&1 \
+  || fail "D5 multi-session apply failed"
+[ -d "$inc14/old_multi-4444" ] && fail "D5 kept an expired multi-session unit (D1 bumped its mtime)"
+n=$((n + 1)); pass "D5 removes expired unit even when it has multiple sessions (D1 order regression)"
+
+# ---- D6: --max-age-days 清理旧世代 rlib/rmeta/d + fingerprint + build/ ----
+t13="$tmp/t13"
+d13="$t13/debug/deps"
+f13="$t13/debug/.fingerprint"
+b13="$t13/debug/build"
+mkdir -p "$d13" "$f13" "$b13"
+
+# 1) 稳定第三方依赖 stable_dep：只有 1 个 hash 且远超 7 天 -> 必须保留
+h_st="aaaaaaaaaaaaaaaa"
+printf 's%.0s' {1..1000} >"$d13/libstable_dep-$h_st.rlib"
+printf 'm%.0s' {1..500}  >"$d13/libstable_dep-$h_st.rmeta"
+mkdir -p "$f13/stable-dep-$h_st"
+: >"$f13/stable-dep-$h_st/lib-stable_dep.json"
+touch -t 202501010000 "$d13/libstable_dep-$h_st.rlib" "$d13/libstable_dep-$h_st.rmeta" "$f13/stable-dep-$h_st"
+
+# 2) 双活跃组合 dual_dep：2 个 hash 且都超 7 天 -> 必须全部保留（KEEP_HASHES=2）
+for h in 1111111111111111 2222222222222222; do
+  printf 'd%.0s' {1..1000} >"$d13/libdual_dep-$h.rlib"
+  touch -t 202501010000 "$d13/libdual_dep-$h.rlib"
+done
+
+# 3) 多世代 crate churn_dep：4 个 hash
+#    - h4（最新）与 h3（次新）：保留
+#    - h2（第 3，但 mtime 为今天，未满 7 天）：保留
+#    - h1（第 4，mtime 2025-01-01，超 7 天）：删除 rlib/rmeta/d + fingerprint
+h1="0000000000000001"; h2="0000000000000002"; h3="0000000000000003"; h4="0000000000000004"
+for h in "$h1" "$h2" "$h3" "$h4"; do
+  printf 'r%.0s' {1..1000} >"$d13/libchurn_dep-$h.rlib"
+  printf 'm%.0s' {1..500}  >"$d13/libchurn_dep-$h.rmeta"
+  printf 'd'               >"$d13/libchurn_dep-$h.d"
+  mkdir -p "$f13/churn-dep-$h"
+  : >"$f13/churn-dep-$h/lib-churn_dep.json"
+done
+touch -t 202501010000 "$d13/libchurn_dep-$h1.rlib" "$d13/libchurn_dep-$h1.rmeta" "$d13/libchurn_dep-$h1.d" "$f13/churn-dep-$h1"
+# h2 保持当前时间（未满 7 天）；h3、h4 设为比 h2 更晚的未来/当前顺序，这里用显式 mtime 确保 h4 > h3 > h2 > h1
+python3 - "$d13" "$h2" "$h3" "$h4" <<'PY'
+import os, sys, time
+d, h2, h3, h4 = sys.argv[1:]
+now = time.time()
+for h, delta in [(h2, -3600), (h3, -1800), (h4, -600)]:
+    t = now + delta
+    for ext in (".rlib", ".rmeta", ".d"):
+        os.utime(os.path.join(d, f"libchurn_dep-{h}{ext}"), (t, t))
+PY
+
+# 4) build/ 目录：同 crate 3 个 hash，最旧的超 7 天 -> 删最旧，留最新 2 个
+bh1="aaaa000000000001"; bh2="aaaa000000000002"; bh3="aaaa000000000003"
+for bh in "$bh1" "$bh2" "$bh3"; do
+  mkdir -p "$b13/ring-$bh/out"
+  printf 'b%.0s' {1..1000} >"$b13/ring-$bh/out/lib.a"
+done
+touch -t 202501010000 "$b13/ring-$bh1/out/lib.a" "$b13/ring-$bh1/out" "$b13/ring-$bh1"
+touch -t 202601020000 "$b13/ring-$bh2/out/lib.a" "$b13/ring-$bh2/out" "$b13/ring-$bh2"
+touch -t 202601030000 "$b13/ring-$bh3/out/lib.a" "$b13/ring-$bh3/out" "$b13/ring-$bh3"
+
+# 预演只报告不删
+out="$(bash "$SCRIPT" --target "$t13" --max-age-days 7 --min-age 0 2>/dev/null)" || fail "D6 dry-run failed"
+grep -q "过期旧世代库    : 1 个 hash.*1 个 build 目录" <<<"$out" \
+  || { printf '%s\n' "$out" >&2; fail "D6 dry-run did not report 1 stale hash + 1 build dir"; }
+[ -f "$d13/libchurn_dep-$h1.rlib" ] || fail "D6 dry-run deleted rlib"
+n=$((n + 1)); pass "D6 dry-run reports stale lib hashes and build dirs without deleting"
+
+# 使用 --auto 执行（同时验证 --auto 启用 apply + skip-rcgu-o + max-age-days 7）
+printf 'o' >"$d13/orphan-bbbbbbbbbbbbbbbb.0.rcgu.o"
+touch -t 202501010000 "$d13/orphan-bbbbbbbbbbbbbbbb.0.rcgu.o"
+bash "$SCRIPT" --auto --target "$t13" --min-age 0 >/dev/null 2>&1 || fail "--auto failed"
+
+[ -f "$d13/libstable_dep-$h_st.rlib" ] || fail "D6 deleted single-hash stable dependency"
+[ -f "$d13/libdual_dep-1111111111111111.rlib" ] && [ -f "$d13/libdual_dep-2222222222222222.rlib" ] \
+  || fail "D6 deleted one of the top-2 hashes"
+[ -f "$d13/libchurn_dep-$h4.rlib" ] && [ -f "$d13/libchurn_dep-$h3.rlib" ] && [ -f "$d13/libchurn_dep-$h2.rlib" ] \
+  || fail "D6 deleted recent or top-2 churn_dep hash"
+[ -e "$d13/libchurn_dep-$h1.rlib" ] && fail "D6 kept expired 4th hash rlib"
+[ -e "$d13/libchurn_dep-$h1.rmeta" ] && fail "D6 kept expired 4th hash rmeta"
+[ -e "$d13/libchurn_dep-$h1.d" ] && fail "D6 kept expired 4th hash .d"
+[ -d "$f13/churn-dep-$h1" ] && fail "D6 kept expired 4th hash fingerprint dir"
+[ -d "$b13/ring-$bh1" ] && fail "D6 kept expired 3rd build dir"
+[ -d "$b13/ring-$bh2" ] && [ -d "$b13/ring-$bh3" ] || fail "D6 deleted top-2 build dirs"
+[ -f "$d13/orphan-bbbbbbbbbbbbbbbb.0.rcgu.o" ] || fail "--auto did not skip .rcgu.o"
+n=$((n + 1)); pass "D6 and --auto preserve stable/top-2/fresh libs and clean expired old generations"
+[ -d "$f13/stable-dep-$h_st" ] || fail "D6 deleted the stable dependency's fingerprint dir"
+n=$((n + 1)); pass "D6 keeps the stable dependency's fingerprint dir"
+
+# ---- D6a .d 活跃性：.rlib/.rmeta 过期但同前缀 .d 仍在 7 天内 -> 该 hash 必须保留 ----
+# spec §3.1 D6a：hash 的活跃时间取 .rlib/.rmeta/.d 的最大 mtime。若不折叠 .d，
+# df3（排名第 3）会被判成过期旧世代而连同仍新鲜的 .d 一起删掉。
+# 排序必须让 df3 排第 3：df1/df2 都更新，df3 的 .d 虽在 7 天内但早于 df1/df2。
+t15="$tmp/t15"; d15="$t15/debug/deps"; mkdir -p "$d15"
+df1="1111000000000001"; df2="1111000000000002"; df3="1111000000000003"
+for h in "$df1" "$df2" "$df3"; do
+  printf 'r%.0s' {1..1000} >"$d15/libdfresh-$h.rlib"
+  printf 'm%.0s' {1..500}  >"$d15/libdfresh-$h.rmeta"
+  printf 'd'               >"$d15/libdfresh-$h.d"
+done
+touch -t 202501010000 \
+  "$d15/libdfresh-$df1.rlib" "$d15/libdfresh-$df1.rmeta" "$d15/libdfresh-$df1.d" \
+  "$d15/libdfresh-$df2.rlib" "$d15/libdfresh-$df2.rmeta" "$d15/libdfresh-$df2.d" \
+  "$d15/libdfresh-$df3.rlib" "$d15/libdfresh-$df3.rmeta" "$d15/libdfresh-$df3.d"
+python3 - "$d15" "$df1" "$df2" "$df3" <<'PY'
+import os, sys, time
+d, h1, h2, h3 = sys.argv[1:]
+now = time.time()
+# df1=10 分钟前, df2=20 分钟前, df3 的 .d=40 分钟前（均 < 7 天）；df3 的 .rlib/.rmeta 仍是 2025 年
+for h, delta, exts in [(h1, -600, (".rlib", ".rmeta", ".d")),
+                       (h2, -1200, (".rlib", ".rmeta", ".d")),
+                       (h3, -2400, (".d",))]:
+    for ext in exts:
+        os.utime(os.path.join(d, f"libdfresh-{h}{ext}"), (now + delta, now + delta))
+PY
+bash "$SCRIPT" --apply --target "$t15" --max-age-days 7 --min-age 0 >/dev/null 2>&1 \
+  || fail "D6 .d liveness apply failed"
+for h in "$df1" "$df2" "$df3"; do
+  [ -f "$d15/libdfresh-$h.rlib" ] && [ -f "$d15/libdfresh-$h.rmeta" ] && [ -f "$d15/libdfresh-$h.d" ] \
+    || fail "D6 deleted hash $h whose fresh .d should protect it"
+done
+n=$((n + 1)); pass "D6 folds .d mtime into hash liveness (fresh .d protects stale rlib/rmeta)"
+
+# ---- --skip-deps 必须同时抑制 D6（即使传了 --max-age-days）----
+t16="$tmp/t16"; d16="$t16/debug/deps"; mkdir -p "$d16"
+for h in 2222000000000001 2222000000000002 2222000000000003; do
+  printf 'r%.0s' {1..500} >"$d16/libskipdep-$h.rlib"
+done
+touch -t 202501010000 "$d16/libskipdep-2222000000000001.rlib"
+touch -t 202501020000 "$d16/libskipdep-2222000000000002.rlib"
+touch -t 202601020000 "$d16/libskipdep-2222000000000003.rlib"
+bash "$SCRIPT" --apply --skip-deps --max-age-days 7 --target "$t16" --min-age 0 >/dev/null 2>&1 \
+  || fail "--skip-deps --max-age-days failed"
+[ -f "$d16/libskipdep-2222000000000001.rlib" ] || fail "--skip-deps did not suppress D6"
+n=$((n + 1)); pass "--skip-deps suppresses D6 even when --max-age-days is set"
+
+# ---- auto-reclaim-main.sh 守卫与容错测试 ----
+AUTO_SCRIPT="$HERE/auto-reclaim-main.sh"
+[ -x "$AUTO_SCRIPT" ] || fail "$AUTO_SCRIPT not executable"
+
+make_auto_fixture() {
+  local dir="$1"
+  mkdir -p "$dir/debug/incremental/stale_unit-1111/s-1"
+  printf 'x%.0s' {1..1000} >"$dir/debug/incremental/stale_unit-1111/s-1/work.bin"
+  touch -t 202501010000 "$dir/debug/incremental/stale_unit-1111/s-1/work.bin" \
+    "$dir/debug/incremental/stale_unit-1111/s-1" "$dir/debug/incremental/stale_unit-1111"
+}
+
+# 1) 非 main 分支跳过
+a1="$tmp/a1"; make_auto_fixture "$a1"
+env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="feat/demo" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a1" \
+  YI_AUTO_RECLAIM_MIN_AGE_OVERRIDE="0" \
+  bash "$AUTO_SCRIPT" >/dev/null || fail "auto-reclaim non-main exited nonzero"
+[ -d "$a1/debug/incremental/stale_unit-1111" ] || fail "auto-reclaim ran on non-main branch"
+n=$((n + 1)); pass "auto-reclaim-main skips non-main branches"
+
+# 2) CI=true 跳过
+a2="$tmp/a2"; make_auto_fixture "$a2"
+env -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM CI=true \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="main" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a2" \
+  YI_AUTO_RECLAIM_MIN_AGE_OVERRIDE="0" \
+  bash "$AUTO_SCRIPT" >/dev/null || fail "auto-reclaim under CI exited nonzero"
+[ -d "$a2/debug/incremental/stale_unit-1111" ] || fail "auto-reclaim ran under CI=true"
+n=$((n + 1)); pass "auto-reclaim-main skips when CI env is set"
+
+# 3) YI_SKIP_AUTO_RECLAIM=1 跳过
+a3="$tmp/a3"; make_auto_fixture "$a3"
+env -u CI -u GITHUB_ACTIONS -u GITLAB_CI YI_SKIP_AUTO_RECLAIM=1 \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="main" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a3" \
+  YI_AUTO_RECLAIM_MIN_AGE_OVERRIDE="0" \
+  bash "$AUTO_SCRIPT" >/dev/null || fail "auto-reclaim opt-out exited nonzero"
+[ -d "$a3/debug/incremental/stale_unit-1111" ] || fail "auto-reclaim ran despite YI_SKIP_AUTO_RECLAIM=1"
+n=$((n + 1)); pass "auto-reclaim-main honours YI_SKIP_AUTO_RECLAIM=1"
+
+# 4) 本地 main 分支真实清理
+a4="$tmp/a4"; make_auto_fixture "$a4"
+env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="main" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a4" \
+  YI_AUTO_RECLAIM_MIN_AGE_OVERRIDE="0" \
+  bash "$AUTO_SCRIPT" >/dev/null || fail "auto-reclaim on local main exited nonzero"
+[ -d "$a4/debug/incremental/stale_unit-1111" ] && fail "auto-reclaim did not clean stale unit on local main"
+n=$((n + 1)); pass "auto-reclaim-main runs cleanup on local main"
+
+# 5) 底层清理返回非零（如持锁）时，auto-reclaim-main 仍必须返回 0
+fake_fail="$tmp/fake_fail.sh"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$fake_fail"
+chmod +x "$fake_fail"
+a5="$tmp/a5"; make_auto_fixture "$a5"
+out="$(env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM \
+  YI_AUTO_RECLAIM_BRANCH_OVERRIDE="main" \
+  YI_AUTO_RECLAIM_TARGET_OVERRIDE="$a5" \
+  YI_AUTO_RECLAIM_SCRIPT_OVERRIDE="$fake_fail" \
+  bash "$AUTO_SCRIPT" 2>&1)" || fail "auto-reclaim propagated non-zero exit code"
+grep -q "skipped" <<<"$out" || fail "auto-reclaim did not report skip on underlying failure"
+n=$((n + 1)); pass "auto-reclaim-main never fails CI when reclaim exits non-zero"
 
 printf '\n%d passed\n' "$n"

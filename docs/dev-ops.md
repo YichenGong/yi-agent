@@ -67,7 +67,7 @@ codesign -v "$APP"   # 应 exit 0
 
 ## 磁盘占用:`target/` 回收
 
-Cargo 的 `target/` 不会自动回收,开发阶段收尾时(feature 合完、`just ci` 通过、不再需要增量编译)按需清理。有改动在进行中时不要清理。
+本地 `main` 分支跑完 `just ci` 后会自动触发 `scripts/auto-reclaim-main.sh`（等价于 `just reclaim --auto`）：清理旧增量会话（D1）、陈旧二进制与 dSYM（D4）、超过 7 天的增量单元目录（D5）以及同 crate 保留最新 2 个 hash 之外且超过 7 天的旧世代 `.rlib`/`.rmeta`/`build/`（D6）。远端 CI 与非 `main` 分支自动跳过，遇编译锁仅提示跳过且不阻断 `just ci`；临时关闭可加 `YI_SKIP_AUTO_RECLAIM=1`。
 
 - **先看再删**:
   ```bash
@@ -75,11 +75,13 @@ Cargo 的 `target/` 不会自动回收,开发阶段收尾时(feature 合完、`j
   du -sh target .worktrees/*/yi-agent-rs/target
   df -h .
   ```
-- **首选 `just reclaim`,不要整体 `cargo clean`**(四个判据:D1 旧增量会话、D2 孤儿与未引用 `.o`、D3 `--prune-units=N` 多余单元目录、D4 陈旧二进制与 dSYM;自带 `--min-age 600` 和 `.cargo-build-lock` 并发护栏):
+- **手动触发 `just reclaim`,不要整体 `cargo clean`**（六个判据：D1 旧增量会话、D2 孤儿与未引用 `.o`、D3 `--prune-units=N` 多余单元目录、D4 陈旧二进制与 dSYM、D5 `--max-age-days N` 过期增量单元目录、D6 `--max-age-days N` 旧世代库与 build 目录；自带 `--min-age 600` 和 `.cargo-build-lock` 并发护栏）:
   ```bash
   cd yi-agent-rs
-  just reclaim                              # 预演
-  just reclaim --apply                      # 真删
+  just reclaim                              # 预演（D1/D2/D4）
+  just reclaim --max-age-days 7             # 预演（含 D5/D6 七天过期）
+  just reclaim --auto                       # 立即执行自动档回收（跳过 nm 扫描）
+  just reclaim --apply                      # 全量语义清理（含 D2 .rcgu.o）
   just reclaim --apply --include-worktrees  # 连 .worktrees/* 的 target 一起
   just reclaim --apply --prune-units 1      # 额外裁掉多余单元目录
   ```

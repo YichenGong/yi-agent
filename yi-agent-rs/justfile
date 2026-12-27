@@ -255,6 +255,7 @@ nightly-workflow-check:
 
 ci: fmt-check lint test build bindings-check secret-check npm-version-check homebrew-formula-check ios-version-check release-env-check tag-gate-check build-env-check release-targets-check-test model-setup-docs-check desktop-target-dir-check tauri-sidecar-dest-check rebuild-install-check msrv-check eval-baseline-check nightly-workflow-check audit-deps-check reclaim-check affected-check audit
     @echo "CI passed"
+    bash scripts/auto-reclaim-main.sh
 
 # Magpie agent 插件检查（需 Node）。刻意不进 `ci`：GitLab MR 的 `rust:latest`
 # 镜像没有 Node，塞进去会把整条流水线拖垮；由 `.github/workflows/magpie-agent-yi-agent.yml`

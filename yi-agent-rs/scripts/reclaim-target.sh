@@ -22,12 +22,14 @@
 # 注意：这个脚本本身不是必需的修复。`[profile.dev] split-debuginfo = "packed"`
 # 让新构建不再产生 `.o`；本脚本负责清理历史上已经堆积的存量。
 #
-# 四项判据：
+# 六项判据：
 #   D1 旧增量会话 —— incremental/ 下每个单元目录只留最新会话
 #   D2 孤儿与未被引用 `.o` —— 无同名 rlib 即孤儿；否则按二进制 N_OSO 引用集判定
 #   D3 `--prune-units=N` —— 每个 crate 只留最新 N 个单元目录（默认关：
 #                           实测 27→1 会让重编从 0.85s 变 3.22s）
 #   D4 陈旧二进制与 dSYM —— 同一 (crate, 目标类型) 只留最新一个
+#   D5 `--max-age-days N` —— 过期增量单元目录（目录及内部文件最大 mtime >= N 天）
+#   D6 `--max-age-days N` —— 旧世代 `.rlib`/`.rmeta`/`build/`（同 crate 保留最新 2 个 hash）
 #
 # 用法：
 #   bash scripts/reclaim-target.sh                 # 预演（默认，只报告不删）
@@ -35,7 +37,10 @@
 #   --include-worktrees     同时清 .worktrees/* 的 target
 #   --target DIR            只清指定 target 目录
 #   --skip-incremental      跳过 D1
-#   --skip-deps             跳过 D2 与 D4
+#   --skip-deps             跳过 D2、D4 与 D6
+#   --skip-rcgu-o           仅跳过 D2（.rcgu.o 扫描），保留 D4 与 D6
+#   --max-age-days N        启用 D5/D6，清理超过 N 天的过期单元与旧世代库产物（默认 0 关闭）
+#   --auto                  自动回收预设：等价于 --apply --skip-rcgu-o --max-age-days 7
 #   --prune-units N         启用 D3，每个 crate 留最新 N 个单元目录
 #   --min-age N             跳过 mtime 在 N 秒以内的候选（默认 600）
 #   --force                 编译锁被持有时仍执行
@@ -51,12 +56,26 @@ SKIP_INCREMENTAL=0
 PRUNE_UNITS=0
 MIN_AGE=600
 FORCE=0
+SKIP_RCGU_O=0
+MAX_AGE_DAYS=0
+EXPLICIT_MAX_AGE_DAYS=0
+AUTO_MODE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) MODE="apply" ;;
     --include-worktrees) INCLUDE_WORKTREES=1 ;;
     --skip-deps) SKIP_DEPS=1 ;;
     --skip-incremental) SKIP_INCREMENTAL=1 ;;
+    --skip-rcgu-o) SKIP_RCGU_O=1 ;;
+    --max-age-days)
+      shift
+      MAX_AGE_DAYS="${1:-}"
+      EXPLICIT_MAX_AGE_DAYS=1
+      case "$MAX_AGE_DAYS" in
+        ''|*[!0-9]*) echo "reclaim-target: --max-age-days 需要一个非负整数（得到 '${MAX_AGE_DAYS:-}'）" >&2; exit 1 ;;
+      esac
+      ;;
+    --auto) AUTO_MODE=1 ;;
     --prune-units)
       shift
       PRUNE_UNITS="${1:-}"
@@ -81,6 +100,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+if [ "$AUTO_MODE" = "1" ]; then
+  MODE="apply"
+  SKIP_RCGU_O=1
+  if [ "$EXPLICIT_MAX_AGE_DAYS" = "0" ]; then
+    MAX_AGE_DAYS=7
+  fi
+fi
 
 RS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$RS_DIR/.." && pwd)"
@@ -195,6 +222,257 @@ for prof in os.listdir(root):
 print(f"{removed}\t{freed}")
 PY
 }
+
+# D5：--max-age-days N —— 清理超过 N 天未更新的 incremental/<unit>/ 整个单元目录。
+# 活跃时间取目录本身及其全部子文件的最大 mtime，避免误删仍在写入的单元。
+_run_expired_units() { python3 - "$1" "$2" "$3" "$4" <<'PY'
+import os, shutil, sys, time
+root, max_days, min_age, mode = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+now = time.time()
+cutoff = now - max_days * 86400
+dirs = files = size = 0
+if max_days > 0:
+    for prof in sorted(os.listdir(root)):
+        inc = os.path.join(root, prof, "incremental")
+        if not os.path.isdir(inc):
+            continue
+        for unit in os.scandir(inc):
+            if not unit.is_dir(follow_symlinks=False):
+                continue
+            try:
+                latest = unit.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                continue
+            u_files = 0
+            u_bytes = 0
+            for r, _ds, fs in os.walk(unit.path):
+                try:
+                    rmt = os.lstat(r).st_mtime
+                    if rmt > latest:
+                        latest = rmt
+                except OSError:
+                    pass
+                for f in fs:
+                    p = os.path.join(r, f)
+                    try:
+                        st = os.lstat(p)
+                        u_files += 1
+                        u_bytes += st.st_size
+                        if st.st_mtime > latest:
+                            latest = st.st_mtime
+                    except OSError:
+                        pass
+            if latest > cutoff:
+                continue
+            if min_age > 0 and now - latest < min_age:
+                continue
+            if mode == "apply":
+                try:
+                    shutil.rmtree(unit.path)
+                    dirs += 1
+                    files += u_files
+                    size += u_bytes
+                except OSError:
+                    pass
+            else:
+                dirs += 1
+                files += u_files
+                size += u_bytes
+if mode == "apply":
+    print(f"{dirs}\t{size}")
+else:
+    print(f"{dirs}\t{files}\t{size}")
+PY
+}
+
+scan_expired_units() { _run_expired_units "$1" "${2:-0}" "${3:-0}" dry; }
+apply_expired_units() { _run_expired_units "$1" "${2:-0}" "${3:-0}" apply; }
+
+# D6：--max-age-days N —— 清理旧世代库产物（deps/*.rlib|*.rmeta|*.d 及对应 .fingerprint）
+# 与 build/<pkg>-<hash>/。
+#
+# 安全规则：同一 crate 前缀下按最大 mtime 降序，无条件保留最新 2 个 hash（覆盖
+# `cargo build` 与 `cargo test --all-features` 双组合，并 100% 保护稳定第三方依赖），
+# 仅删除排名第 3 及之后且超过 N 天的旧世代。
+_run_expired_libs() { python3 - "$1" "$2" "$3" "$4" <<'PY'
+import os, shutil, sys, time
+root, max_days, min_age, mode = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+now = time.time()
+cutoff = now - max_days * 86400
+KEEP_HASHES = 2
+HEX = set("0123456789abcdef")
+
+def is_hash16(s):
+    return len(s) == 16 and all(c in HEX for c in s)
+
+def dir_stats(d):
+    latest = 0.0
+    tot = 0
+    try:
+        latest = os.lstat(d).st_mtime
+    except OSError:
+        pass
+    for r, _ds, fs in os.walk(d):
+        try:
+            rmt = os.lstat(r).st_mtime
+            if rmt > latest:
+                latest = rmt
+        except OSError:
+            pass
+        for f in fs:
+            p = os.path.join(r, f)
+            try:
+                st = os.lstat(p)
+                tot += st.st_size
+                if st.st_mtime > latest:
+                    latest = st.st_mtime
+            except OSError:
+                pass
+    return latest, tot
+
+hashes_cnt = files_cnt = files_bytes = bdirs_cnt = bdirs_bytes = 0
+if max_days > 0:
+    for prof in sorted(os.listdir(root)):
+        pdir = os.path.join(root, prof)
+        if not os.path.isdir(pdir):
+            continue
+
+        # D6a: deps/ 下的 .rlib / .rmeta（连带同前缀 .d 及 .fingerprint/<pkg>-<hash>）
+        deps = os.path.join(pdir, "deps")
+        froot = os.path.join(pdir, ".fingerprint")
+        if os.path.isdir(deps):
+            # 索引 fingerprint 目录：hash -> [dir_path, ...]
+            fp_by_hash = {}
+            if os.path.isdir(froot):
+                for ent in os.scandir(froot):
+                    if not ent.is_dir(follow_symlinks=False) or "-" not in ent.name:
+                        continue
+                    _, _, h = ent.name.rpartition("-")
+                    if is_hash16(h):
+                        fp_by_hash.setdefault(h, []).append(ent.path)
+
+            # 收集库产物分组：stem -> hash -> {"latest": float, "files": [(path, size)]}
+            groups = {}
+            d_files = {}
+            for e in os.scandir(deps):
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                name = e.name
+                if name.endswith(".rlib"):
+                    base = name[:-5]
+                    kind = "lib"
+                elif name.endswith(".rmeta"):
+                    base = name[:-6]
+                    kind = "lib"
+                elif name.endswith(".d"):
+                    base = name[:-2]
+                    kind = "d"
+                else:
+                    continue
+                if "-" not in base:
+                    continue
+                stem, _, h = base.rpartition("-")
+                if not stem or not is_hash16(h):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if kind == "d":
+                    d_files.setdefault((stem, h), []).append((e.path, st.st_size, st.st_mtime))
+                else:
+                    rec = groups.setdefault(stem, {}).setdefault(h, {"latest": 0.0, "files": []})
+                    rec["files"].append((e.path, st.st_size))
+                    if st.st_mtime > rec["latest"]:
+                        rec["latest"] = st.st_mtime
+
+            for stem, by_hash in groups.items():
+                # spec §3.1 D6a：hash 的活跃时间取同前缀 .rlib/.rmeta/.d 的最大 mtime，
+                # 因此排序前必须把 .d 的 mtime 也折叠进 rec["latest"] —— 否则刚写出的
+                # .d 保护不了它所属的 hash，该 hash 会被当作过期旧世代连 .d 一起删掉。
+                for h, rec in by_hash.items():
+                    for _dp, _dsz, dmt in d_files.get((stem, h), []):
+                        if dmt > rec["latest"]:
+                            rec["latest"] = dmt
+                ranked = sorted(by_hash.items(), key=lambda kv: -kv[1]["latest"])
+                for h, rec in ranked[KEEP_HASHES:]:
+                    latest = rec["latest"]
+                    if latest > cutoff:
+                        continue
+                    if min_age > 0 and now - latest < min_age:
+                        continue
+                    victims = list(rec["files"])
+                    for dp, dsz, _dmt in d_files.get((stem, h), []):
+                        victims.append((dp, dsz))
+                    fp_dirs = fp_by_hash.get(h, [])
+                    if mode == "apply":
+                        rm_any = False
+                        for vp, vsz in victims:
+                            try:
+                                os.unlink(vp)
+                                files_cnt += 1
+                                files_bytes += vsz
+                                rm_any = True
+                            except OSError:
+                                pass
+                        # 只有真的删掉了至少一个 deps 产物才删 .fingerprint：全失败时
+                        # 保留 fingerprint，避免留下「rlib 还在但 fingerprint 没了」的
+                        # 半删状态与计数不一致。
+                        if rm_any:
+                            for fpd in fp_dirs:
+                                if os.path.isdir(fpd):
+                                    _l, fsz = dir_stats(fpd)
+                                    try:
+                                        shutil.rmtree(fpd)
+                                        files_bytes += fsz
+                                    except OSError:
+                                        pass
+                            hashes_cnt += 1
+                    else:
+                        hashes_cnt += 1
+                        files_cnt += len(victims)
+                        files_bytes += sum(vsz for _vp, vsz in victims)
+                        for fpd in fp_dirs:
+                            if os.path.isdir(fpd):
+                                _l, fsz = dir_stats(fpd)
+                                files_bytes += fsz
+
+        # D6b: build/<pkg>-<hash>/
+        broot = os.path.join(pdir, "build")
+        if os.path.isdir(broot):
+            bgroups = {}
+            for e in os.scandir(broot):
+                if not e.is_dir(follow_symlinks=False) or "-" not in e.name:
+                    continue
+                pkg, _, h = e.name.rpartition("-")
+                if not pkg or not is_hash16(h):
+                    continue
+                latest, sz = dir_stats(e.path)
+                bgroups.setdefault(pkg, []).append((latest, sz, e.path))
+            for pkg, items in bgroups.items():
+                items.sort(key=lambda x: -x[0])
+                for latest, sz, path in items[KEEP_HASHES:]:
+                    if latest > cutoff:
+                        continue
+                    if min_age > 0 and now - latest < min_age:
+                        continue
+                    if mode == "apply":
+                        try:
+                            shutil.rmtree(path)
+                            bdirs_cnt += 1
+                            bdirs_bytes += sz
+                        except OSError:
+                            pass
+                    else:
+                        bdirs_cnt += 1
+                        bdirs_bytes += sz
+
+print(f"{hashes_cnt}\t{files_cnt}\t{files_bytes}\t{bdirs_cnt}\t{bdirs_bytes}")
+PY
+}
+
+scan_expired_libs() { _run_expired_libs "$1" "${2:-0}" "${3:-0}" dry; }
+apply_expired_libs() { _run_expired_libs "$1" "${2:-0}" "${3:-0}" apply; }
 
 # D3：--prune-units=N —— 每个 crate 前缀下只保留 mtime 最新的 N 个单元目录。
 #
@@ -588,9 +866,17 @@ for t in "${TARGETS[@]}"; do
     say "   incremental 旧会话: 已跳过（--skip-incremental）"
   fi
 
+  # ---- D5: incremental 过期单元目录 ----
+  d5_dirs=0; d5_files=0; d5_bytes=0
+  if [ "$SKIP_INCREMENTAL" = "0" ] && [ "$MAX_AGE_DAYS" -gt 0 ]; then
+    line="$(scan_expired_units "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D5 扫描失败：$t"; line=$'0\t0\t0'; }
+    IFS=$'\t' read -r d5_dirs d5_files d5_bytes <<<"$line"
+    say "   过期增量单元    : $d5_dirs 个目录 / $d5_files 个文件，$(human "$d5_bytes")"
+  fi
+
   # ---- D2: deps 孤儿 + 未被引用的 .o ----
   oc=0; of=0; ob=0; uf=0; ub=0; tk=0; tf=0; skipped=0
-  if [ "$SKIP_DEPS" = "0" ]; then
+  if [ "$SKIP_DEPS" = "0" ] && [ "$SKIP_RCGU_O" = "0" ]; then
     line="$(scan_deps "$t" "$MIN_AGE" 2>/dev/null)" || { say "!! 扫描失败：$t"; line=$'0\t0\t0\t0\t0\t0\t0\t0'; }
     IFS=$'\t' read -r oc of ob uf ub tk tf skipped <<<"$line"
     say "   .rcgu.o 文件数  : ${tf}（属 ${tk} 个编译单元）"
@@ -601,6 +887,8 @@ for t in "${TARGETS[@]}"; do
     else
       say "   未被引用的 .o   : $uf 个文件，$(human "$ub")"
     fi
+  elif [ "$SKIP_DEPS" = "0" ]; then
+    say "   .rcgu.o         : 已跳过（--skip-rcgu-o）"
   else
     say "   deps            : 已跳过（--skip-deps）"
   fi
@@ -613,7 +901,24 @@ for t in "${TARGETS[@]}"; do
     say "   陈旧二进制      : $sb 个（含 dSYM $sd 个），$(human $((sby + sdy)))"
   fi
 
+  # ---- D6: 旧世代库产物 + build/ ----
+  d6_hashes=0; d6_files=0; d6_fbytes=0; d6_bdirs=0; d6_bbytes=0
+  if [ "$SKIP_DEPS" = "0" ] && [ "$MAX_AGE_DAYS" -gt 0 ]; then
+    line="$(scan_expired_libs "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D6 扫描失败：$t"; line=$'0\t0\t0\t0\t0'; }
+    IFS=$'\t' read -r d6_hashes d6_files d6_fbytes d6_bdirs d6_bbytes <<<"$line"
+    say "   过期旧世代库    : $d6_hashes 个 hash（$d6_files 个文件）+ $d6_bdirs 个 build 目录，$(human $((d6_fbytes + d6_bbytes)))"
+  fi
+
   if [ "$MODE" = "apply" ]; then
+    # D5 必须先于 D1 执行：D1 的 rmtree 会从 <unit>/ 下删掉旧会话目录，
+    # POSIX 上这会刷新 <unit>/ 自身的 mtime 为 now；若先跑 D1，D5 随后读取
+    # 单元目录的 mtime 会误判为活跃，导致「2+ 会话的过期单元」一个都删不掉。
+    if [ "$d5_dirs" -gt 0 ]; then
+      res="$(apply_expired_units "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D5 清理失败：$t"; res=$'0\t0'; }
+      IFS=$'\t' read -r rm5 fr5 <<<"$res"
+      say "   D5 已删除       : $rm5 个过期增量单元，回收 $(human "$fr5")"
+      grand_freed=$((grand_freed + fr5))
+    fi
     if [ "$d1_dirs" -gt 0 ]; then
       res="$(apply_incremental "$t")" || { say "!! D1 清理失败：$t"; res=$'0\t0'; }
       IFS=$'\t' read -r rm1 fr1 <<<"$res"
@@ -633,6 +938,12 @@ for t in "${TARGETS[@]}"; do
       say "   D4 已删除       : $rm4 个二进制 + $d4n 个 dSYM，回收 $(human $((fr4 + d4b)))"
       grand_freed=$((grand_freed + fr4 + d4b))
     fi
+    if [ "$d6_hashes" -gt 0 ] || [ "$d6_bdirs" -gt 0 ]; then
+      res="$(apply_expired_libs "$t" "$MAX_AGE_DAYS" "$MIN_AGE")" || { say "!! D6 清理失败：$t"; res=$'0\t0\t0\t0\t0'; }
+      IFS=$'\t' read -r rm6 rm6f fr6 d6bn d6bb <<<"$res"
+      say "   D6 已删除       : $rm6 个 hash（$rm6f 个文件）+ $d6bn 个 build 目录，回收 $(human $((fr6 + d6bb)))"
+      grand_freed=$((grand_freed + fr6 + d6bb))
+    fi
     if [ "$PRUNE_UNITS" -gt 0 ]; then
       res="$(prune_units "$t" "$PRUNE_UNITS")" || { say "!! D3 清理失败：$t"; res=$'0\t0'; }
       IFS=$'\t' read -r rm3 fr3 <<<"$res"
@@ -641,7 +952,7 @@ for t in "${TARGETS[@]}"; do
         grand_freed=$((grand_freed + fr3))
       fi
     fi
-    if [ "$d1_dirs" -eq 0 ] && [ "$of" -eq 0 ] && [ "$uf" -eq 0 ] && [ "$PRUNE_UNITS" -eq 0 ] && [ "$sb" -eq 0 ]; then
+    if [ "$d1_dirs" -eq 0 ] && [ "$d5_dirs" -eq 0 ] && [ "$of" -eq 0 ] && [ "$uf" -eq 0 ] && [ "$PRUNE_UNITS" -eq 0 ] && [ "$sb" -eq 0 ] && [ "$d6_hashes" -eq 0 ] && [ "$d6_bdirs" -eq 0 ]; then
       say "   结论            : 无需清理"
     else
       after="$(du -sm "$t" 2>/dev/null | cut -f1)"
