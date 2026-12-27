@@ -372,10 +372,13 @@ test('invariant: injected internal failure exits 0 and warns on stderr', () => {
 
     // Preload forces `run()` to reach ensureSymlink (no existing yi-agent on PATH)
     // and then throw there, exercising main()'s catch-and-warn path.
+    // Pin the platform to linux so the test exercises that fallback path on
+    // Windows CI too (on win32 the real `shouldRun` would skip before symlinking).
     const preload = path.join(root, 'break-symlink.js');
     fs.writeFileSync(
       preload,
       "'use strict';\n" +
+        "Object.defineProperty(process, 'platform', { value: 'linux' });\n" +
         "const fs = require('fs');\n" +
         "fs.symlinkSync = () => { throw new Error('injected symlink failure'); };\n" +
         "fs.renameSync = () => { throw new Error('injected rename failure'); };\n"
@@ -387,6 +390,7 @@ test('invariant: injected internal failure exits 0 and warns on stderr', () => {
       npm_config_prefix: prefix,
       PATH: localBin,
       HOME: home,
+      USERPROFILE: home,
     };
     const res = spawnLinkBin(env, ['-r', preload], root);
 
@@ -438,7 +442,7 @@ function runEntryWithFakePlatformPkg(root, {
       "  return origResolve.call(this, request, ...rest);\n" +
       "};\n" +
       "cp.spawn = function (file, args) {\n" +
-      "  fs.writeFileSync(reportPath, JSON.stringify({ file, args }));\n" +
+      "  fs.writeFileSync(reportPath, JSON.stringify({ file, args, sigintListeners: process.listenerCount('SIGINT') }));\n" +
       "  const handlers = {};\n" +
       "  const child = {\n" +
       "    on(evt, fn) { handlers[evt] = fn; return child; },\n" +
@@ -469,6 +473,12 @@ test('entry.js: resolves binaries/yi-agent.exe on win32-x64', () => {
     assert.equal(report.file, binPath);
     assert.match(report.file, /yi-agent\.exe$/);
     assert.deepEqual(report.args, ['--version', '--json']);
+    // Windows 下 Node 必须在 spawn 之前忽略 SIGINT，等子进程处理 Ctrl+C 后
+    // 通过 close 事件干净退出。
+    assert.ok(
+      report.sigintListeners >= 1,
+      `expected a SIGINT listener installed before spawn, got ${report.sigintListeners}`
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

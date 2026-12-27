@@ -35,14 +35,31 @@ function shouldInstall(env, platform, arch) {
 
 /// 从 installer/ 的文件名里挑出 NSIS 安装器。
 /// 只认 `-setup.exe`（Tauri 的默认命名是
-/// `yi-agent_<version>_x64-setup.exe`）；同名多版本时取字典序最大者。
-/// 忽略 `.sha256` 校验文件与 `.msi`。
+/// `yi-agent_<version>_x64-setup.exe`）；同名多版本时按 semver 数值比较
+/// （`0.1.10 > 0.1.9`），解析不出语义化版本时回退字典序。忽略 `.sha256`
+/// 校验文件与 `.msi`。
+function parseInstallerSemver(name) {
+  const m = /^yi-agent_(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?_/.exec(name);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function compareInstallerNames(a, b) {
+  const va = parseInstallerSemver(a);
+  const vb = parseInstallerSemver(b);
+  if (va && vb) {
+    for (let i = 0; i < 3; i++) {
+      if (va[i] !== vb[i]) return va[i] - vb[i];
+    }
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function pickInstaller(fileNames) {
   if (!Array.isArray(fileNames)) return null;
   const setups = fileNames
     .filter((n) => typeof n === 'string')
     .filter((n) => n.toLowerCase().endsWith(SETUP_SUFFIX))
-    .sort();
+    .sort(compareInstallerNames);
   return setups.length ? setups[setups.length - 1] : null;
 }
 

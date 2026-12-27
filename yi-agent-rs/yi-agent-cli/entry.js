@@ -38,6 +38,10 @@ if (!existsSync(binPath)) {
 }
 
 const { spawn } = require('child_process');
+// Windows 控制台下按 Ctrl+C 时，node.exe 与 yi-agent.exe 会各自收到
+// CTRL_C_EVENT。先忽略 SIGINT，Node 就不会抢在子进程之前退出；等子进程
+// 处理完并退出后，下面的 close 事件再以子进程的退出码结束本进程。
+process.on('SIGINT', () => {});
 const child = spawn(binPath, process.argv.slice(2), { stdio: 'inherit' });
 child.on('close', (code) => process.exit(code ?? 1));
 child.on('error', (e) => {
