@@ -39,12 +39,163 @@ pub fn configure_tokio_no_window(cmd: &mut Command) {
     yi_agent_paths::process_util::configure_no_window(cmd.as_std_mut());
 }
 
+/// The Win32 `CREATE_SUSPENDED` process creation flag: the primary thread starts
+/// suspended so it cannot execute a single instruction until `ResumeThread` is
+/// called after the process has been assigned to its Job Object.
+///
+/// Defined on every platform so the flag-composition helper (and its test) can
+/// be named unconditionally; only Windows ever passes it to `CreateProcessW`.
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Creation flags for a Windows child that must be created *suspended*: no
+/// console window, primary thread held until the caller resumes it.
+///
+/// The value is composed even on non-Windows (`CREATE_NO_WINDOW |
+/// CREATE_SUSPENDED`) so the flag math has a single, testable definition; the
+/// corresponding command configuration is applied only on Windows.
+pub fn suspended_no_window_flags() -> u32 {
+    yi_agent_paths::process_util::CREATE_NO_WINDOW | CREATE_SUSPENDED
+}
+
+/// Configure a tokio command to spawn a suspended, windowless child on Windows.
+///
+/// On Unix the command is left untouched: there is no `CREATE_SUSPENDED`, and
+/// `configure_process_group` is its own no-op there.
+pub fn configure_tokio_no_window_suspended(cmd: &mut Command) {
+    yi_agent_paths::process_util::configure_no_window_with_flags(
+        cmd.as_std_mut(),
+        CREATE_SUSPENDED,
+    );
+}
+
+/// Resume every thread of the process `pid` that is still suspended.
+///
+/// Used with `CREATE_SUSPENDED`: the child is created with its primary thread
+/// suspended, assigned to the Job Object (so descendants inherit the job), and
+/// only then resumed here. Enumeration goes through a Toolhelp thread snapshot
+/// because the `CreateProcessW` thread handle is not available to callers
+/// holding only a pid. Finding no thread at all is an error: the process is not
+/// a suspended child that can safely be resumed.
+#[cfg(windows)]
+pub fn resume_process_threads(pid: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    let mut resumed = 0usize;
+    let mut first_error: Option<std::io::Error> = None;
+
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) };
+    if more == 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { CloseHandle(snapshot) };
+        return Err(err);
+    }
+    loop {
+        if entry.th32OwnerProcessID == pid {
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                first_error.get_or_insert_with(std::io::Error::last_os_error);
+            } else {
+                let previous = unsafe { ResumeThread(thread) };
+                unsafe { CloseHandle(thread) };
+                if previous == u32::MAX {
+                    first_error.get_or_insert_with(std::io::Error::last_os_error);
+                } else {
+                    resumed += 1;
+                }
+            }
+        }
+        more = unsafe { Thread32Next(snapshot, &mut entry) };
+        if more == 0 {
+            break;
+        }
+    }
+    unsafe { CloseHandle(snapshot) };
+
+    if resumed == 0 {
+        return Err(first_error.unwrap_or_else(|| {
+            std::io::Error::other(format!("no resumable thread found for process {pid}"))
+        }));
+    }
+    Ok(())
+}
+
+/// Windows: adopt a just-spawned (suspended) tokio child into a fresh Job
+/// Object, then resume its threads.
+///
+/// The child must have been configured with
+/// [`configure_tokio_no_window_suspended`]. Assigning before resuming closes
+/// the spawn-to-assign race: the child cannot run — and cannot start a
+/// descendant that would escape the job — until the assignment has taken
+/// effect.
+///
+/// * Job creation failure degrades to a resumed child with no job (`Ok(None)`)
+///   so the command still runs; callers fall back to killing the direct child.
+/// * Assignment or resume failure terminates the still-suspended child and
+///   returns the error, so a suspended process can never be left behind.
+#[cfg(windows)]
+pub fn assign_suspended_child(
+    child: &mut tokio::process::Child,
+    kill_on_close: bool,
+) -> std::io::Result<Option<WinJobHandle>> {
+    let kill_unsuspended =
+        |child: &mut tokio::process::Child, error: &std::io::Error, what: &str| {
+            tracing::warn!(error = %error, "process: {what}; terminating the suspended child");
+            let _ = child.start_kill();
+        };
+    let job = match WinJobHandle::new(kill_on_close) {
+        Ok(job) => job,
+        Err(err) => {
+            tracing::warn!(error = %err, "process: CreateJobObjectW failed; resuming the child without a job");
+            let Some(pid) = child.id() else {
+                kill_unsuspended(child, &err, "spawned child has no pid");
+                return Err(std::io::Error::other("spawned child has no pid"));
+            };
+            if let Err(resume_err) = resume_process_threads(pid) {
+                kill_unsuspended(child, &resume_err, "ResumeThread failed");
+                return Err(resume_err);
+            }
+            return Ok(None);
+        }
+    };
+    if let Err(err) = job.assign_child(child) {
+        kill_unsuspended(child, &err, "AssignProcessToJobObject failed");
+        return Err(err);
+    }
+    let Some(pid) = child.id() else {
+        let _ = job.terminate(1);
+        let _ = child.start_kill();
+        return Err(std::io::Error::other("spawned child has no pid"));
+    };
+    if let Err(err) = resume_process_threads(pid) {
+        kill_unsuspended(child, &err, "ResumeThread failed");
+        let _ = job.terminate(1);
+        return Err(err);
+    }
+    Ok(Some(job))
+}
+
 /// Best-effort process-tree termination when no Job Object could be assigned.
 ///
 /// Runs `taskkill /T /F /PID <pid>` with `CREATE_NO_WINDOW` so a console window
 /// never flashes. Intended only as a Windows fallback after
 /// `WinJobHandle::assign_child` failed (for example inside a restricted host
 /// job); callers must still kill/wait the direct child.
+///
+/// This is the **blocking** form (`.status()`). Async callers must use
+/// [`terminate_process_tree_fallback_async`] and sync `Drop` paths must use
+/// [`terminate_process_tree_fallback_detached`], because a synchronous wait on
+/// `taskkill` stalls a Tokio worker thread.
 #[cfg(windows)]
 pub fn terminate_process_tree_fallback(pid: u32) {
     let mut cmd = std::process::Command::new("taskkill");
@@ -54,6 +205,55 @@ pub fn terminate_process_tree_fallback(pid: u32) {
         .stderr(std::process::Stdio::null());
     yi_agent_paths::process_util::configure_no_window(&mut cmd);
     let _ = cmd.status();
+}
+
+/// Async, bounded process-tree termination fallback (`taskkill /T /F`).
+///
+/// Spawns `taskkill` on Tokio's process driver and awaits it with a 5s timeout
+/// so a hung `taskkill` cannot stall the caller. On timeout (or spawn failure)
+/// the child is force-killed via `start_kill` and forgotten; the caller is
+/// responsible for the direct child's own kill/wait.
+#[cfg(windows)]
+pub async fn terminate_process_tree_fallback_async(pid: u32) {
+    const TASKKILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut cmd = tokio::process::Command::new("taskkill");
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    configure_tokio_no_window(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    if tokio::time::timeout(TASKKILL_TIMEOUT, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+    }
+}
+
+/// Fire-and-forget process-tree termination fallback for synchronous `Drop`.
+///
+/// Spawns `taskkill` without waiting for it: a `Drop` implementation has no
+/// async context and must not block a Tokio worker with `.status()`. On
+/// non-Windows this is a no-op.
+pub fn terminate_process_tree_fallback_detached(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        yi_agent_paths::process_util::configure_no_window(&mut cmd);
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
 }
 
 /// 向进程组 `pid` 发送信号 `sig`。`pid` 为组长 pid（即子进程自身 pid）。
@@ -430,6 +630,69 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    #[test]
+    fn suspended_no_window_flags_compose_create_no_window_and_create_suspended() {
+        // 夹在 `CREATE_NO_WINDOW` 之上：子进程既不弹控制台，又停在主线程上等
+        // Job Object 分配完再恢复。两个位都必须真的落在合成的 flags 里，否则
+        // 竞态窗口（或控制台闪烁）会原样回来。
+        assert_eq!(
+            CREATE_SUSPENDED, 0x0000_0004,
+            "CREATE_SUSPENDED 是 Win32 取值"
+        );
+        let flags = suspended_no_window_flags();
+        let no_window = yi_agent_paths::process_util::CREATE_NO_WINDOW;
+        assert_eq!(flags, no_window | CREATE_SUSPENDED);
+        assert_eq!(flags & no_window, no_window, "CREATE_NO_WINDOW 位必须在");
+        assert_eq!(
+            flags & CREATE_SUSPENDED,
+            CREATE_SUSPENDED,
+            "CREATE_SUSPENDED 位必须在"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn suspended_spawn_assigned_to_job_then_resumed_runs_and_is_reclaimed() {
+        // 竞态的修复路径本身：挂起 spawn -> 进 job -> 恢复线程。恢复成功前子进程
+        // 一步也不能跑（所以它不能抢先拉起后代逃出 job）。
+        let job = WinJobHandle::new(true).expect("CreateJobObjectW");
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        configure_tokio_no_window_suspended(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn suspended");
+        let pid = child.id().expect("pid while suspended");
+
+        job.assign_child(&child).expect("AssignProcessToJobObject");
+        resume_process_threads(pid).expect("ResumeThread");
+
+        // 恢复后子进程确实在跑且在 job 里，能被一次 terminate 收掉。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let count = job.active_process_count().expect("query job accounting");
+            if count >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "resumed child never appeared in the job"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        job.terminate(1).expect("TerminateJobObject");
+        let status = child.wait().await.expect("reap child");
+        assert!(!status.success(), "terminated child must not exit 0");
     }
 
     #[cfg(windows)]
