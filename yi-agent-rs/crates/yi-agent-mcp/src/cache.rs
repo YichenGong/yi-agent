@@ -95,7 +95,7 @@ fn is_backed_off(failed_at: Option<i64>, now: i64, retry_after: i64) -> bool {
 
 /// 计算 `ServerConfig` 的确定性指纹(SHA-256 十六进制摘要)。
 ///
-/// 覆盖传输相关的全部字段(kind+command+args+env+url+headers);`enabled` 是
+/// 覆盖传输相关的全部字段(kind+command+args+env+cwd+url+headers);`enabled` 是
 /// 运行时开关,不影响 schema,故意排除以免切换开关时无谓地让缓存失效。摘要
 /// 而非原文,避免把 `env`/`headers` 里的 token/密钥明文落到 `.yi-agent/mcp-cache.json`。
 /// header 值里的 `${ENV_VAR}` 以**未展开原文**参与指纹,轮换 token 不失效缓存。
@@ -105,6 +105,7 @@ fn fingerprint(cfg: &ServerConfig) -> String {
         "command": cfg.command,
         "args": cfg.args,
         "env": cfg.env,
+        "cwd": cfg.cwd,
         "url": cfg.url,
         "headers": cfg.headers,
     });
@@ -129,6 +130,7 @@ pub(crate) fn fingerprint_for_manager(cfg: &McpConfig) -> String {
             "command": sc.command,
             "args": sc.args,
             "env": sc.env,
+            "cwd": sc.cwd,
             "url": sc.url,
             "headers": sc.headers,
             "enabled": sc.enabled,
@@ -416,6 +418,46 @@ mod tests {
             c.cached_tools_ignoring_freshness("ws", &b).is_none(),
             "changed header value must miss"
         );
+    }
+
+    /// 指纹必须覆盖 `cwd`:换工作目录会换掉 server 看到的工作区,缓存必须失效,
+    /// 管理器也必须重新 reload。
+    #[test]
+    fn fingerprint_changes_when_cwd_changes() {
+        let a = server("npx");
+        let mut b = server("npx");
+        b.cwd = Some(PathBuf::from("/tmp/project-b"));
+
+        assert_ne!(
+            fingerprint(&a),
+            fingerprint(&b),
+            "a different cwd must change the per-server fingerprint"
+        );
+
+        let mut c = server("npx");
+        c.cwd = Some(PathBuf::from("/tmp/project-a"));
+        let fp_a = fingerprint_for_manager(&config_with(&a));
+        let fp_c = fingerprint_for_manager(&config_with(&c));
+        assert_ne!(
+            fp_a, fp_c,
+            "a different cwd must change the manager-level fingerprint"
+        );
+
+        let mut cache = McpCache::default();
+        cache.put("fs", &a, vec![], NOW);
+        assert!(
+            cache.cached_tools_ignoring_freshness("fs", &b).is_none(),
+            "changed cwd must miss the cache entry"
+        );
+    }
+
+    fn config_with(sc: &ServerConfig) -> McpConfig {
+        let mut servers = BTreeMap::new();
+        servers.insert("fs".to_string(), sc.clone());
+        McpConfig {
+            enabled: true,
+            mcp_servers: servers,
+        }
     }
 
     fn http_server(url: &str) -> ServerConfig {

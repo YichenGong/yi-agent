@@ -817,6 +817,19 @@ async fn connect(cfg: &ServerConfig) -> Result<Client> {
             let (program, args) = (command, args);
 
             let mut cmd = tokio::process::Command::new(&program);
+            // Windows 上 `cmd.exe /D /S /C "<line>"` 的命令行必须原样拼进
+            // CreateProcess 的命令行：`Command::args` 会按 CommandLineToArgvW
+            // 重新转义，把内嵌双引号写成 `\"`，cmd.exe 就再也认不出命令。
+            #[cfg(windows)]
+            {
+                if let Some((prefix, line)) = cmd_shim_parts(&program, &args) {
+                    cmd.args(prefix);
+                    cmd.raw_arg(line);
+                } else {
+                    cmd.args(&args);
+                }
+            }
+            #[cfg(not(windows))]
             cmd.args(&args);
             if let Some(dir) = cwd {
                 cmd.current_dir(dir);
@@ -859,7 +872,9 @@ async fn connect(cfg: &ServerConfig) -> Result<Client> {
 /// Windows 上 `npx`、`uvx` 这类 npm/pipx 入口是 `.cmd` 批处理，CreateProcess
 /// 既不会补扩展名也不会执行批处理：不解析就会以「找不到文件」失败。规则：
 /// - 命令带路径分隔符或是绝对路径：存在则原样使用；按扩展名决定是否包 cmd。
-/// - 命令已有扩展名（`.`）：不再补 PATHEXT，原样返回交给 OS 报错。
+/// - 命令已有扩展名（`.`）：不补 PATHEXT；但 `.cmd`/`.bat` 例外——先在 `PATH`
+///   里按大小写不敏感解析成完整路径（找不到就用原名），仍然包 `cmd.exe`。
+///   其它扩展名（`.exe`/`.js`…）原样返回交给 OS。
 /// - 裸命令名：按 `PATH` 顺序、每个目录内按 `PATHEXT` 顺序查找
 ///   （未设 `PATHEXT` 时用 Windows 默认 `.COM;.EXE;.BAT;.CMD`）。
 /// - 命中的是 `.cmd`/`.bat` ⇒ `("cmd.exe", ["/D", "/S", "/C", line])`，
@@ -885,15 +900,32 @@ pub fn resolve_windows_stdio_command(
         return unchanged();
     }
 
-    // 已带扩展名：不再补 PATHEXT。
-    if command.contains('.') {
-        return unchanged();
-    }
-
     let path_env = path_env
         .map(|v| v.to_string_lossy().into_owned())
         .or_else(|| std::env::var_os("PATH").map(|v| v.to_string_lossy().into_owned()))
         .unwrap_or_default();
+
+    // 已带扩展名：不再补 PATHEXT。安全例外是 `.cmd`/`.bat`：即使写全了扩展名，
+    // CreateProcess 也不能直接执行批处理，必须包 `cmd.exe /D /S /C`。
+    // 先在 PATH 里按大小写不敏感匹配解析成完整路径；解析不到就把原名交给
+    // cmd.exe，由 shell 按自身的 PATH 再找一次。
+    if command.contains('.') {
+        if is_cmd_or_bat(command) {
+            let resolved = path_env
+                .split(';')
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .find_map(|dir| {
+                    let dir_path = std::path::Path::new(dir);
+                    find_entry_case_insensitive(dir_path, command)
+                        .map(|actual| dir_path.join(actual).to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| command.to_string());
+            return wrap_cmd_shim(&resolved, args);
+        }
+        return unchanged();
+    }
+
     let pathext = pathext_env
         .map(|v| v.to_string_lossy().into_owned())
         .filter(|v| !v.trim().is_empty())
@@ -933,6 +965,33 @@ fn find_entry_case_insensitive(dir: &std::path::Path, wanted: &str) -> Option<St
         }
     }
     None
+}
+
+/// 识别 [`wrap_cmd_shim`] 产出的 `/D /S /C "<line>"` 参数形态，返回
+/// `(前缀参数, 整条命令行)`。
+///
+/// 调用方（Windows 上的 [`connect`]）必须把前缀参数用 `arg()` 传入、把整条
+/// 命令行用 `Command::raw_arg` 原样追加：`Command::args` 会按
+/// `CommandLineToArgvW` 规则转义参数，内嵌双引号会被写成 `\"`，而
+/// `cmd.exe /S /C` 只认原始文本——不这样做，每个 `.cmd`/`.bat` MCP server 都会
+/// 在启动时失败。
+///
+/// 只认 `/D /S /C` + 外层带引号的形态（即 `wrap_cmd_shim` 的产物）；配置里
+/// 直接写 `cmd.exe` 加其它参数时保持普通 `args()` 语义。
+// 生产路径只在 Windows 编译；测试在所有平台上验证这个纯函数。
+#[cfg(any(windows, test))]
+fn cmd_shim_parts<'a>(program: &str, args: &'a [String]) -> Option<(&'a [String], &'a str)> {
+    if !program.eq_ignore_ascii_case("cmd.exe") || args.len() != 4 {
+        return None;
+    }
+    if args[0] != "/D" || args[1] != "/S" || args[2] != "/C" {
+        return None;
+    }
+    let line = args[3].as_str();
+    if line.len() < 2 || !line.starts_with('"') || !line.ends_with('"') {
+        return None;
+    }
+    Some((&args[..3], line))
 }
 
 /// `.cmd`/`.bat` 包 `cmd.exe /D /S /C <line>`。
@@ -2864,6 +2923,113 @@ mod windows_command_tests {
         );
         assert_eq!(program, "npx.js");
         assert!(args.is_empty());
+    }
+
+    /// 显式写全扩展名的裸 `.cmd`/`.bat`（例如 `npx.cmd`）同样必须包
+    /// `cmd.exe`：`command.contains('.')` 不能先于批处理判定短路。
+    #[test]
+    fn resolve_bare_cmd_with_extension_is_wrapped_and_resolved_via_path() {
+        let dir = fake_path_dir(&["Npx.CMD"]);
+        let (program, args) = resolve_windows_stdio_command(
+            "npx.cmd",
+            &s(&["-y", "pkg"]),
+            Some(dir.path().as_os_str()),
+            Some(OsStr::new(".CMD;.EXE")),
+        );
+
+        assert_eq!(program, "cmd.exe", "explicit .cmd name must wrap cmd.exe");
+        assert_eq!(args[..3], ["/D", "/S", "/C"]);
+        let line = &args[3];
+        assert!(
+            line.contains(&dir.path().to_string_lossy().to_string()),
+            "PATH-resolved full path must be used, got: {line:?}"
+        );
+        assert!(
+            line.to_lowercase().contains("npx.cmd"),
+            "matched file (case-insensitive) must appear, got: {line:?}"
+        );
+        assert!(line.contains("-y") && line.contains("pkg"), "got: {line:?}");
+    }
+
+    #[test]
+    fn resolve_bare_bat_with_extension_is_wrapped() {
+        let dir = fake_path_dir(&["tool.bat"]);
+        let (program, args) = resolve_windows_stdio_command(
+            "tool.bat",
+            &s(&["x"]),
+            Some(dir.path().as_os_str()),
+            None,
+        );
+
+        assert_eq!(program, "cmd.exe");
+        assert_eq!(args[..3], ["/D", "/S", "/C"]);
+        assert!(args[3].contains("tool.bat"), "got: {:?}", args[3]);
+        assert!(args[3].starts_with('"') && args[3].ends_with('"'));
+    }
+
+    /// PATH 里找不到的 `npx.cmd` 仍包 `cmd.exe`（由 shell 再找一次），而不是
+    /// 交给 CreateProcess 去报「不是可执行文件」。
+    #[test]
+    fn resolve_bare_cmd_missing_from_path_is_still_wrapped() {
+        let (program, args) = resolve_windows_stdio_command(
+            "npx.cmd",
+            &s(&["-y", "pkg"]),
+            Some(OsStr::new("/nonexistent/path/for/tests")),
+            None,
+        );
+        assert_eq!(program, "cmd.exe");
+        assert_eq!(args[..3], ["/D", "/S", "/C"]);
+        assert!(args[3].contains("npx.cmd"), "got: {:?}", args[3]);
+    }
+
+    #[test]
+    fn resolve_non_batch_extensions_are_left_alone() {
+        let dir = fake_path_dir(&["node.exe", "npx.js"]);
+        let path_env = Some(dir.path().as_os_str());
+
+        let (program, args) =
+            resolve_windows_stdio_command("node.exe", &s(&["--version"]), path_env, None);
+        assert_eq!(program, "node.exe");
+        assert_eq!(args, s(&["--version"]));
+
+        let (program, args) = resolve_windows_stdio_command("npx.js", &s(&["-y"]), path_env, None);
+        assert_eq!(program, "npx.js");
+        assert_eq!(args, s(&["-y"]));
+    }
+
+    /// `connect()` 必须把 `cmd.exe` 的命令行用 `raw_arg` 原样交给
+    /// CreateProcess；`cmd_shim_parts` 是它识别 `wrap_cmd_shim` 产物的依据。
+    #[test]
+    fn cmd_shim_parts_splits_prefix_and_raw_command_line() {
+        let dir = fake_path_dir(&["npx.cmd"]);
+        let (program, args) = resolve_windows_stdio_command(
+            "npx",
+            &s(&["-y", "pkg"]),
+            Some(dir.path().as_os_str()),
+            Some(OsStr::new(".CMD")),
+        );
+
+        let (prefix, line) = cmd_shim_parts(&program, &args).expect("shim args must be recognised");
+        assert_eq!(prefix, ["/D", "/S", "/C"]);
+        assert_eq!(
+            line, args[3],
+            "the raw arg is the whole quoted command line"
+        );
+        assert!(line.starts_with('"') && line.ends_with('"'));
+    }
+
+    #[test]
+    fn cmd_shim_parts_ignores_non_shim_commands() {
+        // 配置里手写的 cmd.exe /C <line>（无 /D /S、无外层引号）保持普通 args 语义。
+        let manual = s(&["/C", "echo hi"]);
+        assert!(cmd_shim_parts("cmd.exe", &manual).is_none());
+
+        // 非 cmd.exe 程序（即使参数碰巧同名）不识别。
+        let shim = s(&["/D", "/S", "/C", "\"tool.cmd --x\""]);
+        assert!(cmd_shim_parts("node.exe", &shim).is_none());
+        // 外层没有成对引号的命令串不是 wrap_cmd_shim 的产物。
+        let bare = s(&["/D", "/S", "/C", "tool.cmd --x"]);
+        assert!(cmd_shim_parts("cmd.exe", &bare).is_none());
     }
 
     #[test]

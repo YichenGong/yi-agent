@@ -162,6 +162,34 @@ enum DecodedContent {
     NonUtf8,
 }
 
+/// 二进制判定只看文件前缀这么多字节：读到这里没有 NUL 就按文本处理，
+/// 不必为一张 10 MB 的 PNG 先把整个文件读进内存再发现它是二进制。
+const BINARY_SNIFF_BYTES: usize = 1024;
+
+/// 文件前缀（最多 [`BINARY_SNIFF_BYTES`] 字节）的分类。
+enum PrefixKind {
+    /// 无 UTF-16 BOM 且含 NUL：图片/编译产物，静默跳过且不读完剩余内容。
+    Binary,
+    /// 带 UTF-16 BOM，按给定字节序解码（必须先于二进制判定：ASCII 在 UTF-16
+    /// 里天然带 NUL）。
+    Utf16 { big_endian: bool },
+    /// 既不是二进制也不是 UTF-16：按 UTF-8 解码整个文件。
+    Other,
+}
+
+fn classify_prefix(prefix: &[u8]) -> PrefixKind {
+    if prefix.starts_with(&[0xFF, 0xFE]) {
+        return PrefixKind::Utf16 { big_endian: false };
+    }
+    if prefix.starts_with(&[0xFE, 0xFF]) {
+        return PrefixKind::Utf16 { big_endian: true };
+    }
+    if prefix.contains(&0) {
+        return PrefixKind::Binary;
+    }
+    PrefixKind::Other
+}
+
 /// 把原始字节解码成可搜索文本。
 ///
 /// 规则：
@@ -170,19 +198,19 @@ enum DecodedContent {
 /// 2. 前缀 1024 字节含 NUL ⇒ 二进制（图片/编译产物），跳过且不算编码问题。
 /// 3. 其余按 UTF-8 解码；失败则算非 UTF-8 文本（GBK 等），由调用方汇总提示。
 fn decode_for_search(bytes: &[u8]) -> DecodedContent {
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return DecodedContent::Text(decode_utf16(rest, u16::from_le_bytes));
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return DecodedContent::Text(decode_utf16(rest, u16::from_be_bytes));
-    }
-    let prefix = &bytes[..bytes.len().min(1024)];
-    if prefix.contains(&0) {
-        return DecodedContent::Binary;
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => DecodedContent::Text(text.to_string()),
-        Err(_) => DecodedContent::NonUtf8,
+    let prefix = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
+    match classify_prefix(prefix) {
+        PrefixKind::Utf16 { big_endian: false } => {
+            DecodedContent::Text(decode_utf16(&bytes[2..], u16::from_le_bytes))
+        }
+        PrefixKind::Utf16 { big_endian: true } => {
+            DecodedContent::Text(decode_utf16(&bytes[2..], u16::from_be_bytes))
+        }
+        PrefixKind::Binary => DecodedContent::Binary,
+        PrefixKind::Other => match std::str::from_utf8(bytes) {
+            Ok(text) => DecodedContent::Text(text.to_string()),
+            Err(_) => DecodedContent::NonUtf8,
+        },
     }
 }
 
@@ -193,14 +221,55 @@ fn decode_utf16(bytes: &[u8], to_u16: fn([u8; 2]) -> u16) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// 读文件并解码成可搜索内容。
+///
+/// 二进制文件只读前缀 [`BINARY_SNIFF_BYTES`] 字节就跳过，不把整个产物读进内存；
+/// 其余文件才继续读剩余部分再做 UTF-8 / UTF-16 解码。读失败返回 `None`（跳过）。
+fn read_for_search(path: &Path) -> Option<DecodedContent> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(BINARY_SNIFF_BYTES);
+    let mut chunk = [0u8; BINARY_SNIFF_BYTES];
+    while bytes.len() < BINARY_SNIFF_BYTES {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    if matches!(classify_prefix(&bytes), PrefixKind::Binary) {
+        return Some(DecodedContent::Binary);
+    }
+    if file.read_to_end(&mut bytes).is_err() {
+        return None;
+    }
+    Some(decode_for_search(&bytes))
+}
+
+/// 非 UTF-8 跳过的提示文本；`skipped == 0` 时为空串（无事发生就不打扰）。
+fn non_utf8_notice(skipped: usize) -> String {
+    if skipped == 0 {
+        return String::new();
+    }
+    format!(
+        "[notice: skipped_non_utf8={skipped} non-UTF-8 file(s) could not be decoded; convert to UTF-8 to search them]\n"
+    )
+}
+
+/// [`non_utf8_notice`] 的字节上界：计数取 `usize::MAX` 时的长度。
+fn non_utf8_notice_max_len() -> usize {
+    non_utf8_notice(usize::MAX).len()
+}
+
 /// The number of bytes available to rendered entries.
 ///
-/// The reserved tail covers BOTH notices: an entry-count truncation and a
-/// deadline truncation are independent and can be reported together, so
-/// reserving only one of them would let the result exceed `MAX_OUTPUT_BYTES`
-/// (by exactly `DEADLINE_NOTICE.len()`, i.e. 77 bytes).
+/// The reserved tail covers all three notices: entry-count truncation and
+/// deadline truncation are independent and can appear together, and the
+/// non-UTF-8 skip notice is appended after the loop without any budget check.
+/// Reserving fewer than all three lets a full result exceed `MAX_OUTPUT_BYTES`.
 fn content_budget() -> usize {
-    MAX_OUTPUT_BYTES - TRUNCATION_NOTICE.len() - DEADLINE_NOTICE.len()
+    MAX_OUTPUT_BYTES - TRUNCATION_NOTICE.len() - DEADLINE_NOTICE.len() - non_utf8_notice_max_len()
 }
 
 /// Appends one rendered result line only when both context-safety budgets allow it.
@@ -243,14 +312,10 @@ fn grep_search(
             }
         }
 
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        let content = match decode_for_search(&bytes) {
-            DecodedContent::Text(c) => c,
-            DecodedContent::Binary => continue,
-            DecodedContent::NonUtf8 => {
+        let content = match read_for_search(path) {
+            Some(DecodedContent::Text(c)) => c,
+            Some(DecodedContent::Binary) | None => continue,
+            Some(DecodedContent::NonUtf8) => {
                 skipped_non_utf8 += 1;
                 continue;
             }
@@ -333,29 +398,23 @@ fn grep_search(
 
     // 非 UTF-8 文本文件不得静默丢弃：扫到过就明确告知跳过了多少，
     // 否则用户会把「解码失败」误读为「不存在匹配」。
-    let non_utf8_notice = if skipped_non_utf8 > 0 {
-        format!(
-            "[notice: skipped_non_utf8={skipped_non_utf8} non-UTF-8 file(s) could not be decoded; convert to UTF-8 to search them]\n"
-        )
-    } else {
-        String::new()
-    };
+    let non_utf8 = non_utf8_notice(skipped_non_utf8);
 
     if !found_any {
         // 即使一条都没找到，只要扫描被 deadline 截断或跳过了非 UTF-8 文件，
         // 也必须说明，否则 "no matches" 会被误读为「确实没有」。
-        Ok(if !non_utf8_notice.is_empty() || timed_out {
+        Ok(if !non_utf8.is_empty() || timed_out {
             let mut notice = String::new();
             if timed_out {
                 notice.push_str(DEADLINE_NOTICE);
             }
-            notice.push_str(&non_utf8_notice);
+            notice.push_str(&non_utf8);
             (notice, timed_out)
         } else {
             (String::new(), false)
         })
     } else {
-        output.push_str(&non_utf8_notice);
+        output.push_str(&non_utf8);
         Ok((output, timed_out))
     }
 }
@@ -632,31 +691,88 @@ mod tests {
         );
     }
 
-    /// 两条提示互相独立、可以同时出现，且同时出现时仍不得越过输出预算。
+    /// 三条提示互相独立、可以同时出现，且同时出现时仍不得越过输出预算。
     ///
     /// 这是纯算术测试，不依赖计时也不依赖贪心填充：预算函数预留的尾部必须
-    /// 同时覆盖「条目截断」与「deadline 截断」两条提示。改动前只预留了一条
-    /// （76 B），两条一起出现时总长会到 32845 字节，越过 32 KiB 上限 77 字节。
+    /// 同时覆盖「条目截断」「deadline 截断」「非 UTF-8 跳过」三条提示——
+    /// 前两条在循环结束后无条件追加，最后一条也是循环后追加且没有独立检查。
     ///
     /// 不能靠「过期 deadline + 大量匹配」构造：deadline 在遍历第一项之前就
     /// 过期时 walker 一条路径都不返回，因此根本不产生条目截断（实测确认，
     /// 那样的测试只能覆盖到其中一条提示）。
     #[test]
-    fn both_notices_fit_inside_the_output_budget() {
+    fn all_notices_fit_inside_the_output_budget() {
         let budget = content_budget();
 
-        // 一整块内容用满预算，再补上生产代码在循环结束后无条件追加的两条提示。
-        let total = budget + TRUNCATION_NOTICE.len() + DEADLINE_NOTICE.len();
+        // 一整块内容用满预算，再补上生产代码在循环结束后无条件追加的三条提示。
+        let total = budget
+            + TRUNCATION_NOTICE.len()
+            + DEADLINE_NOTICE.len()
+            + non_utf8_notice(usize::MAX).len();
 
         assert_eq!(
             total, MAX_OUTPUT_BYTES,
-            "the reserved tail must cover both notices exactly, \
+            "the reserved tail must cover all three notices exactly, \
              otherwise a full result overflows or wastes budget"
         );
         assert!(
             total <= MAX_OUTPUT_BYTES,
-            "content plus both notices must fit in {MAX_OUTPUT_BYTES} bytes, got {total}"
+            "content plus all notices must fit in {MAX_OUTPUT_BYTES} bytes, got {total}"
         );
+        assert!(
+            non_utf8_notice_max_len() >= non_utf8_notice(1).len(),
+            "the reserved length must be an upper bound for real skip counts"
+        );
+    }
+
+    /// 二进制检测只看前缀：NUL 出现在 1024 字节之后不影响「按文本搜索」的判定，
+    /// 而前缀里就有 NUL 的文件必须在读完整个文件之前被跳过。
+    #[test]
+    fn prefix_classification_drives_the_binary_shortcut() {
+        assert!(matches!(
+            classify_prefix(&[b'a', 0, b'b']),
+            PrefixKind::Binary
+        ));
+        assert!(matches!(
+            classify_prefix(&[0xFF, 0xFE, 0, 0]),
+            PrefixKind::Utf16 { big_endian: false }
+        ));
+        assert!(matches!(
+            classify_prefix(&[0xFE, 0xFF, 0, 0]),
+            PrefixKind::Utf16 { big_endian: true }
+        ));
+        assert!(matches!(classify_prefix(b"plain text"), PrefixKind::Other));
+    }
+
+    /// 带 NUL 的文件在 `read_for_search` 里只读前缀就返回 `Binary`。
+    #[test]
+    fn read_for_search_skips_binary_after_the_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("blob.bin");
+        let mut bytes = b"needle".to_vec();
+        bytes.resize(64 * 1024, b'x');
+        bytes[16] = 0;
+        fs::write(&path, &bytes).unwrap();
+
+        assert!(matches!(
+            read_for_search(&path),
+            Some(DecodedContent::Binary)
+        ));
+    }
+
+    /// 前缀 1024 字节里没有 NUL、后面才出现 NUL 的文件按文本处理（与旧语义一致）。
+    #[test]
+    fn read_for_search_treats_late_nul_as_text() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("late-nul.txt");
+        let mut bytes = vec![b'a'; BINARY_SNIFF_BYTES];
+        bytes.extend_from_slice(b"needle\0tail");
+        fs::write(&path, &bytes).unwrap();
+
+        assert!(matches!(
+            read_for_search(&path),
+            Some(DecodedContent::Text(_))
+        ));
     }
 
     // ---- 编码:UTF-16 BOM 可搜 / 非 UTF-8 不静默丢弃 ----

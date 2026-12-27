@@ -29,6 +29,18 @@ pub(crate) fn contained_in_any(candidate: &Path, roots: &[PathBuf]) -> bool {
     contained_in_any_with(candidate, roots, cfg!(windows))
 }
 
+/// Canonicalize `path` for containment checks, falling back to lexical
+/// normalization (`.`/`..` collapsed) when `canonicalize` fails (the path was
+/// deleted mid-scan, or sits under an unreadable ancestor).
+///
+/// 目的是让「词法上看起来在根内、实际解析到根外」的路径（如 `root/../outside`）
+/// 被按真实位置判定，同时消除「根与命中路径一侧走了符号链接、另一侧没走」导致的
+/// 误判（macOS 的 `/var` → `/private/var`）。
+pub(crate) fn canonicalize_for_containment(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| lexical_normalize(path))
+}
+
 /// 平台参数化版 [`contained_in_any`]。
 ///
 /// Windows 下用规范化后的字符串做包含判定（`Path::starts_with` 在非 Windows
@@ -53,10 +65,7 @@ pub(crate) fn contained_in_any_with(candidate: &Path, roots: &[PathBuf], windows
             candidate.starts_with(&prefix)
         })
     } else {
-        let candidate = normalize_for_containment(candidate);
-        roots
-            .iter()
-            .any(|root| candidate.starts_with(normalize_for_containment(root)))
+        roots.iter().any(|root| candidate.starts_with(root))
     }
 }
 
@@ -92,35 +101,6 @@ pub(crate) fn normalize_key_for_compare_with(path: &Path, windows: bool) -> Path
 /// 其他路径原样返回。
 pub fn display_path(path: &Path) -> String {
     strip_verbatim_prefix_str(&path.to_string_lossy())
-}
-
-/// Normalize a path for containment comparison.
-///
-/// On Windows, `canonicalize` yields extended-length verbatim paths
-/// (`\\?\C:\...`) and drive-letter case can differ between an absolute input
-/// and the canonicalized root. Strip the verbatim prefix and uppercase the drive
-/// letter before comparing components. On Unix this is the identity, preserving
-/// exact byte-level behavior.
-#[cfg(windows)]
-fn normalize_for_containment(path: &Path) -> PathBuf {
-    let stripped = strip_verbatim_prefix(path);
-    let text = stripped.to_string_lossy();
-    let bytes = text.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        let mut upper = text.into_owned();
-        let mut chars = upper.chars();
-        if let Some(first) = chars.next() {
-            let replacement = first.to_ascii_uppercase().to_string();
-            upper = replacement + chars.as_str();
-        }
-        return PathBuf::from(upper);
-    }
-    stripped
-}
-
-#[cfg(not(windows))]
-fn normalize_for_containment(path: &Path) -> PathBuf {
-    path.to_path_buf()
 }
 
 /// 词法兜底专用的包含检查：先找到 `normalized` 最深的**已存在**祖先并 canonicalize，
