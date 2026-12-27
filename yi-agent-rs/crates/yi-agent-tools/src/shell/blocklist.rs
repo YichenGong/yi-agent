@@ -120,6 +120,8 @@ pub fn is_blocked(cmd: &str) -> Option<&'static str> {
 
 /// Split a shell command into clauses on unquoted separators (`;`, `&&`, `||`,
 /// `|`, `\n`, `\r`). Quoted separators (`'...'` / `"..."`) are kept intact.
+/// Limitation: backslash-escaped quotes (e.g. `\"`) are not handled; callers
+/// must treat that as acceptable approximation for blocklist purposes.
 fn split_shell_clauses(cmd: &str) -> Vec<&str> {
     let bytes = cmd.as_bytes();
     let mut clauses = Vec::new();
@@ -212,7 +214,7 @@ fn windows_block_reason(cmd: &str) -> Option<&'static str> {
             ),
             (
                 Regex::new(
-                    r"(?i)\bicacls(?:\.exe)?\b[^;|&\r\n]*\bgrant\b[^;|&\r\n]*\beveryone\s*:\s*(?:\([a-z]+\))*f\b",
+                    r"(?i)\bicacls(?:\.exe)?\b[^;|&\r\n]*\bgrant\b[^;|&\r\n]*\beveryone\s*:\s*(?:\([a-z]+\))*(?:f\b|\(f\))",
                 )
                 .unwrap(),
                 "icacls grant Everyone full control",
@@ -225,8 +227,11 @@ fn windows_block_reason(cmd: &str) -> Option<&'static str> {
                 "taskkill critical system process",
             ),
             (
+                // PowerShell encoded command: require the flag to live in a
+                // clause that actually invokes powershell/pwsh, otherwise
+                // ordinary `sed -e`, `grep -e`, `docker run -e` trip it.
                 Regex::new(
-                    r#"(?i)(?:^|\s)-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+["']?[a-z0-9+/=]{8,}"#,
+                    r#"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^;|&\r\n]*\s-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+["']?[a-z0-9+/=]{8,}"#,
                 )
                 .unwrap(),
                 "PowerShell encoded command",
@@ -248,12 +253,19 @@ fn windows_block_reason(cmd: &str) -> Option<&'static str> {
     }
 
     let delete_cmd = DELETE_CMD.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s&|;])(?:remove-item|ri|rm|del|erase|rd|rmdir)(?:\.exe)?(?:\s|$)")
-            .unwrap()
+        // Allow `/` as a delimiter after the command name so cmd.exe no-space
+        // switches like `rd/s/q C:\` and `rmdir/s/q C:\` are caught.
+        Regex::new(
+            r"(?i)(?:^|[\s&|;])(?:remove-item|ri|rm|del|erase|rd|rmdir)(?:\.exe)?(?:[\s/]|$)",
+        )
+        .unwrap()
     });
     let recurse = RECURSE_FLAG.get_or_init(|| {
+        // First branch is the original space-delimited form (POSIX `-r`/`-recurse`
+        // and cmd `/s`, `/s/q`, `/q/s`). Second branch catches no-space cmd.exe
+        // switches such as `rd/s/q` (or `rd/q/s`) where `/s` directly follows `rd`.
         Regex::new(
-            r"(?i)(?:^|\s)(?:-(?:r|re|rec|recu|recur|recurs|recurse)(?:\s|$)|/(?:[a-z]+/)*s(?:/[a-z]+)*(?:\s|$))",
+            r"(?i)(?:^|\s)(?:-(?:r|re|rec|recu|recur|recurs|recurse)(?:\s|$)|/(?:[a-z]+/)*s(?:/[a-z]+)*(?:\s|$))|\b(?:rd|rmdir)(?:\.exe)?/(?:[a-z]+/)*s(?:/[a-z]+)*(?:\s|$)",
         )
         .unwrap()
     });
@@ -614,7 +626,44 @@ mod tests {
     #[case::powershell_dash_e(r"powershell -e JABhAD0AMQA=", true)]
     #[case::powershell_enc_quoted(r#"powershell -enc "JABhAD0AMQA=""#, true)]
     #[case::allowed_clause_scoped(r"Get-ChildItem -Recurse C:\; Remove-Item .\tmp.txt", false)]
+    #[case::icacls_parenthesized_f(r"icacls C:\Windows /grant Everyone:(F)", true)]
+    #[case::icacls_inheritance_parenthesized_f(
+        r"icacls C:\Windows /grant Everyone:(OI)(CI)(F)",
+        true
+    )]
+    #[case::rd_no_space_switches(r"rd/s/q C:\", true)]
+    #[case::rmdir_no_space_switches(r"rmdir/s/q C:\", true)]
     fn task6_windows_blocklist_bypasses(#[case] cmd: &str, #[case] blocked: bool) {
         assert_eq!(is_blocked(cmd).is_some(), blocked, "cmd: {cmd}");
+    }
+
+    // ==== Task 6 fix round 1: PowerShell encoded-command scoping ====
+    #[rstest]
+    #[case::powershell_dash_e(r"powershell -e JABhAD0AMQA=", true)]
+    #[case::powershell_enc_quoted(r#"powershell -enc "JABhAD0AMQA=""#, true)]
+    #[case::pwsh_ec(concat!("pwsh ", "-ec SQBFAFgA"), true)]
+    #[case::sed_dash_e(r"sed -e 's/hello/world/' file.txt", false)]
+    #[case::grep_dash_e(r"grep -e pattern123 f", false)]
+    #[case::docker_run_env(r"docker run -e ENV=development img", false)]
+    #[case::rg_dash_e(r"rg -e someword src", false)]
+    fn task6_powershell_encoded_command_is_scoped(#[case] cmd: &str, #[case] blocked: bool) {
+        assert_eq!(windows_block_reason(cmd).is_some(), blocked, "cmd: {cmd}");
+        assert_eq!(is_blocked(cmd).is_some(), blocked, "cmd: {cmd}");
+    }
+
+    // ==== Task 6 fix round 1: split_shell_clauses unit tests ====
+    #[test]
+    fn split_shell_clauses_preserves_quoted_separators() {
+        let clauses = split_shell_clauses(r#"echo "a;b"; rm -r /"#);
+        assert_eq!(clauses.len(), 2, "clauses: {clauses:?}");
+        assert_eq!(clauses[0], r#"echo "a;b""#);
+        assert_eq!(clauses[1], " rm -r /");
+    }
+
+    #[test]
+    fn split_shell_clauses_splits_and_or_chains() {
+        let clauses = split_shell_clauses("a && b || c");
+        assert_eq!(clauses, vec!["a ", " b ", " c"]);
+        assert_eq!(clauses.len(), 3);
     }
 }
