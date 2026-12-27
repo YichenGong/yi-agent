@@ -329,6 +329,7 @@ mod tests {
             messages: vec![Message::user("hello")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let a: AnthropicRequest = req.into();
         assert_eq!(a.model, "claude-sonnet-4-5");
@@ -347,6 +348,7 @@ mod tests {
             messages: vec![Message::system("be helpful"), Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let a: AnthropicRequest = req.into();
         assert_eq!(a.system.as_deref(), Some("be helpful"));
@@ -362,6 +364,7 @@ mod tests {
             messages: vec![Message::system("extra instructions"), Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let a: AnthropicRequest = req.into();
         assert_eq!(
@@ -383,6 +386,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let a: AnthropicRequest = req.into();
         assert_eq!(a.messages[0].role, "user");
@@ -411,6 +415,7 @@ mod tests {
             ],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let request: AnthropicRequest = req.into();
         let json = serde_json::to_value(request).unwrap();
@@ -433,6 +438,7 @@ mod tests {
                 max_tokens: Some(1024),
                 ..Default::default()
             },
+            request_id: None,
         };
         let a: AnthropicRequest = req.into();
         let json = serde_json::to_value(&a).unwrap();
@@ -469,6 +475,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let a: AnthropicRequest = req.into();
         let json = serde_json::to_value(&a).unwrap();
@@ -502,6 +509,7 @@ mod tests {
             ])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         let blocks = json["messages"][0]["content"].as_array().unwrap();
@@ -523,6 +531,7 @@ mod tests {
             }])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         let block = &json["messages"][0]["content"][0];
@@ -553,6 +562,7 @@ mod tests {
                 ])],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             };
             let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
             let blocks = json["messages"][0]["content"].as_array().unwrap();
@@ -579,6 +589,7 @@ mod tests {
                 disable_thinking: Some(true),
                 ..Default::default()
             },
+            request_id: None,
         };
         let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         assert!(
@@ -601,6 +612,7 @@ mod tests {
             messages: vec![Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         assert_eq!(json["thinking"]["type"], "adaptive");
@@ -618,6 +630,7 @@ mod tests {
                 reasoning_effort: Some("high".into()),
                 ..Default::default()
             },
+            request_id: None,
         };
         let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         assert_eq!(json["thinking"]["type"], "adaptive");
@@ -677,6 +690,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         let inner = json["messages"][0]["content"][0]["content"]
@@ -710,6 +724,7 @@ mod tests {
             messages: vec![Message::tool_results(vec![result])],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         let inner = json["messages"][0]["content"][0]["content"]
@@ -733,6 +748,7 @@ mod tests {
             messages: vec![Message::user("hi")],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         assert!(

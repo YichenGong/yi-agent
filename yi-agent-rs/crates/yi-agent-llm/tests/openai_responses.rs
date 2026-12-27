@@ -31,6 +31,7 @@ fn simple_request() -> ProviderRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     }
 }
 

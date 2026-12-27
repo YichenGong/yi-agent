@@ -65,6 +65,7 @@ fn simple_request() -> ProviderRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     }
 }
 
@@ -387,6 +388,7 @@ async fn sends_system_message_as_role_system() {
         messages: vec![Message::system("be helpful"), Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     };
     let _ = provider.call_stream(req).await.expect("stream ok");
 }
@@ -464,6 +466,7 @@ async fn user_image_reaches_request_body_as_image_url() {
         }],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     };
     let _ = provider.call_stream(req).await.expect("stream ok");
 }
@@ -509,6 +512,7 @@ async fn tool_result_image_reaches_request_body_as_image_url() {
         }])],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     };
     let _ = provider.call_stream(req).await.expect("stream ok");
 }

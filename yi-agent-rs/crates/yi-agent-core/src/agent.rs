@@ -2111,6 +2111,7 @@ async fn prepare_think_request(
         messages: projected.messages,
         tools: visible_tool_schemas(ctx.tools, persistent_mode_active(ctx.config)),
         params: effective.gen_params.clone(),
+        request_id: None,
     };
     // Emit a heuristic prefill estimate so the status bar shows activity before
     // the provider returns real usage (OpenAI-compatible APIs only send usage at
@@ -9886,6 +9887,7 @@ mod tests {
             }],
             tools: Vec::new(),
             params: crate::provider::GenParams::default(),
+            request_id: None,
         };
         assert_eq!(
             estimate_prefill_tokens(&req),
@@ -9917,6 +9919,7 @@ mod tests {
             }],
             tools: Vec::new(),
             params: crate::provider::GenParams::default(),
+            request_id: None,
         };
         assert_eq!(
             estimate_prefill_tokens(&req),

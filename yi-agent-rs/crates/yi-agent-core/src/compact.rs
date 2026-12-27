@@ -501,6 +501,7 @@ async fn compact_session_with_budgets(
             messages: vec![Message::user(build_summary_prompt(session.messages()))],
             tools: vec![],
             params: config.gen_params.clone(),
+            request_id: None,
         })
         .await
         .map_err(AgentError::Provider)?;

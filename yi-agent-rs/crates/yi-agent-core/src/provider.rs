@@ -18,6 +18,9 @@ pub struct ProviderRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSchema>,
     pub params: GenParams,
+    /// Optional per-attempt correlation ID used by providers that support
+    /// server-side request cancellation (e.g. `X-Request-Id` + `/abort_requests`).
+    pub request_id: Option<String>,
 }
 
 /// Generation parameters (all optional, provider uses its defaults if None).
@@ -527,6 +530,16 @@ pub trait Provider: Send + Sync {
         req: ProviderRequest,
     ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError>;
 
+    /// Request server-side cancellation for an in-flight call identified by `request_id`.
+    ///
+    /// Returns `true` only when a cancellation request was actually dispatched and
+    /// acknowledged (2xx) by the server, signaling the caller to briefly keep the
+    /// original stream open and drain it to EOF so single-concurrency servers can
+    /// release their slot cleanly. Default implementation is a no-op returning `false`.
+    async fn abort_request(&self, _request_id: &str) -> bool {
+        false
+    }
+
     /// Convenience: accumulate stream into full response.
     async fn call(&self, req: ProviderRequest) -> Result<ProviderResponse, ProviderError> {
         let stream = self.call_stream(req).await?;
@@ -564,6 +577,7 @@ pub trait Provider: Send + Sync {
             messages: vec![Message::user(prompt)],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         };
         let resp = self.call(req).await?;
         let mut text = String::new();
@@ -595,6 +609,25 @@ mod tests {
             let events = self.events.clone();
             Ok(futures::stream::iter(events).boxed())
         }
+    }
+
+    #[tokio::test]
+    async fn default_abort_request_returns_false() {
+        let provider = MockProvider { events: vec![] };
+        assert!(!provider.abort_request("yi-test-1").await);
+    }
+
+    #[test]
+    fn provider_request_accepts_optional_request_id() {
+        let req = ProviderRequest {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            params: GenParams::default(),
+            request_id: Some("yi-req-123".into()),
+        };
+        assert_eq!(req.request_id.as_deref(), Some("yi-req-123"));
     }
 
     #[test]
@@ -783,6 +816,7 @@ mod tests {
             messages: vec![],
             tools: vec![],
             params: GenParams::default(),
+            request_id: None,
         }
     }
 
@@ -863,6 +897,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -900,6 +935,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -935,6 +971,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1053,6 +1090,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1151,6 +1189,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1212,6 +1251,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1276,6 +1316,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1321,6 +1362,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1357,6 +1399,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1390,6 +1433,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1407,6 +1451,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1435,6 +1480,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -1458,6 +1504,7 @@ mod tests {
                 messages: vec![],
                 tools: vec![],
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .unwrap();

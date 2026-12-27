@@ -299,6 +299,7 @@ pub async fn test_connection(settings: &ModelSettings) -> ConnectionOutcome {
             max_tokens: Some(1),
             ..Default::default()
         },
+        request_id: None,
     };
 
     match provider.call(request).await {

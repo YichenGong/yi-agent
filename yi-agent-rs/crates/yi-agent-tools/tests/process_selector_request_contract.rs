@@ -86,6 +86,7 @@ async fn process_selector_request_contract() {
                 messages: vec![Message::user("check tool schemas")],
                 tools: registry.schemas(),
                 params: GenParams::default(),
+                request_id: None,
             })
             .await
             .expect("mock provider call");

@@ -67,6 +67,7 @@ fn simple_request() -> ProviderRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     }
 }
 
@@ -286,6 +287,7 @@ async fn sends_system_message_as_top_level_system() {
         messages: vec![Message::system("be helpful"), Message::user("hi")],
         tools: vec![],
         params: GenParams::default(),
+        request_id: None,
     };
     let _ = provider.call_stream(req).await.expect("stream ok");
     // The mock only responds 200 if the body contained `"system":"be helpful"`.

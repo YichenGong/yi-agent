@@ -58,6 +58,7 @@ fn probe_request(model: &str, effort: Option<&str>) -> ProviderRequest {
             reasoning_effort: effort.map(str::to_string),
             ..Default::default()
         },
+        request_id: None,
     }
 }
 
@@ -710,6 +711,7 @@ mod tests {
                     reasoning_effort: Some("high".into()),
                     ..Default::default()
                 },
+                request_id: None,
             })
             .await;
         assert!(
