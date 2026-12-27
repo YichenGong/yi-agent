@@ -923,7 +923,16 @@ impl ProcessManager {
         // Enforce that the working directory stays inside the configured roots.
         // `resolve_and_check_roots` resolves relative paths against the primary
         // root, canonicalizes, and rejects `../`/absolute/symlink escapes.
-        let roots = self.sandbox.writable_roots();
+        // `SandboxPolicy::with_controller` sorts `writable_roots`, so an extra
+        // root can sort before `self.root`; pin `self.root` at index 0.
+        let mut roots = vec![self.root.clone()];
+        roots.extend(
+            self.sandbox
+                .writable_roots()
+                .iter()
+                .filter(|root| *root != &self.root)
+                .cloned(),
+        );
         let requested = match cwd {
             Some(path) => path.to_string_lossy().into_owned(),
             None => {
@@ -933,7 +942,7 @@ impl ProcessManager {
                     .map_err(|err| format!("invalid cwd {}: {err}", self.root.display()));
             }
         };
-        let resolved = match path_util::resolve_and_check_roots(roots, &requested) {
+        let resolved = match path_util::resolve_and_check_roots(&roots, &requested) {
             Ok(resolved) => resolved,
             Err(err) => {
                 // `resolve_and_check_roots` is file-oriented: it checks the
@@ -948,7 +957,7 @@ impl ProcessManager {
                 let canonical = candidate
                     .canonicalize()
                     .map_err(|_| format!("invalid cwd {requested}: {err}"))?;
-                if path_util::contained_in_any(&canonical, roots) {
+                if path_util::contained_in_any(&canonical, &roots) {
                     canonical
                 } else {
                     return Err(format!("invalid cwd {requested}: {err}"));
@@ -2362,6 +2371,29 @@ mod sleep_hardening_tests {
             .resolve_cwd(Some(&extra))
             .expect("extra writable root is a configured cwd root");
         assert_eq!(resolved, extra);
+    }
+
+    #[test]
+    fn resolve_cwd_resolves_relative_against_root_when_extra_root_sorts_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("zz-root");
+        let extra = base.join("aa-extra");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(extra.join("sub")).unwrap();
+        assert!(
+            extra < root,
+            "precondition: extra root must sort before the manager root"
+        );
+        let sandbox = SandboxPolicy::new(SandboxMode::WorkspaceWrite, &root, vec![extra.clone()]);
+        // `with_controller` sorts writable_roots, so `extra` becomes index 0.
+        assert_eq!(sandbox.writable_roots()[0], extra);
+        let manager = ProcessManager::with_sandbox(root.clone(), sandbox);
+
+        let resolved = manager
+            .resolve_cwd(Some(&PathBuf::from("sub")))
+            .expect("relative cwd under manager root must resolve");
+        assert_eq!(resolved, root.join("sub"));
     }
 
     #[test]
