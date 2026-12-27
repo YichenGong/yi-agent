@@ -159,6 +159,18 @@ pub struct Translator {
     /// 值更晚，另一端收到广播就 markRead 时写下的已读水位便盖不住它，重连后
     /// 蓝点复活。回合未结束时为 0。
     completed_at: i64,
+    /// 本轮开始时刻（墙钟 epoch 毫秒），由 [`Translator::set_turn`] 注入。
+    ///
+    /// 只用于 `turn/completed.started_at` 的透传与毫秒回退计算；单调时钟
+    /// `started_instant` 可用时优先用它。
+    started_at: Option<i64>,
+    /// 本轮开始的单调时钟，防墙钟回拨导致负耗时（spec §3.2.3）。
+    started_instant: Option<std::time::Instant>,
+    /// 本回合耗时（毫秒），在 [`Translator::finish_turn`] 里一次性定下。
+    ///
+    /// `set_turn` 显式清零（`None`），避免复用 `Translator` 时把上一轮的耗时
+    /// 带进下一轮。
+    duration_ms: Option<u64>,
     /// 本次 driver 启动前已落盘的最后一轮展示快照。
     ///
     /// **只用于展示**：在尚未产生本轮新 provider 用量时，`usage_notification`
@@ -197,6 +209,9 @@ impl Translator {
             inference_telemetry_gate: Arc::new(is_inference_telemetry_enabled),
             active_call_seq: 0,
             completed_at: 0,
+            started_at: None,
+            started_instant: None,
+            duration_ms: None,
             persisted_usage: None,
             interjection_meta: HashMap::new(),
         }
@@ -371,7 +386,12 @@ impl Translator {
         self.completed_at
     }
 
-    pub fn set_turn(&mut self, turn_id: String) {
+    pub fn set_turn(
+        &mut self,
+        turn_id: String,
+        started_at: Option<i64>,
+        started_instant: Option<std::time::Instant>,
+    ) {
         // 上一轮若以 Error / Cancelled 结束而没走到结算，在这里补上，累计不丢数。
         self.settle_snapshot();
         self.committed.add(&self.turn);
@@ -381,7 +401,31 @@ impl Translator {
         self.active_call_seq = 0;
         // 上一轮遗留的插话回显元数据（被取消、未消费）不能带进新的一轮。
         self.interjection_meta.clear();
+        // 计时状态同理必须归零：`completed_at` / `duration_ms` 是**回合内**事实，
+        // 复用 `Translator` 时读到上一轮的值会让 `turn/completed` 携带旧耗时
+        // （spec §3.2.3）。
+        self.completed_at = 0;
+        self.duration_ms = None;
+        self.started_at = started_at;
+        self.started_instant = started_instant;
         self.turn_id = turn_id;
+    }
+
+    /// 本回合耗时（毫秒，`finish_turn` 定下前为 `None`）。
+    ///
+    /// 调用方在收尾时用它落盘 `duration_ms`，与已经广播出去的
+    /// `turn/completed.duration_ms` 严格同源。
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    /// 计算本回合耗时：优先单调时钟，回退饱和墙钟减法（spec §3.2.3）。
+    fn compute_duration_ms(&self, completed_at: i64) -> Option<u64> {
+        if let Some(instant) = self.started_instant {
+            return Some(instant.elapsed().as_millis() as u64);
+        }
+        let started_at = self.started_at?;
+        Some(completed_at.saturating_sub(started_at).max(0) as u64)
     }
 
     fn alloc_item_id(&mut self) -> String {
@@ -486,6 +530,8 @@ impl Translator {
         self.finalize_open_tools(ToolStatus::Failed, out);
         // 先定下时刻，再发通知：落盘稍后会来取同一个值。
         self.completed_at = crate::thread_store::now_millis();
+        // 耗时同样只在这里定一次：广播与落盘必须同源。
+        self.duration_ms = self.compute_duration_ms(self.completed_at);
         out.push(Notification::TurnCompleted {
             thread_id: self.thread_id.clone(),
             turn_id: self.turn_id.clone(),
@@ -494,6 +540,8 @@ impl Translator {
             // 由 `finish_turn` 刚刚定下，落盘复用**同一个**值（见
             // `Translator::completed_at`）。这里绝不自取墙钟。
             completed_at: Some(self.completed_at),
+            started_at: self.started_at,
+            duration_ms: self.duration_ms,
         });
     }
 
@@ -888,7 +936,7 @@ mod tests {
 
     fn translator() -> Translator {
         let mut t = Translator::new("th1".into(), UsageTotals::default());
-        t.set_turn("turn1".into());
+        t.set_turn("turn1".into(), None, None);
         t
     }
 
@@ -1254,7 +1302,7 @@ mod tests {
         ));
 
         // 下一 turn：上一 turn 的序号不得泄漏，且 0 不产帧。
-        t.set_turn("u2".into());
+        t.set_turn("u2".into(), None, None);
         let d3 = t.on_event(AgentEvent::DecodeDelta("{\"a\":3}".into()));
         assert!(
             d3.is_empty(),
@@ -1893,7 +1941,7 @@ mod tests {
     #[test]
     fn totals_grow_on_message_start_before_output_arrives() {
         let mut t = Translator::new("th".into(), UsageTotals::default());
-        t.set_turn("a".into());
+        t.set_turn("a".into(), None, None);
         let out = t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
@@ -1923,7 +1971,7 @@ mod tests {
     #[test]
     fn totals_accumulate_across_calls_within_a_turn() {
         let mut t = Translator::new("th".into(), UsageTotals::default());
-        t.set_turn("a".into());
+        t.set_turn("a".into(), None, None);
         // 调用 1：input 100，随后补 output 10。
         t.on_event(AgentEvent::Usage {
             model: "m".into(),
@@ -1966,7 +2014,7 @@ mod tests {
     #[test]
     fn totals_keep_previous_turns_after_set_turn() {
         let mut t = Translator::new("th".into(), UsageTotals::default());
-        t.set_turn("a".into());
+        t.set_turn("a".into(), None, None);
         t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
@@ -1975,7 +2023,7 @@ mod tests {
                 ..Default::default()
             },
         });
-        t.set_turn("b".into());
+        t.set_turn("b".into(), None, None);
         let out = t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
@@ -2081,7 +2129,7 @@ mod tests {
         }
 
         // Starting a new turn and receiving a live usage event must not settle persisted_usage.
-        t.set_turn("turn-2".to_string());
+        t.set_turn("turn-2".to_string(), None, None);
         let events = t.on_event(AgentEvent::Usage {
             model: "claude-sonnet-4".to_string(),
             usage: TokenUsage {
@@ -2156,7 +2204,7 @@ mod tests {
     #[test]
     fn reset_totals_zeroes_everything_and_emits_a_zero_notice() {
         let mut t = Translator::new("th".into(), UsageTotals::default());
-        t.set_turn("a".into());
+        t.set_turn("a".into(), None, None);
         t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
@@ -2360,7 +2408,7 @@ mod tests {
                 ..Default::default()
             },
         });
-        t.set_turn("turn-2".into());
+        t.set_turn("turn-2".into(), None, None);
         let out = t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
@@ -2494,7 +2542,7 @@ mod tests {
     #[test]
     fn interjection_accepted_becomes_a_user_interjection_item() {
         let mut t = translator();
-        t.set_turn("turn-1".into());
+        t.set_turn("turn-1".into(), None, None);
         let out = t.on_event(AgentEvent::InterjectionAccepted {
             seq: 1,
             text: "also check the logs".into(),
@@ -2524,7 +2572,7 @@ mod tests {
     #[test]
     fn interjection_accepted_uses_registered_display_text_and_links() {
         let mut t = translator();
-        t.set_turn("turn-2".into());
+        t.set_turn("turn-2".into(), None, None);
         let link = crate::protocol::InlineLink {
             start: 2,
             end: 8,
@@ -2585,7 +2633,7 @@ mod tests {
     #[test]
     fn clearing_interjection_meta_falls_back_to_event_text() {
         let mut t = translator();
-        t.set_turn("turn-3".into());
+        t.set_turn("turn-3".into(), None, None);
         let link = crate::protocol::InlineLink {
             start: 2,
             end: 8,
@@ -2636,7 +2684,7 @@ mod tests {
     #[test]
     fn interjections_returned_is_reported_to_the_client() {
         let mut t = translator();
-        t.set_turn("turn-7".into());
+        t.set_turn("turn-7".into(), None, None);
         let out = t.on_event(AgentEvent::InterjectionsReturned {
             items: vec![
                 yi_agent_core::Interjection {
@@ -2672,7 +2720,7 @@ mod tests {
     #[test]
     fn set_turn_stamps_turn_id() {
         let mut t = Translator::new("th1".into(), UsageTotals::default());
-        t.set_turn("u1".into());
+        t.set_turn("u1".into(), None, None);
         let out = t.on_event(AgentEvent::Done {
             reason: DoneReason::EndTurn,
         });
@@ -2680,6 +2728,108 @@ mod tests {
             Notification::TurnCompleted { turn_id, .. } => assert_eq!(turn_id, "u1"),
             other => panic!("expected TurnCompleted, got {other:?}"),
         }
+    }
+
+    /// 复用 `Translator` 时 `set_turn` 必须显式清零旧 `completed_at` /
+    /// `duration_ms`，且 `finish_turn` 必须发出 `started_at` 与非负 `duration_ms`。
+    ///
+    /// 墙钟回拨场景（`started_at` 落在未来）下耗时必须优先取单调时钟
+    /// `Instant::elapsed()`，不能因饱和减法退化成 0。
+    ///
+    /// 断言走线协议 JSON（`Notification` 的内部 tag/content 形态：字段平铺在
+    /// 对象上），这样本用例在协议字段落地前也能编译并真实失败。
+    #[test]
+    fn set_turn_resets_completed_at_and_finish_turn_emits_monotonic_duration() {
+        let mut t = Translator::new("th1".into(), UsageTotals::default());
+        let started_at = crate::thread_store::now_millis();
+        t.set_turn(
+            "turn-1".into(),
+            Some(started_at),
+            Some(std::time::Instant::now()),
+        );
+        let out = t.on_event(AgentEvent::Done {
+            reason: DoneReason::EndTurn,
+        });
+        assert!(t.completed_at() > 0, "finish_turn must stamp completed_at");
+        let v = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(v["params"]["turn_id"], json!("turn-1"));
+        assert_eq!(
+            v["params"]["started_at"],
+            json!(started_at),
+            "finish_turn must emit started_at: {v}"
+        );
+        let duration = v["params"]["duration_ms"].as_u64().unwrap_or_else(|| {
+            panic!("finish_turn must emit duration_ms when timing was set: {v}")
+        });
+        assert!(
+            duration < 60_000,
+            "duration must be measured by the monotonic clock, got {duration}"
+        );
+
+        // 复用同一个 Translator 起下一轮：上一轮的 completed_at 绝不能残留。
+        let rolled_back_started_at = crate::thread_store::now_millis() + 3_600_000;
+        t.set_turn(
+            "turn-2".into(),
+            Some(rolled_back_started_at),
+            Some(std::time::Instant::now()),
+        );
+        assert_eq!(
+            t.completed_at(),
+            0,
+            "set_turn must reset completed_at on a reused Translator"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let out = t.on_event(AgentEvent::Done {
+            reason: DoneReason::EndTurn,
+        });
+        let v = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(v["params"]["turn_id"], json!("turn-2"));
+        assert_eq!(
+            v["params"]["started_at"],
+            json!(rolled_back_started_at),
+            "finish_turn must emit the new turn's started_at: {v}"
+        );
+        let d = v["params"]["duration_ms"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("finish_turn must emit duration_ms: {v}"));
+        // `started_at` 在未来（墙钟回拨）时，饱和减法只会给出 0；
+        // 单调时钟优先才能得到真实的小耗时。
+        assert!(
+            (5..60_000).contains(&d),
+            "a future started_at (wall-clock rollback) must not distort the \
+             monotonic duration, got {d}"
+        );
+
+        // 没有 `Instant` 时回退到 `completed_at - started_at` 的饱和减法，且不为负。
+        let past = crate::thread_store::now_millis() - 250;
+        t.set_turn("turn-3".into(), Some(past), None);
+        let out = t.on_event(AgentEvent::Done {
+            reason: DoneReason::EndTurn,
+        });
+        let v = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(v["params"]["started_at"], json!(past), "{v}");
+        let d = v["params"]["duration_ms"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the wall-clock fallback must still emit duration_ms: {v}"));
+        assert!(
+            (250..60_000).contains(&d),
+            "the wall-clock fallback must use completed_at - started_at, got {d}"
+        );
+
+        // 完全没有计时信息时不伪造 0：`duration_ms` / `started_at` 省略。
+        t.set_turn("turn-4".into(), None, None);
+        let out = t.on_event(AgentEvent::Done {
+            reason: DoneReason::EndTurn,
+        });
+        let v = serde_json::to_value(&out[0]).unwrap();
+        assert!(
+            v["params"].get("duration_ms").is_none(),
+            "without timing info, duration_ms must be omitted: {v}"
+        );
+        assert!(
+            v["params"].get("started_at").is_none(),
+            "without started_at, started_at must be omitted: {v}"
+        );
     }
 
     #[test]

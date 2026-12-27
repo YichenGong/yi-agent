@@ -328,6 +328,7 @@ impl LeadActionCtx<'_> {
             &Notification::TurnStarted {
                 thread_id: prepared.thread_id.clone(),
                 turn_id: prepared.turn_id.clone(),
+                started_at: Some(prepared.started_at),
             },
         )
         .await
@@ -381,6 +382,8 @@ impl LeadActionCtx<'_> {
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
             links: prepared.links,
+            started_at: Some(prepared.started_at),
+            started_instant: Some(prepared.started_instant),
         }) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {

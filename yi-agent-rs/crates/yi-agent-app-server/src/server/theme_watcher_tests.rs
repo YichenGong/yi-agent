@@ -114,7 +114,9 @@ fn notification_delivery_classifies_list_and_content() {
             turn_id: "u".into(),
             status: crate::protocol::TurnStatus::Completed,
             error: None,
-            completed_at: None
+            completed_at: None,
+            started_at: None,
+            duration_ms: None,
         }
         .delivery(),
         Delivery::List
@@ -177,6 +179,8 @@ async fn list_layer_is_always_delivered_while_content_is_filtered() {
             status: crate::protocol::TurnStatus::Completed,
             error: None,
             completed_at: None,
+            started_at: None,
+            duration_ms: None,
         },
     )
     .await

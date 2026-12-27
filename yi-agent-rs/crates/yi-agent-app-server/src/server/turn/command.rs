@@ -212,6 +212,9 @@ pub(crate) async fn apply_session_command(
                 None,
                 // 不是回合结束（turn_id 为 None），完成时刻不写盘；传 0 明示。
                 0,
+                // 同理：会话命令不属于任何回合，不带计时。
+                None,
+                None,
                 None,
                 &[],
                 &[],
@@ -289,6 +292,9 @@ pub(crate) async fn apply_session_command(
                 None,
                 // 不是回合结束（turn_id 为 None），完成时刻不写盘；传 0 明示。
                 0,
+                // 同理：会话命令不属于任何回合，不带计时。
+                None,
+                None,
                 None,
                 &[],
                 &[],
@@ -520,6 +526,9 @@ pub(crate) async fn apply_session_command(
                 None,
                 // 不是回合结束（turn_id 为 None），完成时刻不写盘；传 0 明示。
                 0,
+                // 同理：会话命令不属于任何回合，不带计时。
+                None,
+                None,
                 None,
                 &[],
                 &[],

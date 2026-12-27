@@ -333,7 +333,18 @@ pub enum Notification {
         request_token: String,
     },
     #[serde(rename = "turn/started")]
-    TurnStarted { thread_id: String, turn_id: String },
+    TurnStarted {
+        thread_id: String,
+        turn_id: String,
+        /// 本轮开始时刻（墙钟 epoch 毫秒），与落盘的 `started_at` 同源。
+        ///
+        /// 可选：旧服务端不发这个字段，客户端退回自己的墙钟（实时计时仍可工作），
+        /// 不构成破坏性协议变更。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number | null")]
+        started_at: Option<i64>,
+    },
     #[serde(rename = "thread/status/updated")]
     ThreadStatusUpdated {
         thread_id: String,
@@ -586,6 +597,21 @@ pub enum Notification {
         #[ts(optional)]
         #[ts(type = "number | null")]
         completed_at: Option<i64>,
+        /// 本轮开始时刻（epoch 毫秒），与 `turn/started.started_at` 同源。
+        ///
+        /// 可选：旧服务端不发这个字段，客户端退回 `turn/started` 或墙钟。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number | null")]
+        started_at: Option<i64>,
+        /// 本轮耗时（毫秒），优先取单调时钟差以防墙钟回拨。
+        ///
+        /// 可选：旧服务端不发这个字段，客户端按 `completed_at - started_at`
+        /// 饱和兜底；永不出现负值。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number | null")]
+        duration_ms: Option<u64>,
     },
     /// Mid-turn user messages the server could not consume, handed back so the
     /// client can restore them to the input box. Carries the `tag` ids, because
@@ -1814,6 +1840,7 @@ mod tests {
         let n = Notification::TurnStarted {
             thread_id: "t1".into(),
             turn_id: "u1".into(),
+            started_at: None,
         };
         let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
         assert_eq!(v["jsonrpc"], JSONRPC_VERSION);
@@ -1865,6 +1892,8 @@ mod tests {
             status: TurnStatus::Completed,
             error: None,
             completed_at: None,
+            started_at: None,
+            duration_ms: None,
         };
         let v: Value = serde_json::to_value(&n).unwrap();
         assert_eq!(v["params"]["status"], "completed");

@@ -73,6 +73,10 @@ pub(crate) struct PreparedTurn {
     pub(crate) links: Vec<crate::protocol::InlineLink>,
     pub(crate) activate: Option<Arc<ThreadRoot>>,
     pub(crate) status_handle: Arc<std::sync::Mutex<ThreadStatus>>,
+    /// 本轮开始时刻（墙钟 epoch 毫秒，spec §3.2.3）。`turn/started` 与落盘共用。
+    pub(crate) started_at: i64,
+    /// 本轮开始的单调时钟，供 `Translator::finish_turn` 计算非负耗时。
+    pub(crate) started_instant: std::time::Instant,
 }
 /// 解析本轮图片编码应使用的最大长边。
 ///
@@ -120,6 +124,10 @@ pub(crate) async fn prepare_turn_core(
     }
 
     let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+    // 起轮即定下计时锚点（spec §3.2.3）：墙钟用于展示/落盘，单调时钟用于算耗时。
+    // 两者都在占位之前取，才是真正的「本轮开始」。
+    let started_at = crate::thread_store::now_millis();
+    let started_instant = std::time::Instant::now();
     // 内层作用域:让 `&mut threads` 的借用先结束(下面复制附件还要再借一次)。
     let (prompt_tx, status_handle, cwd) = {
         let Some(session) = threads.get_mut(&thread_id) else {
@@ -339,6 +347,8 @@ pub(crate) async fn prepare_turn_core(
         links,
         activate,
         status_handle,
+        started_at,
+        started_instant,
     })
 }
 /// 把 `prepare_turn_core` 的失败翻成 6a 建立的错误响应(逐字不变)。
@@ -501,6 +511,7 @@ async fn start_turn_core_inner(
         &Notification::TurnStarted {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
+            started_at: Some(prepared.started_at),
         },
     )
     .await
@@ -573,6 +584,8 @@ async fn start_turn_core_inner(
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
             links: prepared.links,
+            started_at: Some(prepared.started_at),
+            started_instant: Some(prepared.started_instant),
         })
         .await
         .is_err()

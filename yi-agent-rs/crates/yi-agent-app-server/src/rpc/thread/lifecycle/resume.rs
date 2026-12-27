@@ -699,6 +699,9 @@ async fn replay_history(
                 // 崩溃那轮从未走到收尾，meta 里没有它的完成时间；
                 // 回放这一刻即客户端「得知它结束」的时刻。
                 completed_at: Some(crate::thread_store::now_millis()),
+                // 崩溃那轮没有可信的计时：不伪造 started_at / duration_ms。
+                started_at: None,
+                duration_ms: None,
             },
             false,
         )

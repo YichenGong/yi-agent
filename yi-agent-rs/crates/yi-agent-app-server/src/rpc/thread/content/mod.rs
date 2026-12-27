@@ -157,6 +157,14 @@ fn read_items_result(
             serde_json::to_value(crate::protocol::WireSubagentTotals::from(totals))
                 .unwrap_or(serde_json::Value::Null);
     }
+    // 每回合耗时同样「有才给」：没有 timing 记录（空会话 / 旧历史）时整键省略，
+    // 老服务端与空会话的响应因此与之前逐字节一致。键名 camelCase，条目内部沿用
+    // `TurnTimingRecord` 的 snake_case 字段（`turn_id` / `started_at` /
+    // `completed_at` / `duration_ms`），缺省字段由 `skip_serializing_if` 省掉。
+    if !page.turn_timings.is_empty() {
+        result["turnTimings"] =
+            serde_json::to_value(&page.turn_timings).unwrap_or(serde_json::Value::Null);
+    }
     result
 }
 
@@ -614,6 +622,54 @@ mod read_items_tests {
         let mut p = page();
         p.anchor_missing = true;
         assert_eq!(read_items_result(p, None)["anchorMissing"], json!(true));
+    }
+
+    /// `turnTimings` 同样「有才给」：没有 timing 记录时整键省略（老响应与空会话的
+    /// 响应逐字节不变）；有记录时键名 camelCase、条目沿用 `TurnTimingRecord` 的
+    /// snake_case 字段，进行中记录省略 `completed_at` / `duration_ms`。
+    #[test]
+    fn read_items_result_includes_turn_timings_only_when_present() {
+        let without = read_items_result(page(), None);
+        assert!(
+            without.get("turnTimings").is_none(),
+            "空 turn_timings 时必须省略该键: {without}"
+        );
+
+        let mut p = page();
+        p.turn_timings = vec![
+            crate::thread_store::TurnTimingRecord {
+                turn_id: "turn-done".into(),
+                started_at: 1_000,
+                completed_at: Some(2_500),
+                duration_ms: Some(1_500),
+            },
+            crate::thread_store::TurnTimingRecord {
+                turn_id: "turn-live".into(),
+                started_at: 3_000,
+                completed_at: None,
+                duration_ms: None,
+            },
+        ];
+        let result = read_items_result(p, None);
+        let timings = result["turnTimings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("turnTimings must be an array: {result}"));
+        assert_eq!(timings.len(), 2);
+        assert_eq!(timings[0]["turn_id"], json!("turn-done"));
+        assert_eq!(timings[0]["started_at"], json!(1_000));
+        assert_eq!(timings[0]["completed_at"], json!(2_500));
+        assert_eq!(timings[0]["duration_ms"], json!(1_500));
+        assert_eq!(timings[1]["turn_id"], json!("turn-live"));
+        assert!(
+            timings[1].get("completed_at").is_none(),
+            "an in-progress timing must omit completed_at: {timings:?}"
+        );
+        assert!(
+            timings[1].get("duration_ms").is_none(),
+            "an in-progress timing must omit duration_ms: {timings:?}"
+        );
+        // 其余契约键不受影响。
+        assert_eq!(result["totalCount"], json!(9));
     }
 
     /// `subagentTotals` 是尽力而为的附加键：有值才出现，`None` 时整键省略，

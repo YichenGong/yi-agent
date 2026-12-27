@@ -84,6 +84,9 @@ pub(crate) async fn fail_announced_turn(
             status: crate::protocol::TurnStatus::Failed,
             error: Some(error.to_string()),
             completed_at: Some(completed_at),
+            // 这条路是「还没真正起轮 / 起轮失败」的收口：没有可靠的本轮计时。
+            started_at: None,
+            duration_ms: None,
         },
     )
     .await

@@ -3019,6 +3019,8 @@ pub(crate) fn plain_prompt(turn_id: &str) -> crate::session::TurnPrompt {
         image_refs: Vec::new(),
         display_text: "继续".into(),
         links: Vec::new(),
+        started_at: None,
+        started_instant: None,
     }
 }
 
