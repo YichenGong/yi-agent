@@ -238,8 +238,10 @@ export function ThreadDetailPanel({
   // 画的，于是上下两条边被裁掉。负偏移等于环宽（2px）时整圈都落在 border box
   // 之内，裁不到。这与 `SubagentRail` 的行、筛选按钮是同一套约定。
   const tabClass = (t: Tab) =>
-    `shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-xs focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle ${
-      tab === t ? "bg-panel text-fg" : "text-fg-muted hover:text-fg"
+    `shrink-0 whitespace-nowrap border-b-2 px-1.5 py-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle ${
+      tab === t
+        ? "border-accent-solid font-medium text-accent-fg"
+        : "border-transparent text-fg-muted hover:text-fg"
     }`;
 
   // 有活跃子 agent 时 Tab 栏也要能看出来：栏收起时那是状态栏入口的事，
@@ -271,7 +273,7 @@ export function ThreadDetailPanel({
           className="absolute inset-y-0 left-0 z-30 w-1.5 cursor-col-resize hover:bg-raised/50"
         />
       )}
-      <div className="flex items-center justify-between gap-1 py-1.5 pl-2 pr-1.5">
+      <div className="flex items-center justify-between gap-1 border-b border-line px-2.5">
         {/*
           标签条自己横向滚动：这是兜底，不是主路径。260px + 大字号下三个标签
           刚好放得进一行，而标签一旦长过可用宽度（计数变多、文案变长），横滑至少
