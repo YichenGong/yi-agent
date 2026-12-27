@@ -328,6 +328,14 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "chat.side.backTitle": "Exit the side conversation and return to the main session: {title}",
   "chat.side.backTitleNoParent": "Exit the side conversation and return to the main session",
 
+  // —— Collapsible turn process (experimental `collapsible_turn_process`) ——
+  "chat.turnProcess.working": "Working · {duration}",
+  "chat.turnProcess.workingNoTimer": "Working",
+  "chat.turnProcess.completedWithDuration": "Worked for {duration}",
+  "chat.turnProcess.completedStepsOnly": "Execution process ({count} steps)",
+  "chat.turnProcess.stepsMeta": "{count} tool calls",
+  "chat.turnProcess.toggleAria": "Expand or collapse the execution process",
+
   // ══════════════════════════════════════════════════════════════════════════
   // input.*
   // ══════════════════════════════════════════════════════════════════════════
