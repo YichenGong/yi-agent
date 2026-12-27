@@ -200,6 +200,10 @@ pub struct RuntimeConfig {
     pub sandbox_promotable: bool,
     pub sandbox: yi_agent_tools::SandboxMode,
     pub sandbox_writable_roots: Vec<PathBuf>,
+    /// Windows strict sandbox: when `true`, restricted sandbox modes fail closed
+    /// instead of running unsandboxed. Defaults to `false` so Windows works out
+    /// of the box (with a visible no-isolation notice).
+    pub windows_strict_sandbox: bool,
     pub skills_catalog_budget: usize,
     /// True if user explicitly set the budget via CLI flag or env var (skips interactive prompt).
     pub skills_catalog_budget_explicit: bool,
@@ -502,6 +506,13 @@ impl RuntimeConfig {
                 .map(|v| v == "true")
                 .unwrap_or(false);
 
+        // Windows strict sandbox escape hatch: opt *out* of the default
+        // unsandboxed behaviour on Windows (fail closed instead). Only the
+        // literal `true` enables it, matching `YI_AGENT_YOLO`.
+        let windows_strict_sandbox = std::env::var("YI_AGENT_WINDOWS_STRICT_SANDBOX")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+
         // 只有 override / 真实 env 算「显式指定启动姿态」，永不被运行期提权。
         // settings.json 的沙箱是长住偏好，仍可提权（`promotable`）。
         let sandbox_source = resolved
@@ -620,6 +631,7 @@ impl RuntimeConfig {
                 sandbox_promotable,
                 sandbox,
                 sandbox_writable_roots,
+                windows_strict_sandbox,
                 skills_catalog_budget,
                 skills_catalog_budget_explicit,
                 model_injected,
@@ -688,6 +700,16 @@ pub(crate) fn sample_config_for_side_test() -> RuntimeConfig {
     sample_config()
 }
 
+/// Whether Windows restricted modes should run unsandboxed by default.
+///
+/// Always `true`: production assembly wires `.with_windows_allow_unsandboxed(!cfg.windows_strict_sandbox)`,
+/// so the default (`windows_strict_sandbox = false`) opts Windows into running
+/// without an OS-level filesystem/network sandbox, with a visible notice. Setting
+/// `windows_strict_sandbox = true` flips restricted modes back to fail-closed.
+pub fn windows_default_allow_unsandboxed() -> bool {
+    true
+}
+
 #[cfg(test)]
 pub(crate) fn sample_config() -> RuntimeConfig {
     RuntimeConfig {
@@ -715,6 +737,7 @@ pub(crate) fn sample_config() -> RuntimeConfig {
         sandbox_promotable: true,
         sandbox: yi_agent_tools::SandboxMode::WorkspaceWrite,
         sandbox_writable_roots: Vec::new(),
+        windows_strict_sandbox: false,
         skills_catalog_budget: 8192,
         skills_catalog_budget_explicit: false,
         model_injected: false,
@@ -802,6 +825,7 @@ mod tests {
             "YI_AGENT_MODEL",
             "YI_AGENT_WORKDIR",
             "YI_AGENT_YOLO",
+            "YI_AGENT_WINDOWS_STRICT_SANDBOX",
             "YI_AGENT_SANDBOX",
             "YI_AGENT_MAX_TURNS",
             "YI_AGENT_SYSTEM_PROMPT",
@@ -833,6 +857,7 @@ mod tests {
             "YI_AGENT_MODEL",
             "YI_AGENT_WORKDIR",
             "YI_AGENT_YOLO",
+            "YI_AGENT_WINDOWS_STRICT_SANDBOX",
             "YI_AGENT_SANDBOX",
             "YI_AGENT_MAX_TURNS",
             "YI_AGENT_SYSTEM_PROMPT",
@@ -2088,6 +2113,28 @@ mod tests {
         let _env = isolated_config_env();
         let cfg = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
         assert!(cfg.sandbox_promotable);
+    }
+
+    #[test]
+    fn windows_strict_sandbox_is_false_by_default() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = isolated_config_env();
+        let cfg = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
+        assert!(!cfg.windows_strict_sandbox);
+        assert!(windows_default_allow_unsandboxed());
+    }
+
+    #[test]
+    fn windows_strict_sandbox_true_via_environment_switches_off_the_opt_in() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = isolated_config_env();
+        env.set("YI_AGENT_WINDOWS_STRICT_SANDBOX", "true");
+        let cfg = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
+        assert!(cfg.windows_strict_sandbox);
     }
 
     #[test]

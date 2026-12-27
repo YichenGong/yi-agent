@@ -223,6 +223,10 @@ impl DelegationReattacher {
             yi_agent_core::autonomy::YoloSwitch::new(self.thread_cfg.yolo),
             self.thread_cfg.sandbox,
             self.thread_cfg.sandbox_promotable,
+        )
+        .with_windows_allow_unsandboxed(
+            yi_agent_runtime::config::windows_default_allow_unsandboxed()
+                && !self.thread_cfg.windows_strict_sandbox,
         );
         yi_agent_subagent::register_application_subagent_tools_in_thread(
             registry,
