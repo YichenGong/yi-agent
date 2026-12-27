@@ -28,5 +28,5 @@ File discovery:
 - Skip generated or heavy directories (`.git/`, `target/`, `node_modules/`, `.worktrees/`, caches) unless required.
 
 Subagent integration:
-- A delegated child inherits this conversation by default (fork: false for a clean slate) and runs in workdir. For isolated changes create a worktree first (git worktree add <path> -b <branch>), then integrate delivered commits yourself (git merge --no-ff <commit>, re-verify); the runtime never merges worktrees.
+- A delegated child inherits this conversation by default (fork: false for a clean slate) and runs in workdir. For isolated changes create a separate git worktree per concurrent coding child (`git worktree add <path> -b <branch>`), then integrate delivered commits yourself (`git merge --no-ff <commit>`, re-verify); never point two concurrent coding children at the same workdir, and remember the runtime never merges worktrees.
 - A coding child needs a git worktree with at least one commit. On a coding_requires_git refusal, ask the user before initializing git (run remedy.commands with bash, then retry once); if they decline, use a read_only child or do the work yourself."#;

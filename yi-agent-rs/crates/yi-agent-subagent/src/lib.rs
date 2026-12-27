@@ -1665,6 +1665,10 @@ mod tests {
             workdir.contains("commit"),
             "a repository with no commit still fails, so the description must say so: {workdir}"
         );
+        assert!(
+            workdir.contains("own") && workdir.contains("concurrent"),
+            "workdir description must tell the model each concurrent coding child needs its own worktree: {workdir}"
+        );
     }
 
     #[tokio::test]

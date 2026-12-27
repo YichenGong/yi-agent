@@ -621,13 +621,14 @@ fn subagent_role_names() -> String {
 ///
 /// `DaemonSpawnAgentTool` 的两个 `DelegationDialect` 分支共用这一份，避免文案漂移。
 pub(crate) fn spawn_agent_description() -> &'static str {
-    "Create an asynchronously scheduled direct child agent. A 'coding' child needs a git \
-     worktree with at least one commit; when the spawn is refused with 'coding_requires_git', \
-     ask the user whether to create one there, and do not retry a coding spawn in this session \
-     once they decline. The task tree is only two levels deep (root -> child -> leaf): an agent \
-     that is already a leaf cannot spawn, so do that work yourself instead. Pass an optional `role` \
-     ('explore', 'plan', 'coding', 'review', 'chore') to run the child on that role's configured model; \
-     omit it for a general child."
+    "Create an asynchronously scheduled direct child agent. A 'coding' child needs its own \
+     dedicated git worktree with at least one commit (never share one workdir across concurrent \
+     coding children); when the spawn is refused with 'coding_requires_git', ask the user whether \
+     to create one there, and do not retry a coding spawn in this session once they decline. The \
+     task tree is only two levels deep (root -> child -> leaf): an agent that is already a leaf \
+     cannot spawn, so do that work yourself instead. Pass an optional `role` ('explore', 'plan', \
+     'coding', 'review', 'chore') to run the child on that role's configured model; omit it for a \
+     general child."
 }
 
 /// `spawn_agent` 的 JSON schema。
@@ -646,7 +647,7 @@ pub(crate) fn spawn_agent_schema() -> serde_json::Value {
             },
             "workdir": {
                 "type": "string",
-                "description": "Directory the child works in. Required for 'coding': it must be inside a git worktree that already has a commit. Create it yourself with `git worktree add <path> -b <branch>` first, or after the user agrees to initialize the project with `git init` plus an initial commit. Omit it for 'read_only': a read-only child runs in your own position and works in non-git directories."
+                "description": "Directory the child works in. Required for 'coding': it must be inside a git worktree that already has a commit, and each concurrent 'coding' child must have its own dedicated worktree (spawning two concurrent 'coding' children in the same workdir is rejected; create separate worktrees with `git worktree add <path> -b <branch>` or wait for the active coding child to finish before reusing a workdir). Create it yourself with `git worktree add <path> -b <branch>` first, or after the user agrees to initialize the project with `git init` plus an initial commit. Omit it for 'read_only': a read-only child runs in your own position and works in non-git directories."
             },
             "fork": {
                 "type": "boolean",
