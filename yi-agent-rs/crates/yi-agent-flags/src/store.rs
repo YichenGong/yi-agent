@@ -167,7 +167,7 @@ pub fn write_at(path: &Path, name: &str, enabled: bool) -> Result<(), FlagError>
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&document).unwrap())
         .map_err(FlagError::Io)?;
-    std::fs::rename(&tmp, path).map_err(FlagError::Io)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path).map_err(FlagError::Io)
 }
 
 /// 列出全部注册项及其生效值。

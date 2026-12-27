@@ -263,7 +263,7 @@ impl McpCache {
         // 空缓存,下一轮全体重探,代价很高。
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-        if let Err(e) = std::fs::rename(&tmp, &path) {
+        if let Err(e) = yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &path) {
             // 失败时清掉临时文件,别在 `.yi-agent/` 里留垃圾。
             let _ = std::fs::remove_file(&tmp);
             return Err(e).with_context(|| format!("rename to {}", path.display()));

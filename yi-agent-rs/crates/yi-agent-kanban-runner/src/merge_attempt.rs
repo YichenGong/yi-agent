@@ -165,7 +165,7 @@ pub fn save(state_dir: &Path, record: &MergeAttemptRecord) -> Result<(), String>
         file.sync_all()
             .map_err(|error| format!("could not flush {}: {error}", temp.display()))?;
     }
-    std::fs::rename(&temp, &path).map_err(|error| {
+    yi_agent_paths::fs_atomic::replace_file_atomic(&temp, &path).map_err(|error| {
         format!(
             "could not replace the merge attempt record {}: {error}",
             path.display()

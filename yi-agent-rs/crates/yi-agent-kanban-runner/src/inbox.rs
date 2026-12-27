@@ -410,6 +410,7 @@ fn reject(inbox: &Path, path: &Path, name: &str) {
         return;
     }
     let target = rejected.join(format!("{name}.json"));
+    // 源文件移动（inbox → rejected）：失败时保留原投递文件。
     let _ = std::fs::rename(path, target);
 }
 

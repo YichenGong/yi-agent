@@ -335,7 +335,7 @@ impl PermissionChecker {
         // 原子写入:先写临时文件,再 rename(同一文件系统内 rename 是原子的)
         let tmp_path = dir.join("permissions.toml.tmp");
         std::fs::write(&tmp_path, &toml_str)?;
-        std::fs::rename(&tmp_path, &path)
+        yi_agent_paths::fs_atomic::replace_file_atomic(&tmp_path, &path)
     }
 
     pub async fn load(workdir: &std::path::Path) -> Result<PermissionsConfig, String> {

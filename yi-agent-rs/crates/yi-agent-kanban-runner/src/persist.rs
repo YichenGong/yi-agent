@@ -68,7 +68,7 @@ pub fn save_board(path: &Path, board: &Board) -> Result<(), PersistError> {
         file.write_all(&json).map_err(PersistError::Io)?;
         file.sync_all().map_err(PersistError::Io)?;
     }
-    std::fs::rename(&temp, path).map_err(PersistError::Io)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&temp, path).map_err(PersistError::Io)
 }
 
 /// 看板数据的互斥门。语义与 `plugin.lock` **不同**：那把锁表达「谁是推进者」

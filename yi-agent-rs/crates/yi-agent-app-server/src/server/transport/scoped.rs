@@ -24,6 +24,37 @@ use crate::server::{
 /// 正常 EOF 下毫秒级完成；仅当对端 stdout 管道卡死时触发超时强停，防止进程挂死。
 const STDOUT_PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// 显式开启局域网直连（绑 `0.0.0.0`）的环境变量名。
+///
+/// 默认只绑 `127.0.0.1`：桌面与中继桥都走环回，无需对整个局域网开放入站口。
+/// 仅当进程环境里显式设成真值（`1`/`true`/`yes`/`on`，大小写不敏感）时才恢复
+/// `0.0.0.0` 监听，并让 `initialize` 下发 `lanUrls`。
+const LAN_DIRECT_OPT_IN_ENV: &str = "YI_AGENT_LAN_DIRECT";
+
+/// 解析 LAN 直连 opt-in 的原始值（纯函数，便于单测，不触碰进程环境）。
+fn lan_direct_opt_in_value(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// 当前进程是否显式开启了 LAN 直连。
+fn lan_direct_opt_in() -> bool {
+    lan_direct_opt_in_value(std::env::var(LAN_DIRECT_OPT_IN_ENV).ok().as_deref())
+}
+
+/// 按 opt-in 状态绑定 WS 前端 listener：默认 `127.0.0.1:0`，显式开启 LAN 直连
+/// 时才走既有的 `0.0.0.0` 绑定（默认端口 + 占用回退）。
+async fn bind_ws_relay_listener(lan_direct: bool) -> std::io::Result<tokio::net::TcpListener> {
+    if lan_direct {
+        crate::lan_direct::bind_lan_ws_listener(crate::lan_direct::DEFAULT_LAN_WS_PORT).await
+    } else {
+        tokio::net::TcpListener::bind(("127.0.0.1", 0)).await
+    }
+}
+
 /// 在有限预算内等待 stdout 出口泵排空并退出。
 ///
 /// 返回 `true` 表示泵已正常结束（已入队帧全部写出）；`false` 表示预算内仍未
@@ -221,10 +252,11 @@ where
     migrate_legacy_resident_requests_on_startup(&resident_dir);
     // 与 `run` 一致:启动期静默清理历史后台值守 LaunchAgent(非阻塞、幂等)。
     cleanup_legacy_watchman_on_startup();
-    // 监听 `0.0.0.0`：同一个前端既服务中继桥的环回连接，也服务同局域网手机的
-    // 直连。准入不变——每条入站连接照样过 `PairingState::authenticate`。
-    let listener =
-        crate::lan_direct::bind_lan_ws_listener(crate::lan_direct::DEFAULT_LAN_WS_PORT).await?;
+    // 默认只监听 `127.0.0.1`：同一个前端服务中继桥的环回连接即可，无需把入站
+    // 口暴露给整个局域网。只有显式 opt-in（[`LAN_DIRECT_OPT_IN_ENV`]）才恢复
+    // `0.0.0.0` 监听并由 `initialize` 下发 `lanUrls`。准入不变——每条入站连接
+    // 照样过 `PairingState::authenticate`。
+    let listener = bind_ws_relay_listener(lan_direct_opt_in()).await?;
     serve_scoped_core(
         reader,
         writer,
@@ -467,7 +499,9 @@ where
         let device_clients = install_device_registry(Arc::new(StdMutex::new(HashMap::new())));
         // axum 前端:握手鉴权、升级后把每条连接登记为 `ws-<uuid>`/Control,并把
         // 帧灌进**同一个** `inbound_tx`、把出站登记进**同一个** hub。
-        frontend = Some(crate::ws::attach_ws_frontend(
+        // 浏览器入口默认开启同源校验：跨站页面不得驱动 `/ws` 的配对兑换与
+        // token 认证握手。原生客户端不带 `Origin`，按同源放行。
+        frontend = Some(crate::ws::attach_ws_frontend_with_options(
             listener,
             Arc::clone(&hub),
             inbound_tx.clone(),
@@ -475,6 +509,10 @@ where
             Arc::clone(&client_initialized),
             device_clients,
             Arc::clone(&pairing),
+            crate::ws::WsFrontendOptions {
+                require_same_origin: true,
+            },
+            None,
         ));
         // 中继客户端是 **outbound** 连接,不新增入站端口。仅在给了 `relay_url` 时
         // 才起(生产路径);单测传 `None`,自己用共享 `pairing` 铸出的 token 连前端。
@@ -550,6 +588,46 @@ mod drain_tests {
             drain_stdout_pump(pump, Duration::from_secs(1)).await,
             "normal stdout pump should finish cleanly within timeout"
         );
+    }
+
+    #[test]
+    fn lan_direct_opt_in_only_accepts_explicit_truthy_values() {
+        for raw in [
+            Some("1"),
+            Some("true"),
+            Some(" TRUE "),
+            Some("yes"),
+            Some("On"),
+        ] {
+            assert!(
+                lan_direct_opt_in_value(raw),
+                "{raw:?} must enable LAN direct"
+            );
+        }
+        for raw in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("nope"),
+        ] {
+            assert!(
+                !lan_direct_opt_in_value(raw),
+                "{raw:?} must stay loopback-only"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn default_ws_relay_listener_binds_loopback_only() {
+        let listener = bind_ws_relay_listener(false).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(
+            addr.ip().is_loopback(),
+            "default listener must be loopback, got {addr}"
+        );
+        assert_ne!(addr.port(), 0);
     }
 
     #[tokio::test]

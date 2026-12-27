@@ -382,7 +382,7 @@ impl ConcurrencyCalendar {
             std::process::id()
         ));
         std::fs::write(&tmp, self.to_toml())?;
-        std::fs::rename(&tmp, &path)
+        yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &path)
     }
 
     /// 项目层只写与配额无关的三个字段。
@@ -401,7 +401,7 @@ impl ConcurrencyCalendar {
             self.interval_secs, self.archive_grace_hours, self.instance_wait_secs
         );
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)
+        yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &path)
     }
 
     /// 旧名：写全局那份。留着只为不让既有调用点在这次改造里全部改签名。
