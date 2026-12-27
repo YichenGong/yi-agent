@@ -920,7 +920,7 @@ impl BoardService {
         //     回合，所以也要余量；与合并共用「一拍最多一个动作」——合并刚派过
         //     的动作已经返回，本拍不会再派恢复。
         if budget > 0
-            && let Some(action) = self.promote_stale_resume_queue(capabilities)
+            && let Some(action) = self.promote_stale_resume_queue(limit, capabilities)
         {
             return Ok(Some(action));
         }
@@ -1543,10 +1543,18 @@ impl BoardService {
     /// 用户可能刚打开会话让它回到热表、或卡片已转状态——那些情况安静跳过，不派
     /// 过期动作。宿主声明不支持 `resume_append` 时把卡转 `NeedsYou` 并说明原因，
     /// 继续看下一张，绝不退化成 `Launch`（那会新起替换会话）。
+    ///
+    /// 与 `promote_merge_queue` 一样，派发前必须先在全局租约池里拿到一个**机器
+    /// 名额**：恢复后的续跑是一次真实的模型回合，吃的是同一份额度。没有名额
+    /// 就整拍不推进、把请求放回队首；绝不无账号地交出去（跨实例配额会被超发）。
     fn promote_stale_resume_queue(
         &self,
+        limit: u16,
         capabilities: &DriverCapabilities,
     ) -> Option<DriverAction> {
+        // 拿不到全局租约目录就不能派发（与 `promote_merge_queue` 同一条底线）：
+        // 请求留在队里，下一拍再试，绝不做无账的派发。
+        let leases_dir = self.leases_dir.clone()?;
         loop {
             // 短锁弹出队首，随即放锁再读盘。
             let card_id = {
@@ -1617,15 +1625,51 @@ impl BoardService {
                 expected_workdir: workdir.clone(),
                 merge_queued_at: None,
             };
-            // 同一张卡已经有在飞的 `ResumeForStale`：幂等跳过，不重复派发。
-            let inserted = {
+            // a) 会话名额。已在飞的重复请求不领第二份；已经在跑的卡（观测仍说它
+            //    占着槽）`reconcile_leases` 已经给它记过一份。拿不到名额就整拍
+            //    不推进：池子满时换一张卡也一样拿不到，把请求放回队首，下一拍再试。
+            let (already_in_flight, already_leased) = {
+                let inner = self.lock();
+                let already_in_flight = inner.pending_actions.values().any(|pending| {
+                    pending.kind == PendingKind::ResumeForStale && pending.card_id == card.id
+                });
+                (already_in_flight, inner.leases.contains_key(&card.id))
+            };
+            if already_in_flight {
+                continue;
+            }
+            let lease = if already_leased {
+                None
+            } else {
+                match lease::acquire_in(&leases_dir, limit as usize) {
+                    Some(lease) => Some(lease),
+                    None => {
+                        self.lock().pending_stale_resumes.push_front(card_id);
+                        return None;
+                    }
+                }
+            };
+            // 名额与待办必须在**同一个短锁**里提交，且提交前重验在飞判重：另一拍
+            // 可能刚插入同一张卡的 `ResumeForStale`，此时本次刚领的租约留到锁外
+            // drop 并跳过，绝不覆盖既有动作，也不覆盖既有租约。
+            let committed = {
                 let mut inner = self.lock();
                 let already_in_flight = inner.pending_actions.values().any(|pending| {
                     pending.kind == PendingKind::ResumeForStale && pending.card_id == card.id
                 });
                 if already_in_flight {
-                    false
+                    Err(lease)
                 } else {
+                    let excess = match lease {
+                        Some(lease) => match inner.leases.entry(card.id.clone()) {
+                            std::collections::hash_map::Entry::Occupied(_) => Some(lease),
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(lease);
+                                None
+                            }
+                        },
+                        None => None,
+                    };
                     let dispatched_at_tick = inner.driver_tick_seq;
                     inner.pending_actions.insert(
                         action_id.clone(),
@@ -1637,11 +1681,15 @@ impl BoardService {
                             dispatched_at: std::time::Instant::now(),
                         },
                     );
-                    true
+                    Ok(excess)
                 }
             };
-            if !inserted {
-                continue;
+            match committed {
+                Ok(excess) => drop(excess),
+                Err(lease) => {
+                    drop(lease);
+                    continue;
+                }
             }
             let plan_path = card.plan_path.display().to_string();
             let spec_path = card.spec_path.display().to_string();
@@ -2563,10 +2611,23 @@ impl BoardService {
                 .filter(|pending| pending.kind == PendingKind::Launch)
                 .map(|pending| pending.card_id.clone())
                 .collect();
+            // 在飞的失联恢复（`ResumeForStale`）也是一次已交付的模型回合：宿主
+            // 还没回报会话活过来之前，观测仍可能是 `stale`（`holds_lease()` 为
+            // 假）。派发时已经替它拿了名额，这一拍不能因为观测没更新就把名额
+            // 收回（会让整机并发位凭空多出一个），也不该再替它补领第二份。
+            let resuming_stale: std::collections::HashSet<CardId> = inner
+                .pending_actions
+                .values()
+                .filter(|pending| pending.kind == PendingKind::ResumeForStale)
+                .map(|pending| pending.card_id.clone())
+                .collect();
             let live: std::collections::HashSet<CardId> = cards
                 .iter()
-                .filter(
-                    |card| match card.thread_id.as_deref().filter(|id| !id.is_empty()) {
+                .filter(|card| {
+                    if resuming_stale.contains(&card.id) {
+                        return true;
+                    }
+                    match card.thread_id.as_deref().filter(|id| !id.is_empty()) {
                         Some(thread) => match observations.threads.get(thread) {
                             Some(observation) => observation.holds_lease(),
                             // **没观测到**：对已交付的卡按「不活」算，其余按「活」算。
@@ -2598,8 +2659,8 @@ impl BoardService {
                         None => {
                             card.state == CardState::Running && awaiting_thread.contains(&card.id)
                         }
-                    },
-                )
+                    }
+                })
                 .map(|card| card.id.clone())
                 .collect();
 
@@ -2619,10 +2680,16 @@ impl BoardService {
             }
 
             // 领：只给「活着的」卡补租约。受保护但这一拍看起来不活的卡不在
-            // `live` 里，所以也不会被领第二份——同卡永远只持一份 lease。
+            // `live` 里，所以也不会被领第二份——同卡永远只持一份 lease。在飞的
+            // 失联恢复同样不在这里补领：名额在派发那一刻已拿好，这里只负责不
+            // 把它放掉。
             let missing: Vec<CardId> = cards
                 .iter()
-                .filter(|card| live.contains(&card.id) && !inner.leases.contains_key(&card.id))
+                .filter(|card| {
+                    live.contains(&card.id)
+                        && !resuming_stale.contains(&card.id)
+                        && !inner.leases.contains_key(&card.id)
+                })
                 .map(|card| card.id.clone())
                 .collect();
             (stale, missing)
@@ -10763,6 +10830,202 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "the holder is cleared together with the record"
+        );
+    }
+
+    /// A stale resume consumes one global machine slot from the moment it is
+    /// dispatched (like the merge path) and keeps it across follow-up ticks that
+    /// carry no result yet: `reconcile_leases` must not reclaim it while the host
+    /// still reports the session as unloaded (`stale`).
+    #[test]
+    fn a_stale_resume_holds_a_machine_slot_while_it_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+        one_slot_only(&service);
+        let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+        let card = CardId::new("card-1");
+
+        // Dispatching the stale resume takes the only machine slot.
+        let action_id = dispatch_stale_resume(&service);
+        assert!(
+            lease::acquire_in(&leases_dir, 1).is_none(),
+            "the in-flight stale resume must hold the machine slot"
+        );
+        assert!(
+            service.lock().leases.contains_key(&card),
+            "the slot must be recorded in the service's lease table"
+        );
+
+        // A later tick with no result and the session still unloaded must not
+        // reclaim that slot: the host has not yet reported the resumed turn alive.
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert!(action.is_none(), "nothing else to dispatch: {action:?}");
+        assert!(
+            lease::acquire_in(&leases_dir, 1).is_none(),
+            "reconcile_leases must not reclaim the slot of an in-flight stale resume"
+        );
+        assert!(service.lock().leases.contains_key(&card));
+
+        // Host now reports the resumed turn alive and busy; settling `ok` leaves
+        // the card Running and the live session keeps its slot.
+        let ok = DriverResult {
+            action_id,
+            ok: true,
+            thread_id: Some("thread-1".to_string()),
+            error: None,
+            error_code: None,
+        };
+        service
+            .driver_step(
+                &[facts("thread-1", false, true)],
+                &[ok],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert_eq!(state_of(&service, "card-1"), "running");
+        assert!(
+            lease::acquire_in(&leases_dir, 1).is_none(),
+            "a live busy session keeps its slot"
+        );
+    }
+
+    /// When every machine slot is taken, a stale resume must not be dispatched
+    /// without accounting: the request stays queued (not skipped) and retries on
+    /// a later tick once a slot frees up.
+    #[test]
+    fn a_full_machine_keeps_a_stale_resume_queued_without_a_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+        one_slot_only(&service);
+        let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+        // Another holder already occupies the only slot on this machine.
+        let other_holder = lease::acquire_in(&leases_dir, 1).expect("test holds the only slot");
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert!(
+            action.is_none(),
+            "no slot -> no dispatch (must not dispatch without quota accounting): {action:?}"
+        );
+        assert_eq!(
+            listed_card(&service, "card-1")["resume_pending"],
+            true,
+            "the request stays queued, not dropped"
+        );
+        assert!(
+            service
+                .lock()
+                .pending_stale_resumes
+                .contains(&CardId::new("card-1")),
+            "the request goes back to the front of the queue"
+        );
+
+        // Once the other holder lets go, the next tick dispatches it.
+        drop(other_holder);
+        let dispatched = wait_until(|| {
+            matches!(
+                service
+                    .driver_step(
+                        &[facts("thread-1", true, false)],
+                        &[],
+                        Some(0),
+                        &caps(&["resume_append"]),
+                    )
+                    .unwrap(),
+                Some(DriverAction::ResumeAppend { ref card_id, .. }) if card_id == "card-1"
+            )
+        });
+        assert!(
+            dispatched,
+            "a queued stale resume must dispatch once a machine slot is free"
+        );
+    }
+
+    /// Settlement keeps the slot accounting honest: `busy` hands the slot to the
+    /// live (busy) session that is now running the turn, and a failure hands the
+    /// card to `needs_you` so the stale card's lease is released on reconcile.
+    #[test]
+    fn stale_resume_settlement_keeps_or_releases_the_machine_slot() {
+        // 1) busy: card stays Running; the resumed session is observed alive+busy
+        //    and therefore keeps the lease until it is no longer alive.
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+        one_slot_only(&service);
+        let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+        let action_id = dispatch_stale_resume(&service);
+        let busy = DriverResult {
+            action_id,
+            ok: false,
+            thread_id: None,
+            error: Some("turn in flight".to_string()),
+            error_code: Some("busy".to_string()),
+        };
+        service
+            .driver_step(
+                &[facts("thread-1", false, true)],
+                &[busy],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert_eq!(state_of(&service, "card-1"), "running");
+        assert_eq!(listed_card(&service, "card-1")["resume_pending"], false);
+        assert!(
+            lease::acquire_in(&leases_dir, 1).is_none(),
+            "a busy session that is alive keeps its slot"
+        );
+
+        // The session unloads again (stale) with no resume in flight: the
+        // existing reconcile rules release the stale Running card's lease.
+        service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert!(
+            wait_until(|| lease::acquire_in(&leases_dir, 1).is_some()),
+            "a stale Running card with no in-flight resume must release its slot"
+        );
+
+        // 2) failure: card goes to needs_you and its slot is released.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (service2, _workdir2) = service_with_stale_running_card(dir2.path());
+        one_slot_only(&service2);
+        let leases_dir2 = service2.leases_dir.clone().expect("tests inject a home");
+        let action_id = dispatch_stale_resume(&service2);
+        let failed = DriverResult {
+            action_id,
+            ok: false,
+            thread_id: None,
+            error: Some("corrupt transcript".to_string()),
+            error_code: Some("restore_failed".to_string()),
+        };
+        settle_stale_resume(&service2, failed, false);
+        assert_eq!(state_of(&service2, "card-1"), "needs_you");
+        assert!(
+            wait_until(|| lease::acquire_in(&leases_dir2, 1).is_some()),
+            "a card handed to human must release its machine slot"
         );
     }
 }
