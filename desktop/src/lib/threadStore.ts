@@ -449,6 +449,7 @@ export class ThreadStore {
         if (this.statusSource.get(t.thread_id) !== "live") {
           v.status = t.status ?? "idle";
           this.statusSource.set(t.thread_id, "snapshot");
+          v.session.syncTurnActiveFromStatus(v.status);
         }
         v.info = { cwd: t.cwd, model: t.model, model_ref: t.model_ref ?? null };
         // 已读/完成水位按 max 合入：快照是**点读**，可能比推送晚到（一次旧的
@@ -524,12 +525,11 @@ export class ThreadStore {
     if (n.method === "thread/status/updated") {
       const v = this.view(n.params.thread_id);
       v.status = n.params.status;
+      v.session.syncTurnActiveFromStatus(v.status);
       this.statusSource.set(n.params.thread_id, "live");
       // 状态推送是比「某条 turn/completed 有没有到」更强的证据：服务端说这条
-      // thread 已经不在跑了，那本地的 Stop 就是过期的。只认 `idle`——`running`
-      // 与 `awaiting_approval` 都仍是同一轮的延续，Stop 必须保持可用。
+      // thread 已经不在跑了，那本地的 Stop 就是过期的。
       if (n.params.status === "idle") {
-        v.session.clearTurn();
         // 会话空闲则不可能还在休眠：睡着的回合随 idle 结束一起收尾。
         v.sleeping = null;
       }
@@ -758,6 +758,7 @@ export class ThreadStore {
   setStatus(id: string, status: ThreadStatus): void {
     const v = this.view(id);
     v.status = status;
+    v.session.syncTurnActiveFromStatus(status);
     this.emit(id);
   }
 

@@ -7,6 +7,7 @@ import {
   type RetryCause,
   type SubagentTotals,
   type ThreadContextStatus,
+  type ThreadStatus,
   type TurnStatus,
   type TurnTiming,
   type Usage,
@@ -467,6 +468,26 @@ export class Session {
     this.activeTurnId = null;
     this.retrying = null;
     this.breakReasoningRun();
+  }
+
+  /**
+   * Align `turnActive` with the authoritative thread status.
+   *
+   * A stale `turn/completed` can be dropped (outbound queue flooded) or the
+   * snapshot after reconnect can say the thread is still running while the
+   * local session never saw `turn/started`. `idle` drops the stale Stop;
+   * `running` / `awaiting_approval` keep it available.
+   */
+  syncTurnActiveFromStatus(status: ThreadStatus): void {
+    if (status === "idle") {
+      if (this.turnActive || this.activeTurnId !== null || this.retrying !== null) {
+        this.clearTurn();
+      }
+      return;
+    }
+    if (!this.turnActive) {
+      this.turnActive = true;
+    }
   }
 
   reset(): void {
@@ -1217,24 +1238,30 @@ export class Session {
         this.lastError = null;
         visible = true;
         break;
-      case "turn/completed":
-        this.turnActive = false;
+      case "turn/completed": {
         this.settleTurnTiming(
           notification.params.turn_id,
           notification.params.started_at,
           notification.params.completed_at,
           notification.params.duration_ms,
         );
-        // 只清自己那一轮：迟到的旧轮 `turn/completed` 不该解绑新回合。
-        if (this.activeTurnId === notification.params.turn_id) {
-          this.activeTurnId = null;
+        // 迟到的旧轮 `turn/completed` 不该解绑或关闭正在运行的新回合。
+        const isStale =
+          this.activeTurnId !== null &&
+          this.activeTurnId !== notification.params.turn_id;
+        if (!isStale) {
+          this.turnActive = false;
+          if (this.activeTurnId === notification.params.turn_id) {
+            this.activeTurnId = null;
+          }
+          this.retrying = null;
+          this.breakReasoningRun();
+          this.lastStatus = notification.params.status;
+          this.lastError = notification.params.error ?? null;
         }
-        this.retrying = null;
-        this.breakReasoningRun();
-        this.lastStatus = notification.params.status;
-        this.lastError = notification.params.error ?? null;
         visible = true;
         break;
+      }
       case "turn/interjectionsReturned":
         // Ordered ahead of `turn/completed` by the server, so the text is
         // restorable before the turn is marked finished.

@@ -1076,3 +1076,30 @@ describe("persistent mode session state", () => {
     }
   });
 });
+
+describe("status-driven Session.turnActive sync", () => {
+  it("syncs session.turnActive when seeding threads after reconnect", () => {
+    const store = new ThreadStore();
+    store.seed([
+      summary("t-run", "running"),
+      summary("t-idle", "idle"),
+    ]);
+    expect(store.view("t-run").session.turnActive).toBe(true);
+    expect(store.view("t-idle").session.turnActive).toBe(false);
+
+    // Re-seed idle after forgetPushStatuses clears stale turnActive.
+    store.forgetPushStatuses();
+    store.seed([summary("t-run", "idle")]);
+    expect(store.view("t-run").session.turnActive).toBe(false);
+  });
+
+  it("activates session.turnActive on thread/status/updated running", () => {
+    const store = new ThreadStore();
+    store.seed([summary("t1", "idle")]);
+    store.applyNotification({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "running" },
+    });
+    expect(store.view("t1").session.turnActive).toBe(true);
+  });
+});
