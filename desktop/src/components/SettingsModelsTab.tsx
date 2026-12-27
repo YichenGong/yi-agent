@@ -278,6 +278,10 @@ export function SettingsModelsTab({
         // 三态里的「清空」：空串必须显式发 null，省略会被宿主当成「保留原值」。
         context_length: contextLength,
       };
+      // 重命名既有条目时必须带上旧名，否则宿主会把新名字当成一条全新的无 key 条目。
+      if (draft.original !== null && draft.original !== draft.name) {
+        input.original_name = draft.original;
+      }
       if (draft.keyEdited) input.api_key = draft.api_key;
       if (draft.api_style !== UNSET) input.api_style = draft.api_style;
       if (draft.reasoning_effort !== UNSET) input.reasoning_effort = draft.reasoning_effort;
