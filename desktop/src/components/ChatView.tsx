@@ -32,7 +32,7 @@ import { SEARCH_HIT_SELECTOR } from "../hooks/useTranscriptSearch";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { useI18n } from "../lib/i18n";
 import { ReasoningBlock } from "./ReasoningBlock";
-import { TurnProcessFold } from "./TurnProcessFold";
+import { TurnProcessFold, type TurnProcessToggleSource } from "./TurnProcessFold";
 
 /**
  * 一张图片引用（path → 分片读取 → 对象 URL）。`refs` 由服务端下发、长度固定，
@@ -530,7 +530,7 @@ function GroupedHistoryWindow({
   end: number;
   blocks: readonly TranscriptBlock[];
   manualOverrides: ReadonlyMap<string, boolean>;
-  onToggleFold: (groupKey: string, expanded: boolean) => void;
+  onToggleFold: (groupKey: string, expanded: boolean, source?: TurnProcessToggleSource) => void;
   turnTimings?: ReadonlyMap<string, TurnTiming>;
   threadId: string | null;
   call: ImageReadCall;
@@ -611,7 +611,7 @@ function GroupedHistoryWindow({
             groupKey={groupKey}
             isActive={block.isActive}
             expanded={expanded}
-            onToggle={() => onToggleFold(groupKey, !expanded)}
+            onToggle={(source) => onToggleFold(groupKey, !expanded, source)}
             timing={block.turnId !== null ? (turnTimings?.get(block.turnId) ?? null) : null}
             stepCount={processIndices.length}
             toolCallCount={block.toolCallCount}
@@ -915,11 +915,54 @@ export function ChatView({
     [threadId],
   );
 
+  // 底部收起时需要锚定的目标（`keepBottom` 为贴底保位；否则按 `itemId` 回到
+  // 该回合的用户消息）。由 `toggleFold` 写入，并由紧随其后的 `useLayoutEffect`
+  // 在折叠提交后消费一次并清空。
+  const BOTTOM_COLLAPSE_OFFSET_PX = 12;
+  const pendingBottomCollapseRef = useRef<{
+    itemId: string;
+    index: number;
+    keepBottom: boolean;
+  } | null>(null);
+
+  // `blocks` / `items` 在本回调里按 ref 读取最新的，避免 `toggleFold` 的身份
+  // 每次内容变化都重建（`items` 还是同一实例原地变更）。
+  const blocksRef = useRef<TranscriptBlock[] | null>(null);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
   const toggleFold = useCallback(
-    (groupKey: string, expanded: boolean) => {
+    (groupKey: string, expanded: boolean, source: TurnProcessToggleSource = "top") => {
+      if (!expanded && source === "bottom") {
+        if (isFollowing()) {
+          pendingBottomCollapseRef.current = { itemId: "", index: -1, keepBottom: true };
+        } else {
+          const block = blocksRef.current?.find(
+            (b) => b.kind === "turn" && b.groupKey === groupKey,
+          );
+          if (block && block.kind === "turn") {
+            const userItem = itemsRef.current[block.userIndex];
+            const reportItem =
+              block.finalReportIndex !== null
+                ? itemsRef.current[block.finalReportIndex]
+                : undefined;
+            const anchorItem = userItem?.id ? userItem : reportItem;
+            const anchorIndex = userItem?.id
+              ? block.userIndex
+              : (block.finalReportIndex ?? block.userIndex);
+            if (anchorItem?.id) {
+              pendingBottomCollapseRef.current = {
+                itemId: anchorItem.id,
+                index: anchorIndex,
+                keepBottom: false,
+              };
+            }
+          }
+        }
+      }
       setFoldExpanded(groupKey, expanded);
     },
-    [setFoldExpanded],
+    [isFollowing, setFoldExpanded],
   );
 
   const blocks = useMemo(
@@ -932,6 +975,7 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [collapsibleTurnProcess, items, items.length, structuralVersion, turnActive, activeTurnId],
   );
+  blocksRef.current = blocks;
 
   const prevTurnActiveRef = useRef(turnActive);
   const prevBlocksRef = useRef<TranscriptBlock[] | null>(null);
@@ -1188,6 +1232,43 @@ export function ChatView({
     // 节点在那次提交才挂载，需要再推进一次对位。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [win.start, win.end, items, requestRestore, planLayout, manualOverrides]);
+
+  // 底部折叠后的视口保位：`toggleFold` 在点击底部按钮收起时记下目标，这里在
+  // 折叠提交（过程区卸载）之后用协调器的单一写入路径对位一次。
+  // - 原本贴底：继续贴底，避免底部出现大片空白；
+  // - 原本在阅读：把该回合的用户消息对到视口上方 12px；若它已被窗口化裁出
+  //   当前挂载区间，则交给 `requestFocus` 把该回合拉回挂载区再自动对位。
+  // 查找节点用扫描而非属性选择器：id 来自服务端，引号/逗号会破坏选择器语法，
+  // 且 `CSS.escape` 在 jsdom 下不存在（与 activeHit 打标处同一做法）。
+  useLayoutEffect(() => {
+    const pending = pendingBottomCollapseRef.current;
+    if (!pending) return;
+    pendingBottomCollapseRef.current = null;
+
+    if (pending.keepBottom) {
+      followIfAtBottom();
+      planLayout();
+      return;
+    }
+
+    const el = elRef.current;
+    const mounted =
+      el !== null &&
+      Array.from(el.querySelectorAll<HTMLElement>("[data-item-id]")).some(
+        (node) => node.dataset.itemId === pending.itemId,
+      );
+    if (mounted) {
+      requestRestore({ itemId: pending.itemId, offset: BOTTOM_COLLAPSE_OFFSET_PX });
+      planLayout();
+      return;
+    }
+
+    hostApi.requestFocus({
+      index: pending.index,
+      before: DEFAULT_LIMITS.buffer,
+      after: 3 * DEFAULT_LIMITS.buffer,
+    });
+  }, [manualOverrides, followIfAtBottom, requestRestore, planLayout, hostApi]);
 
   // **翻页必须由滚动驱动。** 滚动既不改变 `itemCount` 也不改变 `focus`，hook 内部
   // 没有任何 React 依赖会因此变化——不在这里接上滚动事件，窗口会永远停在首屏那

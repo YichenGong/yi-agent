@@ -1266,6 +1266,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.scrollTop],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1352,6 +1353,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1431,6 +1433,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1509,6 +1512,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1588,6 +1592,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1692,6 +1697,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (descriptor) Object.defineProperty(HTMLElement.prototype, name, descriptor);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -2010,6 +2016,7 @@ describe("window change compensates scrollTop", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -2139,6 +2146,7 @@ describe("anchor restore with windowing", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -2249,6 +2257,7 @@ describe("anchor restore with windowing", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -2769,6 +2778,104 @@ describe("collapsibleTurnProcess experimental mode", () => {
     expect(parseFloat(top.style.height)).toBeGreaterThan(0);
     // 过程项为空，不产生任何折叠外壳（不制造视觉噪音）。
     expect(container.querySelectorAll("[data-turn-process-fold]").length).toBe(0);
+  });
+
+  it("collapses an expanded turn from the bottom button and restores scroll to the turn user message when not following", () => {
+    const items: Item[] = [
+      { type: "userMessage", id: "user-t1", text: "first turn" },
+      { type: "agentMessage", id: "a1", text: "first reply" },
+      { type: "userMessage", id: "user-t2", text: "second long turn" },
+      { type: "thinking", id: "th2", text: "deep thinking", redacted: false },
+      { type: "toolCall", id: "tc2", call_id: "c2", name: "bash", input: {}, status: "completed" },
+      { type: "agentMessage", id: "a2", text: "second final report" },
+      { type: "userMessage", id: "user-t3", text: "third turn" },
+      { type: "agentMessage", id: "a3", text: "third reply" },
+    ];
+    const { container } = render(
+      <ChatView
+        items={items}
+        error={null}
+        threadId="t-bottom-collapse"
+        collapsibleTurnProcess={true}
+        turnActive={false}
+      />,
+    );
+
+    const scroller = container.querySelector<HTMLDivElement>("[data-transcript-scroller]")!;
+    // Expand turn 2 first
+    const fold2 = container.querySelector<HTMLElement>('[data-turn-process-fold="user-t2"]')!;
+    fireEvent.click(fold2.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+    expect(fold2.getAttribute("data-collapsed")).toBe("false");
+
+    // Simulate user scrolled to the middle (not following bottom)
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2400 });
+    scroller.scrollTop = 1200;
+    fireEvent.scroll(scroller);
+
+    // Mock geometry for remaining rows so user-t2 sits at content top 300
+    const user2Row = scroller.querySelector<HTMLElement>('[data-item-id="user-t2"]')!;
+    scroller.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        bottom: 400,
+        height: 400,
+        left: 0,
+        right: 600,
+        width: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => {},
+      }) as DOMRect;
+    user2Row.getBoundingClientRect = () =>
+      ({
+        top: 300 - scroller.scrollTop,
+        bottom: 340 - scroller.scrollTop,
+        height: 40,
+        left: 0,
+        right: 600,
+        width: 600,
+        x: 0,
+        y: 300 - scroller.scrollTop,
+        toJSON: () => {},
+      }) as DOMRect;
+
+    // Click bottom collapse button
+    const bottomBtn = fold2.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+    expect(bottomBtn).toBeTruthy();
+    fireEvent.click(bottomBtn);
+
+    expect(fold2.getAttribute("data-collapsed")).toBe("true");
+    expect(fold2.querySelector("[data-turn-process-bottom-toggle]")).toBeNull();
+    // Viewport anchored to user-t2 top (300) minus 12px breathing offset = 288
+    expect(scroller.scrollTop).toBe(288);
+  });
+
+  it("can re-expand from top button after collapsing from bottom button", () => {
+    const items: Item[] = [
+      { type: "userMessage", id: "user-t1", text: "question" },
+      { type: "thinking", id: "th1", text: "thinking", redacted: false },
+      { type: "agentMessage", id: "a1", text: "answer" },
+    ];
+    const { container } = render(
+      <ChatView
+        items={items}
+        error={null}
+        threadId="t-reexpand"
+        collapsibleTurnProcess={true}
+        turnActive={false}
+      />,
+    );
+
+    const fold = container.querySelector<HTMLElement>('[data-turn-process-fold="user-t1"]')!;
+    fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+    expect(fold.getAttribute("data-collapsed")).toBe("false");
+
+    fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!);
+    expect(fold.getAttribute("data-collapsed")).toBe("true");
+
+    fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+    expect(fold.getAttribute("data-collapsed")).toBe("false");
   });
 });
 
