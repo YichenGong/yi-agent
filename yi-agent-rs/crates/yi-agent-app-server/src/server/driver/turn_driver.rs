@@ -1100,6 +1100,12 @@ pub(crate) async fn run_thread_driver(
                         if request.counted {
                             counted.track(request.interjection_id);
                         }
+                        // 持久模式：插话已并入 inbox，立刻唤醒正在 `sleep` 的工具
+                        //（spec §3.3.2）。controller 与本 driver 的 agent 同源，
+                        // 没开持久模式时没有任何睡眠者，这是零开销。
+                        if let Some(controller) = agent.config().persistent_mode.as_ref() {
+                            controller.notify_sleep_wake();
+                        }
                     } else {
                         // 未能并入(非当前 turn / 无句柄 / inbox 满):这条请求到此
                         // 终结，先归还计数。

@@ -766,6 +766,34 @@ impl Translator {
                     });
                 }
             }
+            AgentEvent::SleepStarted {
+                seconds, reason, ..
+            } => {
+                out.push(Notification::TurnSleepStarted {
+                    thread_id: self.thread_id.clone(),
+                    turn_id: self.turn_id.clone(),
+                    seconds,
+                    reason,
+                });
+            }
+            AgentEvent::SleepEnded {
+                elapsed_seconds,
+                woken_by_user,
+                ..
+            } => {
+                out.push(Notification::TurnSleepEnded {
+                    thread_id: self.thread_id.clone(),
+                    turn_id: self.turn_id.clone(),
+                    elapsed_seconds,
+                    woken_by_user,
+                });
+            }
+            AgentEvent::PersistentModeChanged { enabled } => {
+                out.push(Notification::ThreadPersistentModeChanged {
+                    thread_id: self.thread_id.clone(),
+                    enabled,
+                });
+            }
             // 暂不产生通知的事件。
             //
             // 翻译层有意忽略 `PermissionRequest` / `PermissionResolved`:

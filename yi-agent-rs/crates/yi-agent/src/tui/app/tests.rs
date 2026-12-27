@@ -4677,6 +4677,7 @@ fn paste_inserts_text_clears_pending_quit_and_filters_slash_popup() {
         &mut pending_quit,
         &mut popup,
         crate::tui::side::ApprovalInputMode::Decision,
+        false,
     );
 
     assert_eq!(input.buffer, "/cl");
@@ -4704,6 +4705,7 @@ fn paste_is_ignored_while_permission_is_pending() {
         &mut pending_quit,
         &mut popup,
         crate::tui::side::ApprovalInputMode::Decision,
+        false,
     );
 
     assert!(input.buffer.is_empty());
@@ -4728,6 +4730,7 @@ fn paste_is_ignored_while_runtime_popup_is_active() {
         &mut pending_quit,
         &mut popup,
         crate::tui::side::ApprovalInputMode::Decision,
+        false,
     );
 
     assert!(input.buffer.is_empty());
@@ -11795,7 +11798,7 @@ fn model_completion_popup_enter_triggers_catalog_reload() {
 
     // 2) 只输入 `/mod`，命令补全弹窗选中 `model`，直接 Enter：必须刷新。
     let mut popup: Option<CommandPopup> = None;
-    sync_popup(&mut popup, "/mod", PopupScope::Main);
+    sync_popup(&mut popup, "/mod", PopupScope::Main, true);
     assert_eq!(
         popup.as_ref().and_then(|p| p.selected()).map(|c| c.name()),
         Some("model")
@@ -11821,7 +11824,7 @@ fn model_completion_popup_enter_triggers_catalog_reload() {
         popup.as_ref()
     ));
     let mut other_popup: Option<CommandPopup> = None;
-    sync_popup(&mut other_popup, "/hel", PopupScope::Main);
+    sync_popup(&mut other_popup, "/hel", PopupScope::Main, true);
     assert!(!should_reload_models_for_enter(
         false,
         enter,
@@ -12847,7 +12850,7 @@ mod notification_tests {
                 &mut popup,
                 80,
             );
-            sync_popup(&mut popup, &side.input.buffer, PopupScope::Side);
+            sync_popup(&mut popup, &side.input.buffer, PopupScope::Side, false);
         }
         assert_eq!(
             popup.as_ref().and_then(|p| p.selected()).map(|c| c.name()),
@@ -12911,7 +12914,7 @@ mod notification_tests {
                 &mut popup,
                 80,
             );
-            sync_popup(&mut popup, &side.input.buffer, PopupScope::Side);
+            sync_popup(&mut popup, &side.input.buffer, PopupScope::Side, false);
         }
         assert!(popup.is_some());
 
@@ -13603,4 +13606,200 @@ fn active_view_accessors_route_by_in_side_state() {
         1,
         "a side write must never leak into the parent transcript"
     );
+}
+
+// ---- persistent mode: `/persistent`, event routing, wake-up ---------------
+
+/// `/persistent` 在实验开关关闭时不得改状态，并给出明确提示（不是「未知命令」）。
+#[test]
+fn persistent_slash_is_rejected_when_the_flag_is_off() {
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(8);
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    app.env.persistent_flag_gate = std::sync::Arc::new(|| false);
+    let outcome =
+        app.execute_slash_command(SlashCommand::Persistent, None, &test_frame(0, 80, 24, 80));
+    assert_eq!(outcome, KeyOutcome::None);
+    assert!(!app.env.persistent_mode.is_enabled(), "关闭时必须拒绝开启");
+    assert!(!app.session.persistent_mode);
+    let labels = separator_labels(&app.main_history);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("实验开关") || l.contains("persistent_mode")),
+        "必须提示实验开关未启用: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("未知命令")),
+        "不得落入未知命令: {labels:?}"
+    );
+}
+
+/// 开关打开：无参 toggle、`on` / `off` 显式设置、未知参数给用法提示。
+#[test]
+fn persistent_slash_toggles_sets_and_reports_state() {
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(8);
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    app.env.persistent_flag_gate = std::sync::Arc::new(|| true);
+    let frame = test_frame(0, 80, 24, 80);
+
+    // 无参 toggle：关 → 开（控制器与 session 同步）。
+    app.execute_slash_command(SlashCommand::Persistent, None, &frame);
+    assert!(app.env.persistent_mode.is_enabled());
+    assert!(app.session.persistent_mode);
+    assert!(
+        separator_labels(&app.main_history)
+            .iter()
+            .any(|l| l == "∞ 已开启 Persistent 模式（仅当前会话生效）"),
+        "开启文案必须与 spec 一致: {:?}",
+        separator_labels(&app.main_history)
+    );
+
+    // 再 toggle：开 → 关。
+    app.execute_slash_command(SlashCommand::Persistent, None, &frame);
+    assert!(!app.env.persistent_mode.is_enabled());
+    assert!(!app.session.persistent_mode);
+    assert!(
+        separator_labels(&app.main_history)
+            .iter()
+            .any(|l| l == "已关闭 Persistent 模式"),
+        "关闭文案必须与 spec 一致: {:?}",
+        separator_labels(&app.main_history)
+    );
+
+    // 显式 `on` / `off`。
+    app.execute_slash_command(SlashCommand::Persistent, Some("on".into()), &frame);
+    assert!(app.env.persistent_mode.is_enabled());
+    app.execute_slash_command(SlashCommand::Persistent, Some("off".into()), &frame);
+    assert!(!app.env.persistent_mode.is_enabled());
+
+    // 未知参数：给用法，不改状态。
+    app.execute_slash_command(SlashCommand::Persistent, Some("bogus".into()), &frame);
+    assert!(!app.env.persistent_mode.is_enabled());
+    assert!(
+        separator_labels(&app.main_history)
+            .iter()
+            .any(|l| l.contains("用法: /persistent")),
+        "非法参数必须给出用法: {:?}",
+        separator_labels(&app.main_history)
+    );
+}
+
+/// `SleepStarted` 进入休眠态，`SleepEnded` 与 turn 结束事件都会清掉它；
+/// `PersistentModeChanged` 同步 `session.persistent_mode`。
+#[test]
+fn route_persistent_event_tracks_sleep_and_mode() {
+    let mut persistent = false;
+    let mut sleeping: Option<SleepDisplay> = None;
+
+    route_persistent_event(
+        &AgentEvent::PersistentModeChanged { enabled: true },
+        &mut persistent,
+        &mut sleeping,
+    );
+    assert!(persistent);
+
+    route_persistent_event(
+        &AgentEvent::SleepStarted {
+            call_id: "c1".into(),
+            seconds: 30,
+            reason: Some("wait for build".into()),
+        },
+        &mut persistent,
+        &mut sleeping,
+    );
+    assert_eq!(
+        sleeping,
+        Some(SleepDisplay {
+            seconds: 30,
+            reason: Some("wait for build".into())
+        })
+    );
+
+    route_persistent_event(
+        &AgentEvent::SleepEnded {
+            call_id: "c1".into(),
+            elapsed_seconds: 12,
+            reason: Some("wait for build".into()),
+            woken_by_user: true,
+        },
+        &mut persistent,
+        &mut sleeping,
+    );
+    assert!(sleeping.is_none());
+    assert!(persistent, "SleepEnded 不应改 persistent_mode");
+
+    // 取消/结束时也必须清掉 sleeping（防止残留 ∞ Sleeping）。
+    route_persistent_event(
+        &AgentEvent::SleepStarted {
+            call_id: "c2".into(),
+            seconds: 60,
+            reason: None,
+        },
+        &mut persistent,
+        &mut sleeping,
+    );
+    assert!(sleeping.is_some());
+    route_persistent_event(&AgentEvent::Cancelled, &mut persistent, &mut sleeping);
+    assert!(sleeping.is_none(), "Cancelled 必须清掉 sleeping");
+
+    route_persistent_event(
+        &AgentEvent::SleepStarted {
+            call_id: "c3".into(),
+            seconds: 60,
+            reason: None,
+        },
+        &mut persistent,
+        &mut sleeping,
+    );
+    route_persistent_event(
+        &AgentEvent::Done {
+            reason: yi_agent_core::DoneReason::EndTurn,
+        },
+        &mut persistent,
+        &mut sleeping,
+    );
+    assert!(sleeping.is_none(), "Done 必须清掉 sleeping");
+
+    route_persistent_event(
+        &AgentEvent::PersistentModeChanged { enabled: false },
+        &mut persistent,
+        &mut sleeping,
+    );
+    assert!(!persistent);
 }

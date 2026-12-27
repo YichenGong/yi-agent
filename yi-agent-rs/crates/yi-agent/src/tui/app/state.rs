@@ -254,6 +254,18 @@ pub struct TuiSessionSeed {
     pub output_tokens: u64,
 }
 
+/// What the status bar shows while a `sleep` tool call is in flight.
+///
+/// Kept on [`SessionUi`] rather than on the agent so the TUI can clear it on
+/// turn end (the event stream can drop a `SleepEnded` on cancellation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SleepDisplay {
+    /// Requested sleep length in seconds.
+    pub(crate) seconds: u64,
+    /// Optional reason supplied by the model.
+    pub(crate) reason: Option<String>,
+}
+
 /// 会话级 UI 状态：用户选的模型与 effort、状态栏、成本累计。
 ///
 /// 这些值「活到下一帧」——任何时刻都可读可写，没有「必须在此之前释放」
@@ -272,6 +284,11 @@ pub(crate) struct SessionUi {
     pub(crate) effort_override: Option<String>,
     pub(crate) statusbar_state: StatusBarState,
     pub(crate) cost_tracker: CostTracker,
+    /// Session-level persistent mode (`/persistent` or a
+    /// `PersistentModeChanged` event). Mirrors the shared controller.
+    pub(crate) persistent_mode: bool,
+    /// The in-flight `sleep` call, if any (status bar `∞ Sleeping`).
+    pub(crate) sleeping: Option<SleepDisplay>,
 }
 
 impl SessionUi {
@@ -299,6 +316,8 @@ impl SessionUi {
             effort_override: seed.effort_override.clone(),
             statusbar_state,
             cost_tracker: CostTracker::default(),
+            persistent_mode: false,
+            sleeping: None,
         }
     }
 }

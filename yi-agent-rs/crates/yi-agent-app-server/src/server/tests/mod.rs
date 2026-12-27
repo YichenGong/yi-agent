@@ -637,6 +637,10 @@ pub(crate) struct Harness {
     /// 不是 `bool`，才能钉住「运行期拨动立即生效」。
     #[allow(dead_code)]
     pub(crate) peer_switch: Arc<std::sync::atomic::AtomicBool>,
+    /// 持久模式总开关的可翻转句柄：接到 `persistent_gate` 闭包上，默认 `false`
+    /// （stable 行为）。用例可直接 `store(true, ...)`，或经 `with_persistent_flag` 打开。
+    #[allow(dead_code)]
+    pub(crate) persistent_switch: Arc<std::sync::atomic::AtomicBool>,
     /// 宿主消费的互聊信箱，与主循环共享同一实例（clone 共用同一个 `mpsc`）。
     /// 测试经 `h.peer_inbox.send_and_wait(...)` 直接投递，走的是真实主循环
     /// `peer_rx` 分支 → `PeerActionCtx::handle_peer_message`。
@@ -817,6 +821,17 @@ impl Harness {
         let harness = Self::with_cfg(cfg).await;
         harness
             .peer_switch
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        harness
+    }
+
+    /// 持久模式总开关按值注入（scope 固定 `Admin`）。可翻转 `Arc<AtomicBool>`
+    /// 而非写 `flags.json`：理由同 `with_peer_flag`。
+    #[allow(dead_code)]
+    pub(crate) async fn with_persistent_flag(enabled: bool) -> Self {
+        let harness = Self::with_scope(Scope::Admin).await;
+        harness
+            .persistent_switch
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
         harness
     }
@@ -1197,6 +1212,12 @@ impl Harness {
             Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
         };
         let peer_inbox = crate::peer_messaging::PeerInbox::new();
+        // 持久模式总开关：与主循环共享同一闭包，默认关（stable 行为）。
+        let persistent_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let persistent_gate: crate::persistent_gate::PersistentGate = {
+            let switch = Arc::clone(&persistent_switch);
+            Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
+        };
         let (client_w, server_r) = tokio::io::duplex(64 * 1024);
         let (server_w, client_r) = tokio::io::duplex(64 * 1024);
         let index_dir = tempfile::TempDir::new().unwrap();
@@ -1317,6 +1338,7 @@ impl Harness {
                 lead_action_inbox: lead_action_inbox.clone(),
                 peer_inbox: peer_inbox.clone(),
                 peer_gate,
+                persistent_gate,
             },
             build,
             scope,
@@ -1342,6 +1364,7 @@ impl Harness {
             // 由 `with_scope_and_kanban` 覆写；其余构造器不看板。
             kanban_switch,
             peer_switch,
+            persistent_switch,
             peer_inbox,
             side_bridge_slot,
         }
@@ -2289,6 +2312,7 @@ fn tick_test_session(project: &Path, thread_id: &str, status: ThreadStatus) -> T
         cwd: project.display().to_string(),
         model: "test".to_string(),
         active_turn_id: None,
+        persistent_mode: crate::session::empty_persistent_mode_controller(),
         side_source: None,
         yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
         detected_urls: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -2963,6 +2987,7 @@ impl MergedHarness {
                 lead_gate: crate::lead_gate::constant(false),
                 peer_inbox: crate::peer_messaging::PeerInbox::new(),
                 peer_gate: crate::peer_gate::constant(false),
+                persistent_gate: crate::persistent_gate::constant(false),
                 onboarding_preferences_path: PathBuf::new(),
                 resident_dir: PathBuf::new(),
                 // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -3344,6 +3369,8 @@ mod lead;
 pub(crate) mod model_settings;
 #[cfg(test)]
 mod peer_messaging;
+#[cfg(test)]
+mod persistent_mode;
 #[cfg(test)]
 mod process;
 #[cfg(test)]

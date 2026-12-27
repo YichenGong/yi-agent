@@ -72,6 +72,22 @@ export interface ThreadView {
    */
   reasoningEffort: string | null;
   /**
+   * 本会话是否开启长跑持久模式（`persistent_mode` 实验特性）。
+   *
+   * 纯会话态：不写全局默认、不跨会话继承、不落盘。由 `thread/persistentModeChanged`
+   * 推送（或 `thread/setPersistentMode` 回包后的推送）驱动；关闭时同时清空
+   * {@link sleeping}。默认 `false`。
+   */
+  persistentMode: boolean;
+  /**
+   * 当前正在定时休眠时的显示信息；`null` = 未在休眠。
+   *
+   * `startedAt` 记本地到达时刻（epoch 毫秒），只用于 tooltip 展示；`seconds`
+   * 是服务端告知的目标时长，`reason` 可缺省。`turn/completed`、`status === "idle"`
+   * 与持久模式关闭都会把它清空。
+   */
+  sleeping: { seconds: number; reason?: string; startedAt: number } | null;
+  /**
    * 输入框中尚未发送的草稿。**按 thread 隔离**：切走时留下、切回时原样出现，
    * 否则一处未发出的文字会跟着用户跑到另一个会话里（那不是它要发去的地方）。
    * 纯客户端、纯 UI：不上协议，服务端不知道它的存在。
@@ -326,6 +342,8 @@ export class ThreadStore {
       info: null,
       mode: null,
       reasoningEffort: null,
+      persistentMode: false,
+      sleeping: null,
       draft: "",
       draftLinks: [],
       compacting: false,
@@ -510,7 +528,11 @@ export class ThreadStore {
       // 状态推送是比「某条 turn/completed 有没有到」更强的证据：服务端说这条
       // thread 已经不在跑了，那本地的 Stop 就是过期的。只认 `idle`——`running`
       // 与 `awaiting_approval` 都仍是同一轮的延续，Stop 必须保持可用。
-      if (n.params.status === "idle") v.session.clearTurn();
+      if (n.params.status === "idle") {
+        v.session.clearTurn();
+        // 会话空闲则不可能还在休眠：睡着的回合随 idle 结束一起收尾。
+        v.sleeping = null;
+      }
       // 离开 awaiting_approval（决定 / 超时 / 中断）即清掉可能残留的审批框，
       // 否则超时后前端会留下一个点不掉的模态。
       if (n.params.status !== "awaiting_approval") {
@@ -565,6 +587,34 @@ export class ThreadStore {
       // 的 YOLO 就永远同步不过来。
       this.view(n.params.thread_id).mode = n.params.mode;
       this.emit(n.params.thread_id);
+      return true;
+    }
+    if (n.method === "thread/persistentModeChanged") {
+      // 长跑持久模式的会话态（`thread/setPersistentMode` 或总开关关闭时的自动
+      // 退场都会广播）。关闭时连休眠显示一起清掉——没开持久模式就不可能还在睡。
+      const v = this.view(n.params.threadId);
+      v.persistentMode = n.params.enabled;
+      if (!n.params.enabled) v.sleeping = null;
+      this.emit(n.params.threadId);
+      return true;
+    }
+    if (n.method === "turn/sleepStarted") {
+      // `sleep` 工具进入定时休眠：记下目标时长与原因（可缺省）供状态栏徽章展示。
+      // `startedAt` 取本地到达时刻，只用于 tooltip 文案。
+      const v = this.view(n.params.threadId);
+      const sleeping: ThreadView["sleeping"] = {
+        seconds: n.params.seconds,
+        startedAt: Date.now(),
+      };
+      if (n.params.reason !== undefined) sleeping.reason = n.params.reason;
+      v.sleeping = sleeping;
+      this.emit(n.params.threadId);
+      return true;
+    }
+    if (n.method === "turn/sleepEnded") {
+      // 休眠结束（时长到 / 被用户插话唤醒 / 回合中断）。
+      this.view(n.params.threadId).sleeping = null;
+      this.emit(n.params.threadId);
       return true;
     }
     if (n.method === "model/capabilitiesChanged") {
@@ -622,6 +672,9 @@ export class ThreadStore {
       v.lastCompletedAt = Math.max(v.lastCompletedAt, completedAt);
       // 用户正看着的那个会话不算未读；后台跑完的才算。
       v.unread = id !== this.currentId && v.lastCompletedAt > v.lastReadAt;
+      // 回合结束就不该再显示休眠徽章（sleep 结束的 `turn/sleepEnded` 可能被
+      // 丢弃/晚到，回合边界是更强的「已经不在睡」的证据）。
+      v.sleeping = null;
       this.emit(id);
       return true;
     }

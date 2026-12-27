@@ -65,6 +65,7 @@ function makeDeps(
     imageCall: vi.fn() as never,
     maybePrewarmRuntime: vi.fn(),
     tr: (key) => String(key),
+    persistentModeFlagEnabled: true,
     ...overrides,
   };
   return deps;
@@ -721,5 +722,215 @@ describe("useComposerActions draft submit", () => {
 
     expect(setDraftError).toHaveBeenCalledWith("home.draftRemoteImageUnsupported");
     expect(deps.imageCall).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * `/persistent`：长跑持久模式的会话级开关（spec §3.5.1）。
+ *
+ * 断言落在 store 的 `persistentMode` 与 notice 文本上：命令本身不碰转录，
+ * 唯一可观察的结果就是「发没发 RPC、发的是什么、本地态与提示对不对」。
+ */
+describe("useComposerActions /persistent", () => {
+  const noticeTexts = (store: ThreadStore): string[] =>
+    (store.peek("t1")?.session.items ?? [])
+      .filter((i) => i.type === "notice")
+      .map((i) => (i as { text: string }).text);
+
+  it("无参时切换当前会话的持久模式（默认关 → 开）", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({ enabled: true });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", null);
+    });
+
+    expect(ok).toBe(true);
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/setPersistentMode", {
+      threadId: "t1",
+      enabled: true,
+    });
+    expect(store.peek("t1")?.persistentMode).toBe(true);
+    expect(noticeTexts(store)).toContain("app.persistentEnabled");
+  });
+
+  it("无参时再执行一次切换回关，并清掉休眠显示", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.mutateThread("t1", (v) => {
+      v.persistentMode = true;
+      v.sleeping = { seconds: 30, startedAt: 0 };
+    });
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({ enabled: false });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.onSlashCommand("persistent", null);
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/setPersistentMode", {
+      threadId: "t1",
+      enabled: false,
+    });
+    expect(store.peek("t1")?.persistentMode).toBe(false);
+    expect(store.peek("t1")?.sleeping).toBeNull();
+    expect(noticeTexts(store)).toContain("app.persistentDisabled");
+  });
+
+  it("接受 on / off 显式参数（大小写与空白容错）", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({ enabled: true });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.onSlashCommand("persistent", "  ON ");
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/setPersistentMode", {
+      threadId: "t1",
+      enabled: true,
+    });
+    expect(store.peek("t1")?.persistentMode).toBe(true);
+
+    requestSpy(deps).mockResolvedValueOnce({ enabled: false });
+    await act(async () => {
+      await result.current.onSlashCommand("persistent", "off");
+    });
+    expect(requestSpy(deps)).toHaveBeenLastCalledWith("thread/setPersistentMode", {
+      threadId: "t1",
+      enabled: false,
+    });
+    expect(store.peek("t1")?.persistentMode).toBe(false);
+  });
+
+  it("未知参数拒绝受理并给出用法提示，不发 RPC", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "maybe");
+    });
+
+    expect(ok).toBe(false);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(noticeTexts(store)).toContain("app.persistentInvalidArg");
+  });
+
+  it("实验开关关闭时拒绝受理并提示去设置开启，不发 RPC", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store, persistentModeFlagEnabled: false });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "on");
+    });
+
+    expect(ok).toBe(false);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(store.peek("t1")?.persistentMode).toBe(false);
+    expect(noticeTexts(store)).toContain("app.persistentFlagOff");
+  });
+
+  it("开关未知（null，尚未读到 flags/list）同样按关拒绝（fail-closed）", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store, persistentModeFlagEnabled: null });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "on");
+    });
+
+    expect(ok).toBe(false);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(noticeTexts(store)).toContain("app.persistentFlagOff");
+  });
+
+  it("旁支会话里拒绝受理（旁支没有自己的持久模式）", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({
+      store,
+      sideSessionRef: { current: { active: { id: "side-1" } } } as never,
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "on");
+    });
+
+    expect(ok).toBe(false);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(noticeTexts(store)).toContain("app.persistentInSide");
+  });
+
+  it("RPC 失败时保留原状态并给出错误提示", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockRejectedValueOnce(new Error("method not found"));
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "on");
+    });
+
+    expect(ok).toBe(false);
+    expect(store.peek("t1")?.persistentMode).toBe(false);
+    const notices = noticeTexts(store);
+    expect(notices.some((t) => t.startsWith("app.persistentFailed"))).toBe(true);
+  });
+
+  it("以服务端回包为权威：回包与请求意图不一致时按回包落状态", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({ store });
+    // 例如服务端因总开关被关闭而只允许保持关闭。
+    requestSpy(deps).mockResolvedValueOnce({ enabled: false });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.onSlashCommand("persistent", "on");
+    });
+
+    expect(store.peek("t1")?.persistentMode).toBe(false);
+    expect(noticeTexts(store)).toContain("app.persistentDisabled");
+  });
+
+  it("回合进行中也能切换（availableDuringTurn=true，不被 slashBusy 拦下）", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setStatus("t1", "running");
+    store.mutateSession("t1", (s) => {
+      s.turnActive = true;
+    });
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockResolvedValueOnce({ enabled: true });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "on");
+    });
+
+    expect(ok).toBe(true);
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/setPersistentMode", {
+      threadId: "t1",
+      enabled: true,
+    });
   });
 });

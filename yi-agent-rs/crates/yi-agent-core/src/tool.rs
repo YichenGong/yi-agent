@@ -30,6 +30,17 @@ pub enum ToolEvent {
         stream: OutputStream,
         skipped_bytes: usize,
     },
+    /// The `sleep` tool started waiting (persistent mode only).
+    SleepStarted {
+        seconds: u64,
+        reason: Option<String>,
+    },
+    /// The `sleep` tool finished waiting (timer elapsed or woken by interjection).
+    SleepEnded {
+        elapsed_seconds: u64,
+        reason: Option<String>,
+        woken_by_user: bool,
+    },
 }
 
 /// Result of tool execution, fed back to the LLM.

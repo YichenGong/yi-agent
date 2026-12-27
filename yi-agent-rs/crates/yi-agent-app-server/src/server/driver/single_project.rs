@@ -173,6 +173,9 @@ pub async fn serve_single_project_driver(
     // 开着一个没人收的信箱。
     let peer_inbox = crate::peer_messaging::PeerInbox::new();
     let peer_gate = crate::peer_gate::constant(false);
+    // 单项目宿主没有长驻主循环，但根会话仍需要挂关闭态 controller：
+    // persistent_mode 开关正常门控（关时不可开启）。
+    let persistent_gate = crate::persistent_gate::from_process_environment();
 
     // 两个 `Arc` 必须绑到本地再借用:循环里要以 `Some(&arc)` 的形式反复传下去,
     // 若用 `Some(&Arc::new(..))` 临时值,它在语句结束就 drop 了。
@@ -333,6 +336,7 @@ pub async fn serve_single_project_driver(
                         Some(&live_sessions),
                         &peer_inbox,
                         &peer_gate,
+                        &persistent_gate,
                     )
                     .await;
                 }
@@ -391,6 +395,7 @@ pub async fn serve_single_project_driver(
                             lead_action_inbox: &lead_action_inbox,
                             peer_inbox: &peer_inbox,
                             peer_gate: &peer_gate,
+                            persistent_gate: &persistent_gate,
                             // 这是「补开一轮」而非组长唤醒:目标由事件给定。
                             lead_target: None,
                             #[cfg(test)]

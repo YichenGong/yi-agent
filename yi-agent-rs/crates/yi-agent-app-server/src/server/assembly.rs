@@ -485,6 +485,68 @@ pub(crate) fn rebuild_thread_agent_with_theme(
         mcp,
     }
 }
+/// 把主会话持久模式（`persistent_mode`）挂到根会话的 agent 上。
+///
+/// 每个根会话持有一份**独立的** controller（初始 `enabled = false`），挂在
+/// `AgentConfig.persistent_mode` 上，并把同一个 clone 交给注册进工具集的
+/// `SleepTool`，使 RPC 翻转、工具校验与 `sleep` 唤醒看到的是同一状态。
+///
+/// 只在根会话调用：subagent worker 与 side conversation 不挂、不注册。
+pub(crate) fn attach_persistent_mode(
+    built: BuiltAgent,
+    gate: &crate::persistent_gate::PersistentGate,
+) -> (BuiltAgent, yi_agent_core::PersistentModeController) {
+    let BuiltAgent {
+        agent,
+        provider,
+        mut config,
+        decision_tx,
+        decision_rx,
+        catalog,
+        yolo,
+        process_manager,
+        mcp,
+    } = built;
+    let controller = yi_agent_core::PersistentModeController::new(
+        yi_agent_core::PersistentBudgetConfig::from_env(),
+    );
+    config.persistent_mode = Some(controller.clone());
+    config.persistent_mode_gate = Some(Arc::clone(gate));
+    let mut registry = (*agent.tools()).clone();
+    yi_agent_tools::register_sleep_tool(&mut registry, controller.clone());
+    let session_handle = agent.session_handle();
+    let permission = agent.permission_checker();
+    let decision = agent.decision_rx();
+    let live_settings = agent.live_settings_source();
+    let provider_turn_gate = agent.provider_turn_gate();
+    let mut rebuilt =
+        yi_agent_core::Agent::new(provider.clone(), Arc::new(registry), config.clone())
+            .with_session_arc(session_handle);
+    if let (Some(checker), Some(rx)) = (permission, decision) {
+        rebuilt = rebuilt.with_permission(checker, rx);
+    }
+    if let Some(source) = live_settings {
+        rebuilt.set_live_settings(source);
+    }
+    if let Some(turn_gate) = provider_turn_gate {
+        rebuilt = rebuilt.with_provider_turn_gate(turn_gate);
+    }
+    (
+        BuiltAgent {
+            agent: rebuilt,
+            provider,
+            config,
+            decision_tx,
+            decision_rx,
+            catalog,
+            yolo,
+            process_manager,
+            mcp,
+        },
+        controller,
+    )
+}
+
 /// 把 thread 的工具集与权限根换成 attached runtime 的,其余部件沿用。
 pub(crate) fn wrap_for_delegation(built: BuiltAgent, tooling: RuntimeTooling) -> BuiltAgent {
     let BuiltAgent {

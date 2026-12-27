@@ -437,6 +437,9 @@ pub(crate) struct AppState<'a> {
     /// 当前值现读（与 `lead_inbox` / `lead_gate` 同一注入理由）。
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
     pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
+    /// 主会话持久模式总开关（每请求现读）。`thread/setPersistentMode` 门控用它。
+    /// 与 `peer_gate` 同形：宿主按 `&` 借用，测试可传 `constant(false)` 走关闭分支。
+    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
     /// 旁问开关的判定函数。每请求调一次，见 `RuntimeAttachments::side_gate`。
     pub(crate) side_gate: &'a crate::side_gate::SideGate,
     /// 看板开关的判定函数。`kanban/board` 的读板臂、`kanban/add`、

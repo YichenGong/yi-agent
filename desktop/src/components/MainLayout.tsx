@@ -1303,6 +1303,24 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                     }
                   : null
               }
+              // 持久模式徽章：只看当前活动根会话（旁支没有自己的持久模式，
+              // 拿父会话的徽章会指认错对象）。休眠中优先于「已开启」显示；
+              // 关闭时传 null → 整块不渲染，普通会话状态栏逐像素不变。
+              persistentBadge={
+                activeSide !== null || current === null
+                  ? null
+                  : current.sleeping !== null
+                    ? {
+                        mode: "sleeping",
+                        seconds: current.sleeping.seconds,
+                        ...(current.sleeping.reason !== undefined
+                          ? { reason: current.sleeping.reason }
+                          : {}),
+                      }
+                    : current.persistentMode
+                      ? { mode: "persistent" }
+                      : null
+              }
             />
           </div>
           {/*

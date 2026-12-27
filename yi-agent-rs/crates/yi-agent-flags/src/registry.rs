@@ -23,6 +23,9 @@ pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 /// 普通会话跨项目异步互聊的总开关。dev-only，默认关闭。
 pub const SESSION_MESSAGING_FLAG: &str = "session_messaging";
 
+/// 长跑持久模式（`/persistent`）的总开关。dev-only，默认关闭。
+pub const PERSISTENT_MODE_FLAG: &str = "persistent_mode";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -41,6 +44,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: SESSION_MESSAGING_FLAG,
         summary: "会话互聊：允许不同项目的普通会话互相发现并异步发送消息",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: PERSISTENT_MODE_FLAG,
+        summary: "长跑持久模式：允许在主会话中通过 /persistent 临时开启滚动时间预算与 sleep 工具",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -105,6 +115,14 @@ mod tests {
         );
         assert!(!def.summary.is_empty());
         assert!(!def.owner.is_empty());
+    }
+
+    #[test]
+    fn the_persistent_mode_flag_is_registered() {
+        let def = find("persistent_mode").expect("persistent_mode must be in the registry");
+        assert!(!def.default, "persistent_mode must default to off");
+        assert_eq!(def.name, PERSISTENT_MODE_FLAG);
+        assert!(!def.summary.trim().is_empty());
     }
 
     #[test]

@@ -1292,7 +1292,11 @@ impl HistoryState {
             // 推理遥测是右侧栏的实时仪表数据,不进对话历史。
             | AgentEvent::InferenceCallStarted { .. }
             | AgentEvent::InferenceCallCompleted { .. }
-            | AgentEvent::ToolCallTiming { .. } => {
+            | AgentEvent::ToolCallTiming { .. }
+            // 持久模式的运行态在状态栏展示，不进对话历史。
+            | AgentEvent::SleepStarted { .. }
+            | AgentEvent::SleepEnded { .. }
+            | AgentEvent::PersistentModeChanged { .. } => {
                 // Not tracked in history
             }
             // 块级凭证事件：凭证已随 session 落盘，明文增量也已由

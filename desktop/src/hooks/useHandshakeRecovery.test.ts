@@ -201,6 +201,8 @@ function harness(
     setBuildKind: () => {},
     setServerVersion: options.setServerVersion,
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
+    setPersistentModeFlagEnabled: (v: boolean) =>
+      events.push(`persistentFlag:${v}`),
     setInferenceTelemetryEnabled: (v: boolean) => events.push(`inference:${v}`),
     setLivePreviewEnabled: (v: boolean) => events.push(`livePreview:${v}`),
     setCesDemoEnabled: (v: boolean) => events.push(`cesDemo:${v}`),
@@ -336,6 +338,43 @@ describe("握手与轨迹就绪的顺序", () => {
     expect(events).toContain("lead:true");
     // 组长由服务端 listAll 懒建，客户端不再补建：一个 thread/lead 都不该发出。
     expect(requests.filter((m) => m === "thread/lead")).toHaveLength(0);
+  });
+
+  /**
+   * 长跑持久模式实验开关：与组长开关同一时机（`flags/list`）、同一 fail-closed
+   * 口径。读不到 / 行缺席 / 非布尔一律按关，因为关着时前端才不把 `/persistent`
+   * 摆进补全与帮助目录。
+   */
+  it("从 flags/list 采纳 persistent_mode 开关", async () => {
+    const on = harness({ flags: [{ name: "persistent_mode", enabled: true }] });
+    await on.handshake();
+    expect(on.events).toContain("persistentFlag:true");
+
+    const off = harness({ flags: [{ name: "persistent_mode", enabled: false }] });
+    await off.handshake();
+    expect(off.events).toContain("persistentFlag:false");
+  });
+
+  it("persistent_mode 行缺席或读失败时按关闭处理（fail-closed）", async () => {
+    const missing = harness({ flags: [{ name: "lead_agent", enabled: true }] });
+    await missing.handshake();
+    expect(missing.events).toContain("persistentFlag:false");
+
+    // 非布尔值（例如字符串 "true"）同样不算开启：`enabled === true` 才认。
+    const bogus = harness({
+      flags: [{ name: "persistent_mode", enabled: "true" }] as unknown as Array<{
+        name: string;
+        enabled: boolean;
+      }>,
+    });
+    await bogus.handshake();
+    expect(bogus.events).toContain("persistentFlag:false");
+
+    // 整个 flags/list 失败（老宿主没有这个方法）：落到 catch 分支的 false。
+    // 夹具在没给 `flags` 时以 reject 模拟 -32601。
+    const failed = harness({});
+    await failed.handshake();
+    expect(failed.events).toContain("persistentFlag:false");
   });
 
   it("从 ui/settings/read 采纳推理速度可视化开关，缺省与读失败一律关（fail-closed）", async () => {

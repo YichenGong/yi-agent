@@ -11,8 +11,15 @@
  * - target 未命中或宿主带 error：红字报错，**下面照常给完整目录**——「拼错了」
  *   的下一句往往是「那到底有哪些」，不该逼用户再敲一次 `/help`。
  */
+import { useSyncExternalStore } from "react";
 import { useI18n } from "../lib/i18n";
-import { getHelpGroups, getSlashCommands, type SlashCommandSpec } from "../lib/slash";
+import {
+  getHelpGroups,
+  getSlashCommands,
+  getSlashPersistentEnabled,
+  subscribeSlashPersistentEnabled,
+  type SlashCommandSpec,
+} from "../lib/slash";
 
 const EM_DASH = "—";
 
@@ -105,6 +112,9 @@ export function HelpCard({
   error?: string | null;
 }) {
   const { t } = useI18n();
+  // `persistent_mode` 开关翻转时重渲染：目录读模块级门控值，不订阅的话已渲染的
+  // 帮助卡片要等到别的原因触发重绘才会更新。
+  useSyncExternalStore(subscribeSlashPersistentEnabled, getSlashPersistentEnabled);
   // 目录每次渲染按当前 locale 取：`HELP_GROUPS` / `SLASH_COMMANDS` 是模块加载时的兼容导出，
   // 不随语言切换更新。
   const commands = getSlashCommands();

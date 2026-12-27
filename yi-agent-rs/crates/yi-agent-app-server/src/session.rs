@@ -227,6 +227,9 @@ pub struct ThreadSession {
     pub active_turn_id: Option<String>,
     /// 该线程的运行时自主权开关(与沙箱、权限层共享同一 `Arc`)。
     pub yolo: yi_agent_core::autonomy::YoloSwitch,
+    /// 该根会话的持久模式控制器。仅内存态：新会话初始关闭，不随 fork/resume
+    /// 继承，也不写 `ThreadStore`；RPC `thread/setPersistentMode` 翻转它。
+    pub persistent_mode: yi_agent_core::PersistentModeController,
     /// 该 thread 生效的进程管理器(与它的工具集同行),供 `process/*` 查询。
     pub process_manager: Arc<yi_agent_tools::ProcessManager>,
     /// 每个后台进程已探测到的本机 dev server URL（`process_id` → URL 列表，最新在前）。
@@ -310,6 +313,12 @@ impl ThreadSession {
     pub fn new_status() -> Arc<Mutex<ThreadStatus>> {
         Arc::new(Mutex::new(ThreadStatus::Idle))
     }
+}
+
+/// 测试专用：初始关闭的 persistent mode 控制器。
+#[cfg(test)]
+pub(crate) fn empty_persistent_mode_controller() -> yi_agent_core::PersistentModeController {
+    yi_agent_core::PersistentModeController::new(yi_agent_core::PersistentBudgetConfig::default())
 }
 
 /// 测试专用：一个「什么都没有」的 `ContextInspector`。

@@ -126,6 +126,7 @@ where
             lead_gate: crate::lead_gate::from_process_environment(),
             peer_inbox: crate::peer_messaging::PeerInbox::new(),
             peer_gate: crate::peer_gate::from_process_environment(),
+            persistent_gate: crate::persistent_gate::from_process_environment(),
             side_gate: Arc::new(crate::side_gate::from_process_environment),
             kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
             // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
@@ -245,6 +246,7 @@ where
             lead_gate: crate::lead_gate::from_process_environment(),
             peer_inbox: crate::peer_messaging::PeerInbox::new(),
             peer_gate: crate::peer_gate::from_process_environment(),
+            persistent_gate: crate::persistent_gate::from_process_environment(),
             side_gate: Arc::new(crate::side_gate::from_process_environment),
             kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
             // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness

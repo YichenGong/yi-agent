@@ -42,6 +42,7 @@ import {
 import { writeLiveStage } from "./lib/preview";
 import { writeCesDemo } from "./lib/cesDemo";
 import { resolveLanguage } from "./lib/language";
+import { setSlashPersistentEnabled } from "./lib/slash";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import type { DraftInlineLink } from "./lib/inlineLinks";
@@ -510,6 +511,31 @@ export default function App() {
   const [leadAgentEnabled, setLeadAgentEnabled] = useState<boolean | null>(
     null,
   );
+  /**
+   * 长跑持久模式实验开关（`flags/list` 的 `persistent_mode`）。`null` = 还不知道。
+   *
+   * 只有 `=== true` 才算开（fail-closed，与 Rust 侧 `persistent_gate` 同口径）：
+   * 关着时 `/persistent` 不进补全与帮助目录，直接输入会得到「需先在设置中开启」的
+   * 明确提示，也不会发 `thread/setPersistentMode`（服务端同样以 `-32601` 拒绝）。
+   */
+  const [persistentModeFlagEnabled, setPersistentModeFlagEnabled] = useState<
+    boolean | null
+  >(null);
+  /**
+   * 把实验开关值同步给 slash 目录（`/persistent` 在补全弹窗与 `/help` 里的可见性）。
+   *
+   * 只在 `=== true` 时放行（fail-closed）：`null`（还没读到）与 `false` 同样隐藏。
+   * 写的是模块级状态而非 props：`MessageInput` 与 `HelpCard` 经
+   * `useSyncExternalStore` 订阅它，因此不必把开关沿 memo 化的组件树逐层透传。
+   */
+  useEffect(() => {
+    setSlashPersistentEnabled(persistentModeFlagEnabled === true);
+  }, [persistentModeFlagEnabled]);
+  // 卸载时回到模块默认（完整目录）：门控是模块级可变状态，留着上一个 App
+  // 实例的「关」会泄露到下一次挂载，直到新实例拿到 flags/list 为止——那期间
+  // 用户会看到一个少了 `/persistent` 的 `/help`。测试里 App 卸载重挂同样受益。
+  // 独立成 effect 且依赖为空：清理只在卸载时跑，不能因开关值变化而额外翻转一次。
+  useEffect(() => () => setSlashPersistentEnabled(true), []);
   /**
    * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。`null` = 还不知道。
    *
@@ -1599,6 +1625,7 @@ export default function App() {
         const read = (name: string) =>
           rows.find((row) => row.name === name)?.enabled === true;
         setLeadAgentEnabled(read("lead_agent"));
+        setPersistentModeFlagEnabled(read("persistent_mode"));
         // 推理速度可视化**不再**在这里处理：它已从实验开关毕业成
         // preferences.json 里的普通偏好，由「特色功能」页走 `ui/settings/write`
         // + `onToggleInferenceTelemetry`，release 构建同样可用。
@@ -2355,6 +2382,7 @@ export default function App() {
     updateDraft,
     clearDraft: clearDraftState,
     setDraftError,
+    persistentModeFlagEnabled,
   });
 
 
@@ -2450,6 +2478,7 @@ export default function App() {
       setBuildKind,
       setServerVersion,
       setLeadAgentEnabled,
+      setPersistentModeFlagEnabled,
       setInferenceTelemetryEnabled,
       setLivePreviewEnabled,
       setIslandEnabled,

@@ -404,6 +404,7 @@ export const zhSettings = {
   "settings.flags.intro": "这些是实验功能，只在这个开发版本里可开关；稳定版不存在此页面。",
   "settings.flags.sourceExpiry": "来源 {source} · 到期 {expires}",
   "settings.flags.leadHint": "开启后新会话与列表刷新立即生效；已打开的会话切换一次即可刷新工具集。",
+  "settings.flags.persistentModeHint": "开启后在主会话输入框使用 /persistent 为当前会话临时开启长跑持久模式（不跨会话继承）。",
   "settings.flags.leadLimitLabel": "双向自动交互上限（次）",
   "settings.flags.leadLimitAria": "双向自动交互上限",
   "settings.flags.leadLimitHelp":

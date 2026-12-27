@@ -97,6 +97,9 @@ pub(crate) async fn start_thread_core(
     // 工具集与主循环共享同一个信箱、且开关按当前值现读。
     peer_inbox: &crate::peer_messaging::PeerInbox,
     peer_gate: &crate::peer_gate::PeerMessagingGate,
+    // 主会话持久模式总开关：交给 attach_persistent_mode，使新会话拿到独立的
+    // 关闭态 controller，并在关闭总开关时自动退场。
+    persistent_gate: &crate::persistent_gate::PersistentGate,
 ) -> anyhow::Result<Option<String>> {
     let thread_store = Arc::new(crate::thread_store::ThreadStore::new(Path::new(cwd)));
 
@@ -147,6 +150,9 @@ pub(crate) async fn start_thread_core(
     // caller announces the missing capability. Only the cold driver path can
     // still refuse (when it was promised an injected environment).
     let delegation_error = activation.tooling_error;
+    // 根会话专属：挂 persistent_mode controller + SleepTool；subagent 与 side 不挂。
+    let (built, persistent_mode) =
+        crate::server::attach_persistent_mode(activation.built, persistent_gate);
     let BuiltAgent {
         agent,
         provider,
@@ -157,7 +163,7 @@ pub(crate) async fn start_thread_core(
         process_manager,
         mcp,
         ..
-    } = activation.built;
+    } = built;
     pending_activation.insert(thread_id.clone(), activation.runtime);
     // MCP 配置固定在 thread cwd 下(不是 daemon 回传的 toplevel):与
     // `build_runtime_tooling` 里 `ThreadStore::new(&cfg.workdir)` 同一口径。
@@ -308,6 +314,7 @@ pub(crate) async fn start_thread_core(
             model: model.clone(),
             active_turn_id: None,
             yolo,
+            persistent_mode,
             detected_urls: Arc::clone(&detected_urls),
             process_manager: Arc::clone(&process_manager),
             prompt_tx,

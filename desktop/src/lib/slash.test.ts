@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import {
   SLASH_COMMANDS,
   SLASH_ALIASES,
@@ -9,6 +9,9 @@ import {
   canonicalCommandName,
   getSlashCommands,
   getHelpGroups,
+  getSlashPersistentEnabled,
+  setSlashPersistentEnabled,
+  subscribeSlashPersistentEnabled,
 } from "./slash";
 import { setActiveLocale } from "./i18n";
 
@@ -18,6 +21,7 @@ describe("slash command catalog", () => {
       "clear",
       "compact",
       "fork",
+      "persistent",
       "config",
       "usage",
       "context",
@@ -133,9 +137,83 @@ describe("help groups", () => {
 describe("mid-turn slash policy", () => {
   it.each([
     ["help", true], ["usage", true], ["config", true], ["context", true],
+    ["persistent", true],
     ["clear", false], ["compact", false], ["fork", false], ["nope", false],
   ])("classifies %s as available=%s", (name, available) => {
     expect(canRunSlashDuringTurn(name)).toBe(available);
+  });
+});
+
+/**
+ * `persistent_mode` 实验开关对 `/persistent` 的**展示**门控（spec §3.5.1）。
+ *
+ * 只影响补全与 `/help` 目录，不影响 mid-turn 策略：开关关着时 `/persistent`
+ * 仍被归为「回合中可执行」——否则用户会先撞上「请等待当前任务结束」，而不是
+ * 真正该给的「需先在设置中开启」提示。
+ */
+describe("persistent_mode flag gating", () => {
+  afterEach(() => setSlashPersistentEnabled(true));
+
+  it("hides /persistent from the popup and /help when the flag is off", () => {
+    setSlashPersistentEnabled(false);
+    try {
+      expect(getSlashCommands().map((c) => c.name)).not.toContain("persistent");
+      expect(filterCommands("pers").map((c) => c.name)).toEqual([]);
+      const flat = getHelpGroups().flatMap((g) => g.commands);
+      expect(flat).not.toContain("persistent");
+      // 首屏渲染前 `App` 尚未拿到 flags：模块级默认必须是完整目录（否则既有的
+      // 帮助卡片/补全在拿到 flags 前会少一条）。这里显式打开验证可见。
+      setSlashPersistentEnabled(true);
+      expect(getSlashCommands().map((c) => c.name)).toContain("persistent");
+    } finally {
+      setSlashPersistentEnabled(true);
+    }
+  });
+
+  it("keeps help-group parity with the catalog in both flag states", () => {
+    for (const enabled of [true, false]) {
+      setSlashPersistentEnabled(enabled);
+      const flat = getHelpGroups().flatMap((g) => g.commands);
+      expect(new Set(flat)).toEqual(new Set(getSlashCommands().map((c) => c.name)));
+      expect(flat).toHaveLength(getSlashCommands().length);
+    }
+    setSlashPersistentEnabled(true);
+  });
+
+  it("does not change mid-turn policy when the flag is off", () => {
+    setSlashPersistentEnabled(false);
+    try {
+      expect(canRunSlashDuringTurn("persistent")).toBe(true);
+    } finally {
+      setSlashPersistentEnabled(true);
+    }
+  });
+
+  it("declares the argument shape and description that /help renders", () => {
+    const persistent = getSlashCommands().find((c) => c.name === "persistent");
+    expect(persistent).toBeDefined();
+    expect(persistent!.usage).toBe("[on|off]");
+    expect(persistent!.needsArg).toBe(false);
+    expect(persistent!.availableDuringTurn).toBe(true);
+    expect(persistent!.description).toContain("持久模式");
+  });
+
+  it("notifies subscribers when the flag flips, and not on a no-op write", () => {
+    const seen: boolean[] = [];
+    const unsubscribe = subscribeSlashPersistentEnabled(() =>
+      seen.push(getSlashPersistentEnabled()),
+    );
+    try {
+      setSlashPersistentEnabled(true); // 已经是 true：不通知
+      expect(seen).toEqual([]);
+      setSlashPersistentEnabled(false);
+      expect(seen).toEqual([false]);
+      setSlashPersistentEnabled(false); // 重复写：不通知
+      expect(seen).toEqual([false]);
+    } finally {
+      unsubscribe();
+      setSlashPersistentEnabled(true);
+    }
   });
 });
 

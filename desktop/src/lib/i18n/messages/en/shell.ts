@@ -40,6 +40,12 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.cleared": "Conversation cleared",
   "app.clearFailed": "Clear failed: {error}",
   "app.unknownCommand": "Unknown command: /{name}",
+  "app.persistentEnabled": "Persistent mode enabled (this session only)",
+  "app.persistentDisabled": "Persistent mode disabled",
+  "app.persistentFlagOff": "Enable persistent_mode first in Settings → Experiments",
+  "app.persistentInvalidArg": "Usage: /persistent [on|off]",
+  "app.persistentFailed": "Failed to toggle persistent mode: {error}",
+  "app.persistentInSide": "Cannot run /persistent in an aside; return to the main conversation first",
 
   "app.connectingWait": "Connecting, please wait",
   "app.syncingWait": "Syncing, please wait",
@@ -360,6 +366,10 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   // status.*
   // ══════════════════════════════════════════════════════════════════════════
   "status.repair": "Repair pairing",
+  "status.persistent": "∞ Persistent",
+  "status.sleeping": "∞ Sleeping",
+  "status.sleepingFor": "∞ Sleeping — {seconds}s",
+  "status.sleepingWithReason": "∞ Sleeping — {seconds}s ({reason})",
   "status.usageAria": "Token usage details",
   "status.usageIn": "in",
   "status.usageCache": "cache",

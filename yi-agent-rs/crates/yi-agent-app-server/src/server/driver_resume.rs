@@ -304,6 +304,10 @@ where
         // until the driver is spawned, then announced, so the client learns the
         // session is real *and* cannot spawn subagents.
         let delegation_error = activation.tooling_error;
+        // 根会话专属：挂 persistent_mode controller + SleepTool；subagent 与 side
+        // 不挂。冷恢复每个会话都拿到全新的关闭态 controller，不继承。
+        let (built, persistent_mode) =
+            crate::server::attach_persistent_mode(activation.built, self.persistent_gate);
         let BuiltAgent {
             agent,
             provider,
@@ -314,7 +318,7 @@ where
             process_manager,
             mcp,
             ..
-        } = activation.built;
+        } = built;
         self.pending_activation
             .insert(thread_id.to_string(), activation.runtime);
 
@@ -382,6 +386,7 @@ where
                 model,
                 active_turn_id: None,
                 yolo,
+                persistent_mode,
                 detected_urls: Arc::clone(&detected_urls),
                 process_manager: Arc::clone(&process_manager),
                 prompt_tx,

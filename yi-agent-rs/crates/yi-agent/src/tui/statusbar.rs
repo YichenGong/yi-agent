@@ -232,6 +232,32 @@ impl SideStatusLabel {
     }
 }
 
+/// The persistent-mode badge shown on the status bar.
+///
+/// `Sleeping` wins over `Persistent` when both would apply: a sleeping turn is
+/// the more specific state and the one the user needs to see (it explains why
+/// nothing appears to be moving).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistentBadge {
+    /// Persistent mode is on and no `sleep` call is in flight.
+    Persistent,
+    /// A `sleep` tool call is in flight; `seconds` / `reason` feed the tooltip.
+    Sleeping {
+        seconds: u64,
+        reason: Option<String>,
+    },
+}
+
+impl PersistentBadge {
+    /// `∞ Persistent` / `∞ Sleeping`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Persistent => "∞ Persistent",
+            Self::Sleeping { .. } => "∞ Sleeping",
+        }
+    }
+}
+
 /// Render the status bar as a single `Line`.
 ///
 /// Layout (left to right):
@@ -294,6 +320,7 @@ pub fn render_statusbar_with_side<'a>(
         theme,
         side,
         SubagentActivitySummary::default(),
+        None,
     )
 }
 
@@ -314,6 +341,7 @@ pub fn render_statusbar_with_side_activity<'a>(
     theme: TuiTheme,
     side: Option<&SideStatusLabel>,
     subagent_activity: SubagentActivitySummary,
+    persistent: Option<&PersistentBadge>,
 ) -> Line<'a> {
     let mut spans: Vec<Span<'a>> = Vec::new();
     // The status row is exactly one terminal row tall, so the assembled line
@@ -352,6 +380,20 @@ pub fn render_statusbar_with_side_activity<'a>(
         push(&mut spans, dot, &mut used);
         push(&mut spans, Span::raw(label), &mut used);
         push(&mut spans, Span::raw("  "), &mut used);
+    }
+
+    if let Some(badge) = persistent {
+        // The badge sits right after the running-task segment and before
+        // cost/model, so a narrow terminal drops token counts before it drops
+        // the persistent/sleeping indicator.
+        push(
+            &mut spans,
+            Span::styled(
+                format!("{}  ", badge.label()),
+                Style::new().fg(theme.accent),
+            ),
+            &mut used,
+        );
     }
 
     if subagent_activity.total() > 0 {
@@ -479,6 +521,7 @@ mod tests {
                 active_children: 2,
                 active_grandchildren: 0,
             },
+            None,
         );
         let text = line_text(&two_children);
         assert!(text.contains("● 子agent 2"), "实际: {text}");
@@ -498,6 +541,7 @@ mod tests {
                 active_children: 1,
                 active_grandchildren: 2,
             },
+            None,
         );
         let text = line_text(&with_grandchildren);
         assert!(text.contains("● 子agent 3(含2孙)"), "实际: {text}");
@@ -513,6 +557,7 @@ mod tests {
             TuiTheme::DARK,
             None,
             SubagentActivitySummary::default(),
+            None,
         );
         let text = line_text(&idle);
         assert!(
@@ -1077,6 +1122,106 @@ mod tests {
             Some(Some(TuiTheme::LIGHT.fg_faint)),
             "the model name must be faint"
         );
+    }
+
+    #[test]
+    fn renders_persistent_and_sleeping_segments_within_budget() {
+        let state = StatusBarState::default();
+        let tasks = RunningTaskRegistry::new();
+        let persistent = PersistentBadge::Persistent;
+        let sleeping = PersistentBadge::Sleeping {
+            seconds: 30,
+            reason: Some("wait for build".into()),
+        };
+
+        // 宽屏：`∞ Persistent` / `∞ Sleeping` 都出现在运行态段之后、
+        // 且 `∞ Sleeping` 优先于 `∞ Persistent`（只传一个徽章，调用方负责优先级）。
+        let wide = render_statusbar_with_side_activity(
+            &state,
+            &tasks,
+            0,
+            0,
+            "test-model",
+            120,
+            TuiTheme::DARK,
+            None,
+            SubagentActivitySummary::default(),
+            Some(&persistent),
+        );
+        let text = line_text(&wide);
+        assert!(
+            text.contains("∞ Persistent"),
+            "宽屏缺 Persistent 段: {text}"
+        );
+        assert!(
+            !text.contains("∞ Sleeping"),
+            "未休眠时不得显示 Sleeping: {text}"
+        );
+
+        let sleepy = render_statusbar_with_side_activity(
+            &state,
+            &tasks,
+            0,
+            0,
+            "test-model",
+            120,
+            TuiTheme::DARK,
+            None,
+            SubagentActivitySummary::default(),
+            Some(&sleeping),
+        );
+        let text = line_text(&sleepy);
+        assert!(text.contains("∞ Sleeping"), "休眠时缺 Sleeping 段: {text}");
+        assert!(
+            !text.contains("∞ Persistent"),
+            "休眠时不应再显示 Persistent: {text}"
+        );
+
+        // 徽章段排在费用/模型之前：窄屏先把 prefill/decode/model 挤掉，
+        // 但 `∞ Persistent` 仍在，且整行不溢出预算。
+        let narrow = render_statusbar_with_side_activity(
+            &state,
+            &tasks,
+            0,
+            0,
+            "test-model",
+            18,
+            TuiTheme::DARK,
+            None,
+            SubagentActivitySummary::default(),
+            Some(&persistent),
+        );
+        let text = line_text(&narrow);
+        assert!(
+            text.contains("∞ Persistent"),
+            "窄屏必须优先保留 Persistent 段: {text:?}"
+        );
+        assert!(!text.contains("prefill"), "窄屏应让位给费用段: {text:?}");
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) <= 18,
+            "状态栏必须保持一行不溢出，实际: {text:?}"
+        );
+
+        // 极窄终端不 panic 也不溢出。
+        for width in [0u16, 1, 2, 4, 8] {
+            let line = render_statusbar_with_side_activity(
+                &state,
+                &tasks,
+                0,
+                0,
+                "test-model",
+                width,
+                TuiTheme::DARK,
+                None,
+                SubagentActivitySummary::default(),
+                Some(&sleeping),
+            );
+            let text = line_text(&line);
+            assert!(
+                UnicodeWidthStr::width(text.as_str()) <= width as usize,
+                "宽度 {width} 时状态栏溢出: {text:?}"
+            );
+        }
     }
 
     /// Resume 播种必须一步到位：展示值与目标值同时对齐，且随后 `tick()` 不回弹。

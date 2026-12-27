@@ -187,6 +187,57 @@ pub(crate) async fn handle(
             .await;
             state.ok(id, json!({})).await?;
         }
+        "thread/setPersistentMode" => {
+            // 总开关关闭时统一 `-32601`（spec §3.1.3）：能力不存在时权限档不构成回答，
+            // 所以门禁必须先于作用域检查。
+            let gate: Option<&crate::persistent_gate::PersistentGate> = Some(state.persistent_gate);
+            if !crate::persistent_gate::is_persistent_mode_enabled(gate) {
+                state
+                    .err(id, RpcError::method_not_found("thread/setPersistentMode"))
+                    .await?;
+                return Ok(Flow::Continue);
+            }
+            // 与 `thread/setModel` 同档:Control 起。
+            if !state.require_scope(&id, Scope::Control).await? {
+                return Ok(Flow::Continue);
+            }
+            let Some(thread_id) =
+                require_thread_id(state.hub, state.client, &req.params, id.clone()).await?
+            else {
+                return Ok(Flow::Continue);
+            };
+            let enabled = match req.params.get("enabled") {
+                Some(serde_json::Value::Bool(enabled)) => *enabled,
+                Some(_) => {
+                    state
+                        .err(id, RpcError::invalid_params("enabled must be a boolean"))
+                        .await?;
+                    return Ok(Flow::Continue);
+                }
+                None => {
+                    state
+                        .err(id, RpcError::invalid_params("missing enabled parameter"))
+                        .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            // 仅内存中的活跃线程可切换:新/恢复会话初始关闭；不写 ThreadStore。
+            let Some(session) = state.threads.get(&thread_id) else {
+                state.err(id, RpcError::unknown_thread(&thread_id)).await?;
+                return Ok(Flow::Continue);
+            };
+            // `set_enabled` 返回是否翻转；请求值仍一致回复并广播（幂等）。
+            let _flipped = session.persistent_mode.set_enabled(enabled);
+            let _ = write_notification(
+                state.hub,
+                &Notification::ThreadPersistentModeChanged {
+                    thread_id: thread_id.clone(),
+                    enabled,
+                },
+            )
+            .await;
+            state.ok(id, json!({ "enabled": enabled })).await?;
+        }
         _ => return Ok(Flow::Unknown),
     }
     Ok(Flow::Continue)

@@ -95,6 +95,56 @@ function InferenceBadge({
   );
 }
 
+/**
+ * 长跑持久模式徽章：`∞ Persistent` / `∞ Sleeping`。
+ *
+ * 与 `InferenceBadge` 同一「无值即隐藏」约定：调用点传 `null` 时整块不渲染。
+ * 休眠态把目标时长与（可选的）原因放进 `title`：徽章本身只有 4 个字符，解释性
+ * 信息只能在悬停时出现，但**不能**省——`∞ Sleeping` 不说睡多久，用户没法判断
+ * 它是卡住了还是在按计划等。
+ */
+function PersistentBadge({
+  mode,
+  seconds,
+  reason,
+}: {
+  mode: "persistent" | "sleeping";
+  seconds?: number;
+  reason?: string;
+}) {
+  const { t } = useI18n();
+  if (mode === "sleeping") {
+    const title =
+      reason !== undefined && seconds !== undefined
+        ? t("status.sleepingWithReason", { seconds, reason })
+        : seconds !== undefined
+          ? t("status.sleepingFor", { seconds })
+          : reason !== undefined
+            ? `${t("status.sleeping")} — ${reason}`
+            : t("status.sleeping");
+    return (
+      <span
+        data-testid="persistent-badge"
+        data-persistent-mode="sleeping"
+        title={title}
+        className="inline-flex shrink-0 items-center whitespace-nowrap rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
+      >
+        {t("status.sleeping")}
+      </span>
+    );
+  }
+  return (
+    <span
+      data-testid="persistent-badge"
+      data-persistent-mode="persistent"
+      title={t("status.persistent")}
+      className="inline-flex shrink-0 items-center whitespace-nowrap rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
+    >
+      {t("status.persistent")}
+    </span>
+  );
+}
+
 export function StatusBar({
   cwd,
   status,
@@ -108,6 +158,7 @@ export function StatusBar({
   onRepair,
   remoteEnvironment = null,
   inferenceBadge = null,
+  persistentBadge = null,
 }: {
   cwd: string | null;
   status: string;
@@ -173,6 +224,19 @@ export function StatusBar({
    * 状态栏因此逐像素不变。点击等于「打开详情栏并落到推理 Tab」。
    */
   inferenceBadge?: { tokPerSec: number | null; active: boolean; onClick: () => void } | null;
+  /**
+   * 长跑持久模式徽章（特色功能 `persistent_mode` + 会话级 `/persistent`）。
+   *
+   * 与 `InferenceBadge` 同一约定：缺省 / `null` 一律不渲染，未开持久模式的会话
+   * 状态栏因此逐像素不变。宿主只在「当前是活动根会话、且它开着持久模式或正在
+   * 休眠」时传入：旁支没有自己的持久模式，拿父会话的徽章会指认错对象。
+   *
+   * - `mode: "sleeping"`：休眠中，显示 `∞ Sleeping`，tooltip 带目标时长与原因。
+   * - `mode: "persistent"`：已开启且未休眠，显示 `∞ Persistent`。
+   */
+  persistentBadge?:
+    | { mode: "persistent" | "sleeping"; seconds?: number; reason?: string }
+    | null;
 }) {
   const { t } = useI18n();
   const connected = status === "connected";
@@ -219,6 +283,7 @@ export function StatusBar({
           ? conversationLabel
           : connectionStatusLabel(status)}
       </span>
+      {persistentBadge !== null && <PersistentBadge {...persistentBadge} />}
       {remoteEnvironment !== null && (
         // 醒目但不用告警色：这不是故障，只是「你现在在另一台机器上」。
         // 用强调边框 + 等宽宿主名，扫一眼就能与本地路径区分。

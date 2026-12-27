@@ -1,5 +1,11 @@
 # yi-agent-flags
 
+## 实验功能：持久模式（long-running persistent mode）（spec 2026-12-26-persistent-mode-experimental-design）
+
+设计见 [实验功能：Persistent Mode（长跑持久模式）设计](../superpowers/specs/2026-12-26-persistent-mode-experimental-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-26-persistent-mode-experimental.md)。`persistent_mode` 是 dev-only 实验开关（默认关，release 构建恒关）：开启后用户可在主会话内用 `/persistent` 临时进入长跑持久模式（滚动时间预算 + `sleep` 工具），控制器在 `yi-agent-core`，门控在 `yi-agent-app-server` / TUI / desktop。
+
+- [x] `persistent_mode` 进注册表 — `registry.rs:27` 新增 `pub const PERSISTENT_MODE_FLAG: &str = "persistent_mode"`（`registry.rs` 顶层 `REGISTRY`，非 re-export），`registry.rs:51-57` 的 `FlagDef`：`summary` = 「长跑持久模式：允许在主会话中通过 /persistent 临时开启滚动时间预算与 sleep 工具」、`owner: "yichen"`、`expires_on: "2027-06-30"`、`default: false`。判据：`cargo test -p yi-agent-flags --lib the_persistent_mode_flag_is_registered`、`just test-crate yi-agent-flags`（30 passed）
+
 ## 模块说明
 
 功能开关（feature flags）的唯一判定点。让功能可以先合入 `main`、默认对用户不可见，

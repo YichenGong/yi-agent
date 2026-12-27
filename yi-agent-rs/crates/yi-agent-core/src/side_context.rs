@@ -75,6 +75,10 @@ fn prompt_with_policy(parent: &str) -> String {
 /// stack it.
 pub fn side_agent_config(parent: &AgentConfig) -> AgentConfig {
     let mut config = parent.clone();
+    // A side conversation never enters persistent mode: no inherited
+    // controller, no gate, so no injection, no `sleep`, no `max_turns` exemption.
+    config.persistent_mode = None;
+    config.persistent_mode_gate = None;
     let suffix = policy_and_boundary_suffix();
     match config.system_prompt.as_deref() {
         Some(existing) if existing.ends_with(&suffix) => {}
@@ -638,6 +642,31 @@ mod tests {
         assert!(prompt.contains(SIDE_BOUNDARY));
         let again = side_agent_config(&cfg);
         assert_eq!(again.system_prompt, cfg.system_prompt);
+    }
+
+    /// A side conversation never inherits persistent mode: both the controller
+    /// and the process-level gate are cleared by `side_agent_config`.
+    #[test]
+    fn side_agent_config_clears_persistent_mode() {
+        let controller =
+            crate::PersistentModeController::new(crate::PersistentBudgetConfig::default());
+        controller.set_enabled(true);
+        let parent = AgentConfig {
+            persistent_mode: Some(controller),
+            persistent_mode_gate: Some(std::sync::Arc::new(|| true)),
+            ..Default::default()
+        };
+
+        let side = side_agent_config(&parent);
+
+        assert!(
+            side.persistent_mode.is_none(),
+            "a side conversation must not inherit the parent controller"
+        );
+        assert!(
+            side.persistent_mode_gate.is_none(),
+            "a side conversation must not inherit the parent gate"
+        );
     }
 
     /// Mid-turn during a second tool call: the in-flight `t2` is dropped by

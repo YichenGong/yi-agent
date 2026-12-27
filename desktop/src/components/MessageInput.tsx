@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type ReactNode, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type ReactNode, type Ref } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { AttachmentChips } from "./AttachmentChips";
 import { LinkPopover } from "./LinkPopover";
@@ -21,7 +21,7 @@ import {
   type InlineLinkEdit,
 } from "../lib/inlineLinks";
 import { isRemoteClient, openExternalLink } from "../lib/platform";
-import { filterCommands, parseSlashInput } from "../lib/slash";
+import { filterCommands, getSlashPersistentEnabled, parseSlashInput, subscribeSlashPersistentEnabled } from "../lib/slash";
 import { sideInputPolicy, type SideCommand } from "../lib/sideCommands";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import { computeComposerTextareaMetrics, measureTextareaMinHeight } from "../lib/composerHeight";
@@ -252,6 +252,9 @@ export function MessageInput({
   variant?: "chat" | "home";
 }) {
   const { t } = useI18n();
+  // `persistent_mode` 开关翻转时重渲染：`filterCommands` 读模块级门控值，不订阅的话
+  // 开关在别处拨完，弹窗候选要等到下一次输入才会更新。
+  useSyncExternalStore(subscribeSlashPersistentEnabled, getSlashPersistentEnabled);
   const [inflightKeys, setInflightKeys] = useState<readonly string[]>([]);
   // Latch: whether the popup should currently be offered. Escape clears it to
   // dismiss; typing re-arms it from the text's own shape (see onChange).

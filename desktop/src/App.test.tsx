@@ -103,6 +103,10 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 条目、组内第一行归位）测的都是"开关打开时的行为"，缺省成关会让它们
     // 全部变成在测另一条分支。
     leadFlagEnabled: true,
+    // `flags/list` 里 `persistent_mode` 的值。默认**开**：既有用例（`/help`
+    // 目录与补全弹窗）测的都是「完整目录」，缺省成关会让它们变成在测被滤过的
+    // 另一条分支。要看关着时的行为，用例自己把它设为 false。
+    persistentModeFlag: true,
     // `ui/settings/read` 里 `inference_telemetry_enabled` 的值。默认**关**：这是
     // 可选特色功能，关着时状态栏徽章与「推理速度」Tab 都不该出现。它已从实验
     // 开关毕业成 preferences 里的普通偏好，故不再由 `flags/list` 承载。
@@ -450,6 +454,13 @@ vi.mock("./lib/rpc", () => ({
               expires_on: "2027-01-31",
               source: state.leadFlagEnabled ? "file" : "default",
             },
+            {
+              name: "persistent_mode",
+              summary: "长跑持久模式",
+              enabled: state.persistentModeFlag,
+              expires_on: "2027-01-31",
+              source: state.persistentModeFlag ? "file" : "default",
+            },
           ],
         };
       }
@@ -458,6 +469,7 @@ vi.mock("./lib/rpc", () => ({
         // 否则"设置页拨完开关，界面要跟着变"这条路径根本测不出来。
         const { name, enabled } = params as { name: string; enabled: boolean };
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
+        if (name === "persistent_mode") state.persistentModeFlag = enabled;
         return { name, enabled };
       }
       if (method === "thread/lead") {
@@ -544,6 +556,18 @@ vi.mock("./lib/rpc", () => ({
         return { ok: true, effort: (params as { effort: string | null }).effort };
       }
       if (method === "thread/clear") return {};
+      if (method === "thread/setPersistentMode") {
+        const p = params as { threadId: string; enabled: boolean };
+        // 真实宿主广播 `thread/persistentModeChanged` 作权威状态；mock 照做，
+        // 前端徽章与 `/persistent` 的本地回写因此能在同一条链路里验证。
+        for (const cb of state.notifHandlers) {
+          cb({
+            method: "thread/persistentModeChanged",
+            params: { threadId: p.threadId, enabled: p.enabled },
+          });
+        }
+        return { enabled: p.enabled };
+      }
       if (method === "thread/compact") return { status: "compacted" };
       if (method === "process/list") {
         return { processes: state.processes };
@@ -653,6 +677,7 @@ beforeEach(() => {
   state.leadCwds = [];
   state.leadAttempts = [];
   state.leadFlagEnabled = true;
+  state.persistentModeFlag = true;
   state.inferenceTelemetryPreference = false;
   state.liveStagePreference = false;
   state.cesDemoPreference = false;
@@ -2405,6 +2430,112 @@ describe("App slash commands", () => {
     expect(
       clients[0].requests.filter((r) => r.method === "thread/resume").length,
     ).toBe(resumeCountBefore);
+  });
+
+  it("toggles persistent mode via /persistent and shows the status bar badge", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 新会话默认普通模式：状态栏没有徽章。
+    expect(screen.queryByTestId("persistent-badge")).toBeNull();
+
+    const textarea = screen.getByRole("textbox");
+    // flag 开着时 `/help` 目录里列出 /persistent（与关着时的那条用例互为对照）。
+    fireEvent.change(textarea, { target: { value: "/help" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    const helpCard = await screen.findByTestId("help-card");
+    // 目录行渲染成 `/persistent [on|off]`（名字 + 用法同一单元格）。
+    expect(helpCard.textContent).toContain("/persistent");
+
+    fireEvent.change(textarea, { target: { value: "/persistent" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "thread/setPersistentMode",
+        params: { threadId: "t1", enabled: true },
+      }),
+    );
+    await screen.findByText(/已开启持久模式（仅对当前会话生效）/);
+
+    // 状态栏出现 `∞ Persistent` 徽章。
+    const badge = await screen.findByTestId("persistent-badge");
+    expect(badge.getAttribute("data-persistent-mode")).toBe("persistent");
+    expect(badge.textContent).toContain("Persistent");
+
+    // 再切一次回到关闭：徽章消失。
+    fireEvent.change(textarea, { target: { value: "/persistent" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "thread/setPersistentMode",
+        params: { threadId: "t1", enabled: false },
+      }),
+    );
+    await waitFor(() => expect(screen.queryByTestId("persistent-badge")).toBeNull());
+    await screen.findByText(/已关闭持久模式/);
+  });
+
+  it("shows the sleeping badge with duration and reason, and clears it when the turn completes", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 先开持久模式，再模拟服务端下发休眠通知。
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({ method: "thread/persistentModeChanged", params: { threadId: "t1", enabled: true } });
+        cb({
+          method: "turn/sleepStarted",
+          params: { threadId: "t1", turnId: "u1", seconds: 30, reason: "wait for build" },
+        });
+      }
+    });
+    const badge = await screen.findByTestId("persistent-badge");
+    expect(badge.getAttribute("data-persistent-mode")).toBe("sleeping");
+    expect(badge.textContent).toContain("Sleeping");
+    const title = badge.getAttribute("title") ?? "";
+    expect(title).toContain("30");
+    expect(title).toContain("wait for build");
+
+    // 回合完成 → 清理本地 sleeping，徽章回到「已开启」（不是残留 Sleeping）。
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({ method: "turn/completed", params: { thread_id: "t1", turn_id: "u1", status: "completed" } });
+      }
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("persistent-badge").getAttribute("data-persistent-mode")).toBe(
+        "persistent",
+      ),
+    );
+  });
+
+  it("hides /persistent when the persistent_mode flag is off and refuses it with a hint", async () => {
+    state.persistentModeFlag = false;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "/help" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    const helpCard = await screen.findByTestId("help-card");
+    // 开关关着时 `/help` 目录里不该列出 /persistent。
+    expect(helpCard.textContent).not.toContain("/persistent");
+
+    // 直接输入仍可执行到命令分支，但给出明确的「先去设置开启」提示，不发 RPC。
+    fireEvent.change(textarea, { target: { value: "/persistent" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await screen.findByText(/需先在设置 → 实验功能中开启 persistent_mode/);
+    expect(
+      clients[0].requests.some((r) => r.method === "thread/setPersistentMode"),
+    ).toBe(false);
+    expect(screen.queryByTestId("persistent-badge")).toBeNull();
   });
 });
 
