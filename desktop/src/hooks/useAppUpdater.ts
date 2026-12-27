@@ -43,6 +43,23 @@ async function defaultRelaunch(): Promise<void> {
   await relaunch();
 }
 
+/**
+ * 更新前清理宿主的子进程（sidecar 与 remote ssh 槽位）。
+ *
+ * Windows 上更新器退出应用时会跳过 Rust 侧的清理路径，遗留的 `yi-agent.exe` /
+ * `ssh.exe` 会占着旧文件、让安装器替换失败或留下孤儿进程；由前端先请宿主
+ * 有序收尾（命令自身带 2s 上限）。**尽力而为**：命令缺失（开发构建/浏览器）
+ * 或超时都不阻断更新——一个装不上的更新比一个晚退出的进程更糟。
+ */
+async function prepareForUpdate(): Promise<void> {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("prepare_for_update");
+  } catch {
+    // 见上：清理失败/超时不得阻断安装。
+  }
+}
+
 export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
   const enabled = deps?.enabled ?? (isTauriRuntime() && !isIos());
   const initialDelayMs = deps?.initialDelayMs ?? INITIAL_CHECK_DELAY_MS;
@@ -162,6 +179,10 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
       const version = target.version;
       dispatch({ type: "download_start", version, totalBytes: null });
 
+      // 先让宿主停掉 sidecar / ssh 槽位，再开始下载安装：顺序反了会在旧进程
+      // 还在写盘时替换可执行文件（Windows 上文件被占用会直接失败）。
+      await prepareForUpdate();
+
       await target.downloadAndInstall((ev) => {
         if (!mountedRef.current) return;
         if (ev.event === "Started") {
@@ -184,10 +205,14 @@ export function useAppUpdater(deps?: AppUpdaterDeps): AppUpdaterHandle {
     } catch (err) {
       if (!mountedRef.current) return;
       const version = target?.version || fallbackVersion;
+      const message = formatError(err);
+      // 诊断日志：验签失败/文件被占用这类错误在界面上只剩一行标题栏，原始
+      // 报错要能从日志里捞出来，否则「再试一次还是红」就没法排查。
+      console.error("[updater] install failed:", err);
       dispatch({
         type: "fail",
         version,
-        message: formatError(err),
+        message,
       });
     } finally {
       // Keep the flag set once relaunch succeeded (the process is about to be

@@ -5,9 +5,22 @@ import { useSettingsState } from "./useSettingsState";
 import { FONT_SCALE_STORAGE_KEY, type FontScale } from "../lib/fontScale";
 import { SYSTEM_LIGHT_QUERY } from "../lib/theme";
 import { LANGUAGE_STORAGE_KEY } from "../lib/language";
+import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
+
+/**
+ * Windows 由系统绘制标题栏（decorations: true）：标题栏配色只认 `setTheme`，
+ * 不认页面的 `data-theme`。这里观察 `setTheme` 收到的 resolved 值，保证自绘
+ * 色板与原生标题栏同步（否则深色界面里顶一条亮白标题栏）。
+ */
+const { setThemeSpy } = vi.hoisted(() => ({ setThemeSpy: vi.fn(async () => {}) }));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({ setTheme: setThemeSpy }),
+}));
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  restoreTauriHost();
+  setThemeSpy.mockClear();
   localStorage.clear();
   delete document.documentElement.dataset.fontScale;
   delete document.documentElement.dataset.theme;
@@ -201,6 +214,56 @@ describe("useSettingsState theme", () => {
       params: { theme: "auto" },
     });
     expect(hook.result.current.theme).toBe("auto");
+  });
+});
+
+describe("useSettingsState titlebar theme sync", () => {
+  it("sets the native titlebar theme to the resolved value in the Tauri runtime", async () => {
+    stubTauriHost();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === SYSTEM_LIGHT_QUERY ? true : false,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    const hook = mount();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(setThemeSpy).toHaveBeenLastCalledWith("light");
+
+    await act(async () => {
+      hook.result.current.changeTheme("dark");
+      await Promise.resolve();
+    });
+    expect(setThemeSpy).toHaveBeenLastCalledWith("dark");
+  });
+
+  it("does not call the window API outside the Tauri runtime", async () => {
+    restoreTauriHost();
+    const hook = mount();
+    await act(async () => {
+      await Promise.resolve();
+      hook.result.current.changeTheme("light");
+      await Promise.resolve();
+    });
+    expect(setThemeSpy).not.toHaveBeenCalled();
+  });
+
+  it("swallows a setTheme rejection so the color scheme still applies", async () => {
+    stubTauriHost();
+    setThemeSpy.mockRejectedValueOnce(new Error("permission denied"));
+    const hook = mount();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    hook.result.current.changeTheme("dark");
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setThemeSpy).toHaveBeenCalledWith("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
   });
 });
 

@@ -360,6 +360,9 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   // status.*
   // ══════════════════════════════════════════════════════════════════════════
   "status.repair": "Repair pairing",
+  "status.cwdCopy": "Copy path",
+  "status.cwdCopied": "Copied",
+  "status.cwdReveal": "Reveal in file manager",
   "status.usageAria": "Token usage details",
   "status.usageIn": "in",
   "status.usageCache": "cache",

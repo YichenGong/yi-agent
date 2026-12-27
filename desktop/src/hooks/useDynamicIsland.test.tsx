@@ -7,7 +7,9 @@ import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 import { useDynamicIsland, type UseDynamicIslandDeps } from "./useDynamicIsland";
 
 const invokeSpy = vi.hoisted(() => vi.fn(async () => undefined));
+const listenSpy = vi.hoisted(() => vi.fn(async () => () => {}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeSpy }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: listenSpy }));
 
 function makeDeps(overrides: Partial<UseDynamicIslandDeps> = {}): UseDynamicIslandDeps {
   return {
@@ -38,6 +40,7 @@ async function flush() {
 
 beforeEach(() => {
   invokeSpy.mockClear();
+  listenSpy.mockClear();
 });
 
 afterEach(() => {
@@ -58,5 +61,21 @@ describe("useDynamicIsland", () => {
     await waitFor(() =>
       expect(invokeSpy).toHaveBeenCalledWith("island_report", expect.anything()),
     );
+  });
+
+  it("Windows 上即使开关为 true 也整段不注册（灵动岛是 macOS 专属浮窗）", async () => {
+    stubTauriHost();
+    const ua = vi
+      .spyOn(window.navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+    try {
+      renderHook(() => useDynamicIsland(makeDeps()));
+      await flush();
+      // 上报不发出，跳转监听也不注册：每帧重试 island_report 只会白烧 IPC。
+      expect(invokeSpy).not.toHaveBeenCalled();
+      expect(listenSpy).not.toHaveBeenCalled();
+    } finally {
+      ua.mockRestore();
+    }
   });
 });

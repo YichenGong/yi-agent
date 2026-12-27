@@ -87,6 +87,7 @@ import { ConnectionError } from "./lib/connectionError";
 import { formatError } from "./lib/errorMessage";
 import { classifyDroppedPaths, type PendingAttachment } from "./lib/attachmentLimits";
 import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
+import { installContextMenuGuard } from "./lib/contextMenuGuard";
 import type { ThreadMode } from "./lib/threadPermissionMode";
 import type { SettingsTabId } from "./components/SettingsDialog";
 import { needsPairing } from "./components/PairingScreen";
@@ -643,6 +644,13 @@ export default function App() {
   const isMobile = useIsMobile();
   // 自动更新：Tauri 桌面端静默检查（5s 后首次、此后每 4h），结果供侧栏右下角按钮消费。
   const appUpdater = useAppUpdater();
+  // 桌面壳默认右键菜单（WebView2 的后退/刷新/打印/检查；WKWebView 亦无桌面应用
+  // 所需的原生菜单）：只在输入框、可编辑区与有选区的地方保留原生菜单，其余区域
+  // 拦下。**所有** Tauri 桌面壳都安装（不按平台区分），平台判断集中在 isTauriRuntime。
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    return installContextMenuGuard(document, window);
+  }, []);
   // 手机端离线 = 尚未握手成功。桌面端恒为 false（不显示缓存相关 UI）。
   const offline = isRemoteClient() && status !== "connected";
   /**

@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { isRemoteClient } from "../lib/platform";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isRemoteClient, isTauriRuntime } from "../lib/platform";
 import {
   applyTheme,
   readCachedTheme,
+  resolveTheme,
   watchSystemTheme,
+  type ResolvedTheme,
   type Theme,
 } from "../lib/theme";
 import {
@@ -20,6 +23,26 @@ import {
 import { formatError } from "../lib/errorMessage";
 import { t } from "../lib/i18n";
 import type { RpcClient } from "../lib/rpc";
+
+/**
+ * 把已解析的二态色板同步给原生标题栏。
+ *
+ * Windows 由系统绘制标题栏（`decorations: true`）：原生标题栏配色只认
+ * `setTheme`，不认页面的 `data-theme`，不同步就会出现「深色页面顶一条亮白
+ * 标题栏」。仅 Tauri 桌面壳有窗口 API；浏览器/iOS 直接跳过。窗口 API 在
+ * 特殊宿主（缺 metadata 的测试桩、权限未授予）可能**同步**抛错或返回被拒绝的
+ * Promise，两种都静默吞掉——标题栏配色失败绝不能影响页面色板。
+ */
+function syncTitlebarTheme(resolved: ResolvedTheme): void {
+  if (!isTauriRuntime()) return;
+  try {
+    void getCurrentWindow()
+      .setTheme(resolved === "dark" ? "dark" : "light")
+      .catch(() => {});
+  } catch {
+    /* 见上：失败不影响页面色板 */
+  }
+}
 
 /**
  * 设置关注点：设置页与配对界面的开合、首启引导、本机侧车的中继地址、主题。
@@ -247,10 +270,15 @@ export function useSettingsState({
 
   useEffect(() => {
     applyTheme(theme);
+    syncTitlebarTheme(resolveTheme(theme));
     // 只有「跟随系统」才订阅系统外观：手动锁定深/浅色后，系统再换色也不该
     // 影响界面。effect 的清理函数就是取消订阅本身，故切走即停。
     if (theme !== "auto") return;
-    return watchSystemTheme(() => applyTheme("auto"));
+    return watchSystemTheme((resolved) => {
+      applyTheme("auto");
+      // auto 模式下系统换色也要带着原生标题栏一起换。
+      syncTitlebarTheme(resolved);
+    });
   }, [theme]);
 
   useEffect(() => {

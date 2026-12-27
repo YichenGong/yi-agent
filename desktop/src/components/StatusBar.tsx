@@ -1,6 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { compact } from "../lib/compactNumber";
 import { connectionStatusLabel } from "../lib/connectionStatus";
+import { isTauriRuntime } from "../lib/platform";
 import { shortenPath } from "../lib/shortenPath";
 import { useI18n } from "../lib/i18n";
 import type { SubagentTotals, Usage, UsageTotals } from "../lib/protocol";
@@ -39,6 +41,94 @@ function RollingToken({
 /** 徽章里的速率文本：与 `InferencePanel` 的 `formatRate` 同一口径。 */
 function formatRate(value: number): string {
   return value < 10 ? value.toFixed(1) : String(Math.round(value));
+}
+
+/** 复制成功确认的停留时长（毫秒）。 */
+const COPIED_FEEDBACK_MS = 1500;
+
+/**
+ * 状态栏 cwd 的「复制路径 / 在文件管理器中显示」动作。
+ *
+ * 路径显示的是缩写后的紧凑形式（`~/Documents/…/scratch-proj`），想拿到完整
+ * 路径去做别的事只能靠复制；桌面壳里再给一个在资源管理器 / Finder 中定位的
+ * 入口。`revealItemInDir` 只在本地 Tauri 桌面壳可用：浏览器 / iOS 不渲染；SSH
+ * 会话的 `cwd` 是**远端机器**的路径，本机资源管理器无从打开，同样不渲染。
+ */
+function CwdActions({ cwd, canReveal }: { cwd: string; canReveal: boolean }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+    };
+  }, []);
+
+  const copy = () => {
+    try {
+      void navigator.clipboard?.writeText(cwd).then(
+        () => {
+          setCopied(true);
+          if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+          resetTimer.current = window.setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
+        },
+        () => {},
+      );
+    } catch {
+      /* 无剪贴板权限/接口：静默放弃，不打断状态栏 */
+    }
+  };
+
+  const reveal = () => {
+    void revealItemInDir(cwd).catch(() => {});
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={t("status.cwdCopy")}
+        title={copied ? t("status.cwdCopied") : t("status.cwdCopy")}
+        onClick={copy}
+        className="inline-flex shrink-0 cursor-pointer items-center rounded p-0.5 text-fg-subtle opacity-0 transition-opacity group-hover:opacity-100 hover:text-fg focus-visible:opacity-100"
+      >
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          width="12"
+          height="12"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.3"
+        >
+          <rect x="5.5" y="5.5" width="8" height="8" rx="1.2" />
+          <path d="M10.5 5.5V3.7A1.2 1.2 0 0 0 9.3 2.5H3.7A1.2 1.2 0 0 0 2.5 3.7v5.6a1.2 1.2 0 0 0 1.2 1.2h1.8" />
+        </svg>
+      </button>
+      {canReveal && (
+        <button
+          type="button"
+          aria-label={t("status.cwdReveal")}
+          title={t("status.cwdReveal")}
+          onClick={reveal}
+          className="inline-flex shrink-0 cursor-pointer items-center rounded p-0.5 text-fg-subtle opacity-0 transition-opacity group-hover:opacity-100 hover:text-fg focus-visible:opacity-100"
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            width="12"
+            height="12"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.3"
+          >
+            <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.5h5.1A1.5 1.5 0 0 1 14 6v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
+          </svg>
+        </button>
+      )}
+    </>
+  );
 }
 
 /**
@@ -235,8 +325,11 @@ export function StatusBar({
         </span>
       )}
       {cwd && (
-        <span className="min-w-0 truncate font-mono" title={cwd}>
-          {shortenPath(cwd)}
+        <span className="group inline-flex min-w-0 items-center gap-0.5">
+          <span className="min-w-0 truncate font-mono" title={cwd}>
+            {shortenPath(cwd)}
+          </span>
+          <CwdActions cwd={cwd} canReveal={isTauriRuntime() && remoteEnvironment === null} />
         </span>
       )}
       <div className="ml-auto flex shrink-0 items-center gap-3 whitespace-nowrap">

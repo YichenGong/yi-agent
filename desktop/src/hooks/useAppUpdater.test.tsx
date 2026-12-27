@@ -4,6 +4,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppUpdater, type UpdateLike, type DownloadEventLike } from "./useAppUpdater";
 import { CHECK_INTERVAL_MS, INITIAL_CHECK_DELAY_MS } from "../lib/appUpdater";
 
+/**
+ * `installUpdate` 在下载前要经 Tauri 命令 `prepare_for_update` 清理子进程
+ * （Windows 上更新退出时若留着 sidecar / ssh，会变成孤儿进程）。这里观察
+ * 命令的**顺序**：清理必须先于下载安装，否则新版本装了、旧进程还在跑。
+ */
+const { invokeSpy, order } = vi.hoisted(() => {
+  const order: string[] = [];
+  const invokeSpy = vi.fn(async (cmd: string) => {
+    order.push(cmd);
+    return undefined;
+  });
+  return { invokeSpy, order };
+});
+vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeSpy }));
+
+/** 冲掉 `installUpdate` 里 `prepare_for_update` 那几跳微任务（动态 import + invoke）。 */
+async function flushMicrotasks(steps = 5) {
+  await act(async () => {
+    for (let i = 0; i < steps; i += 1) await Promise.resolve();
+  });
+}
+
 function makeUpdate(
   version: string,
   opts?: {
@@ -29,12 +51,19 @@ function makeUpdate(
 }
 
 describe("useAppUpdater", () => {
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
   beforeEach(() => {
     vi.useFakeTimers();
+    // 失败路径要打诊断日志；测试里静音，免得住满屏红字干扰输出。
+    errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    invokeSpy.mockClear();
+    order.length = 0;
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    errorSpy.mockRestore();
   });
 
   it("stays idle and never calls check when disabled (web/iOS)", async () => {
@@ -122,6 +151,8 @@ describe("useAppUpdater", () => {
     act(() => {
       installPromise = result.current.installUpdate();
     });
+    // 下载前先过一道 `prepare_for_update`（异步 IPC）。
+    await flushMicrotasks();
 
     act(() => {
       emit?.({ event: "Started", data: { contentLength: 200 } });
@@ -235,6 +266,8 @@ describe("useAppUpdater", () => {
     act(() => {
       installPromise = result.current.installUpdate();
     });
+    // 下载前先过一道 `prepare_for_update`（异步 IPC）。
+    await flushMicrotasks();
     act(() => {
       emit?.({ event: "Started", data: { contentLength: 200 } });
       emit?.({ event: "Progress", data: { chunkLength: 50 } });
@@ -300,6 +333,8 @@ describe("useAppUpdater", () => {
       first = result.current.installUpdate();
       second = result.current.installUpdate();
     });
+    // 下载前先过一道 `prepare_for_update`（异步 IPC）。
+    await flushMicrotasks();
 
     expect(upd.downloadAndInstall).toHaveBeenCalledTimes(1);
 
@@ -311,5 +346,82 @@ describe("useAppUpdater", () => {
     expect(upd.downloadAndInstall).toHaveBeenCalledTimes(1);
     expect(relaunch).toHaveBeenCalledTimes(1);
     expect(result.current.state).toEqual({ phase: "installing", version: "0.1.26" });
+  });
+
+  it("runs prepare_for_update before downloading the update", async () => {
+    const upd = makeUpdate("0.1.26");
+    // 记录下载开始的时刻，与清理命令排同一条时间线比先后。
+    const original = upd.downloadAndInstall as ReturnType<typeof vi.fn>;
+    original.mockImplementationOnce(async (cb?: (ev: DownloadEventLike) => void) => {
+      order.push("downloadAndInstall");
+      cb?.({ event: "Started", data: { contentLength: 100 } });
+      cb?.({ event: "Finished" });
+    });
+    const check = vi.fn(async () => upd);
+    const relaunch = vi.fn(async () => {});
+
+    const { result } = renderHook(() => useAppUpdater({ enabled: true, check, relaunch }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(INITIAL_CHECK_DELAY_MS);
+    });
+    await act(async () => {
+      await result.current.installUpdate();
+    });
+
+    expect(invokeSpy).toHaveBeenCalledWith("prepare_for_update");
+    expect(order.indexOf("prepare_for_update")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("prepare_for_update")).toBeLessThan(
+      order.indexOf("downloadAndInstall"),
+    );
+    expect(result.current.state).toEqual({ phase: "installing", version: "0.1.26" });
+  });
+
+  it("still installs when the pre-update cleanup fails or times out", async () => {
+    // 清理是「尽力而为」：超时/命令不存在都不能挡住用户装更新；否则更新按钮
+    // 会变成永远重试的红色错误，比留下一个孤儿进程更糟。
+    invokeSpy.mockRejectedValueOnce(new Error("cleanup timed out"));
+    const upd = makeUpdate("0.1.26");
+    const check = vi.fn(async () => upd);
+    const relaunch = vi.fn(async () => {});
+
+    const { result } = renderHook(() => useAppUpdater({ enabled: true, check, relaunch }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(INITIAL_CHECK_DELAY_MS);
+    });
+    await act(async () => {
+      await result.current.installUpdate();
+    });
+
+    expect(upd.downloadAndInstall).toHaveBeenCalledTimes(1);
+    expect(result.current.state).toEqual({ phase: "installing", version: "0.1.26" });
+    expect(relaunch).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs a signature failure and surfaces the message for the retry button", async () => {
+    const upd = makeUpdate("0.1.26", {
+      onDownload: async () => {
+        throw new Error("signature verification failed: missing .sig");
+      },
+    });
+    const check = vi.fn(async () => upd);
+    const relaunch = vi.fn(async () => {});
+
+    const { result } = renderHook(() => useAppUpdater({ enabled: true, check, relaunch }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(INITIAL_CHECK_DELAY_MS);
+    });
+    await act(async () => {
+      await result.current.installUpdate();
+    });
+
+    // 错误态必须带上可读诊断——不能静默退回 idle（那样按钮消失，用户以为已经好了）。
+    expect(result.current.state).toEqual({
+      phase: "error",
+      version: "0.1.26",
+      message: "signature verification failed: missing .sig",
+    });
+    expect(errorSpy).toHaveBeenCalled();
+    const logged = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+    expect(logged).toContain("signature verification failed: missing .sig");
   });
 });
