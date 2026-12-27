@@ -35,7 +35,7 @@ export const zhSettings = {
   "settings.features.inferenceTelemetry": "推理速度可视化",
   "settings.features.inferenceTelemetryToggle": "推理速度可视化开关",
   "settings.features.inferenceTelemetryHint":
-    "开启后实时采集 TTFT 与解码速率，在状态栏与右侧详情栏显示 tok/s 遥测仪与演示模式。默认关闭。",
+    "开启后实时采集 TTFT 与解码速率，在状态栏与右侧详情栏显示 tok/s 遥测仪。默认关闭。",
   "settings.features.liveStage": "实时演播台",
   "settings.features.liveStageToggle": "实时演播台开关",
   "settings.features.liveStageHint":

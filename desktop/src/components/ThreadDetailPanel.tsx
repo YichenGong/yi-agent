@@ -35,18 +35,10 @@ import { LivePreviewPanel, type LivePreviewPanelProps } from "./LivePreviewPanel
 export type Tab = "subagents" | "diff" | "processes" | "inference" | "preview";
 
 /**
- * 演示态的临时栏宽（px）。
- *
- * 只放大**展示宽度**：它绝不写进 `savePanelWidth`，退出演示模式或切走 Tab 时
- * 精确还原用户的日常宽度（spec §5.2 / §6）。
- */
-const DEMO_PANEL_WIDTH = 520;
-
-/**
  * 实时预览台的演示加宽（px）。
  *
- * 预览画面需要比 360px 的日常栏宽更大的画布才看得出布局；与推理演示同一机制：
- * 只放大**展示宽度**，绝不写进 `savePanelWidth`，切走预览 Tab 或退出演示即还原。
+ * 预览画面需要比 360px 的日常栏宽更大的画布才看得出布局：只放大**展示宽度**，
+ * 绝不写进 `savePanelWidth`，切走预览 Tab 或退出演示即还原。
  */
 const DEMO_PREVIEW_WIDTH = 640;
 
@@ -125,8 +117,6 @@ export function ThreadDetailPanel({
   /** 「推理速度」Tab 的面板 props；缺省时该 Tab 渲染空态而不是崩掉。 */
   inferenceProps?: {
     snapshot: ThreadTelemetrySnapshot;
-    demoMode: boolean;
-    onToggleDemoMode: () => void;
   };
   /**
    * 实时预览实验开关（`live_preview`）。为假时不渲染「实时预览」Tab，
@@ -159,14 +149,10 @@ export function ThreadDetailPanel({
 
   const previewDemoActive =
     !isMobile && tab === "preview" && previewProps?.state.demoWide === true;
-  const inferenceDemoActive =
-    !isMobile && tab === "inference" && inferenceProps?.demoMode === true;
 
-  const demoWidth = inferenceDemoActive
-    ? viewportSafeWidth(Math.max(width, DEMO_PANEL_WIDTH), viewportWidth)
-    : previewDemoActive
-      ? viewportSafeWidth(Math.max(width, DEMO_PREVIEW_WIDTH), viewportWidth)
-      : null;
+  const demoWidth = previewDemoActive
+    ? viewportSafeWidth(Math.max(width, DEMO_PREVIEW_WIDTH), viewportWidth)
+    : null;
   const effectiveWidth = demoWidth ?? width;
 
   // 手柄在左缘，往左拖是变宽：故位移取反。其余（清理、body 样式、blur 兜底）
@@ -183,14 +169,9 @@ export function ThreadDetailPanel({
     const onMove = (ev: MouseEvent) => {
       const delta = ev.clientX - startX;
       if (delta === 0) return;
-      if (!exitedDemo) {
-        if (previewDemoActive) {
-          exitedDemo = true;
-          previewProps?.state.toggleDemoWide();
-        } else if (inferenceDemoActive) {
-          exitedDemo = true;
-          inferenceProps?.onToggleDemoMode();
-        }
+      if (!exitedDemo && previewDemoActive) {
+        exitedDemo = true;
+        previewProps?.state.toggleDemoWide();
       }
       const next = clampPanelWidth(startWidth - delta);
       widthRef.current = next;
@@ -250,9 +231,9 @@ export function ThreadDetailPanel({
   // 后台进程同理：计数与汇总状态都在这里从同一份列表推出，与状态栏入口同一套
   // 判据（`activeProcessCount` / `aggregateProcessStatus`），免得两处各说一套。
   //
-  // 演示态的临时宽度：见上方 `previewDemoActive` / `inferenceDemoActive`。它从不
-  // 写回 `savePanelWidth`——那是用户的日常宽度，退出演示模式/切走 Tab 必须精确
-  // 还原，并受视口安全上限约束，避免窄窗口下把聊天区挤没。
+  // 演示态的临时宽度：见上方 `previewDemoActive`。它从不写回 `savePanelWidth`——
+  // 那是用户的日常宽度，退出演示模式/切走 Tab 必须精确还原，并受视口安全上限约束，
+  // 避免窄窗口下把聊天区挤没。
 
   const activeProcesses = activeProcessCount(processProps.processes);
   const processStatus = aggregateProcessStatus(processProps.processes);

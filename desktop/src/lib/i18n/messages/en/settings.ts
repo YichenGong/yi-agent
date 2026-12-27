@@ -25,7 +25,7 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.features.inferenceTelemetry": "Inference speed telemetry",
   "settings.features.inferenceTelemetryToggle": "Inference speed telemetry toggle",
   "settings.features.inferenceTelemetryHint":
-    "Collects real-time TTFT and decode speed, showing a tok/s gauge and demo mode in the status bar and right detail panel. Off by default.",
+    "Collects real-time TTFT and decode speed, showing a tok/s gauge in the status bar and right detail panel. Off by default.",
   "settings.features.liveStage": "Live Stage",
   "settings.features.liveStageToggle": "Live Stage toggle",
   "settings.features.liveStageHint":
