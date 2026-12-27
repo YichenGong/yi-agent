@@ -79,9 +79,19 @@ pub struct Daemon {
     /// embedded daemon shares the process (and therefore the terminal) with the
     /// front end that started it.
     reclaimed_orphans: usize,
-    /// Held for the daemon's whole lifetime. Dropping it releases the kernel
-    /// lock, so a crashed daemon can never leave a lock behind.
-    _instance_lock: InstanceLock,
+    /// Held for as long as this daemon *listens*, not for as long as the
+    /// `Daemon` value happens to be alive.
+    ///
+    /// The advisory lock is the kernel's record that a live daemon serves a
+    /// runtime directory. Once the listening socket is gone -- after
+    /// `IpcRequest::Stop`, `Daemon::stop`, or a listener that exited on its own --
+    /// that record must go with it, or a replacement started in the same process
+    /// (a self-healing attach, a test, a peer) reads `WouldBlock`, concludes
+    /// "another daemon owns this directory", and tries to connect to a socket that
+    /// no longer exists. The slot is shared with the listener thread so whichever
+    /// side finishes teardown last releases the lock exactly once; dropping the
+    /// `Daemon` releases it too, so a crashed daemon cannot leave a lock behind.
+    instance_lock: Arc<Mutex<Option<InstanceLock>>>,
 }
 
 impl Daemon {
@@ -111,7 +121,10 @@ impl Daemon {
 
         let socket_path = socket_path_for(runtime_dir)?;
         let lock_path = runtime_dir.join("runtime.lock");
-        let instance_lock = InstanceLock::acquire(runtime_dir, &lock_path)?;
+        let instance_lock = Arc::new(Mutex::new(Some(InstanceLock::acquire(
+            runtime_dir,
+            &lock_path,
+        )?)));
         // Before any recovery, orphan reclamation or `RuntimeCoordinator::open`,
         // which all write. A database written by a newer build must be refused
         // read-only up front: `RuntimeRepository::open` would otherwise migrate
@@ -190,6 +203,7 @@ impl Daemon {
         let watched_runtime_dir = runtime_dir.to_path_buf();
         let cleanup_socket = socket_path.clone();
         let cleanup_socket_identity = socket_identity;
+        let listener_instance_lock = Arc::clone(&instance_lock);
         let listener = thread::spawn(move || {
             // Worker facts arrive independently of client traffic. Reconcile
             // them here so a parent blocked in wait_agent is always woken.
@@ -373,6 +387,14 @@ impl Daemon {
             if let Some(socket_dir) = cleanup_socket.parent() {
                 let _ = fs::remove_dir(socket_dir);
             }
+            // The listening socket is gone, so this daemon no longer serves the
+            // runtime directory: release the instance lock *now*, not when the
+            // owning `Daemon` value is eventually dropped. A `Stop` request (or
+            // the runtime directory vanishing) exits this thread while the
+            // in-process `Daemon` -- and any `AttachedProjectRuntime` holding it
+            // -- stays alive; leaving the lock held would make the self-healing
+            // attach path see `AlreadyRunning` and dial a dead socket.
+            release_instance_lock(&listener_instance_lock);
             // `runtime.lock` is deliberately left in place: the advisory lock is
             // released when the holding handle closes, and unlinking the file
             // would race a concurrent acquirer that already opened the same
@@ -386,7 +408,7 @@ impl Daemon {
             #[cfg(windows)]
             listener_wake: Some(listener_wake),
             reclaimed_orphans,
-            _instance_lock: instance_lock,
+            instance_lock,
         })
     }
 
@@ -473,9 +495,16 @@ impl Daemon {
         {
             let _ = LocalStream::connect(&self.socket_path);
         }
-        if let Some(listener) = self.listener.take() {
-            listener.join().map_err(|_| IpcError::ListenerPanicked)?;
-        }
+        let joined = if let Some(listener) = self.listener.take() {
+            listener.join()
+        } else {
+            Ok(())
+        };
+        // Release even when the join failed (a panicked listener): the thread is
+        // gone either way, so the lock must not outlive the listening socket it
+        // guarded. Idempotent with the listener's own release at exit.
+        release_instance_lock(&self.instance_lock);
+        joined.map_err(|_| IpcError::ListenerPanicked)?;
         Ok(())
     }
 
@@ -484,8 +513,24 @@ impl Daemon {
         if let Some(listener) = self.listener.take() {
             listener.join().map_err(|_| IpcError::ListenerPanicked)?;
         }
+        release_instance_lock(&self.instance_lock);
         Ok(())
     }
+}
+
+/// Releases the instance lock held in `slot`, if it is still there.
+///
+/// Both the listener thread's exit path and [`Daemon::stop_listener`] call this;
+/// whichever runs second finds `None` and does nothing, so the lock is dropped
+/// exactly once. Dropping the `InstanceLock` closes its file handle and the
+/// kernel releases the advisory lock with it -- the lock file itself stays on
+/// disk (see [`InstanceLock`]).
+fn release_instance_lock(slot: &Mutex<Option<InstanceLock>>) {
+    let taken = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(taken);
 }
 
 /// Resolves the Unix-domain socket for a runtime directory.
@@ -2449,5 +2494,103 @@ mod schema_preflight_tests {
             lock_path.exists(),
             "a clean stop must leave runtime.lock in place, not unlink it"
         );
+    }
+
+    /// Regression: a `Daemon` stopped in-process no longer blocks a replacement.
+    ///
+    /// `IpcRequest::Stop` exits the listener thread while the owning `Daemon`
+    /// value (inside an `AttachedProjectRuntime`) stays alive. Before the fix the
+    /// `Daemon` kept its `flock` on `runtime.lock`, so a self-healing attach read
+    /// `WouldBlock` -> `AlreadyRunning`, assumed another daemon owned the
+    /// directory, and dialed a socket that was already unlinked (ENOENT).
+    #[test]
+    fn a_stopped_daemon_releases_the_instance_lock_while_still_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let first = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+        let lock_path = runtime_dir.join("runtime.lock");
+
+        let response = send_request(first.socket_path(), IpcRequest::Stop).expect("stop answered");
+        assert!(matches!(response, IpcResponse::Stopping));
+
+        // Wait until the listener thread has finished teardown (it unlinks the
+        // socket node before releasing the lock). `first` is deliberately kept
+        // alive: that is the shape the self-healing path hits.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while first.socket_path().exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the stopped daemon must unlink its socket"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The socket is unlinked a few instructions before the lock is dropped;
+        // a short bounded retry makes the assertion about the lock, not the
+        // interleaving of two adjacent statements in the listener thread.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let replacement = loop {
+            match Daemon::start(&runtime_dir, &database) {
+                Ok(daemon) => break daemon,
+                Err(IpcError::AlreadyRunning { .. }) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("a stopped daemon must not block a replacement: {error:?}"),
+            }
+        };
+        assert!(
+            lock_path.exists(),
+            "the replacement must still find runtime.lock on disk"
+        );
+        // Two live daemons would be a real regression; the replacement holds the
+        // lock and the first value must not have released it a second time.
+        assert!(matches!(
+            Daemon::start(&runtime_dir, &database),
+            Err(IpcError::AlreadyRunning { .. })
+        ));
+        drop(replacement);
+        // Dropping the long-lived first `Daemon` after its listener already
+        // released must be harmless (no double release).
+        drop(first);
+        let after_drop = Daemon::start(&runtime_dir, &database);
+        assert!(
+            after_drop.is_ok(),
+            "both daemons gone must free the runtime directory: {:?}",
+            after_drop.err()
+        );
+    }
+
+    /// The explicit `Daemon::stop` path releases the lock while the value lives.
+    #[test]
+    fn an_explicitly_stopped_daemon_releases_the_instance_lock_before_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let mut first = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+
+        first.stop().expect("daemon stops cleanly");
+        assert!(runtime_dir.join("runtime.lock").exists());
+        let replacement = Daemon::start(&runtime_dir, &database)
+            .expect("a stopped daemon must not block a replacement");
+        drop(first);
+        drop(replacement);
+    }
+
+    /// While the first daemon is still running, a second start is refused.
+    #[test]
+    fn a_second_start_while_the_first_daemon_runs_returns_already_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let first = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+
+        let second = Daemon::start(&runtime_dir, &database);
+        assert!(
+            matches!(second, Err(IpcError::AlreadyRunning { .. })),
+            "a running daemon must keep the instance lock: {:?}",
+            second.err()
+        );
+        assert!(runtime_dir.join("runtime.lock").exists());
+        drop(first);
     }
 }
