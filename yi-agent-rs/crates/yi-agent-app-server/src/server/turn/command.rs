@@ -645,6 +645,12 @@ pub(crate) async fn apply_session_command(
             // provider——这是后台热生效，绝不能让一个坏配置把活会话打崩或半重建。
             //
             // **没有 reply**：和 `HotApplyImageLimit` 同类，失败无从报告，也不该报告。
+            //
+            // 必须在 `agent = rebuilt` 之前算：一旦赋值就丢了旧 agent 的模型。
+            // 只有模型真的变了才广播 `thread/modelChanged`（例如只改 `api_url`
+            // 不该让客户端重新拉一次模型名）；与 `SetModel` 一样直接广播，
+            // 让所有订阅该 thread 的客户端立刻刷新。
+            let model_changed = agent.config().model != effective.model;
             match rebuild_agent_for_model(&agent, &effective, preserve_session_effort) {
                 Ok((new_provider, rebuilt)) => {
                     tracing::info!(model = %effective.model, ?model_ref, "live session model refreshed");
@@ -652,6 +658,16 @@ pub(crate) async fn apply_session_command(
                     // 必须同步，否则仍按旧条目报余量。
                     if let Some(inspector) = inspector {
                         sync_model_metadata(inspector, &effective, rebuilt.config());
+                    }
+                    if model_changed {
+                        let _ = write_notification(
+                            hub,
+                            &Notification::ModelChanged {
+                                thread_id: thread_id.to_string(),
+                                model: effective.model.clone(),
+                            },
+                        )
+                        .await;
                     }
                     *provider = new_provider;
                     agent = rebuilt;

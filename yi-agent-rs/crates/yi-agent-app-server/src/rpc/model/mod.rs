@@ -360,7 +360,7 @@ fn refresh_live_sessions_after_upsert(
         &after,
         entry_name,
         rename,
-        Some(sessions.as_ref()),
+        sessions.as_ref(),
         &preserve_effort,
     );
     for (thread_id, model) in refreshed {
@@ -424,12 +424,9 @@ fn deliver_live_model_refresh(
     after: &yi_agent_runtime::models::ModelCatalog,
     entry_name: &str,
     rename: Option<&str>,
-    index: Option<&dyn crate::live_sessions::LiveSessionIndex>,
+    index: &dyn crate::live_sessions::LiveSessionIndex,
     preserve_effort: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
-    let Some(index) = index else {
-        return Vec::new();
-    };
     let mut refreshed = Vec::new();
     for (thread_id, model_ref) in index.snapshot() {
         // 重命名：把恰好指着旧名的会话先迁到新名，再按新名解析生效配置。
@@ -792,18 +789,13 @@ mod tests {
     /// 带新 URL；条目 `"B"` 上的会话不受影响。
     ///
     /// 与 `the_probe_result_is_delivered_only_to_sessions_on_that_entry` 同款：
-    /// 真实磁盘清单 + 真实活会话注册表 + 真实的判定/投递函数。
+    /// 真实活会话注册表 + 真实的判定/投递函数（清单在内存里构造，函数本身不碰磁盘）。
     #[tokio::test]
     async fn upsert_url_change_delivers_hot_refresh_to_matching_live_sessions() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("models.json");
-
         let mut before = catalog(&["A", "B"], "B");
         before.models[0].api_url = "https://old.example/v1".to_string();
-        yi_agent_runtime::models::save_catalog_to(&path, &before).unwrap();
         let mut after = before.clone();
         after.models[0].api_url = "https://new.example/v1".to_string();
-        yi_agent_runtime::models::save_catalog_to(&path, &after).unwrap();
 
         let sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
         let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(8);
@@ -829,9 +821,7 @@ mod tests {
 
         let cfg = crate::test_support::test_config();
         let refreshed =
-            deliver_live_model_refresh(&cfg, &after, "A", None, Some(sessions.as_ref()), &|_| {
-                false
-            });
+            deliver_live_model_refresh(&cfg, &after, "A", None, sessions.as_ref(), &|_| false);
         assert_eq!(
             refreshed,
             vec![("t-a".to_string(), "a".to_string())],
@@ -882,14 +872,8 @@ mod tests {
             tx,
         );
         let cfg = crate::test_support::test_config();
-        let refreshed = deliver_live_model_refresh(
-            &cfg,
-            &after,
-            "A2",
-            Some("A"),
-            Some(sessions.as_ref()),
-            &|_| true,
-        );
+        let refreshed =
+            deliver_live_model_refresh(&cfg, &after, "A2", Some("A"), sessions.as_ref(), &|_| true);
         assert_eq!(refreshed, vec![("t-a".to_string(), "a2".to_string())]);
         match rx
             .try_recv()

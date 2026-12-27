@@ -4309,8 +4309,8 @@ async fn hot_refresh_model_updates_provider_and_respects_effort_override() {
     let initial_provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let mut provider = Arc::clone(&initial_provider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
-    drop(client_r);
     let (hub, _client) = test_hub(server_w);
+    let mut frames = BufReader::new(client_r);
     let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
     let store_dir = tempfile::TempDir::new().unwrap();
     let store = crate::thread_store::ThreadStore::new(store_dir.path());
@@ -4365,18 +4365,19 @@ async fn hot_refresh_model_updates_provider_and_respects_effort_override() {
         "a session-level effort override must survive a hot model refresh"
     );
     assert_eq!(config.model, "new-model");
+    // 模型确实变了：必须广播 `thread/modelChanged`，否则客户端的模型名会停在旧值。
+    let changed = read_notification_frame(&mut frames).await;
+    assert_eq!(changed["method"], "thread/modelChanged", "got {changed}");
+    assert_eq!(changed["params"]["thread_id"], "t-hot-refresh");
+    assert_eq!(changed["params"]["model"], "new-model");
 
-    // 模拟会话没有 effort 覆盖：另建一个 effort 为 None 的 agent，再以
-    // preserve_session_effort = false 派发，应改用 effective 的 "low"。
-    let mut config2 = yi_agent_core::AgentConfig {
-        model: "new-model".into(),
-        ..yi_agent_core::AgentConfig::default()
-    };
-    config2.gen_params.reasoning_effort = None;
-    let agent = yi_agent_core::Agent::new(
-        Arc::clone(&provider),
-        Arc::new(yi_agent_core::ToolRegistry::new()),
-        config2,
+    // (2) preserve_session_effort = false：沿用上一步的 agent（effort 仍是
+    // "high"），派发后应被 effective 的 "low" 覆盖——证明热刷新确实改写了
+    // 已存在的会话级 effort，而不是只对 effort 为空的 agent 生效。
+    assert_eq!(
+        agent.config().gen_params.reasoning_effort.as_deref(),
+        Some("high"),
+        "precondition: the agent still carries the previous effort"
     );
     let (agent, res) = apply_session_command(
         agent,
@@ -4402,7 +4403,42 @@ async fn hot_refresh_model_updates_provider_and_respects_effort_override() {
     assert_eq!(
         agent.config().gen_params.reasoning_effort.as_deref(),
         Some("low"),
-        "without a session override the entry's default effort must apply"
+        "without a session override the entry default must overwrite the previous effort"
+    );
+    // 模型未变（仍 "new-model"）：不得重复广播。
+    assert!(
+        no_notification_within(&mut frames).await,
+        "no thread/modelChanged when the model did not change"
+    );
+
+    // (2b) 只改 api_url、模型不变：不广播 `thread/modelChanged`。
+    let mut same_model = effective.clone();
+    same_model.api_url = "https://other.example/v1".into();
+    let (agent, res) = apply_session_command(
+        agent,
+        SessionCommand::HotRefreshModel {
+            effective: Box::new(same_model),
+            model_ref: Some("M".into()),
+            preserve_session_effort: true,
+        },
+        &mut provider,
+        &mut config,
+        &store,
+        "t-hot-refresh",
+        &hub,
+        &turn_tx,
+        &status,
+        None,
+        store_dir.path(),
+        &mut pending,
+        None,
+    )
+    .await;
+    assert!(res.is_ok());
+    assert_eq!(agent.config().model, "new-model");
+    assert!(
+        no_notification_within(&mut frames).await,
+        "an api_url-only change must not emit thread/modelChanged"
     );
 
     // (3) build_provider 失败：保留旧 provider 与旧 agent，不崩溃也不半重建。
@@ -4439,4 +4475,40 @@ async fn hot_refresh_model_updates_provider_and_respects_effort_override() {
         "new-model",
         "a failed hot refresh must keep the previous agent intact"
     );
+}
+
+/// 读一条出站帧（`test_hub` 的 stdout 泵写出的 JSON-RPC 帧）。
+async fn read_notification_frame(
+    frames: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+) -> serde_json::Value {
+    let mut buf = String::new();
+    let n = tokio::time::timeout(EVENT_WAIT, frames.read_line(&mut buf))
+        .await
+        .expect("timed out waiting for a notification frame")
+        .expect("reading a notification frame failed");
+    assert!(
+        n > 0,
+        "unexpected EOF while waiting for a notification frame"
+    );
+    serde_json::from_str(buf.trim()).expect("notification frame must be JSON")
+}
+
+/// `within` 内没有任何出站帧即返回 true（`thread/modelChanged` 不得发出时用）。
+async fn no_notification_within(
+    frames: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+) -> bool {
+    let mut buf = String::new();
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        frames.read_line(&mut buf),
+    )
+    .await
+    {
+        Err(_) => true,
+        Ok(Ok(0)) => true,
+        Ok(Ok(_)) => {
+            panic!("unexpected outbound frame: {buf}");
+        }
+        Ok(Err(error)) => panic!("reading the outbound stream failed: {error}"),
+    }
 }
