@@ -693,8 +693,16 @@ impl Tool for BashTool {
                             "ignoring non-filesystem cwd from shell sentinel"
                         );
                     }
-                } else if let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd) {
-                    self.ctx.set_cwd(new_cwd);
+                } else {
+                    // Legacy fallback: parse a standalone `cd <dir>` from the
+                    // command. Unix-only — Windows reports cwd via the sentinel
+                    // (which is now suppressed for non-FileSystem providers), so
+                    // falling back to regex parsing there would let `cd Env:\`
+                    // brick the session cwd.
+                    #[cfg(not(windows))]
+                    if let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd) {
+                        self.ctx.set_cwd(new_cwd);
+                    }
                 }
             }
             ToolResult::text(format!(
@@ -826,6 +834,9 @@ fn snap_to_char_boundary(buf: &[u8], offset: usize) -> usize {
 
 /// Parse the last `cd <dir>` target from a command string.
 /// Returns None if there's no cd command.
+///
+/// Unix-only: Windows determines cwd through the PowerShell sentinel instead.
+#[cfg(not(windows))]
 fn parse_standalone_cd_target(
     cmd: &str,
     current_cwd: &std::path::Path,
