@@ -13,7 +13,7 @@
  * 类型一律从既有 hook 推导，不手抄接口：手抄的副本不会随源改，漏一个字段只会
  * 在运行期变成 `undefined`，而推导版本漏掉就是编译错误。
  */
-import type { ReactNode } from "react";
+import { type ReactNode, useCallback } from "react";
 
 import type { TranslateFn } from "../lib/i18n";
 import type { RpcClient } from "../lib/rpc";
@@ -329,6 +329,12 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   // 对照 git 历史能一眼看出这是纯搬移。
   const { sess, prefs, proc, diff, trace, search, telemetrySnapshot, preview } = model;
   const { selectThread, loadOlderItems } = model.selection;
+  const handleOpenIncomingThread = useCallback(
+    (targetThreadId: string) => {
+      void selectThread(targetThreadId, { reveal: true });
+    },
+    [selectThread],
+  );
   const {
     selectRemoteDir,
     closeRemotePicker,
@@ -1129,6 +1135,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                             // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
                             // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
                             onLoadFullItem={loadFullToolItem}
+                            // 跨会话来信气泡的来源徽标：点击切到来源会话并定位。
+                            onOpenThread={handleOpenIncomingThread}
                             structuralVersion={current?.session.structuralVersion ?? 0}
                             // 折叠态 CoT 走马灯只驱动「仍在流式思考」的那一块：只有尾部
                             // 且 id 命中 activeReasoningId 的块会拿到 streaming=true，

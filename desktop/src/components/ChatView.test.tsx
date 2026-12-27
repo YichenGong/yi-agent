@@ -2771,3 +2771,67 @@ describe("collapsibleTurnProcess experimental mode", () => {
     expect(container.querySelectorAll("[data-turn-process-fold]").length).toBe(0);
   });
 });
+
+describe("ChatView incoming session messages", () => {
+  it("renders peer incoming userMessage as IncomingSessionBubble and forwards click to onOpenThread", () => {
+    const onOpenThread = vi.fn();
+    render(
+      <ChatView
+        items={[
+          {
+            type: "userMessage",
+            id: "u-peer",
+            text: "[来自会话 thread-src | 前端联调 @ desktop] 麻烦看下按钮样式",
+          },
+          { type: "userMessage", id: "u-normal", text: "好的，我马上看" },
+        ]}
+        onOpenThread={onOpenThread}
+      />,
+    );
+
+    const bubble = screen.getByTestId("incoming-session-bubble");
+    expect(bubble.getAttribute("data-incoming-kind")).toBe("peer");
+    expect(bubble.textContent).toContain("前端联调");
+    expect(bubble.textContent).toContain("@ desktop");
+    expect(bubble.textContent).toContain("麻烦看下按钮样式");
+    expect(bubble.textContent).not.toContain("[来自会话");
+
+    fireEvent.click(screen.getByTestId("incoming-session-jump"));
+    expect(onOpenThread).toHaveBeenCalledWith("thread-src");
+
+    // 普通用户消息仍保持右侧蓝色气泡
+    expect(screen.getByText("好的，我马上看").closest("div")?.className).toContain("self-end");
+  });
+
+  it("renders project lead userMessage as lead bubble without jump button", () => {
+    render(
+      <ChatView
+        items={[
+          { type: "userMessage", id: "u-lead", text: "[来自项目组长] 优先修这个回归" },
+        ]}
+        onOpenThread={vi.fn()}
+      />,
+    );
+    const bubble = screen.getByTestId("incoming-session-bubble");
+    expect(bubble.getAttribute("data-incoming-kind")).toBe("lead");
+    expect(bubble.textContent).toContain("优先修这个回归");
+    expect(screen.queryByTestId("incoming-session-jump")).toBeNull();
+  });
+
+  it("also renders incoming bubble in collapsibleTurnProcess mode", () => {
+    const onOpenThread = vi.fn();
+    render(
+      <ChatView
+        items={[
+          { type: "userMessage", id: "u-peer-fold", text: "[来自会话 t-9] 跑一下单测" },
+          { type: "agentMessage", id: "a-1", text: "已完成" },
+        ]}
+        collapsibleTurnProcess
+        turnActive={false}
+        onOpenThread={onOpenThread}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("incoming-session-jump"));
+    expect(onOpenThread).toHaveBeenCalledWith("t-9");
+  });
+});
