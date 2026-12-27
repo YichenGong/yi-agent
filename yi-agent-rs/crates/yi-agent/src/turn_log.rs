@@ -50,7 +50,13 @@ impl TurnLog {
         let Some(t) = self.translator.as_mut() else {
             return;
         };
-        t.set_turn(format!("turn-{}", uuid::Uuid::new_v4()));
+        // 与 app-server 的 driver 同口径：用同一套 epoch 毫秒 + `Instant` 锚点，
+        // 让 TUI / headless 落盘的一轮同样带 `started_at` 与 `duration_ms`。
+        t.set_turn(
+            format!("turn-{}", uuid::Uuid::new_v4()),
+            Some(yi_agent_app_server::thread_store::now_millis()),
+            Some(std::time::Instant::now()),
+        );
         self.items.clear();
         self.usage = None;
         self.usage_total = None;
