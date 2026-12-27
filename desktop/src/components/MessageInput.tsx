@@ -984,6 +984,29 @@ export function MessageInput({
     </button>
   );
 
+  // 停止按钮与发送按钮共享同一 32×32 圆形槽位，仅绘制居中圆角实心方块（浅色黑底白块、
+  // 深色自动反色为白底黑块），通过 `aria-label` / `title` 保留 `"Stop"` 可访问名称。
+  const stopLabel = t("input.stop");
+  const stopButton = (
+    <button
+      type="button"
+      onClick={onInterrupt}
+      disabled={stopDisabled}
+      aria-label={stopLabel}
+      title={stopLabel}
+      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-stop-bg text-stop-fg transition-colors hover:bg-stop-hover disabled:cursor-not-allowed disabled:opacity-50 max-md:ml-auto"
+    >
+      <svg
+        viewBox="0 0 16 16"
+        aria-hidden="true"
+        className="h-3.5 w-3.5 shrink-0"
+      >
+        <rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor" />
+      </svg>
+    </button>
+  );
+  const showStop = turnActive && (isSideView || policy.action === "stop");
+
   return (
     <div
       data-composer-variant={variant}
@@ -1370,76 +1393,26 @@ export function MessageInput({
               <ModeChip mode={mode} onChange={onModeChange} disabled={mode === null} />
               {modelPicker}
               {/*
-               * 桌面（`!isMobile`）：Stop 与 Send 是**两颗独立**的按钮，也是既有
-               * 行为——运行中仍然可以投递插话，同时 Stop 必须随手可点。旁支运行中
-               * 只有它自己的 Stop：旁支不插话、不排队（spec §4.2），不能因为桌面
-               * 主会话可以插话就把 Send 也留给旁支。
-               *
-               * 手机（`isMobile`）：软键盘没有 Enter-to-send，用户唯一的出口就是
-               * 这颗按钮，所以工具栏右侧**恒为一颗**主动作，按输入自己决定是哪一颗：
-               * 1. 旁支运行中 → 它自己的 Stop（可编辑，但不可发送）。
-               * 2. 有一条**可执行**命令 → 「执行命令」（`/btw ...`、`/back` 都走
-               *    这里；不能靠前缀 `/b` 绕过）。
-               * 3. 主会话运行中且策略判「无有效输入」→ Stop（空稿/纯空格，
-               *    误敲空格不该把 Stop 藏起来）。
-               * 4. 否则 → Send（有文字或附件即可运行中插话，走 turn/interject）。
-               *
-               * 任何情况下都不再有第三颗「命令」按钮：命令与发送共用同一条分派
-               * 与同一个主动作（spec §4.2）。
+               * 主动作槽位（桌面与手机统一）：
+               * 1. 旁支运行中 → Stop（旁支不插话、不排队）。
+               * 2. 主会话运行中且无有效输入（空稿/纯空格且无附件）→ Stop。
+               * 3. 手机端且有一条可执行旁支命令 → 「执行命令」。
+               * 4. 其余情况 → Send（主会话运行中有输入即切换为 Send，走 turn/interject；
+               *    发送清稿或删空后自动切回 Stop）。
                */}
-              {isMobile ? (
-                (isSideView && turnActive) ||
-                (!hasSideCommand && turnActive && policy.action === "stop") ? (
-                  <button
-                    type="button"
-                    onClick={onInterrupt}
-                    disabled={stopDisabled}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-stop-border bg-stop-bg px-3 py-1.5 text-xs font-medium text-stop-fg hover:brightness-95 disabled:opacity-50 max-md:ml-auto"
-                  >
-                    <svg
-                      viewBox="0 0 12 12"
-                      aria-hidden="true"
-                      className="h-3 w-3 shrink-0"
-                    >
-                      <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
-                    </svg>
-                    {t("input.stop")}
-                  </button>
-                ) : hasSideCommand ? (
-                  <button
-                    type="button"
-                    onClick={handleSendClick}
-                    disabled={disabled || compacting}
-                    className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
-                  >
-                    {t("input.runCommand")}
-                  </button>
-                ) : (
-                  sendButton
-                )
+              {showStop ? (
+                stopButton
+              ) : isMobile && hasSideCommand ? (
+                <button
+                  type="button"
+                  onClick={handleSendClick}
+                  disabled={disabled || compacting}
+                  className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
+                >
+                  {t("input.runCommand")}
+                </button>
               ) : (
-                <>
-                  {turnActive && (
-                    <button
-                      type="button"
-                      onClick={onInterrupt}
-                      disabled={stopDisabled}
-                      className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border border-stop-border bg-stop-bg px-3 py-1.5 text-xs font-medium text-stop-fg hover:brightness-95 disabled:opacity-50 max-md:ml-auto"
-                    >
-                      <svg
-                        viewBox="0 0 12 12"
-                        aria-hidden="true"
-                        className="h-3 w-3 shrink-0"
-                      >
-                        <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
-                      </svg>
-                      {t("input.stop")}
-                    </button>
-                  )}
-                  {!(isSideView && turnActive) && (
-                    sendButton
-                  )}
-                </>
+                sendButton
               )}
             </div>
           </div>
