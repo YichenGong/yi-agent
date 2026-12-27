@@ -639,6 +639,27 @@ function GroupedHistoryWindow({
  */
 const EMPTY_FOLD_OVERRIDES: ReadonlyMap<string, boolean> = new Map();
 
+/**
+ * `requestFocus` 对位目标行时给视口顶留出的呼吸间距（px）。
+ * 目标用户气泡顶边不会死贴滚动容器顶边（Spec §3.5）。
+ */
+const FOCUS_JUMP_OFFSET_PX = 12;
+
+/**
+ * 在当前挂载区里按 id 找行节点。
+ *
+ * 不用属性选择器：id 来自服务端，引号/逗号会破坏语法；`CSS.escape` 在 jsdom
+ * 下不存在（测试环境会直接抛错）。扫描一遍更稳（与锚点恢复一致）。
+ */
+function findMountedItem(el: HTMLElement | null, itemId: string): HTMLElement | null {
+  if (el === null) return null;
+  return (
+    Array.from(el.querySelectorAll<HTMLElement>("[data-item-id]")).find(
+      (n) => n.dataset.itemId === itemId,
+    ) ?? null
+  );
+}
+
 /// How each retry cause is worded in the amber retry banner. Kept as a lookup so
 /// adding a cause is a one-line change instead of another ternary branch.
 /**
@@ -1147,21 +1168,43 @@ export function ChatView({
    * 位置仍然只由协调器写（`requestRestore` → `planLayout`），不新增第二条写入路径。
    */
   const pendingJumpRef = useRef<number | null>(null);
+  // hostApi 的身份必须稳定（见下），闭包里不能直接捕获渲染期的 `win`/`items`
+  // ——那会让每次渲染都必须重建 hostApi。用 ref 在读的那一刻取最新值。
+  const winRef = useRef(win);
+  winRef.current = win;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
 
   // 宿主拿到的必须是**稳定**对象：它在事件处理器里调用 `requestFocus`，
   // 每次渲染换新引用会让调用方每次都得重取。
   //
-  // `requestFocus` 在这里被包一层，只为记住「这次开窗是为了跳到第几条」；真正的
-  // 开窗仍然交给 hook，对位由下面的 effect 在目标挂载之后做。
+  // `requestFocus` 在这里被包一层：
+  // 1. 跳转意味着用户主动离开贴底跟随去看目标位置，必须先 `releaseFollow()`，
+  //    否则后续流式增量仍会把视口拽回底部；
+  // 2. 目标条号**已在当前挂载窗口内**且节点已挂载时，`windowApi.requestFocus`
+  //    算出的窗口区间不变，消费 `pendingJumpRef` 的 effect 不会重跑——必须当场
+  //    `requestRestore` + `planLayout` 对位，否则用户点了没有任何滚动反应；
+  // 3. 目标未挂载时仍交给 hook 开窗，由下面的 effect 在挂载后对位。
+  // 位置写入仍然只走 `requestRestore` → `planLayout`，不新增第二条写入路径。
   const hostApi = useMemo<TranscriptWindowApi>(
     () => ({
       ...windowApi,
       requestFocus: (f) => {
+        releaseFollow();
+        const curWin = winRef.current;
+        const target = itemsRef.current[f.index];
+        const inWindow = f.index >= curWin.start && f.index < curWin.end;
+        if (inWindow && target?.id && findMountedItem(elRef.current, target.id) !== null) {
+          pendingJumpRef.current = null;
+          requestRestore({ itemId: target.id, offset: FOCUS_JUMP_OFFSET_PX });
+          planLayout();
+          return;
+        }
         pendingJumpRef.current = f.index;
         windowApi.requestFocus(f);
       },
     }),
-    [windowApi],
+    [windowApi, releaseFollow, requestRestore, planLayout],
   );
   useLayoutEffect(() => {
     if (!windowApiRef) return;
@@ -1180,9 +1223,9 @@ export function ChatView({
     const target = items[index];
     if (!target?.id || elRef.current === null) return;
     // 还查不到节点说明这一帧节点尚未提交，等下一次。
-    if (elRef.current.querySelector(`[data-item-id="${CSS.escape(target.id)}"]`) === null) return;
+    if (findMountedItem(elRef.current, target.id) === null) return;
     pendingJumpRef.current = null;
-    requestRestore({ itemId: target.id, offset: 0 });
+    requestRestore({ itemId: target.id, offset: FOCUS_JUMP_OFFSET_PX });
     planLayout();
     // `manualOverrides`：搜索跳转目标若落在折叠回合的过程项内，会被自动展开，
     // 节点在那次提交才挂载，需要再推进一次对位。
