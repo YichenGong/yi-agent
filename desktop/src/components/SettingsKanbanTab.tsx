@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useI18n } from "../lib/i18n";
+import { Checkbox } from "../ui/Checkbox";
 import {
   WEEKDAYS,
   parseDays,
@@ -403,13 +404,12 @@ export function SettingsKanbanTab({
               </div>
 
               <div className="mt-3 flex flex-wrap items-center gap-3">
-                <label className="flex items-center gap-2 text-xs text-fg-muted">
-                  <input
-                    type="checkbox"
+                <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-fg-muted">
+                  <Checkbox
                     aria-label={tr("settings.kanban.window.allDayAria", { n })}
                     checked={window.all_day}
-                    onChange={(e) => updateWindow(index, { all_day: e.target.checked })}
-                    className={isMobile ? "size-11" : undefined}
+                    touchTarget={isMobile}
+                    onChange={(next) => updateWindow(index, { all_day: next })}
                   />
                   {tr("settings.kanban.allDay")}
                 </label>

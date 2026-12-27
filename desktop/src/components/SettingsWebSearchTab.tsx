@@ -6,6 +6,7 @@ import {
   type WebSearchCall,
 } from "../lib/websearch";
 import { useI18n, type TranslateFn } from "../lib/i18n";
+import { Checkbox } from "../ui/Checkbox";
 
 /** 时效范围 → 字典 key（渲染时按当前 locale 取文案）。 */
 const FRESHNESS_KEYS: ReadonlyArray<{ value: Freshness; key: Parameters<TranslateFn>[0] }> = [
@@ -138,12 +139,11 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
 
   return (
     <section className="p-5">
-      <label className="flex items-center gap-3 text-sm">
-        <input
-          type="checkbox"
+      <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
+        <Checkbox
           aria-label={t("settings.webSearch.enable")}
           checked={enabled}
-          onChange={(e) => setEnabled(e.target.checked)}
+          onChange={setEnabled}
         />
         <span>{t("settings.webSearch.enable")}</span>
       </label>

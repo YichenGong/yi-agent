@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useI18n } from "../lib/i18n";
+import { Checkbox } from "../ui/Checkbox";
 
 export type FlagRow = {
   name: string;
@@ -192,12 +193,13 @@ export function SettingsFlagsTab({ call }: { call: FlagsCall }) {
               </div>
             )}
           </div>
-          <input
-            type="checkbox"
-            aria-label={t("settings.flags.switchAria", { name: row.name })}
-            checked={row.enabled}
-            onChange={(event) => void toggle(row, event.target.checked)}
-          />
+          <label className="inline-flex shrink-0 cursor-pointer items-center">
+            <Checkbox
+              aria-label={t("settings.flags.switchAria", { name: row.name })}
+              checked={row.enabled}
+              onChange={(next) => void toggle(row, next)}
+            />
+          </label>
         </div>
       ))}
     </div>

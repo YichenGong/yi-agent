@@ -1,5 +1,6 @@
 import { useI18n } from "../lib/i18n";
 import { isWindows } from "../lib/platform";
+import { Checkbox } from "../ui/Checkbox";
 
 /**
  * 「特色功能」页：内建在正式版里的可选功能，目前有灵动岛与推理速度可视化两项。
@@ -73,12 +74,11 @@ export function SettingsFeaturesTab({
     <section className="flex flex-col gap-5 p-5">
       {showIsland && (
         <div>
-          <label className="flex items-center gap-3 text-sm">
-            <input
-              type="checkbox"
+          <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
+            <Checkbox
               aria-label={t("settings.features.dynamicIslandToggle")}
               checked={dynamicIslandEnabled}
-              onChange={(event) => onToggleDynamicIsland(event.target.checked)}
+              onChange={onToggleDynamicIsland}
             />
             <span>{t("settings.features.dynamicIsland")}</span>
           </label>
@@ -89,12 +89,11 @@ export function SettingsFeaturesTab({
       )}
       {showInference && (
         <div>
-          <label className="flex items-center gap-3 text-sm">
-            <input
-              type="checkbox"
+          <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
+            <Checkbox
               aria-label={t("settings.features.inferenceTelemetryToggle")}
               checked={inferenceTelemetryEnabled}
-              onChange={(event) => onToggleInferenceTelemetry(event.target.checked)}
+              onChange={onToggleInferenceTelemetry}
             />
             <span>{t("settings.features.inferenceTelemetry")}</span>
           </label>
@@ -105,12 +104,11 @@ export function SettingsFeaturesTab({
       )}
       {showLiveStage && (
         <div>
-          <label className="flex items-center gap-3 text-sm">
-            <input
-              type="checkbox"
+          <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
+            <Checkbox
               aria-label={t("settings.features.liveStageToggle")}
               checked={liveStageEnabled}
-              onChange={(event) => onToggleLiveStage(event.target.checked)}
+              onChange={onToggleLiveStage}
             />
             <span>{t("settings.features.liveStage")}</span>
           </label>
@@ -121,12 +119,11 @@ export function SettingsFeaturesTab({
       )}
       {showCesDemo && (
         <div>
-          <label className="flex items-center gap-3 text-sm">
-            <input
-              type="checkbox"
+          <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
+            <Checkbox
               aria-label={t("settings.features.cesDemoToggle")}
               checked={cesDemoEnabled}
-              onChange={(event) => onToggleCesDemo(event.target.checked)}
+              onChange={onToggleCesDemo}
             />
             <span>{t("settings.features.cesDemo")}</span>
           </label>
