@@ -427,6 +427,188 @@ describe("useComposerActions inline links", () => {
   });
 });
 
+describe("useComposerActions optimistic draft clearing", () => {
+  const draftLink = {
+    id: "l1",
+    start: 3,
+    end: 6,
+    label: "文档",
+    url: "https://example.com/docs",
+  };
+
+  it("clears draft, draftLinks, and pending attachments synchronously before turn/start resolves", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraftState("t1", "请看 @文档 吧", [draftLink]);
+    const file: PendingAttachment = {
+      path: "/tmp/a.txt",
+      name: "a.txt",
+      size: 12,
+      kind: "document",
+    };
+    let pendingState: Record<string, PendingAttachment[]> = { t1: [file] };
+    const setPending = vi.fn(
+      (updater: (prev: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>) => {
+        pendingState = updater(pendingState);
+      },
+    );
+    let resolveRpc!: (v: unknown) => void;
+    const deps = makeDeps({ store, pending: pendingState, setPending });
+    requestSpy(deps).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRpc = resolve; }),
+    );
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let sendPromise!: Promise<boolean>;
+    act(() => {
+      sendPromise = result.current.send("请看 @文档 吧");
+    });
+
+    // Before RPC resolves: bubble is present AND draft/links/attachments are already cleared.
+    const view = store.peek("t1")!;
+    expect(view.session.items.some((i) => i.type === "userMessage")).toBe(true);
+    expect(view.draft).toBe("");
+    expect(view.draftLinks).toEqual([]);
+    expect(pendingState.t1).toEqual([]);
+
+    await act(async () => {
+      resolveRpc({});
+      const ok = await sendPromise;
+      expect(ok).toBe(true);
+    });
+    expect(store.peek("t1")?.draft).toBe("");
+  });
+
+  it("restores draft, draftLinks, and pending attachments when turn/start fails and draft is still empty", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraftState("t1", "请看 @文档 吧", [draftLink]);
+    const file: PendingAttachment = {
+      path: "/tmp/a.txt",
+      name: "a.txt",
+      size: 12,
+      kind: "document",
+    };
+    let pendingState: Record<string, PendingAttachment[]> = { t1: [file] };
+    const setPending = vi.fn(
+      (updater: (prev: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>) => {
+        pendingState = updater(pendingState);
+      },
+    );
+    let rejectRpc!: (e: unknown) => void;
+    const deps = makeDeps({ store, pending: pendingState, setPending });
+    requestSpy(deps).mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectRpc = reject; }),
+    );
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let sendPromise!: Promise<boolean>;
+    act(() => {
+      sendPromise = result.current.send("请看 @文档 吧");
+    });
+
+    expect(store.peek("t1")?.draft).toBe("");
+    expect(pendingState.t1).toEqual([]);
+
+    await act(async () => {
+      rejectRpc({ code: -32000, message: "boom" });
+      const ok = await sendPromise;
+      expect(ok).toBe(false);
+    });
+
+    expect(store.peek("t1")?.session.items.some((i) => i.type === "userMessage")).toBe(false);
+    expect(store.peek("t1")?.draft).toBe("请看 @文档 吧");
+    expect(store.peek("t1")?.draftLinks).toEqual([draftLink]);
+    expect(pendingState.t1).toEqual([file]);
+  });
+
+  it("does not overwrite new draft typed while turn/start is in flight on success or failure", async () => {
+    // Success case
+    const storeOk = new ThreadStore();
+    seedIdle(storeOk);
+    storeOk.setDraft("t1", "first");
+    let resolveRpc!: (v: unknown) => void;
+    const depsOk = makeDeps({ store: storeOk });
+    requestSpy(depsOk).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRpc = resolve; }),
+    );
+    const { result: resOk } = renderHook(() => useComposerActions(depsOk));
+
+    let pOk!: Promise<boolean>;
+    act(() => {
+      pOk = resOk.current.send("first");
+    });
+    expect(storeOk.peek("t1")?.draft).toBe("");
+    act(() => {
+      storeOk.setDraft("t1", "second");
+    });
+    await act(async () => {
+      resolveRpc({});
+      await pOk;
+    });
+    expect(storeOk.peek("t1")?.draft).toBe("second");
+
+    // Failure case
+    const storeErr = new ThreadStore();
+    seedIdle(storeErr);
+    storeErr.setDraft("t1", "first");
+    let rejectRpc!: (e: unknown) => void;
+    const depsErr = makeDeps({ store: storeErr });
+    requestSpy(depsErr).mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectRpc = reject; }),
+    );
+    const { result: resErr } = renderHook(() => useComposerActions(depsErr));
+
+    let pErr!: Promise<boolean>;
+    act(() => {
+      pErr = resErr.current.send("first");
+    });
+    expect(storeErr.peek("t1")?.draft).toBe("");
+    act(() => {
+      storeErr.setDraft("t1", "second");
+    });
+    await act(async () => {
+      rejectRpc({ code: -32000, message: "boom" });
+      await pErr;
+    });
+    expect(storeErr.peek("t1")?.session.items.some((i) => i.type === "userMessage")).toBe(false);
+    expect(storeErr.peek("t1")?.draft).toBe("second");
+  });
+
+  it("keeps draft, links and pending attachments intact when pre-send guards reject", async () => {
+    // Offline guard: draft and pending attachments never flicker/clear.
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setDraftState("t1", "请看 @文档 吧", [draftLink]);
+    const file: PendingAttachment = {
+      path: "/tmp/a.txt",
+      name: "a.txt",
+      size: 12,
+      kind: "document",
+    };
+    let pendingState: Record<string, PendingAttachment[]> = { t1: [file] };
+    const setPending = vi.fn(
+      (updater: (prev: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>) => {
+        pendingState = updater(pendingState);
+      },
+    );
+    const deps = makeDeps({ store, pending: pendingState, setPending, offline: true });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.send("请看 @文档 吧");
+    });
+
+    expect(ok).toBe(false);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(store.peek("t1")?.draft).toBe("请看 @文档 吧");
+    expect(store.peek("t1")?.draftLinks).toEqual([draftLink]);
+    expect(pendingState.t1).toEqual([file]);
+    expect(store.peek("t1")?.session.items.some((i) => i.type === "userMessage")).toBe(false);
+  });
+});
+
 describe("useComposerActions draft submit", () => {
   const DRAFT_KEY = "__draft__";
 
