@@ -5613,7 +5613,15 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
         let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
         match v["method"].as_str() {
             Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
-                started_calls.push(v["params"]["item"]["call_id"].as_str().unwrap().to_string());
+                // Only execution-start frames (`AgentEvent::ToolCall`, which carries
+                // `generating_tokens: None`) count here. Streaming WIP frames
+                // (`ToolCallStart` / `ToolCallInputDelta`, `generating_tokens: Some(_)`)
+                // fire before `AgentEvent::ToolCall`; accepting them would let this
+                // assertion pass even if `live_preview` swallowed `AgentEvent::ToolCall`.
+                let item = &v["params"]["item"];
+                if item.get("generating_tokens").is_none() {
+                    started_calls.push(item["call_id"].as_str().unwrap().to_string());
+                }
             }
             Some("item/completed") if v["params"]["item"]["type"] == "toolCall" => {
                 let item = &v["params"]["item"];
@@ -5656,18 +5664,11 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
         Some("completed"),
         "the turn itself must complete normally"
     );
-    // A streaming tool call emits several `item/started` updates for the same
-    // `call_id` (WIP card opened at ToolCallStart, then summary/token progress,
-    // then the full input). Dedupe preserving first-seen order: the batch must
-    // still appear in order and nothing may be swallowed.
-    let mut ordered_calls: Vec<&str> = Vec::new();
-    for call in &started_calls {
-        if !ordered_calls.contains(&call.as_str()) {
-            ordered_calls.push(call.as_str());
-        }
-    }
+    // `started_calls` only collects execution-start frames (`generating_tokens: None`,
+    // i.e. `AgentEvent::ToolCall`), so it must be exactly one frame per call in batch
+    // order: `live_preview` must never swallow `AgentEvent::ToolCall` for write/edit.
     assert_eq!(
-        ordered_calls,
+        started_calls,
         vec!["call-read-1", "call-write-ok", "call-write-err"],
         "live_preview must not swallow ToolCall for write/edit, and must preserve batch order"
     );
@@ -6043,7 +6044,13 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
         let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
         match v["method"].as_str() {
             Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
-                started_calls.push(v["params"]["item"]["call_id"].as_str().unwrap().to_string());
+                // Only execution-start frames (`AgentEvent::ToolCall`, `generating_tokens: None`)
+                // count as a bash tool start; streaming WIP frames (`generating_tokens: Some(_)`)
+                // fire before `AgentEvent::ToolCall` and must not satisfy this assertion.
+                let item = &v["params"]["item"];
+                if item.get("generating_tokens").is_none() {
+                    started_calls.push(item["call_id"].as_str().unwrap().to_string());
+                }
             }
             Some("item/completed") if v["params"]["item"]["type"] == "toolCall" => {
                 let item = &v["params"]["item"];
@@ -6092,18 +6099,11 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
     );
 
     // Every `bash` call still surfaces as a normal tool card: observing must never
-    // swallow the event that produces it.
-    // Streaming emits several `item/started` updates per `call_id` (WIP card +
-    // progress); dedupe preserving first-seen order to check nothing was swallowed
-    // and the batch order held.
-    let mut ordered_calls: Vec<&str> = Vec::new();
-    for call in &started_calls {
-        if !ordered_calls.contains(&call.as_str()) {
-            ordered_calls.push(call.as_str());
-        }
-    }
+    // swallow the event that produces it. `started_calls` only collects execution-start
+    // frames (`AgentEvent::ToolCall`, `generating_tokens: None`) — not the streaming WIP
+    // frames — so it must be exactly one frame per call in batch order.
     assert_eq!(
-        ordered_calls,
+        started_calls,
         vec!["call-bash-readonly", "call-bash-mutate", "call-bash-fail"],
         "live_preview must not swallow bash ToolCall events, and must preserve batch order"
     );
