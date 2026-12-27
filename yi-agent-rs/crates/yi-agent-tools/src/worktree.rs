@@ -216,7 +216,9 @@ fn repository_relative_ignore_entry(relative: &Path) -> Option<String> {
 /// bytes exactly: a repository canonicalized with one casing (`C:\Repo`) and a
 /// target spelled with another (`c:\repo\packages\app`) would fail to strip and
 /// silently skip writing the `.git/info/exclude` entry. `windows` is a plain
-/// parameter so the Windows branch is testable on every host.
+/// parameter so the Windows branch is testable on every host. That branch
+/// also splits on both `/` and `\`, so reported paths mixing separators still
+/// match; the non-Windows branch delegates to `Path::strip_prefix` unchanged.
 fn strip_prefix_for_platform(path: &Path, root: &Path, windows: bool) -> Option<PathBuf> {
     if !windows {
         return path.strip_prefix(root).ok().map(Path::to_path_buf);
@@ -391,13 +393,16 @@ mod tests {
 
     #[test]
     fn strip_prefix_case_insensitive_windows() {
+        // Built from components so the expected path uses the host separator:
+        // on Windows the result is `packages\app`, on Unix `packages/app`.
+        let expected = Path::new("packages").join("app");
         assert_eq!(
             strip_prefix_for_platform(
                 Path::new(r"c:\repo\packages\app"),
                 Path::new(r"C:\Repo"),
                 true,
             ),
-            Some(PathBuf::from("packages/app"))
+            Some(expected)
         );
     }
 
