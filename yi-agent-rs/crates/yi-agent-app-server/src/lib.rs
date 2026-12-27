@@ -59,6 +59,7 @@ pub mod session;
 pub(crate) mod session_driver;
 pub mod session_sandbox;
 pub mod settings_store;
+pub(crate) mod streaming_tool;
 
 pub mod side_conversation;
 pub mod side_gate;

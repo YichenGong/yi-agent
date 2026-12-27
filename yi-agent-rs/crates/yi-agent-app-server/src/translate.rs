@@ -893,6 +893,8 @@ impl Translator {
             | AgentEvent::ManualCompactFailed { .. }
             | AgentEvent::PermissionRequest { .. }
             | AgentEvent::PermissionResolved { .. } => {}
+            // TODO(Task 3): handle streaming tool-call events
+            AgentEvent::ToolCallStart { .. } | AgentEvent::ToolCallInputDelta { .. } => {}
         }
         out
     }
