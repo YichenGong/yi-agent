@@ -1320,6 +1320,10 @@ export class Session {
         break;
       case "error":
         this.lastError = notification.params.message;
+        // 新的服务端错误同样意味着旧的意外中断提示已过期：`MainLayout` 先看
+        // `lastInterruptedReason` 再看 `lastError`，不清掉会让新错误被旧的
+        // crashed / sidecar_exited 文案遮住。
+        this.lastInterruptedReason = null;
         visible = true;
         break;
       default:

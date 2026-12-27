@@ -458,6 +458,25 @@ describe("Session", () => {
     expect(s.lastError).toBe("boom");
   });
 
+  it("clears a previous interruption reason when an error notification arrives", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "crashed",
+        status: "interrupted",
+        error: "Turn interrupted: server restarted before completion",
+      },
+    });
+    expect(s.lastInterruptedReason).toBe("crashed");
+
+    // 新错误到来但尚无新回合：旧的 crashed 文案必须让位给这条服务端错误。
+    s.apply({ method: "error", params: { message: "provider 500" } });
+    expect(s.lastError).toBe("provider 500");
+    expect(s.lastInterruptedReason).toBeNull();
+  });
+
   it("records the error from a failed turn", () => {
     const s = new Session();
     s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u1" } });
