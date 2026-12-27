@@ -3,7 +3,7 @@
 //! 从 `server.rs` 逐字搬出（wave2 C2 batch 7）。
 
 use crate::protocol::{
-    JSONRPC_VERSION, Notification, ReverseRequest, SubagentTotals, ThreadStatus,
+    JSONRPC_VERSION, Notification, ReverseRequest, SubagentTotals, ThreadStatus, TurnStatus,
 };
 use crate::session::{CompactOutcome, InterjectionRequest, SessionCommand, TurnPrompt};
 use crate::translate::Translator;
@@ -21,7 +21,7 @@ use futures::StreamExt;
 use crate::server::{
     DeltaCoalescer, PartialTurnInput, TurnEvent, apply_session_command, build_partial, checkpoint,
     finished_event, generate_title_for_first_input, persist_and_finish_turn, saturate_u32,
-    update_status, write_notification,
+    update_status, write_notification, write_notification_await,
 };
 
 /// 单个 thread 的 driver task:串行消费 turn,驱动 `agent.run()` 的 stream,
@@ -781,6 +781,48 @@ pub(crate) async fn run_thread_driver(
                             if !hub.is_connected(&client) {
                                 // 发起客户端已断开:与旧语义一致(写失败即收尾)。
                                 pending.lock().await.remove(&perm_id);
+                                // 断连不等于本轮可以静默消失：仍在线的其它订阅者
+                                // 需要一条带原因的 interrupted `turn/completed`，
+                                // 否则它们永远停在运行态、前端 `turnActive` 无人清除。
+                                let completed_at = match translator.completed_at() {
+                                    0 => crate::thread_store::now_millis(),
+                                    at => at,
+                                };
+                                // 与正常收尾同源：优先单调时钟，回退饱和墙钟减法
+                                //（spec §3.2.3）；本轮没走到终结算，translator
+                                // 的 duration_ms 还是 None，不能直接照搬。
+                                let duration_ms = translator.duration_ms().or_else(|| {
+                                    turn_started_instant
+                                        .map(|i| i.elapsed().as_millis() as u64)
+                                        .or_else(|| {
+                                            turn_started_at.map(|s| {
+                                                completed_at.saturating_sub(s).max(0) as u64
+                                            })
+                                        })
+                                });
+                                let interrupted = Notification::TurnCompleted {
+                                    thread_id: thread_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                    status: TurnStatus::Interrupted,
+                                    error: Some(
+                                        "Turn interrupted: client disconnected while awaiting approval"
+                                            .to_string(),
+                                    ),
+                                    completed_at: Some(completed_at),
+                                    started_at: turn_started_at,
+                                    duration_ms,
+                                };
+                                // 状态机帧必须可靠送达：队列满时等出口泵抽干，
+                                // 不走可丢的 fire-and-forget。
+                                let _ = write_notification_await(&hub, &interrupted).await;
+                                // 推进未读完成水位，让列表排序口径闭环；
+                                // 失败只记 stderr，不阻断清理。
+                                if let Err(e) = store.mark_turn_completed(&thread_id, completed_at)
+                                {
+                                    eprintln!(
+                                        "[app-server] failed to record turn completion watermark ({thread_id}): {e}"
+                                    );
+                                }
                                 // 客户端断连即放弃本轮:无回复可回填。
                                 let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
                                 // 本轮就此结束（客户端断连，不是崩溃）：清掉 checkpoint，

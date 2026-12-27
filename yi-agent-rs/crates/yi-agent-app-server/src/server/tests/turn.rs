@@ -2502,7 +2502,7 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
     .await;
 
     let mut saw_half = false;
-    let mut interrupted = false;
+    let mut interrupted: Option<serde_json::Value> = None;
     for _ in 0..40 {
         let v = h.read_value().await;
         if replayed_items_of(&v).iter().any(
@@ -2513,10 +2513,10 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
         if v.get("method").and_then(|m| m.as_str()) == Some("turn/completed")
             && v["params"]["status"] == "interrupted"
         {
-            interrupted = true;
+            interrupted = Some(v);
             break;
         }
-        if v.get("id") == Some(&serde_json::json!(5)) && interrupted {
+        if v.get("id") == Some(&serde_json::json!(5)) && interrupted.is_some() {
             break;
         }
     }
@@ -2524,9 +2524,20 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
         saw_half,
         "the crashed turn's finished items must be replayed"
     );
+    let completed = interrupted.expect("a crashed partial turn must be flagged interrupted");
+    assert_eq!(
+        completed["params"]["turn_id"], "crashed",
+        "the crash-recovery marker must keep its stable turn_id: {completed}"
+    );
+    assert_eq!(
+        completed["params"]["status"], "interrupted",
+        "the crash-recovery marker must be interrupted: {completed}"
+    );
     assert!(
-        interrupted,
-        "a crashed partial turn must be flagged interrupted"
+        completed["params"]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "the crashed turn must carry a visible non-empty error: {completed}"
     );
     h.shutdown().await;
 }
@@ -2723,28 +2734,37 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
     h.shutdown().await;
 }
 
-/// I1 回归：等待审批期间**发起客户端断连**（真实的重连场景，不是崩溃）时，
-/// driver 就此收尾并 `return`，必须清掉 checkpoint；否则盘上留一条已结束 turn
-/// 的残留，重启后 resume 会把最后这一轮误报为 interrupted。
-///
-/// 直接以「发起方已在 hub 上注销」接线 `is_connected` 判据；生产里发起方是
-/// stdio 的 `local`。
-#[tokio::test(flavor = "multi_thread")]
-async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_approval() {
+/// 审批等待期间发起客户端断连的共享测试台：发起方在 hub 上已注销（=`is_connected`
+/// 判据为假），另注册一位仍在线的订阅者 `observer_rx` 观察广播。
+struct ApprovalDisconnectRig {
+    dir: tempfile::TempDir,
+    store: Arc<crate::thread_store::ThreadStore>,
+    prompt_tx: mpsc::Sender<TurnPrompt>,
+    turn_rx: mpsc::Receiver<TurnEvent>,
+    observer_rx: mpsc::Receiver<serde_json::Value>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_approval_disconnect_driver(thread_id: &str) -> ApprovalDisconnectRig {
     let dir = tempfile::TempDir::new().unwrap();
     let store = Arc::new(crate::thread_store::ThreadStore::new(dir.path()));
+    store.create(&persist_test_meta(thread_id, true)).unwrap();
     let (prompt_tx, prompt_rx) = mpsc::channel::<TurnPrompt>(8);
     let (_interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
     let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(16);
     let (session_tx, session_rx) = mpsc::channel::<SessionCommand>(8);
     let _keep_session_tx = session_tx;
-    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let (turn_tx, turn_rx) = mpsc::channel::<TurnEvent>(8);
 
     let hub = Arc::new(crate::broadcast::Broadcaster::new());
     // 发起方：注册后立刻摘除 = 断连。
     let initiator = crate::broadcast::ClientId::ws(uuid::Uuid::new_v4());
     let _init_rx = hub.register(initiator.clone());
     hub.unregister(&initiator);
+    // 另一位仍在线的订阅者：必须收到带原因的 interrupted `turn/completed`，
+    // 否则前端会永远停在运行态，也拿不到中断原因。
+    let observer = crate::broadcast::ClientId::ws(uuid::Uuid::new_v4());
+    let observer_rx = hub.register(observer.clone());
 
     let built = build_permission_agent(
         None,
@@ -2753,7 +2773,7 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
     )
     .unwrap();
     let handle = tokio::spawn(run_thread_driver(
-        "thread-disconnect".into(),
+        thread_id.into(),
         built.agent,
         prompt_rx,
         interrupt_rx,
@@ -2796,15 +2816,66 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
         .await
         .unwrap();
 
+    ApprovalDisconnectRig {
+        dir,
+        store,
+        prompt_tx,
+        turn_rx,
+        observer_rx,
+        handle,
+    }
+}
+
+/// 从订阅者流里捞下一条方法名为 `turn/completed` 的帧（之前可能还有
+/// `thread/delegationStatus/updated` 等帧）。
+async fn wait_for_turn_completed(rx: &mut mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    tokio::time::timeout(EVENT_WAIT, async {
+        loop {
+            let Some(frame) = rx.recv().await else {
+                panic!("observer channel closed before turn/completed");
+            };
+            if frame.get("method").and_then(|m| m.as_str()) == Some("turn/completed") {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("a live subscriber must receive turn/completed on approval disconnect")
+}
+
+/// I1 回归：等待审批期间**发起客户端断连**（真实的重连场景，不是崩溃）时，
+/// driver 就此收尾并 `return`，必须清掉 checkpoint；否则盘上留一条已结束 turn
+/// 的残留，重启后 resume 会把最后这一轮误报为 interrupted。
+///
+/// 直接以「发起方已在 hub 上注销」接线 `is_connected` 判据；生产里发起方是
+/// stdio 的 `local`。
+#[tokio::test(flavor = "multi_thread")]
+async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_approval() {
+    let mut rig = spawn_approval_disconnect_driver("thread-disconnect").await;
+
     // 审批请求命中"发起方已断连"分支 → 收尾并 return。
-    let ev = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+    let ev = tokio::time::timeout(EVENT_WAIT, rig.turn_rx.recv())
         .await
         .expect("driver must report Finished when the initiator is gone")
         .expect("turn channel must stay open");
     assert!(matches!(ev, TurnEvent::Finished { ref turn_id, .. } if turn_id == "turn-1"));
 
+    // 仍在线的订阅者收到 interrupted 的 `turn/completed`，带非空 error。
+    let frame = wait_for_turn_completed(&mut rig.observer_rx).await;
+    assert_eq!(
+        frame["params"]["status"], "interrupted",
+        "an approval disconnect must be reported as interrupted: {frame}"
+    );
+    assert!(
+        frame["params"]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "an approval disconnect must carry a visible non-empty error: {frame}"
+    );
+
     // clear_partial 发生在 Finished 之后；轮询等待（文件可能已被删除）。
-    let partial = dir
+    let partial = rig
+        .dir
         .path()
         .join(".yi-agent/threads/thread-disconnect.partial.json");
     for _ in 0..100 {
@@ -2818,8 +2889,61 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
         "a disconnect during approval must clear the turn checkpoint"
     );
 
-    drop(prompt_tx);
-    let _ = tokio::time::timeout(EVENT_WAIT, handle).await;
+    drop(rig.prompt_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, rig.handle).await;
+}
+
+/// Task 3 回归：审批等待期间发起客户端断连不能静默退出——仍在线的订阅者必须收到
+/// 一条 `turn/completed { status: interrupted, error: 非空 }`，且完成水位被推进，
+/// 让前端 `turnActive` 与未读口径都能闭环。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_driver_approval_disconnect_emits_interrupted_turn_completed() {
+    let mut rig = spawn_approval_disconnect_driver("thread-approval-disconnect").await;
+
+    let ev = tokio::time::timeout(EVENT_WAIT, rig.turn_rx.recv())
+        .await
+        .expect("driver must report Finished when the initiator is gone")
+        .expect("turn channel must stay open");
+    assert!(matches!(ev, TurnEvent::Finished { ref turn_id, .. } if turn_id == "turn-1"));
+
+    let frame = wait_for_turn_completed(&mut rig.observer_rx).await;
+    assert_eq!(
+        frame["method"], "turn/completed",
+        "unexpected frame: {frame}"
+    );
+    assert_eq!(frame["params"]["thread_id"], "thread-approval-disconnect");
+    assert_eq!(frame["params"]["turn_id"], "turn-1");
+    assert_eq!(
+        frame["params"]["status"], "interrupted",
+        "an approval disconnect must be reported as interrupted: {frame}"
+    );
+    assert_eq!(
+        frame["params"]["error"], "Turn interrupted: client disconnected while awaiting approval",
+        "the disconnect notice must explain why the turn was interrupted: {frame}"
+    );
+    let completed_at = frame["params"]["completed_at"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("completed_at must be present: {frame}"));
+    assert!(
+        completed_at > 0,
+        "completed_at must be a real epoch ms: {frame}"
+    );
+
+    // mark_turn_completed 在广播之后、Finished 之前落盘；此刻应已可见。
+    let meta = rig
+        .store
+        .read_meta("thread-approval-disconnect")
+        .unwrap()
+        .expect("thread meta must exist");
+    assert!(
+        meta.last_completed_at >= completed_at,
+        "the completion watermark must advance to the broadcast completed_at: meta={} frame={}",
+        meta.last_completed_at,
+        completed_at
+    );
+
+    drop(rig.prompt_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, rig.handle).await;
 }
 
 /// 不带锚点（桌面 / 老客户端）→ 不做任何校验。这是零回归门禁。
