@@ -2,7 +2,7 @@
   "name": "@yi-agent/yi-agent",
   "version": "0.1.0",
   "description": "A coding agent CLI",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "node": ">=14"
   },

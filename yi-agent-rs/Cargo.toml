@@ -25,7 +25,7 @@ members = [
 version = "0.1.26"
 edition = "2024"
 rust-version = "1.89"
-license = "MIT"
+license-file = "../LICENSE"
 repository = "https://github.com/YichenGong/yi-agent"
 authors = ["Yichen Gong <yichen.gong@gua.com>"]
 

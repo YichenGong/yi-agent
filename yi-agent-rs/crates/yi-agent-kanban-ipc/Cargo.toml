@@ -3,7 +3,7 @@ name = "yi-agent-kanban-ipc"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 # `.yi-agent` 后缀规则的单源实现（零第三方依赖）。
