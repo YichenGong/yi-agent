@@ -71,6 +71,11 @@ pub struct Daemon {
     /// accept and the client blocks until its reply deadline -- a 30s stall
     /// instead of an immediate reset. Unix keeps the historical
     /// self-connection wake below, which needs no extra fd.
+    ///
+    /// On Windows this clone shares the listener's `pending` pipe pool, so the
+    /// listener thread calls [`LocalListener::close`] before releasing the
+    /// instance lock (see the teardown ordering invariant there); after that
+    /// this handle holds only the wake event, never a pipe instance.
     #[cfg(windows)]
     listener_wake: Option<LocalListener>,
     /// Orphaned tasks the startup sweep reclaimed, reported to the caller
@@ -297,6 +302,15 @@ impl Daemon {
                         "daemon worker reconciliation failed; retrying next tick"
                     );
                 }
+                // A stop that landed while reconciliation ran must not be
+                // followed by the minute maintenance: schedule evaluation and
+                // watchdog termination can take far longer than the caller's
+                // stop budget (Windows' console close grace is ~5s). Exit now
+                // so teardown closes the listener and releases the instance
+                // lock promptly.
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let now = Local::now();
                 let minute = now
                     .with_second(0)
@@ -387,6 +401,17 @@ impl Daemon {
             if let Some(socket_dir) = cleanup_socket.parent() {
                 let _ = fs::remove_dir(socket_dir);
             }
+            // Close the listener before releasing the lock, not after: on Windows
+            // the listener owns the pending Named Pipe instances, and the owning
+            // `Daemon`'s `listener_wake` clone keeps the struct -- and therefore
+            // the pipe handles -- alive until `stop_listener`/Drop. Closing here
+            // removes the pipe instances from the namespace first, so a
+            // replacement daemon (which can only bind after acquiring the lock)
+            // cannot race clients that would connect to an old instance nobody
+            // accepts. `drop(listener)` then releases the listener's own reference;
+            // `listener_wake`'s remaining reference no longer holds any pipe.
+            listener.close();
+            drop(listener);
             // The listening socket is gone, so this daemon no longer serves the
             // runtime directory: release the instance lock *now*, not when the
             // owning `Daemon` value is eventually dropped. A `Stop` request (or
@@ -2574,6 +2599,48 @@ mod schema_preflight_tests {
             .expect("a stopped daemon must not block a replacement");
         drop(first);
         drop(replacement);
+    }
+
+    /// Teardown ordering: the listener is closed before the instance lock is
+    /// released, so a replacement that acquires the lock can never inherit a
+    /// listener that is still open.
+    ///
+    /// This is the Unix shape of the Windows-only finding the listener thread's
+    /// `close` + `drop(listener)` call fixes: on Windows the daemon's
+    /// `listener_wake` clone keeps the `WindowsListener` -- and its pending
+    /// `CreateNamedPipeW` instances -- alive after the accept thread exits, so
+    /// the instances must be closed *before* the lock frees. Here the observable
+    /// consequence is that the moment a replacement acquires the lock it can
+    /// bind and answer a request while the first `Daemon` value (and any
+    /// listener handle it still owns) is alive.
+    #[test]
+    fn a_stopped_daemon_closes_its_listener_before_releasing_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let first = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+
+        let response = send_request(first.socket_path(), IpcRequest::Stop).expect("stop answered");
+        assert!(matches!(response, IpcResponse::Stopping));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let replacement = loop {
+            match Daemon::start(&runtime_dir, &database) {
+                Ok(daemon) => break daemon,
+                Err(IpcError::AlreadyRunning { .. }) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("a stopped daemon must not block a replacement: {error:?}"),
+            }
+        };
+        let status = send_request(replacement.socket_path(), IpcRequest::Status)
+            .expect("replacement serves requests");
+        assert!(
+            matches!(status, IpcResponse::Status { .. }),
+            "replacement must serve requests as soon as it owns the lock: {status:?}"
+        );
+        drop(replacement);
+        drop(first);
     }
 
     /// While the first daemon is still running, a second start is refused.

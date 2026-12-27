@@ -160,6 +160,28 @@ impl LocalListener {
         }
     }
 
+    /// Cancels every pending accept and closes the listener's pipe instances.
+    ///
+    /// On Unix this is a no-op: the listening fd is released by dropping the
+    /// listener, and the socket node is unlinked by the caller's inode-checked
+    /// cleanup. On Windows, closing the pipe instance handles removes the pipe
+    /// name from the namespace; it is what makes a replacement listener bindable.
+    ///
+    /// Teardown ordering invariant (see the listener thread's exit path in
+    /// `daemon.rs`): call this *before* releasing the instance lock, so a
+    /// replacement daemon -- which only starts after acquiring that lock --
+    /// cannot race a still-pending pipe instance from the outgoing listener.
+    pub fn close(&self) {
+        #[cfg(unix)]
+        {
+            // Nothing to do beyond dropping the listener; see above.
+        }
+        #[cfg(windows)]
+        {
+            self.inner.close();
+        }
+    }
+
     /// Wakes a thread blocked in [`Self::accept_with_timeout`].
     ///
     /// On Unix this is the historical self-connection: a pending connection
@@ -1190,6 +1212,32 @@ mod win {
             Err(error)
         }
 
+        /// Cancels every pending accept and closes each pipe instance handle,
+        /// removing the pipe name from the namespace. Idempotent.
+        ///
+        /// This does not need the listener to be dropped: another handle to the
+        /// same `WindowsListener` (the daemon's wake handle after the accept
+        /// thread exits) must not keep pending instances alive, or a replacement
+        /// daemon bound under the same name would race clients that connect to
+        /// the old instances and are never served.
+        pub(super) fn close(&self) {
+            // Take the pool out under the lock, then drop it outside: each
+            // `PendingInstance::drop` cancels and drains its pending
+            // `ConnectNamedPipe`, then closes the handle, which is what takes
+            // the instance out of the pipe namespace.
+            let instances = {
+                let mut guard = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            drop(instances);
+            // `wake` is deliberately left alive: it is not a pipe instance, and
+            // a `wake_accept` racing teardown from `stop_listener` must still
+            // signal a live handle instead of touching a closed one.
+        }
+
         pub(super) fn wake_accept(&self) {
             // SAFETY: `wake` is a live auto-reset event handle. A wake racing
             // the accept wait either wakes it or stays signaled for the next
@@ -1202,9 +1250,10 @@ mod win {
 
     impl Drop for WindowsListener {
         fn drop(&mut self) {
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.clear();
-            }
+            // Safety net for windows that never went through the daemon's
+            // ordered teardown: the pipe instances must never outlive the
+            // listener struct they belong to.
+            self.close();
         }
     }
 
@@ -1709,6 +1758,31 @@ mod tests {
             .expect("accepted stream reads the client payload");
         assert_eq!(&payload, b"after-wake");
         drop(client.join().expect("client thread"));
+    }
+
+    /// `close` must release the listener's pending pipe instances even while a
+    /// clone of the listener is still alive, and a wake racing that teardown
+    /// must still be safe.
+    ///
+    /// The daemon keeps its `listener_wake` clone alive after the accept thread
+    /// exits, so the pipe instances must be closed explicitly -- not merely when
+    /// the last `LocalListener` reference drops -- before the instance lock is
+    /// released and a replacement can bind the same name. On Unix `close` is a
+    /// no-op (the socket is unlinked separately), so this pins the shared
+    /// contract and type-checks the Windows path.
+    #[test]
+    fn close_is_idempotent_with_a_live_clone_and_wake_stays_safe() {
+        let path = temp_socket_path("close");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let waker = listener.clone();
+
+        listener.close();
+        listener.close();
+        // The wake event is not a pipe instance and outlives `close`; a stop
+        // from another thread that raced teardown must not touch a closed handle.
+        waker.wake_accept();
+        drop(waker);
+        drop(listener);
     }
 
     #[test]
