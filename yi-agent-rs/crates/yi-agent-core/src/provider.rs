@@ -316,8 +316,8 @@ pub const BUDGET_EXHAUSTED: &str = "side production budget exhausted";
 /// accumulation area without bound (spec §5.3, §7.1). When `admit` returns
 /// `false` the stream breaks immediately and the partial content is *not*
 /// returned as a valid result: the caller must not commit it to the session.
-pub async fn accumulate_stream_guarded<F, G>(
-    mut stream: BoxStream<'static, ProviderEvent>,
+pub async fn accumulate_stream_guarded<'a, F, G>(
+    mut stream: BoxStream<'a, ProviderEvent>,
     mut on_event: F,
     idle_timeout: Option<std::time::Duration>,
     mut admit: G,

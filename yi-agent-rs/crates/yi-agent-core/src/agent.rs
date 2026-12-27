@@ -246,6 +246,10 @@ pub const MAX_CONFIGURABLE_IMAGE_DIMENSION: u32 = 6000;
 /// 谁就会先把正常的长输出砍断；谁更大，真正卡死的连接就要多挂一会儿。
 pub const DEFAULT_STREAM_TIMEOUT_SECS: u64 = 300;
 
+/// 触发服务端取消（`Provider::abort_request`）后，保活原连接并静默 drain 的最长时间。
+/// 实测 xLMServer 取消后原流约 1.0-1.3s EOF；3s 兼顾释放槽位与防卡死。
+const SERVER_ABORT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -2132,6 +2136,109 @@ async fn prepare_think_request(
     Ok(request)
 }
 
+/// Outcome of one server-side abort + keep-alive drain attempt, for logging.
+///
+/// `Skipped` is the non-CES path (`Provider::abort_request` returned `false`):
+/// the caller drops the in-flight handle immediately, with zero added wait.
+/// `Rejected` means the server answered the abort by failing the in-flight call
+/// (its cancellation shape); `Drained` means the original stream reached EOF;
+/// `TimedOut` means the drain bound elapsed first and we gave up on the handle.
+#[derive(Clone, Copy)]
+enum ServerAbortOutcome {
+    Skipped,
+    Rejected,
+    Drained,
+    TimedOut,
+}
+
+impl ServerAbortOutcome {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::Rejected => "rejected",
+            Self::Drained => "drained",
+            Self::TimedOut => "timeout",
+        }
+    }
+}
+
+/// Stop path for a cancel that lands while `call_stream` is still awaiting the
+/// response headers.
+///
+/// CES servers cancel a request server-side by id (`X-Request-Id` +
+/// `/abort_requests`) and keep the original connection alive until they flush a
+/// terminal frame and EOF (~1.0-1.3s in practice). Dropping the call future
+/// instead would make the server keep holding its single-concurrency slot. So:
+/// ask for the abort, then keep the original future alive and await its answer,
+/// silently draining any stream it produces. Everything — including the abort
+/// RPC itself — is bounded by `timeout` so a dead server cannot hang Stop.
+///
+/// A provider that does not support server-side abort returns `false` from
+/// `abort_request` and we return immediately: non-CES Stop stays 0ms-extra.
+async fn finish_server_abort_during_call<F>(
+    provider: &dyn Provider,
+    turn: u32,
+    request_id: &str,
+    mut call_fut: std::pin::Pin<&mut F>,
+    timeout: std::time::Duration,
+) -> ServerAbortOutcome
+where
+    F: std::future::Future<Output = Result<BoxStream<'static, ProviderEvent>, ProviderError>>,
+{
+    let outcome = tokio::time::timeout(timeout, async {
+        if !provider.abort_request(request_id).await {
+            return ServerAbortOutcome::Skipped;
+        }
+        match call_fut.as_mut().await {
+            Ok(mut stream) => {
+                // Drain silently: a cancelled run must emit nothing more.
+                while stream.next().await.is_some() {}
+                ServerAbortOutcome::Drained
+            }
+            Err(_) => ServerAbortOutcome::Rejected,
+        }
+    })
+    .await
+    .unwrap_or(ServerAbortOutcome::TimedOut);
+    info!(
+        turn,
+        outcome = outcome.as_str(),
+        "server-side abort during provider call completed"
+    );
+    outcome
+}
+
+/// Stop path for a cancel that lands while the provider stream is being
+/// accumulated: ask the server to cancel by id, then keep the original stream
+/// alive and drain it to EOF (bounded by `timeout`), discarding every event so
+/// the UI never sees deltas produced after Stop.
+///
+/// `Skipped` (`abort_request` returned `false`) returns immediately, so
+/// non-CES providers pay no extra wait.
+async fn finish_server_abort_during_stream(
+    provider: &dyn Provider,
+    turn: u32,
+    request_id: &str,
+    stream: &mut BoxStream<'static, ProviderEvent>,
+    timeout: std::time::Duration,
+) -> ServerAbortOutcome {
+    let outcome = tokio::time::timeout(timeout, async {
+        if !provider.abort_request(request_id).await {
+            return ServerAbortOutcome::Skipped;
+        }
+        while stream.next().await.is_some() {}
+        ServerAbortOutcome::Drained
+    })
+    .await
+    .unwrap_or(ServerAbortOutcome::TimedOut);
+    info!(
+        turn,
+        outcome = outcome.as_str(),
+        "server-side abort during stream completed"
+    );
+    outcome
+}
+
 /// Call the provider and drain whatever stream comes back, emitting the
 /// per-attempt telemetry exactly once. The retry decision is *not* made here:
 /// both failure shapes return to `think_phase`, which owns the shared budget.
@@ -2147,19 +2254,38 @@ async fn consume_think_stream(
 
     // `call_started_at` brackets the provider call only — tool execution later
     // in the loop is a separate clock and must never be folded in here.
-    let stream = tokio::select! {
-        result = ctx.provider.call_stream(req.clone()) => match result {
-            Ok(stream) => {
-                tracing::info!(turn, "provider call_stream returned Ok, entering accumulate");
-                stream
-            }
-            Err(error) => {
-                warn!(turn, error = %error, "provider call failed");
-                clock.complete(tx, model, None, true).await;
-                return ConsumeOutcome::Rejected(error, lease);
-            }
-        },
-        _ = ctx.cancel_token.cancelled() => {
+    //
+    // Every attempt gets its own correlation id: a retry is a new request, and
+    // the server-side abort must only ever cancel the request this attempt
+    // actually issued.
+    let request_id = format!("yi-{}", uuid::Uuid::new_v4());
+    let attempt_req = ProviderRequest {
+        request_id: Some(request_id.clone()),
+        ..req.clone()
+    };
+    // Pinned so the cancel path can keep the call future alive and await the
+    // server's terminal response instead of dropping the in-flight request.
+    let call_fut = ctx.provider.call_stream(attempt_req);
+    tokio::pin!(call_fut);
+
+    let call_result = tokio::select! {
+        result = &mut call_fut => Some(result),
+        _ = ctx.cancel_token.cancelled() => None,
+    };
+    let mut stream = match call_result {
+        Some(Ok(stream)) => {
+            tracing::info!(
+                turn,
+                "provider call_stream returned Ok, entering accumulate"
+            );
+            stream
+        }
+        Some(Err(error)) => {
+            warn!(turn, error = %error, "provider call failed");
+            clock.complete(tx, model, None, true).await;
+            return ConsumeOutcome::Rejected(error, lease);
+        }
+        None => {
             // Cancel while the provider request is still in flight (the HTTP
             // response headers have not arrived yet). Real providers await the
             // network here for up to `DEFAULT_TIMEOUT_SECS` (300s), so without
@@ -2167,38 +2293,59 @@ async fn consume_think_stream(
             // assistant reply exists yet, so keep the run's user prompt and
             // completed round-trips — same policy as a cancel during THINK.
             info!(turn, "agent loop cancelled during provider call");
+            finish_server_abort_during_call(
+                ctx.provider.as_ref(),
+                turn,
+                &request_id,
+                call_fut.as_mut(),
+                SERVER_ABORT_DRAIN_TIMEOUT,
+            )
+            .await;
             clock.complete(tx, model, None, true).await;
             abort_run(tx, ctx.inbox, ctx.session).await;
             return ConsumeOutcome::Stopped;
         }
     };
 
-    let attempt = tokio::select! {
+    let accumulate = tokio::select! {
         result = accumulate_provider_stream(
-            stream,
+            &mut stream,
             tx,
             model,
             ctx.config.think_idle_timeout,
             Arc::clone(&clock.first_token_at),
-        ) => match result {
-            Ok(attempt) => {
-                tracing::info!(
-                    turn,
-                    stop_reason = ?attempt.1,
-                    content_blocks = attempt.0.len(),
-                    "accumulate returned Ok"
-                );
-                attempt
-            }
-            Err(error) => {
-                warn!(turn, error = %error, "provider stream error");
-                clock.complete(tx, model, None, true).await;
-                let _ = tx.send(AgentEvent::Error(error)).await;
-                return ConsumeOutcome::Stopped;
-            }
-        },
-        _ = ctx.cancel_token.cancelled() => {
+        ) => Some(result),
+        _ = ctx.cancel_token.cancelled() => None,
+    };
+    let attempt = match accumulate {
+        Some(Ok(attempt)) => {
+            tracing::info!(
+                turn,
+                stop_reason = ?attempt.1,
+                content_blocks = attempt.0.len(),
+                "accumulate returned Ok"
+            );
+            attempt
+        }
+        Some(Err(error)) => {
+            warn!(turn, error = %error, "provider stream error");
+            clock.complete(tx, model, None, true).await;
+            let _ = tx.send(AgentEvent::Error(error)).await;
+            return ConsumeOutcome::Stopped;
+        }
+        None => {
             info!(turn, "agent loop cancelled during think");
+            // The accumulator future is gone, so the stream is ours again:
+            // ask the server to cancel and drain it silently to EOF (bounded).
+            finish_server_abort_during_stream(
+                ctx.provider.as_ref(),
+                turn,
+                &request_id,
+                &mut stream,
+                SERVER_ABORT_DRAIN_TIMEOUT,
+            )
+            .await;
+            drop(stream);
             clock.complete(tx, model, None, true).await;
             // Cancel during THINK: no assistant reply exists yet, so this keeps
             // the run's user prompt and every completed round-trip.
@@ -3549,7 +3696,7 @@ async fn emit_inference_completed(
 }
 
 async fn accumulate_provider_stream(
-    stream: BoxStream<'static, ProviderEvent>,
+    stream: &mut BoxStream<'static, ProviderEvent>,
     tx: &EventTx,
     model: &str,
     idle_timeout: Option<std::time::Duration>,
@@ -3582,7 +3729,7 @@ async fn accumulate_provider_stream(
     // providers that buffer arguments flush `ToolUseDelta` much later. Marking
     // TTFT here keeps that buffering wait inside `decode_ms` instead of letting
     // it masquerade as a decode spike.
-    let stream = stream.map({
+    let stream = stream.by_ref().map({
         let first_token_at = Arc::clone(&first_token_at);
         move |event| {
             if matches!(event, ProviderEvent::ToolUseStart { .. }) {
@@ -4306,8 +4453,9 @@ mod tests {
             }
         });
 
+        let mut stream = stream.boxed();
         let result = accumulate_provider_stream(
-            stream.boxed(),
+            &mut stream,
             &tx,
             "test-model",
             None,
@@ -5137,6 +5285,15 @@ mod tests {
 
     fn collect_events(stream: BoxStream<'static, AgentEvent>) -> Vec<AgentEvent> {
         futures::executor::block_on_stream(stream).collect()
+    }
+
+    /// Clone a recorded request with the per-attempt correlation id cleared, for
+    /// snapshot-equality assertions: every retry reissues the same semantic
+    /// request but must carry a fresh `request_id` (so the server-side abort
+    /// can only ever cancel the attempt that issued it).
+    fn without_request_id(mut req: ProviderRequest) -> ProviderRequest {
+        req.request_id = None;
+        req
     }
 
     /// A provider whose response is fed event-by-event from the test, so the
@@ -6431,12 +6588,15 @@ mod tests {
         assert_eq!(provider.calls(), 4, "3 shared retries then success");
         // Every retry resends the SAME immutable operation snapshot: no cause
         // switch may mutate the request (e.g. drop a tool result or append a
-        // duplicate user message).
+        // duplicate user message). The per-attempt correlation id is the one
+        // field that legitimately differs between attempts.
         let requests = provider.recorded_requests();
         assert_eq!(requests.len(), 4);
-        let first = format!("{:?}", requests[0]);
+        let first = format!("{:?}", without_request_id(requests[0].clone()));
         assert!(
-            requests.iter().all(|req| format!("{req:?}") == first),
+            requests
+                .iter()
+                .all(|req| format!("{:?}", without_request_id(req.clone())) == first),
             "each retry must resend the identical operation snapshot"
         );
         let causes: Vec<RetryCause> = events
@@ -6902,13 +7062,14 @@ mod tests {
             "the user message must be recorded exactly once"
         );
 
-        // The retried attempt resends byte-identical request state, and that
-        // state still carries round 1's completed tool round-trip.
+        // The retried attempt resends byte-identical request state (modulo the
+        // per-attempt correlation id, which must be fresh for every attempt),
+        // and that state still carries round 1's completed tool round-trip.
         let requests = provider.recorded_requests();
         assert_eq!(requests.len(), 3, "round 1 + failed attempt + retry");
         assert_eq!(
-            format!("{:?}", requests[1]),
-            format!("{:?}", requests[2]),
+            format!("{:?}", without_request_id(requests[1].clone())),
+            format!("{:?}", without_request_id(requests[2].clone())),
             "a retry must resend the same immutable request snapshot"
         );
         assert_eq!(
@@ -7495,6 +7656,425 @@ mod tests {
         // No assistant reply exists yet, so the run's user prompt is kept.
         assert_eq!(agent.session().len(), 1);
         assert_eq!(agent.session().messages()[0].role, Role::User);
+    }
+
+    /// Drop guard that flips a shared flag to `false` the moment its owner (a
+    /// provider stream or a `call_stream` future) is dropped. A mock's
+    /// `abort_request` reads the flag to prove the in-flight handle was still
+    /// alive when the Stop asked the server to cancel.
+    struct AliveFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl AliveFlag {
+        fn arm(flag: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Self(Arc::clone(flag))
+        }
+    }
+
+    impl Drop for AliveFlag {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// CES mock: the stream emits `"first"`, then parks on a notify that only
+    /// `abort_request` releases, at which point it emits `"after-stop"` and
+    /// closes (the [xLMServer] keep-alive drain shape: abort -> trailing event
+    /// -> EOF).
+    struct ServerAbortStreamProvider {
+        captured_id: std::sync::Mutex<Option<String>>,
+        abort_calls: std::sync::atomic::AtomicU32,
+        abort_saw_live_stream: std::sync::atomic::AtomicBool,
+        stream_alive: Arc<std::sync::atomic::AtomicBool>,
+        abort_trigger: Arc<tokio::sync::Notify>,
+    }
+
+    impl ServerAbortStreamProvider {
+        fn new() -> Self {
+            Self {
+                captured_id: std::sync::Mutex::new(None),
+                abort_calls: std::sync::atomic::AtomicU32::new(0),
+                abort_saw_live_stream: std::sync::atomic::AtomicBool::new(false),
+                stream_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                abort_trigger: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ServerAbortStreamProvider {
+        async fn call_stream(
+            &self,
+            req: ProviderRequest,
+        ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+            use std::sync::atomic::Ordering;
+            *self.captured_id.lock().unwrap() = req.request_id.clone();
+            // Owned by the unfold closure, so it drops exactly when the stream
+            // is dropped — not when the accumulator future is dropped.
+            let guard = AliveFlag::arm(&self.stream_alive);
+            let trigger = Arc::clone(&self.abort_trigger);
+            let stream = futures::stream::unfold(0u8, move |state| {
+                let _keep_alive = &guard;
+                let trigger = Arc::clone(&trigger);
+                async move {
+                    match state {
+                        0 => {
+                            let _ = Ordering::SeqCst;
+                            Some((ProviderEvent::TextDelta("first".into()), 1))
+                        }
+                        1 => {
+                            trigger.notified().await;
+                            Some((ProviderEvent::TextDelta("after-stop".into()), 2))
+                        }
+                        _ => None,
+                    }
+                }
+            });
+            Ok(stream.boxed())
+        }
+
+        async fn abort_request(&self, request_id: &str) -> bool {
+            use std::sync::atomic::Ordering;
+            self.abort_calls.fetch_add(1, Ordering::SeqCst);
+            let id_matches = self.captured_id.lock().unwrap().as_deref() == Some(request_id);
+            if id_matches && self.stream_alive.load(Ordering::SeqCst) {
+                self.abort_saw_live_stream.store(true, Ordering::SeqCst);
+            }
+            // `notify_one` stores a permit if the stream is not parked yet.
+            self.abort_trigger.notify_one();
+            true
+        }
+    }
+
+    /// CES mock: `call_stream` awaits the response headers until
+    /// `abort_request` releases it, then reports the server's cancellation.
+    struct ServerAbortCallProvider {
+        captured_id: std::sync::Mutex<Option<String>>,
+        abort_calls: std::sync::atomic::AtomicU32,
+        abort_saw_live_call: std::sync::atomic::AtomicBool,
+        call_alive: Arc<std::sync::atomic::AtomicBool>,
+        entered: Arc<tokio::sync::Notify>,
+        abort_trigger: Arc<tokio::sync::Notify>,
+    }
+
+    impl ServerAbortCallProvider {
+        fn new() -> Self {
+            Self {
+                captured_id: std::sync::Mutex::new(None),
+                abort_calls: std::sync::atomic::AtomicU32::new(0),
+                abort_saw_live_call: std::sync::atomic::AtomicBool::new(false),
+                call_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                entered: Arc::new(tokio::sync::Notify::new()),
+                abort_trigger: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ServerAbortCallProvider {
+        async fn call_stream(
+            &self,
+            req: ProviderRequest,
+        ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+            *self.captured_id.lock().unwrap() = req.request_id.clone();
+            let _guard = AliveFlag::arm(&self.call_alive);
+            self.entered.notify_one();
+            self.abort_trigger.notified().await;
+            Err(ProviderError::InvalidRequest("request_cancelled".into()))
+        }
+
+        async fn abort_request(&self, request_id: &str) -> bool {
+            use std::sync::atomic::Ordering;
+            self.abort_calls.fetch_add(1, Ordering::SeqCst);
+            let id_matches = self.captured_id.lock().unwrap().as_deref() == Some(request_id);
+            if id_matches && self.call_alive.load(Ordering::SeqCst) {
+                self.abort_saw_live_call.store(true, Ordering::SeqCst);
+            }
+            self.abort_trigger.notify_one();
+            true
+        }
+    }
+
+    /// Stream emits one delta then never closes. Deliberately keeps the default
+    /// `Provider::abort_request` (returns `false`): Stop must exit with no
+    /// drain wait at all.
+    struct DefaultAbortHangingStreamProvider;
+
+    #[async_trait]
+    impl Provider for DefaultAbortHangingStreamProvider {
+        async fn call_stream(
+            &self,
+            _req: ProviderRequest,
+        ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+            Ok(
+                futures::stream::iter(vec![ProviderEvent::TextDelta("first".into())])
+                    .chain(futures::stream::pending())
+                    .boxed(),
+            )
+        }
+    }
+
+    /// Stream never closes even though `abort_request` reports success, so the
+    /// keep-alive drain has to be bounded by `SERVER_ABORT_DRAIN_TIMEOUT`.
+    struct ServerAbortHangingStreamProvider {
+        abort_calls: std::sync::atomic::AtomicU32,
+    }
+
+    impl ServerAbortHangingStreamProvider {
+        fn new() -> Self {
+            Self {
+                abort_calls: std::sync::atomic::AtomicU32::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ServerAbortHangingStreamProvider {
+        async fn call_stream(
+            &self,
+            _req: ProviderRequest,
+        ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+            Ok(
+                futures::stream::iter(vec![ProviderEvent::TextDelta("first".into())])
+                    .chain(futures::stream::pending())
+                    .boxed(),
+            )
+        }
+
+        async fn abort_request(&self, _request_id: &str) -> bool {
+            self.abort_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    /// Read events until `AssistantText` carrying `expected` is observed,
+    /// returning everything read (inclusive). Panics if the run ends first, so
+    /// a cancel issued right after is guaranteed to land in the stream phase.
+    async fn collect_through_text(
+        stream: &mut BoxStream<'static, AgentEvent>,
+        expected: &str,
+    ) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("timed out waiting for AssistantText({expected:?}); saw {out:?}")
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "agent event stream ended before AssistantText({expected:?}); saw {out:?}"
+                    )
+                });
+            let hit = matches!(&event, AgentEvent::AssistantText(text) if text == expected);
+            out.push(event);
+            if hit {
+                return out;
+            }
+        }
+    }
+
+    /// CES server-side abort while a stream is live: `abort_request` must fire
+    /// while the original stream is still alive, the keep-alive stream is then
+    /// drained silently (its trailing delta must never reach the UI channel),
+    /// and the turn ends with `Cancelled` well under `SERVER_ABORT_DRAIN_TIMEOUT`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_during_stream_calls_server_abort_and_drains_without_emitting_more_deltas() {
+        use std::sync::atomic::Ordering;
+
+        let provider = Arc::new(ServerAbortStreamProvider::new());
+        let tools = Arc::new(ToolRegistry::new());
+        let mut agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+
+        let mut events = agent.run("hi".into()).await.unwrap();
+        let mut seen = collect_through_text(&mut events, "first").await;
+
+        let token = agent.cancel_token();
+        let started = std::time::Instant::now();
+        token.cancel();
+        let rest = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_events_async(events),
+        )
+        .await
+        .expect("cancel must not hang");
+        seen.extend(rest);
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            provider.abort_calls.load(Ordering::SeqCst),
+            1,
+            "abort_request must be called exactly once"
+        );
+        assert!(
+            provider.abort_saw_live_stream.load(Ordering::SeqCst),
+            "the original stream must still be alive when abort_request is called"
+        );
+        let id = provider
+            .captured_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("req.request_id must be Some");
+        assert!(
+            id.starts_with("yi-") && id.len() > 3,
+            "request_id must be a non-empty yi- id, got {id:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, AgentEvent::AssistantText(t) if t == "after-stop")),
+            "the drained trailing delta must not be emitted to the UI: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|e| matches!(e, AgentEvent::Cancelled)),
+            "should have Cancelled event: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "should NOT have Done event: {seen:?}"
+        );
+        assert!(
+            elapsed < SERVER_ABORT_DRAIN_TIMEOUT,
+            "drain must finish well under the timeout, took {elapsed:?}"
+        );
+    }
+
+    /// CES server-side abort while `call_stream` is still awaiting the response
+    /// headers: `abort_request` must fire while the call future is still alive
+    /// (the future is awaited, not dropped), and the server's rejection must
+    /// not surface as `AgentEvent::Error` — Stop ends the turn cleanly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_during_call_stream_prefill_calls_server_abort_and_awaits_response() {
+        use std::sync::atomic::Ordering;
+
+        let provider = Arc::new(ServerAbortCallProvider::new());
+        let tools = Arc::new(ToolRegistry::new());
+        let mut agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+
+        let events = agent.run("hi".into()).await.unwrap();
+        // Wait until `call_stream` is actually pending on the response headers.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.entered.notified(),
+        )
+        .await
+        .expect("call_stream must be entered");
+
+        let token = agent.cancel_token();
+        token.cancel();
+
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_events_async(events),
+        )
+        .await
+        .expect("cancel must not hang");
+
+        assert_eq!(
+            provider.abort_calls.load(Ordering::SeqCst),
+            1,
+            "abort_request must be called exactly once"
+        );
+        assert!(
+            provider.abort_saw_live_call.load(Ordering::SeqCst),
+            "the call_stream future must still be alive when abort_request is called"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Cancelled)),
+            "should have Cancelled event: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "should NOT have Done event: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Error(_))),
+            "a cancelled prefill must not surface as Error: {events:?}"
+        );
+    }
+
+    /// Non-CES providers keep the default `abort_request` (returns `false`):
+    /// Stop must exit immediately — it must NOT wait for the drain timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_with_default_abort_returning_false_exits_immediately() {
+        let provider = Arc::new(DefaultAbortHangingStreamProvider);
+        let tools = Arc::new(ToolRegistry::new());
+        let mut agent = Agent::new(provider, tools, AgentConfig::default());
+
+        let mut events = agent.run("hi".into()).await.unwrap();
+        let mut seen = collect_through_text(&mut events, "first").await;
+
+        let token = agent.cancel_token();
+        let started = std::time::Instant::now();
+        token.cancel();
+        let rest = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_events_async(events),
+        )
+        .await
+        .expect("cancel must not hang");
+        seen.extend(rest);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "default abort_request (false) must not pay the drain timeout, took {elapsed:?}"
+        );
+        assert!(
+            seen.iter().any(|e| matches!(e, AgentEvent::Cancelled)),
+            "should have Cancelled event: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "should NOT have Done event: {seen:?}"
+        );
+    }
+
+    /// A server that acknowledges the abort but never closes its stream must
+    /// still let Stop finish: the keep-alive drain is bounded by
+    /// `SERVER_ABORT_DRAIN_TIMEOUT`.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_when_server_stream_hangs_after_abort_respects_timeout() {
+        use std::sync::atomic::Ordering;
+
+        let provider = Arc::new(ServerAbortHangingStreamProvider::new());
+        let tools = Arc::new(ToolRegistry::new());
+        let mut agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+
+        let mut events = agent.run("hi".into()).await.unwrap();
+        let mut seen = collect_through_text(&mut events, "first").await;
+
+        let token = agent.cancel_token();
+        let started = tokio::time::Instant::now();
+        token.cancel();
+        let rest = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            collect_events_async(events),
+        )
+        .await
+        .expect("the drain timeout must bound the wait");
+        seen.extend(rest);
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            provider.abort_calls.load(Ordering::SeqCst),
+            1,
+            "abort_request must be called exactly once"
+        );
+        assert!(
+            elapsed >= SERVER_ABORT_DRAIN_TIMEOUT,
+            "drain must wait up to SERVER_ABORT_DRAIN_TIMEOUT before giving up, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < SERVER_ABORT_DRAIN_TIMEOUT + std::time::Duration::from_secs(1),
+            "drain must not overshoot the timeout, took {elapsed:?}"
+        );
+        assert!(
+            seen.iter().any(|e| matches!(e, AgentEvent::Cancelled)),
+            "should have Cancelled event: {seen:?}"
+        );
     }
 
     /// A cancel that lands while auto-compaction is awaiting its summary must be
