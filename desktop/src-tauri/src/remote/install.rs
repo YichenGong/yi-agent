@@ -162,11 +162,60 @@ pub fn normalize_scp_local_path(path: &str) -> String {
 }
 
 /// 参数化版本：`UserKnownHostsFile` 与 `scp` 本地路径共用同一套规范化。
+///
+/// Windows 上先把 `\\?\` verbatim 前缀剥掉（`\\?\C:\...` -> `C:\...`、
+/// `\\?\UNC\srv\share` -> `\\srv\share`）：不剥就换斜杠会得到 `//?/C:/...`，
+/// OpenSSH 会把 `?` 当主机名解析。剥离规则复用 [`yi_agent_paths`] 的唯一实现
+/// （保留 `\\?\Volume{...}` 这类设备路径）。
 pub(crate) fn normalize_local_path_for(path: &str, windows: bool) -> String {
     if windows {
-        path.replace('\\', "/")
+        yi_agent_paths::strip_verbatim_prefix_str(path).replace('\\', "/")
     } else {
         path.to_string()
+    }
+}
+
+/// Windows 系统自带 OpenSSH 客户端里 `scp.exe` 相对 `%SystemRoot%` 的位置。
+///
+/// 不加 `cfg(windows)`：参数化单测在 Unix 上也要钉住 Windows 的解析结果。
+const WINDOWS_INBOX_SCP_RELATIVE: &str = r"System32\OpenSSH\scp.exe";
+
+/// 选用的 `scp` 程序：Windows 优先系统自带 OpenSSH（`%SystemRoot%\System32\
+/// OpenSSH\scp.exe`，默认 `C:\Windows\System32\OpenSSH\scp.exe`）。
+///
+/// 为什么不能直接 `Command::new("scp")`：PATH 里靠前的 MSYS2 / Git-for-Windows
+/// `scp.exe` 走的是它们自己的路径解析，会把 `C:/Users/...` 里的 `C:` 误当成
+/// 远端主机 `C`，上传直接失败。系统自带那份不存在时回退到 `"scp"`。
+pub fn resolve_scp_program() -> String {
+    resolve_scp_program_for(
+        cfg!(windows),
+        std::env::var("SystemRoot").ok().as_deref(),
+        |path| path.is_file(),
+    )
+}
+
+/// 参数化版本：Unix 单测也能钉住 Windows 的优先顺序与回退。
+pub(crate) fn resolve_scp_program_for(
+    windows: bool,
+    system_root: Option<&str>,
+    exists: impl Fn(&Path) -> bool,
+) -> String {
+    if !windows {
+        return "scp".to_string();
+    }
+    let root = system_root
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .unwrap_or(r"C:\Windows");
+    let candidate = format!(
+        "{}\\{}",
+        root.trim_end_matches(['\\', '/']),
+        WINDOWS_INBOX_SCP_RELATIVE
+    );
+    if exists(Path::new(&candidate)) {
+        candidate
+    } else {
+        "scp".to_string()
     }
 }
 
@@ -351,13 +400,14 @@ pub fn scp_to_remote(
     port: Option<u16>,
     remote: &str,
 ) -> Result<(), String> {
-    ensure_ssh_client_available("scp")?;
-    let mut builder = Command::new("scp");
+    let program = resolve_scp_program();
+    ensure_ssh_client_available(&program)?;
+    let mut builder = Command::new(&program);
     configure_no_window(&mut builder);
     let local = normalize_scp_local_path(&local.display().to_string());
     builder.args(scp_args(&local, host, port, remote));
     let label = format!("scp to `{host}:{remote}`");
-    run_guarded("scp", builder, &label, SCP_TIMEOUT).map(|_| ())
+    run_guarded(&program, builder, &label, SCP_TIMEOUT).map(|_| ())
 }
 
 /// 起子进程、按 `timeout` 轮询 `try_wait`，超时就真的 kill。
@@ -1179,6 +1229,70 @@ mod tests {
         } else {
             assert_eq!(global_known_hosts_null_path(), "/dev/null");
         }
+    }
+
+    /// Windows 的 `\\?\` verbatim 前缀换成 `/` 后会变成 `//?/C:/...`，
+    /// OpenSSH 会把它当成主机名 `?` 解析。必须先按 Windows 语义剥离前缀：
+    /// `\\?\C:\...` -> `C:\...`，`\\?\UNC\srv\share` -> `\\srv\share`。
+    #[test]
+    fn normalize_local_path_for_strips_windows_verbatim_prefix() {
+        assert_eq!(
+            normalize_local_path_for(r"\\?\C:\Users\alice\bin.exe", true),
+            "C:/Users/alice/bin.exe"
+        );
+        assert_eq!(
+            normalize_local_path_for(r"\\?\UNC\srv\share\a", true),
+            "//srv/share/a"
+        );
+        // 小写 UNC 同样要剥离；非 verbatim 路径保持既有行为。
+        assert_eq!(
+            normalize_local_path_for(r"\\?\unc\srv\share\a", true),
+            "//srv/share/a"
+        );
+        assert_eq!(
+            normalize_local_path_for(r"C:\Users\alice\bin.exe", true),
+            "C:/Users/alice/bin.exe"
+        );
+        assert_eq!(
+            normalize_local_path_for(r"/tmp/a\b.tgz", false),
+            r"/tmp/a\b.tgz"
+        );
+    }
+
+    /// Windows 上 scp 优先用系统自带 OpenSSH（`%SystemRoot%\System32\OpenSSH\scp.exe`），
+    /// 避免 PATH 里靠前的 MSYS2 / Git-for-Windows `scp.exe` 把 `C:/...` 误当成
+    /// 主机 `C` 的远端路径。系统自带那份不存在时回退到 `"scp"`。
+    #[test]
+    fn resolve_scp_program_prefers_windows_system_openssh_when_present() {
+        let default_path = r"C:\Windows\System32\OpenSSH\scp.exe";
+        assert_eq!(
+            resolve_scp_program_for(true, Some(r"C:\Windows"), |candidate| candidate
+                == std::path::Path::new(default_path)),
+            default_path,
+            "the inbox OpenSSH client must win over PATH scp.exe"
+        );
+        assert_eq!(
+            resolve_scp_program_for(true, Some(r"D:\WinNT"), |_| false),
+            "scp",
+            "missing inbox binary must fall back to PATH lookup"
+        );
+        assert_eq!(
+            resolve_scp_program_for(true, Some(r"D:\WinNT"), |_| true),
+            r"D:\WinNT\System32\OpenSSH\scp.exe",
+            "SystemRoot override must be honored"
+        );
+        assert_eq!(
+            resolve_scp_program_for(true, None, |_| true),
+            default_path,
+            "unset SystemRoot must fall back to C:\\Windows"
+        );
+        assert_eq!(
+            resolve_scp_program_for(false, Some(r"C:\Windows"), |_| true),
+            "scp",
+            "non-Windows keeps plain PATH lookup"
+        );
+        // 真实环境调用点只要求非空。
+        assert!(!resolve_scp_program().is_empty());
     }
 
     /// Windows 路径必须换成正斜杠：OpenSSH 会把 `\` 当转义字符。
