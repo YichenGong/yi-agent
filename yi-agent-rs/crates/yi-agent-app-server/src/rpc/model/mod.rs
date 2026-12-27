@@ -466,11 +466,33 @@ fn deliver_live_model_refresh(
     refreshed
 }
 
+/// 旧条目在 `before` 清单里的查找键：重命名时旧条目挂在 `original_name` 下，
+/// 不是新 `name`（按新名查不到会被误判成「新建条目」而触发无谓的重探测）。
+fn probe_old_entry_name(name: &str, original_name: Option<&str>) -> String {
+    original_name.unwrap_or(name).to_string()
+}
+
 /// upsert 成功后的探测判定。
 ///
 /// 触发条件只有两种：**新建条目**（能力必为空），或**连接字段变了**（旧能力
 /// 已被 upsert 清空）。只改密钥、只改 `reasoning_effort` 都不该重测——前者不
-/// 影响档位支持，后者是用户偏好而非模型能力。
+/// 影响档位支持，后者是用户偏好而非模型能力。纯改名（连接字段未变、能力仍在）
+/// 同样不该重测：旧条目按 `original_name` 查找，指纹一致。
+fn probe_needs_run(
+    before: &yi_agent_runtime::models::ModelCatalog,
+    entry: &yi_agent_runtime::models::ModelEntry,
+    name: &str,
+    original_name: Option<&str>,
+) -> bool {
+    let old_name = probe_old_entry_name(name, original_name);
+    let fingerprint_changed = match before.models.iter().find(|m| m.name == old_name) {
+        Some(old) => ops::entry_fingerprint(old) != ops::entry_fingerprint(entry),
+        None => true,
+    };
+    let no_capabilities = entry.reasoning_capabilities.is_none();
+    fingerprint_changed || no_capabilities
+}
+
 fn maybe_probe_after_upsert(
     state: &crate::rpc::AppState<'_>,
     params: &serde_json::Value,
@@ -483,16 +505,15 @@ fn maybe_probe_after_upsert(
     if name.is_empty() {
         return;
     }
+    let original_name = params
+        .get("original_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty() && *s != name);
     let after = yi_agent_runtime::models::load_catalog_from(state.models_path);
     let Some(entry) = after.models.iter().find(|m| m.name == name) else {
         return;
     };
-    let fingerprint_changed = match before.models.iter().find(|m| m.name == name) {
-        Some(old) => ops::entry_fingerprint(old) != ops::entry_fingerprint(entry),
-        None => true,
-    };
-    let no_capabilities = entry.reasoning_capabilities.is_none();
-    if !(fingerprint_changed || no_capabilities) {
+    if !probe_needs_run(before, entry, name, original_name) {
         return;
     }
     // 已经在探测（比如用户刚点了「重新探测」）：别插队，那一轮结果对本条目的
@@ -890,5 +911,49 @@ mod tests {
             }
             _ => panic!("expected HotRefreshModel"),
         }
+    }
+
+    /// 纯重命名（连接字段未变、能力缓存仍在）时，upsert 后的探测判定不得误触发
+    /// 重探测：`before` 的旧条目必须按 `original_name` 查找，而不是按新 `name`
+    /// 去找（按新名找不到会被误判成「新建条目」）。
+    #[test]
+    fn pure_rename_does_not_require_a_probe() {
+        let mut before = catalog(&["A", "B"], "A");
+        before.models[0].reasoning_capabilities =
+            Some(yi_agent_runtime::models::ReasoningCapabilities {
+                anthropic: Some(yi_agent_runtime::models::ChannelCapability {
+                    supported: vec!["low".into(), "high".into()],
+                    probed_at: 42,
+                    error: None,
+                }),
+                ..Default::default()
+            });
+        let mut after = before.clone();
+        after.models[0].name = "A-renamed".to_string();
+        let after_entry = after.models.iter().find(|m| m.name == "A-renamed").unwrap();
+
+        assert_eq!(
+            probe_old_entry_name("A-renamed", Some("A")),
+            "A",
+            "the old entry must be looked up by original_name"
+        );
+        assert!(
+            !probe_needs_run(&before, after_entry, "A-renamed", Some("A")),
+            "a pure rename must not trigger a re-probe"
+        );
+        // 连接字段变了（即使同时也改了名）仍必须探测。
+        let mut changed = after.clone();
+        changed.models[0].api_url = "https://other.example/v1".to_string();
+        let changed_entry = changed
+            .models
+            .iter()
+            .find(|m| m.name == "A-renamed")
+            .unwrap();
+        assert!(
+            probe_needs_run(&before, changed_entry, "A-renamed", Some("A")),
+            "a rename that also changes connection fields must still probe"
+        );
+        // 没有 original_name（从未命名）时按 name 查找，保持原语义。
+        assert_eq!(probe_old_entry_name("A", None), "A");
     }
 }
