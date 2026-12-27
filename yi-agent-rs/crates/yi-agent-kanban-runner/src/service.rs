@@ -62,6 +62,17 @@ pub enum MergeRequest {
     Denied(String),
 }
 
+/// 手动「恢复并继续」申请的结果。
+///
+/// 入队是**进程内**的：请求只活到下一次 `driver_step` 把它换成
+/// `DriverAction::ResumeAppend`（或安静丢弃），因此不改 `board.json` schema。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeStaleRequest {
+    /// 已登记（或本来就已登记，幂等）。
+    Queued,
+    Denied(String),
+}
+
 /// 释放合并名额的结果。
 ///
 /// 只有两种结局：**名额本来就在我手上**（`Released`）与**本来就不在**（`Cleared`）。
@@ -353,6 +364,12 @@ struct Inner {
     merge_accepted_on_tick: Option<u64>,
     /// 正在后台预建 worktree 的卡片（严格单通道：同一时刻最多一个）。
     worktree_prep: Option<WorktreePrep>,
+    /// 已获准、尚未派发的「恢复失联实现卡」请求（进程内 FIFO）。
+    ///
+    /// 只在用户显式调用 `resume_stale` 时入队；`driver_step` 每拍最多弹出一张
+    /// 换成 `DriverAction::ResumeAppend`。它是内存态：进程重启后请求消失，
+    /// 绝不写进 `board.json`（不改 schema，也不把未发生的动作持久化）。
+    pending_stale_resumes: std::collections::VecDeque<CardId>,
 }
 
 struct WorktreePrep {
@@ -421,6 +438,13 @@ enum PendingKind {
     /// 失败分两类——busy 证明**没投递**（可以安全退队重排），其余会把这张卡交给
     /// 人工，但无论哪类都不能留下一个假的安全门。
     ResumeForMerge,
+    /// 用户手动请求「恢复并继续」一张失联的实现卡。
+    ///
+    /// 与 `ResumeForMerge` 共用 `ResumeAppend` 形状，但**不是**一次合并：它
+    /// 不改 `merge.attempt.json`、不占合并门、也没有「结算一次合并」的含义。
+    /// 成功只证明指令进了原会话，卡片状态仍归模型；失败按错误码分流（`busy`
+    /// 不改状态，其余交人工）。
+    ResumeForStale,
 }
 
 /// 看板服务：把 board.json 与全局并发槽位收敛到一把锁。
@@ -558,6 +582,7 @@ impl BoardService {
                     std::process::id(),
                     chrono::Local::now().timestamp_millis()
                 ),
+                pending_stale_resumes: std::collections::VecDeque::new(),
             })),
         }
     }
@@ -713,9 +738,12 @@ impl BoardService {
         }
 
         // 4) 待办的续跑身份：那是「这条指令要投给谁」的既有绑定。
+        //    手动恢复（`ResumeForStale`）同样回原会话，绑定一样要保住。
         for (_, kind, _, resume_thread) in &pending {
-            if *kind == PendingKind::ResumeForMerge
-                && let Some(thread_id) = resume_thread.as_deref()
+            if matches!(
+                *kind,
+                PendingKind::ResumeForMerge | PendingKind::ResumeForStale
+            ) && let Some(thread_id) = resume_thread.as_deref()
             {
                 insert(thread_id);
             }
@@ -736,9 +764,10 @@ impl BoardService {
                         insert(thread_id);
                     }
                 }
-                // 续跑：只认**等于**派发身份的 ID。回别的 id 属于串线，
-                // 结算层会把它标成 uncertain，观测层更不能替它建立新绑定。
-                PendingKind::ResumeForMerge => {
+                // 续跑（合并或手动恢复）：只认**等于**派发身份的 ID。回别的 id
+                // 属于串线，结算层会把它标成 uncertain / 交人工，观测层更不能
+                // 替它建立新绑定。
+                PendingKind::ResumeForMerge | PendingKind::ResumeForStale => {
                     if let (Some(reported), Some(expected)) =
                         (result.thread_id.as_deref(), resume_thread.as_deref())
                         && reported == expected
@@ -887,6 +916,14 @@ impl BoardService {
         {
             return Ok(Some(action));
         }
+        // 3b) 手动恢复失联实现卡：排在合并之后、起新卡之前。同样是真实模型
+        //     回合，所以也要余量；与合并共用「一拍最多一个动作」——合并刚派过
+        //     的动作已经返回，本拍不会再派恢复。
+        if budget > 0
+            && let Some(action) = self.promote_stale_resume_queue(capabilities)
+        {
+            return Ok(Some(action));
+        }
         // 4) 启动：队首、有名额、日历放行 → 交出 `launch`。
         let cards = self.locked_cards();
         match self.next_launch(budget, chrono::Local::now()) {
@@ -1012,6 +1049,9 @@ impl BoardService {
             // 一次**:动作 id 之外再核对绑定,迟到的旧结果、串线的结果才伤不到
             // 当前的 attempt（spec §6.10）。
             (PendingKind::ResumeForMerge, ok) => self.settle_resume_merge(pending, result, ok),
+            // 手动恢复失联实现卡的结果：成功只说明指令进了原会话，卡片状态
+            // 仍归模型；busy 只取消本次待办，其余交人工（见 `settle_resume_stale`）。
+            (PendingKind::ResumeForStale, ok) => self.settle_resume_stale(pending, result, ok),
         }
     }
 
@@ -1174,6 +1214,67 @@ impl BoardService {
                 ),
             ),
         }
+    }
+
+    /// 结算一次 `ResumeForStale` 的回报。
+    ///
+    /// 成功**不**改卡片状态：卡片仍是 `Running`，宿主热表下一拍会把该会话观测为
+    /// `loaded`，`stale` 随之消失。失败按错误码分流：`busy` 只说明原会话此刻已在
+    /// 跑回合，取消本次待办但不覆盖正在跑的回合；其余失败（或 `thread_id` 不匹配）
+    /// 交给人工，只写 `NeedsYou` + `detail`，不无限重试。
+    fn settle_resume_stale(
+        &self,
+        pending: &PendingAction,
+        result: &DriverResult,
+        ok: bool,
+    ) -> Result<(), String> {
+        let Some(ledger) = pending.resume.as_ref() else {
+            return Err("a stale resume result arrived with no dispatch record".to_string());
+        };
+        if ok {
+            if result.thread_id.as_deref() == Some(ledger.thread_id.as_str()) {
+                return Ok(());
+            }
+            return self.hand_stale_resume_to_human(
+                &pending.card_id,
+                "the stale resume reported a different thread id than the card's own session",
+            );
+        }
+        if result.error_code.as_deref() == Some("busy") {
+            eprintln!(
+                "yi-agent kanban: stale resume for {} was busy; the session is already running",
+                pending.card_id
+            );
+            return Ok(());
+        }
+        let code = result.error_code.as_deref().unwrap_or("none reported");
+        let error = result.error.as_deref().unwrap_or("no error message");
+        self.hand_stale_resume_to_human(
+            &pending.card_id,
+            &format!(
+                "could not resume the stale session for this card ({code}): {error}; \
+                 open the session manually to continue"
+            ),
+        )
+    }
+
+    /// 失联恢复失败后交给人工：只在卡片仍 `Running` 时转为 `NeedsYou` 并写
+    /// `detail`，不覆盖模型或用户已经写下的其他状态。
+    fn hand_stale_resume_to_human(&self, card_id: &CardId, reason: &str) -> Result<(), String> {
+        persist::with_board(&self.state_dir, |board| {
+            let Some(live) = board.get(card_id) else {
+                return Ok(());
+            };
+            if live.state != CardState::Running {
+                return Ok(());
+            }
+            board
+                .transition(card_id, CardState::NeedsYou)
+                .map_err(|error| error.to_string())?;
+            board
+                .set_detail(card_id, Some(reason.to_string()))
+                .map_err(|error| error.to_string())
+        })
     }
 
     /// busy:退回 `MergeQueued`,**保留**原入队时刻与顺位。
@@ -1434,6 +1535,130 @@ impl BoardService {
             }
         }
         None
+    }
+
+    /// 派发队首的手动「恢复失联实现卡」请求（至多一个动作）。
+    ///
+    /// 每份请求都做一次**二次重验**（严格 board + 观测 + 合并判定 + workdir 存在）：
+    /// 用户可能刚打开会话让它回到热表、或卡片已转状态——那些情况安静跳过，不派
+    /// 过期动作。宿主声明不支持 `resume_append` 时把卡转 `NeedsYou` 并说明原因，
+    /// 继续看下一张，绝不退化成 `Launch`（那会新起替换会话）。
+    fn promote_stale_resume_queue(
+        &self,
+        capabilities: &DriverCapabilities,
+    ) -> Option<DriverAction> {
+        loop {
+            // 短锁弹出队首，随即放锁再读盘。
+            let card_id = {
+                let mut inner = self.lock();
+                inner.pending_stale_resumes.pop_front()?
+            };
+            let board = match persist::load_board_strict(&self.state_dir.join("board.json")) {
+                Ok(board) => board,
+                Err(error) => {
+                    eprintln!("yi-agent kanban: {error}");
+                    // 读不懂看板是暂时性故障：把请求放回队首，下一拍再试。
+                    self.lock().pending_stale_resumes.push_front(card_id);
+                    return None;
+                }
+            };
+            let Some(card) = board.get(&card_id).cloned() else {
+                continue;
+            };
+            if card.kind != CardKind::Implementation || card.state != CardState::Running {
+                continue;
+            }
+            match self.card_is_merging(&card.id.0) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("yi-agent kanban: {error}");
+                    self.lock().pending_stale_resumes.push_front(card_id);
+                    return None;
+                }
+            }
+            let observations = crate::observation::load(&self.state_dir);
+            if crate::observation::stale(&card, &observations).is_none() {
+                continue;
+            }
+            let thread_id = card
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let workdir = card
+                .workdir
+                .clone()
+                .filter(|workdir| !workdir.as_os_str().is_empty());
+            let (Some(thread_id), Some(workdir)) = (thread_id, workdir) else {
+                continue;
+            };
+            if !workdir.is_dir() {
+                continue;
+            }
+            if !capabilities.supports("resume_append") {
+                if let Err(error) = self.hand_stale_resume_to_human(
+                    &card.id,
+                    "the host does not declare the resume_append action; \
+                     open the session manually to continue",
+                ) {
+                    eprintln!(
+                        "yi-agent kanban: could not hand stale resume of {} to human: {error}",
+                        card.id
+                    );
+                }
+                continue;
+            }
+            let action_id = self.mint_action_id();
+            let ledger = ResumeLedger {
+                action_id: action_id.clone(),
+                thread_id: thread_id.clone(),
+                expected_workdir: workdir.clone(),
+                merge_queued_at: None,
+            };
+            // 同一张卡已经有在飞的 `ResumeForStale`：幂等跳过，不重复派发。
+            let inserted = {
+                let mut inner = self.lock();
+                let already_in_flight = inner.pending_actions.values().any(|pending| {
+                    pending.kind == PendingKind::ResumeForStale && pending.card_id == card.id
+                });
+                if already_in_flight {
+                    false
+                } else {
+                    let dispatched_at_tick = inner.driver_tick_seq;
+                    inner.pending_actions.insert(
+                        action_id.clone(),
+                        PendingAction {
+                            card_id: card.id.clone(),
+                            kind: PendingKind::ResumeForStale,
+                            resume: Some(ledger),
+                            dispatched_at_tick,
+                            dispatched_at: std::time::Instant::now(),
+                        },
+                    );
+                    true
+                }
+            };
+            if !inserted {
+                continue;
+            }
+            let plan_path = card.plan_path.display().to_string();
+            let spec_path = card.spec_path.display().to_string();
+            return Some(DriverAction::ResumeAppend {
+                action_id,
+                card_id: card.id.0.clone(),
+                thread_id,
+                workdir,
+                objective: crate::tick::stale_resume_objective(
+                    &card.id.0,
+                    &plan_path,
+                    &spec_path,
+                    &self.state_dir,
+                ),
+                env: self.session_env(&card.id.0),
+            });
+        }
     }
 
     /// 这张合并卡该走哪条路。
@@ -2868,6 +3093,95 @@ impl BoardService {
         })
     }
 
+    /// 用户手动请求「恢复并继续」一张失联（`stale`）的实现卡。
+    ///
+    /// 这是**唯一**的准入入口：插件永不自动触发失联恢复。校验按固定顺序进行，
+    /// 返回 `Ok(Denied(reason))` 说明请求被规则拒绝（不是 I/O 失败）；读取
+    /// `board.json` / 合并安全记录失败时返回 `Err`，绝不把坏记录猜成「没在合并」。
+    ///
+    /// 通过校验后只登记到进程内 `pending_stale_resumes`（幂等），真正的派发在
+    /// 下一次 `driver_step` 的 `promote_stale_resume_queue` 里。
+    pub fn resume_stale(&self, card_id: &str) -> Result<ResumeStaleRequest, String> {
+        let board = persist::load_board_strict(&self.state_dir.join("board.json"))?;
+        let observations = crate::observation::load(&self.state_dir);
+        let id = CardId::new(card_id);
+        let Some(card) = board.get(&id) else {
+            return Ok(ResumeStaleRequest::Denied(format!(
+                "unknown card: {card_id}"
+            )));
+        };
+        if card.kind != CardKind::Implementation {
+            return Ok(ResumeStaleRequest::Denied(
+                "only implementation cards can be resumed from stale".to_string(),
+            ));
+        }
+        if card.state != CardState::Running {
+            return Ok(ResumeStaleRequest::Denied(
+                "card is not running".to_string(),
+            ));
+        }
+        if self.card_is_merging(card_id)? {
+            return Ok(ResumeStaleRequest::Denied(
+                "card is currently merging".to_string(),
+            ));
+        }
+        if crate::observation::stale(card, &observations).is_none() {
+            return Ok(ResumeStaleRequest::Denied(
+                "card session is not stale".to_string(),
+            ));
+        }
+        let thread_id = card
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let workdir = card
+            .workdir
+            .as_ref()
+            .filter(|workdir| !workdir.as_os_str().is_empty());
+        let (Some(_thread_id), Some(workdir)) = (thread_id, workdir) else {
+            return Ok(ResumeStaleRequest::Denied(
+                "card is missing thread_id or workdir".to_string(),
+            ));
+        };
+        if !workdir.is_dir() {
+            return Ok(ResumeStaleRequest::Denied(
+                "card workdir does not exist".to_string(),
+            ));
+        }
+        // 短锁：只碰内存态，不在这里做任何磁盘 I/O。
+        let mut inner = self.lock();
+        let already_queued = inner.pending_stale_resumes.contains(&id)
+            || inner.pending_actions.values().any(|pending| {
+                pending.kind == PendingKind::ResumeForStale && pending.card_id == id
+            });
+        if !already_queued {
+            inner.pending_stale_resumes.push_back(id);
+        }
+        drop(inner);
+        Ok(ResumeStaleRequest::Queued)
+    }
+
+    /// 这张卡此刻是否正在合并（严格版，与 `list()` 的 `merging` 派生同口径）。
+    ///
+    /// - 有安全记录：只有 `Pending` / `Accepted` 且 `card_id` 匹配才算正在合并；
+    ///   `Uncertain` 不是一轮正在跑的合并。
+    /// - 没有安全记录：holder 指向这张卡仍按正在合并算（旧版留下的唯一凭据）。
+    /// - 任一记录写坏：返回 `Err`，绝不猜成「没在合并」。
+    fn card_is_merging(&self, card_id: &str) -> Result<bool, String> {
+        match crate::merge_attempt::read(&self.state_dir)? {
+            Some(record) => Ok(matches!(
+                record.phase,
+                crate::merge_attempt::MergePhase::Pending
+                    | crate::merge_attempt::MergePhase::Accepted
+            ) && record.card_id == card_id),
+            None => {
+                let holder = crate::merge_lock::read_holder_strict(&self.state_dir)?;
+                Ok(holder.is_some_and(|holder| holder.card_id == card_id))
+            }
+        }
+    }
+
     /// 卡片是否已经**明确收尾**，这是自动放门的前提之一。
     ///
     /// 只认模型/用户明确写下的收尾状态。`Running` 与所有排队态（`PreQueued` /
@@ -3098,6 +3412,9 @@ impl BoardService {
             .and_then(|thread_id| thread_fact(threads, thread_id));
         // 本进程还有合并动作在飞（实现卡续跑、或独立合并卡的首次 Launch）:
         // 结果都没回来,谈不上结束。
+        //
+        // 手动恢复失联卡（`ResumeForStale`）**不是**合并回合:它在合并门之外
+        // 走，不该让一个已经跑完的合并门一直等它。
         let pending = self.lock().pending_actions.values().any(|pending| {
             matches!(
                 pending.kind,
@@ -3302,6 +3619,23 @@ impl BoardService {
             .enumerate()
             .map(|(index, card)| (card.id.0.as_str(), index + 1))
             .collect();
+        // 等待手动「恢复并继续」派发的卡片集合：只在这一段短锁里抄出来，
+        // 不持锁做任何后续 I/O（读盘早已在上面完成）。
+        let resume_pending_ids: std::collections::HashSet<CardId> = {
+            let inner = self.lock();
+            inner
+                .pending_stale_resumes
+                .iter()
+                .cloned()
+                .chain(
+                    inner
+                        .pending_actions
+                        .values()
+                        .filter(|pending| pending.kind == PendingKind::ResumeForStale)
+                        .map(|pending| pending.card_id.clone()),
+                )
+                .collect()
+        };
         json!({
             "merge_attempt": merge_attempt,
             "merge_blocked_reason": merge_blocked_reason,
@@ -3369,6 +3703,9 @@ impl BoardService {
                         .is_some_and(|holder| holder.card_id == card.id.0),
                 },
                 "stale": crate::observation::stale(card, &observations).is_some(),
+                // 这张卡的手动「恢复并继续」请求是否还在等待派发（进程内队列，
+                // 或在飞 `ResumeForStale`）。前端据此显示「恢复中…」并防重复点击。
+                "resume_pending": resume_pending_ids.contains(&card.id),
                 // 加载态投影：**唯一**的解读入口在 `observation`，这里不许
                 // 自己再拿 `alive` 猜一遍。非 running / 无绑定 ID 就是 unknown
                 // ——「没会话」和「没观测到」都不该冒充「已经没了」。
@@ -9642,6 +9979,790 @@ mod tests {
             card.detail
                 .as_deref()
                 .is_some_and(|d| d.contains("worktree for card-1 failed"))
+        );
+    }
+
+    // ---- manual stale resume ----
+
+    fn listed_card(service: &BoardService, id: &str) -> Value {
+        service.list()["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|card| card["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("card {id} not on the board"))
+    }
+
+    fn save_observations(service: &BoardService, entries: &[(&str, bool)]) {
+        let mut file = crate::observation::ObservationFile::default();
+        for (thread_id, alive) in entries {
+            file.observe(thread_id, *alive, chrono::Local::now());
+        }
+        crate::observation::save(&service.state_dir, &file).unwrap();
+    }
+
+    fn save_observation(service: &BoardService, thread_id: &str, alive: bool) {
+        save_observations(service, &[(thread_id, alive)]);
+    }
+
+    /// A running implementation card bound to an existing workdir, whose session
+    /// the host explicitly reports as not loaded (`stale`).
+    fn service_with_stale_running_card(dir: &std::path::Path) -> (BoardService, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let service = service_with_card(dir);
+        let workdir = dir.join("wt-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        service.mark_running("card-1", "thread-1").unwrap();
+        service
+            .set_state("card-1", CardState::Running, None)
+            .unwrap();
+        persist::with_board(&service.state_dir, |board| {
+            board
+                .set_workdir(&CardId::new("card-1"), workdir.clone())
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+        save_observation(&service, "thread-1", false);
+        (service, workdir)
+    }
+
+    /// Queue a stale resume for `card-1` and dispatch it in the next tick.
+    fn dispatch_stale_resume(service: &BoardService) -> String {
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap()
+            .expect("a queued stale resume must dispatch");
+        match action {
+            DriverAction::ResumeAppend {
+                action_id, card_id, ..
+            } => {
+                assert_eq!(card_id, "card-1");
+                action_id
+            }
+            other => panic!("expected ResumeAppend, got {other:?}"),
+        }
+    }
+
+    /// Deliver a result for the in-flight stale resume of `card-1`.
+    fn settle_stale_resume(service: &BoardService, result: DriverResult, alive: bool) {
+        service
+            .driver_step(
+                &[facts("thread-1", true, alive)],
+                std::slice::from_ref(&result),
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn resume_stale_denies_invalid_states_and_missing_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+
+        // 1) unknown card
+        assert_eq!(
+            service.resume_stale("missing").unwrap(),
+            ResumeStaleRequest::Denied("unknown card: missing".to_string())
+        );
+
+        // 2) a merge card is rejected by kind before its state is even consulted
+        persist::with_board(&service.state_dir, |board| {
+            board.enqueue_merge(
+                CardId::new("merge-1"),
+                "feat".to_string(),
+                "main".to_string(),
+                None,
+                at(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            service.resume_stale("merge-1").unwrap(),
+            ResumeStaleRequest::Denied(
+                "only implementation cards can be resumed from stale".to_string()
+            )
+        );
+
+        // 3) queued card
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Denied("card is not running".to_string())
+        );
+
+        // 4) running but its session is loaded (not stale)
+        let workdir = project.join(".worktrees").join("wt-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        service.mark_running("card-1", "thread-1").unwrap();
+        service
+            .set_state("card-1", CardState::Running, None)
+            .unwrap();
+        persist::with_board(&service.state_dir, |board| {
+            board
+                .set_workdir(&CardId::new("card-1"), workdir.clone())
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+        save_observation(&service, "thread-1", true);
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Denied("card session is not stale".to_string())
+        );
+
+        // 5) stale, but its workdir is missing on disk
+        save_observation(&service, "thread-1", false);
+        std::fs::remove_dir_all(&workdir).unwrap();
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Denied("card workdir does not exist".to_string())
+        );
+
+        // 6) stale, but a running card without a workdir is missing its binding
+        service.enqueue_card_for_test("card-2");
+        persist::with_board(&service.state_dir, |board| {
+            board
+                .set_thread_id(&CardId::new("card-2"), "thread-2".to_string())
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+        service
+            .set_state("card-2", CardState::Running, None)
+            .unwrap();
+        save_observations(&service, &[("thread-1", false), ("thread-2", false)]);
+        assert_eq!(
+            service.resume_stale("card-2").unwrap(),
+            ResumeStaleRequest::Denied("card is missing thread_id or workdir".to_string())
+        );
+        // Nothing was queued by any of the denied requests.
+        assert!(service.lock().pending_stale_resumes.is_empty());
+        assert_eq!(listed_card(&service, "card-1")["resume_pending"], false);
+        assert_eq!(listed_card(&service, "card-2")["resume_pending"], false);
+    }
+
+    #[test]
+    fn resume_stale_refuses_a_merging_card_and_errors_on_corrupt_merge_records() {
+        let root = tempfile::tempdir().unwrap();
+        let fresh = |name: &str| {
+            let sub = root.path().join(name);
+            std::fs::create_dir_all(&sub).unwrap();
+            service_with_stale_running_card(&sub).0
+        };
+
+        // holder-only (no attempt record): the legacy gate holder is "merging"
+        let service = fresh("holder");
+        std::fs::write(
+            service.state_dir.join("merge.lock.holder"),
+            r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Denied("card is currently merging".to_string())
+        );
+
+        // a holder for another card does not block this one
+        let service = fresh("other-holder");
+        std::fs::write(
+            service.state_dir.join("merge.lock.holder"),
+            r#"{"card_id":"someone-else","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+
+        // Pending / Accepted attempt records mean "merging"
+        for (name, phase) in [
+            ("pending", crate::merge_attempt::MergePhase::Pending),
+            ("accepted", crate::merge_attempt::MergePhase::Accepted),
+        ] {
+            let service = fresh(name);
+            crate::merge_attempt::save(
+                &service.state_dir,
+                &attempt_bound_to(&service, "card-1", "act-merge", phase),
+            )
+            .unwrap();
+            assert_eq!(
+                service.resume_stale("card-1").unwrap(),
+                ResumeStaleRequest::Denied("card is currently merging".to_string()),
+                "{name}"
+            );
+        }
+
+        // Uncertain is not a running merge: same rule as `list()`'s `merging`
+        let service = fresh("uncertain");
+        crate::merge_attempt::save(
+            &service.state_dir,
+            &attempt_bound_to(
+                &service,
+                "card-1",
+                "act-merge",
+                crate::merge_attempt::MergePhase::Uncertain,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+
+        // a corrupt attempt record must error, never guess "not merging"
+        let service = fresh("corrupt-attempt");
+        std::fs::write(
+            service.state_dir.join(crate::merge_attempt::ATTEMPT_FILE),
+            "{ not json",
+        )
+        .unwrap();
+        assert!(service.resume_stale("card-1").is_err());
+
+        // a corrupt holder (with no attempt record) must error as well
+        let service = fresh("corrupt-holder");
+        std::fs::write(service.state_dir.join("merge.lock.holder"), "{ not json").unwrap();
+        assert!(service.resume_stale("card-1").is_err());
+    }
+
+    #[test]
+    fn resume_stale_queues_idempotently_and_exposes_resume_pending_in_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+        assert_eq!(
+            service.lock().pending_stale_resumes.len(),
+            1,
+            "an idempotent request must not enqueue a second entry"
+        );
+        assert_eq!(listed_card(&service, "card-1")["resume_pending"], true);
+        assert_eq!(listed_card(&service, "card-1")["state"], "running");
+    }
+
+    #[test]
+    fn driver_step_dispatches_resume_append_for_stale_card_and_settles_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, workdir) = service_with_stale_running_card(dir.path());
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap()
+            .expect("must dispatch ResumeAppend for queued stale resume");
+        let DriverAction::ResumeAppend {
+            action_id,
+            card_id,
+            thread_id,
+            workdir: dispatched_workdir,
+            objective,
+            env,
+        } = action
+        else {
+            panic!("expected ResumeAppend, got {action:?}");
+        };
+        assert_eq!(card_id, "card-1");
+        assert_eq!(thread_id, "thread-1");
+        assert_eq!(dispatched_workdir, workdir);
+        assert_eq!(
+            objective,
+            crate::tick::stale_resume_objective(
+                "card-1",
+                "a.plan.md",
+                "a.spec.md",
+                &service.state_dir
+            )
+        );
+        assert!(objective.contains("Never merge yourself"), "{objective}");
+        assert!(objective.contains("--state-dir"), "{objective}");
+        assert_eq!(
+            env,
+            vec![
+                ("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string()),
+                (
+                    "SUPERPOWERS_KANBAN_STATE_DIR".to_string(),
+                    service.state_dir.to_string_lossy().into_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            listed_card(&service, "card-1")["resume_pending"],
+            true,
+            "an in-flight stale resume is still pending"
+        );
+
+        // Re-requesting while the action is in flight stays idempotent.
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+        assert!(
+            service.lock().pending_stale_resumes.is_empty(),
+            "no second queue entry while one is in flight"
+        );
+
+        // Settling ok with the matching thread id keeps Running and clears pending.
+        let ok = DriverResult {
+            action_id,
+            ok: true,
+            thread_id: Some("thread-1".to_string()),
+            error: None,
+            error_code: None,
+        };
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, true)],
+                &[ok],
+                Some(1),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert!(action.is_none(), "queue is empty now: {action:?}");
+        let card = listed_card(&service, "card-1");
+        assert_eq!(card["state"], "running");
+        assert_eq!(card["resume_pending"], false);
+        assert_eq!(card["stale"], false);
+        assert_eq!(card["session_observation"], "loaded");
+    }
+
+    #[test]
+    fn stale_resume_failure_transitions_to_needs_you_but_busy_keeps_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+
+        // 1) busy -> keeps Running, and the user can ask again
+        let action_id = dispatch_stale_resume(&service);
+        let busy = DriverResult {
+            action_id,
+            ok: false,
+            thread_id: None,
+            error: Some("turn in flight".to_string()),
+            error_code: Some("busy".to_string()),
+        };
+        settle_stale_resume(&service, busy, false);
+        let card = listed_card(&service, "card-1");
+        assert_eq!(card["state"], "running");
+        assert_eq!(card["resume_pending"], false);
+        assert!(card["detail"].is_null());
+
+        // 2) restore_failed -> transitions to NeedsYou with detail
+        let action_id = dispatch_stale_resume(&service);
+        let failed = DriverResult {
+            action_id,
+            ok: false,
+            thread_id: None,
+            error: Some("corrupt transcript".to_string()),
+            error_code: Some("restore_failed".to_string()),
+        };
+        settle_stale_resume(&service, failed, false);
+        let card = listed_card(&service, "card-1");
+        assert_eq!(card["state"], "needs_you");
+        let detail = card["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("restore_failed"), "{detail}");
+        assert!(detail.contains("corrupt transcript"), "{detail}");
+    }
+
+    #[test]
+    fn stale_resume_failure_codes_all_hand_the_card_to_human() {
+        let root = tempfile::tempdir().unwrap();
+        for (index, (code, error_text)) in [
+            (Some("thread_not_found"), "no such thread"),
+            (Some("workdir_missing"), "workdir gone"),
+            (Some("restore_failed"), "corrupt transcript"),
+            (Some("delivery_failed"), "turn was not delivered"),
+            (Some("something_new"), "mystery failure"),
+            (None, "unclassified failure"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sub = root.path().join(format!("case-{index}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let (service, _workdir) = service_with_stale_running_card(&sub);
+            let action_id = dispatch_stale_resume(&service);
+            let failed = DriverResult {
+                action_id,
+                ok: false,
+                thread_id: None,
+                error: Some(error_text.to_string()),
+                error_code: code.map(str::to_string),
+            };
+            settle_stale_resume(&service, failed, false);
+            let card = listed_card(&service, "card-1");
+            assert_eq!(card["state"], "needs_you", "{code:?}");
+            let detail = card["detail"].as_str().unwrap_or("");
+            assert!(detail.contains(error_text), "{code:?}: {detail}");
+            assert!(
+                detail.contains(code.unwrap_or("none reported")),
+                "{code:?}: {detail}"
+            );
+            assert_eq!(card["resume_pending"], false, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn stale_resume_with_a_mismatched_thread_id_hands_the_card_to_human() {
+        for (index, reported) in [Some("thread-other"), None].into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join(format!("case-{index}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let (service, _workdir) = service_with_stale_running_card(&sub);
+            let action_id = dispatch_stale_resume(&service);
+            let ok = DriverResult {
+                action_id,
+                ok: true,
+                thread_id: reported.map(str::to_string),
+                error: None,
+                error_code: None,
+            };
+            settle_stale_resume(&service, ok, false);
+            let card = listed_card(&service, "card-1");
+            assert_eq!(card["state"], "needs_you", "{reported:?}");
+            assert_eq!(
+                card["detail"],
+                "the stale resume reported a different thread id than the card's own session",
+                "{reported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_stale_resume_does_not_overwrite_a_state_the_model_already_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+        let action_id = dispatch_stale_resume(&service);
+        // The model finishes the card before the failure result arrives.
+        service
+            .set_state("card-1", CardState::AwaitingMerge, None)
+            .unwrap();
+        let failed = DriverResult {
+            action_id,
+            ok: false,
+            thread_id: None,
+            error: Some("corrupt transcript".to_string()),
+            error_code: Some("restore_failed".to_string()),
+        };
+        settle_stale_resume(&service, failed, false);
+        let card = listed_card(&service, "card-1");
+        assert_eq!(card["state"], "awaiting_merge");
+        assert!(card["detail"].is_null(), "{card}");
+    }
+
+    #[test]
+    fn a_host_without_resume_append_hands_a_stale_resume_to_human() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+        // A host that only declares `launch` must never get a replacement Launch.
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["launch"]),
+            )
+            .unwrap();
+        assert!(
+            action.is_none(),
+            "must not fall back to a replacement session: {action:?}"
+        );
+        let card = listed_card(&service, "card-1");
+        assert_eq!(card["state"], "needs_you");
+        assert_eq!(
+            card["detail"],
+            "the host does not declare the resume_append action; \
+             open the session manually to continue"
+        );
+        assert_eq!(card["resume_pending"], false);
+    }
+
+    #[test]
+    fn stale_resume_respects_the_switch_and_the_machine_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+
+        // switch off -> no dispatch, the request stays queued
+        let prefs = dir.path().join("home/.yi-agent/preferences.json");
+        std::fs::write(&prefs, r#"{"superpowers_kanban":false}"#).unwrap();
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert!(
+            action.is_none(),
+            "a closed switch dispatches nothing: {action:?}"
+        );
+        assert_eq!(listed_card(&service, "card-1")["resume_pending"], true);
+
+        // switch on again, but the machine is full (default peak 3, 3 reported) -> budget 0
+        std::fs::write(&prefs, r#"{"superpowers_kanban":true}"#).unwrap();
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(3),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert!(
+            action.is_none(),
+            "zero budget dispatches nothing: {action:?}"
+        );
+        assert_eq!(listed_card(&service, "card-1")["resume_pending"], true);
+
+        // budget restored -> dispatches the queued stale resume
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert!(
+            matches!(action, Some(DriverAction::ResumeAppend { ref card_id, ref thread_id, .. })
+                if card_id == "card-1" && thread_id == "thread-1"),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn stale_resume_is_dispatched_before_new_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _workdir) = service_with_stale_running_card(dir.path());
+        service.enqueue_card_for_test("card-2");
+        assert_eq!(
+            service.resume_stale("card-1").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap()
+            .expect("the stale resume precedes next_launch");
+        assert!(
+            matches!(action, DriverAction::ResumeAppend { ref card_id, ref thread_id, .. }
+                if card_id == "card-1" && thread_id == "thread-1"),
+            "{action:?}"
+        );
+        assert_eq!(state_of(&service, "card-2"), "queued");
+    }
+
+    #[test]
+    fn a_queued_merge_is_dispatched_before_a_stale_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        // card-2: a stale running implementation card waiting for manual resume.
+        let workdir = project.join(".worktrees").join("wt-2");
+        std::fs::create_dir_all(&workdir).unwrap();
+        service.enqueue_card_for_test("card-2");
+        persist::with_board(&service.state_dir, |board| {
+            let id = CardId::new("card-2");
+            board
+                .set_thread_id(&id, "thread-2".to_string())
+                .map_err(|error| error.to_string())?;
+            board
+                .set_workdir(&id, workdir.clone())
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        service
+            .set_state("card-2", CardState::Running, None)
+            .unwrap();
+        save_observation(&service, "thread-2", false);
+
+        service.merge_request("card-1").unwrap();
+        assert_eq!(
+            service.resume_stale("card-2").unwrap(),
+            ResumeStaleRequest::Queued
+        );
+
+        let action = service
+            .driver_step(
+                &[
+                    facts("thread-1", true, true),
+                    facts("thread-2", true, false),
+                ],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap()
+            .expect("the queued merge goes first");
+        assert!(
+            matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+            "{action:?}"
+        );
+        assert_eq!(
+            listed_card(&service, "card-2")["resume_pending"],
+            true,
+            "the stale request stays queued behind the merge"
+        );
+    }
+
+    #[test]
+    fn a_stale_resume_settlement_does_not_count_as_a_settled_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        // card-1: stale running.
+        let workdir1 = project.join(".worktrees").join("wt-1");
+        std::fs::create_dir_all(&workdir1).unwrap();
+        persist::with_board(&service.state_dir, |board| {
+            let id = CardId::new("card-1");
+            board
+                .set_thread_id(&id, "thread-1".to_string())
+                .map_err(|error| error.to_string())?;
+            board
+                .set_workdir(&id, workdir1.clone())
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        service
+            .set_state("card-1", CardState::Running, None)
+            .unwrap();
+        save_observation(&service, "thread-1", false);
+        // card-2: awaiting merge, not queued yet.
+        let workdir2 = project.join(".worktrees").join("wt-2");
+        std::fs::create_dir_all(&workdir2).unwrap();
+        service.enqueue_card_for_test("card-2");
+        persist::with_board(&service.state_dir, |board| {
+            let id = CardId::new("card-2");
+            board
+                .set_thread_id(&id, "thread-2".to_string())
+                .map_err(|error| error.to_string())?;
+            board
+                .set_workdir(&id, workdir2.clone())
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        service
+            .set_state("card-2", CardState::AwaitingMerge, None)
+            .unwrap();
+
+        // tick 1: dispatch card-1's stale resume while no merge is queued yet.
+        let action_id = dispatch_stale_resume(&service);
+        // now queue card-2 for merge.
+        service.merge_request("card-2").unwrap();
+        assert_eq!(state_of(&service, "card-2"), "merge_queued");
+
+        // tick 2: settling the stale resume must not count as a settled merge,
+        // so card-2's merge is promoted in this very tick.
+        let ok = DriverResult {
+            action_id,
+            ok: true,
+            thread_id: Some("thread-1".to_string()),
+            error: None,
+            error_code: None,
+        };
+        let action = service
+            .driver_step(
+                &[facts("thread-1", true, true), facts("thread-2", true, true)],
+                &[ok],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert!(
+            matches!(action, Some(DriverAction::ResumeAppend { ref card_id, .. }) if card_id == "card-2"),
+            "a settled stale resume must not block the merge queue: {action:?}"
+        );
+        assert_eq!(state_of(&service, "card-1"), "running");
+    }
+
+    #[test]
+    fn an_in_flight_stale_resume_does_not_hold_the_merge_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        std::fs::write(
+            service.state_dir.join("merge.lock.holder"),
+            r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
+        )
+        .unwrap();
+        service
+            .set_state("card-1", CardState::Running, None)
+            .unwrap();
+        crate::merge_attempt::save(
+            &service.state_dir,
+            &attempt_bound_to(
+                &service,
+                "card-1",
+                "act-old",
+                crate::merge_attempt::MergePhase::Accepted,
+            ),
+        )
+        .unwrap();
+        service.recover_merge_attempt_on_startup().unwrap();
+        service.set_state("card-1", CardState::Done, None).unwrap();
+        // A stale resume is in flight for the same card (unrelated to the merge gate).
+        service.remember_pending_with_resume(
+            "act-stale",
+            &CardId::new("card-1"),
+            PendingKind::ResumeForStale,
+            "thread-1",
+        );
+
+        service
+            .driver_step(
+                &[facts("thread-1", true, true)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::merge_attempt::read(&service.state_dir).unwrap(),
+            None,
+            "the settled merge must release even while a stale resume is in flight"
+        );
+        assert!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .is_none(),
+            "the holder is cleared together with the record"
         );
     }
 }
