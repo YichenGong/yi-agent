@@ -21,6 +21,7 @@ use crate::openai::responses::stream::ResponsesStream;
 use crate::openai::responses::types::responses_request_from;
 use crate::openai::stream::OpenaiStream;
 use crate::openai::types::OpenaiRequest;
+use crate::server_abort::{InflightTracker, ServerAbortGate};
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// 空闲超时；唯一真源在 `yi_agent_core::agent`，与 HTTP `read_timeout` 同值。
@@ -49,6 +50,8 @@ pub struct OpenaiProviderOpts {
     pub api_style: Option<String>,
     /// 推理努力档位;`None` = 不发该字段(零回归默认)。
     pub reasoning_effort: Option<String>,
+    /// 服务端取消开关(热切换);`None` = 关闭。
+    pub server_abort_enabled: Option<ServerAbortGate>,
 }
 
 pub struct OpenaiProvider {
@@ -64,6 +67,10 @@ pub struct OpenaiProvider {
     channel_cache: ChannelCache,
     /// effort 拒绝缓存(`base_url|model|channel`),命中后不再补入 effort。
     effort_reject_cache: Arc<Mutex<HashSet<String>>>,
+    /// 服务端取消开关(热切换);`None` = 关闭。
+    server_abort_enabled: Option<ServerAbortGate>,
+    /// 在飞请求映射:`request_id` → 服务端 `wire_id`。
+    inflight: InflightTracker,
 }
 
 impl std::fmt::Debug for OpenaiProvider {
@@ -128,6 +135,8 @@ impl OpenaiProvider {
             reasoning_effort: opts.reasoning_effort,
             channel_cache: crate::openai::channel::channel_cache(),
             effort_reject_cache: Arc::new(Mutex::new(HashSet::new())),
+            inflight: InflightTracker::new(),
+            server_abort_enabled: opts.server_abort_enabled,
         })
     }
 
@@ -177,24 +186,49 @@ impl OpenaiProvider {
         &self,
         channel: Channel,
         body: &serde_json::Value,
+        request_id: Option<&str>,
     ) -> Result<BoxStream<'static, ProviderEvent>, PostError> {
         let path = match channel {
             Channel::Chat => "/chat/completions",
             Channel::Responses => "/responses",
         };
 
-        let resp = crate::auth::openai_bearer(
+        // 仅在开关打开且网关未被判定为不支持时附带 `X-Request-Id`。
+        let attach_id = request_id.filter(|id| !id.is_empty()).filter(|_| {
+            crate::server_abort::should_attach_request_id(
+                self.server_abort_enabled.as_ref(),
+                &self.base_url,
+            )
+        });
+
+        let mut builder = crate::auth::openai_bearer(
             self.client.post(format!("{}{}", self.base_url, path)),
             &self.api_key,
         )
-        .header("content-type", "application/json")
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::warn!(provider = "openai", error = %e, "request failed");
-            PostError::Transport(ProviderError::Network(e.to_string()))
-        })?;
+        .header("content-type", "application/json");
+
+        if let Some(id) = attach_id {
+            let wire_id = match channel {
+                Channel::Chat => format!("chatcmpl-{id}"),
+                Channel::Responses => format!("resp_{id}"),
+            };
+            // 先登记在飞映射再发出请求：即使服务器在 prefill 阶段就被取消，
+            // 也能找到对应的服务端 `wire_id`。
+            self.inflight.record(id, wire_id);
+            builder = builder.header("X-Request-Id", id);
+        }
+
+        let resp = match builder.json(body).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                tracing::warn!(provider = "openai", error = %e, "request failed");
+                // 请求未抵达服务器：清掉刚登记的在飞映射，避免陈旧条目。
+                if let Some(id) = attach_id {
+                    self.inflight.remove(id);
+                }
+                return Err(PostError::Transport(ProviderError::Network(e.to_string())));
+            }
+        };
 
         let status = resp.status();
         tracing::info!(provider = "openai", %status, ?channel, "response received");
@@ -215,7 +249,19 @@ impl OpenaiProvider {
                 .map(|item| item.unwrap_or_else(ProviderEvent::StreamError))
                 .boxed(),
         };
-        Ok(guard_terminal(event_stream))
+        let guarded = guard_terminal(event_stream);
+        let stream = match attach_id {
+            Some(id) => self.inflight.wrap_stream(id.to_string(), guarded),
+            None => guarded,
+        };
+        Ok(stream)
+    }
+
+    /// 清理某次请求的在飞映射（只在最终失败路径调用）。
+    fn clear_inflight(&self, request_id: Option<&str>) {
+        if let Some(id) = request_id {
+            self.inflight.remove(id);
+        }
     }
 
     /// Resolve the channel, build the body, POST it, and apply the missing-route
@@ -234,7 +280,10 @@ impl OpenaiProvider {
         let body = channel_body(channel, req).map_err(PostError::Transport)?;
         let mut attempt: u32 = 0;
         let (status, body_text) = loop {
-            match self.post_channel(channel, &body).await {
+            match self
+                .post_channel(channel, &body, req.request_id.as_deref())
+                .await
+            {
                 Ok(stream) => return Ok(stream),
                 Err(PostError::Transport(e)) => return Err(PostError::Transport(e)),
                 Err(PostError::Status(status, body_text)) => {
@@ -277,7 +326,9 @@ impl OpenaiProvider {
         self.cache_channel(Channel::Chat);
 
         let chat_body = channel_body(Channel::Chat, req).map_err(PostError::Transport)?;
-        let chat_stream = self.post_channel(Channel::Chat, &chat_body).await?;
+        let chat_stream = self
+            .post_channel(Channel::Chat, &chat_body, req.request_id.as_deref())
+            .await?;
 
         let notice = ProviderEvent::Notice {
             level: NoticeLevel::Info,
@@ -353,6 +404,7 @@ impl Provider for OpenaiProvider {
             req.params.reasoning_effort = self.reasoning_effort.clone();
         }
         let had_effort = req.params.reasoning_effort.is_some();
+        let request_id = req.request_id.clone();
 
         match self.dispatch(&req).await {
             // 网关拒绝所配 effort:剥离该字段重投一次,并低声告知。
@@ -370,8 +422,12 @@ impl Provider for OpenaiProvider {
                 retry.params.reasoning_effort = None;
                 let stream = match self.dispatch(&retry).await {
                     Ok(s) => s,
-                    Err(PostError::Transport(e)) => return Err(e),
+                    Err(PostError::Transport(e)) => {
+                        self.clear_inflight(request_id.as_deref());
+                        return Err(e);
+                    }
                     Err(PostError::Status(status, body)) => {
+                        self.clear_inflight(request_id.as_deref());
                         return Err(map_status_error_from(status, &body));
                     }
                 };
@@ -384,9 +440,29 @@ impl Provider for OpenaiProvider {
                     .boxed())
             }
             Ok(stream) => Ok(stream),
-            Err(PostError::Transport(e)) => Err(e),
-            Err(PostError::Status(status, body)) => Err(map_status_error_from(status, &body)),
+            Err(PostError::Transport(e)) => {
+                self.clear_inflight(request_id.as_deref());
+                Err(e)
+            }
+            Err(PostError::Status(status, body)) => {
+                self.clear_inflight(request_id.as_deref());
+                Err(map_status_error_from(status, &body))
+            }
         }
+    }
+
+    async fn abort_request(&self, request_id: &str) -> bool {
+        crate::server_abort::dispatch_abort(
+            &self.client,
+            &self.base_url,
+            crate::server_abort::AbortAuth::OpenaiBearer {
+                api_key: &self.api_key,
+            },
+            self.server_abort_enabled.as_ref(),
+            &self.inflight,
+            request_id,
+        )
+        .await
     }
 }
 

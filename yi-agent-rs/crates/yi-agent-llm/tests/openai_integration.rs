@@ -534,6 +534,7 @@ async fn chat_request_carries_reasoning_effort_when_set() {
         timeout: Some(Duration::from_secs(5)),
         api_style: Some("chat".into()),
         reasoning_effort: Some("none".into()),
+        server_abort_enabled: None,
     })
     .unwrap();
     let mut req = simple_request();
@@ -561,6 +562,7 @@ async fn chat_request_omits_reasoning_effort_when_unset() {
         timeout: Some(Duration::from_secs(5)),
         api_style: Some("chat".into()),
         reasoning_effort: None,
+        server_abort_enabled: None,
     })
     .unwrap();
     let _ = provider.call(simple_request()).await.expect("call ok");

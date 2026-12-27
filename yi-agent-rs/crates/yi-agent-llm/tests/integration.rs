@@ -56,6 +56,7 @@ fn provider_for(server: &MockServer) -> AnthropicProvider {
         api_key: Some("test-key".to_string()),
         api_version: None,
         timeout: Some(Duration::from_secs(5)),
+        server_abort_enabled: None,
     })
     .expect("provider construction")
 }
@@ -369,6 +370,7 @@ async fn trims_trailing_slash_in_base_url() {
         api_key: Some("test-key".to_string()),
         api_version: None,
         timeout: Some(Duration::from_secs(5)),
+        server_abort_enabled: None,
     })
     .expect("provider construction");
     // If trailing slash weren't trimmed, the path would become `//v1/messages`
@@ -667,6 +669,7 @@ async fn a_stream_that_keeps_producing_output_is_not_cut_off_by_a_total_deadline
         api_key: Some("test-key".to_string()),
         api_version: None,
         timeout: Some(Duration::from_millis(400)),
+        server_abort_enabled: None,
     })
     .expect("provider construction");
 
@@ -725,6 +728,7 @@ async fn a_silent_stream_still_times_out() {
         api_key: Some("test-key".to_string()),
         api_version: None,
         timeout: Some(Duration::from_millis(400)),
+        server_abort_enabled: None,
     })
     .expect("provider construction");
 
