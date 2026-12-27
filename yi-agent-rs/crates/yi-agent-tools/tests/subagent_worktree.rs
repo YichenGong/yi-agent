@@ -228,6 +228,38 @@ fn inspect_workdir_reports_head_and_cleanliness_without_a_worktree() {
 }
 
 #[test]
+fn inspect_workdir_dirty_error_lists_uncommitted_files_and_truncates_after_five() {
+    let (repo, before) = repository();
+    let service = WorktreeService::new();
+    std::fs::write(repo.path().join("delivery.txt"), "ready\n").unwrap();
+    git(repo.path(), &["add", "delivery.txt"]);
+    git(repo.path(), &["commit", "-m", "delivery"]);
+
+    // 7 untracked files -> first 5 listed + "(+2 more)"
+    for idx in 1..=7 {
+        std::fs::write(repo.path().join(format!("extra_{idx}.txt")), "dirty\n").unwrap();
+    }
+    let dirty = service.inspect_workdir(repo.path(), &before).unwrap_err();
+    let message = dirty.to_string();
+    assert!(
+        message.contains("child worktree is dirty"),
+        "must keep stable prefix: {message}"
+    );
+    assert!(
+        message.contains("uncommitted:"),
+        "must include uncommitted file summary: {message}"
+    );
+    assert!(
+        message.contains("extra_1.txt") && message.contains("extra_5.txt"),
+        "must list first 5 dirty entries: {message}"
+    );
+    assert!(
+        message.contains("(+2 more)"),
+        "must summarize remaining dirty entries: {message}"
+    );
+}
+
+#[test]
 fn inspect_workdir_rejects_a_head_equal_to_its_base() {
     let (repo, before) = repository();
     let service = WorktreeService::new();
