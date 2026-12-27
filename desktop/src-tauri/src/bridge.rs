@@ -1723,6 +1723,18 @@ fn clear_child(app: &AppHandle, key: &ProfileKey) {
     }
 }
 
+/// 以限流日志转发 `app.emit`：sidecar stdout 每帧都会走这里，持续失败时
+/// 只在首次与每 100 次打印一次，避免日志淹没 stderr 又不至于静默失败。
+fn emit_with_log<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+    static EMIT_ERR_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Err(err) = app.emit(event, payload) {
+        let n = EMIT_ERR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n % 100 == 0 {
+            eprintln!("[sidecar] failed to emit {event} (count={n}): {err}");
+        }
+    }
+}
+
 /// 把一帧 stdout 分发给前端。返回「这一帧是否让远端槽位首次进入 `Connected`」。
 ///
 /// 返回而不是自己判「已经连过没有」是有意的：监督循环的每一次尝试都需要知道
@@ -1759,10 +1771,10 @@ fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) -> bool {
 
     match frame {
         Frame::ReverseRequest => {
-            let _ = app.emit(&event_name(EventKind::Request, slot), &value);
+            emit_with_log(app, &event_name(EventKind::Request, slot), &value);
         }
         Frame::Notification | Frame::Response => {
-            let _ = app.emit(&event_name(EventKind::Message, slot), &value);
+            emit_with_log(app, &event_name(EventKind::Message, slot), &value);
         }
         Frame::Garbage => {
             // 只报"有一帧非协议帧"，不打内容：静默丢弃会让排查变难，而整帧
