@@ -5,8 +5,7 @@
  * `ThreadTelemetrySnapshot`，本组件只负责渲染，不持有任何遥测状态，也不落盘。
  *
  * 版式与 `ProcessDetail` / `ThreadDetailPanel` 一致：窄侧栏、`text-xs`、
- * `font-mono` 读数、`bg-panel` / `text-fg-muted` 语义色 token。演示态只是放大
- * 同一套信息，不另起一套设计。
+ * `font-mono` 读数、`bg-panel` / `text-fg-muted` 语义色 token。
  */
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import hljs from "highlight.js/lib/core";
@@ -23,9 +22,8 @@ import { useStickToBottom } from "../lib/useStickToBottom";
 import type { ThreadTelemetrySnapshot, WaterfallChannel } from "../lib/inferenceTelemetry";
 import { RollingNumber } from "./RollingNumber";
 
-/** 日常波形高度（px）；演示态加高到 `DEMO_CHART_HEIGHT`。 */
+/** 波形高度（px）。 */
 const CHART_HEIGHT = 84;
-const DEMO_CHART_HEIGHT = 120;
 /** 波形默认画布宽度（ResizeObserver 尚未上报或 jsdom 环境时的回退值）与内边距。 */
 const CHART_WIDTH = 240;
 const CHART_PAD_TOP = 6;
@@ -633,8 +631,7 @@ function WaterfallStream({
 /**
  * 核心读数区的一列：标签 + 速率。
  *
- * Prefill 与 Decode 共用这一份版式，天然保证两列左右对齐、读数同一口径；
- * 演示态只是换字号与卡片的底色/内边距，不另起一套结构。
+ * Prefill 与 Decode 共用这一份版式，天然保证两列左右对齐、读数同一口径。
  */
 function RateColumn({
   label,
@@ -672,12 +669,8 @@ function RateColumn({
 
 export function InferencePanel({
   snapshot,
-  demoMode,
-  onToggleDemoMode,
 }: {
   snapshot: ThreadTelemetrySnapshot;
-  demoMode: boolean;
-  onToggleDemoMode: () => void;
 }) {
   const { t } = useI18n();
 
@@ -691,12 +684,6 @@ export function InferencePanel({
     snapshot.turnAvgTokPerSec != null ||
     snapshot.waterfall.length > 0;
 
-  // 右列：日常展示当前 Decode 速度；演示态展示峰值，尚未结算时退回当前速度。
-  const decodeRate = demoMode
-    ? (snapshot.peakTokPerSec ?? snapshot.decodeTokPerSec)
-    : snapshot.decodeTokPerSec;
-
-  const chartHeight = demoMode ? DEMO_CHART_HEIGHT : CHART_HEIGHT;
   const activePhase = snapshot.phase !== "idle";
 
   return (
@@ -705,79 +692,52 @@ export function InferencePanel({
       aria-label={t("inference.chartAria")}
       className="flex h-full min-h-0 flex-col gap-3 overflow-hidden p-3 text-xs text-fg-muted"
     >
-      {/* 顶栏：模型名（有才显示）+ 演示开关。不渲染 BOX 徽章 / 主题切换。 */}
-      <div className="flex items-center justify-between gap-2 border-b border-line pb-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          {snapshot.model != null && (
-            <>
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 16 16"
-                className="size-3.5 shrink-0 fill-none stroke-current text-fg-subtle"
-                strokeWidth={1.5}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <rect x="4.5" y="4.5" width="7" height="7" rx="1" />
-                <path d="M6.5 4.5V2.5M9.5 4.5V2.5M6.5 13.5v-2M9.5 13.5v-2M4.5 6.5h-2M4.5 9.5h-2M13.5 6.5h-2M13.5 9.5h-2" />
-              </svg>
-              <span
-                data-testid="inference-model"
-                className="truncate text-xs font-semibold text-fg"
-              >
-                {snapshot.model}
-              </span>
-            </>
-          )}
-        </div>
-        <button
-          type="button"
-          aria-pressed={demoMode}
-          onClick={onToggleDemoMode}
-          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line-strong px-2 py-0.5 text-[11px] text-fg-subtle hover:bg-raised/60 hover:text-fg focus:outline-none focus-visible:ring-1 focus-visible:ring-line-strong"
-        >
+      {/* 顶栏：仅在有模型名时显示。不渲染 BOX 徽章 / 主题切换。 */}
+      {snapshot.model != null && (
+        <div className="flex items-center gap-1.5 border-b border-line pb-2">
           <svg
             aria-hidden="true"
             viewBox="0 0 16 16"
-            className="size-3 shrink-0 fill-none stroke-current"
+            className="size-3.5 shrink-0 fill-none stroke-current text-fg-subtle"
             strokeWidth={1.5}
             strokeLinecap="round"
             strokeLinejoin="round"
           >
-            <rect x="2" y="3" width="12" height="8" rx="1" />
-            <path d="M6 13.5h4M8 11v2.5" />
+            <rect x="4.5" y="4.5" width="7" height="7" rx="1" />
+            <path d="M6.5 4.5V2.5M9.5 4.5V2.5M6.5 13.5v-2M9.5 13.5v-2M4.5 6.5h-2M4.5 9.5h-2M13.5 6.5h-2M13.5 9.5h-2" />
           </svg>
-          {demoMode ? t("inference.exitDemoMode") : t("inference.demoMode")}
-        </button>
-      </div>
+          <span
+            data-testid="inference-model"
+            className="truncate text-xs font-semibold text-fg"
+          >
+            {snapshot.model}
+          </span>
+        </div>
+      )}
 
-      {/* 核心读数区：Prefill 与 Decode 固定两列并列，两种模式同一版式。 */}
+      {/* 核心读数区：Prefill 与 Decode 固定两列并列。 */}
       {hasData ? (
         <div className="space-y-2">
-          <div className={demoMode ? "grid grid-cols-2 gap-3" : "grid grid-cols-2 gap-2"}>
+          <div className="grid grid-cols-2 gap-2">
             <RateColumn
               label={t("inference.prefill")}
               testId="inference-prefill-tokps"
               rate={snapshot.prefillTokPerSec}
               usageKey={snapshot.model}
-              sizeClass={demoMode ? "text-3xl" : "text-2xl"}
+              sizeClass="text-2xl"
               unitClass="text-xs"
               colorClass="text-fg"
-              cardClass={demoMode ? "min-w-0 rounded-md bg-raised/60 px-3 py-2" : "min-w-0"}
+              cardClass="min-w-0"
             />
             <RateColumn
-              label={demoMode ? t("inference.peakTokPerSec") : t("inference.decode")}
-              testId={demoMode ? "inference-peak" : "inference-tokps"}
-              rate={decodeRate}
+              label={t("inference.decode")}
+              testId="inference-tokps"
+              rate={snapshot.decodeTokPerSec}
               usageKey={snapshot.model}
-              sizeClass={demoMode ? "text-3xl" : "text-2xl"}
+              sizeClass="text-2xl"
               unitClass="text-xs"
               colorClass="text-inference-accent"
-              cardClass={
-                demoMode
-                  ? "min-w-0 rounded-md border-l border-line bg-raised/60 px-3 py-2"
-                  : "min-w-0 border-l border-line pl-3"
-              }
+              cardClass="min-w-0 border-l border-line pl-3"
             />
           </div>
           <MetaRow snapshot={snapshot} />
@@ -794,7 +754,7 @@ export function InferencePanel({
         <>
           {/* 波形 */}
           <div className="rounded-md bg-raised/40 p-1">
-            <ThroughputWave samples={snapshot.samples} height={chartHeight} />
+            <ThroughputWave samples={snapshot.samples} height={CHART_HEIGHT} />
           </div>
 
           {/* 三段占比 */}

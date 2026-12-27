@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { I18nProvider } from "../lib/i18n";
 import { STRIP_BASE, stripY } from "../lib/rollingDigits";
@@ -54,18 +54,10 @@ const activeSnapshot: ThreadTelemetrySnapshot = {
   ],
 };
 
-function renderPanel(
-  snapshot: ThreadTelemetrySnapshot,
-  demoMode = false,
-  onToggleDemoMode: () => void = () => {},
-) {
+function renderPanel(snapshot: ThreadTelemetrySnapshot) {
   return render(
     <I18nProvider language="en">
-      <InferencePanel
-        snapshot={snapshot}
-        demoMode={demoMode}
-        onToggleDemoMode={onToggleDemoMode}
-      />
+      <InferencePanel snapshot={snapshot} />
     </I18nProvider>,
   );
 }
@@ -106,6 +98,8 @@ describe("InferencePanel", () => {
     expect(panel.textContent).toContain("final answer");
     expect(panel.querySelectorAll("[data-channel]").length).toBe(3);
     expect(panel.textContent).not.toContain("--");
+    expect(screen.queryByRole("button", { name: /demo/i })).toBeNull();
+    expect(screen.getByTestId("inference-wave").getAttribute("height")).toBe("84");
   });
 
   it("shows pending text instead of -- when only one speed has been measured", () => {
@@ -146,44 +140,6 @@ describe("InferencePanel", () => {
     });
     expect(screen.queryByTestId("inference-meta")).toBeNull();
     expect(screen.getByTestId("inference-panel").textContent).not.toContain("--");
-  });
-
-  it("shows Prefill and Peak Decode side by side in demo mode", () => {
-    renderPanel(activeSnapshot, true);
-    const panel = screen.getByTestId("inference-panel");
-    expect(screen.queryByTestId("inference-phase")).toBeNull();
-    expect(screen.getByTestId("inference-prefill-tokps").getAttribute("aria-label")).toBe(
-      "3200 tok/s",
-    );
-    expect(screen.getByTestId("inference-peak").getAttribute("aria-label")).toBe("55 tok/s");
-    expect(screen.getByTestId("inference-ttft").textContent).toContain("320ms");
-    expect(panel.textContent).not.toContain("--");
-  });
-
-  it("toggles demo via onToggleDemoMode and renders the taller demo layout at demoMode", () => {
-    const onToggle = vi.fn();
-    const { rerender } = renderPanel(activeSnapshot, false, onToggle);
-    const button = screen.getByRole("button", { name: /demo mode/i });
-    expect(button.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(button);
-    expect(onToggle).toHaveBeenCalledTimes(1);
-
-    rerender(
-      <I18nProvider language="en">
-        <InferencePanel
-          snapshot={activeSnapshot}
-          demoMode
-          onToggleDemoMode={onToggle}
-        />
-      </I18nProvider>,
-    );
-    const demoButton = screen.getByRole("button", { name: /exit demo/i });
-    expect(demoButton.getAttribute("aria-pressed")).toBe("true");
-    // Demo shows a Peak tok/s readout and a taller chart.
-    expect(screen.getByTestId("inference-peak").getAttribute("aria-label")).toContain("55");
-    const chart = screen.getByTestId("inference-wave");
-    expect(chart.getAttribute("height")).toBe("120");
-    expect(chart.getAttribute("width")).toBeTruthy();
   });
 
   // ── fix round 1 ────────────────────────────────────────────────────────────
@@ -236,13 +192,6 @@ describe("InferencePanel", () => {
       expect(readout.querySelector(".rolling-number")).toBeNull();
     }
     expect(screen.getByTestId("inference-panel").textContent).not.toContain("--");
-  });
-
-  it("falls back from peak to the decoded rate in demo mode before the first settlement", () => {
-    renderPanel({ ...activeSnapshot, peakTokPerSec: null, decodeTokPerSec: 42 }, true);
-    const peak = screen.getByTestId("inference-peak");
-    expect(peak.getAttribute("aria-label")).toBe("42 tok/s");
-    expect(stripPositions(peak)).toEqual([stripY(STRIP_BASE + 4), stripY(STRIP_BASE + 2)]);
   });
 
   it("shows the output-token and pure-inference readouts in normal mode", () => {
@@ -535,8 +484,6 @@ describe("InferencePanel waterfall stick-to-bottom", () => {
             ...initial,
             waterfall: [{ id: 1, channel: "text", text: "line one + more wrapped text" }],
           }}
-          demoMode={false}
-          onToggleDemoMode={() => {}}
         />
       </I18nProvider>,
     );
@@ -558,8 +505,6 @@ describe("InferencePanel waterfall stick-to-bottom", () => {
               { id: 2, channel: "text", text: "line two" },
             ],
           }}
-          demoMode={false}
-          onToggleDemoMode={() => {}}
         />
       </I18nProvider>,
     );
@@ -581,8 +526,6 @@ describe("InferencePanel waterfall stick-to-bottom", () => {
               { id: 3, channel: "text", text: "line three" },
             ],
           }}
-          demoMode={false}
-          onToggleDemoMode={() => {}}
         />
       </I18nProvider>,
     );
@@ -599,7 +542,7 @@ describe("InferencePanel waterfall stick-to-bottom", () => {
     };
     rerender(
       <I18nProvider language="en">
-        <InferencePanel snapshot={firstData} demoMode={false} onToggleDemoMode={() => {}} />
+        <InferencePanel snapshot={firstData} />
       </I18nProvider>,
     );
 
@@ -627,8 +570,6 @@ describe("InferencePanel waterfall stick-to-bottom", () => {
               { id: 2, channel: "text", text: "second" },
             ],
           }}
-          demoMode={false}
-          onToggleDemoMode={() => {}}
         />
       </I18nProvider>,
     );
