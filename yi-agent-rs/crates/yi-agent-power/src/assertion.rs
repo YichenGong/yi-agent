@@ -1,5 +1,11 @@
 //! 平台电源断言。
-pub trait Assertion: Send {
+//!
+//! 注意这里**不**要求 `Send`：Windows 的 `SetThreadExecutionState` 是线程级
+//! 状态，`WindowsAssertion` 必须是 `!Send`，由 `yi-agent-power` 专用 OS 线程
+//! 就地构造、就地释放。去掉 `Send` supertrait 后 `Box<dyn Assertion>` 本身
+//! 也是 `!Send`，编译器会挡住任何跨线程搬运断言的尝试——这正是线程亲和性的
+//! 编译期保证；`MacAssertion` 与测试替身仍是 `Send` 的，只是不再被强制。
+pub trait Assertion {
     fn acquire(&mut self) -> bool;
     fn release(&mut self);
     fn is_held(&self) -> bool;
@@ -58,16 +64,20 @@ mod windows_impl {
 
     pub struct WindowsAssertion {
         held: bool,
+        /// `*const ()` 是 `!Send` + `!Sync` 的；用它把结构体钉在创建线程上，
+        /// 编译期保证 `SetThreadExecutionState` 的 acquire/release 永远在同一条
+        /// `yi-agent-power` OS 线程上发生。
+        _thread_affine: std::marker::PhantomData<*const ()>,
     }
-
-    // SAFETY: 结构体只有 bool；Win32 调用是线程局部的，且都在 `&mut self` 下串行。
-    unsafe impl Send for WindowsAssertion {}
 
     impl WindowsAssertion {
         pub fn new(label: &str) -> Self {
             // 标签只用于日志/调试：SetThreadExecutionState 没有命名字段。
             let _ = label;
-            Self { held: false }
+            Self {
+                held: false,
+                _thread_affine: std::marker::PhantomData,
+            }
         }
     }
 
@@ -283,6 +293,34 @@ mod tests {
         assert!(a.acquire());
         assert!(a.is_held());
         assert_eq!(a.acquires, 2);
+    }
+
+    /// 编译期证明 `WindowsAssertion` 是 `!Send`（线程亲和性的关键半边）。
+    ///
+    /// `static_assertions` 的消歧惯用法：若类型实现了 `Send`，两个
+    /// `AmbiguousIfSend` 实现都适用，`_` 无法推断 → 编译失败。能编译就是证明。
+    #[cfg(windows)]
+    #[test]
+    fn windows_assertion_is_not_send() {
+        trait AmbiguousIfSend<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        let _ = <WindowsAssertion as AmbiguousIfSend<_>>::some_item;
+    }
+
+    /// 与 `Send` 分开独立检查 `!Sync`：若把这两项合并成一个 `Send + Sync`
+    /// 约束，重新引入 `unsafe impl Send` 而类型仍 `!Sync` 时会漏检。
+    #[cfg(windows)]
+    #[test]
+    fn windows_assertion_is_not_sync() {
+        trait AmbiguousIfSync<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+        let _ = <WindowsAssertion as AmbiguousIfSync<_>>::some_item;
     }
 
     #[cfg(target_os = "macos")]
