@@ -1,12 +1,18 @@
 //! `plugin.query` 线格式信封：插件查询通道的**唯一真相源**。
 //!
-//! 协议形状（与 `yi-agent-plugin-wire` 三个消费方的线上字节逐字一致）：
+//! 协议形状（与 `yi-agent-supervisors` / `yi-agent-kanban-ipc` /
+//! `yi-agent-kanban-runner` 三个消费方手写的线上格式**语义等价**）：
 //!
 //! ```text
 //! 请求 {"type":"plugin.query","method":"<method>","params":<any>}\n
 //! 成功 {"type":"plugin.result","value":<any>}\n
 //! 失败 {"type":"plugin.error","error":"<reason>"}\n
 //! ```
+//!
+//! 语义等价指每帧都是同一个 JSON 对象、消费方均按 key 查值解析，不依赖键序。
+//! 键序则由本 crate 统一稳定：`type` 在首、其余按声明顺序（既有手写生产方
+//! 走 `serde_json::json!()`，其 `Map` 无 `preserve_order` 时为字母序，如
+//! `method` 在 `type` 之前）；这是有意为之的规范化，不改变协议语义。
 //!
 //! **为什么单独立一个 crate**：这套信封原先在 `yi-agent-supervisors`、
 //! `yi-agent-kanban-ipc`、`yi-agent-kanban-runner` 三处手写重复（各有一份
@@ -310,8 +316,9 @@ mod tests {
 
     #[test]
     fn encoded_frames_match_the_documented_wire_shape() {
-        // 逐字节钉住线上形状（字段顺序也是协议的一部分：三类消费方都按值解析，
-        // 但夹具与日志对照需要输出稳定）。
+        // 钉住线上形状：语义上与既有手写生产方等价（消费方按 key 查值解析，
+        // 不依赖键序），但键序由本 crate 统一稳定（type 在首、其余按声明序，
+        // 而非 json!() 的字母序），便于夹具与日志对照。
         assert_eq!(
             encode_request("board.list", json!({"project": "/tmp/demo"})).unwrap(),
             b"{\"type\":\"plugin.query\",\"method\":\"board.list\",\"params\":{\"project\":\"/tmp/demo\"}}\n"
