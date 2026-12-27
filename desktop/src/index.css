@@ -93,6 +93,15 @@
   --attach-badge-sheet: #2ea043;
   --attach-badge-web: #d97706;
   --attach-badge-text: #64748b;
+  /* 跨会话来信气泡（左对齐对方消息：普通会话冷灰蓝 / 项目组长暖琥珀） */
+  --incoming-peer-bg: #18212d;
+  --incoming-peer-border: #2b3b4e;
+  --incoming-peer-accent: #7dd3fc;
+  --incoming-peer-chip-bg: #223042;
+  --incoming-lead-bg: #241f16;
+  --incoming-lead-border: #4a3c22;
+  --incoming-lead-accent: #fbbf24;
+  --incoming-lead-chip-bg: #332b1c;
   /* 输入卡片与下拉浮层语义阴影 */
   --composer-shadow: 0 4px 14px -2px rgb(0 0 0 / 0.35), 0 1px 3px rgb(0 0 0 / 0.25);
   --composer-shadow-home: 0 6px 20px -4px rgb(0 0 0 / 0.42), 0 2px 6px rgb(0 0 0 / 0.28);
@@ -157,6 +166,14 @@
   --attach-badge-sheet: #1f883d;
   --attach-badge-web: #c26a19;
   --attach-badge-text: #5a6473;
+  --incoming-peer-bg: #eef3fa;
+  --incoming-peer-border: #ccd8ea;
+  --incoming-peer-accent: #0369a1;
+  --incoming-peer-chip-bg: #dde7f5;
+  --incoming-lead-bg: #fdf6e7;
+  --incoming-lead-border: #ebd5a7;
+  --incoming-lead-accent: #92400e;
+  --incoming-lead-chip-bg: #f5e6c4;
   --composer-shadow: 0 2px 10px -2px rgb(15 23 42 / 0.06), 0 1px 3px rgb(15 23 42 / 0.04);
   --composer-shadow-home: 0 4px 16px -3px rgb(15 23 42 / 0.08), 0 1px 4px rgb(15 23 42 / 0.04);
   --composer-shadow-focus: 0 4px 18px -2px rgb(15 23 42 / 0.10), 0 1px 4px rgb(15 23 42 / 0.05);
@@ -201,6 +218,14 @@
   --color-attach-badge-sheet: var(--attach-badge-sheet);
   --color-attach-badge-web: var(--attach-badge-web);
   --color-attach-badge-text: var(--attach-badge-text);
+  --color-incoming-peer-bg: var(--incoming-peer-bg);
+  --color-incoming-peer-border: var(--incoming-peer-border);
+  --color-incoming-peer-accent: var(--incoming-peer-accent);
+  --color-incoming-peer-chip-bg: var(--incoming-peer-chip-bg);
+  --color-incoming-lead-bg: var(--incoming-lead-bg);
+  --color-incoming-lead-border: var(--incoming-lead-border);
+  --color-incoming-lead-accent: var(--incoming-lead-accent);
+  --color-incoming-lead-chip-bg: var(--incoming-lead-chip-bg);
 }
 
 /* 输入卡片语义阴影:默认 / 首页变体 / 聚焦态。 */
