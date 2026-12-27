@@ -60,8 +60,10 @@ pub(crate) async fn run_thread_driver(
     // `thread/status/updated`(与写进 `ThreadSession.status` 的是同一 `Arc`)。
     status: Arc<std::sync::Mutex<ThreadStatus>>,
     // clear / compact 需要它们：compact 要调 provider 生成摘要，两者都要重建 agent。
-    provider: Arc<dyn yi_agent_core::Provider>,
-    config: yi_agent_core::AgentConfig,
+    // 二者是 driver 的「权威句柄」：`apply_session_command` 成功后会把新 provider /
+    // config 写回，后续重建必须从最新值出发，不能回退到启动时的那份。
+    mut provider: Arc<dyn yi_agent_core::Provider>,
+    mut config: yi_agent_core::AgentConfig,
     // subagent 用量汇总。由 `watch_children` 写入，本 driver 读出来推给客户端。
     mut subagent_rx: tokio::sync::watch::Receiver<SubagentTotals>,
     // MCP 管理器。driver 每轮开跑前用它检查 `.yi-agent/mcp.json` 是否被改过，
@@ -165,7 +167,7 @@ pub(crate) async fn run_thread_driver(
                 }
                 let clearing = matches!(&command, SessionCommand::Clear { .. });
                 let outcome = apply_session_command(
-                    agent, command, &provider, &config, &store, &thread_id, &hub, &turn_tx,
+                    agent, command, &mut provider, &mut config, &store, &thread_id, &hub, &turn_tx,
                     &status, mcp.as_ref(), &mcp_workdir,
                     &mut pending_persistence,
                     Some(&context_inspector),
@@ -575,6 +577,9 @@ pub(crate) async fn run_thread_driver(
                 rebuilt = rebuilt.with_provider_turn_gate(gate);
             }
             agent = rebuilt;
+            // 每轮 MCP 刷新会重建 agent；权威 `config` 句柄必须跟上，否则之后
+            // 由 `config` 出发的路径仍会看到旧配置。
+            config = agent.config().clone();
             tracing::info!("MCP registry refreshed for this turn");
             // 重建换了 provider 对象与工具集，来源必须整组替换：读侧不能看到
             // 「新 provider + 旧 config」。
@@ -1277,8 +1282,8 @@ pub(crate) async fn run_thread_driver(
             let (next_agent, applied) = apply_session_command(
                 agent,
                 SessionCommand::HotApplyImageLimit { max_images },
-                &provider,
-                &config,
+                &mut provider,
+                &mut config,
                 &store,
                 &thread_id,
                 &hub,
@@ -1302,8 +1307,8 @@ pub(crate) async fn run_thread_driver(
             let outcome = apply_session_command(
                 agent,
                 command,
-                &provider,
-                &config,
+                &mut provider,
+                &mut config,
                 &store,
                 &thread_id,
                 &hub,

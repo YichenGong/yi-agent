@@ -674,8 +674,8 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
 async fn set_preserve_thinking_false_strips_the_shared_session() {
     use yi_agent_core::{ContentBlock, Message, ThinkingToken};
 
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
-    let config = yi_agent_core::AgentConfig::default();
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut config = yi_agent_core::AgentConfig::default();
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r); // 本测试不看 writer 输出
     let (hub, _client) = test_hub(server_w);
@@ -731,8 +731,8 @@ async fn set_preserve_thinking_false_strips_the_shared_session() {
             preserve: false,
             reply,
         },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-set-preserve-1",
         &hub,
@@ -809,8 +809,8 @@ async fn set_preserve_thinking_false_strips_the_shared_session() {
 async fn set_preserve_thinking_true_leaves_the_shared_session_untouched() {
     use yi_agent_core::{ContentBlock, Message, ThinkingToken};
 
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
-    let config = yi_agent_core::AgentConfig {
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut config = yi_agent_core::AgentConfig {
         preserve_thinking: false,
         ..yi_agent_core::AgentConfig::default()
     };
@@ -843,8 +843,8 @@ async fn set_preserve_thinking_true_leaves_the_shared_session_untouched() {
             preserve: true,
             reply,
         },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         "thread-set-preserve-2",
         &hub,
@@ -928,8 +928,8 @@ async fn resume_honors_a_persisted_preserve_thinking_off() {
 async fn toggling_preserve_off_persists_a_stripped_transcript() {
     use yi_agent_core::{ContentBlock, Message, ThinkingToken};
 
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
-    let config = yi_agent_core::AgentConfig::default();
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut config = yi_agent_core::AgentConfig::default();
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r);
     let (hub, _client) = test_hub(server_w);
@@ -994,8 +994,8 @@ async fn toggling_preserve_off_persists_a_stripped_transcript() {
             preserve: false,
             reply,
         },
-        &provider,
-        &config,
+        &mut provider,
+        &mut config,
         &store,
         tid,
         &hub,
@@ -6663,7 +6663,7 @@ async fn turn_interject_with_inline_links_keeps_display_text_and_links() {
 async fn manual_clear_and_compact_reset_persistent_mode_injection_state() {
     use yi_agent_core::{Message, PersistentBudgetConfig, PersistentInjection};
 
-    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let mut provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r); // 本测试不看 writer 输出
     let (hub, _client) = test_hub(server_w);
@@ -6678,7 +6678,7 @@ async fn manual_clear_and_compact_reset_persistent_mode_injection_state() {
         let controller =
             yi_agent_core::PersistentModeController::new(PersistentBudgetConfig::default());
         controller.set_enabled(true);
-        let config = yi_agent_core::AgentConfig {
+        let mut config = yi_agent_core::AgentConfig {
             persistent_mode: Some(controller.clone()),
             ..Default::default()
         };
@@ -6724,8 +6724,8 @@ async fn manual_clear_and_compact_reset_persistent_mode_injection_state() {
             agent = apply_session_command(
                 agent,
                 SessionCommand::Clear { reply },
-                &provider,
-                &config,
+                &mut provider,
+                &mut config,
                 &store,
                 thread_id,
                 &hub,
@@ -6747,8 +6747,8 @@ async fn manual_clear_and_compact_reset_persistent_mode_injection_state() {
             agent = apply_session_command(
                 agent,
                 SessionCommand::Compact { reply },
-                &provider,
-                &config,
+                &mut provider,
+                &mut config,
                 &store,
                 thread_id,
                 &hub,
