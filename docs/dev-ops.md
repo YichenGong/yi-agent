@@ -133,3 +133,30 @@ done
   - 真实 LLM 测试配置源为 `~/.yi-agent/models.json` 默认条目(`scripts/export-model-env.sh` 导出,入口会先 `unset` shell 全局 key),无 key 时打印 `SKIPPED` 并 exit 0,CI 不跑 live。
   - 已知 live 失败:`real_openai_*`(硬连 `api.openai.com`)、`e2e_auto_compact_triggers`(依赖 token 计数假设)。
   - 端到端测试载体为 `yi-agent run`(支持 `--json` 输出 JSONL)。
+
+## 跨 worktree 共享编译缓存（可选 sccache）
+
+多个 `.worktrees/kanban/*` 目录各自保留独立的 `target/` 以避免 `.cargo-lock` 争用，代价是**每个新 worktree 都要冷编译第三方 crate**。宿主装 `sccache` 可跨 worktree 复用第三方依赖的编译产物（此配置属于宿主机，**不要**提交进仓库）。
+
+1. 安装：
+
+   ```bash
+   brew install sccache
+   ```
+
+2. 在 `~/.cargo/config.toml` 中加入：
+
+   ```toml
+   [build]
+   rustc-wrapper = "sccache"
+   ```
+
+3. 可选的 shell 环境变量（缓存上限，默认按磁盘推断）:
+
+   ```bash
+   export SCCACHE_CACHE_SIZE="30G"
+   ```
+
+4. 查看命中情况：`sccache --show-stats`。
+
+取舍：`sccache` 在 `CARGO_INCREMENTAL=1` 时不会缓存 workspace crate 的编译产物；若在 multi-worktree 自动化里想要更高的跨 worktree 命中率，可设 `CARGO_INCREMENTAL=0`，而单分支迭代仍保留默认的增量编译。
