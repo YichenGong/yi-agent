@@ -11810,6 +11810,42 @@ describe("App foreground wake probe", () => {
     });
     expect(clients.length).toBe(1);
   });
+
+  it("adopts turnTimings from the silent foreground readItems refresh", async () => {
+    asRemote();
+    state.collapsibleFlagEnabled = true;
+    state.pingAnswers = ["ok"];
+    let reads = 0;
+    state.dataSources["thread/readItems"] = () => {
+      reads += 1;
+      if (reads === 1) {
+        // 首屏尾部读：一轮带过程项的已完结回合，但还没带耗时（折叠栏只有步数文案）。
+        return {
+          items: [
+            { type: "userMessage", id: "user-t1", text: "重构这个模块" },
+            { type: "thinking", id: "th1", text: "先看看依赖关系", redacted: false },
+            { type: "agentMessage", id: "final1", text: "最终报告：全部完成" },
+          ],
+        };
+      }
+      // 切回前台的静默补齐读：只带回每回合耗时。
+      return {
+        items: [],
+        turnTimings: [
+          { turn_id: "t1", started_at: 1_000, completed_at: 93_000, duration_ms: 92_000 },
+        ],
+      };
+    };
+    render(<App />);
+    await settle();
+    const fold = () => document.querySelector('[data-turn-process-fold="user-t1"]');
+    expect(fold()!.textContent).toContain("查看执行过程");
+
+    goForeground();
+    await settle();
+
+    expect(fold()!.textContent).toContain("已完成开发工作 · 耗时 1 分 32 秒");
+  });
 });
 
 

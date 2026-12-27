@@ -23,12 +23,14 @@ import { isRemoteClient } from "../lib/platform";
 import {
   wireSubagentTotalsToTotals,
   wireTotalsToTotals,
+  wireTurnTimingsToTurnTimings,
   wireUsageToUsage,
   type Item,
   type ProcessInfo,
   type ThreadSummary,
   type WireSubagentTotals,
   type WireTotals,
+  type WireTurnTiming,
   type WireUsage,
   type WorkspaceGroup,
 } from "../lib/protocol";
@@ -470,6 +472,10 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
                   v.session.adoptPersistedSubagentTotals(
                     wireSubagentTotalsToTotals(r.subagentTotals),
                   );
+                  // 每回合耗时：只读补齐读不 resume，不 adopt 的话耗时就永远是空的。
+                  // 老服务端与空会话不带该键（`null`），保持现有状态。
+                  const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
+                  if (timings !== null) v.session.adoptTurnTimings(timings);
                 });
               }
             } catch (e) {
@@ -651,6 +657,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
               usage?: WireUsage | null;
               totals?: WireTotals | null;
               subagentTotals?: WireSubagentTotals | null;
+              turnTimings?: WireTurnTiming[] | null;
             }>(
               "thread/readItems",
               after ? { threadId: id, afterItemId: after } : { threadId: id },
@@ -676,6 +683,9 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
                 view.session.adoptPersistedSubagentTotals(
                   wireSubagentTotalsToTotals(r.subagentTotals),
                 );
+                // 同远端分支：运行中会话的只读快照是耗时历史的唯一来源。
+                const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
+                if (timings !== null) view.session.adoptTurnTimings(timings);
               });
             }
           } catch {
@@ -770,6 +780,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
         const resumed = await c.request<{
           permission_mode?: ThreadMode;
           reasoning_effort?: string | null;
+          turnTimings?: WireTurnTiming[] | null;
         }>("thread/resume", {
           threadId: id,
           ...(!isRemoteClient() ? { historyFirst: true, historyToken: token } : {}),
@@ -783,6 +794,10 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
         warm.current.add(id);
         // 全量 resume 已重建正文（含盘上快照），「被回收」标记到此失效。
         evictedTranscripts.current.delete(id);
+        // 每回合耗时随 resume 响应回来（规格 §1.1 目标 3：冷开/回收后重开也要
+        // 有准确耗时）。老服务端不带该键 ⇒ `null`，保持通知流攒下的状态不动。
+        const resumedTimings = wireTurnTimingsToTurnTimings(resumed.turnTimings);
+        if (resumedTimings !== null) view.session.adoptTurnTimings(resumedTimings);
         // 子 agent 列表必须**在这里**再拉一次。
         //
         // `selectThread` 开头的那次 `refreshSubagents` 跑在 resume 之前，而服务端的
@@ -985,6 +1000,9 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
       const pg = derivePaginationFromRead(r, view.session.firstServerItemId());
       view.hasOlder = pg.hasOlder;
       view.oldestItemId = pg.oldestItemId;
+      // 尾部只读读同样带回每回合耗时（老服务端 / 空会话缺键 ⇒ 不动现有状态）。
+      const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
+      if (timings !== null) view.session.adoptTurnTimings(timings);
     });
   };
 
