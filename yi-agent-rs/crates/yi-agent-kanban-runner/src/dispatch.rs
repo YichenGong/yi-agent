@@ -275,6 +275,7 @@ fn is_write(method: &str) -> bool {
             | "merge_finish"
             | "merge_recover"
             | "merge_cancel"
+            | "resume_stale"
             | "card.state"
             | "card.deps"
             | "lifecycle/create"
@@ -599,6 +600,23 @@ fn dispatch_in(
                 .ok_or_else(|| "merge_cancel needs a card_id".to_string())?;
             service.merge_cancel(card_id)?;
             Ok(json!({ "status": "cancelled" }))
+        }
+        // 手动恢复失联实现卡（spec §4.3）：只在用户显式调用时登记一次进程内
+        // 待办；是否准入（stale、running、非 merging、有绑定）由 service 判定，
+        // 被拒是正常业务结果（`status: denied`），不是方法错误。
+        "resume_stale" => {
+            let card_id = params
+                .get("card_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "resume_stale needs a non-empty `card_id`".to_string())?;
+            match service.resume_stale(card_id)? {
+                crate::service::ResumeStaleRequest::Queued => Ok(json!({ "status": "queued" })),
+                crate::service::ResumeStaleRequest::Denied(reason) => {
+                    Ok(json!({ "status": "denied", "reason": reason }))
+                }
+            }
         }
         // 模型声明一张卡现在处于什么状态。这是 daemon 之外**唯一**写状态的
         // 入口——判断归模型，插件只落账。
@@ -1734,6 +1752,20 @@ mod tests {
         let impl_card = cards.iter().find(|c| c["id"] == "impl").unwrap();
         assert_eq!(impl_card["kind"], "implementation");
         assert!(impl_card["source"].is_null());
+    }
+
+    /// 手动恢复失联实现卡的查询入口：必须是写方法（会登记进程内待办），
+    /// 未知卡由 `BoardService::resume_stale` 以 `denied` 明确拒绝。
+    #[test]
+    fn resume_stale_is_marked_as_write_and_reports_denied_for_unknown_card() {
+        assert!(is_write("resume_stale"));
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let resp =
+            dispatch_with_global(&state, None, "resume_stale", &json!({ "card_id": "nope" }))
+                .unwrap();
+        assert_eq!(resp["status"], "denied");
+        assert!(resp["reason"].as_str().unwrap_or("").contains("nope"));
     }
 
     #[test]
