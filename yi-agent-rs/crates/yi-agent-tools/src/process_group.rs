@@ -31,6 +31,31 @@ pub(crate) fn configure_process_group(cmd: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn configure_process_group(_cmd: &mut Command) {}
 
+/// Prevent console window flashing for a tokio child process on Windows.
+///
+/// Delegates to the shared [`yi_agent_paths::process_util::configure_no_window`]
+/// so the `CREATE_NO_WINDOW` constant and platform gate live in one place.
+pub fn configure_tokio_no_window(cmd: &mut Command) {
+    yi_agent_paths::process_util::configure_no_window(cmd.as_std_mut());
+}
+
+/// Best-effort process-tree termination when no Job Object could be assigned.
+///
+/// Runs `taskkill /T /F /PID <pid>` with `CREATE_NO_WINDOW` so a console window
+/// never flashes. Intended only as a Windows fallback after
+/// `WinJobHandle::assign_child` failed (for example inside a restricted host
+/// job); callers must still kill/wait the direct child.
+#[cfg(windows)]
+pub fn terminate_process_tree_fallback(pid: u32) {
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    yi_agent_paths::process_util::configure_no_window(&mut cmd);
+    let _ = cmd.status();
+}
+
 /// 向进程组 `pid` 发送信号 `sig`。`pid` 为组长 pid（即子进程自身 pid）。
 ///
 /// 对已消失的组返回 `ESRCH`，属正常情况，调用方应忽略。

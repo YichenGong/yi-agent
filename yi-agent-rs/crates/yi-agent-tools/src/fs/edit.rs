@@ -93,19 +93,51 @@ fn edit_file(path: &std::path::Path, old_string: &str, new_string: &str) -> Resu
 
     let content = std::fs::read_to_string(path)?;
 
-    let count = content.matches(old_string).count();
+    // Windows 编辑器保存的文件是 CRLF,而模型给的 old/new_string 基本是 LF。
+    // 先按主导行尾把两侧都归一成 LF 再做匹配与替换,最后按原文件主导行尾还原。
+    let uses_crlf = dominant_line_ending_is_crlf(&content);
+    let normalized_content = if uses_crlf {
+        content.replace("\r\n", "\n")
+    } else {
+        content.clone()
+    };
+    let normalized_old = normalize_newlines(old_string);
+    let normalized_new = normalize_newlines(new_string);
+
+    let count = normalized_content.matches(&normalized_old).count();
     match count {
         0 => Err(ToolsError::EditFailed {
             reason: "old_string not found".into(),
         }),
         1 => {
-            let new_content = content.replacen(old_string, new_string, 1);
-            std::fs::write(path, new_content)?;
+            let replaced = normalized_content.replacen(&normalized_old, &normalized_new, 1);
+            let new_content = if uses_crlf {
+                replaced.replace('\n', "\r\n")
+            } else {
+                replaced
+            };
+            crate::fs::write::write_file_atomic(path, new_content.as_bytes())?;
             Ok(())
         }
         n => Err(ToolsError::EditFailed {
             reason: format!("old_string matched {} times, must be unique", n),
         }),
+    }
+}
+
+/// True when CRLF pairs outnumber bare LF newlines.
+fn dominant_line_ending_is_crlf(content: &str) -> bool {
+    let crlf = content.matches("\r\n").count();
+    let lf_total = content.matches('\n').count();
+    let lf_only = lf_total.saturating_sub(crlf);
+    crlf > lf_only
+}
+
+fn normalize_newlines(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
     }
 }
 
@@ -194,5 +226,83 @@ mod tests {
             }))
             .await;
         assert!(result.is_error);
+    }
+
+    #[tokio::test]
+    async fn edit_crlf_file_with_lf_strings_succeeds_and_keeps_crlf() {
+        // Windows 编辑器保存的 CRLF 文件:模型给的 old/new_string 是 LF。
+        // 匹配前把两侧归一成 LF,写回前再还原原文件的主导行尾。
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("win.txt"), "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool
+            .call(serde_json::json!({
+                "path": "win.txt",
+                "old_string": "alpha\nbeta",
+                "new_string": "alpha\nBETA\nbeta"
+            }))
+            .await;
+
+        assert!(!result.is_error, "CRLF edit must succeed: {result:?}");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("win.txt")).unwrap(),
+            "alpha\r\nBETA\r\nbeta\r\ngamma\r\n",
+            "CRLF line endings must be preserved"
+        );
+        let leftovers: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n != "win.txt")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic write must not leave temp files: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_crlf_old_string_matches_crlf_file() {
+        // 模型也会回传原文里的 CRLF:归一化后仍能唯一匹配。
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("win.txt"), "one\r\ntwo\r\n").unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool
+            .call(serde_json::json!({
+                "path": "win.txt",
+                "old_string": "one\r\ntwo",
+                "new_string": "one\r\nTWO"
+            }))
+            .await;
+
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("win.txt")).unwrap(),
+            "one\r\nTWO\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_lf_file_keeps_lf() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("unix.txt"), "a\nb\n").unwrap();
+        let tool = make_tool(&tmp);
+
+        let result = tool
+            .call(serde_json::json!({
+                "path": "unix.txt",
+                "old_string": "b",
+                "new_string": "B"
+            }))
+            .await;
+
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("unix.txt")).unwrap(),
+            "a\nB\n",
+            "an LF file must stay LF"
+        );
     }
 }

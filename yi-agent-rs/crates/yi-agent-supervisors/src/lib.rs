@@ -10,3 +10,6 @@ pub mod refresh;
 pub mod supervisor;
 pub mod watch;
 pub mod watchman;
+
+#[cfg(windows)]
+mod win_job;

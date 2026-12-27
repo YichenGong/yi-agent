@@ -58,6 +58,10 @@ impl Layout {
 
 struct RunningChild {
     child: std::process::Child,
+    /// Windows-only Job Object owning the child's process tree (best effort:
+    /// `None` when creation or assignment failed, or on non-Windows platforms).
+    #[cfg(windows)]
+    job: Option<crate::win_job::WinJob>,
     last_started: Instant,
     /// 当前重启退避。反复失败时 ×2 增长，至清单的 `restart_backoff_max_ms` 封顶。
     backoff: Duration,
@@ -136,6 +140,9 @@ pub struct Supervisor {
     running: BTreeMap<String, RunningChild>,
     /// 一次 `spawn` 的暂存槽：先在无借用冲突处起进程，再搬进 `running`。
     spawned: Option<Child>,
+    /// 与 `spawned` 配对：Windows 上为该子进程建的 Job Object。
+    #[cfg(windows)]
+    spawned_job: Option<crate::win_job::WinJob>,
     /// 与 `spawned` 配对：起进程时建好的日志，搬进 `running` 时一并带上。
     spawned_log: Option<ChildLog>,
     /// `flags.json` 的位置。生产走 `flags_path()`，测试指向自己的临时目录。
@@ -152,6 +159,8 @@ impl Supervisor {
             build_kind,
             running: BTreeMap::new(),
             spawned: None,
+            #[cfg(windows)]
+            spawned_job: None,
             spawned_log: None,
             flags_path: None,
         }
@@ -383,10 +392,14 @@ impl Supervisor {
                 let mut log = self.spawned_log.take().unwrap_or(ChildLog { file: None });
                 if let Some(child) = self.spawned.take() {
                     log.write_line(&format!("started {} (pid {})", manifest.name, child.id()));
+                    #[cfg(windows)]
+                    let job = self.spawned_job.take();
                     self.running.insert(
                         manifest.name.clone(),
                         RunningChild {
                             child,
+                            #[cfg(windows)]
+                            job,
                             last_started: Instant::now(),
                             backoff,
                             log,
@@ -402,6 +415,11 @@ impl Supervisor {
                 // silent (a wrong command path, a binary that cannot execute).
                 let mut log = self.spawned_log.take().unwrap_or(ChildLog { file: None });
                 log.write_line(&format!("could not start {}: {error}", manifest.name));
+                // Drop any job staged by a partially-successful spawn attempt.
+                #[cfg(windows)]
+                {
+                    self.spawned_job = None;
+                }
             }
         }
     }
@@ -427,13 +445,39 @@ impl Supervisor {
         );
         let mut command = Command::new(&manifest.command);
         command.args(args);
-
-        let child = command
+        command
             .current_dir(&self.layout.workdir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(stderr)
-            .spawn()?;
+            .stderr(stderr);
+        yi_agent_paths::process_util::configure_no_window(&mut command);
+
+        let child = command.spawn()?;
+        #[cfg(windows)]
+        {
+            let job = match crate::win_job::WinJob::new(true) {
+                Ok(job) => match job.assign_pid(child.id()) {
+                    Ok(()) => Some(job),
+                    Err(error) => {
+                        tracing::warn!(
+                            plugin = %manifest.name,
+                            %error,
+                            "could not assign plugin to its Job Object; falling back to killing only the direct child"
+                        );
+                        None
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        plugin = %manifest.name,
+                        %error,
+                        "could not create a Job Object for the plugin; falling back to killing only the direct child"
+                    );
+                    None
+                }
+            };
+            self.spawned_job = job;
+        }
         self.spawned = Some(child);
         self.spawned_log = Some(log);
         Ok(())
@@ -450,6 +494,14 @@ impl Supervisor {
             running
                 .log
                 .write_line(&format!("stopped {name} ({reason})"));
+            // On Windows, terminate the whole process tree first when the Job
+            // Object is available; `child.kill()` only kills the direct child.
+            #[cfg(windows)]
+            if let Some(job) = running.job.take() {
+                if let Err(error) = job.terminate(1) {
+                    tracing::warn!(plugin = %name, %error, "could not terminate plugin job object");
+                }
+            }
             let _ = running.child.kill();
             let _ = running.child.wait();
             if let Some(socket) = running.query_socket.as_deref() {
@@ -463,6 +515,24 @@ impl Supervisor {
         let names: Vec<String> = self.running.keys().cloned().collect();
         for name in names {
             self.stop(&name, "supervisor shutting down");
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.stop_all();
+        if let Some(mut child) = self.spawned.take() {
+            #[cfg(windows)]
+            if let Some(job) = self.spawned_job.take() {
+                let _ = job.terminate(1);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        #[cfg(windows)]
+        {
+            self.spawned_job = None;
         }
     }
 }

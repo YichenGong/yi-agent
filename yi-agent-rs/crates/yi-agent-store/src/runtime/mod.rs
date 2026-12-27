@@ -1554,8 +1554,9 @@ impl RecoveryContext {
 /// into an immediate, actionable refusal.
 fn coding_git_precondition(workdir: &std::path::Path) -> Result<(), CodingRequiresGitReason> {
     let run = |args: &[&str]| -> bool {
-        std::process::Command::new("git")
-            .args(args)
+        let mut cmd = std::process::Command::new("git");
+        yi_agent_paths::process_util::configure_git_command(&mut cmd);
+        cmd.args(args)
             .current_dir(workdir)
             .output()
             .is_ok_and(|output| output.status.success())
@@ -1573,11 +1574,9 @@ fn coding_git_precondition(workdir: &std::path::Path) -> Result<(), CodingRequir
 /// caller's contract simple: a diff that cannot be produced is absent, never an
 /// error that would fail an otherwise valid inspection.
 fn git_capture(directory: &std::path::Path, args: &[String]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(directory)
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("git");
+    yi_agent_paths::process_util::configure_git_command(&mut cmd);
+    let output = cmd.args(args).current_dir(directory).output().ok()?;
     if !output.status.success() {
         return None;
     }

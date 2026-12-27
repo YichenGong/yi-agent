@@ -837,13 +837,15 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
             // A manually started daemon creates the same project-local state
             // root the embedded runtimes do, so it must self-ignore it too.
             ignore_project_local_runtime_state(&workdir);
-            let mut child = std::process::Command::new(std::env::current_exe()?)
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
                 .args(["daemon", "serve"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .current_dir(&workdir)
-                .spawn()?;
+                .current_dir(&workdir);
+            let mut child =
+                yi_agent_paths::process_util::spawn_new_process_group_no_window(&mut command)?;
             match wait_for_daemon(
                 || daemon_answers(&runtime),
                 || child.try_wait().ok().flatten(),

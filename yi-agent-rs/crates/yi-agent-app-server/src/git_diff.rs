@@ -10,6 +10,15 @@ use std::time::Duration;
 
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
 
+/// A `git` command with the shared isolation flags
+/// (null stdin, no terminal prompt, no pager, no console window).
+#[cfg(test)]
+fn git_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    yi_agent_tools::worktree::configure_git_command(&mut cmd);
+    cmd
+}
+
 /// 未跟踪文件参与 diff 合成的单文件上限。
 ///
 /// 超过它的文件在清单里标 `binary: true`、正文给一行说明,**不读内容**。
@@ -217,7 +226,11 @@ fn run_git_bounded(
     timeout: Duration,
 ) -> Option<String> {
     let out_file = tempfile::NamedTempFile::new().ok()?;
-    let mut child = std::process::Command::new(program)
+    let mut cmd = std::process::Command::new(program);
+    if program == "git" {
+        yi_agent_tools::worktree::configure_git_command(&mut cmd);
+    }
+    let mut child = cmd
         .args(args)
         .current_dir(cwd)
         .stdout(std::process::Stdio::from(out_file.reopen().ok()?))
@@ -621,14 +634,14 @@ pub async fn run_view_command(repo: &Path, command: &str) -> ViewCommandOutput {
             };
         }
     };
-    let child = match tokio::process::Command::new(&program)
-        .args(&args)
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&args)
         .current_dir(repo)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    yi_agent_tools::process_group::configure_tokio_no_window(&mut cmd);
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return ViewCommandOutput {
@@ -763,7 +776,7 @@ mod tests {
             vec!["config", "user.name", "T"],
         ] {
             assert!(
-                std::process::Command::new("git")
+                git_command()
                     .args(&args)
                     .current_dir(dir.path())
                     .status()
@@ -773,7 +786,7 @@ mod tests {
         }
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["add", "."])
                 .current_dir(dir.path())
                 .status()
@@ -781,7 +794,7 @@ mod tests {
                 .success()
         );
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["commit", "-q", "-m", "init"])
                 .current_dir(dir.path())
                 .status()
@@ -906,7 +919,7 @@ mod tests {
         let dir = repo();
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["add", "a.txt"])
                 .current_dir(dir.path())
                 .status()
@@ -943,7 +956,7 @@ mod tests {
         let dir = repo();
         std::fs::write(dir.path().join("n.txt"), "brand new\n").unwrap();
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["add", "n.txt"])
                 .current_dir(dir.path())
                 .status()
@@ -971,7 +984,7 @@ mod tests {
         let dir = repo();
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["add", "a.txt"])
                 .current_dir(dir.path())
                 .status()
@@ -1004,7 +1017,7 @@ mod tests {
         let dir = repo();
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["add", "a.txt"])
                 .current_dir(dir.path())
                 .status()
@@ -1032,7 +1045,7 @@ mod tests {
         std::fs::write(sub.join("t.txt"), "t\n").unwrap();
         for args in [vec!["add", "."], vec!["commit", "-q", "-m", "add sub"]] {
             assert!(
-                std::process::Command::new("git")
+                git_command()
                     .args(&args)
                     .current_dir(dir.path())
                     .status()
@@ -1075,7 +1088,7 @@ mod tests {
         let dir = repo();
         // 造一个分叉：从 trunk 起分支并加一个提交
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["checkout", "-q", "-b", "feature"])
                 .current_dir(dir.path())
                 .status()
@@ -1084,7 +1097,7 @@ mod tests {
         );
         std::fs::write(dir.path().join("a.txt"), "feature\n").unwrap();
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["commit", "-qam", "feature work"])
                 .current_dir(dir.path())
                 .status()
@@ -1373,7 +1386,7 @@ mod tests {
         let dir = repo();
         let run = |args: &[&str]| {
             assert!(
-                std::process::Command::new("git")
+                git_command()
                     .args(args)
                     .current_dir(dir.path())
                     .status()
@@ -1415,7 +1428,7 @@ mod tests {
         let dir = repo();
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
         assert!(
-            std::process::Command::new("git")
+            git_command()
                 .args(["commit", "-qam", "edit a"])
                 .current_dir(dir.path())
                 .status()

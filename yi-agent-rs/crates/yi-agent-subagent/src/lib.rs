@@ -1163,7 +1163,9 @@ fn git_output(directory: &std::path::Path, args: &[&str]) -> Option<String> {
 }
 
 fn git_command_output(directory: &std::path::Path, args: &[&str]) -> Result<String, ()> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    yi_agent_tools::worktree::configure_git_command(&mut cmd);
+    let output = cmd
         .args(args)
         .current_dir(directory)
         .output()

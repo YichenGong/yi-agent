@@ -72,11 +72,29 @@ impl ToolsContext {
 /// 自由函数版 [`ToolsContext::relative_to_roots`]：只收根集切片，供拿不到
 /// `ToolsContext` 的调用方（如 `grep_search`）复用同一套"命中哪个根就相对哪个根"
 /// 的规则，避免规则在两处各写一遍后走样。
+///
+/// 先试精确前缀（保留原始大小写）；失败时按 [`normalize_key_for_compare`]
+/// 的键做包含判定（Windows 盘符/大小写/分隔符差异），命中后仍从**原始路径**
+/// 截取相对部分，避免把规范化用的小写写进结果。
 pub(crate) fn relative_to_roots(roots: &[PathBuf], path: &Path) -> Option<String> {
-    roots
-        .iter()
-        .find_map(|root| path.strip_prefix(root).ok())
-        .map(|rel| rel.to_string_lossy().to_string())
+    if let Some(rel) = roots.iter().find_map(|root| path.strip_prefix(root).ok()) {
+        return Some(rel.to_string_lossy().to_string());
+    }
+    let key = crate::fs::path_util::normalize_key_for_compare(path);
+    for root in roots {
+        let root_key = crate::fs::path_util::normalize_key_for_compare(root);
+        let Ok(rel) = key.strip_prefix(&root_key) else {
+            continue;
+        };
+        let rel_components = rel.components().count();
+        let total = path.components().count();
+        let rel_orig: PathBuf = path
+            .components()
+            .skip(total.saturating_sub(rel_components))
+            .collect();
+        return Some(rel_orig.to_string_lossy().to_string());
+    }
+    None
 }
 
 #[cfg(test)]

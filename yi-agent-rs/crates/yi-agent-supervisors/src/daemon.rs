@@ -132,18 +132,10 @@ pub fn spawn_detached(exe: &Path, project: &Path) -> std::io::Result<u32> {
             Ok(())
         });
     }
-    // Windows 没有 setsid：CREATE_NEW_PROCESS_GROUP 让 daemon 不随调用方的
-    // 进程组退出，DETACHED_PROCESS 不继承父控制台，CREATE_NO_WINDOW 不给它
-    // 弹出新控制台窗口。三者合起来等价于脱离。
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
-    Ok(command.spawn()?.id())
+    // Windows 没有 setsid: CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW 让
+    // daemon 不随调用方的进程组退出且不弹窗；优先尝试 CREATE_BREAKAWAY_FROM_JOB
+    // 以逃离父 Job Object，失败时自动降级重试。
+    Ok(yi_agent_paths::process_util::spawn_new_process_group_no_window(&mut command)?.id())
 }
 
 /// Poll `project`'s daemon socket until it answers a `Status`, or `timeout`
