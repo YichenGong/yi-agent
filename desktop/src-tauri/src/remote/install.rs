@@ -195,8 +195,32 @@ fn launch_error(program: &str, label: &str, error: &std::io::Error) -> String {
     }
 }
 
-/// 启动某个 OpenSSH 客户端程序前先确认它在本机可用。
-///
+/// Windows 上 `CREATE_NO_WINDOW`：防止 GUI 子系统的桌面壳在拉起 `ssh`/`scp`/
+/// `ssh-keyscan` 时闪出一个黑窗。与 `yi-agent-paths::process_util::configure_no_window`
+/// 同一常量（Win32 0x0800_0000），Unix 上是 no-op。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 给子进程加 `CREATE_NO_WINDOW`（仅 Windows 生效）。所有 `Command::new` 站点
+/// 都必须调用它，否则用户每点一次连接/信任/安装都会看到一个控制台窗口闪一下。
+fn configure_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// 子进程输出解码：严格 UTF-8 在中文 Windows 的 OpenSSH 输出（GBK）上直接失败，
+/// 错误信息会变成空串；lossy 解码至少保住可读的错误尾巴。
+fn decode_lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// Windows 上 `ssh` / `scp` / `ssh-keyscan` 来自「可选功能 -> OpenSSH 客户端」，
 /// 缺失是常见状态；在这里给出结构化、可操作的错误，而不是让调用方只看到一句
 /// `program not found`。
@@ -206,7 +230,9 @@ pub fn ensure_ssh_client_available(program: &str) -> Result<(), String> {
 
 /// 参数化版本：Unix 单测也能验证 Windows 指引文案。
 pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> Result<(), String> {
-    match Command::new(program)
+    let mut cmd = Command::new(program);
+    configure_no_window(&mut cmd);
+    match cmd
         .arg("-V")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -310,6 +336,7 @@ pub fn install_for_server(
 pub fn run_remote(host: &str, port: Option<u16>, command: &str) -> Result<String, String> {
     ensure_ssh_client_available("ssh")?;
     let mut builder = Command::new("ssh");
+    configure_no_window(&mut builder);
     builder.args(ssh_args(host, port, command));
     let label = match port {
         Some(port) => format!("ssh `{host}`:{port}"),
@@ -326,6 +353,7 @@ pub fn scp_to_remote(
 ) -> Result<(), String> {
     ensure_ssh_client_available("scp")?;
     let mut builder = Command::new("scp");
+    configure_no_window(&mut builder);
     let local = normalize_scp_local_path(&local.display().to_string());
     builder.args(scp_args(&local, host, port, remote));
     let label = format!("scp to `{host}:{remote}`");
@@ -353,15 +381,15 @@ fn run_guarded(
     let mut stderr = child.stderr.take().expect("stderr piped");
     let out_reader = std::thread::spawn(move || {
         use std::io::Read;
-        let mut buffer = String::new();
-        let _ = stdout.read_to_string(&mut buffer);
-        buffer
+        let mut buffer = Vec::new();
+        let _ = stdout.read_to_end(&mut buffer);
+        decode_lossy(&buffer)
     });
     let err_reader = std::thread::spawn(move || {
         use std::io::Read;
-        let mut buffer = String::new();
-        let _ = stderr.read_to_string(&mut buffer);
-        buffer
+        let mut buffer = Vec::new();
+        let _ = stderr.read_to_end(&mut buffer);
+        decode_lossy(&buffer)
     });
 
     let deadline = Instant::now() + timeout;
@@ -399,6 +427,7 @@ fn run_guarded(
 #[cfg(all(test, unix))]
 fn run_local_within(command: &str, timeout: Duration) -> Result<String, String> {
     let mut builder = Command::new("/bin/sh");
+    configure_no_window(&mut builder);
     builder.args(["-c", command]);
     run_guarded("/bin/sh", builder, "`/bin/sh -c`", timeout)
 }
@@ -448,6 +477,7 @@ pub fn learn_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
     std::fs::write(&temp, b"").map_err(|error| format!("{}: {error}", temp.display()))?;
 
     let mut command = Command::new("ssh");
+    configure_no_window(&mut command);
     command.args(learn_host_key_args(host, port, &temp));
 
     let outcome: Result<(), String> =
@@ -565,7 +595,9 @@ fn scan_host_keys(host: &str, port: Option<u16>) -> Result<String, String> {
     args.push(KEYSCAN_TIMEOUT_SECS.to_string());
     args.push(target.to_string());
 
-    let output = Command::new("ssh-keyscan")
+    let mut keyscan = Command::new("ssh-keyscan");
+    configure_no_window(&mut keyscan);
+    let output = keyscan
         .args(&args)
         .output()
         .map_err(|error| launch_error("ssh-keyscan", "ssh-keyscan", &error))?;
@@ -1254,6 +1286,42 @@ mod tests {
         let message = launch_error("ssh", "ssh `host`", &denied);
         assert!(message.contains("denied"), "{message}");
         assert!(!message.contains("was not found"), "{message}");
+    }
+
+    /// 中文 Windows 的 OpenSSH 输出 GBK；`read_to_string` 会因非法 UTF-8 直接失败，
+    /// 于是 stderr 变成空串，用户只剩一句「failed」。lossy 解码必须保留这些字节。
+    #[test]
+    fn lossy_decoding_preserves_non_utf8_stderr() {
+        let decoded = decode_lossy(b"\xb4\xed\xce\xf3");
+        assert!(
+            !decoded.is_empty(),
+            "GBK stderr must not vanish: {decoded:?}"
+        );
+        assert!(
+            decoded.contains('\u{fffd}'),
+            "invalid UTF-8 bytes must be replaced, not dropped: {decoded:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_command_with_non_utf8_stderr_still_surfaces_output() {
+        let error = run_local_within(
+            "printf '\\264\\355\\316\\363' >&2; exit 3",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(error.contains("failed"), "{error}");
+        assert!(
+            error.contains('\u{fffd}'),
+            "non-UTF-8 stderr must not collapse to an empty error: {error}"
+        );
+    }
+
+    #[test]
+    fn configure_no_window_is_callable_on_all_platforms() {
+        let mut cmd = Command::new("ssh");
+        configure_no_window(&mut cmd);
     }
 
     /// 本机若真有 `ssh`，`ensure_ssh_client_available("ssh")` 必须通过。

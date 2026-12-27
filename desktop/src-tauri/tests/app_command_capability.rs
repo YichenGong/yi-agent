@@ -61,16 +61,17 @@ fn allow_identifier(command: &str) -> String {
 }
 
 /// 极简取值：只认 `"permissions": [ ... ]` 里的字符串字面量，够这份文件用。
+/// 插件/核心权限自带 `:`（如 `core:window:allow-set-theme`），必须原样保留。
 fn capability_permissions(source: &str) -> BTreeSet<String> {
     let start = source.find("\"permissions\"").expect("permissions key");
     let rest = &source[start..];
+    let open = rest.find('[').expect("permissions array open");
     let end = rest.find(']').expect("unterminated permissions array");
-    rest[..end]
-        .split(',')
+    let body = &rest[open + 1..end];
+    body.split(',')
         .filter_map(|entry| {
             let value = entry.trim().trim_matches('"').trim();
-            (!value.is_empty() && value != "\"permissions\":[" && !value.contains(':'))
-                .then(|| value.to_string())
+            (!value.is_empty()).then(|| value.to_string())
         })
         .collect()
 }
@@ -148,6 +149,37 @@ fn the_plugin_page_is_not_covered_by_any_capability() {
              commands. Capabilities must stay scoped to `main`. Got: {windows}"
         );
     }
+}
+
+#[test]
+fn the_main_window_capability_grants_the_windows_desktop_permissions() {
+    let declared = capability_permissions(capability_source());
+    for permission in [
+        "core:window:allow-set-theme",
+        "opener:allow-reveal-item-in-dir",
+        "allow-prepare-for-update",
+    ] {
+        assert!(
+            declared.contains(permission),
+            "the main window capability is missing `{permission}`"
+        );
+    }
+}
+
+/// 灵动岛只在 macOS 存在。capability 不声明 platforms 的话，Windows 构建会
+/// 带着一份指向永不存在窗口（`dynamic-island`）的授权清单发布。
+#[test]
+fn the_dynamic_island_capability_is_gated_to_macos() {
+    let source = include_str!("../capabilities/dynamic-island.json");
+    let value: serde_json::Value = serde_json::from_str(source).expect("valid dynamic-island.json");
+    let platforms = value["platforms"]
+        .as_array()
+        .expect("dynamic-island.json must declare `platforms`");
+    assert_eq!(
+        platforms,
+        &vec![serde_json::Value::String("macOS".to_string())],
+        "only macOS may carry the island capability"
+    );
 }
 
 #[test]

@@ -8,8 +8,10 @@
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
+    "core:window:allow-set-theme",
     "opener:allow-open-url",
     "opener:allow-default-urls",
+    "opener:allow-reveal-item-in-dir",
     "dialog:allow-open",
     "allow-kill-remote-slots",
     "allow-remote-connect",
@@ -29,6 +31,7 @@
     "allow-island-resize",
     "allow-island-state",
     "allow-island-screen-info",
-    "allow-island-set-enabled"
+    "allow-island-set-enabled",
+    "allow-prepare-for-update"
   ]
 }

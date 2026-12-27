@@ -11,9 +11,8 @@
 //! v2 是「按服务器」模型：没有 `local_path` / `remote_path` / `instance_root`。
 //! v1 文件因 `version != 2` 直接视为空配置，不做迁移（spec：不迁移）。
 
-use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -69,79 +68,16 @@ pub fn load(path: &Path) -> RemoteConfig {
     }
 }
 
-/// 唯一临时名：并发写者不得共用同一个临时路径，否则一个 `rename` 会
-/// `ENOENT` 另一个的（`device_store.rs` 的同一考量）。
-fn temp_path(path: &Path) -> PathBuf {
-    path.with_extension(format!(
-        "json.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ))
-}
-
-/// 原子写。`flock` 覆盖整个读-改-写窗口。
+/// 原子写。跨进程锁覆盖整个读-改-写窗口，落盘走共享的 `fs_atomic`。
 pub fn save(path: &Path, config: &RemoteConfig) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let lock_path = path.with_extension("json.lock");
-    // 锁文件只用来加文件锁，内容永远不读也不写；显式 `truncate(false)` 是为了
-    // 说明"不截断"是有意的：`create(true)` 配 `write(true)` 在 clippy 看来是
-    // 未定义意图，而截断一个正被别人持锁的锁文件没有任何好处。`read(true)`
-    // 是 Windows `LockFileEx` 句柄权限的要求。
-    let lock = File::options()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    lock_exclusive(&lock)?;
+    let _lock = crate::fs_atomic::acquire_exclusive_lock(&lock_path)?;
 
     let body = serde_json::to_string_pretty(config).map_err(io::Error::other)?;
-    let tmp = temp_path(path);
-    std::fs::write(&tmp, body)?;
-    replace_file_atomic(&tmp, path)
-}
-
-/// 阻塞排他锁，被信号打断则重试。
-fn lock_exclusive(file: &File) -> io::Result<()> {
-    loop {
-        match file.lock() {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-/// 原子替换：Unix 直接 `fs::rename`；Windows 上杀软/索引器可能短暂占用目标文件，
-/// `rename` 会瞬时返回 `PermissionDenied` / `AlreadyExists`，按 10/20/30/40/50 ms
-/// 退避重试。
-fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(tmp, dst)
-    }
-    #[cfg(windows)]
-    {
-        const BACKOFF_MS: [u64; 5] = [10, 20, 30, 40, 50];
-        let mut attempt = 0;
-        loop {
-            match std::fs::rename(tmp, dst) {
-                Ok(()) => return Ok(()),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
-                    ) && attempt < BACKOFF_MS.len() =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
+    crate::fs_atomic::write_file_atomic(path, body.as_bytes())
 }
 
 #[cfg(test)]
