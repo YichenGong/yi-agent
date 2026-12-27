@@ -235,6 +235,11 @@ impl OpenaiProvider {
 
         if !status.is_success() {
             tracing::warn!(provider = "openai", %status, ?channel, "error response");
+            // 服务端已拒绝（非成功响应）：清掉本次登记的在飞映射，避免退避重试或
+            // 后续重试走 `attach_id == None` 分支时留下陈旧条目。
+            if let Some(id) = attach_id {
+                self.inflight.remove(id);
+            }
             let status_u16 = status.as_u16();
             let body_text = resp.text().await.unwrap_or_default();
             return Err(PostError::Status(status_u16, body_text));
