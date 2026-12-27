@@ -10,7 +10,7 @@ fail=0
 ok() { printf 'ok   - %s\n' "$1"; pass=$((pass + 1)); }
 no() { printf 'FAIL - %s\n' "$1" >&2; fail=$((fail + 1)); }
 
-TMP="$(mktemp -d)"
+if ! TMP="$(mktemp -d)"; then printf 'error: mktemp -d failed\n' >&2; exit 1; fi
 trap 'rm -rf "$TMP"' EXIT
 
 # 假 just：把收到的参数记录到 LOG，默认返回 FAKE_JUST_RC（0）
@@ -98,6 +98,52 @@ if [ "$rc_ng" -eq 0 ] && [ "$ran_ng" = "msrv-check,audit" ]; then
   ok "falls back to running gates outside git repo"
 else
   no "falls back to running gates outside git repo (rc=$rc_ng ran='$ran_ng' out=$out_ng)"
+fi
+
+# 12. 真实 git 仓库（从 yi-agent-rs 子目录运行）：仓库根下的 tracked 改动必须可见。
+#     背景：旧实现所有 git 命令都按 cwd 作用域，从 yi-agent-rs/ 里看不到 scripts/audit-deps.sh。
+DG_GIT1="$TMP/dg-git1"
+mkdir -p "$DG_GIT1/yi-agent-rs/scripts" "$DG_GIT1/scripts"
+cp "$TARGET" "$DG_GIT1/yi-agent-rs/scripts/"
+printf 'tracked\n' >"$DG_GIT1/yi-agent-rs/keep.txt"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$DG_GIT1/scripts/audit-deps.sh"
+git -C "$DG_GIT1" init -q
+git -C "$DG_GIT1" add -A
+git -C "$DG_GIT1" -c user.email=dep-gates@example.com -c user.name=dep-gates \
+  -c commit.gpgsign=false commit -q -m init
+printf '#!/usr/bin/env bash\nexit 1\n' >"$DG_GIT1/scripts/audit-deps.sh"
+log_dg1="$TMP/log-dg-git1.txt"
+: >"$log_dg1"
+out_dg1="$(cd "$DG_GIT1/yi-agent-rs" && env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_FORCE_DEP_GATES \
+  PATH="$TMP:$PATH" FAKE_JUST_LOG="$log_dg1" bash "$DG_GIT1/yi-agent-rs/scripts/dep-gates.sh" 2>&1)"
+rc_dg1=$?
+ran_dg1="$(tr '\n' ',' <"$log_dg1" | sed 's/,$//')"
+if [ "$rc_dg1" -eq 0 ] && [ "$ran_dg1" = "msrv-check,audit" ]; then
+  ok "real git: tracked repo-root scripts/audit-deps.sh visible from yi-agent-rs cwd"
+else
+  no "real git: tracked repo-root scripts/audit-deps.sh (rc=$rc_dg1 ran='$ran_dg1' out=$out_dg1)"
+fi
+
+# 13. 真实 git 仓库（从 yi-agent-rs 子目录运行）：仓库根下的 untracked 文件必须可见。
+DG_GIT2="$TMP/dg-git2"
+mkdir -p "$DG_GIT2/yi-agent-rs/scripts" "$DG_GIT2/.cargo"
+cp "$TARGET" "$DG_GIT2/yi-agent-rs/scripts/"
+printf 'tracked\n' >"$DG_GIT2/yi-agent-rs/keep.txt"
+git -C "$DG_GIT2" init -q
+git -C "$DG_GIT2" add -A
+git -C "$DG_GIT2" -c user.email=dep-gates@example.com -c user.name=dep-gates \
+  -c commit.gpgsign=false commit -q -m init
+printf '[advisories]\n' >"$DG_GIT2/.cargo/audit.toml"
+log_dg2="$TMP/log-dg-git2.txt"
+: >"$log_dg2"
+out_dg2="$(cd "$DG_GIT2/yi-agent-rs" && env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_FORCE_DEP_GATES \
+  PATH="$TMP:$PATH" FAKE_JUST_LOG="$log_dg2" bash "$DG_GIT2/yi-agent-rs/scripts/dep-gates.sh" 2>&1)"
+rc_dg2=$?
+ran_dg2="$(tr '\n' ',' <"$log_dg2" | sed 's/,$//')"
+if [ "$rc_dg2" -eq 0 ] && [ "$ran_dg2" = "msrv-check,audit" ]; then
+  ok "real git: untracked repo-root .cargo/audit.toml visible from yi-agent-rs cwd"
+else
+  no "real git: untracked repo-root .cargo/audit.toml (rc=$rc_dg2 ran='$ran_dg2' out=$out_dg2)"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

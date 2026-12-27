@@ -17,14 +17,14 @@ collect_paths() {
     return 0
   fi
   local ref="$SINCE"
-  if [ -z "$ref" ] && git rev-parse --verify main >/dev/null 2>&1; then
-    ref="$(git merge-base main HEAD 2>/dev/null || true)"
+  if [ -z "$ref" ] && git -C "$REPO_ROOT" rev-parse --verify main >/dev/null 2>&1; then
+    ref="$(git -C "$REPO_ROOT" merge-base main HEAD 2>/dev/null || true)"
   fi
   local tracked untracked
   if [ -n "$ref" ]; then
-    tracked="$(git diff --name-only "$ref")" || return 1
+    tracked="$(git -C "$REPO_ROOT" diff --name-only "$ref")" || return 1
   else
-    tracked="$(git diff --name-only)" || return 1
+    tracked="$(git -C "$REPO_ROOT" diff --name-only)" || return 1
   fi
   untracked="$(git -C "$REPO_ROOT" ls-files --others --exclude-standard)" || return 1
   printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d' | sort -u
@@ -97,7 +97,7 @@ elif [ -n "$mapped" ]; then
   cargo clippy --all-targets --all-features "${clippy_args[@]}" -- -D warnings || exit $?
   printf "ci-fast: nextest -E '%s'\n" "$expr"
   bash "$TIERS" concurrency
-  cargo nextest run --all-features --profile ci -E "$expr" || exit $?
+  bash "$TIERS" run "$expr" || exit $?
 elif [ -n "$docs" ] && [ -z "$unmapped" ]; then
   printf 'ci-fast: docs-only change; skipping clippy and rust tests\n'
 else

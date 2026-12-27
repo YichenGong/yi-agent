@@ -10,7 +10,7 @@ fail=0
 ok() { printf 'ok   - %s\n' "$1"; pass=$((pass + 1)); }
 no() { printf 'FAIL - %s\n' "$1" >&2; fail=$((fail + 1)); }
 
-TMP="$(mktemp -d)"
+if ! TMP="$(mktemp -d)"; then printf 'error: mktemp -d failed\n' >&2; exit 1; fi
 trap 'rm -rf "$TMP"' EXIT
 
 # 假 just：根据 recipe 名决定成功/失败及输出

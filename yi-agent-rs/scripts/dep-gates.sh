@@ -34,20 +34,27 @@ collect_changed_paths() {
     return 1
   fi
 
+  # 所有后续 git 命令都必须在仓库根执行：从子目录（如 just 的 cwd = yi-agent-rs/）
+  # 运行时，git diff / ls-files 只返回 cwd 范围内的路径，仓库根下的改动会被漏掉。
+  local toplevel
+  if ! toplevel="$(git rev-parse --show-toplevel 2>/dev/null)" || [ -z "$toplevel" ]; then
+    return 1
+  fi
+
   local branch base="" tracked="" untracked=""
-  branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  if [ "$branch" != "main" ] && git rev-parse --verify main >/dev/null 2>&1; then
-    base="$(git merge-base main HEAD 2>/dev/null || true)"
-  elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+  branch="$(git -C "$toplevel" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  if [ "$branch" != "main" ] && git -C "$toplevel" rev-parse --verify main >/dev/null 2>&1; then
+    base="$(git -C "$toplevel" merge-base main HEAD 2>/dev/null || true)"
+  elif git -C "$toplevel" rev-parse --verify HEAD~1 >/dev/null 2>&1; then
     base="HEAD~1"
   fi
 
   if [ -n "$base" ]; then
-    tracked="$(git diff --name-only "$base" 2>/dev/null)" || return 1
+    tracked="$(git -C "$toplevel" diff --name-only "$base" 2>/dev/null)" || return 1
   else
-    tracked="$(git diff --name-only 2>/dev/null)" || return 1
+    tracked="$(git -C "$toplevel" diff --name-only 2>/dev/null)" || return 1
   fi
-  untracked="$(git ls-files --others --exclude-standard 2>/dev/null)" || return 1
+  untracked="$(git -C "$toplevel" ls-files --others --exclude-standard 2>/dev/null)" || return 1
 
   printf '%s\n%s\n' "$tracked" "$untracked"
 }

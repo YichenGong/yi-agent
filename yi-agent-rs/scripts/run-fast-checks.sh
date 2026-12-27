@@ -37,7 +37,10 @@ if [ "${#checks[@]}" -eq 0 ]; then
   exit 1
 fi
 
-log_dir="$(mktemp -d)"
+if ! log_dir="$(mktemp -d)"; then
+  printf 'error: run-fast-checks could not create a temporary log directory\n' >&2
+  exit 1
+fi
 trap 'rm -rf "$log_dir"' EXIT
 
 start_ts="$(date +%s)"

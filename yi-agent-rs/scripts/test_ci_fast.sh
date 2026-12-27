@@ -10,7 +10,7 @@ fail=0
 ok() { printf 'ok   - %s\n' "$1"; pass=$((pass + 1)); }
 no() { printf 'FAIL - %s\n' "$1" >&2; fail=$((fail + 1)); }
 
-TMP="$(mktemp -d)"
+if ! TMP="$(mktemp -d)"; then printf 'error: mktemp -d failed\n' >&2; exit 1; fi
 trap 'rm -rf "$TMP"' EXIT
 
 # 造两个真实存在的假 .rs 文件用于验证增量 rustfmt
@@ -63,6 +63,24 @@ run_case "single crate runs scoped clippy and rdeps nextest" \
   "cargo clippy --all-targets --all-features -p yi-agent-core -- -D warnings" \
   "just test"
 
+# 2b. nextest 必须经 test-tiers.sh run 调用（保留 -E rdeps(...) 参数，且能解释 exit 4）
+log_nx="$TMP/calls-nextest.txt"
+: >"$log_nx"
+out_nx="$(cd "$REPO_ROOT/yi-agent-rs" && \
+  PATH="$TMP/bin:$PATH" \
+  FAKE_CALL_LOG="$log_nx" \
+  WORKSPACE_CRATES="yi-agent-core yi-agent-tools yi-agent" \
+  FAKE_DIFF=$'yi-agent-rs/crates/yi-agent-core/src/lib.rs' \
+  bash "$TARGET" 2>&1)"
+rc_nx=$?
+calls_nx="$(cat "$log_nx")"
+if [ "$rc_nx" -eq 0 ] \
+  && printf '%s' "$calls_nx" | grep -qF "cargo nextest run --all-features --profile ci -E rdeps(yi-agent-core)"; then
+  ok "nextest runs via test-tiers.sh run with rdeps expression"
+else
+  no "nextest runs via test-tiers.sh run (rc=$rc_nx; calls=[$calls_nx]; out=[$out_nx])"
+fi
+
 # 3. 改了 yi-agent-rs/Cargo.toml（yi-agent-rs 内 UNMAPPED）：回退全仓 clippy + just test
 run_case "unmapped file inside yi-agent-rs falls back to full clippy and test" \
   $'yi-agent-rs/Cargo.toml' \
@@ -112,6 +130,36 @@ if [ "$gitrc" -eq 0 ] \
   ok "real git: untracked files resolved from repo root (rustfmt + full fallback)"
 else
   no "real git: untracked files resolved from repo root (rc=$gitrc; calls=[$gitcalls]; out=[$gitout])"
+fi
+
+# 7. 真实 git 仓库：仓库根下（yi-agent-rs 之外）的未跟踪文件必须可见。
+#    背景：just 的 cwd 是 yi-agent-rs/，旧实现的 git 命令不带 -C 仓库根，
+#    从子目录跑时 `git ls-files --others` 看不到仓库根下的文件，
+#    于是 desktop/ 改动被当成空 diff 而不打印提示。
+GITREPO2="$TMP/gitrepo-root"
+mkdir -p "$GITREPO2/yi-agent-rs/scripts" "$GITREPO2/desktop/src"
+cp "$TARGET" "$SCRIPT_DIR/test-tiers.sh" "$GITREPO2/yi-agent-rs/scripts/"
+printf 'tracked\n' >"$GITREPO2/yi-agent-rs/keep.txt"
+git -C "$GITREPO2" init -q
+git -C "$GITREPO2" add -A
+git -C "$GITREPO2" -c user.email=ci-fast@example.com -c user.name=ci-fast \
+  -c commit.gpgsign=false commit -q -m init
+printf 'export default function App() { return null; }\n' >"$GITREPO2/desktop/src/App.tsx"
+
+gitlog2="$TMP/calls-real-git-root.txt"
+: >"$gitlog2"
+gitout2="$(cd "$GITREPO2/yi-agent-rs" && \
+  PATH="$TMP/bin:$PATH" \
+  FAKE_CALL_LOG="$gitlog2" \
+  WORKSPACE_CRATES="yi-agent-core yi-agent-tools yi-agent" \
+  bash "$GITREPO2/yi-agent-rs/scripts/ci-fast.sh" 2>&1)"
+gitrc2=$?
+if [ "$gitrc2" -eq 0 ] \
+  && printf '%s' "$gitout2" | grep -qF "note: desktop/ files changed" \
+  && ! printf '%s' "$gitout2" | grep -qF "empty diff"; then
+  ok "real git: repo-root desktop file visible from yi-agent-rs cwd"
+else
+  no "real git: repo-root desktop file visible from yi-agent-rs cwd (rc=$gitrc2; out=[$gitout2])"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
