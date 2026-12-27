@@ -348,6 +348,16 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "chat.turnProcess.stepsMeta": "{count} tool calls",
   "chat.turnProcess.toggleAria": "Expand or collapse the execution process",
 
+  // —— Conversation turn milestone rail ——
+  "chat.milestones.navAria": "Conversation turn timeline",
+  "chat.milestones.header": "Timeline · {count} turns",
+  "chat.milestones.jumpLatest": "Latest",
+  "chat.milestones.jumpLatestAria": "Jump to latest interaction",
+  "chat.milestones.latestBadge": "Latest",
+  "chat.milestones.attachmentFallback": "[Attachment]",
+  "chat.milestones.olderHint": "Scroll up to load earlier turns",
+  "chat.milestones.itemAria": "Jump to turn {ordinal}: {preview}",
+
   // ══════════════════════════════════════════════════════════════════════════
   // input.*
   // ══════════════════════════════════════════════════════════════════════════
