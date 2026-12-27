@@ -11,6 +11,15 @@ use crate::process::manager::{OnExitPolicy, ProcessManager, ProcessSelector, Pro
 
 const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
 
+/// The `command` field's description, naming the shell the host actually uses.
+fn command_description(is_windows: bool) -> &'static str {
+    if is_windows {
+        "PowerShell command to run as a managed background process."
+    } else {
+        "Shell command to run as a managed background process."
+    }
+}
+
 pub struct ProcessStartTool {
     manager: Arc<ProcessManager>,
 }
@@ -54,7 +63,7 @@ impl Tool for ProcessStartTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to run as a managed background process."
+                    "description": command_description(cfg!(windows))
                 },
                 "name": {
                     "type": "string",
@@ -734,6 +743,27 @@ mod tests {
         let kill = ProcessKillTool::new(Arc::clone(&manager)).metadata();
         assert!(kill.requires_confirmation);
         assert!(!kill.read_only);
+    }
+
+    #[test]
+    fn process_start_schema_describes_the_platform_shell() {
+        let tool = ProcessStartTool::new(ProcessManager::new(std::env::temp_dir()));
+        let schema = tool.schema();
+        let description = schema["properties"]["command"]["description"]
+            .as_str()
+            .expect("command description");
+        let expected_platform = if cfg!(windows) {
+            "PowerShell command"
+        } else {
+            "Shell command"
+        };
+        assert!(
+            description.starts_with(expected_platform),
+            "got {description}"
+        );
+        assert_eq!(description, super::command_description(cfg!(windows)));
+        assert!(super::command_description(true).starts_with("PowerShell command"));
+        assert!(super::command_description(false).starts_with("Shell command"));
     }
 }
 

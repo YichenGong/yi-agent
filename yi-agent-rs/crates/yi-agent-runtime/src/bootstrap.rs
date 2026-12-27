@@ -238,7 +238,10 @@ pub fn build_tool_setup_with_switch(
     switch: yi_agent_core::autonomy::YoloSwitch,
 ) -> Result<ToolSetup> {
     let controller =
-        yi_agent_tools::SandboxController::new(switch, cfg.sandbox, cfg.sandbox_promotable);
+        yi_agent_tools::SandboxController::new(switch, cfg.sandbox, cfg.sandbox_promotable)
+            .with_windows_allow_unsandboxed(
+                crate::config::windows_default_allow_unsandboxed() && !cfg.windows_strict_sandbox,
+            );
     build_tool_setup_with_controller(cfg, naked, roots, controller, Vec::new())
 }
 
@@ -627,7 +630,10 @@ fn bootstrap_agent_inner(
     // 补丁立即可见）；没有绑定时退回本次装配的静态值。
     let image_max_dim = image_dim_resolver(cfg, binding.as_ref());
     let controller =
-        yi_agent_tools::SandboxController::new(switch.clone(), cfg.sandbox, cfg.sandbox_promotable);
+        yi_agent_tools::SandboxController::new(switch.clone(), cfg.sandbox, cfg.sandbox_promotable)
+            .with_windows_allow_unsandboxed(
+                crate::config::windows_default_allow_unsandboxed() && !cfg.windows_strict_sandbox,
+            );
     let setup = build_tool_setup_with_controller_and_image_dim(
         cfg,
         false,
@@ -1180,6 +1186,24 @@ mod tests {
         // Teardown on the SAME runtime (the reader/waiter tasks live on it):
         // `on_exit` defaults to Kill, so `shutdown()` reaps the `sleep 30`.
         let _ = rt.block_on(boot.process_manager.shutdown());
+    }
+
+    #[test]
+    fn build_tool_setup_wires_the_windows_unsandboxed_opt_in_from_config() {
+        let default_cfg = sample_config();
+        let setup = build_tool_setup(&default_cfg, false).expect("setup");
+        assert!(
+            setup.sandbox.windows_allow_unsandboxed(),
+            "production assembly must opt Windows into running restricted modes unsandboxed by default"
+        );
+
+        let mut strict_cfg = sample_config();
+        strict_cfg.windows_strict_sandbox = true;
+        let strict = build_tool_setup(&strict_cfg, false).expect("setup");
+        assert!(
+            !strict.sandbox.windows_allow_unsandboxed(),
+            "windows_strict_sandbox must flip the opt-in off"
+        );
     }
 
     #[test]

@@ -239,6 +239,12 @@ fn build_worker_factory(
     .with_catalog(catalog)
     // Recovery must inspect the same worktree ordinary builtin tools use.
     .with_sandbox(effective.sandbox, effective.sandbox_writable_roots.clone())
+    // Same Windows opt-in as every root assembly site: delegated workers must
+    // not fail closed on Windows by default.
+    .with_windows_allow_unsandboxed(
+        yi_agent_runtime::config::windows_default_allow_unsandboxed()
+            && !effective.windows_strict_sandbox,
+    )
     .with_workspace(effective.workdir.clone())
     // The configured capacity must reach the coordinator; without this the
     // factory reports the trait default and the env var is inert.
@@ -806,6 +812,7 @@ mod tests {
             sandbox_promotable: true,
             sandbox: yi_agent_tools::SandboxMode::default(),
             sandbox_writable_roots: Vec::new(),
+            windows_strict_sandbox: false,
             skills_catalog_budget: 8192,
             skills_catalog_budget_explicit: true,
             model_injected: false,
@@ -996,6 +1003,7 @@ mod tests {
             sandbox_promotable: true,
             sandbox: yi_agent_tools::SandboxMode::default(),
             sandbox_writable_roots: Vec::new(),
+            windows_strict_sandbox: false,
             skills_catalog_budget: 8192,
             skills_catalog_budget_explicit: true,
             model_injected: false,
@@ -1052,6 +1060,7 @@ mod tests {
             sandbox_promotable: true,
             sandbox: yi_agent_tools::SandboxMode::default(),
             sandbox_writable_roots: Vec::new(),
+            windows_strict_sandbox: false,
             skills_catalog_budget: 8192,
             skills_catalog_budget_explicit: true,
             model_injected: false,
@@ -1280,6 +1289,45 @@ mod tests {
             factory.worker_config_model("ignored"),
             "model-s",
             "the baseline must resolve to the generic subagent entry"
+        );
+    }
+
+    /// Delegated workers must carry the same Windows opt-in as root assembly
+    /// sites, and must lose it when `windows_strict_sandbox` is enabled.
+    #[test]
+    fn the_attached_worker_factory_carries_the_windows_unsandboxed_opt_in() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = catalog_file(
+            directory.path(),
+            r#"{"models":[{"name":"S","provider":"openai","api_url":"https://s","model":"model-s","api_key":"k"}],"subagent_model":"S"}"#,
+        );
+        let cfg = base_config(directory.path());
+        let factory = super::build_worker_factory(
+            &cfg,
+            directory.path().join("runtime.sock"),
+            &yi_agent_runtime::models::load_catalog_from(&path),
+            &path,
+            &super::runtime_database_for(&cfg),
+        )
+        .expect("factory");
+        assert!(
+            factory.windows_allow_unsandboxed_for_test(),
+            "delegated workers must inherit the Windows unsandboxed opt-in"
+        );
+
+        let mut strict_cfg = cfg.clone();
+        strict_cfg.windows_strict_sandbox = true;
+        let strict_factory = super::build_worker_factory(
+            &strict_cfg,
+            directory.path().join("runtime.sock"),
+            &yi_agent_runtime::models::load_catalog_from(&path),
+            &path,
+            &super::runtime_database_for(&strict_cfg),
+        )
+        .expect("factory");
+        assert!(
+            !strict_factory.windows_allow_unsandboxed_for_test(),
+            "windows_strict_sandbox must switch off the worker opt-in"
         );
     }
 

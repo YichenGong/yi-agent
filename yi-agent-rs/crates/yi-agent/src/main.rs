@@ -1048,6 +1048,10 @@ fn build_headless_root_tools(
             yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
             config.sandbox,
             config.sandbox_promotable,
+        )
+        .with_windows_allow_unsandboxed(
+            yi_agent_runtime::config::windows_default_allow_unsandboxed()
+                && !config.windows_strict_sandbox,
         ),
         Vec::new(),
         // Headless has no runtime settings binding, so the dimension is frozen at
@@ -1062,6 +1066,10 @@ fn build_headless_root_tools(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
         config.sandbox_promotable,
+    )
+    .with_windows_allow_unsandboxed(
+        yi_agent_runtime::config::windows_default_allow_unsandboxed()
+            && !config.windows_strict_sandbox,
     );
     crate::tui::subagents::register_attached_root_tools(
         &mut registry,
@@ -1209,6 +1217,10 @@ fn build_tui_root_tools(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
         config.sandbox_promotable,
+    )
+    .with_windows_allow_unsandboxed(
+        yi_agent_runtime::config::windows_default_allow_unsandboxed()
+            && !config.windows_strict_sandbox,
     );
     let image_max_dim = yi_agent_runtime::bootstrap::image_dim_resolver(config, settings_binding);
     yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
@@ -1224,6 +1236,10 @@ fn build_tui_root_tools(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
         config.sandbox_promotable,
+    )
+    .with_windows_allow_unsandboxed(
+        yi_agent_runtime::config::windows_default_allow_unsandboxed()
+            && !config.windows_strict_sandbox,
     );
     crate::tui::subagents::register_attached_root_tools(
         &mut registry,
@@ -1867,6 +1883,10 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
             yi_agent_core::autonomy::YoloSwitch::new(false),
             config.sandbox,
             false,
+        )
+        .with_windows_allow_unsandboxed(
+            yi_agent_runtime::config::windows_default_allow_unsandboxed()
+                && !config.windows_strict_sandbox,
         ),
         config.sandbox_writable_roots.clone(),
         Vec::new(),
@@ -1878,6 +1898,10 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
             config.sandbox,
             &config.workdir,
             config.sandbox_writable_roots.clone(),
+        )
+        .with_windows_allow_unsandboxed(
+            yi_agent_runtime::config::windows_default_allow_unsandboxed()
+                && !config.windows_strict_sandbox,
         ),
     );
     yi_agent_tools::register_process_tools(&mut registry, process_manager.clone());
@@ -6101,6 +6125,7 @@ mod tests {
             sandbox_promotable: true,
             sandbox: yi_agent_tools::SandboxMode::WorkspaceWrite,
             sandbox_writable_roots: Vec::new(),
+            windows_strict_sandbox: false,
             skills_catalog_budget: 8192,
             skills_catalog_budget_explicit: false,
             model_injected: false,
