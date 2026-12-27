@@ -26,6 +26,7 @@ import {
   productVersionScript,
   parseProductVersionOutput,
   verifySignatureScript,
+  withUtf8Output,
   stageArtifacts,
   assertUpdaterPubkeyConfigured,
 } from "./package-npm-app-windows.mjs";
@@ -268,6 +269,16 @@ test("quoteCmdArg quotes only tokens that need it", () => {
   assert.equal(quoteCmdArg("a&b"), '"a&b"');
 });
 
+test("quoteCmdArg escapes % so cmd.exe never expands %VAR%", () => {
+  const quoted = quoteCmdArg("C:\\a%TEMP%b\\file");
+  assert.equal(quoted.includes("%TEMP%"), false, `bare %TEMP% leaked: ${quoted}`);
+  assert.equal(quoted, "C:\\a^%TEMP^%b\\file");
+  // Carets are literal inside double quotes, so spaces force quoting of each
+  // segment while the escaped `%` stays outside the quotes.
+  assert.equal(quoteCmdArg("C:\\a b%TEMP%c"), '"C:\\a b"^%TEMP^%c');
+  assert.equal(quoteCmdArg("a%TEMP%b"), "a^%TEMP^%b");
+});
+
 test("redactArgs masks password and client-secret values", () => {
   assert.deepEqual(
     redactArgs(["sign", "/f", "cert.pfx", "/p", "s3cr3t", "a.exe"]),
@@ -301,6 +312,23 @@ test("verifySignatureScript checks Authenticode status for every file", () => {
   assert.match(script, /Status -ne 'Valid'/);
   assert.match(script, /C:\\b''c\.msi/);
   assert.match(script, /exit 1/);
+});
+
+test("withUtf8Output prepends UTF-8 PowerShell output encoding", () => {
+  const script = withUtf8Output(productVersionScript(["C:\\a b\\setup.exe"]));
+  assert.ok(
+    script.includes("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"),
+    `missing console encoding in: ${script}`
+  );
+  assert.ok(
+    script.includes("$OutputEncoding = [System.Text.Encoding]::UTF8"),
+    `missing pipeline encoding in: ${script}`
+  );
+  // The preamble must run before the probe so paths come back as UTF-8.
+  assert.ok(
+    script.indexOf("[Console]::OutputEncoding") < script.indexOf("Get-Item"),
+    `encoding must precede the probe: ${script}`
+  );
 });
 
 test("stageArtifacts copies files and .sha256 into release and npm installer dirs", () => {
@@ -339,6 +367,68 @@ test("stageArtifacts copies files and .sha256 into release and npm installer dir
         .trim();
       assert.equal(sha, sha256Hex(Buffer.from("nsis-bytes")));
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stageArtifacts removes stale installers from the npm installer dir", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "yi-agent-stage-stale-"));
+  try {
+    const srcDir = path.join(root, "src");
+    fs.mkdirSync(srcDir, { recursive: true });
+    const nsis = path.join(srcDir, "yi-agent_0.1.10_x64-setup.exe");
+    const msi = path.join(srcDir, "yi-agent_0.1.10_x64_en-US.msi");
+    fs.writeFileSync(nsis, "nsis-bytes");
+    fs.writeFileSync(msi, "msi-bytes");
+
+    const releaseDir = path.join(root, "dist");
+    const npmInstallerDir = path.join(root, "platforms", "win32-x64", "installer");
+    fs.mkdirSync(npmInstallerDir, { recursive: true });
+    fs.mkdirSync(releaseDir, { recursive: true });
+    const staleNames = [
+      "yi-agent_0.1.9_x64-setup.exe",
+      "yi-agent_0.1.9_x64_en-US.msi",
+      "yi-agent_0.1.9_x64-setup.exe.sha256",
+      "yi-agent_0.1.9_x64-setup.exe.sig",
+    ];
+    for (const name of staleNames) {
+      fs.writeFileSync(path.join(npmInstallerDir, name), "stale");
+      fs.writeFileSync(path.join(releaseDir, name), "release-kept");
+    }
+    // Unrelated files must survive the cleanup.
+    fs.writeFileSync(path.join(npmInstallerDir, "README.md"), "keep me");
+
+    stageArtifacts({
+      sources: [nsis, msi],
+      releaseDir,
+      npmInstallerDir,
+    });
+
+    for (const name of staleNames) {
+      assert.equal(
+        fs.existsSync(path.join(npmInstallerDir, name)),
+        false,
+        `stale ${name} survived in npm installer dir`
+      );
+      assert.equal(
+        fs.existsSync(path.join(releaseDir, name)),
+        true,
+        `release dir file ${name} should not be pruned`
+      );
+    }
+    assert.equal(fs.readFileSync(path.join(npmInstallerDir, "README.md"), "utf8"), "keep me");
+    assert.equal(
+      fs.readFileSync(path.join(npmInstallerDir, "yi-agent_0.1.10_x64-setup.exe"), "utf8"),
+      "nsis-bytes"
+    );
+    assert.equal(
+      fs.readFileSync(
+        path.join(npmInstallerDir, "yi-agent_0.1.10_x64-setup.exe.sha256"),
+        "utf8"
+      ).trim(),
+      sha256Hex(Buffer.from("nsis-bytes"))
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

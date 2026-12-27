@@ -325,6 +325,12 @@ impl Tool for BashTool {
         // 上 tokio 无此方法，进程树回收走 Job Object（设计 §3.5）。
         #[cfg(unix)]
         cmd.process_group(0);
+        // Windows: spawn suspended so the child cannot run before it is in the
+        // Job Object (otherwise a fast-starting tree can spawn descendants that
+        // escape the job). Resumed right after `assign_child` below.
+        #[cfg(windows)]
+        crate::process_group::configure_tokio_no_window_suspended(&mut cmd);
+        #[cfg(not(windows))]
         crate::process_group::configure_tokio_no_window(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -341,19 +347,16 @@ impl Tool for BashTool {
         let child_pgid = child.id();
         #[cfg(windows)]
         let mut pgid_guard = {
-            let job = match WinJobHandle::new(true) {
-                Ok(job) => match job.assign_child(&child) {
-                    Ok(()) => Some(job),
-                    Err(e) => {
-                        // Host job may forbid breakaway; degrade to killing the
-                        // direct child only.
-                        tracing::warn!(error = %e, "bash: AssignProcessToJobObject failed; falling back to direct child kill");
-                        None
-                    }
-                },
+            // Adopt the still-suspended child into its Job Object, then resume it.
+            // Assignment failure or a failed resume terminates the suspended
+            // child inside the helper; surface that as a spawn failure instead
+            // of continuing with a dead process.
+            let job = match crate::process_group::assign_suspended_child(&mut child, true) {
+                Ok(job) => job,
                 Err(e) => {
-                    tracing::warn!(error = %e, "bash: CreateJobObjectW failed; falling back to direct child kill");
-                    None
+                    tracing::warn!(error = %e, "bash: could not adopt the suspended child into its Job Object");
+                    let _ = tx.send(ToolEvent::Exit { code: Some(-1) }).await;
+                    return ToolsError::Io(e).into();
                 }
             };
             ProcessGroupGuard::with_windows_job(job)
@@ -682,9 +685,24 @@ impl Tool for BashTool {
             // command may move the persistent session cwd.
             if exit == 0 {
                 if let Some(new_cwd) = sentinel_cwd {
-                    self.ctx.set_cwd(new_cwd);
-                } else if let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd) {
-                    self.ctx.set_cwd(new_cwd);
+                    if crate::shell::windows::is_valid_filesystem_cwd(&new_cwd) {
+                        self.ctx.set_cwd(new_cwd);
+                    } else {
+                        tracing::warn!(
+                            path = %new_cwd.display(),
+                            "ignoring non-filesystem cwd from shell sentinel"
+                        );
+                    }
+                } else {
+                    // Legacy fallback: parse a standalone `cd <dir>` from the
+                    // command. Unix-only — Windows reports cwd via the sentinel
+                    // (which is now suppressed for non-FileSystem providers), so
+                    // falling back to regex parsing there would let `cd Env:\`
+                    // brick the session cwd.
+                    #[cfg(not(windows))]
+                    if let Some(new_cwd) = parse_standalone_cd_target(&args.command, &cwd) {
+                        self.ctx.set_cwd(new_cwd);
+                    }
                 }
             }
             ToolResult::text(format!(
@@ -719,9 +737,11 @@ async fn stop_local(child: &mut tokio::process::Child, job: Option<&WinJobHandle
     #[cfg(windows)]
     if job.is_none() {
         // No Job Object could own the tree; `taskkill /T` is the fallback that
-        // still reaps grandchildren before we kill the direct child.
+        // still reaps grandchildren before we kill the direct child. Await it
+        // instead of running `.status()` synchronously: a blocking `taskkill`
+        // would stall a Tokio worker thread for the duration of the kill.
         if let Some(pid) = child.id() {
-            crate::process_group::terminate_process_tree_fallback(pid);
+            crate::process_group::terminate_process_tree_fallback_async(pid).await;
         }
     }
     if let Some(pgid) = child.id() {
@@ -814,6 +834,9 @@ fn snap_to_char_boundary(buf: &[u8], offset: usize) -> usize {
 
 /// Parse the last `cd <dir>` target from a command string.
 /// Returns None if there's no cd command.
+///
+/// Unix-only: Windows determines cwd through the PowerShell sentinel instead.
+#[cfg(not(windows))]
 fn parse_standalone_cd_target(
     cmd: &str,
     current_cwd: &std::path::Path,

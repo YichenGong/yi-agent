@@ -277,10 +277,24 @@ export function planSigning(env, files) {
 
 /// Quotes one argument for a `cmd.exe /c` command line. Simple tokens are left
 /// bare; anything with whitespace or cmd metacharacters is double-quoted.
+/// `%` needs special handling: cmd.exe expands `%VAR%` even inside double
+/// quotes, and a caret is literal inside quotes, so each `%` is emitted as `^%`
+/// OUTSIDE the quotes (segments are quoted individually when needed).
 export function quoteCmdArg(arg) {
   const s = String(arg);
-  if (s.length > 0 && !/[\s"&|<>^()!]/.test(s)) return s;
-  return `"${s.replace(/"/g, '""')}"`;
+  if (s.length > 0 && !/[\s"&|<>^()!%]/.test(s)) return s;
+  if (!s.includes("%")) return `"${s.replace(/"/g, '""')}"`;
+  const segments = s.split("%");
+  let out = "";
+  for (let i = 0; i < segments.length; i++) {
+    if (i > 0) out += "^%";
+    const seg = segments[i];
+    if (seg.length === 0) continue;
+    out += /[\s"&|<>^()!]/.test(seg)
+      ? `"${seg.replace(/"/g, '""')}"`
+      : seg;
+  }
+  return out;
 }
 
 /// Plan how to invoke a tool. `.exe` tools (cargo, powershell, signtool,
@@ -329,6 +343,16 @@ function psQuote(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
+/// Preamble injected into every PowerShell probe so non-ASCII paths round-trip
+/// as UTF-8 instead of PowerShell 5.1's OEM code page (garbled output).
+export const PS_UTF8_PREAMBLE =
+  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ";
+
+/// Wrap a PowerShell script with the UTF-8 output preamble.
+export function withUtf8Output(script) {
+  return `${PS_UTF8_PREAMBLE}${String(script ?? "")}`;
+}
+
 /// PowerShell script that prints `<path>\t<ProductVersion>` for each PE file.
 export function productVersionScript(paths) {
   const lines = ["$ErrorActionPreference = 'Stop'"];
@@ -368,20 +392,65 @@ export function verifySignatureScript(paths) {
   return lines.join("\n");
 }
 
+/// Remove installer payload files left over from a previous release so the npm
+/// platform package never ships stale `*-setup.exe`, `*.msi`, `*.sha256` or
+/// `*.sig` files alongside the freshly staged ones. Unrelated files are kept.
+/// Returns the removed file names.
+export function pruneStaleInstallers(
+  dir,
+  fsImpl = { readdirSync, rmSync }
+) {
+  const removed = [];
+  let names = [];
+  try {
+    names = fsImpl.readdirSync(dir);
+  } catch (_) {
+    return removed;
+  }
+  for (const name of names) {
+    if (
+      !(
+        /\.msi$/i.test(name) ||
+        /-setup\.exe$/i.test(name) ||
+        /\.sha256$/i.test(name) ||
+        /\.sig$/i.test(name)
+      )
+    ) {
+      continue;
+    }
+    try {
+      fsImpl.rmSync(join(dir, name), { force: true });
+      removed.push(name);
+    } catch (_) {
+      // best effort: a locked file must not abort staging
+    }
+  }
+  return removed;
+}
+
 /// Compute the destination file paths and copy the artifacts plus their
 /// `.sha256` sidecars into both the release dir and the npm installer dir.
+/// Stale installers in `npmInstallerDir` are pruned first.
 /// `sha256HexFn` is injectable for tests.
 export function stageArtifacts({
   sources,
   releaseDir,
   npmInstallerDir,
   sha256HexFn = sha256Hex,
-  fsImpl = { mkdirSync, copyFileSync, writeFileSync, readFileSync },
+  fsImpl = {
+    mkdirSync,
+    copyFileSync,
+    writeFileSync,
+    readFileSync,
+    readdirSync,
+    rmSync,
+  },
 }) {
   const staged = [];
   for (const dir of [releaseDir, npmInstallerDir]) {
     fsImpl.mkdirSync(dir, { recursive: true });
   }
+  pruneStaleInstallers(npmInstallerDir, fsImpl);
   for (const src of sources) {
     const name = src.split(/[\\/]/).pop();
     const digest = sha256HexFn(fsImpl.readFileSync(src));
@@ -471,7 +540,7 @@ export function clearStaleExternalBin(targetDir) {
   }
 }
 
-function runPowerShell(script) {
+export function runPowerShell(script) {
   const shell = process.platform === "win32" ? "powershell.exe" : "pwsh";
   return capture(shell, [
     "-NoProfile",
@@ -479,7 +548,7 @@ function runPowerShell(script) {
     "-ExecutionPolicy",
     "Bypass",
     "-Command",
-    script,
+    withUtf8Output(script),
   ]);
 }
 

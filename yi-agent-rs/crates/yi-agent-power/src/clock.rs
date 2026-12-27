@@ -53,21 +53,11 @@ fn platform_monotonic() -> Option<Duration> {
 
 #[cfg(windows)]
 fn platform_monotonic() -> Option<Duration> {
-    // `QueryUnbiasedInterruptTime` 返回自开机以来 **排除系统睡眠时间** 的
-    // 100 纳秒计数——这与 macOS `CLOCK_MONOTONIC_RAW`（含睡眠）语义相反：
-    // 唤醒后它停走，`is_suspicious` 正是靠「墙钟涨了但 mono 没涨」识别
-    // 被挂起/睡眠，进而降级到墙钟。所以这里只用原始未偏置中断时间。
-    let mut unbiased_time: u64 = 0;
-    // SAFETY: `unbiased_time` 是本地可写 u64，由 API 填充；返回 0 表示失败。
-    let ok = unsafe {
-        windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime(
-            &mut unbiased_time,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    Some(Duration::from_nanos(unbiased_time.saturating_mul(100)))
+    // `GetTickCount64` includes system sleep/hibernation time, matching
+    // Linux `CLOCK_BOOTTIME` and macOS `CLOCK_MONOTONIC_RAW` so grace
+    // periods advance across sleep without false TrustGuard degradation.
+    let ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    Some(Duration::from_millis(ms))
 }
 
 #[cfg(not(any(unix, windows)))]

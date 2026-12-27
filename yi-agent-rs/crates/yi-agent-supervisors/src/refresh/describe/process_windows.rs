@@ -13,8 +13,9 @@
 
 use std::io::{self, Read};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::win_job::WinJob;
 
@@ -24,6 +25,19 @@ use super::{DescribeError, ObservedExit};
 const READER_CHUNK_BYTES: usize = 8 * 1024;
 /// 每根流在线程间最多排队多少块（约 128KiB），防止插件狂写时无限吃内存。
 const READER_QUEUE_DEPTH: usize = 16;
+/// 收口时等读线程退出的总上限。树已确认终止时正常情况下读线程立刻
+/// 拿到 EOF；只有逃逸的后代仍握着管道写端才会卡住，绝不能无限等。
+const READER_JOIN_DEADLINE: Duration = Duration::from_secs(2);
+
+/// 一个输出读线程，外加它的完成信号。
+///
+/// `done` 的发送端被移进线程，线程循环结束时发 `()`（panic 时随栈展开
+/// drop，`recv_timeout` 得到 `Disconnected`）。收口时用它做有界等待，
+/// 不会因为卡在管道上的线程把 `cleanup()` 永远挂住。
+struct ReaderHandle {
+    join: JoinHandle<()>,
+    done: mpsc::Receiver<()>,
+}
 
 /// 一次自述的直接子进程、其 Job Object 与输出读端。`Drop` 兜底收口。
 pub(super) struct ChildSession {
@@ -39,34 +53,40 @@ pub(super) struct ChildSession {
     pub(super) stdout: Option<WindowsPipe>,
     pub(super) stderr: Option<WindowsPipe>,
 
-    readers: Vec<JoinHandle<()>>,
+    readers: Vec<ReaderHandle>,
 }
 
 impl ChildSession {
     pub(super) fn spawn(command: &str) -> Result<Self, DescribeError> {
-        // Job Object 分配失败不是致命错误：降级为直接杀子进程，并留下 warning。
-        let job = match WinJob::new(true) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "could not create a Job Object for the plugin; falling back to killing only the direct child"
-                );
-                None
-            }
-        };
-
         let mut command = Command::new(command);
         command
             .arg("manifest")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        yi_agent_paths::process_util::configure_no_window(&mut command);
-        let child = command.spawn().map_err(|source| DescribeError::Io {
+        // 挂起 spawn：子进程在进 Job Object 之前一步也不能跑，否则它抢先
+        // 拉起的后代不在 job 里，收口就收不到（spawn -> assign 竞态）。
+        crate::win_job::configure_suspended_no_window(&mut command);
+        let mut child = command.spawn().map_err(|source| DescribeError::Io {
             stage: "spawn the plugin",
             source,
         })?;
+
+        // 创建 job、按 pid 分配、再恢复主线程。helper 在分配/恢复失败时会把
+        // 仍挂起的子进程杀掉并返回错误——此时子进程已经死了，绝不能继续
+        // 用一个死进程冒充已启动的插件；创建 job 失败则会降级为无 job 继续
+        // 运行（`Ok(None)`），只杀直接子进程。
+        let job = crate::win_job::adopt_suspended_child(&mut child, true).map_err(|source| {
+            DescribeError::Io {
+                stage: "adopt the plugin into a Job Object",
+                source,
+            }
+        })?;
+        if job.is_none() {
+            tracing::warn!(
+                "could not create a Job Object for the plugin; falling back to killing only the direct child"
+            );
+        }
 
         // spawn 成功之后**立刻**进 guard：后续任何一步失败都走同一套清理。
         let mut session = Self {
@@ -78,18 +98,6 @@ impl ChildSession {
             stderr: None,
             readers: Vec::new(),
         };
-
-        // 加入 job 失败同样降级：不能把未纳入 job 的进程当作已托管。
-        if let Some(active) = session.job.as_ref() {
-            let pid = session.child.as_ref().expect("just spawned").id();
-            if let Err(error) = active.assign_pid(pid) {
-                tracing::warn!(
-                    %error,
-                    "could not assign the plugin to its Job Object; falling back to killing only the direct child"
-                );
-                session.job = None;
-            }
-        }
 
         let taken = (|| -> Result<(), DescribeError> {
             let child = session.child.as_mut().expect("just spawned");
@@ -195,13 +203,28 @@ impl ChildSession {
             }
         }
 
-        // 4. 读线程：只有确认整棵树已经死掉才 join。否则逃逸的后代可能仍握着
-        //    管道写端，join 会把清理永远挂住——此时 detach 并留下 warning。
+        // 4. 读线程：有界等待，绝不能被逃逸的句柄永久挂住。只有确认整棵树
+        //    已经死掉才尝试 join——否则后代可能仍握着管道写端。即便树已确认
+        //    终止，也只在 READER_JOIN_DEADLINE 内等完成信号；到期仍未完成的
+        //    读线程 detach 并留 warning。
         let readers = std::mem::take(&mut self.readers);
         if tree_terminated {
+            let deadline = Instant::now() + READER_JOIN_DEADLINE;
             for reader in readers {
-                if reader.join().is_err() {
-                    tracing::warn!("plugin output reader thread panicked during cleanup");
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match reader.done.recv_timeout(remaining) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                        if reader.join.join().is_err() {
+                            tracing::warn!("plugin output reader thread panicked during cleanup");
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        tracing::warn!(
+                            "plugin output reader thread did not finish within {:?}; detaching it",
+                            READER_JOIN_DEADLINE
+                        );
+                        drop(reader.join);
+                    }
                 }
             }
         } else if !readers.is_empty() {
@@ -209,6 +232,9 @@ impl ChildSession {
                 readers = readers.len(),
                 "plugin process tree termination was not confirmed; detaching output readers"
             );
+            for reader in readers {
+                drop(reader.join);
+            }
         }
 
         // 5. 回收直接子进程。确认已死才阻塞 wait，否则只做一次非阻塞尝试。
@@ -332,8 +358,9 @@ impl Read for WindowsPipe {
 fn spawn_reader(
     pipe: impl Read + Send + 'static,
     name: &str,
-) -> Result<(WindowsPipe, JoinHandle<()>), DescribeError> {
+) -> Result<(WindowsPipe, ReaderHandle), DescribeError> {
     let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(READER_QUEUE_DEPTH);
+    let (done_sender, done_receiver) = mpsc::channel::<()>();
     let reader = std::thread::Builder::new()
         .name(format!("plugin-{name}-reader"))
         .spawn(move || {
@@ -355,10 +382,19 @@ fn spawn_reader(
                     }
                 }
             }
+            // 完成信号：正常退出或被丢弃时发送；panic 时 sender 随栈展开
+            // drop，收口端得到 Disconnected，同样视为结束。
+            let _ = done_sender.send(());
         })
         .map_err(|source| DescribeError::Io {
             stage: "start the plugin output reader",
             source,
         })?;
-    Ok((WindowsPipe::new(receiver), reader))
+    Ok((
+        WindowsPipe::new(receiver),
+        ReaderHandle {
+            join: reader,
+            done: done_receiver,
+        },
+    ))
 }

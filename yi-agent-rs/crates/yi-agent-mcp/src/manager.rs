@@ -805,19 +805,26 @@ async fn connect(cfg: &ServerConfig) -> Result<Client> {
             use rmcp::transport::TokioChildProcess;
 
             // Windows 上 `npx`/`uvx` 是 .cmd shim，直接 CreateProcess 找不到；
-            // 先按 PATH + PATHEXT 解析，.cmd/.bat 再包一层 cmd.exe /D /S /C。
+            // 先按 PATH + PATHEXT 解析，.cmd/.bat 再包一层 cmd.exe /E:ON /V:OFF /D /S /C。
             #[cfg(windows)]
-            let (program, args) = resolve_windows_stdio_command(
-                &command,
-                &args,
-                std::env::var_os("PATH").as_deref(),
-                std::env::var_os("PATHEXT").as_deref(),
-            );
+            let (program, args) = {
+                ensure_cmd_safe_input(&command, &args)?;
+                // server 自己的 `env` 里覆盖的 PATH/PATHEXT 优先于进程环境变量。
+                let (path_override, pathext_override) = windows_path_pathext_from_env(&env);
+                let path_fallback = std::env::var_os("PATH");
+                let pathext_fallback = std::env::var_os("PATHEXT");
+                resolve_windows_stdio_command(
+                    &command,
+                    &args,
+                    path_override.as_deref().or(path_fallback.as_deref()),
+                    pathext_override.as_deref().or(pathext_fallback.as_deref()),
+                )
+            };
             #[cfg(not(windows))]
             let (program, args) = (command, args);
 
             let mut cmd = tokio::process::Command::new(&program);
-            // Windows 上 `cmd.exe /D /S /C "<line>"` 的命令行必须原样拼进
+            // Windows 上 `cmd.exe /E:ON /V:OFF /D /S /C "<line>"` 的命令行必须原样拼进
             // CreateProcess 的命令行：`Command::args` 会按 CommandLineToArgvW
             // 重新转义，把内嵌双引号写成 `\"`，cmd.exe 就再也认不出命令。
             #[cfg(windows)]
@@ -867,18 +874,26 @@ async fn connect(cfg: &ServerConfig) -> Result<Client> {
 }
 
 /// 按 `PATH` + `PATHEXT` 解析 Windows stdio 命令，并把 `.cmd`/`.bat` shim
-/// 包进 `cmd.exe /D /S /C`。
+/// 包进 `cmd.exe /E:ON /V:OFF /D /S /C`（强制命令扩展、关闭延迟展开）。
 ///
 /// Windows 上 `npx`、`uvx` 这类 npm/pipx 入口是 `.cmd` 批处理，CreateProcess
 /// 既不会补扩展名也不会执行批处理：不解析就会以「找不到文件」失败。规则：
-/// - 命令带路径分隔符或是绝对路径：存在则原样使用；按扩展名决定是否包 cmd。
-/// - 命令已有扩展名（`.`）：不补 PATHEXT；但 `.cmd`/`.bat` 例外——先在 `PATH`
+/// - `PATH` 项先 `trim()` 再剥掉首尾成对双引号（`"C:\Program Files\nodejs"`）。
+/// - 显式路径（含 `/` 或 `\`）：
+///   - 已带已知 `PATHEXT` 扩展名（默认 `.COM;.EXE;.BAT;.CMD`）或 `.cmd`/`.bat`：
+///     存在才用；`.cmd`/`.bat` 包 `cmd.exe`，其它（`.exe`…）原样返回。
+///   - 否则按 `PATHEXT` 顺序探测 `<path><ext>`：`./node_modules/.bin/my-mcp`
+///     旁边是 POSIX shim `my-mcp` 与 `my-mcp.cmd` 时解析到 `my-mcp.cmd` 并包
+///     `cmd.exe`，而不是把 POSIX 脚本交给 CreateProcess。
+/// - 含 `.` 的裸命令名（如 `foo.bar`）：只有已经以已知 `PATHEXT` 扩展名（或
+///   `.cmd`/`.bat`）结尾时才跳过补扩展名；否则同样按 `PATHEXT` 探测
+///   `foo.bar.exe` / `foo.bar.cmd` 等。显式写全的 `.cmd`/`.bat` 先在 `PATH`
 ///   里按大小写不敏感解析成完整路径（找不到就用原名），仍然包 `cmd.exe`。
-///   其它扩展名（`.exe`/`.js`…）原样返回交给 OS。
 /// - 裸命令名：按 `PATH` 顺序、每个目录内按 `PATHEXT` 顺序查找
 ///   （未设 `PATHEXT` 时用 Windows 默认 `.COM;.EXE;.BAT;.CMD`）。
-/// - 命中的是 `.cmd`/`.bat` ⇒ `("cmd.exe", ["/D", "/S", "/C", line])`，
-///   `line` 整体再用一对引号包住（`/S /C` 会剥掉最外层引号）。
+/// - 命中的是 `.cmd`/`.bat` ⇒ `("cmd.exe", ["/E:ON", "/V:OFF", "/D", "/S", "/C", line])`，
+///   `line` 整体再用一对引号包住（`/S /C` 会剥掉最外层引号），参数由
+///   [`quote_cmd_arg`] 做 `cmd.exe` + `CommandLineToArgvW` 双层安全转义。
 /// - 找不到 ⇒ 原样返回，让 OS 给出原本的错误，而不是伪造一个失败。
 pub fn resolve_windows_stdio_command(
     command: &str,
@@ -887,15 +902,29 @@ pub fn resolve_windows_stdio_command(
     pathext_env: Option<&std::ffi::OsStr>,
 ) -> (String, Vec<String>) {
     let unchanged = || (command.to_string(), args.to_vec());
+    let pathext = pathext_extensions(pathext_env);
 
-    // 显式路径：存在就按扩展名决定用法；不存在则原样返回。
+    // 显式路径：已带可执行扩展名就直接按它；否则按 PATHEXT 探测兄弟文件
+    // （例如 npm 在 POSIX `my-mcp` 旁边放的 `my-mcp.cmd`）。
     let looks_like_path = command.contains('/') || command.contains('\\');
     if looks_like_path {
-        if !std::path::Path::new(command).exists() {
+        if has_known_pathext_extension(command, &pathext) {
+            if !std::path::Path::new(command).exists() {
+                return unchanged();
+            }
+            if is_cmd_or_bat(command) {
+                return wrap_cmd_shim(command, args);
+            }
             return unchanged();
         }
-        if is_cmd_or_bat(command) {
-            return wrap_cmd_shim(command, args);
+        for ext in &pathext {
+            let candidate = format!("{command}{ext}");
+            if let Some(full) = existing_file_case_insensitive(std::path::Path::new(&candidate)) {
+                if is_cmd_or_bat(&candidate) {
+                    return wrap_cmd_shim(&full, args);
+                }
+                return (full, args.to_vec());
+            }
         }
         return unchanged();
     }
@@ -905,16 +934,13 @@ pub fn resolve_windows_stdio_command(
         .or_else(|| std::env::var_os("PATH").map(|v| v.to_string_lossy().into_owned()))
         .unwrap_or_default();
 
-    // 已带扩展名：不再补 PATHEXT。安全例外是 `.cmd`/`.bat`：即使写全了扩展名，
-    // CreateProcess 也不能直接执行批处理，必须包 `cmd.exe /D /S /C`。
-    // 先在 PATH 里按大小写不敏感匹配解析成完整路径；解析不到就把原名交给
-    // cmd.exe，由 shell 按自身的 PATH 再找一次。
-    if command.contains('.') {
+    // 含 `.` 且扩展名已属于 PATHEXT：不再补 PATHEXT。安全例外是 `.cmd`/`.bat`：
+    // 即使写全了扩展名，CreateProcess 也不能直接执行批处理，必须包
+    // `cmd.exe /E:ON /V:OFF /D /S /C`。先在 PATH 里按大小写不敏感匹配解析成完整路径；
+    // 解析不到就把原名交给 cmd.exe，由 shell 按自身的 PATH 再找一次。
+    if command.contains('.') && has_known_pathext_extension(command, &pathext) {
         if is_cmd_or_bat(command) {
-            let resolved = path_env
-                .split(';')
-                .map(str::trim)
-                .filter(|d| !d.is_empty())
+            let resolved = windows_path_dirs(&path_env)
                 .find_map(|dir| {
                     let dir_path = std::path::Path::new(dir);
                     find_entry_case_insensitive(dir_path, command)
@@ -926,15 +952,11 @@ pub fn resolve_windows_stdio_command(
         return unchanged();
     }
 
-    let pathext = pathext_env
-        .map(|v| v.to_string_lossy().into_owned())
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
-
-    // PATH 顺序为主、PATHEXT 顺序为次，与 cmd 自身查找一致。
-    for dir in path_env.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+    // 裸命令名，或含 `.` 但扩展名不在 PATHEXT（如 `foo.bar`）：PATH 顺序为主、
+    // PATHEXT 顺序为次，与 cmd 自身查找一致。
+    for dir in windows_path_dirs(&path_env) {
         let dir_path = std::path::Path::new(dir);
-        for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        for ext in &pathext {
             let wanted = format!("{command}{ext}");
             if let Some(actual) = find_entry_case_insensitive(dir_path, &wanted) {
                 let full = dir_path.join(&actual).to_string_lossy().into_owned();
@@ -947,6 +969,113 @@ pub fn resolve_windows_stdio_command(
         }
     }
     unchanged()
+}
+
+/// Windows 默认的 `PATHEXT`（未设或被清空时使用）。
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// 解析 `PATHEXT` 成扩展名列表；缺省/空白时回退 Windows 默认值。
+fn pathext_extensions(pathext_env: Option<&std::ffi::OsStr>) -> Vec<String> {
+    let raw = pathext_env
+        .map(|v| v.to_string_lossy().into_owned())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PATHEXT.to_string());
+    raw.split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            if e.starts_with('.') {
+                e.to_string()
+            } else {
+                format!(".{e}")
+            }
+        })
+        .collect()
+}
+
+/// 命令名是否已带某个已知可执行扩展名。`.cmd`/`.bat` 恒视为已知：批处理
+/// 必须包 `cmd.exe`，不能因为用户自定义的 `PATHEXT` 少了 `.CMD` 就漏掉。
+fn has_known_pathext_extension(name: &str, pathext: &[String]) -> bool {
+    if is_cmd_or_bat(name) {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    pathext
+        .iter()
+        .any(|ext| lower.ends_with(&ext.to_lowercase()))
+}
+
+/// 按 `;` 切分 `PATH`，每项 `trim()` 后剥掉首尾成对双引号。
+///
+/// Windows 允许 `PATH` 项写成 `"C:\Program Files\nodejs"`，不剥引号会把引号
+/// 当成目录名的一部分，`read_dir` 必然失败。
+fn windows_path_dirs(path_env: &str) -> impl Iterator<Item = &str> {
+    path_env
+        .split(';')
+        .map(str::trim)
+        .map(strip_surrounding_quotes)
+        .filter(|d| !d.is_empty())
+}
+
+fn strip_surrounding_quotes(dir: &str) -> &str {
+    let dir = dir.trim();
+    match dir.strip_prefix('"') {
+        Some(inner) => inner.strip_suffix('"').map(str::trim).unwrap_or(dir),
+        None => dir,
+    }
+}
+
+/// 候选路径若在磁盘上存在，返回其真实路径（文件名大小写不敏感匹配）。
+fn existing_file_case_insensitive(candidate: &std::path::Path) -> Option<String> {
+    if let Some(parent) = candidate.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(name) = candidate.file_name().and_then(|n| n.to_str())
+        && let Some(actual) = find_entry_case_insensitive(parent, name)
+    {
+        return Some(parent.join(actual).to_string_lossy().into_owned());
+    }
+    if candidate.is_file() {
+        return Some(candidate.to_string_lossy().into_owned());
+    }
+    None
+}
+
+/// 从 server 的 `env` 里按大小写不敏感取出 `PATH` / `PATHEXT` 覆盖值。
+///
+/// 配置里可能写成 `Path` / `pathext`（Windows 环境变量名大小写不敏感）；
+/// `None` 表示未覆盖，调用方回退到进程环境变量。
+// 生产路径只在 Windows 编译；测试在所有平台上验证这个纯函数。
+#[cfg(any(windows, test))]
+fn windows_path_pathext_from_env(
+    env: &std::collections::BTreeMap<String, String>,
+) -> (Option<std::ffi::OsString>, Option<std::ffi::OsString>) {
+    let pick = |key: &str| {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| std::ffi::OsString::from(v.as_str()))
+    };
+    (pick("PATH"), pick("PATHEXT"))
+}
+
+/// 校验命令/参数不含会被 `cmd.exe` 当作命令分隔的控制字符。
+///
+/// `\r` / `\n` 会截断命令行并可能拼出第二条命令，`\0` 会被 CreateProcess
+/// 截断；这些字符无法在 `cmd.exe /C` 命令行里安全表示，直接拒绝而不是交给
+/// shell。`quote_cmd_arg` 里还有一层剥离兜底。
+#[cfg(any(windows, test))]
+fn ensure_cmd_safe_input(command: &str, args: &[String]) -> Result<()> {
+    fn check(label: &str, value: &str) -> Result<()> {
+        if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err(anyhow!(
+                "{label} contains a control character (CR/LF/NUL) that cmd.exe cannot quote safely"
+            ));
+        }
+        Ok(())
+    }
+    check("stdio MCP command", command)?;
+    for (i, arg) in args.iter().enumerate() {
+        check(&format!("stdio MCP argument #{i}"), arg)?;
+    }
+    Ok(())
 }
 
 fn is_cmd_or_bat(name: &str) -> bool {
@@ -967,7 +1096,7 @@ fn find_entry_case_insensitive(dir: &std::path::Path, wanted: &str) -> Option<St
     None
 }
 
-/// 识别 [`wrap_cmd_shim`] 产出的 `/D /S /C "<line>"` 参数形态，返回
+/// 识别 [`wrap_cmd_shim`] 产出的 `/E:ON /V:OFF /D /S /C "<line>"` 参数形态，返回
 /// `(前缀参数, 整条命令行)`。
 ///
 /// 调用方（Windows 上的 [`connect`]）必须把前缀参数用 `arg()` 传入、把整条
@@ -976,25 +1105,38 @@ fn find_entry_case_insensitive(dir: &std::path::Path, wanted: &str) -> Option<St
 /// `cmd.exe /S /C` 只认原始文本——不这样做，每个 `.cmd`/`.bat` MCP server 都会
 /// 在启动时失败。
 ///
-/// 只认 `/D /S /C` + 外层带引号的形态（即 `wrap_cmd_shim` 的产物）；配置里
+/// 只认 `/E:ON /V:OFF /D /S /C` + 外层带引号的形态（即 `wrap_cmd_shim` 的产物）；配置里
 /// 直接写 `cmd.exe` 加其它参数时保持普通 `args()` 语义。
 // 生产路径只在 Windows 编译；测试在所有平台上验证这个纯函数。
 #[cfg(any(windows, test))]
 fn cmd_shim_parts<'a>(program: &str, args: &'a [String]) -> Option<(&'a [String], &'a str)> {
-    if !program.eq_ignore_ascii_case("cmd.exe") || args.len() != 4 {
+    if !program.eq_ignore_ascii_case("cmd.exe") || args.len() != 6 {
         return None;
     }
-    if args[0] != "/D" || args[1] != "/S" || args[2] != "/C" {
+    if args[0] != "/E:ON"
+        || args[1] != "/V:OFF"
+        || args[2] != "/D"
+        || args[3] != "/S"
+        || args[4] != "/C"
+    {
         return None;
     }
-    let line = args[3].as_str();
+    let line = args[5].as_str();
     if line.len() < 2 || !line.starts_with('"') || !line.ends_with('"') {
         return None;
     }
-    Some((&args[..3], line))
+    Some((&args[..5], line))
 }
 
-/// `.cmd`/`.bat` 包 `cmd.exe /D /S /C <line>`。
+/// `.cmd`/`.bat` 包 `cmd.exe /E:ON /V:OFF /D /S /C <line>`。
+///
+/// `/E:ON` 强制启用命令扩展（`%cd:~,%` 的零长度子串展开依赖它，注册表/策略/AutoRun
+/// 都可能把 `EnableExtensions` 关掉）；`/V:OFF` 强制关闭延迟展开，否则宿主 AutoRun
+/// 里的 `/V:ON` 会让参数中的 `!VAR!` 被展开。Rust std 生成 `cmd.exe` 批处理命令行时
+/// 同样固定带上 `/e:ON /v:OFF`。
+///
+/// 注意参数重建后交给 `.cmd`/`.bat`，批处理内部还会按 `;`/`,` 重新分词——这是
+/// cmd 自身语义，这里只做 best-effort 转义。
 fn wrap_cmd_shim(shim_path: &str, args: &[String]) -> (String, Vec<String>) {
     let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
     parts.push(quote_cmd_arg(shim_path));
@@ -1003,33 +1145,96 @@ fn wrap_cmd_shim(shim_path: &str, args: &[String]) -> (String, Vec<String>) {
     let line = format!("\"{}\"", parts.join(" "));
     (
         "cmd.exe".to_string(),
-        vec!["/D".to_string(), "/S".to_string(), "/C".to_string(), line],
+        vec![
+            "/E:ON".to_string(),
+            "/V:OFF".to_string(),
+            "/D".to_string(),
+            "/S".to_string(),
+            "/C".to_string(),
+            line,
+        ],
     )
 }
 
-/// 单个参数转义：含空白或 cmd 元字符时用双引号包住（引号内 `& | < > ^` 是字面量），
-/// 内部双引号转成 `\"`。
+/// 单个参数转义，供 `cmd.exe /S /C` 命令行的参数段使用。
+///
+/// 必须同时满足两层解析器：
+///
+/// 1. `cmd.exe`：双引号内 `& | < > ( )` 是字面量，但 `%VAR%` 在第 1 阶段
+///    **无论如何都会展开**（caret 属于第 2 阶段，`^%` 拦不住）。因此把每个 `%`
+///    展开成 `%cd:~,%`——`cd` 是 cmd 内置动态变量，`:~,` 取零长度子串，展开为
+///    空，同时打断 `%VAR%` 的配对。`"` 用 `""` 表示字面引号（cmd/CRT 共同
+///    规则），整段参数始终落在双引号内，不依赖 caret。
+/// 2. `CommandLineToArgvW`（目标进程）：`\`*n 紧跟 `"` 时反斜杠减半，所以
+///    引号前的反斜杠要加倍，闭合引号前的尾随反斜杠也要加倍，否则
+///    `C:\Program Files\my dir\` 会吃掉闭合引号并吞掉下一个参数。
+///
+/// `\r` / `\n` / `\0` 会截断/结束 `cmd.exe` 命令行，生产路径在
+/// [`ensure_cmd_safe_input`] 里先返回错误；这里再剥离一层作为兜底，保证
+/// 纯函数永远不会把这些字符交给 `cmd.exe`。
+///
+/// 只给「确定安全」的 ASCII 字符不引用（字母数字与 `#$*+-./:?@\_`），其余
+/// 一律加引号——宁可多引，不可漏引。
 fn quote_cmd_arg(arg: &str) -> String {
+    let sanitized: String = arg
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    let arg = sanitized.as_str();
+
+    const UNQUOTED_SAFE: &str = r"#$*+-./:?@\_";
     let needs_quotes = arg.is_empty()
+        || arg.ends_with('\\')
         || arg.chars().any(|c| {
-            matches!(
-                c,
-                ' ' | '\t' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%' | '!' | '"' | ';' | ','
-            )
+            !c.is_ascii()
+                || c.is_control()
+                || (c.is_ascii() && !c.is_ascii_alphanumeric() && !UNQUOTED_SAFE.contains(c))
         });
-    if !needs_quotes {
-        return arg.to_string();
-    }
+
     let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
+    if needs_quotes {
+        out.push('"');
+    }
+    let mut backslashes: usize = 0;
     for c in arg.chars() {
-        if c == '"' {
-            out.push_str("\\\"");
-        } else {
-            out.push(c);
+        match c {
+            '\\' => {
+                // 先原样输出，遇到 `"` 或结束时再补同样数量（共 2N）。
+                out.push('\\');
+                backslashes += 1;
+            }
+            '"' => {
+                // `CommandLineToArgvW`：`\`*N 紧跟 `"` 时 N 减半（向下取整），
+                // 所以先补 N 个凑成 2N；再用 `""` 在 cmd/CRT 规则下表示字面引号。
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push('"');
+                out.push('"');
+                backslashes = 0;
+            }
+            '%' => {
+                // `%VAR%` 在 cmd 第 1 阶段展开，caret 拦不住；用零长度子串
+                // `%cd:~,%` 打断变量配对（与 Rust std 的批处理参数转义同法）。
+                // 单个 `%` 展开为 `%%cd:~,%`：cmd 先见 `%%` 留下字面量 `%`，
+                // 余下的 `%cd:~,%` 取零长度子串展开为空，故字面 `%` 得以保留
+                // （unit test `quote_cmd_arg_preserves_lone_percent` 断言）。
+                out.push_str("%%cd:~,%");
+                backslashes = 0;
+            }
+            _ => {
+                out.push(c);
+                backslashes = 0;
+            }
         }
     }
-    out.push('"');
+    if needs_quotes {
+        // 闭合引号前的尾随反斜杠加倍，避免吃掉闭合引号。
+        for _ in 0..backslashes {
+            out.push('\\');
+        }
+        out.push('"');
+    }
     out
 }
 
@@ -2824,15 +3029,17 @@ mod windows_command_tests {
             resolve_windows_stdio_command("npx", &s(&["-y", "pkg"]), Some(path_env), Some(pathext));
 
         assert_eq!(program, "cmd.exe", "a .cmd shim must run through cmd.exe");
-        assert_eq!(args[0], "/D");
-        assert_eq!(args[1], "/S");
-        assert_eq!(args[2], "/C");
-        let line = &args[3];
+        assert_eq!(args[0], "/E:ON", "command extensions must be forced on");
+        assert_eq!(args[1], "/V:OFF", "delayed expansion must be forced off");
+        assert_eq!(args[2], "/D");
+        assert_eq!(args[3], "/S");
+        assert_eq!(args[4], "/C");
+        let line = &args[5];
         assert!(
             line.contains("npx.cmd") && line.contains("-y") && line.contains("pkg"),
             "command line must carry the resolved shim and args, got: {line:?}"
         );
-        assert_eq!(args.len(), 4, "/D /S /C <one command string>");
+        assert_eq!(args.len(), 6, "/E:ON /V:OFF /D /S /C <one command string>");
     }
 
     #[test]
@@ -2844,7 +3051,7 @@ mod windows_command_tests {
         let (program, args) = resolve_windows_stdio_command(&path, &s(&["--flag"]), None, None);
 
         assert_eq!(program, "cmd.exe");
-        let line = &args[3];
+        let line = &args[5];
         assert!(
             line.contains("tool.cmd"),
             "resolved shim name must appear, got: {line:?}"
@@ -2921,8 +3128,8 @@ mod windows_command_tests {
         );
 
         assert_eq!(program, "cmd.exe");
-        assert_eq!(args[..3], ["/D", "/S", "/C"]);
-        assert!(args[3].contains("tool.bat"));
+        assert_eq!(args[..3], ["/E:ON", "/V:OFF", "/D"]);
+        assert!(args[5].contains("tool.bat"));
     }
 
     #[test]
@@ -2977,8 +3184,8 @@ mod windows_command_tests {
         );
 
         assert_eq!(program, "cmd.exe", "explicit .cmd name must wrap cmd.exe");
-        assert_eq!(args[..3], ["/D", "/S", "/C"]);
-        let line = &args[3];
+        assert_eq!(args[..3], ["/E:ON", "/V:OFF", "/D"]);
+        let line = &args[5];
         assert!(
             line.contains(&dir.path().to_string_lossy().to_string()),
             "PATH-resolved full path must be used, got: {line:?}"
@@ -3001,9 +3208,9 @@ mod windows_command_tests {
         );
 
         assert_eq!(program, "cmd.exe");
-        assert_eq!(args[..3], ["/D", "/S", "/C"]);
-        assert!(args[3].contains("tool.bat"), "got: {:?}", args[3]);
-        assert!(args[3].starts_with('"') && args[3].ends_with('"'));
+        assert_eq!(args[..3], ["/E:ON", "/V:OFF", "/D"]);
+        assert!(args[5].contains("tool.bat"), "got: {:?}", args[5]);
+        assert!(args[5].starts_with('"') && args[5].ends_with('"'));
     }
 
     /// PATH 里找不到的 `npx.cmd` 仍包 `cmd.exe`（由 shell 再找一次），而不是
@@ -3017,8 +3224,8 @@ mod windows_command_tests {
             None,
         );
         assert_eq!(program, "cmd.exe");
-        assert_eq!(args[..3], ["/D", "/S", "/C"]);
-        assert!(args[3].contains("npx.cmd"), "got: {:?}", args[3]);
+        assert_eq!(args[..3], ["/E:ON", "/V:OFF", "/D"]);
+        assert!(args[5].contains("npx.cmd"), "got: {:?}", args[5]);
     }
 
     #[test]
@@ -3049,9 +3256,9 @@ mod windows_command_tests {
         );
 
         let (prefix, line) = cmd_shim_parts(&program, &args).expect("shim args must be recognised");
-        assert_eq!(prefix, ["/D", "/S", "/C"]);
+        assert_eq!(prefix, ["/E:ON", "/V:OFF", "/D", "/S", "/C"]);
         assert_eq!(
-            line, args[3],
+            line, args[5],
             "the raw arg is the whole quoted command line"
         );
         assert!(line.starts_with('"') && line.ends_with('"'));
@@ -3059,16 +3266,19 @@ mod windows_command_tests {
 
     #[test]
     fn cmd_shim_parts_ignores_non_shim_commands() {
-        // 配置里手写的 cmd.exe /C <line>（无 /D /S、无外层引号）保持普通 args 语义。
+        // 配置里手写的 cmd.exe /C <line>（无 /E:ON /V:OFF /D /S、无外层引号）保持普通 args 语义。
         let manual = s(&["/C", "echo hi"]);
         assert!(cmd_shim_parts("cmd.exe", &manual).is_none());
 
         // 非 cmd.exe 程序（即使参数碰巧同名）不识别。
-        let shim = s(&["/D", "/S", "/C", "\"tool.cmd --x\""]);
+        let shim = s(&["/E:ON", "/V:OFF", "/D", "/S", "/C", "\"tool.cmd --x\""]);
         assert!(cmd_shim_parts("node.exe", &shim).is_none());
         // 外层没有成对引号的命令串不是 wrap_cmd_shim 的产物。
-        let bare = s(&["/D", "/S", "/C", "tool.cmd --x"]);
+        let bare = s(&["/E:ON", "/V:OFF", "/D", "/S", "/C", "tool.cmd --x"]);
         assert!(cmd_shim_parts("cmd.exe", &bare).is_none());
+        // 缺少 /E:ON /V:OFF（如手写 /V:ON）不是 wrap_cmd_shim 的产物。
+        let delayed = s(&["/E:ON", "/V:ON", "/D", "/S", "/C", "\"tool.cmd --x\""]);
+        assert!(cmd_shim_parts("cmd.exe", &delayed).is_none());
     }
 
     #[test]
@@ -3082,7 +3292,7 @@ mod windows_command_tests {
         );
 
         assert_eq!(program, "cmd.exe");
-        let line = &args[3];
+        let line = &args[5];
         assert!(
             line.contains("\"hello world\""),
             "spaced arg must be quoted, got: {line:?}"
@@ -3108,7 +3318,7 @@ mod windows_command_tests {
             Some(dir.path().as_os_str()),
             Some(OsStr::new(".CMD")),
         );
-        let line = &args[3];
+        let line = &args[5];
         // cmd.exe /S /C "..." 约定:整条命令用一对引号包住,cmd 会剥掉最外层一对。
         assert!(line.starts_with('"'), "got: {line:?}");
         assert!(line.ends_with('"'), "got: {line:?}");
@@ -3129,6 +3339,316 @@ mod windows_command_tests {
             resolve_windows_stdio_command("some-command-that-does-not-exist-xyz", &[], None, None);
         assert_eq!(program, "some-command-that-does-not-exist-xyz");
         assert!(args.is_empty());
+    }
+
+    #[test]
+    fn resolve_windows_stdio_command_handles_extensionless_path_with_cmd_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        // 无扩展名的 POSIX shim 与 Windows 的 .cmd 兄弟并存：Windows 必须优先 .cmd。
+        std::fs::write(dir.path().join("my-mcp"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.path().join("my-mcp.cmd"), "@echo off\r\n").unwrap();
+        // `./my-mcp` 走的是同一条 `looks_like_path` 分支；用绝对路径避免改进程 cwd。
+        let cmd = format!("{}/my-mcp", dir.path().display());
+
+        let (program, args) = resolve_windows_stdio_command(
+            &cmd,
+            &s(&["--stdio"]),
+            None,
+            Some(OsStr::new(".CMD;.EXE")),
+        );
+
+        assert_eq!(
+            program, "cmd.exe",
+            "extensionless path must prefer the .cmd sibling and wrap cmd.exe"
+        );
+        assert_eq!(args[..3], ["/E:ON", "/V:OFF", "/D"]);
+        let line = args[5].to_lowercase();
+        assert!(
+            line.contains("my-mcp.cmd"),
+            "resolved shim must be my-mcp.cmd, got: {line:?}"
+        );
+        assert!(line.contains("--stdio"), "got: {line:?}");
+    }
+
+    #[test]
+    fn resolve_windows_stdio_command_handles_dotted_name_and_quoted_path_and_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.bar.cmd"), "@echo off\r\n").unwrap();
+        let mut sc = ServerConfig {
+            kind: crate::config::ServerKind::Stdio,
+            command: Some("foo.bar".into()),
+            args: vec![],
+            env: Default::default(),
+            cwd: None,
+            url: None,
+            headers: Default::default(),
+            enabled: true,
+        };
+        // PATH 条目带引号（`"<dir>"`），且键名大小写与常规不同：都要被正确接受。
+        sc.env
+            .insert("Path".into(), format!("\"{}\"", dir.path().display()));
+        sc.env.insert("pathext".into(), ".CMD;.EXE".into());
+
+        let (path_env, pathext_env) = windows_path_pathext_from_env(&sc.env);
+        let (program, args) = resolve_windows_stdio_command(
+            "foo.bar",
+            &s(&["--x"]),
+            path_env.as_deref(),
+            pathext_env.as_deref(),
+        );
+
+        assert_eq!(
+            program, "cmd.exe",
+            "foo.bar must probe foo.bar<ext> and wrap .cmd"
+        );
+        assert_eq!(args[..3], ["/E:ON", "/V:OFF", "/D"]);
+        let line = args[5].to_lowercase();
+        assert!(
+            line.contains("foo.bar.cmd"),
+            "dotted name must resolve foo.bar.cmd, got: {line:?}"
+        );
+        assert!(
+            line.contains(&dir.path().to_string_lossy().to_lowercase()),
+            "quoted PATH entry must be unquoted and used for lookup, got: {line:?}"
+        );
+    }
+
+    // ---- quoting hardening: `cmd.exe` injection / argument corruption ----
+
+    /// 按 cmd.exe 第 2 阶段的规则扫描一个 token：`"` 切换引号状态，反斜杠**不**转义引号。
+    /// 返回第一个落在引号外的 cmd 元字符，没有则返回 `None`。
+    fn cmd_metachar_outside_quotes(token: &str) -> Option<char> {
+        let mut in_quotes = false;
+        for c in token.chars() {
+            if c == '"' {
+                in_quotes = !in_quotes;
+            } else if !in_quotes && matches!(c, '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%' | '!')
+            {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// 用 `CommandLineToArgvW`（MSVC CRT，2008 后规则）解析 token：即目标程序最终收到的 argv。
+    fn crt_parse_args(token: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut chars = token.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    let mut count = 1;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        count += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        for _ in 0..count / 2 {
+                            cur.push('\\');
+                        }
+                        if count % 2 == 1 {
+                            chars.next();
+                            cur.push('"');
+                        }
+                    } else {
+                        for _ in 0..count {
+                            cur.push('\\');
+                        }
+                    }
+                }
+                '"' if in_quotes => match chars.peek() {
+                    Some('"') => {
+                        chars.next();
+                        cur.push('"');
+                    }
+                    Some(_) => in_quotes = false,
+                    None => break,
+                },
+                '"' => in_quotes = true,
+                ' ' | '\t' if !in_quotes => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                    while matches!(chars.peek(), Some(' ') | Some('\t')) {
+                        chars.next();
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() || in_quotes {
+            out.push(cur);
+        }
+        out
+    }
+
+    /// cmd.exe 第 1 阶段 `%VAR%` 展开的模型（只建模证明 `%cd:~,%` 空操作所需的
+    /// 那一小部分，不是完整 cmd 解析器）：
+    /// `%` 后不是变量名首字符时是字面量；`%var%` 命中变量则展开；`:~,` 取零长度子串。
+    fn cmd_expand_percent(input: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+        let chars: Vec<char> = input.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] != '%' {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            match chars.get(i + 1) {
+                // `%%`：前一个 `%` 是字面量，从第二个 `%` 起继续找变量名。
+                Some('%') => {
+                    out.push('%');
+                    i += 1;
+                }
+                Some(next) if next.is_ascii_alphanumeric() || *next == '_' => {
+                    let mut end = i + 2;
+                    while end < chars.len() && chars[end] != '%' {
+                        end += 1;
+                    }
+                    if end >= chars.len() {
+                        out.push('%');
+                        i += 1;
+                        continue;
+                    }
+                    let spec: String = chars[i + 1..end].iter().collect();
+                    match spec.split_once(':') {
+                        None => match lookup(&spec) {
+                            Some(v) => out.push_str(&v),
+                            None => {
+                                out.push('%');
+                                out.push_str(&spec);
+                                out.push('%');
+                            }
+                        },
+                        Some((name, modifier)) if modifier.starts_with('~') => {
+                            // `%var:~start,len%`：`:~,`（区间皆空）是零长度切片，展开为空。
+                            if lookup(name).is_none() {
+                                out.push('%');
+                                out.push_str(&spec);
+                                out.push('%');
+                            }
+                        }
+                        Some(_) => {
+                            out.push('%');
+                            out.push_str(&spec);
+                            out.push('%');
+                        }
+                    }
+                    i = end + 1;
+                }
+                _ => {
+                    out.push('%');
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn quote_cmd_arg_prevents_quote_breakout_and_metachar_injection() {
+        let arg = r#"foo" & calc.exe & ""#;
+        let quoted = quote_cmd_arg(arg);
+
+        assert!(
+            cmd_metachar_outside_quotes(&quoted).is_none(),
+            "no cmd metacharacter may escape the quoted token, got: {quoted:?}"
+        );
+        assert_eq!(
+            quoted.matches('"').count() % 2,
+            0,
+            "quotes must balance so cmd ends outside the quoted region, got: {quoted:?}"
+        );
+        assert_eq!(
+            crt_parse_args(&quoted),
+            vec![arg.to_string()],
+            "the literal value must reach the target process intact, got: {quoted:?}"
+        );
+    }
+
+    #[test]
+    fn quote_cmd_arg_doubles_trailing_backslashes() {
+        let arg = r"C:\Program Files\my dir\";
+        let quoted = quote_cmd_arg(arg);
+
+        assert!(
+            quoted.starts_with('"'),
+            "a path with spaces must be quoted, got: {quoted:?}"
+        );
+        assert!(
+            quoted.ends_with(r#"\\""#),
+            "a trailing backslash must be doubled before the closing quote, got: {quoted:?}"
+        );
+        assert_eq!(
+            crt_parse_args(&quoted),
+            vec![arg.to_string()],
+            "the trailing backslash must not swallow the closing quote, got: {quoted:?}"
+        );
+    }
+
+    #[test]
+    fn quote_cmd_arg_neutralizes_percent_expansion() {
+        let arg = "%PATH%";
+        let escaped = quote_cmd_arg(arg);
+        let lookup = |name: &str| match name {
+            "PATH" => Some(r"C:\secret\path".to_string()),
+            "cd" => Some(r"C:\work".to_string()),
+            _ => None,
+        };
+
+        // 先证明未转义时 cmd.exe 真会展开：模拟器不是摆设。
+        assert_eq!(cmd_expand_percent(arg, lookup), r"C:\secret\path");
+
+        let expanded = cmd_expand_percent(&escaped, lookup);
+        assert!(
+            !expanded.contains(r"C:\secret\path"),
+            "cmd.exe must not expand %PATH%, got: {expanded:?} (escaped: {escaped:?})"
+        );
+        assert_eq!(
+            crt_parse_args(&expanded),
+            vec![arg.to_string()],
+            "the literal %PATH% must survive cmd.exe, got: {expanded:?} (escaped: {escaped:?})"
+        );
+    }
+
+    #[test]
+    fn quote_cmd_arg_preserves_lone_percent() {
+        let arg = "50%";
+        let lookup = |name: &str| match name {
+            "cd" => Some(r"C:\work".to_string()),
+            _ => None,
+        };
+
+        // 未转义的孤立 `%` 在 cmd 第 1 阶段是字面量：模拟器先证明这一点。
+        assert_eq!(cmd_expand_percent(arg, lookup), arg);
+
+        let escaped = quote_cmd_arg(arg);
+        let expanded = cmd_expand_percent(&escaped, lookup);
+        assert_eq!(
+            crt_parse_args(&expanded),
+            vec![arg.to_string()],
+            "a lone % must survive cmd.exe, got: {expanded:?} (escaped: {escaped:?})"
+        );
+    }
+
+    #[test]
+    fn ensure_cmd_safe_input_rejects_control_characters() {
+        assert!(ensure_cmd_safe_input("npx", &s(&["-y", "pkg"])).is_ok());
+        assert!(ensure_cmd_safe_input("npx\r\ncalc", &[]).is_err());
+        assert!(ensure_cmd_safe_input("npx", &s(&["a\nb"])).is_err());
+        assert!(ensure_cmd_safe_input("npx", &s(&["a\0b"])).is_err());
+
+        // `quote_cmd_arg` 是兜底：即使绕过前置校验也不会把控制字符交给 cmd.exe。
+        for control in ["a\rb", "a\nb", "a\0b"] {
+            let out = quote_cmd_arg(control);
+            assert!(
+                !out.chars().any(|c| matches!(c, '\r' | '\n' | '\0')),
+                "control characters must be stripped, got: {out:?}"
+            );
+        }
     }
 }
 

@@ -620,3 +620,9 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
 
 - [x] **持久化写盘统一走 `replace_file_atomic`** — `src/settings_store.rs:562`、`src/pairing.rs:167`/`:196`、`src/device_store.rs:128`、`src/thread_store/mod.rs:450`、`src/rpc/websearch.rs:153` 的临时文件替换全部改调 `yi_agent_paths::fs_atomic::replace_file_atomic`（`workspace_index.rs` 的备份搬移保留 raw rename）。判据：`grep -rn "fs_atomic::replace_file_atomic" yi-agent-rs/crates/yi-agent-app-server/src` 覆盖上述文件
 - [x] **`preferences.json` / `pairing.json` / `local-device.json` 跨进程锁与 WS/LAN 收口** — `src/settings_store.rs:571` 的 `acquire_cross_process_lock`（同目录 `.<file>.lock`，`File::lock()` + `EINTR` 重试、锁文件不 unlink），`read_write_key` 全程持锁；`src/pairing.rs:214`/`:245`/`:308` 在进程内锁之外对 `pairing.json`/`local-device.json` 加跨进程锁；`src/server/transport/scoped.rs:513` 默认 `require_same_origin: true`，LAN 直连改为 `YI_AGENT_LAN_DIRECT` 显式 opt-in（默认只绑 `127.0.0.1`）。判据：`cargo test -p yi-agent-app-server --lib settings_store`（含 `concurrent_read_write_key_preserves_all_keys`）与 `--lib pairing`（含 `concurrent_create_code_preserves_all_codes`）
+
+## Windows 全仓审计缺陷修复：Unix 专属单测门控（spec 2026-12-27-windows-audit-bugfixes-design M8 Task 11）
+
+设计见 [Windows 全仓审计缺陷修复设计](../superpowers/specs/2026-12-27-windows-audit-bugfixes-design.md) M8，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-audit-bugfixes.md) Task 11。
+
+- [x] **`git_diff.rs` `/dev/null` 测试 Unix 门控并补跨平台目录用例** — `src/git_diff.rs:1659` 的 `#[cfg(unix)]` 只作用于 `read_untracked_capped_refuses_a_non_regular_file`（`:1661`，依赖 `/dev/null` 设备文件）；新增跨平台 `read_untracked_capped_refuses_a_directory`（`:1691`）在 Windows 上同样验证目录被拒绝。判据：`cargo test -p yi-agent-app-server --lib git_diff`

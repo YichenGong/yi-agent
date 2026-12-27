@@ -908,7 +908,7 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
             // Wake a close/logoff/shutdown console handler that is holding the
             // process alive for this teardown.
             #[cfg(windows)]
-            console_ctrl::mark_teardown_complete();
+            console_ctrl::signal_teardown_done();
             result
         }
         DaemonAction::Status | DaemonAction::Stop => control_daemon_client(action, &runtime),
@@ -2242,20 +2242,45 @@ async fn shutdown_signal() -> Option<&'static str> {
 /// cancelled or any daemon can stop cleanly. A `SetConsoleCtrlHandler` routine
 /// receives Ctrl+C, Ctrl+Break, console close, logoff and shutdown; each one is
 /// routed to the same graceful stop the process already answers on Unix.
-#[cfg(windows)]
+///
+/// Compiled under `test` on every platform so the event-classification and
+/// teardown-wait logic (`handle_headless_event`) is covered by cross-platform
+/// unit tests; only the Win32 registration (`routine`, `install`,
+/// `wait_for_stop`) is `#[cfg(windows)]`.
+#[cfg(any(windows, test))]
 mod console_ctrl {
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
+    #[cfg(windows)]
+    use std::path::PathBuf;
+
+    #[cfg(windows)]
     use windows_sys::Win32::Foundation::{FALSE, TRUE};
+    #[cfg(windows)]
     use windows_sys::Win32::System::Console::{
         CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
         SetConsoleCtrlHandler,
     };
 
+    // The same Win32 `CTRL_*_EVENT` values (`windows_sys::Win32::System::Console`),
+    // mirrored for non-Windows builds so the event classification compiles — and
+    // its unit tests run — on every platform (`windows-sys` is a Windows-only
+    // dependency). Windows always uses the constants above.
+    #[cfg(not(windows))]
+    const CTRL_C_EVENT: u32 = 0;
+    #[cfg(not(windows))]
+    const CTRL_BREAK_EVENT: u32 = 1;
+    #[cfg(not(windows))]
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    #[cfg(not(windows))]
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    #[cfg(not(windows))]
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
     /// Signal names indexed by the handler's event tag; index 0 means "none".
+    #[cfg(windows)]
     const NAMES: [&str; 6] = [
         "",
         "Ctrl+C",
@@ -2266,6 +2291,7 @@ mod console_ctrl {
     ];
 
     /// The daemon socket a console-hosted daemon answers `Stop` on, if any.
+    #[cfg(windows)]
     static DAEMON_SOCKET: OnceLock<PathBuf> = OnceLock::new();
     /// Whether a console event has already been claimed by the headless path.
     static CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -2274,6 +2300,7 @@ mod console_ctrl {
     /// Wakes [`wait_for_stop`] when an event arrives.
     static NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
     /// Guards the one-time `SetConsoleCtrlHandler` registration.
+    #[cfg(windows)]
     static REGISTERED: OnceLock<()> = OnceLock::new();
     /// Set once the console daemon has finished its teardown (`supervisor.stop()`
     /// and the settings lease shutdown), so a close/logoff/shutdown handler can
@@ -2283,6 +2310,7 @@ mod console_ctrl {
     /// Reply budget for the `Stop` request the handler issues. Bounded well
     /// below the 30s `CLIENT_REQUEST_TIMEOUT`: the OS gives a close/logoff/
     /// shutdown handler only a few seconds before killing the process.
+    #[cfg(windows)]
     const STOP_BUDGET: Duration = Duration::from_secs(3);
     /// Total wall-clock budget the handler may spend (stop request plus waiting
     /// for teardown), kept under the ~5s Windows allows before it terminates
@@ -2293,11 +2321,31 @@ mod console_ctrl {
         TEARDOWN_DONE.get_or_init(|| (Mutex::new(false), Condvar::new()))
     }
 
-    /// Marks the daemon teardown complete and wakes any handler waiting on it.
-    pub(super) fn mark_teardown_complete() {
+    /// Signals that teardown is complete and wakes any handler waiting on it.
+    ///
+    /// Called by the daemon's `serve` path once `supervisor.stop()` and the
+    /// settings lease shutdown have finished, and by the headless `run` path
+    /// once its turn log is flushed and the runtime detached.
+    pub(super) fn signal_teardown_done() {
         let (lock, ready) = teardown_state();
         *lock.lock().expect("teardown mutex poisoned") = true;
         ready.notify_all();
+    }
+
+    /// Drop guard that signals teardown completion on scope exit.
+    ///
+    /// Installed at the top of the headless `run` path so every return — an
+    /// early `?` as much as the normal end — releases a close/logoff/shutdown
+    /// handler that is holding the process alive in [`wait_for_teardown`].
+    /// (`std::process::exit` skips destructors, so the exit paths drop it first.)
+    #[cfg(windows)]
+    pub(super) struct TeardownSignal;
+
+    #[cfg(windows)]
+    impl Drop for TeardownSignal {
+        fn drop(&mut self) {
+            signal_teardown_done();
+        }
     }
 
     /// Blocks until teardown completes or `budget` elapses.
@@ -2321,6 +2369,35 @@ mod console_ctrl {
         }
     }
 
+    /// Headless/TUI branch of [`routine`]: hands the event to `shutdown_signal`.
+    ///
+    /// Only the first event is claimed; a second one falls through to the
+    /// default disposition so an impatient Ctrl+C still terminates the process.
+    /// Returns `true` when the event was claimed.
+    fn handle_headless_event(ctrl_type: u32) -> bool {
+        let index = event_index(ctrl_type);
+        if index == 0 {
+            return false;
+        }
+        if CLAIMED.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let started = Instant::now();
+        EVENT.store(index, Ordering::Release);
+        NOTIFY.notify_one();
+        // Close/logoff/shutdown kill the process the moment the handler returns,
+        // exactly like the daemon branch above. Hold it until the headless run
+        // reports its teardown (agent cancel, turn-log flush, runtime detach) or
+        // the handler budget runs out, instead of letting Windows kill a run
+        // that is still flushing.
+        if index >= event_index(CTRL_CLOSE_EVENT) {
+            let remaining = HANDLER_BUDGET.saturating_sub(started.elapsed());
+            wait_for_teardown(remaining);
+        }
+        true
+    }
+
+    #[cfg(windows)]
     unsafe extern "system" fn routine(ctrl_type: u32) -> windows_sys::Win32::Foundation::BOOL {
         let index = event_index(ctrl_type);
         if index == 0 {
@@ -2348,19 +2425,17 @@ mod console_ctrl {
             }
             return TRUE;
         }
-        // Headless/TUI process: hand the event to `shutdown_signal`. Only the
-        // first event is claimed; a second one falls through to the default
-        // disposition so an impatient Ctrl+C still terminates the process.
-        if CLAIMED.swap(true, Ordering::AcqRel) {
-            return FALSE;
+        // Headless/TUI process: hand the event to `shutdown_signal`.
+        if handle_headless_event(ctrl_type) {
+            TRUE
+        } else {
+            FALSE
         }
-        EVENT.store(index, Ordering::Release);
-        NOTIFY.notify_one();
-        TRUE
     }
 
     /// Registers the console handler once. With `Some(socket)` every stop event
     /// sends the daemon's IPC `Stop` request against that socket.
+    #[cfg(windows)]
     pub(super) fn install(socket: Option<PathBuf>) {
         if let Some(socket) = socket {
             let _ = DAEMON_SOCKET.set(socket);
@@ -2375,6 +2450,7 @@ mod console_ctrl {
     }
 
     /// Installs the handler and waits for the first stop event's name.
+    #[cfg(windows)]
     pub(super) async fn wait_for_stop() -> Option<&'static str> {
         install(None);
         NOTIFY.notified().await;
@@ -2383,6 +2459,42 @@ mod console_ctrl {
             return None;
         }
         Some(NAMES[index as usize])
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc;
+
+        /// A close-class event (close, logoff, shutdown) ends in the process
+        /// being terminated the moment the handler returns, so the handler must
+        /// hold it until the headless run signals teardown — and must come back
+        /// once that signal arrives, inside the OS handler budget.
+        #[test]
+        fn headless_close_event_waits_for_teardown_within_handler_budget() {
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(handle_headless_event(CTRL_CLOSE_EVENT));
+            });
+
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !handle.is_finished(),
+                "close-class console event must wait for teardown before returning"
+            );
+
+            let signaled = Instant::now();
+            signal_teardown_done();
+            let claimed = rx
+                .recv_timeout(HANDLER_BUDGET / 2)
+                .expect("handler must wake once teardown is signaled");
+            assert!(claimed, "the first event must be claimed");
+            assert!(
+                signaled.elapsed() < HANDLER_BUDGET,
+                "handler must return within HANDLER_BUDGET after teardown"
+            );
+            handle.join().unwrap();
+        }
     }
 }
 
@@ -2439,6 +2551,12 @@ fn run_headless(
     subagents: bool,
     resume: Option<String>,
 ) -> Result<()> {
+    // A close/logoff/shutdown console event on Windows holds the handler until
+    // the run signals teardown; bind the guard first so every early return and
+    // the explicit `process::exit` paths below release it.
+    #[cfg(windows)]
+    let teardown_signal = console_ctrl::TeardownSignal;
+
     // 迁移必须在 `config::load` 之前：它决定了 `workdir` 从哪读。
     // 不弹引导——headless 可能跑在管道里，弹了会挂死在 stdin 上。
     let _ = prepare_environment();
@@ -2554,6 +2672,9 @@ fn run_headless(
     }
     if let Some(line) = unconfigured_guidance(yi_agent_runtime::models::is_usable(&config)) {
         eprintln!("{line}");
+        // `process::exit` skips destructors: release a waiting console handler.
+        #[cfg(windows)]
+        drop(teardown_signal);
         std::process::exit(1);
     }
 
@@ -2723,6 +2844,11 @@ fn run_headless(
         let _embedded_daemon = runtime.embedded_daemon.as_ref();
         drop(runtime);
     }
+    // Teardown (turn-log flush, MCP shutdown, runtime detach) is complete:
+    // release a close/logoff/shutdown console handler waiting on it. The
+    // explicit drop also covers `process::exit` skipping destructors.
+    #[cfg(windows)]
+    drop(teardown_signal);
     std::process::exit(exit_code);
 }
 

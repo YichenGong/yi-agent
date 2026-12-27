@@ -12,7 +12,7 @@ pub(crate) fn is_retryable_rename_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
-    ) || matches!(err.raw_os_error(), Some(5 | 32))
+    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Atomically replace `dst` with `tmp`.
@@ -125,5 +125,11 @@ mod tests {
             io::ErrorKind::NotFound,
             "missing"
         )));
+    }
+
+    #[test]
+    fn lock_violation_33_is_retryable() {
+        let err = io::Error::from_raw_os_error(33);
+        assert!(is_retryable_rename_error(&err));
     }
 }

@@ -48,7 +48,33 @@ pub fn is_virtual_interface(name: &str) -> bool {
         "utun", "awdl", "llw", "bridge", "gif", "stf", "anpi", "ap", "tun", "tap", "docker", "br-",
         "veth", "virbr", "lo",
     ];
-    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    // Windows 的 `FriendlyName` / `Description` 是自由文本（"vEthernet (WSL)"、
+    // "VMware Network Adapter VMnet8"…），没有 Unix 那样的前缀约定，所以按
+    // 大小写不敏感的子串识别虚拟适配器/隧道驱动。
+    const WINDOWS_VIRTUAL_TOKENS: &[&str] = &[
+        "vethernet",
+        "hyper-v virtual",
+        "vmware network adapter",
+        "vmware virtual",
+        "virtualbox host-only",
+        "tailscale",
+        "zerotier",
+        "wintun",
+        "wireguard",
+        "npcap loopback",
+        "km-test loopback",
+        "pseudo-interface",
+        "nordlynx",
+        "clash",
+        "sing-box",
+        "mihomo",
+    ];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || {
+        let lower = name.to_lowercase();
+        WINDOWS_VIRTUAL_TOKENS
+            .iter()
+            .any(|token| lower.contains(token))
+    }
 }
 
 const IFF_UP_FLAG: u32 = 0x1;
@@ -376,7 +402,7 @@ fn collect_interfaces() -> Option<Vec<InterfaceSnapshot>> {
 /// 共享的 [`network_state`] 用「非 link-local 单播地址」判定。
 #[cfg(windows)]
 mod windows_net {
-    use super::{IFF_RUNNING_FLAG, IFF_UP_FLAG, InterfaceSnapshot};
+    use super::{IFF_RUNNING_FLAG, IFF_UP_FLAG, InterfaceSnapshot, is_virtual_interface};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -447,9 +473,18 @@ mod windows_net {
             if adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter.IfType == IF_TYPE_TUNNEL {
                 continue;
             }
+            let friendly = friendly_name(adapter);
+            // Windows 虚拟适配器（Hyper-V vEthernet、VMware、VirtualBox、Tailscale、
+            // ZeroTier、WireGuard/Wintun…）没有固定的 `IfType`/`FriendlyName` 前缀，
+            // 常见特征藏在 `Description`（驱动名）里，所以两个字段都要过滤。
+            if is_virtual_interface(&friendly)
+                || is_virtual_interface(&adapter_description(adapter))
+            {
+                continue;
+            }
             let up = adapter.OperStatus == IfOperStatusUp;
             out.push(InterfaceSnapshot {
-                name: friendly_name(adapter),
+                name: friendly,
                 flags: if up {
                     IFF_UP_FLAG | IFF_RUNNING_FLAG
                 } else {
@@ -461,17 +496,31 @@ mod windows_net {
         out
     }
 
+    /// 一段 NUL 结尾 UTF-16 串 → `String`；空指针或空串返回空串。
+    fn pwstr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        // SAFETY: 非空时 `ptr` 是 NUL 结尾 UTF-16 串。
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: 前 len 个元素已确认可读且在 NUL 之前。
+        let units = unsafe { std::slice::from_raw_parts(ptr, len) };
+        String::from_utf16_lossy(units)
+    }
+
+    /// 适配器驱动描述（`Description`，如 "Intel(R) Ethernet Connection" 或
+    /// "VMware Virtual Ethernet Adapter for VMnet8"）。用于虚拟适配器过滤。
+    fn adapter_description(adapter: &IP_ADAPTER_ADDRESSES_LH) -> String {
+        pwstr_to_string(adapter.Description)
+    }
+
     /// 优先用 `FriendlyName`（如 "Wi-Fi"、"Ethernet"），退回到 `AdapterName`（GUID）。
     fn friendly_name(adapter: &IP_ADAPTER_ADDRESSES_LH) -> String {
         if !adapter.FriendlyName.is_null() {
-            let mut len = 0usize;
-            // SAFETY: 非空时 `FriendlyName` 是 NUL 结尾 UTF-16 串。
-            while unsafe { *adapter.FriendlyName.add(len) } != 0 {
-                len += 1;
-            }
-            // SAFETY: 前 len 个元素已确认可读且在 NUL 之前。
-            let units = unsafe { std::slice::from_raw_parts(adapter.FriendlyName, len) };
-            return String::from_utf16_lossy(units);
+            return pwstr_to_string(adapter.FriendlyName);
         }
         if !adapter.AdapterName.is_null() {
             // SAFETY: 非空时 `AdapterName` 是 NUL 结尾 ANSI 串。
@@ -712,6 +761,29 @@ mod tests {
         for name in ["en0", "en1", "eth0", "ens5", "enp0s3", "wlan0", "eno1"] {
             assert!(!is_virtual_interface(name), "{name} must not be virtual");
         }
+    }
+
+    #[test]
+    fn windows_virtual_adapters_are_filtered() {
+        for name in [
+            "vEthernet (WSL)",
+            "vEthernet (Default Switch)",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Network",
+            "Tailscale",
+            "ZeroTier One [abc]",
+            "Hyper-V Virtual Ethernet Adapter",
+            "Clash",
+            "sing-box",
+            "mihomo",
+        ] {
+            assert!(
+                is_virtual_interface(name),
+                "expected virtual interface to be filtered: {name}"
+            );
+        }
+        assert!(!is_virtual_interface("Ethernet"));
+        assert!(!is_virtual_interface("Wi-Fi"));
     }
 
     // ---- N1/N2/N3/N5：纯资格判定的表驱动覆盖 ----------------------------

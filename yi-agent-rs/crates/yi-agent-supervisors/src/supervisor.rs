@@ -450,32 +450,36 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
+        // Windows: spawn suspended so the child cannot run before it is in the
+        // Job Object; `adopt_suspended_child` assigns the job and resumes it.
+        #[cfg(windows)]
+        crate::win_job::configure_suspended_no_window(&mut command);
+        #[cfg(not(windows))]
         yi_agent_paths::process_util::configure_no_window(&mut command);
 
-        let child = command.spawn()?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = command.spawn()?;
         #[cfg(windows)]
         {
-            let job = match crate::win_job::WinJob::new(true) {
-                Ok(job) => match job.assign_pid(child.id()) {
-                    Ok(()) => Some(job),
-                    Err(error) => {
-                        tracing::warn!(
-                            plugin = %manifest.name,
-                            %error,
-                            "could not assign plugin to its Job Object; falling back to killing only the direct child"
-                        );
-                        None
-                    }
-                },
+            let job = match crate::win_job::adopt_suspended_child(&mut child, true) {
+                Ok(job) => job,
                 Err(error) => {
+                    // The helper terminated the still-suspended child on
+                    // assignment/resume failure; report the spawn failure.
                     tracing::warn!(
                         plugin = %manifest.name,
                         %error,
-                        "could not create a Job Object for the plugin; falling back to killing only the direct child"
+                        "plugin could not be adopted into a Job Object"
                     );
-                    None
+                    return Err(error);
                 }
             };
+            if job.is_none() {
+                tracing::warn!(
+                    plugin = %manifest.name,
+                    "could not create a Job Object for the plugin; falling back to killing only the direct child"
+                );
+            }
             self.spawned_job = job;
         }
         self.spawned = Some(child);

@@ -59,3 +59,9 @@ React 源码，按 `isTauriRuntime()` / `isRemoteClient()` / `useIsMobile()` 区
   - 判据：记录与命令见 `.superpowers/sdd/2026-12-22-browser-web-ui/task-7-report.md`；复现入口 `YI_AGENT_HOME=$(mktemp -d) yi-agent-rs/target/debug/yi-agent web --port 0 --dist desktop/dist`
 
 **验证命令：** `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(/web::/)'`（3 passed）、`cargo nextest run --all-features -p yi-agent-app-server -E 'test(ws::)'`（21 passed）、`cargo nextest run --all-features -p yi-agent-app-server -E 'test(pairing::)'`（15 passed）；`cd desktop && npx vitest run src/lib/pairingUrl.test.ts src/components/PairingScreen.test.tsx src/App.browserPairing.test.tsx src/lib/platform.test.ts src/lib/useIsMobile.test.ts`（94 passed）
+
+## Windows 全仓审计缺陷修复：显式 workdir 不再泄露 verbatim 前缀（spec 2026-12-27-windows-audit-bugfixes-design M7 Task 10）
+
+设计见 [Windows 全仓审计缺陷修复设计](../superpowers/specs/2026-12-27-windows-audit-bugfixes-design.md) M7，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-audit-bugfixes.md) Task 10。
+
+- [x] **显式 workdir 不再泄露 `\\?\` 前缀** — `yi-agent/src/web/mod.rs:98` 的 `register_explicit_workdir` 改用 `yi_agent_paths::canonicalize_clean(dir)`（`:108`；测试内 `:504`/`:516` 同样），避免 verbatim 路径写进 `workspaces.json` 与浏览器 UI。判据：`cargo test -p yi-agent --bin yi-agent web::`（`register_explicit_workdir_adds_and_promotes_canonical_path_only_when_specified` `:495`）

@@ -69,9 +69,34 @@ pub fn windows_pipe_name_for(path: &Path) -> String {
 pub(crate) fn normalize_path_for_hash(path: &Path) -> String {
     // Windows paths are case-insensitive and accept both `/` and `\`, so the
     // normalisation is unconditional: Unix tests can pin the rule cross-platform.
-    path.to_string_lossy()
+    // A `\\?\` verbatim prefix is stripped first so a canonicalised spelling and
+    // a plain one hash to the same pipe name.
+    yi_agent_paths::strip_verbatim_prefix_str(&path.to_string_lossy())
         .replace('\\', "/")
         .to_ascii_lowercase()
+}
+
+/// Converts an optional timeout into a `WaitForSingleObject` millisecond count.
+///
+/// Unconditional on Windows and under test (not `cfg(windows)` alone) so Unix
+/// tests can pin the rounding and clamping rule. A non-zero budget below one
+/// millisecond rounds *up* to 1 ms (truncating it to 0 would turn a caller's
+/// timeout into a nonblocking probe), and the result never reaches `u32::MAX`,
+/// which is `INFINITE`.
+#[cfg(any(windows, test))]
+fn timeout_millis(timeout: Option<Duration>) -> Option<u32> {
+    timeout.map(|duration| {
+        if duration.is_zero() {
+            0
+        } else {
+            let ms = duration.as_millis();
+            if ms == 0 {
+                1
+            } else {
+                ms.min((u32::MAX - 1) as u128) as u32
+            }
+        }
+    })
 }
 
 /// A local listening endpoint. Cloning yields another handle to the same
@@ -817,12 +842,25 @@ mod win {
             return Err(last_error());
         }
         if wait == WAIT_TIMEOUT {
-            // A timeout can race with completion: CancelIoEx fails and the
-            // operation actually transferred bytes. Report those bytes rather
-            // than discarding them as a timeout.
+            // A timeout can race with completion: the operation may have
+            // transferred bytes, failed with a peer error, or been aborted.
+            // Preserve the real outcome instead of flattening everything into
+            // the timeout error: `Ok(0)` is EOF, `ERROR_BROKEN_PIPE` is a peer
+            // disconnect, and only `ERROR_OPERATION_ABORTED` means "timed out".
             return match cancel_and_drain(handle, overlapped) {
-                Ok(transferred) if transferred > 0 => Ok(transferred),
-                _ => Err(timeout_error()),
+                Ok(transferred) => Ok(transferred),
+                // `map_error` already folds `ERROR_OPERATION_ABORTED` into
+                // `Interrupted` and `ERROR_SEM_TIMEOUT` into `TimedOut`, so the
+                // kind match is the whole condition.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    Err(timeout_error())
+                }
+                Err(error) => Err(error),
             };
         }
         if wait == WAIT_FAILED {
@@ -865,16 +903,6 @@ mod win {
             return Err(map_error(cancel_error));
         }
         Err(map_error(result_error))
-    }
-
-    fn timeout_millis(timeout: Option<Duration>) -> Option<u32> {
-        timeout.map(|duration| {
-            if duration.is_zero() {
-                0
-            } else {
-                duration.as_millis().min(u32::MAX as u128) as u32
-            }
-        })
     }
 
     // ---- client end -------------------------------------------------------
@@ -1018,6 +1046,9 @@ mod win {
         /// Auto-reset wake event. The kernel consumes the signal when the accept
         /// wait observes it, so a wake is one-shot with no manual reset.
         wake: OwnedHandle,
+        /// Set once [`Self::close`] has run. A closed listener rejects accepts
+        /// instead of refilling the pool and re-creating the pipe name.
+        closed: AtomicBool,
         pending: Mutex<Vec<PendingInstance>>,
     }
 
@@ -1030,6 +1061,7 @@ mod win {
                 name: wide_name,
                 sddl,
                 wake,
+                closed: AtomicBool::new(false),
                 pending: Mutex::new(Vec::new()),
             };
             // Fill the pool immediately so a client that connects right after
@@ -1084,6 +1116,13 @@ mod win {
         /// Ensures `PENDING_PIPE_POOL_SIZE` instances exist and all have a
         /// pending `ConnectNamedPipe` issued.
         fn fill_pool(&self, pool: &mut Vec<PendingInstance>) -> io::Result<()> {
+            // Never re-create instances after `close`: the pipe name is gone,
+            // and a replacement daemon may already own it. This is gated here
+            // (not only at the accept call sites) so no path can re-create an
+            // instance under a closed listener's name.
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(());
+            }
             while pool.len() < PENDING_PIPE_POOL_SIZE {
                 let instance = self.create_instance()?;
                 pool.push(instance);
@@ -1099,6 +1138,11 @@ mod win {
         /// Best-effort refill after a connection was handed out. A failure here
         /// leaves the pool short, and the next accept fills it again.
         fn refill_best_effort(&self, pool: &mut Vec<PendingInstance>) {
+            // Never re-create instances after `close`: the pipe name is gone,
+            // and a replacement daemon may already own it.
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
             while pool.len() < PENDING_PIPE_POOL_SIZE {
                 let Ok(mut instance) = self.create_instance() else {
                     break;
@@ -1157,6 +1201,11 @@ mod win {
             &self,
             timeout: Duration,
         ) -> io::Result<Option<LocalStream>> {
+            // A closed listener has no pipe instances (and must not re-create
+            // them under a name a replacement daemon may by now own).
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let deadline = Instant::now() + timeout;
             // Wake handling lives entirely in the kernel event below: it is
             // auto-reset, so `WaitForMultipleObjects` consumes an already
@@ -1166,6 +1215,19 @@ mod win {
                 .pending
                 .lock()
                 .expect("listener pending mutex poisoned");
+            // Re-check under the lock. `close` may have run after the fast-path
+            // check above -- either between that check and this lock, or while
+            // this accept blocked on the mutex behind another accept. Without
+            // this re-check `fill_pool` would re-create pipe instances under the
+            // name `close` just released, and the accept would then block its
+            // full budget holding the mutex, stalling teardown.
+            if self.closed.load(Ordering::Acquire) {
+                // Drop the stale instances outside the lock, mirroring `close`.
+                let stale = std::mem::take(&mut *pool);
+                drop(pool);
+                drop(stale);
+                return Ok(None);
+            }
             self.fill_pool(&mut pool)?;
             // A client may already be connected on an instance whose connect
             // completed synchronously or between accepts.
@@ -1221,6 +1283,12 @@ mod win {
         /// daemon bound under the same name would race clients that connect to
         /// the old instances and are never served.
         pub(super) fn close(&self) {
+            // Publish the closed flag and wake any accept that is blocked in its
+            // kernel wait *before* taking the pool lock: `accept_with_timeout`
+            // holds that lock across the wait, so a `close` that locked first
+            // would stall until the accept budget ran out (30 s on some paths).
+            self.closed.store(true, Ordering::Release);
+            self.wake_accept();
             // Take the pool out under the lock, then drop it outside: each
             // `PendingInstance::drop` cancels and drains its pending
             // `ConnectNamedPipe`, then closes the handle, which is what takes
@@ -1467,6 +1535,11 @@ mod win {
                     } else {
                         io::ErrorKind::TimedOut
                     };
+                    // Unlike the write path below, a nonblocking read gets no
+                    // 1 ms grace before cancelling: a `ReadFile` that returned
+                    // `ERROR_IO_PENDING` has no data buffered yet, so
+                    // `WouldBlock` is the right answer (a peer disconnect still
+                    // surfaces as the real error from `cancel_and_drain`).
                     match finish_overlapped(raw, &mut overlapped, millis, || {
                         io::Error::new(timed_out_kind, "timed out reading from the pipe")
                     }) {
@@ -1525,7 +1598,11 @@ mod win {
                     } else {
                         io::ErrorKind::TimedOut
                     };
-                    let count = finish_overlapped(raw, &mut overlapped, millis, || {
+                    // Nonblocking write: wait 1 ms before cancelling so an async
+                    // IRP the kernel can complete right away does finish instead
+                    // of being starved into a spurious `WouldBlock`.
+                    let wait_ms = if millis == 0 { 1 } else { millis };
+                    let count = finish_overlapped(raw, &mut overlapped, wait_ms, || {
                         io::Error::new(timed_out_kind, "timed out writing to the pipe")
                     })?;
                     Ok(count as usize)
@@ -1556,6 +1633,234 @@ mod tests {
         let path = dir.path().join(format!("{tag}.sock"));
         std::mem::forget(dir);
         path
+    }
+
+    #[test]
+    fn normalize_path_for_hash_strips_verbatim_prefix() {
+        assert_eq!(
+            normalize_path_for_hash(Path::new(r"\\?\C:\Users\Alice\app.sock")),
+            normalize_path_for_hash(Path::new(r"C:\Users\Alice\app.sock")),
+            "a verbatim path and its plain spelling must hash to one pipe"
+        );
+    }
+
+    #[test]
+    fn timeout_millis_rounds_sub_ms_up_and_avoids_infinite() {
+        assert_eq!(timeout_millis(Some(Duration::ZERO)), Some(0));
+        assert_eq!(timeout_millis(Some(Duration::from_micros(500))), Some(1));
+        assert_eq!(
+            timeout_millis(Some(Duration::from_secs(u64::MAX / 2))),
+            Some(u32::MAX - 1),
+            "a huge timeout must clamp below INFINITE so it cannot block forever"
+        );
+    }
+
+    /// `close` must wake a blocked accept *before* waiting on the pool lock.
+    ///
+    /// `accept_with_timeout` holds the pool lock across its kernel wait, so a
+    /// `close` that acquired the lock first would deadlock until the accept
+    /// budget ran out. The closed flag plus the wake must release it promptly.
+    #[cfg(windows)]
+    #[test]
+    fn close_unblocks_a_concurrent_accept_without_deadlock() {
+        let path = temp_socket_path("close-unblocks-accept");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let accepter = listener.clone();
+        let accepted = std::thread::spawn(move || {
+            accepter
+                .accept_with_timeout(Duration::from_secs(30))
+                .expect("a closed listener must not error the accept")
+        });
+        // Let the accept thread enter the kernel wait while holding the pool lock.
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        listener.close();
+        let close_elapsed = started.elapsed();
+        assert!(
+            close_elapsed < Duration::from_millis(500),
+            "close must not wait for a blocked accept: {close_elapsed:?}"
+        );
+        let outcome = accepted.join().expect("accept thread");
+        assert!(
+            outcome.is_none(),
+            "a closed listener reports no connection, got {}",
+            outcome.is_some()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "accept must return promptly after close: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A `close` that lands after an accept passed its pre-lock `closed` check
+    /// must still be honoured once that accept (or a second accept queued on
+    /// the pool mutex behind it) takes the lock: the accept returns `Ok(None)`
+    /// promptly instead of refilling the pool and blocking its full 30 s budget
+    /// while holding the mutex, and no pipe instance is left under the name.
+    #[cfg(windows)]
+    #[test]
+    fn close_raced_with_a_queued_accept_recreates_no_pipe_instances() {
+        let path = temp_socket_path("close-queued-accept");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let first = listener.clone();
+        let first_accept = std::thread::spawn(move || {
+            first
+                .accept_with_timeout(Duration::from_secs(30))
+                .expect("a closed listener must not error the first accept")
+        });
+        // Let the first accept block in its kernel wait while holding the pool
+        // lock, so the second accept queues on that mutex.
+        std::thread::sleep(Duration::from_millis(100));
+        let second = listener.clone();
+        let second_accept = std::thread::spawn(move || {
+            second
+                .accept_with_timeout(Duration::from_secs(30))
+                .expect("a closed listener must not error the second accept")
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        listener.close();
+        assert!(
+            first_accept.join().expect("first accept thread").is_none(),
+            "the first accept must report no connection after close"
+        );
+        assert!(
+            second_accept
+                .join()
+                .expect("second accept thread")
+                .is_none(),
+            "an accept queued on the pool lock must report no connection after close"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "neither the queued accept nor close may wait out the 30 s budget: {:?}",
+            started.elapsed()
+        );
+
+        // The pipe name must be gone: a client connect finds no instance, and
+        // a later accept on the closed listener is a prompt no-op that does not
+        // re-create one.
+        let error =
+            LocalStream::connect(&path).expect_err("no pipe instance may exist after close");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::NotFound,
+            "a closed listener must leave no pipe instance behind, got {error:?}"
+        );
+        let again = Instant::now();
+        assert!(
+            listener
+                .accept_with_timeout(Duration::from_secs(30))
+                .expect("an accept on a closed listener must not error")
+                .is_none(),
+            "a closed listener must report no connection"
+        );
+        assert!(
+            again.elapsed() < Duration::from_millis(500),
+            "an accept on a closed listener must return promptly: {:?}",
+            again.elapsed()
+        );
+        let error = LocalStream::connect(&path)
+            .expect_err("an accept after close must not re-create a pipe instance");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::NotFound,
+            "an accept after close must leave no pipe instance behind, got {error:?}"
+        );
+    }
+
+    /// A peer disconnect must surface as EOF / `BrokenPipe` on a nonblocking
+    /// stream instead of being folded into the timeout (which callers read as
+    /// `WouldBlock` and spin on until their own budget expires).
+    #[cfg(windows)]
+    #[test]
+    fn nonblocking_stream_detects_peer_disconnect_instead_of_spinning_to_timeout() {
+        let path = temp_socket_path("nonblocking-disconnect");
+        let listener = LocalListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some(stream) = listener
+                    .accept_with_timeout(Duration::from_millis(100))
+                    .expect("accept")
+                {
+                    return stream;
+                }
+            }
+            panic!("the client never connected");
+        });
+        let client = LocalStream::connect(&path).expect("client connect");
+        let mut server = server.join().expect("accept thread");
+        drop(client);
+        // Give the peer's close time to reach the server end of the pipe.
+        std::thread::sleep(Duration::from_millis(50));
+        server.set_nonblocking(true).expect("nonblocking");
+
+        let started = Instant::now();
+        let mut buffer = [0_u8; 16];
+        let mut saw_disconnect = false;
+        for _ in 0..20 {
+            match server.read(&mut buffer) {
+                Ok(0) => {
+                    saw_disconnect = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    saw_disconnect = true;
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => panic!("unexpected read error: {error}"),
+            }
+        }
+        assert!(
+            saw_disconnect,
+            "a nonblocking read must report EOF/BrokenPipe, not keep returning WouldBlock"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "disconnect detection must be immediate: {:?}",
+            started.elapsed()
+        );
+
+        let started = Instant::now();
+        let mut saw_write_error = false;
+        for _ in 0..20 {
+            match server.write(b"ping") {
+                Ok(_) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    saw_write_error = true;
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => panic!("unexpected write error: {error}"),
+            }
+        }
+        assert!(
+            saw_write_error,
+            "a nonblocking write must report BrokenPipe on a disconnected peer"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "write disconnect detection must be immediate: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

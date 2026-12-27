@@ -149,13 +149,16 @@ impl Tool for GlobTool {
 }
 
 fn is_unbounded_root_recursive_scan(path: Option<&str>, pattern: &str) -> bool {
-    let root_path = match path.map(str::trim).filter(|p| !p.is_empty()) {
+    // Normalize `\` to `/` so a Windows-spelled `.\` or `**\*` hits the same
+    // guard as the POSIX spelling.
+    let normalize = |raw: &str| raw.trim().replace('\\', "/");
+    let root_path = match path.map(normalize).filter(|p| !p.is_empty()) {
         None => true,
-        Some(".") | Some("./") => true,
+        Some(p) if p == "." || p == "./" => true,
         Some(_) => false,
     };
 
-    root_path && pattern.trim() == "**/*"
+    root_path && normalize(pattern) == "**/*"
 }
 
 /// The literal directory prefix of `pattern`, up to the first component that
@@ -548,6 +551,12 @@ mod tests {
     }
 
     // ---- Windows 路径 / glob 安全 ----
+
+    #[test]
+    fn unbounded_root_recursive_scan_detects_windows_backslashes() {
+        assert!(is_unbounded_root_recursive_scan(Some(r".\"), "**/*"));
+        assert!(is_unbounded_root_recursive_scan(None, r"**\*"));
+    }
 
     #[test]
     fn match_options_are_case_insensitive_only_on_windows() {

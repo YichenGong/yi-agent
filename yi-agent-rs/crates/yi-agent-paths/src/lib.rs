@@ -129,6 +129,40 @@ pub fn home_join(rel: impl AsRef<Path>) -> Option<PathBuf> {
     instance_home().map(|dir| dir.join(rel))
 }
 
+/// Strip Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) while preserving device paths
+/// such as `\\?\Volume{...}`.
+pub fn strip_verbatim_prefix_str(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        // Compare by bytes so a non-ASCII character near the boundary cannot
+        // slice across a UTF-8 char boundary and panic.
+        if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"UNC\\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}
+
+/// Strip Windows verbatim prefix from a `Path` if present.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if !raw.starts_with(r"\\?\") {
+        return path.to_path_buf();
+    }
+    PathBuf::from(strip_verbatim_prefix_str(&raw))
+}
+
+/// `std::fs::canonicalize` with Windows `\\?\` verbatim prefix stripped so the
+/// resulting path is safe for persistence, display, and `cmd.exe`/tool `cwd`.
+pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    Ok(strip_verbatim_prefix(&canonical))
+}
+
 pub mod fs_atomic;
 pub mod process_util;
 
@@ -287,6 +321,42 @@ mod tests {
             ),
             Some(PathBuf::from("/home/alice"))
         );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_and_device_paths() {
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\C:\Users\alice\repo"),
+            r"C:\Users\alice\repo"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\unc\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\Volume{1234}\foo"),
+            r"\\?\Volume{1234}\foo"
+        );
+        assert_eq!(strip_verbatim_prefix_str("/tmp/foo"), "/tmp/foo");
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_str_does_not_panic_on_multibyte_rest() {
+        assert_eq!(strip_verbatim_prefix_str(r"\\?\abc€"), r"\\?\abc€");
+        assert_eq!(strip_verbatim_prefix_str(r"\\?\aa€"), r"\\?\aa€");
+    }
+
+    #[test]
+    fn canonicalize_clean_yields_absolute_clean_path() {
+        let dir = std::env::temp_dir();
+        let cleaned = canonicalize_clean(&dir).expect("canonicalize temp dir");
+        assert!(cleaned.is_absolute());
+        let raw = cleaned.to_string_lossy();
+        assert!(!raw.starts_with(r"\\?\"), "verbatim prefix leaked: {raw}");
     }
 
     #[test]

@@ -68,6 +68,78 @@ describe("shortenPath", () => {
     ).toBe("~/proj");
   });
 
+  it("preserves Windows drive roots instead of degrading them to bare drive letters", () => {
+    // `C:`（无分隔符）是 drive-relative 路径，和根目录 `C:\` 语义不同。
+    expect(shortenPath("C:\\")).toBe("C:\\");
+    expect(shortenPath("C:/", { keepNativeSeparators: false })).toBe("C:/");
+    expect(shortenPath("C:\\", { keepNativeSeparators: true })).toBe("C:\\");
+    expect(shortenPath("C:/", { keepNativeSeparators: true })).toBe("C:/");
+  });
+
+  it("strips the Windows verbatim prefix before shortening", () => {
+    expect(
+      shortenPath("\\\\?\\C:\\Users\\alice\\projects\\repo", {
+        maxLength: 24,
+        keepNativeSeparators: true,
+      }),
+    ).toBe("~\\projects\\repo");
+    // `\\?\UNC\` 还原成普通 UNC，再按 UNC 规则缩写。
+    expect(
+      shortenPath("\\\\?\\UNC\\server\\share\\a\\b\\c\\file.txt", {
+        maxLength: 24,
+        keepNativeSeparators: true,
+      }),
+    ).toBe("\\\\server\\share\\…\\file.txt");
+  });
+
+  it("preserves the UNC server/share prefix when abbreviating", () => {
+    expect(
+      shortenPath("\\\\server\\share\\a\\b\\c\\file.txt", {
+        maxLength: 24,
+        keepNativeSeparators: true,
+      }),
+    ).toBe("\\\\server\\share\\…\\file.txt");
+  });
+
+  it("normalizes mixed separators in Windows paths and abbreviates long ones", () => {
+    // `C:/Users\alice\...` 归一后先走 home 归一，剩余 15 字符无需省略。
+    expect(
+      shortenPath("C:/Users\\alice\\a\\b\\c\\file.ts", {
+        maxLength: 24,
+        keepNativeSeparators: true,
+      }),
+    ).toBe("~\\a\\b\\c\\file.ts");
+    // 非 home 的混合分隔符长路径：归一化后中段省略，仍用原生 `\` 输出。
+    expect(
+      shortenPath("C:/work\\project\\src\\very\\deep\\nested\\module", {
+        maxLength: 24,
+        keepNativeSeparators: true,
+      }),
+    ).toBe("C:\\…\\module");
+  });
+
+  it("abbreviates relative backslash paths on Windows rendering", () => {
+    expect(
+      shortenPath("src\\components\\deep\\nested\\File.tsx", {
+        maxLength: 24,
+        keepNativeSeparators: true,
+      }),
+    ).toBe("src\\…\\File.tsx");
+  });
+
+  it("leaves separator-only roots and non-Windows backslash literals alone", () => {
+    expect(shortenPath("\\\\")).toBe("\\\\");
+    expect(shortenPath("//")).toBe("//");
+    // keepNativeSeparators=false：盘符路径仍归一成 `/`，但不改写成本机反斜杠。
+    expect(
+      shortenPath("C:\\work\\project\\src\\very\\deep\\nested\\module", {
+        keepNativeSeparators: false,
+      }),
+    ).toBe("C:/…/module");
+    // 非 Windows 渲染下，含反斜杠的非盘符字符串不当作 Windows 路径折叠。
+    expect(shortenPath("a\\b\\c\\d\\e", { keepNativeSeparators: false })).toBe("a\\b\\c\\d\\e");
+  });
+
   it("keeps the native separators by default on a Windows platform", () => {
     vi.stubGlobal("navigator", {
       userAgent:

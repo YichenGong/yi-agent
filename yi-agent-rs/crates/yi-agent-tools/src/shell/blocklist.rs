@@ -118,6 +118,41 @@ pub fn is_blocked(cmd: &str) -> Option<&'static str> {
     None
 }
 
+/// Split a shell command into clauses on unquoted separators (`;`, `&&`, `||`,
+/// `|`, `\n`, `\r`). Quoted separators (`'...'` / `"..."`) are kept intact.
+/// Limitation: backslash-escaped quotes (e.g. `\"`) are not handled; callers
+/// must treat that as acceptable approximation for blocklist purposes.
+fn split_shell_clauses(cmd: &str) -> Vec<&str> {
+    let bytes = cmd.as_bytes();
+    let mut clauses = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let quoted = in_single || in_double;
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b';' | b'|' | b'\n' | b'\r' if !quoted => {
+                clauses.push(&cmd[start..i]);
+                start = i + 1;
+            }
+            b'&' if !quoted && i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                clauses.push(&cmd[start..i]);
+                i += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    clauses.push(&cmd[start..]);
+    clauses.retain(|c| !c.trim().is_empty());
+    clauses
+}
+
 /// Windows/PowerShell destructive commands.
 ///
 /// POSIX rules above do not recognise PowerShell cmdlets or cmd.exe syntax, so
@@ -167,7 +202,10 @@ fn windows_block_reason(cmd: &str) -> Option<&'static str> {
                 "vssadmin delete shadows",
             ),
             (
-                Regex::new(r"(?i)\breg(?:\.exe)?\s+delete\s+(?:hklm|hkcr|hkcu|hku)\b").unwrap(),
+                Regex::new(
+                    r#"(?i)\breg(?:\.exe)?\s+delete\s+["']?(?:hklm|hkcr|hkcu|hku|hkey_local_machine|hkey_classes_root|hkey_current_user|hkey_users)\b"#,
+                )
+                .unwrap(),
                 "reg delete registry hive",
             ),
             (
@@ -175,18 +213,27 @@ fn windows_block_reason(cmd: &str) -> Option<&'static str> {
                 "takeown /f",
             ),
             (
-                Regex::new(r"(?i)\bicacls(?:\.exe)?\b.*\bgrant\b.*\beveryone\s*:\s*f").unwrap(),
+                Regex::new(
+                    r"(?i)\bicacls(?:\.exe)?\b[^;|&\r\n]*\bgrant\b[^;|&\r\n]*\beveryone\s*:\s*(?:\([a-z]+\))*(?:f\b|\(f\))",
+                )
+                .unwrap(),
                 "icacls grant Everyone full control",
             ),
             (
                 Regex::new(
-                    r#"(?i)\btaskkill(?:\.exe)?\b.*\s/f\b.*\s/im\s+["']?(?:csrss|lsass|wininit|winlogon|smss|services|explorer)(?:\.exe)?\b"#,
+                    r#"(?i)\btaskkill(?:\.exe)?\b[^;|&\r\n]*(?:\s/f\b[^;|&\r\n]*\s/im\s+["']?(?:csrss|lsass|wininit|winlogon|smss|services|explorer)(?:\.exe)?\b|\s/im\s+["']?(?:csrss|lsass|wininit|winlogon|smss|services|explorer)(?:\.exe)?\b[^;|&\r\n]*\s/f\b)"#,
                 )
                 .unwrap(),
                 "taskkill critical system process",
             ),
             (
-                Regex::new(r"(?i)-enc(?:odedcommand)?\s+[a-z0-9+/=]{8,}").unwrap(),
+                // PowerShell encoded command: require the flag to live in a
+                // clause that actually invokes powershell/pwsh, otherwise
+                // ordinary `sed -e`, `grep -e`, `docker run -e` trip it.
+                Regex::new(
+                    r#"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^;|&\r\n]*\s-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+["']?[a-z0-9+/=]{8,}"#,
+                )
+                .unwrap(),
                 "PowerShell encoded command",
             ),
             (
@@ -206,26 +253,50 @@ fn windows_block_reason(cmd: &str) -> Option<&'static str> {
     }
 
     let delete_cmd = DELETE_CMD.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s&|;])(?:remove-item|ri|rm|del|erase|rd|rmdir)(?:\.exe)?(?:\s|$)")
-            .unwrap()
+        // Allow `/` as a delimiter after the command name so cmd.exe no-space
+        // switches like `rd/s/q C:\` and `rmdir/s/q C:\` are caught.
+        Regex::new(
+            r"(?i)(?:^|[\s&|;])(?:remove-item|ri|rm|del|erase|rd|rmdir)(?:\.exe)?(?:[\s/]|$)",
+        )
+        .unwrap()
     });
-    let recurse =
-        RECURSE_FLAG.get_or_init(|| Regex::new(r"(?i)(?:^|\s)(?:-recurse|/s)(?:\s|$)").unwrap());
+    let recurse = RECURSE_FLAG.get_or_init(|| {
+        // First branch is the original space-delimited form (POSIX `-r`/`-recurse`
+        // and cmd `/s`, `/s/q`, `/q/s`). Second branch catches no-space cmd.exe
+        // switches such as `rd/s/q` (or `rd/q/s`) where `/s` directly follows `rd`.
+        Regex::new(
+            r"(?i)(?:^|\s)(?:-(?:r|re|rec|recu|recur|recurs|recurse)(?:\s|$)|/(?:[a-z]+/)*s(?:/[a-z]+)*(?:\s|$))|\b(?:rd|rmdir)(?:\.exe)?/(?:[a-z]+/)*s(?:/[a-z]+)*(?:\s|$)",
+        )
+        .unwrap()
+    });
     let root = ROOT_TARGET.get_or_init(|| {
-        Regex::new(r#"(?i)(?:^|[\s"\'])(?:[a-z]:[\\/]*\*?(?:\s|["\']|$)|\\+(?:\s|["\']|$)|\$env:(?:systemroot|windir)\b|%systemroot%)"#).unwrap()
+        Regex::new(
+            r#"(?i)(?:^|[\s"'])(?:[a-z]:[\\/]*\*?(?:[\s"']|$)|(?:\\+\*?|\*?\\+)(?:[\s"']|$)|/(?:\*)?(?:[\s"']|$)|c:\\windows(?:[\\/]\*?)?(?:[\s"']|$)|\$env:(?:systemroot|windir)(?:[\\/]\*?)?(?:[\s"']|$)|%(?:systemroot|windir)%(?:[\\/]\*?)?(?:[\s"']|$))"#,
+        )
+        .unwrap()
     });
-    if delete_cmd.is_match(cmd) && recurse.is_match(cmd) && root.is_match(cmd) {
-        return Some("recursive delete of drive root");
+    // Per-clause evaluation: a delete command only counts if recurse + target
+    // appear in the same clause (e.g. `Get-ChildItem -Recurse C:\; Remove-Item .\tmp.txt`
+    // must not be treated as `Remove-Item -Recurse C:\`).
+    for clause in split_shell_clauses(cmd) {
+        if delete_cmd.is_match(clause) && recurse.is_match(clause) && root.is_match(clause) {
+            return Some("recursive delete of drive root");
+        }
     }
 
     let protected_root = PROTECTED_ROOT_TARGET.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:^|[\s"\'])(?:\$env:userprofile|%userprofile%|[a-z]:[\\/]users)[\\/]?\*?(?:\s|["\']|$)"#,
+            r#"(?i)(?:^|[\s"'])(?:~|\$env:userprofile|%userprofile%|[a-z]:[\\/]users)[\\/]?\*?(?:[\s"']|$)"#,
         )
         .unwrap()
     });
-    if delete_cmd.is_match(cmd) && recurse.is_match(cmd) && protected_root.is_match(cmd) {
-        return Some("recursive delete of user profile");
+    for clause in split_shell_clauses(cmd) {
+        if delete_cmd.is_match(clause)
+            && recurse.is_match(clause)
+            && protected_root.is_match(clause)
+        {
+            return Some("recursive delete of user profile");
+        }
     }
     None
 }
@@ -537,5 +608,62 @@ mod tests {
     fn windows_blocklist_hardening(#[case] cmd: &str, #[case] blocked: bool) {
         assert_eq!(windows_block_reason(cmd).is_some(), blocked, "cmd: {cmd}");
         assert_eq!(is_blocked(cmd).is_some(), blocked, "cmd: {cmd}");
+    }
+
+    // ==== Task 6: Windows/PowerShell blocklist bypasses + clause scoping ====
+    #[rstest]
+    #[case::remove_item_r_fo_root(r"Remove-Item -r -fo C:\", true)]
+    #[case::rd_slash_sq_root(r"rd /s/q C:\", true)]
+    #[case::remove_item_recurse_root_slash(r"Remove-Item -Recurse -Force /", true)]
+    #[case::remove_item_recurse_tilde(r"Remove-Item -Recurse -Force ~", true)]
+    #[case::remove_item_recurse_backslash_star(r"Remove-Item -Recurse -Force \*", true)]
+    #[case::remove_item_recurse_windows(r"Remove-Item -Recurse -Force C:\Windows", true)]
+    #[case::rd_windir(r"rd /s /q %windir%", true)]
+    #[case::taskkill_lsass_order(r"taskkill /im lsass.exe /f", true)]
+    #[case::icacls_inheritance_flags(r"icacls C:\Windows /grant Everyone:(OI)(CI)F", true)]
+    #[case::reg_delete_quoted_hive(r#"reg delete "HKLM\Software\Test""#, true)]
+    #[case::reg_delete_full_hive(r"reg delete HKEY_LOCAL_MACHINE\Software\Test", true)]
+    #[case::powershell_dash_e(r"powershell -e JABhAD0AMQA=", true)]
+    #[case::powershell_enc_quoted(r#"powershell -enc "JABhAD0AMQA=""#, true)]
+    #[case::allowed_clause_scoped(r"Get-ChildItem -Recurse C:\; Remove-Item .\tmp.txt", false)]
+    #[case::icacls_parenthesized_f(r"icacls C:\Windows /grant Everyone:(F)", true)]
+    #[case::icacls_inheritance_parenthesized_f(
+        r"icacls C:\Windows /grant Everyone:(OI)(CI)(F)",
+        true
+    )]
+    #[case::rd_no_space_switches(r"rd/s/q C:\", true)]
+    #[case::rmdir_no_space_switches(r"rmdir/s/q C:\", true)]
+    fn task6_windows_blocklist_bypasses(#[case] cmd: &str, #[case] blocked: bool) {
+        assert_eq!(is_blocked(cmd).is_some(), blocked, "cmd: {cmd}");
+    }
+
+    // ==== Task 6 fix round 1: PowerShell encoded-command scoping ====
+    #[rstest]
+    #[case::powershell_dash_e(r"powershell -e JABhAD0AMQA=", true)]
+    #[case::powershell_enc_quoted(r#"powershell -enc "JABhAD0AMQA=""#, true)]
+    #[case::pwsh_ec(concat!("pwsh ", "-ec SQBFAFgA"), true)]
+    #[case::sed_dash_e(r"sed -e 's/hello/world/' file.txt", false)]
+    #[case::grep_dash_e(r"grep -e pattern123 f", false)]
+    #[case::docker_run_env(r"docker run -e ENV=development img", false)]
+    #[case::rg_dash_e(r"rg -e someword src", false)]
+    fn task6_powershell_encoded_command_is_scoped(#[case] cmd: &str, #[case] blocked: bool) {
+        assert_eq!(windows_block_reason(cmd).is_some(), blocked, "cmd: {cmd}");
+        assert_eq!(is_blocked(cmd).is_some(), blocked, "cmd: {cmd}");
+    }
+
+    // ==== Task 6 fix round 1: split_shell_clauses unit tests ====
+    #[test]
+    fn split_shell_clauses_preserves_quoted_separators() {
+        let clauses = split_shell_clauses(r#"echo "a;b"; rm -r /"#);
+        assert_eq!(clauses.len(), 2, "clauses: {clauses:?}");
+        assert_eq!(clauses[0], r#"echo "a;b""#);
+        assert_eq!(clauses[1], " rm -r /");
+    }
+
+    #[test]
+    fn split_shell_clauses_splits_and_or_chains() {
+        let clauses = split_shell_clauses("a && b || c");
+        assert_eq!(clauses, vec!["a ", " b ", " c"]);
+        assert_eq!(clauses.len(), 3);
     }
 }

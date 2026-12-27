@@ -81,13 +81,39 @@ test('pickInstaller 只挑 NSIS 安装器，忽略 msi 与 sha256', () => {
   );
 });
 
-test('pickInstaller 有多个版本时取字典序最大者', () => {
+test('pickInstaller 有多个版本时取版本号最大者', () => {
   assert.equal(
     pickInstaller([
       'yi-agent_0.1.7_x64-setup.exe',
       'yi-agent_0.1.8_x64-setup.exe',
     ]),
     'yi-agent_0.1.8_x64-setup.exe'
+  );
+});
+
+test('pickInstaller 按数值比较 semver：0.1.10 > 0.1.9', () => {
+  assert.equal(
+    pickInstaller([
+      'yi-agent_0.1.9_x64-setup.exe',
+      'yi-agent_0.1.10_x64-setup.exe',
+    ]),
+    'yi-agent_0.1.10_x64-setup.exe'
+  );
+  // 与数组顺序无关。
+  assert.equal(
+    pickInstaller([
+      'yi-agent_0.1.10_x64-setup.exe',
+      'yi-agent_0.1.9_x64-setup.exe',
+    ]),
+    'yi-agent_0.1.10_x64-setup.exe'
+  );
+  // major/minor 也按数值比。
+  assert.equal(
+    pickInstaller([
+      'yi-agent_0.10.0_x64-setup.exe',
+      'yi-agent_0.2.0_x64-setup.exe',
+    ]),
+    'yi-agent_0.10.0_x64-setup.exe'
   );
 });
 

@@ -15,7 +15,10 @@ use crate::fs::path_util;
 use crate::process_group::WinJobHandle;
 #[cfg(windows)]
 use crate::process_group::configure_process_group;
+#[cfg(not(windows))]
 use crate::process_group::configure_tokio_no_window;
+#[cfg(windows)]
+use crate::process_group::configure_tokio_no_window_suspended;
 #[cfg(not(windows))]
 use crate::process_group::{self, configure_process_group, signal_process_group};
 use crate::sandbox::{SandboxController, SandboxMode, SandboxPolicy};
@@ -290,12 +293,14 @@ pub enum ProcessEvent {
     },
 }
 
-/// A child this process owns, plus the kill path that reaps its whole group.
+/// A child this process owns.
+///
+/// The Windows Job Object that owns its process tree lives on the
+/// [`ManagedProcess`] record instead of here, so a natural direct-child exit
+/// (which clears `child`) does not drop the job handle and kill the surviving
+/// descendants of an `OnExitPolicy::Kill` process.
 struct SpawnedChild {
     child: tokio::process::Child,
-    /// Windows Job Object owning this child's process tree (None on Unix).
-    #[cfg(windows)]
-    job: Option<WinJobHandle>,
 }
 
 impl SpawnedChild {
@@ -318,7 +323,10 @@ impl SpawnedChild {
     /// group, a grace period, then SIGKILL for descendants that ignore it.
     /// `start_kill()` alone would `SIGKILL` the leader before its own handler
     /// ran -- exactly what the graceful-stop test pins down.
-    async fn terminate(mut self, pid: Option<u32>) {
+    ///
+    /// `job` is the record's Windows Job Object (always `None` on Unix,
+    /// including the non-Windows placeholder).
+    async fn terminate(mut self, pid: Option<u32>, job: Option<WinJobHandle>) {
         let child = &mut self.child;
         let Some(pid) = pid else {
             // No pid means the spawn never completed; the handle is all there is
@@ -331,17 +339,22 @@ impl SpawnedChild {
             // Job Object termination takes the whole tree, including
             // grandchildren. Fall back to `taskkill /T` when no job could be
             // created (e.g. restricted host job forbids breakaway) before
-            // killing the direct child.
-            if let Some(job) = &self.job {
-                let _ = job.terminate(1);
-            } else {
-                crate::process_group::terminate_process_tree_fallback(pid);
+            // killing the direct child. The fallback is awaited, not run
+            // synchronously: a blocking `taskkill` would stall a Tokio worker.
+            match &job {
+                Some(job) => {
+                    let _ = job.terminate(1);
+                }
+                None => {
+                    crate::process_group::terminate_process_tree_fallback_async(pid).await;
+                }
             }
             let _ = child.start_kill();
-            local_group_drained(child, pid, self.job.as_ref(), KILL_REAP_WAIT).await;
+            local_group_drained(child, pid, job.as_ref(), KILL_REAP_WAIT).await;
         }
         #[cfg(not(windows))]
         {
+            let _ = job;
             signal_process_group(pid, libc::SIGTERM);
             if local_group_drained(child, pid, None, KILL_GRACE).await {
                 return;
@@ -425,14 +438,24 @@ async fn local_group_drained(
 /// child and terminates it asynchronously instead.
 struct SpawnCleanupGuard {
     child: Option<SpawnedChild>,
+    /// Windows Job Object that owns the child's tree; moved into the
+    /// `ManagedProcess` record on registration.
+    #[cfg(windows)]
+    job: Option<WinJobHandle>,
     pid: Option<u32>,
     armed: bool,
 }
 
 impl SpawnCleanupGuard {
-    fn new(child: SpawnedChild, pid: Option<u32>) -> Self {
+    fn new(
+        child: SpawnedChild,
+        #[cfg(windows)] job: Option<WinJobHandle>,
+        pid: Option<u32>,
+    ) -> Self {
         Self {
             child: Some(child),
+            #[cfg(windows)]
+            job,
             pid,
             armed: true,
         }
@@ -440,6 +463,11 @@ impl SpawnCleanupGuard {
 
     fn take(&mut self) -> Option<SpawnedChild> {
         self.child.take()
+    }
+
+    #[cfg(windows)]
+    fn take_job(&mut self) -> Option<WinJobHandle> {
+        self.job.take()
     }
 
     fn disarm(&mut self) {
@@ -457,10 +485,14 @@ impl Drop for SpawnCleanupGuard {
         };
         #[cfg(windows)]
         {
-            if let Some(job) = &child.job {
+            if let Some(job) = &self.job {
                 let _ = job.terminate(1);
             } else if let Some(pid) = self.pid {
-                crate::process_group::terminate_process_tree_fallback(pid);
+                // Synchronous `Drop` has no async context: spawn `taskkill`
+                // without waiting (a blocking `.status()` here would stall a
+                // Tokio worker). Job-owned trees are reclaimed by the job handle
+                // above instead.
+                crate::process_group::terminate_process_tree_fallback_detached(pid);
             }
         }
         #[cfg(unix)]
@@ -497,6 +529,13 @@ struct ManagedProcess {
     stdout: StreamRingBuffer,
     stderr: StreamRingBuffer,
     child: Option<SpawnedChild>,
+    /// Windows Job Object owning this record's process tree. Kept on the record
+    /// (not on `SpawnedChild`) so a natural direct-child exit, which clears
+    /// `child`, does NOT drop the job handle and kill the surviving
+    /// descendants of an `OnExitPolicy::Kill` process. Terminated and dropped
+    /// only by an explicit `kill()` / `shutdown()`.
+    #[cfg(windows)]
+    job: Option<WinJobHandle>,
     /// 启动时登记的休眠保护意图。只在构造时写，之后不因状态变化改写。
     prevent_idle_sleep: bool,
 }
@@ -591,8 +630,14 @@ impl ProcessManager {
             }
             // Terminal processes never produce more output or change state, so
             // they must not hold a slot forever: a long session that runs many
-            // short commands would otherwise permanently hit the cap.
-            processes.retain(|_, process| !is_terminal(&process.status));
+            // short commands would otherwise permanently hit the cap. The one
+            // exception is a terminal record whose retained Windows Job Object
+            // still owns a live tree (an `OnExitPolicy::Kill` wrapper that
+            // exited while its descendants run on): dropping that record would
+            // close the job and kill a tree that must stay alive until an
+            // explicit `kill()` / `shutdown()`.
+            processes
+                .retain(|_, process| !is_terminal(&process.status) || holds_live_job_tree(process));
             if processes.len() >= 16 {
                 return Err("maximum managed process count reached".into());
             }
@@ -621,6 +666,8 @@ impl ProcessManager {
                     stdout: StreamRingBuffer::new(DEFAULT_STREAM_CAP_BYTES),
                     stderr: StreamRingBuffer::new(DEFAULT_STREAM_CAP_BYTES),
                     child: None,
+                    #[cfg(windows)]
+                    job: None,
                     prevent_idle_sleep,
                 },
             );
@@ -636,6 +683,12 @@ impl ProcessManager {
             .kill_on_drop(false);
         cmd.envs(opts.env.iter());
         configure_process_group(&mut cmd);
+        // Windows: create the child *suspended* so it cannot run a single
+        // instruction before it is assigned to the Job Object; descendants it
+        // spawns in that window would otherwise escape the job.
+        #[cfg(windows)]
+        configure_tokio_no_window_suspended(&mut cmd);
+        #[cfg(not(windows))]
         configure_tokio_no_window(&mut cmd);
 
         let mut child = cmd
@@ -648,22 +701,14 @@ impl ProcessManager {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         #[cfg(windows)]
-        let child = {
+        let (child, job) = {
             let kill_on_close = on_exit == OnExitPolicy::Kill;
-            let job = match WinJobHandle::new(kill_on_close) {
-                Ok(job) => match job.assign_child(&child) {
-                    Ok(()) => Some(job),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "process: AssignProcessToJobObject failed; falling back to direct child kill");
-                        None
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!(error = %err, "process: CreateJobObjectW failed; falling back to direct child kill");
-                    None
-                }
-            };
-            SpawnedChild { child, job }
+            let job = crate::process_group::assign_suspended_child(&mut child, kill_on_close)
+                .inspect_err(|_| {
+                    self.lock_processes().remove(&process_id);
+                })
+                .map_err(|err| format!("failed to start process: {err}"))?;
+            (SpawnedChild { child }, job)
         };
         #[cfg(not(windows))]
         let child = SpawnedChild { child };
@@ -672,7 +717,12 @@ impl ProcessManager {
         // cancelled start future (or any early return) must not leak the just
         // spawned child/tree. The guard kills on drop; registration or the
         // explicit rejection path disarms it.
-        let mut cleanup = SpawnCleanupGuard::new(child, pid);
+        let mut cleanup = SpawnCleanupGuard::new(
+            child,
+            #[cfg(windows)]
+            job,
+            pid,
+        );
 
         // The child is moved out so both branches can own it: the rejection path
         // has to terminate it, and the accepted path hands it to the record.
@@ -688,6 +738,10 @@ impl ProcessManager {
                 process.pid = pid;
                 process.status = ProcessStatus::Running;
                 process.child = cleanup.take();
+                #[cfg(windows)]
+                {
+                    process.job = cleanup.take_job();
+                }
                 cleanup.disarm();
                 false
             }
@@ -697,7 +751,11 @@ impl ProcessManager {
             // started, through whichever authority owns it.
             if let Some(child) = cleanup.take() {
                 cleanup.disarm();
-                child.terminate(pid).await;
+                #[cfg(windows)]
+                let job = cleanup.take_job();
+                #[cfg(not(windows))]
+                let job = None;
+                child.terminate(pid, job).await;
             }
             return Err("process manager is shutting down".into());
         }
@@ -853,12 +911,20 @@ impl ProcessManager {
 
     pub async fn kill(&self, selector: ProcessSelector) -> Result<(), String> {
         let process_id = self.selector_to_id(&selector)?;
-        let (pid, child, child_was_running) = {
+        let (pid, child, job, child_was_running) = {
             let mut processes = self.lock_processes();
             let process = processes
                 .get_mut(&process_id)
                 .ok_or_else(|| format!("process not found: {process_id}"))?;
-            if is_terminal(&process.status) {
+            // A naturally exited direct child can still own a live Windows Job
+            // Object (the `OnExitPolicy::Kill` record keeps it). `kill()` is an
+            // explicit release point for that job, so a terminal record with a
+            // job still has work to do; one without a job is a plain no-op.
+            #[cfg(windows)]
+            let has_job = process.job.is_some();
+            #[cfg(not(windows))]
+            let has_job = false;
+            if is_terminal(&process.status) && !has_job {
                 return Ok(());
             }
             let pid = process
@@ -866,19 +932,34 @@ impl ProcessManager {
                 .as_ref()
                 .and_then(|child| child.local_pid())
                 .or(process.pid);
-            process.status = ProcessStatus::Killed;
-            process.ready = false;
-            process.end_time = Some(Instant::now());
+            // A terminal record keeps its terminal status; only a live one is
+            // being killed by this call (and that is what the event reports).
+            if !is_terminal(&process.status) {
+                process.status = ProcessStatus::Killed;
+                process.ready = false;
+                process.end_time = Some(Instant::now());
+            }
             // Whether there was a child at all decides the event: a process whose
             // waiter already observed the exit is not "killed" by this call.
             let had_child = process.child.is_some();
             let child = process.child.take();
-            (pid, child, had_child)
+            #[cfg(windows)]
+            let job = process.job.take();
+            #[cfg(not(windows))]
+            let job = None;
+            (pid, child, job, had_child)
         };
-        // Signalling belongs to `terminate` for both shapes. Signalling here as
-        // well would send SIGTERM twice and let the escalation run behind its back.
         if let Some(child) = child {
-            child.terminate(pid).await;
+            // Signalling belongs to `terminate` for both shapes. Signalling here
+            // as well would send SIGTERM twice and let the escalation run behind
+            // its back.
+            child.terminate(pid, job).await;
+        } else if let Some(job) = job {
+            // The direct child is already gone; the retained job is the only
+            // authority left over the tree it still holds.
+            if let Err(err) = job.terminate(1) {
+                tracing::warn!(error = %err, "process: TerminateJobObject failed");
+            }
         }
         if child_was_running {
             self.emit(ProcessEvent::Killed { process_id });
@@ -890,11 +971,12 @@ impl ProcessManager {
         self.shutting_down.store(true, Ordering::SeqCst);
         let ids = {
             let processes = self.lock_processes();
+            // Every `Kill` record goes through `kill()`: a live one is killed, a
+            // terminal one releases its retained Windows job handle (and is a
+            // no-op when it holds none).
             processes
                 .values()
-                .filter(|process| {
-                    process.on_exit == OnExitPolicy::Kill && !is_terminal(&process.status)
-                })
+                .filter(|process| process.on_exit == OnExitPolicy::Kill)
                 .map(|process| process.process_id.clone())
                 .collect::<Vec<_>>()
         };
@@ -936,10 +1018,11 @@ impl ProcessManager {
         let requested = match cwd {
             Some(path) => path.to_string_lossy().into_owned(),
             None => {
-                return self
+                let canonical = self
                     .root
                     .canonicalize()
-                    .map_err(|err| format!("invalid cwd {}: {err}", self.root.display()));
+                    .map_err(|err| format!("invalid cwd {}: {err}", self.root.display()))?;
+                return Ok(cwd_for_spawn(canonical));
             }
         };
         let resolved = match path_util::resolve_and_check_roots(&roots, &requested) {
@@ -964,6 +1047,7 @@ impl ProcessManager {
                 }
             }
         };
+        let resolved = cwd_for_spawn(resolved);
         if !resolved.is_dir() {
             return Err(format!("cwd is not a directory: {}", resolved.display()));
         }
@@ -1254,6 +1338,43 @@ fn is_terminal(status: &ProcessStatus) -> bool {
     )
 }
 
+/// Whether this record holds a Windows Job Object that may still own a live
+/// tree. On non-Windows there is no job, so a terminal record is always
+/// reclaimable.
+///
+/// A failed accounting query is treated as "still owns a tree": dropping the
+/// record would close the job handle and kill descendants we could not confirm
+/// were gone.
+fn holds_live_job_tree(process: &ManagedProcess) -> bool {
+    #[cfg(windows)]
+    {
+        // Only a `Kill` record's job is meant to outlive the wrapper (and is
+        // created with KILL_ON_JOB_CLOSE). A `Keep` record's job has
+        // kill-on-close disabled, so dropping the record is harmless and must
+        // not pin a managed-process slot forever.
+        process.on_exit == OnExitPolicy::Kill
+            && process
+                .job
+                .as_ref()
+                .is_some_and(|job| job.active_process_count().map_or(true, |count| count > 0))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = process;
+        false
+    }
+}
+
+/// The working directory handed to `Command::current_dir`.
+///
+/// Windows canonicalization produces extended-length `\\?\` paths, which break
+/// cmd.exe and external tools that receive the cwd as a plain path. Stripping
+/// the verbatim prefix is a pure string operation (safe on every platform) so
+/// the rule has one testable definition regardless of host OS.
+fn cwd_for_spawn(path: PathBuf) -> PathBuf {
+    yi_agent_paths::strip_verbatim_prefix(&path)
+}
+
 fn process_id_sort_key(process_id: &str) -> (u64, String) {
     let numeric = process_id
         .strip_prefix("proc_")
@@ -1377,6 +1498,131 @@ mod tests {
             .expect("ps");
         let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
         !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    /// `resolve_cwd` 交给 `Command::current_dir` 的路径绝不能带 Windows 的
+    /// `\\?\` 扩展前缀：带前缀的 cwd 会破坏 cmd.exe / 外部工具看到的路径。
+    /// 判据是路径语法本身，与宿主平台无关，所以在 macOS/Linux 上同样可测。
+    #[test]
+    fn cwd_for_spawn_strips_the_windows_verbatim_prefix() {
+        assert_eq!(
+            cwd_for_spawn(PathBuf::from(r"\\?\C:\work\project")),
+            PathBuf::from(r"C:\work\project")
+        );
+        assert_eq!(
+            cwd_for_spawn(PathBuf::from(r"\\?\UNC\server\share\project")),
+            PathBuf::from(r"\\server\share\project")
+        );
+        assert_eq!(
+            cwd_for_spawn(PathBuf::from("/plain/unix/path")),
+            PathBuf::from("/plain/unix/path")
+        );
+    }
+
+    #[test]
+    fn resolve_cwd_returns_a_path_without_a_verbatim_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let sub = temp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root = temp.path().to_path_buf();
+        let manager = ProcessManager::new(root.clone());
+
+        let from_default = manager.resolve_cwd(None).expect("default cwd resolves");
+        let from_root = manager
+            .resolve_cwd(Some(&root))
+            .expect("the root itself is a valid cwd");
+        let from_sub = manager
+            .resolve_cwd(Some(&sub))
+            .expect("a subdirectory resolves");
+
+        for resolved in [&from_default, &from_root, &from_sub] {
+            assert!(
+                !resolved.to_string_lossy().starts_with(r"\\?\"),
+                "cwd must not carry a verbatim prefix: {}",
+                resolved.display()
+            );
+            assert!(
+                resolved.is_dir(),
+                "resolved cwd must be a directory: {}",
+                resolved.display()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_pid_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+
+    /// `OnExitPolicy::Kill` 的自然退出不能误杀孙进程：包装脚本自己退出了，但
+    /// 它拉起的孙进程仍在跑，必须等到显式 `shutdown()`/`kill()` 才被收掉。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn manager_kill_policy_keeps_the_grandchild_alive_after_the_wrapper_exits() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let grandchild_pid_file = temp.path().join("grandchild.pid");
+        let command = format!(
+            "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; Set-Content -Path '{}' -Value $p.Id; exit 0",
+            grandchild_pid_file.display()
+        );
+
+        manager
+            .start(start_options(&command, "wrapper"))
+            .await
+            .expect("start wrapper");
+
+        // 先等孙进程的 pid 落盘（正面事件），断言才有区分度。
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let grandchild = loop {
+            if let Ok(text) = std::fs::read_to_string(&grandchild_pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "wrapper never reported the grandchild pid"
+            );
+            sleep(Duration::from_millis(20)).await;
+        };
+
+        // 包装脚本自然退出：直接子进程被 reap，但 Kill 策略的 job 必须留着，
+        // 孙进程才能继续活着。
+        wait_until(Duration::from_secs(10), || {
+            manager
+                .list()
+                .iter()
+                .any(|process| matches!(process.status, ProcessStatus::Exited { code: Some(0) }))
+        })
+        .await;
+        assert!(
+            windows_pid_alive(grandchild),
+            "a natural wrapper exit must not kill the grandchild (pid {grandchild})"
+        );
+
+        manager.shutdown().await.expect("shutdown");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while windows_pid_alive(grandchild) && Instant::now() < deadline {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !windows_pid_alive(grandchild),
+            "shutdown must reclaim the retained job's grandchild (pid {grandchild})"
+        );
     }
 
     #[tokio::test]

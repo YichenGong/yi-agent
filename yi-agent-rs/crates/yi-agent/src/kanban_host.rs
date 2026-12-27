@@ -88,8 +88,10 @@ pub(crate) fn spawn_kanban_host_detached(project: &Path) -> Result<(), String> {
 /// 单实例由 `tui-kanban-host.lock` 保证:第二次 `/kanban start` 撞上已有的宿主
 /// 就直接 `Ok(())`,幂等复用而不是并存两个驱动者。
 pub(crate) fn run_kanban_host(cli: &Cli, project: &Path) -> anyhow::Result<()> {
-    let project = project
-        .canonicalize()
+    // `canonicalize_clean` strips the Windows `\\?\` verbatim prefix so it never
+    // reaches the lock paths, `instance_home`, or the downstream `cmd.exe`/child
+    // processes that inherit `project`.
+    let project = yi_agent_paths::canonicalize_clean(project)
         .with_context(|| format!("无法解析项目路径：{}", project.display()))?;
     let runtime_dir = crate::runtime_directory_for(&project);
     // 与 app-server 同源:桌面端在线标识与 resident 表都在实例根下。

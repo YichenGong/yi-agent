@@ -18,8 +18,9 @@
       `wall`、判「时钟没前进」用 `mono`。验证：
       `cargo test -p yi-agent-power policy`（16 个用例）
 - [x] `clock` 睡眠感知时钟：macOS `CLOCK_MONOTONIC_RAW`、Linux
-      `CLOCK_BOOTTIME`、Windows `QueryUnbiasedInterruptTime`（`src/clock.rs:55`，
-      100ns 计数、排除系统睡眠时间）；比例判据 `dt_mono * 10 < slept_for` 的墙钟自检，
+      `CLOCK_BOOTTIME`、Windows `GetTickCount64`（`src/clock.rs:55`，
+      毫秒计数、**包含**系统睡眠/休眠时间，与 Linux/macOS 一致，2026-12-27 审计修复由
+      `QueryUnbiasedInterruptTime` 切换）；比例判据 `dt_mono * 10 < slept_for` 的墙钟自检，
       连续 3 次降级且单向不可恢复。公开 `Stamp::from_duration` /
       `Stamp::as_duration` 供跨 crate 使用。验证：
       `cargo test -p yi-agent-power clock`
@@ -173,7 +174,7 @@
 
 - [x] 防休眠断言 `WindowsAssertion` — `src/assertion.rs:47` 的 `windows_impl`：`acquire` 调 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`，`release` 回到 `ES_CONTINUOUS`，`held` 保证 `Drop` 幂等；`platform_assertion`（`src/assertion.rs:8`）在 Windows 上返回它。判据：`cargo test -p yi-agent-power assertion`（5 passed，含 `acquire_then_release_flips_state`、`release_is_idempotent_when_guarded_by_is_held`、`a_real_assertion_can_be_acquired_and_released`）
 - [x] 电源状态 `on_ac()` — `src/probe.rs:191` 的 `windows_impl::on_ac` 调 `GetSystemPowerStatus`，`ACLineStatus == 1` 算接交流电，查询失败按插电处理（宁可不误判掉保活）；`probe.rs:120` 的 `on_ac()` 在 Windows 转到这里。判据：`cargo test -p yi-agent-power probe`（17 passed）
-- [x] 单调时钟 `platform_monotonic()` — `src/clock.rs:55` 调 `QueryUnbiasedInterruptTime`（100ns 计数，排除系统睡眠时间）换算 `Duration`；与 macOS `CLOCK_MONOTONIC_RAW` 语义相反，唤醒后停走，正好让 `is_suspicious` 的墙钟自检识别挂起。判据：`cargo test -p yi-agent-power clock`（12 passed）
+- [x] 单调时钟 `platform_monotonic()` — `src/clock.rs:55` 调 `GetTickCount64`（`Win32_System_SystemInformation`，`Cargo.toml:24`）返回自开机以来的毫秒数（**包含**系统睡眠/休眠时间，与 Linux `CLOCK_BOOTTIME` / macOS `CLOCK_MONOTONIC_RAW` 语义一致，宽限期跨睡眠照常推进；2026-12-27 审计修复由 `QueryUnbiasedInterruptTime` 切换，见下方「Windows 全仓审计缺陷修复」一节）。判据：`cargo test -p yi-agent-power clock`（12 passed）
 
 ## 非目标
 
@@ -181,7 +182,7 @@
 - 不阻止合盖 / 手动睡眠 / 系统更新重启。
 - 不为孤儿 daemon 保活（宿主 app-server 退出即无断言）。
 - 不覆盖 `yi-agent run` / TUI 入口（交互式，人就在键盘前）。
-- 不覆盖 Linux 的真实断言（编译成 no-op）。Windows 自 2026-12-19 起是真实实现（`SetThreadExecutionState` / `GetSystemPowerStatus` / `QueryUnbiasedInterruptTime`，见下方 Windows 原生 API 一节），不再是 no-op。
+- 不覆盖 Linux 的真实断言（编译成 no-op）。Windows 自 2026-12-19 起是真实实现（`SetThreadExecutionState` / `GetSystemPowerStatus` / `GetTickCount64`，见下方 Windows 原生 API 一节），不再是 no-op。
 
 ## 已知边界
 
@@ -197,3 +198,10 @@
 
 - [x] **Windows 网络探测与 `ACLineStatus` 判据** — `src/probe.rs:372` 的 `collect_interfaces` 调用 `GetAdaptersAddresses`（过滤 loopback/tunnel、要求 `IfOperStatusUp` 且非 link-local 单播）；`src/probe.rs:110` 的 `ac_line_status_is_on_ac(status)` 仅 `0` 视为电池，`255`（未知）按接电处理。判据：`cargo test -p yi-agent-power --lib probe`（全 crate 68 passed，含 `ac_line_status_treats_only_zero_as_battery`）
 - [x] **`WindowsAssertion` 去 `Send` 与采样总预算** — `src/assertion.rs:65` 的 `WindowsAssertion` 不再 `unsafe impl Send`，编译期断言 `!Send` 与 `!Sync`（`windows_assertion_is_thread_affine` 等两个测试）；`yi-agent-app-server/src/power_busy.rs:65` 为全量 binding 探测加总预算（超预算即返回已汇总结果）。判据：`cargo test -p yi-agent-power --lib assertion`；`cargo nextest run --all-features -p yi-agent-app-server -E 'test(power_busy)'`（26 passed）
+
+## Windows 全仓审计缺陷修复：睡眠感知时钟与虚拟网卡过滤（spec 2026-12-27-windows-audit-bugfixes-design M5 Task 8）
+
+设计见 [Windows 全仓审计缺陷修复设计](../superpowers/specs/2026-12-27-windows-audit-bugfixes-design.md) M5，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-audit-bugfixes.md) Task 8。
+
+- [x] **Windows 单调时钟改用含睡眠的 `GetTickCount64`** — `src/clock.rs:55` 的 `platform_monotonic()` 调 `GetTickCount64`（`Win32_System_SystemInformation`，`Cargo.toml:24`）返回毫秒并换算 `Duration`；含系统睡眠/休眠时间，与 Linux `CLOCK_BOOTTIME` / macOS `CLOCK_MONOTONIC_RAW` 一致，宽限期跨睡眠推进、不再因睡眠停走触发 `is_suspicious` 误降级。判据：`cargo test -p yi-agent-power clock`
+- [x] **Windows 虚拟网卡过滤（FriendlyName + Description）** — `src/probe.rs:46` 的 `is_virtual_interface(name)` 增加大小写不敏感子串表 `WINDOWS_VIRTUAL_TOKENS`（`:54`：`vethernet`、`hyper-v virtual`、`vmware network adapter`、`vmware virtual`、`virtualbox host-only`、`tailscale`、`zerotier`、`wintun`、`wireguard`、`npcap loopback`、`km-test loopback`、`pseudo-interface`、`nordlynx`）；`src/probe.rs:418` 的 `windows_net::collect_interfaces` 遍历适配器时同时过滤 `FriendlyName` 与 `:513` 的 `adapter_description`（`:477`/`:478`），用户重命名虚拟网卡也绕不过。判据：`cargo test -p yi-agent-power probe`（`windows_virtual_adapters_are_filtered` `probe.rs:764`）

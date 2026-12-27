@@ -44,9 +44,12 @@ pub struct WorkArea {
     pub height: f64,
 }
 
-/// The main window's last known geometry, in logical pixels.
+/// The main window's last known geometry.
 ///
-/// Persisted to `<instance_home>/window-state.json`. A saved state is only
+/// Persisted to `<instance_home>/window-state.json`. Coordinates are logical
+/// pixels (macOS / Linux) or raw physical pixels (Windows, `physical: true`) —
+/// Windows' per-monitor DPI scaling makes logical coordinates ambiguous across
+/// monitors, so the file records which space it is in. A saved state is only
 /// applied when it is finite, non-degenerate and anchored inside a currently
 /// connected monitor's work area; otherwise the caller falls back to
 /// [`fit_main_window`].
@@ -57,6 +60,12 @@ pub struct SavedWindowState {
     pub x: f64,
     pub y: f64,
     pub maximized: bool,
+    /// `true` when `x`/`y`/`width`/`height` are raw physical pixels (Windows).
+    ///
+    /// Defaults to `false` so state files written before this field existed
+    /// keep loading as logical pixels.
+    #[serde(default)]
+    pub physical: bool,
 }
 
 impl Default for SavedWindowState {
@@ -67,6 +76,7 @@ impl Default for SavedWindowState {
             x: 0.0,
             y: 0.0,
             maximized: false,
+            physical: false,
         }
     }
 }
@@ -133,6 +143,7 @@ impl SavedWindowState {
             x,
             y,
             maximized: self.maximized,
+            physical: self.physical,
         })
     }
 }
@@ -244,15 +255,73 @@ fn logical_work_area(position: (i32, i32), size: (u32, u32), scale: f64) -> Opti
     })
 }
 
-/// Pick the first work area that can hold `saved` (clamped), if any.
-fn resolve_saved_state(
+/// Raw physical-pixel work area: no division by `scale`.
+///
+/// On a mixed-DPI Windows desktop there is no single scale factor to divide
+/// by — dividing by the wrong monitor's scale is exactly what moved saved
+/// windows onto the primary display. Physical pixels compare directly against
+/// a physical save.
+fn physical_work_area(position: (i32, i32), size: (u32, u32)) -> WorkArea {
+    WorkArea {
+        x: f64::from(position.0),
+        y: f64::from(position.1),
+        width: f64::from(size.0),
+        height: f64::from(size.1),
+    }
+}
+
+/// The physical-pixel work area and scale factor of one connected monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MonitorGeometry {
+    position: (i32, i32),
+    size: (u32, u32),
+    scale: f64,
+}
+
+/// The clamped state and the scale factor of the monitor it matched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResolvedState {
+    state: SavedWindowState,
+    scale: f64,
+}
+
+/// Minimum window size expressed in the same coordinate space as the saved state.
+///
+/// `MIN` is logical; a physical (Windows) state needs it scaled by the matched
+/// monitor's `scale_factor()` so the minimum is the same physical size on a
+/// 100% and a 200% display.
+fn min_size_for(physical: bool, scale: f64) -> (f64, f64) {
+    if physical && scale.is_finite() && scale > 0.0 {
+        (MIN.0 * scale, MIN.1 * scale)
+    } else {
+        MIN
+    }
+}
+
+/// Pick the first connected monitor that can hold `saved` (clamped), if any.
+///
+/// `saved.physical` decides the coordinate space: physical states clamp
+/// against raw physical work areas with a scaled minimum and are restored with
+/// `PhysicalPosition`/`PhysicalSize`; logical states keep the historical
+/// logical-pixel behaviour.
+fn resolve_saved_state_for_monitors(
     saved: SavedWindowState,
-    work_areas: &[WorkArea],
-    min_size: (f64, f64),
-) -> Option<SavedWindowState> {
-    work_areas
-        .iter()
-        .find_map(|work| saved.clamp_to_work_area(*work, min_size))
+    monitors: &[MonitorGeometry],
+) -> Option<ResolvedState> {
+    monitors.iter().find_map(|monitor| {
+        let work = if saved.physical {
+            physical_work_area(monitor.position, monitor.size)
+        } else {
+            logical_work_area(monitor.position, monitor.size, monitor.scale)?
+        };
+        let min_size = min_size_for(saved.physical, monitor.scale);
+        saved
+            .clamp_to_work_area(work, min_size)
+            .map(|state| ResolvedState {
+                state,
+                scale: monitor.scale,
+            })
+    })
 }
 
 /// Restore the saved geometry when it is valid for a connected monitor;
@@ -263,7 +332,7 @@ fn resolve_saved_state(
 pub fn restore_or_fit_main_window<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> tauri::Result<bool> {
-    use tauri::{LogicalPosition, LogicalSize, Manager};
+    use tauri::{LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize};
 
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
         return Ok(false);
@@ -276,28 +345,38 @@ pub fn restore_or_fit_main_window<R: tauri::Runtime>(
         fit_main_window(app)?;
         return Ok(false);
     };
-    let work_areas: Vec<WorkArea> = window
+    let monitors: Vec<MonitorGeometry> = window
         .available_monitors()?
         .iter()
-        .filter_map(|monitor| {
+        .map(|monitor| {
             let work = monitor.work_area();
-            logical_work_area(
-                (work.position.x, work.position.y),
-                (work.size.width, work.size.height),
-                monitor.scale_factor(),
-            )
+            MonitorGeometry {
+                position: (work.position.x, work.position.y),
+                size: (work.size.width, work.size.height),
+                scale: monitor.scale_factor(),
+            }
         })
         .collect();
-    let Some(clamped) = resolve_saved_state(saved, &work_areas, MIN) else {
+    let Some(resolved) = resolve_saved_state_for_monitors(saved, &monitors) else {
         fit_main_window(app)?;
         return Ok(false);
     };
+    let clamped = resolved.state;
+    let min = min_size_for(clamped.physical, resolved.scale);
+    let min_w = min.0.min(clamped.width);
+    let min_h = min.1.min(clamped.height);
 
-    let min_w = MIN.0.min(clamped.width);
-    let min_h = MIN.1.min(clamped.height);
-    window.set_min_size(Some(LogicalSize::new(min_w, min_h)))?;
-    window.set_size(LogicalSize::new(clamped.width, clamped.height))?;
-    window.set_position(LogicalPosition::new(clamped.x, clamped.y))?;
+    if clamped.physical {
+        // Physical pixels: move first so the per-monitor DPI switch happens on
+        // the target monitor, then size in that monitor's physical space.
+        window.set_min_size(Some(PhysicalSize::new(min_w, min_h)))?;
+        window.set_position(PhysicalPosition::new(clamped.x, clamped.y))?;
+        window.set_size(PhysicalSize::new(clamped.width, clamped.height))?;
+    } else {
+        window.set_min_size(Some(LogicalSize::new(min_w, min_h)))?;
+        window.set_size(LogicalSize::new(clamped.width, clamped.height))?;
+        window.set_position(LogicalPosition::new(clamped.x, clamped.y))?;
+    }
     if clamped.maximized {
         window.maximize()?;
     }
@@ -317,23 +396,53 @@ fn state_from_geometry(
     size: Option<(u32, u32)>,
     maximized: bool,
 ) -> Option<SavedWindowState> {
+    state_from_geometry_for_platform(cfg!(windows), minimized, scale, position, size, maximized)
+}
+
+/// Platform-parameterized [`state_from_geometry`].
+///
+/// `windows == true` stores raw physical pixels with `physical: true`: the OS
+/// geometry Tauri reports is already physical, and dividing by the *current*
+/// monitor's scale factor loses the window's monitor on a mixed-DPI desktop.
+/// Other platforms keep dividing by `scale` (logical pixels, `physical: false`)
+/// so their state files and behaviour are unchanged.
+fn state_from_geometry_for_platform(
+    windows: bool,
+    minimized: bool,
+    scale: Option<f64>,
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+    maximized: bool,
+) -> Option<SavedWindowState> {
     if minimized {
         return None;
     }
-    let scale = scale.filter(|s| *s > 0.0 && s.is_finite())?;
     let (px, py) = position?;
     let (sw, sh) = size?;
-    let state = SavedWindowState {
-        width: f64::from(sw) / scale,
-        height: f64::from(sh) / scale,
-        x: f64::from(px) / scale,
-        y: f64::from(py) / scale,
-        maximized,
+    let state = if windows {
+        SavedWindowState {
+            width: f64::from(sw),
+            height: f64::from(sh),
+            x: f64::from(px),
+            y: f64::from(py),
+            maximized,
+            physical: true,
+        }
+    } else {
+        let scale = scale.filter(|s| *s > 0.0 && s.is_finite())?;
+        SavedWindowState {
+            width: f64::from(sw) / scale,
+            height: f64::from(sh) / scale,
+            x: f64::from(px) / scale,
+            y: f64::from(py) / scale,
+            maximized,
+            physical: false,
+        }
     };
     (state.width > 0.0 && state.height > 0.0).then_some(state)
 }
 
-/// Capture the main window's current geometry in logical pixels.
+/// Capture the main window's current geometry.
 fn capture_window_state<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
 ) -> Option<SavedWindowState> {
@@ -625,14 +734,135 @@ mod tests {
             x: 120.0,
             y: 80.0,
             maximized: true,
+            physical: false,
         };
         let text = serde_json::to_string(&state).expect("must serialize");
         let parsed: SavedWindowState = serde_json::from_str(&text).expect("must parse");
         assert_eq!(parsed, state);
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        for key in ["width", "height", "x", "y", "maximized"] {
+        for key in ["width", "height", "x", "y", "maximized", "physical"] {
             assert!(value.get(key).is_some(), "missing `{key}`: {text}");
         }
+    }
+
+    /// State files written before the mixed-DPI fix have no `physical` field;
+    /// they must keep loading (as logical pixels) instead of resetting the
+    /// window on upgrade.
+    #[test]
+    fn saved_window_state_deserializes_legacy_without_physical_field() {
+        let legacy = r#"{"width":1200.0,"height":800.0,"x":120.0,"y":80.0,"maximized":true}"#;
+        let parsed: SavedWindowState =
+            serde_json::from_str(legacy).expect("legacy JSON must keep parsing");
+        assert_eq!(
+            parsed,
+            SavedWindowState {
+                width: 1200.0,
+                height: 800.0,
+                x: 120.0,
+                y: 80.0,
+                maximized: true,
+                physical: false,
+            }
+        );
+        assert!(!parsed.physical, "legacy states are logical pixels");
+    }
+
+    /// 混合 DPI：主屏 1920x1080@1.0（x 0..1920）与副屏 3840x2160@2.0
+    /// （x 1920..5760）。窗口在副屏上必须按**物理像素**保存与恢复，否则
+    /// 逻辑坐标会被 Tauri 用当前/主屏的缩放重算，一恢复就跳回主屏。
+    #[test]
+    fn mixed_dpi_windows_physical_save_and_restore_preserves_secondary_monitor() {
+        let saved = state_from_geometry_for_platform(
+            true,
+            false,
+            Some(2.0),
+            Some((2000, 100)),
+            Some((1600, 1000)),
+            false,
+        )
+        .expect("a visible window must be captured");
+        assert!(saved.physical, "Windows stores raw physical pixels");
+        assert_eq!(
+            (saved.x, saved.y, saved.width, saved.height),
+            (2000.0, 100.0, 1600.0, 1000.0),
+            "physical coordinates must be stored verbatim, never divided by scale"
+        );
+
+        let monitors = [
+            MonitorGeometry {
+                position: (0, 0),
+                size: (1920, 1080),
+                scale: 1.0,
+            },
+            MonitorGeometry {
+                position: (1920, 0),
+                size: (3840, 2160),
+                scale: 2.0,
+            },
+        ];
+        let matched = resolve_saved_state_for_monitors(saved, &monitors)
+            .expect("the saved window overlaps the secondary monitor");
+        let restored = matched.state;
+        assert!(
+            restored.x >= 1920.0,
+            "must stay on the secondary monitor, not jump to primary: {restored:?}"
+        );
+        assert_eq!((restored.x, restored.y), (2000.0, 100.0));
+        assert!(restored.physical, "physical flag must survive restore");
+        assert_eq!(
+            matched.scale, 2.0,
+            "the matched monitor's scale factor drives the physical minimum"
+        );
+        // MIN is logical 900x600 → 1800x1200 physical on a 200% display.
+        assert_eq!((restored.width, restored.height), (1800.0, 1200.0));
+    }
+
+    /// 逻辑像素（macOS/Linux，以及 Windows 上旧版 `physical: false` 的状态）
+    /// 仍按各自显示器的缩放换算 work_area，并用未缩放的 logical MIN 钳位。
+    #[test]
+    fn resolve_keeps_logical_coordinates_for_non_physical_state() {
+        let saved = state_from_geometry_for_platform(
+            false,
+            false,
+            Some(2.0),
+            Some((240, 160)),
+            Some((2400, 1600)),
+            false,
+        )
+        .expect("a visible window must be captured");
+        assert!(!saved.physical);
+        assert_eq!(
+            (saved.x, saved.y, saved.width, saved.height),
+            (120.0, 80.0, 1200.0, 800.0)
+        );
+
+        let monitors = [MonitorGeometry {
+            position: (0, 0),
+            size: (2880, 1800),
+            scale: 2.0,
+        }];
+        let matched =
+            resolve_saved_state_for_monitors(saved, &monitors).expect("state must fit the monitor");
+        assert_eq!((matched.state.x, matched.state.y), (120.0, 80.0));
+        assert_eq!((matched.state.width, matched.state.height), (1200.0, 800.0));
+        assert!(!matched.state.physical);
+        assert_eq!(matched.scale, 2.0);
+    }
+
+    /// 物理 work area 是原始像素，绝不能除以缩放（混合 DPI 下除以哪块屏的
+    /// 缩放都不对）。
+    #[test]
+    fn physical_work_area_keeps_raw_pixels_without_dividing_by_scale() {
+        let work = physical_work_area((1920, 0), (3840, 2160));
+        assert_eq!(
+            work,
+            WorkArea {
+                x: 1920.0,
+                y: 0.0,
+                width: 3840.0,
+                height: 2160.0,
+            }
+        );
     }
 
     #[test]
@@ -649,6 +879,7 @@ mod tests {
             x: 100.0,
             y: 100.0,
             maximized: false,
+            physical: false,
         };
         let clamped = saved
             .clamp_to_work_area(work, MIN)
@@ -674,6 +905,7 @@ mod tests {
             x: 400.0,
             y: 200.0,
             maximized: false,
+            physical: false,
         };
         let clamped = saved.clamp_to_work_area(work, MIN).expect("must fit");
         assert_eq!(clamped.width, 1200.0);
@@ -696,6 +928,7 @@ mod tests {
             x: 100.0,
             y: 100.0,
             maximized: true,
+            physical: false,
         };
         let clamped = saved.clamp_to_work_area(work, MIN).expect("must fit");
         assert_eq!(clamped, saved);
@@ -719,6 +952,7 @@ mod tests {
             x: -8.0,
             y: -8.0,
             maximized: true,
+            physical: false,
         };
         let clamped = maximized
             .clamp_to_work_area(work, MIN)
@@ -735,6 +969,7 @@ mod tests {
             x: -8.0,
             y: 0.0,
             maximized: false,
+            physical: false,
         };
         let clamped = snapped
             .clamp_to_work_area(work, MIN)
@@ -745,10 +980,14 @@ mod tests {
 
     /// Windows reports `outer_position` around `(-32000, -32000)` while
     /// minimized; that geometry must never be captured or persisted.
+    ///
+    /// Pinned to the logical (non-Windows) coordinate space so the assertion is
+    /// platform-independent: on Windows the same helper stores physical pixels.
     #[test]
     fn minimized_window_state_is_not_captured() {
         assert_eq!(
-            state_from_geometry(
+            state_from_geometry_for_platform(
+                false,
                 true,
                 Some(1.0),
                 Some((-32000, -32000)),
@@ -758,9 +997,15 @@ mod tests {
             None,
             "minimized window must not overwrite the saved geometry"
         );
-        let normal =
-            state_from_geometry(false, Some(2.0), Some((240, 160)), Some((2400, 1600)), true)
-                .expect("visible window must be captured");
+        let normal = state_from_geometry_for_platform(
+            false,
+            false,
+            Some(2.0),
+            Some((240, 160)),
+            Some((2400, 1600)),
+            true,
+        )
+        .expect("visible window must be captured");
         assert_eq!(
             normal,
             SavedWindowState {
@@ -769,6 +1014,7 @@ mod tests {
                 x: 120.0,
                 y: 80.0,
                 maximized: true,
+                physical: false,
             }
         );
     }
@@ -788,6 +1034,7 @@ mod tests {
                 x,
                 y,
                 maximized: false,
+                physical: false,
             };
             assert!(
                 saved.clamp_to_work_area(work, MIN).is_none(),
@@ -839,6 +1086,7 @@ mod tests {
             x: 40.0,
             y: 60.0,
             maximized: false,
+            physical: false,
         };
         save_saved_window_state(&path, &state).expect("save must succeed");
         assert!(path.is_file());

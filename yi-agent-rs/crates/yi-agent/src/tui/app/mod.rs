@@ -103,17 +103,44 @@ fn report_dropped_pending<W: io::Write>(out: &mut W, dropped: usize) {
 /// 标题还原刻意**不**参与 `cleanup_error`：`TitleHandle::clear` 返回 `()`，
 /// 签名层面就进不来。否则上百种不支持 OSC 2 的终端会在每次正常退出时
 /// 返回非零，被 `set -e` / CI 脚本当成崩溃。
-fn run_cleanup_with<F>(mut step: F, title: &mut crate::tui::title::TitleHandle) -> Option<io::Error>
+///
+/// 生产路径改走 [`run_cleanup_steps`]（它带着启动时观测到的能力标志）；这个
+/// 无标志包装保留给既有测试，语义等同「两项能力都正常」。
+#[cfg(test)]
+fn run_cleanup_with<F>(step: F, title: &mut crate::tui::title::TitleHandle) -> Option<io::Error>
+where
+    F: FnMut(&str) -> io::Result<()>,
+{
+    run_cleanup_steps(step, title, false, true)
+}
+
+/// Cleanup sequence with the terminal capabilities that were actually enabled
+/// at startup.
+///
+/// A console that rejected `EnableFocusChange` / `EnableBracketedPaste` gets
+/// the same rejection on the matching disable sequence, which used to bubble
+/// out of `run_tui` as a non-zero exit on an otherwise clean quit. Passing the
+/// observed capability flags lets the cleanup skip what was never turned on.
+fn run_cleanup_steps<F>(
+    mut step: F,
+    title: &mut crate::tui::title::TitleHandle,
+    focus_degraded: bool,
+    paste_enabled: bool,
+) -> Option<io::Error>
 where
     F: FnMut(&str) -> io::Result<()>,
 {
     let mut cleanup_error: Option<io::Error> = None;
-    for name in [
-        "DisableBracketedPaste",
-        "DisableFocusChange",
-        "disable_raw_mode",
-        "LeaveAlternateScreen",
-    ] {
+    let mut steps: Vec<&str> = Vec::with_capacity(4);
+    if paste_enabled {
+        steps.push("DisableBracketedPaste");
+    }
+    if !focus_degraded {
+        steps.push("DisableFocusChange");
+    }
+    steps.push("disable_raw_mode");
+    steps.push("LeaveAlternateScreen");
+    for name in steps {
         if let Err(error) = step(name) {
             cleanup_error.get_or_insert(error);
         }
@@ -122,6 +149,70 @@ where
     // 会重置标题，先写空串等于白写。
     title.clear();
     cleanup_error
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    fn collect_steps(
+        focus_degraded: bool,
+        paste_enabled: bool,
+    ) -> (Vec<String>, Option<io::Error>) {
+        let mut title = crate::tui::title::TitleHandle::disabled();
+        let mut seen = Vec::new();
+        let error = run_cleanup_steps(
+            |name| {
+                seen.push(name.to_string());
+                // Mimic a console that rejects the capability sequences it
+                // never accepted at startup: attempting them is what used to
+                // turn a clean exit into an `Err`.
+                if (!paste_enabled && name == "DisableBracketedPaste")
+                    || (focus_degraded && name == "DisableFocusChange")
+                {
+                    return Err(io::Error::other("unsupported console sequence"));
+                }
+                Ok(())
+            },
+            &mut title,
+            focus_degraded,
+            paste_enabled,
+        );
+        (seen, error)
+    }
+
+    #[test]
+    fn cleanup_skips_focus_disable_when_focus_was_degraded() {
+        let (steps, error) = collect_steps(true, true);
+        assert!(
+            !steps.iter().any(|step| step == "DisableFocusChange"),
+            "a console that rejected EnableFocusChange must not get DisableFocusChange: {steps:?}"
+        );
+        assert!(
+            error.is_none(),
+            "degraded focus must not surface as a cleanup error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn cleanup_skips_bracketed_paste_disable_when_paste_was_disabled() {
+        let (steps, error) = collect_steps(false, false);
+        assert!(
+            !steps.iter().any(|step| step == "DisableBracketedPaste"),
+            "a console that rejected EnableBracketedPaste must not get DisableBracketedPaste: {steps:?}"
+        );
+        assert!(
+            error.is_none(),
+            "disabled paste must not surface as a cleanup error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_other_steps_when_capabilities_degraded() {
+        let (steps, error) = collect_steps(true, false);
+        assert_eq!(steps, vec!["disable_raw_mode", "LeaveAlternateScreen"]);
+        assert!(error.is_none(), "no cleanup error expected: {error:?}");
+    }
 }
 
 /// Run the ratatui TUI main loop with the real terminal.
@@ -135,7 +226,22 @@ pub fn run_tui(params: TuiLaunchParams) -> std::io::Result<()> {
     // scrollback rather than inside a frame being drawn.
     let theme = TuiTheme::of(crate::tui::theme::detect_theme_from_terminal());
     let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(stdout, EnterAlternateScreen)?;
+
+    // 无 ANSI 的老 conhost 同样不支持 bracketed paste 序列。Windows 上失败
+    // 不致命：降级为不启用并记住它从未开启，退出清理才能跳过对应的关闭序列
+    // （否则正常退出会因为那次 `Err` 变成非零）。其它平台维持原来的硬失败。
+    let paste_enabled = match execute!(stdout, EnableBracketedPaste) {
+        Ok(()) => true,
+        Err(error) => {
+            if cfg!(windows) {
+                tracing::info!(error = %error, "bracketed paste unavailable; continuing without it");
+                false
+            } else {
+                return Err(error);
+            }
+        }
+    };
 
     // 焦点事件让 `unfocused` 条件才有意义。老 conhost 不支持这个序列，
     // 失败不致命：Windows 上退化成 always（宁可多响，不静默），其它平台
@@ -177,7 +283,7 @@ pub fn run_tui(params: TuiLaunchParams) -> std::io::Result<()> {
     );
 
     // Try every cleanup step so a failed write cannot leave the terminal in another mode.
-    let cleanup_error = run_cleanup_with(
+    let cleanup_error = run_cleanup_steps(
         |name| match name {
             "DisableBracketedPaste" => execute!(terminal.backend_mut(), DisableBracketedPaste),
             "DisableFocusChange" => execute!(terminal.backend_mut(), DisableFocusChange),
@@ -185,6 +291,8 @@ pub fn run_tui(params: TuiLaunchParams) -> std::io::Result<()> {
             _ => execute!(terminal.backend_mut(), LeaveAlternateScreen),
         },
         &mut cleanup_title,
+        focus_degraded,
+        paste_enabled,
     );
 
     // Report the dropped count only after the alternate screen is gone;
