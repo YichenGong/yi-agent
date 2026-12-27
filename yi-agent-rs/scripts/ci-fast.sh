@@ -26,7 +26,7 @@ collect_paths() {
   else
     tracked="$(git diff --name-only)" || return 1
   fi
-  untracked="$(git ls-files --others --exclude-standard)" || return 1
+  untracked="$(git -C "$REPO_ROOT" ls-files --others --exclude-standard)" || return 1
   printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d' | sort -u
 }
 

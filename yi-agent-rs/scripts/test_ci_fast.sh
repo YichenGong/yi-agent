@@ -81,5 +81,38 @@ run_case "crate + desktop runs scoped rust checks without full workspace fallbac
   "cargo clippy --all-targets --all-features -p yi-agent-tools -- -D warnings" \
   "just test"
 
+# 6. 真实 git 仓库（不注入 FAKE_DIFF）：untracked 文件必须按仓库根解析。
+#    背景：旧实现从 yi-agent-rs/ 里跑 `git ls-files --others`，拿到的是 cwd 相对路径，
+#    于是未跟踪的 .rs 文件匹配不到 $REPO_ROOT/$p 而不进 rustfmt，
+#    yi-agent-rs/ 下的未跟踪文件也匹配不到 yi-agent-rs/* 而不回退全仓 lint + test。
+GITREPO="$TMP/gitrepo"
+mkdir -p "$GITREPO/yi-agent-rs/scripts" "$GITREPO/yi-agent-rs/crates/yi-agent-core/src"
+cp "$TARGET" "$SCRIPT_DIR/test-tiers.sh" "$GITREPO/yi-agent-rs/scripts/"
+printf 'tracked\n' >"$GITREPO/yi-agent-rs/keep.txt"
+git -C "$GITREPO" init -q
+git -C "$GITREPO" add -A
+git -C "$GITREPO" -c user.email=ci-fast@example.com -c user.name=ci-fast \
+  -c commit.gpgsign=false commit -q -m init
+printf 'fn main() {}\n' >"$GITREPO/yi-agent-rs/crates/yi-agent-core/src/untracked.rs"
+printf 'probe\n' >"$GITREPO/yi-agent-rs/unmapped-probe.txt"
+
+gitlog="$TMP/calls-real-git.txt"
+: >"$gitlog"
+gitout="$(cd "$GITREPO/yi-agent-rs" && \
+  PATH="$TMP/bin:$PATH" \
+  FAKE_CALL_LOG="$gitlog" \
+  WORKSPACE_CRATES="yi-agent-core yi-agent-tools yi-agent" \
+  bash "$GITREPO/yi-agent-rs/scripts/ci-fast.sh" 2>&1)"
+gitrc=$?
+gitcalls="$(cat "$gitlog")"
+if [ "$gitrc" -eq 0 ] \
+  && printf '%s' "$gitcalls" | grep -qF "rustfmt --edition 2024 --check" \
+  && printf '%s' "$gitcalls" | grep -qF "untracked.rs" \
+  && printf '%s' "$gitcalls" | grep -qF "just test"; then
+  ok "real git: untracked files resolved from repo root (rustfmt + full fallback)"
+else
+  no "real git: untracked files resolved from repo root (rc=$gitrc; calls=[$gitcalls]; out=[$gitout])"
+fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
