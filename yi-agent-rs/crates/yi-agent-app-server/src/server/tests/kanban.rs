@@ -112,7 +112,7 @@ async fn control_harness_with_project(project: &Path, switch_on: bool) -> Harnes
     h
 }
 
-/// `Observe` 不能改卡：两个写方法都必须回 `insufficient_scope`（-32014）。
+/// `Observe` 不能改卡：三个写方法都必须回 `insufficient_scope`（-32014）。
 ///
 /// 门禁放在方法名分派之后、参数解析之前，所以这条用例连 `project` 都不传：拒绝
 /// 的理由必须是权限，而不是「参数不对」。
@@ -121,7 +121,11 @@ async fn observe_scope_cannot_merge_or_cancel() {
     let mut h = Harness::with_scope(Scope::Observe).await;
     initialize(&mut h).await;
 
-    for (id, method) in [(2u64, "kanban/mergeRequest"), (3, "kanban/mergeCancel")] {
+    for (id, method) in [
+        (2u64, "kanban/mergeRequest"),
+        (3, "kanban/mergeCancel"),
+        (4, "kanban/resumeStale"),
+    ] {
         h.send(
             &serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} })
                 .to_string(),
@@ -159,7 +163,11 @@ async fn control_scope_rejects_an_unregistered_project() {
     // 用 canonical 路径（桌面拿到的就是 `workspace/list` 里那一份）。
     let unknown_dir = tempfile::tempdir().unwrap();
     let unknown = unknown_dir.path().canonicalize().unwrap();
-    for (id, method) in [(2u64, "kanban/mergeRequest"), (3, "kanban/mergeCancel")] {
+    for (id, method) in [
+        (2u64, "kanban/mergeRequest"),
+        (3, "kanban/mergeCancel"),
+        (20, "kanban/resumeStale"),
+    ] {
         h.send(
             &serde_json::json!({
                 "jsonrpc": "2.0",
@@ -317,6 +325,59 @@ async fn merge_cancel_forwards_merge_cancel_and_relays_the_answer() {
     assert_eq!(
         v["result"],
         serde_json::json!({ "status": "cancelled" }),
+        "the board's answer must be relayed verbatim: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 完整的 RPC 分派：`kanban/resumeStale` 必须把 `resume_stale` 送到看板。
+///
+/// 断言四件事，每一件单独坏了都会让「恢复并继续」按钮失效：
+/// 1. 帧的 `method` 是看板侧的 `resume_stale`（不是 RPC 名）；
+/// 2. 参数只有 `card_id`，值是用户点的那张卡；
+/// 3. 应答原样回到调用方（宿主不解释、不改写）；
+/// 4. 走的是**清单声明的那个 socket**——`FakeBoard` 只 bind 那一个。
+#[tokio::test(flavor = "multi_thread")]
+async fn kanban_resume_stale_relays_resume_stale_over_socket() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"status":"queued"}}"#,
+    );
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/resumeStale",
+            "params": { "project": project_dir, "cardId": "card-3" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+
+    let frame = board.received();
+    assert_eq!(
+        frame["method"], "resume_stale",
+        "the RPC name must be translated to the board's method: {frame}"
+    );
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({ "card_id": "card-3" }),
+        "the board must receive exactly the card id, under the board's own key: {frame}"
+    );
+    assert_eq!(
+        frame["type"], "plugin.query",
+        "unexpected frame shape: {frame}"
+    );
+
+    assert!(v.get("error").is_none(), "the resume must succeed: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "status": "queued" }),
         "the board's answer must be relayed verbatim: {v}"
     );
     h.shutdown().await;
@@ -536,7 +597,11 @@ async fn merge_is_refused_without_touching_the_socket_when_the_switch_is_off() {
     listener.set_nonblocking(true).unwrap();
 
     let mut h = control_harness_with_project(&project_dir, false).await;
-    for (id, method) in [(3u64, "kanban/mergeRequest"), (4, "kanban/mergeCancel")] {
+    for (id, method) in [
+        (3u64, "kanban/mergeRequest"),
+        (4, "kanban/mergeCancel"),
+        (5, "kanban/resumeStale"),
+    ] {
         h.send(
             &serde_json::json!({
                 "jsonrpc": "2.0",

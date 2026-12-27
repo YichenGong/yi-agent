@@ -337,7 +337,7 @@ async fn unknown_method_returns_method_not_found() {
     // 每个域模块实现了的方法都必须路由到它自己的域。这是 `domain_for` 那张
     // 手维护表的回归网:漏掉一个前缀不会编译报错、也不会让任何测试失败,只会
     // 把一个**本来能工作**的 RPC 静默降级成 `method_not_found`(`device/*`
-    // 在重构期间就是这么坏的)。共 103 行,覆盖除 `initialize`(由 `serve()`
+    // 在重构期间就是这么坏的)。共 104 行,覆盖除 `initialize`(由 `serve()`
     // 自己处理)之外的全部域方法,分组顺序与 `Domain` 枚举一致。新增域方法时
     // 必须同步加一行。
     for (method, expected) in [
@@ -396,7 +396,7 @@ async fn unknown_method_returns_method_not_found() {
         // ---- Mcp(设置页 MCP 面板:项目级 mcp.json + schema 缓存) ----
         ("mcp/list", Domain::Mcp),
         ("mcp/set", Domain::Mcp),
-        // ---- Kanban(会话页看板面板: 3 个只读方法 + 7 个 `Control` 写入口) ----
+        // ---- Kanban(会话页看板面板: 3 个只读方法 + 8 个 `Control` 写入口) ----
         ("kanban/board", Domain::Kanban),
         ("kanban/installed", Domain::Kanban),
         ("kanban/add", Domain::Kanban),
@@ -407,6 +407,7 @@ async fn unknown_method_returns_method_not_found() {
         ("kanban/mergeCancel", Domain::Kanban),
         ("kanban/mergeRecover", Domain::Kanban),
         ("kanban/mergeRequest", Domain::Kanban),
+        ("kanban/resumeStale", Domain::Kanban),
         // ---- WebSearch(网页搜索面板: 机器级 websearch.json 读写 + 连通性测试) ----
         ("websearch/get", Domain::WebSearch),
         ("websearch/set", Domain::WebSearch),
