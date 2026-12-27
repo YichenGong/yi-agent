@@ -102,7 +102,10 @@ fn register_explicit_workdir(
     let Some(dir) = explicit_workdir else {
         return;
     };
-    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // `canonicalize_clean` strips the Windows `\\?\` verbatim prefix the raw
+    // `fs::canonicalize` produces, which would otherwise leak into
+    // `workspaces.json` and the browser UI (and break `cmd.exe` as a cwd).
+    let canonical = yi_agent_paths::canonicalize_clean(dir).unwrap_or_else(|_| dir.to_path_buf());
     if let Err(error) = workspaces.add(&canonical) {
         tracing::warn!(
             %error,
@@ -498,7 +501,7 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
 
         let workspaces = yi_agent_app_server::workspace_index::WorkspaceIndex::new(index_path);
-        let existing_canon = std::fs::canonicalize(&existing).unwrap();
+        let existing_canon = yi_agent_paths::canonicalize_clean(&existing).unwrap();
         workspaces.add(&existing_canon).unwrap();
 
         // 未显式传 `--workdir`：不改写既有工作区列表。
@@ -510,7 +513,7 @@ mod tests {
 
         // 显式传 `--workdir`：规范化并置顶写入工作区列表。
         super::register_explicit_workdir(&workspaces, Some(&target));
-        let target_canon = std::fs::canonicalize(&target).unwrap();
+        let target_canon = yi_agent_paths::canonicalize_clean(&target).unwrap();
         assert_eq!(
             workspaces.list(),
             vec![
