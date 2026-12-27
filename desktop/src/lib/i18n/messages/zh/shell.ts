@@ -168,6 +168,10 @@ export const zhShell = {
   "app.preview.openExternal": "在外部浏览器打开",
   "app.preview.play": "自动回放",
   "app.preview.pause": "暂停回放",
+  "app.preview.replayDisabledTurnRunning":
+    "任务运行中暂不可回放，完成后可用",
+  "app.preview.replayDisabledAllSkipped":
+    "所有步骤已跳过，恢复至少一步后可回放",
   "app.preview.speedSlow": "慢 2.5s",
   "app.preview.speedMedium": "中 1.5s",
   "app.preview.speedFast": "快 0.8s",

@@ -3447,6 +3447,7 @@ export default function App() {
               state: preview,
               processes: proc.processes,
               onJumpToDiff: () => changeDetailTab("diff"),
+              turnRunning: Boolean(current?.session.turnActive),
             }
           : undefined,
     },

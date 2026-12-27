@@ -20,6 +20,7 @@ import { useI18n, type MessageKey } from "../lib/i18n";
 import { hasSeenLiveStageGuide, markLiveStageGuideSeen } from "../lib/liveStageGuide";
 import { isRemoteClient, openExternalLink } from "../lib/platform";
 import {
+  activeSteps,
   buildIframeSrc,
   computeViewportLayout,
   validatePreviewUrl,
@@ -36,6 +37,8 @@ export interface LivePreviewPanelProps {
   processes: ProcessInfo[];
   /** 文件芯片跳转：切到右侧栏的「Git Diff」Tab。 */
   onJumpToDiff: () => void;
+  /** 当前会话是否有正在运行的轮次；运行中后端拒绝倒带，面板据此禁用回放控件并提示原因。 */
+  turnRunning?: boolean;
 }
 
 /** 仍在运行（或即将可用）的进程——空态只列这些，已退出的不占版面。 */
@@ -285,6 +288,7 @@ export function LivePreviewPanel({
   state,
   processes,
   onJumpToDiff,
+  turnRunning = false,
 }: LivePreviewPanelProps) {
   const { t } = useI18n();
 
@@ -360,6 +364,17 @@ export function LivePreviewPanel({
   /** 单个步骤节点在时间轴上的百分比位置（与 `progressPct` 同源）。 */
   const stepPct = (stepNo: number) =>
     lastStep > firstStep ? ((stepNo - firstStep) / (lastStep - firstStep)) * 100 : 100;
+
+  /** 全部步骤都被标记跳过时无法自动回放。 */
+  const hasPlayableSteps = useMemo(() => activeSteps(state.steps).length > 0, [state.steps]);
+  /** 任务运行中后端拒绝任何历史步号检出（避免与写入冲突），禁用倒带/进度条/自动回放。 */
+  const rewindDisabled = turnRunning;
+  const playDisabled = !state.playing && (turnRunning || !hasPlayableSteps);
+  const replayHint = turnRunning
+    ? t("app.preview.replayDisabledTurnRunning")
+    : !hasPlayableSteps && state.steps.length > 0
+      ? t("app.preview.replayDisabledAllSkipped")
+      : null;
 
   /** 当前步骤（或 LIVE 的最新一步）改动的文件：点芯片跳 Git Diff。 */
   const currentFiles =
@@ -596,8 +611,16 @@ export function LivePreviewPanel({
               data-testid="preview-play"
               aria-label={state.playing ? t("app.preview.pause") : t("app.preview.play")}
               aria-pressed={state.playing}
+              disabled={playDisabled}
+              title={
+                playDisabled && replayHint !== null
+                  ? replayHint
+                  : state.playing
+                    ? t("app.preview.pause")
+                    : t("app.preview.play")
+              }
               onClick={state.playing ? state.pause : state.play}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-accent-border/50 bg-accent-tint px-3 py-1 text-[12px] font-medium text-accent-fg"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-accent-border/50 bg-accent-tint px-3 py-1 text-[12px] font-medium text-accent-fg transition-opacity disabled:cursor-not-allowed disabled:opacity-45"
             >
               {state.playing ? (
                 <PauseIcon className="size-3.5" />
@@ -676,14 +699,25 @@ export function LivePreviewPanel({
               data-testid="preview-progress"
               type="range"
               aria-label={t("app.preview.progressAria")}
+              disabled={rewindDisabled}
+              title={rewindDisabled && replayHint !== null ? replayHint : undefined}
               min={firstStep}
               max={lastStep}
               step={1}
               value={currentStep ?? lastStep}
               onChange={(e) => void state.checkout(Number(e.target.value))}
-              className="relative z-10 h-5 w-full cursor-pointer appearance-none bg-transparent opacity-0"
+              className="relative z-10 h-5 w-full cursor-pointer appearance-none bg-transparent opacity-0 disabled:cursor-not-allowed"
             />
           </div>
+
+          {replayHint !== null && (
+            <div
+              data-testid="preview-replay-hint"
+              className="text-[11px] text-fg-subtle"
+            >
+              {replayHint}
+            </div>
+          )}
 
           {/* 第 3 行：横向可滚动步骤胶囊 */}
           <div className="flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
@@ -710,9 +744,10 @@ export function LivePreviewPanel({
                     data-testid={`preview-capsule-${s.step}`}
                     aria-pressed={selected}
                     aria-label={label}
-                    title={label}
+                    disabled={rewindDisabled}
+                    title={rewindDisabled && replayHint !== null ? replayHint : label}
                     onClick={() => void state.checkout(s.step)}
-                    className="flex min-w-0 max-w-[9rem] items-center text-[11px]"
+                    className="flex min-w-0 max-w-[9rem] items-center text-[11px] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className="mr-1 shrink-0 font-mono text-[10px] opacity-60">
                       {String(s.step).padStart(2, "0")}
@@ -756,6 +791,16 @@ export function LivePreviewPanel({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {state.error !== null && (
+        <div
+          data-testid="preview-error"
+          role="alert"
+          className="border-b border-line bg-panel/60 px-3.5 py-2 text-[11px] text-trace-danger"
+        >
+          {state.error}
         </div>
       )}
 
@@ -884,12 +929,6 @@ export function LivePreviewPanel({
                 </ul>
               )}
             </div>
-          </div>
-        )}
-
-        {state.error !== null && (
-          <div className="mt-2 border-t border-line px-1 pt-1.5 text-[11px] text-trace-danger">
-            {state.error}
           </div>
         )}
       </div>

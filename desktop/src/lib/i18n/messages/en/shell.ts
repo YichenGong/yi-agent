@@ -149,6 +149,10 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.preview.openExternal": "Open in external browser",
   "app.preview.play": "Auto replay",
   "app.preview.pause": "Pause replay",
+  "app.preview.replayDisabledTurnRunning":
+    "Replay is unavailable while a task is running — available once it finishes",
+  "app.preview.replayDisabledAllSkipped":
+    "All steps are skipped — restore at least one step to replay",
   "app.preview.speedSlow": "Slow 2.5s",
   "app.preview.speedMedium": "Medium 1.5s",
   "app.preview.speedFast": "Fast 0.8s",
