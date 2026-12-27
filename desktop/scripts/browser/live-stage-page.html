@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Settings · demo app</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f6f7f9;
+        --card: #ffffff;
+        --line: #e3e6ec;
+        --ink: #1c2230;
+        --muted: #6b7385;
+        --accent: #0b6b7d;
+        --tint: #e4f4f6;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 32px;
+        background: var(--bg);
+        color: var(--ink);
+        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .dialog {
+        width: min(420px, 100%);
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        box-shadow: 0 12px 32px rgba(20, 30, 50, 0.08);
+        overflow: hidden;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 18px;
+        border-bottom: 1px solid var(--line);
+      }
+      .header h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .close {
+        color: var(--muted);
+        font-size: 16px;
+        line-height: 1;
+      }
+      .body {
+        padding: 16px 18px;
+        display: grid;
+        gap: 14px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .row strong {
+        display: block;
+        font-weight: 500;
+      }
+      .row span {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .switch {
+        width: 34px;
+        height: 20px;
+        border-radius: 999px;
+        background: var(--accent);
+        position: relative;
+        flex: none;
+      }
+      .switch::after {
+        content: "";
+        position: absolute;
+        top: 3px;
+        right: 3px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #fff;
+      }
+      .switch.off {
+        background: #c9cedb;
+      }
+      .switch.off::after {
+        right: auto;
+        left: 3px;
+      }
+      .footer {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        padding: 12px 18px;
+        border-top: 1px solid var(--line);
+        background: #fbfcfd;
+      }
+      button {
+        font: inherit;
+        border-radius: 8px;
+        padding: 6px 14px;
+        border: 1px solid var(--line);
+        background: #fff;
+        color: var(--ink);
+      }
+      button.primary {
+        border-color: var(--accent);
+        background: var(--tint);
+        color: var(--accent);
+        font-weight: 500;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="dialog" role="dialog" aria-label="Settings">
+      <div class="header">
+        <h1>Settings</h1>
+        <span class="close">×</span>
+      </div>
+      <div class="body">
+        <div class="row">
+          <div>
+            <strong>Auto reload preview</strong>
+            <span>Refresh the stage when a file changes</span>
+          </div>
+          <span class="switch" aria-label="on"></span>
+        </div>
+        <div class="row">
+          <div>
+            <strong>Compact table rows</strong>
+            <span>Reduce padding in project lists</span>
+          </div>
+          <span class="switch on off" aria-label="off"></span>
+        </div>
+        <div class="row">
+          <div>
+            <strong>Reduced motion</strong>
+            <span>Follow the system setting</span>
+          </div>
+          <span class="switch" aria-label="on"></span>
+        </div>
+      </div>
+      <div class="footer">
+        <button type="button">Cancel</button>
+        <button type="button" class="primary">Save changes</button>
+      </div>
+    </div>
+  </body>
+</html>

@@ -341,7 +341,33 @@ describe("new thread button surface hierarchy", () => {
   it("keeps --accent-soft lighter than --panel-top in both themes", () => {
     expect(luminance(light["--accent-soft"])).toBeGreaterThan(luminance(light["--panel-top"]));
     expect(luminance(dark["--accent-soft"])).toBeGreaterThan(luminance(dark["--panel-top"]));
-    expect(light["--accent-soft"]).toBe("#eff1f3");
-    expect(light["--accent-soft-border"]).toBe("#d2d3d6");
+    expect(light["--accent-soft"]).toBe("#ffffff");
+    expect(light["--accent-soft-border"]).toBe("#e2e6ec");
   });
+});
+
+describe("accent semantic contrast", () => {
+  const ACCENT_TOKENS = [
+    "--accent-tint",
+    "--accent-fg",
+    "--accent-border",
+    "--accent-solid",
+    "--accent-track",
+  ];
+
+  for (const theme of themes) {
+    it(`${theme.name}: defines all accent hex tokens and --accent-fg reaches ${FLOOR}:1 on tint/surface/panel`, () => {
+      for (const token of ACCENT_TOKENS) {
+        expect(theme.tokens[token], `${theme.name} missing ${token}`).toMatch(/^#[0-9a-f]{6}$/);
+      }
+      const fg = theme.tokens["--accent-fg"];
+      for (const bg of ["--accent-tint", "--surface", "--panel"]) {
+        const value = contrast(fg, theme.tokens[bg]);
+        expect(
+          value,
+          `${theme.name} --accent-fg=${fg} on ${bg}=${theme.tokens[bg]}`,
+        ).toBeGreaterThanOrEqual(FLOOR);
+      }
+    });
+  }
 });
