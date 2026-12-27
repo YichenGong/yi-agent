@@ -371,3 +371,72 @@ fn sse(body: &str) -> ResponseTemplate {
         .insert_header("content-type", "text/event-stream")
         .set_body_string(body)
 }
+
+/// Dropping the `call_stream` future while it is still awaiting response
+/// headers (Stop during prefill) must leave no in-flight entry behind: a later
+/// `abort_request` must find nothing (return `false`, send zero HTTP).
+#[tokio::test]
+async fn openai_dropped_call_stream_mid_send_leaves_no_inflight_entry() {
+    let server = MockServer::start().await;
+    // Delay the response headers well past our drop timeout so the future is
+    // cancelled mid-`.send().await`.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("X-Request-Id", "rt-x"))
+        .respond_with(sse(SSE_CHAT_STREAM).set_delay(Duration::from_millis(300)))
+        .mount(&server)
+        .await;
+
+    let provider = openai_provider(&server, "chat", gate(true));
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(100),
+        provider.call_stream(request(Some("rt-x"))),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "call_stream must still be awaiting headers when the timeout drops it"
+    );
+
+    assert!(
+        !provider.abort_request("rt-x").await,
+        "a dropped call must leave no in-flight entry to abort"
+    );
+    assert_eq!(
+        count_path(&server, "/abort_requests").await,
+        0,
+        "no in-flight entry means zero /abort_requests"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_dropped_call_stream_mid_send_leaves_no_inflight_entry() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("X-Request-Id", "rt-a"))
+        .respond_with(sse(SSE_ANTHROPIC_STREAM).set_delay(Duration::from_millis(300)))
+        .mount(&server)
+        .await;
+
+    let provider = anthropic_provider(&server, gate(true));
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(100),
+        provider.call_stream(anthropic_request(Some("rt-a"))),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "call_stream must still be awaiting headers when the timeout drops it"
+    );
+
+    assert!(
+        !provider.abort_request("rt-a").await,
+        "a dropped call must leave no in-flight entry to abort"
+    );
+    assert_eq!(
+        count_path(&server, "/abort_requests").await,
+        0,
+        "no in-flight entry means zero /abort_requests"
+    );
+}

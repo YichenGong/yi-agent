@@ -207,6 +207,10 @@ impl OpenaiProvider {
         )
         .header("content-type", "application/json");
 
+        // 在飞映射由 RAII 守卫持有：future 在 `.send().await` 处被 drop（取消）、
+        // 传输错误、非 2xx 都由守卫 Drop 兜底摘除；2xx 后把守卫转交给事件流。
+        // 开关关闭时（`attach_id == None`）不构造守卫，零开销。
+        let mut guard = None;
         if let Some(id) = attach_id {
             let wire_id = match channel {
                 Channel::Chat => format!("chatcmpl-{id}"),
@@ -214,7 +218,7 @@ impl OpenaiProvider {
             };
             // 先登记在飞映射再发出请求：即使服务器在 prefill 阶段就被取消，
             // 也能找到对应的服务端 `wire_id`。
-            self.inflight.record(id, wire_id);
+            guard = Some(self.inflight.record_guard(id, wire_id));
             builder = builder.header("X-Request-Id", id);
         }
 
@@ -222,10 +226,7 @@ impl OpenaiProvider {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::warn!(provider = "openai", error = %e, "request failed");
-                // 请求未抵达服务器：清掉刚登记的在飞映射，避免陈旧条目。
-                if let Some(id) = attach_id {
-                    self.inflight.remove(id);
-                }
+                // 守卫在此 drop：摘除刚登记的在飞映射，避免陈旧条目。
                 return Err(PostError::Transport(ProviderError::Network(e.to_string())));
             }
         };
@@ -235,11 +236,8 @@ impl OpenaiProvider {
 
         if !status.is_success() {
             tracing::warn!(provider = "openai", %status, ?channel, "error response");
-            // 服务端已拒绝（非成功响应）：清掉本次登记的在飞映射，避免退避重试或
+            // 守卫在此 drop：摘除本次登记的在飞映射，避免退避重试或
             // 后续重试走 `attach_id == None` 分支时留下陈旧条目。
-            if let Some(id) = attach_id {
-                self.inflight.remove(id);
-            }
             let status_u16 = status.as_u16();
             let body_text = resp.text().await.unwrap_or_default();
             return Err(PostError::Status(status_u16, body_text));
@@ -255,18 +253,11 @@ impl OpenaiProvider {
                 .boxed(),
         };
         let guarded = guard_terminal(event_stream);
-        let stream = match attach_id {
-            Some(id) => self.inflight.wrap_stream(id.to_string(), guarded),
+        let stream = match guard {
+            Some(guard) => guard.wrap_stream(guarded),
             None => guarded,
         };
         Ok(stream)
-    }
-
-    /// 清理某次请求的在飞映射（只在最终失败路径调用）。
-    fn clear_inflight(&self, request_id: Option<&str>) {
-        if let Some(id) = request_id {
-            self.inflight.remove(id);
-        }
     }
 
     /// Resolve the channel, build the body, POST it, and apply the missing-route
@@ -409,7 +400,6 @@ impl Provider for OpenaiProvider {
             req.params.reasoning_effort = self.reasoning_effort.clone();
         }
         let had_effort = req.params.reasoning_effort.is_some();
-        let request_id = req.request_id.clone();
 
         match self.dispatch(&req).await {
             // 网关拒绝所配 effort:剥离该字段重投一次,并低声告知。
@@ -427,12 +417,8 @@ impl Provider for OpenaiProvider {
                 retry.params.reasoning_effort = None;
                 let stream = match self.dispatch(&retry).await {
                     Ok(s) => s,
-                    Err(PostError::Transport(e)) => {
-                        self.clear_inflight(request_id.as_deref());
-                        return Err(e);
-                    }
+                    Err(PostError::Transport(e)) => return Err(e),
                     Err(PostError::Status(status, body)) => {
-                        self.clear_inflight(request_id.as_deref());
                         return Err(map_status_error_from(status, &body));
                     }
                 };
@@ -445,14 +431,8 @@ impl Provider for OpenaiProvider {
                     .boxed())
             }
             Ok(stream) => Ok(stream),
-            Err(PostError::Transport(e)) => {
-                self.clear_inflight(request_id.as_deref());
-                Err(e)
-            }
-            Err(PostError::Status(status, body)) => {
-                self.clear_inflight(request_id.as_deref());
-                Err(map_status_error_from(status, &body))
-            }
+            Err(PostError::Transport(e)) => Err(e),
+            Err(PostError::Status(status, body)) => Err(map_status_error_from(status, &body)),
         }
     }
 

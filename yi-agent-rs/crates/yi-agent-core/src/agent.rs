@@ -2157,7 +2157,7 @@ impl ServerAbortOutcome {
             Self::Skipped => "skipped",
             Self::Rejected => "rejected",
             Self::Drained => "drained",
-            Self::TimedOut => "timeout",
+            Self::TimedOut => "timed_out",
         }
     }
 }
@@ -6599,6 +6599,19 @@ mod tests {
                 .all(|req| format!("{:?}", without_request_id(req.clone())) == first),
             "each retry must resend the identical operation snapshot"
         );
+        // The correlation id is the one field that legitimately differs: every
+        // attempt must get its own, or a server-side abort of a stale attempt
+        // could cancel the fresh one.
+        for pair in requests.windows(2) {
+            assert_ne!(
+                pair[0].request_id, pair[1].request_id,
+                "consecutive attempts must carry distinct request_ids: {pair:?}"
+            );
+            assert!(
+                pair[0].request_id.is_some() && pair[1].request_id.is_some(),
+                "every attempt must carry a request_id"
+            );
+        }
         let causes: Vec<RetryCause> = events
             .iter()
             .filter_map(|e| match e {
@@ -7071,6 +7084,14 @@ mod tests {
             format!("{:?}", without_request_id(requests[1].clone())),
             format!("{:?}", without_request_id(requests[2].clone())),
             "a retry must resend the same immutable request snapshot"
+        );
+        assert_ne!(
+            requests[1].request_id, requests[2].request_id,
+            "a retry must get a fresh request_id (the retried attempt is a new request)"
+        );
+        assert!(
+            requests[1].request_id.is_some() && requests[2].request_id.is_some(),
+            "the failed attempt and its retry must both carry a request_id"
         );
         assert_eq!(
             requests[2]
@@ -7707,7 +7728,6 @@ mod tests {
             &self,
             req: ProviderRequest,
         ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
-            use std::sync::atomic::Ordering;
             *self.captured_id.lock().unwrap() = req.request_id.clone();
             // Owned by the unfold closure, so it drops exactly when the stream
             // is dropped — not when the accumulator future is dropped.
@@ -7718,10 +7738,7 @@ mod tests {
                 let trigger = Arc::clone(&trigger);
                 async move {
                     match state {
-                        0 => {
-                            let _ = Ordering::SeqCst;
-                            Some((ProviderEvent::TextDelta("first".into()), 1))
-                        }
+                        0 => Some((ProviderEvent::TextDelta("first".into()), 1)),
                         1 => {
                             trigger.notified().await;
                             Some((ProviderEvent::TextDelta("after-stop".into()), 2))

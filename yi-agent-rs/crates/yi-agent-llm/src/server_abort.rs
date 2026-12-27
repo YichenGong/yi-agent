@@ -65,8 +65,10 @@ pub enum AbortAuth<'a> {
 
 /// 在飞请求映射：本地 `request_id` → 服务端 `wire_id`（如 `chatcmpl-<id>`）。
 ///
-/// `wrap_stream` 的守卫在流被 drop（自然结束、出错或被取消）时自动摘除条目，
-/// 因此映射不会泄漏。
+/// 登记优先走 [`InflightTracker::record_guard`]：它返回的 RAII 守卫在
+/// `.send().await` 被 drop（future 取消）、传输错误、非 2xx 等所有路径上
+/// 都会摘除条目，因此映射不会泄漏。`wrap_stream` 的守卫在流被 drop
+/// （自然结束、出错或被取消）时自动摘除条目。
 #[derive(Clone, Default)]
 pub struct InflightTracker {
     inner: Arc<Mutex<HashMap<String, String>>>,
@@ -82,6 +84,22 @@ impl InflightTracker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(request_id.to_string(), wire_id);
+    }
+
+    /// 登记条目并返回 RAII 守卫。
+    ///
+    /// 守卫覆盖整个 `call_stream` 的前置阶段：若 future 在 `.send().await`
+    /// 处被 drop（prefill 阶段取消），守卫析构会摘除条目；成功拿到流后调用
+    /// [`InflightCallGuard::wrap_stream`] 把所有权转交给流。
+    pub fn record_guard(&self, request_id: &str, wire_id: String) -> InflightCallGuard {
+        let guard = InflightCallGuard {
+            request_id: request_id.to_string(),
+            wire_id: wire_id.clone(),
+            map: Arc::clone(&self.inner),
+            armed: true,
+        };
+        self.record(request_id, wire_id);
+        guard
     }
 
     pub fn get(&self, request_id: &str) -> Option<String> {
@@ -110,6 +128,52 @@ impl InflightTracker {
             map: Arc::clone(&self.inner),
         }
         .boxed()
+    }
+}
+
+/// 在飞条目的 RAII 守卫：登记时创建，`Drop` 兜底摘除。
+///
+/// 成功拿到响应流后必须用 [`InflightCallGuard::wrap_stream`] 消费它，把
+/// 摘除责任转交给流（流 drop 时摘除）；其余任何路径（future 被 drop、
+/// 传输错误、非 2xx）都由这里的 `Drop` 兜底。
+pub struct InflightCallGuard {
+    request_id: String,
+    wire_id: String,
+    map: Arc<Mutex<HashMap<String, String>>>,
+    /// `true` = 尚未转交给流，Drop 时摘除条目。
+    armed: bool,
+}
+
+impl InflightCallGuard {
+    /// 把守卫转交给事件流：返回的流 drop 时摘除条目，本守卫随即解除武装。
+    pub fn wrap_stream(
+        mut self,
+        stream: BoxStream<'static, ProviderEvent>,
+    ) -> BoxStream<'static, ProviderEvent> {
+        self.armed = false;
+        InflightGuardStream {
+            inner: stream,
+            request_id: std::mem::take(&mut self.request_id),
+            map: Arc::clone(&self.map),
+        }
+        .boxed()
+    }
+}
+
+impl Drop for InflightCallGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        // 只在映射仍指向本次登记的 `wire_id` 时摘除：同一 `request_id`
+        // 若已被更新的尝试重新登记，陈旧守卫不能误删新条目。
+        if map
+            .get(&self.request_id)
+            .is_some_and(|w| w == &self.wire_id)
+        {
+            map.remove(&self.request_id);
+        }
     }
 }
 
@@ -275,6 +339,155 @@ mod tests {
 
         drop(wrapped);
         assert_eq!(tracker.get("req-1"), None);
+    }
+
+    #[test]
+    fn inflight_call_guard_drop_clears_entry() {
+        let tracker = InflightTracker::new();
+        let guard = tracker.record_guard("req-1", "chatcmpl-req-1".to_string());
+        assert_eq!(tracker.get("req-1"), Some("chatcmpl-req-1".to_string()));
+
+        // Dropping without transferring to a stream must still clean up: this
+        // is the future-cancellation path (drop during `.send().await`).
+        drop(guard);
+        assert_eq!(tracker.get("req-1"), None);
+    }
+
+    #[test]
+    fn inflight_call_guard_wrap_stream_keeps_entry_until_stream_dropped() {
+        let tracker = InflightTracker::new();
+        let guard = tracker.record_guard("req-1", "msg_req-1".to_string());
+        let wrapped = guard.wrap_stream(futures::stream::pending::<ProviderEvent>().boxed());
+        assert_eq!(
+            tracker.get("req-1"),
+            Some("msg_req-1".to_string()),
+            "transferring the guard to the stream must keep the entry alive"
+        );
+
+        drop(wrapped);
+        assert_eq!(tracker.get("req-1"), None);
+    }
+
+    #[tokio::test]
+    async fn inflight_guard_stream_polls_events_through_and_clears_on_drop() {
+        let tracker = InflightTracker::new();
+        let guard = tracker.record_guard("req-1", "chatcmpl-req-1".to_string());
+        let mut wrapped = guard.wrap_stream(
+            futures::stream::iter(vec![ProviderEvent::TextDelta("hi".into())]).boxed(),
+        );
+
+        let event = wrapped
+            .next()
+            .await
+            .expect("the one event must pass through");
+        assert!(matches!(event, ProviderEvent::TextDelta(t) if t == "hi"));
+        assert!(
+            wrapped.next().await.is_none(),
+            "stream must end after the event"
+        );
+        assert_eq!(
+            tracker.get("req-1"),
+            Some("chatcmpl-req-1".to_string()),
+            "entry stays until the guard stream itself is dropped"
+        );
+
+        drop(wrapped);
+        assert_eq!(tracker.get("req-1"), None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_abort_transport_error_returns_false_and_keeps_capability_unknown() {
+        // Bind then drop a loopback listener so the port refuses connections.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let base = format!("http://{addr}");
+        reset_capability_for_test(&base);
+
+        let tracker = InflightTracker::new();
+        tracker.record("req-1", "chatcmpl-req-1".to_string());
+        let client = reqwest::Client::new();
+
+        let aborted = dispatch_abort(
+            &client,
+            &base,
+            AbortAuth::OpenaiBearer { api_key: "sk-test" },
+            Some(&gate_open()),
+            &tracker,
+            "req-1",
+        )
+        .await;
+
+        assert!(!aborted, "a transport error must not report aborted");
+        assert_eq!(
+            capability_for(&base),
+            AbortCapability::Unknown,
+            "a transport error must not poison the capability cache"
+        );
+        reset_capability_for_test(&base);
+    }
+
+    #[tokio::test]
+    async fn dispatch_abort_unknown_request_id_sends_no_http_and_returns_false() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        reset_capability_for_test(&base);
+        Mock::given(method("POST"))
+            .and(path("/abort_requests"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        // Tracker knows a different request, not `missing`.
+        let tracker = InflightTracker::new();
+        tracker.record("req-1", "chatcmpl-req-1".to_string());
+        let client = reqwest::Client::new();
+
+        let aborted = dispatch_abort(
+            &client,
+            &base,
+            AbortAuth::OpenaiBearer { api_key: "sk-test" },
+            Some(&gate_open()),
+            &tracker,
+            "missing",
+        )
+        .await;
+
+        assert!(!aborted);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(capability_for(&base), AbortCapability::Unknown);
+        reset_capability_for_test(&base);
+    }
+
+    #[tokio::test]
+    async fn dispatch_abort_gate_none_sends_no_http_and_returns_false() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        reset_capability_for_test(&base);
+        Mock::given(method("POST"))
+            .and(path("/abort_requests"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let tracker = InflightTracker::new();
+        tracker.record("req-1", "chatcmpl-req-1".to_string());
+        let client = reqwest::Client::new();
+
+        let aborted = dispatch_abort(
+            &client,
+            &base,
+            AbortAuth::OpenaiBearer { api_key: "sk-test" },
+            None,
+            &tracker,
+            "req-1",
+        )
+        .await;
+
+        assert!(!aborted);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(capability_for(&base), AbortCapability::Unknown);
+        reset_capability_for_test(&base);
     }
 
     #[tokio::test]

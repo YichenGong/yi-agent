@@ -136,10 +136,14 @@ impl Provider for AnthropicProvider {
         )
         .header("content-type", "application/json");
 
+        // 在飞映射由 RAII 守卫持有：future 在 `.send().await` 处被 drop（取消）、
+        // 传输错误、非 2xx 都由守卫 Drop 兜底摘除；2xx 后把守卫转交给事件流。
+        // 开关关闭时（`attach_id == None`）不构造守卫，零开销。
+        let mut guard = None;
         if let Some(id) = attach_id {
             // 先登记在飞映射再发出请求：即使服务器在 prefill 阶段就被取消，
             // 也能找到对应的服务端 `wire_id`。
-            self.inflight.record(id, format!("msg_{id}"));
+            guard = Some(self.inflight.record_guard(id, format!("msg_{id}")));
             builder = builder.header("X-Request-Id", id);
         }
 
@@ -147,9 +151,7 @@ impl Provider for AnthropicProvider {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::warn!(provider = "anthropic", error = %e, "request failed");
-                if let Some(id) = request_id.as_deref() {
-                    self.inflight.remove(id);
-                }
+                // 守卫在此 drop：摘除刚登记的在飞映射。
                 return Err(ProviderError::Network(e.to_string()));
             }
         };
@@ -159,9 +161,7 @@ impl Provider for AnthropicProvider {
 
         if !resp.status().is_success() {
             tracing::warn!(provider = "anthropic", status = %status, "error response");
-            if let Some(id) = request_id.as_deref() {
-                self.inflight.remove(id);
-            }
+            // 守卫在此 drop：摘除本次登记的在飞映射。
             return Err(map_status_error(resp).await);
         }
 
@@ -197,8 +197,8 @@ impl Provider for AnthropicProvider {
                 std::future::ready(if yield_event { Some(event) } else { None })
             });
         let guarded = mapped.boxed();
-        let stream = match attach_id {
-            Some(id) => self.inflight.wrap_stream(id.to_string(), guarded),
+        let stream = match guard {
+            Some(guard) => guard.wrap_stream(guarded),
             None => guarded,
         };
         Ok(stream)
