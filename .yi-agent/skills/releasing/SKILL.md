@@ -49,7 +49,8 @@ description: Use when bumping versions, publishing releases to GitLab/GitHub, or
 # 1. 改真源
 [workspace.package] version = "X.Y.Z"
 
-# 2. iOS 四处（project.yml / Info.plist / tauri.conf.json / remote/profile.rs）由脚本同步，别手改
+# 2. 五处（project.yml / Info.plist / tauri.conf.json / remote/profile.rs /
+#    desktop/src-tauri/Cargo.toml）由脚本同步，别手改
 bash desktop/scripts/sync-ios-version.sh
 bash desktop/scripts/sync-ios-version.sh --check    # 必须 ok
 
@@ -57,14 +58,24 @@ bash desktop/scripts/sync-ios-version.sh --check    # 必须 ok
 cd yi-agent-rs && cargo update --workspace --offline
 cd ../desktop/src-tauri && cargo update --workspace --offline
 
-# 4. 版本门禁（都是 `just ci` 的既有项，可单独先跑）
+# 4. 版本门禁（前两项是整个 `just ci` 的既有项；desktop-rust-check 不在本地 `just ci`
+#    里、只在 GitLab ci-push 与 tag pipeline 跑，但它也会在 build.rs 断言 desktop crate
+#    版本与 tauri.conf.json 相等——0.1.27 的 ci-push 就是被它拦下的）
 just ios-version-check npm-version-check tag-gate-check
+just desktop-rust-check                             # 必须绿，否则 ci-push 必红
 ```
 
 判据：`git diff --stat` 恰好 7 个文件、27 行（真源 Cargo.toml + 4 个脚本投影 + 2 个 Cargo.lock）；
 `Cargo.lock` 的改动只落在 `yi-agent*` 包上，v0.1.25 实测 `yi-agent-rs/Cargo.lock` 18 处、
 `desktop/src-tauri/Cargo.lock` 2 处；用 `git diff Cargo.lock | grep -E "^[-+]version" | sort | uniq -c`
 应只看到这两个计数。
+
+**0.1.27 的教训：`sync-ios-version.sh` 在 0.1.27 时还只有 4 个投影点，漏掉了
+`desktop/src-tauri/Cargo.toml`（独立于 workspace 的 Tauri crate，是第 8 个投影点）。
+它的 build.rs 会在编译期 panic「version drift: Cargo.toml is 0.1.26 but tauri.conf.json is 0.1.27」，
+而本地 `just ci` 不跑 `desktop-rust-check`，所以本地全绿、GitLab `ci-push` 最后一步才红。
+修复后 `sync-ios-version.sh` 已包含它（共 5 处写入 + 2 个 lock），`ios-version-check` 会拦住漂移；
+`git diff --stat` 应是 8 个文件（多 `desktop/src-tauri/Cargo.toml` 这一行）。**
 
 ## 什么时候可以打 tag
 
