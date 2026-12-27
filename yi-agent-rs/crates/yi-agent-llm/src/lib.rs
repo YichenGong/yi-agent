@@ -8,6 +8,7 @@ mod auth;
 pub mod http;
 pub mod openai;
 pub mod probe;
+pub mod server_abort;
 pub mod sse;
 
 /// Shared classification of errors reported inside an SSE stream. Private: the
