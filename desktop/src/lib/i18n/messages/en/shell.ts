@@ -347,6 +347,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "chat.turnProcess.completedStepsOnly": "Execution process ({count} steps)",
   "chat.turnProcess.stepsMeta": "{count} tool calls",
   "chat.turnProcess.toggleAria": "Expand or collapse the execution process",
+  "chat.turnProcess.collapseBottom": "Collapse process",
 
   // ══════════════════════════════════════════════════════════════════════════
   // input.*

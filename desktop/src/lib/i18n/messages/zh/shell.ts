@@ -364,6 +364,7 @@ export const zhShell = {
   "chat.turnProcess.completedStepsOnly": "查看执行过程（{count} 步）",
   "chat.turnProcess.stepsMeta": "{count} 次工具调用",
   "chat.turnProcess.toggleAria": "展开或收起执行过程",
+  "chat.turnProcess.collapseBottom": "收起执行过程",
 
   // ══════════════════════════════════════════════════════════════════════════
   // input.* —— 输入区、模型 / 档位选择、附件 chip
