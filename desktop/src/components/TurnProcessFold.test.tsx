@@ -278,4 +278,42 @@ describe("TurnProcessFold", () => {
       container.querySelector("[data-turn-process-steps]")?.textContent,
     ).toBe("3 次工具调用");
   });
+
+  it("renders bottom collapse button only when expanded and reports toggle source", () => {
+    const { container, onToggle, rerender, props } = renderFold({
+      isActive: false,
+      expanded: false,
+      timing: { turnId: "t1", startedAt: 1000, completedAt: 6000, durationMs: 5000 },
+    });
+
+    // Collapsed: no bottom button
+    expect(container.querySelector("[data-turn-process-bottom-toggle]")).toBeNull();
+    const topBtn = container.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!;
+    fireEvent.click(topBtn);
+    expect(onToggle).toHaveBeenLastCalledWith("top");
+
+    // Expanded: bottom button appears inside body and does not carry item row attributes
+    rerender(<TurnProcessFold {...props} expanded={true} />);
+    const body = container.querySelector<HTMLElement>("[data-turn-process-body]")!;
+    const bottomBtn = body.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+    expect(bottomBtn).toBeTruthy();
+    expect(bottomBtn.textContent).toContain("收起执行过程");
+    expect(bottomBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(bottomBtn.hasAttribute("data-item-id")).toBe(false);
+    expect(bottomBtn.hasAttribute("data-item-index")).toBe(false);
+    expect(bottomBtn.hasAttribute("data-transcript-region")).toBe(false);
+
+    fireEvent.click(bottomBtn);
+    expect(onToggle).toHaveBeenLastCalledWith("bottom");
+  });
+
+  it("renders English label for bottom collapse button", () => {
+    setActiveLocale("en");
+    const { container } = renderFold({
+      isActive: false,
+      expanded: true,
+    });
+    const bottomBtn = container.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+    expect(bottomBtn.textContent).toContain("Collapse process");
+  });
 });

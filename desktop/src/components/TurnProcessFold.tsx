@@ -16,11 +16,13 @@ import type { TurnTiming } from "../lib/turnProcessGroup";
  *   `data-item-id` / `data-item-index` / `data-transcript-region`——三件行属性
  *   的唯一来源仍然是 `ChatItem`（spec §3.5.3）。
  */
+export type TurnProcessToggleSource = "top" | "bottom";
+
 export interface TurnProcessFoldProps {
   groupKey: string;
   isActive: boolean;
   expanded: boolean;
-  onToggle: () => void;
+  onToggle: (source?: TurnProcessToggleSource) => void;
   timing: TurnTiming | null;
   stepCount: number;
   toolCallCount: number;
@@ -105,8 +107,9 @@ export function TurnProcessFold({
     >
       <button
         type="button"
+        data-turn-process-top-toggle=""
         aria-expanded={expanded}
-        onClick={onToggle}
+        onClick={() => onToggle("top")}
         className="flex w-full max-w-full items-center gap-1.5 rounded-md border border-line bg-raised/40 px-2.5 py-1 text-left text-xs text-fg-muted transition-colors hover:bg-raised/70"
       >
         <span aria-hidden="true" className="shrink-0">
@@ -140,6 +143,20 @@ export function TurnProcessFold({
           className="mt-1 ml-2 border-l border-line pl-2.5"
         >
           {children}
+          <div className="mt-1.5 flex items-center">
+            <button
+              type="button"
+              data-turn-process-bottom-toggle=""
+              aria-expanded={true}
+              onClick={() => onToggle("bottom")}
+              className="inline-flex items-center gap-1 rounded-md border border-line bg-raised/40 px-2 py-0.5 text-xs text-fg-muted transition-colors hover:bg-raised/70 hover:text-fg"
+            >
+              <span aria-hidden="true" className="shrink-0">
+                ▴
+              </span>
+              <span>{t("chat.turnProcess.collapseBottom")}</span>
+            </button>
+          </div>
         </div>
       )}
     </div>
