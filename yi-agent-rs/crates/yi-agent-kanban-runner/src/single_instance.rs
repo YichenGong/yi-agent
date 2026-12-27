@@ -86,6 +86,7 @@ impl Liveness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
     use std::time::Duration;
 
     #[test]
@@ -149,13 +150,7 @@ mod tests {
         }
         assert!(held, "子进程必须在时限内占住锁");
 
-        let status = std::process::Command::new("kill")
-            .args(["-9", &holder.id().to_string()])
-            .status()
-            .expect("kill -9 the holder");
-        assert!(status.success(), "kill -9 必须成功");
-        // 收尸：`kill -9` 之后必须 `wait()`，否则子进程成为僵尸。
-        let _ = holder.wait();
+        test_support::terminate_hard(&mut holder);
 
         // 内核随进程拆除异步释放 flock，所以轮询到能再取为止。
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

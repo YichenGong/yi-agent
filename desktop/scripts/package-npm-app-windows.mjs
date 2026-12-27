@@ -53,12 +53,17 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { assertUpdaterPubkeyConfigured } from "./generate-updater-manifest.mjs";
+
+export { assertUpdaterPubkeyConfigured };
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const DESKTOP_DIR = resolve(HERE, "..");
 export const REPO_ROOT = resolve(DESKTOP_DIR, "..");
 export const CARGO_TOML = join(REPO_ROOT, "yi-agent-rs", "Cargo.toml");
 export const TAURI_DIR = join(DESKTOP_DIR, "src-tauri");
 export const WINDOWS_CONF = join(TAURI_DIR, "tauri.windows.conf.json");
+export const TAURI_CONF = join(TAURI_DIR, "tauri.conf.json");
 export const RELEASE_OUT_DEFAULT = join(REPO_ROOT, "yi-agent-rs", "dist");
 export const NPM_INSTALLER_DIR = join(
   REPO_ROOT,
@@ -623,6 +628,10 @@ async function main() {
     // when no updater signing key is configured so unsigned builds still work.
     let updaterSigPath = null;
     if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
+      // Gate: a .sig signed with this key is only verifiable if the app ships
+      // the matching pubkey. Check before spending time signing.
+      const tauriConf = JSON.parse(readFileSync(TAURI_CONF, "utf8"));
+      assertUpdaterPubkeyConfigured(tauriConf);
       run("npx", ["tauri", "signer", "sign", nsisPath], { cwd: DESKTOP_DIR });
       const sigPath = `${nsisPath}.sig`;
       if (!existsSync(sigPath)) {

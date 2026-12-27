@@ -89,7 +89,12 @@ function run(options = {}) {
   const installerPath = path.join(installerDir, installer);
   const exec = options.exec || execFileSync;
   try {
-    exec(installerPath, installerArgs(), { stdio: 'ignore' });
+    // 超时防止安装器卡死拖挂 `npm i -g`；windowsHide 让闪窗不打断用户。
+    exec(installerPath, installerArgs(), {
+      stdio: 'ignore',
+      timeout: 120_000,
+      windowsHide: true,
+    });
   } catch (e) {
     return {
       action: 'failed',

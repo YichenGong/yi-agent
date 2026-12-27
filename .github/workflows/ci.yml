@@ -130,6 +130,10 @@ jobs:
         working-directory: yi-agent-rs
         run: just npm-link-bin-check
 
+      # Windows postinstall 安装器脚本单测（超时/windowsHide/exit-0 不变量）。
+      - name: install-desktop.js unit tests (win32 platform contract)
+        run: node --test yi-agent-rs/yi-agent-cli/platforms/win32-x64/test-install-desktop.js
+
   kanban:
     # 看板 UI 前端是独立 Node 工程，门禁单独一个 job：
     #
