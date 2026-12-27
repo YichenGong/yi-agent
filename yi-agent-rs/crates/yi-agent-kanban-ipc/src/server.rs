@@ -4,7 +4,7 @@
 //! 再把结果或错误写回去。业务逻辑全在 `Dispatch` 的实现里（在 runner 中），
 //! 因此那份逻辑可以脱离 socket 单独测试。
 //!
-//! 协议刻意简单，且与 daemon 侧的手写转发逐字对应：
+//! 协议刻意简单，编解码只有一处实现：`yi_agent_plugin_wire`。
 //! 请求 `{"type":"plugin.query","method":..,"params":..}`，
 //! 应答 `{"type":"plugin.result","value":..}` 或 `{"type":"plugin.error","error":".."}`。
 
@@ -15,9 +15,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use serde_json::json;
-
-use crate::wire::MAX_FRAME_BYTES;
 
 /// 查询 socket 的落点。
 ///
@@ -70,25 +67,14 @@ fn evaluate_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> EvaluatedReply {
         frame: error_frame(msg),
         ok_outcome: None,
     };
-    let body = line.strip_suffix(b"\n").unwrap_or(line);
-    if body.len() > MAX_FRAME_BYTES {
-        return err("query frame is too large");
-    }
-    let request: Value = match serde_json::from_slice(body) {
+    let (method, params) = match yi_agent_plugin_wire::decode_request(line) {
         Ok(request) => request,
-        Err(error) => return err(&format!("malformed query frame: {error}")),
+        Err(error) => return err(&format!("cannot decode the query frame: {error}")),
     };
-    if request.get("type").and_then(Value::as_str) != Some("plugin.query") {
-        return err("expected a `plugin.query` frame");
-    }
-    let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return err("query is missing its `method`");
-    };
-    let params = request.get("params").cloned().unwrap_or(Value::Null);
-    match dispatch.dispatch(method, &params) {
+    match dispatch.dispatch(&method, &params) {
         Ok(value) => EvaluatedReply {
-            frame: frame(&json!({ "type": "plugin.result", "value": value })),
-            ok_outcome: Some((method.to_string(), value)),
+            frame: result_frame(value.clone()),
+            ok_outcome: Some((method, value)),
         },
         Err(error) => err(&error),
     }
@@ -99,16 +85,22 @@ pub fn respond_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> Vec<u8> {
     evaluate_line(dispatch, line).frame
 }
 
-fn frame(value: &Value) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(value).unwrap_or_else(|_| {
-        br#"{"type":"plugin.error","error":"could not encode reply"}"#.to_vec()
-    });
-    bytes.push(b'\n');
-    bytes
+/// 把成功结果编成一行 `plugin.query` 应答帧（含尾 `\n`）。
+///
+/// 这条信封只含 `String` / `Value`，正常不会编码失败；真失败时退回一条
+/// 不带 `value` 的错误帧——退而求其次也要让对端看见「没答上来」，而不是
+/// 拿到半截帧或触发 panic。
+fn result_frame(value: Value) -> Vec<u8> {
+    yi_agent_plugin_wire::encode_result(value)
+        .unwrap_or_else(|error| error_frame(&format!("could not encode reply: {error}")))
 }
 
+/// 把错误原因编成一行 `plugin.error` 应答帧（含尾 `\n`）。
 fn error_frame(message: &str) -> Vec<u8> {
-    frame(&json!({ "type": "plugin.error", "error": message }))
+    // 同上：只含一个 `String`，编码不会失败；真失败也不能 panic 或回空帧，
+    // 否则对端只会看到「连接无应答」，与「没有连接」混为一谈。
+    yi_agent_plugin_wire::encode_error(message)
+        .unwrap_or_else(|_| b"{\"error\":\"could not encode reply\"}\n".to_vec())
 }
 
 /// 占一个并发名额；满了返回 `None`。
@@ -246,6 +238,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[cfg(unix)]
     use std::os::unix::net::UnixStream;
     use std::sync::Mutex;
