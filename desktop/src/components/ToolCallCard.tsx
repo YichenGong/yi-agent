@@ -72,6 +72,16 @@ function ToolKindIcon({ name }: { name: string }) {
 }
 
 /**
+ * 流式生成工具入参时的估算 token 数格式：四位数起折成 `1.5k`，否则原样。
+ */
+function formatGeneratingTokens(tokens: number): string {
+  if (tokens >= 1000) {
+    return `${(tokens / 1000).toFixed(1)}k`;
+  }
+  return String(tokens);
+}
+
+/**
  * Borderless status label + glyph. Pure and module-level; the visible text
  * comes from i18n (`tool.status.*`) and `data-status` exposes the raw value.
  */
@@ -264,6 +274,18 @@ export function ToolCallCard({
             {summary.display}
           </span>
         )}
+        {item.status === "running" &&
+          typeof item.generating_tokens === "number" &&
+          item.generating_tokens > 0 && (
+            <span
+              data-testid="tool-generating-tokens"
+              className="shrink-0 font-mono text-fg-subtle tabular-nums"
+            >
+              {t("tool.generatingTokens", {
+                count: formatGeneratingTokens(item.generating_tokens),
+              })}
+            </span>
+          )}
         <StatusIndicator status={item.status} />
       </button>
       <div id={regionId} hidden={!open} className="space-y-2 border-t border-line px-3 py-2">
