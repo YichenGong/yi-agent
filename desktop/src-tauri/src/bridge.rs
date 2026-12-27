@@ -1102,8 +1102,10 @@ pub async fn prepare_for_update_impl<R: tauri::Runtime>(
     Ok(())
 }
 
-/// 前端调用 `update.downloadAndInstall` 之前先调：停掉监督循环并杀掉全部 sidecar/
-/// ssh 进程，防止更新替换二进制时留下孤儿进程（Windows 上尤其重要）。
+/// 前端在 `update.download`（含验签）成功之后、`update.install` 之前调用：
+/// 停掉监督循环并杀掉全部 sidecar/ssh 进程，防止更新替换二进制时留下孤儿进程
+/// （Windows 上尤其重要）。不能提前到下载之前调用——下载或验签失败会让
+/// sidecar 永久处于 shutting_down 状态，桌面端彻底失联。
 #[tauri::command]
 pub async fn prepare_for_update(app: AppHandle) -> Result<(), String> {
     prepare_for_update_impl(&app, UPDATE_CLEANUP_WAIT).await
