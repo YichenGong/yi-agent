@@ -2069,8 +2069,11 @@ describe("会话分组框", () => {
     ];
     const { container } = renderSidebar({ groups: g, currentId: "a" });
     fireEvent.click(screen.getByText("B"), { metaKey: true, detail: 1 });
-    // 前端会话必须显得"被选中"，否则用户无从知道它会进组。
-    expect(container.querySelector('[data-thread-row="a"]')!.className).toContain("ring-inset");
+    // 前台会话必须显得"被选中"，否则用户无从知道它会进组。
+    // 青蓝刷新后激活行改用淡青蓝实底 + 青蓝文字，不再挂灰色内描边。
+    const activeRowCls = container.querySelector('[data-thread-row="a"]')!.className;
+    expect(activeRowCls).toContain("bg-accent-tint");
+    expect(activeRowCls).toContain("text-accent-fg");
   });
 
   it("再点一次前台会话自身把它移出选择集", async () => {
@@ -3701,7 +3704,8 @@ describe("sidebar row rounded-lg geometry", () => {
     expect(activeRow.getAttribute("aria-current")).toBe("true");
     expect(activeRow.className).toContain("rounded-lg");
     expect(activeRow.className).toContain("mx-1");
-    expect(activeRow.className).toContain("bg-raised");
+    expect(activeRow.className).toContain("bg-accent-tint");
+    expect(activeRow.className).toContain("text-accent-fg");
 
     // Multi-selected row via Ctrl+click
     const secondRow = container.querySelector<HTMLElement>('[data-thread-row="t2"]')!;
