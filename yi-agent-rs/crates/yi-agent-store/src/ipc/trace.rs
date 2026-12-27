@@ -247,20 +247,34 @@ pub(crate) fn stream_trace_subscription(
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
+            // Reused across ticks for the same reason as the event producer.
+            let repository = RuntimeRepository::open_existing(&database_path)?;
             while !producer_daemon_stop.load(Ordering::Acquire)
                 && !producer_stop.load(Ordering::Acquire)
             {
                 runtime.block_on(coordinator.reconcile_worker_events())?;
-                let repository = RuntimeRepository::open(&database_path)?;
                 // Rows are filtered per subscribed task but the cursor is the
                 // global row id, so a task's own rows cannot advance it past
                 // another task's unseen rows.
                 let mut fresh: Vec<IpcTraceRow> = Vec::new();
+                let mut busy = false;
                 for task_id in &task_ids {
                     // `task_id` is a `TaskId`, already validated by the caller.
-                    for row in repository.trace_after(task_id, cursor)? {
-                        fresh.push(ipc_trace_row(row));
+                    match repository.trace_after(task_id, cursor) {
+                        Ok(rows) => fresh.extend(rows.into_iter().map(ipc_trace_row)),
+                        // Transient writer contention: back off and retry the
+                        // same cursor on the next tick instead of ending the
+                        // subscription.
+                        Err(error) if error.is_sqlite_busy() => {
+                            busy = true;
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
                     }
+                }
+                if busy {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
                 }
                 fresh.sort_by_key(|row| row.event_id);
                 for row in fresh {

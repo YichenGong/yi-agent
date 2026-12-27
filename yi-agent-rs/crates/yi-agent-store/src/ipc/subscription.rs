@@ -101,12 +101,24 @@ pub(crate) fn stream_subscription(
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
+            // One connection for the whole stream: reopening and re-migrating
+            // the database on every 10ms poll tick was the per-tick cost this
+            // producer paid for a pure read.
+            let repository = RuntimeRepository::open_existing(&database_path)?;
             while !producer_daemon_stop.load(Ordering::Acquire)
                 && !producer_stop.load(Ordering::Acquire)
             {
                 runtime.block_on(coordinator.reconcile_worker_events())?;
-                let repository = RuntimeRepository::open(&database_path)?;
-                let events = repository.event_records_after(cursor)?;
+                let events = match repository.event_records_after(cursor) {
+                    Ok(events) => events,
+                    // A transient writer lock must not kill the subscription:
+                    // the event is still there on the next tick.
+                    Err(error) if error.is_sqlite_busy() => {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 for event in events {
                     cursor = event.id;
                     let event = ipc_event(event);
@@ -302,6 +314,22 @@ impl PendingFrameWrite {
     }
 }
 
+/// Finishes a subscription write end: flushes whatever is buffered and then
+/// signals EOF to the peer.
+///
+/// `Shutdown::Write` is a no-op on the Windows Named Pipe transport (a pipe
+/// has no half-close; the peer only observes EOF when the server handle
+/// closes), so relying on it alone left a Windows client waiting for a frame
+/// that would never arrive. `Shutdown::Both` closes the stream's pipe handle
+/// on Windows -- letting the client drain already-buffered frames before it
+/// sees EOF, without blocking the writer on a stalled peer -- and
+/// half-closes the socket on Unix, which the peer reads as EOF.
+fn finish_subscription_write(stream: &mut LocalStream) -> Result<(), IpcError> {
+    stream.flush().map_err(IpcError::Io)?;
+    stream.shutdown(Shutdown::Both)?;
+    Ok(())
+}
+
 pub(crate) fn write_subscription_frames(
     stream: &mut LocalStream,
     pending: &PendingSubscriptionFrames,
@@ -315,12 +343,12 @@ pub(crate) fn write_subscription_frames(
         if close_reason == SubscriptionQueueClose::ProducerClosed
             || (stop.load(Ordering::Acquire) && close_reason != SubscriptionQueueClose::Overflowed)
         {
-            stream.shutdown(Shutdown::Write)?;
+            finish_subscription_write(stream)?;
             return Ok(());
         }
         if current.is_none() {
             let Some(envelope) = pending.pop_wait() else {
-                stream.shutdown(Shutdown::Write)?;
+                finish_subscription_write(stream)?;
                 return Ok(());
             };
             current = Some(PendingFrameWrite::new(&envelope)?);
@@ -343,7 +371,7 @@ pub(crate) fn write_subscription_frames(
                     let sent_resync = frame.is_resync;
                     current = None;
                     if sent_resync {
-                        stream.shutdown(Shutdown::Write)?;
+                        finish_subscription_write(stream)?;
                         return Ok(());
                     }
                 }

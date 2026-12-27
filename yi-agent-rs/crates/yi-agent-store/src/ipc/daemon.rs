@@ -189,7 +189,6 @@ impl Daemon {
         let request_context = Arc::new(RequestContext::new(&database_path)?);
         let watched_runtime_dir = runtime_dir.to_path_buf();
         let cleanup_socket = socket_path.clone();
-        let cleanup_lock = lock_path.clone();
         let cleanup_socket_identity = socket_identity;
         let listener = thread::spawn(move || {
             // Worker facts arrive independently of client traffic. Reconcile
@@ -292,6 +291,22 @@ impl Daemon {
                     Daemon::run_minute_maintenance(&runtime, &coordinator, now);
                     last_schedule_minute = minute;
                 }
+                // Bound the live client handler set before accepting another
+                // connection. A handler that has finished still holds its stack
+                // until its `JoinHandle` drops, so reap those first; if live
+                // handlers are still at the cap, back off briefly instead of
+                // accepting a connection the daemon cannot serve yet.
+                {
+                    let mut handlers = listener_handlers
+                        .lock()
+                        .expect("client handler list mutex poisoned");
+                    handlers.retain(|handle| !handle.is_finished());
+                    if handlers.len() >= MAX_CONCURRENT_CLIENTS {
+                        drop(handlers);
+                        thread::sleep(DAEMON_SATURATED_BACKOFF);
+                        continue;
+                    }
+                }
                 // Block until a connection arrives or the wait times out. This
                 // keeps `thread_stop` on a fixed cadence without adding the
                 // wait's whole duration to every request, which is what the old
@@ -358,7 +373,10 @@ impl Daemon {
             if let Some(socket_dir) = cleanup_socket.parent() {
                 let _ = fs::remove_dir(socket_dir);
             }
-            let _ = remove_if_exists(&cleanup_lock);
+            // `runtime.lock` is deliberately left in place: the advisory lock is
+            // released when the holding handle closes, and unlinking the file
+            // would race a concurrent acquirer that already opened the same
+            // inode (see `InstanceLock`).
         });
         Ok(Self {
             socket_path,
@@ -618,6 +636,10 @@ fn yi_agent_store_schema_preflight(database_path: &Path) -> Result<(), IpcError>
     .map_err(|error| IpcError::SchemaIncompatible(error.to_string()))
 }
 
+/// Removes a stale socket node if one is present. Unix-only now: Windows Named
+/// Pipes have no filesystem node to unlink, and the daemon exit path no longer
+/// touches `runtime.lock`.
+#[cfg(unix)]
 pub(crate) fn remove_if_exists(path: &Path) -> Result<(), std::io::Error> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -659,6 +681,17 @@ pub(crate) fn remove_socket_if_same_inode(path: &Path, expected: Option<(u64, u6
 /// accept wait granularity: it only decides how often `thread_stop` is checked,
 /// it is no longer a per-request latency floor.
 pub(crate) const DAEMON_ACCEPT_POLL: Duration = Duration::from_millis(10);
+
+/// Upper bound on concurrently live client handler threads.
+///
+/// Every accepted connection spawns a handler thread with its own stack. Without
+/// a cap a misbehaving or simply busy client set grows that count unboundedly.
+/// The accept loop reaps finished handlers before checking this bound; when it is
+/// reached it back offs briefly rather than accept work it cannot serve.
+pub(crate) const MAX_CONCURRENT_CLIENTS: usize = 64;
+
+/// How long a saturated accept loop waits before re-checking for free slots.
+const DAEMON_SATURATED_BACKOFF: Duration = Duration::from_millis(5);
 
 /// How often the accept loop asks whether the runtime directory it serves still
 /// exists. A missing runtime directory is terminal and unrecoverable -- this
@@ -795,7 +828,7 @@ pub(crate) fn handle_client(
                 );
             }
             IpcRequest::PreviewCancel { task_id, recursive } => {
-                match preview_cancel(database_path, confirmations, task_id, recursive) {
+                match preview_cancel(context, confirmations, task_id, recursive) {
                     Ok(response) => response,
                     Err(error) => {
                         log_request_failure(&envelope.request_id, &error);
@@ -808,7 +841,7 @@ pub(crate) fn handle_client(
                 recursive,
                 confirmation_token,
             } => match confirm_cancel(
-                database_path,
+                context,
                 coordinator,
                 confirmations,
                 task_id,
@@ -857,14 +890,14 @@ pub(crate) fn respond_to_subscription_result(
 }
 
 pub(crate) fn preview_cancel(
-    database_path: &Path,
+    context: &RequestContext,
     confirmations: &ConfirmationStore,
     task_id: String,
     recursive: bool,
 ) -> Result<IpcResponse, IpcError> {
-    let repository = RuntimeRepository::open(database_path)?;
     let task = parse_id::<TaskId>(&task_id)?;
-    let scope = cancellation_scope(&repository, &task, recursive)?;
+    let scope =
+        context.with_repository(|repository| cancellation_scope(repository, &task, recursive))?;
     let confirmation_token = confirmations.issue(task_id, recursive, scope.clone());
     Ok(IpcResponse::CancelPreview {
         confirmation_token,
@@ -915,17 +948,19 @@ pub(crate) fn cancellation_scope(
 }
 
 pub(crate) fn confirm_cancel(
-    database_path: &Path,
+    context: &RequestContext,
     coordinator: &RuntimeCoordinator,
     confirmations: &ConfirmationStore,
     task_id: String,
     recursive: bool,
     confirmation_token: String,
 ) -> Result<IpcResponse, IpcError> {
-    let repository = RuntimeRepository::open(database_path)?;
     let task = parse_id::<TaskId>(&task_id)?;
-    let detail = repository.task_detail(&task)?;
-    let scope = cancellation_scope(&repository, &task, recursive)?;
+    let (detail, scope) = context.with_repository(|repository| {
+        let detail = repository.task_detail(&task)?;
+        let scope = cancellation_scope(repository, &task, recursive)?;
+        Ok((detail, scope))
+    })?;
     if !confirmations.consume(&confirmation_token, &task_id, recursive, &scope) {
         return Ok(IpcResponse::Error {
             code: IpcErrorCode::ConfirmationRequired,
@@ -2386,6 +2421,33 @@ mod schema_preflight_tests {
         assert!(
             !socket_path_for(&runtime_dir).unwrap().exists(),
             "a refused start must not leave a socket behind"
+        );
+    }
+
+    /// The instance lock file is never unlinked, even on a clean stop.
+    ///
+    /// `InstanceLock` documents the invariant: removing the file would race a
+    /// concurrent acquirer that already opened the same inode, letting a third
+    /// process create a fresh file and hand out a second "exclusive" lock. The
+    /// kernel releases the advisory lock when the holding handle closes, so the
+    /// file itself must survive teardown.
+    #[test]
+    fn a_clean_stop_leaves_the_instance_lock_file_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let database = dir.path().join("runtime.sqlite");
+        let mut daemon = Daemon::start(&runtime_dir, &database).expect("daemon starts");
+        let lock_path = runtime_dir.join("runtime.lock");
+        assert!(
+            lock_path.exists(),
+            "the lock file must exist while the daemon runs"
+        );
+
+        daemon.stop().expect("daemon stops cleanly");
+
+        assert!(
+            lock_path.exists(),
+            "a clean stop must leave runtime.lock in place, not unlink it"
         );
     }
 }
