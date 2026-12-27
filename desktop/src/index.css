@@ -86,7 +86,7 @@
   --inference-tool: #fbbf24;
   --inference-wave-top: rgb(45 212 191 / 0.22);
   --inference-active-row: rgb(45 212 191 / 0.14);
-  /* 输入区柔和胶囊（YOLO 警示 / Stop 停止） */
+  /* 输入区柔和胶囊（YOLO 警示） */
   --yolo-bg: rgb(245 158 11 / 0.16);
   --yolo-border: rgb(245 158 11 / 0.38);
   --yolo-fg: #fcd34d;
