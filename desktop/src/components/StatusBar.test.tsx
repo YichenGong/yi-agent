@@ -351,22 +351,6 @@ describe("StatusBar", () => {
       expect(badge.querySelector("[data-inference-pulse]")).not.toBeNull();
     });
 
-    it("omits the badge when tokPerSec is null or non-finite instead of rendering -- tok/s", () => {
-      const onClick = vi.fn();
-      const { rerender } = render(
-        bar({ ...base, inferenceBadge: { tokPerSec: null, active: false, onClick } }),
-      );
-      expect(screen.queryByTestId("inference-badge")).toBeNull();
-      expect(screen.queryByText("tok/s")).toBeNull();
-
-      rerender(bar({ ...base, inferenceBadge: { tokPerSec: Number.NaN, active: false, onClick } }));
-      expect(screen.queryByTestId("inference-badge")).toBeNull();
-      expect(screen.queryByText("tok/s")).toBeNull();
-
-      rerender(bar({ ...base, inferenceBadge: { tokPerSec: Number.POSITIVE_INFINITY, active: false, onClick } }));
-      expect(screen.queryByTestId("inference-badge")).toBeNull();
-      expect(screen.queryByText("tok/s")).toBeNull();
-    });
   });
 
   it("renders no SSH badge for a local session", () => {

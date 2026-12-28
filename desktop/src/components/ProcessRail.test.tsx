@@ -213,7 +213,8 @@ describe("ProcessRail", () => {
       const target = row(proc.name!);
       expect(target.textContent, name).toContain(contains);
       if (danger) {
-        expect(target.querySelector(".text-trace-danger"), name).not.toBeNull();
+        const subline = within(target).getByText(new RegExp(contains));
+        expect(subline.className, name).toContain("text-trace-danger");
       }
       if (name === "starting") {
         expect(

@@ -1382,12 +1382,16 @@ describe("ThreadSidebar 搜索", () => {
     expect(container.querySelectorAll("[data-rename-input]")).toHaveLength(1);
   });
 
-  it.each([
-    { name: "桌面", isMobile: false },
-    { name: "手机", isMobile: true },
-  ])("$name 搜索框保留 search 语义", ({ isMobile }) => {
-    renderSidebar({ isMobile });
-    expect(searchBox().type).toBe("search");
+  it("搜索框在桌面与手机上保留 search 语义", () => {
+    const cases = [
+      { name: "桌面", isMobile: false },
+      { name: "手机", isMobile: true },
+    ];
+    for (const { name, isMobile } of cases) {
+      cleanup();
+      renderSidebar({ isMobile });
+      expect(searchBox().type, name).toBe("search");
+    }
   });
 
   it.each(["beta", "   "])("非空查询 %j 仅渲染一个自定义清除按钮", (value) => {

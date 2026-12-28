@@ -114,7 +114,7 @@ describe("LivePreviewPanel", () => {
     expect(screen.getByText("尚未连接预览地址")).toBeTruthy();
   });
 
-  it("forwards URL edits, refresh, viewport and demo-width clicks", () => {
+  it("forwards URL edits, refresh, viewport and demo-width/expand clicks", () => {
     const state = makeState();
     renderPanel(state);
     fireEvent.change(screen.getByTestId("preview-url-input"), {
@@ -129,7 +129,10 @@ describe("LivePreviewPanel", () => {
     expect(state.setViewport).toHaveBeenCalledWith("tablet");
 
     fireEvent.click(screen.getByTestId("preview-demo-width"));
-    expect(state.toggleDemoWide).toHaveBeenCalled();
+    expect(state.toggleDemoWide).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("preview-canvas-expand"));
+    expect(state.toggleDemoWide).toHaveBeenCalledTimes(2);
   });
 
   it("renders the auto-reload toggle and forwards clicks", () => {

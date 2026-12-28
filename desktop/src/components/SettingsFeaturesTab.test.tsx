@@ -236,7 +236,7 @@ describe("SettingsFeaturesTab (desktop)", () => {
       expect(screen.queryByText(title), name).toBeNull();
     }
 
-    // 只缺回调（有状态、无 onToggle）同样不渲染。
+    // 只有回调、缺状态开关（有 onToggle、无状态 prop）同样不渲染。
     cleanup();
     const { rerender } = render(<SettingsFeaturesTab liveStageEnabled />);
     rerender(<SettingsFeaturesTab onToggleLiveStage={() => {}} />);
