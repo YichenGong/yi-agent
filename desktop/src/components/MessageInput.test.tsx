@@ -352,7 +352,7 @@ describe("MessageInput", () => {
 
     const stop = screen.getByRole("button", { name: /stop/i });
     expect(stop.className.split(/\s+/)).toContain("shrink-0");
-    expect(stop.className.split(/\s+/)).toContain("whitespace-nowrap");
+    expect(stop.className.split(/\s+/)).toContain("rounded-full");
   });
 
   it("does not keep a draft of its own: the value prop owns the text", () => {
@@ -426,44 +426,84 @@ describe("MessageInput", () => {
       expect(screen.getByTestId("slash-popup")).toBeTruthy();
     });
 
-    it("sends from a separate Send button while retaining Stop", () => {
+    it("toggles between Stop and Send on desktop running turn based on input", () => {
       const onSend = vi.fn(async () => true);
       const onInterrupt = vi.fn();
-      renderInput({ turnActive: true, onSend, onInterrupt, value: "additional detail" });
+      renderInput({ turnActive: true, onSend, onInterrupt, value: "" });
+
+      // 无输入：只显示 Stop，不显示 Send。
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
+      expect(onInterrupt).toHaveBeenCalledTimes(1);
+
+      const textarea = screen.getByRole("textbox");
+      // 纯空格：仍视为无输入，保持 Stop。
+      fireEvent.change(textarea, { target: { value: "   " } });
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+      expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
+
+      // 输入内容：Stop 切换为 Send，点击发送不触发中断。
+      fireEvent.change(textarea, { target: { value: "additional detail" } });
+      expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
       expect(onSend).toHaveBeenCalledWith("additional detail");
-      expect(onInterrupt).not.toHaveBeenCalled();
+      expect(onInterrupt).toHaveBeenCalledTimes(1);
+
+      // 删空内容：Send 切回 Stop。
+      fireEvent.change(textarea, { target: { value: "" } });
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
       expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
     });
 
-    it("styles the Stop button as a soft coral capsule, not a solid red block", () => {
+    it("switches Stop to Send on desktop running turn when attachments are pending with empty text", () => {
+      const onSend = vi.fn(async () => false);
+      renderInput({
+        turnActive: true,
+        onSend,
+        value: "",
+        attachments: [{ path: "/tmp/note.pdf", name: "note.pdf", size: 12, kind: "document" }],
+      });
+      expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
+      const sendBtn = screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement;
+      expect(sendBtn.disabled).toBe(false);
+      fireEvent.click(sendBtn);
+      expect(onSend).toHaveBeenCalledWith("");
+    });
+
+    it("styles the Stop button as a circular square-icon button on desktop", () => {
       renderInput({ turnActive: true, value: "" });
       const stop = screen.getByRole("button", { name: /^stop$/i });
+      expect(stop.className).toContain("rounded-full");
+      expect(stop.className).toContain("h-8");
+      expect(stop.className).toContain("w-8");
       expect(stop.className).toContain("bg-stop-bg");
-      expect(stop.className).toContain("border-stop-border");
+      expect(stop.className).toContain("hover:bg-stop-hover");
       expect(stop.className).toContain("text-stop-fg");
-      expect(stop.className).not.toContain("bg-red-600");
-      expect(stop.className).toContain("rounded-lg");
-      expect(stop.querySelector("svg")).not.toBeNull();
+      expect(stop.textContent).toBe("");
+      expect(stop.getAttribute("aria-label")).toBe("Stop");
+      expect(stop.getAttribute("title")).toBe("Stop");
+      expect(stop.querySelector("svg rect")).not.toBeNull();
     });
 
-    it("uses the soft coral Stop capsule on mobile too", () => {
+    it("uses the same circular square-icon Stop button on mobile", () => {
       renderInput({ isMobile: true, turnActive: true, value: "" });
       const stop = screen.getByRole("button", { name: /^stop$/i });
+      expect(stop.className).toContain("rounded-full");
       expect(stop.className).toContain("bg-stop-bg");
       expect(stop.className).toContain("text-stop-fg");
-      expect(stop.className).not.toContain("bg-red-600");
       expect(stop.className).toContain("max-md:ml-auto");
+      expect(stop.textContent).toBe("");
+      expect(stop.querySelector("svg rect")).not.toBeNull();
     });
 
-    it("does nothing on an empty Enter and disables only Send", () => {
+    it("does nothing on an empty Enter mid-turn and keeps only Stop enabled", () => {
       const onInterrupt = vi.fn();
       const onSend = vi.fn(async () => true);
       renderInput({ turnActive: true, onInterrupt, onSend });
       fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
       expect(onInterrupt).not.toHaveBeenCalled();
       expect(onSend).not.toHaveBeenCalled();
-      expect((screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
       expect((screen.getByRole("button", { name: /^stop$/i }) as HTMLButtonElement).disabled).toBe(false);
     });
 
@@ -615,6 +655,10 @@ describe("MessageInput", () => {
       // 也算进 Stop 的 disabled，那么服务端可能已经在这段时间里开始跑了（甚至
       // 已经在跑一个长 bash），用户却点不动 Stop——真机上「点了没反应」的常见
       // 一种。打断的可用性只取决于 turn 是否活跃，与「这次发送还没回包」无关。
+      //
+      // 单按钮切换契约下：有草稿时主动作是 Send，Stop 只在草稿清空后出现。
+      // 这里在 turn 开始时把草稿清空，模拟父级在发送被接受后清稿，从而在
+      // `sending` 仍为 true 时断言 Stop 可点。
       const onInterrupt = vi.fn();
       let startTurn: (() => void) | null = null;
       const onSend = vi.fn(
@@ -625,7 +669,11 @@ describe("MessageInput", () => {
       );
       function Harness() {
         const [turnActive, setTurnActive] = useState(false);
-        startTurn = () => setTurnActive(true);
+        const [value, setValue] = useState("hello");
+        startTurn = () => {
+          setTurnActive(true);
+          setValue("");
+        };
         return (
           <MessageInput
             turnActive={turnActive}
@@ -634,8 +682,8 @@ describe("MessageInput", () => {
             mode="normal"
             onModeChange={vi.fn()}
             onSlashCommand={vi.fn()}
-            value="hello"
-            onDraftChange={vi.fn()}
+            value={value}
+            onDraftChange={setValue}
             attachments={[]}
             onPickAttachments={vi.fn()}
             onRemoveAttachment={vi.fn()}
@@ -647,7 +695,7 @@ describe("MessageInput", () => {
 
       fireEvent.click(screen.getByRole("button", { name: /send/i }));
       expect(onSend).toHaveBeenCalledTimes(1);
-      // 服务端已开始这一轮：父级把 turnActive 置真，而 `sending` 仍为 true。
+      // 服务端已开始这一轮：父级把 turnActive 置真、草稿清空，而 `sending` 仍为 true。
       act(() => startTurn!());
 
       const stop = screen.getByRole("button", { name: /stop/i }) as HTMLButtonElement;
@@ -1049,6 +1097,10 @@ describe("MessageInput asynchronous submission isolation", () => {
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(onSend).toHaveBeenCalledTimes(1);
+    // 单按钮切换契约下：草稿非空时主动作是 Send，Stop 只在草稿清空后出现。
+    // 清空草稿后在回包仍挂起（`sending` 为 true）时断言 Stop 仍可点——打断的
+    // 可用性只取决于 turn 是否活跃，不能被在途发送禁用。
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
     expect((screen.getByRole("button", { name: /^stop$/i }) as HTMLButtonElement).disabled).toBe(false);
     await act(async () => { accept(true); });
   });

@@ -96,6 +96,20 @@ describe("sideInputPolicy: main view", () => {
     ).toEqual({ action: "sendMain" });
   });
 
+  it("returns stop on a running desktop parent when input is empty or whitespace without attachments", () => {
+    const desktop = base({ platform: "desktop", view: "main", running: true });
+    expect(sideInputPolicy({ ...desktop, text: "" })).toEqual({ action: "stop" });
+    expect(sideInputPolicy({ ...desktop, text: "   \n\t  " })).toEqual({ action: "stop" });
+  });
+
+  it("allows mid-turn main send on desktop when attachments are pending with empty text", () => {
+    expect(
+      sideInputPolicy(
+        base({ platform: "desktop", view: "main", running: true, text: "", attachmentCount: 1 }),
+      ),
+    ).toEqual({ action: "sendMain" });
+  });
+
   it("returns stop on a running mobile parent only when input is empty or whitespace", () => {
     const mobile = base({ platform: "mobile", view: "main", running: true });
     expect(sideInputPolicy({ ...mobile, text: "" })).toEqual({ action: "stop" });

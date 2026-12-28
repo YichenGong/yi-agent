@@ -86,13 +86,14 @@
   --inference-tool: #fbbf24;
   --inference-wave-top: rgb(45 212 191 / 0.22);
   --inference-active-row: rgb(45 212 191 / 0.14);
-  /* 输入区柔和胶囊（YOLO 警示 / Stop 停止） */
+  /* 输入区柔和胶囊（YOLO 警示） */
   --yolo-bg: rgb(245 158 11 / 0.16);
   --yolo-border: rgb(245 158 11 / 0.38);
   --yolo-fg: #fcd34d;
-  --stop-bg: rgb(239 68 68 / 0.18);
-  --stop-border: rgb(239 68 68 / 0.38);
-  --stop-fg: #fca5a5;
+  /* Stop 圆形图标按钮：深色主题白底黑方块，浅色主题黑底白方块 */
+  --stop-bg: #f3f5f8;
+  --stop-hover: #dce1e9;
+  --stop-fg: #0e1013;
   /* 附件卡片文件类型徽标底色（白字前景） */
   --attach-badge-pdf: #c94141;
   --attach-badge-doc: #3b82f6;
@@ -177,9 +178,9 @@
   --yolo-bg: #fef3c7;
   --yolo-border: #f5d08a;
   --yolo-fg: #92400e;
-  --stop-bg: #fee2e2;
-  --stop-border: #fecaca;
-  --stop-fg: #b91c1c;
+  --stop-bg: #111318;
+  --stop-hover: #262b34;
+  --stop-fg: #ffffff;
   --attach-badge-pdf: #d94848;
   --attach-badge-doc: #2f6feb;
   --attach-badge-sheet: #1f883d;
@@ -235,7 +236,7 @@
   --color-yolo-border: var(--yolo-border);
   --color-yolo-fg: var(--yolo-fg);
   --color-stop-bg: var(--stop-bg);
-  --color-stop-border: var(--stop-border);
+  --color-stop-hover: var(--stop-hover);
   --color-stop-fg: var(--stop-fg);
   --color-attach-badge-pdf: var(--attach-badge-pdf);
   --color-attach-badge-doc: var(--attach-badge-doc);
