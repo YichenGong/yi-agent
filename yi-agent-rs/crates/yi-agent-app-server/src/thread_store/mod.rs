@@ -21,6 +21,7 @@ mod policy;
 mod test_support;
 #[cfg(test)]
 mod tests;
+mod turn_commit;
 mod turns;
 
 pub use lock::{
@@ -32,6 +33,10 @@ pub use policy::{
     normalize_avatar,
 };
 pub(crate) use policy::{assign_pin_seqs, title_from};
+pub use turn_commit::{
+    ClearHistoryMetaReport, OpeningUserPrompt, PreparedTurnRecord, TurnRecordInput,
+    prepare_turn_record,
+};
 pub use turns::{
     LoadedThread, PartialTurn, ReadItemLookup, ReadItemsPage, ReadItemsQuery, TurnLine,
     TurnTimingRecord, TurnUsage, UsageTotals,
