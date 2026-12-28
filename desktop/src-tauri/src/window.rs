@@ -23,8 +23,18 @@ const MAX_FRACTION: f64 = 0.9;
 /// File name of the persisted geometry inside the instance home.
 pub const WINDOW_STATE_FILE: &str = "window-state.json";
 
-/// Debounce window for persisting drag/resize events.
-const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+/// Debounce window for persisting drag/resize events, in milliseconds.
+const SAVE_DEBOUNCE_MS: u64 = 400;
+
+/// Process-wide monotonic origin the save deadline is measured from.
+static SAVE_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Latest deadline (milliseconds since [`SAVE_ORIGIN`]) at which the pending
+/// save must run. Every `Moved`/`Resized` pushes it forward.
+static SAVE_DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the one background save task is currently waiting on the deadline.
+static SAVE_TASK_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Logical-pixel geometry for the main window.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -473,18 +483,117 @@ fn save_main_window_state_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-/// Sequence number for coalescing bursty move/resize events into one write.
-static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Single-task debounce driver for bursty move/resize events.
+///
+/// `schedule` pushes a deadline forward and returns `true` only for the one
+/// caller that claimed the lane and should spawn the background task. The task
+/// then owns the lane: it sleeps until the newest deadline, saves once, and
+/// releases the lane (re-checking the deadline so an event that landed while
+/// the lane was being released is never lost).
+///
+/// The state is injected rather than read from the module statics so the
+/// coalescing test can drive it without touching process-global state.
+#[derive(Debug)]
+struct SaveDebounce<'a> {
+    deadline_ms: &'a std::sync::atomic::AtomicU64,
+    task_running: &'a std::sync::atomic::AtomicBool,
+    debounce_ms: u64,
+}
 
-/// Schedule a debounced save: only the last event in a burst writes the file.
+impl<'a> SaveDebounce<'a> {
+    fn new(
+        deadline_ms: &'a std::sync::atomic::AtomicU64,
+        task_running: &'a std::sync::atomic::AtomicBool,
+        debounce_ms: u64,
+    ) -> Self {
+        Self {
+            deadline_ms,
+            task_running,
+            debounce_ms,
+        }
+    }
+
+    /// Record a new event. Returns `true` when the caller must spawn the one
+    /// background task; `false` when a task is already waiting and the deadline
+    /// was merely pushed forward.
+    fn schedule(&self, now_ms: u64) -> bool {
+        self.deadline_ms.store(
+            now_ms.saturating_add(self.debounce_ms),
+            std::sync::atomic::Ordering::Release,
+        );
+        !self
+            .task_running
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Background task body: sleep until the deadline is stable, then save once.
+    ///
+    /// Lane protocol: while the deadline is in the future the task keeps the
+    /// lane (so `schedule` only moves the deadline and never spawns). Once the
+    /// deadline is reached it releases the lane, then re-reads the deadline:
+    /// an event that landed before the release saw the lane held (no spawn) and
+    /// is reclaimed here; an event that lands after the release sees the lane
+    /// free and spawns a fresh task (which saves again), so no event is lost
+    /// and the lane is never left held without a task.
+    async fn wait_to_save<Now, Sleep, SleepFut, Save>(&self, now_ms: Now, sleep: Sleep, save: Save)
+    where
+        Now: Fn() -> u64,
+        Sleep: Fn(std::time::Duration) -> SleepFut,
+        SleepFut: std::future::Future<Output = ()>,
+        Save: Fn(),
+    {
+        loop {
+            let deadline = self.deadline_ms.load(std::sync::atomic::Ordering::Acquire);
+            let now = now_ms();
+            if deadline > now {
+                sleep(std::time::Duration::from_millis(deadline - now)).await;
+                continue;
+            }
+            // Deadline reached. A newer event may have pushed the deadline
+            // forward while the lane was held: keep holding and sleep again.
+            if self.deadline_ms.load(std::sync::atomic::Ordering::Acquire) > deadline {
+                continue;
+            }
+            self.task_running
+                .store(false, std::sync::atomic::Ordering::Release);
+            if self.deadline_ms.load(std::sync::atomic::Ordering::Acquire) > deadline {
+                // An event landed between the check and the release: it saw
+                // the lane held and did not spawn, so take the lane back and
+                // keep waiting. If a fresh task already claimed the lane, let
+                // it finish this round instead.
+                if self
+                    .task_running
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    return;
+                }
+                continue;
+            }
+            save();
+            return;
+        }
+    }
+}
+
+/// Schedule a debounced save: bursty move/resize events coalesce into one
+/// background task that persists the window state once, 400 ms after the last
+/// event.
 fn schedule_window_state_save<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let debounce = SaveDebounce::new(&SAVE_DEADLINE_MS, &SAVE_TASK_RUNNING, SAVE_DEBOUNCE_MS);
+    let origin = *SAVE_ORIGIN.get_or_init(std::time::Instant::now);
+    let now_ms = move || u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if !debounce.schedule(now_ms()) {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(SAVE_DEBOUNCE).await;
-        if SAVE_SEQ.load(std::sync::atomic::Ordering::Relaxed) == seq {
-            save_main_window_state_now(&app);
-        }
+        debounce
+            .wait_to_save(
+                now_ms,
+                |duration| tokio::time::sleep(duration),
+                || save_main_window_state_now(&app),
+            )
+            .await;
     });
 }
 
@@ -688,6 +797,102 @@ mod tests {
         for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let fit = fit_to_work_area(DESIRED, MIN, (1280.0, 720.0), scale);
             assert_fit(fit, 1280.0, 820.0, 900.0, 600.0);
+        }
+    }
+
+    /// 窗口拖拽/缩放的高频事件必须合并成**一个**后台任务、**一次**落盘。
+    ///
+    /// 驱动的是生产代码同一条 [`SaveDebounce`] 路径，只把时钟和 sleep 换成
+    /// 假实现：`schedule` 返回 `true` 的次数 == 生产里 `spawn` 的次数；第一次
+    /// `sleep` 内部注入 burst 剩余事件（模拟后台任务已经开始睡后才到达的拖拽
+    /// 帧），断言 10 次与 500 次连续触发都只启动 1 个任务、只落盘 1 次。
+    #[test]
+    fn schedule_save_coalesces_burst_into_single_task() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        // `step` 让 burst 都落在第一次 sleep 的窗口内：10 次 * 40ms = 360ms，
+        // 500 次 * 1ms = 499ms（略超 400ms 也没关系，只是多睡一轮）。
+        for (burst, step) in [(10usize, 40u64), (500usize, 1u64)] {
+            let deadline = AtomicU64::new(0);
+            let running = AtomicBool::new(false);
+            let debounce = SaveDebounce::new(&deadline, &running, SAVE_DEBOUNCE_MS);
+            let clock = AtomicU64::new(0);
+            let tasks_started = AtomicUsize::new(0);
+            let saves = AtomicUsize::new(0);
+            let sleeps = AtomicUsize::new(0);
+
+            // t = 0：burst 的第一个事件，这一下才应启动后台任务。
+            if debounce.schedule(0) {
+                tasks_started.fetch_add(1, Ordering::SeqCst);
+            }
+
+            let now = || clock.load(Ordering::SeqCst);
+            let sleep = |requested: std::time::Duration| {
+                let start = clock.load(Ordering::SeqCst);
+                if sleeps.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // 后台任务已经睡下之后，拖拽还在继续：补上 burst 剩余事件，
+                    // 它们只能推后 deadline，不能另起任务。
+                    for i in 1..burst {
+                        let t = start + (i as u64) * step;
+                        clock.store(t, Ordering::SeqCst);
+                        if debounce.schedule(t) {
+                            tasks_started.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                // sleep 在它被请求的那个截止时刻醒来（真实时间下事件发生在睡眠
+                // 途中，不会把这次 sleep 一起推迟）。
+                let requested_ms = u64::try_from(requested.as_millis()).unwrap_or(u64::MAX);
+                let woke = start.saturating_add(requested_ms);
+                let current = clock.load(Ordering::SeqCst);
+                clock.store(woke.max(current), Ordering::SeqCst);
+                std::future::ready(())
+            };
+            let save = || {
+                saves.fetch_add(1, Ordering::SeqCst);
+            };
+
+            tauri::async_runtime::block_on(debounce.wait_to_save(now, sleep, save));
+
+            assert_eq!(
+                tasks_started.load(Ordering::SeqCst),
+                1,
+                "{burst}-event burst must start exactly one background task"
+            );
+            assert_eq!(
+                saves.load(Ordering::SeqCst),
+                1,
+                "{burst}-event burst must persist the window state exactly once"
+            );
+            let last_event = ((burst - 1) as u64) * step;
+            assert_eq!(
+                deadline.load(Ordering::SeqCst),
+                last_event + SAVE_DEBOUNCE_MS,
+                "deadline must track the last event of the burst"
+            );
+            // 每次 sleep 至少推进到请求的截止时刻（10 次 burst 恰好 2 次 sleep）。
+            assert!(
+                sleeps.load(Ordering::SeqCst) >= 2,
+                "burst must re-wait for the pushed-forward deadline"
+            );
+            assert!(
+                !running.load(Ordering::SeqCst),
+                "the lane must be released once the coalesced save ran"
+            );
+
+            // 第一轮落盘之后又来一个事件：lane 必须可复用，再起一个任务、
+            // 再落盘一次（而不是永久卡在 running=true）。
+            let t = clock.load(Ordering::SeqCst) + 1;
+            clock.store(t, Ordering::SeqCst);
+            assert!(
+                debounce.schedule(t),
+                "an event after the save must claim the lane again"
+            );
+            tasks_started.fetch_add(1, Ordering::SeqCst);
+            tauri::async_runtime::block_on(debounce.wait_to_save(now, sleep, save));
+            assert_eq!(tasks_started.load(Ordering::SeqCst), 2);
+            assert_eq!(saves.load(Ordering::SeqCst), 2);
+            assert!(!running.load(Ordering::SeqCst));
         }
     }
 
