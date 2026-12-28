@@ -1136,17 +1136,29 @@ export default function App() {
   workspaceTabsRef.current = workspaceTabs;
   const activeWorkspaceKindRef = useRef(workspaceTabs.activeTab.kind);
   activeWorkspaceKindRef.current = workspaceTabs.activeTab.kind;
+  // Diff 快照只在面板真的可见时才值得读：切会话会顺手把 `panelOpen` 收起，若新
+  // 会话记住的活跃标签仍是 `diff`，不该为此发一次徒劳的 `thread/diff/read`。
+  const panelOpenRef = useRef(sess.panelOpen);
+  panelOpenRef.current = sess.panelOpen;
 
   /**
-   * 关闭实验开关时收拾对应标签：若正停在它上面，先切回「子 agent」（避免落到
-   * 空标签/启动器），再移除该单例。标签本来就不存在时什么都不做。
+   * 推理速度可视化开关「开 → 关」的收拾出口。
+   *
+   * 与实时演播台同口径：开关可能被用户拨关、握手失败 fail-closed 或重连回读
+   * 改成关，只认 setter 会漏掉后两条路；故按 `inferenceTelemetryEnabled` 的
+   * 翻转统一清理，且清理**所有**会话桶里的「推理速度」标签——它门控掉之后在
+   * 任何会话都是空面板，只清当前会话的话切回去照样残留。
+   *
+   * 经 `workspaceTabsRef` 调用：动作身份随每次标签变更而变，不能进依赖数组。
    */
-  const closeFeatureTab = useCallback((kind: "inference" | "preview") => {
-    const wt = workspaceTabsRef.current;
-    if (!wt.tabs.some((tab) => tab.kind === kind)) return;
-    if (wt.activeTab.kind === kind) wt.openSingletonTab("subagents");
-    wt.removeSingletonTab(kind);
-  }, []);
+  const prevInferenceEnabledRef = useRef(inferenceTelemetryEnabled);
+  useEffect(() => {
+    const prev = prevInferenceEnabledRef.current;
+    prevInferenceEnabledRef.current = inferenceTelemetryEnabled;
+    if (prev && !inferenceTelemetryEnabled) {
+      workspaceTabsRef.current.removeSingletonTabEverywhere("inference");
+    }
+  }, [inferenceTelemetryEnabled]);
 
   // 子 agent 暂留区也有自己的版本流：`useSessionState.refreshSubagents` 与
   // 通知路由都会往 `railStore` 里写，写后自行广播。挂上它，那些写入就不再需要
@@ -1468,9 +1480,10 @@ export default function App() {
     if (activeWorkspaceKindRef.current === "preview") {
       workspaceTabsRef.current.openSingletonTab("subagents");
     }
-    // 用户真的关掉开关时把 preview 标签也移除（切槽位不算，保留 per-thread 记忆）。
+    // 用户真的关掉开关时把所有会话的 preview 标签都移除（切槽位不算，保留
+    // per-thread 记忆）。
     if (!livePreviewEnabled && prevRaw) {
-      workspaceTabsRef.current.removeSingletonTab("preview");
+      workspaceTabsRef.current.removeSingletonTabEverywhere("preview");
     }
   }, [effectiveLivePreviewEnabled, livePreviewEnabled]);
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
@@ -1501,7 +1514,9 @@ export default function App() {
    * 真的变了时收尾：
    * - 离开「子 agent」让取消预览/确认失效，回来时恢复已选中的任务；
    * - 离开「后台进程」收起当前进程详情，免得详情盖住别的标签；
-   * - 切到「Git Diff」重读一次快照（面板可能开着很久，快照会过期）。
+   * - 切到「Git Diff」且面板开着时重读一次快照（面板可能开着很久，快照会过期）。
+   *   面板收起时不读：切会话会顺手收起面板，新会话记忆的活跃标签可能仍是
+   *   `diff`，那次读只会是纯浪费。
    * 首次挂载 `prev === cur`，不触发任何动作。
    */
   const prevActiveKindRef = useRef(workspaceTabs.activeTab.kind);
@@ -1516,7 +1531,7 @@ export default function App() {
       proc.setOpenProcessId(null);
       proc.setProcessOutput(null);
     }
-    if (cur === "diff") {
+    if (cur === "diff" && panelOpenRef.current) {
       const id = sess.currentIdRef.current;
       if (id !== null) void diff.loadThreadDiff(id, diff.diffBase);
     }
@@ -1725,9 +1740,9 @@ export default function App() {
    * 「特色功能」页的推理速度可视化开关。
    *
    * 与 `onToggleDynamicIsland` 同一口径：不做乐观更新，写盘成功才改本地状态。
-   * 关掉时立刻收拾本地资源——不清空的话旧读数仍挂在面板上，而服务端已经停发
-   * 新帧，界面看起来像卡死；正停在「推理速度」Tab 就切回默认 Tab，否则用户会
-   * 看着一张没有任何入口能回到的空面板。
+   * 关掉时立刻清空本地遥测——不清空的话旧读数仍挂在面板上，而服务端已经停发
+   * 新帧，界面看起来像卡死。各会话的「推理速度」标签由上面那条开关翻转效应统一
+   * 清理（跨会话，且覆盖重连/fail-closed 路径）。
    */
   const onToggleInferenceTelemetry = useCallback(
     (next: boolean) => {
@@ -1735,16 +1750,13 @@ export default function App() {
       void writeInferenceTelemetry(hostCall, next)
         .then(() => {
           setInferenceTelemetryEnabled(next);
-          if (!next) {
-            telemetryStoreRef.current?.clearAll();
-            closeFeatureTab("inference");
-          }
+          if (!next) telemetryStoreRef.current?.clearAll();
         })
         .catch(() => {
           // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
         });
     },
-    [hostCall, closeFeatureTab],
+    [hostCall],
   );
 
   /**

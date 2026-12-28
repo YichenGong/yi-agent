@@ -18,6 +18,7 @@ import {
   openNewTab,
   openSingletonTab,
   removeSingletonTab,
+  removeSingletonTabEverywhere,
   setFileTabDirty,
   useWorkspaceTabs,
   type ThreadWorkspaceState,
@@ -398,5 +399,120 @@ describe("removeSingletonTab", () => {
     expect(next.tabs[0].kind).toBe("new_tab");
     expect(next.tabs[0].id).not.toBe(state.tabs[0].id);
     expect(next.activeTabId).toBe(next.tabs[0].id);
+  });
+});
+
+describe("removeSingletonTabEverywhere", () => {
+  it("cleans matching singletons in every bucket and preserves unrelated ones", () => {
+    // a: inference 激活 + subagents 在旁 → 移除后落在 subagents
+    const a = openSingletonTab(
+      openSingletonTab(createInitialWorkspaceState(), "inference"),
+      "subagents",
+    );
+    const aActive = activateTab(a, a.tabs.find((t) => t.kind === "inference")!.id);
+    // b: inference 在旁（非激活）+ files 激活 → 移除后仍停在文件标签
+    const bWithInference = openSingletonTab(createInitialWorkspaceState(), "inference");
+    const b = openFileTab(bWithInference, "docs/a.md");
+    // c: 只有 preview → 不受影响，保持同一引用
+    const c = openSingletonTab(createInitialWorkspaceState(), "preview");
+
+    const states = new Map<string, ThreadWorkspaceState>([
+      ["a", aActive],
+      ["b", b],
+      ["c", c],
+    ]);
+    const next = removeSingletonTabEverywhere(states, "inference");
+    expect(next).not.toBe(states);
+
+    const aAfter = next.get("a")!;
+    expect(kinds(aAfter)).toEqual(["subagents"]);
+    expect(aAfter.activeTabId).toBe(aAfter.tabs[0].id);
+    expect(activeTab(aAfter).kind).toBe("subagents");
+
+    const bAfter = next.get("b")!;
+    expect(kinds(bAfter)).toEqual(["file"]);
+    expect(activeTab(bAfter).kind).toBe("file");
+
+    expect(next.get("c")).toBe(c);
+    // 入参没被改动。
+    expect(kinds(states.get("a")!)).toEqual(["inference", "subagents"]);
+  });
+
+  it("lands the active-feature bucket on subagents even when it had only that tab", () => {
+    const only = openSingletonTab(createInitialWorkspaceState(), "preview");
+    const states = new Map<string, ThreadWorkspaceState>([["only", only]]);
+    const next = removeSingletonTabEverywhere(states, "preview");
+    const after = next.get("only")!;
+    expect(kinds(after)).toEqual(["subagents"]);
+    expect(activeTab(after).kind).toBe("subagents");
+  });
+
+  it("keeps the inactive-feature bucket's active tab", () => {
+    const withPreview = openSingletonTab(createInitialWorkspaceState(), "preview");
+    // [preview, file]，活跃的是 file；preview 非激活。
+    const active = openFileTab(withPreview, "src/main.ts");
+    const states = new Map<string, ThreadWorkspaceState>([["t", active]]);
+    const next = removeSingletonTabEverywhere(states, "preview");
+    const after = next.get("t")!;
+    expect(kinds(after)).toEqual(["file"]);
+    expect(activeTab(after)).toMatchObject({ kind: "file", path: "src/main.ts" });
+  });
+
+  it("returns the same map reference when nothing changes", () => {
+    const a = openSingletonTab(createInitialWorkspaceState(), "files");
+    const b = openSingletonTab(openSingletonTab(createInitialWorkspaceState(), "preview"), "diff");
+    const states = new Map<string, ThreadWorkspaceState>([
+      ["a", a],
+      ["b", b],
+    ]);
+    const next = removeSingletonTabEverywhere(states, "inference");
+    expect(next).toBe(states);
+    expect(next.get("a")).toBe(a);
+    expect(next.get("b")).toBe(b);
+
+    const empty = new Map<string, ThreadWorkspaceState>();
+    expect(removeSingletonTabEverywhere(empty, "preview")).toBe(empty);
+  });
+
+  it("hook action cleans every thread bucket and leaves other tabs intact", () => {
+    const { result, rerender } = renderHook(
+      ({ threadId }: { threadId: string }) => useWorkspaceTabs(threadId),
+      { initialProps: { threadId: "thread-all-a" } },
+    );
+
+    // thread-all-a: inference 激活 + subagents
+    act(() => {
+      result.current.openSingletonTab("inference");
+      result.current.openSingletonTab("subagents");
+    });
+    act(() => {
+      const inference = result.current.tabs.find((t) => t.kind === "inference")!;
+      result.current.activateTab(inference.id);
+    });
+    expect(result.current.activeTab.kind).toBe("inference");
+
+    // thread-all-b: files 激活 + inference（非激活），另开占位单例
+    rerender({ threadId: "thread-all-b" });
+    act(() => result.current.openSingletonTab("files"));
+    act(() => result.current.openSingletonTab("inference"));
+    act(() => {
+      const files = result.current.tabs.find((t) => t.kind === "files")!;
+      result.current.activateTab(files.id);
+    });
+    expect(result.current.activeTab.kind).toBe("files");
+
+    // 从任意线程调用：所有桶里的 inference 都要清掉
+    rerender({ threadId: "thread-all-a" });
+    act(() => result.current.removeSingletonTabEverywhere("inference"));
+
+    // 当前线程绝不会再残留 inference；若是激活标签则落在 subagents 上
+    expect(result.current.tabs.some((t) => t.kind === "inference")).toBe(false);
+    expect(result.current.activeTab.kind).toBe("subagents");
+    expect(result.current.tabs.some((t) => t.kind === "files")).toBe(false);
+
+    rerender({ threadId: "thread-all-b" });
+    expect(result.current.tabs.some((t) => t.kind === "inference")).toBe(false);
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["files"]);
+    expect(result.current.activeTab.kind).toBe("files");
   });
 });

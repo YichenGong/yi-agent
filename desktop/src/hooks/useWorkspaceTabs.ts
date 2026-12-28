@@ -215,6 +215,34 @@ export function setFileTabDirty(
   };
 }
 
+/**
+ * 在所有已存会话的桶里移除指定单例标签。
+ *
+ * 开关关掉时该单例在所有会话的 per-thread 记忆里都不可再用（props 被门控掉，
+ * 激活着也只剩空面板），故不能只清理当前会话。语义：
+ * - 桶的激活标签就是该单例：先 `openSingletonTab(state, "subagents")`，让桶落
+ *   在「子 agent」上（即便它只有这一个标签，也不会退回启动器）；
+ * - 再 `removeSingletonTab(next, kind)`；
+ * - 结果为新引用才放进复制的 Map；没有任何桶变化时返回**同一个** `states` 引用。
+ */
+export function removeSingletonTabEverywhere(
+  states: Map<string, ThreadWorkspaceState>,
+  kind: SingletonTabKind,
+): Map<string, ThreadWorkspaceState> {
+  let copy: Map<string, ThreadWorkspaceState> | null = null;
+  for (const [key, state] of states) {
+    const active = state.tabs.find((tab) => tab.id === state.activeTabId);
+    const anchored =
+      active?.kind === kind ? openSingletonTab(state, "subagents") : state;
+    const next = removeSingletonTab(anchored, kind);
+    if (next !== state) {
+      if (copy === null) copy = new Map(states);
+      copy.set(key, next);
+    }
+  }
+  return copy ?? states;
+}
+
 /** `threadId` 为 `null`（还没有选中会话）时单独占一个桶，不串进真实会话。 */
 function threadKey(threadId: string | null): string {
   return threadId ?? "\u0000no-thread";
@@ -231,6 +259,11 @@ export interface UseWorkspaceTabsResult {
   setFileTabDirty: (tabId: string, dirty: boolean) => void;
   /** 移除指定单例标签；激活中时优先回退到「子 agent」，否则按邻居规则。 */
   removeSingletonTab: (kind: SingletonTabKind) => void;
+  /**
+   * 在所有已存会话的桶里移除指定单例标签（开关关掉时跨会话清理）。
+   * 激活着该单例的桶落在「子 agent」上。
+   */
+  removeSingletonTabEverywhere: (kind: SingletonTabKind) => void;
 }
 
 /**
@@ -293,6 +326,11 @@ export function useWorkspaceTabs(
       apply((current) => removeSingletonTab(current, kind)),
     [apply],
   );
+  const removeSingletonEverywhere = useCallback(
+    (kind: SingletonTabKind) =>
+      setStates((prev) => removeSingletonTabEverywhere(prev, kind)),
+    [],
+  );
 
   const activeTab =
     state.tabs.find((tab) => tab.id === state.activeTabId) ?? state.tabs[0];
@@ -307,5 +345,6 @@ export function useWorkspaceTabs(
     closeTab: removeTab,
     setFileTabDirty: markFileDirty,
     removeSingletonTab: removeSingleton,
+    removeSingletonTabEverywhere: removeSingletonEverywhere,
   };
 }

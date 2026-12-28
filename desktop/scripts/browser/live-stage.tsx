@@ -1,8 +1,9 @@
 /**
  * Browser-only fixture for the LiveStage (实时预览台) + 左侧会话栏 + 详情栏 Tab 栏.
  *
- * Renders the **real** `ThreadSidebar`, the real `ThreadDetailPanel` with
- * `tab="preview"` and the real `LivePreviewPanel` against the project's own
+ * Renders the **real** `ThreadSidebar`, the real `ThreadDetailPanel` with a static
+ * `workspaceTabs` prop whose single tab is `preview`, and the real
+ * `LivePreviewPanel` against the project's own
  * `index.css`, so one screenshot proves the sidebar tone, the accent tab
  * underline and the LiveStage surfaces together, in both themes.
  *
@@ -15,7 +16,7 @@
  *       div.app-main relative flex min-w-0 flex-1 flex-col bg-surface
  *         div.app-titlebar h-9 shrink-0   (transparent desktop drag strip)
  *         div        relative flex min-h-0 flex-1 justify-end
- *           ThreadDetailPanel             (tab="preview", demoWide → 640px)
+ *           ThreadDetailPanel             (workspaceTabs: single `preview` tab, demoWide → 640px)
  *
  * Query parameters (`?view=…`) and `window.liveStageProbe` drive the scenarios:
  *

@@ -12931,6 +12931,50 @@ describe("App 推理速度可视化开关", () => {
       expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull(),
     );
   });
+
+  it("在别的会话关掉开关：各会话的「推理速度」标签都被清掉，切回去落在「子 agent」", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    state.inferenceTelemetryPreference = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 在 t1 上打开「推理速度」标签（并留在那里）。
+    await openInferencePanel();
+    expect(screen.getByRole("tab", { name: "推理速度" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    // 切到 t2：换会话会收起详情栏，但 t1 的标签记忆仍在。
+    fireEvent.click(screen.getByText("two"));
+    await waitFor(() =>
+      expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(2),
+    );
+
+    // 在 t2 上关掉开关：只清当前会话的旧实现会留下 t1 的那张空白标签。
+    const toggle = await openInferenceToggle();
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { inference_telemetry_enabled: false },
+      }),
+    );
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // 切回 t1：标签与启动器卡片都必须不存在，活跃标签是「子 agent」。
+    fireEvent.click(screen.getByText("one"));
+    await ensureDetailPanelOpen();
+    expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull();
+    expect(document.querySelector('[data-workspace-card="inference"]')).toBeNull();
+    const subagentsTab = screen.getByRole("tab", { name: /子 agent/ });
+    expect(subagentsTab.getAttribute("aria-selected")).toBe("true");
+  });
 });
 
 /*
@@ -13079,6 +13123,50 @@ describe("App 实时演播台开关", () => {
     await waitFor(() =>
       expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull(),
     );
+  });
+
+  it("在别的会话关掉开关：各会话的「实时演播台」标签都被清掉，切回去落在「子 agent」", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    state.liveStagePreference = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 在 t1 上打开「实时演播台」标签（并留在那里）。
+    await openDetailTab("preview");
+    expect(screen.getByRole("tab", { name: "实时演播台" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    // 切到 t2：换会话会收起详情栏，但 t1 的标签记忆仍在。
+    fireEvent.click(screen.getByText("two"));
+    await waitFor(() =>
+      expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(2),
+    );
+
+    // 在 t2 上关掉开关：只清当前会话的旧实现会留下 t1 的那张空白标签。
+    const toggle = await openLiveStageToggle();
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { live_stage_enabled: false },
+      }),
+    );
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // 切回 t1：标签与启动器卡片都必须不存在，活跃标签是「子 agent」。
+    fireEvent.click(screen.getByText("one"));
+    await ensureDetailPanelOpen();
+    expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
+    expect(document.querySelector('[data-workspace-card="preview"]')).toBeNull();
+    const subagentsTab = screen.getByRole("tab", { name: /子 agent/ });
+    expect(subagentsTab.getAttribute("aria-selected")).toBe("true");
   });
 });
 

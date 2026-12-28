@@ -1,8 +1,9 @@
 /**
  * Browser-only fixture for the background process panel.
  *
- * Renders the **real** `ThreadDetailPanel` with `tab="processes"`, the real
- * `ProcessRail` / `ProcessDetail`, and the project's own `index.css`. Nothing
+ * Renders the **real** `ThreadDetailPanel` with a static `workspaceTabs` prop
+ * whose single tab is `processes`, the real `ProcessRail` / `ProcessDetail`,
+ * and the project's own `index.css`. Nothing
  * here fakes layout: the rail is 260px wide because `ThreadDetailPanel` reads its
  * width from `loadPanelWidth`, which is the same path the shipped app takes.
  *
