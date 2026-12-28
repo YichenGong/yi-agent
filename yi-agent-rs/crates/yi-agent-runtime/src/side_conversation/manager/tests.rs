@@ -808,3 +808,72 @@ async fn close_all_does_not_hang_while_parent_change_guard_is_held() {
     .expect("close_all must not wait on a ParentChanging fence");
     drop(guard);
 }
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_turn_reports_already_idle() {
+    let (manager, _sink) = manager();
+    let opened = manager
+        .open(
+            OWNER.to_string(),
+            "parent-interrupt".to_string(),
+            "req-1".to_string(),
+            ready_source(),
+        )
+        .await
+        .expect("open");
+    let side_id = opened.side_id;
+
+    // Nothing running => already idle.
+    assert!(
+        manager.interrupt_turn(OWNER, &side_id, None).await.unwrap(),
+        "an idle side reports alreadyIdle=true"
+    );
+
+    // A live turn => delivered (alreadyIdle=false), and repeating while it is
+    // still the active stopping turn stays delivered.
+    let (source, pending) = source_with_pending_provider();
+    let opened = manager
+        .open(
+            OWNER.to_string(),
+            "parent-interrupt-running".to_string(),
+            "req-2".to_string(),
+            std::future::ready(Ok(source)),
+        )
+        .await
+        .expect("open running side");
+    let running_id = opened.side_id;
+    let turn_id = manager
+        .start_turn(OWNER, &running_id, "turn-req".to_string(), "问".to_string())
+        .await
+        .expect("start turn");
+    let _ = tokio::time::timeout(Duration::from_millis(200), pending.entered()).await;
+
+    assert!(
+        !manager
+            .interrupt_turn(OWNER, &running_id, None)
+            .await
+            .unwrap(),
+        "an active turn reports alreadyIdle=false"
+    );
+    assert!(
+        !manager
+            .interrupt_turn(OWNER, &running_id, Some(&turn_id))
+            .await
+            .unwrap(),
+        "repeating while still stopping stays alreadyIdle=false"
+    );
+    assert!(
+        manager
+            .interrupt_turn(OWNER, &running_id, Some("stale-turn"))
+            .await
+            .unwrap(),
+        "a stale turn id does not match the active turn => alreadyIdle=true"
+    );
+
+    // Closing right after interrupt succeeds (the stop was delivered above).
+    let closed = manager
+        .close(OWNER, Some(&running_id), None, CloseReason::UserClosed)
+        .await
+        .expect("close after interrupt");
+    assert_eq!(closed, CloseOutcome::Closed);
+}

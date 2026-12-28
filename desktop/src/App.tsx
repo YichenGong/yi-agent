@@ -10,6 +10,7 @@ import { isIos, isRemoteClient, isTauriRuntime } from "./lib/platform";
 import { resolveAppVersion } from "./lib/appVersion";
 import { storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
+import { useMobileViewport } from "./hooks/useMobileViewport";
 import {
   useTranscriptSearch,
   SEARCH_DEBOUNCE_MS,
@@ -691,6 +692,9 @@ export default function App() {
   const railStore = useRef(new SubagentRailStore()).current;
   // 手机端：会话侧栏与子 agent 栏是抽屉，不是常驻列，否则聊天区被挤到看不清。
   const isMobile = useIsMobile();
+  // 手机端软键盘弹出时 `100dvh` 不收缩：把真实可视高度写进 `--mobile-vvh`
+  // 供 `[data-mobile="true"] body` 跟随，避免底部输入区被键盘遮住。
+  useMobileViewport(isMobile);
   // 自动更新：Tauri 桌面端静默检查（5s 后首次、此后每 4h），结果供侧栏右下角按钮消费。
   const appUpdater = useAppUpdater();
   // 桌面壳默认右键菜单（WebView2 的后退/刷新/打印/检查；WKWebView 亦无桌面应用
@@ -2345,6 +2349,7 @@ export default function App() {
     addPendingAttachments,
     installSuperpowers,
     stopTurn,
+    stopping,
   } = useComposerActions({
     clientRef,
     store,
@@ -3363,6 +3368,7 @@ export default function App() {
       removePendingAttachment,
       installSuperpowers,
       stopTurn,
+      stopping,
     },
     live: {
       status,

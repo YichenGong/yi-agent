@@ -209,6 +209,35 @@ describe("Session", () => {
     expect(s.lastStatus).toBe("completed");
   });
 
+  it("ignores stale turn/completed for an older turn when a newer turn is active", () => {
+    const s = new Session();
+    s.apply({
+      method: "turn/started",
+      params: { thread_id: "t1", turn_id: "turn-2", started_at: 2000 },
+    });
+    s.apply({
+      method: "turn/completed",
+      params: {
+        thread_id: "t1",
+        turn_id: "turn-1",
+        status: "completed",
+        completed_at: 1500,
+      },
+    });
+    expect(s.turnActive).toBe(true);
+    expect(s.activeTurnId).toBe("turn-2");
+  });
+
+  it("syncTurnActiveFromStatus activates turnActive for running/awaiting_approval and clears for idle", () => {
+    const s = new Session();
+    s.syncTurnActiveFromStatus("running");
+    expect(s.turnActive).toBe(true);
+    s.syncTurnActiveFromStatus("idle");
+    expect(s.turnActive).toBe(false);
+    s.syncTurnActiveFromStatus("awaiting_approval");
+    expect(s.turnActive).toBe(true);
+  });
+
   it("records token usage", () => {
     const s = new Session();
     s.apply({

@@ -504,6 +504,7 @@ export class ThreadStore {
         if (this.statusSource.get(t.thread_id) !== "live") {
           v.status = t.status ?? "idle";
           this.statusSource.set(t.thread_id, "snapshot");
+          v.session.syncTurnActiveFromStatus(v.status);
         }
         v.info = { cwd: t.cwd, model: t.model, model_ref: t.model_ref ?? null };
         // 已读/完成水位按 max 合入：快照是**点读**，可能比推送晚到（一次旧的
@@ -578,12 +579,11 @@ export class ThreadStore {
     if (n.method === "thread/status/updated") {
       const v = this.view(n.params.thread_id);
       v.status = n.params.status;
+      v.session.syncTurnActiveFromStatus(v.status);
       this.statusSource.set(n.params.thread_id, "live");
       // 状态推送是比「某条 turn/completed 有没有到」更强的证据：服务端说这条
-      // thread 已经不在跑了，那本地的 Stop 就是过期的。只认 `idle`——`running`
-      // 与 `awaiting_approval` 都仍是同一轮的延续，Stop 必须保持可用。
+      // thread 已经不在跑了，那本地的 Stop 就是过期的。
       if (n.params.status === "idle") {
-        v.session.clearTurn();
         // 会话空闲则不可能还在休眠：睡着的回合随 idle 结束一起收尾。
         v.sleeping = null;
       }
@@ -714,6 +714,15 @@ export class ThreadStore {
     const v = this.view(id);
     const visible = v.session.apply(n);
     let changed = visible;
+    if (n.method === "turn/started") {
+      // `turn/started` is a live push: it is at least as authoritative as
+      // `thread/status/updated` for "a turn is running". Record it as a live
+      // status source so a `thread/listAll` snapshot issued around the same
+      // moment (still reporting `idle`) cannot roll the Stop button away.
+      v.status = "running";
+      this.statusSource.set(id, "live");
+      changed = true;
+    }
     if (n.method === "thread/started") {
       v.info = { cwd: n.params.cwd, model: n.params.model, model_ref: n.params.model_ref ?? null };
       // 新会话开启即不可能是「上次中断未恢复」。
@@ -726,6 +735,14 @@ export class ThreadStore {
       if (this.clientInterruptedIds.delete(id)) changed = true;
     }
     if (n.method === "turn/completed") {
+      // A matching completion ends the turn (Session already guarded stale
+      // completions for an older turn: `turnActive` stays true in that case).
+      // Mark idle as a live status so a late `running` snapshot cannot revive
+      // a stale Stop button.
+      if (!v.session.turnActive) {
+        v.status = "idle";
+        this.statusSource.set(id, "live");
+      }
       // 广播发生在服务端落盘**之前**，随后的 `thread/listAll` 可能还读到旧的
       // `last_completed_at`。故通知自带 `completed_at`（旧服务端没有：退回本地
       // 时钟），按 max 合入即可收敛，不必另造一套「哪个来源更权威」的机制。
@@ -819,6 +836,7 @@ export class ThreadStore {
   setStatus(id: string, status: ThreadStatus): void {
     const v = this.view(id);
     v.status = status;
+    v.session.syncTurnActiveFromStatus(status);
     this.emit(id);
   }
 

@@ -147,6 +147,7 @@ export interface MainLayoutModel {
     | "removePendingAttachment"
     | "installSuperpowers"
     | "stopTurn"
+    | "stopping"
   >;
 
   /** 会话与通知的实时状态。 */
@@ -360,6 +361,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     removePendingAttachment,
     installSuperpowers,
     stopTurn,
+    stopping,
   } = model.composer;
 
   const {
@@ -676,6 +678,15 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           conversation.kind === "side"
             ? () => void sideSessionRef.current.stop()
             : stopTurn
+        }
+        // 旁支的 stopping 状态来自它自己的 stop()；主会话用
+        // `useComposerActions` 的按会话 stopping。
+        stopping={
+          draftActive
+            ? false
+            : conversation.kind === "side"
+              ? conversation.view.stopping
+              : stopping
         }
         // 模式属于父会话的权限设置。旁支只读、没有自己的权限模式，
         // 传 `null` 让 chip 自身置灰（不是「继承父的 YOLO」）。

@@ -395,9 +395,12 @@ html[data-font-scale] .prose {
  */
 [data-mobile="true"] body {
   /* 先给旧 webview 一个 `100vh` 回退，再让支持 `dvh` 的用动态可视高度覆盖：只写
-   * `100dvh` 时，Safari < 15.4 会因不认识该单位而落到 `height: auto`，比原来更糟。 */
+   * `100dvh` 时，Safari < 15.4 会因不认识该单位而落到 `height: auto`，比原来更糟。
+   * `--mobile-vvh` 由 `useMobileViewport` 在软键盘出现时写入 `visualViewport.height`，
+   * 让输入区随键盘收缩而不是被遮住；未写入时回退到 `100dvh`。 */
   height: 100vh;
   height: 100dvh;
+  height: var(--mobile-vvh, 100dvh);
   padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
   overflow: hidden;

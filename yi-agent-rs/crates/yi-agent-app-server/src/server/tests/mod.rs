@@ -2218,7 +2218,11 @@ fn has_lead_meta(project: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-fn tick_test_session(project: &Path, thread_id: &str, status: ThreadStatus) -> ThreadSession {
+pub(crate) fn tick_test_session(
+    project: &Path,
+    thread_id: &str,
+    status: ThreadStatus,
+) -> ThreadSession {
     let (prompt_tx, _prompt_rx) = mpsc::channel(1);
     let (interrupt_tx, _interrupt_rx) = mpsc::channel(1);
     let (interject_tx, _interject_rx) = mpsc::channel(1);

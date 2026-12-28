@@ -7,6 +7,7 @@ import {
   type RetryCause,
   type SubagentTotals,
   type ThreadContextStatus,
+  type ThreadStatus,
   type TurnStatus,
   type TurnTiming,
   type Usage,
@@ -479,6 +480,26 @@ export class Session {
     this.activeTurnId = null;
     this.retrying = null;
     this.breakReasoningRun();
+  }
+
+  /**
+   * Align `turnActive` with the authoritative thread status.
+   *
+   * A stale `turn/completed` can be dropped (outbound queue flooded) or the
+   * snapshot after reconnect can say the thread is still running while the
+   * local session never saw `turn/started`. `idle` drops the stale Stop;
+   * `running` / `awaiting_approval` keep it available.
+   */
+  syncTurnActiveFromStatus(status: ThreadStatus): void {
+    if (status === "idle") {
+      if (this.turnActive || this.activeTurnId !== null || this.retrying !== null) {
+        this.clearTurn();
+      }
+      return;
+    }
+    if (!this.turnActive) {
+      this.turnActive = true;
+    }
   }
 
   reset(): void {
@@ -1231,36 +1252,44 @@ export class Session {
         this.lastInterruptedReason = null;
         visible = true;
         break;
-      case "turn/completed":
-        this.turnActive = false;
+      case "turn/completed": {
         this.settleTurnTiming(
           notification.params.turn_id,
           notification.params.started_at,
           notification.params.completed_at,
           notification.params.duration_ms,
         );
-        // 只清自己那一轮：迟到的旧轮 `turn/completed` 不该解绑新回合。
-        if (this.activeTurnId === notification.params.turn_id) {
-          this.activeTurnId = null;
+        // 迟到的旧轮 `turn/completed` 不该解绑或关闭正在运行的新回合。
+        const isStale =
+          this.activeTurnId !== null &&
+          this.activeTurnId !== notification.params.turn_id;
+        if (!isStale) {
+          this.turnActive = false;
+          if (this.activeTurnId === notification.params.turn_id) {
+            this.activeTurnId = null;
+          }
+          this.retrying = null;
+          this.breakReasoningRun();
+          this.lastStatus = notification.params.status;
         }
-        this.retrying = null;
-        this.breakReasoningRun();
-        this.lastStatus = notification.params.status;
         // 中断语义分三种，必须区分「用户主动 Stop」和「意外中断」：
         // - `crashed`：服务端重启前未完成的回合，`error` 非空但不是给人看的文案，
-        //   这里记原因码让 `MainLayout` 渲染本地化提示；
+        //   这里记原因码让 `MainLayout` 渲染本地化提示；即使新轮已开始也要记，
+        //   否则崩溃横幅会丢；
         // - `interrupted` + 非空 `error`：客户端审批等待断连 / sidecar 退出等；
         // - `interrupted` + `error: null`：用户主动点击 Stop，不弹横幅。
+        // 非崩溃分支只在 `!isStale` 时写：迟到的旧轮完成不该覆盖新轮的状态。
         if (notification.params.turn_id === "crashed") {
           this.lastInterruptedReason = "crashed";
           this.lastError =
             notification.params.error ?? "Turn interrupted: server restarted before completion";
-        } else {
+        } else if (!isStale) {
           this.lastInterruptedReason = null;
           this.lastError = notification.params.error ?? null;
         }
         visible = true;
         break;
+      }
       case "turn/interjectionsReturned":
         // Ordered ahead of `turn/completed` by the server, so the text is
         // restorable before the turn is marked finished.

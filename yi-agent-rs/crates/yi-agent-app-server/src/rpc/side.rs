@@ -112,7 +112,9 @@ pub(crate) async fn handle(
                 let result = bridge
                     .interrupt(&owner, &params.side_id, params.turn_id.as_deref())
                     .await
-                    .map(|()| serde_json::json!({ "ok": true }));
+                    .map(|already_idle| {
+                        serde_json::json!({ "ok": true, "alreadyIdle": already_idle })
+                    });
                 responder.send(id_for_task, result).await;
             });
         }

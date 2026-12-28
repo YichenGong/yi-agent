@@ -158,7 +158,7 @@ impl SideAppBridge {
         owner: &str,
         side_id: &str,
         turn_id: Option<&str>,
-    ) -> SideResult<()> {
+    ) -> SideResult<bool> {
         self.manager.interrupt_turn(owner, side_id, turn_id).await
     }
 

@@ -31,6 +31,8 @@ export interface SideSession {
   usage: SideUsageWire;
   /** 这一轮是否在跑（`turnStart` 受理后置真，`turnCompleted` 置假）。 */
   running: boolean;
+  /** 停止请求是否在途（`stop()` 置真，`alreadyIdle`/完成/失败/超时清掉）。 */
+  stopping: boolean;
   /** 失败轮的说明（可被用户 dismiss）。 */
   error: { message: string; reason: string | null } | null;
   /** 中性提示（「正在回答」这类）。任何新动作或新一轮清掉。 */
@@ -228,6 +230,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         draft: "",
         usage: opened.usage,
         running: opened.status === "running",
+        stopping: false,
         error: null,
         notice: null,
         closed: false,
@@ -248,7 +251,13 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
           if (rev.current === myRev) {
             submitting.current = false;
             turnId.current = res.turn_id ?? null;
-            patch((prev) => ({ ...prev, running: true, status: "running", draft: "" }));
+            patch((prev) => ({
+              ...prev,
+              running: true,
+              stopping: false,
+              status: "running",
+              draft: "",
+            }));
           }
         } catch (e) {
           if (rev.current === myRev) {
@@ -304,6 +313,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
           ...prev,
           draft: "",
           running: true,
+          stopping: false,
           status: "running",
           error: null,
           notice: null,
@@ -325,18 +335,68 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
 
   const stop = useCallback(async (): Promise<void> => {
     const current = activeRef.current;
-    if (current === null || !current.running) return;
+    if (current === null || !current.running || current.stopping) return;
     const target = resolveTarget();
-    if (target === null) return;
-    try {
-      await target.client.request("side/turnInterrupt", {
-        sideId: current.sideId,
-        turnId: turnId.current ?? undefined,
-      });
-    } catch {
-      // 停止失败不阻塞其它动作：这一轮最终会以 turnCompleted 收尾。
+    if (target === null) {
+      patch((prev) => ({
+        ...prev,
+        error: { message: t("input.stopUnavailable"), reason: null },
+      }));
+      return;
     }
-  }, [resolveTarget]);
+    // 记录这次 stop 所属的会话代数、旁问 id 与轮 id：回包或超时到达时，若
+    // 用户已经进入新一轮或另一条旁问，迟到结果绝不能改写当前状态。
+    const myRev = rev.current;
+    const mySideId = current.sideId;
+    const myTurnId = turnId.current;
+    const isStale = () =>
+      rev.current !== myRev ||
+      activeRef.current?.sideId !== mySideId ||
+      turnId.current !== myTurnId ||
+      !activeRef.current?.running;
+    // 同步镜像 stopping，避免同一 tick 的第二次点击读到未刷新的
+    // `activeRef.current` 而重发一次请求。
+    activeRef.current = { ...current, stopping: true };
+    patch((prev) => (prev.stopping ? prev : { ...prev, stopping: true }));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(t("input.stopTimeout"))),
+          10_000,
+        );
+      });
+      const resp = await Promise.race([
+        target.client.request<{ ok?: boolean; alreadyIdle?: boolean }>(
+          "side/turnInterrupt",
+          {
+            sideId: current.sideId,
+            turnId: myTurnId ?? undefined,
+          },
+        ),
+        timeout,
+      ]);
+      if (resp?.alreadyIdle) {
+        if (isStale()) return;
+        turnId.current = null;
+        patch((prev) => ({
+          ...prev,
+          running: false,
+          stopping: false,
+          status: "idle",
+        }));
+      }
+    } catch (e) {
+      if (isStale()) return;
+      patch((prev) => ({
+        ...prev,
+        stopping: false,
+        error: { message: formatError(e), reason: null },
+      }));
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }, [resolveTarget, patch]);
 
   const closeSide = useCallback(
     (reason?: string): void => {
@@ -414,6 +474,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
             return {
               ...prev,
               running: false,
+              stopping: false,
               status,
               usage,
               // 失败轮挂错误；成功轮清掉上一轮残留的错误横幅。

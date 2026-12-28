@@ -6956,3 +6956,354 @@ async fn manual_clear_and_compact_reset_persistent_mode_injection_state() {
         "a session command with no turn must not report a turn as finished"
     );
 }
+
+/// 直接驱动 `rpc::turn::handle` 的 `turn/interrupt` 臂(不经主循环),返回该请求
+/// 写回的响应帧。
+async fn turn_interrupt_rpc_result(
+    dir: &std::path::Path,
+    session: ThreadSession,
+) -> serde_json::Value {
+    use crate::protocol::{RequestEnvelope, RequestId, Scope};
+    use std::sync::Arc;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicU64;
+    use tokio::sync::{Mutex, oneshot};
+
+    let hub = Arc::new(crate::broadcast::Broadcaster::new());
+    let client = crate::broadcast::ClientId::local();
+    let mut outbox = hub.register_reliable(client.clone());
+
+    let models_path = dir.join("models.json");
+    let settings_path = dir.join("settings.json");
+    let websearch_path = dir.join("websearch.json");
+    let theme = crate::theme_tool::ThemeHandle::new(dir.to_path_buf());
+    let mut cfg = test_config();
+    cfg.workdir = dir.to_path_buf();
+    let projects = dir.join("runtime");
+    std::fs::create_dir_all(&projects).unwrap();
+
+    let mut threads = HashMap::new();
+    threads.insert("thread-a".to_string(), session);
+
+    let mut uploads = crate::image_upload::UploadRegistry::new();
+    let mut pending_activation = HashMap::new();
+    let runtimes = Arc::new(StdMutex::new(HashMap::new()));
+    let thread_roots = Arc::new(StdMutex::new(HashMap::new()));
+    let mut trace_watches: HashMap<String, TraceWatch> = HashMap::new();
+    let mut children_watches: HashMap<String, ChildrenWatch> = HashMap::new();
+    let mut process_watches: HashMap<String, ProcessWatch> = HashMap::new();
+    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let perm_seq = Arc::new(AtomicU64::new(0));
+    let (turn_tx, mut turn_rx) = mpsc::channel(1);
+    let mut side_tasks = tokio::task::JoinSet::new();
+    let side_live = Arc::new(crate::side_conversation::LiveSideParents::new());
+    let side_bridge = crate::server::tests::test_side_bridge(
+        &hub,
+        &side_live,
+        Arc::new(crate::server::tests::StubSideResolver { gate: None }),
+        dir,
+    );
+    let probes = crate::rpc::model::ProbeRegistry::default();
+    let workspaces = Arc::new(WorkspaceIndex::new(dir.join("workspaces.json")));
+    let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
+        dir.join("devices.json"),
+    )));
+    let lead_inbox = crate::lead::LeadInbox::new();
+    let lead_action_inbox = crate::lead::LeadActionInbox::new();
+    let build_agent = build_test_agent;
+    let side_gate: crate::side_gate::SideGate = Arc::new(|| true);
+    let lead_gate: crate::lead_gate::LeadGate = crate::lead_gate::constant(false);
+    let kanban_gate: crate::kanban_gate::KanbanGate = Arc::new(|| false);
+    let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
+    let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
+    let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
+    let peer_inbox = crate::peer_messaging::PeerInbox::new();
+    let peer_gate: crate::peer_gate::PeerMessagingGate = crate::peer_gate::constant(false);
+    let persistent_gate: crate::persistent_gate::PersistentGate =
+        crate::persistent_gate::constant(false);
+    let onboarding_preferences_path = dir.join("preferences.json");
+    let req = RequestEnvelope {
+        jsonrpc: Some("2.0".to_string()),
+        id: RequestId::Num(7),
+        method: "turn/interrupt".to_string(),
+        params: json!({ "threadId": "thread-a" }),
+    };
+
+    let flow = {
+        let mut state = crate::rpc::AppState {
+            hub: &hub,
+            client: &client,
+            client_scope: Scope::Admin,
+            running_subagents: 0,
+            live_side_parents: None,
+            live_sessions: None,
+            cfg: &cfg,
+            theme_handle: &theme,
+            models_path: &models_path,
+            websearch_path: &websearch_path,
+            settings_path: &settings_path,
+            probes: &probes,
+            kanban_wakes: &kanban_wakes,
+            onboarding_preferences_path: &onboarding_preferences_path,
+            resident_dir: dir,
+            uploads: &mut uploads,
+            threads: &mut threads,
+            workspaces: &workspaces,
+            pairing: &pairing,
+            pending_activation: &mut pending_activation,
+            runtimes: &runtimes,
+            thread_roots: &thread_roots,
+            process_watches: &mut process_watches,
+            trace_watches: &mut trace_watches,
+            children_watches: &mut children_watches,
+            pending: &pending,
+            perm_seq: &perm_seq,
+            permission_timeout: PERMISSION_TIMEOUT,
+            turn_rx: &mut turn_rx,
+            turn_tx: &turn_tx,
+            build_agent: &build_agent,
+            skills_home: dir,
+            lead_inbox: &lead_inbox,
+            lead_action_inbox: &lead_action_inbox,
+            lead_gate: &lead_gate,
+            lead_exchange_guard: &mut lead_exchange_guard,
+            peer_exchange_guard: &mut peer_exchange_guard,
+            peer_inbox: &peer_inbox,
+            peer_gate: &peer_gate,
+            persistent_gate: &persistent_gate,
+            side_gate: &side_gate,
+            kanban_gate: &kanban_gate,
+            side_bridge: &side_bridge,
+            side_tasks: &mut side_tasks,
+            live_settings: None,
+        };
+        crate::rpc::turn::handle(&mut state, &req, req.id.clone())
+            .await
+            .expect("turn/interrupt must answer")
+    };
+    assert!(
+        matches!(flow, crate::rpc::Flow::Continue),
+        "the turn/interrupt arm consumes the request"
+    );
+    outbox.recv().await.expect("a response frame")
+}
+
+/// `turn/interrupt` 必须如实反映 `interrupt_tx.try_send` 的结果:
+/// - driver 已退出(通道 Closed)⇒ 视为已空闲,回 `alreadyIdle: true`,不能谎称已投递;
+/// - 队列已满(8 条未消费)⇒ 回 JSON-RPC `-32603`,而不是 `alreadyIdle: false`。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_interrupt_reports_already_idle_when_driver_channel_closed_and_error_when_full() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // (1) Closed: `tick_test_session` 建完就把 interrupt 接收端丢了。
+    let mut closed = tick_test_session(dir.path(), "thread-a", ThreadStatus::Running);
+    closed.active_turn_id = Some("turn-1".to_string());
+    let reply = turn_interrupt_rpc_result(dir.path(), closed).await;
+    assert_eq!(reply["id"], json!(7));
+    assert!(
+        reply.get("error").is_none() || reply["error"].is_null(),
+        "a closed driver channel must not be reported as an error: {reply}"
+    );
+    assert_eq!(
+        reply["result"],
+        json!({ "alreadyIdle": true }),
+        "a dead driver means the turn is already gone: {reply}"
+    );
+
+    // (2) Full: 容量 8 的通道里已有 8 条未消费的中断信号。
+    let mut full = tick_test_session(dir.path(), "thread-a", ThreadStatus::Running);
+    full.active_turn_id = Some("turn-1".to_string());
+    let (interrupt_tx, _keep_alive_rx) = mpsc::channel::<String>(8);
+    for _ in 0..8 {
+        interrupt_tx.try_send("stale".to_string()).unwrap();
+    }
+    full.interrupt_tx = interrupt_tx;
+    let reply = turn_interrupt_rpc_result(dir.path(), full).await;
+    assert_eq!(reply["id"], json!(7));
+    assert!(
+        reply.get("result").is_none() || reply["result"].is_null(),
+        "a full queue must not claim the interrupt was delivered: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["code"],
+        json!(-32603),
+        "queue-full must be a JSON-RPC internal error: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["message"],
+        json!("interrupt queue full; retry shortly"),
+        "the message tells the client to retry: {reply}"
+    );
+}
+
+/// 慢 MCP 探测期间用户点 Stop:driver 必须立刻放弃 reload、回
+/// `turn/completed(interrupted)`,落盘并发出 `TurnEvent::Finished`,而不是等探测
+/// (这里 `sleep 30`)结束。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_interrupt_cancels_during_slow_mcp_reload_before_stream_starts() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+    let agent_dir = workdir.join(".yi-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    // 先以空配置建 manager(不探测任何 server),随后把慢 server 写进盘,
+    // 让本轮开跑前的 `needs_reload` 返回 true 并进入 `mcp.reload`。
+    std::fs::write(agent_dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let manager = yi_agent_mcp::McpManager::load_and_probe(
+        yi_agent_mcp::McpConfig::load(&workdir).unwrap().unwrap(),
+        &workdir,
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("mcp.json"),
+        r#"{"mcpServers":{"slow":{"command":"sleep","args":["30"]}}}"#,
+    )
+    .unwrap();
+    assert!(
+        manager.needs_reload(&workdir, yi_agent_mcp::now_unix()),
+        "precondition: the new slow server must force a reload this turn"
+    );
+    assert!(
+        !manager.needs_registry_refresh(&yi_agent_core::ToolRegistry::new()),
+        "precondition: the empty manager has no tools to register"
+    );
+
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let config = yi_agent_core::AgentConfig {
+        model: crate::test_support::TEST_MODEL.to_string(),
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let agent = yi_agent_core::Agent::new(
+        Arc::clone(&provider),
+        Arc::new(yi_agent_core::ToolRegistry::new()),
+        config.clone(),
+    );
+
+    let (prompt_tx, prompt_rx) = mpsc::channel::<TurnPrompt>(8);
+    let (interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
+    let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(16);
+    let (_session_tx, session_rx) = mpsc::channel::<SessionCommand>(8);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let (hub, client) = test_hub(server_w);
+    let store = Arc::new(crate::thread_store::ThreadStore::new(dir.path()));
+    let tid = "thread-slow-mcp";
+    store.create(&persist_test_meta(tid, true)).unwrap();
+    let status = Arc::new(std::sync::Mutex::new(ThreadStatus::Running));
+    let handle = tokio::spawn(run_thread_driver(
+        tid.into(),
+        agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(60),
+        Arc::new(AtomicU64::new(1)),
+        None,
+        Arc::clone(&store),
+        Arc::clone(&status),
+        Arc::clone(&provider),
+        config.clone(),
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        Some(Arc::clone(&manager)),
+        workdir.clone(),
+        None,
+        None,
+        crate::session::empty_context_inspector(),
+    ));
+
+    prompt_tx
+        .send(TurnPrompt {
+            turn_id: "turn-1".into(),
+            prompt: "hi".into(),
+            activate: None,
+            attachments: Vec::new(),
+            image_blocks: Vec::new(),
+            image_refs: Vec::new(),
+            display_text: "hi".into(),
+            links: Vec::new(),
+            started_at: None,
+            started_instant: None,
+        })
+        .await
+        .unwrap();
+
+    // 等 driver 走到本轮开跑前:委派状态通知紧贴在 `mcp.reload` 判定之前发出。
+    let mut client_r = BufReader::new(client_r);
+    loop {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(EVENT_WAIT, client_r.read_line(&mut buf))
+            .await
+            .expect("timed out waiting for pre-reload notifications")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF before the reload block");
+        let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+        if v["method"] == "thread/delegationStatus/updated" {
+            break;
+        }
+    }
+
+    // 此刻 driver 已进入(或即将进入)慢探测;发一次匹配当前 turn 的中断。
+    interrupt_tx.try_send("turn-1".to_string()).unwrap();
+
+    let started = tokio::time::Instant::now();
+    let completed = loop {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), client_r.read_line(&mut buf))
+            .await
+            .unwrap_or_else(|_| {
+                panic!("interrupt during a slow mcp.reload must not wait for the 30s probe")
+            })
+            .unwrap();
+        assert!(n > 0, "unexpected EOF while waiting for turn/completed");
+        let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+        if v["method"] == "turn/completed" {
+            break v;
+        }
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the cancelled turn must finish promptly, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(completed["params"]["turn_id"], "turn-1");
+    assert_eq!(
+        completed["params"]["status"], "interrupted",
+        "Stop during mcp.reload completes the turn as interrupted: {completed}"
+    );
+
+    let ev = tokio::time::timeout(Duration::from_secs(5), turn_rx.recv())
+        .await
+        .expect("timed out waiting for TurnEvent::Finished")
+        .unwrap();
+    assert!(
+        matches!(ev, TurnEvent::Finished { ref turn_id, .. } if turn_id == "turn-1"),
+        "the driver must finish the turn so the main loop clears active_turn_id"
+    );
+    assert_eq!(
+        *status.lock().unwrap(),
+        ThreadStatus::Idle,
+        "the turn must be settled back to Idle"
+    );
+    let loaded = store
+        .load(tid)
+        .expect("load must not fail")
+        .expect("the cancelled turn must be persisted");
+    assert!(
+        loaded.items.iter().any(
+            |it| matches!(it, crate::protocol::Item::UserMessage { text, .. } if text == "hi")
+        ),
+        "the user prompt must still be persisted: {:?}",
+        loaded.items
+    );
+
+    drop(prompt_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, handle).await;
+}

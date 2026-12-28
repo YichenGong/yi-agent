@@ -147,11 +147,29 @@ pub(crate) async fn handle(
                 return Ok(Flow::Continue);
             };
             let already_idle = match session.active_turn_id.clone() {
-                Some(turn_id) => {
-                    // 幂等 level 信号:用 try_send 避免主循环在满队列上阻塞。
-                    let _ = session.interrupt_tx.try_send(turn_id);
-                    false
-                }
+                Some(turn_id) => match session.interrupt_tx.try_send(turn_id) {
+                    Ok(()) => false,
+                    // driver 已退出:它再也不会为这一轮发 `turn/completed`,如实告诉
+                    // 客户端「已经空闲」,否则前端的 Stop 会一直挂在 stopping 上。
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::warn!(
+                            thread_id = %thread_id,
+                            "turn/interrupt: driver channel closed; reporting alreadyIdle"
+                        );
+                        true
+                    }
+                    // 队列已满(已有 8 条未消费):不能谎称已投递,让客户端退出
+                    // stopping 并允许重试。
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        state
+                            .err(
+                                id,
+                                RpcError::internal("interrupt queue full; retry shortly"),
+                            )
+                            .await?;
+                        return Ok(Flow::Continue);
+                    }
+                },
                 // 没有活跃轮 = 这一轮已经结束了,本地的 Stop 是**过期状态**。
                 // 只回空 `ok {}` 的话,前端无从分辨「已取消」与「本来就没在跑」:
                 // `turnActive` 只由 `turn/started` / `turn/completed` 翻转,一旦

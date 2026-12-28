@@ -464,14 +464,17 @@ impl SideConversationRunner {
     ///
     /// The terminal state is published later, when the pump has joined the real
     /// core task, so a caller never observes `Idle` while work is still live.
-    pub async fn interrupt(&mut self, turn_id: &str) -> SideResult<()> {
+    pub async fn interrupt(&mut self, turn_id: &str) -> SideResult<bool> {
         let Some(active) = self.active.as_mut() else {
             // An interrupt for a turn that already finished is idempotent.
-            return Ok(());
+            return Ok(false);
         };
-        if active.turn_id != turn_id || active.stopping {
+        if active.turn_id != turn_id {
             // A stale interrupt for an older turn must never cancel this one.
-            return Ok(());
+            return Ok(false);
+        }
+        if active.stopping {
+            return Ok(true);
         }
         active.stopping = true;
         // Cancel this turn's tools and blocking work, then ask the pump to cancel
@@ -479,7 +482,7 @@ impl SideConversationRunner {
         // caller on OS-level IO.
         active.io.cancel();
         active.shared.stop.cancel();
-        Ok(())
+        Ok(true)
     }
 
     /// Wait until the active run has really finished and its state is published.

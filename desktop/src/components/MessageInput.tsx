@@ -105,6 +105,7 @@ export function MessageInput({
   onSubmitSide = null,
   conversationKey = "",
   compacting = false,
+  stopping = false,
   variant = "chat",
 }: {
   turnActive: boolean;
@@ -240,6 +241,10 @@ export function MessageInput({
    * 按钮文案换成「压缩中…」并挡掉点击与 Enter（Enter 也走 `handleSendClick`）。
    */
   compacting?: boolean;
+  /**
+   * 本会话的停止请求正在途：Stop 按钮禁用重复点击并显示环形加载动画。
+   */
+  stopping?: boolean;
   /**
    * 输入框的两种形态。
    *
@@ -948,7 +953,26 @@ export function MessageInput({
   // 与「服务端这一轮是否在跑」无关——turn/started 可能早已到达、bash 可能已经在
   // 输出，而 Promise 仍挂着。把它算进来会让 Stop 在这段时间里点不动（真机上常见
   // 的「点了没反应」）。同理内容为空也不该灰：打断与有没有内容无关。
-  const stopDisabled = disabled;
+  // `stopping` 是另一回事：停止请求已发出，禁用重复点击并给出进度反馈。
+  const stopDisabled = disabled || stopping;
+  const stopLabel = stopping ? t("input.stopping") : t("input.stop");
+  const stopIcon = stopping ? (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      aria-hidden="true"
+      className="h-3 w-3 shrink-0 animate-spin"
+    >
+      <circle cx="8" cy="8" r="5.5" className="opacity-30" />
+      <path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" strokeLinecap="round" />
+    </svg>
+  ) : (
+    <svg viewBox="0 0 12 12" aria-hidden="true" className="h-3 w-3 shrink-0">
+      <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
+    </svg>
+  );
   const isHome = variant === "home";
 
   // 发送按钮是**圆形向上箭头图标按钮**（桌面与手机同一形态）。图标没有可见文字，
@@ -997,7 +1021,8 @@ export function MessageInput({
 
   // 停止按钮与发送按钮共享同一 32×32 圆形槽位，仅绘制居中圆角实心方块（浅色黑底白块、
   // 深色自动反色为白底黑块），通过 `aria-label` / `title` 保留 `"Stop"` 可访问名称。
-  const stopLabel = t("input.stop");
+  // `stopping`（停止请求在途）时图标换成环形加载动画、文案换成 `input.stopping`
+  // 并加 `aria-busy`，仍留在原槽位，避免 Stop 消失或重复点击。
   const stopButton = (
     <button
       type="button"
@@ -1005,15 +1030,10 @@ export function MessageInput({
       disabled={stopDisabled}
       aria-label={stopLabel}
       title={stopLabel}
+      aria-busy={stopping || undefined}
       className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-stop-bg text-stop-fg transition-colors hover:bg-stop-hover disabled:cursor-not-allowed disabled:opacity-50 max-md:ml-auto"
     >
-      <svg
-        viewBox="0 0 16 16"
-        aria-hidden="true"
-        className="h-3.5 w-3.5 shrink-0"
-      >
-        <rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor" />
-      </svg>
+      {stopIcon}
     </button>
   );
   const showStop = turnActive && (isSideView || policy.action === "stop");
@@ -1405,11 +1425,14 @@ export function MessageInput({
               {modelPicker}
               {/*
                * 主动作槽位（桌面与手机统一）：
-               * 1. 旁支运行中 → Stop（旁支不插话、不排队）。
-               * 2. 主会话运行中且无有效输入（空稿/纯空格且无附件）→ Stop。
-               * 3. 手机端且有一条可执行旁支命令 → 「执行命令」。
-               * 4. 其余情况 → Send（主会话运行中有输入即切换为 Send，走 turn/interject；
-               *    发送清稿或删空后自动切回 Stop）。
+               * 1. 旁支运行中 → Stop（旁支不插话、不排队；spec §4.2）。
+               * 2. 主视图运行中，且策略判 `stop` → Stop：桌面为空稿/纯空格且无附件，
+               *    手机另含「有待发附件」（运行中不允许带附件插话，不能把唯一的
+               *    Stop 换成必失败的 Send）。
+               * 3. 手机端且有一条可执行旁支命令 → 「执行命令」（`/btw ...`、`/back`
+               *    都走这里；不能靠前缀 `/b` 绕过）。
+               * 4. 其余情况 → Send（主会话运行中有有效输入即切换为 Send，走
+               *    turn/interject；发送清稿或删空后自动切回 Stop）。
                */}
               {showStop ? (
                 stopButton

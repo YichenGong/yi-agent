@@ -389,6 +389,9 @@ export const zhShell = {
   "input.runCommand": "执行命令",
   "input.send": "Send", // [both-en]
   "input.stop": "Stop", // [both-en]
+  "input.stopping": "停止中…",
+  "input.stopUnavailable": "当前未连接到服务，无法停止",
+  "input.stopTimeout": "停止请求超时，请重试",
   "input.compacting": "压缩中…",
   "input.removeAttachment": "移除 {name}",
   "input.modelAria": "模型：{label}",
