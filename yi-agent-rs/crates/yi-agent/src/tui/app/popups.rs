@@ -341,10 +341,27 @@ pub(crate) struct ModelProbe {
     pub(crate) rx: tokio::sync::oneshot::Receiver<yi_agent_runtime::onboarding::ConnectionOutcome>,
 }
 
-/// 处理向导返回的动作，返回需要下发的 driver 命令。
+/// [`handle_wizard_action`] 的结果。
 ///
-/// 只有「测试通过并落盘」这一条路径可能返回 `Some`。其余动作（关掉、取消
-/// 探测、发起探测）都只是向导内部状态，不碰盘、不碰 driver。
+/// 把「保存成功」「保存失败」「其它动作」拆成显式字段，主循环才能**只在
+/// 保存成功时**关闭向导：以前只有 `Option<DriverControl>`，写盘失败与
+/// 「测试通过但无需切换」返回的都是 `None`，主循环无从分辨，只能一律当
+/// 成功处理，连写盘失败也把向导关掉。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct WizardActionOutcome {
+    /// 这一条动作是否真的落盘成功。只有 `WizardAction::Save` 成功时为真。
+    pub(crate) saved: bool,
+    /// 保存成功后需要下发给 driver 的命令（首次设默认时为 `SetModel`）。
+    pub(crate) command: Option<crate::DriverControl>,
+    /// 保存失败的原因，供向导内展示；成功或非保存动作时为 `None`。
+    pub(crate) save_error: Option<String>,
+}
+
+/// 处理向导返回的动作，回报落盘结果与需要下发的 driver 命令。
+///
+/// 只有「测试通过并落盘成功」这一条路径 `saved == true`；写盘失败时
+/// `saved == false` 且带上 `save_error`（调用方据此保持向导打开）。其余动作
+/// （关掉、取消探测、发起探测）都只是向导内部状态，不碰盘、不碰 driver。
 pub(crate) fn handle_wizard_action(
     action: crate::tui::model_wizard::WizardAction,
     _catalog: &yi_agent_runtime::models::ModelCatalog,
@@ -352,14 +369,15 @@ pub(crate) fn handle_wizard_action(
     probe: &mut Option<ModelProbe>,
     history: &mut HistoryState,
     width: u16,
-) -> Option<crate::DriverControl> {
+) -> WizardActionOutcome {
     use crate::tui::model_wizard::WizardAction;
+    let none = WizardActionOutcome::default();
     match action {
-        WizardAction::Pending | WizardAction::Close => None,
+        WizardAction::Pending | WizardAction::Close => none,
         WizardAction::CancelProbe => {
             // 丢弃 receiver：没人收结果，文件一个字节都不写。
             *probe = None;
-            None
+            none
         }
         WizardAction::Probe(settings) => {
             let handle = tokio::runtime::Handle::current();
@@ -369,7 +387,7 @@ pub(crate) fn handle_wizard_action(
                 let _ = tx.send(outcome);
             });
             *probe = Some(ModelProbe { rx });
-            None
+            none
         }
         WizardAction::Save(settings) => {
             // 是否首次设默认必须与追加一起在锁内判断，不能用旧清单快照推断。
@@ -403,7 +421,11 @@ pub(crate) fn handle_wizard_action(
                             },
                             width,
                         );
-                        None
+                        WizardActionOutcome {
+                            saved: true,
+                            command: None,
+                            save_error: None,
+                        }
                     } else {
                         history.push(
                             HistoryCell::Separator {
@@ -412,7 +434,11 @@ pub(crate) fn handle_wizard_action(
                             width,
                         );
                         // 首次配置：本会话直接用它，否则用户会以为「加完却用不了」。
-                        Some(crate::DriverControl::SetModel(Some(saved_name)))
+                        WizardActionOutcome {
+                            saved: true,
+                            command: Some(crate::DriverControl::SetModel(Some(saved_name))),
+                            save_error: None,
+                        }
                     }
                 }
                 Err(error) => {
@@ -422,8 +448,63 @@ pub(crate) fn handle_wizard_action(
                         },
                         width,
                     );
-                    None
+                    WizardActionOutcome {
+                        saved: false,
+                        command: None,
+                        save_error: Some(error.to_string()),
+                    }
                 }
+            }
+        }
+    }
+}
+impl TuiApp {
+    /// 把一次连接测试的结果落到向导上，并在测试通过时落盘。
+    ///
+    /// 保存成功才重载清单并关闭向导；保存失败时向导**保持打开**、原因写进
+    /// 向导状态供确认页展示，用户不用重填就能重试。抽成 TuiApp 方法而不是
+    /// 留在 `run` 循环里，是因为这里是本交互唯一的断言点，测试要能直接驱动
+    /// 它（`run` 需要真实终端与完整事件脚本）。
+    pub(crate) fn finish_model_probe(
+        &mut self,
+        outcome: &yi_agent_runtime::onboarding::ConnectionOutcome,
+        history_width: u16,
+    ) {
+        let Some(wizard) = self.popups.model_wizard.as_mut() else {
+            return;
+        };
+        wizard.apply_probe_result(outcome);
+        if !outcome.ok {
+            return;
+        }
+        // 测试通过即保存：这是「验证后才落盘」的一次性流程，
+        // 没有「测过了但先不存」这个中间态。
+        let action = crate::tui::model_wizard::WizardAction::Save(wizard.settings());
+        let result = handle_wizard_action(
+            action,
+            self.models.catalog(),
+            self.models.path(),
+            &mut self.popups.model_probe,
+            &mut self.main_history,
+            history_width,
+        );
+        if let Some(command) = result.command {
+            dispatch_saved_model(
+                command,
+                &self.env.channels.control,
+                &mut self.session,
+                &mut self.main_history,
+                history_width,
+            );
+        }
+        if result.saved {
+            // 写入后立刻重读：下一帧的 `/model` 列表必须能看到它。
+            self.models.reload();
+            self.popups.model_wizard = None;
+        } else if let Some(error) = result.save_error {
+            // 写盘失败：不重载、不关闭，把原因回灌给向导，用户原地重试。
+            if let Some(wizard) = self.popups.model_wizard.as_mut() {
+                wizard.set_save_error(error);
             }
         }
     }

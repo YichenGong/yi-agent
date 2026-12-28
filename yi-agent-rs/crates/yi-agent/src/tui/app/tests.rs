@@ -10634,10 +10634,12 @@ fn review_saving_with_stale_empty_snapshot_does_not_switch_session() {
         &mut history,
         80,
     );
+    assert!(command.saved, "写盘成功必须回报 saved");
     assert_eq!(
-        command, None,
+        command.command, None,
         "锁内已有默认模型，不得因旧快照而切换当前会话"
     );
+    assert_eq!(command.save_error, None);
     assert_eq!(
         yi_agent_runtime::models::load_catalog_from(&path)
             .default_model
@@ -10795,7 +10797,7 @@ fn saving_a_first_model_writes_the_catalog_and_selects_it() {
 
     let mut history = HistoryState::new();
     let mut probe = None;
-    let command = handle_wizard_action(
+    let outcome = handle_wizard_action(
         WizardAction::Save(wizard.settings()),
         &catalog,
         &models_path,
@@ -10804,8 +10806,10 @@ fn saving_a_first_model_writes_the_catalog_and_selects_it() {
         80,
     );
 
+    assert!(outcome.saved, "写盘成功必须回报 saved");
+    assert_eq!(outcome.save_error, None);
     assert_eq!(
-        command,
+        outcome.command,
         Some(crate::DriverControl::SetModel(Some("claude-x".into()))),
         "清单原本没有默认模型，本会话应直接用它"
     );
@@ -10873,7 +10877,7 @@ fn saving_an_additional_model_leaves_the_current_session_alone() {
 
     let mut history = HistoryState::new();
     let mut probe = None;
-    let command = handle_wizard_action(
+    let outcome = handle_wizard_action(
         WizardAction::Save(wizard.settings()),
         &catalog,
         &models_path,
@@ -10882,7 +10886,9 @@ fn saving_an_additional_model_leaves_the_current_session_alone() {
         80,
     );
 
-    assert_eq!(command, None, "已有默认模型时不该切换本会话");
+    assert!(outcome.saved, "写盘成功必须回报 saved");
+    assert_eq!(outcome.save_error, None);
+    assert_eq!(outcome.command, None, "已有默认模型时不该切换本会话");
     let saved = yi_agent_runtime::models::load_catalog_from(&models_path);
     assert_eq!(saved.models.len(), 2);
     // 默认模型没被新条目抢走。
@@ -10951,7 +10957,7 @@ fn a_colliding_name_is_saved_with_a_suffix_and_selected_by_that_name() {
 
     let mut history = HistoryState::new();
     let mut probe = None;
-    let command = handle_wizard_action(
+    let outcome = handle_wizard_action(
         WizardAction::Save(wizard.settings()),
         &catalog,
         &models_path,
@@ -10960,8 +10966,10 @@ fn a_colliding_name_is_saved_with_a_suffix_and_selected_by_that_name() {
         80,
     );
 
+    assert!(outcome.saved, "写盘成功必须回报 saved");
+    assert_eq!(outcome.save_error, None);
     assert_eq!(
-        command,
+        outcome.command,
         Some(crate::DriverControl::SetModel(Some("Dup-2".into()))),
         "必须用盘上的真名，而不是用户输入的 Dup"
     );
@@ -11010,7 +11018,7 @@ fn a_corrupt_catalog_makes_saving_fail_without_destroying_it() {
 
     let mut history = HistoryState::new();
     let mut probe = None;
-    let command = handle_wizard_action(
+    let outcome = handle_wizard_action(
         WizardAction::Save(wizard.settings()),
         &catalog,
         &models_path,
@@ -11019,11 +11027,248 @@ fn a_corrupt_catalog_makes_saving_fail_without_destroying_it() {
         80,
     );
 
-    assert_eq!(command, None);
+    assert!(!outcome.saved, "损坏清单写盘失败不得回报 saved");
+    assert_eq!(outcome.command, None);
+    let reason = outcome
+        .save_error
+        .expect("写盘失败必须回报原因，主循环据此保持向导打开");
+    assert!(!reason.is_empty());
     assert_eq!(
         std::fs::read_to_string(&models_path).unwrap(),
         "{not json",
         "损坏的文件绝不能因为保存而被覆盖"
+    );
+}
+
+// ---- Task 5: 保存失败不关闭向导 ----
+
+/// 走到确认页、填好 model 与 key，返回可直接产出一份 `settings()` 的向导。
+///
+/// 探测结果成功后的落盘读的就是 `wizard.settings()`，所以测试只用到这一份
+/// 表单值，不需要真的发起一次网络探测。
+fn wizard_ready_to_save(
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+    model: &str,
+) -> crate::tui::model_wizard::ModelWizard {
+    use crate::tui::model_wizard::ModelWizard;
+    let enter = || {
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        )
+    };
+    let typed = |wizard: &mut ModelWizard, text: &str| {
+        for ch in text.chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                catalog,
+            );
+        }
+    };
+    let mut wizard = ModelWizard::new(catalog);
+    wizard.handle_key(enter(), catalog); // → api_url
+    wizard.handle_key(enter(), catalog); // 空 → model
+    typed(&mut wizard, model);
+    wizard.handle_key(enter(), catalog); // → api_key
+    typed(&mut wizard, "sk-secret-1234");
+    wizard.handle_key(enter(), catalog); // → confirm
+    wizard
+}
+
+/// 探测通过但写盘失败：主循环必须保持向导打开、把原因回灌到向导状态，
+/// 并且不能重载清单或下发模型切换。
+///
+/// 这是本任务的核心缺陷：旧实现把「写盘失败」与「成功但无需切换」都压成
+/// 同一个 `None`，主循环无从分辨，一律关掉向导，用户填了五步的东西没了。
+#[test]
+fn a_failed_save_after_a_passing_probe_keeps_the_wizard_open() {
+    let dir = TempDir::new().unwrap();
+    // 把 models.json 放进一个「父路径是文件」的位置：`create_dir_all` 与
+    // 锁文件创建都必定失败，因此 `append_model_with_outcome` 确定返回 Err
+    // （不依赖 chmod，root 下也成立）。
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, "x").unwrap();
+    let models_path = blocker.join("models.json");
+    let catalog = model_catalog_for_tests();
+
+    let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = mpsc::channel::<String>(8);
+    let (control_tx, mut control_rx) = mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = Arc::new(AtomicBool::new(false));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        dir.path().to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog.clone(),
+    );
+    app.models = ModelState::new(catalog.clone(), models_path.clone());
+    app.popups.model_wizard = Some(wizard_ready_to_save(&catalog, "fresh-model"));
+
+    app.finish_model_probe(
+        &yi_agent_runtime::onboarding::ConnectionOutcome {
+            ok: true,
+            reason: None,
+        },
+        80,
+    );
+
+    let wizard = app
+        .popups
+        .model_wizard
+        .as_ref()
+        .expect("写盘失败时向导必须保持打开，用户不该丢掉已填的五步");
+    let reason = wizard
+        .save_error()
+        .expect("保存失败的原因必须回灌到向导状态");
+    assert!(!reason.is_empty());
+    assert!(
+        separator_labels(&app.main_history)
+            .iter()
+            .any(|label| label.contains("保存失败")),
+        "历史里必须留下失败说明: {:?}",
+        separator_labels(&app.main_history)
+    );
+    assert!(
+        control_rx.try_recv().is_err(),
+        "写盘失败不得下发任何模型切换"
+    );
+    assert_eq!(
+        app.models.catalog().models.len(),
+        catalog.models.len(),
+        "写盘失败不得把清单快照改成新的"
+    );
+}
+
+/// 探测通过且写盘成功（非首次默认）：向导关闭、清单重读、不下发切换。
+#[test]
+fn a_successful_save_after_a_passing_probe_closes_the_wizard_and_reloads() {
+    let dir = TempDir::new().unwrap();
+    let models_path = dir.path().join("models.json");
+    let catalog = model_catalog_for_tests();
+    yi_agent_runtime::models::save_catalog_to(&models_path, &catalog).unwrap();
+    let seeded = yi_agent_runtime::models::load_catalog_from(&models_path);
+    assert_eq!(seeded.default_model.as_deref(), Some("A"));
+
+    let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = mpsc::channel::<String>(8);
+    let (control_tx, mut control_rx) = mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = Arc::new(AtomicBool::new(false));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        dir.path().to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        seeded.clone(),
+    );
+    app.models = ModelState::new(seeded.clone(), models_path.clone());
+    app.popups.model_wizard = Some(wizard_ready_to_save(&seeded, "fresh-model"));
+
+    app.finish_model_probe(
+        &yi_agent_runtime::onboarding::ConnectionOutcome {
+            ok: true,
+            reason: None,
+        },
+        80,
+    );
+
+    assert!(app.popups.model_wizard.is_none(), "写盘成功后向导才该关闭");
+    assert_eq!(
+        app.models.catalog().models.len(),
+        seeded.models.len() + 1,
+        "关闭前必须重读清单，下一帧的 /model 列表才看得到新条目"
+    );
+    assert_eq!(
+        app.models.catalog().default_model.as_deref(),
+        Some("A"),
+        "已有默认模型时不该抢走默认"
+    );
+    assert!(control_rx.try_recv().is_err(), "非首次默认不该下发模型切换");
+    assert!(
+        separator_labels(&app.main_history)
+            .iter()
+            .any(|label| label.contains("已保存模型")),
+        "成功提示必须写进历史: {:?}",
+        separator_labels(&app.main_history)
+    );
+}
+
+/// 首次保存（清单原本没有默认）：落盘成功后向导关闭并下发 `SetModel`。
+#[test]
+fn a_first_model_saved_after_a_passing_probe_switches_the_session() {
+    let dir = TempDir::new().unwrap();
+    let models_path = dir.path().join("models.json");
+    let empty = yi_agent_runtime::models::ModelCatalog::default();
+
+    let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = mpsc::channel::<String>(8);
+    let (control_tx, mut control_rx) = mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = Arc::new(AtomicBool::new(false));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        dir.path().to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        empty.clone(),
+    );
+    app.models = ModelState::new(empty.clone(), models_path.clone());
+    app.popups.model_wizard = Some(wizard_ready_to_save(&empty, "fresh-model"));
+
+    app.finish_model_probe(
+        &yi_agent_runtime::onboarding::ConnectionOutcome {
+            ok: true,
+            reason: None,
+        },
+        80,
+    );
+
+    assert!(app.popups.model_wizard.is_none());
+    assert_eq!(
+        control_rx.try_recv().unwrap(),
+        crate::DriverControl::SetModel(Some("fresh-model".into())),
+        "首次配置：本会话必须直接切到刚保存的模型"
+    );
+    assert_eq!(
+        app.session.current_model_ref.as_deref(),
+        Some("fresh-model")
+    );
+    assert_eq!(app.models.catalog().models.len(), 1);
+    assert_eq!(
+        app.models.catalog().default_model.as_deref(),
+        Some("fresh-model")
     );
 }
 
