@@ -1449,7 +1449,7 @@ export default function App() {
    * fail-closed、重连后 `ui/settings/read` 带回关值，各路都会让
    * `livePreviewEnabled` 变假；收拾动作只在这里写一次：
    * 1. 所有会话桶里的「实时演播台」标签一并移除——这一步只看**原始开关值**
-   *    （`liveStageEnabled` 从真翻假），必须排在早退之前：在远端槽位上
+   *    （`livePreviewEnabled` 从真翻假），必须排在早退之前：在远端槽位上
    *    `effectiveLivePreviewEnabled` 早已是 false（见上），若等早退门放行才清，
    *    本地会话记住的 preview 标签会漏清，切回本地就出现它们。
    * 2. 工作区若停在历史快照上，立刻 `checkout(null)` 还原 LIVE——否则用户的
