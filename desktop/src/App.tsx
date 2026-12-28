@@ -34,6 +34,7 @@ import { useComposerActions } from "./hooks/useComposerActions";
 import { useAppShortcuts } from "./hooks/useAppShortcuts";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { useContentCache } from "./hooks/useContentCache";
+import { useDraftThreadLifecycle } from "./hooks/useDraftThreadLifecycle";
 import { I18nProvider, t as translate } from "./lib/i18n";
 import {
   InferenceTelemetryStore,
@@ -49,8 +50,6 @@ import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import type { DraftInlineLink } from "./lib/inlineLinks";
 import { reconcileLinksAfterTextChange } from "./lib/inlineLinks";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "./lib/draftThread";
-import { patchNewThreadDefaults, readNewThreadDefaults, resolveDraftCwd } from "./lib/newThreadDefaults";
-import { clearUnsupportedRememberedEffort } from "./lib/newThreadEffort";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
 import { useAppUpdater } from "./hooks/useAppUpdater";
@@ -1523,141 +1522,47 @@ export default function App() {
   const current = sess.currentId ? store.view(sess.currentId) : null;
 
   /**
-   * 退出新建草稿态：清 `draftThread`、草稿错误与 `__draft__` 附件。
+   * 新建会话草稿态生命周期（进入/清空、字段修改、目录浏览、默认值记忆、看板
+   * 项目安全切换）已抽到 `useDraftThreadLifecycle`：它们共用草稿重入清理、旁支
+   * 退出与切模型后的 effort 清理，散在组件体里最难看出边界。函数体逐字搬移，
+   * 依赖仍是 App 的闭包与 ref，行为不变。
    *
-   * 注意不能先调 `store.view`/`setDraftState` 之类去「清空」草稿——草稿没有
-   * 真实 thread id，不往 store 写任何东西。
+   * `ensureDraftCwd` 由后面的 `useThreadMutations` 返回（它反过来消费这里的
+   * `enterDraftThread`），故经 ref 桥接拿最新实现——与 `ensureRuntimeActiveRef`
+   * 同一模式。`browseDraftWorkspace` 只在用户交互后调用，届时 ref 已就位。
    */
-  const clearDraftState = (): void => {
-    draftThreadRef.current = null;
-    setDraftThread(null);
-    setDraftError(null);
-    setPending((prev) => {
-      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
-      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
-    });
-  };
+  const ensureDraftCwdRef = useRef<() => Promise<string | null>>(() =>
+    Promise.resolve(null),
+  );
+  const {
+    clearDraftState,
+    enterDraftThread,
+    dismissDraftError,
+    updateDraft,
+    changeDraftMode,
+    changeDraftModel,
+    changeDraftEffort,
+    browseDraftWorkspace,
+    selectDraftWorkspace,
+    persistNewThreadDefaults,
+    setKanbanProjectSafe,
+  } = useDraftThreadLifecycle({
+    activeSlotRef,
+    clientRef,
+    current,
+    diff,
+    draftThreadRef,
+    ensureDraftCwdRef,
+    sess,
+    setDraftError,
+    setDraftThread,
+    setKanbanProject,
+    setPending,
+    sideSessionRef,
+    store,
+    trace,
+  });
 
-  /**
-   * 进入新建会话草稿态（spec §2.1 / §3.1）。
-   *
-   * - 先抓当前会话的工作区（清选中后就读不到了）；
-   * - 默认值按优先级解析：显式 `preferredCwd` → 当前会话 cwd → 记忆 cwd →
-   *   第一个可用 workspace → null；
-   * - mode / modelRef / reasoningEffort 取本槽位记忆，mode 回退 `"normal"`；
-   * - 清选中并收起会话附属视图（看板/旁支/轨迹/diff），发首条消息时才真正建线；
-   *   离开活动的旁问必须先 closeSide，否则 `conversation.kind === "side"` 会让用户
-   *   停在旁支视图里，既看不到草稿首页也看不到工作区气泡。
-   */
-  const enterDraftThread = (preferredCwd?: string | null): void => {
-    const currentThreadCwd = current?.info?.cwd ?? null;
-    const defaults = readNewThreadDefaults(activeSlotRef.current);
-    const cwd = resolveDraftCwd({
-      preferredCwd: preferredCwd ?? undefined,
-      currentThreadCwd,
-      rememberedCwd: defaults.cwd ?? undefined,
-      workspaces: sess.workspaces,
-    });
-    const draft: DraftThread = {
-      cwd,
-      mode: defaults.mode ?? "normal",
-      modelRef: defaults.modelRef ?? null,
-      reasoningEffort: defaults.reasoningEffort ?? null,
-      text: "",
-      links: [],
-    };
-    draftThreadRef.current = draft;
-    setDraftThread(draft);
-    setDraftError(null);
-    // 草稿态重入（如草稿 A 里挂了附件，又从工作区 B 右键「新建会话」）：旧草稿的
-    // 文本/链接随新 draft 重置，待发附件也必须一并清掉，否则 A 的附件会带给 B。
-    setPending((prev) => {
-      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
-      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
-    });
-    store.clearSelection();
-    sess.setCurrentId(null);
-    // 与切会话同款：新建草稿也是导航，活动旁问要退出并销毁（迟到的 `side/open`
-    // 回包不得把用户拽回旁支，且草稿首页要求 `conversation.kind === "main"`）。
-    sideSessionRef.current.closeSide("new-draft");
-    sess.setPanelOpen(false);
-    trace.controller.close();
-    diff.resetThreadDiff();
-    setKanbanProject(null);
-  };
-
-  const dismissDraftError = (): void => setDraftError(null);
-
-  /** 当前草稿对象的更新（同步 ref，保证连续调用读到最新值）。 */
-  const updateDraft = (updater: (draft: DraftThread) => DraftThread): void => {
-    const prev = draftThreadRef.current;
-    if (prev === null) return;
-    const next = updater(prev);
-    draftThreadRef.current = next;
-    setDraftThread(next);
-  };
-
-  /** 草稿工作区切换：记住新工作区并更新草稿。 */
-  const changeDraftWorkspace = (cwd: string | null): void => {
-    if (cwd !== null) {
-      patchNewThreadDefaults(activeSlotRef.current, { cwd });
-    }
-    updateDraft((d) => ({ ...d, cwd: cwd ?? d.cwd }));
-  };
-
-  /** 草稿权限模式切换：实时记忆（spec §2.3）。 */
-  const changeDraftMode = (mode: ThreadMode): void => {
-    patchNewThreadDefaults(activeSlotRef.current, { mode });
-    updateDraft((d) => ({ ...d, mode }));
-  };
-
-  const changeDraftModel = (ref: string | null, _model: string | null): void => {
-    const slot = activeSlotRef.current;
-    patchNewThreadDefaults(slot, { modelRef: ref });
-    updateDraft((d) => ({ ...d, modelRef: ref }));
-    // 规格 §2.3：切模型后若记忆的 reasoningEffort 不被新模型支持，同步清掉；
-    // 草稿仍在同一模型时一并清空（与已有会话路径共用同一条清理口径）。
-    const call = clientRef.current;
-    if (call === null) return;
-    void clearUnsupportedRememberedEffort((m, params) => call.request(m, params), slot, ref)
-      .then((res) => {
-        if (!res.cleared) return;
-        updateDraft((d) => (d.modelRef === ref ? { ...d, reasoningEffort: null } : d));
-      })
-      .catch(() => {});
-  };
-
-  const changeDraftEffort = (effort: string | null): void => {
-    patchNewThreadDefaults(activeSlotRef.current, { reasoningEffort: effort });
-    updateDraft((d) => ({ ...d, reasoningEffort: effort }));
-  };
-
-  /**
-   * 草稿态从 WorkspaceBubble 浏览目录或提交时补 cwd：走目录选择（本机原生 /
-   * 远端 picker），选中后加入工作区、刷新列表并更新草稿。
-   */
-  const browseDraftWorkspace = (): void => {
-    void ensureDraftCwd().then((picked) => {
-      if (picked === null) return;
-      changeDraftWorkspace(picked);
-    });
-  };
-
-  /** 草稿态选工作区（WorkspaceBubble 菜单项）：只改草稿 + 记忆。 */
-  const selectDraftWorkspace = (cwd: string): void => {
-    changeDraftWorkspace(cwd);
-  };
-
-  /** 记忆补丁：供 composer 草稿提交与切换时清理使用。 */
-  const persistNewThreadDefaults = (patch: Parameters<typeof patchNewThreadDefaults>[1]): void => {
-    patchNewThreadDefaults(activeSlotRef.current, patch);
-  };
-
-  /** 打开看板时退出草稿态；关闭看板（null）不动草稿。 */
-  const setKanbanProjectSafe = (cwd: string | null): void => {
-    if (cwd !== null) clearDraftState();
-    setKanbanProject(cwd);
-  };
 
   /**
    * 会话内搜索（Cmd+F）的三份状态。
@@ -2089,6 +1994,9 @@ export default function App() {
     warm,
     serverBindingGeneration,
   });
+  // `ensureDraftCwd` 的 ref 桥接：`useDraftThreadLifecycle` 在本 hook 之前创建，
+  // 而它的 `browseDraftWorkspace` 要用这里返回的实现（调用只在用户交互之后）。
+  ensureDraftCwdRef.current = ensureDraftCwd;
 
   // 输入框动作（发送、斜杠命令、压缩、附件、中断）已抽到 `useComposerActions`：
   // 它们都以当前会话为中心，失败时把错误摆到同一处。职责边界参见该文件头。
