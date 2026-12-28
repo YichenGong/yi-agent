@@ -38,6 +38,7 @@ npm run shot -- --page transcript-window --viewport 900x932,1280x800 --full-page
 | `subagent-trace` | `window.traceProbe` |
 | `process-panel` | `window.processProbe` |
 | `live-stage` | `window.liveStageProbe` |
+| `workspace` | `window.workspaceProbe` |
 
 ## 主题：`--theme dark|light`
 

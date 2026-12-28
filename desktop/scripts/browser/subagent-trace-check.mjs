@@ -196,11 +196,14 @@ try {
 
   // ---- header tab strip stays on one line -------------------------------
   //
-  // At the narrowest width the three tab labels used to wrap per character
-  // (`子 / agent`, `后台进 / 程`), which doubled the row height and read as a
-  // broken header. The tab strip now scrolls instead of wrapping, so what must
-  // hold is: every label is one line, nothing is clipped, and 关闭 stays outside
-  // the scroller.
+  // The header tab strip is a single scrollable row that never wraps. Earlier
+  // revisions fitted the tabs into the panel width ("grow"), which made the
+  // labels wrap per character (`子 / agent`, `后台进 / 程`) at the narrowest
+  // width and doubled the row height. It now keeps each tab at its intrinsic
+  // width and scrolls horizontally instead, so what must hold is: every label
+  // is one line, the strip never wraps to a second row, the scroller is still
+  // usable at the narrowest width (scrolls instead of clipping), and 关闭 stays
+  // outside the scroller.
   for (const width of [260, 360, 720]) {
     await evaluate("traceProbe.setTheme('dark')");
     await evaluate(`traceProbe.setPanelWidth(${width})`);
@@ -211,17 +214,35 @@ try {
     check(`${width}px: every header tab label stays on one line`, () => {
       assert.ok(bar !== null, "tab strip not found");
       for (const tab of bar.tabs) {
-        // ~20px single line, ~36px wrapped. Compare against the tallest expected
-        // single-line height rather than an exact pixel value so font metrics can
-        // drift a little without a false failure.
-        assert.ok(tab.height <= 24, `tab "${tab.text}" is ${tab.height}px tall (wrapped)`);
+        // Single-line height is line-height + padding + bottom border (33–36px
+        // depending on font scale); a wrapped label adds another line box. Compare
+        // against the computed single-line height rather than a hard-coded pixel
+        // value so the check survives font-scale changes.
+        assert.ok(tab.height <= tab.singleLineHeight + 1,
+          `tab "${tab.text}" is ${tab.height}px tall (single line is ${tab.singleLineHeight}px, wrapped)`);
         assert.equal(tab.whiteSpace, "nowrap", `tab "${tab.text}" may wrap`);
+        // The strip scrolls horizontally, but each tab's own label must still fit
+        // inside the tab (no clipped label inside its own box).
+        assert.ok(tab.scrollWidth <= tab.clientWidth + 1,
+          `tab "${tab.text}" scrollWidth ${tab.scrollWidth} exceeds clientWidth ${tab.clientWidth}`);
       }
     });
-    check(`${width}px: no header tab is clipped by the scroller`, () => {
-      assert.ok(bar.scrollerOverflow <= 1, `tab strip scrollWidth exceeds clientWidth by ${bar.scrollerOverflow}px`);
+    check(`${width}px: the header tab strip stays a single row`, () => {
+      assert.ok(bar !== null, "tab strip not found");
+      assert.equal(bar.flexWrap, "nowrap", "tab strip may wrap to a second row");
+      assert.ok(bar.tablistHeight <= 40, `tab strip is ${bar.tablistHeight}px tall (wrapped to a second row)`);
+    });
+    check(`${width}px: the tab strip scrolls rather than clips`, () => {
+      assert.ok(bar !== null, "tab strip not found");
+      // A scroller may overflow (scrollWidth > clientWidth) — that is what makes
+      // the tabs reachable at 260px. What must hold is that the strip is actually
+      // a horizontal scroll container (`overflow-x-auto`), so an overflowing tab
+      // can be scrolled into view instead of being permanently clipped.
+      assert.ok(bar.overflowX === "auto" || bar.overflowX === "scroll",
+        `tab strip overflow-x is "${bar.overflowX}", so overflowing tabs would be clipped`);
     });
     check(`${width}px: 关闭 stays outside the scrolling tab strip`, () => {
+      assert.ok(bar !== null, "tab strip not found");
       assert.ok(bar.closeLeft !== null, "close button missing");
       assert.ok(bar.closeLeft >= bar.tablistRight - 1,
         `close starts at ${bar.closeLeft}, tab strip ends at ${bar.tablistRight}`);
@@ -238,12 +259,20 @@ try {
   // now carry the same inset ring as the rail rows (`outline-offset: -2px` ==
   // `outline-width: 2px`), so the whole ring lands inside the box.
   //
-  // Reached the way a keyboard user does: focus is parked on the first tab, then a
-  // real Tab keypress moves it to the next one. The keypress matters — for buttons
-  // `:focus-visible` only matches on the keyboard path, and without it no ring is
-  // painted at all, so a programmatic focus alone would assert nothing.
+  // Reached the way a keyboard user does: focus is parked on the first tab, then
+  // real Tab keypresses step forward until focus lands on a tab again. Each tab
+  // now has a per-tab close button right after it, so the *first* Tab lands on
+  // that close button and the second reaches the next tab. The keypresses matter
+  // — for buttons `:focus-visible` only matches on the keyboard path, and without
+  // them no ring is painted at all, so a programmatic focus alone would assert
+  // nothing.
   for (const width of [260, 720]) {
     await evaluate("traceProbe.setTheme('dark')");
+    // The scroll matrix above leaves the font scale on `large`, where the two tab
+    // labels plus their close buttons overflow a 260px strip, so the second tab is
+    // only partially in view and its ring is legitimately clipped by the scroller.
+    // Measure the ring on a fully-visible tab by resetting the scale here.
+    await evaluate("traceProbe.setScale('standard')");
     await evaluate(`traceProbe.setPanelWidth(${width})`);
     await evaluate("traceProbe.loadScenario('children')");
     await evaluate("traceProbe.showList()");
@@ -253,10 +282,13 @@ try {
     check(`${width}px: there is a header tab to start tabbing from`, () => {
       assert.equal(anchored, true, `header tabs missing at ${width}px`);
     });
-    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-    await wait(120);
-    const ring = await evaluate("traceProbe.tabFocusRing()");
+    let ring = null;
+    for (let presses = 0; presses < 6 && ring === null; presses += 1) {
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+      await wait(120);
+      ring = await evaluate("traceProbe.tabFocusRing()");
+    }
     check(`${width}px: a keyboard-focused header tab paints its own ring`, () => {
       assert.ok(ring !== null, "Tab did not leave focus on a header tab");
       assert.equal(ring.focusVisible, true, `tab "${ring.text}" did not match :focus-visible`);
