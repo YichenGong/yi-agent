@@ -25,50 +25,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_a_text_completion_report() {
-        let json = r#"{"kind":"text_completion","report":"I got halfway through the refactor"}"#;
-        assert_eq!(
-            text_completion_report(Some(json)).as_deref(),
-            Some("I got halfway through the refactor")
-        );
+    fn extracts_a_text_completion_report_from_any_payload_shape() {
+        let cases = [
+            (
+                "plain text completion",
+                Some(r#"{"kind":"text_completion","report":"I got halfway through the refactor"}"#),
+                Some("I got halfway through the refactor"),
+            ),
+            (
+                "budget exhausted payload carries the same shape",
+                Some(
+                    r#"{"reason":"turn_budget_exhausted","kind":"text_completion","report":"partial"}"#,
+                ),
+                Some("partial"),
+            ),
+        ];
+        for (case, json, expected) in cases {
+            assert_eq!(
+                text_completion_report(json).as_deref(),
+                expected,
+                "case {case:?} must extract the report"
+            );
+        }
     }
 
     #[test]
-    fn extracts_a_report_from_a_budget_exhausted_payload() {
-        let json =
-            r#"{"reason":"turn_budget_exhausted","kind":"text_completion","report":"partial"}"#;
-        assert_eq!(
-            text_completion_report(Some(json)).as_deref(),
-            Some("partial")
-        );
-    }
-
-    #[test]
-    fn returns_none_for_a_non_text_completion_kind() {
-        let json = r#"{"kind":"delivery","report":"ignored"}"#;
-        assert_eq!(text_completion_report(Some(json)), None);
-    }
-
-    #[test]
-    fn returns_none_for_an_empty_report() {
-        let json = r#"{"kind":"text_completion","report":""}"#;
-        assert_eq!(text_completion_report(Some(json)), None);
-    }
-
-    #[test]
-    fn returns_none_for_a_whitespace_only_report() {
-        // 本设计刻意的行为：只有空白的报告视为「没有报告」。
-        let json = r#"{"kind":"text_completion","report":"   "}"#;
-        assert_eq!(text_completion_report(Some(json)), None);
-    }
-
-    #[test]
-    fn returns_none_when_there_is_no_terminal_json() {
-        assert_eq!(text_completion_report(None), None);
-    }
-
-    #[test]
-    fn returns_none_for_invalid_json() {
-        assert_eq!(text_completion_report(Some("not json")), None);
+    fn returns_none_for_every_absent_or_unusable_report() {
+        // An empty or whitespace-only report deliberately reads as "no report":
+        // the writer uses `report.unwrap_or("")` for "nothing to say".
+        let cases = [
+            (
+                "non text_completion kind",
+                Some(r#"{"kind":"delivery","report":"ignored"}"#),
+            ),
+            (
+                "empty report",
+                Some(r#"{"kind":"text_completion","report":""}"#),
+            ),
+            (
+                "whitespace-only report",
+                Some(r#"{"kind":"text_completion","report":"   "}"#),
+            ),
+            ("no terminal json", None),
+            ("invalid json", Some("not json")),
+        ];
+        for (case, json) in cases {
+            assert_eq!(
+                text_completion_report(json),
+                None,
+                "case {case:?} must yield no report"
+            );
+        }
     }
 }

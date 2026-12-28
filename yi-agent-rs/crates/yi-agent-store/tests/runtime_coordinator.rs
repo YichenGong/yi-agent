@@ -1,3 +1,6 @@
+mod common;
+
+use common::*;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{path::Path, process::Command};
@@ -45,7 +48,7 @@ struct RecordingFactory;
 
 impl AgentWorkerFactory for RecordingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -66,11 +69,11 @@ impl AgentWorkerFactory for ProviderGateRecordingFactory {
     }
 
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
-        Box::pin(async move { Ok(WorkerHandle::new(request.cancellation)) })
+        common::start(request)
     }
 
     fn start_with_provider_turn_gate(
@@ -85,7 +88,7 @@ impl AgentWorkerFactory for ProviderGateRecordingFactory {
 
 impl AgentWorkerFactory for FailingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -119,7 +122,7 @@ impl ScopedStartupErrorFactory {
 
 impl AgentWorkerFactory for ScopedStartupErrorFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -153,7 +156,7 @@ struct MessageRecordingFactory {
 
 impl AgentWorkerFactory for MessageRecordingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     /// Recorded so a test can compare the probe a factory inspects against the
@@ -218,7 +221,7 @@ impl WorkerWorkspaceService for StaticWorkspaceService {
         _task_id: &TaskId,
         _attempt_id: &AttemptId,
     ) -> Result<WorkerWorkspace, WorkerError> {
-        Ok(self.workspace.clone())
+        common::in_place_workspace(self.workspace.clone())
     }
 
     fn workspace_in(
@@ -227,10 +230,7 @@ impl WorkerWorkspaceService for StaticWorkspaceService {
         workdir: &std::path::Path,
     ) -> Result<WorkerWorkspace, WorkerError> {
         // The parent chose this directory; the position is exactly it.
-        Ok(WorkerWorkspace {
-            path: workdir.to_path_buf(),
-            ..self.workspace.clone()
-        })
+        common::workspace_in(self.workspace.clone(), workdir)
     }
 
     fn read_only_workspace(
@@ -318,17 +318,7 @@ impl WorkerWorkspaceService for GitWorkspaceService {
         parent: Option<&WorkerWorkspace>,
         _task_id: &TaskId,
     ) -> Result<WorkerWorkspace, WorkerError> {
-        let path = parent
-            .map(|workspace| workspace.path.clone())
-            .unwrap_or_else(|| self.repository_root.clone());
-        Ok(WorkerWorkspace {
-            lease_id: WorkspaceLeaseId::new(),
-            repository_root: self.repository_root.clone(),
-            path,
-            branch: String::new(),
-            parent_branch: String::new(),
-            base_commit: String::new(),
-        })
+        common::read_only_workspace(&self.repository_root, parent)
     }
 
     fn register_prepared(&self, _workspace: &WorkerWorkspace) {}
@@ -380,17 +370,7 @@ impl WorkerWorkspaceService for NonGitWorkspaceService {
         parent: Option<&WorkerWorkspace>,
         _task_id: &TaskId,
     ) -> Result<WorkerWorkspace, WorkerError> {
-        let path = parent
-            .map(|workspace| workspace.path.clone())
-            .unwrap_or_else(|| self.repository_root.clone());
-        Ok(WorkerWorkspace {
-            lease_id: WorkspaceLeaseId::new(),
-            repository_root: self.repository_root.clone(),
-            path,
-            branch: String::new(),
-            parent_branch: String::new(),
-            base_commit: String::new(),
-        })
+        common::read_only_workspace(&self.repository_root, parent)
     }
 
     fn in_place_workspace(
@@ -432,7 +412,7 @@ impl AgentWorkerFactory for WorkspaceObservingFactory {
     }
 
     fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
-        Some(Arc::clone(&self.workspace_service))
+        common::default_workspace_service(Arc::clone(&self.workspace_service))
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -518,15 +498,6 @@ impl WorkerWorkspaceService for FailingWorkspaceService {
     }
 }
 
-fn durable_context() -> WorkerRecoveryContext {
-    WorkerRecoveryContext {
-        workspace_lease_id: Some("workspace:test".into()),
-        worktree_lease: Some("worktree:test".into()),
-        checkpoint_json: r#"{"git_head":"test"}"#.into(),
-        tool_state_json: r#"{"state":"available","registered_tools":[]}"#.into(),
-    }
-}
-
 fn durable_attestation() -> WorkerRecoveryAttestation {
     WorkerRecoveryAttestation {
         checkpoint_json: r#"{"kind":"recovery_attestation","git_head":"test","git_status":""}"#
@@ -538,7 +509,7 @@ fn durable_attestation() -> WorkerRecoveryAttestation {
 
 impl AgentWorkerFactory for AdmissionObservingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -571,7 +542,7 @@ impl AgentWorkerFactory for AdmissionObservingFactory {
 
 impl AgentWorkerFactory for RecoveryStartObservingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn preflight_recovery(
@@ -598,7 +569,7 @@ impl AgentWorkerFactory for RecoveryStartObservingFactory {
 
 impl AgentWorkerFactory for ConflictReportingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn preflight_recovery(
@@ -618,7 +589,7 @@ impl AgentWorkerFactory for ConflictReportingFactory {
 
 impl AgentWorkerFactory for StartupErrorFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(
@@ -631,7 +602,7 @@ impl AgentWorkerFactory for StartupErrorFactory {
 
 impl AgentWorkerFactory for PauseRecordingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -2909,7 +2880,7 @@ impl WorkerWorkspaceService for PreparedWorkdirService {
         _task_id: &TaskId,
         _attempt_id: &AttemptId,
     ) -> Result<WorkerWorkspace, WorkerError> {
-        Ok(self.in_place.clone())
+        common::in_place_workspace(self.in_place.clone())
     }
 
     fn workspace_in(
@@ -3099,6 +3070,53 @@ async fn mode_only_changes_write_access_not_the_directory() {
     );
     assert_eq!(started.workspace_mode, ChildWriteMode::ReadOnly);
     assert!(!project_root.join(".worktrees").exists());
+
+    // The mode is a task-row column, not just the request field: the root
+    // keeps `Coding`, a recoverable child parses back `ReadOnly` through the
+    // recovery query, and a row inserted without one falls back to the DDL
+    // default `Coding`.
+    let mut repository = RuntimeRepository::open(&database).unwrap();
+    assert_eq!(
+        repository.task_workspace_mode(&root).unwrap(),
+        ChildWriteMode::Coding
+    );
+    assert_eq!(
+        repository.task_workspace_mode(&child).unwrap(),
+        ChildWriteMode::ReadOnly
+    );
+    let recovering = TaskId::new();
+    let recovering_attempt = AttemptId::new();
+    repository
+        .create_child_task_with_attempt_and_objective(
+            &recovering,
+            &session,
+            &root,
+            1,
+            &recovering_attempt,
+            1,
+            "recovery_required",
+            "recovering",
+            ChildWriteMode::ReadOnly,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let legacy = TaskId::new();
+    repository
+        .create_child_task(&legacy, &session, &root, 1, "queued")
+        .unwrap();
+    let recovered = repository.recovered_tasks().unwrap();
+    let row = recovered
+        .iter()
+        .find(|row| row.task_id == recovering)
+        .expect("the recoverable child is listed");
+    assert_eq!(row.workspace_mode, ChildWriteMode::ReadOnly);
+    assert_eq!(
+        repository.task_workspace_mode(&legacy).unwrap(),
+        ChildWriteMode::Coding
+    );
 }
 
 #[tokio::test]
@@ -3757,6 +3775,44 @@ async fn inherited_sandbox_is_persisted_and_threaded_to_the_worker() {
         child_start.inherited_sandbox,
         Some(InheritedSandbox::DangerFullAccess)
     );
+
+    // The same column travels through the recovery query and the legacy
+    // insert: a recoverable child parses back its recorded value, while a row
+    // inserted without one reads back as `None` (no inheritance).
+    let mut repository = RuntimeRepository::open(&database).unwrap();
+    let recovering = TaskId::new();
+    let recovering_attempt = AttemptId::new();
+    repository
+        .create_child_task_with_attempt_and_objective(
+            &recovering,
+            &session,
+            &root,
+            1,
+            &recovering_attempt,
+            1,
+            "recovery_required",
+            "recovering",
+            ChildWriteMode::ReadOnly,
+            None,
+            None,
+            Some(InheritedSandbox::DangerFullAccess),
+            None,
+        )
+        .unwrap();
+    let legacy = TaskId::new();
+    repository
+        .create_child_task(&legacy, &session, &root, 1, "queued")
+        .unwrap();
+    let recovered = repository.recovered_tasks().unwrap();
+    let row = recovered
+        .iter()
+        .find(|row| row.task_id == recovering)
+        .expect("the recoverable child is listed");
+    assert_eq!(
+        row.inherited_sandbox,
+        Some(InheritedSandbox::DangerFullAccess)
+    );
+    assert_eq!(repository.task_inherited_sandbox(&legacy).unwrap(), None);
 }
 
 /// One supervisor's reconcile failure must not discard another session's
@@ -4797,7 +4853,7 @@ struct LingeringWorkerFactory {
 
 impl AgentWorkerFactory for LingeringWorkerFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn max_resident_subagents(&self) -> u16 {
@@ -5057,7 +5113,7 @@ struct RoleRecordingFactory {
 
 impl AgentWorkerFactory for RoleRecordingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {

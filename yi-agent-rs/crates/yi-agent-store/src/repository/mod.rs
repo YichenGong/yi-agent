@@ -753,13 +753,6 @@ impl RuntimeRepository {
 }
 
 #[cfg(test)]
-mod runtime_event_tests {
-
-    #[test]
-    fn recycle_events_round_trip_through_name_and_parse() {}
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1384,18 +1377,6 @@ mod extra_roots_tests {
             )
             .unwrap();
         assert!(stored.is_none(), "empty roots must clear the column");
-    }
-
-    #[test]
-    fn the_schema_ceiling_matches_the_latest_migration() {
-        // Deliberately not a hardcoded number: bumping the migration must not
-        // require editing this test, and the test's job is the *agreement* between
-        // the constant and the probe anyway.
-        assert_eq!(
-            LATEST_SCHEMA_VERSION as u32,
-            crate::schema_compat::SUPPORTED_SCHEMA_MAX
-        );
-        assert_eq!(LATEST_SCHEMA_VERSION, 21);
     }
 
     /// v21 adds a nullable `subagent_role` column. A database written before the

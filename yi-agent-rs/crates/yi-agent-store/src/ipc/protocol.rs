@@ -1009,58 +1009,52 @@ mod fork_wire_tests {
         );
     }
 
+    /// Additive wire fields (`fork_token`, `subagent_role`): an older client
+    /// omits them, so the daemon must read them as absent (`None`) rather than
+    /// reject the request; when present they must round-trip verbatim.
     #[test]
-    fn an_older_spawn_request_without_fork_token_still_deserializes() {
-        let json = r#"{"type":"SpawnApplicationChild","session_id":"s","parent_task_id":"p",
-        "capability":"c","objective":"o"}"#;
-        let parsed: IpcRequest = serde_json::from_str(json).unwrap();
-        assert!(matches!(
-            parsed,
-            IpcRequest::SpawnApplicationChild {
-                fork_token: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn spawn_requests_without_a_subagent_role_read_as_generic() {
-        // An older client omits `subagent_role`; the daemon must read it as the
-        // generic subagent, never reject the request.
-        for json in [
-            r#"{"type":"SpawnChild","session_id":"s","parent_task_id":"p","objective":"o"}"#,
-            r#"{"type":"SpawnApplicationChild","session_id":"s","parent_task_id":"p",
-                "capability":"c","objective":"o"}"#,
-        ] {
-            let parsed: IpcRequest = serde_json::from_str(json).unwrap();
-            match parsed {
-                IpcRequest::SpawnChild { subagent_role, .. }
-                | IpcRequest::SpawnApplicationChild { subagent_role, .. } => {
-                    assert_eq!(subagent_role, None);
+    fn optional_spawn_fields_default_when_absent_and_carry_when_present() {
+        fn describe(json: &str) -> String {
+            match serde_json::from_str::<IpcRequest>(json).expect("request parses") {
+                IpcRequest::SpawnChild {
+                    fork_token,
+                    subagent_role,
+                    ..
                 }
+                | IpcRequest::SpawnApplicationChild {
+                    fork_token,
+                    subagent_role,
+                    ..
+                } => format!("fork_token={fork_token:?} subagent_role={subagent_role:?}"),
                 other => panic!("unexpected request: {other:?}"),
             }
         }
-    }
 
-    #[test]
-    fn a_spawn_request_carries_a_subagent_role_when_present() {
-        let json = r#"{"type":"SpawnChild","session_id":"s","parent_task_id":"p",
-            "objective":"o","subagent_role":"explore"}"#;
-        let parsed: IpcRequest = serde_json::from_str(json).unwrap();
-        let IpcRequest::SpawnChild { subagent_role, .. } = parsed else {
-            panic!("expected a SpawnChild");
-        };
-        assert_eq!(
-            subagent_role,
-            Some(yi_agent_core::subagent::SubagentRole::Explore)
-        );
-    }
+        let cases = [
+            (
+                "SpawnApplicationChild without fork_token reads None",
+                r#"{"type":"SpawnApplicationChild","session_id":"s","parent_task_id":"p",
+                    "capability":"c","objective":"o"}"#,
+                "fork_token=None subagent_role=None",
+            ),
+            (
+                "SpawnChild without subagent_role reads generic",
+                r#"{"type":"SpawnChild","session_id":"s","parent_task_id":"p","objective":"o"}"#,
+                "fork_token=None subagent_role=None",
+            ),
+            (
+                "SpawnChild with subagent_role carries Explore",
+                r#"{"type":"SpawnChild","session_id":"s","parent_task_id":"p",
+                    "objective":"o","subagent_role":"explore"}"#,
+                "fork_token=None subagent_role=Some(Explore)",
+            ),
+        ];
+        for (case, json, expected) in cases {
+            assert_eq!(describe(json), expected, "case {case:?}");
+        }
 
-    #[test]
-    fn a_task_summary_omits_absent_role_and_model_and_reads_them_when_present() {
-        // Absent fields must be omitted entirely, so an old client sees no new
-        // key at all; present fields round-trip.
+        // `IpcTaskSummary`: absent fields are omitted entirely, so an old
+        // client sees no new key at all; present fields round-trip.
         let base = IpcTaskSummary {
             task_id: "t".into(),
             state: "running".into(),
@@ -1077,8 +1071,14 @@ mod fork_wire_tests {
             model: None,
         };
         let encoded = serde_json::to_value(&base).unwrap();
-        assert!(encoded.get("subagent_role").is_none());
-        assert!(encoded.get("model").is_none());
+        assert!(
+            encoded.get("subagent_role").is_none(),
+            "case \"absent subagent_role is omitted\": {encoded}"
+        );
+        assert!(
+            encoded.get("model").is_none(),
+            "case \"absent model is omitted\": {encoded}"
+        );
 
         let with_role = IpcTaskSummary {
             subagent_role: Some(yi_agent_core::subagent::SubagentRole::Review),
@@ -1088,12 +1088,16 @@ mod fork_wire_tests {
         let encoded = serde_json::to_string(&with_role).unwrap();
         assert!(
             encoded.contains("\"subagent_role\":\"review\""),
-            "{encoded}"
+            "case \"present subagent_role round-trips\": {encoded}"
         );
-        assert!(encoded.contains("\"model\":\"claude-opus\""), "{encoded}");
+        assert!(
+            encoded.contains("\"model\":\"claude-opus\""),
+            "case \"present model round-trips\": {encoded}"
+        );
         assert_eq!(
             serde_json::from_str::<IpcTaskSummary>(&encoded).unwrap(),
-            with_role
+            with_role,
+            "case \"present fields deserialize back\""
         );
     }
 }

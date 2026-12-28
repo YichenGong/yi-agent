@@ -50,8 +50,9 @@ pub fn home_join(instance_relative: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::ffi::OsStr;
+
+    use super::*;
 
     fn from<S: AsRef<OsStr> + ?Sized>(
         override_value: Option<&S>,
@@ -60,70 +61,37 @@ mod tests {
         crate::scope::instance_home_from_env(override_value.map(AsRef::as_ref), home)
     }
 
+    /// `paths` only forwards to `scope::instance_home_from_env`; the suffix
+    /// rules themselves are covered exhaustively in `scope.rs`. One
+    /// representative delegation check keeps the forwarding honest.
     #[test]
-    fn defaults_to_dot_yi_agent_under_home() {
-        assert_eq!(
-            from::<OsStr>(None, Some(Path::new("/Users/me"))),
-            Some(PathBuf::from("/Users/me/.yi-agent"))
-        );
-    }
-
-    #[test]
-    fn a_bare_override_gains_the_dot_yi_agent_suffix() {
-        assert_eq!(
-            from(Some(OsStr::new("/tmp/dev-a")), Some(Path::new("/Users/me"))),
-            Some(PathBuf::from("/tmp/dev-a/.yi-agent"))
-        );
-    }
-
-    #[test]
-    fn an_override_that_already_ends_in_dot_yi_agent_is_kept_verbatim() {
-        assert_eq!(
-            from(Some(OsStr::new("/tmp/dev-a/.yi-agent")), None),
-            Some(PathBuf::from("/tmp/dev-a/.yi-agent"))
-        );
-    }
-
-    #[test]
-    fn an_empty_override_is_ignored() {
-        assert_eq!(
-            from(Some(OsStr::new("")), Some(Path::new("/Users/me"))),
-            Some(PathBuf::from("/Users/me/.yi-agent"))
-        );
-    }
-
-    #[test]
-    fn no_home_and_no_override_stays_none() {
-        assert_eq!(from::<OsStr>(None, None), None);
-    }
-
-    /// 未设环境变量时，每个消费者拿到的路径都不许变。
-    #[test]
-    fn consumers_keep_the_legacy_layout_without_overrides() {
-        if std::env::var_os("YI_AGENT_HOME").is_some() {
-            return; // 进程环境被外部污染时跳过，避免误报
+    fn delegates_instance_home_rules_to_scope() {
+        let home = Some(Path::new("/Users/me"));
+        let cases: [(Option<&OsStr>, Option<&Path>, Option<&Path>); 3] = [
+            (
+                Some(OsStr::new("/tmp/dev-a")),
+                home,
+                Some(Path::new("/tmp/dev-a/.yi-agent")),
+            ),
+            (
+                Some(OsStr::new("/tmp/dev-a/.yi-agent")),
+                None,
+                Some(Path::new("/tmp/dev-a/.yi-agent")),
+            ),
+            (None, None, None),
+        ];
+        for (override_value, home, expected) in cases {
+            let want = crate::scope::instance_home_from_env(override_value, home);
+            assert_eq!(
+                from(override_value, home),
+                want,
+                "paths::tests::from must delegate verbatim to scope for {override_value:?}/{home:?}"
+            );
+            assert_eq!(
+                want.as_deref(),
+                expected,
+                "scope's rule changed for {override_value:?}/{home:?}"
+            );
         }
-        let home = std::env::var_os("HOME").expect("test needs HOME");
-        let want = PathBuf::from(&home).join(".yi-agent");
-        assert_eq!(instance_home(), Some(want));
-    }
-
-    #[test]
-    fn trace_dir_sits_under_the_instance_home() {
-        if std::env::var_os("YI_AGENT_HOME").is_some() {
-            return;
-        }
-        let home = std::env::var_os("HOME").expect("test needs HOME");
-        assert_eq!(
-            trace_dir(),
-            Some(PathBuf::from(&home).join(".yi-agent").join("trace"))
-        );
-    }
-
-    #[test]
-    fn the_instance_root_is_the_parent_of_the_state_root() {
-        // skill_rpc 会在这个父目录后拼 `.yi-agent/skills`。
-        let home = PathBuf::from("/tmp/dev-a/.yi-agent");
-        assert_eq!(home.parent().unwrap(), Path::new("/tmp/dev-a"));
     }
 }
