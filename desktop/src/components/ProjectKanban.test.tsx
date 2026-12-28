@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { formatLocalDateKey } from "../lib/kanbanActivity";
 import { ProjectKanban } from "./ProjectKanban";
 
 const callWith = (payload: unknown) => vi.fn().mockResolvedValue(payload);
@@ -1409,5 +1410,55 @@ describe("ProjectKanban dependency editing", () => {
       );
       expect(boardReads.length).toBeGreaterThan(1);
     });
+  });
+});
+
+describe("ProjectKanban 年度活跃度热力图", () => {
+  it("点击活跃度打开弹窗，并展示 board.activity.days 的提交计数", async () => {
+    const todayKey = formatLocalDateKey(new Date());
+    const call = callWith({
+      state: "ok",
+      board: {
+        cards: [],
+        activity: { days: { [todayKey]: 3 } },
+      },
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "活跃度" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("年度提交活跃度")).toBeTruthy();
+    expect(within(dialog).getByText("3 张")).toBeTruthy();
+    expect(
+      within(dialog)
+        .getByTestId(`heatmap-cell-${todayKey}`)
+        .getAttribute("data-level"),
+    ).toBe("3");
+  });
+
+  it("切换项目时自动关闭已打开的活跃度弹窗", async () => {
+    const todayKey = formatLocalDateKey(new Date());
+    const call = callWith({
+      state: "ok",
+      board: { cards: [], activity: { days: { [todayKey]: 1 } } },
+    });
+    const { rerender } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "活跃度" }));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    rerender(<ProjectKanban enabled project="/proj/b" call={call} />);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("板面不可用时不展示活跃度入口", async () => {
+    const call = callWith({ state: "unavailable", detail: "no manifest" });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText(/看板暂时不可用/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "活跃度" })).toBeNull();
   });
 });

@@ -35,6 +35,7 @@ import {
   useKanbanBoard,
 } from "../hooks/useKanbanBoard";
 import { useI18n } from "../lib/i18n";
+import { parseKanbanActivity } from "../lib/kanbanActivity";
 import {
   COLUMN_ORDER,
   DONE_COLLAPSED_LIMIT,
@@ -51,6 +52,7 @@ import {
   visibleDoneCards,
 } from "../lib/kanbanColumns";
 import type { RpcCall } from "../lib/rpcCall";
+import { KanbanActivityModal } from "./KanbanActivityModal";
 import { KanbanCardDrawer } from "./KanbanCardDrawer";
 import { KanbanCardItem } from "./KanbanCardItem";
 import { KanbanHeader } from "./KanbanHeader";
@@ -134,6 +136,11 @@ export function ProjectKanban({
 
   const cards = useMemo(() => toCards(displayBoard), [displayBoard]);
   const columns = useMemo(() => boardColumns(cards), [cards]);
+  /** 过去一年每日提交数：优先取后端 `activity.days`，旧 daemon 缺字段时回退到可见卡。 */
+  const activityDays = useMemo(
+    () => parseKanbanActivity(displayBoard, cards),
+    [displayBoard, cards],
+  );
   /** 看板顶层的健康 / 阻塞字段（暂停派发、排空、Skill 冲突）。 */
   const boardMeta = useMemo(() => parseBoardMeta(displayBoard), [displayBoard]);
 
@@ -157,6 +164,8 @@ export function ProjectKanban({
   const [onlyAttention, setOnlyAttention] = useState(false);
   /** 详情抽屉里那张卡的 id；`null` 表示抽屉关闭。 */
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  /** 「年度提交活跃度」热力图弹窗是否打开。 */
+  const [activityOpen, setActivityOpen] = useState(false);
 
   /**
    * 当前绑定的项目。异步应答回来时用它校验「项目还没被切走」——否则 A 项目的
@@ -189,6 +198,7 @@ export function ProjectKanban({
     setSearchQuery("");
     setOnlyAttention(false);
     setSelectedCardId(null);
+    setActivityOpen(false);
   }, [project]);
 
   // 看板开关关掉时也清一遍，避免开关重开后先闪一条旧错误或一个旧筛选。
@@ -201,6 +211,7 @@ export function ProjectKanban({
       setSearchQuery("");
       setOnlyAttention(false);
       setSelectedCardId(null);
+      setActivityOpen(false);
     }
   }, [enabled]);
 
@@ -528,6 +539,7 @@ export function ProjectKanban({
         onOpenSettings={onOpenSettings}
         onOpenGuide={onOpenGuide}
         onClose={onClose}
+        onOpenActivity={() => setActivityOpen(true)}
       />
       {isMobile && isReadyBoard ? (
         // 手机端：概览条必须固定在滚动区之上（spec §4.5），所以单列视图是
@@ -740,6 +752,12 @@ export function ProjectKanban({
         onMergeRequest={handleMergeRequest}
         onMergeCancel={handleMergeCancel}
         onResumeStale={handleResumeStale}
+      />
+      <KanbanActivityModal
+        open={activityOpen && isReadyBoard}
+        project={project}
+        days={activityDays}
+        onClose={() => setActivityOpen(false)}
       />
     </section>
   );

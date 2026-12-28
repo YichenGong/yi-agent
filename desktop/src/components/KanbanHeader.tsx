@@ -38,6 +38,8 @@ export interface KanbanHeaderProps {
   onOpenSettings?: () => void;
   onOpenGuide?: () => void;
   onClose?: () => void;
+  /** 打开「年度提交活跃度」热力图弹窗。缺省时不渲染入口。 */
+  onOpenActivity?: () => void;
 }
 
 /** 2×2 看板图标：四列的形状本身，不借用任何图标库。 */
@@ -78,6 +80,28 @@ function RefreshIcon() {
   );
 }
 
+/** 3×3 活跃度网格图标：热力图的缩略形状，不依赖图标库。 */
+function ActivityIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      className="size-4"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <rect x="2" y="2" width="3" height="3" rx="0.6" opacity="0.35" />
+      <rect x="6.5" y="2" width="3" height="3" rx="0.6" opacity="0.65" />
+      <rect x="11" y="2" width="3" height="3" rx="0.6" opacity="1" />
+      <rect x="2" y="6.5" width="3" height="3" rx="0.6" opacity="0.65" />
+      <rect x="6.5" y="6.5" width="3" height="3" rx="0.6" opacity="1" />
+      <rect x="11" y="6.5" width="3" height="3" rx="0.6" opacity="0.35" />
+      <rect x="2" y="11" width="3" height="3" rx="0.6" opacity="0.35" />
+      <rect x="6.5" y="11" width="3" height="3" rx="0.6" opacity="0.65" />
+      <rect x="11" y="11" width="3" height="3" rx="0.6" opacity="1" />
+    </svg>
+  );
+}
+
 /** 放大镜：搜索框左侧的静态提示。 */
 function SearchIcon() {
   return (
@@ -112,6 +136,7 @@ export function KanbanHeader({
   onOpenSettings,
   onOpenGuide,
   onClose,
+  onOpenActivity,
 }: KanbanHeaderProps) {
   const searchRef = useRef<HTMLInputElement>(null);
   const { t } = useI18n();
@@ -245,6 +270,21 @@ export function KanbanHeader({
       >
         <RefreshIcon />
       </button>
+      {isReadyBoard && onOpenActivity && (
+        <button
+          type="button"
+          aria-label={t("kanban.header.activity")}
+          title={t("kanban.header.activity")}
+          onClick={onOpenActivity}
+          className={
+            isMobile
+              ? "flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded text-fg-muted hover:bg-raised hover:text-fg"
+              : "shrink-0 rounded p-1 text-fg-muted hover:bg-raised hover:text-fg"
+          }
+        >
+          <ActivityIcon />
+        </button>
+      )}
       {onOpenSettings && (
         <button type="button" onClick={onOpenSettings} className={textButtonClass}>
           {t("kanban.header.concurrency")}
