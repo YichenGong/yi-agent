@@ -241,9 +241,7 @@ fn e2e_auto_compact_triggers() {
     cmd.arg("--workdir")
         .arg(tmp.path())
         .arg("--compact-ratio")
-        .arg("1") // threshold = context_length * 1% ≈ 2000 tokens
-        .arg("--compact-keep-turns")
-        .arg("1");
+        .arg("1"); // threshold = context_length * 1% ≈ 2000 tokens
     if let Some(key) = resolve_api_key() {
         cmd.arg("--api-key").arg(key);
     }
