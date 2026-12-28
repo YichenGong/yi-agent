@@ -29,12 +29,35 @@ describe("SettingsFeaturesTab (desktop)", () => {
     ).toBeTruthy();
   });
 
-  it("shows the toggle as checked when the preference is on", () => {
-    render(
-      <SettingsFeaturesTab dynamicIslandEnabled onToggleDynamicIsland={() => {}} />,
-    );
+  it.each([
+    {
+      name: "dynamic island",
+      label: "灵动岛开关",
+      renderOn: () => (
+        <SettingsFeaturesTab dynamicIslandEnabled onToggleDynamicIsland={() => {}} />
+      ),
+    },
+    {
+      name: "inference telemetry",
+      label: "推理速度可视化开关",
+      renderOn: () => (
+        <SettingsFeaturesTab
+          inferenceTelemetryEnabled
+          onToggleInferenceTelemetry={() => {}}
+        />
+      ),
+    },
+    {
+      name: "Live Stage",
+      label: "实时演播台开关",
+      renderOn: () => (
+        <SettingsFeaturesTab liveStageEnabled onToggleLiveStage={() => {}} />
+      ),
+    },
+  ])("shows the $name toggle as checked when the preference is on", ({ label, renderOn }) => {
+    render(renderOn());
     expect(
-      (screen.getByRole("checkbox", { name: "灵动岛开关" }) as HTMLInputElement).checked,
+      (screen.getByRole("checkbox", { name: label }) as HTMLInputElement).checked,
     ).toBe(true);
   });
 
@@ -76,19 +99,6 @@ describe("SettingsFeaturesTab (desktop)", () => {
         "开启后实时采集 TTFT 与解码速率，在状态栏与右侧详情栏显示 tok/s 遥测仪。默认关闭。",
       ),
     ).toBeTruthy();
-  });
-
-  it("shows the inference telemetry toggle as checked when the preference is on", () => {
-    render(
-      <SettingsFeaturesTab
-        inferenceTelemetryEnabled
-        onToggleInferenceTelemetry={() => {}}
-      />,
-    );
-    expect(
-      (screen.getByRole("checkbox", { name: "推理速度可视化开关" }) as HTMLInputElement)
-        .checked,
-    ).toBe(true);
   });
 
   it("reports the requested next inference telemetry value on change", () => {
@@ -155,14 +165,6 @@ describe("SettingsFeaturesTab (desktop)", () => {
         "开启后在右侧详情栏提供本地 dev server 热重载预览、多文件变更节点记录与历史快照倒带回放。默认关闭。",
       ),
     ).toBeTruthy();
-  });
-
-  it("shows the Live Stage toggle as checked when the preference is on", () => {
-    render(<SettingsFeaturesTab liveStageEnabled onToggleLiveStage={() => {}} />);
-    expect(
-      (screen.getByRole("checkbox", { name: "实时演播台开关" }) as HTMLInputElement)
-        .checked,
-    ).toBe(true);
   });
 
   it("reports the requested next Live Stage value on change", () => {

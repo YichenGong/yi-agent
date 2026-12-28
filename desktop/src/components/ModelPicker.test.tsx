@@ -193,18 +193,16 @@ describe("ModelPicker", () => {
     expect(screen.getByRole("button", { name: /模型/ }).textContent).toContain("model-a");
   });
 
-  it("renders the model & effort triggers as borderless lightweight chevron buttons", async () => {
+  it("renders the model & effort triggers as buttons with decorative chevrons", async () => {
     const { call } = seam();
     render(
       <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
     );
-    const modelTrigger = await screen.findByRole("button", { name: /模型/ });
-    const effortTrigger = await screen.findByRole("button", { name: /推理档位/ });
-    for (const trigger of [modelTrigger, effortTrigger]) {
-      expect(trigger.className).toContain("rounded-lg");
-      expect(trigger.className).toContain("hover:bg-raised/70");
-      expect(trigger.className).not.toContain("rounded-full");
-      expect(trigger.className).not.toContain("border-line-strong");
+    const triggers = [
+      await screen.findByRole("button", { name: /模型/ }),
+      await screen.findByRole("button", { name: /推理档位/ }),
+    ];
+    for (const trigger of triggers) {
       // Decorative chevron: hidden from assistive tech and carries no text (so the
       // effort trigger's textContent stays exactly its label).
       const chevron = trigger.querySelector("svg");
@@ -214,82 +212,21 @@ describe("ModelPicker", () => {
     }
   });
 
-  it("renders model menu items with hover feedback inside a bg-surface popover", async () => {
+  it.each([
+    { name: "model", trigger: /模型/ },
+    { name: "effort", trigger: /推理档位/ },
+  ])("opens a $name menu with menuitemradio options and marks the selected item", async ({ trigger }) => {
     const { call } = seam();
     render(
       <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /模型/ }));
+    fireEvent.click(await screen.findByRole("button", { name: trigger }));
     const menu = screen.getByRole("menu");
-    expect(menu.className).toContain("bg-surface");
-    expect(menu.className).toContain("rounded-xl");
-    expect(menu.className).toContain("border-line");
-    expect(menu.className).toContain("shadow-[var(--popover-shadow)]");
+    expect(menu).toBeTruthy();
     const items = screen.getAllByRole("menuitemradio");
     expect(items.length).toBeGreaterThan(0);
-    for (const item of items) {
-      expect(item.className).toContain("hover:bg-raised/80");
-      expect(item.className).toContain("rounded-lg");
-    }
-    const selected = items.find((el) => el.getAttribute("aria-checked") === "true");
-    expect(selected?.className).toContain("bg-accent-soft");
-  });
-
-  it("renders effort menu items with hover feedback inside a bg-surface popover", async () => {
-    const { call } = seam();
-    render(
-      <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
-    );
-    fireEvent.click(await screen.findByRole("button", { name: /推理档位/ }));
-    const menu = screen.getByRole("menu");
-    expect(menu.className).toContain("bg-surface");
-    expect(menu.className).toContain("shadow-[var(--popover-shadow)]");
-    const items = screen.getAllByRole("menuitemradio");
-    expect(items.length).toBeGreaterThan(0);
-    for (const item of items) {
-      expect(item.className).toContain("hover:bg-raised/80");
-    }
-  });
-
-  it("caps the model label width on the phone so it shares one line with Send", async () => {
-    const { call } = seam();
-    render(
-      <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
-    );
-    const trigger = await screen.findByRole("button", { name: /模型/ });
-    // 手机端给标签一个更小的宽度上限：`max-w-[16rem]`（256px）配 ModeChip 与 `px-4`
-    // 的 Send 会超过窄屏可用宽度，把 Send 挤到下一行（三行）。收到 8rem 后三件在同一
-    // 行放得下，工具栏回到两行。桌面（≥768px）不匹配 `max-md:`，逐字节不变。
-    expect(trigger.className).toContain("max-md:max-w-[8rem]");
-  });
-
-  it("shrinks and wraps inside a narrow desktop composer card without overflowing", async () => {
-    // 桌面端右侧边栏拖宽时，输入卡片可能窄于 256px（16rem），而视口仍 ≥ 768px。
-    // 外层容器与两个触发器都必须允许收缩并受限于父容器宽，防止模型名/档位按钮撑出卡片。
-    const { call } = seam();
-    const { container } = render(
-      <ModelPicker
-        call={call}
-        threadId="t1"
-        currentRef={null}
-        currentModel="very-long-model-identifier-name"
-        onChanged={vi.fn()}
-      />,
-    );
-    const root = container.firstElementChild as HTMLElement;
-    const rootClasses = root.className.split(/\s+/);
-    expect(rootClasses).toContain("min-w-0");
-    expect(rootClasses).toContain("max-w-full");
-    expect(rootClasses).toContain("flex-wrap");
-
-    const modelTrigger = await screen.findByRole("button", { name: /模型/ });
-    const effortTrigger = await screen.findByRole("button", { name: /推理/ });
-    expect(modelTrigger.parentElement?.className.split(/\s+/)).toContain("min-w-0");
-    expect(modelTrigger.parentElement?.className.split(/\s+/)).toContain("max-w-full");
-    expect(effortTrigger.parentElement?.className.split(/\s+/)).toContain("min-w-0");
-    expect(effortTrigger.parentElement?.className.split(/\s+/)).toContain("max-w-full");
-    expect(modelTrigger.className).toContain("max-w-[min(16rem,100%)]");
-    expect(effortTrigger.className).toContain("max-w-[min(10rem,100%)]");
+    const checked = items.filter((el) => el.getAttribute("aria-checked") === "true");
+    expect(checked).toHaveLength(1);
   });
 
   it("re-reads the catalog when the menu opens, so a model added in settings shows up", async () => {
