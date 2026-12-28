@@ -177,6 +177,12 @@ impl Sidecar {
         }
     }
 
+    /// 取某槽位的句柄，未登记时返回带槽位名的错误。
+    fn slot_cell(&self, slot: &ProfileKey) -> Result<Arc<Mutex<Option<CommandChild>>>, String> {
+        self.slot(slot)
+            .ok_or_else(|| format!("sidecar not running for slot `{}`", slot.as_str()))
+    }
+
     /// 取某槽位的锁，不创建。外层锁在这里**立刻释放**。
     fn slot(&self, key: &ProfileKey) -> Option<Arc<Mutex<Option<CommandChild>>>> {
         self.slots
@@ -399,22 +405,15 @@ fn slot_key(raw: &str) -> ProfileKey {
     }
 }
 
-fn write_line(state: &Sidecar, slot: &ProfileKey, value: &serde_json::Value) -> Result<(), String> {
-    let mut buf = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    buf.push(b'\n');
-    write_bytes(state, slot, &buf)
-}
-
-/// 把一段已编码的字节写进槽位的 stdin。
+/// 在 blocking 线程池内把已编码的字节写进槽位 stdin（只在非 async 上下文调用）。
 ///
-/// 与 [`write_line`] 共用同一把槽位锁与同一条"槽位必须有活进程"的判定：一条
-/// 已编码的帧必须和业务写入走同一条路径，否则"进程还在不在"会被判两次、也可能
-/// 判得不一样。
-fn write_bytes(state: &Sidecar, slot: &ProfileKey, buf: &[u8]) -> Result<(), String> {
-    // 外层锁已在这一行内释放；下面只持本槽位的锁。
-    let cell = state
-        .slot(slot)
-        .ok_or_else(|| format!("sidecar not running for slot `{}`", slot.as_str()))?;
+/// 与 [`write_line_async`] 共用同一把槽位锁与同一条"槽位必须有活进程"的判定：
+/// 取锁与 `child.write` 都在这里，调用方负责把它放进 `spawn_blocking`。
+fn write_child_locked(
+    cell: &Arc<Mutex<Option<CommandChild>>>,
+    slot: &ProfileKey,
+    buf: &[u8],
+) -> Result<(), String> {
     let mut guard = cell.lock().map_err(|e| e.to_string())?;
     let child = guard
         .as_mut()
@@ -422,9 +421,32 @@ fn write_bytes(state: &Sidecar, slot: &ProfileKey, buf: &[u8]) -> Result<(), Str
     child.write(buf).map_err(|e| e.to_string())
 }
 
+/// 把一条 JSON-RPC 帧异步写入槽位 stdin。
+///
+/// 序列化在调用线程完成（轻量 CPU 活），真正的阻塞 IO——取槽位锁 +
+/// `child.write`——交给 tokio blocking 线程池，主线程（`WKURLSchemeHandler`
+/// 调用栈）不再被远端 SSH 管道背压拖住。写顺序仍由每槽位的 `Mutex` 串行保护：
+/// 同一槽位的并发帧不会字节交错。
+async fn write_line_async(
+    state: &Sidecar,
+    slot: &ProfileKey,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let mut buf = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    buf.push(b'\n');
+
+    // 外层表锁只持极短时间；只把槽位 `Arc` 交给 blocking 线程。
+    let cell = state.slot_cell(slot)?;
+    let slot_name = slot.as_str().to_string();
+    let key = slot.clone();
+    tokio::task::spawn_blocking(move || write_child_locked(&cell, &key, &buf))
+        .await
+        .map_err(|e| format!("write task failed (slot `{slot_name}`): {e}"))?
+}
+
 /// Frontend → sidecar: write one JSON-RPC request line.
 #[tauri::command]
-pub fn rpc(
+pub async fn rpc(
     state: State<'_, Sidecar>,
     slot: String,
     id: u64,
@@ -432,26 +454,29 @@ pub fn rpc(
     params: serde_json::Value,
 ) -> Result<(), String> {
     let key = slot_key(&slot);
-    write_line(
+    write_line_async(
         &state,
         &key,
         &serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
     )
+    .await
 }
 
 /// Frontend → sidecar: reply to a reverse request (permission approval).
 #[tauri::command]
-pub fn rpc_respond(
+pub async fn rpc_respond(
     state: State<'_, Sidecar>,
     slot: String,
     id: String,
     result: serde_json::Value,
 ) -> Result<(), String> {
-    write_line(
+    let key = slot_key(&slot);
+    write_line_async(
         &state,
-        &slot_key(&slot),
+        &key,
         &serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}),
     )
+    .await
 }
 
 /// How long to wait before respawning a sidecar that exited, given how many
@@ -2325,16 +2350,170 @@ mod tests {
     #[test]
     fn writing_to_an_unknown_slot_is_an_error_not_a_silent_misdelivery() {
         let state = Sidecar::new();
-        let result = write_line(
+        let result = tauri::async_runtime::block_on(write_line_async(
             &state,
             &ProfileKey::Remote("nobody-home".into()),
             &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
-        );
+        ));
         let err = result.expect_err("unknown slot must fail");
         assert!(
             err.contains("nobody-home"),
             "error must name the slot so the UI can tell which project broke: {err}"
         );
+    }
+
+    /// 读一行 `cat` 回显的 stdout 字节（测试辅助）。
+    #[cfg(unix)]
+    async fn read_echo_line(rx: &mut tauri::async_runtime::Receiver<CommandEvent>) -> Vec<u8> {
+        loop {
+            match rx.recv().await {
+                Some(CommandEvent::Stdout(bytes)) => break bytes,
+                Some(_) => continue,
+                None => panic!("cat exited before echoing the written line"),
+            }
+        }
+    }
+
+    /// `rpc` / `rpc_respond` 的异步命令路径：真实写入一整行 JSON + `\n`，
+    /// 未知槽位返回带槽位名的错误。
+    ///
+    /// 用 shell 插件在 mock app 上起一个 `cat` 子进程充当"sidecar 的 stdin"：
+    /// `cat` 会把写进去的字节原样回显到 stdout，使测试验证的是真实的 pipe 写入
+    /// 路径（序列化、追加换行、取槽位锁、`child.write`），而不是 mock 出来的
+    /// `CommandChild`（它的字段私有，无法构造）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_async_writes_complete_line_and_errors_on_unknown_slot() {
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_shell::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with the shell plugin");
+        app.manage(Sidecar::new());
+
+        let (mut rx, child) = app
+            .shell()
+            .command("cat")
+            .spawn()
+            .expect("spawn cat as a stand-in sidecar");
+        app.state::<Sidecar>()
+            .set_slot(ProfileKey::Local, Arc::new(Mutex::new(Some(child))));
+
+        // rpc 路径：写入一条 JSON-RPC 请求行。
+        rpc(
+            app.state::<Sidecar>(),
+            "local".into(),
+            7,
+            "ping".into(),
+            json!({ "x": 1 }),
+        )
+        .await
+        .expect("rpc write must succeed");
+        let echoed = tokio::time::timeout(Duration::from_secs(5), read_echo_line(&mut rx))
+            .await
+            .expect("timed out waiting for cat to echo the rpc line");
+        assert!(
+            echoed.ends_with(b"\n"),
+            "a written frame must end with a newline: {:?}",
+            String::from_utf8_lossy(&echoed)
+        );
+        let value: Value =
+            serde_json::from_slice(&echoed).expect("echoed bytes must be one JSON frame");
+        assert_eq!(
+            value,
+            json!({"jsonrpc":"2.0","id":7,"method":"ping","params":{"x":1}})
+        );
+
+        // rpc_respond 路径：写入一条对反向请求的应答行。
+        rpc_respond(
+            app.state::<Sidecar>(),
+            "local".into(),
+            "req-1".into(),
+            json!({ "ok": true }),
+        )
+        .await
+        .expect("rpc_respond write must succeed");
+        let echoed = tokio::time::timeout(Duration::from_secs(5), read_echo_line(&mut rx))
+            .await
+            .expect("timed out waiting for cat to echo the rpc_respond line");
+        let value: Value =
+            serde_json::from_slice(&echoed).expect("echoed bytes must be one JSON frame");
+        assert_eq!(
+            value,
+            json!({"jsonrpc":"2.0","id":"req-1","result":{"ok":true}})
+        );
+
+        // 未知槽位：两个命令都必须报错，且错误里带上槽位名。
+        for err in [
+            rpc(
+                app.state::<Sidecar>(),
+                "nobody-home".into(),
+                1,
+                "ping".into(),
+                json!({}),
+            )
+            .await
+            .expect_err("rpc must reject an unknown slot"),
+            rpc_respond(
+                app.state::<Sidecar>(),
+                "nobody-home".into(),
+                "req-1".into(),
+                json!({}),
+            )
+            .await
+            .expect_err("rpc_respond must reject an unknown slot"),
+        ] {
+            assert!(
+                err.contains("nobody-home"),
+                "error must name the slot so the UI can tell which project broke: {err}"
+            );
+        }
+
+        // 结束 cat：取走句柄并 kill，避免测试留下孤儿进程。
+        if let Ok(cell) = app.state::<Sidecar>().slot_cell(&ProfileKey::Local) {
+            if let Some(child) = cell.lock().unwrap().take() {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    /// 异步命令不得占住异步执行器线程等待槽位锁。
+    ///
+    /// 让另一个线程持住槽位锁 200ms（模拟慢写入 / 远端 SSH 管道背压），再在
+    /// 50ms 超时内轮询 `write_line_async`：若阻塞写发生在当前 async 线程里，
+    /// 轮询会卡到锁释放后直接完成（得到 `Ok(Err(...))`）；只有把阻塞写交给
+    /// `spawn_blocking`，future 才会在等待期间保持 pending、让超时先触发。
+    #[tokio::test]
+    async fn write_line_async_yields_the_executor_while_the_slot_lock_is_busy() {
+        let state = Sidecar::new();
+        let cell: Arc<Mutex<Option<CommandChild>>> = Arc::new(Mutex::new(None));
+        state.set_slot(ProfileKey::Local, Arc::clone(&cell));
+
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let cell = Arc::clone(&cell);
+            std::thread::spawn(move || {
+                let _guard = cell.lock().unwrap();
+                acquired_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            })
+        };
+        acquired_rx.recv().unwrap();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(50),
+            write_line_async(
+                &state,
+                &ProfileKey::Local,
+                &json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
+            ),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "the write must yield to the executor instead of blocking it on the slot lock; got {outcome:?}"
+        );
+
+        holder.join().unwrap();
     }
 
     /// 槽位状态只反映该槽位，不会因别的槽位有空句柄而误报。
