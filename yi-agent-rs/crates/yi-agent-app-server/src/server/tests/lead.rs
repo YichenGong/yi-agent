@@ -2520,23 +2520,40 @@ async fn ask_lead_via_inbox(
 ///
 /// 响应本身是否成功不在本 helper 判定——调用方只关心它是否**被接受**(拿到
 /// 不是 `-32011`/`-32012` 的错误就算)与「重置钩子有没有跑」。
+///
+/// `-32012 turn already in progress` 要**等它结束再重发**:调用前刚由
+/// `lead_send_message` / `ask_lead` 拉起的那一轮是异步的,投递返回时它可能
+/// 还在运行(本 helper 之前直接断言「必须被接受」,CI 并发时偶发红:实测
+/// v0.1.28 的 main pipeline `ci-push` 在 0.625s 处报
+/// `turn already in progress: thread-plain-a`,单跑 3 次全过)。被 `-32012`
+/// 拒绝的 `turn/start` 没有副作用(没起轮、没跑重置钩子),所以隔 25ms
+/// 重试直到接受是正确的等待方式。
 async fn user_turn_start(h: &mut Harness, thread_id: &str, text: &str) {
-    let v = rpc(
-        h,
-        9_100,
-        "turn/start",
-        serde_json::json!({
-            "threadId": thread_id,
-            "input": [{"type": "text", "text": text}]
-        }),
-    )
-    .await;
-    if let Some(error) = v.get("error") {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
+        let v = rpc(
+            h,
+            9_100,
+            "turn/start",
+            serde_json::json!({
+                "threadId": thread_id,
+                "input": [{"type": "text", "text": text}]
+            }),
+        )
+        .await;
+        let Some(error) = v.get("error") else {
+            return;
+        };
         let code = error.get("code").and_then(serde_json::Value::as_i64);
+        if code == Some(-32012) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
         assert!(
             code != Some(-32011) && code != Some(-32012),
             "a user turn on {thread_id} must be accepted, got {v}"
         );
+        return;
     }
 }
 
