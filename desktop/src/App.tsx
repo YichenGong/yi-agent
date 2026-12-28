@@ -2467,6 +2467,7 @@ export default function App() {
     groups: sess.groups,
     pinned: sess.pinned,
     currentId: sess.currentId,
+    summaryVersion,
     activeSlotRef,
     switchSlotRef: switchSlotForIslandRef,
     selectThread,

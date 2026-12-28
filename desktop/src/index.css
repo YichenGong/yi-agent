@@ -558,6 +558,17 @@ html[data-platform="windows"] {
   white-space: nowrap;
 }
 /*
+ * 侧栏会话行：屏外历史会话行跳过布局与绘制（`content-visibility: auto`），
+ * 长会话列表滚动/重排时只算视口内的行。`contain-intrinsic-size: auto 36px`
+ * 给屏外行一个 36px 的占位估计（与单行会话行实际高度一致），并记住上次真实
+ * 尺寸（`auto` 关键字），滚动条比例与键盘导航不受影响。macOS WKWebView 原生支持。
+ */
+[data-thread-row] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 36px;
+}
+
+/*
  * 手机端长按（= 右键）的前提：按住会话行时，iOS 会先弹文字选择 / 放大镜 callout，
  * 把长按手势整个抢走——`useLongPress` 便永远等不到那 500ms。这三条把原生手势关掉，
  * 长按才是「打开菜单」而不是「选中文字」。

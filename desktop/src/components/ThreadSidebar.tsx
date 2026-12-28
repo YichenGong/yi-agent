@@ -354,7 +354,7 @@ function PullRefreshIndicator({ state }: { state: PullToRefreshState }) {
   );
 }
 
-export function ThreadSidebar({
+export const ThreadSidebar = memo(function ThreadSidebar({
   groups,
   workspaces,
   currentId,
@@ -2850,4 +2850,4 @@ export function ThreadSidebar({
       />
     </aside>
   );
-}
+});
