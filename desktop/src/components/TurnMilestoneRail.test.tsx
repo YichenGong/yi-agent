@@ -152,6 +152,21 @@ function activeTickIds(container: HTMLElement): string[] {
     .map((el) => el.getAttribute("data-turn-milestone-tick") ?? "");
 }
 
+/** 构造一个独立于 React 渲染树的 transcript scroller 节点（用于模拟 ref 晚挂载）。 */
+function buildScrollerDom(rows: number): HTMLDivElement {
+  const scroller = document.createElement("div");
+  scroller.setAttribute("data-transcript-scroller", "");
+  const content = document.createElement("div");
+  content.setAttribute("data-transcript-content", "");
+  for (let i = 0; i < rows; i += 1) {
+    const row = document.createElement("div");
+    row.setAttribute("data-item-index", String(i));
+    content.appendChild(row);
+  }
+  scroller.appendChild(content);
+  return scroller;
+}
+
 describe("TurnMilestoneRail", () => {
   it("renders nothing when mobile, empty milestones, or left slack is below threshold", () => {
     const scrollerRef = { current: null };
@@ -622,6 +637,82 @@ describe("TurnMilestoneRail", () => {
     fireEvent.click(container.querySelector<HTMLElement>('[data-turn-milestone-tick="user-t2"]')!);
     expect(onJump).toHaveBeenCalledWith(milestones[1]);
     expect(container.querySelector("[data-turn-milestone-popover]")).toBeNull();
+  });
+
+  it("measures the slack and attaches tracking when scrollerRef.current attaches after mount", () => {
+    const frames = mockAnimationFrames();
+    const observed: Element[] = [];
+    class FakeResizeObserver {
+      observe(target: Element) {
+        observed.push(target);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    const scrollerRef: { current: HTMLDivElement | null } = { current: null };
+    const { container, unmount } = render(
+      <TurnMilestoneRail
+        milestones={makeMilestones(10)}
+        scrollerRef={scrollerRef}
+        isMobile={false}
+        onJump={vi.fn()}
+      />,
+    );
+    // 首帧 ref 为空：未测量到空白 → 轨道不渲染；有界 rAF 重试已排上
+    expect(container.querySelector("[data-turn-milestone-rail]")).toBeNull();
+    expect(frames.queue.length).toBeGreaterThan(0);
+
+    // DOM 节点晚挂载（不触发 rail 重渲染，只写 ref.current）
+    const scroller = buildScrollerDom(30);
+    document.body.appendChild(scroller);
+    scroller.querySelector<HTMLElement>("[data-transcript-content]")!.getBoundingClientRect = () =>
+      domRect(0, 140, 400, 320);
+    installScrollerGeometry(scroller, 12);
+    // alias geometry 默认 scroller left=0；这里改成 20，使 slack = 140 - 20 = 120
+    scroller.getBoundingClientRect = () => domRect(0, 20, 600, 320);
+    scrollerRef.current = scroller;
+
+    frames.flush();
+    const rail = container.querySelector<HTMLElement>("[data-turn-milestone-rail]");
+    expect(rail).toBeTruthy();
+    // 140 - 20 = 120 → min(floor(60) - 10, 92) = 50
+    expect((rail!.parentElement as HTMLElement).style.paddingLeft).toBe("50px");
+    expect(observed).toContain(scroller);
+    expect(observed).toContain(scroller.querySelector("[data-transcript-content]"));
+
+    // 滚动追踪监听也已挂上：几何变化 + scroll 后 rAF flush 更新活跃轮次
+    expect(activeTickIds(container)).toEqual(["user-t5"]);
+    installScrollerGeometry(scroller, 27);
+    fireEvent.scroll(scroller);
+    frames.flush();
+    expect(activeTickIds(container)).toEqual(["user-t10"]);
+
+    scroller.remove();
+    unmount();
+  });
+
+  it("stops retrying when scrollerRef.current never attaches", () => {
+    const frames = mockAnimationFrames();
+    const scrollerRef: { current: HTMLDivElement | null } = { current: null };
+    const { container, unmount } = render(
+      <TurnMilestoneRail
+        milestones={makeMilestones(3)}
+        scrollerRef={scrollerRef}
+        isMobile={false}
+        onJump={vi.fn()}
+        leftSlackOverride={100}
+      />,
+    );
+
+    for (let i = 0; i < 80; i += 1) frames.flush();
+    // 有界重试：耗尽后不再排新帧，不会无限 rAF 循环
+    expect(frames.queue.length).toBe(0);
+    expect(container.querySelector("[data-turn-milestone-rail]")).toBeTruthy();
+    expect(activeTickIds(container)).toEqual([]);
+
+    unmount();
   });
 
   it("uses the English i18n strings and duration format when locale is en", () => {

@@ -19,6 +19,8 @@ export const MAX_RAIL_TICKS = 32;
 const HOVER_CLOSE_DELAY_MS = 140;
 /** 视口上沿往下 24px 内的行视为「刚滚出视口」，不参与活跃轮次判定。 */
 const VISIBLE_EDGE_PX = 24;
+/** ref 晚挂载时最多轮询的帧数（约 0.5s），避免无限 rAF 循环。 */
+const MAX_SCROLLER_ATTACH_RETRIES = 30;
 
 export interface TurnMilestoneRailProps {
   milestones: ReadonlyArray<TurnMilestone>;
@@ -90,6 +92,47 @@ function findByMilestoneAttr(
   );
 }
 
+/**
+ * 解析 `scrollerRef.current`：挂载时 ref 尚为空（DOM 节点晚挂载）时用有界 rAF 轮询等待
+ * 节点出现；命中后触发一次重渲染，让依赖 scroller 的测量 / 滚动追踪副作用重跑。
+ * 轮询在卸载或依赖变化时取消，最多 `MAX_SCROLLER_ATTACH_RETRIES` 帧。
+ */
+function useScrollerElement(scrollerRef: RefObject<HTMLDivElement | null>): HTMLDivElement | null {
+  const attached = scrollerRef.current;
+  const [resolved, setResolved] = useState<HTMLDivElement | null>(attached);
+
+  useEffect(() => {
+    const current = scrollerRef.current;
+    if (current !== null) {
+      if (current !== resolved) setResolved(current);
+      return;
+    }
+    let cancelled = false;
+    let frameId: number | null = null;
+    let attempts = 0;
+    const poll = () => {
+      frameId = null;
+      if (cancelled) return;
+      const el = scrollerRef.current;
+      if (el !== null) {
+        setResolved(el);
+        return;
+      }
+      if (attempts < MAX_SCROLLER_ATTACH_RETRIES) {
+        attempts += 1;
+        frameId = window.requestAnimationFrame(poll);
+      }
+    };
+    frameId = window.requestAnimationFrame(poll);
+    return () => {
+      cancelled = true;
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+    };
+  }, [scrollerRef, attached, resolved]);
+
+  return attached ?? resolved;
+}
+
 export function TurnMilestoneRail({
   milestones,
   scrollerRef,
@@ -106,13 +149,14 @@ export function TurnMilestoneRail({
   const navRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const seenIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const scrollerEl = useScrollerElement(scrollerRef);
 
   const leftSlack = leftSlackOverride ?? measuredSlack;
 
   // §3.2：观测 scroller 与居中内容列的几何，计算左侧可用空白宽度。
   useEffect(() => {
     if (leftSlackOverride !== undefined || isMobile) return;
-    const scroller = scrollerRef.current;
+    const scroller = scrollerEl;
     if (scroller === null) return;
 
     const measure = () => {
@@ -139,11 +183,11 @@ export function TurnMilestoneRail({
       observer?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [scrollerRef, isMobile, leftSlackOverride, milestones.length]);
+  }, [scrollerEl, isMobile, leftSlackOverride, milestones.length]);
 
   // §3.4：passive scroll + rAF 节流追踪当前视口所处轮次。
   useEffect(() => {
-    const scroller = scrollerRef.current;
+    const scroller = scrollerEl;
     if (scroller === null || milestones.length === 0) {
       setActiveId(null);
       return;
@@ -166,7 +210,7 @@ export function TurnMilestoneRail({
       scroller.removeEventListener("scroll", onScroll);
       if (frameId !== null) window.cancelAnimationFrame(frameId);
     };
-  }, [scrollerRef, milestones]);
+  }, [scrollerEl, milestones]);
 
   // §4：切换会话（新旧里程碑 id 完全无交集）时自动收起浮层；同一会话追加轮次保持展开。
   useEffect(() => {
