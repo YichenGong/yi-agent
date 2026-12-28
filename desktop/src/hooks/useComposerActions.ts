@@ -688,6 +688,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       const optimisticClearDraftText = draftThread.text === text;
       const optimisticClearDraftFiles =
         attachmentsOverride === undefined && files.length > 0;
+      const optimisticClearDraftQuotes = draftQuotes.length > 0;
       if (optimisticClearDraftText) {
         updateDraft?.((d) => ({ ...d, cwd, text: "", links: [] }));
       } else {
@@ -695,6 +696,13 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       }
       if (optimisticClearDraftFiles) {
         setPending((prev) =>
+          prev[DRAFT_ATTACHMENT_KEY]?.length
+            ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
+            : prev,
+        );
+      }
+      if (optimisticClearDraftQuotes) {
+        setPendingQuotes((prev) =>
           prev[DRAFT_ATTACHMENT_KEY]?.length
             ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
             : prev,
@@ -741,6 +749,13 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
           setPending((prev) =>
             (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
               ? { ...prev, [DRAFT_ATTACHMENT_KEY]: files }
+              : prev,
+          );
+        }
+        if (optimisticClearDraftQuotes) {
+          setPendingQuotes((prev) =>
+            (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
+              ? { ...prev, [DRAFT_ATTACHMENT_KEY]: draftQuotes }
               : prev,
           );
         }
@@ -997,11 +1012,9 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
           id: q.id,
           itemId: q.itemId,
           text: q.text,
-          ...(typeof q.comment === "string" && q.comment.trim() !== ""
-            ? { comment: q.comment }
-            : {}),
-          ...(typeof q.prefix === "string" ? { prefix: q.prefix } : {}),
-          ...(typeof q.suffix === "string" ? { suffix: q.suffix } : {}),
+          ...(q.comment !== undefined ? { comment: q.comment } : {}),
+          ...(q.prefix !== undefined ? { prefix: q.prefix } : {}),
+          ...(q.suffix !== undefined ? { suffix: q.suffix } : {}),
         })),
         // 没有链接时保持 dst 基线形状 `{ type: "text", text }`（不凭空多一个空数组）。
         wireLinks.length > 0

@@ -1303,12 +1303,19 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
     };
   }
 
-  it("clears draft text and __draft__ attachments before listModels/newThread resolves", async () => {
+  it("clears draft text, __draft__ attachments and draft quotes before listModels/newThread resolves", async () => {
     const file = makeFile("doc.md");
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      textOffset: 0,
+    };
     let resolveNewThread!: (id: string | null) => void;
     const h = makeDraftHarness({
       text: "hello draft",
       files: [file],
+      quotes: [quote],
       newThread: () => new Promise<string | null>((r) => { resolveNewThread = r; }),
     });
     requestSpy(h.deps).mockResolvedValueOnce({ models: [] }).mockResolvedValueOnce({});
@@ -1321,6 +1328,7 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
     expect(h.draft().text).toBe("");
     expect(h.draft().links).toEqual([]);
     expect(h.pending()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+    expect(h.pendingQuotes()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
 
     // Let `await listModels(...)` settle so `newThread` is actually invoked.
     await act(async () => {

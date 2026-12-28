@@ -33,7 +33,14 @@ export interface SideChatPanelProps {
   /** 同一引用重复发起时递增，驱动输入框重新聚焦。 */
   quoteRevision?: number;
   onClearQuote: () => void;
-  onSubmit: (text: string) => Promise<unknown> | unknown;
+  /**
+   * 提交一轮旁支消息（带待发引用时 `text` 是格式化后的 `> 引用\n\n问题`）。
+   *
+   * 第二个参数是输入框里的**原始问题**：hook 失败恢复草稿时写回它，不能把
+   * `> 引用\n\n问题` 灌回输入框造成重复引用。草稿清空/恢复也由 hook 按该快照
+   * 判断，只有提交期间用户没改动草稿时才动作。
+   */
+  onSubmit: (text: string, rawDraft?: string) => Promise<unknown> | unknown;
   /**
    * 旁支作用域命令（`/back`、`/side-close`、`/help`、`/config`、`/usage`）。
    *
@@ -118,7 +125,7 @@ export function SideChatPanel({
     !opening &&
     !running &&
     (hasQuote || text.trim().length > 0) &&
-    policy.action === "sendSide";
+    (policy.action === "sendSide" || policy.action === "executeSideCommand");
   const blockedReason =
     policy.action === "blocked" ? (policy.reason ?? null) : null;
 
@@ -148,7 +155,8 @@ export function SideChatPanel({
         : question;
     submittingRef.current = true;
     try {
-      const result = await onSubmit(payload);
+      // 传原始问题作为第二个参数：失败恢复草稿时用原文，不用带引用的格式化 payload。
+      const result = await onSubmit(payload, question);
       // `false` = 服务端未受理（如运行中/断连/失败）：保留引用卡片并恢复输入文本。
       if (result === false) {
         if (latestTextRef.current === question) {

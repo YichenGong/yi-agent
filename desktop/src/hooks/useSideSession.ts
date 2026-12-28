@@ -77,8 +77,13 @@ export interface UseSideSession {
   error: string | null;
   /** 打开（可带首问）。返回是否受理。 */
   open: (question: string) => Promise<boolean>;
-  /** 提交一轮新问题。运行中拒绝并保留草稿；返回是否被服务端受理。 */
-  submit: (text: string) => Promise<boolean>;
+  /**
+   * 提交一轮新问题。运行中拒绝并保留草稿；返回是否被服务端受理。
+   *
+   * `rawDraft` 是输入框里的原始草稿（带待发引用时与格式化后的 `text` 不同）；
+   * 失败时仅在提交期间用户没有改动草稿的前提下恢复它，避免把 `> 引用` 灌回输入框。
+   */
+  submit: (text: string, rawDraft?: string) => Promise<boolean>;
   /** 停止当前轮（不销毁旁问）。 */
   stop: () => Promise<void>;
   /** 退出并销毁（`/back`、切会话、切项目、关开关、真正卸载统一走这里）。 */
@@ -279,7 +284,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
   );
 
   const submit = useCallback(
-    async (text: string): Promise<boolean> => {
+    async (text: string, rawDraft?: string): Promise<boolean> => {
       const current = activeRef.current;
       if (current === null) return false;
       if (current.running || submitting.current) {
@@ -298,6 +303,10 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         }));
         return false;
       }
+      // 提交时的草稿快照：只有提交期间用户没有改动草稿（prev.draft 仍等于快照）
+      // 才允许成功清稿 / 失败恢复。带引用时 `rawDraft` 是用户原问题，`text` 是
+      // 格式化 payload —— 恢复草稿只能用 rawDraft，不能把 `> 引用` 灌回输入框。
+      const draftSnapshot = rawDraft ?? text;
       const myRev = rev.current;
       submitting.current = true;
       try {
@@ -311,7 +320,8 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         turnId.current = res.turn_id ?? null;
         patch((prev) => ({
           ...prev,
-          draft: "",
+          // 在途期间用户键入的新草稿不能被清掉。
+          ...(prev.draft === draftSnapshot ? { draft: "" } : {}),
           running: true,
           stopping: false,
           status: "running",
@@ -322,10 +332,11 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
       } catch (e) {
         if (rev.current !== myRev) return false;
         submitting.current = false;
-        // 失败保留草稿与正文，用户可以改一改再发。
+        // 失败保留草稿与正文，用户可以改一改再发。恢复的是原始草稿（不是带引用
+        // 的格式化 payload），且不覆盖在途新编辑。
         patch((prev) => ({
           ...prev,
-          draft: text,
+          ...(prev.draft === draftSnapshot ? { draft: draftSnapshot } : {}),
           running: false,
           error: { message: formatError(e), reason: null },
         }));

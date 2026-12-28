@@ -575,7 +575,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           panelRailRows.length > 0 || proc.processes.length > 0
             ? "text-fg-muted"
             : "text-fg-subtle"
-        } ${sess.panelOpen ? "bg-raised/40" : ""}`}
+        } ${!sidePanelActive && sess.panelOpen ? "bg-raised/40" : ""}`}
       >
         <svg
           viewBox="0 0 16 16"
@@ -1546,7 +1546,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               pendingSideQuote={pendingSideQuote}
               quoteRevision={sideQuoteRevision}
               onClearQuote={onClearSideQuote}
-              onSubmit={(text) => sideSessionRef.current.submit(text)}
+              onSubmit={(text, rawDraft) =>
+                sideSessionRef.current.submit(text, rawDraft)
+              }
               onSideCommand={runSideCommand}
               supported={composerConversation.supported}
               canControl={sideCanControl}

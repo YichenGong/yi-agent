@@ -343,6 +343,9 @@ describe("useSideSession", () => {
     await act(async () => {
       await result.current.open("");
     });
+    act(() => {
+      result.current.setDraft("retry me");
+    });
 
     let ok = true;
     await act(async () => {
@@ -352,6 +355,91 @@ describe("useSideSession", () => {
     expect(ok).toBe(false);
     expect(result.current.active?.draft).toBe("retry me");
     expect(result.current.active?.error?.message).toContain("boom");
+  });
+
+  it("submit does not clear a draft edited while turnStart is in flight", async () => {
+    const pending = deferred<unknown>();
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+      "side/turnStart": () => pending.promise,
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+    act(() => {
+      result.current.setDraft("first question");
+    });
+
+    let ok: boolean | null = null;
+    act(() => {
+      void result.current.submit("first question").then((v) => (ok = v));
+    });
+    act(() => {
+      result.current.setDraft("next draft");
+    });
+    await act(async () => {
+      pending.resolve({ side_id: "s1", turn_id: "turn-1" });
+      await Promise.resolve();
+    });
+
+    expect(ok).toBe(true);
+    expect(result.current.active?.running).toBe(true);
+    expect(result.current.active?.draft).toBe("next draft");
+  });
+
+  it("submit restores the raw question, not the formatted quoted payload, on failure", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+      "side/turnStart": () => {
+        throw new Error("boom");
+      },
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+    act(() => {
+      result.current.setDraft("my question");
+    });
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.submit("> quoted excerpt\n\nmy question", "my question");
+    });
+
+    expect(ok).toBe(false);
+    expect(result.current.active?.draft).toBe("my question");
+  });
+
+  it("submit restores the raw question after a failure that follows an in-flight edit only if draft is unchanged", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+      "side/turnStart": () => {
+        throw new Error("boom");
+      },
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+
+    // 用户在提交前已把草稿改成别的内容：失败不能覆盖它。
+    act(() => {
+      result.current.setDraft("newer edit");
+    });
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.submit("old question");
+    });
+    expect(ok).toBe(false);
+    expect(result.current.active?.draft).toBe("newer edit");
   });
 
   it("submit resolves false when there is no active side", async () => {

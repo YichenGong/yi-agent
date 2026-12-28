@@ -2720,10 +2720,14 @@ export default function App() {
     tone: "error" | "warn" | "info";
     text: string;
   } | null = (() => {
-    if (activeSide !== null) {
+    if (!isMobile && (activeSide !== null || sideSession.phase === "opening")) {
       // 桌面端侧边聊天是右侧独立面板：旁支的提示/错误由面板自己展示，不串到
-      // 左边主输入区（两边的反馈各归各）。移动端整页切换时仍在同一输入区上。
-      if (!isMobile) return null;
+      // 左边主输入区（两边的反馈各归各）。`opening` 阶段面板已经挂载（含打开
+      // 失败横幅），同样由面板负责，避免同一句提示两边各显示一遍。
+      return null;
+    }
+    if (activeSide !== null) {
+      // 移动端整页切换时旁支提示仍在同一输入区上。
       if (activeSide.notice !== null) return { tone: "info", text: activeSide.notice };
       if (!sideCanControl) {
         // 只读设备：说明**为什么**发不出去，而不是让用户对着灰按钮猜。
@@ -2922,9 +2926,12 @@ export default function App() {
 
   // 切会话 / 切换到草稿态时：清掉上一条会话的激活态（引用列表按桶隔离，但激活
   // 指针与评论浮层不应跨会话残留）。
+  // 待发侧边引用也必须跟着桶走：若 `side/open` 失败时 active 一直为 null，
+  // `prevSideIdRef` 不会清它；不在这里清，旧线程的引用会泄漏到新线程的侧边面板。
   useEffect(() => {
     setActiveQuoteId(null);
     setQuoteFocusRequest(null);
+    setPendingSideQuote(null);
   }, [quoteBucketKey]);
 
   // 被编辑/激活的引用从当前桶里消失（移除或发送成功）时，同步清掉激活指针。

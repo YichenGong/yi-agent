@@ -117,7 +117,10 @@ describe("SideChatPanel", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() =>
-      expect(onSubmit).toHaveBeenCalledWith("> quoted excerpt\n\nwhy does this happen?"),
+      expect(onSubmit).toHaveBeenCalledWith(
+        "> quoted excerpt\n\nwhy does this happen?",
+        "why does this happen?",
+      ),
     );
     await waitFor(() => expect(onClearQuote).toHaveBeenCalledTimes(1));
   });
@@ -127,7 +130,7 @@ describe("SideChatPanel", () => {
     const { onSubmit, onClearQuote } = renderPanel({ pendingSideQuote: quote });
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await waitFor(() =>
-      expect(onSubmit).toHaveBeenCalledWith("> line one\n> line two"),
+      expect(onSubmit).toHaveBeenCalledWith("> line one\n> line two", ""),
     );
     await waitFor(() => expect(onClearQuote).toHaveBeenCalledTimes(1));
   });
@@ -144,7 +147,10 @@ describe("SideChatPanel", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() =>
-      expect(onSubmit).toHaveBeenCalledWith("> quoted excerpt\n\nmy question"),
+      expect(onSubmit).toHaveBeenCalledWith(
+        "> quoted excerpt\n\nmy question",
+        "my question",
+      ),
     );
     await waitFor(() => expect(input.value).toBe("my question"));
     expect(onClearQuote).not.toHaveBeenCalled();
@@ -196,6 +202,41 @@ describe("SideChatPanel", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     await waitFor(() => expect(input.value).toBe(""));
     expect(onDraftChange).toHaveBeenLastCalledWith("");
+  });
+
+  it("enables the Send button for valid side commands and dispatches them on click", async () => {
+    const { onSideCommand, onSubmit, onDraftChange } = renderPanel();
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "/usage" } });
+    const send = screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement;
+    expect(send.disabled).toBe(false);
+
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(onSideCommand).toHaveBeenCalledWith({
+        kind: "command",
+        name: "usage",
+        args: null,
+      }),
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(onDraftChange).toHaveBeenLastCalledWith("");
+  });
+
+  it("passes the raw question as the second argument when submitting a quoted message", async () => {
+    const quote: PendingSideQuote = { itemId: "a1", text: "quoted excerpt" };
+    const { onSubmit } = renderPanel({ pendingSideQuote: quote });
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "my question" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        "> quoted excerpt\n\nmy question",
+        "my question",
+      ),
+    );
   });
 
   it("blocks commands that are unsafe in a side conversation and keeps the draft", () => {

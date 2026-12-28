@@ -9356,6 +9356,43 @@ describe("App 旁支视图", () => {
     await waitFor(() => expect(screen.queryByTestId("side-quote-card")).toBeNull());
   });
 
+  it("does not leak a pending side quote into another thread after a failed side/open", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    await readyWithSide({ sideOpenError: { code: -32603, message: "open failed" } });
+    await injectAgentMessage("a1", "hello world");
+    reset();
+
+    const restore = selectInItem("a1", 0, 5);
+    try {
+      expect(await screen.findByTestId("selection-popover")).toBeTruthy();
+      fireEvent.click(screen.getByText("在侧边聊天中提问"));
+    } finally {
+      restore();
+    }
+    // `side/open` 失败：active 保持 null，待发引用原地保留供重试。
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    expect(screen.queryByTestId("side-chat-panel")).toBeNull();
+
+    // 切到另一条会话后重新打开侧边聊天：旧线程的待发引用不能带过来。
+    fireEvent.click(screen.getByText("two"));
+    await waitFor(() =>
+      expect(
+        clients[0].requests.some(
+          (r) =>
+            r.method === "thread/resume" &&
+            (r.params as { threadId?: string }).threadId === "t2",
+        ),
+      ).toBe(true),
+    );
+    state.sideOpenError = null;
+    await command("/side");
+    await waitSidePanel();
+    expect(screen.queryByTestId("side-quote-card")).toBeNull();
+  });
+
   /**
    * 划词「添加到对话」→ 输入框引用芯片 → `turn/start` 携带 quote block（不带
    * textOffset）→ 成功后芯片清空。这是 App 层端到端接线（spec §2.2–2.3）。
