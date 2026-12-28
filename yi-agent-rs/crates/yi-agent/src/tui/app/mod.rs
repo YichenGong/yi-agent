@@ -1408,6 +1408,7 @@ impl TuiApp {
                         next,
                         &mut self.loop_bk,
                         &mut self.io.title,
+                        self.env.config.focus_degraded,
                     );
                 }
             }

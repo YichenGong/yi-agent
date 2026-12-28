@@ -409,6 +409,8 @@ impl TuiLiveSettings {
             max_turns: effective.values.get("agent.max_turns").cloned(),
             compact_ratio: effective.values.get("compact.ratio").cloned(),
             notifications: effective.values.get("tui.notifications").cloned(),
+            notification_method: effective.values.get("tui.notification_method").cloned(),
+            notification_condition: effective.values.get("tui.notification_condition").cloned(),
             terminal_title: effective.values.get("tui.terminal_title").cloned(),
             sources: effective
                 .sources
@@ -455,6 +457,8 @@ struct TuiLiveView {
     max_turns: Option<serde_json::Value>,
     compact_ratio: Option<serde_json::Value>,
     notifications: Option<serde_json::Value>,
+    notification_method: Option<serde_json::Value>,
+    notification_condition: Option<serde_json::Value>,
     terminal_title: Option<serde_json::Value>,
     sources: std::collections::BTreeMap<String, &'static str>,
 }
@@ -530,7 +534,49 @@ pub struct TuiConfigSnapshot {
 impl TuiConfigSnapshot {
     /// Render the config for the transcript. `model` is the live model, so a
     /// `/model` switch shows up here without re-reading anything.
+    #[allow(dead_code)] // 保留向后兼容（测试仍用）；生产路径走 `render_with_live`。
     pub fn render(&self, model: &str) -> String {
+        self.render_core(
+            model,
+            self.mcp_master,
+            self.notifications,
+            &self.notification_method,
+            &self.notification_condition,
+            &self.effective_backend,
+        )
+    }
+
+    /// 运行期实时状态版渲染（供 `/config` 用）。
+    ///
+    /// 与 [`Self::render`] 相比，`mcp master`、通知的三个开关与解析后的后端
+    /// 改为取调用方传入的实时值，避免显示启动快照。
+    pub fn render_with_live(
+        &self,
+        model: &str,
+        mcp_master: bool,
+        controls: &TuiLiveControls,
+        effective_backend: &str,
+    ) -> String {
+        self.render_core(
+            model,
+            mcp_master,
+            controls.notifications,
+            controls.notification_method.as_str(),
+            controls.notification_condition.as_str(),
+            effective_backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_core(
+        &self,
+        model: &str,
+        mcp_master: bool,
+        notifications: bool,
+        notification_method: &str,
+        notification_condition: &str,
+        effective_backend: &str,
+    ) -> String {
         format!(
             "当前配置:\n  provider: {}\n  model: {}\n  workdir: {}\n  sandbox: {}\n  yolo: {}\n  max_turns: {}\n  compact_threshold: {}\n  mcp master: {}",
             self.provider,
@@ -540,17 +586,17 @@ impl TuiConfigSnapshot {
             if self.yolo { "on" } else { "off" },
             self.max_turns,
             self.compact_threshold,
-            if self.mcp_master { "on" } else { "off" },
+            if mcp_master { "on" } else { "off" },
         ) + &format!(
             "\n\n  terminal notify: {}（method={} → {}, condition={}）",
-            if self.notifications { "on" } else { "off" },
-            self.notification_method,
-            if self.effective_backend.is_empty() {
-                self.notification_method.as_str()
+            if notifications { "on" } else { "off" },
+            notification_method,
+            if effective_backend.is_empty() {
+                notification_method
             } else {
-                self.effective_backend.as_str()
+                effective_backend
             },
-            self.notification_condition,
+            notification_condition,
         ) + &format!("\n  terminal title: {}", self.title_status)
             + &self.render_live()
     }
@@ -571,10 +617,15 @@ impl TuiConfigSnapshot {
             .unwrap_or(view.revision.as_str())
             .to_string();
         let mut text = format!(
-            "\n\n  运行期设置（revision {revision}）:\n    适用: 下一个安全执行点，无需重启\n    max_turns: {}\n    compact ratio: {}\n    通知: {}\n    标题: {}",
+            "\n\n  运行期设置（revision {revision}）:\n    适用: 下一个安全执行点，无需重启\n    max_turns: {}\n    compact ratio: {}\n    通知: {}\n    通知协议（tui.notification_method）: {}\n    通知条件（tui.notification_condition）: {}\n    标题: {}",
             view.item("agent.max_turns", view.max_turns.as_ref()),
             view.item("compact.ratio", view.compact_ratio.as_ref()),
             view.item("tui.notifications", view.notifications.as_ref()),
+            view.item("tui.notification_method", view.notification_method.as_ref()),
+            view.item(
+                "tui.notification_condition",
+                view.notification_condition.as_ref()
+            ),
             view.item("tui.terminal_title", view.terminal_title.as_ref()),
         );
         if view.degraded {
@@ -2237,6 +2288,80 @@ mod tests {
         assert!(
             !rendered.contains("subagent runtime"),
             "config must not advertise a removed preference: {rendered}"
+        );
+    }
+
+    /// 运行期设置段必须展示通知协议与触发条件的当前值及来源。
+    #[test]
+    fn config_live_view_includes_notification_method_and_condition() {
+        use yi_agent_runtime::live_settings::LiveSettings;
+        use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+        use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let binding = RuntimeSettingsBinding {
+            live: LiveSettings::shared(dir.path().join("settings.json")),
+            sources: std::sync::Arc::new(FrozenRuntimeSources::default()),
+        };
+        binding
+            .live
+            .commit(
+                &serde_json::json!({
+                    "tui.notification_method": "osc9",
+                    "tui.notification_condition": "always",
+                }),
+                yi_agent_runtime::settings::store::PatchMode::ReplaceProvided,
+            )
+            .unwrap();
+
+        let handle = TuiLiveSettings::new(binding);
+        let view = handle.view();
+        assert_eq!(
+            view.notification_method,
+            Some(serde_json::Value::String("osc9".into())),
+            "view must expose the live notification protocol"
+        );
+        assert_eq!(
+            view.notification_condition,
+            Some(serde_json::Value::String("always".into())),
+            "view must expose the live notification condition"
+        );
+
+        let mut snap = snapshot_without_live();
+        snap.live = Some(handle);
+        let rendered = snap.render_live();
+        assert!(
+            rendered.contains("通知协议（tui.notification_method）: osc9（settings）"),
+            "render_live must show the live notification protocol: {rendered}"
+        );
+        assert!(
+            rendered.contains("通知条件（tui.notification_condition）: always（settings）"),
+            "render_live must show the live notification condition: {rendered}"
+        );
+    }
+
+    /// `render_with_live` 用调用方给的实时 mcp master、实时开关与实时后端，
+    /// 而不是快照里那些启动时读到的值。
+    #[test]
+    fn config_render_with_live_uses_live_values_over_snapshot() {
+        let snap = snapshot_without_live();
+        assert!(snap.mcp_master, "fixture starts mcp master on");
+
+        let live_controls = TuiLiveControls {
+            notifications: false,
+            notification_method: crate::tui::notify::Method::Osc9,
+            notification_condition: crate::tui::notify::Condition::Always,
+            terminal_title: true,
+        };
+        let text = snap.render_with_live("m", false, &live_controls, "disabled");
+
+        assert!(
+            text.contains("mcp master: off"),
+            "must use live mcp master: {text}"
+        );
+        assert!(
+            text.contains("terminal notify: off（method=osc9 → disabled, condition=always）"),
+            "must use live notification controls and backend: {text}"
         );
     }
 

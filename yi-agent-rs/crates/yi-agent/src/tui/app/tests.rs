@@ -9403,6 +9403,55 @@ fn config_command_renders_snapshot() {
     assert!(!rendered.contains("api_key"));
 }
 
+/// `/mcp off` 之后 `/config` 必须显示实时的 `mcp master: off`，而不是启动快照。
+#[test]
+fn config_command_reflects_live_mcp_master_after_toggle() {
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
+    let mcp = yi_agent_mcp::McpManager::empty();
+    let snapshot = snapshot_for_tests();
+    assert!(snapshot.mcp_master, "fixture starts with mcp master on");
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        mcp,
+        snapshot,
+        catalog_for_tests(),
+    );
+    let outcome = app.execute_slash_command(
+        SlashCommand::Mcp,
+        Some("off".into()),
+        &test_frame(0, 80, 24, 80),
+    );
+    assert_eq!(outcome, KeyOutcome::None);
+    let outcome = app.execute_slash_command(SlashCommand::Config, None, &test_frame(0, 80, 24, 80));
+    assert_eq!(outcome, KeyOutcome::None);
+    let rendered: String = app
+        .main_history
+        .cells
+        .iter()
+        .filter_map(|c| match c {
+            HistoryCell::Markdown { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        rendered.contains("mcp master: off"),
+        "config must show live mcp master, got: {rendered}"
+    );
+}
+
 #[test]
 fn cost_command_empty_shows_no_data() {
     let cost = CostTracker::default();
@@ -12758,6 +12807,7 @@ mod notification_tests {
             ),
             &mut loop_bk,
             &mut title,
+            false,
         );
         assert_eq!(
             loop_bk.notifications.pending_text(),
@@ -12790,7 +12840,7 @@ mod notification_tests {
             crate::tui::notify::Condition::Unfocused,
             true,
         );
-        apply_live_controls(&mut current, off, &mut loop_bk, &mut title);
+        apply_live_controls(&mut current, off, &mut loop_bk, &mut title, false);
         apply_live_controls(
             &mut current,
             controls(
@@ -12801,6 +12851,7 @@ mod notification_tests {
             ),
             &mut loop_bk,
             &mut title,
+            false,
         );
         assert_eq!(
             loop_bk.notifications.pending_text(),
@@ -12829,6 +12880,7 @@ mod notification_tests {
             ),
             &mut loop_bk,
             &mut title,
+            false,
         );
         assert_eq!(loop_bk.notifier.effective_backend(), "osc9");
         assert_eq!(
@@ -12857,6 +12909,7 @@ mod notification_tests {
             ),
             &mut loop_bk,
             &mut title,
+            false,
         );
         assert_eq!(
             probe.calls(),
@@ -12885,9 +12938,72 @@ mod notification_tests {
         );
         let mut current = same;
         for _ in 0..3 {
-            apply_live_controls(&mut current, same, &mut loop_bk, &mut title);
+            apply_live_controls(&mut current, same, &mut loop_bk, &mut title, false);
         }
         assert_eq!(probe.calls(), vec!["app".to_string()]);
+    }
+
+    /// 终端拒绝焦点事件时，热更新把 condition 改成 `unfocused` 必须仍然
+    /// 落到 `Always`：否则会把启动时的降级兜底冲掉，通知静默失效。
+    #[test]
+    fn focus_degraded_live_controls_keep_the_unfocused_clamp() {
+        let (mut loop_bk, mut title, _probe) = controls_fixture();
+        let mut current = controls(
+            true,
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Always,
+            true,
+        );
+        apply_live_controls(
+            &mut current,
+            controls(
+                true,
+                crate::tui::notify::Method::Bel,
+                crate::tui::notify::Condition::Unfocused,
+                true,
+            ),
+            &mut loop_bk,
+            &mut title,
+            true,
+        );
+        assert_eq!(
+            loop_bk.notifier.condition(),
+            crate::tui::notify::Condition::Always,
+            "focus_degraded must clamp unfocused to always even after hot-reload"
+        );
+        // controls 保留用户配置意图，notifier 拿到钳制后的有效值。
+        assert_eq!(
+            current.notification_condition,
+            crate::tui::notify::Condition::Unfocused
+        );
+    }
+
+    /// 无降级时，`unfocused` 原样下发给 notifier。
+    #[test]
+    fn non_degraded_live_controls_pass_unfocused_through() {
+        let (mut loop_bk, mut title, _probe) = controls_fixture();
+        let mut current = controls(
+            true,
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Always,
+            true,
+        );
+        apply_live_controls(
+            &mut current,
+            controls(
+                true,
+                crate::tui::notify::Method::Bel,
+                crate::tui::notify::Condition::Unfocused,
+                true,
+            ),
+            &mut loop_bk,
+            &mut title,
+            false,
+        );
+        assert_eq!(
+            loop_bk.notifier.condition(),
+            crate::tui::notify::Condition::Unfocused
+        );
     }
 
     #[test]
