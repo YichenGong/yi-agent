@@ -393,7 +393,6 @@ describe("sidecar exited 时写入受影响会话的中断提示", () => {
         repairingRef: { current: false },
         repairDismissedRef: { current: false },
       } as never,
-      diff: {} as never,
       proc: {} as never,
       railStore: new SubagentRailStore(),
       store,
@@ -411,7 +410,6 @@ describe("sidecar exited 时写入受影响会话的中断提示", () => {
       scheduleReconnect,
       acceptSideNotification: () => {},
       trace: createSubagentTraceController(),
-      changeDetailTab: () => {},
     });
     router(client as unknown as RpcClient, LOCAL_SLOT);
     return { statusCb: () => statusCb! };
