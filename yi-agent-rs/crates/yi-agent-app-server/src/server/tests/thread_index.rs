@@ -1302,7 +1302,7 @@ async fn reorder_pinned_rewrites_order_and_rejects_bad_input() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn set_tag_persists_and_reports_in_list() {
+async fn set_tag_persists_reports_in_list_and_null_clears() {
     let dir = tempfile::TempDir::new().unwrap();
     let cfg = pin_test_config(dir.path());
     let mut h = Harness::with_config(cfg, build_test_agent, Duration::from_secs(5));
@@ -1312,40 +1312,33 @@ async fn set_tag_persists_and_reports_in_list() {
         .await;
     let tid = read_thread_start_response(&mut h, 2).await;
 
-    let set = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/setTag",
+    let list_tag_for = |v: &serde_json::Value, tid: &str| -> serde_json::Value {
+        v["result"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["threads"].as_array().unwrap().iter())
+            .find(|t| t["thread_id"].as_str() == Some(tid))
+            .expect("in group")["tag"]
+            .clone()
+    };
+
+    // 设标签 → listAll 回报该标签。
+    let set_red = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/setTag",
         "params":{"threadId": tid, "tag": "red"}});
-    h.send(&set.to_string()).await;
+    h.send(&set_red.to_string()).await;
     let resp = read_response(&mut h, 3).await;
     assert!(resp.get("error").is_none(), "setTag 应成功: {resp}");
 
     h.send(r#"{"jsonrpc":"2.0","id":4,"method":"thread/listAll","params":{}}"#)
         .await;
     let v = read_response(&mut h, 4).await;
-    let me = v["result"]["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|g| g["threads"].as_array().unwrap().iter())
-        .find(|t| t["thread_id"].as_str() == Some(tid.as_str()))
-        .expect("in group");
-    assert_eq!(me["tag"], "red");
-    h.shutdown().await;
-}
+    assert_eq!(list_tag_for(&v, &tid), serde_json::json!("red"));
 
-#[tokio::test(flavor = "multi_thread")]
-async fn set_tag_null_clears() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let cfg = pin_test_config(dir.path());
-    let mut h = Harness::with_config(cfg, build_test_agent, Duration::from_secs(5));
-    initialize(&mut h).await;
-
-    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
-        .await;
-    let tid = read_thread_start_response(&mut h, 2).await;
-
+    // 覆盖为 green，再用 null 清除。
     for (id, tag) in [
-        (3u64, serde_json::json!("green")),
-        (4, serde_json::Value::Null),
+        (5u64, serde_json::json!("green")),
+        (6, serde_json::Value::Null),
     ] {
         let req = serde_json::json!({"jsonrpc":"2.0","id": id, "method":"thread/setTag",
             "params":{"threadId": tid, "tag": tag}});
@@ -1354,17 +1347,10 @@ async fn set_tag_null_clears() {
         assert!(resp.get("error").is_none(), "setTag 应成功: {resp}");
     }
 
-    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"thread/listAll","params":{}}"#)
+    h.send(r#"{"jsonrpc":"2.0","id":7,"method":"thread/listAll","params":{}}"#)
         .await;
-    let v = read_response(&mut h, 5).await;
-    let me = v["result"]["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|g| g["threads"].as_array().unwrap().iter())
-        .find(|t| t["thread_id"].as_str() == Some(tid.as_str()))
-        .expect("in group");
-    assert!(me["tag"].is_null(), "清除后应为 null: {me}");
+    let v = read_response(&mut h, 7).await;
+    assert!(list_tag_for(&v, &tid).is_null(), "清除后应为 null: {v}");
     h.shutdown().await;
 }
 

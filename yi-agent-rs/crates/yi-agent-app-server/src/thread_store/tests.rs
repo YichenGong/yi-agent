@@ -504,10 +504,34 @@ fn truncate_rejects_an_invalid_id() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
 
+/// 未知 thread id 的负向语义：读/改/删类调用是安全的「没找到」，不是错误。
+/// 一张表钉住全部 8 个入口，避免某个入口悄悄改成报错。
 #[test]
-fn load_missing_thread_returns_none() {
-    let (_d, s) = store();
-    assert!(s.load("nope").unwrap().is_none());
+fn unknown_thread_id_is_a_safe_not_found_across_the_store_api() {
+    type Probe = fn(&ThreadStore) -> bool;
+    let probes: [(&str, Probe); 8] = [
+        ("load", |s| s.load("nope").unwrap().is_none()),
+        ("rename", |s| !s.rename("nope", "x").unwrap()),
+        ("set_title_if_unchanged", |s| {
+            !s.set_title_if_unchanged("nope", "x", "y").unwrap()
+        }),
+        ("set_permission_mode", |s| {
+            !s.set_permission_mode("nope", ThreadMode::Yolo).unwrap()
+        }),
+        ("set_pin_seq", |s| !s.set_pin_seq("nope", Some(1)).unwrap()),
+        ("set_tag", |s| !s.set_tag("nope", Some("red")).unwrap()),
+        ("mark_read", |s| s.mark_read("nope").unwrap().is_none()),
+        ("bump_content_epoch", |s| {
+            !s.bump_content_epoch("nope").unwrap()
+        }),
+    ];
+    for (name, probe) in probes {
+        let (_d, s) = store();
+        assert!(
+            probe(&s),
+            "{name} must report a safe not-found for an unknown thread"
+        );
+    }
 }
 
 #[test]
@@ -812,12 +836,6 @@ fn rename_updates_only_meta() {
 }
 
 #[test]
-fn rename_unknown_returns_false() {
-    let (_d, s) = store();
-    assert!(!s.rename("nope", "x").unwrap());
-}
-
-#[test]
 fn set_title_if_unchanged_replaces_on_match() {
     let (_d, s) = store();
     s.create(&meta("thread-a")).unwrap();
@@ -847,12 +865,6 @@ fn set_title_if_unchanged_yields_to_concurrent_rename() {
         s.load("thread-a").unwrap().unwrap().meta.title.as_deref(),
         Some("user title")
     );
-}
-
-#[test]
-fn set_title_if_unchanged_unknown_id_returns_false() {
-    let (_d, s) = store();
-    assert!(!s.set_title_if_unchanged("nope", "x", "y").unwrap());
 }
 
 #[test]
@@ -1075,9 +1087,11 @@ fn list_skips_orphan_and_corrupt_meta() {
     assert_eq!(ids, vec!["thread-a"]);
 }
 
+/// 旧格式（无 cache 字段）与缺字段的 `TryUsage` / `TurnLine` 都必须能读，缺失按 0 / None 回退；
+/// 序列化时 `prompt_total_tokens` 有值落盘、无值省略；cache 字段往返不丢。
 #[test]
-fn turn_usage_loads_without_cache_fields() {
-    // 旧格式:没有 cache 字段的 usage 行仍须能加载,缺失字段按 0。
+fn turn_usage_serde_defaults_and_round_trips() {
+    // 1) 旧格式:没有 cache 字段的 usage 行仍须能加载,缺失字段按 0。
     let line =
         r#"{"type":"turn","items":[],"usage":{"model":"m","input_tokens":7,"output_tokens":2}}"#;
     let parsed: TurnLine = serde_json::from_str(line).unwrap();
@@ -1087,19 +1101,14 @@ fn turn_usage_loads_without_cache_fields() {
     assert_eq!(u.output_tokens, 2);
     assert_eq!(u.cache_creation_input_tokens, 0);
     assert_eq!(u.cache_read_input_tokens, 0);
-}
 
-#[test]
-fn turn_usage_without_prompt_total_still_deserializes() {
-    // 旧日志没有该字段：必须能读，且为 None（读侧回退 input_tokens）。
+    // 2) 旧日志没有该字段：必须能读，且为 None（读侧回退 input_tokens）。
     let json = r#"{"model":"m","input_tokens":10,"output_tokens":2}"#;
     let u: TurnUsage = serde_json::from_str(json).unwrap();
     assert_eq!(u.prompt_total_tokens, None);
     assert_eq!(u.input_tokens, 10);
-}
 
-#[test]
-fn turn_usage_round_trips_prompt_total() {
+    // 3) 有值时落盘并在往返后保留。
     let u = TurnUsage {
         model: "m".into(),
         input_tokens: 10,
@@ -1112,10 +1121,8 @@ fn turn_usage_round_trips_prompt_total() {
     assert!(json.contains("\"prompt_total_tokens\":910"));
     let back: TurnUsage = serde_json::from_str(&json).unwrap();
     assert_eq!(back.prompt_total_tokens, Some(910));
-}
 
-#[test]
-fn turn_usage_omits_prompt_total_when_absent() {
+    // 4) 无值时省略该键。
     let u = TurnUsage {
         model: "m".into(),
         input_tokens: 10,
@@ -1126,6 +1133,20 @@ fn turn_usage_omits_prompt_total_when_absent() {
     };
     let json = serde_json::to_string(&u).unwrap();
     assert!(!json.contains("prompt_total_tokens"));
+
+    // 5) cache 字段往返不丢。
+    let u = TurnUsage {
+        model: "m".into(),
+        input_tokens: 1,
+        output_tokens: 2,
+        cache_creation_input_tokens: 30,
+        cache_read_input_tokens: 40,
+        prompt_total_tokens: None,
+    };
+    let s = serde_json::to_string(&u).unwrap();
+    let back: TurnUsage = serde_json::from_str(&s).unwrap();
+    assert_eq!(back.cache_creation_input_tokens, 30);
+    assert_eq!(back.cache_read_input_tokens, 40);
 }
 
 #[test]
@@ -1205,24 +1226,11 @@ fn totals_ignore_rows_without_usage() {
     assert!(loaded.totals.is_empty());
 }
 
+/// 旧 meta 缺字段时的兼容默认值（`permission_mode` → Normal、driver 字段 → None）
+/// 与 `permission_mode` 的序列化往返。
 #[test]
-fn turn_usage_round_trips_cache_fields() {
-    let u = TurnUsage {
-        model: "m".into(),
-        input_tokens: 1,
-        output_tokens: 2,
-        cache_creation_input_tokens: 30,
-        cache_read_input_tokens: 40,
-        prompt_total_tokens: None,
-    };
-    let s = serde_json::to_string(&u).unwrap();
-    let back: TurnUsage = serde_json::from_str(&s).unwrap();
-    assert_eq!(back.cache_creation_input_tokens, 30);
-    assert_eq!(back.cache_read_input_tokens, 40);
-}
-
-#[test]
-fn permission_mode_defaults_to_normal_and_roundtrips() {
+fn thread_meta_serde_defaults_and_round_trips() {
+    // permission_mode 缺省回 Normal，且 Yolo 往返保留。
     let v: ThreadMeta = serde_json::from_str(
         r#"{"thread_id":"t","cwd":"/x","model":"m","created_at":0,"updated_at":0,"title":null}"#,
     )
@@ -1234,6 +1242,13 @@ fn permission_mode_defaults_to_normal_and_roundtrips() {
     assert!(s.contains("\"permission_mode\":\"yolo\""));
     let back: ThreadMeta = serde_json::from_str(&s).unwrap();
     assert_eq!(back.permission_mode, ThreadMode::Yolo);
+
+    // 旧 meta 缺 driver 字段必须回 None。
+    let json =
+        r#"{"thread_id":"t1","cwd":"/w","model":"m","created_at":1,"updated_at":2,"title":null}"#;
+    let meta: ThreadMeta = serde_json::from_str(json).unwrap();
+    assert_eq!(meta.driver_project, None, "旧 meta 缺字段必须回 None");
+    assert_eq!(meta.driver_ref, None);
 }
 
 #[test]
@@ -1244,12 +1259,6 @@ fn set_permission_mode_persists() {
     assert!(s.set_permission_mode("thread-1", ThreadMode::Yolo).unwrap());
     let loaded = s.load("thread-1").unwrap().unwrap();
     assert_eq!(loaded.meta.permission_mode, ThreadMode::Yolo);
-}
-
-#[test]
-fn set_permission_mode_unknown_returns_false() {
-    let (_d, s) = store();
-    assert!(!s.set_permission_mode("nope", ThreadMode::Yolo).unwrap());
 }
 
 #[test]
@@ -1292,12 +1301,6 @@ fn set_pin_seq_none_clears_it() {
 }
 
 #[test]
-fn set_pin_seq_unknown_id_returns_false() {
-    let (_d, s) = store();
-    assert!(!s.set_pin_seq("nope", Some(1)).unwrap());
-}
-
-#[test]
 fn set_tag_sets_value_without_bumping_updated_at() {
     let (_d, s) = store();
     let mut m = meta("thread-a");
@@ -1316,12 +1319,6 @@ fn set_tag_none_clears_it() {
     s.set_tag("thread-a", Some("blue")).unwrap();
     assert!(s.set_tag("thread-a", None).unwrap());
     assert_eq!(s.load("thread-a").unwrap().unwrap().meta.tag, None);
-}
-
-#[test]
-fn set_tag_unknown_id_returns_false() {
-    let (_d, s) = store();
-    assert!(!s.set_tag("nope", Some("red")).unwrap());
 }
 
 #[test]
@@ -2429,8 +2426,13 @@ fn load_ignores_a_corrupt_partial() {
     assert!(!loaded.pending_turn);
 }
 
+/// 三种清理入口（clear/delete/truncate）都必须顺带删掉 partial checkpoint 文件；
+/// clear 还要幂等（重复清理仍成功）。
 #[test]
-fn clear_partial_removes_the_file() {
+fn cleanup_operations_remove_the_partial_checkpoint() {
+    let partial_path = |dir: &TempDir| dir.path().join(".yi-agent/threads/thread-a.partial.json");
+
+    // clear_partial：删文件且幂等。
     let dir = tempfile::TempDir::new().unwrap();
     let store = ThreadStore::new(dir.path());
     store.create(&sample_meta("thread-a")).unwrap();
@@ -2439,16 +2441,14 @@ fn clear_partial_removes_the_file() {
         .unwrap();
     store.clear_partial("thread-a").unwrap();
     assert!(
-        !dir.path()
-            .join(".yi-agent/threads/thread-a.partial.json")
-            .exists()
+        !partial_path(&dir).exists(),
+        "clear_partial must remove the partial"
     );
     // 幂等：再删一次仍成功。
     store.clear_partial("thread-a").unwrap();
-}
+    assert!(!partial_path(&dir).exists());
 
-#[test]
-fn delete_removes_the_partial_checkpoint() {
+    // delete：删除 thread 时一并删 partial。
     let dir = tempfile::TempDir::new().unwrap();
     let store = ThreadStore::new(dir.path());
     store.create(&sample_meta("thread-a")).unwrap();
@@ -2457,14 +2457,11 @@ fn delete_removes_the_partial_checkpoint() {
         .unwrap();
     assert!(store.delete("thread-a").unwrap());
     assert!(
-        !dir.path()
-            .join(".yi-agent/threads/thread-a.partial.json")
-            .exists()
+        !partial_path(&dir).exists(),
+        "delete must remove the partial"
     );
-}
 
-#[test]
-fn truncate_removes_the_partial_checkpoint() {
+    // truncate：截断日志时一并删 partial。
     let dir = tempfile::TempDir::new().unwrap();
     let store = ThreadStore::new(dir.path());
     store.create(&sample_meta("thread-a")).unwrap();
@@ -2488,18 +2485,9 @@ fn truncate_removes_the_partial_checkpoint() {
         .unwrap();
     store.truncate("thread-a").unwrap();
     assert!(
-        !dir.path()
-            .join(".yi-agent/threads/thread-a.partial.json")
-            .exists()
+        !partial_path(&dir).exists(),
+        "truncate must remove the partial"
     );
-}
-#[test]
-fn a_meta_without_driver_fields_defaults_to_none() {
-    let json =
-        r#"{"thread_id":"t1","cwd":"/w","model":"m","created_at":1,"updated_at":2,"title":null}"#;
-    let meta: ThreadMeta = serde_json::from_str(json).unwrap();
-    assert_eq!(meta.driver_project, None, "旧 meta 缺字段必须回 None");
-    assert_eq!(meta.driver_ref, None);
 }
 
 #[test]
@@ -3120,13 +3108,7 @@ fn recording_the_same_completion_twice_writes_once() {
     assert_eq!(third, at, "the completion watermark only moves forward");
 }
 
-#[test]
-fn mark_read_unknown_id_is_none() {
-    let (_d, s) = store();
-    assert!(s.mark_read("nope").unwrap().is_none());
-}
-
-/// 旧 meta 缺两个新字段：读成 0，且不得凭空造出未读。
+/// 旧 meta 缺 `last_read_at`/`last_completed_at` 两个新字段：读成 0，且不得凭空造出未读。
 #[test]
 fn legacy_meta_without_read_watermarks_reads_as_zero() {
     // 严格解析（绕过 `load()` 的 `rebuild_meta` 兜底），理由同
@@ -3173,12 +3155,6 @@ fn bump_content_epoch_increments_without_touching_updated_at() {
         2,
         "each bump advances by exactly one"
     );
-}
-
-#[test]
-fn bump_content_epoch_on_an_unknown_thread_is_false_not_an_error() {
-    let (_d, s) = store();
-    assert!(!s.bump_content_epoch("nope").unwrap());
 }
 
 #[test]
