@@ -26,7 +26,7 @@ mod turns;
 pub use lock::{
     ThreadBusy, ThreadLockError, ThreadWriterLock, acquire_thread_lock, thread_lock_path,
 };
-pub use meta::{ThreadMeta, ThreadMode};
+pub use meta::{ThreadMeta, ThreadMode, TurnFinishMeta, TurnFinishMetaResult};
 pub use policy::{
     AVATAR_MAX_BYTES, AVATAR_MAX_SCALARS, LEAD_ROLE, TAG_IDS, is_lead_meta, is_valid_tag,
     normalize_avatar,

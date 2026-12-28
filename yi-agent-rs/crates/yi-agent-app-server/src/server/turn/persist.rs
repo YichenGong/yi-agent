@@ -161,6 +161,10 @@ pub(crate) async fn persist_and_finish_turn(
         .map_err(|e| e.to_string());
     pending.record = persisted.is_err().then(|| record.clone());
     pending.clear_partial = turn_id.is_some();
+    // 落盘成功时才写进 meta 的字段（与合并前 `set_last_item_id` / `touch` 同在
+    // 成功分支内一致）：失败分支只维护下面的完成时刻。
+    let mut last_item_id: Option<String> = None;
+    let mut title_hint: Option<&str> = None;
     if let Err(e) = &persisted {
         eprintln!("[app-server] failed to persist turn {thread_id}: {e}");
         if let (
@@ -198,19 +202,11 @@ pub(crate) async fn persist_and_finish_turn(
         // `SetPreserveThinking`）不改变可见内容集合，写 `None` 会把「有 items」
         // 误报成「从未有过 item」，从而永久削弱 `listAll` 的「是否落后」信号。
         // 真正清空内容的 `clear` 路径在它的调用点显式清游标（见下）。
-        if let Some(last) = record_last_item_id(&record)
-            && let Err(e) = store.set_last_item_id(thread_id, Some(&last))
-        {
-            eprintln!("[app-server] failed to record last_item_id for {thread_id}: {e}");
-        }
-        if let Some(prompt) = user_prompt {
-            // 标题已在 turn 开始时（`run_thread_driver` 收到输入后）由
-            // `title_on_first_input` 写入并尝试用 LLM 标题覆盖；这里只负责刷新
-            // `updated_at`，返回值不再有意义。
-            if let Err(e) = store.touch(thread_id, Some(prompt)) {
-                eprintln!("[app-server] failed to update meta for {thread_id}: {e}");
-            }
-        }
+        last_item_id = record_last_item_id(&record);
+        // 标题已在 turn 开始时（`run_thread_driver` 收到输入后）由
+        // `title_on_first_input` 写入并尝试用 LLM 标题覆盖；这里只负责刷新
+        // `updated_at`（并在标题仍为空时兜底），返回值不再有意义。
+        title_hint = user_prompt;
     }
 
     // 记下**回合结束**时刻：未读由 `last_completed_at > last_read_at` 派生，而
@@ -224,10 +220,22 @@ pub(crate) async fn persist_and_finish_turn(
     //
     // 只在 `turn_id.is_some()` 时写：`clear` / `compact` / `SetPreserveThinking`
     // 收尾传 `None`，它们不是回合结束，记下去会让刚清空上下文的会话凭空亮蓝点。
-    if turn_id.is_some()
-        && let Err(e) = store.mark_turn_completed(thread_id, completed_at)
-    {
-        eprintln!("[app-server] failed to record turn completion for {thread_id}: {e}");
+    //
+    // 三段 meta 变更合并为**一次**读-改-写 + 原子写（原先 `set_last_item_id` /
+    // `touch` / `mark_turn_completed` 各写一次，等于同一回合收尾 fsync 三次）：
+    // 三者都落在同一个 `.meta.json`，单次 `record_turn_finished` 在同一个
+    // `meta_lock` 临界区里完成，且只在确有字段变化时才真正落盘。全为 `None` 时
+    // 直接跳过（`clear` / `compact` / `SetPreserveThinking` 收尾），不白白读盘。
+    let completed_at_update = turn_id.map(|_| completed_at);
+    if last_item_id.is_some() || title_hint.is_some() || completed_at_update.is_some() {
+        let update = crate::thread_store::TurnFinishMeta {
+            last_item_id: last_item_id.as_deref(),
+            title_hint,
+            completed_at: completed_at_update,
+        };
+        if let Err(e) = store.record_turn_finished(thread_id, update) {
+            eprintln!("[app-server] failed to update meta for {thread_id}: {e}");
+        }
     }
 
     // Finish all turn-owned disk writes before publishing completion.

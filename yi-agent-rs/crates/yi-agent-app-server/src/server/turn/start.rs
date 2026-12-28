@@ -204,9 +204,10 @@ pub(crate) async fn start_thread_core(
     };
     // 组长 meta 可能已由 `ensure_lead_meta` 落盘:此时**不得覆盖**,否则会把它
     // 的 `role: "lead"` 抹掉(本函数的 meta 不带 role),懒创建出来的组长就
-    // 成了一个普通会话。先探测再建,代价是一次 `meta.json` 读;`thread/start`
-    // 每次都用新铸的 uuid,故该路径行为不变(仍然是建)。
-    let already_persisted = thread_store.load(&thread_id).ok().flatten().is_some();
+    // 成了一个普通会话。先探测再建:纯一次 `stat`(不打开 SQLite、不读 JSON),
+    // 故不会为新 uuid 开出空的 `threads.db`;`thread/start` 每次都用新铸的
+    // uuid,故该路径行为不变(仍然是建)。
+    let already_persisted = thread_store.meta_exists(&thread_id);
     let persisted_ok = if already_persisted {
         true
     } else {
