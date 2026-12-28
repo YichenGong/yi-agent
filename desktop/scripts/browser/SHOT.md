@@ -39,6 +39,7 @@ npm run shot -- --page transcript-window --viewport 900x932,1280x800 --full-page
 | `process-panel` | `window.processProbe` |
 | `live-stage` | `window.liveStageProbe` |
 | `turn-milestone-rail` | `window.railProbe` |
+| `workspace` | `window.workspaceProbe` |
 
 `turn-milestone-rail` 的 `railProbe`：`open()`（聚焦首个刻度触发 `onFocus` 展开浮层）、
 `close()`（失焦收起）、`click(id)`（点击浮层里某条里程碑，走真实的 `onJump` + 自动收起）、

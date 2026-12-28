@@ -1,0 +1,349 @@
+/**
+ * 右栏浏览器式多标签的状态引擎。
+ *
+ * 每个会话（`threadId`）各自持有一份 `ThreadWorkspaceState`，在内存里用
+ * `Map` 保存：切走再切回来，打开的标签原样还在。所有状态转移都是导出的纯
+ * 函数（不改入参、无副作用），hook 只做三件事：按 `threadId` 取桶、把纯函数
+ * 算出的新状态写回 `Map`、把 `tabs` / `activeTab` 暴露给视图。
+ *
+ * 语义要点：
+ * - 初始状态是单个 `new_tab`（新标签页启动器）。
+ * - 单例标签（`files` / `subagents` / `processes` / `inference` /
+ *   `preview`）打开时复用已有标签：当前是 `new_tab` 就原地替换，已有同名单例
+ *   就激活它并顺手去掉当前这个冗余的 `new_tab`。
+ * - 文件标签按 `path` 去重（同路径只聚焦、不重复开）；标题取路径的 basename。
+ * - 关闭当前标签后激活右邻居，没有右邻居则激活左邻居；关掉最后一个标签时
+ *   替换成一个全新的 `new_tab`，右栏永不塌成空白。
+ */
+import { useCallback, useMemo, useState } from "react";
+
+export type SingletonTabKind =
+  | "files"
+  | "subagents"
+  | "processes"
+  | "inference"
+  | "preview";
+
+export type WorkspaceTab =
+  | { id: string; kind: "new_tab" }
+  | { id: string; kind: SingletonTabKind }
+  | { id: string; kind: "file"; path: string; title: string; dirty?: boolean };
+
+export interface ThreadWorkspaceState {
+  tabs: WorkspaceTab[];
+  activeTabId: string;
+}
+
+/** 标签 id 生成器：模块内单调递增，够用且不依赖 WebView 的 `crypto.randomUUID`。 */
+let tabIdSeq = 0;
+function nextTabId(): string {
+  tabIdSeq += 1;
+  return `ws-tab-${tabIdSeq}`;
+}
+
+function newLauncherTab(): Extract<WorkspaceTab, { kind: "new_tab" }> {
+  return { id: nextTabId(), kind: "new_tab" };
+}
+
+/** 路径的 basename，兼容 `/` 与 `\` 分隔。 */
+function basename(path: string): string {
+  const parts = path.split(/[\\/]/).filter((part) => part.length > 0);
+  return parts[parts.length - 1] ?? path;
+}
+
+/** 新建一个会话的初始状态：单个激活的 `new_tab` 启动器。 */
+export function createInitialWorkspaceState(): ThreadWorkspaceState {
+  const tab = newLauncherTab();
+  return { tabs: [tab], activeTabId: tab.id };
+}
+
+/**
+ * 打开一个新的 `new_tab` 启动器（标签条上的 `+`）：追加到末尾并激活，
+ * 即使当前已经是 `new_tab` 也再开一个。
+ */
+export function openNewTab(state: ThreadWorkspaceState): ThreadWorkspaceState {
+  const tab = newLauncherTab();
+  return { tabs: [...state.tabs, tab], activeTabId: tab.id };
+}
+
+/**
+ * 打开单例标签：
+ * - 该单例已存在：激活它；若当前激活的是 `new_tab`，把这个冗余启动器移除。
+ * - 该单例不存在：当前激活的是 `new_tab` 就原地替换它，否则追加到末尾。
+ */
+export function openSingletonTab(
+  state: ThreadWorkspaceState,
+  kind: SingletonTabKind,
+): ThreadWorkspaceState {
+  const existing = state.tabs.find((tab) => tab.kind === kind);
+  const active = state.tabs.find((tab) => tab.id === state.activeTabId);
+
+  if (existing) {
+    if (active?.kind === "new_tab") {
+      return {
+        tabs: state.tabs.filter((tab) => tab.id !== active.id),
+        activeTabId: existing.id,
+      };
+    }
+    if (state.activeTabId === existing.id) return state;
+    return { tabs: state.tabs, activeTabId: existing.id };
+  }
+
+  const opened: WorkspaceTab = { id: nextTabId(), kind };
+  if (active?.kind === "new_tab") {
+    return {
+      tabs: state.tabs.map((tab) => (tab.id === active.id ? opened : tab)),
+      activeTabId: opened.id,
+    };
+  }
+  return { tabs: [...state.tabs, opened], activeTabId: opened.id };
+}
+
+/**
+ * 打开文件标签：同路径已打开就聚焦已有标签，否则追加一个 `kind: "file"`
+ * 标签（`title` 为 basename）并激活。
+ */
+export function openFileTab(
+  state: ThreadWorkspaceState,
+  path: string,
+): ThreadWorkspaceState {
+  const existing = state.tabs.find(
+    (tab): tab is Extract<WorkspaceTab, { kind: "file" }> =>
+      tab.kind === "file" && tab.path === path,
+  );
+  if (existing) {
+    if (state.activeTabId === existing.id) return state;
+    return { tabs: state.tabs, activeTabId: existing.id };
+  }
+
+  const opened: WorkspaceTab = {
+    id: nextTabId(),
+    kind: "file",
+    path,
+    title: basename(path),
+  };
+  return { tabs: [...state.tabs, opened], activeTabId: opened.id };
+}
+
+/** 激活指定标签；标签不存在或已经激活时原样返回。 */
+export function activateTab(
+  state: ThreadWorkspaceState,
+  tabId: string,
+): ThreadWorkspaceState {
+  if (state.activeTabId === tabId) return state;
+  if (!state.tabs.some((tab) => tab.id === tabId)) return state;
+  return { tabs: state.tabs, activeTabId: tabId };
+}
+
+/**
+ * 关闭标签：
+ * - 关闭非当前标签：当前激活标签不变。
+ * - 关闭当前标签：优先激活右邻居，没有则激活左邻居。
+ * - 关掉最后一个标签：替换成一个全新的 `new_tab` 启动器。
+ */
+export function closeTab(
+  state: ThreadWorkspaceState,
+  tabId: string,
+): ThreadWorkspaceState {
+  const index = state.tabs.findIndex((tab) => tab.id === tabId);
+  if (index === -1) return state;
+
+  const remaining = state.tabs.filter((tab) => tab.id !== tabId);
+  if (remaining.length === 0) return createInitialWorkspaceState();
+
+  if (tabId !== state.activeTabId) {
+    return { tabs: remaining, activeTabId: state.activeTabId };
+  }
+
+  const right = state.tabs[index + 1];
+  const left = state.tabs[index - 1];
+  const nextActive = right ?? left;
+  return { tabs: remaining, activeTabId: nextActive.id };
+}
+
+/**
+ * 移除某个单例标签（实验开关关掉时用）；与 `closeTab` 的区别只在「当前激活的
+ * 就是它」时的回退目标：优先落到仍在的「子 agent」标签，没有才按邻居规则选。
+ * - 该单例不存在：原样返回（同一引用）。
+ * - 被移除的不是当前标签：当前激活不变。
+ * - 被移除的是当前标签：有 `subagents` 就激活它，否则右邻居、再左邻居；
+ *   一个不剩时换成全新的 `new_tab` 启动器。
+ */
+export function removeSingletonTab(
+  state: ThreadWorkspaceState,
+  kind: SingletonTabKind,
+): ThreadWorkspaceState {
+  const index = state.tabs.findIndex((tab) => tab.kind === kind);
+  if (index === -1) return state;
+
+  const target = state.tabs[index];
+  const remaining = state.tabs.filter((tab) => tab.id !== target.id);
+  if (remaining.length === 0) return createInitialWorkspaceState();
+
+  if (target.id !== state.activeTabId) {
+    return { tabs: remaining, activeTabId: state.activeTabId };
+  }
+
+  const subagents = remaining.find((tab) => tab.kind === "subagents");
+  if (subagents) {
+    return { tabs: remaining, activeTabId: subagents.id };
+  }
+
+  const right = state.tabs[index + 1];
+  const left = state.tabs[index - 1];
+  const nextActive = right ?? left;
+  return { tabs: remaining, activeTabId: nextActive.id };
+}
+
+/**
+ * 标记文件标签的未保存（dirty）状态；只替换目标文件标签对象，其余标签保持
+ * 原引用。非文件标签、未知标签或值未变化时原样返回。
+ */
+export function setFileTabDirty(
+  state: ThreadWorkspaceState,
+  tabId: string,
+  dirty: boolean,
+): ThreadWorkspaceState {
+  const target = state.tabs.find((tab) => tab.id === tabId);
+  if (!target || target.kind !== "file") return state;
+  if (Boolean(target.dirty) === dirty) return state;
+
+  return {
+    tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...target, dirty } : tab)),
+    activeTabId: state.activeTabId,
+  };
+}
+
+/**
+ * 在所有已存会话的桶里移除指定单例标签。
+ *
+ * 开关关掉时该单例在所有会话的 per-thread 记忆里都不可再用（props 被门控掉，
+ * 激活着也只剩空面板），故不能只清理当前会话。语义：
+ * - 桶的激活标签就是该单例：先 `openSingletonTab(state, "subagents")`，让桶落
+ *   在「子 agent」上（即便它只有这一个标签，也不会退回启动器）；
+ * - 再 `removeSingletonTab(next, kind)`；
+ * - 结果为新引用才放进复制的 Map；没有任何桶变化时返回**同一个** `states` 引用。
+ */
+export function removeSingletonTabEverywhere(
+  states: Map<string, ThreadWorkspaceState>,
+  kind: SingletonTabKind,
+): Map<string, ThreadWorkspaceState> {
+  let copy: Map<string, ThreadWorkspaceState> | null = null;
+  for (const [key, state] of states) {
+    const active = state.tabs.find((tab) => tab.id === state.activeTabId);
+    const anchored =
+      active?.kind === kind ? openSingletonTab(state, "subagents") : state;
+    const next = removeSingletonTab(anchored, kind);
+    if (next !== state) {
+      if (copy === null) copy = new Map(states);
+      copy.set(key, next);
+    }
+  }
+  return copy ?? states;
+}
+
+/** `threadId` 为 `null`（还没有选中会话）时单独占一个桶，不串进真实会话。 */
+function threadKey(threadId: string | null): string {
+  return threadId ?? "\u0000no-thread";
+}
+
+export interface UseWorkspaceTabsResult {
+  tabs: WorkspaceTab[];
+  activeTab: WorkspaceTab;
+  openNewTab: () => void;
+  openSingletonTab: (kind: SingletonTabKind) => void;
+  openFileTab: (path: string) => void;
+  activateTab: (tabId: string) => void;
+  closeTab: (tabId: string) => void;
+  setFileTabDirty: (tabId: string, dirty: boolean) => void;
+  /** 移除指定单例标签；激活中时优先回退到「子 agent」，否则按邻居规则。 */
+  removeSingletonTab: (kind: SingletonTabKind) => void;
+  /**
+   * 在所有已存会话的桶里移除指定单例标签（开关关掉时跨会话清理）。
+   * 激活着该单例的桶落在「子 agent」上。
+   */
+  removeSingletonTabEverywhere: (kind: SingletonTabKind) => void;
+}
+
+/**
+ * 按 `threadId` 隔离的右栏标签状态。每个会话的 `ThreadWorkspaceState` 存在
+ * 同一张 `Map` 里，切换会话立即展示目标会话的标签（没见过的会话拿到初始
+ * `new_tab`），切回来时原样恢复。
+ */
+export function useWorkspaceTabs(
+  threadId: string | null,
+): UseWorkspaceTabsResult {
+  const [states, setStates] = useState<Map<string, ThreadWorkspaceState>>(
+    () => new Map(),
+  );
+
+  const key = threadKey(threadId);
+  // 还没做过任何动作的会话也要有稳定的初始标签（id 不能每次渲染都变）。
+  const state = useMemo(
+    () => states.get(key) ?? createInitialWorkspaceState(),
+    [states, key],
+  );
+
+  const apply = useCallback(
+    (transition: (current: ThreadWorkspaceState) => ThreadWorkspaceState) => {
+      setStates((prev) => {
+        const current = prev.get(key) ?? state;
+        const next = transition(current);
+        if (next === current) return prev;
+        const copy = new Map(prev);
+        copy.set(key, next);
+        return copy;
+      });
+    },
+    [key, state],
+  );
+
+  const addNewTab = useCallback(() => apply(openNewTab), [apply]);
+  const addSingletonTab = useCallback(
+    (kind: SingletonTabKind) => apply((current) => openSingletonTab(current, kind)),
+    [apply],
+  );
+  const addFileTab = useCallback(
+    (path: string) => apply((current) => openFileTab(current, path)),
+    [apply],
+  );
+  const focusTab = useCallback(
+    (tabId: string) => apply((current) => activateTab(current, tabId)),
+    [apply],
+  );
+  const removeTab = useCallback(
+    (tabId: string) => apply((current) => closeTab(current, tabId)),
+    [apply],
+  );
+  const markFileDirty = useCallback(
+    (tabId: string, dirty: boolean) =>
+      apply((current) => setFileTabDirty(current, tabId, dirty)),
+    [apply],
+  );
+  const removeSingleton = useCallback(
+    (kind: SingletonTabKind) =>
+      apply((current) => removeSingletonTab(current, kind)),
+    [apply],
+  );
+  const removeSingletonEverywhere = useCallback(
+    (kind: SingletonTabKind) =>
+      setStates((prev) => removeSingletonTabEverywhere(prev, kind)),
+    [],
+  );
+
+  const activeTab =
+    state.tabs.find((tab) => tab.id === state.activeTabId) ?? state.tabs[0];
+
+  return {
+    tabs: state.tabs,
+    activeTab,
+    openNewTab: addNewTab,
+    openSingletonTab: addSingletonTab,
+    openFileTab: addFileTab,
+    activateTab: focusTab,
+    closeTab: removeTab,
+    setFileTabDirty: markFileDirty,
+    removeSingletonTab: removeSingleton,
+    removeSingletonTabEverywhere: removeSingletonEverywhere,
+  };
+}

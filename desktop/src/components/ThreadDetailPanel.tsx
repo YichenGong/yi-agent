@@ -1,16 +1,25 @@
 /**
- * 右侧的会话详情栏：`[子 agent | 后台进程 | 实时演播台 | 推理速度]` 各 Tab，整列高。
+ * 右侧的会话详情栏：浏览器式工作区（多标签 + 新建标签页启动器）。
  *
- * 它与**左侧会话侧栏同级**（都是主体行的独立列），而不是聊天区下方的一块内容——
- * 子 agent 轨迹等附属视图是会话级的视图，本就不该跟"聊天流"挤在同一列里。子 agent 的列表与
- * 它的轨迹详情也收在「子 agent」这个 Tab 内，故轨迹不再单独占一处。
+ * 它与**左侧会话侧栏同级**（都是主体行的独立列），而不是聊天区下方的一块内容。
+ * 标签条里每个标签有自己的图标、标题与关闭按钮；`+` 打开一个新的启动器标签。
+ *
+ * 标签状态由 `useWorkspaceTabs` 持有（按会话隔离），本组件只负责渲染与交互：
+ * - `new_tab` → `WorkspaceNewTab` 启动器；
+ * - `files` → `FileExplorerPane`；
+ * - `file` → `FileTabView`，**所有已打开的文件标签保持挂载**（非当前标签 `hidden`），
+ *   草稿、冲突状态与命令式保存回调在切换标签时都不丢；
+ * - `subagents` / `processes` / `inference` → 既有对应视图；
+ * - `preview` → `LivePreviewPanel`，只在预览标签存在时挂载并保活，关掉标签才卸载。
+ *
+ * 关闭 dirty 文件标签前先把它切到当前标签，再弹内联确认条（保存并关闭 / 放弃修改 /
+ * 取消）：「保存并关闭」先 `await` 该标签注册的保存回调，只有返回 `true` 才真正
+ * 关标签；保存失败时的冲突/错误横幅始终显示在用户眼前，而不是藏在 hidden 面板里。
  *
  * 宽度可拖拽调整，持久化在 `lib/panelWidth.ts`（与左侧栏同一套约定）。
  * 左缘的拖拽手柄只在桌面端出现：手机端它是抽屉，宽度由媒体查询定。
- *
- * 可见性由 `App` 的 `panelOpen` 管（入口在状态栏那颗图标）。
  */
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { SubagentTrace } from "./SubagentTrace";
 import { SubagentRail } from "./SubagentRail";
 import { ProcessRail } from "./ProcessRail";
@@ -26,18 +35,26 @@ import {
   savePanelWidth,
 } from "../lib/panelWidth";
 import type { ComponentProps } from "react";
-import { useI18n } from "../lib/i18n";
+import { useI18n, type MessageKey, type TranslateFn } from "../lib/i18n";
 import { InferencePanel } from "./InferencePanel";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
 import { LivePreviewPanel, type LivePreviewPanelProps } from "./LivePreviewPanel";
-
-export type Tab = "subagents" | "processes" | "inference" | "preview";
+import { WorkspaceNewTab } from "./WorkspaceNewTab";
+import { FileExplorerPane } from "./files/FileExplorerPane";
+import { FileTabView, type FileSaveHandler } from "./files/FileTabView";
+import { TabIcon } from "./files/FileIcons";
+import type { RpcCall } from "../lib/rpcCall";
+import type {
+  SingletonTabKind,
+  UseWorkspaceTabsResult,
+  WorkspaceTab,
+} from "../hooks/useWorkspaceTabs";
 
 /**
  * 实时预览台的演示加宽（px）。
  *
  * 预览画面需要比 360px 的日常栏宽更大的画布才看得出布局：只放大**展示宽度**，
- * 绝不写进 `savePanelWidth`，切走预览 Tab 或退出演示即还原。
+ * 绝不写进 `savePanelWidth`，切走预览标签或退出演示即还原。
  */
 const DEMO_PREVIEW_WIDTH = 640;
 
@@ -46,9 +63,12 @@ const VIEWPORT_SAFETY_RATIO = 0.6;
 const VIEWPORT_SAFETY_MIN = 320;
 
 /**
- * 演示宽度再受视口约束：最多占视口宽度的 `VIEWPORT_SAFETY_RATIO`，且下限为
+ * 宽度受视口约束：最多占视口宽度的 `VIEWPORT_SAFETY_RATIO`，且下限为
  * `VIEWPORT_SAFETY_MIN`（否则极窄窗口下栏会缩到不可读）。视口宽度不可知
  * （SSR / 测试未定义）时原样返回，让桌面默认宽度生效。
+ *
+ * 普通拖拽宽度与预览演示加宽都走这一层：窄窗口里持久化的旧宽度也不能把
+ * 聊天区挤没。
  */
 function viewportSafeWidth(desired: number, viewportWidth: number): number {
   if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return desired;
@@ -61,9 +81,86 @@ function viewportSafeWidth(desired: number, viewportWidth: number): number {
   return Math.min(desired, cap, viewportWidth);
 }
 
-export function ThreadDetailPanel({
+/** 标签标题的 i18n 键：启动器与所有单例标签共用 `app.detail.tab.*`。 */
+const TAB_LABEL_KEYS: Record<SingletonTabKind | "new_tab", MessageKey> = {
+  new_tab: "app.detail.tab.newTab",
+  files: "app.detail.tab.files",
+  subagents: "app.detail.tab.subagents",
+  processes: "app.detail.tab.processes",
+  inference: "app.detail.tab.inference",
+  preview: "app.detail.tab.preview",
+};
+
+function tabLabel(tab: WorkspaceTab, t: TranslateFn): string {
+  if (tab.kind === "file") return tab.title;
+  return t(TAB_LABEL_KEYS[tab.kind]);
+}
+
+const TAB_BASE_CLASS =
+  "flex min-w-0 items-center gap-[3px] whitespace-nowrap border-b-2 px-1.5 py-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle";
+
+const TAB_CLOSE_CLASS =
+  "shrink-0 rounded px-0.5 py-2 text-[10px] leading-none text-fg-subtle transition-colors hover:text-fg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle";
+
+const UNSAVED_BUTTON_CLASS =
+  "rounded px-1.5 py-0.5 text-fg-muted transition-colors hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none";
+
+type FileWorkspaceTab = Extract<WorkspaceTab, { kind: "file" }>;
+
+/**
+ * 文件标签的保活宿主：每个打开的文件标签各挂一份，切走只加 `hidden`。
+ *
+ * 单独抽出来是为了让 `registerSaveHandler` / `onDirtyChange` 按 `tab.id` 稳定：
+ * `FileTabView` 的注册 effect 依赖回调身份，父级每次重渲染都换新闭包会让它反复
+ * 注销/注册保存回调。
+ */
+function FileTabPane({
   tab,
-  onTabChange,
+  active,
+  threadId,
+  workspaceRoot,
+  call,
+  registerSaveHandler,
+  setDirty,
+}: {
+  tab: FileWorkspaceTab;
+  active: boolean;
+  threadId: string;
+  workspaceRoot?: string;
+  call: RpcCall;
+  registerSaveHandler: (tabId: string, handler: FileSaveHandler | null) => void;
+  setDirty: (tabId: string, dirty: boolean) => void;
+}) {
+  const register = useCallback(
+    (handler: FileSaveHandler | null) => registerSaveHandler(tab.id, handler),
+    [registerSaveHandler, tab.id],
+  );
+  const onDirtyChange = useCallback(
+    (dirty: boolean) => setDirty(tab.id, dirty),
+    [setDirty, tab.id],
+  );
+  return (
+    <div
+      data-file-pane={tab.id}
+      className={active ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+    >
+      <FileTabView
+        threadId={threadId}
+        path={tab.path}
+        workspaceRoot={workspaceRoot}
+        call={call}
+        onDirtyChange={onDirtyChange}
+        registerSaveHandler={register}
+      />
+    </div>
+  );
+}
+
+export function ThreadDetailPanel({
+  workspaceTabs,
+  threadId,
+  workspaceRoot,
+  call,
   onClose,
   railRows,
   activeCount,
@@ -77,8 +174,13 @@ export function ThreadDetailPanel({
   livePreviewEnabled = false,
   previewProps,
 }: {
-  tab: Tab;
-  onTabChange: (t: Tab) => void;
+  workspaceTabs: UseWorkspaceTabsResult;
+  /** 当前会话 id（`thread/fs/*` 以它的 cwd 为根）。 */
+  threadId: string;
+  /** 线程工作区根（绝对路径）；传给文件标签的兜底卡片。 */
+  workspaceRoot?: string | null;
+  /** 与 App 其余部分共用的 RPC 调用签名。 */
+  call: RpcCall;
   onClose: () => void;
   /** 本会话的子 agent 卡片列表。 */
   railRows: SubagentRow[];
@@ -87,10 +189,10 @@ export function ThreadDetailPanel({
    *
    * **不要**在这里重新过滤：状态栏入口显示的是同一个数，两处各自算一遍就必然
    * 有机会分叉（入口曾在旁支视图里硬置 0，于是同一批子 agent 在入口写「N」、
-   * 在 Tab 栏写「active/N」）。计数只有一个来源，判据在 `activeSubagentCount`。
+   * 在标签栏写「active/N」）。计数只有一个来源，判据在 `activeSubagentCount`。
    */
   activeCount: number;
-  /** 正在下钻的任务；为 null 时「子 agent」Tab 显示卡片列表。 */
+  /** 正在下钻的任务；为 null 时「子 agent」标签显示卡片列表。 */
   selectedTaskId: string | null;
   onOpenTask: (taskId: string) => void;
   /** 选中任务时的轨迹详情 props；`selectedTaskId` 为 null 时该位为 null。 */
@@ -107,28 +209,31 @@ export function ThreadDetailPanel({
   /** 手机端不渲染拖拽手柄（那里宽度由媒体查询定）。 */
   isMobile: boolean;
   /**
-   * 推理遥测偏好 `inference_telemetry_enabled`（设置 → 特色功能）。为假时不渲染「推理速度」Tab，
-   * 侧栏与改动前逐像素一致。
+   * 推理遥测偏好 `inference_telemetry_enabled`（设置 → 特色功能）。为假时启动器
+   * 不渲染「推理速度」卡片，侧栏与改动前逐像素一致。
    */
   inferenceTelemetryEnabled?: boolean;
-  /** 「推理速度」Tab 的面板 props；缺省时该 Tab 渲染空态而不是崩掉。 */
+  /** 「推理速度」标签的面板 props；缺省时该标签渲染空态而不是崩掉。 */
   inferenceProps?: {
     snapshot: ThreadTelemetrySnapshot;
   };
   /**
-   * 实时预览实验开关（`live_preview`）。为假时不渲染「实时预览」Tab，
+   * 实时预览实验开关（`live_preview`）。为假时启动器不渲染「实时演播台」卡片，
    * 侧栏与改动前逐像素一致。
    */
   livePreviewEnabled?: boolean;
   /**
-   * 「实时预览」Tab 的面板 props。
+   * 「实时演播台」标签的面板 props。
    *
    * `threadId` 只用作 key：换会话时必须**卸载** iframe（否则旧会话的画面会连着
-   * 旧 dev server 继续活着），而同会话内切 Tab 只隐藏、不卸载（保活）。
+   * 旧 dev server 继续活着），而同会话内切标签只隐藏、不卸载（保活）。
    */
   previewProps?: LivePreviewPanelProps & { threadId: string };
 }) {
   const { t } = useI18n();
+  const { tabs, activeTab, openNewTab, openSingletonTab, openFileTab, activateTab, closeTab } =
+    workspaceTabs;
+
   const [width, setWidth] = useState(loadPanelWidth);
   const [dragging, setDragging] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(() =>
@@ -137,6 +242,24 @@ export function ThreadDetailPanel({
   const widthRef = useRef(width);
   const cleanupDrag = useRef<(() => void) | null>(null);
 
+  // 未保存关闭确认：pendingClose 是等待用户决定的 dirty 文件标签 id。
+  const [pendingClose, setPendingClose] = useState<string | null>(null);
+  const [savingClose, setSavingClose] = useState(false);
+  const savingCloseRef = useRef(false);
+  /** 每个文件标签挂载时注册的命令式保存回调（按 tab.id 索引）。 */
+  const saveHandlersRef = useRef<Map<string, FileSaveHandler>>(new Map());
+
+  const registerSaveHandler = useCallback(
+    (tabId: string, handler: FileSaveHandler | null) => {
+      if (handler) {
+        saveHandlersRef.current.set(tabId, handler);
+      } else {
+        saveHandlersRef.current.delete(tabId);
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -144,13 +267,23 @@ export function ThreadDetailPanel({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // 待确认的标签被关掉、不再是文件或不再 dirty 时，确认条自动收起。
+  useEffect(() => {
+    if (pendingClose === null) return;
+    const tab = tabs.find((candidate) => candidate.id === pendingClose);
+    if (!tab || tab.kind !== "file" || !tab.dirty) {
+      setPendingClose(null);
+    }
+  }, [pendingClose, tabs]);
+
   const previewDemoActive =
-    !isMobile && tab === "preview" && previewProps?.state.demoWide === true;
+    !isMobile && activeTab.kind === "preview" && previewProps?.state.demoWide === true;
 
   const demoWidth = previewDemoActive
     ? viewportSafeWidth(Math.max(width, DEMO_PREVIEW_WIDTH), viewportWidth)
     : null;
-  const effectiveWidth = demoWidth ?? width;
+  // 普通拖拽宽度同样受视口安全上限约束（窄窗口下不挤没聊天区）。
+  const effectiveWidth = demoWidth ?? viewportSafeWidth(width, viewportWidth);
 
   // 手柄在左缘，往左拖是变宽：故位移取反。其余（清理、body 样式、blur 兜底）
   // 与 `ThreadSidebar` 的右缘手柄逐条对齐，避免两处行为漂移。
@@ -206,34 +339,66 @@ export function ThreadDetailPanel({
 
   useEffect(() => () => cleanupDrag.current?.(), []);
 
-  // 标签一律不换行。260px 最窄宽 + 大字号下「子 agent」会被折成「子 / agent」，
-  // 每个标签都变两行，行高从 20px 撑到 36px：折行必须禁掉。间距收到 `px-1` 后
-  // 三个标签在最窄最挤的格子里正好放得下；`overflow-x-auto` 只是兜底（更长的
-  // 计数出现时宁可横滑，也不让标题被切掉一半）。
-  //
-  // 焦点环必须自带 `outline-offset-[-2px]`：`overflow-x-auto` 让标签条成了滚动
-  // 容器，而滚动容器会裁掉画在 border box 之外的东西——浏览器默认焦点环正是向外
-  // 画的，于是上下两条边被裁掉。负偏移等于环宽（2px）时整圈都落在 border box
-  // 之内，裁不到。这与 `SubagentRail` 的行、筛选按钮是同一套约定。
-  const tabClass = (t: Tab) =>
-    `shrink-0 whitespace-nowrap border-b-2 px-1.5 py-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle ${
-      tab === t
+  // 标签一律不换行（单行）。焦点环自带 `outline-offset-[-2px]`：`overflow-x-auto`
+  // 让标签条成了滚动容器，会裁掉画在 border box 之外的默认焦点环；负偏移等于
+  // 环宽（2px）时整圈都落在 border box 之内。与 `SubagentRail` 同一套约定。
+  const tabClass = (active: boolean) =>
+    `${TAB_BASE_CLASS} ${
+      active
         ? "border-accent-solid font-medium text-accent-fg"
         : "border-transparent text-fg-muted hover:text-fg"
     }`;
 
-  // 有活跃子 agent 时 Tab 栏也要能看出来：栏收起时那是状态栏入口的事，
-  // 栏展开时用户眼睛在 Tab 栏上（spec §4.1）。数与入口共用 `activeCount` 属性。
-  //
-  // 后台进程同理：计数与汇总状态都在这里从同一份列表推出，与状态栏入口同一套
-  // 判据（`activeProcessCount` / `aggregateProcessStatus`），免得两处各说一套。
-  //
-  // 演示态的临时宽度：见上方 `previewDemoActive`。它从不写回 `savePanelWidth`——
-  // 那是用户的日常宽度，退出演示模式/切走 Tab 必须精确还原，并受视口安全上限约束，
-  // 避免窄窗口下把聊天区挤没。
-
   const activeProcesses = activeProcessCount(processProps.processes);
   const processStatus = aggregateProcessStatus(processProps.processes);
+
+  const pendingTab = pendingClose
+    ? tabs.find(
+        (tab): tab is FileWorkspaceTab =>
+          tab.id === pendingClose && tab.kind === "file" && tab.dirty === true,
+      )
+    : undefined;
+
+  const requestClose = (tab: WorkspaceTab) => {
+    if (tab.kind === "file" && tab.dirty) {
+      // 非当前标签也必须先激活：之后「保存并关闭」若失败（冲突 / 写盘报错），
+      // 错误横幅渲染在 FileTabView 里，hidden 面板会让用户看不到失败原因。
+      activateTab(tab.id);
+      setPendingClose(tab.id);
+      return;
+    }
+    closeTab(tab.id);
+  };
+
+  const discardAndClose = (tabId: string) => {
+    closeTab(tabId);
+    setPendingClose((current) => (current === tabId ? null : current));
+  };
+
+  const saveAndClose = async (tabId: string) => {
+    if (savingCloseRef.current) return;
+    const handler = saveHandlersRef.current.get(tabId);
+    if (!handler) return;
+    savingCloseRef.current = true;
+    setSavingClose(true);
+    try {
+      const saved = await handler();
+      if (saved) {
+        closeTab(tabId);
+        setPendingClose((current) => (current === tabId ? null : current));
+      }
+    } catch {
+      // 保存回调本应自行把错误转成 `false`；万一抛出也绝不关掉有草稿的标签。
+    } finally {
+      savingCloseRef.current = false;
+      setSavingClose(false);
+    }
+  };
+
+  const fileTabs = tabs.filter((tab): tab is FileWorkspaceTab => tab.kind === "file");
+  const previewTabOpen = tabs.some((tab) => tab.kind === "preview");
+  const showPreviewHost = livePreviewEnabled && previewProps !== undefined && previewTabOpen;
+  const activeKind = activeTab.kind;
 
   return (
     <aside
@@ -251,94 +416,140 @@ export function ThreadDetailPanel({
           className="absolute inset-y-0 left-0 z-30 w-1.5 cursor-col-resize hover:bg-raised/50"
         />
       )}
-      <div className="flex items-center justify-between gap-1 border-b border-line px-2.5">
+
+      <div className="flex items-center gap-1 border-b border-line px-2.5">
         {/*
-          标签条自己横向滚动：这是兜底，不是主路径。260px + 大字号下三个标签
-          刚好放得进一行，而标签一旦长过可用宽度（计数变多、文案变长），横滑至少
-          还能让每个标签完整可见——折成两行则会把行高翻倍、把标题切一半。
-          滚动容器需要 `min-w-0`，否则 flex 子项的最小内容宽度会阻止它收缩。
+          标签条自己横向滚动：标签一多、计数变长或文件名太长时宁可横滑，也不让
+          标题折行/被切掉。滚动容器需要 `min-w-0` 才能收缩。
         */}
         <div
           role="tablist"
-          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
+          className="flex min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "subagents"}
-            className={`flex items-center gap-[3px] ${tabClass("subagents")}`}
-            onClick={() => onTabChange("subagents")}
-          >
-            <span>{t("app.detail.tab.subagents")}</span>
-            {activeCount > 0 ? (
-              <>
-                <SubagentStatusIcon state="running" size="sm" />
-                <span className="tabular-nums">
-                  {activeCount}/{railRows.length}
-                </span>
-              </>
-            ) : railRows.length > 0 ? (
-              <span className="tabular-nums"> {railRows.length}</span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "processes"}
-            className={`flex items-center gap-[3px] ${tabClass("processes")}`}
-            onClick={() => onTabChange("processes")}
-          >
-            <span>{t("app.detail.tab.processes")}</span>
-            {activeProcesses > 0 ? (
-              <>
-                <ProcessStatusIcon status={processStatus} size="sm" />
-                <span className="tabular-nums">
-                  {activeProcesses}/{processProps.processes.length}
-                </span>
-              </>
-            ) : processProps.processes.length > 0 ? (
-              <span className="tabular-nums"> {processProps.processes.length}</span>
-            ) : null}
-          </button>
-          {/*
-            实时预览 Tab 沿用实验开关（`live_preview`）：实验开关关着时连按钮都不渲染。
-          */}
-          {livePreviewEnabled && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "preview"}
-              className={tabClass("preview")}
-              onClick={() => onTabChange("preview")}
-            >
-              {t("app.detail.tab.preview")}
-            </button>
-          )}
-          {/*
-            推理速度 Tab 只在偏好 `inference_telemetry_enabled` 打开时出现（经
-            `ui/settings/read` 采纳，不依赖 `flags/list`）；关着时这里连按钮都不渲染。
-          */}
-          {inferenceTelemetryEnabled && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "inference"}
-              className={tabClass("inference")}
-              onClick={() => onTabChange("inference")}
-            >
-              {t("app.detail.tab.inference")}
-            </button>
-          )}
+          {tabs.map((tab) => {
+            const active = tab.id === activeTab.id;
+            return (
+              <div
+                key={tab.id}
+                data-workspace-tab={tab.id}
+                data-tab-kind={tab.kind}
+                className="inline-flex shrink-0 items-center"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  title={tab.kind === "file" ? tab.path : undefined}
+                  className={tabClass(active)}
+                  onClick={() => activateTab(tab.id)}
+                >
+                  <TabIcon
+                    kind={tab.kind}
+                    path={tab.kind === "file" ? tab.path : undefined}
+                    className="h-3.5 w-3.5 shrink-0"
+                  />
+                  <span className="max-w-[160px] truncate">{tabLabel(tab, t)}</span>
+                  {tab.kind === "subagents" ? (
+                    activeCount > 0 ? (
+                      <>
+                        <SubagentStatusIcon state="running" size="sm" />
+                        <span className="tabular-nums">
+                          {activeCount}/{railRows.length}
+                        </span>
+                      </>
+                    ) : railRows.length > 0 ? (
+                      <span className="tabular-nums"> {railRows.length}</span>
+                    ) : null
+                  ) : null}
+                  {tab.kind === "processes" ? (
+                    activeProcesses > 0 ? (
+                      <>
+                        <ProcessStatusIcon status={processStatus} size="sm" />
+                        <span className="tabular-nums">
+                          {activeProcesses}/{processProps.processes.length}
+                        </span>
+                      </>
+                    ) : processProps.processes.length > 0 ? (
+                      <span className="tabular-nums"> {processProps.processes.length}</span>
+                    ) : null
+                  ) : null}
+                  {tab.kind === "file" && tab.dirty ? (
+                    <span
+                      data-dirty-dot=""
+                      aria-hidden="true"
+                      className="size-1.5 shrink-0 rounded-full bg-accent-solid"
+                    />
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  aria-label={t("app.workspace.tab.close")}
+                  data-tab-close={tab.id}
+                  className={TAB_CLOSE_CLASS}
+                  onClick={() => requestClose(tab)}
+                >
+                  <span aria-hidden="true">✕</span>
+                </button>
+              </div>
+            );
+          })}
         </div>
+        {/*
+          `+` 紧跟在标签条之后：标签少时贴着标签，标签多时标签条先收缩/横滑。
+        */}
+        <button
+          type="button"
+          aria-label={t("app.workspace.tab.add")}
+          onClick={openNewTab}
+          className="shrink-0 rounded px-1 py-1.5 text-xs leading-none text-fg-subtle transition-colors hover:bg-raised hover:text-fg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle motion-reduce:transition-none"
+        >
+          <span aria-hidden="true">+</span>
+        </button>
         <button
           type="button"
           aria-label={t("app.detail.close")}
-          className="shrink-0 rounded px-1 text-xs text-fg-subtle hover:text-fg-muted"
+          className="ml-auto shrink-0 rounded px-1 py-1.5 text-xs leading-none text-fg-subtle hover:text-fg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle"
           onClick={onClose}
         >
           <span aria-hidden="true">✕</span>
         </button>
       </div>
+
+      {pendingTab && (
+        <div
+          role="alert"
+          data-unsaved-close=""
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-raised px-3 py-1.5 text-xs text-fg-muted"
+        >
+          <span className="min-w-0 flex-1">
+            {t("app.files.unsaved.prompt", { name: pendingTab.title })}
+          </span>
+          <button
+            type="button"
+            className={UNSAVED_BUTTON_CLASS}
+            disabled={savingClose}
+            onClick={() => void saveAndClose(pendingTab.id)}
+          >
+            {t("app.files.unsaved.save")}
+          </button>
+          <button
+            type="button"
+            className={UNSAVED_BUTTON_CLASS}
+            disabled={savingClose}
+            onClick={() => discardAndClose(pendingTab.id)}
+          >
+            {t("app.files.unsaved.discard")}
+          </button>
+          <button
+            type="button"
+            className={UNSAVED_BUTTON_CLASS}
+            disabled={savingClose}
+            onClick={() => setPendingClose(null)}
+          >
+            {t("app.files.unsaved.cancel")}
+          </button>
+        </div>
+      )}
 
       <div className="relative flex min-h-0 flex-1 flex-col">
         {dragging && (
@@ -348,26 +559,52 @@ export function ThreadDetailPanel({
             className="absolute inset-0 z-20 cursor-col-resize"
           />
         )}
-        {/*
-          实时预览的**保活宿主**：只要开关开着、预览 props 在，iframe 就始终挂载，
-          切到别的 Tab 时只加 `hidden`（display:none），切回来画面与游戏进度原封
-          不动（spec §4.3「切 Tab 保活策略」）。
 
-          卸载只发生在三种情况：
-          - `livePreviewEnabled` 变假（App 同时会把 Tab 切走）；
-          - `previewProps` 消失；
-          - 换会话 —— `key={threadId}` 让整棵子树重建，旧会话的 iframe 与 dev
-            server 连接随之销毁（这是刻意的：不同会话连着不同的本地服务）。
+        {/*
+          实时预览的**保活宿主**：只有当预览标签存在且开关开着、props 在时才挂载。
+          切到别的标签加 `hidden`（画面与进度保活）；关闭预览标签、开关变假、
+          props 消失都得卸载；换会话由 `key={previewProps.threadId}` 重建整棵子树。
         */}
-        {livePreviewEnabled && previewProps ? (
+        {showPreviewHost ? (
           <div
             key={previewProps.threadId}
-            className={tab === "preview" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+            className={activeKind === "preview" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
           >
             <LivePreviewPanel {...previewProps} />
           </div>
         ) : null}
-        {tab === "subagents" ? (
+
+        {/*
+          文件标签全部保活：切走只加 `hidden`，草稿、冲突横幅与保存回调不丢。
+        */}
+        {fileTabs.map((tab) => (
+          <FileTabPane
+            key={tab.id}
+            tab={tab}
+            active={tab.id === activeTab.id}
+            threadId={threadId}
+            workspaceRoot={workspaceRoot ?? undefined}
+            call={call}
+            registerSaveHandler={registerSaveHandler}
+            setDirty={workspaceTabs.setFileTabDirty}
+          />
+        ))}
+
+        {activeKind === "new_tab" ? (
+          <WorkspaceNewTab
+            onSelect={(kind) => openSingletonTab(kind)}
+            showInference={inferenceTelemetryEnabled}
+            showPreview={livePreviewEnabled}
+            activeSubagentCount={activeCount}
+            activeProcessCount={activeProcesses}
+          />
+        ) : activeKind === "files" ? (
+          <FileExplorerPane
+            threadId={threadId}
+            call={call}
+            onOpenFile={openFileTab}
+          />
+        ) : activeKind === "subagents" ? (
           selectedTaskId && traceProps ? (
             /*
               退回列表的路只有 `SubagentTrace` 的面包屑（`‹ 全部` → `onBack`，在
@@ -383,32 +620,34 @@ export function ThreadDetailPanel({
               embedded
             />
           )
-        ) : tab === "inference" ? (
+        ) : activeKind === "inference" ? (
           // `inferenceProps` 缺省只可能出现在「开关开着但宿主还没组好快照」的
           // 一瞬：渲染空态比让面板去读一个伪造的快照更诚实。
           inferenceProps ? (
             <InferencePanel {...inferenceProps} />
           ) : null
-        ) : processProps.selectedProcessId &&
+        ) : activeKind === "processes" ? (
+          processProps.selectedProcessId &&
           processProps.processes.some((p) => p.process_id === processProps.selectedProcessId) ? (
-          <ProcessDetail
-            info={
-              processProps.processes.find(
-                (p) => p.process_id === processProps.selectedProcessId,
-              )!
-            }
-            output={processProps.output}
-            onClose={processProps.onCloseProcess}
-            onKill={processProps.onKill}
-          />
-        ) : tab === "preview" ? null : (
-          <ProcessRail
-            processes={processProps.processes}
-            selectedProcessId={processProps.selectedProcessId}
-            onOpen={processProps.onOpenProcess}
-            embedded
-          />
-        )}
+            <ProcessDetail
+              info={
+                processProps.processes.find(
+                  (p) => p.process_id === processProps.selectedProcessId,
+                )!
+              }
+              output={processProps.output}
+              onClose={processProps.onCloseProcess}
+              onKill={processProps.onKill}
+            />
+          ) : (
+            <ProcessRail
+              processes={processProps.processes}
+              selectedProcessId={processProps.selectedProcessId}
+              onOpen={processProps.onOpenProcess}
+              embedded
+            />
+          )
+        ) : null}
       </div>
     </aside>
   );

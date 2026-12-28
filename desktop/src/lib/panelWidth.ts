@@ -3,7 +3,7 @@ import { createPersistedWidth } from "./persistedWidth";
 /** Right rail (会话详情) width persisted to localStorage, in CSS pixels. */
 export const DEFAULT_PANEL_WIDTH = 360;
 export const MIN_PANEL_WIDTH = 260;
-export const MAX_PANEL_WIDTH = 720;
+export const MAX_PANEL_WIDTH = 960;
 export const PANEL_WIDTH_STORAGE_KEY = "yi-agent.panelWidth";
 
 const width = createPersistedWidth({

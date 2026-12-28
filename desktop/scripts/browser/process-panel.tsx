@@ -1,8 +1,9 @@
 /**
  * Browser-only fixture for the background process panel.
  *
- * Renders the **real** `ThreadDetailPanel` with `tab="processes"`, the real
- * `ProcessRail` / `ProcessDetail`, and the project's own `index.css`. Nothing
+ * Renders the **real** `ThreadDetailPanel` with a static `workspaceTabs` prop
+ * whose single tab is `processes`, the real `ProcessRail` / `ProcessDetail`,
+ * and the project's own `index.css`. Nothing
  * here fakes layout: the rail is 260px wide because `ThreadDetailPanel` reads its
  * width from `loadPanelWidth`, which is the same path the shipped app takes.
  *
@@ -29,11 +30,14 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 
 import { ThreadDetailPanel } from "../../src/components/ThreadDetailPanel";
+import { fakeCall, staticWorkspaceTabs } from "./fixtureHelpers";
 import type { ProcessInfo } from "../../src/lib/protocol";
 import { applyTheme, type Theme } from "../../src/lib/theme";
 import "../../src/index.css";
 
 type View = "empty" | "list" | "detail" | "detailFailed";
+
+const PROCESS_TABS = staticWorkspaceTabs(["processes"], "processes");
 type Layout = "gallery" | "single";
 type Stream = "stdout" | "stderr";
 
@@ -277,8 +281,10 @@ function panelProps(view: View) {
     view === "detail" ? READY.process_id : view === "detailFailed" ? FAILED.process_id : null;
 
   return {
-    tab: "processes" as const,
-    onTabChange: () => {},
+    workspaceTabs: PROCESS_TABS,
+    threadId: "t-1",
+    workspaceRoot: null,
+    call: fakeCall,
     onClose: () => {},
     railRows: [],
     activeCount: 0,

@@ -1,13 +1,14 @@
 //! `thread/*` 域的 RPC 入口。
 //!
-//! 本文件只做**分组分派**：27 个 method 按语义分给四个子模块，各自的 `owns()`
-//! 保证穷尽且互斥（见下方 `owns_coverage` 测试）。臂体本身都在子模块里。
+//! 本文件只做**分组分派**：`thread/*` 域的 method 按语义分给五个子模块，各自的
+//! `owns()` 保证穷尽且互斥（见下方 `owns_coverage` 测试）。臂体本身都在子模块里。
 //!
 //! - [`lifecycle`]：新建 / 恢复 / 分叉 / 删除 / 清空
 //! - [`settings`]：改名 / 模型档位 / 置顶 / 标签 / 已读 / 排序 / 压缩
 //! - [`content`]：列表（单目录与跨目录）/ diff 读取 / 视图 / 订阅 / items 补齐
 //!   （含单条全文 `thread/readItem`）
 //! - [`groups`]：组长会话与四个分组写操作
+//! - [`fs`]：以线程 cwd 为根的沙箱文件操作（列目录 / 读文本 / 原子写文本 / 分片读二进制）
 //!
 //! 臂体从 `server.rs` 的 `serve()` dispatch 逐字搬出后未改逻辑，只做了拆分。
 
@@ -15,6 +16,7 @@ use crate::protocol::{RequestEnvelope, RequestId};
 use crate::rpc::{AppState, Flow};
 
 pub(crate) mod content;
+pub(crate) mod fs;
 pub(crate) mod groups;
 pub(crate) mod lifecycle;
 pub(crate) mod settings;
@@ -30,7 +32,7 @@ pub(crate) async fn handle(
     id: RequestId,
 ) -> anyhow::Result<Flow> {
     let method = req.method.as_str();
-    // 四组按顺序认领；四个 `owns()` 由 `owns_coverage` 测试保证穷尽且互斥，
+    // 五组按顺序认领；五个 `owns()` 由 `owns_coverage` 测试保证穷尽且互斥，
     // 所以落到 `Flow::Unknown` 的只可能是本域之外的方法。
     if lifecycle::owns(method) {
         return lifecycle::handle(state, req, id).await;
@@ -43,6 +45,9 @@ pub(crate) async fn handle(
     }
     if groups::owns(method) {
         return groups::handle(state, req, id).await;
+    }
+    if fs::owns(method) {
+        return fs::handle(state, req, id).await;
     }
     Ok(Flow::Unknown)
 }
@@ -72,7 +77,7 @@ pub(crate) fn scan_workspace_metas_for_test(
 
 #[cfg(test)]
 mod owns_coverage {
-    use super::{content, groups, lifecycle, settings};
+    use super::{content, fs, groups, lifecycle, settings};
 
     /// 基线清单由 Task 0 从拆分前的 `thread.rs` 枚举，提交入库。
     /// 它必须是**机器枚举**而非手写：手写清单抓不到「原有 method 被漏掉」。
@@ -82,7 +87,7 @@ mod owns_coverage {
             .lines()
             .filter(|l| !l.trim().is_empty())
             .collect();
-        assert_eq!(all.len(), 27, "基线文件必须恰好 27 行");
+        assert_eq!(all.len(), 31, "基线文件必须恰好 31 行");
         let mut bad = vec![];
         for m in &all {
             let n = [
@@ -90,6 +95,7 @@ mod owns_coverage {
                 settings::owns(m),
                 content::owns(m),
                 groups::owns(m),
+                fs::owns(m),
             ]
             .iter()
             .filter(|x| **x)

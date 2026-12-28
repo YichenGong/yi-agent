@@ -1,5 +1,4 @@
 import { useEffect, useRef } from "react";
-import type { Tab as ThreadDetailTab } from "../components/ThreadDetailPanel";
 import { defaultFontScale, type FontScale } from "../lib/fontScale";
 import {
   MENU_ACTION_EVENT,
@@ -12,6 +11,9 @@ import {
 export type MenuActionSubscriber = (
   handler: (payload: unknown) => void,
 ) => (() => void) | Promise<() => void>;
+
+/** 快捷键能直接打开的右栏单例标签（不含 `files` / `inference` / `preview`）。 */
+export type DetailShortcutTab = "subagents" | "processes";
 
 export interface UseAppShortcutsDeps {
   isMobile: boolean;
@@ -29,7 +31,7 @@ export interface UseAppShortcutsDeps {
   onToggleSidebar: () => void;
   onChangeFontScale: (next: FontScale) => void;
   onStopTurn: () => void;
-  onOpenDetailTab: (tab: ThreadDetailTab) => void;
+  onOpenDetailTab: (tab: DetailShortcutTab) => void;
   /** Test seam for subscribing to `menu://action`; defaults to `@tauri-apps/api/event`. */
   listenMenuAction?: MenuActionSubscriber;
 }

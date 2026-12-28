@@ -78,6 +78,12 @@ export type { ThreadClearParams } from "./generated/ThreadClearParams";
 export type { ThreadClearResult } from "./generated/ThreadClearResult";
 export type { ThreadCompactParams } from "./generated/ThreadCompactParams";
 export type { ThreadCompactResult } from "./generated/ThreadCompactResult";
+// `thread/fs/*`（项目文件浏览器：列目录 / 读文本 / 原子写文本 / 分片读二进制）。
+export type { ThreadFsEntry } from "./generated/ThreadFsEntry";
+export type { ThreadFsListResult } from "./generated/ThreadFsListResult";
+export type { ThreadFsReadTextResult } from "./generated/ThreadFsReadTextResult";
+export type { ThreadFsWriteTextResult } from "./generated/ThreadFsWriteTextResult";
+export type { ThreadFsReadBinaryResult } from "./generated/ThreadFsReadBinaryResult";
 // 第二层镜像（源类型在 `yi-agent-core` / `yi-agent-tools`，在 app-server 建 Wire 镜像）。
 export type { RetryCause } from "./generated/RetryCause";
 export type { PermissionKind } from "./generated/PermissionKind";

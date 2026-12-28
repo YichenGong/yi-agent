@@ -142,6 +142,50 @@ export const zhShell = {
   "app.detail.tab.processes": "后台进程",
   "app.detail.tab.inference": "推理速度",
   "app.detail.tab.preview": "实时演播台",
+  "app.detail.tab.files": "文件",
+  "app.detail.tab.newTab": "新标签页",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // app.workspace.* —— 浏览器式标签条与新建标签页启动器
+  // ══════════════════════════════════════════════════════════════════════════
+  "app.workspace.newTabTitle": "工作区",
+  "app.workspace.newTabSubtitle": "选择要打开的功能视图",
+  "app.workspace.card.files.desc": "浏览、预览与编辑当前项目文件",
+  "app.workspace.card.subagents.desc": "查看并追踪子 agent 任务与执行轨迹",
+  "app.workspace.card.processes.desc": "监控与管理后台子进程输出",
+  "app.workspace.card.inference.desc": "查看实时推理速度与遥测数据",
+  "app.workspace.card.preview.desc": "交互式本地实时演播预览台",
+  "app.workspace.tab.add": "新建标签页",
+  "app.workspace.tab.close": "关闭标签页",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // app.files.* —— 项目文件浏览器、预览器与轻量编辑器
+  // ══════════════════════════════════════════════════════════════════════════
+  "app.files.filterPlaceholder": "过滤文件名…",
+  "app.files.showHidden": "显示隐藏文件",
+  "app.files.refresh": "刷新",
+  "app.files.emptyDir": "当前目录为空",
+  "app.files.noWorkspace": "当前会话未关联项目目录",
+  "app.files.mode.preview": "预览",
+  "app.files.mode.source": "源码",
+  "app.files.action.edit": "编辑",
+  "app.files.action.save": "保存",
+  "app.files.action.saving": "保存中…",
+  "app.files.action.revert": "还原",
+  "app.files.action.reload": "重新加载",
+  "app.files.action.wrap": "自动换行",
+  "app.files.action.reveal": "在文件管理器中显示",
+  "app.files.conflict.banner": "该文件在你打开后已被外部修改。",
+  "app.files.conflict.reload": "加载最新内容",
+  "app.files.conflict.overwrite": "强制覆盖保存",
+  "app.files.unsaved.prompt": "{name} 有未保存的修改。",
+  "app.files.unsaved.save": "保存并关闭",
+  "app.files.unsaved.discard": "放弃修改",
+  "app.files.unsaved.cancel": "取消",
+  "app.files.fallback.binary": "二进制文件不支持文本预览或编辑。",
+  "app.files.fallback.tooLarge": "文件超过内嵌预览大小限制（{size}）。",
+  "app.files.zoom.fit": "适应",
+  "app.files.pdf.pageOf": "{page} / {total}", // [both-en]
 
   // ══════════════════════════════════════════════════════════════════════════
   // app.preview.* —— 实时演播台（设置 → 特色功能 `live_stage_enabled`，默认关闭）

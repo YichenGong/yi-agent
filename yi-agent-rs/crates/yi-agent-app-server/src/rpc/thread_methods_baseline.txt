@@ -3,6 +3,10 @@ thread/compact
 thread/context/read
 thread/delete
 thread/fork
+thread/fs/list
+thread/fs/readBinary
+thread/fs/readText
+thread/fs/writeText
 thread/group/create
 thread/group/delete
 thread/group/setMembers

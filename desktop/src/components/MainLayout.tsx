@@ -79,7 +79,7 @@ import { ApprovalDialog } from "./ApprovalDialog";
 import { ApprovalBanner } from "./ApprovalBanner";
 import { StatusBar } from "./StatusBar";
 import { ThreadDetailPanel } from "./ThreadDetailPanel";
-import type { Tab as ThreadDetailTab } from "./ThreadDetailPanel";
+import type { UseWorkspaceTabsResult } from "../hooks/useWorkspaceTabs";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
 import { ProcessStatusIcon } from "./ProcessStatusIcon";
@@ -137,6 +137,7 @@ export interface MainLayoutModel {
     kanbanCall: RpcCall;
     imageCall: ImageReadCall;
     loadFullToolItem: (itemId: string) => Promise<void>;
+    hostCall: (method: string, params: unknown) => Promise<unknown>;
   };
   composer: Pick<
     ComposerActions,
@@ -225,14 +226,14 @@ export interface MainLayoutModel {
       | undefined;
   };
 
-  /** 子 agent 详情栈与详情栏 Tab。 */
+  /** 子 agent 详情栈与详情栏标签。 */
   rail: {
     store: SubagentRailStore;
     panelRailRows: SessionState["railRows"];
     panelActiveChildren: number;
     panelActiveProcesses: number;
     panelProcessStatus: { state: "running" | "ready" };
-    changeDetailTab: (tab: ThreadDetailTab) => void;
+    workspaceTabs: UseWorkspaceTabsResult;
     closeSubagentPanel: () => void;
     openSubagentTask: (threadId: string, taskId: string) => void;
     leaveSubagentTask: () => void;
@@ -352,7 +353,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     changeThreadEffort,
     setThreadMode,
   } = model.mutations;
-  const { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem } = model.seams;
+  const { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem, hostCall } =
+    model.seams;
   const {
     send,
     onSlashCommand,
@@ -413,7 +415,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     panelActiveChildren,
     panelActiveProcesses,
     panelProcessStatus,
-    changeDetailTab,
+    workspaceTabs,
     closeSubagentPanel,
     openSubagentTask,
     leaveSubagentTask,
@@ -1433,16 +1435,20 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
             />
           </div>
           {/*
-          右侧详情栏：`[子 agent | 后台进程 | 实时演播台 | 推理速度]`，与左侧会话侧栏同级的独立列。
-          它取代了此前的两处——底部的详情面板、以及独立的子 agent 栏；子 agent 的
-          卡片列表与轨迹详情都收在这个栏的「子 agent」Tab 内。
+          右侧详情栏：浏览器式工作区标签页，与左侧会话侧栏同级的独立列。
+          初始只有一个「新建标签页」启动器标签，单例标签（子 agent / 文件 /
+          后台进程 / 推理速度 / 实时演播台）要从启动器或快捷键打开；
+          标签状态由 `useWorkspaceTabs` 按会话隔离。子 agent 的卡片列表与轨迹详情
+          都收在这个栏的「子 agent」标签内。
           可见性由主区顶部拖拽条右端那颗图标管（`panelOpen`）；手机端不渲染（窄屏
           上它会挤没聊天区，与侧栏同一理由）。
         */}
           {sess.currentId && sess.panelOpen && !isMobile && (
             <ThreadDetailPanel
-              tab={sess.detailTab}
-              onTabChange={changeDetailTab}
+              workspaceTabs={workspaceTabs}
+              threadId={sess.currentId}
+              workspaceRoot={current?.info?.cwd ?? null}
+              call={hostCall as RpcCall}
               onClose={() => closeSubagentPanel()}
               // 开关与快照都在这里一次性交给面板：面板本身不持有开关，
               // 也不决定何时可用——门控只有一个来源。

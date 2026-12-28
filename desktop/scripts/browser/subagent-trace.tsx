@@ -23,11 +23,14 @@ import type { AgentTraceRow, ProcessInfo } from "../../src/lib/protocol";
 import type { TraceActionSnapshot } from "../../src/lib/subagentTraceActions";
 import type { TraceSubscriptionSnapshot } from "../../src/lib/subagentTraceSubscription";
 import { activeSubagentCount, type SubagentRow } from "../../src/lib/subagents";
+import { fakeCall, staticWorkspaceTabs } from "./fixtureHelpers";
 import "../../src/index.css";
 
 type Scenario = "long" | "emptyMetadata" | "error" | "children" | "images";
 
 const THREAD = "thread-1";
+
+const SUBAGENT_TABS = staticWorkspaceTabs(["subagents", "files"], "subagents");
 
 /** One trace row exactly as `IpcTraceRow` serialises it. */
 function row(eventId: number, kind: string, payload: unknown, taskId = "task-a"): AgentTraceRow {
@@ -328,8 +331,10 @@ function Fixture() {
       <div style={{ flex: 1, minWidth: 0 }} />
       <ThreadDetailPanel
         key={state.panelKey}
-        tab="subagents"
-        onTabChange={() => {}}
+        workspaceTabs={SUBAGENT_TABS}
+        threadId={THREAD}
+        workspaceRoot={null}
+        call={fakeCall}
         onClose={() => {}}
         railRows={railRows}
         activeCount={activeSubagentCount(railRows)}
@@ -424,10 +429,14 @@ function insideHorizontalScroller(el: HTMLElement, panel: HTMLElement): boolean 
 /**
  * The worst horizontal overflow of the panel, in CSS pixels.
  *
- * Two kinds of element are excluded on purpose, because neither is a layout bug:
+ * Three kinds of element are excluded on purpose, because none is a layout bug:
  *
  * * anything inside a horizontal scroller — a fenced code block or a wide table is
  *   *supposed* to scroll inside its own box;
+ * * the header tab strip (`[role="tablist"]`), which is itself a horizontal
+ *   scroller by design: labels stay on one line and extra tabs scroll instead of
+ *   wrapping (its single-row / scroll behaviour is asserted separately by the
+ *   check script);
  * * visually hidden helpers (`sr-only`), which are 1px wide by design and would
  *   otherwise report their whole nowrap label as overflow.
  *
@@ -444,6 +453,7 @@ function horizontalOverflow(): number {
     if (style.display === "none" || style.visibility === "hidden") continue;
     const rect = node.getBoundingClientRect();
     if (rect.width <= 1 || rect.height <= 1) continue;
+    if (node.closest('[role="tablist"]') !== null) continue;
     if (insideHorizontalScroller(node, panel)) continue;
     const overflowX = style.overflowX;
     if (overflowX === "auto" || overflowX === "scroll") {
@@ -890,9 +900,18 @@ Object.assign(window, {
       const tabs = [...tablist.querySelectorAll<HTMLElement>('[role="tab"]')].map((tab) => {
         const rect = tab.getBoundingClientRect();
         const style = getComputedStyle(tab);
+        // 单行高度由字号（line-height）加内边距与下边框决定；换行时会多出一行
+        // 行高，所以把它作为「是否换行」的基准，而不是写死像素值。
+        const lineHeight = Number.parseFloat(style.lineHeight) || 0;
+        const singleLineHeight =
+          lineHeight +
+          (Number.parseFloat(style.paddingTop) || 0) +
+          (Number.parseFloat(style.paddingBottom) || 0) +
+          (Number.parseFloat(style.borderBottomWidth) || 0);
         return {
           text: (tab.textContent ?? "").trim(),
           height: Math.round(rect.height),
+          singleLineHeight: Math.round(singleLineHeight * 10) / 10,
           whiteSpace: style.whiteSpace,
           scrollWidth: tab.scrollWidth,
           clientWidth: tab.clientWidth,
@@ -902,6 +921,9 @@ Object.assign(window, {
       const tablistRect = tablist.getBoundingClientRect();
       return {
         tabs,
+        flexWrap: getComputedStyle(tablist).flexWrap,
+        overflowX: getComputedStyle(tablist).overflowX,
+        tablistHeight: Math.round(tablistRect.height),
         scrollerOverflow: tablist.scrollWidth - tablist.clientWidth,
         tablistRight: Math.round(tablistRect.right),
         closeLeft: close === null ? null : Math.round(close.getBoundingClientRect().left),

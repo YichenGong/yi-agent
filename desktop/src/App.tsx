@@ -21,6 +21,10 @@ import { usePreviewState } from "./hooks/usePreviewState";
 import { useSessionState } from "./hooks/useSessionState";
 import { useSubagentRailVersion, useThreadStoreVersion } from "./hooks/useThreadStore";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
+import {
+  useWorkspaceTabs,
+  type SingletonTabKind,
+} from "./hooks/useWorkspaceTabs";
 import { useThreadSelection } from "./hooks/useThreadSelection";
 import { useThreadMutations } from "./hooks/useThreadMutations";
 import { useComposerActions } from "./hooks/useComposerActions";
@@ -78,7 +82,6 @@ import { SubscriptionWindow } from "./lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "./lib/transcriptEviction";
 import type { UsageTotals } from "./lib/protocol";
 import type { CurrentConversation } from "./lib/currentConversation";
-import type { Tab as ThreadDetailTab } from "./components/ThreadDetailPanel";
 import type { ImageReadCall } from "./lib/useImageData";
 import type { ViewAnchor } from "./lib/viewAnchor";
 import type { Watchdog } from "./lib/syncWatchdog";
@@ -852,6 +855,35 @@ export default function App() {
     pairingVersion: prefs.pairingVersion,
   });
 
+  // 右侧详情栏的浏览器式多标签状态（按会话 id 隔离）。放在 `sess` 之后：它按
+  // 「此刻选中哪条会话」取桶。程序化入口（快捷键、router、`openSubagentTask` 等）
+  // 都经 `workspaceTabsRef` 调用，因为 `useWorkspaceTabs` 暴露的动作身份随每次
+  // 标签变更而变，不能进长生命周期 effect 的依赖。
+  const workspaceTabs = useWorkspaceTabs(sess.currentId);
+  const workspaceTabsRef = useRef(workspaceTabs);
+  workspaceTabsRef.current = workspaceTabs;
+  const activeWorkspaceKindRef = useRef(workspaceTabs.activeTab.kind);
+  activeWorkspaceKindRef.current = workspaceTabs.activeTab.kind;
+
+  /**
+   * 推理速度可视化开关「开 → 关」的收拾出口。
+   *
+   * 与实时演播台同口径：开关可能被用户拨关、握手失败 fail-closed 或重连回读
+   * 改成关，只认 setter 会漏掉后两条路；故按 `inferenceTelemetryEnabled` 的
+   * 翻转统一清理，且清理**所有**会话桶里的「推理速度」标签——它门控掉之后在
+   * 任何会话都是空面板，只清当前会话的话切回去照样残留。
+   *
+   * 经 `workspaceTabsRef` 调用：动作身份随每次标签变更而变，不能进依赖数组。
+   */
+  const prevInferenceEnabledRef = useRef(inferenceTelemetryEnabled);
+  useEffect(() => {
+    const prev = prevInferenceEnabledRef.current;
+    prevInferenceEnabledRef.current = inferenceTelemetryEnabled;
+    if (prev && !inferenceTelemetryEnabled) {
+      workspaceTabsRef.current.removeSingletonTabEverywhere("inference");
+    }
+  }, [inferenceTelemetryEnabled]);
+
   // 子 agent 暂留区也有自己的版本流：`useSessionState.refreshSubagents` 与
   // 通知路由都会往 `railStore` 里写，写后自行广播。挂上它，那些写入就不再需要
   // App 层的 `force` 才能上屏（`railStore` 是可变实例，读到的永远是当前值）。
@@ -914,22 +946,6 @@ export default function App() {
     getTelemetrySnapshot,
     () => null,
   );
-  /**
-   * `sess.detailTab` 的 ref 影子。
-   *
-   * `flagsCall` 的依赖是空的（它只闭合 ref 与稳定 setter），拿不到最新渲染帧
-   * 里的 `sess.detailTab`。关开关时「是否正停在推理 Tab」必须按**此刻**判定，
-   * 读到建回调那一刻的值会导致该切回去却不切。
-   */
-  const detailTabRef = useRef(sess.detailTab);
-  useEffect(() => {
-    detailTabRef.current = sess.detailTab;
-  }, [sess.detailTab]);
-  /**
-   * `changeDetailTab` 的 ref 影子（理由同上）：`flagsCall` 依赖为空，却在
-   * 关开关时要把 Tab 切回默认值，而切 Tab 的副作用只应有一处实现。
-   */
-  const changeDetailTabRef = useRef<(tab: ThreadDetailTab) => void>(() => {});
   /** 草稿编辑写回父会话（`useSideSession` 首问失败时要把原问题还回输入框）。 */
   const changeDraftRef = useRef<(text: string, id?: string | null) => void>(() => {});
   /**
@@ -1049,9 +1065,9 @@ export default function App() {
    */
   const openSubagentTask = useCallback(
     (threadId: string, taskId: string) => {
-      // 点卡片即回到右栏：打开栏并把 Tab 拨回「子 agent」。
+      // 点卡片即回到右栏：打开栏并把标签拨回「子 agent」（它可能正停在别的标签）。
       sess.setPanelOpen(true);
-      sess.setDetailTab("subagents");
+      workspaceTabsRef.current.openSingletonTab("subagents");
       // 手机端只读态下 `agent/*` 会被 `require_known_thread` 拒：先轻量激活。刻意
       // **不 await**——轨迹控制器自己会重试，等它只会让点击多一顿。
       if (isRemoteClient()) void ensureRuntimeActiveRef.current(threadId);
@@ -1085,32 +1101,22 @@ export default function App() {
   }, [trace.controller]);
 
   /**
-   * Tab 的唯一入口：离开「子 agent」先让预览/确认失效，其它副作用按目标 Tab 收尾。
+   * Tab 的唯一程序化入口：把目标单例标签打开/聚焦。
    *
-   * UI 点击、快捷键与菜单动作都走这里；只要有一处直接调 `sess.setDetailTab`，
-   * 两条路的行为就会分叉。
+   * UI 点击、router 的程序跳转、快捷键都走这里或面板内部同一组
+   * `workspaceTabs` 动作。真正的副作用（离开「子 agent」让预览失效、切走进程
+   * 标签收起详情等）由下面那条「活跃标签种类变化」的 effect 统一处理，故 UI
+   * 点击与程序跳转不会分叉。
    */
-  const changeDetailTab = useCallback(
-    (tab: ThreadDetailTab) => {
-      trace.controller.tabChanged(tab === "subagents");
-      sess.setDetailTab(tab);
-      // 切走进程 tab 即离开当前进程详情:留着会让详情盖住别的 tab 的列表。
-      if (tab !== "processes") {
-        proc.setOpenProcessId(null);
-        proc.setProcessOutput(null);
-      }
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    },
-    [trace.controller],
-  );
-  changeDetailTabRef.current = changeDetailTab;
+  const changeDetailTab = useCallback((tab: SingletonTabKind) => {
+    workspaceTabsRef.current.openSingletonTab(tab);
+  }, []);
 
   /**
-   * 状态栏 `tok/s` 徽章的点击动作：打开详情栏并落在「推理速度」Tab。
+   * 状态栏 `tok/s` 徽章的点击动作：打开详情栏并落在「推理速度」标签。
    *
-   * 与 `openSubagentTask` 同一形态——先开栏再切 Tab，两步都在同一个回调里，
-   * 否则用户会看到栏先闪一下默认 Tab。走 `changeDetailTab` 而不是直接
-   * `sess.setDetailTab`：Tab 的副作用只能有一处。
+   * 与 `openSubagentTask` 同一形态——先开栏再切标签，两步都在同一个回调里，
+   * 否则用户会看到栏先闪一下默认标签。
    */
   const openInferenceTab = useCallback(() => {
     sess.setPanelOpen(true);
@@ -1166,9 +1172,13 @@ export default function App() {
    * 用户在「特色功能」页关掉开关（`onToggleLiveStage` 落盘成功）、握手失败时的
    * fail-closed、重连后 `ui/settings/read` 带回关值，各路都会让
    * `livePreviewEnabled` 变假；收拾动作只在这里写一次：
-   * 1. 工作区若停在历史快照上，立刻 `checkout(null)` 还原 LIVE——否则用户的
+   * 1. 所有会话桶里的「实时演播台」标签一并移除——这一步只看**原始开关值**
+   *    （`livePreviewEnabled` 从真翻假），必须排在早退之前：在远端槽位上
+   *    `effectiveLivePreviewEnabled` 早已是 false（见上），若等早退门放行才清，
+   *    本地会话记住的 preview 标签会漏清，切回本地就出现它们。
+   * 2. 工作区若停在历史快照上，立刻 `checkout(null)` 还原 LIVE——否则用户的
    *    文件永久卡在旧版本，而他连回到 LIVE 的按钮都没有了。
-   * 2. 正停在「实时演播台」Tab 就切回默认 Tab，否则会看到一张没有入口的空面板。
+   * 3. 正停在「实时演播台」Tab 就切回默认 Tab，否则会看到一张没有入口的空面板。
    *
    * 用 ref 记住上一帧而不是把副作用塞进 setter：开关可能被握手路径（非用户
    * 操作）改掉，只认 setter 会漏掉那条路。
@@ -1189,12 +1199,22 @@ export default function App() {
     const prevRaw = prevRawLivePreviewEnabledRef.current;
     prevLivePreviewEnabledRef.current = effectiveLivePreviewEnabled;
     prevRawLivePreviewEnabledRef.current = livePreviewEnabled;
+    // 用户真的关掉开关时把所有会话的 preview 标签都移除（切槽位不算，保留
+    // per-thread 记忆）。这一步必须排在下面的早退**之前**：在远端槽位上
+    // `effectiveLivePreviewEnabled` 早已是 false，关开关只会让「原始开关值」
+    // 翻假，若把清理放在早退之后，本地会话记住的 preview 标签就会漏清。
+    if (!livePreviewEnabled && prevRaw) {
+      workspaceTabsRef.current.removeSingletonTabEverywhere("preview");
+    }
     if (!prev || effectiveLivePreviewEnabled) return;
     // 还原 LIVE 只在「用户确实关掉了开关」时做：工作区若停在历史快照上，文件会
     // 永久卡在旧版本，而用户连回到 LIVE 的按钮都没有了。纯粹切走槽位不还原——
     // 下一次本地槽位的 `turn/start` 会由 `ensure_live_head()` 兜住。
     if (!livePreviewEnabled && prevRaw) previewRef.current.checkout(null);
-    if (detailTabRef.current === "preview") changeDetailTabRef.current("subagents");
+    // 离开 preview 标签（开关关、切远端槽位等）时切回「子 agent」，避免空面板。
+    if (activeWorkspaceKindRef.current === "preview") {
+      workspaceTabsRef.current.openSingletonTab("subagents");
+    }
   }, [effectiveLivePreviewEnabled, livePreviewEnabled]);
   // `ensureRuntimeActive` 定义在本函数更靠后的位置（它要读 `selectThread` 那一片的
   // 状态）；而 `openSubagentTask` 等更早建好的闭包要调它。用 ref 桥接拿到最新
@@ -1202,6 +1222,30 @@ export default function App() {
   const ensureRuntimeActiveRef = useRef<(threadId: string) => Promise<boolean>>(
     async () => true,
   );
+  /**
+   * 活跃标签切换的唯一副作用出口。
+   *
+   * 面板 UI 直接调 `workspaceTabs` 动作（点标签、关标签、点启动器卡片），程序
+   * 入口则经 `changeDetailTab`；两边都不各自做副作用——这里只在「激活标签种类」
+   * 真的变了时收尾：
+   * - 离开「子 agent」让取消预览/确认失效，回来时恢复已选中的任务；
+   * - 离开「后台进程」收起当前进程详情，免得详情盖住别的标签。
+   * 首次挂载 `prev === cur`，不触发任何动作。
+   */
+  const prevActiveKindRef = useRef(workspaceTabs.activeTab.kind);
+  useEffect(() => {
+    const cur = workspaceTabs.activeTab.kind;
+    const prev = prevActiveKindRef.current;
+    if (prev === cur) return;
+    prevActiveKindRef.current = cur;
+    if (prev === "subagents") trace.controller.tabChanged(false);
+    if (cur === "subagents") trace.controller.tabChanged(true);
+    if (prev === "processes") {
+      proc.setOpenProcessId(null);
+      proc.setProcessOutput(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceTabs.activeTab.kind]);
   /**
    * 重读「哪些项目装了看板」。
    *
@@ -1405,9 +1449,9 @@ export default function App() {
    * 「特色功能」页的推理速度可视化开关。
    *
    * 与 `onToggleDynamicIsland` 同一口径：不做乐观更新，写盘成功才改本地状态。
-   * 关掉时立刻收拾本地资源——不清空的话旧读数仍挂在面板上，而服务端已经停发
-   * 新帧，界面看起来像卡死；正停在「推理速度」Tab 就切回默认 Tab，否则用户会
-   * 看着一张没有任何入口能回到的空面板。
+   * 关掉时立刻清空本地遥测——不清空的话旧读数仍挂在面板上，而服务端已经停发
+   * 新帧，界面看起来像卡死。各会话的「推理速度」标签由上面那条开关翻转效应统一
+   * 清理（跨会话，且覆盖重连/fail-closed 路径）。
    */
   const onToggleInferenceTelemetry = useCallback(
     (next: boolean) => {
@@ -1415,12 +1459,7 @@ export default function App() {
       void writeInferenceTelemetry(hostCall, next)
         .then(() => {
           setInferenceTelemetryEnabled(next);
-          if (!next) {
-            telemetryStoreRef.current?.clearAll();
-            if (detailTabRef.current === "inference") {
-              changeDetailTabRef.current("subagents");
-            }
-          }
+          if (!next) telemetryStoreRef.current?.clearAll();
         })
         .catch(() => {
           // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
@@ -2906,7 +2945,7 @@ export default function App() {
       changeThreadEffort,
       setThreadMode,
     },
-    seams: { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem },
+    seams: { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem, hostCall },
     composer: {
       send,
       onSlashCommand,
@@ -2979,7 +3018,7 @@ export default function App() {
       panelActiveChildren,
       panelActiveProcesses,
       panelProcessStatus,
-      changeDetailTab,
+      workspaceTabs,
       closeSubagentPanel,
       openSubagentTask,
       leaveSubagentTask,
