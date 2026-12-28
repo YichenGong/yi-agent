@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -29,12 +29,16 @@ use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_subagent::thread_root::ThreadRoot;
 
 // `serve()` 的签名与函数体用到的其余名字仍由 `server.rs` 提供。
+use crate::server::driver::tick::{
+    DriverPollOutcome, apply_driver_poll_results, finish_driver_tick, poll_driver_projects,
+    prepare_driver_poll, try_begin_driver_tick,
+};
 use crate::server::{
     BuiltAgent, ChildrenWatch, ClientInitialized, ClientScopes, DRIVER_TICK, EVICT_IDLE_AFTER,
     LeadActionCtx, POWER_TICK, PeerActionCtx, ProcessWatch, RuntimeAttachments, ServeLauncher,
-    SyncAction, TraceWatch, TurnEvent, attached_runtimes, decision_label, driver_tick,
-    err_response, evict_idle_runtimes, ok_response, parse_resume_hints, plan_sync_lazy,
-    resolve_lead_target, route_client_response, store_lookup, write_notification, write_response,
+    SyncAction, TraceWatch, TurnEvent, attached_runtimes, decision_label, err_response,
+    evict_idle_runtimes, ok_response, parse_resume_hints, plan_sync_lazy, resolve_lead_target,
+    route_client_response, store_lookup, write_notification, write_response,
 };
 use crate::thread_store::ThreadMeta;
 pub(crate) mod scoped;
@@ -345,6 +349,16 @@ where
     // 请求等一轮 tick。
     let mut driver_ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + DRIVER_TICK, DRIVER_TICK);
+    // 驱动探测的防重入守卫：上一拍的**阻塞探测**（`spawn_blocking` 里的
+    // `resident::list` / `driver_plugins` / `query_client::query`）还没回来时，
+    // 本拍 3s tick 直接跳过，避免慢 daemon 让阻塞线程堆积。守卫由后台任务在
+    // 主循环收下结果后才放开（见 `select!` 的 `driver_poll_rx` 分支），因此
+    // 「探测在途」期间 `driver_locks` 暂时是空表——只有 tick 分支会用它，且
+    // 探测线程带回的结果里原样归还锁表。
+    let driver_tick_in_flight: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    // 探测结果回传通道：后台 task 完成 `spawn_blocking` 探测后把 `DriverPollOutcome`
+    // 送回主循环，由主循环执行 `ServeLauncher` 写操作（不跨 `await` 借 `&mut threads`）。
+    let (driver_poll_tx, mut driver_poll_rx) = mpsc::channel::<DriverPollOutcome>(1);
     // 设置变化的唤醒端：本地保存与观察到的外部改动都会推进它。用它把电源三参数
     // 的生效点从「下一拍 tick」提前到「变化到达」，否则用户把保活关掉后机器仍会
     // 被按住最多一个 `POWER_TICK`。
@@ -1050,12 +1064,68 @@ where
                 commit_power_inputs!();
             }
             _ = driver_ticker.tick() => {
-                // 通用会话驱动器内联跑一轮:问每个驱动插件「下一步起/续哪个
-                // 会话」并按它的回答执行。所有局部量按顺序借用,不与 RPC 分支
-                // 并发,故 `threads` 无需改成共享状态——也**不得**另起任务去碰它。
-                driver_tick(
+                // 通用会话驱动器：3s 一拍。**阻塞探测**（读常驻登记表、扫描插件
+                // 清单、对每个插件发一条带 3s 超时的同步 `driver/next` 查询）整体
+                // 搬进 `spawn_blocking` 的后台 task，主循环不 await 它——一次慢
+                // daemon 会占据阻塞线程而不是卡住整个 `select!`。
+                //
+                // 防重入守卫：上一拍探测尚未回传时本拍直接跳过（见
+                // `driver_tick_in_flight`）。探测所需快照（热表、`driven.alive`）
+                // 在启动后台任务前一次性采集为 owned 数据，探测期间不借 `threads`。
+                if try_begin_driver_tick(&driver_tick_in_flight) {
+                    let input = prepare_driver_poll(
+                        None,
+                        &resident_dir,
+                        &mut driver_locks,
+                        &mut drivers,
+                        &threads,
+                    );
+                    let tx = driver_poll_tx.clone();
+                    let in_flight = Arc::clone(&driver_tick_in_flight);
+                    tokio::spawn(async move {
+                        let outcome = poll_driver_projects(input).await;
+                        if tx.send(outcome).await.is_err() {
+                            // 主循环已退出（接收端 gone）：无人会再收结果，放开守卫
+                            // 让其它路径不会永久看到「在途」。
+                            finish_driver_tick(&in_flight);
+                        }
+                    });
+                }
+
+                // 回收空闲项目的 runtime。放在 tick 里跑而不是定时任务里：
+                // `threads` 是主循环独占的局部量，判「有没有回合在跑」必须读它，
+                // 另起任务就得把它改成共享结构，改动面会扩散到全部 RPC 分支。
+                // 回收只是从表里摘条目，真正的停机由 Drop 链完成，不阻塞主循环。
+                let evicted = evict_idle_runtimes(
+                    &runtimes,
+                    &threads,
                     &resident_dir,
-                    &mut driver_locks,
+                    Instant::now(),
+                    EVICT_IDLE_AFTER,
+                );
+                for project in evicted {
+                    // 记一行就够：这是正常的生命周期事件，不是错误。
+                    eprintln!(
+                        "[app-server] reclaimed idle runtime for {}",
+                        project.display()
+                    );
+                }
+            }
+            // 驱动探测的结果回传：在**主循环**上执行 `ServeLauncher` 写操作
+            // （起会话 / 续跑 / 恢复），落盘状态与 `results` 记账都在这里。
+            // 探测线程只读、只发 socket 查询，不碰 `threads`。
+            Some(outcome) = driver_poll_rx.recv() => {
+                let DriverPollOutcome {
+                    driver_locks: restored_locks,
+                    results,
+                    loaded_threads,
+                    sessions_running,
+                } = outcome;
+                driver_locks = restored_locks;
+                apply_driver_poll_results(
+                    results,
+                    &loaded_threads,
+                    sessions_running,
                     &mut drivers,
                     &mut threads,
                     &mut pending_activation,
@@ -1085,25 +1155,7 @@ where
                     &persistent_gate,
                 )
                 .await;
-
-                // 回收空闲项目的 runtime。放在 tick 里跑而不是定时任务里：
-                // `threads` 是主循环独占的局部量，判「有没有回合在跑」必须读它，
-                // 另起任务就得把它改成共享结构，改动面会扩散到全部 RPC 分支。
-                // 回收只是从表里摘条目，真正的停机由 Drop 链完成，不阻塞主循环。
-                let evicted = evict_idle_runtimes(
-                    &runtimes,
-                    &threads,
-                    &resident_dir,
-                    Instant::now(),
-                    EVICT_IDLE_AFTER,
-                );
-                for project in evicted {
-                    // 记一行就够：这是正常的生命周期事件，不是错误。
-                    eprintln!(
-                        "[app-server] reclaimed idle runtime for {}",
-                        project.display()
-                    );
-                }
+                finish_driver_tick(&driver_tick_in_flight);
             }
             // 普通会话跨项目互聊:由 `send_to_session` 经 `PeerInbox` 投放,主循环
             // 串行执行(目标定位读 `threads`、投递要 `&mut` 借宿主局部量)。接收端
@@ -1370,4 +1422,84 @@ pub(crate) async fn complete_session_turn_async(
     turn_id: &str,
 ) -> bool {
     crate::server::turn::failure::rollback_turn(threads, hub, thread_id, turn_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::tests::{Harness, initialize};
+
+    /// 阻塞的 driver 探测（这里的假插件收到 `driver/next` 后故意不立刻应答）
+    /// 绝不能把主循环卡住：探测在途时发一条 `ping`，响应必须在 3s 查询超时
+    /// **之前**回来。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocking_driver_probe_does_not_stall_concurrent_rpc_responses() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let project = tempfile::tempdir().unwrap();
+        let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(project.path());
+        let manifests = layout.manifests_dir();
+        std::fs::create_dir_all(&manifests).unwrap();
+        let state_dir = layout.state_dir("slow-driver");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let document = json!({
+            "name": "slow-driver",
+            "command": "/nonexistent/slow-driver",
+            "args": [],
+            "switch_key": "slow_driver",
+            "session_driver": true,
+            "query_socket": "{state_dir}/slow-driver.sock",
+        });
+        let encoded = serde_json::to_string_pretty(&document).unwrap();
+        std::fs::write(manifests.join("slow-driver.json"), &encoded).unwrap();
+        let socket = yi_agent_supervisors::manifest::SupervisorManifest::parse(&encoded)
+            .unwrap()
+            .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+            .unwrap()
+            .unwrap();
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            accepted_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = stream.write_all(b"{\"type\":\"plugin.result\",\"value\":{\"action\":null}}\n");
+        });
+
+        let mut h = Harness::new();
+        yi_agent_store::resident::require(h.resident_dir.path(), project.path(), "test-driver")
+            .unwrap();
+        initialize(&mut h).await;
+
+        let accepted = tokio::task::spawn_blocking(move || {
+            accepted_rx.recv_timeout(crate::test_support::EVENT_WAIT)
+        })
+        .await
+        .expect("waiting for the fake plugin must not panic");
+        accepted.expect("the 3s driver tick must query the resident plugin");
+
+        h.send(&json!({"jsonrpc":"2.0","id":2,"method":"ping","params":{}}).to_string())
+            .await;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            h.read_matching(64, |v| v.get("id") == Some(&json!(2))),
+        )
+        .await
+        .expect("the main loop must answer ping while the driver probe is blocked");
+        assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");
+
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        h.shutdown().await;
+    }
 }
