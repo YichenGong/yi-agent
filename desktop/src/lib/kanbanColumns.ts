@@ -126,6 +126,8 @@ export interface KanbanCard {
   lastAliveAt?: string;
   /** 看板派生的展示角标：卡说 running 但会话没了。 */
   stale: boolean;
+  /** 看板派生的角标：这张失联卡的手动恢复已在待派发队列或正在执行。 */
+  resumePending?: boolean;
   /** 看板说这张卡**正在**合并（`state == running` 且合并已启动）。 */
   merging: boolean;
   /**
@@ -328,6 +330,7 @@ export function toCards(board: unknown): KanbanCard[] {
       observedAt: nonEmptyString(record.observed_at),
       lastAliveAt: nonEmptyString(record.last_alive_at),
       stale: record.stale === true,
+      resumePending: record.resume_pending === true,
       merging: record.merging === true,
       mergeQueuePosition,
       enqueuedAt: nonEmptyString(record.enqueued_at),

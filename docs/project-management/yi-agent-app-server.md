@@ -1,5 +1,11 @@
 # yi-agent-app-server（GUI app-server）
 
+## 看板失联卡手动恢复 RPC（spec 2026-12-27-kanban-resume-stale-card-design）
+
+设计见 [看板失联卡手动「恢复并继续」设计](../superpowers/specs/2026-12-27-kanban-resume-stale-card-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-27-kanban-resume-stale-card.md)。宿主只做转发：`Scope::Control` 校验 → 解析已登记项目与 `cardId` → 向看板 socket 发内部方法 `resume_stale` 并把应答（`{"status":"queued"}` 或 `{"status":"denied","reason":...}`）原样交回；不判断卡片能否恢复，也不自动恢复任何卡。
+
+- [x] **`kanban/resumeStale` RPC** — `yi-agent-rs/crates/yi-agent-app-server/src/rpc/kanban/mod.rs:170` 并入 `"kanban/mergeRequest" | "kanban/mergeCancel" | "kanban/resumeStale"` 同一匹配臂，复用 `Scope::Control` 权限检查（`:172`）、`parse_card_command_params`（解析 `project` + `cardId`）、已登记 `workspaces` 校验、开关门禁与 `ops::query_project_command`（`:211`）；`:202-206` 方法名映射 `"kanban/resumeStale" => "resume_stale"`，`:207` 转发参数为 `{ "card_id": card_id }`，应答原样回传。测试 `yi-agent-rs/crates/yi-agent-app-server/src/server/tests/kanban.rs:341` `kanban_resume_stale_relays_resume_stale_over_socket`（断言帧 `method == "resume_stale"`、参数 `{card_id}` 并回传 `{"status":"queued"}`）；`:127` `observe_scope_cannot_merge_or_cancel`（`Scope::Observe` 回 `-32014`）、`:169` `control_scope_rejects_an_unregistered_project`（未登记项目 `-32602`）、`:603` `merge_is_refused_without_touching_the_socket_when_the_switch_is_off`（开关关闭不连 socket）三处循环均纳入 `kanban/resumeStale`；`yi-agent-rs/crates/yi-agent-app-server/src/server/tests/thread_index.rs:410` 方法→域表登记 `("kanban/resumeStale", Domain::Kanban)`。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(kanban)'`（100 passed）— commit `2aed98615`，[spec](../superpowers/specs/2026-12-27-kanban-resume-stale-card-design.md) §4.4 · [plan](../superpowers/plans/2026-12-27-kanban-resume-stale-card.md) Task 4
+
 ## `thread/start` 接受 `permissionMode` 与 `reasoningEffort`（spec 2026-12-26-new-thread-draft-workspace-design）
 
 设计见 [新建会话草稿态、默认配置记忆与工作区选择气泡设计](../superpowers/specs/2026-12-26-new-thread-draft-workspace-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-26-new-thread-draft-workspace.md)。草稿态提交首条消息时一次性把用户当前权限模式、模型与推理档位带进 `thread/start`，服务端校验后生效并落盘，未知 `modelRef` 沿用既有的回退默认模型行为，非法/不受支持的 `reasoningEffort` 优雅降级为模型默认。

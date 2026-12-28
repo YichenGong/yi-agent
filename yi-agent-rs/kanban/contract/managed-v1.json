@@ -117,7 +117,7 @@
     }
   },
   "ipc": {
-    "_comment": "来源：crates/yi-agent-kanban-runner/src/dispatch.rs 的 dispatch_in 方法表。22 个方法。",
+    "_comment": "来源：crates/yi-agent-kanban-runner/src/dispatch.rs 的 dispatch_in 方法表。23 个方法。",
     "list": {
       "effect": "Read",
       "idempotent": true
@@ -178,6 +178,12 @@
     "merge_cancel": {
       "effect": "Write",
       "idempotent": false
+    },
+    "resume_stale": {
+      "effect": "Write",
+      "idempotent": true,
+      "why": "登记一张失联实现卡的手动续跑请求到进程内队列；不直接起会话，真正的派发在下一次 driver/next 的 ResumeAppend",
+      "note": "队列对同一卡片幂等：重复调用不重复入队，仍返回 status=queued"
     },
     "card.state": {
       "effect": "Write",
