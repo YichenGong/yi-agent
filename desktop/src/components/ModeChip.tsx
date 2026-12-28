@@ -156,7 +156,7 @@ export function ModeChip({
         <div
           role="menu"
           onKeyDown={onMenuKeyDown}
-          className="absolute bottom-full left-0 z-20 mb-1.5 min-w-[8rem] rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
+          className="absolute bottom-full left-0 z-20 mb-1.5 w-max rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
         >
           {OPTIONS.map((m, i) => (
             <button
@@ -168,7 +168,7 @@ export function ModeChip({
               role="menuitemradio"
               aria-checked={m === mode}
               onClick={() => choose(m)}
-              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs whitespace-nowrap text-fg transition-colors hover:bg-raised/80 ${
+              className={`flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs whitespace-nowrap text-fg transition-colors hover:bg-raised/80 ${
                 m === mode ? "bg-accent-soft font-medium" : ""
               }`}
             >

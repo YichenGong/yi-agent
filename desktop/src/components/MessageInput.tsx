@@ -1068,7 +1068,7 @@ export function MessageInput({
         ref={cardRef}
         data-drop-active={dropActive ? "" : undefined}
         className={
-          `composer-card-surface rounded-2xl border border-line-strong bg-surface transition-colors focus-within:border-fg-subtle` +
+          `composer-card-surface rounded-2xl border border-line bg-surface transition-colors focus-within:border-line-strong` +
           (dropActive ? " ring-2 ring-blue-500" : "")
         }
         data-testid="composer-card"

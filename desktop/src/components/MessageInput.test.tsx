@@ -214,9 +214,9 @@ describe("MessageInput", () => {
     const baseBorder = classes.find((c) =>
       /^border-(line|line-strong|fg|fg-muted|fg-subtle|fg-faint|surface|panel|raised)$/.test(c),
     );
-    const focusBorder = classes.find((c) => c === "focus-within:border-fg-subtle");
-    expect(baseBorder).toBe("border-line-strong");
-    expect(focusBorder).toBe("focus-within:border-fg-subtle");
+    const focusBorder = classes.find((c) => c === "focus-within:border-line-strong");
+    expect(baseBorder).toBe("border-line");
+    expect(focusBorder).toBe("focus-within:border-line-strong");
     // 焦点态等于基色就等于没有焦点指示。
     expect(focusBorder).not.toBe(`focus-within:${baseBorder}`);
     // 不写字面色阶，否则两套主题里必有一有一观感错。
@@ -257,10 +257,11 @@ describe("MessageInput", () => {
     const card = screen.getByTestId("composer-card");
     // 边框搬到卡片上：整卡就是「输入框」的视觉边界，聚焦时整卡高亮。
     expect(card.className).toContain("rounded-2xl");
-    expect(card.className).toContain("border-line-strong");
+    expect(card.className).toContain("border-line");
     expect(card.className).toContain("bg-surface");
-    expect(card.className).toContain("focus-within:border-fg-subtle");
+    expect(card.className).toContain("focus-within:border-line-strong");
     // textarea 自身不再是那个「带边框的盒子」。
+    expect(textarea.className).not.toContain("border-line");
     expect(textarea.className).not.toContain("border-line-strong");
   });
 
