@@ -690,6 +690,73 @@ impl From<&yi_agent_tools::ProcessReadResult> for ProcessReadResultWire {
     }
 }
 
+/// 项目文件浏览器的一条目录项（`thread/fs/list` 的 `entries[]`）。
+///
+/// `path` 是相对线程 cwd、以 `/` 分隔的路径；目录的 `size` / `modifiedMs` 为
+/// `null`（与既有 `fs/listDir` 不同，这里带文件元数据供前端显示）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    #[ts(type = "number | null")]
+    pub size: Option<u64>,
+    #[ts(type = "number | null")]
+    pub modified_ms: Option<i64>,
+}
+
+/// `thread/fs/list` 的响应。
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsListResult {
+    pub root: String,
+    pub path: String,
+    pub entries: Vec<ThreadFsEntry>,
+}
+
+/// `thread/fs/readText` 的响应。
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsReadTextResult {
+    pub path: String,
+    pub content: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    #[ts(type = "number")]
+    pub modified_ms: i64,
+}
+
+/// `thread/fs/writeText` 的响应。
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsWriteTextResult {
+    pub path: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    #[ts(type = "number")]
+    pub modified_ms: i64,
+}
+
+/// `thread/fs/readBinary` 的响应（分片 base64）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsReadBinaryResult {
+    pub path: String,
+    pub mime: String,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    #[ts(type = "number")]
+    pub offset: u64,
+    pub data_base64: String,
+    pub eof: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

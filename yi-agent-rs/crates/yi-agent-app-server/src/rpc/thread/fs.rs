@@ -1,0 +1,1354 @@
+//! `thread` 域的 fs 组：`thread/fs/{list,readText,writeText,readBinary}`。
+//!
+//! 四条方法都是**以 thread 的 cwd 为根的沙箱文件操作**：根只从 `threadId` 经
+//! [`thread_cwd`] 解析，绝不信任客户端传入的根路径。所有相对路径先过
+//! [`resolve_confined_path`]（拒绝 NUL、绝对路径、Windows 前缀、`..`，再
+//! canonicalize 并要求落在 canonical 根内），因此符号链接逃逸同样现形。
+//!
+//! 错误走结构化 `error.data`（`file_too_large` / `binary_file` / `conflict` /
+//! `unsupported_binary`），桌面端据此渲染降级卡片与冲突提示。
+
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+use crate::protocol::{
+    RequestEnvelope, RequestId, RpcError, ThreadFsEntry, ThreadFsListResult,
+    ThreadFsReadBinaryResult, ThreadFsReadTextResult, ThreadFsWriteTextResult,
+};
+use crate::rpc::{AppState, Flow};
+use crate::server::thread_cwd;
+
+/// `thread/fs/readText` 与 `thread/fs/writeText` 的单文件上限（2 MiB）。
+pub(crate) const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+/// `thread/fs/readBinary` 可回传的文件总大小上限（32 MiB）。
+pub(crate) const MAX_BINARY_BYTES: u64 = 32 * 1024 * 1024;
+/// `thread/fs/readBinary` 单次回传的原始字节上限（256 KiB，base64 后约 342 KiB）。
+pub(crate) const MAX_BINARY_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// 判定二进制类型所需的头部字节数。
+///
+/// `image::guess_format` 只对 `MAGIC_BYTES` 逐条 `starts_with`（png/jpeg/gif/webp
+/// 的签名最长 12 字节，16 覆盖）；SVG 要看 `<svg`，给到 8 KiB 以容忍 XML 声明与
+/// 注释。PDF 的 `%PDF-` 只有 5 字节。
+const DETECT_BYTES: usize = 8 * 1024;
+
+/// 本组内部的错误类型：携带可选的**结构化错误码**与数值字段，由
+/// [`FsRpcError::to_rpc_error`] 统一映射成带 `data` 的 JSON-RPC 错误。
+///
+/// 只做 `invalid_params`（-32602）一档：四种结构化错误都是「请求指向的文件状态
+/// 不接受本次操作」，不是协议/服务端故障。`code_str()` 给单测断言用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FsRpcError {
+    message: String,
+    code: Option<&'static str>,
+    size: Option<u64>,
+    max_bytes: Option<u64>,
+    current_modified_ms: Option<i64>,
+}
+
+impl FsRpcError {
+    /// 普通参数 / 路径 / 非普通文件错误（`data: null`）。
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+            size: None,
+            max_bytes: None,
+            current_modified_ms: None,
+        }
+    }
+
+    /// 文件超过大小上限（`data: { code, size, maxBytes }`）。
+    pub(crate) fn file_too_large(size: u64, max_bytes: u64) -> Self {
+        Self {
+            message: format!("file too large: {size} bytes exceeds limit of {max_bytes} bytes"),
+            code: Some("file_too_large"),
+            size: Some(size),
+            max_bytes: Some(max_bytes),
+            current_modified_ms: None,
+        }
+    }
+
+    /// 文本读取遇到 NUL 或非法 UTF-8（`data: { code, size }`）。
+    pub(crate) fn binary_file(size: u64) -> Self {
+        Self {
+            message: format!("binary file is not readable as text ({size} bytes)"),
+            code: Some("binary_file"),
+            size: Some(size),
+            max_bytes: None,
+            current_modified_ms: None,
+        }
+    }
+
+    /// 乐观锁冲突（`data: { code, currentModifiedMs }`）。
+    pub(crate) fn conflict(current_modified_ms: i64) -> Self {
+        Self {
+            message: format!(
+                "file was modified externally (currentModifiedMs: {current_modified_ms})"
+            ),
+            code: Some("conflict"),
+            size: None,
+            max_bytes: None,
+            current_modified_ms: Some(current_modified_ms),
+        }
+    }
+
+    /// 二进制类型不在 MIME 白名单内（`data: { code, size }`）。
+    pub(crate) fn unsupported_binary(size: u64) -> Self {
+        Self {
+            message: format!("unsupported binary file type ({size} bytes)"),
+            code: Some("unsupported_binary"),
+            size: Some(size),
+            max_bytes: None,
+            current_modified_ms: None,
+        }
+    }
+
+    /// 结构化错误码（测试断言用；线上只读 `to_rpc_error()` 的 `data`）。
+    #[cfg(test)]
+    pub(crate) fn code_str(&self) -> Option<&'static str> {
+        self.code
+    }
+
+    /// 映射成线上 JSON-RPC 错误：`data` 键一律 camelCase（TS 侧读取
+    /// `error.data.code` / `currentModifiedMs` / `size` / `maxBytes`）。
+    pub(crate) fn to_rpc_error(&self) -> RpcError {
+        let data = match self.code {
+            Some("file_too_large") => Some(json!({
+                "code": "file_too_large",
+                "size": self.size.unwrap_or(0),
+                "maxBytes": self.max_bytes.unwrap_or(0),
+            })),
+            Some("binary_file") => Some(json!({
+                "code": "binary_file",
+                "size": self.size.unwrap_or(0),
+            })),
+            Some("conflict") => Some(json!({
+                "code": "conflict",
+                "currentModifiedMs": self.current_modified_ms.unwrap_or(0),
+            })),
+            Some("unsupported_binary") => Some(json!({
+                "code": "unsupported_binary",
+                "size": self.size.unwrap_or(0),
+            })),
+            _ => None,
+        };
+        RpcError {
+            code: -32602,
+            message: self.message.clone(),
+            data,
+        }
+    }
+}
+
+/// 本组认领的 method。
+pub(crate) fn owns(method: &str) -> bool {
+    matches!(
+        method,
+        "thread/fs/list" | "thread/fs/readText" | "thread/fs/writeText" | "thread/fs/readBinary"
+    )
+}
+
+/// 解析后的 `thread/fs/*` 操作（参数校验在 `spawn_blocking` 之前完成）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FsOp {
+    List {
+        rel: String,
+        include_hidden: bool,
+    },
+    ReadText {
+        rel: String,
+    },
+    WriteText {
+        rel: String,
+        content: String,
+        expected_modified_ms: Option<i64>,
+    },
+    ReadBinary {
+        rel: String,
+        offset: u64,
+        max_bytes: u64,
+    },
+}
+
+/// 把一条 `thread/fs/*` 请求的 `params` 解析成 [`FsOp`]。
+///
+/// 只校验类型与必填项；路径是否合法（越界/不存在）留给 [`resolve_confined_path`]，
+/// 因为那要碰磁盘。`threadId` 不在这里读——它决定根目录，由 [`handle`] 先解析。
+pub(crate) fn parse_op(method: &str, params: &Value) -> Result<FsOp, RpcError> {
+    let obj = params
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("params must be an object"))?;
+    match method {
+        "thread/fs/list" => {
+            let rel = match obj.get("path") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err(RpcError::invalid_params("path must be a string")),
+            };
+            let include_hidden = match obj.get("includeHidden") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(RpcError::invalid_params("includeHidden must be a boolean"));
+                }
+            };
+            Ok(FsOp::List {
+                rel,
+                include_hidden,
+            })
+        }
+        "thread/fs/readText" => {
+            let rel = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("path required"))?
+                .to_string();
+            Ok(FsOp::ReadText { rel })
+        }
+        "thread/fs/writeText" => {
+            let rel = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("path required"))?
+                .to_string();
+            let content = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("content required"))?
+                .to_string();
+            let expected_modified_ms = match obj.get("expectedModifiedMs") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_i64().ok_or_else(|| {
+                    RpcError::invalid_params("expectedModifiedMs must be an integer")
+                })?),
+            };
+            Ok(FsOp::WriteText {
+                rel,
+                content,
+                expected_modified_ms,
+            })
+        }
+        "thread/fs/readBinary" => {
+            let rel = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("path required"))?
+                .to_string();
+            let offset = match obj.get("offset") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    RpcError::invalid_params("offset must be a non-negative integer")
+                })?,
+            };
+            // `0` 视为未指定：否则本页长度为 0、`offset` 不前进，客户端会死循环。
+            let max_bytes = match obj.get("maxBytes") {
+                None | Some(Value::Null) => MAX_BINARY_CHUNK_BYTES,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        RpcError::invalid_params("maxBytes must be a non-negative integer")
+                    })?;
+                    if n == 0 { MAX_BINARY_CHUNK_BYTES } else { n }
+                }
+            };
+            Ok(FsOp::ReadBinary {
+                rel,
+                offset,
+                max_bytes,
+            })
+        }
+        other => Err(RpcError::invalid_params(format!(
+            "unsupported thread/fs method: {other}"
+        ))),
+    }
+}
+
+/// 把调用方给的**相对路径**限定到 `root` 内。
+///
+/// 返回 `(canonical_root, canonical_target, normalized_rel)`：
+/// - `canonical_root`：`root` 的 canonical 形式（用于 `starts_with` 与响应回显）；
+/// - `canonical_target`：`root.join(rel)` 的 canonical 形式——`..` 与符号链接
+///   都已解掉，逃逸一定在此现形；
+/// - `normalized_rel`：以 `/` 分隔、去掉 `.` 的相对路径，根为 `""`。
+///
+/// 先做**不碰磁盘**的语法拒绝：NUL 字节、前导 `/` 或 `\`、任何反斜杠（跨平台
+/// 拒绝 Windows 路径写法）、`X:` 盘符前缀、以及 `..` / 根 / 前缀 Component。
+/// 目标必须存在（`canonicalize` 要求）；`allow_root` 控制 `""` / `"."` 是否合法
+/// （`list` 允许列根，读写不允许对根操作）。
+pub(crate) fn resolve_confined_path(
+    root: &Path,
+    rel: &str,
+    allow_root: bool,
+) -> Result<(PathBuf, PathBuf, String), FsRpcError> {
+    if rel.contains('\0') {
+        return Err(FsRpcError::invalid("path contains a NUL byte"));
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(FsRpcError::invalid("absolute paths are not allowed"));
+    }
+    // 反斜杠在 Unix 上只是普通字符，但把它当路径传进来的客户端（Windows 习惯）
+    // 一定不是想访问一个带 `\` 的文件名；统一拒绝，避免 `..\x` 这类写法在
+    // 不同平台有不同含义。
+    if rel.contains('\\') {
+        return Err(FsRpcError::invalid("backslashes are not allowed in paths"));
+    }
+    // 手动挡 Windows 盘符前缀（`C:foo`）：在 Unix 上 `Path::components()` 不会
+    // 把它识别成 `Prefix`，但它显然不是本工作区内的相对路径。
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(FsRpcError::invalid("absolute paths are not allowed"));
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(part) => match part.to_str() {
+                Some(s) => parts.push(s.to_string()),
+                None => return Err(FsRpcError::invalid("path is not valid UTF-8")),
+            },
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(FsRpcError::invalid("path escapes the workspace"));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(FsRpcError::invalid("absolute paths are not allowed"));
+            }
+        }
+    }
+    let normalized = parts.join("/");
+    if normalized.is_empty() && !allow_root {
+        return Err(FsRpcError::invalid(
+            "path must name a file or directory inside the workspace",
+        ));
+    }
+
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| FsRpcError::invalid(format!("cannot access workspace root: {e}")))?;
+    let mut joined = canonical_root.clone();
+    for part in &parts {
+        joined.push(part);
+    }
+    let canonical_target = joined.canonicalize().map_err(|e| {
+        let shown = if normalized.is_empty() {
+            ".".to_string()
+        } else {
+            normalized.clone()
+        };
+        FsRpcError::invalid(format!("cannot access `{shown}`: {e}"))
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(FsRpcError::invalid("path escapes the workspace"));
+    }
+    Ok((canonical_root, canonical_target, normalized))
+}
+
+/// 文件 mtime 的 epoch 毫秒（取不到时为 0）。
+///
+/// 与客户端 `expectedModifiedMs` 同一口径：截断到毫秒的 `SystemTime`。
+fn modified_ms(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// 从 `offset` 读取至多 `want` 字节（处理短读与 `Interrupted`）。
+fn read_at(file: &mut std::fs::File, offset: u64, want: usize) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; want];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+/// 头部字节是否像 SVG（合法 UTF-8 且含 `<svg`）。
+///
+/// 头部缓冲可能在多字节字符中间被截断：`Utf8Error::error_len() == None` 表示
+/// 「只是末尾不完整」，此时按合法前缀判断仍安全。
+fn looks_like_svg(header: &[u8]) -> bool {
+    match std::str::from_utf8(header) {
+        Ok(s) => s.contains("<svg"),
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(&header[..e.valid_up_to()]).is_ok_and(|s| s.contains("<svg"))
+        }
+        Err(_) => false,
+    }
+}
+
+/// 按魔数 / 扩展名判定 MIME；不在白名单内返回 `None`。
+///
+/// 顺序：图片魔数（`image::guess_format`，只认 png/jpeg/gif/webp，与
+/// `image_media_type` 的四种解码器对齐）→ PDF `%PDF-` → `.svg` + UTF-8 含
+/// `<svg`。扩展名只在 SVG 上参与判定：魔数优先，改扩展名骗不过去。
+fn detect_mime(path: &Path, header: &[u8]) -> Option<&'static str> {
+    if let Ok(format) = image::guess_format(header) {
+        let mime = crate::server::image_media_type(format);
+        if mime != "application/octet-stream" {
+            return Some(mime);
+        }
+    }
+    if header.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    let is_svg_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    if is_svg_ext && looks_like_svg(header) {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+/// 列出一个目录（单层）。
+///
+/// 排序：目录在前、文件在后，各自按 `name.to_lowercase()` 升序。`include_hidden`
+/// 为 false 时跳过 `.` 开头的条目。每个条目都 canonicalize 一次：指向根外的
+/// 符号链接（或断链）直接不列出——它们要么不能读，要么在沙箱之外。非普通
+/// 文件（socket/FIFO/设备）也不列出。
+pub(crate) fn list_dir_inner(
+    root: &Path,
+    rel: &str,
+    include_hidden: bool,
+) -> Result<ThreadFsListResult, FsRpcError> {
+    let (canonical_root, target, normalized) = resolve_confined_path(root, rel, true)?;
+    let metadata = std::fs::metadata(&target)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access directory: {e}")))?;
+    if !metadata.is_dir() {
+        return Err(FsRpcError::invalid("not a directory"));
+    }
+    let rd = std::fs::read_dir(&target)
+        .map_err(|e| FsRpcError::invalid(format!("cannot read directory: {e}")))?;
+
+    let mut dirs: Vec<ThreadFsEntry> = Vec::new();
+    let mut files: Vec<ThreadFsEntry> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        // canonicalize 同时解掉符号链接：逃逸出根（或断链）的条目在此被剔除。
+        let Ok(canonical_entry) = entry.path().canonicalize() else {
+            continue;
+        };
+        if !canonical_entry.starts_with(&canonical_root) {
+            continue;
+        }
+        let Ok(entry_meta) = std::fs::metadata(&canonical_entry) else {
+            continue;
+        };
+        let is_dir = entry_meta.is_dir();
+        if !is_dir && !entry_meta.is_file() {
+            continue;
+        }
+        let path = if normalized.is_empty() {
+            name.clone()
+        } else {
+            format!("{normalized}/{name}")
+        };
+        let item = ThreadFsEntry {
+            name,
+            path,
+            is_dir,
+            size: if is_dir { None } else { Some(entry_meta.len()) },
+            modified_ms: if is_dir {
+                None
+            } else {
+                Some(modified_ms(&entry_meta))
+            },
+        };
+        if is_dir {
+            dirs.push(item);
+        } else {
+            files.push(item);
+        }
+    }
+    dirs.sort_by_cached_key(|a| a.name.to_lowercase());
+    files.sort_by_cached_key(|a| a.name.to_lowercase());
+    dirs.extend(files);
+    Ok(ThreadFsListResult {
+        root: canonical_root.to_string_lossy().into_owned(),
+        path: normalized,
+        entries: dirs,
+    })
+}
+
+/// 读一个文本文件（≤ 2 MiB、合法 UTF-8、无 NUL）。
+pub(crate) fn read_text_inner(
+    root: &Path,
+    rel: &str,
+) -> Result<ThreadFsReadTextResult, FsRpcError> {
+    let (_canonical_root, target, normalized) = resolve_confined_path(root, rel, false)?;
+    let metadata = std::fs::metadata(&target)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access `{normalized}`: {e}")))?;
+    // 非普通文件（FIFO/socket/设备）先拒：否则 `fs::read` 可能永久阻塞整条
+    // 服务循环。
+    if !metadata.is_file() {
+        return Err(FsRpcError::invalid("not a regular file"));
+    }
+    let size = metadata.len();
+    if size > MAX_TEXT_BYTES {
+        return Err(FsRpcError::file_too_large(size, MAX_TEXT_BYTES));
+    }
+    let bytes = std::fs::read(&target)
+        .map_err(|e| FsRpcError::invalid(format!("cannot read `{normalized}`: {e}")))?;
+    // 元数据与读取之间文件可能被写大：按实际读到的长度再挡一次。
+    let read_len = bytes.len() as u64;
+    if read_len > MAX_TEXT_BYTES {
+        return Err(FsRpcError::file_too_large(read_len, MAX_TEXT_BYTES));
+    }
+    if bytes.contains(&0) {
+        return Err(FsRpcError::binary_file(read_len));
+    }
+    let content = String::from_utf8(bytes).map_err(|_| FsRpcError::binary_file(read_len))?;
+    Ok(ThreadFsReadTextResult {
+        path: normalized,
+        content,
+        size: read_len,
+        modified_ms: modified_ms(&metadata),
+    })
+}
+
+/// 目标目录内的一次性临时文件：无论成功与否都在 drop 时删掉（rename 成功后解除）。
+struct TempCleanup(Option<PathBuf>);
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 原子写一个已存在的文本文件（同目录临时文件 + `rename`）。
+///
+/// 目标必须已存在且在根内；`expectedModifiedMs` 与当前 mtime（毫秒）不等时返回
+/// `conflict`，**不碰磁盘**。临时文件与目标同目录（rename 才原子），沿用目标
+/// 权限位，写完 `rename` 覆盖。
+pub(crate) fn write_text_inner(
+    root: &Path,
+    rel: &str,
+    content: &str,
+    expected_modified_ms: Option<i64>,
+) -> Result<ThreadFsWriteTextResult, FsRpcError> {
+    let content_len = content.len() as u64;
+    if content_len > MAX_TEXT_BYTES {
+        return Err(FsRpcError::file_too_large(content_len, MAX_TEXT_BYTES));
+    }
+    let (_canonical_root, target, normalized) = resolve_confined_path(root, rel, false)?;
+    let metadata = std::fs::metadata(&target)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access `{normalized}`: {e}")))?;
+    if !metadata.is_file() {
+        return Err(FsRpcError::invalid("not a regular file"));
+    }
+    let current_ms = modified_ms(&metadata);
+    if let Some(expected) = expected_modified_ms
+        && expected != current_ms
+    {
+        return Err(FsRpcError::conflict(current_ms));
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| FsRpcError::invalid("target has no parent directory"))?;
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| FsRpcError::invalid("target has no file name"))?;
+    // 以 `.` 开头：即便中途失败残留，也会被默认的隐藏过滤藏起来。
+    let temp_path = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
+    let mut cleanup = TempCleanup(Some(temp_path.clone()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        // 保留原权限位（Unix 上 rename 会连同临时文件的默认 0644 一起接管）。
+        std::fs::set_permissions(&temp_path, metadata.permissions())?;
+        std::fs::rename(&temp_path, &target)
+    })();
+    if let Err(e) = write_result {
+        return Err(FsRpcError::invalid(format!(
+            "cannot write `{normalized}`: {e}"
+        )));
+    }
+    cleanup.0 = None;
+
+    let new_meta = std::fs::metadata(&target)
+        .map_err(|e| FsRpcError::invalid(format!("cannot stat `{normalized}`: {e}")))?;
+    Ok(ThreadFsWriteTextResult {
+        path: normalized,
+        size: new_meta.len(),
+        modified_ms: modified_ms(&new_meta),
+    })
+}
+
+/// 分片读一个白名单内的二进制文件。
+///
+/// 先按元数据挡大小（> 32 MiB）与非普通文件，再按头部判 MIME（不认即
+/// `unsupported_binary`），最后 `offset` 处读至多 `max_bytes.clamp(1, 256 KiB)`
+/// 字节并 base64 回传。`eof = offset + read_len >= total_bytes`；越过文件尾的
+/// `offset` 返回空块且 `eof: true`。
+pub(crate) fn read_binary_inner(
+    root: &Path,
+    rel: &str,
+    offset: u64,
+    max_bytes: u64,
+) -> Result<ThreadFsReadBinaryResult, FsRpcError> {
+    let (_canonical_root, target, normalized) = resolve_confined_path(root, rel, false)?;
+    let metadata = std::fs::metadata(&target)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access `{normalized}`: {e}")))?;
+    if !metadata.is_file() {
+        return Err(FsRpcError::invalid("not a regular file"));
+    }
+    let total_bytes = metadata.len();
+    if total_bytes > MAX_BINARY_BYTES {
+        return Err(FsRpcError::file_too_large(total_bytes, MAX_BINARY_BYTES));
+    }
+    let mut file = std::fs::File::open(&target)
+        .map_err(|e| FsRpcError::invalid(format!("cannot open `{normalized}`: {e}")))?;
+    let header_len = (total_bytes as usize).min(DETECT_BYTES);
+    let header = read_at(&mut file, 0, header_len)
+        .map_err(|e| FsRpcError::invalid(format!("cannot read `{normalized}`: {e}")))?;
+    let mime =
+        detect_mime(&target, &header).ok_or_else(|| FsRpcError::unsupported_binary(total_bytes))?;
+
+    let chunk = max_bytes.clamp(1, MAX_BINARY_CHUNK_BYTES);
+    let start = offset.min(total_bytes);
+    let want = chunk.min(total_bytes - start);
+    let bytes = read_at(&mut file, start, want as usize)
+        .map_err(|e| FsRpcError::invalid(format!("cannot read `{normalized}`: {e}")))?;
+    let eof = start + bytes.len() as u64 >= total_bytes;
+    Ok(ThreadFsReadBinaryResult {
+        path: normalized,
+        mime: mime.to_string(),
+        total_bytes,
+        offset: start,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        eof,
+    })
+}
+
+/// 在阻塞线程里执行一个已解析的操作，产出 JSON 响应体。
+fn run_op(root: &Path, op: &FsOp) -> Result<Value, FsRpcError> {
+    let value = match op {
+        FsOp::List {
+            rel,
+            include_hidden,
+        } => serde_json::to_value(list_dir_inner(root, rel, *include_hidden)?),
+        FsOp::ReadText { rel } => serde_json::to_value(read_text_inner(root, rel)?),
+        FsOp::WriteText {
+            rel,
+            content,
+            expected_modified_ms,
+        } => serde_json::to_value(write_text_inner(root, rel, content, *expected_modified_ms)?),
+        FsOp::ReadBinary {
+            rel,
+            offset,
+            max_bytes,
+        } => serde_json::to_value(read_binary_inner(root, rel, *offset, *max_bytes)?),
+    }
+    .map_err(|e| FsRpcError::invalid(format!("cannot encode response: {e}")))?;
+    Ok(value)
+}
+
+/// 处理本组的一个 RPC 请求。
+///
+/// 根目录先经 [`thread_cwd`] 从 `threadId` 解析（失败即 `invalid_params`），参数
+/// 在进入 `spawn_blocking` 前校验完，磁盘 I/O 全部在阻塞线程池里做。
+pub(crate) async fn handle(
+    state: &mut AppState<'_>,
+    req: &RequestEnvelope,
+    id: RequestId,
+) -> anyhow::Result<Flow> {
+    let Some(thread_id) = req.params.get("threadId").and_then(Value::as_str) else {
+        state
+            .err(id, RpcError::invalid_params("threadId required"))
+            .await?;
+        return Ok(Flow::Continue);
+    };
+    let Some(root) = thread_cwd(state.threads, state.workspaces, state.cfg, thread_id) else {
+        state
+            .err(id, RpcError::invalid_params("unknown thread"))
+            .await?;
+        return Ok(Flow::Continue);
+    };
+    let op = match parse_op(req.method.as_str(), &req.params) {
+        Ok(op) => op,
+        Err(error) => {
+            state.err(id, error).await?;
+            return Ok(Flow::Continue);
+        }
+    };
+    let outcome = tokio::task::spawn_blocking(move || run_op(&root, &op)).await;
+    let result = match outcome {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(e.to_rpc_error()),
+        Err(join_error) => Err(RpcError::internal(format!(
+            "thread/fs task failed: {join_error}"
+        ))),
+    };
+    state.respond(id, result).await?;
+    Ok(Flow::Continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn decoded(chunk: &ThreadFsReadBinaryResult) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(&chunk.data_base64)
+            .unwrap()
+    }
+
+    #[test]
+    fn list_dir_sorts_dirs_first_and_filters_hidden_and_escaping_symlinks() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("zeta")).unwrap();
+        fs::create_dir(dir.path().join("Alpha")).unwrap();
+        fs::create_dir(dir.path().join(".hidden_dir")).unwrap();
+        fs::write(dir.path().join("b.txt"), "hello").unwrap();
+        fs::write(dir.path().join("A.md"), "# hi").unwrap();
+        fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+
+        let res = list_dir_inner(dir.path(), "", false).unwrap();
+        let names: Vec<&str> = res.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha", "zeta", "A.md", "b.txt"]);
+        assert_eq!(res.path, "");
+        assert_eq!(
+            res.root,
+            fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+        );
+
+        // 目录没有 size；文件有 size 与 modifiedMs。
+        let alpha = res.entries.iter().find(|e| e.name == "Alpha").unwrap();
+        assert!(alpha.is_dir);
+        assert_eq!(alpha.size, None);
+        assert_eq!(alpha.path, "Alpha");
+        let a_md = res.entries.iter().find(|e| e.name == "A.md").unwrap();
+        assert!(!a_md.is_dir);
+        assert_eq!(a_md.size, Some(4));
+        assert!(a_md.modified_ms.is_some_and(|ms| ms > 0));
+
+        let with_hidden = list_dir_inner(dir.path(), "", true).unwrap();
+        let names: Vec<&str> = with_hidden
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![".hidden_dir", "Alpha", "zeta", ".env", "A.md", "b.txt"]
+        );
+
+        // `.` 与 `""` 都表示根。
+        let dot = list_dir_inner(dir.path(), ".", false).unwrap();
+        assert_eq!(dot.path, "");
+        assert_eq!(dot.entries.len(), 4);
+
+        // 嵌套目录：条目 path 是相对根、以 `/` 分隔的路径。
+        fs::create_dir_all(dir.path().join("nested").join("deep")).unwrap();
+        fs::write(dir.path().join("nested").join("x.txt"), "x").unwrap();
+        let nested = list_dir_inner(dir.path(), "nested", false).unwrap();
+        assert_eq!(nested.path, "nested");
+        let names: Vec<&str> = nested.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["deep", "x.txt"]);
+        let paths: Vec<&str> = nested.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["nested/deep", "nested/x.txt"]);
+
+        // 目标不是目录 / 越界路径一律拒绝。
+        assert!(list_dir_inner(dir.path(), "A.md", false).is_err());
+        assert!(list_dir_inner(dir.path(), "../", false).is_err());
+        assert!(list_dir_inner(dir.path(), "/", false).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            fs::write(outside.path().join("secret.txt"), "top secret").unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                dir.path().join("escape.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(dir.path().join("A.md"), dir.path().join("inside.md"))
+                .unwrap();
+            std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("broken"))
+                .unwrap();
+
+            let res = list_dir_inner(dir.path(), "", false).unwrap();
+            let names: Vec<&str> = res.entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(
+                !names.contains(&"escape_dir"),
+                "escaping symlink dir: {names:?}"
+            );
+            assert!(
+                !names.contains(&"escape.txt"),
+                "escaping symlink file: {names:?}"
+            );
+            assert!(!names.contains(&"broken"), "broken symlink: {names:?}");
+            let inside = res
+                .entries
+                .iter()
+                .find(|e| e.name == "inside.md")
+                .expect("in-root symlink must stay visible");
+            assert!(!inside.is_dir);
+            assert_eq!(inside.size, Some(4));
+        }
+    }
+
+    #[test]
+    fn read_text_reads_utf8_and_rejects_binary_and_oversized_and_traversal() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("ok.md"), "hello 世界").unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub").join("n.txt"), "nested").unwrap();
+        fs::write(dir.path().join("bin.dat"), b"\x00\x01\x02\x03").unwrap();
+        fs::write(dir.path().join("bad_utf8.bin"), b"\xff\xfe\xfd").unwrap();
+        fs::write(
+            dir.path().join("big.txt"),
+            vec![b'a'; (MAX_TEXT_BYTES + 1) as usize],
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("exact.txt"),
+            vec![b'a'; MAX_TEXT_BYTES as usize],
+        )
+        .unwrap();
+
+        let ok = read_text_inner(dir.path(), "ok.md").unwrap();
+        assert_eq!(ok.content, "hello 世界");
+        assert_eq!(ok.path, "ok.md");
+        assert_eq!(ok.size, "hello 世界".len() as u64);
+        assert!(ok.modified_ms > 0);
+
+        let nested = read_text_inner(dir.path(), "sub/n.txt").unwrap();
+        assert_eq!(nested.path, "sub/n.txt");
+        assert_eq!(nested.content, "nested");
+
+        // 恰好 2 MiB 允许；超过 1 字节拒绝，并带上结构化大小信息。
+        let exact = read_text_inner(dir.path(), "exact.txt").unwrap();
+        assert_eq!(exact.size, MAX_TEXT_BYTES);
+
+        let big_err = read_text_inner(dir.path(), "big.txt").unwrap_err();
+        assert_eq!(big_err.code_str(), Some("file_too_large"));
+        assert_eq!(big_err.size, Some(MAX_TEXT_BYTES + 1));
+        assert_eq!(big_err.max_bytes, Some(MAX_TEXT_BYTES));
+
+        let nul_err = read_text_inner(dir.path(), "bin.dat").unwrap_err();
+        assert_eq!(nul_err.code_str(), Some("binary_file"));
+        assert_eq!(nul_err.size, Some(4));
+
+        let utf8_err = read_text_inner(dir.path(), "bad_utf8.bin").unwrap_err();
+        assert_eq!(utf8_err.code_str(), Some("binary_file"));
+
+        assert!(read_text_inner(dir.path(), "../etc/passwd").is_err());
+        assert!(read_text_inner(dir.path(), "sub/../../etc/passwd").is_err());
+        assert!(read_text_inner(dir.path(), "/etc/passwd").is_err());
+        assert!(read_text_inner(dir.path(), "..\\etc\\passwd").is_err());
+        assert!(read_text_inner(dir.path(), "sub\0/x").is_err());
+        assert!(read_text_inner(dir.path(), "").is_err());
+        assert!(read_text_inner(dir.path(), "missing.txt").is_err());
+        assert!(read_text_inner(dir.path(), "sub").is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            fs::write(outside.path().join("secret.txt"), "top secret").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                dir.path().join("escape.txt"),
+            )
+            .unwrap();
+            let err = read_text_inner(dir.path(), "escape.txt").unwrap_err();
+            assert_eq!(err.code_str(), None);
+
+            // 根内符号链接指向根内文件：允许读。
+            std::os::unix::fs::symlink(dir.path().join("ok.md"), dir.path().join("alias.md"))
+                .unwrap();
+            assert_eq!(
+                read_text_inner(dir.path(), "alias.md").unwrap().content,
+                "hello 世界"
+            );
+
+            // 非普通文件（socket）必须拒绝，不能阻塞在 open 上。
+            let socket_path = dir.path().join("sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+            let err = read_text_inner(dir.path(), "sock").unwrap_err();
+            assert_eq!(err.code_str(), None);
+            assert!(
+                err.message.contains("regular file"),
+                "message: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn write_text_atomic_and_detects_expected_modified_ms_conflict() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("note.md"), "v1").unwrap();
+        let initial = read_text_inner(dir.path(), "note.md").unwrap();
+
+        let updated =
+            write_text_inner(dir.path(), "note.md", "v2", Some(initial.modified_ms)).unwrap();
+        assert_eq!(updated.path, "note.md");
+        assert_eq!(updated.size, 2);
+        assert!(updated.modified_ms > 0);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "v2"
+        );
+        // 原子写用同目录临时文件 + rename，成功后不得留下临时文件。
+        let after_write = list_dir_inner(dir.path(), "", true).unwrap();
+        let names: Vec<&str> = after_write
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["note.md"]);
+
+        // 过期的 expectedModifiedMs 必须 conflict，且磁盘内容不变。
+        let current_ms = read_text_inner(dir.path(), "note.md").unwrap().modified_ms;
+        let stale = initial.modified_ms - 1000;
+        assert_ne!(stale, current_ms);
+        let conflict = write_text_inner(dir.path(), "note.md", "v3", Some(stale)).unwrap_err();
+        assert_eq!(conflict.code_str(), Some("conflict"));
+        assert_eq!(conflict.current_modified_ms, Some(current_ms));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "v2"
+        );
+
+        // 不带 expectedModifiedMs 时无条件写（Overwrite anyway 路径）。
+        let forced = write_text_inner(dir.path(), "note.md", "v4", None).unwrap();
+        assert_eq!(forced.size, 2);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "v4"
+        );
+
+        // 目标必须已存在且是普通文件。
+        let missing = write_text_inner(dir.path(), "new.md", "x", None).unwrap_err();
+        assert_eq!(missing.code_str(), None);
+        assert!(!dir.path().join("new.md").exists());
+
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        assert!(write_text_inner(dir.path(), "sub", "x", None).is_err());
+        assert!(write_text_inner(dir.path(), "../escape.md", "x", None).is_err());
+        assert!(write_text_inner(dir.path(), "/tmp/escape.md", "x", None).is_err());
+
+        // 超过 2 MiB 的正文拒绝，目标不变。
+        let oversize = "a".repeat((MAX_TEXT_BYTES + 1) as usize);
+        let err = write_text_inner(dir.path(), "note.md", &oversize, None).unwrap_err();
+        assert_eq!(err.code_str(), Some("file_too_large"));
+        assert_eq!(err.size, Some(MAX_TEXT_BYTES + 1));
+        assert_eq!(err.max_bytes, Some(MAX_TEXT_BYTES));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "v4"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                dir.path().join("note.md"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+            write_text_inner(dir.path(), "note.md", "v5", None).unwrap();
+            let mode = fs::metadata(dir.path().join("note.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o640, "atomic write must preserve permissions");
+
+            let outside = TempDir::new().unwrap();
+            let outside_file = outside.path().join("secret.md");
+            fs::write(&outside_file, "keep").unwrap();
+            std::os::unix::fs::symlink(&outside_file, dir.path().join("escape.md")).unwrap();
+            assert!(write_text_inner(dir.path(), "escape.md", "pwned", None).is_err());
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "keep");
+        }
+    }
+
+    #[test]
+    fn read_binary_supports_png_pdf_svg_and_chunks() {
+        let dir = TempDir::new().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        pdf.extend(vec![b'x'; 512]);
+        let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        fs::write(dir.path().join("img.png"), &png).unwrap();
+        fs::write(dir.path().join("doc.pdf"), &pdf).unwrap();
+        fs::write(dir.path().join("icon.svg"), svg_src).unwrap();
+        fs::write(dir.path().join("not_svg.svg"), "plain text").unwrap();
+        fs::write(dir.path().join("raw.bin"), b"\xde\xad\xbe\xef\x00\x01").unwrap();
+        // 扩展名不是图片，但魔数是 PNG：按魔数判定。
+        fs::write(dir.path().join("png.dat"), &png).unwrap();
+
+        let png_res = read_binary_inner(dir.path(), "img.png", 0, 1024).unwrap();
+        assert_eq!(png_res.mime, "image/png");
+        assert_eq!(png_res.path, "img.png");
+        assert_eq!(png_res.total_bytes, png.len() as u64);
+        assert_eq!(png_res.offset, 0);
+        assert!(png_res.eof);
+        assert_eq!(decoded(&png_res), png);
+
+        let masked = read_binary_inner(dir.path(), "png.dat", 0, 1024).unwrap();
+        assert_eq!(masked.mime, "image/png");
+
+        let chunk1 = read_binary_inner(dir.path(), "doc.pdf", 0, 200).unwrap();
+        assert_eq!(chunk1.mime, "application/pdf");
+        assert_eq!(chunk1.total_bytes, pdf.len() as u64);
+        assert_eq!(chunk1.offset, 0);
+        assert!(!chunk1.eof);
+        let chunk2 = read_binary_inner(dir.path(), "doc.pdf", 200, 1024).unwrap();
+        assert_eq!(chunk2.offset, 200);
+        assert!(chunk2.eof);
+
+        let mut reassembled = decoded(&chunk1);
+        reassembled.extend(decoded(&chunk2));
+        assert_eq!(reassembled, pdf);
+
+        let svg = read_binary_inner(dir.path(), "icon.svg", 0, 1024).unwrap();
+        assert_eq!(svg.mime, "image/svg+xml");
+        assert!(svg.eof);
+        assert_eq!(decoded(&svg), svg_src.as_bytes());
+
+        let not_svg = read_binary_inner(dir.path(), "not_svg.svg", 0, 1024).unwrap_err();
+        assert_eq!(not_svg.code_str(), Some("unsupported_binary"));
+
+        let raw_err = read_binary_inner(dir.path(), "raw.bin", 0, 1024).unwrap_err();
+        assert_eq!(raw_err.code_str(), Some("unsupported_binary"));
+        assert_eq!(raw_err.size, Some(6));
+
+        // 超过 32 MiB 拒绝（稀疏文件，避免真写 32 MiB）。
+        let huge = fs::File::create(dir.path().join("huge.pdf")).unwrap();
+        huge.set_len(MAX_BINARY_BYTES + 1).unwrap();
+        let huge_err = read_binary_inner(dir.path(), "huge.pdf", 0, 1024).unwrap_err();
+        assert_eq!(huge_err.code_str(), Some("file_too_large"));
+        assert_eq!(huge_err.size, Some(MAX_BINARY_BYTES + 1));
+        assert_eq!(huge_err.max_bytes, Some(MAX_BINARY_BYTES));
+
+        // 单块上限 256 KiB：请求越界也只回 MAX_BINARY_CHUNK_BYTES 字节。
+        let mut big_pdf = b"%PDF-1.7\n".to_vec();
+        big_pdf.extend(vec![b'x'; (MAX_BINARY_CHUNK_BYTES as usize) + 4096]);
+        fs::write(dir.path().join("big.pdf"), &big_pdf).unwrap();
+        let first = read_binary_inner(dir.path(), "big.pdf", 0, u64::MAX).unwrap();
+        assert_eq!(decoded(&first).len() as u64, MAX_BINARY_CHUNK_BYTES);
+        assert!(!first.eof);
+        let second =
+            read_binary_inner(dir.path(), "big.pdf", MAX_BINARY_CHUNK_BYTES, u64::MAX).unwrap();
+        assert!(second.eof);
+        let mut reassembled = decoded(&first);
+        reassembled.extend(decoded(&second));
+        assert_eq!(reassembled, big_pdf);
+
+        // maxBytes 为 0 时至少前进 1 字节（避免客户端死循环）。
+        let tiny = read_binary_inner(dir.path(), "big.pdf", 0, 0).unwrap();
+        assert_eq!(decoded(&tiny).len(), 1);
+        assert!(!tiny.eof);
+
+        // 越过 EOF 的 offset：空块 + eof。
+        let tail = read_binary_inner(dir.path(), "doc.pdf", 10_000, 1024).unwrap();
+        assert!(decoded(&tail).is_empty());
+        assert!(tail.eof);
+
+        assert!(read_binary_inner(dir.path(), "missing.bin", 0, 1024).is_err());
+        assert!(read_binary_inner(dir.path(), "../doc.pdf", 0, 1024).is_err());
+        assert!(read_binary_inner(dir.path(), "", 0, 1024).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            fs::write(outside.path().join("secret.png"), &png).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.png"),
+                dir.path().join("escape.png"),
+            )
+            .unwrap();
+            assert!(read_binary_inner(dir.path(), "escape.png", 0, 1024).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_confined_path_rejects_escapes_and_normalizes() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("a").join("b.txt"), "x").unwrap();
+
+        let (root, target, rel) = resolve_confined_path(dir.path(), "./a/./b.txt", false).unwrap();
+        assert_eq!(rel, "a/b.txt");
+        assert_eq!(root, fs::canonicalize(dir.path()).unwrap());
+        assert_eq!(
+            target,
+            fs::canonicalize(dir.path().join("a/b.txt")).unwrap()
+        );
+
+        let (_, root_target, rel) = resolve_confined_path(dir.path(), "", true).unwrap();
+        assert_eq!(rel, "");
+        assert_eq!(root_target, fs::canonicalize(dir.path()).unwrap());
+
+        let (_, _, rel) = resolve_confined_path(dir.path(), ".", true).unwrap();
+        assert_eq!(rel, "");
+
+        assert!(resolve_confined_path(dir.path(), "", false).is_err());
+        assert!(resolve_confined_path(dir.path(), "../x", true).is_err());
+        assert!(resolve_confined_path(dir.path(), "a/../../x", true).is_err());
+        assert!(resolve_confined_path(dir.path(), "a/..", true).is_err());
+        assert!(resolve_confined_path(dir.path(), "/etc/passwd", false).is_err());
+        assert!(resolve_confined_path(dir.path(), "\\etc\\passwd", false).is_err());
+        assert!(resolve_confined_path(dir.path(), "a\0b", false).is_err());
+        assert!(resolve_confined_path(dir.path(), "C:\\Windows\\win.ini", true).is_err());
+        assert!(resolve_confined_path(dir.path(), "\\\\server\\share", true).is_err());
+        // 绝对路径即便指向根内文件也要拒绝。
+        let abs_inside = dir.path().join("a").join("b.txt");
+        assert!(resolve_confined_path(dir.path(), abs_inside.to_str().unwrap(), false).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            fs::write(outside.path().join("secret.txt"), "s").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                dir.path().join("escape.txt"),
+            )
+            .unwrap();
+            assert!(resolve_confined_path(dir.path(), "escape.txt", false).is_err());
+        }
+    }
+
+    #[test]
+    fn structured_error_data_shapes() {
+        let too_large = FsRpcError::file_too_large(3_000_000, MAX_TEXT_BYTES).to_rpc_error();
+        assert_eq!(too_large.code, -32602);
+        assert_eq!(
+            too_large.data,
+            Some(json!({
+                "code": "file_too_large",
+                "size": 3_000_000u64,
+                "maxBytes": MAX_TEXT_BYTES,
+            }))
+        );
+
+        let binary = FsRpcError::binary_file(5).to_rpc_error();
+        assert_eq!(binary.code, -32602);
+        assert_eq!(
+            binary.data,
+            Some(json!({"code": "binary_file", "size": 5u64}))
+        );
+
+        let conflict = FsRpcError::conflict(1_234_567).to_rpc_error();
+        assert_eq!(conflict.code, -32602);
+        assert_eq!(
+            conflict.data,
+            Some(json!({"code": "conflict", "currentModifiedMs": 1_234_567i64}))
+        );
+
+        let unsupported = FsRpcError::unsupported_binary(9).to_rpc_error();
+        assert_eq!(unsupported.code, -32602);
+        assert_eq!(
+            unsupported.data,
+            Some(json!({"code": "unsupported_binary", "size": 9u64}))
+        );
+
+        let plain = FsRpcError::invalid("path escapes the workspace").to_rpc_error();
+        assert_eq!(plain.code, -32602);
+        assert_eq!(plain.message, "path escapes the workspace");
+        assert_eq!(plain.data, None);
+    }
+
+    #[test]
+    fn parse_op_validates_params_and_applies_defaults() {
+        assert_eq!(
+            parse_op("thread/fs/list", &json!({})).unwrap(),
+            FsOp::List {
+                rel: String::new(),
+                include_hidden: false,
+            }
+        );
+        assert_eq!(
+            parse_op(
+                "thread/fs/list",
+                &json!({"path": "sub", "includeHidden": true})
+            )
+            .unwrap(),
+            FsOp::List {
+                rel: "sub".into(),
+                include_hidden: true,
+            }
+        );
+        assert!(parse_op("thread/fs/list", &json!({"path": 1})).is_err());
+        assert!(parse_op("thread/fs/list", &json!({"includeHidden": "yes"})).is_err());
+
+        assert_eq!(
+            parse_op("thread/fs/readText", &json!({"path": "a.txt"})).unwrap(),
+            FsOp::ReadText {
+                rel: "a.txt".into()
+            }
+        );
+        assert!(parse_op("thread/fs/readText", &json!({})).is_err());
+
+        assert_eq!(
+            parse_op(
+                "thread/fs/writeText",
+                &json!({"path": "a.txt", "content": "hi"})
+            )
+            .unwrap(),
+            FsOp::WriteText {
+                rel: "a.txt".into(),
+                content: "hi".into(),
+                expected_modified_ms: None,
+            }
+        );
+        assert_eq!(
+            parse_op(
+                "thread/fs/writeText",
+                &json!({"path": "a.txt", "content": "hi", "expectedModifiedMs": 42}),
+            )
+            .unwrap(),
+            FsOp::WriteText {
+                rel: "a.txt".into(),
+                content: "hi".into(),
+                expected_modified_ms: Some(42),
+            }
+        );
+        assert!(parse_op("thread/fs/writeText", &json!({"path": "a.txt"})).is_err());
+        assert!(
+            parse_op(
+                "thread/fs/writeText",
+                &json!({"path": "a.txt", "content": "hi", "expectedModifiedMs": "42"}),
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            parse_op("thread/fs/readBinary", &json!({"path": "a.bin"})).unwrap(),
+            FsOp::ReadBinary {
+                rel: "a.bin".into(),
+                offset: 0,
+                max_bytes: MAX_BINARY_CHUNK_BYTES,
+            }
+        );
+        assert_eq!(
+            parse_op(
+                "thread/fs/readBinary",
+                &json!({"path": "a.bin", "offset": 10, "maxBytes": 0}),
+            )
+            .unwrap(),
+            FsOp::ReadBinary {
+                rel: "a.bin".into(),
+                offset: 10,
+                max_bytes: MAX_BINARY_CHUNK_BYTES,
+            }
+        );
+        assert_eq!(
+            parse_op(
+                "thread/fs/readBinary",
+                &json!({"path": "a.bin", "maxBytes": 999_999}),
+            )
+            .unwrap(),
+            FsOp::ReadBinary {
+                rel: "a.bin".into(),
+                offset: 0,
+                max_bytes: 999_999,
+            }
+        );
+        assert!(
+            parse_op(
+                "thread/fs/readBinary",
+                &json!({"path": "a.bin", "offset": -1})
+            )
+            .is_err()
+        );
+        assert!(parse_op("thread/fs/readBinary", &json!({})).is_err());
+    }
+
+    #[test]
+    fn response_wire_shapes_are_camel_case_and_match_generated_types() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a.txt"), "hi").unwrap();
+
+        let list = serde_json::to_value(list_dir_inner(dir.path(), "", false).unwrap()).unwrap();
+        assert_eq!(
+            list["root"],
+            json!(fs::canonicalize(dir.path()).unwrap().to_string_lossy())
+        );
+        assert_eq!(list["path"], json!(""));
+        let entries = list["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry["name"], json!("a.txt"));
+        assert_eq!(entry["path"], json!("a.txt"));
+        assert_eq!(entry["isDir"], json!(false));
+        assert_eq!(entry["size"], json!(2));
+        assert!(entry["modifiedMs"].as_i64().is_some());
+
+        let text = serde_json::to_value(read_text_inner(dir.path(), "a.txt").unwrap()).unwrap();
+        assert_eq!(text["path"], "a.txt");
+        assert_eq!(text["content"], "hi");
+        assert_eq!(text["size"], 2);
+        assert!(text["modifiedMs"].as_i64().is_some());
+
+        let written =
+            serde_json::to_value(write_text_inner(dir.path(), "a.txt", "hey", None).unwrap())
+                .unwrap();
+        assert_eq!(written["path"], "a.txt");
+        assert_eq!(written["size"], 3);
+        assert!(written["modifiedMs"].as_i64().is_some());
+
+        fs::write(dir.path().join("p.pdf"), b"%PDF-1.7\n").unwrap();
+        let binary =
+            serde_json::to_value(read_binary_inner(dir.path(), "p.pdf", 0, 1024).unwrap()).unwrap();
+        assert_eq!(binary["path"], "p.pdf");
+        assert_eq!(binary["mime"], "application/pdf");
+        assert_eq!(binary["totalBytes"], 9);
+        assert_eq!(binary["offset"], 0);
+        assert_eq!(binary["dataBase64"].as_str().unwrap(), "JVBERi0xLjcK");
+        assert_eq!(binary["eof"], true);
+        // camelCase 键齐备，没有 snake_case 漏出。
+        for key in ["total_bytes", "data_base64", "is_dir", "modified_ms"] {
+            assert!(binary.get(key).is_none(), "unexpected snake_case key {key}");
+            assert!(
+                list["entries"][0].get(key).is_none(),
+                "unexpected snake_case key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn owns_matches_only_thread_fs_methods() {
+        for m in [
+            "thread/fs/list",
+            "thread/fs/readText",
+            "thread/fs/writeText",
+            "thread/fs/readBinary",
+        ] {
+            assert!(owns(m), "{m} must be owned");
+        }
+        for m in ["thread/fs/unknown", "thread/list", "fs/listDir", ""] {
+            assert!(!owns(m), "{m} must not be owned");
+        }
+    }
+}
