@@ -184,22 +184,35 @@ export class ThreadStore {
   private views = new Map<string, ThreadView>();
   private readonly defaultRuntimeState: RuntimeState;
 
-  /** 全局单调递增版本号：`useThreadStoreVersion` 的快照。 */
+  /** 全局单调递增版本号：`useThreadStoreVersion` 的快照（legacy 兼容频道）。 */
   private version = 0;
   /**
-   * 按 thread 的版本号：`useThreadVersion` 的快照。
+   * 列表/摘要版本号：只反映侧栏、状态徽标、审批等元状态变更。
+   *
+   * 高频文本增量（`item/delta`、`thread/reasoningDelta`）与输入草稿写入不
+   * 递增它，因此订阅它的 `App` 不会因打字或流式输出整树重渲染。
+   */
+  private summaryVersion = 0;
+  /**
+   * 按 thread 的版本号：`useThreadVersion` 的快照（会话内容频道）。
    *
    * 只为**有订阅者**的 thread 维护计数（`emit`/`flushNotifications` 遍历
    * `threadListeners` 而非全部视图），否则一份万级列表每次变更都要写一万条。
    */
   private threadVersions = new Map<string, number>();
+  /** 按 thread 的草稿版本号：`useThreadDraftVersion` 的快照。 */
+  private draftVersions = new Map<string, number>();
   private listeners = new Set<() => void>();
+  private summaryListeners = new Set<() => void>();
   private threadListeners = new Map<string, Set<() => void>>();
+  private draftListeners = new Map<string, Set<() => void>>();
   /** 嵌套 `batch` 的深度；最外层归零时统一派发。 */
   private batchDepth = 0;
   private pendingGlobalNotify = false;
+  private pendingSummaryNotify = false;
   private pendingThreadNotifies = new Set<string>();
   private pendingAllThreadsNotify = false;
+  private pendingDraftNotifies = new Set<string>();
   /**
    * Which source last wrote each thread's `status`: `"live"` for the
    * `thread/status/updated` push stream (authoritative), `"snapshot"` for a
@@ -226,7 +239,7 @@ export class ThreadStore {
     this.defaultRuntimeState = defaultRuntimeState;
   }
 
-  /** 订阅任意会话变更（全局版本）。返回取消订阅函数。 */
+  /** 订阅任意会话变更（全局版本，legacy 兼容频道）。返回取消订阅函数。 */
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => {
@@ -234,7 +247,15 @@ export class ThreadStore {
     };
   }
 
-  /** 订阅单个会话的变更。返回取消订阅函数。 */
+  /** 订阅摘要/列表元状态变更（侧栏、状态徽标、审批）。 */
+  subscribeSummary(listener: () => void): () => void {
+    this.summaryListeners.add(listener);
+    return () => {
+      this.summaryListeners.delete(listener);
+    };
+  }
+
+  /** 订阅单个会话的内容变更。返回取消订阅函数。 */
   subscribeThread(id: string, listener: () => void): () => void {
     let set = this.threadListeners.get(id);
     if (!set) {
@@ -250,14 +271,40 @@ export class ThreadStore {
     };
   }
 
+  /** 订阅单个会话的草稿变更（输入框）。返回取消订阅函数。 */
+  subscribeDraft(id: string, listener: () => void): () => void {
+    let set = this.draftListeners.get(id);
+    if (!set) {
+      set = new Set();
+      this.draftListeners.set(id, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.draftListeners.get(id);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) this.draftListeners.delete(id);
+    };
+  }
+
   /** 全局版本号；`useSyncExternalStore` 的快照函数。 */
   getVersion(): number {
     return this.version;
   }
 
-  /** 某会话的版本号（无订阅者时恒为 0）；`useSyncExternalStore` 的快照函数。 */
+  /** 摘要/列表版本号；`useThreadStoreSummaryVersion` 的快照函数。 */
+  getSummaryVersion(): number {
+    return this.summaryVersion;
+  }
+
+  /** 某会话的内容版本号（无订阅者时恒为 0）；`useThreadVersion` 的快照函数。 */
   getThreadVersion(id: string): number {
     return this.threadVersions.get(id) ?? 0;
+  }
+
+  /** 某会话的草稿版本号；`useThreadDraftVersion` 的快照函数。 */
+  getDraftVersion(id: string): number {
+    return this.draftVersions.get(id) ?? 0;
   }
 
   /**
@@ -281,13 +328,28 @@ export class ThreadStore {
   /**
    * 登记一次变更并（不在 `batch` 中时）立即派发。
    *
+   * `scope` 决定通知哪些频道：
+   * - `summary`（缺省）：元状态/结构变化。递增 `summaryVersion`（通知摘要监听者），
+   *   同时递增目标（或全部）会话的内容版本并通知 thread 监听者，保持旧行为。
+   * - `content`：会话正文增量（`item/delta`、`thread/reasoningDelta`）。只递增目标
+   *   会话的内容版本并通知 thread 监听者，**不**递增 `summaryVersion`。
+   * - `draft`：输入草稿。只递增目标会话的草稿版本并通知 draft 监听者，既不影响
+   *   `summaryVersion` 也不影响 thread 内容版本。
+   *
+   * 所有写入都保留 legacy 全局 `version` 递增与全局 `subscribe` 通知，供尚未迁移
+   * 的调用方使用。
+   *
    * 传 `threadId` 表示「只影响这一条会话」；不传表示「影响整份列表/全部会话」，
-   * 此时所有订阅者都会被通知，且每个被订阅的 thread 版本号都递增——订阅者无法
-   * 区分「全局变了」和「我变了」，递增是唯一安全的信号。
+   * 此时所有内容订阅者都会被通知（仅 `summary`/`content` 范围）。
    */
-  private emit(threadId?: string): void {
+  private emit(threadId?: string, scope: "summary" | "content" | "draft" = "summary"): void {
     if (this.batchDepth > 0) {
       this.pendingGlobalNotify = true;
+      if (scope === "draft") {
+        if (threadId !== undefined) this.pendingDraftNotifies.add(threadId);
+        return;
+      }
+      if (scope === "summary") this.pendingSummaryNotify = true;
       if (threadId !== undefined) {
         this.pendingThreadNotifies.add(threadId);
       } else {
@@ -296,31 +358,49 @@ export class ThreadStore {
       return;
     }
     this.version += 1;
-    if (threadId !== undefined) {
-      this.threadVersions.set(threadId, (this.threadVersions.get(threadId) ?? 0) + 1);
-      const set = this.threadListeners.get(threadId);
-      if (set) {
-        for (const fn of [...set]) fn();
+    if (scope === "draft") {
+      if (threadId !== undefined) {
+        this.draftVersions.set(threadId, (this.draftVersions.get(threadId) ?? 0) + 1);
+        const set = this.draftListeners.get(threadId);
+        if (set) {
+          for (const fn of [...set]) fn();
+        }
       }
     } else {
-      for (const id of this.threadListeners.keys()) {
-        this.threadVersions.set(id, (this.threadVersions.get(id) ?? 0) + 1);
+      if (scope === "summary") {
+        this.summaryVersion += 1;
+        for (const fn of [...this.summaryListeners]) fn();
       }
-      for (const set of [...this.threadListeners.values()]) {
-        for (const fn of [...set]) fn();
+      if (threadId !== undefined) {
+        this.threadVersions.set(threadId, (this.threadVersions.get(threadId) ?? 0) + 1);
+        const set = this.threadListeners.get(threadId);
+        if (set) {
+          for (const fn of [...set]) fn();
+        }
+      } else {
+        for (const id of this.threadListeners.keys()) {
+          this.threadVersions.set(id, (this.threadVersions.get(id) ?? 0) + 1);
+        }
+        for (const set of [...this.threadListeners.values()]) {
+          for (const fn of [...set]) fn();
+        }
       }
     }
     for (const fn of [...this.listeners]) fn();
   }
 
-  /** 最外层 `batch` 退出时的一次性派发：全局一次 + 受影响的 thread 各一次。 */
+  /** 最外层 `batch` 退出时的一次性派发：各频道各一次。 */
   private flushNotifications(): void {
     if (!this.pendingGlobalNotify) return;
     const notifyAll = this.pendingAllThreadsNotify;
+    const summary = this.pendingSummaryNotify;
     const ids = [...this.pendingThreadNotifies];
+    const draftIds = [...this.pendingDraftNotifies];
     this.pendingGlobalNotify = false;
+    this.pendingSummaryNotify = false;
     this.pendingAllThreadsNotify = false;
     this.pendingThreadNotifies.clear();
+    this.pendingDraftNotifies.clear();
 
     this.version += 1;
     if (notifyAll) {
@@ -337,6 +417,17 @@ export class ThreadStore {
         if (set) {
           for (const fn of [...set]) fn();
         }
+      }
+    }
+    if (summary) {
+      this.summaryVersion += 1;
+      for (const fn of [...this.summaryListeners]) fn();
+    }
+    for (const id of draftIds) {
+      this.draftVersions.set(id, (this.draftVersions.get(id) ?? 0) + 1);
+      const set = this.draftListeners.get(id);
+      if (set) {
+        for (const fn of [...set]) fn();
       }
     }
     for (const fn of [...this.listeners]) fn();
@@ -756,7 +847,15 @@ export class ThreadStore {
       this.emit(id);
       return true;
     }
-    if (changed) this.emit(id);
+    if (changed) {
+      // Content deltas only touch the per-thread content channel; they must not
+      // wake the summary channel (and thus App's list/badge subscribers).
+      const scope =
+        n.method === "item/delta" || n.method === "thread/reasoningDelta"
+          ? "content"
+          : "summary";
+      this.emit(id, scope);
+    }
     return changed;
   }
 
@@ -922,7 +1021,7 @@ export class ThreadStore {
     if (v.draft === draft && sameDraftLinks(v.draftLinks, nextLinks)) return;
     v.draft = draft;
     v.draftLinks = nextLinks;
-    this.emit(id);
+    this.emit(id, "draft");
   }
 
   /**
@@ -939,7 +1038,7 @@ export class ThreadStore {
     if (v.draft === draft && sameDraftLinks(v.draftLinks, nextLinks)) return;
     v.draft = draft;
     v.draftLinks = nextLinks;
-    this.emit(id);
+    this.emit(id, "draft");
   }
 
   clearApproval(threadId: string): void {
@@ -1022,6 +1121,7 @@ export class ThreadStore {
     // 会话永久留一条计数；有订阅者时保留（版本必须单调，否则订阅方会看到
     // 版本倒退而不重渲染）。
     if (!this.threadListeners.has(id)) this.threadVersions.delete(id);
+    if (!this.draftListeners.has(id)) this.draftVersions.delete(id);
     this.emit(id);
   }
 

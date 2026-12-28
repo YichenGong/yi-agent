@@ -19,7 +19,7 @@ import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
 import { useProcessState } from "./hooks/useProcessState";
 import { usePreviewState } from "./hooks/usePreviewState";
 import { useSessionState } from "./hooks/useSessionState";
-import { useSubagentRailVersion, useThreadStoreVersion } from "./hooks/useThreadStore";
+import { useSubagentRailVersion, useThreadHasContent, useThreadStoreSummaryVersion } from "./hooks/useThreadStore";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useThreadSelection } from "./hooks/useThreadSelection";
 import { useThreadMutations } from "./hooks/useThreadMutations";
@@ -182,10 +182,13 @@ export default function App() {
     storeRef.current = new ThreadStore(isRemoteClient() ? "cold" : "active");
   }
   const store = storeRef.current;
-  // Per-thread state lives in a mutable store; these two version hooks are how
-  // React learns that a view changed (the views are mutated in place). 每个裸写
-  // 点都改成了会通知订阅者的 store 写方法，故不再需要手动的 `force` tick。
-  useThreadStoreVersion(store);
+  // Per-thread state lives in a mutable store; the views are mutated in place, so
+  // React learns about changes through the store's version channels. App only
+  // subscribes to the **summary** channel (sidebar rows, badges, approvals, turn
+  // boundaries): streaming deltas and drafts never bump it, so they no longer
+  // re-render the whole tree. The transcript subtree subscribes to the per-thread
+  // content channel itself (see `ThreadContentBoundary`).
+  const summaryVersion = useThreadStoreSummaryVersion(store);
   // 转录区 boundary 的重试计数：boundary 的 hasError 一旦置位就粘住，
   // 重试必须换 resetKey 才清得掉。用独立的计数器而不是复用一个现有值，
   // 是为了让「切换会话」与「点重试」两条复位路径互不干扰。
@@ -396,7 +399,7 @@ export default function App() {
   const dismissedApprovals = useRef(new Set<string>());
   // 划掉横幅只改动上面那个 ref（多了条目的集合），React 看不见 ref 的变化；
   // 用一个小计数器把那一次「用户操作」翻译成一次重渲染，banner 的过滤随之重算。
-  const [, setBannerTick] = useState(0);
+  const [bannerTick, setBannerTick] = useState(0);
   // 旁支能力注册表是 ref（按连接实例存），自愈重握手 `initialize` 回来时会原地
   // 更新它。同样需要一个 tick 把「注册表变了」翻译成一次重渲染，`sideSupported`
   // 才会在下一帧读到新能力（否则要多等一次无关的重渲染才生效）。
@@ -2409,25 +2412,39 @@ export default function App() {
 
   // Sidebar badges: server-authoritative status per thread + unread marker for
   // threads that finished a turn while the user was looking elsewhere.
-  const statuses = new Map<string, ThreadStatus>();
-  const unread = new Map<string, TurnStatus>();
+  //
+  // Derived from mutable store views (read through `summaryVersion`), so the two
+  // Maps are rebuilt only when the summary channel moves: `item/delta` frames and
+  // keystrokes never recompute them (spec §2.1). `hideUnread` / `sess.currentId`
+  // are inputs of the derivation too.
   // 离线时不画未读点（spec §3.2）：此时列表来自本地缓存，两个水位都是上次同步
   // 的快照。缓存里「未读」可能早就被另一台设备读掉了，画出来是在误导用户；而
   // 手机离线时的蓝点尤其容易与桌面矛盾——那正是要修的现象。宁可少画一个点。
   const hideUnread = isMobile && (offline || syncStale);
-  for (const g of sess.groups)
-    for (const t of g.threads) {
-      const v = store.peek(t.thread_id);
-      if (!v) continue;
-      statuses.set(t.thread_id, v.status);
-      if (!hideUnread && v.unread && t.thread_id !== sess.currentId)
-        unread.set(t.thread_id, v.session.lastStatus ?? "completed");
-    }
+  const { statuses, unread } = useMemo(() => {
+    const statuses = new Map<string, ThreadStatus>();
+    const unread = new Map<string, TurnStatus>();
+    for (const g of sess.groups)
+      for (const t of g.threads) {
+        const v = store.peek(t.thread_id);
+        if (!v) continue;
+        statuses.set(t.thread_id, v.status);
+        if (!hideUnread && v.unread && t.thread_id !== sess.currentId)
+          unread.set(t.thread_id, v.session.lastStatus ?? "completed");
+      }
+    return { statuses, unread };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- summaryVersion 是 store 可变视图的失效信号
+  }, [sess.groups, sess.currentId, hideUnread, summaryVersion]);
 
   const approval = current?.approval ?? null;
-  const bannerItems = store
-    .pendingApprovalsElsewhere()
-    .filter((r) => !dismissedApprovals.current.has(r.id));
+  const bannerItems = useMemo(
+    () =>
+      store
+        .pendingApprovalsElsewhere()
+        .filter((r) => !dismissedApprovals.current.has(r.id)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- summaryVersion / bannerTick 是 store+ref 的失效信号
+    [summaryVersion, bannerTick],
+  );
 
   /**
    * 灵动岛的三段桥接（切换开关 / 模型上报 / 跳转订阅）已整体搬进
@@ -2827,11 +2844,17 @@ export default function App() {
    * 上，藏起转录区等于把唯一的状态出口一起藏了。这与 spec 的写法只差一处——
    * spec 把同步判据限在远端（`isRemoteClient() && (...)`），但桌面冷开同样有
    * 这段「还不知道空不空」的窗口，故此处按同一风险取更严的一侧。
+   *
+   * 「有没有正文」走 `useThreadHasContent`（按会话内容频道的布尔快照）而不是在
+   * App 渲染体里直接读 `current.session.items`：App 只订阅摘要频道，流式 delta
+   * 不会重渲染 App；空会话收到第一条内容时由这个布尔快照翻转一次，把首页切进
+   * 对话态，此后每个 delta 快照仍是 `true`，不再唤醒 App。
    */
+  const mainHasContent = useThreadHasContent(store, sess.currentId);
   const isHomeEmpty =
     kanbanProject === null &&
     conversation.kind === "main" &&
-    (current?.session.items.length ?? 0) === 0 &&
+    !mainHasContent &&
     !mainSyncing &&
     mainSyncError === null &&
     // 重试横幅（`ChatView` 内的 `retrying`）与本地缓存提示都只活在转录分支里。
