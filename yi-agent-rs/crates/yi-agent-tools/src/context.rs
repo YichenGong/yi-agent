@@ -102,15 +102,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_initializes_cwd_to_root() {
+    fn new_initializes_cwd_and_empty_session_env_and_set_cwd_updates_it() {
         let ctx = ToolsContext::new(PathBuf::from("/tmp/foo"));
         assert_eq!(ctx.root(), Path::new("/tmp/foo"));
         assert_eq!(ctx.cwd(), PathBuf::from("/tmp/foo"));
-    }
-
-    #[test]
-    fn set_cwd_updates_cwd() {
-        let ctx = ToolsContext::new(PathBuf::from("/tmp/foo"));
+        assert!(ctx.session_env().is_empty());
         ctx.set_cwd(PathBuf::from("/tmp/bar"));
         assert_eq!(ctx.cwd(), PathBuf::from("/tmp/bar"));
         // root unchanged
@@ -136,12 +132,6 @@ mod tests {
             Some("src/main.rs".to_string())
         );
         assert_eq!(ctx.relative_to_roots(Path::new("/tmp/elsewhere/x")), None);
-    }
-
-    #[test]
-    fn a_context_without_env_exposes_an_empty_session_env() {
-        let ctx = ToolsContext::new(PathBuf::from("/tmp/foo"));
-        assert!(ctx.session_env().is_empty());
     }
 
     #[test]

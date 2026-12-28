@@ -241,13 +241,6 @@ mod tests {
         provider.search("q", 3).await.unwrap();
     }
 
-    /// 默认构造仍可用（`new` 的内部实现改成了转调 `with_options`）。
-    #[tokio::test]
-    async fn new_still_works() {
-        let provider = BochaSearchProvider::new("k".to_string());
-        assert_eq!(provider.name(), "bocha");
-    }
-
     #[tokio::test]
     async fn search_returns_results() {
         let server = MockServer::start().await;
