@@ -1,4 +1,3 @@
-pub mod contract;
 pub mod fork_context;
 pub mod mailbox;
 pub mod scheduler;
