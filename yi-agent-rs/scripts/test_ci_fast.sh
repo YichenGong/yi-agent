@@ -99,6 +99,30 @@ run_case "crate + desktop runs scoped rust checks without full workspace fallbac
   "cargo clippy --all-targets --all-features -p yi-agent-tools -- -D warnings" \
   "just test"
 
+# 5b. Tauri .rs（desktop/src-tauri，edition 2021）与 workspace .rs（edition 2024）
+#     必须分组做 rustfmt --check，避免用 2024 规则误报 2021 crate。
+log_t2="$TMP/calls-tauri-editions.txt"
+: >"$log_t2"
+out_t2="$(cd "$REPO_ROOT/yi-agent-rs" && \
+  PATH="$TMP/bin:$PATH" \
+  FAKE_CALL_LOG="$log_t2" \
+  WORKSPACE_CRATES="yi-agent-core yi-agent-tools yi-agent" \
+  FAKE_DIFF=$'yi-agent-rs/crates/yi-agent-core/src/lib.rs\ndesktop/src-tauri/src/lib.rs' \
+  bash "$TARGET" 2>&1)"
+rc_t2=$?
+calls_t2="$(cat "$log_t2")"
+tauri_line="$(printf '%s\n' "$calls_t2" | grep -F "rustfmt --edition 2021 --check" || true)"
+ws_line="$(printf '%s\n' "$calls_t2" | grep -F "rustfmt --edition 2024 --check" || true)"
+if [ "$rc_t2" -eq 0 ] \
+  && printf '%s' "$tauri_line" | grep -qF "desktop/src-tauri/src/lib.rs" \
+  && ! printf '%s' "$tauri_line" | grep -qF "yi-agent-core/src/lib.rs" \
+  && printf '%s' "$ws_line" | grep -qF "yi-agent-core/src/lib.rs" \
+  && ! printf '%s' "$ws_line" | grep -qF "desktop/src-tauri/src/lib.rs"; then
+  ok "tauri .rs checked with edition 2021, workspace .rs with edition 2024"
+else
+  no "tauri .rs checked with edition 2021 (rc=$rc_t2; calls=[$calls_t2]; out=[$out_t2])"
+fi
+
 # 6. 真实 git 仓库（不注入 FAKE_DIFF）：untracked 文件必须按仓库根解析。
 #    背景：旧实现从 yi-agent-rs/ 里跑 `git ls-files --others`，拿到的是 cwd 相对路径，
 #    于是未跟踪的 .rs 文件匹配不到 $REPO_ROOT/$p 而不进 rustfmt，

@@ -6,6 +6,7 @@ import { createSubagentTraceController } from "./useSubagentTrace";
 import { InferenceTelemetryStore } from "../lib/inferenceTelemetry";
 import { SubagentRailStore } from "../lib/subagents";
 import { LOCAL_SLOT } from "../lib/slots";
+import { ThreadStore } from "../lib/threadStore";
 import type { RpcClient } from "../lib/rpc";
 import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
 
@@ -22,6 +23,23 @@ const target = {
   threadId: "t1",
   taskId: "task-1",
 };
+
+/**
+ * 最小假 store：`exited` 路径除 applyNotification 外还会调
+ * `ids` / `peek` / `markThreadsInterrupted` / `mutateSession` / `forgetPushStatuses`。
+ * 与具体断言无关的用例用默认 no-op，不关心这些副作用。
+ */
+function storeStub(overrides: Record<string, unknown> = {}) {
+  return {
+    applyNotification: () => false,
+    ids: () => [] as string[],
+    peek: () => undefined,
+    markThreadsInterrupted: () => {},
+    mutateSession: () => {},
+    forgetPushStatuses: () => {},
+    ...overrides,
+  };
+}
 
 function harness() {
   const trace = createSubagentTraceController();
@@ -70,7 +88,7 @@ function harness() {
     railStore,
     // 假 store 也要有 applyNotification：`thread/started`、`thread/status/updated`
     // 这类帧在刷新列表之后会继续交给它落笔（不提前 return），缺这个方法会直接 TypeError。
-    store: { applyNotification: () => false } as never,
+    store: storeStub() as never,
     subWindow: { current: {} } as never,
     toppedUp: { current: new Set<string>() },
     warm: { current: new Set<string>() },
@@ -308,10 +326,7 @@ describe("非活动槽位状态隔离", () => {
       } as never,
       proc: {} as never,
       railStore: new SubagentRailStore(),
-      store: {
-        applyNotification: () => false,
-        forgetPushStatuses,
-      } as never,
+      store: storeStub({ forgetPushStatuses }) as never,
       subWindow: { current: {} } as never,
       toppedUp,
       warm,
@@ -340,6 +355,102 @@ describe("非活动槽位状态隔离", () => {
     expect(scheduleReconnect).not.toHaveBeenCalled();
     expect(warm.current.has("t-active")).toBe(true);
     expect(toppedUp.current.has("t-active")).toBe(true);
+  });
+});
+
+/**
+ * sidecar 退出（`exited`）时仍在跑的会话：新进程不会替它们收尾，必须在本地留下
+ * 中断痕迹——客户端中断集合（侧栏琥珀点）+ 已打开会话的 warning 横幅。
+ * 原本就 idle 的会话什么都不写。
+ */
+describe("sidecar exited 时写入受影响会话的中断提示", () => {
+  function exitedHarness(store: ThreadStore) {
+    const setStatus = vi.fn();
+    const setListSynced = vi.fn();
+    const scheduleReconnect = vi.fn();
+    const setRunningSubagents = vi.fn();
+    let statusCb: ((s: { state: string; code?: number }) => void) | null = null;
+    const client = {
+      request: vi.fn().mockResolvedValue({}),
+      onNotification: () => () => {},
+      onApproval: () => () => {},
+      onStatus: (cb: (s: { state: string; code?: number }) => void) => {
+        statusCb = cb;
+        return () => {};
+      },
+      dispose: vi.fn(),
+    };
+    const router = createNotificationRouter({
+      activeSlotRef: { current: LOCAL_SLOT },
+      sess: {
+        groupsRef: { current: [] },
+        pinnedRef: { current: [] },
+        currentIdRef: { current: "t-running" },
+        refreshThreads: vi.fn(),
+        setRunningSubagents,
+      } as never,
+      prefs: {
+        repairingRef: { current: false },
+        repairDismissedRef: { current: false },
+      } as never,
+      diff: {} as never,
+      proc: {} as never,
+      railStore: new SubagentRailStore(),
+      store,
+      subWindow: { current: {} } as never,
+      toppedUp: { current: new Set<string>() },
+      warm: { current: new Set<string>() },
+      setStatus,
+      setTagOverrides: () => {},
+      markThreadRead: () => {},
+      schedulePersist: () => {},
+      setListSynced,
+      selectThread: async () => "unknown" as const,
+      notifySyncActivity: () => {},
+      disposed: false,
+      scheduleReconnect,
+      acceptSideNotification: () => {},
+      trace: createSubagentTraceController(),
+      changeDetailTab: () => {},
+    });
+    router(client as unknown as RpcClient, LOCAL_SLOT);
+    return { statusCb: () => statusCb! };
+  }
+
+  it("marks running/awaiting threads interrupted and writes sidecar_exited on opened sessions", () => {
+    const store = new ThreadStore();
+    store.view("t-running").status = "running";
+    store.view("t-approval").status = "awaiting_approval";
+    store.view("t-idle").status = "idle";
+    const { statusCb } = exitedHarness(store);
+
+    statusCb()({ state: "exited" });
+
+    // 侧栏琥珀点：只有原本在跑/等审批的会话被记入客户端中断集合。
+    expect(store.isClientInterrupted("t-running")).toBe(true);
+    expect(store.isClientInterrupted("t-approval")).toBe(true);
+    expect(store.isClientInterrupted("t-idle")).toBe(false);
+
+    // 已打开会话写入本地化 warning 横幅所需的两个字段。
+    expect(store.peek("t-running")!.session.lastStatus).toBe("interrupted");
+    expect(store.peek("t-running")!.session.lastInterruptedReason).toBe("sidecar_exited");
+    expect(store.peek("t-approval")!.session.lastStatus).toBe("interrupted");
+    expect(store.peek("t-approval")!.session.lastInterruptedReason).toBe("sidecar_exited");
+
+    // 原本 idle 的会话不写中断提示。
+    expect(store.peek("t-idle")!.session.lastStatus).toBeNull();
+    expect(store.peek("t-idle")!.session.lastInterruptedReason).toBeNull();
+  });
+
+  it("is a no-op on the interrupt marks when no thread was running", () => {
+    const store = new ThreadStore();
+    store.view("t-idle").status = "idle";
+    const { statusCb } = exitedHarness(store);
+
+    statusCb()({ state: "exited" });
+
+    expect(store.getClientInterruptedIds().size).toBe(0);
+    expect(store.peek("t-idle")!.session.lastInterruptedReason).toBeNull();
   });
 });
 
@@ -383,7 +494,7 @@ describe("ui/language/updated", () => {
       prefs: prefs as never,
       proc: {} as never,
       railStore: new SubagentRailStore(),
-      store: { applyNotification: () => false } as never,
+      store: storeStub() as never,
       subWindow: { current: {} } as never,
       toppedUp: { current: new Set<string>() },
       warm: { current: new Set<string>() },
@@ -488,7 +599,7 @@ describe("推理遥测的 item/delta 过滤", () => {
       } as never,
       proc: {} as never,
       railStore: new SubagentRailStore(),
-      store: { applyNotification } as never,
+      store: storeStub({ applyNotification }) as never,
       subWindow: { current: {} } as never,
       toppedUp: { current: new Set<string>() },
       warm: { current: new Set<string>() },

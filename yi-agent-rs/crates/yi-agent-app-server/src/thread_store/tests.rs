@@ -2430,6 +2430,49 @@ fn load_ignores_a_corrupt_partial() {
 }
 
 #[test]
+fn has_pending_turn_tracks_partial_checkpoint_lifecycle() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = ThreadStore::new(dir.path());
+    store.create(&sample_meta("thread-a")).unwrap();
+
+    // 无 partial：false。
+    assert!(!store.has_pending_turn("thread-a"));
+
+    // 写入非空 checkpoint：true。
+    let partial = PartialTurn {
+        turn_id: "turn-1".into(),
+        items: vec![Item::AgentMessage {
+            id: "item-1".into(),
+            text: "half".into(),
+        }],
+        ..Default::default()
+    };
+    store.write_partial("thread-a", &partial).unwrap();
+    assert!(store.has_pending_turn("thread-a"));
+
+    // clear_partial 后：false。
+    store.clear_partial("thread-a").unwrap();
+    assert!(!store.has_pending_turn("thread-a"));
+
+    // 重新写入再 promote_partial：采纳并清掉后 false。
+    store.write_partial("thread-a", &partial).unwrap();
+    assert!(store.has_pending_turn("thread-a"));
+    assert!(store.promote_partial("thread-a").unwrap());
+    assert!(!store.has_pending_turn("thread-a"));
+
+    // 空文件不算 pending。
+    std::fs::write(
+        dir.path().join(".yi-agent/threads/thread-a.partial.json"),
+        b"",
+    )
+    .unwrap();
+    assert!(!store.has_pending_turn("thread-a"));
+
+    // 未知 id：false（不 panic）。
+    assert!(!store.has_pending_turn("no-such-thread"));
+}
+
+#[test]
 fn clear_partial_removes_the_file() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = ThreadStore::new(dir.path());

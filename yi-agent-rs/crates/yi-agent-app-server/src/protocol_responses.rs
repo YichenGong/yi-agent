@@ -59,8 +59,8 @@ impl From<crate::thread_store::ThreadMode> for ThreadModeWire {
 /// 一条持久化的会话摘要（`thread/list` / `thread/listAll` 的成员项）。
 ///
 /// 必须与 `server/thread_index.rs::thread_summary_json_with_status` 的既有输出逐键一致：
-/// 除 `role` / `avatar` 外每个键都常发（缺失值为 `null`）。字段的可选性（TS `?`）对齐
-/// 既有 `desktop/src/lib/protocol.ts` 的 `ThreadSummary`。
+/// 除 `role` / `avatar` / `has_interrupted_turn` 外每个键都常发（缺失值为 `null`）。
+/// 字段的可选性（TS `?`）对齐既有 `desktop/src/lib/protocol.ts` 的 `ThreadSummary`。
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 pub struct ThreadSummary {
@@ -116,6 +116,12 @@ pub struct ThreadSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub avatar: Option<String>,
+    // 仅当会话处于 Idle 且磁盘残留未恢复的 `.partial.json` 时为 true；
+    // false 时省略该键，保持正常会话线上 JSON 与 ETag 字节级兼容。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub has_interrupted_turn: bool,
 }
 
 impl ThreadSummary {
@@ -144,7 +150,15 @@ impl ThreadSummary {
             // 与旧实现一致：只有**合法**组长才发该键（排除卡片 worktree 里的假组长）。
             role: crate::thread_store::is_lead_meta(m).then(|| "lead".to_string()),
             avatar: m.avatar.clone(),
+            // 默认无中断标记：只有调用方查到未恢复的 `.partial.json` 才链式置 true。
+            has_interrupted_turn: false,
         }
+    }
+
+    /// 链式设置 `has_interrupted_turn`（仅 `Idle` 且有 `.partial.json` 时由调用方传 `true`）。
+    pub(crate) fn with_interrupted_turn(mut self, has_interrupted_turn: bool) -> Self {
+        self.has_interrupted_turn = has_interrupted_turn;
+        self
     }
 }
 
@@ -785,6 +799,25 @@ mod tests {
             serde_json::to_vec(&legacy).unwrap(),
             "ETag 输入字节必须不变"
         );
+    }
+
+    /// `has_interrupted_turn` 只在为 `true` 时发出；`false` 时键必须完全缺席，
+    /// 否则普通会话的 JSON 与 ETag 都会漂移。
+    #[test]
+    fn thread_summary_omits_has_interrupted_turn_when_false() {
+        let m = meta("t1");
+        let idle = serde_json::to_value(ThreadSummary::from_meta(&m, ThreadStatus::Idle)).unwrap();
+        assert!(
+            idle.get("has_interrupted_turn").is_none(),
+            "false must omit the key: {idle}"
+        );
+        let running =
+            serde_json::to_value(ThreadSummary::from_meta(&m, ThreadStatus::Running)).unwrap();
+        assert!(running.get("has_interrupted_turn").is_none());
+
+        let flagged = ThreadSummary::from_meta(&m, ThreadStatus::Idle).with_interrupted_turn(true);
+        let v = serde_json::to_value(flagged).unwrap();
+        assert_eq!(v["has_interrupted_turn"], json!(true));
     }
 
     /// 组长 + 头像变体：两个键出现。

@@ -5,7 +5,7 @@ import type { ThreadStatus } from "./ThreadStatus";
  * 一条持久化的会话摘要（`thread/list` / `thread/listAll` 的成员项）。
  *
  * 必须与 `server/thread_index.rs::thread_summary_json_with_status` 的既有输出逐键一致：
- * 除 `role` / `avatar` 外每个键都常发（缺失值为 `null`）。字段的可选性（TS `?`）对齐
- * 既有 `desktop/src/lib/protocol.ts` 的 `ThreadSummary`。
+ * 除 `role` / `avatar` / `has_interrupted_turn` 外每个键都常发（缺失值为 `null`）。
+ * 字段的可选性（TS `?`）对齐既有 `desktop/src/lib/protocol.ts` 的 `ThreadSummary`。
  */
-export type ThreadSummary = { thread_id: string, cwd: string, model: string, created_at: number, updated_at: number, title: string | null, permission_mode?: "normal" | "yolo", status?: ThreadStatus, pinned?: boolean, driver_project?: string, driver_ref?: string, model_ref?: string | null, tag?: string | null, content_epoch?: number | null, last_item_id?: string | null, last_read_at?: number | null, last_completed_at?: number | null, last_input_at?: number | null, role?: string, avatar?: string | null, };
+export type ThreadSummary = { thread_id: string, cwd: string, model: string, created_at: number, updated_at: number, title: string | null, permission_mode?: "normal" | "yolo", status?: ThreadStatus, pinned?: boolean, driver_project?: string, driver_ref?: string, model_ref?: string | null, tag?: string | null, content_epoch?: number | null, last_item_id?: string | null, last_read_at?: number | null, last_completed_at?: number | null, last_input_at?: number | null, role?: string, avatar?: string | null, has_interrupted_turn?: boolean, };

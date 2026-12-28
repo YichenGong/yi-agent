@@ -786,6 +786,18 @@ impl ThreadStore {
             && (self.log_path(id).exists() || self.db().has_thread_data(id).unwrap_or(false))
     }
 
+    /// 低成本判断磁盘上是否存在未恢复的 partial checkpoint（仅做 `metadata` 检查，不反序列化全文）。
+    ///
+    /// 非空 `.partial.json` 才有意义：空文件（如崩溃在写入前）不算「有未恢复的 turn」。
+    /// 该判断不区分会话当前是否在跑——调用方（`thread/listAll` / `thread/list`）
+    /// 只在内存状态为 `ThreadStatus::Idle` 时才把它当作中断标记。
+    pub fn has_pending_turn(&self, thread_id: &str) -> bool {
+        let path = self.partial_path(thread_id);
+        std::fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    }
+
     /// 整体原子重写该 thread 的 checkpoint。`items` 已含本轮提问。
     pub fn write_partial(&self, id: &str, turn: &PartialTurn) -> io::Result<()> {
         if !valid_id(id) {

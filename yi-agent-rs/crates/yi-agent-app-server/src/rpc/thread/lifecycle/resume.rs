@@ -699,7 +699,9 @@ async fn replay_history(
                 thread_id: thread_id.to_string(),
                 turn_id: "crashed".to_string(),
                 status: TurnStatus::Interrupted,
-                error: None,
+                // 崩溃不是一次「安静的中断」：必须把原因显式带给客户端，
+                // 否则用户只看到一个没有原因的中断标记。
+                error: Some("Turn interrupted: server restarted before completion".to_string()),
                 // 崩溃那轮从未走到收尾，meta 里没有它的完成时间；
                 // 回放这一刻即客户端「得知它结束」的时刻。
                 completed_at: Some(crate::thread_store::now_millis()),
@@ -707,7 +709,9 @@ async fn replay_history(
                 started_at: None,
                 duration_ms: None,
             },
-            false,
+            // 崩溃恢复标记走可靠通道：这条通知是客户端清除 `turnActive`
+            // 的唯一依据之一，不能因背压 `try_send` 失败被静默丢掉。
+            true,
         )
         .await?;
     }

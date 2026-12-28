@@ -318,6 +318,7 @@ export const zhShell = {
   "sidebar.statusAwaiting": "Awaiting approval", // [both-en]
   "sidebar.statusAria": "Thread status", // [both-en]
   "sidebar.statusStaleTitle": "{label}（可能过期）",
+  "sidebar.thread.interruptedTooltip": "上次任务意外中断",
 
   // ══════════════════════════════════════════════════════════════════════════
   // chat.* —— 转录区、缓存提示、错误条、委派警告、旁支返回条
@@ -340,6 +341,8 @@ export const zhShell = {
   "chat.error.copied": "已复制",
   "chat.error.close": "关闭",
   "chat.error.dismissAria": "关闭错误提示",
+  "chat.interrupted.serverRestarted": "本轮任务因服务重启而意外中断，未全部完成。",
+  "chat.interrupted.sidecarExited": "后台服务意外重启，正在进行的任务已中断。",
   "chat.retryCause.idle_stall": "Provider stalled", // [both-en]
   "chat.retryCause.request_timeout": "Provider request timed out", // [both-en]
   "chat.retryCause.rate_limited": "Provider rate limited (429)", // [both-en]

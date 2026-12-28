@@ -203,7 +203,13 @@ pub(crate) async fn handle(
                     // 存储字段重命名不会悄悄改变 RPC 输出。
                     let threads: Vec<serde_json::Value> = metas
                         .into_iter()
-                        .map(|m| thread_summary_json(&m, state.threads))
+                        .map(|m| {
+                            thread_summary_json(
+                                &m,
+                                state.threads,
+                                store.has_pending_turn(&m.thread_id),
+                            )
+                        })
                         .collect();
                     state.ok(id, json!({ "threads": threads })).await?;
                 }

@@ -41,4 +41,20 @@ describe("SessionErrorBanner", () => {
     expect(banner.className).toContain("pt-2.5");
     expect(banner.className).not.toMatch(/(^|\s)px-/);
   });
+
+  it("defaults to the error tone", () => {
+    render(<SessionErrorBanner message="boom" />);
+    expect(screen.getByTestId("session-error-banner").getAttribute("data-tone")).toBe("error");
+  });
+
+  it("renders the warning tone and still supports dismiss", () => {
+    const onDismiss = vi.fn();
+    render(
+      <SessionErrorBanner message="interrupted" tone="warning" onDismiss={onDismiss} />,
+    );
+    const banner = screen.getByTestId("session-error-banner");
+    expect(banner.getAttribute("data-tone")).toBe("warning");
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
 });

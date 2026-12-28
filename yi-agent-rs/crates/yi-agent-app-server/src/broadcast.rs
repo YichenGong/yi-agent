@@ -306,38 +306,71 @@ impl Broadcaster {
     }
 
     /// Testable bounded-timeout implementation of [`Self::broadcast_required`].
+    ///
+    /// Reliable (local stdio) clients are never disconnected here: after the
+    /// timeout budget they log a warning and keep waiting for queue space (or
+    /// channel closure), mirroring [`Self::broadcast_await`]. Non-reliable
+    /// clients keep the bounded timeout + disconnect-for-resync semantics.
     pub async fn broadcast_required_with_timeout(
         &self,
         key: Option<&str>,
         frame: Value,
         timeout: std::time::Duration,
     ) {
-        let targets: Vec<(ClientId, mpsc::Sender<Value>)> = {
+        let targets: Vec<(ClientId, bool, mpsc::Sender<Value>)> = {
             let guard = self.clients.lock().unwrap_or_else(|p| p.into_inner());
             guard
                 .iter()
                 .filter(|(_, c)| c.feed.accepts(key))
-                .map(|(id, c)| (id.clone(), c.tx.clone()))
+                .map(|(id, c)| (id.clone(), c.reliable, c.tx.clone()))
                 .collect()
         };
-        let results = futures::future::join_all(targets.into_iter().map(|(id, tx)| {
+        let results = futures::future::join_all(targets.into_iter().map(|(id, reliable, tx)| {
             let frame = frame.clone();
             async move {
+                if reliable {
+                    // reliable（本地 stdio）客户端绝不可因背压超时摘除：
+                    // 摘除 local 会导致主循环写响应拿到 Closed，整个 sidecar 异常退出。
+                    // 先等待 timeout，若仍未入队则打印诊断日志，随后继续等待直到入队或通道关闭。
+                    let failure = match tokio::time::timeout(timeout, tx.reserve()).await {
+                        Ok(Ok(permit)) => {
+                            permit.send(frame);
+                            None
+                        }
+                        Ok(Err(_)) => Some("closed"),
+                        Err(_) => {
+                            tracing::warn!(
+                                client = id.as_str(),
+                                timeout_ms = timeout.as_millis() as u64,
+                                "reliable client stalled past required_send_timeout; continuing to wait without disconnecting"
+                            );
+                            match tx.send(frame).await {
+                                Ok(()) => None,
+                                Err(_) => Some("closed"),
+                            }
+                        }
+                    };
+                    return (id, reliable, tx, failure);
+                }
                 let failure = match tokio::time::timeout(timeout, tx.send(frame)).await {
                     Ok(Ok(())) => None,
                     Ok(Err(_)) => Some("closed"),
                     Err(_) => Some("timeout"),
                 };
-                (id, tx, failure)
+                (id, reliable, tx, failure)
             }
         }))
         .await;
 
         let mut guard = self.clients.lock().unwrap_or_else(|p| p.into_inner());
-        for (id, tx, failure) in results {
+        for (id, reliable, tx, failure) in results {
             let Some(reason) = failure else {
                 continue;
             };
+            if reliable {
+                // reliable 客户端即使底层通道已关闭，也交由主循环自然收尾，不在广播路径主动摘除。
+                continue;
+            }
             if guard.get(&id).is_some_and(|c| c.tx.same_channel(&tx)) {
                 guard.remove(&id);
                 tracing::warn!(
@@ -952,48 +985,42 @@ mod tests {
         }
     }
 
+    /// 非 reliable 客户端持续停滞时按超时预算摘除；reliable 客户端的对应语义
+    /// 由 `broadcast_required_with_timeout_preserves_reliable_client_past_timeout` 钉死。
     #[tokio::test]
     async fn broadcast_required_disconnects_on_timeout_when_stalled() {
-        for reliable in [true, false] {
-            let hub = Broadcaster::new();
-            let id = if reliable {
-                ClientId::local()
-            } else {
-                ClientId::ws(uuid::Uuid::new_v4())
-            };
-            let _rx = if reliable {
-                hub.register_reliable(id.clone())
-            } else {
-                hub.register(id.clone())
-            };
-            for n in 0..CLIENT_QUEUE {
-                hub.broadcast(serde_json::json!({"n": n}));
-            }
-
-            let started = std::time::Instant::now();
-            hub.broadcast_required_with_timeout(
-                Some("t1"),
-                serde_json::json!({"method": "item/completed"}),
-                Duration::from_millis(50),
-            )
-            .await;
-
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "stalled required broadcast must respect timeout budget"
-            );
-            assert!(
-                !hub.is_connected(&id),
-                "persistently stalled client must be disconnected for recovery (reliable={reliable})"
-            );
+        let hub = Broadcaster::new();
+        let id = ClientId::ws(uuid::Uuid::new_v4());
+        let _rx = hub.register(id.clone());
+        for n in 0..CLIENT_QUEUE {
+            hub.broadcast(serde_json::json!({"n": n}));
         }
+
+        let started = std::time::Instant::now();
+        hub.broadcast_required_with_timeout(
+            Some("t1"),
+            serde_json::json!({"method": "item/completed"}),
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled required broadcast must respect timeout budget"
+        );
+        assert!(
+            !hub.is_connected(&id),
+            "persistently stalled non-reliable client must be disconnected for recovery"
+        );
     }
 
+    /// 非 reliable 客户端接收端已关闭时立即摘除；reliable 客户端的对应语义由
+    /// `broadcast_required_with_timeout_does_not_hang_when_reliable_receiver_dropped` 钉死。
     #[tokio::test]
     async fn broadcast_required_disconnects_immediately_when_receiver_closed() {
         let hub = Broadcaster::new();
-        let id = ClientId::local();
-        let rx = hub.register_reliable(id.clone());
+        let id = ClientId::ws(uuid::Uuid::new_v4());
+        let rx = hub.register(id.clone());
         drop(rx);
 
         let started = std::time::Instant::now();
@@ -1010,8 +1037,8 @@ mod tests {
     #[tokio::test]
     async fn broadcast_required_does_not_evict_reconnected_same_id() {
         let hub = Arc::new(Broadcaster::new());
-        let id = ClientId::local();
-        let _old_rx = hub.register_reliable(id.clone());
+        let id = ClientId::ws(uuid::Uuid::new_v4());
+        let _old_rx = hub.register(id.clone());
         for n in 0..CLIENT_QUEUE {
             hub.broadcast(serde_json::json!({"n": n}));
         }
@@ -1028,12 +1055,99 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let _new_rx = hub.register_reliable(id.clone());
+        let _new_rx = hub.register(id.clone());
 
         send_task.await.unwrap();
         assert!(
             hub.is_connected(&id),
             "timeout on old channel must not evict a re-registered connection with the same id"
+        );
+    }
+
+    /// reliable（本地 stdio）客户端绝不因 required 广播超时被摘除；
+    /// 非 reliable 的慢 WS 客户端仍按超时摘除。
+    #[tokio::test]
+    async fn broadcast_required_with_timeout_preserves_reliable_client_past_timeout() {
+        let hub = Arc::new(Broadcaster::new());
+        let local = ClientId::local();
+        let ws = ClientId::ws(uuid::Uuid::new_v4());
+        let mut local_rx = hub.register_reliable(local.clone());
+        let _ws_rx = hub.register(ws.clone());
+        for n in 0..CLIENT_QUEUE {
+            hub.broadcast(serde_json::json!({ "n": n }));
+        }
+
+        let hub_send = Arc::clone(&hub);
+        let send_task = tokio::spawn(async move {
+            hub_send
+                .broadcast_required_with_timeout(
+                    None,
+                    serde_json::json!({"method": "item/completed"}),
+                    Duration::from_millis(20),
+                )
+                .await;
+        });
+
+        // 超过 20ms 超时预算后再开始消费：reliable 客户端必须仍在等待背压。
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !send_task.is_finished(),
+            "reliable client must wait for backpressure past the timeout budget"
+        );
+
+        for _ in 0..CLIENT_QUEUE {
+            local_rx
+                .recv()
+                .await
+                .expect("local rx must yield queued frames");
+        }
+        tokio::time::timeout(Duration::from_secs(2), send_task)
+            .await
+            .expect("broadcast must complete once the reliable queue drains")
+            .expect("broadcast task must not panic");
+
+        let last = tokio::time::timeout(Duration::from_secs(2), local_rx.recv())
+            .await
+            .expect("reliable client must receive the final frame")
+            .expect("reliable client must stay open");
+        assert_eq!(last["method"], "item/completed");
+        assert!(
+            hub.is_connected(&local),
+            "reliable client must never be evicted on timeout"
+        );
+        assert!(
+            !hub.is_connected(&ws),
+            "stalled non-reliable client must be disconnected on timeout"
+        );
+    }
+
+    /// reliable 客户端接收端已丢弃时不得永久挂起。
+    #[tokio::test]
+    async fn broadcast_required_with_timeout_does_not_hang_when_reliable_receiver_dropped() {
+        let hub = Broadcaster::new();
+        let local = ClientId::local();
+        let rx = hub.register_reliable(local.clone());
+        drop(rx);
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            hub.broadcast_required_with_timeout(
+                None,
+                serde_json::json!({"method": "item/completed"}),
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("a closed reliable receiver must not hang broadcast_required");
+
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "a closed reliable receiver must fail fast instead of waiting for timeout"
+        );
+        assert!(
+            hub.is_connected(&local),
+            "a reliable client is only unregistered explicitly, never from the broadcast path"
         );
     }
 

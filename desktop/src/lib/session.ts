@@ -192,6 +192,18 @@ export class Session {
   turnTimings: Map<string, TurnTiming> = new Map();
   lastStatus: TurnStatus | null = null;
   lastError: string | null = null;
+  /**
+   * 非用户主动中断的原因；`null` 表示最近一次回合结束不是「意外中断」，或尚未发生。
+   *
+   * 纯状态模块不耦合 i18n：这里只记原因码，`MainLayout` 把原因码映射成对应语言的
+   * 警告文案（`chat.interrupted.serverRestarted` / `chat.interrupted.sidecarExited`），
+   * 因此服务端原始错误串不会直接展示给用户。
+   *
+   * - `"crashed"`：`turn/completed` 的 `turn_id === "crashed"`（app-server 重启前
+   *   未完成的回合在 resume 时回放）；
+   * - `"sidecar_exited"`：桌面端检测到 sidecar 进程意外退出时由通知路由器写入。
+   */
+  lastInterruptedReason: "crashed" | "sidecar_exited" | null = null;
   usage: Usage | null = null;
 
   /**
@@ -478,6 +490,7 @@ export class Session {
     this.turnTimings = new Map();
     this.lastStatus = null;
     this.lastError = null;
+    this.lastInterruptedReason = null;
     this.usage = null;
     this.usageTotals = null;
     // `/clear` 后子 agent 也归零：历史都没了，留着旧数字会让人以为清空没生效。
@@ -1215,6 +1228,7 @@ export class Session {
           notification.params.started_at,
         );
         this.lastError = null;
+        this.lastInterruptedReason = null;
         visible = true;
         break;
       case "turn/completed":
@@ -1232,7 +1246,19 @@ export class Session {
         this.retrying = null;
         this.breakReasoningRun();
         this.lastStatus = notification.params.status;
-        this.lastError = notification.params.error ?? null;
+        // 中断语义分三种，必须区分「用户主动 Stop」和「意外中断」：
+        // - `crashed`：服务端重启前未完成的回合，`error` 非空但不是给人看的文案，
+        //   这里记原因码让 `MainLayout` 渲染本地化提示；
+        // - `interrupted` + 非空 `error`：客户端审批等待断连 / sidecar 退出等；
+        // - `interrupted` + `error: null`：用户主动点击 Stop，不弹横幅。
+        if (notification.params.turn_id === "crashed") {
+          this.lastInterruptedReason = "crashed";
+          this.lastError =
+            notification.params.error ?? "Turn interrupted: server restarted before completion";
+        } else {
+          this.lastInterruptedReason = null;
+          this.lastError = notification.params.error ?? null;
+        }
         visible = true;
         break;
       case "turn/interjectionsReturned":
@@ -1294,6 +1320,10 @@ export class Session {
         break;
       case "error":
         this.lastError = notification.params.message;
+        // 新的服务端错误同样意味着旧的意外中断提示已过期：`MainLayout` 先看
+        // `lastInterruptedReason` 再看 `lastError`，不清掉会让新错误被旧的
+        // crashed / sidecar_exited 文案遮住。
+        this.lastInterruptedReason = null;
         visible = true;
         break;
       default:

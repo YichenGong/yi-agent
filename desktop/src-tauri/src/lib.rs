@@ -1,4 +1,6 @@
 #[cfg(desktop)]
+mod app_nap;
+#[cfg(desktop)]
 mod bridge;
 #[cfg(desktop)]
 mod fs_atomic;
@@ -59,6 +61,9 @@ pub fn run() {
             window::reveal_main_window(app);
         }))
         .manage(bridge::Sidecar::new())
+        // macOS App Nap 抑制：保持桌面壳后台时仍实时消费 sidecar stdio，
+        // 避免反压 app-server 出口队列。非 macOS 为 no-op。
+        .manage(app_nap::AppNapGuard::acquire())
         // 浮窗的模型快照：`island_open_thread` 用它校验要被打开的会话确实
         // 出现在浮窗当前看到的内容里。
         .manage(island::IslandSnapshot::new())

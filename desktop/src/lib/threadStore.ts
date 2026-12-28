@@ -208,6 +208,18 @@ export class ThreadStore {
    * rolling a live status back.
    */
   private statusSource = new Map<string, "live" | "snapshot">();
+  /**
+   * Client-side "was interrupted and not yet acknowledged" marks.
+   *
+   * The server's `ThreadSummary.has_interrupted_turn` comes from a `listAll`
+   * snapshot and only reflects a leftover partial turn on disk. A sidecar exit
+   * during this connection is client-observed (the old process is gone and the
+   * new one reports idle) so it needs a separate, in-memory mark until the
+   * server catches up or the user opens the thread / a new turn starts.
+   * ThreadSidebar takes the union of both: a thread is interrupted when
+   * `thread.has_interrupted_turn === true` OR this set contains its id.
+   */
+  private clientInterruptedIds = new Set<string>();
   currentId: string | null = null;
 
   constructor(defaultRuntimeState: RuntimeState = "active") {
@@ -388,8 +400,11 @@ export class ThreadStore {
     const hadUnread = v.unread;
     v.unread = false;
     v.lastReadAt = Math.max(v.lastReadAt, v.lastCompletedAt);
+    // 用户点开会话即视为「已经看到」这条中断：客户端侧标记随之清掉。服务端
+    // 的 `has_interrupted_turn` 由服务端在读取/续跑时自己清，不在这里动。
+    const hadInterrupted = this.clientInterruptedIds.delete(id);
     // 只有真正发生了什么才通知：重复点同一条已读会话不该引发一次重渲染。
-    if (prev !== id || hadUnread) {
+    if (prev !== id || hadUnread || hadInterrupted) {
       if (prev !== null && prev !== id) {
         // 两条会话都受影响（旧的失去选中态，新的获得），合并成一次通知。
         this.batch(() => {
@@ -400,6 +415,46 @@ export class ThreadStore {
         this.emit(id);
       }
     }
+  }
+
+  /**
+   * 记下「客户端观测到的中断」会话集合（sidecar 退出时由通知路由器调用）。
+   *
+   * 与服务端 `has_interrupted_turn` 取并集：客户端集合只覆盖本次连接里
+   * sidecar 退出时仍处于 `running` / `awaiting_approval` 的会话。只通知真正
+   * 新加入的会话（没有新增就不打扰订阅者）；传空数组是 no-op。
+   */
+  markThreadsInterrupted(threadIds: string[]): void {
+    const added: string[] = [];
+    for (const id of threadIds) {
+      if (this.clientInterruptedIds.has(id)) continue;
+      this.clientInterruptedIds.add(id);
+      added.push(id);
+    }
+    if (added.length === 0) return;
+    this.batch(() => {
+      for (const id of added) this.emit(id);
+    });
+  }
+
+  /**
+   * 清除某会话的客户端侧中断标记。会话不在集合里时是 no-op（不通知）。
+   *
+   * 调用时机：用户点开会话（`select`）或该会话开始了新一轮（`turn/started`）。
+   */
+  clearThreadInterrupted(threadId: string): void {
+    if (!this.clientInterruptedIds.delete(threadId)) return;
+    this.emit(threadId);
+  }
+
+  /** 该会话是否被客户端侧标记为「未恢复中断」（不含服务端 `has_interrupted_turn`）。 */
+  isClientInterrupted(threadId: string): boolean {
+    return this.clientInterruptedIds.has(threadId);
+  }
+
+  /** 只读视图：客户端侧中断集合（供宿主并入侧栏 props）。 */
+  getClientInterruptedIds(): ReadonlySet<string> {
+    return this.clientInterruptedIds;
   }
 
   /**
@@ -661,7 +716,14 @@ export class ThreadStore {
     let changed = visible;
     if (n.method === "thread/started") {
       v.info = { cwd: n.params.cwd, model: n.params.model, model_ref: n.params.model_ref ?? null };
+      // 新会话开启即不可能是「上次中断未恢复」。
+      this.clientInterruptedIds.delete(id);
       changed = true;
+    }
+    if (n.method === "turn/started") {
+      // 新一轮开始：上一轮的「意外中断」提示已被这次运行取代。客户端侧标记
+      // 一并清掉（服务端 `has_interrupted_turn` 由服务端落盘时自己清）。
+      if (this.clientInterruptedIds.delete(id)) changed = true;
     }
     if (n.method === "turn/completed") {
       // 广播发生在服务端落盘**之前**，随后的 `thread/listAll` 可能还读到旧的
@@ -773,7 +835,12 @@ export class ThreadStore {
    * `force` 才被看见；现在写入即通知该会话的订阅者。
    */
   setSessionError(id: string, msg: string | null): void {
-    this.view(id).session.lastError = msg;
+    const v = this.view(id);
+    v.session.lastError = msg;
+    // 写新错误或清除提示时一并清掉「意外中断原因」：否则横幅关掉后仍会按
+    // lastInterruptedReason 重新渲染本地化警告，看起来像关不掉；而后续的
+    // 普通业务错误也不该继续沿用旧的 crashed / sidecar_exited 文案。
+    v.session.lastInterruptedReason = null;
     this.emit(id);
   }
 
@@ -931,6 +998,7 @@ export class ThreadStore {
   drop(id: string): void {
     this.views.delete(id);
     this.statusSource.delete(id);
+    this.clientInterruptedIds.delete(id);
     if (this.currentId === id) this.currentId = null;
     // 版本号只在还有订阅者时才有意义：没有订阅者就一并清掉，避免为已删除的
     // 会话永久留一条计数；有订阅者时保留（版本必须单调，否则订阅方会看到
@@ -950,6 +1018,7 @@ export class ThreadStore {
   reset(): void {
     this.views.clear();
     this.statusSource.clear();
+    this.clientInterruptedIds.clear();
     this.currentId = null;
     this.emit();
   }

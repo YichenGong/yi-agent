@@ -13576,3 +13576,95 @@ describe("App 新建会话草稿态", () => {
     await waitFor(() => expect(screen.queryByTestId("attachment-chips")).toBeNull());
   });
 });
+
+/**
+ * 主会话「意外中断」提示条接线。
+ *
+ * `Session` 只记原因码（`lastInterruptedReason`），文案映射在 `MainLayout` 里做：
+ * - 服务端重启导致的 crashed 回放 → 本地化 `chat.interrupted.serverRestarted` + warning 色调；
+ * - 审批等待断连等带非空 error 的中断 → 原样展示服务端错误 + warning 色调；
+ * - 用户主动 Stop（interrupted + 无 error）→ 不弹横幅。
+ */
+describe("App unexpected interruption banner", () => {
+  const ready = async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  };
+
+  const notify = (method: string, params: unknown) => {
+    act(() => {
+      for (const cb of state.notifHandlers) cb({ method, params });
+    });
+  };
+
+  const banner = () => screen.queryByTestId("session-error-banner");
+  const requireBanner = () => screen.getByTestId("session-error-banner");
+
+  it("shows a localized warning banner for a crashed resume replay", async () => {
+    await ready();
+    notify("turn/completed", {
+      thread_id: "t1",
+      turn_id: "crashed",
+      status: "interrupted",
+      error: "Turn interrupted: server restarted before completion",
+    });
+    await waitFor(() => expect(requireBanner()).toBeTruthy());
+    expect(requireBanner().getAttribute("data-tone")).toBe("warning");
+    expect(requireBanner().textContent).toContain("本轮任务因服务重启而意外中断，未全部完成。");
+    // 服务端原始错误串不直接展示给用户（走本地化文案）。
+    expect(requireBanner().textContent).not.toContain("server restarted before completion");
+  });
+
+  it("shows the raw error with warning tone when an interrupted turn carries an error", async () => {
+    await ready();
+    notify("turn/completed", {
+      thread_id: "t1",
+      turn_id: "u1",
+      status: "interrupted",
+      error: "Turn interrupted: client disconnected while awaiting approval",
+    });
+    await waitFor(() => expect(requireBanner()).toBeTruthy());
+    expect(requireBanner().getAttribute("data-tone")).toBe("warning");
+    expect(requireBanner().textContent).toContain(
+      "Turn interrupted: client disconnected while awaiting approval",
+    );
+  });
+
+  it("shows no banner for a user-initiated stop (interrupted without error)", async () => {
+    await ready();
+    notify("turn/started", { thread_id: "t1", turn_id: "u1" });
+    notify("turn/completed", {
+      thread_id: "t1",
+      turn_id: "u1",
+      status: "interrupted",
+    });
+    await waitFor(() => expect(banner()).toBeNull());
+  });
+
+  it("dismissing the crashed banner clears the interruption reason so it does not come back", async () => {
+    await ready();
+    notify("turn/completed", {
+      thread_id: "t1",
+      turn_id: "crashed",
+      status: "interrupted",
+      error: "Turn interrupted: server restarted before completion",
+    });
+    await waitFor(() => expect(banner()).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    await waitFor(() => expect(screen.queryByTestId("session-error-banner")).toBeNull());
+  });
+
+  it("uses the error tone for a regular turn failure", async () => {
+    await ready();
+    notify("turn/completed", {
+      thread_id: "t1",
+      turn_id: "u1",
+      status: "failed",
+      error: "boom",
+    });
+    await waitFor(() => expect(requireBanner()).toBeTruthy());
+    expect(requireBanner().getAttribute("data-tone")).toBe("error");
+  });
+});

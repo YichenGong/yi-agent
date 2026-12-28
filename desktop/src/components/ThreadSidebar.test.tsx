@@ -680,6 +680,52 @@ describe("ThreadSidebar status", () => {
     );
   });
 
+  it("shows the interrupted dot from server has_interrupted_turn even when selected", () => {
+    const interruptedThread: ThreadSummary = {
+      ...thread("1", "alpha-thread", "/work/projA"),
+      has_interrupted_turn: true,
+    };
+    const interruptedGroups: WorkspaceGroup[] = [
+      { workspace: "/work/projA", exists: true, threads: [interruptedThread] },
+    ];
+    // 当前选中的会话：未读点会被过滤，但中断点必须照常显示。
+    const { container } = renderSidebar({ groups: interruptedGroups, currentId: "1" });
+    const dot = container.querySelector('[data-testid="thread-interrupted-dot"]')!;
+    expect(dot).not.toBeNull();
+    expect(dot.getAttribute("title")).toBe("上次任务意外中断");
+    expect(dot.getAttribute("aria-label")).toBe("上次任务意外中断");
+    expect(dot.className).toContain("bg-amber-500");
+  });
+
+  it("shows the interrupted dot from the client-side set when idle only", () => {
+    const fromSet = renderSidebar({
+      clientInterrupted: new Set(["1"]),
+      statuses: new Map([["1", "idle"]]),
+      currentId: null,
+    });
+    expect(fromSet.container.querySelector('[data-testid="thread-interrupted-dot"]')).not.toBeNull();
+
+    const running = renderSidebar({
+      clientInterrupted: new Set(["1"]),
+      statuses: new Map([["1", "running"]]),
+    });
+    expect(running.container.querySelector('[data-testid="thread-interrupted-dot"]')).toBeNull();
+
+    const awaiting = renderSidebar({
+      clientInterrupted: new Set(["1"]),
+      statuses: new Map([["1", "awaiting_approval"]]),
+    });
+    expect(awaiting.container.querySelector('[data-testid="thread-interrupted-dot"]')).toBeNull();
+  });
+
+  it("does not show the interrupted dot for an untouched idle thread", () => {
+    const { container } = renderSidebar({
+      statuses: new Map([["1", "idle"]]),
+      clientInterrupted: new Set(),
+    });
+    expect(container.querySelector('[data-testid="thread-interrupted-dot"]')).toBeNull();
+  });
+
   it("keeps the running badge mounted across a status flip", () => {
     const props = sidebarProps({ statuses: new Map([["1", "running"]]) });
     seedAllExpanded(props.groups);
