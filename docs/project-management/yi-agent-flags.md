@@ -66,3 +66,7 @@
 设计见 [Windows 平台全面优化设计](../superpowers/specs/2026-12-27-windows-optimization-design.md) 模块 A.2，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-optimization.md)。
 
 - [x] **`flags.json` 原子替换迁移** — `crates/yi-agent-flags/src/store.rs:170` 写盘改调 `yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)`。判据：`cargo test -p yi-agent-flags --lib store`
+
+## 冗余测试精简（spec 2026-12-28-prune-redundant-tests-kanban-misc-design）
+
+- [x] **注册表用例表驱动化** — 6 个 `*_is_not_a_flag` 合并为 `graduated_flags_are_not_re_registered`（6 行表），5 个 `*_is_registered` 合并为 `registered_flags_carry_complete_metadata`（5 行表），日期格式合并为 `dates_are_formatted_as_iso_yyyy_mm_dd`，删除常量默认值自证 `an_uninjected_build_kind_is_fail_closed`；四条全局不变量与 `store.rs` build-kind 门控原样保留。判据：`cargo nextest run --all-features -p yi-agent-flags`（20 passed）

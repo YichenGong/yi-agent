@@ -205,3 +205,7 @@
 
 - [x] **Windows 单调时钟改用含睡眠的 `GetTickCount64`** — `src/clock.rs:55` 的 `platform_monotonic()` 调 `GetTickCount64`（`Win32_System_SystemInformation`，`Cargo.toml:24`）返回毫秒并换算 `Duration`；含系统睡眠/休眠时间，与 Linux `CLOCK_BOOTTIME` / macOS `CLOCK_MONOTONIC_RAW` 一致，宽限期跨睡眠推进、不再因睡眠停走触发 `is_suspicious` 误降级。判据：`cargo test -p yi-agent-power clock`
 - [x] **Windows 虚拟网卡过滤（FriendlyName + Description）** — `src/probe.rs:46` 的 `is_virtual_interface(name)` 增加大小写不敏感子串表 `WINDOWS_VIRTUAL_TOKENS`（`:54`：`vethernet`、`hyper-v virtual`、`vmware network adapter`、`vmware virtual`、`virtualbox host-only`、`tailscale`、`zerotier`、`wintun`、`wireguard`、`npcap loopback`、`km-test loopback`、`pseudo-interface`、`nordlynx`）；`src/probe.rs:418` 的 `windows_net::collect_interfaces` 遍历适配器时同时过滤 `FriendlyName` 与 `:513` 的 `adapter_description`（`:477`/`:478`），用户重命名虚拟网卡也绕不过。判据：`cargo test -p yi-agent-power probe`（`windows_virtual_adapters_are_filtered` `probe.rs:764`）
+
+## 冗余测试精简（spec 2026-12-28-prune-redundant-tests-kanban-misc-design）
+
+- [x] **删 fake-only / 常量自证 / 重复策略用例并表驱动化** — 删除 `assertion.rs` 的 3 条 `FakeAssertion` 用例（保留 `!Send`/`!Sync` 编译期证明）、`probe.rs` 的无断言冒烟、`supervisor.rs` 的 `the_snapshot_reflects_the_injected_probes` 与两条宽限重复用例；`policy.rs` 宽限/窗口/资格三表（`grace_boundary_is_table_driven`、`runtime_window_changes_are_table_driven`、`eligibility_table_decides_the_first_tick`）、`clock.rs` `is_suspicious_is_table_driven`、`probe.rs` `sockaddr_bytes_round_trip` / `sleep_hardening_sockaddr_bytes_round_trip`。判据：`cargo nextest run --all-features -p yi-agent-power`（57 passed）
