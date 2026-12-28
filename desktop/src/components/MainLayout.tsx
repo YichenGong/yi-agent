@@ -13,8 +13,10 @@
  * 类型一律从既有 hook 推导，不手抄接口：手抄的副本不会随源改，漏一个字段只会
  * 在运行期变成 `undefined`，而推导版本漏掉就是编译错误。
  */
-import { type ReactNode, useCallback } from "react";
+import { type ReactNode, useCallback, useMemo } from "react";
 
+import type { Item } from "../lib/generated/Item";
+import type { NoticeItem, ReasoningItem } from "../lib/session";
 import type { TranslateFn } from "../lib/i18n";
 import type { RpcClient } from "../lib/rpc";
 import type { RpcCall } from "../lib/rpcCall";
@@ -60,6 +62,8 @@ import { childrenOf, parentOf } from "../lib/subagents";
 import { projectPaths } from "../lib/projectPaths";
 import { isCompactBlockedByTurn } from "../hooks/useComposerActions";
 import { EMPTY_INFERENCE_SNAPSHOT } from "../lib/inferenceTelemetry";
+import { extractTurnMilestones } from "../lib/turnMilestones";
+import { DEFAULT_LIMITS } from "../lib/transcriptWindow";
 
 import { RemoteDirPicker } from "./RemoteDirPicker";
 import { OnboardingWizard } from "./OnboardingWizard";
@@ -71,6 +75,7 @@ import { SideBackBar } from "./SideBackBar";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { ChatView } from "./ChatView";
+import { TurnMilestoneRail } from "./TurnMilestoneRail";
 import { ApprovalDialog } from "./ApprovalDialog";
 import { ApprovalBanner } from "./ApprovalBanner";
 import { StatusBar } from "./StatusBar";
@@ -94,6 +99,12 @@ type ProcessState = ReturnType<typeof useProcessState>;
 type DiffState = ReturnType<typeof useDiffState>;
 type TraceState = ReturnType<typeof useSubagentTrace>;
 type SearchState = ReturnType<typeof useTranscriptSearch>;
+
+/**
+ * `Session` 没有激活时的稳定空数组：避免 `current === null` 时每次渲染传入
+ * 新数组字面量，导致里程碑 `useMemo` 失效（`Session.items` 原地变异）。
+ */
+const EMPTY_ITEMS: ReadonlyArray<Item | NoticeItem | ReasoningItem> = [];
 
 /**
  * 一个「只读 + 几个 intent 回调」的模型。
@@ -782,6 +793,36 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     </>
   );
 
+  /*
+   * 左侧空白区 Turn Milestone 时间线的数据来源（spec §2 / §3.1）。
+   * `Session.items` 原地变异，所以除 `mainItems` 引用外还必须依赖
+   * length / structuralVersion / textVersion 才能触发重算。
+   */
+  const mainItems = current?.session.items ?? EMPTY_ITEMS;
+  const mainStructuralVersion = current?.session.structuralVersion ?? 0;
+  const mainTextVersion = current?.session.textVersion ?? 0;
+  const mainTurnTimings = current?.session.turnTimings;
+  const mainActiveTurnId = current?.session.activeTurnId ?? null;
+  const turnMilestones = useMemo(
+    () =>
+      conversation.kind === "main"
+        ? extractTurnMilestones(mainItems, {
+            turnTimings: mainTurnTimings,
+            activeTurnId: mainActiveTurnId,
+          })
+        : [],
+    // `Session.items` 原地变异，依赖 length / structuralVersion / textVersion 触发重算
+    [
+      conversation.kind,
+      mainItems,
+      mainItems.length,
+      mainStructuralVersion,
+      mainTextVersion,
+      mainTurnTimings,
+      mainActiveTurnId,
+    ],
+  );
+
   const body = (
     <>
       {/*
@@ -1196,6 +1237,27 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                           />
                         )}
                       </ErrorBoundary>
+                      {/*
+                       左侧空白区时间线（spec §2.1）：作为 `absolute` 兄弟挂在转录区
+                       `relative` 容器内，不参与文档流，不影响居中列宽 / 滚动条槽位 /
+                       输入框对齐。仅主对话视图挂载；显隐（leftSlack < 48 / 移动端 /
+                       无里程碑）由 `TurnMilestoneRail` 自身判定。
+                      */}
+                      {conversation.kind === "main" && (
+                        <TurnMilestoneRail
+                          milestones={turnMilestones}
+                          scrollerRef={transcriptRef}
+                          isMobile={isMobile}
+                          hasOlder={current?.hasOlder ?? false}
+                          onJump={(milestone) => {
+                            transcriptWindowRef.current?.requestFocus({
+                              index: milestone.index,
+                              before: DEFAULT_LIMITS.buffer,
+                              after: 3 * DEFAULT_LIMITS.buffer,
+                            });
+                          }}
+                        />
+                      )}
                       {/*
                        会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
                        （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里
