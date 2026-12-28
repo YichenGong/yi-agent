@@ -869,7 +869,7 @@ mod tests {
         );
         crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
 
-        let cases: [(&str, &str, serde_json::Value, &str); 6] = [
+        let cases: [(&str, &str, serde_json::Value, &str); 12] = [
             (
                 "enqueue malformed depends_on",
                 "enqueue",
@@ -905,6 +905,42 @@ mod tests {
                 "promote",
                 json!({"id": "idea", "spec_path": spec, "plan_path": plan, "depends_on": 1}),
                 "depends_on",
+            ),
+            (
+                "enqueue_prequeued missing title",
+                "enqueue_prequeued",
+                json!({}),
+                "enqueue_prequeued needs a `title`",
+            ),
+            (
+                "enqueue_prequeued blank title",
+                "enqueue_prequeued",
+                json!({"title": "   "}),
+                "enqueue_prequeued needs a non-empty `title`",
+            ),
+            (
+                "card.deps missing id",
+                "card.deps",
+                json!({"depends_on": []}),
+                "card.deps needs an `id`",
+            ),
+            (
+                "card.deps missing depends_on",
+                "card.deps",
+                json!({"id": "idea"}),
+                "card.deps needs a `depends_on` array",
+            ),
+            (
+                "card.deps non-array depends_on",
+                "card.deps",
+                json!({"id": "idea", "depends_on": 1}),
+                "card.deps needs a `depends_on` array",
+            ),
+            (
+                "card.deps non-string dependency id",
+                "card.deps",
+                json!({"id": "idea", "depends_on": [1]}),
+                "card.deps only accepts non-empty dependency ids",
             ),
         ];
         for (label, method, params, expected) in cases {

@@ -2851,7 +2851,7 @@ fn merge_resume_settlement_outcomes_are_table_driven() {
         let DriverAction::ResumeAppend { action_id, .. } = &action else {
             panic!("{}: {action:?}", case.label);
         };
-        if let Some(state) = case.pre_state.clone() {
+        if let Some(state) = case.pre_state {
             service.set_state("card-1", state, None).unwrap();
         }
         let observations: Vec<ThreadFacts> = match case.facts {
@@ -2881,7 +2881,7 @@ fn merge_resume_settlement_outcomes_are_table_driven() {
         let holder = crate::merge_lock::read_holder(&service.state_dir);
         match case.expect {
             Expect::Requeued => {
-                let expected = match case.pre_state.clone().unwrap_or(CardState::MergeQueued) {
+                let expected = match case.pre_state.unwrap_or(CardState::MergeQueued) {
                     CardState::Done => "done",
                     CardState::MergeQueued => "merge_queued",
                     other => panic!("{}: unexpected state {other:?}", case.label),
@@ -6132,7 +6132,7 @@ fn stale_resume_settlement_outcomes_are_table_driven() {
         std::fs::create_dir_all(&sub).unwrap();
         let (service, _workdir) = service_with_stale_running_card(&sub);
         let action_id = dispatch_stale_resume(&service);
-        if let Some(state) = case.pre_state.clone() {
+        if let Some(state) = case.pre_state {
             service.set_state("card-1", state, None).unwrap();
         }
         let result = match case.outcome {
