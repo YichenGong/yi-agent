@@ -807,6 +807,7 @@ async fn resume_append_cold_restores_the_same_thread_and_history() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         },
         crate::protocol::Item::AgentMessage {
             id: "agent-turn-a".into(),
@@ -915,6 +916,7 @@ async fn resume_append_cold_applies_the_restored_usage_to_the_built_agent() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }],
         vec![yi_agent_core::Message::user("hi")],
         crate::thread_store::TurnUsage {
@@ -1269,6 +1271,7 @@ async fn resume_append_reports_a_busy_writer_lock() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }],
         vec![yi_agent_core::Message::user("hi")],
         crate::thread_store::TurnUsage {
@@ -1463,6 +1466,7 @@ async fn resume_append_emits_thread_scoped_notifications_only() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }],
         vec![yi_agent_core::Message::user("earlier")],
         crate::thread_store::TurnUsage {
@@ -1555,6 +1559,7 @@ async fn resume_append_registers_the_thread_exactly_once() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }],
         vec![yi_agent_core::Message::user("hi")],
         crate::thread_store::TurnUsage {
@@ -1713,6 +1718,7 @@ async fn resume_append_refuses_to_drop_an_injected_environment() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }],
         vec![yi_agent_core::Message::user("hi")],
         crate::thread_store::TurnUsage {

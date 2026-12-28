@@ -384,6 +384,7 @@ pub(crate) fn opening_user_item(
         attachments,
         images,
         links,
+        quotes: vec![],
     }
 }
 /// Emit one item as both `item/started` and `item/completed`.

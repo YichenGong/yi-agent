@@ -69,6 +69,7 @@ fn seed(store: &ThreadStore, id: &str, question: &str, answer: &str) {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,

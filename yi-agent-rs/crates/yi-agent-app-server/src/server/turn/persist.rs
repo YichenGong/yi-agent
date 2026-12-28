@@ -122,6 +122,7 @@ pub(crate) async fn persist_and_finish_turn(
             attachments: user_attachments.to_vec(),
             images: user_image_refs.to_vec(),
             links: user_links.to_vec(),
+            quotes: vec![],
         });
     }
     items.extend(completed_items);

@@ -2,9 +2,10 @@
 import type { Attachment } from "./Attachment";
 import type { ImageRef } from "./ImageRef";
 import type { InlineLink } from "./InlineLink";
+import type { TextQuote } from "./TextQuote";
 import type { ToolStatus } from "./ToolStatus";
 
-export type Item = { "type": "userMessage", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, links?: Array<InlineLink>, } | { "type": "agentMessage", id: string, text: string, } | { "type": "toolCall", id: string, call_id: string, name: string, input: unknown, status: ToolStatus, result?: string, images?: Array<ImageRef>, 
+export type Item = { "type": "userMessage", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, links?: Array<InlineLink>, quotes?: Array<TextQuote>, } | { "type": "agentMessage", id: string, text: string, } | { "type": "toolCall", id: string, call_id: string, name: string, input: unknown, status: ToolStatus, result?: string, images?: Array<ImageRef>, 
 /**
  * 该条的 `input`/`result` 被 `thread/readItems({ compactToolCalls })` 截断过。
  *
@@ -23,7 +24,7 @@ truncated?: boolean,
  * 仅在流式生成阶段存在（`Some(n)`）；进入实际执行与终态时恒为 `None`，
  * `skip_serializing_if = "Option::is_none"` 保证落盘历史与完成态 JSON 逐字节不变。
  */
-generating_tokens?: number, } | { "type": "userInterjection", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, links?: Array<InlineLink>, } | { "type": "thinking", id: string, 
+generating_tokens?: number, } | { "type": "userInterjection", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, links?: Array<InlineLink>, quotes?: Array<TextQuote>, } | { "type": "thinking", id: string, 
 /**
  * 展示用明文（`display:"omitted"` 时为空串）。
  */

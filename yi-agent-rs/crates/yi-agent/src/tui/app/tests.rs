@@ -3433,6 +3433,7 @@ fn side_events_never_reach_main_turn_log() {
         attachments: Vec::new(),
         images: Vec::new(),
         links: Vec::new(),
+        quotes: Vec::new(),
     }];
     let main_messages = vec![yi_agent_core::Message::user("主会话的问题")];
     store

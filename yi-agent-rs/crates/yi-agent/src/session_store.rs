@@ -416,6 +416,7 @@ mod tests {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }];
         let messages = vec![Message {
             role: Role::User,
@@ -452,6 +453,7 @@ mod tests {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 &[],
                 None,
@@ -583,6 +585,7 @@ mod tests {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 &[Message {
                     role: Role::User,
@@ -785,6 +788,7 @@ mod tests {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 &[],
                 None,
@@ -835,6 +839,7 @@ mod tests {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 &[Message {
                     role: Role::User,
@@ -890,6 +895,7 @@ mod tests {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 &[Message {
                     role: Role::User,

@@ -3137,6 +3137,7 @@ async fn history_first_fixture_with_usage_and_partial(
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         },
         crate::protocol::Item::AgentMessage {
             id: "recovered-reply".into(),
@@ -3346,6 +3347,7 @@ async fn a_failed_activation_keeps_the_recovered_partial_on_disk() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         },
         crate::protocol::Item::AgentMessage {
             id: "recovered-reply".into(),
