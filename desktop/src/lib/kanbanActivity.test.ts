@@ -137,9 +137,24 @@ describe("buildActivityHeatmap", () => {
     });
   });
 
-  it("suppresses colliding first month label when next month starts within 3 columns", () => {
+  it("labels every month including one whose 1st falls in week 0", () => {
+    // 2026-12-28 (Mon) → gridStart = 2025-12-28 (Sun); 2026-01-01 (Thu) falls in week 0.
     const today = new Date(2026, 11, 28, 12, 0, 0);
     const heatmap = buildActivityHeatmap({}, today);
+
+    expect(heatmap.monthLabels[0]).toEqual({ weekIndex: 0, monthIndex: 0 });
+    expect(heatmap.monthLabels.map((label) => label.monthIndex)).toEqual([
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    ]);
+  });
+
+  it("suppresses colliding first month label when next month starts within 3 columns", () => {
+    // 2026-12-15 (Tue) → gridStart = 2025-12-14 (Sun); 2026-01-01 falls in week 2,
+    // so the week-0 December label (gap 2 < 3) must be dropped.
+    const today = new Date(2026, 11, 15, 12, 0, 0);
+    const heatmap = buildActivityHeatmap({}, today);
+
+    expect(heatmap.monthLabels[0]).toEqual({ weekIndex: 2, monthIndex: 0 });
     for (let i = 1; i < heatmap.monthLabels.length; i += 1) {
       const gap =
         heatmap.monthLabels[i].weekIndex - heatmap.monthLabels[i - 1].weekIndex;

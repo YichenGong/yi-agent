@@ -168,20 +168,19 @@ export function buildActivityHeatmap(
     }));
     weeks.push(cells);
 
-    if (weekIndex === 0) {
+    // 该列中若出现某月 1 日，取该月；否则第 0 列回退为网格首格所在月份。
+    const firstOfMonth = column.find(
+      (entry) => entry.localDate !== null && entry.localDate.getDate() === 1,
+    );
+    if (firstOfMonth?.localDate) {
+      monthLabels.push({
+        weekIndex,
+        monthIndex: firstOfMonth.localDate.getMonth(),
+      });
+    } else if (weekIndex === 0) {
       const firstDate = column[0].localDate;
       if (firstDate) {
         monthLabels.push({ weekIndex: 0, monthIndex: firstDate.getMonth() });
-      }
-    } else {
-      const firstOfMonth = column.find(
-        (entry) => entry.localDate !== null && entry.localDate.getDate() === 1,
-      );
-      if (firstOfMonth?.localDate) {
-        monthLabels.push({
-          weekIndex,
-          monthIndex: firstOfMonth.localDate.getMonth(),
-        });
       }
     }
   }
