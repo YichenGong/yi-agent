@@ -422,6 +422,7 @@ pub(crate) fn build_test_agent(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     // 让本 mock 如实汇报「它实际会跑的模型」:与 `crate::test_support::test_config()`
@@ -457,6 +458,7 @@ pub(crate) fn build_test_agent_with_provider(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let config = yi_agent_core::AgentConfig {
         model: crate::test_support::TEST_MODEL.to_string(),
@@ -486,22 +488,25 @@ pub(crate) fn build_usage_agent_for_tests(
     session: Option<yi_agent_core::Session>,
     cwd: &std::path::Path,
     mode: crate::thread_store::ThreadMode,
+    ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
-    build_usage_agent(session, cwd, mode)
+    build_usage_agent(session, cwd, mode, ctx)
 }
 
 fn build_usage_agent(
     session: Option<yi_agent_core::Session>,
     cwd: &std::path::Path,
     mode: crate::thread_store::ThreadMode,
+    ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
-    build_test_agent_with_provider(Arc::new(UsageProvider), session, cwd, mode)
+    build_test_agent_with_provider(Arc::new(UsageProvider), session, cwd, mode, ctx)
 }
 
 pub(crate) fn build_slow_agent(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(SlowProvider);
     let config = yi_agent_core::AgentConfig::default();
@@ -528,6 +533,7 @@ fn build_delayed_agent(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(DelayedProvider);
     let config = yi_agent_core::AgentConfig::default();
@@ -554,6 +560,7 @@ fn build_checkpoint_agent(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CheckpointProvider {
         calls: AtomicUsize::new(0),
@@ -718,6 +725,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -732,6 +740,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -903,6 +912,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -948,6 +958,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -976,6 +987,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -1030,6 +1042,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -1059,6 +1072,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -1100,6 +1114,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -1144,6 +1159,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -1188,6 +1204,7 @@ impl Harness {
                 Option<yi_agent_core::Session>,
                 &std::path::Path,
                 crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
             ) -> anyhow::Result<BuiltAgent>
             + Send
             + Sync
@@ -1708,6 +1725,7 @@ fn build_git_diff_tool_agent(
     session: Option<yi_agent_core::Session>,
     cwd: &std::path::Path,
     mode: crate::thread_store::ThreadMode,
+    ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     build_test_agent_with_provider(
         Arc::new(GitDiffToolProvider {
@@ -1716,6 +1734,7 @@ fn build_git_diff_tool_agent(
         session,
         cwd,
         mode,
+        ctx,
     )
 }
 
@@ -1869,6 +1888,7 @@ fn build_slow_call_agent(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(SlowCallProvider);
     let config = yi_agent_core::AgentConfig::default();
@@ -1924,6 +1944,7 @@ fn build_long_tool_agent(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(LongToolProvider);
     // 权限层直接放行（yolo 打开），不必走审批，直接进入 ACT。
@@ -1963,6 +1984,7 @@ fn build_permission_agent(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(PermissionMockProvider {
         calls: AtomicUsize::new(0),
@@ -2254,7 +2276,7 @@ fn tooling_registry_for(
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
         crate::git_diff_tool::GitDiffHandle::new(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         project_key,
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -2397,13 +2419,14 @@ fn gated_lead_factory(
     Option<yi_agent_core::Session>,
     &Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent>
 + Send
 + Sync
 + 'static {
     let provider: Arc<dyn yi_agent_core::Provider> = provider;
-    move |session, cwd, mode| {
-        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode)
+    move |session, cwd, mode, ctx| {
+        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode, ctx)
     }
 }
 
@@ -2413,15 +2436,16 @@ fn recording_agent_factory(
     Option<yi_agent_core::Session>,
     &Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent>
 + Send
 + Sync
 + 'static {
-    move |session, cwd, mode| {
+    move |session, cwd, mode, ctx| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(RecordingProvider {
             seen: Arc::clone(&seen),
         });
-        build_test_agent_with_provider(provider, session, cwd, mode)
+        build_test_agent_with_provider(provider, session, cwd, mode, ctx)
     }
 }
 
@@ -2541,6 +2565,7 @@ fn compactable_factory(
     session: Option<yi_agent_core::Session>,
     _cwd: &std::path::Path,
     _mode: crate::thread_store::ThreadMode,
+    _ctx: &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
     let config = yi_agent_core::AgentConfig::default();
@@ -3151,13 +3176,14 @@ fn recording_roots_factory(
     Option<yi_agent_core::Session>,
     &Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent>
 + Send
 + Sync
 + 'static {
-    move |session, cwd, mode| {
-        seen.lock().unwrap().push(current_session_extra_roots());
-        build_test_agent(session, cwd, mode)
+    move |session, cwd, mode, ctx| {
+        seen.lock().unwrap().push(ctx.extra_roots.clone());
+        build_test_agent(session, cwd, mode, ctx)
     }
 }
 

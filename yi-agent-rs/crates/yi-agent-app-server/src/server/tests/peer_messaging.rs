@@ -57,15 +57,16 @@ fn peer_recording_factory(
     Option<yi_agent_core::Session>,
     &std::path::Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent>
 + Send
 + Sync
 + 'static {
-    move |session, cwd, mode| {
+    move |session, cwd, mode, ctx| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(PeerRecordingProvider {
             seen: Arc::clone(&seen),
         });
-        build_test_agent_with_provider(provider, session, cwd, mode)
+        build_test_agent_with_provider(provider, session, cwd, mode, ctx)
     }
 }
 
@@ -212,7 +213,7 @@ fn peer_tools_registration_respects_flag_and_session_kind() {
             yi_agent_core::autonomy::YoloSwitch::new(false),
             test_theme(),
             crate::git_diff_tool::GitDiffHandle::new(),
-            Vec::new(),
+            &crate::server::SessionAssembleContext::default(),
             project_key.to_string(),
             crate::lead::LeadInbox::new(),
             crate::lead::LeadActionInbox::new(),

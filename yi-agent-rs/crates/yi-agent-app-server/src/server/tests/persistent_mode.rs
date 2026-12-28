@@ -77,13 +77,14 @@ fn sleep_provider_factory(
     Option<yi_agent_core::Session>,
     &std::path::Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent>
 + Send
 + Sync
 + 'static {
     let provider: Arc<dyn yi_agent_core::Provider> = provider;
-    move |session, cwd, mode| {
-        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode)
+    move |session, cwd, mode, ctx| {
+        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode, ctx)
     }
 }
 
@@ -393,13 +394,14 @@ fn tools_recording_factory(
     Option<yi_agent_core::Session>,
     &std::path::Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent>
 + Send
 + Sync
 + 'static {
     let provider: Arc<dyn yi_agent_core::Provider> = provider;
-    move |session, cwd, mode| {
-        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode)
+    move |session, cwd, mode, ctx| {
+        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode, ctx)
     }
 }
 

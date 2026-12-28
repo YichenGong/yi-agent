@@ -583,6 +583,7 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
     let handle = tokio::spawn(run_thread_driver(
@@ -1579,6 +1580,7 @@ async fn driver_uses_unique_item_ids_across_turns() {
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
     let handle = tokio::spawn(run_thread_driver(
@@ -1859,6 +1861,7 @@ async fn approval_request_survives_a_full_outbound_queue() {
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
     let handle = tokio::spawn(run_thread_driver(
@@ -1970,6 +1973,7 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
     let handle = tokio::spawn(run_thread_driver(
@@ -2750,6 +2754,7 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
     let handle = tokio::spawn(run_thread_driver(
@@ -3099,14 +3104,16 @@ async fn set_permission_mode_toggles_and_persists() {
     let seen: Arc<std::sync::Mutex<Vec<yi_agent_core::autonomy::YoloSwitch>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_c = Arc::clone(&seen);
-    let build =
-        move |session: Option<yi_agent_core::Session>, cwd: &std::path::Path, mode: ThreadMode| {
-            let sw = yi_agent_core::autonomy::YoloSwitch::new(mode == ThreadMode::Yolo);
-            seen_c.lock().unwrap().push(sw.clone());
-            let mut built = build_test_agent(session, cwd, mode)?;
-            built.yolo = sw;
-            Ok(built)
-        };
+    let build = move |session: Option<yi_agent_core::Session>,
+                      cwd: &std::path::Path,
+                      mode: ThreadMode,
+                      ctx: &crate::server::SessionAssembleContext| {
+        let sw = yi_agent_core::autonomy::YoloSwitch::new(mode == ThreadMode::Yolo);
+        seen_c.lock().unwrap().push(sw.clone());
+        let mut built = build_test_agent(session, cwd, mode, ctx)?;
+        built.yolo = sw;
+        Ok(built)
+    };
     let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
     let tid = start_thread(&mut h).await;
 
@@ -3196,14 +3203,16 @@ async fn thread_start_defaults_to_yolo_when_config_yolo_is_true_and_can_switch_b
     let seen: Arc<std::sync::Mutex<Vec<yi_agent_core::autonomy::YoloSwitch>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_c = Arc::clone(&seen);
-    let build =
-        move |session: Option<yi_agent_core::Session>, cwd: &std::path::Path, mode: ThreadMode| {
-            let sw = yi_agent_core::autonomy::YoloSwitch::new(mode == ThreadMode::Yolo);
-            seen_c.lock().unwrap().push(sw.clone());
-            let mut built = build_test_agent(session, cwd, mode)?;
-            built.yolo = sw;
-            Ok(built)
-        };
+    let build = move |session: Option<yi_agent_core::Session>,
+                      cwd: &std::path::Path,
+                      mode: ThreadMode,
+                      ctx: &crate::server::SessionAssembleContext| {
+        let sw = yi_agent_core::autonomy::YoloSwitch::new(mode == ThreadMode::Yolo);
+        seen_c.lock().unwrap().push(sw.clone());
+        let mut built = build_test_agent(session, cwd, mode, ctx)?;
+        built.yolo = sw;
+        Ok(built)
+    };
     let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
 
     initialize(&mut h).await;
@@ -3314,14 +3323,16 @@ async fn thread_resume_preserves_normal_mode_even_when_config_yolo_is_true() {
     let seen: Arc<std::sync::Mutex<Vec<yi_agent_core::autonomy::YoloSwitch>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_c = Arc::clone(&seen);
-    let build =
-        move |session: Option<yi_agent_core::Session>, cwd: &std::path::Path, mode: ThreadMode| {
-            let sw = yi_agent_core::autonomy::YoloSwitch::new(mode == ThreadMode::Yolo);
-            seen_c.lock().unwrap().push(sw.clone());
-            let mut built = build_test_agent(session, cwd, mode)?;
-            built.yolo = sw;
-            Ok(built)
-        };
+    let build = move |session: Option<yi_agent_core::Session>,
+                      cwd: &std::path::Path,
+                      mode: ThreadMode,
+                      ctx: &crate::server::SessionAssembleContext| {
+        let sw = yi_agent_core::autonomy::YoloSwitch::new(mode == ThreadMode::Yolo);
+        seen_c.lock().unwrap().push(sw.clone());
+        let mut built = build_test_agent(session, cwd, mode, ctx)?;
+        built.yolo = sw;
+        Ok(built)
+    };
     let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
 
     initialize(&mut h).await;
@@ -4802,8 +4813,8 @@ async fn session_delegation_lifecycle_app_server_two_turns_keep_background_child
     let factory_provider: Arc<dyn yi_agent_core::Provider> = provider;
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(Arc::clone(&factory_provider), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(Arc::clone(&factory_provider), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -6393,11 +6404,12 @@ async fn turn_start_with_inline_links_rewrites_for_model_and_keeps_links() {
     let prompts_factory = Arc::clone(&prompts);
     let build = move |session: Option<yi_agent_core::Session>,
                       cwd: &std::path::Path,
-                      mode: crate::thread_store::ThreadMode| {
+                      mode: crate::thread_store::ThreadMode,
+                      ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingProvider {
             prompts: Arc::clone(&prompts_factory),
         });
-        build_test_agent_with_provider(provider, session, cwd, mode)
+        build_test_agent_with_provider(provider, session, cwd, mode, ctx)
     };
     let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
     let tid = start_thread(&mut h).await;

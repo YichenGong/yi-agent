@@ -1,8 +1,9 @@
-//! agent 的装配：runtime tooling、按主题重建、委派包装，以及四个会话上下文字段。
+//! agent 的装配：runtime tooling、按主题重建、委派包装，以及会话装配上下文。
 //!
-//! 从 `server.rs` 逐字搬出（wave2 C2 batch 5）。三对 `thread_local!` 槽位
-//! （model_ref / reasoning_effort / extra_roots）与各自的读写函数同文件，
-//! 避免跨模块访问 `LocalKey`。
+//! 从 `server.rs` 逐字搬出（wave2 C2 batch 5）。会话装配的逐会话覆盖值
+//! （model_ref / reasoning_effort / preserve_thinking / extra_roots / is_lead /
+//! live_settings）集中在 [`SessionAssembleContext`]，由装配方显式构造并传参，
+//! 不再经 `thread_local!` 隐式传递。
 //!
 //! 注意 `production_factory` **不在**本文件——它在 `runtime_binding.rs`。
 
@@ -13,9 +14,7 @@ use yi_agent_subagent::binding::RuntimeBinding;
 use yi_agent_subagent::thread_root::ThreadRoot;
 
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
-use crate::server::{
-    BuiltAgent, ProjectRuntimes, apply_session, current_session_preserve_thinking, project_key,
-};
+use crate::server::{BuiltAgent, ProjectRuntimes, apply_session, project_key};
 
 /// 一个 cwd 的工具集与其权限检查器。
 pub(crate) struct RuntimeTooling {
@@ -177,9 +176,9 @@ pub(crate) fn build_runtime_tooling(
     yolo: yi_agent_core::autonomy::YoloSwitch,
     theme: crate::theme_tool::ThemeHandle,
     git_diff: crate::git_diff_tool::GitDiffHandle,
-    // 本次会话的关联根（主根之外）。逐调用传入：它同时决定 FS 根集与 shell 沙箱的
-    // 额外可写根，且不得跨会话共享。
-    extra_roots: Vec<PathBuf>,
+    // 本次会话的装配上下文：`extra_roots` 决定 FS 根集与 shell 沙箱的额外可写根
+    // （不得跨会话共享），`live_settings` 决定 `view_image` 的长边解析器。
+    ctx: &SessionAssembleContext,
     // 本会话所属项目的键(见 `ThreadStore::project_key`)与该进程的组长信箱。
     // 两者绑在装配期,与下面的 thread marker 同一理由:模型看不到自己的
     // thread id,也不知道自己在哪个项目,只能由装配期注入。
@@ -217,7 +216,7 @@ pub(crate) fn build_runtime_tooling(
     // `build_tool_setup_with_controller` 内部按同一口径推导（`roots[1..]` +
     // `cfg.sandbox_writable_roots`），故此处不再单独拼一遍。
     let mut roots = vec![workspace_root.clone()];
-    roots.extend(extra_roots.iter().cloned());
+    roots.extend(ctx.extra_roots.iter().cloned());
     // 本会话的 thread store。根取 `cfg.workdir`,它在**此处就是 thread cwd**:
     // `attach_delegation` 在调用本函数之前先做了
     // `thread_cfg.workdir = PathBuf::from(cwd)`(冷启动、resume 两条生产路径同形)。
@@ -239,13 +238,10 @@ pub(crate) fn build_runtime_tooling(
             );
     // 本函数**替换**掉 `bootstrap_agent` 建的那份工具集，所以 `view_image` 的
     // 长边解析器必须在这里重新接上：漏接就让 `vision.max_image_dimension` 在
-    // 委派/挂根之后退回写死的 2048。绑定经 thread-local 传入（见
-    // [`with_session_live_settings`]），与本文件既有的 `SESSION_MODEL_REF` 同形：
-    // 工厂闭包是 `Fn + 'static`，签名里带不进逐会话参数。
-    let image_max_dim = SESSION_LIVE_SETTINGS.with(|slot| {
-        let guard = slot.borrow();
-        yi_agent_runtime::bootstrap::image_dim_resolver(cfg, guard.as_ref())
-    });
+    // 委派/挂根之后退回写死的 2048。绑定经装配上下文逐调用传入
+    // （`ctx.live_settings`），不再走线程局部槽位。
+    let image_max_dim =
+        yi_agent_runtime::bootstrap::image_dim_resolver(cfg, ctx.live_settings.as_ref());
     let setup = yi_agent_runtime::bootstrap::build_tool_setup_with_controller_and_image_dim(
         cfg,
         false,
@@ -433,6 +429,7 @@ pub(crate) fn rebuild_thread_agent_with_theme(
     built: yi_agent_runtime::bootstrap::AgentBootstrap,
     session: Option<yi_agent_core::Session>,
     theme: crate::theme_tool::ThemeHandle,
+    ctx: &SessionAssembleContext,
 ) -> BuiltAgent {
     let yi_agent_runtime::bootstrap::AgentBootstrap {
         agent,
@@ -448,9 +445,9 @@ pub(crate) fn rebuild_thread_agent_with_theme(
     } = built;
     let mut config = agent.config().clone();
     // 让重建后的 agent 沿用本次会话的 `preserve_thinking`：`build_agent_config`
-    // 只认 `RuntimeConfig`（无该字段），故值经 thread-local 由本函数落到
-    // `AgentConfig` 上（镜像 effort 的做法）。未设定时按默认 `true`。
-    config.preserve_thinking = current_session_preserve_thinking();
+    // 只认 `RuntimeConfig`（无该字段），故值由装配上下文带到 `AgentConfig` 上
+    // （镜像 effort 的做法）。未设定时按默认 `true`。
+    config.preserve_thinking = ctx.preserve_thinking.unwrap_or(true);
     let registry = registry_with_theme_tool(&tools, theme);
     let mut rebuilt = agent
         .rebuild()
@@ -565,119 +562,65 @@ pub(crate) fn wrap_for_delegation(built: BuiltAgent, tooling: RuntimeTooling) ->
         mcp: tooling.mcp,
     }
 }
-thread_local! {
-    /// 本次 `build_agent` 调用所属会话的 `model_ref`(清单显示名)。工厂闭包是
-    /// `Fn` 且被 `'static` 持有,签名里带不进这个逐会话参数,故用 thread-local
-    /// 传入。`build_agent` 同步执行、期间无 `await`,故槽位不会被跨任务污染。
-    pub(crate) static SESSION_MODEL_REF: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-thread_local! {
-    /// 本次 `build_runtime_tooling` 调用所属会话的运行期设置绑定。理由同
-    /// [`SESSION_MODEL_REF`]：装配函数参数很多，且测试要逐个补一个只会传
-    /// `None` 的实参；用 thread-local 传入能让「新会话 / resume / 委派挂根」三条
-    /// 生产路径共用一处接线，测试则自动继承 `None` 的旧行为。
-    ///
-    /// 设值范围严格包住同步的 `build_runtime_tooling` 调用：期间无 `await`，
-    /// 不会被别的任务读到。
-    pub(crate) static SESSION_LIVE_SETTINGS:
-        std::cell::RefCell<Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>> =
-        const { std::cell::RefCell::new(None) };
-}
-/// 在装配本会话工具集前设定运行期设置绑定，返回后**恢复**调用前的值。
-pub(crate) fn with_session_live_settings<T>(
-    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    f: impl FnOnce() -> T,
-) -> T {
-    SESSION_LIVE_SETTINGS.with(|slot| {
-        let previous = slot.replace(binding);
-        let out = f();
-        slot.replace(previous);
-        out
-    })
+/// 单次会话装配的显式上下文：替代原先 6 个会话 `thread_local!` 槽位。
+///
+/// 会话工厂、按主题重建与委派工具装配各自直接读取本结构体的字段；装配方在调用
+/// 处构造一次并显式传参，不再依赖线程局部状态。会话装配是同步调用，同一上下文
+/// 只在本次调用内有效，故不会跨任务串会话。
+#[derive(Default, Clone)]
+pub(crate) struct SessionAssembleContext {
+    /// 会话选中的清单显示名（`model_ref`），供工厂解析 provider/api_url/api_key/model。
+    pub model_ref: Option<String>,
+    /// 会话的 reasoning effort 覆盖；`None` = 跟随清单条目默认。
+    pub reasoning_effort: Option<String>,
+    /// 会话的跨轮 CoT 保留开关；`None` 按默认 `true` 解释。
+    pub preserve_thinking: Option<bool>,
+    /// 本会话的关联根（主根之外）。逐调用传入：同时决定 FS 根集与 shell 沙箱的
+    /// 额外可写根，且不得跨会话共享。
+    pub extra_roots: Vec<PathBuf>,
+    /// 本次装配是否属于组长会话（决定是否注入角色提示词）。
+    pub is_lead: bool,
+    /// 本次装配所属会话的运行期设置绑定（`view_image` 长边解析器跟随设置保存）。
+    pub live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 }
 
-/// 在调用工厂(`build_agent`)前设定本次会话的模型覆盖(清单显示名),供工厂解析。
-///
-/// 调用返回后恢复调用前的值,故嵌套调用(如 `thread/start` 内再建其它 agent)不会
-/// 泄漏覆盖。`thread/start` 取请求参数、`thread/resume` 取 `loaded.meta.model_ref`。
-pub(crate) fn with_session_model_ref<T>(model_ref: Option<String>, f: impl FnOnce() -> T) -> T {
-    SESSION_MODEL_REF.with(|slot| {
-        let prev = slot.replace(model_ref);
-        let out = f();
-        slot.replace(prev);
-        out
-    })
-}
-/// 工厂内部读取当前会话的 `model_ref`;不在 [`with_session_model_ref`] 内时为空。
-pub(crate) fn current_session_model_ref() -> Option<String> {
-    SESSION_MODEL_REF.with(|slot| slot.borrow().clone())
-}
-thread_local! {
-    /// 本次 `build_agent` 调用所属会话的 effort 覆盖（七档之一）。与
-    /// [`SESSION_MODEL_REF`] 同一理由：工厂闭包签名带不进这个逐会话参数。
-    /// 槽位为 `Some` 时**覆盖** `resolve_effective` 从条目带出的默认值；为 `None`
-    /// 时跟随条目默认。解析链「会话覆盖 → 条目默认 → 未设置」由此收敛：工厂只认
-    /// 「有没有覆盖」，**没有**「强制不发」这一态——清除覆盖等同于未设置(都跟随
-    /// 条目默认),这样 resume 重建与活线程经 provider 自补的路径手感一致。
-    pub(crate) static SESSION_REASONING_EFFORT: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-/// 在调用工厂(`build_agent`)前设定本次会话的 effort 覆盖，供工厂解析。
-///
-/// `Some(tier)` 覆盖条目默认；`None` 表示本次会话没有覆盖，工厂沿用
-/// `resolve_effective` 带出的条目默认。调用返回后恢复调用前的值，故嵌套调用不会
-/// 泄漏覆盖。`thread/start` 传 `None`（新会话无覆盖），`thread/resume` 传
-/// `meta.reasoning_effort`（清过的即为 `None` ⇒ 同样回落条目默认）。
-pub(crate) fn with_session_reasoning_effort<T>(effort: Option<String>, f: impl FnOnce() -> T) -> T {
-    SESSION_REASONING_EFFORT.with(|slot| {
-        let prev = slot.replace(effort);
-        let out = f();
-        slot.replace(prev);
-        out
-    })
-}
-/// 工厂内部读取当前会话的 effort 覆盖；不在
-/// [`with_session_reasoning_effort`] 内时为 `None`（无覆盖，跟随条目默认）。
-pub(crate) fn current_session_reasoning_effort() -> Option<String> {
-    SESSION_REASONING_EFFORT.with(|slot| slot.borrow().clone())
-}
-thread_local! {
-    /// 本次 `build_agent` 调用所属会话的**关联根**（主根之外的附属根）。与
-    /// [`SESSION_MODEL_REF`] 同一理由：工厂闭包签名带不进这个逐会话参数。
-    ///
-    /// **必须逐调用传**：daemon 的 worker factory 按项目目录构建、被同目录多个会话
-    /// 共享，把根集写进共享 `cfg` 会让 A 会话的关联根泄漏给同目录的其它会话（那些
-    /// 会话会凭空拿到不该有的写权限）。故这里走 thread-local，工厂每次克隆 `cfg`
-    /// 时再逐调用写入。
-    pub(crate) static SESSION_EXTRA_ROOTS: std::cell::RefCell<Vec<PathBuf>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-/// 在调用工厂（`build_agent`）前设定本次会话的关联根，供工厂写入 `thread_cfg`。
-///
-/// 调用返回后恢复调用前的值，故嵌套调用（如 `thread/start` 内再建其它 agent）不会
-/// 泄漏关联根。`thread/start` 取本会话的关联根、`thread/resume` 取
-/// `meta.extra_roots`。
-///
-/// 生产调用点（`thread/start`、`thread/resume` 两个分支）各自捕获本会话的根集
-/// 后传入槽位；`start_thread_core` 与 resume 侧的 `attach_delegation` 收到的都是
-/// 同一个局部量，故槽位与委派路径不可能漂移。
-pub(crate) fn with_session_extra_roots<T>(roots: Vec<PathBuf>, f: impl FnOnce() -> T) -> T {
-    SESSION_EXTRA_ROOTS.with(|slot| {
-        let prev = slot.replace(roots);
-        let out = f();
-        slot.replace(prev);
-        out
-    })
-}
-/// 工厂内部读取当前会话的关联根；不在 [`with_session_extra_roots`] 内时为空
-/// （空 = 单根会话，与改动前逐字节一致）。
-///
-/// 可见性与 [`current_session_model_ref`] 一致（同为私有 `fn`）：`mod tests` 是
-/// `server` 的子模块，直接可达父模块私有项，故测试无需放宽可见性。
-///
-/// 读点有两个：生产代码 `production_factory`，以及测试里的记录型工厂
-/// （断言槽位里真正可见的根集）。
-pub(crate) fn current_session_extra_roots() -> Vec<PathBuf> {
-    SESSION_EXTRA_ROOTS.with(|slot| slot.borrow().clone())
+impl SessionAssembleContext {
+    /// 设置本次会话的清单显示名覆盖。
+    pub(crate) fn with_model_ref(mut self, model_ref: Option<String>) -> Self {
+        self.model_ref = model_ref;
+        self
+    }
+
+    /// 设置本次会话的 effort 覆盖；`None` = 跟随条目默认。
+    pub(crate) fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    /// 设置本次会话的 `preserve_thinking`；`None` 按默认 `true` 解释。
+    pub(crate) fn with_preserve_thinking(mut self, preserve_thinking: Option<bool>) -> Self {
+        self.preserve_thinking = preserve_thinking;
+        self
+    }
+
+    /// 设置本次会话的关联根。
+    pub(crate) fn with_extra_roots(mut self, extra_roots: Vec<PathBuf>) -> Self {
+        self.extra_roots = extra_roots;
+        self
+    }
+
+    /// 声明本次装配是否属于组长会话。
+    pub(crate) fn with_is_lead(mut self, is_lead: bool) -> Self {
+        self.is_lead = is_lead;
+        self
+    }
+
+    /// 设置本次会话的运行期设置绑定。
+    pub(crate) fn with_live_settings(
+        mut self,
+        live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    ) -> Self {
+        self.live_settings = live_settings;
+        self
+    }
 }

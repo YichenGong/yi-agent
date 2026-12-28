@@ -46,10 +46,9 @@ pub(crate) async fn start_thread_core(
     cwd: &str,
     mode: crate::thread_store::ThreadMode,
     thread_id: String,
-    // 本会话的关联根（主根之外的附属根），由调用方在 `with_session_extra_roots`
-    // 的同一作用域内捕获后传入：既写进 meta（快照），也交给 `attach_delegation`
-    // 供委派路径构造多根工具集。**不在此处读槽位**，否则调用点一旦漏设就会静默
-    // 拿到空集（或残留值）。
+    // 本会话的关联根（主根之外的附属根），由调用方随显式装配上下文传入：既写进
+    // meta（快照），也交给 `attach_delegation` 供委派路径构造多根工具集。
+    // **不在此处读线程局部槽位**（已删除），否则调用点一旦漏传就会静默拿到空集。
     extra_roots: Vec<PathBuf>,
     built: BuiltAgent,
     hub: &Arc<crate::broadcast::Broadcaster>,

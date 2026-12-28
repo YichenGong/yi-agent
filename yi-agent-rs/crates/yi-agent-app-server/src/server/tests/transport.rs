@@ -118,7 +118,8 @@ async fn agent_factory_failure_returns_internal_error() {
         },
         |_s: Option<yi_agent_core::Session>,
          _cwd: &std::path::Path,
-         _mode: crate::thread_store::ThreadMode| {
+         _mode: crate::thread_store::ThreadMode,
+         _ctx: &crate::server::SessionAssembleContext| {
             Err::<BuiltAgent, _>(anyhow::anyhow!("boom"))
         },
     ));
@@ -213,6 +214,7 @@ async fn driver_reports_finished_when_writer_fails() {
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
     let handle = tokio::spawn(run_thread_driver(
@@ -296,6 +298,7 @@ async fn idle_driver_serves_a_session_command_without_a_new_turn() {
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
 

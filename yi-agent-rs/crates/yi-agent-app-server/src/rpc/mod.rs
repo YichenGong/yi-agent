@@ -135,6 +135,7 @@ pub(crate) type BuildAgent<'a> = &'a (
     Option<yi_agent_core::Session>,
     &Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<crate::server::BuiltAgent>
             + Send
             + Sync

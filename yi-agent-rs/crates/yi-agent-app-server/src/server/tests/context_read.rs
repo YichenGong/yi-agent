@@ -612,7 +612,8 @@ async fn set_model_refreshes_the_context_cap_from_live_settings_not_the_boot_val
     let cfg_for_source = cfg.clone();
     let build = move |session: Option<yi_agent_core::Session>,
                       _cwd: &std::path::Path,
-                      _mode: crate::thread_store::ThreadMode| {
+                      _mode: crate::thread_store::ThreadMode,
+                      _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
         let config = yi_agent_core::AgentConfig {
             model: crate::test_support::TEST_MODEL.to_string(),
@@ -1050,7 +1051,8 @@ async fn ces_demo_toggle_caps_context_request_max_images_to_one_and_restores() {
     let cfg_for_source = cfg.clone();
     let build = move |session: Option<yi_agent_core::Session>,
                       _cwd: &std::path::Path,
-                      _mode: crate::thread_store::ThreadMode| {
+                      _mode: crate::thread_store::ThreadMode,
+                      _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
         let config = yi_agent_core::AgentConfig {
             model: crate::test_support::TEST_MODEL.to_string(),

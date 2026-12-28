@@ -52,8 +52,8 @@ async fn first_turn_title_comes_from_llm() {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(TitleProvider);
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -99,8 +99,8 @@ async fn first_turn_title_falls_back_when_generation_fails() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -150,8 +150,8 @@ async fn failed_title_generation_broadcasts_no_title_change() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -207,8 +207,8 @@ async fn first_turn_broadcasts_llm_title_change() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -264,8 +264,8 @@ async fn title_material_uses_only_the_user_input() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -311,8 +311,8 @@ async fn second_turn_does_not_regenerate_the_title() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -385,8 +385,8 @@ async fn a_thread_that_already_has_a_title_never_calls_the_title_model() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -447,8 +447,8 @@ async fn a_manual_rename_during_generation_wins_over_the_generated_title() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -669,8 +669,8 @@ async fn ces_demo_defers_first_turn_title_until_after_main_turn_completes() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -728,8 +728,8 @@ async fn ces_demo_skips_first_turn_title_when_turn_fails() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -778,8 +778,8 @@ async fn ces_demo_skips_first_turn_title_when_turn_is_interrupted() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );

@@ -543,8 +543,8 @@ async fn process_list_and_read_observe_the_managers_the_factory_handed_over() {
     cfg.provider = "t5-isolated".to_string();
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            let mut built = build_test_agent(session, cwd, mode)?;
+        move |session, cwd, mode, ctx| {
+            let mut built = build_test_agent(session, cwd, mode, ctx)?;
             // 这一份才是「生效」的:thread 必须采用它。
             built.process_manager = Arc::clone(&for_factory);
             Ok(built)
@@ -701,8 +701,8 @@ async fn process_kill_terminates_a_held_manager_process() {
         cfg.provider = "t5-isolated".to_string();
         let mut h = Harness::with_config(
             cfg,
-            move |session, cwd, mode| {
-                let mut built = build_test_agent(session, cwd, mode)?;
+            move |session, cwd, mode, ctx| {
+                let mut built = build_test_agent(session, cwd, mode, ctx)?;
                 built.process_manager = Arc::clone(&for_factory);
                 Ok(built)
             },
@@ -786,8 +786,8 @@ async fn resume_of_a_live_thread_rebinds_process_watcher_to_the_effective_manage
     cfg.provider = "t5-isolated".to_string();
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            let built = build_test_agent(session, cwd, mode)?;
+        move |session, cwd, mode, ctx| {
+            let built = build_test_agent(session, cwd, mode, ctx)?;
             let manager = Arc::clone(&built.process_manager);
             for_factory.lock().unwrap().push(manager);
             Ok(built)
@@ -940,8 +940,8 @@ async fn sleep_hardening_process_dtos_expose_the_retained_intent() {
     cfg.provider = "t5-isolated".to_string();
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            let mut built = build_test_agent(session, cwd, mode)?;
+        move |session, cwd, mode, ctx| {
+            let mut built = build_test_agent(session, cwd, mode, ctx)?;
             built.process_manager = Arc::clone(&for_factory);
             Ok(built)
         },

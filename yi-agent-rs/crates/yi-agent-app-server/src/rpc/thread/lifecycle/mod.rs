@@ -6,9 +6,8 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    linked_extra_roots, notify_delegation_unavailable, resolve_thread_cwd, start_thread_core,
-    with_session_extra_roots, with_session_model_ref, with_session_preserve_thinking,
-    with_session_reasoning_effort, write_notification,
+    SessionAssembleContext, linked_extra_roots, notify_delegation_unavailable, resolve_thread_cwd,
+    start_thread_core, write_notification,
 };
 use serde_json::json;
 use std::path::Path;
@@ -166,23 +165,19 @@ pub(crate) async fn handle(
                 None => None,
             };
 
-            // 本次会话的 `model_ref` 经 thread-local 交给工厂解析 provider /
+            // 本次会话的 `model_ref` 经装配上下文交给工厂解析 provider /
             // api_url / api_key / model(命中清单默认则用条目,否则回退 cfg)。
-            // 关联根同路经 thread-local 传入:工厂是按目录构建、被同目录多个
-            // 会话共享的,把根集写进共享 `cfg` 会让它泄漏给别的会话。
-            let built = match with_session_model_ref(model_ref.clone(), || {
-                with_session_extra_roots(extra_roots.clone(), || {
-                    with_session_reasoning_effort(reasoning_effort_override.clone(), || {
-                        with_session_preserve_thinking(true, || {
-                            // `thread/start` 永远建普通会话:组长只由
-                            // `ensure_lead_meta` + `thread/resume` 懒创建。
-                            crate::server::with_session_is_lead(false, || {
-                                (state.build_agent)(None, Path::new(&cwd), mode)
-                            })
-                        })
-                    })
-                })
-            }) {
+            // 关联根同路显式传入:工厂是按目录构建、被同目录多个会话共享的,
+            // 把根集写进共享 `cfg` 会让它泄漏给别的会话。
+            // `thread/start` 永远建普通会话:组长只由 `ensure_lead_meta` +
+            // `thread/resume` 懒创建,故 `is_lead = false`。
+            let ctx = SessionAssembleContext::default()
+                .with_model_ref(model_ref.clone())
+                .with_extra_roots(extra_roots.clone())
+                .with_reasoning_effort(reasoning_effort_override.clone())
+                .with_preserve_thinking(Some(true))
+                .with_is_lead(false);
+            let built = match (state.build_agent)(None, Path::new(&cwd), mode, &ctx) {
                 Ok(a) => a,
                 Err(e) => {
                     state.err(id, RpcError::internal(e.to_string())).await?;

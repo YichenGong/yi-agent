@@ -451,7 +451,7 @@ async fn degraded_thread_reattaches_delegation_root_on_next_turn_when_runtime_re
     let probe = Arc::clone(&rounds);
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
+        move |session, cwd, mode, ctx| {
             build_test_agent_with_provider(
                 Arc::new(ReattachToolProbe {
                     rounds: Arc::clone(&probe),
@@ -459,6 +459,7 @@ async fn degraded_thread_reattaches_delegation_root_on_next_turn_when_runtime_re
                 session,
                 cwd,
                 mode,
+                ctx,
             )
         },
         PERMISSION_TIMEOUT,
@@ -948,9 +949,10 @@ async fn thread_start_factory_receives_thread_cwd() {
     let seen_factory = Arc::clone(&seen);
     let build = move |session: Option<yi_agent_core::Session>,
                       cwd: &std::path::Path,
-                      mode: crate::thread_store::ThreadMode| {
+                      mode: crate::thread_store::ThreadMode,
+                      ctx: &crate::server::SessionAssembleContext| {
         seen_factory.lock().unwrap().push(cwd.to_path_buf());
-        build_test_agent(session, cwd, mode)
+        build_test_agent(session, cwd, mode, ctx)
     };
     let mut h = Harness::with_factory(build, PERMISSION_TIMEOUT);
     initialize(&mut h).await;
@@ -978,7 +980,8 @@ async fn thread_resume_replays_history_and_restores_context() {
     let seen_factory = Arc::clone(&seen);
     let build = move |session: Option<yi_agent_core::Session>,
                       _cwd: &std::path::Path,
-                      _mode: crate::thread_store::ThreadMode| {
+                      _mode: crate::thread_store::ThreadMode,
+                      _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(RecordingProvider {
             seen: Arc::clone(&seen_factory),
         });
@@ -1359,7 +1362,8 @@ async fn thread_compact_reports_failure_without_breaking_the_connection() {
     cfg.workdir = dir.path().to_path_buf();
     let build = |session: Option<yi_agent_core::Session>,
                  _cwd: &std::path::Path,
-                 _mode: crate::thread_store::ThreadMode| {
+                 _mode: crate::thread_store::ThreadMode,
+                 _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(ErroringProvider);
         let config = yi_agent_core::AgentConfig::default();
         let mut session = session.unwrap_or_default();
@@ -1590,11 +1594,13 @@ async fn resume_passes_persisted_mode_to_factory() {
 
     let seen: Arc<std::sync::Mutex<Vec<ThreadMode>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_c = Arc::clone(&seen);
-    let build =
-        move |session: Option<yi_agent_core::Session>, cwd: &std::path::Path, mode: ThreadMode| {
-            seen_c.lock().unwrap().push(mode);
-            build_test_agent(session, cwd, mode)
-        };
+    let build = move |session: Option<yi_agent_core::Session>,
+                      cwd: &std::path::Path,
+                      mode: ThreadMode,
+                      ctx: &crate::server::SessionAssembleContext| {
+        seen_c.lock().unwrap().push(mode);
+        build_test_agent(session, cwd, mode, ctx)
+    };
     let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
     let tid = start_thread(&mut h).await;
 
@@ -2133,7 +2139,7 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
         crate::git_diff_tool::GitDiffHandle::new(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -2212,7 +2218,12 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         .lock()
         .unwrap()
         .push(yi_agent_core::Message::user("in-flight"));
-    let rebuilt_theme = rebuild_thread_agent_with_theme(bootstrapped, None, test_theme());
+    let rebuilt_theme = rebuild_thread_agent_with_theme(
+        bootstrapped,
+        None,
+        test_theme(),
+        &SessionAssembleContext::default(),
+    );
     assert!(
         Arc::ptr_eq(&handle_b, &rebuilt_theme.agent.session_handle()),
         "rebuild_thread_agent_with_theme must reuse the session Arc"
@@ -2241,7 +2252,12 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
     loaded.set_last_input_tokens(Some(1234));
     loaded.set_last_output_tokens(Some(250));
     loaded.set_last_request_estimate(Some(4000));
-    let rebuilt_loaded = rebuild_thread_agent_with_theme(bootstrapped, Some(loaded), test_theme());
+    let rebuilt_loaded = rebuild_thread_agent_with_theme(
+        bootstrapped,
+        Some(loaded),
+        test_theme(),
+        &SessionAssembleContext::default(),
+    );
     assert!(
         Arc::ptr_eq(&handle_c, &rebuilt_loaded.agent.session_handle()),
         "apply_session must keep the session Arc, not swap in a new one"
@@ -2789,7 +2805,8 @@ async fn thread_compact_uses_the_live_entry_point() {
     let factory_acquisitions = StdArc::clone(&acquisitions);
     let factory = move |session: Option<yi_agent_core::Session>,
                         _cwd: &std::path::Path,
-                        _mode: crate::thread_store::ThreadMode|
+                        _mode: crate::thread_store::ThreadMode,
+                        _ctx: &crate::server::SessionAssembleContext|
           -> anyhow::Result<BuiltAgent> {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
         let config = yi_agent_core::AgentConfig::default();
@@ -2931,9 +2948,10 @@ async fn gated_resume_fixture(
     let factory_gate = Arc::clone(&gate);
     let factory = move |session: Option<yi_agent_core::Session>,
                         cwd: &std::path::Path,
-                        mode: crate::thread_store::ThreadMode| {
+                        mode: crate::thread_store::ThreadMode,
+                        ctx: &crate::server::SessionAssembleContext| {
         factory_gate.wait_if_armed();
-        build_test_agent(session, cwd, mode)
+        build_test_agent(session, cwd, mode, ctx)
     };
     let mut h = Harness::with_config(cfg, factory, PERMISSION_TIMEOUT);
     let tid = start_thread(&mut h).await;
@@ -3175,9 +3193,10 @@ async fn history_first_fixture_with_usage_and_partial(
     let factory_gate = Arc::clone(&gate);
     let factory = move |session: Option<yi_agent_core::Session>,
                         cwd: &std::path::Path,
-                        mode: crate::thread_store::ThreadMode| {
+                        mode: crate::thread_store::ThreadMode,
+                        ctx: &crate::server::SessionAssembleContext| {
         factory_gate.wait_if_armed();
-        build_test_agent(session, cwd, mode)
+        build_test_agent(session, cwd, mode, ctx)
     };
     let mut h = Harness::with_config(cfg, factory, PERMISSION_TIMEOUT);
     let tid = start_thread(&mut h).await;
@@ -3365,10 +3384,11 @@ async fn a_failed_activation_keeps_the_recovered_partial_on_disk() {
     let factory_gate = Arc::clone(&gate);
     let factory = move |session: Option<yi_agent_core::Session>,
                         cwd: &std::path::Path,
-                        mode: crate::thread_store::ThreadMode| {
+                        mode: crate::thread_store::ThreadMode,
+                        ctx: &crate::server::SessionAssembleContext| {
         if !factory_gate.is_armed() {
             // `thread/start` must succeed: the fixture needs a real thread id.
-            return build_test_agent(session, cwd, mode);
+            return build_test_agent(session, cwd, mode, ctx);
         }
         factory_gate.wait_if_armed();
         let _ = (session, cwd, mode);

@@ -68,10 +68,8 @@ pub(crate) mod runtime_binding;
 // 统一 `#[allow(unused_imports)]`：可达性是契约，不是死代码。
 #[allow(unused_imports)]
 pub(crate) use runtime_binding::{
-    SESSION_IS_LEAD, SESSION_PRESERVE_THINKING, current_session_is_lead,
-    current_session_preserve_thinking, home_dir, instance_home_dir, production_factory,
-    production_factory_with_binding, project_key, skills_home_dir, with_session_is_lead,
-    with_session_preserve_thinking,
+    home_dir, instance_home_dir, production_factory, production_factory_with_binding, project_key,
+    skills_home_dir,
 };
 
 pub(crate) mod rpc_io;
@@ -182,12 +180,10 @@ pub(crate) use turn::{
 pub(crate) use assembly::attach_cwd_runtime;
 #[allow(unused_imports)]
 pub(crate) use assembly::{
-    RuntimeTooling, SESSION_EXTRA_ROOTS, SESSION_MODEL_REF, SESSION_REASONING_EFFORT,
-    attach_cwd_runtime_with, attach_persistent_mode, attached_runtimes, build_runtime_tooling,
-    current_session_extra_roots, current_session_model_ref, current_session_reasoning_effort,
-    detach_unused_runtimes, rebuild_thread_agent_with_theme, register_theme_tool,
-    registry_with_theme_tool, with_session_extra_roots, with_session_model_ref,
-    with_session_reasoning_effort, wrap_for_delegation,
+    RuntimeTooling, SessionAssembleContext, attach_cwd_runtime_with, attach_persistent_mode,
+    attached_runtimes, build_runtime_tooling, detach_unused_runtimes,
+    rebuild_thread_agent_with_theme, register_theme_tool, registry_with_theme_tool,
+    wrap_for_delegation,
 };
 
 /// 决定「这个项目的 runtime 现在能不能回收」所需的全部事实。

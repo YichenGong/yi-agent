@@ -122,6 +122,7 @@ where
             Option<yi_agent_core::Session>,
             &Path,
             crate::thread_store::ThreadMode,
+            &crate::server::SessionAssembleContext,
         ) -> anyhow::Result<BuiltAgent>
         + Send
         + Sync
@@ -1132,7 +1133,7 @@ where
                 }
             } => {
                 // 动作在主循环里串行执行。与 `lead_actions` 同一约束:不另起任务。
-                let build_agent_fn = |session, cwd: &Path, mode| build_agent(session, cwd, mode);
+                let build_agent_fn = |session, cwd: &Path, mode, ctx: &crate::server::SessionAssembleContext| build_agent(session, cwd, mode, ctx);
                 let mut ctx = PeerActionCtx {
                     threads: &mut threads,
                     pending_activation: &mut pending_activation,
@@ -1187,7 +1188,7 @@ where
                 }
                 // 动作在主循环里串行执行:它要改 `threads` / 磁盘,而这两样都是
                 // 本循环独占的局部量。执行器只借用它们,不另起任务。
-                let build_agent_fn = |session, cwd: &Path, mode| build_agent(session, cwd, mode);
+                let build_agent_fn = |session, cwd: &Path, mode, ctx: &crate::server::SessionAssembleContext| build_agent(session, cwd, mode, ctx);
                 let mut ctx = LeadActionCtx {
                     project_key: req.project_key.clone(),
                     from_lead_thread_id: req.from_lead_thread_id.clone(),
