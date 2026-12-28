@@ -26,17 +26,17 @@
 **Files:**
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs`
 
-- [ ] **Step 1: 写失败单测（验证读路径不建空库、WAL 即时可见、删库后重建表）**
+- [x] **Step 1: 写失败单测（验证读路径不建空库、WAL 即时可见、删库后重建表）**
   在 `thread_db.rs` 的 `mod tests`（L994+）新增三个测试：
   - `read_methods_do_not_create_db_file`：对空临时目录的 `ThreadDb` 依次调用 `has_thread_data`、`read_tail`、`read_before`、`read_after`、`read_all_items`、`read_page_meta`、`load_full`、`contains_item_id`、`read_item_by_id`，断言返回空/`false`/`None` 且 `!db_path.exists()`。
   - `read_sees_concurrent_wal_write_immediately`：连续 `append_turn` 两次，每次紧接 `read_tail` 与 `load_full`，断言立即可见新 turn（验证无 `?immutable=1` 导致读旧快照）。
   - `schema_init_recovers_if_db_removed`：`append_turn` 写入一次使路径进入 `INITIALIZED_DBS`，然后删除 `threads.db`（及 `-wal`/`-shm`），再次 `append_turn` 并 `load_full`，断言自动重建表并写入成功。
 
-- [ ] **Step 2: 运行单测确认基线失败**
+- [x] **Step 2: 运行单测确认基线失败**
   Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(read_methods_do_not_create_db_file)'`
   Expected: FAIL（当前 `open_conn()` 会创建空的 `threads.db`）。
 
-- [ ] **Step 3: 实现 `INITIALIZED_DBS`、`open_read_only_live` 与读方法迁移**
+- [x] **Step 3: 实现 `INITIALIZED_DBS`、`open_read_only_live` 与读方法迁移**
   在 `yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs`：
   1. 添加进程级 `static INITIALIZED_DBS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));`。
   2. 修改 `open_conn(&self)`（L299-335）：
@@ -50,11 +50,11 @@
   5. 将 10 个只读方法（`read_tail`, `read_before`, `read_after`, `read_all_items`, `read_page_meta`, `load_full`, `contains_item_id`, `read_item_by_id`, `has_thread_data`, `read_turn_timings`）全部改为通过 `open_read_only_live(&self.path)` 获取连接；遇到 `Ok(None)` 或 `no such table` 时直接返回空结果。
   6. 保持 `DbPageResult::empty()` 辅助方法（若不存在则新增）与 `DbFullThread::empty()`。
 
-- [ ] **Step 4: 运行 `thread_db` 全量测试验证通过**
+- [x] **Step 4: 运行 `thread_db` 全量测试验证通过**
   Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(thread_db::)'`
   Expected: PASS。
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
   ```bash
   git add yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs
   git commit -m "perf(app-server): use read-only connections and one-time DDL init in ThreadDb"
@@ -67,11 +67,11 @@
 **Files:**
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/workspace_index.rs`
 
-- [ ] **Step 1: 写单测验证缓存命中与外部覆写自动失效**
+- [x] **Step 1: 写单测验证缓存命中与外部覆写自动失效**
   在 `workspace_index.rs` 的 `mod tests` 新增：
   - `list_hits_memory_cache_and_refreshes_on_external_write`：通过 `WorkspaceIndex::add` 写入目录 → `list()` 命中缓存 → 直接用 `std::fs::write` 写入新 JSON（不同内容/长度）→ 再次 `list()` 立即返回外部新内容；再删除文件 → `list()` 返回空列表。
 
-- [ ] **Step 2: 在 `WorkspaceIndex` 实现 `RwLock<Option<CachedWorkspaces>>`**
+- [x] **Step 2: 在 `WorkspaceIndex` 实现 `RwLock<Option<CachedWorkspaces>>`**
   在 `yi-agent-rs/crates/yi-agent-app-server/src/workspace_index.rs`：
   1. 定义 `#[derive(Clone, Copy, PartialEq, Eq)] struct FileStamp { mtime: Option<SystemTime>, len: u64 }` 及 `fn file_stamp(path: &Path) -> Option<FileStamp>`。
   2. 在 `WorkspaceIndex` 增加 `cache: std::sync::RwLock<Option<(Option<FileStamp>, WorkspacesFile)>>`（`new` 中初始化为 `RwLock::new(None)`）。
@@ -82,11 +82,11 @@
   4. 改造 `write(&self, file: &WorkspacesFile) -> std::io::Result<()>`：
      - `write_atomic` 成功后立即以 `(file_stamp(&self.path), file.clone())` 更新 `self.cache`。
 
-- [ ] **Step 3: 运行 `workspace_index` 全部测试验证通过**
+- [x] **Step 3: 运行 `workspace_index` 全部测试验证通过**
   Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(workspace_index::)'`
   Expected: PASS（原有 21 个 + 新增测试全部通过）。
 
-- [ ] **Step 4: Commit Task 2**
+- [x] **Step 4: Commit Task 2**
   ```bash
   git add yi-agent-rs/crates/yi-agent-app-server/src/workspace_index.rs
   git commit -m "perf(app-server): cache workspaces.json in memory with file stamp validation"
@@ -104,16 +104,16 @@
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/rpc/thread/lifecycle/resume.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/rpc/thread/lifecycle/delete.rs`
 
-- [ ] **Step 1: 新增 `ThreadStore::meta_exists` 与 `has_fast_files`**
+- [x] **Step 1: 新增 `ThreadStore::meta_exists` 与 `has_fast_files`**
   在 `thread_store/mod.rs`（L295 附近）添加：
   - `pub fn meta_exists(&self, id: &str) -> bool { valid_id(id) && self.meta_path(id).exists() }`
   - `pub(crate) fn exists_without_db(&self, id: &str) -> bool { valid_id(id) && (self.meta_path(id).exists() || self.log_path(id).exists()) }`
 
-- [ ] **Step 2: 写失败单测（验证反向索引命中、删除失效、两阶段不误建 DB）**
+- [x] **Step 2: 写失败单测（验证反向索引命中、删除失效、两阶段不误建 DB）**
   在 `server/thread_index.rs` 的测试模块（或 `tests`）新增：
   - `find_thread_dir_caches_hit_and_invalidates_after_delete`：在 3 个临时 workspace 中建 1 个会话，首次 `find_thread_dir` 命中后验证另外 2 个目录未生成 `threads.db`；删除会话并调 `unregister_thread_dir` 后，再次 `find_thread_dir` 返回 `None`。
 
-- [ ] **Step 3: 实现 `THREAD_DIR_INDEX` 与维护钩子**
+- [x] **Step 3: 实现 `THREAD_DIR_INDEX` 与维护钩子**
   1. 在 `server/thread_index.rs`：
      - 新增 `static THREAD_DIR_INDEX: LazyLock<RwLock<HashMap<String, PathBuf>>>`（上限 50_000 条，超限 clear）。
      - 新增 `pub(crate) fn register_thread_dir(thread_id: &str, dir: &Path)` 与 `pub(crate) fn unregister_thread_dir(thread_id: &str)`。
@@ -128,11 +128,11 @@
      - `rpc/thread/lifecycle/resume.rs`：成功定位/加载后 `register_thread_dir`。
      - `rpc/thread/lifecycle/delete.rs`：成功删除后 `unregister_thread_dir`。
 
-- [ ] **Step 4: 运行测试验证**
+- [x] **Step 4: 运行测试验证**
   Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(find_thread_dir)'`
   Expected: PASS。
 
-- [ ] **Step 5: Commit Task 3**
+- [x] **Step 5: Commit Task 3**
   ```bash
   git add yi-agent-rs/crates/yi-agent-app-server/src/
   git commit -m "perf(app-server): add in-memory thread_id to workspace reverse index"
@@ -149,21 +149,21 @@
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/thread_store/tests.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/server/turn/persist.rs`
 
-- [ ] **Step 1: 写失败单测**
+- [x] **Step 1: 写失败单测**
   在 `thread_store/tests.rs` 新增：
   - `meta_exists_does_not_open_or_create_sqlite`：对新 UUID 调 `store.meta_exists("new-id")` 返回 `false` 且 `!store.root().join("threads.db").exists()`。
   - `record_turn_finished_merges_last_item_touch_and_completion_in_one_write`：创建会话后调用 `record_turn_finished`，断言 `last_item_id`、`title`、`updated_at`、`last_completed_at` 一次性落盘；再次调用验证已有标题不被覆盖、较小 `completed_at` 不回退、已删除会话返回 `Ok(default)` 且不复活 `.meta.json`。
 
-- [ ] **Step 2: 替换 `start.rs:209` 并实现 `record_turn_finished`**
+- [x] **Step 2: 替换 `start.rs:209` 并实现 `record_turn_finished`**
   1. 在 `server/turn/start.rs:209` 将 `thread_store.load(&thread_id).ok().flatten().is_some()` 替换为 `thread_store.meta_exists(&thread_id)`。
   2. 在 `thread_store/meta.rs` 定义 `TurnFinishMeta<'a>`、`TurnFinishMetaResult` 与 `ThreadStore::record_turn_finished(&self, id: &str, update: TurnFinishMeta<'_>) -> io::Result<TurnFinishMetaResult>`（在 `thread_store/mod.rs` re-export），通过单次 `update_meta_with` 完成 `last_item_id`、`touch`、`mark_turn_completed` 三段逻辑。
   3. 在 `server/turn/persist.rs:200-232` 合并 `set_last_item_id` / `touch` / `mark_turn_completed` 为单次 `store.record_turn_finished(...)` 调用，保留既有错误日志与 `title_written` / `completed_at` 行为。
 
-- [ ] **Step 3: 运行 crate 测试与本地快速门禁**
+- [x] **Step 3: 运行 crate 测试与本地快速门禁**
   Run: `cd yi-agent-rs && cargo fmt --all && just test-crate yi-agent-app-server && just ci-fast`
   Expected: 全绿，零告警。
 
-- [ ] **Step 4: Commit Task 4**
+- [x] **Step 4: Commit Task 4**
   ```bash
   git add yi-agent-rs/crates/yi-agent-app-server/src/
   git commit -m "perf(app-server): skip redundant load on thread/start and coalesce turn-finish meta writes"
