@@ -54,6 +54,37 @@ describe("KanbanActivityModal", () => {
     expect(screen.getByRole("tooltip").textContent).toContain("无提交");
   });
 
+  it("reserves top space so the Sunday-row (row 0) tooltip is not clipped by the scroll container", () => {
+    render(
+      <KanbanActivityModal
+        open={true}
+        project="/repo/yi-agent"
+        days={{}}
+        onClose={() => {}}
+        today={fixedToday}
+      />,
+    );
+
+    // 2026-12-27 是 2026-12-28 所在周（最后一周）的周日，即 row 0。
+    const sundayCell = screen.getByTestId("heatmap-cell-2026-12-27");
+    fireEvent.mouseEnter(sundayCell);
+
+    const tooltip = screen.getByRole("tooltip");
+    // 第 0 行的 tooltip 以 -translate-y-full 向上弹出，top 相对网格为 -8px。
+    expect(tooltip.style.top).toBe("-8px");
+
+    // overflow-x-auto 会连带把 overflow-y 变成 auto，因此滚动容器必须预留
+    // 顶部空间：pt-5 (20px) + 月份头 (16px + mb 4px) + (-8px) = 32px >= 0，
+    // 再减去 tooltip 自身高度 (~21px) 后仍不会被裁切。
+    const scroller = tooltip.closest(".overflow-x-auto");
+    expect(scroller).not.toBeNull();
+    expect(scroller?.className).toContain("pt-5");
+    const tooltipTopInScroller =
+      20 /* pt-5 */ + 20 /* 月份头 h-[16px] + mb-[4px] */ +
+      Number.parseFloat(tooltip.style.top);
+    expect(tooltipTopInScroller).toBeGreaterThanOrEqual(0);
+  });
+
   it("closes on Escape key, backdrop click, and close button", () => {
     const onClose = vi.fn();
     render(

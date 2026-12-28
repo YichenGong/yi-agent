@@ -215,9 +215,11 @@ export function KanbanActivityModal({
 
         {/* 热力图网格 */}
         <div className="mt-4 rounded-lg border border-line bg-surface/60 p-3.5">
+          {/* 滚动容器顶部预留 pt-5：overflow-x-auto 会让 overflow-y 也变成 auto，
+              row 0（周日）的 tooltip 向上弹出时必须留出足够空间，否则会被裁切。 */}
           <div
             ref={scrollRef}
-            className="overflow-x-auto pb-1"
+            className="overflow-x-auto pt-5 pb-1"
             onMouseLeave={() => setHoveredCell(null)}
           >
             <div className="inline-flex items-start gap-2">
@@ -328,7 +330,7 @@ export function KanbanActivityModal({
                         left: tooltipLeftPx,
                         top: tooltipTopPx,
                       }}
-                      className={`pointer-events-none absolute z-10 -translate-y-full whitespace-nowrap rounded border border-line-strong bg-raised px-2 py-1 text-[11px] text-fg shadow-md ${tooltipAlignClass}`}
+                      className={`pointer-events-none absolute z-10 -translate-y-full whitespace-nowrap rounded border border-line-strong bg-raised px-2 py-1 text-[11px] leading-none text-fg shadow-md ${tooltipAlignClass}`}
                     >
                       {tooltipText}
                     </div>
