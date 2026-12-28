@@ -83,12 +83,10 @@ function makeRequiredOnlyActions(): WorkspaceActions {
 }
 
 describe("WorkspaceActionsContext", () => {
-  it("useOptionalWorkspaceActions returns null with no provider", () => {
+  it("useOptionalWorkspaceActions returns null and useWorkspaceActions throws with no provider", () => {
     const { result } = renderHook(() => useOptionalWorkspaceActions());
     expect(result.current).toBeNull();
-  });
 
-  it("useWorkspaceActions throws a clear error with no provider", () => {
     // React logs the render error itself; keep the suite output pristine.
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -100,23 +98,9 @@ describe("WorkspaceActionsContext", () => {
     }
   });
 
-  it("passes the full action table through by reference", () => {
-    const actions = makeActions();
-    const { result } = renderHook(() => useWorkspaceActions(), {
-      wrapper: ({ children }) => (
-        <WorkspaceActionsProvider value={actions}>{children}</WorkspaceActionsProvider>
-      ),
-    });
-
+  it("passes the action table through by reference and keeps omitted capabilities undefined", () => {
     // Identity, not deep equality: the context must not clone or rebuild the
     // table, or every consumer would re-render on each provider render.
-    expect(result.current).toBe(actions);
-    expect(result.current.onSelect).toBe(actions.onSelect);
-    expect(result.current.onDeleteGroup).toBe(actions.onDeleteGroup);
-    expect(result.current.onUnlinkFolder).toBe(actions.onUnlinkFolder);
-  });
-
-  it("useOptionalWorkspaceActions resolves the provided table", () => {
     const actions = makeActions();
     const { result } = renderHook(() => useOptionalWorkspaceActions(), {
       wrapper: ({ children }) => (
@@ -124,30 +108,30 @@ describe("WorkspaceActionsContext", () => {
       ),
     });
     expect(result.current).toBe(actions);
-  });
+    expect(result.current?.onSelect).toBe(actions.onSelect);
+    expect(result.current?.onDeleteGroup).toBe(actions.onDeleteGroup);
+    expect(result.current?.onUnlinkFolder).toBe(actions.onUnlinkFolder);
 
-  it("omitted capability members resolve to undefined (hide-the-entry contract)", () => {
+    cleanup();
     // Task 12 wires `prop ?? actions?.onX` and renders an entry only when the
     // resulting callback exists. A provider that omits a capability must
     // therefore surface `undefined`, not a throwing or fallback function.
-    const actions = makeRequiredOnlyActions();
-    const { result } = renderHook(() => useOptionalWorkspaceActions(), {
+    const requiredOnly = makeRequiredOnlyActions();
+    const { result: required } = renderHook(() => useWorkspaceActions(), {
       wrapper: ({ children }) => (
-        <WorkspaceActionsProvider value={actions}>{children}</WorkspaceActionsProvider>
+        <WorkspaceActionsProvider value={requiredOnly}>{children}</WorkspaceActionsProvider>
       ),
     });
-
-    const supplied = result.current;
-    expect(supplied).toBe(actions);
-    expect(supplied?.onSetLeadAvatar).toBeUndefined();
-    expect(supplied?.onBatchDelete).toBeUndefined();
-    expect(supplied?.onBatchTogglePin).toBeUndefined();
-    expect(supplied?.onBatchSetTag).toBeUndefined();
-    expect(supplied?.onBatchFork).toBeUndefined();
-    expect(supplied?.onOpenKanban).toBeUndefined();
-    expect(supplied?.onAddKanban).toBeUndefined();
-    expect(supplied?.onRemoveKanban).toBeUndefined();
+    expect(required.current).toBe(requiredOnly);
+    expect(required.current.onSetLeadAvatar).toBeUndefined();
+    expect(required.current.onBatchDelete).toBeUndefined();
+    expect(required.current.onBatchTogglePin).toBeUndefined();
+    expect(required.current.onBatchSetTag).toBeUndefined();
+    expect(required.current.onBatchFork).toBeUndefined();
+    expect(required.current.onOpenKanban).toBeUndefined();
+    expect(required.current.onAddKanban).toBeUndefined();
+    expect(required.current.onRemoveKanban).toBeUndefined();
     // Required members are unaffected: the gate is per-capability, not global.
-    expect(supplied?.onSelect).toBe(actions.onSelect);
+    expect(required.current.onSelect).toBe(requiredOnly.onSelect);
   });
 });

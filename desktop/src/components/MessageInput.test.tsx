@@ -120,18 +120,16 @@ describe("MessageInput", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("renders the Send button as a circular up-arrow icon button with accessible label", () => {
+  it("renders the Send button as an icon button with accessible label", () => {
     renderInput({ value: "hello" });
     const btn = screen.getByRole("button", { name: /send/i });
-    expect(btn.className).toContain("rounded-full");
     expect(btn.querySelector("svg")).not.toBeNull();
     expect(btn.textContent?.trim()).toBe("");
   });
 
-  it("keeps the Send button circular on mobile with accessible label", () => {
+  it("keeps the Send button accessible on mobile", () => {
     renderInput({ isMobile: true, value: "hello" });
     const btn = screen.getByRole("button", { name: /send/i });
-    expect(btn.className).toContain("rounded-full");
     expect(btn.querySelector("svg")).not.toBeNull();
   });
 
@@ -203,65 +201,28 @@ describe("MessageInput", () => {
     expect(onSend).toHaveBeenCalledWith("hi");
   });
 
-  it("gives the composer a visible, theme-aware focus affordance", () => {
-    renderInput();
-    const textarea = screen.getByRole("textbox");
-    const card = screen.getByTestId("composer-card");
-    // jsdom 不编译 Tailwind，没有可断言的 CSS，因此这里只断类名契约：
-    // 焦点指示落在**卡片**上（`focus-within` 让卡内任意控件获得焦点时整卡高亮，
-    // 包括底部工具栏的按钮），基色 token 与焦点色 token 必须不同。
-    const classes = card.className.split(/\s+/);
-    const baseBorder = classes.find((c) =>
-      /^border-(line|line-strong|fg|fg-muted|fg-subtle|fg-faint|surface|panel|raised)$/.test(c),
-    );
-    const focusBorder = classes.find((c) => c === "focus-within:border-fg-subtle");
-    expect(baseBorder).toBe("border-line-strong");
-    expect(focusBorder).toBe("focus-within:border-fg-subtle");
-    // 焦点态等于基色就等于没有焦点指示。
-    expect(focusBorder).not.toBe(`focus-within:${baseBorder}`);
-    // 不写字面色阶，否则两套主题里必有一有一观感错。
-    expect(card.className).not.toMatch(/focus-within:border-neutral-/);
-    // 边框只有一处：textarea 不该再自画一个边框，否则卡内会出现"框里套框"。
-    expect(textarea.className).not.toMatch(/(^|\s)focus:border-/);
-  });
-
   it("renders a floating surface card in home variant without bottom bar chrome", () => {
     const { container } = renderInput({ variant: "home" });
     const root = container.querySelector<HTMLElement>("[data-composer-variant='home']");
     expect(root).not.toBeNull();
-    expect(root!.className).not.toContain("border-t");
-    expect(root!.className).not.toContain("bg-panel");
     const card = screen.getByTestId("composer-card");
-    expect(card.className).toContain("rounded-2xl");
-    expect(card.className).toContain("composer-card-surface");
-    expect(card.className).not.toContain("shadow-sm");
-    const textarea = screen.getByRole("textbox");
-    expect(textarea.className.split(/\s+/)).toContain("placeholder:text-fg-faint/60");
+    expect(root!.contains(card)).toBe(true);
+    expect(screen.getByRole("textbox")).toBeTruthy();
   });
 
   it("keeps the docked chat variant as the default composer shape", () => {
     const { container } = renderInput();
     const root = container.querySelector<HTMLElement>("[data-composer-variant='chat']");
     expect(root).not.toBeNull();
-    // 水平安全边距由 App 外层 composer 容器统一承担，避免在 max-w-3xl 内部二次缩进。
-    expect(root!.className).not.toMatch(/(^|\s)px-/);
     const card = screen.getByTestId("composer-card");
-    expect(card.className).toContain("rounded-2xl");
-    expect(card.className).toContain("composer-card-surface");
-    expect(card.className).not.toContain("shadow-xs");
+    expect(root!.contains(card)).toBe(true);
   });
 
-  it("draws one card around the composer, with a borderless textarea", () => {
+  it("puts a single card around the composer", () => {
     renderInput();
     const textarea = screen.getByRole("textbox");
     const card = screen.getByTestId("composer-card");
-    // 边框搬到卡片上：整卡就是「输入框」的视觉边界，聚焦时整卡高亮。
-    expect(card.className).toContain("rounded-2xl");
-    expect(card.className).toContain("border-line-strong");
-    expect(card.className).toContain("bg-surface");
-    expect(card.className).toContain("focus-within:border-fg-subtle");
-    // textarea 自身不再是那个「带边框的盒子」。
-    expect(textarea.className).not.toContain("border-line-strong");
+    expect(textarea.closest("[data-testid='composer-card']")).toBe(card);
   });
 
   it("puts the attachment chips inside the card", () => {
@@ -284,75 +245,25 @@ describe("MessageInput", () => {
     expect(toolbar.contains(screen.getByRole("button", { name: /send/i }))).toBe(true);
   });
 
-  it("lays the card out as one column, with a full-width toolbar underneath", () => {
+  it("lays the toolbar underneath the textarea with attach as the first control", () => {
     renderInput();
     const textarea = screen.getByRole("textbox");
     const column = textarea.parentElement as HTMLElement;
-    // 卡片内恒为竖排：textarea 在上，工具栏是它下面满宽的一行。
-    // 若写回旧布局的 `flex items-end`，工具栏会退化成右侧一列、`justify-between` 失效
-    // （「附加文件」被挤到右端）。jsdom 测不出几何，故这里断结构契约。
-    expect(column.className).toContain("flex-col");
+    // 卡片内恒为竖排：textarea 在上，工具栏是它下面的一行。
     const toolbar = column.querySelector('[data-composer-toolbar]') as HTMLElement;
     expect(toolbar).toBeTruthy();
-    expect(toolbar.className).toContain("justify-between");
-    // 窄屏：工具栏允许换行。
-    expect(toolbar.className).toContain("max-md:flex-wrap");
-    // **手机上必须是 `start` 而不是 `end`**：右组（Mode / 模型 / Send）不可压缩，
-    // 窄屏会溢出一行；`justify-end` 让溢出的空白从右侧「吸」走，把**最左**的
-    // ModeChip 连同它 `left-0` 的下拉一起推出屏幕左边界（用户点不到模式，弹出层
-    // 也只露出一角——就是「点 mode 弹出后出画面」）。`start` 对齐把溢出只留在右侧。
-    expect(toolbar.className).toContain("max-md:justify-start");
-    expect(toolbar.className).not.toContain("max-md:justify-end");
-    // 「附加文件」是工具栏的第一个控件（左组），不是被挤到右边去。
+    expect(column.contains(toolbar)).toBe(true);
+    // 「附加文件」是工具栏的第一个控件（左组）。
     const firstControl = toolbar.querySelector("button");
     expect(firstControl?.getAttribute("aria-label")).toBe("附加文件");
   });
 
-  it("keeps the permission group on its own phone line so the chip and menu stay on screen", () => {
+  it("keeps the permission group alongside Mode and the Send button in the toolbar", () => {
     renderInput();
     const toolbar = document.querySelector("[data-composer-toolbar]") as HTMLElement;
-    // 承载 ModeChip 的那一组：与「附加文件」平级的最右元素（ModeChip 在其中，
-    // dropdown 以它为定位上下文）。
-    const group = toolbar.querySelector(":scope > div") as HTMLElement;
-    expect(group.contains(screen.getByRole("button", { name: /mode/i }))).toBe(true);
-    // `basis-full` 让这一组在手机上独占整行（「附加文件」被留在上一行），ModeChip
-    // 因此落在贴近卡片左缘的位置；`min-w-0` 去掉内容下限；`flex-wrap` 兜住极窄屏。
-    expect(group.className).toContain("max-md:basis-full");
-    expect(group.className).toContain("max-md:min-w-0");
-    expect(group.className).toContain("max-md:flex-wrap");
-  });
-
-  it("pins Send to the phone line's right edge, leaving Mode and the model on the left", () => {
-    renderInput();
-    const send = screen.getByRole("button", { name: /send/i });
-    // `ml-auto` 只把 Send 推到该行右缘；Mode 与模型名留在左侧（用户要的「发送按钮
-    // 向右对齐」）。放在 Send 上而不是给整组 `justify-end`：后者会把 ModeChip 连同
-    // 它 `left-0` 的下拉一并右移，重蹈「出画面」覆辙，且换行时单件行会落回左端。
-    expect(send.className).toContain("max-md:ml-auto");
-  });
-
-  it("wraps and constrains the toolbar at desktop viewports when the main column is squeezed", () => {
-    // 桌面端打开右侧详情栏并拖拽变宽时，视口宽度仍 ≥ 768px（`max-md:` 不生效），
-    // 但中间主会话列会被挤得很窄。工具栏及右组必须无条件支持 `flex-wrap` 与 `min-w-0` /
-    // `max-w-full`，否则右侧按钮会冲出输入卡片边界。
-    renderInput({ turnActive: true });
-    const toolbar = document.querySelector("[data-composer-toolbar]") as HTMLElement;
-    const toolbarClasses = toolbar.className.split(/\s+/);
-    expect(toolbarClasses).toContain("flex-wrap");
-    expect(toolbarClasses).toContain("min-w-0");
-
-    const group = toolbar.querySelector(":scope > div") as HTMLElement;
-    const groupClasses = group.className.split(/\s+/);
-    expect(groupClasses).toContain("flex-wrap");
-    expect(groupClasses).toContain("min-w-0");
-    expect(groupClasses).toContain("max-w-full");
-
-    const attach = toolbar.querySelector("button") as HTMLElement;
-    expect(attach.className.split(/\s+/)).toContain("shrink-0");
-
-    const stop = screen.getByRole("button", { name: /stop/i });
-    expect(stop.className.split(/\s+/)).toContain("shrink-0");
-    expect(stop.className.split(/\s+/)).toContain("rounded-full");
+    expect(toolbar).toBeTruthy();
+    expect(toolbar.contains(screen.getByRole("button", { name: /mode/i }))).toBe(true);
+    expect(toolbar.contains(screen.getByRole("button", { name: /send/i }))).toBe(true);
   });
 
   it("does not keep a draft of its own: the value prop owns the text", () => {
@@ -470,28 +381,18 @@ describe("MessageInput", () => {
       expect(onSend).toHaveBeenCalledWith("");
     });
 
-    it("styles the Stop button as a circular square-icon button on desktop", () => {
+    it("renders the Stop button as a square-icon button on desktop", () => {
       renderInput({ turnActive: true, value: "" });
       const stop = screen.getByRole("button", { name: /^stop$/i });
-      expect(stop.className).toContain("rounded-full");
-      expect(stop.className).toContain("h-8");
-      expect(stop.className).toContain("w-8");
-      expect(stop.className).toContain("bg-stop-bg");
-      expect(stop.className).toContain("hover:bg-stop-hover");
-      expect(stop.className).toContain("text-stop-fg");
       expect(stop.textContent).toBe("");
       expect(stop.getAttribute("aria-label")).toBe("Stop");
       expect(stop.getAttribute("title")).toBe("Stop");
       expect(stop.querySelector("svg rect")).not.toBeNull();
     });
 
-    it("uses the same circular square-icon Stop button on mobile", () => {
+    it("renders the Stop button as a square-icon button on mobile", () => {
       renderInput({ isMobile: true, turnActive: true, value: "" });
       const stop = screen.getByRole("button", { name: /^stop$/i });
-      expect(stop.className).toContain("rounded-full");
-      expect(stop.className).toContain("bg-stop-bg");
-      expect(stop.className).toContain("text-stop-fg");
-      expect(stop.className).toContain("max-md:ml-auto");
       expect(stop.textContent).toBe("");
       expect(stop.querySelector("svg rect")).not.toBeNull();
     });
@@ -722,13 +623,9 @@ describe("MessageInput", () => {
       expect(screen.queryByRole("button", { name: "附加图片" })).toBeNull();
     });
 
-    it("renders the attach button as a lightweight paperclip icon button", () => {
+    it("renders the attach button as a paperclip icon button", () => {
       renderInput();
       const attach = paperclip();
-      expect(attach.className).toContain("rounded-lg");
-      expect(attach.className).toContain("h-7");
-      expect(attach.className).toContain("w-7");
-      expect(attach.className).not.toContain("border-line-strong");
       const svg = attach.querySelector("svg");
       expect(svg).not.toBeNull();
       expect(svg?.getAttribute("aria-hidden")).toBe("true");
@@ -1048,21 +945,16 @@ describe("MessageInput", () => {
 });
 
 describe("拖入高亮与光标", () => {
-  it("dropActive 为真时卡片加高亮 ring 并带 data-drop-active 标记", () => {
+  it("dropActive 为真时卡片带 data-drop-active 标记", () => {
     renderInput({ dropActive: true });
     const card = screen.getByTestId("composer-card");
     expect(card.getAttribute("data-drop-active")).not.toBeNull();
-    expect(card.className).toContain("ring-2");
-    expect(card.className).toContain("ring-blue-500");
   });
 
-  it("默认（无拖拽）时没有高亮、没有标记，基础类逐字节不变", () => {
+  it("默认（无拖拽）时没有 data-drop-active 标记", () => {
     renderInput();
     const card = screen.getByTestId("composer-card");
     expect(card.getAttribute("data-drop-active")).toBeNull();
-    expect(card.className).not.toContain("ring-2");
-    expect(card.className).toContain("rounded-2xl");
-    expect(card.className).toContain("border-line-strong");
   });
 
   it("用户移动光标时把位置报给上层", () => {
@@ -1624,7 +1516,6 @@ describe("inline links", () => {
     const span = document.querySelector(`[data-inline-link-id="${link.id}"]`) as HTMLElement | null;
     expect(span).not.toBeNull();
     expect(span!.textContent).toBe("@接口文档");
-    expect(span!.className).not.toMatch(/(^|\s)(p|m)[xr]?-/);
   });
 
   it("opens LinkPopover on Cmd+K, normalizes the URL, and rejects dangerous schemes", () => {

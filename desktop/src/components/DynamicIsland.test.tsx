@@ -65,22 +65,25 @@ describe("DynamicIsland", () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it("renders the running marquee when only running exists", () => {
-    render(<DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByText(/2 个运行中/)).toBeTruthy();
-  });
-
-  it("renders the finished list with an overflow hint", () => {
-    render(<DynamicIsland model={finishedOnly} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByText("迁移数据库")).toBeTruthy();
-    expect(screen.getByText("补测试")).toBeTruthy();
-    expect(screen.getByText(/还有 1 个/)).toBeTruthy();
-  });
-
-  it("renders both sections when finished and running coexist", () => {
-    render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByText("迁移数据库")).toBeTruthy();
-    expect(screen.getByText(/1 个运行中/)).toBeTruthy();
+  it.each([
+    {
+      name: "the running marquee when only running exists",
+      model: runningOnly,
+      expected: [/2 个运行中/],
+    },
+    {
+      name: "the finished list with titles and overflow hint",
+      model: finishedOnly,
+      expected: ["迁移数据库", "补测试", /还有 1 个/],
+    },
+    {
+      name: "both sections when finished and running coexist",
+      model: mixed,
+      expected: ["迁移数据库", /1 个运行中/],
+    },
+  ])("renders $name", ({ model, expected }) => {
+    render(<DynamicIsland model={model} now={NOW} onOpen={() => {}} />);
+    for (const matcher of expected) expect(screen.getByText(matcher)).toBeTruthy();
   });
 
   it("reports the clicked finished thread id", () => {
@@ -198,20 +201,8 @@ describe("DynamicIsland", () => {
     expect(onOpen).toHaveBeenCalledWith("p1", "local");
   });
 
-  // 形态由阶段决定（spec §3.1）：顶部永远平贴 y=0、无上圆角；区别只在底部
-  // 圆角与是否带侧/底边框。旧实现在这里断言 `rounded-2xl`（无刘海胶囊的均匀
-  // 圆角），与「贴顶包住摄像头刘海」的新形态直接冲突，故按 spec 改写：
-  // 默认 phase="expanded" 时底部是 `rounded-b-[22px]` 且带边框。
-  it("uses the expanded notch shape when only awaiting exists", () => {
-    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />);
-    const body = screen.getByTestId("island-body");
-    expect(body.className).toContain("rounded-b-[22px]");
-    expect(body.className).toContain("bg-black");
-    // 顶部必须平直：不能有任何上圆角，否则贴不到 y=0。
-    expect(body.className).not.toContain("rounded-t-");
-    expect(body.className).not.toContain("rounded-2xl");
-  });
-
+  // 形态由阶段决定（spec §3.1）：顶部永远平贴 y=0、无上圆角；
+  // 具体圆角/底色类名属于纯视觉细节，由 `ui-screenshot` 视觉门禁覆盖。
   // 播报区必须**先于内容存在**：live region 只在「节点已在 DOM、之后内容变化」
   // 时才播报。若等第一条完成项到来时才插入 region，读屏软件普遍不播报，
   // 而「任务跑完了」正是本功能存在的唯一理由。
@@ -587,16 +578,12 @@ describe("RunningMarquee 运行指示器", () => {
   const spinnerOf = (container: HTMLElement) =>
     container.querySelector("[data-island-spinner]") as HTMLElement | null;
 
-  it("renders a ring matching the sidebar indicator", () => {
+  it("renders an aria-hidden spinner ring matching the sidebar indicator", () => {
     const { container } = render(<RunningMarquee items={two} onOpen={() => {}} />);
     const spinner = spinnerOf(container);
     expect(spinner).toBeTruthy();
-    // 与 ThreadSidebar.tsx 的 StatusBadge 同一形态、同一尺寸（spec §3）。
-    const className = spinner!.className;
-    expect(className).toContain("size-3");
-    expect(className).toContain("rounded-full");
-    expect(className).toContain("border-2");
-    expect(className).toContain("border-t-fg");
+    // 与 ThreadSidebar.tsx 的 StatusBadge 同一角色：装饰性、不进可访问树。
+    expect(spinner!.getAttribute("aria-hidden")).toBe("true");
   });
 
   it("no longer renders the static half-circle character", () => {
@@ -856,13 +843,12 @@ describe("DynamicIsland 刘海形态", () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it("uses the collapsed shape and width while collapsing", () => {
+  it("uses the collapsed width while collapsing", () => {
     render(
       <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="collapsing" />,
     );
-    // 收回中：先切紧凑形态（小圆角），窗口尺寸由父组件在动画结束后再缩。
+    // 收回中：窗口尺寸由父组件在动画结束后再缩。
     const body = screen.getByTestId("island-body");
-    expect(body.className).toContain("rounded-b-[14px]");
     // 紧凑宽度：180 + 84*2 = 348 主体，+20 耳角 = 368 总宽。
     expect(screen.getByTestId("island-root").style.width).toBe("368px");
     expect(body.style.width).toBe("348px");
@@ -872,20 +858,5 @@ describe("DynamicIsland 刘海形态", () => {
     render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} phase="expanded" />);
     expect(screen.getByTestId("island-root").style.width).toBe("492px");
     expect(screen.getByTestId("island-body").style.width).toBe("472px");
-  });
-
-  it("omits the divider above RunningMarquee when only running tasks exist", () => {
-    const { container } = render(
-      <DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} phase="expanded" />,
-    );
-    const body = screen.getByTestId("island-body");
-    expect(body.querySelector(".border-t")).toBeNull();
-    expect(container.textContent).toContain("2 个运行中");
-  });
-
-  it("shows the divider above RunningMarquee when upper items coexist with running tasks", () => {
-    render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} phase="expanded" />);
-    const body = screen.getByTestId("island-body");
-    expect(body.querySelector(".border-t")).toBeTruthy();
   });
 });

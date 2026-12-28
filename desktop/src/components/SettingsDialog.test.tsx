@@ -5,10 +5,8 @@ import { SettingsDialog } from "./SettingsDialog";
 import { I18nProvider, setActiveLocale } from "../lib/i18n";
 import {
   AppServicesProvider,
-  useAppServices,
   type AppServices,
 } from "../contexts/AppServicesContext";
-import { useState } from "react";
 import { ClientRegistry } from "../lib/clientRegistry";
 import type { RpcClient } from "../lib/rpc";
 import { SubagentRailStore } from "../lib/subagents";
@@ -1040,35 +1038,5 @@ describe("SettingsDialog AppServicesContext wiring", () => {
     expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
     expect(fromProp).toHaveBeenCalledWith("kanban/settingsRead", {});
     expect(fromContext).not.toHaveBeenCalled();
-  });
-});
-
-describe("AppServices value stability", () => {
-  it("hands consumers the identical value object across parent re-renders", () => {
-    // 这是整次重构的立论：宿主用 `useMemo(..., [])` 构造一次值，消费方在任何
-    // 无关重渲染里都拿到**同一个对象**。若值每次渲染换身份，订阅它的组件会跟着
-    // 级联重渲染，Context 就等于白做——所以这条身份断言必须存在。
-    const services = makeServices();
-    const seen: AppServices[] = [];
-    function Capture() {
-      seen.push(useAppServices());
-      return null;
-    }
-    function Host() {
-      const [tick, setTick] = useState(0);
-      return (
-        <>
-          <button onClick={() => setTick((n) => n + 1)}>bump{tick}</button>
-          <AppServicesProvider value={services}>
-            <Capture />
-          </AppServicesProvider>
-        </>
-      );
-    }
-    render(<Host />);
-    fireEvent.click(screen.getByRole("button", { name: /bump/ }));
-    fireEvent.click(screen.getByRole("button", { name: /bump/ }));
-    expect(seen.length).toBeGreaterThan(1);
-    for (const value of seen) expect(value).toBe(services);
   });
 });

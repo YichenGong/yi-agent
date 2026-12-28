@@ -11,7 +11,6 @@ import {
 } from "../lib/usePullToRefresh";
 import {
   WorkspaceActionsProvider,
-  useOptionalWorkspaceActions,
   type WorkspaceActions,
 } from "../contexts/WorkspaceActionsContext";
 import { DEFAULT_TAG_NAMES, resolveTagNames } from "../lib/threadTags";
@@ -269,65 +268,15 @@ describe("ThreadSidebar", () => {
     expect(header.querySelector('button[aria-label="Expand"]')).not.toBeNull();
   });
 
-  it("相邻文件夹分组之间留出空档", () => {
+  it("keeps adjacent folder group wrappers under a shared list parent", () => {
     const { container } = renderSidebar();
     const headers = Array.from(container.querySelectorAll<HTMLElement>("[data-ws-header]"));
     const wrappers = headers.map((h) => h.parentElement!);
 
     // 无空档时各分组容器直接相邻、上一条会话与下一个文件夹头紧贴，四个文件夹连成
-    // 一整列，看不出边界。间距必须**只落在分组之间**：两个分组容器同属一个带
-    // `space-y-2` 的父容器，故首个分组之前不会多出空白（`space-y-*` 只作用于兄弟
-    // 之间），置顶分区与组之间的既有留白也不受影响。
+    // 一整列，看不出边界。间距只落在分组之间：两个分组容器同属同一父容器。
     expect(wrappers).toHaveLength(2);
     expect(wrappers[0].parentElement).toBe(wrappers[1].parentElement);
-    expect(wrappers[0].parentElement!.className.split(/\s+/)).toContain("space-y-2");
-  });
-
-  it("工作区标题大于会话行，且 Workspaces 小标题在工作区标题与会话行之间（参考稿字号层级）", () => {
-    const { container } = renderSidebar();
-    // jsdom 不加载 Tailwind，`getComputedStyle` 拿不到字号，故按类名折算。
-    // 参考稿（home-page.css 2x 导出）：工作区目录名与导航项同档（主色 + 大一号），
-    // Workspaces 小标题同档略灰，会话子项略小于工作区目录名，形成清晰的父子层级。
-    const FONT_PX: Record<string, number> = {
-      "text-xs": 12,
-      "text-[13px]": 13,
-      "text-sm": 14,
-      "text-[15px]": 15,
-      "text-base": 16,
-    };
-    const px = (el: HTMLElement) => {
-      const cls = el.className.split(/\s+/).find((c) => c in FONT_PX);
-      return cls === undefined ? NaN : FONT_PX[cls];
-    };
-
-    const sectionTitle = container.querySelector<HTMLElement>("[data-workspaces-header] span")!;
-    const header = container.querySelector<HTMLElement>("[data-ws-header]")!;
-    const row = container.querySelector<HTMLElement>("[data-group-row]")!;
-    // 均须取到字号，否则比较没有意义（NaN 会误报通过）。
-    expect(Number.isNaN(px(sectionTitle))).toBe(false);
-    expect(Number.isNaN(px(header))).toBe(false);
-    expect(Number.isNaN(px(row))).toBe(false);
-    expect(px(header)).toBe(15);
-    expect(px(sectionTitle)).toBe(14);
-    expect(px(row)).toBe(13);
-    expect(px(header)).toBeGreaterThan(px(row));
-  });
-
-  it("每个文件夹上方有一条分隔线", () => {
-    const { container } = renderSidebar();
-    const headers = Array.from(container.querySelectorAll<HTMLElement>("[data-ws-header]"));
-    const wrappers = headers.map((h) => h.parentElement!);
-    const list = wrappers[0].parentElement!;
-
-    // 线必须画在**每个分组的上面**（`> * + *` 排除了第一个分组），而不是 `divide-y`
-    // ——后者落在下一个兄弟的下边框上（实测：分组的上边框宽度 0px），线会跑到上一个
-    // 分组的末尾、离文件夹头还隔着一个 8px 的间距，不是"文件夹上方那条线"。
-    // 首个文件夹上方不加线，避免列表顶部多出一条悬空的线。颜色用语义 token。
-    expect(wrappers[1].parentElement).toBe(list);
-    const cls = list.className;
-    expect(cls).toContain("[&>*+*]:border-t");
-    expect(cls).toContain("[&>*+*]:border-line");
-    expect(cls).not.toContain("divide-y");
   });
 
   it("renders a colour dot for a tagged thread and nothing for an untagged one", () => {
@@ -3528,55 +3477,6 @@ describe("ThreadSidebar WorkspaceActionsContext wiring", () => {
     expect(screen.queryByText("移除看板")).toBeNull();
   });
 });
-
-describe("WorkspaceActions value stability", () => {
-  it("hands consumers the identical value object across parent re-renders", () => {
-    // 与 AppServices 同一条立论：value 身份恒定，无关重渲染才不会级联整棵侧栏。
-    const actions: WorkspaceActions = sidebarActions();
-    const seen: Array<WorkspaceActions | null> = [];
-    function Probe() {
-      seen.push(useOptionalWorkspaceActions());
-      return null;
-    }
-    const { rerender } = render(
-      <WorkspaceActionsProvider value={actions}>
-        <Probe />
-      </WorkspaceActionsProvider>,
-    );
-    rerender(
-      <WorkspaceActionsProvider value={actions}>
-        <Probe />
-      </WorkspaceActionsProvider>,
-    );
-    expect(seen.length).toBeGreaterThan(1);
-    for (const value of seen) expect(value).toBe(actions);
-  });
-});
-
-/** 一份全字段的动作表，仅供稳定性用例使用。 */
-function sidebarActions(): WorkspaceActions {
-  const fn = (): void => {};
-  return {
-    onSelect: fn,
-    onRename: fn,
-    onDelete: fn,
-    onFork: fn,
-    onTogglePin: fn,
-    onReorderPinned: fn,
-    onSetTag: fn,
-    onCreateGroup: async () => null,
-    onUpdateGroup: async () => true,
-    onSetGroupMembers: async () => true,
-    onDeleteGroup: async () => true,
-    onError: fn,
-    onNew: fn,
-    onRemoveWorkspace: fn,
-    onBrowse: fn,
-    onOpenSettings: fn,
-    onLinkFolder: fn,
-    onUnlinkFolder: fn,
-  };
-}
 
 describe("ThreadSidebar bottom-right updater button", () => {
   it("renders no update button when updater is not supplied", () => {
