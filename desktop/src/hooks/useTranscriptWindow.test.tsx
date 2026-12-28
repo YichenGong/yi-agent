@@ -459,4 +459,47 @@ describe("useTranscriptWindow: 贴底意图要让窗口回到尾部", () => {
     expect(last.following).toBe(true);
     expect(last.end).toBe(3000);
   });
+
+  it("贴底跟随且折叠后挂载区矮于视口（gapTopPx=0）时窗口稳定停在尾部不乒乓", async () => {
+    const itemCount = 232;
+    let following = true;
+    const book = createHeightBook(40);
+    externalBook = book;
+    measure = () =>
+      edge({
+        first: Math.max(0, last.start),
+        last: Math.max(0, last.end - 1),
+        gapTopPx: 0,
+        gapBottomPx: 0,
+        tailVisible: true,
+      });
+
+    render(<Harness itemCount={itemCount} following={() => following} />);
+    await tick(6);
+    expect(last).toEqual({
+      start: itemCount - DEFAULT_LIMITS.initialSize,
+      end: itemCount,
+      following: true,
+    });
+
+    // 反复触发 nudge，窗口必须纹丝不动停在尾部，绝不振荡到 [0, 159)
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        nudge();
+      });
+      await tick(4);
+      expect(last.end).toBe(itemCount);
+      expect(last.following).toBe(true);
+      expect(last.start).toBe(itemCount - DEFAULT_LIMITS.initialSize);
+    }
+
+    // 用户真实上滚离开底部后，仍能正常向上翻页
+    following = false;
+    await act(async () => {
+      nudge();
+    });
+    await tick(4);
+    expect(last.start).toBeLessThan(itemCount - DEFAULT_LIMITS.initialSize);
+    expect(last.following).toBe(false);
+  });
 });

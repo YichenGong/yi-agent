@@ -437,3 +437,50 @@ describe("nextWindow / 不变量", () => {
     }
   });
 });
+
+describe("nextWindow / 外部权威 following=true 禁止反向 up 翻页与裁尾", () => {
+  it("贴底跟随且挂载 DOM 矮于视口+buffer 时不触发 up 翻页、不裁尾、不乒乓", () => {
+    // 复现真实场景：itemCount=232 (> maxMounted=160)，已完结回合折叠导致末尾窗口
+    // 实际 DOM 高度不足，测得 gapTopPx >= -bufferPx，但滚动协调器仍报 following=true。
+    const itemCount = 232;
+    let w = nextWindow({
+      current: null,
+      itemCount,
+      limits: L,
+      visible: null,
+      following: true,
+    });
+    expect(w).toEqual({ start: itemCount - L.initialSize, end: itemCount, following: true });
+
+    for (let frame = 0; frame < 6; frame += 1) {
+      w = nextWindow({
+        current: w,
+        itemCount,
+        limits: L,
+        visible: { first: w.start, last: w.end - 1, gapTopPx: 0, gapBottomPx: 0 },
+        following: true,
+      });
+      expect(w.end).toBe(itemCount);
+      expect(w.following).toBe(true);
+      expect(w.start).toBe(itemCount - L.initialSize);
+    }
+  });
+
+  it("用户向上滚动令外部 following 变为 false 后，同样几何下正常向上翻页", () => {
+    const itemCount = 232;
+    const initial: WindowState = {
+      start: itemCount - L.initialSize,
+      end: itemCount,
+      following: true,
+    };
+    const paged = nextWindow({
+      current: initial,
+      itemCount,
+      limits: L,
+      visible: { first: initial.start, last: initial.end - 1, gapTopPx: 0, gapBottomPx: -2000 },
+      following: false,
+    });
+    expect(paged.start).toBe(Math.max(0, initial.start - L.pageSize));
+    expect(paged.following).toBe(false);
+  });
+});

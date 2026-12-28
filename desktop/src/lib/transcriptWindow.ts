@@ -201,7 +201,15 @@ export function nextWindow(input: NextWindowInput): WindowState {
       if (following) end = itemCount;
 
       const wanted = input.direction ?? null;
-      const up = edge !== null && start > 0 && edge.gapTopPx >= -limits.bufferPx;
+      // 调用方显式传入权威 `input.following === true`（滚动协调器确认用户正贴底跟随）时，
+      // 禁止因挂载区较矮（如回合折叠或大视口）触发向上翻页：否则 `following` 会被私自翻为
+      // false 并在超 maxMounted 时裁掉尾部 `end`，下一帧又被外部 `following: true` 拉回尾部，
+      // 形成 60fps 乒乓闪动。`input.following === undefined` 时保持旧调用点兼容。
+      const up =
+        input.following !== true &&
+        edge !== null &&
+        start > 0 &&
+        edge.gapTopPx >= -limits.bufferPx;
       const down = edge !== null && end < itemCount && edge.gapBottomPx >= -limits.bufferPx;
       // **一个周期只走一个方向**：两个方向同一帧各自加一页，会在窄视口里
       // 「上翻—下卸」互相抵消，表现为翻不动或来回抖。direction 显式给出时
