@@ -1,4 +1,5 @@
 import { t } from "../i18n";
+import geometry from "./geometry.json";
 import { islandModelIsEmpty, type IslandModel } from "./model";
 
 export interface ScreenNotchInfo {
@@ -15,13 +16,13 @@ export const DEFAULT_SCREEN_NOTCH: ScreenNotchInfo = {
   screenWidth: 0,
 };
 
-export const ISLAND_EAR_WIDTH_PX = 10;
-export const ISLAND_BODY_WIDTH_PX = 472;
+export const ISLAND_EAR_WIDTH_PX = geometry.earWidth;
+export const ISLAND_BODY_WIDTH_PX = geometry.bodyWidth;
 export const ISLAND_EXPANDED_WIDTH_PX = ISLAND_BODY_WIDTH_PX + ISLAND_EAR_WIDTH_PX * 2;
-export const COMPACT_WING_WIDTH_PX = 84;
-export const COMPACT_NO_NOTCH_BODY_WIDTH_PX = 200;
-export const COMPACT_MIN_HEIGHT_PX = 32;
-export const EXPANDED_NO_NOTCH_TOP_PADDING_PX = 10;
+export const COMPACT_WING_WIDTH_PX = geometry.compactWingWidth;
+export const COMPACT_NO_NOTCH_BODY_WIDTH_PX = geometry.compactNoNotchBodyWidth;
+export const COMPACT_MIN_HEIGHT_PX = geometry.compactMinHeight;
+export const EXPANDED_NO_NOTCH_TOP_PADDING_PX = geometry.expandedNoNotchTopPadding;
 
 export interface CompactSize {
   bodyWidth: number;

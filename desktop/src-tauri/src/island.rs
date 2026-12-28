@@ -10,12 +10,45 @@ use serde::{Deserialize, Serialize};
 /// 浮窗的窗口 label。
 pub const ISLAND_WINDOW: &str = "dynamic-island";
 
-/// 浮窗初始宽度。与前端收起态（无刘海）总宽 `220px` 一致：`apply_model`
-/// 推模型后立刻 `show()`，不等前端 resize，两处不一致会在每次「空闲 → 有内容」
-/// 的首次显示时看到一次横向跳变（spec §3.3）。展开/有刘海时的真实尺寸随后由
-/// 前端测量经 `island_resize` 设置。
-const INITIAL_WIDTH: f64 = 220.0;
-const INITIAL_HEIGHT: f64 = 32.0;
+/// 共享几何（`desktop/src/lib/island/geometry.json`）的 Rust 侧镜像。
+///
+/// TS (`desktop/src/lib/island/notch.ts`) 与 Rust 两端都从这一份 JSON 派生尺寸，
+/// 双端单测分别断言导出常量与解析值一致，跨端漂移不再靠注释口头约定。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // 字段镜像 geometry.json 全量；Rust 当前只消费首帧尺寸所需的两项，其余由契约单测钉住。
+struct IslandGeometry {
+    ear_width: f64,
+    body_width: f64,
+    compact_wing_width: f64,
+    compact_no_notch_body_width: f64,
+    compact_min_height: f64,
+    expanded_no_notch_top_padding: f64,
+}
+
+/// 共享几何文件的原文（编译期内嵌，零新增 Cargo 依赖）。
+const GEOMETRY_JSON: &str = include_str!("../../src/lib/island/geometry.json");
+
+/// 解析并缓存共享几何（`OnceLock`：只解析一次）。
+fn geometry() -> &'static IslandGeometry {
+    static GEOMETRY: std::sync::OnceLock<IslandGeometry> = std::sync::OnceLock::new();
+    GEOMETRY.get_or_init(|| {
+        serde_json::from_str(GEOMETRY_JSON).expect("geometry.json must parse as IslandGeometry")
+    })
+}
+
+/// 浮窗首帧尺寸 `(width, height)`，由共享 `geometry.json` 推导：
+/// 收起态（无刘海）总宽 = `compactNoNotchBodyWidth + 2 * earWidth`（220），
+/// 高 = `compactMinHeight`（32）。`apply_model` 推模型后立刻 `show()`，不等前端
+/// resize，两处不一致会在每次「空闲 → 有内容」的首次显示时看到一次横向跳变
+/// （spec §3.3）。展开/有刘海时的真实尺寸随后由前端测量经 `island_resize` 设置。
+fn initial_dimensions() -> (f64, f64) {
+    let g = geometry();
+    (
+        g.compact_no_notch_body_width + 2.0 * g.ear_width,
+        g.compact_min_height,
+    )
+}
 
 /// 屏幕几何缓存的存活时长（spec §2.3）：`island_resize` 在 2s 内重复触发时
 /// 复用上次探测结果，避免连续 resize 反复调 AppKit `NSScreen` API。
@@ -377,13 +410,14 @@ pub fn ensure_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
             return Ok(());
         }
 
+        let (initial_width, initial_height) = initial_dimensions();
         let window = tauri::WebviewWindowBuilder::new(
             app,
             ISLAND_WINDOW,
             tauri::WebviewUrl::App("island.html".into()),
         )
         .title("Dynamic Island")
-        .inner_size(INITIAL_WIDTH, INITIAL_HEIGHT)
+        .inner_size(initial_width, initial_height)
         .transparent(true)
         .decorations(false)
         .always_on_top(true)
@@ -407,7 +441,7 @@ pub fn ensure_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
         // 之前窗口留下的缓存（比如关了开关又打开时屏幕已经换过）。
         let info = sync_screen_info_cached(app, &window, true);
         if info.screen_width > 0.0 {
-            let (x, y) = position_for_notch(info.screen_width, INITIAL_WIDTH);
+            let (x, y) = position_for_notch(info.screen_width, initial_width);
             window.set_position(tauri::LogicalPosition::new(x, y))?;
         }
 
@@ -1272,18 +1306,112 @@ mod tests {
 
     #[test]
     fn initial_width_matches_the_compact_no_notch_width() {
-        // Rust 读不到 TS 常量，只能靠这条文本约定钉住。首帧窗口宽度必须是
-        // **收起态（无刘海）总宽** = COMPACT_NO_NOTCH_BODY_WIDTH_PX(200)
-        // + 2 * ISLAND_EAR_WIDTH_PX(10)，见 `desktop/src/lib/island/notch.ts`。
+        // 首帧窗口宽度必须是**收起态（无刘海）总宽** = compactNoNotchBodyWidth(200)
+        // + 2 * earWidth(10) = 220，高 = compactMinHeight(32)，均由共享
+        // `geometry.json` 推导（见 `desktop/src/lib/island/notch.ts` 的同源常量）。
         // 展开态与有刘海收起态的真实宽度随后由前端测量经 `island_resize` 设置，
-        // 所以这里不再钉展开态的 `ISLAND_BODY_WIDTH_PX`(472)。
+        // 所以这里不再钉展开态的 `bodyWidth`(472)。
+        assert_eq!(initial_dimensions(), (220.0, 32.0));
+        let g: IslandGeometry = serde_json::from_str(GEOMETRY_JSON).unwrap();
         assert_eq!(
-            INITIAL_WIDTH, 220.0,
-            "must match compact no-notch total width in notch.ts"
+            initial_dimensions(),
+            (
+                g.compact_no_notch_body_width + 2.0 * g.ear_width,
+                g.compact_min_height,
+            ),
+            "first-frame window size must derive from geometry.json"
         );
+    }
+
+    /// 几何单一真源双端校验（Rust 半）：`geometry.json` 必须被正确解析，且与前端
+    /// `notch.ts` 派生常量完全一致。TS 半在 `desktop/src/lib/island/contract.test.ts`。
+    #[test]
+    fn geometry_json_matches_the_frontend_constants() {
+        let g: IslandGeometry = serde_json::from_str(GEOMETRY_JSON).unwrap();
+        assert_eq!(g.ear_width, 10.0);
+        assert_eq!(g.body_width, 472.0);
+        assert_eq!(g.compact_wing_width, 84.0);
+        assert_eq!(g.compact_no_notch_body_width, 200.0);
+        assert_eq!(g.compact_min_height, 32.0);
+        assert_eq!(g.expanded_no_notch_top_padding, 10.0);
         assert_eq!(
-            INITIAL_HEIGHT, 32.0,
-            "must match COMPACT_MIN_HEIGHT_PX in notch.ts"
+            g.body_width + g.ear_width * 2.0,
+            492.0,
+            "expanded width = bodyWidth + 2 * earWidth (ISLAND_EXPANDED_WIDTH_PX)"
+        );
+    }
+
+    /// 跨端模型契约夹具（Rust 半）：同一份 `model-contract.json` 也被前端
+    /// `contract.test.ts` 消费，双端共同钉住 `IslandModel` / `ScreenNotchInfo` 的
+    /// wire 形态、缺省语义（缺 `slot` ⇒ `"local"`）与序列化往返键名。
+    #[test]
+    fn model_contract_json_round_trips_on_the_rust_side() {
+        const CONTRACT_JSON: &str = include_str!("../../src/lib/island/model-contract.json");
+        let contract: serde_json::Value = serde_json::from_str(CONTRACT_JSON).unwrap();
+
+        let full_raw = contract.get("fullModel").expect("fullModel sample");
+        let full: IslandModel = serde_json::from_value(full_raw.clone()).unwrap();
+        assert!(!full.is_empty(), "fullModel must not be empty");
+        assert_eq!(full.awaiting.len(), 1);
+        assert_eq!(full.awaiting[0].slot, "remote-a");
+        assert_eq!(full.awaiting[0].thread_id, "thread-await");
+        assert_eq!(full.awaiting[0].awaiting_since, 1_700_000_000_000);
+        assert_eq!(full.running.len(), 1);
+        assert_eq!(full.running[0].slot, "local");
+        assert_eq!(full.running[0].thread_id, "thread-run");
+        assert_eq!(full.finished.len(), 1);
+        assert_eq!(full.finished[0].slot, "remote-b");
+        assert_eq!(full.finished[0].thread_id, "thread-done");
+        assert_eq!(full.finished[0].outcome, "completed");
+        assert_eq!(full.finished[0].completed_at, 1_700_000_005_000);
+        assert_eq!(full.finished_overflow, 2);
+
+        // 序列化往返：键名必须与契约夹具逐键一致（camelCase wire 形态）。
+        let round_tripped = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            round_tripped, *full_raw,
+            "fullModel must survive a deserialize→serialize round trip unchanged"
+        );
+        assert!(round_tripped.get("finishedOverflow").is_some());
+        assert!(round_tripped["awaiting"][0].get("awaitingSince").is_some());
+        assert!(round_tripped["finished"][0].get("completedAt").is_some());
+        assert!(round_tripped["running"][0].get("threadId").is_some());
+
+        // 老版本模型缺 `slot`：三条目一律缺省为 "local"。
+        let legacy_raw = contract
+            .get("legacyModelWithoutSlot")
+            .expect("legacyModelWithoutSlot sample");
+        let legacy: IslandModel = serde_json::from_value(legacy_raw.clone()).unwrap();
+        assert_eq!(legacy.awaiting.len(), 1);
+        assert_eq!(legacy.running.len(), 1);
+        assert_eq!(legacy.finished.len(), 1);
+        assert_eq!(legacy.awaiting[0].slot, "local");
+        assert_eq!(legacy.running[0].slot, "local");
+        assert_eq!(legacy.finished[0].slot, "local");
+        assert_eq!(legacy.finished[0].outcome, "failed");
+
+        // 空模型：`is_empty()` 为真（窗口该隐藏）；序列化键名不变。
+        let empty_raw = contract.get("emptyModel").expect("emptyModel sample");
+        let empty: IslandModel = serde_json::from_value(empty_raw.clone()).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_value(&empty).unwrap(), *empty_raw);
+
+        // 屏幕刘海几何样本：双端 `ScreenNotchInfo` 同名同形。
+        let notch: crate::island_macos::ScreenNotchInfo =
+            serde_json::from_value(contract.get("notchScreen").unwrap().clone()).unwrap();
+        assert!(notch.has_notch);
+        assert_eq!(notch.notch_width, 180.0);
+        assert_eq!(notch.notch_height, 32.0);
+        assert_eq!(notch.screen_width, 1512.0);
+        let no_notch: crate::island_macos::ScreenNotchInfo =
+            serde_json::from_value(contract.get("noNotchScreen").unwrap().clone()).unwrap();
+        assert!(!no_notch.has_notch);
+        assert_eq!(no_notch.notch_width, 0.0);
+        assert_eq!(no_notch.notch_height, 0.0);
+        assert_eq!(no_notch.screen_width, 1440.0);
+        assert_eq!(
+            serde_json::to_value(notch).unwrap(),
+            *contract.get("notchScreen").unwrap()
         );
     }
 

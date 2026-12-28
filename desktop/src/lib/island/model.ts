@@ -75,18 +75,6 @@ export interface IslandInput {
 export const ISLAND_MAX_FINISHED = 3;
 
 /**
- * 岛的固定宽度（CSS px）。
- *
- * 为什么固定：宽度跟着内容走时，走马灯每 4 秒换一条标题就会真的 resize 一次
- * 窗口（ResizeObserver → island_resize → set_size），观感是「闪」。
- *
- * 取值 472 = 实测「完成 + 运行中并存、含 319px 长标题」的最大宽度，因此不缩窄
- * 任何现有布局。必须与两处保持一致：`island.html` 的 `#root` 宽度、
- * `desktop/src-tauri/src/island.rs` 的 `INITIAL_WIDTH`。
- */
-export const ISLAND_WIDTH_PX = 472;
-
-/**
  * 从扁平输入推导显示模型。
  *
  * 三条判据互斥，且**与侧栏徽标刻意不同**（`desktop/src/lib/runningSessions.ts`
