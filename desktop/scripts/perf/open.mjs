@@ -1,8 +1,8 @@
 /**
  * §7: the **client half** of "opening a long session".
  *
- * The server half lives in `scripts/bench_resume.py` (real app-server, real
- * session logs). This file measures what the desktop transcript costs after the
+ * The server half (real app-server replay over real session logs) is measured
+ * separately. This file measures what the desktop transcript costs after the
  * items have arrived — which the design shows is the dominant half:
  *
  *     3251 items, full render, one shot       773 ms
