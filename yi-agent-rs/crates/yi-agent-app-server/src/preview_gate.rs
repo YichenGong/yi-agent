@@ -76,29 +76,25 @@ mod tests {
         }
     }
 
+    /// 一条测试钉住整族契约：`None` 失败关闭、注入常量值优先、闭包随运行时翻转。
     #[test]
-    fn gate_closure_reflects_live_flips() {
-        let flag = std::sync::Arc::new(AtomicBool::new(false));
-        let flag_clone = std::sync::Arc::clone(&flag);
-        let gate: PreviewGate = std::sync::Arc::new(move || flag_clone.load(Ordering::Relaxed));
+    fn gate_contract_fails_closed_follows_injection_and_live_flips() {
+        // `None` 是「装配方漏传」的兜底，必须失败关闭，不能默认打开一个未验证的功能。
+        assert!(!is_live_preview_enabled(None));
+
+        // 注入常量值优先。
+        assert!(is_live_preview_enabled(Some(&constant(true))));
+        assert!(!is_live_preview_enabled(Some(&constant(false))));
+
+        // 闭包现读，随运行时翻转。
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = Arc::clone(&flag);
+        let gate: PreviewGate = Arc::new(move || flag_clone.load(Ordering::Relaxed));
         assert!(!is_live_preview_enabled(Some(&gate)));
         flag.store(true, Ordering::Relaxed);
         assert!(is_live_preview_enabled(Some(&gate)));
         flag.store(false, Ordering::Relaxed);
         assert!(!is_live_preview_enabled(Some(&gate)));
-    }
-
-    #[test]
-    fn an_injected_value_wins() {
-        assert!(is_live_preview_enabled(Some(&constant(true))));
-        assert!(!is_live_preview_enabled(Some(&constant(false))));
-    }
-
-    #[test]
-    fn a_missing_value_means_off() {
-        // 生产路径永远显式给 `Some`；`None` 是「装配方漏传」的兜底，
-        // 必须失败关闭，不能默认打开一个未验证的功能。
-        assert!(!is_live_preview_enabled(None));
     }
 
     /// 进程级闸门默认关闭，且已装配的闭包与直接读闸门都立即跟随运行时翻转。

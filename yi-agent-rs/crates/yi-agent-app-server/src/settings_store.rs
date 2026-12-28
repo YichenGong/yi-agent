@@ -751,26 +751,6 @@ mod relay_tests {
             assert_eq!(load_relay_url(dir.path()), None, "body: {body}");
         }
     }
-
-    /// 保存同样不留临时文件（走的是同一个原子落盘辅助）。
-    #[test]
-    fn saving_the_relay_url_leaves_no_temp_file_behind() {
-        let dir = tempfile::TempDir::new().unwrap();
-        save_relay_url(
-            dir.path(),
-            Some("wss://relay.example.com/connect?session=x"),
-        )
-        .unwrap();
-        let stray: Vec<String> = std::fs::read_dir(dir.path().join(".yi-agent"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "preferences.json" && name != ".preferences.json.lock")
-            .collect();
-        assert!(
-            stray.is_empty(),
-            "no temp file may survive a save: {stray:?}"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -778,7 +758,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_file_defaults_to_auto() {
+    fn missing_theme_file_defaults_to_auto() {
         let dir = tempfile::TempDir::new().unwrap();
         assert_eq!(load(dir.path()), Theme::Auto);
     }
@@ -837,6 +817,12 @@ mod tests {
         save(dir.path(), Theme::Light).unwrap();
         save(dir.path(), Theme::Dark).unwrap();
         assert_eq!(load(dir.path()), Theme::Dark);
+        // relay_url 走同一个原子落盘辅助，同样不留临时文件。
+        save_relay_url(
+            dir.path(),
+            Some("wss://relay.example.com/connect?session=x"),
+        )
+        .unwrap();
         let stray: Vec<String> = std::fs::read_dir(dir.path().join(".yi-agent"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -929,145 +915,94 @@ mod tests {
         );
     }
 
-    /// 灵动岛开关（[`DYNAMIC_ISLAND_KEY`]）的读写。
+    /// 「特色功能」页的 4 个布尔开关共用一套读写语义，一条表驱动测试钉住全部：
     ///
-    /// 关键语义：**默认关闭**（它是「特色功能」，不是默认行为），且与
-    /// `theme` 同处一个 `preferences.json` 时互不覆盖。
+    /// - 缺文件默认关闭（fail-closed）；
+    /// - 落盘后读回 true，写回 false 读回 false；
+    /// - 与 `theme` 同处一个 `preferences.json`：两条写路径互不覆盖；
+    /// - 坏文件 / 缺键 / 非布尔值一律回退「关闭」——坏偏好绝不开功能。
     #[test]
-    fn dynamic_island_defaults_to_off_and_round_trips() {
-        let dir = tempfile::TempDir::new().unwrap();
-        assert!(!load_dynamic_island_enabled(dir.path()), "default is off");
-        save_dynamic_island_enabled(dir.path(), true).unwrap();
-        assert!(load_dynamic_island_enabled(dir.path()));
-        // 与 theme 共存，两条写路径不得互相覆盖。
-        save(dir.path(), Theme::Light).unwrap();
-        assert!(
-            load_dynamic_island_enabled(dir.path()),
-            "theme writes must not clobber the island switch"
-        );
-        assert_eq!(load(dir.path()), Theme::Light);
-        save_dynamic_island_enabled(dir.path(), false).unwrap();
-        assert!(!load_dynamic_island_enabled(dir.path()));
-        // 反向：关掉灵动岛不得抹掉 theme。
-        assert_eq!(load(dir.path()), Theme::Light);
-    }
+    fn boolean_feature_switches_default_off_round_trip_and_fail_closed() {
+        type Load = fn(&Path) -> bool;
+        type Save = fn(&Path, bool) -> std::io::Result<()>;
+        let switches: [(&str, Load, Save); 4] = [
+            (
+                DYNAMIC_ISLAND_KEY,
+                load_dynamic_island_enabled,
+                save_dynamic_island_enabled,
+            ),
+            (
+                INFERENCE_TELEMETRY_KEY,
+                load_inference_telemetry_enabled,
+                save_inference_telemetry_enabled,
+            ),
+            (
+                LIVE_STAGE_KEY,
+                load_live_stage_enabled,
+                save_live_stage_enabled,
+            ),
+            (CES_DEMO_KEY, load_ces_demo_enabled, save_ces_demo_enabled),
+        ];
 
-    /// 坏文件 / 缺键 / 非布尔一律回退「关闭」——坏偏好绝不把浮窗打开。
-    #[test]
-    fn dynamic_island_falls_back_to_off_on_broken_or_non_bool() {
-        for body in [
-            "not json",
-            "{}",
-            r#"{"dynamic_island_enabled":"yes"}"#,
-            r#"{"dynamic_island_enabled":null}"#,
-        ] {
+        for (key, read_switch, save_switch) in switches {
+            // 缺文件默认关闭。
             let dir = tempfile::TempDir::new().unwrap();
-            std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
-            std::fs::write(preferences_path(dir.path()), body).unwrap();
-            assert!(!load_dynamic_island_enabled(dir.path()), "body: {body}");
-        }
-    }
+            assert!(!read_switch(dir.path()), "{key}: default is off");
 
-    /// 推理速度可视化开关（[`INFERENCE_TELEMETRY_KEY`]）的读写。
-    ///
-    /// 关键语义：**默认关闭**（它是「特色功能」，不是默认行为），且与
-    /// `theme` 同处一个 `preferences.json` 时互不覆盖。
-    #[test]
-    fn inference_telemetry_defaults_to_off_and_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(
-            !load_inference_telemetry_enabled(dir.path()),
-            "default is off"
-        );
-        save_inference_telemetry_enabled(dir.path(), true).unwrap();
-        assert!(load_inference_telemetry_enabled(dir.path()));
-        // Saving another key preserves inference_telemetry_enabled.
-        save(dir.path(), Theme::Dark).unwrap();
-        assert!(load_inference_telemetry_enabled(dir.path()));
-        assert_eq!(load(dir.path()), Theme::Dark);
-        save_inference_telemetry_enabled(dir.path(), false).unwrap();
-        assert!(!load_inference_telemetry_enabled(dir.path()));
-    }
-
-    /// 坏文件 / 缺键 / 非布尔一律回退「关闭」——坏偏好绝不把遥测打开。
-    #[test]
-    fn inference_telemetry_falls_back_to_off_on_broken_or_non_bool() {
-        for body in [
-            "{ not json",
-            r#"{"inference_telemetry_enabled":"true"}"#,
-            r#"{"inference_telemetry_enabled":1}"#,
-            r#"{"inference_telemetry_enabled":null}"#,
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = preferences_path(dir.path());
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, body).unwrap();
+            // 落盘往返，且与 theme 互不覆盖。
+            save_switch(dir.path(), true).unwrap();
+            assert!(read_switch(dir.path()), "{key}: save true must round trip");
+            save(dir.path(), Theme::Light).unwrap();
             assert!(
-                !load_inference_telemetry_enabled(dir.path()),
-                "body: {body}"
+                read_switch(dir.path()),
+                "{key}: theme writes must not clobber the switch"
             );
+            assert_eq!(load(dir.path()), Theme::Light);
+            save_switch(dir.path(), false).unwrap();
+            assert!(
+                !read_switch(dir.path()),
+                "{key}: save false must round trip"
+            );
+            assert_eq!(
+                load(dir.path()),
+                Theme::Light,
+                "{key}: switch writes must not clobber the theme"
+            );
+
+            // 坏文件 / 缺键 / 非布尔一律回退关闭。
+            for body in [
+                "not json".to_string(),
+                "{}".to_string(),
+                format!(r#"{{"{key}":"yes"}}"#),
+                format!(r#"{{"{key}":1}}"#),
+                format!(r#"{{"{key}":null}}"#),
+            ] {
+                let dir = tempfile::TempDir::new().unwrap();
+                std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
+                std::fs::write(preferences_path(dir.path()), &body).unwrap();
+                assert!(
+                    !read_switch(dir.path()),
+                    "{key}: body {body} must fail closed"
+                );
+            }
         }
-    }
 
-    #[test]
-    fn live_stage_defaults_to_off_and_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!load_live_stage_enabled(dir.path()), "default is off");
-        save_live_stage_enabled(dir.path(), true).unwrap();
-        assert!(load_live_stage_enabled(dir.path()));
-        // Saving another key preserves live_stage_enabled.
-        save(dir.path(), Theme::Dark).unwrap();
-        assert!(load_live_stage_enabled(dir.path()));
-        assert_eq!(load(dir.path()), Theme::Dark);
-        save_live_stage_enabled(dir.path(), false).unwrap();
-        assert!(!load_live_stage_enabled(dir.path()));
-    }
-
-    #[test]
-    fn live_stage_falls_back_to_off_on_broken_or_non_bool() {
-        for body in [
-            "{ not json",
-            r#"{"live_stage_enabled":"true"}"#,
-            r#"{"live_stage_enabled":1}"#,
-            r#"{"live_stage_enabled":null}"#,
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = preferences_path(dir.path());
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, body).unwrap();
-            assert!(!load_live_stage_enabled(dir.path()), "body: {body}");
-        }
-    }
-
-    #[test]
-    fn ces_demo_defaults_to_false_and_round_trips() {
-        let dir = tempfile::TempDir::new().unwrap();
-        assert!(!load_ces_demo_enabled(dir.path()));
-
-        save_ces_demo_enabled(dir.path(), true).unwrap();
-        assert!(load_ces_demo_enabled(dir.path()));
-
-        save_ces_demo_enabled(dir.path(), false).unwrap();
-        assert!(!load_ces_demo_enabled(dir.path()));
-    }
-
-    #[test]
-    fn ces_demo_fails_closed_on_invalid_json_or_type_and_preserves_other_keys() {
+        // ces_demo 额外一条：写自己的键时保留同文件的其它开关。
         let dir = tempfile::TempDir::new().unwrap();
         let path = preferences_path(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-
         std::fs::write(
             &path,
             r#"{"ces_demo_enabled":"yes","live_stage_enabled":true}"#,
         )
         .unwrap();
         assert!(!load_ces_demo_enabled(dir.path()));
-
         save_ces_demo_enabled(dir.path(), true).unwrap();
         assert!(load_ces_demo_enabled(dir.path()));
-        assert!(load_live_stage_enabled(dir.path()));
-
+        assert!(
+            load_live_stage_enabled(dir.path()),
+            "saving ces_demo must preserve sibling switches"
+        );
         std::fs::write(&path, "not json").unwrap();
         assert!(!load_ces_demo_enabled(dir.path()));
     }
@@ -1397,7 +1332,7 @@ mod language_tests {
     use super::*;
 
     #[test]
-    fn missing_file_defaults_to_auto() {
+    fn missing_language_file_defaults_to_auto() {
         let dir = tempfile::TempDir::new().unwrap();
         assert_eq!(load_language(dir.path()), Language::Auto);
     }
