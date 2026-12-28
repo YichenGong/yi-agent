@@ -32,10 +32,7 @@ pub fn instance_root() -> Option<PathBuf> {
 
 /// 用户技能根。`YI_AGENT_SKILLS_DIR` 优先，否则 `<instance_home>/skills`。
 pub fn skills_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("YI_AGENT_SKILLS_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    instance_home().map(|home| home.join("skills"))
+    yi_agent_paths::skills_dir()
 }
 
 /// 会话日志根。始终随实例走，便于按实例排障。
