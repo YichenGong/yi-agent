@@ -517,13 +517,17 @@ impl<'a> SaveDebounce<'a> {
     /// background task; `false` when a task is already waiting and the deadline
     /// was merely pushed forward.
     fn schedule(&self, now_ms: u64) -> bool {
-        self.deadline_ms.store(
+        // Dekker 式交接：写 deadline 与抢占 lane 必须都是 SeqCst，否则
+        // `wait_to_save` 在释放 lane 后仍可能读到旧 deadline，两边同时认为
+        // 对方会负责保存/重睡，造成丢事件。`fetch_max` 防止并发 schedule
+        // 用较旧的 `now_ms` 把已推进的 deadline 写回去。
+        self.deadline_ms.fetch_max(
             now_ms.saturating_add(self.debounce_ms),
-            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::SeqCst,
         );
         !self
             .task_running
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Background task body: sleep until the deadline is stable, then save once.
@@ -543,7 +547,7 @@ impl<'a> SaveDebounce<'a> {
         Save: Fn(),
     {
         loop {
-            let deadline = self.deadline_ms.load(std::sync::atomic::Ordering::Acquire);
+            let deadline = self.deadline_ms.load(std::sync::atomic::Ordering::SeqCst);
             let now = now_ms();
             if deadline > now {
                 sleep(std::time::Duration::from_millis(deadline - now)).await;
@@ -551,19 +555,19 @@ impl<'a> SaveDebounce<'a> {
             }
             // Deadline reached. A newer event may have pushed the deadline
             // forward while the lane was held: keep holding and sleep again.
-            if self.deadline_ms.load(std::sync::atomic::Ordering::Acquire) > deadline {
+            if self.deadline_ms.load(std::sync::atomic::Ordering::SeqCst) > deadline {
                 continue;
             }
             self.task_running
-                .store(false, std::sync::atomic::Ordering::Release);
-            if self.deadline_ms.load(std::sync::atomic::Ordering::Acquire) > deadline {
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if self.deadline_ms.load(std::sync::atomic::Ordering::SeqCst) > deadline {
                 // An event landed between the check and the release: it saw
                 // the lane held and did not spawn, so take the lane back and
                 // keep waiting. If a fresh task already claimed the lane, let
                 // it finish this round instead.
                 if self
                     .task_running
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
                     return;
                 }

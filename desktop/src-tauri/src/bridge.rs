@@ -628,11 +628,14 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                             event = rx.recv() => Next::Event(event),
                             _ = await_batch_deadline(deadline) => Next::WindowElapsed,
                         };
+                        // 被新一轮 `spawn` 接管的旧监督循环，任何事件（包括旧子进程
+                        // 的 `Terminated` / 尾巴 stdout）都不能再处理，否则会给新
+                        // 进程发假的 `exited` 或把新状态提前置成 `Connected`。
+                        if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                            return;
+                        }
                         match next {
                             Next::WindowElapsed => {
-                                if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
-                                    return;
-                                }
                                 flush_buffered(&app, &key, &mut batcher);
                                 continue;
                             }
