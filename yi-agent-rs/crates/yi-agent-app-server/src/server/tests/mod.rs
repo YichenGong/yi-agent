@@ -597,6 +597,19 @@ pub(crate) fn default_config() -> RuntimeConfig {
     crate::test_support::test_config()
 }
 
+/// 构造期（`serve()` 启动之前）可见的 Boot 门控句柄。
+///
+/// 启动自动续跑 E2E 要在 `serve()` 启动前把账本 / 会话夹具写进隔离的
+/// `resident_dir` 与 workdir，并可能需要在这一刻拨动持久模式开关。
+pub(crate) struct BootGateSwitches<'a> {
+    #[allow(dead_code)]
+    pub(crate) auto_resume_switch: &'a Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) persistent_switch: &'a Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 启动前的夹具回调：拿到隔离的 `resident_dir` 与最终生效的 `workdir`。
+type BootSeed = Box<dyn FnOnce(&Path, &Path, &BootGateSwitches<'_>)>;
+
 pub(crate) struct Harness {
     client_w: tokio::io::DuplexStream,
     client_r: BufReader<tokio::io::DuplexStream>,
@@ -802,6 +815,7 @@ impl Harness {
             Some(gate),
             None,
             None,
+            None,
         );
         harness.kanban_switch = switch;
         harness
@@ -867,6 +881,7 @@ impl Harness {
             None,
             None,
             Some(crate::auto_resume_gate::constant(enabled)),
+            None,
         )
     }
 
@@ -888,6 +903,58 @@ impl Harness {
             None,
             None,
             Some(gate),
+            None,
+        )
+    }
+
+    /// 启动自动续跑 E2E 测试用：允许在 `serve()` 启动前预置账本 / 会话夹具，
+    /// 并在 Boot 期拨动持久模式开关（`persistent_on`）。
+    ///
+    /// 其余开关与既有构造器一致：scope 固定 `Admin`，旁问开，组长关，看板不注入，
+    /// 无旁支桥接 / 动态设置 / 活父注入。
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) async fn with_boot_auto_resume<F, S>(
+        cfg: RuntimeConfig,
+        build: F,
+        auto_resume_gate: crate::auto_resume_gate::AutoResumeGate,
+        persistent_on: bool,
+        seed: S,
+    ) -> Self
+    where
+        F: Fn(
+                Option<yi_agent_core::Session>,
+                &std::path::Path,
+                crate::thread_store::ThreadMode,
+                &crate::server::SessionAssembleContext,
+            ) -> anyhow::Result<BuiltAgent>
+            + Send
+            + Sync
+            + 'static,
+        S: FnOnce(&Path, &Path) + 'static,
+    {
+        let boot_seed: BootSeed = Box::new(
+            move |resident_dir: &Path, workdir: &Path, switches: &BootGateSwitches<'_>| {
+                if persistent_on {
+                    switches
+                        .persistent_switch
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                seed(resident_dir, workdir);
+            },
+        );
+        Self::with_config_and_scope_and_watchman_and_kanban_in(
+            cfg,
+            build,
+            PERMISSION_TIMEOUT,
+            Scope::Admin,
+            crate::lead_gate::constant(false),
+            None,
+            None,
+            Arc::new(|| true),
+            None,
+            None,
+            Some(auto_resume_gate),
+            Some(boot_seed),
         )
     }
 
@@ -1182,6 +1249,7 @@ impl Harness {
             None,
             // 默认关；启动前要开的用例走 `with_auto_resume_flag`。
             None,
+            None,
         )
     }
     /// 指定注入句柄的构造器（scope / 值守句柄 / 开关 / 活跃父表）。
@@ -1226,6 +1294,7 @@ impl Harness {
             None,
             live_side_parents,
             None,
+            None,
         )
     }
 
@@ -1250,6 +1319,8 @@ impl Harness {
         // 重启自动续跑开关。`None` 时接到 `auto_resume_switch`（默认关）；
         // `Some(gate)` 供 `with_auto_resume_flag(true)` 在启动前就打开门。
         auto_resume_gate: Option<crate::auto_resume_gate::AutoResumeGate>,
+        // 启动前的夹具回调（重启自动续跑 E2E 用）。在 `serve()` spawn 之前同步执行。
+        boot_seed: Option<BootSeed>,
     ) -> Self
     where
         F: Fn(
@@ -1358,6 +1429,13 @@ impl Harness {
         // 装配完成后 `cfg` 被移进 `serve`；用例要按**替换后**的 workdir 定位
         // 项目键，故先留一份。
         let harness_workdir = cfg.workdir.clone();
+        if let Some(seed) = boot_seed {
+            let switches = BootGateSwitches {
+                auto_resume_switch: &auto_resume_switch,
+                persistent_switch: &persistent_switch,
+            };
+            seed(resident_dir.path(), &harness_workdir, &switches);
+        }
         let handle = tokio::spawn(serve_scoped(
             server_r,
             server_w,
@@ -3359,6 +3437,8 @@ impl crate::side_conversation::SideParentResolver for FixedSideResolver {
 
 #[cfg(test)]
 mod assembly;
+#[cfg(test)]
+mod auto_resume;
 mod compact_blocking;
 #[cfg(test)]
 mod context_read;

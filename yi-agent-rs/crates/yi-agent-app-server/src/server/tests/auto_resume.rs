@@ -1,0 +1,720 @@
+//! 启动自动续跑（Boot Auto-Resume）端到端集成测试（Task 6）。
+//!
+//! 走真实 `serve()` 启动路径：在 `serve()` 启动前（Harness 构造期的 `boot_seed`
+//! 回调）预置 `<resident_dir>/active-sessions.json` 与隔离 workdir 里的
+//! `ThreadStore` 夹具，再用可控的 mock provider 观察续跑提示词、工具广告、
+//! 账本清理与 `thread/listAll` 状态。
+
+use super::*;
+
+use crate::active_session_ledger::{ActiveSessionEntry, ActiveSessionLedger, LedgerSessionStatus};
+use std::path::Path;
+
+/// 与 `server/auto_resume.rs` 逐字一致的续跑提示词（Spec §3.3.3）。
+const NORMAL_RECOVERY_PROMPT: &str = "[系统自动恢复] 上一轮执行因进程意外重启而中断。请先查看当前对话历史与工作区文件状态，核对中断前已完成的步骤（避免重复已生效的修改或副作用），然后直接继续完成未完成的任务。";
+const KANBAN_RECOVERY_PROMPT: &str = "[系统自动恢复] 上一轮看板卡片执行因进程意外重启而中断。请先查看对话历史、当前 git/工作区状态以及原任务要求，核对中断前已完成的步骤，继续完成实现与验证，并按原看板契约汇报最终结果。";
+
+/// 一次被记录的 provider 对话调用（标题请求短路、不计入）。
+#[derive(Clone, Default, Debug)]
+struct RecordedCall {
+    user_texts: Vec<String>,
+    tool_names: Vec<String>,
+}
+
+#[derive(Default)]
+struct AutoResumeProvider {
+    calls: Arc<std::sync::Mutex<Vec<RecordedCall>>>,
+}
+
+impl AutoResumeProvider {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn calls(&self) -> Vec<RecordedCall> {
+        self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    fn saw_user_text(&self, needle: &str) -> bool {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|c| c.user_texts.iter().any(|t| t.contains(needle)))
+    }
+
+    fn saw_exact_user_text(&self, expected: &str) -> bool {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|c| c.user_texts.iter().any(|t| t == expected))
+    }
+
+    fn saw_tool(&self, tool: &str) -> bool {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|c| c.tool_names.iter().any(|n| n == tool))
+    }
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for AutoResumeProvider {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
+        // 标题请求短路，与既有测试 provider 同口径（标题也会走同一个 provider）。
+        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
+            return Ok(Box::pin(futures::stream::iter(vec![
+                E::TextDelta("t".into()),
+                E::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ])));
+        }
+        let user_texts = req
+            .messages
+            .iter()
+            .filter(|m| m.role == yi_agent_core::Role::User)
+            .flat_map(|m| {
+                m.content.iter().filter_map(|b| match b {
+                    yi_agent_core::ContentBlock::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+            })
+            .collect();
+        let tool_names = req.tools.iter().map(|t| t.name.clone()).collect();
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedCall {
+                user_texts,
+                tool_names,
+            });
+        Ok(Box::pin(futures::stream::iter(vec![
+            E::TextDelta("ok".into()),
+            E::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ])))
+    }
+}
+
+fn provider_factory(
+    provider: Arc<AutoResumeProvider>,
+) -> impl Fn(
+    Option<yi_agent_core::Session>,
+    &std::path::Path,
+    crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
+) -> anyhow::Result<BuiltAgent>
++ Send
++ Sync
++ 'static {
+    let provider: Arc<dyn yi_agent_core::Provider> = provider;
+    move |session, cwd, mode, ctx| {
+        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode, ctx)
+    }
+}
+
+fn auto_resume_cfg(workdir: &Path) -> RuntimeConfig {
+    let mut cfg = test_config();
+    cfg.workdir = workdir.to_path_buf();
+    cfg
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn ledger_entries(resident_dir: &Path) -> Vec<ActiveSessionEntry> {
+    ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true)).load_from_disk()
+}
+
+fn seed_thread_meta(
+    workdir: &Path,
+    tid: &str,
+    driver_project: Option<&str>,
+    driver_ref: Option<&str>,
+) {
+    let meta = crate::thread_store::ThreadMeta {
+        thread_id: tid.into(),
+        cwd: workdir.to_string_lossy().into(),
+        model: "m".into(),
+        created_at: 1,
+        updated_at: 1,
+        title: Some("seeded".into()),
+        permission_mode: crate::thread_store::ThreadMode::Normal,
+        pin_seq: None,
+        driver_project: driver_project.map(str::to_string),
+        driver_ref: driver_ref.map(str::to_string),
+        model_ref: None,
+        reasoning_effort: None,
+        tag: None,
+        preserve_thinking: true,
+        avatar: None,
+        content_epoch: 0,
+        last_item_id: None,
+        last_read_at: 0,
+        last_completed_at: 0,
+        last_input_at: 0,
+        sandbox_baseline: None,
+        forked_from: None,
+        extra_roots: Vec::new(),
+        role: None,
+    };
+    crate::thread_store::ThreadStore::new(workdir)
+        .create(&meta)
+        .unwrap();
+}
+
+/// 预置一段崩溃残留的 `.partial.json`，满足 `restore_for_driver` 的严格读取要求。
+fn seed_interrupted_partial(workdir: &Path, tid: &str) {
+    crate::thread_store::ThreadStore::new(workdir)
+        .write_partial(
+            tid,
+            &crate::thread_store::PartialTurn {
+                turn_id: format!("turn-{tid}-orig"),
+                items: vec![crate::protocol::Item::UserMessage {
+                    id: format!("user-turn-{tid}-orig"),
+                    text: "interrupted task".into(),
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                    links: Vec::new(),
+                }],
+                messages: vec![yi_agent_core::Message::user("interrupted task")],
+                usage: None,
+                usage_total: None,
+                started_at: None,
+            },
+        )
+        .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_ledger_entry(
+    ledger: &ActiveSessionLedger,
+    tid: &str,
+    cwd: &Path,
+    recovery_attempts: u32,
+    status: LedgerSessionStatus,
+    updated_at: i64,
+    driver_project: Option<&str>,
+    driver_ref: Option<&str>,
+    persistent_mode: bool,
+) {
+    ledger.record_running(ActiveSessionEntry {
+        thread_id: tid.to_string(),
+        cwd: cwd.to_string_lossy().into(),
+        turn_id: format!("turn-{tid}-orig"),
+        root_turn_id: format!("turn-{tid}-orig"),
+        recovery_attempts,
+        status,
+        started_at: updated_at,
+        updated_at,
+        driver_project: driver_project.map(str::to_string),
+        driver_ref: driver_ref.map(str::to_string),
+        extra_session_env: Vec::new(),
+        persistent_mode,
+    });
+}
+
+async fn initialize_response(h: &mut Harness) -> serde_json::Value {
+    h.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .await;
+    h.read_matching(64, |v| v.get("id") == Some(&json!(1)))
+        .await
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn transcript_has(workdir: &Path, tid: &str, needle: &str) -> bool {
+    crate::thread_store::ThreadStore::new(workdir)
+        .load(tid)
+        .ok()
+        .flatten()
+        .is_some_and(|loaded| {
+            loaded.messages.iter().any(|m| {
+                m.content.iter().any(|b| match b {
+                    yi_agent_core::ContentBlock::Text(t) => t.contains(needle),
+                    _ => false,
+                })
+            })
+        })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_resumes_interrupted_normal_session_and_clears_ledger() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tid = "thread-boot-normal";
+    let provider = Arc::new(AutoResumeProvider::new());
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(dir.path()),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, None, None);
+            seed_interrupted_partial(workdir, tid);
+            let ledger =
+                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            seed_ledger_entry(
+                &ledger,
+                tid,
+                workdir,
+                0,
+                LedgerSessionStatus::Running,
+                now_secs(),
+                None,
+                None,
+                false,
+            );
+        },
+    )
+    .await;
+    // `initialize` 响应只在 `run_boot_auto_resume` 返回之后才可能到达：它同时是
+    // 「启动续跑已开始投递」的同步栅栏。
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let resident = h.resident_dir.path().to_path_buf();
+    let workdir = h.workdir.clone();
+    wait_until(
+        || {
+            provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT)
+                && ledger_entries(&resident).is_empty()
+                && transcript_has(&workdir, tid, "ok")
+        },
+        "normal-session recovery to run, persist and clear the ledger",
+    )
+    .await;
+
+    assert!(
+        provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
+        "mock provider must receive the exact normal recovery prompt; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        !provider.saw_user_text(KANBAN_RECOVERY_PROMPT),
+        "a plain session must not receive the kanban recovery prompt"
+    );
+    assert!(
+        ledger_entries(&resident).is_empty(),
+        "the ledger entry must be cleared after the recovered turn completes"
+    );
+    assert!(
+        transcript_has(&workdir, tid, "ok"),
+        "the recovered turn's assistant output must be persisted"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_resumes_kanban_card_with_driver_prompt() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tid = "thread-boot-kanban";
+    let provider = Arc::new(AutoResumeProvider::new());
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(dir.path()),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, Some("demo-project"), Some("kanban/card-1"));
+            seed_interrupted_partial(workdir, tid);
+            let ledger =
+                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            seed_ledger_entry(
+                &ledger,
+                tid,
+                workdir,
+                0,
+                LedgerSessionStatus::Running,
+                now_secs(),
+                Some("demo-project"),
+                Some("kanban/card-1"),
+                false,
+            );
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let resident = h.resident_dir.path().to_path_buf();
+    let workdir = h.workdir.clone();
+    wait_until(
+        || {
+            provider.saw_exact_user_text(KANBAN_RECOVERY_PROMPT)
+                && ledger_entries(&resident).is_empty()
+                && transcript_has(&workdir, tid, "ok")
+        },
+        "kanban-card recovery to run, persist and clear the ledger",
+    )
+    .await;
+
+    assert!(
+        provider.saw_exact_user_text(KANBAN_RECOVERY_PROMPT),
+        "mock provider must receive the exact kanban recovery prompt; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        !provider.saw_user_text(NORMAL_RECOVERY_PROMPT),
+        "a kanban card must not receive the plain-session recovery prompt"
+    );
+    assert!(
+        ledger_entries(&resident).is_empty(),
+        "the ledger entry must be cleared after the kanban recovery turn completes"
+    );
+    assert!(
+        transcript_has(&workdir, tid, "ok"),
+        "the kanban recovery turn must be persisted after cold assembly"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_skips_awaiting_approval_and_clears_entry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tid = "thread-boot-approval";
+    let provider = Arc::new(AutoResumeProvider::new());
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(dir.path()),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, None, None);
+            seed_interrupted_partial(workdir, tid);
+            let ledger =
+                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            seed_ledger_entry(
+                &ledger,
+                tid,
+                workdir,
+                0,
+                LedgerSessionStatus::AwaitingApproval,
+                now_secs(),
+                None,
+                None,
+                false,
+            );
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    // 等 initialize 回来 = run_boot_auto_resume 已返回：AwaitingApproval 必须已被
+    // 过滤并清理，且从未调用 provider。
+    assert!(
+        ledger_entries(h.resident_dir.path()).is_empty(),
+        "an AwaitingApproval entry must be dropped and removed from the ledger"
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "an AwaitingApproval session must not be resumed: calls={:?}",
+        provider.calls()
+    );
+
+    let ws = h.workdir.to_string_lossy().into_owned();
+    add_workspace(&mut h, 2, &ws).await;
+    let list = list_all(&mut h).await;
+    assert_ne!(
+        find_listed(&list, tid)["status"],
+        json!("running"),
+        "the skipped session must not be reported as running: {list}"
+    );
+    assert_eq!(
+        find_listed(&list, tid)["status"],
+        json!("idle"),
+        "the skipped session stays cold/idle: {list}"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_enforces_crash_loop_limit_and_stale_ttl() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tid_loop = "thread-boot-crashloop";
+    let tid_stale = "thread-boot-stale";
+    let provider = Arc::new(AutoResumeProvider::new());
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(dir.path()),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid_loop, None, None);
+            seed_interrupted_partial(workdir, tid_loop);
+            seed_thread_meta(workdir, tid_stale, None, None);
+            seed_interrupted_partial(workdir, tid_stale);
+
+            let ledger =
+                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let now = now_secs();
+            seed_ledger_entry(
+                &ledger,
+                tid_loop,
+                workdir,
+                3,
+                LedgerSessionStatus::Running,
+                now,
+                None,
+                None,
+                false,
+            );
+            seed_ledger_entry(
+                &ledger,
+                tid_stale,
+                workdir,
+                0,
+                LedgerSessionStatus::Running,
+                now - 90_000,
+                None,
+                None,
+                false,
+            );
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    assert!(
+        ledger_entries(h.resident_dir.path()).is_empty(),
+        "crash-loop and stale entries must both be dropped and removed"
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "neither guard-skipped session may be resumed: calls={:?}",
+        provider.calls()
+    );
+
+    let ws = h.workdir.to_string_lossy().into_owned();
+    add_workspace(&mut h, 2, &ws).await;
+    let list = list_all(&mut h).await;
+    for tid in [tid_loop, tid_stale] {
+        assert_eq!(
+            find_listed(&list, tid)["status"],
+            json!("idle"),
+            "guarded session {tid} must stay idle: {list}"
+        );
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_is_noop_when_flag_disabled() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tid = "thread-boot-disabled";
+    let provider = Arc::new(AutoResumeProvider::new());
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(dir.path()),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(false),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, None, None);
+            seed_interrupted_partial(workdir, tid);
+            let ledger =
+                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            seed_ledger_entry(
+                &ledger,
+                tid,
+                workdir,
+                0,
+                LedgerSessionStatus::Running,
+                now_secs(),
+                None,
+                None,
+                false,
+            );
+        },
+    )
+    .await;
+
+    let init = initialize_response(&mut h).await;
+    assert_eq!(
+        init["result"]["capabilities"]["auto_resume_on_restart"],
+        json!(false),
+        "initialize must report the flag off: {init}"
+    );
+    // initialize 已返回 = 启动续跑早已返回；开关关时必须零副作用。
+    let entries = ledger_entries(h.resident_dir.path());
+    assert_eq!(
+        entries.len(),
+        1,
+        "gate off must leave the pre-existing ledger untouched: {entries:?}"
+    );
+    assert_eq!(entries[0].thread_id, tid);
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "gate off must not trigger any provider recovery call: calls={:?}",
+        provider.calls()
+    );
+
+    // 普通 turn 照常可用（证明关闭的只是自动恢复，不是服务本身）。
+    let start = rpc(&mut h, 2, "thread/start", json!({})).await;
+    let new_tid = start["result"]["thread_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start must return a thread_id: {start}"))
+        .to_string();
+    let turn = rpc(
+        &mut h,
+        3,
+        "turn/start",
+        json!({
+            "threadId": new_tid,
+            "input": [{ "type": "text", "text": "hello world" }]
+        }),
+    )
+    .await;
+    assert!(
+        turn.get("error").is_none(),
+        "turn/start must succeed: {turn}"
+    );
+
+    let workdir = h.workdir.clone();
+    wait_until(
+        || {
+            provider.saw_user_text("hello world")
+                && crate::thread_store::ThreadStore::new(&workdir)
+                    .persisted_item_count_for_test(&new_tid)
+                    .is_ok_and(|n| n > 0)
+        },
+        "the normal turn to reach the provider and persist",
+    )
+    .await;
+
+    assert!(
+        !provider.saw_user_text(NORMAL_RECOVERY_PROMPT)
+            && !provider.saw_user_text(KANBAN_RECOVERY_PROMPT),
+        "gate off must never send a recovery prompt: calls={:?}",
+        provider.calls()
+    );
+    // 普通 turn 的收尾不得凭空删掉那条预置账本（它不是本轮会话）。
+    let entries = ledger_entries(h.resident_dir.path());
+    assert_eq!(
+        entries.len(),
+        1,
+        "the seeded ledger entry must still be there after a normal turn: {entries:?}"
+    );
+    assert_eq!(entries[0].thread_id, tid);
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_restores_persistent_mode_when_both_flags_enabled() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tid = "thread-boot-persistent";
+    let provider = Arc::new(AutoResumeProvider::new());
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(dir.path()),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        true,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, None, None);
+            seed_interrupted_partial(workdir, tid);
+            let ledger =
+                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            seed_ledger_entry(
+                &ledger,
+                tid,
+                workdir,
+                0,
+                LedgerSessionStatus::Running,
+                now_secs(),
+                None,
+                None,
+                true,
+            );
+        },
+    )
+    .await;
+
+    let init = initialize_response(&mut h).await;
+    assert_eq!(
+        init["result"]["capabilities"]["auto_resume_on_restart"],
+        json!(true),
+        "auto-resume capability must be on: {init}"
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["persistent_mode"],
+        json!(true),
+        "persistent-mode capability must be on: {init}"
+    );
+
+    let resident = h.resident_dir.path().to_path_buf();
+    let workdir = h.workdir.clone();
+    wait_until(
+        || {
+            provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT)
+                && ledger_entries(&resident).is_empty()
+                && transcript_has(&workdir, tid, "ok")
+        },
+        "persistent-mode recovery turn to run and clear the ledger",
+    )
+    .await;
+
+    // 持久模式的观察口径：provider 看到 `sleep` 工具被广告出来（工具过滤按
+    // controller.is_enabled() 实时判定，见 yi-agent-core 的 visible_tool_schemas）。
+    assert!(
+        provider.saw_tool(yi_agent_core::SLEEP_TOOL_NAME),
+        "the recovered turn must advertise the sleep tool when persistent mode is restored; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
+        "the recovered turn must still receive the recovery prompt"
+    );
+
+    h.shutdown().await;
+}
