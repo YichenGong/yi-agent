@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::wire::{
@@ -79,18 +79,6 @@ impl From<std::io::Error> for ClientError {
     fn from(error: std::io::Error) -> Self {
         ClientError::Io(error)
     }
-}
-
-/// The socket the business daemon listens on for a given runtime directory.
-///
-/// 宿主现在的布局是 `<instance_home>/sockets/<canonical runtime 的 SHA-256 前
-/// 16 hex>/runtime.sock`（见 [`crate::daemon_socket`]），**不再**把 socket 放在
-/// runtime 目录旁、也**不再**回退到 TMPDIR。旧注释描述的直通/TMPDIR 规则会让
-/// 排查者按错误地址去 lsof，所以一并删除。
-///
-/// 查询通道（`plugin-` 前缀、TMPDIR 回退）仍是另一套规则，见 [`crate::socket`]。
-pub fn socket_path(runtime_dir: &Path) -> Result<PathBuf, crate::daemon_socket::DaemonSocketError> {
-    crate::daemon_socket::daemon_socket_for(runtime_dir)
 }
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);

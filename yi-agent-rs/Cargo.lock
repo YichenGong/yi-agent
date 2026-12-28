@@ -5068,7 +5068,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "yi-agent-paths",
  "yi-agent-plugin-wire",
  "yi-agent-store",
 ]

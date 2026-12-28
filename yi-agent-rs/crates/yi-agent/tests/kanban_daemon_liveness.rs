@@ -39,7 +39,7 @@ fn instance_home(layout: &TestLayout) -> std::path::PathBuf {
 /// 子进程视角的地址：必须用**隔离的** instance home 算，不能用测试进程自己的
 /// HOME（那会算到真实 `~/.yi-agent` 下，bind 出来的桩永远没人连）。
 fn daemon_socket(layout: &TestLayout) -> std::path::PathBuf {
-    yi_agent_kanban_ipc::daemon_socket::daemon_socket_with_home(&layout.runtime, &layout.home)
+    yi_agent_store::ipc::socket_path_with_home(&layout.runtime, &layout.home)
         .expect("daemon socket resolves for the isolated instance home")
 }
 
@@ -303,8 +303,9 @@ fn missing_instance_home_fails_before_state_side_effects() {
     assert_eq!(status.code(), Some(1), "log:\n{}", child.log());
 
     let log = child.log();
+    // Shared `yi_agent_store::ipc::IpcError::InstanceHomeUnavailable` wording.
     assert!(
-        log.contains("cannot resolve the instance home"),
+        log.contains("cannot derive the instance home"),
         "the diagnostic must name the instance-home failure:\n{log}"
     );
     assert!(
@@ -338,16 +339,15 @@ fn long_instance_home_fails_before_state_side_effects() {
     assert_eq!(status.code(), Some(1), "log:\n{}", child.log());
 
     let log = child.log();
+    // Shared `yi_agent_store::ipc::IpcError::SocketPathTooLong` wording: it names
+    // the limit and the offending path, which is what makes the failure actionable.
     assert!(
-        log.contains("over the 103-byte limit"),
+        log.contains("103-byte sun_path limit"),
         "the diagnostic must state the limit:\n{log}"
     );
     assert!(
-        log.split("is ")
-            .nth(1)
-            .and_then(|rest| rest.split(' ').next())
-            .is_some(),
-        "the diagnostic must state the actual byte count:\n{log}"
+        log.contains("sockets") && log.contains("runtime.sock"),
+        "the diagnostic must name the offending socket path:\n{log}"
     );
     assert!(!layout.state.exists(), "state dir must not be created");
     assert!(

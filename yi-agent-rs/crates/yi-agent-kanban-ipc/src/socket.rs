@@ -4,11 +4,11 @@
 //! `bind` 直接失败。宿主早已有回退规则；插件此前**没有**，于是查询 socket
 //! 在深路径下永远 bind 不上，看板 UI 全瞎。
 //!
-//! # 这里只剩查询通道；业务通道已搬到 [`crate::daemon_socket`]
+//! # 这里只剩查询通道；业务通道在 `yi_agent_store::scope` / `ipc`
 //!
 //! | 规则 | 前缀 | 哈希输入 | 谁用 |
 //! |---|---|---|---|
-//! | 宿主 daemon socket | 无前缀，`<instance_home>/sockets/<16hex>/runtime.sock` | canonical runtime | 宿主 daemon、**插件客户端**（见 [`crate::daemon_socket`]） |
+//! | 宿主 daemon socket | 无前缀，`<instance_home>/sockets/<16hex>/runtime.sock` | canonical runtime | 宿主 daemon、**插件客户端**（见 `yi_agent_store::ipc::socket_path_for`） |
 //! | 插件通道 socket | `plugin-` | **直接路径** | 宿主转发表、**插件服务端** |
 //!
 //! 本模块只保留查询通道：[`plugin_socket_for`] 是插件与宿主转发表之间的约定，
@@ -16,9 +16,6 @@
 //! `dir.join(file_name)`，当清单写 `{state_dir}/superpowers-kanban.sock` 时两者
 //! 逐字相同，于是哈希相同、结果相同。它仍有「太长就回退到 TMPDIR」的老规则，
 //! 与业务通道的「不设前缀、不回退、按实例家目录定位」是两件不同的事。
-//!
-//! 业务入口 [`daemon_socket_for`] 仅为兼容既有调用点保留，内部直接转调
-//! [`crate::daemon_socket::daemon_socket_for`]，返回业务错误类型。
 
 use std::path::{Path, PathBuf};
 
@@ -64,25 +61,13 @@ pub fn plugin_socket_for(direct: &Path) -> Result<PathBuf, SocketPathError> {
     )
 }
 
-/// 插件→宿主业务 daemon 的 socket（兼容入口）。
-///
-/// 真正的规则在 [`crate::daemon_socket`]：`<instance_home>/sockets/<16hex>/runtime.sock`，
-/// 前缀、TMPDIR 回退都不再参与。这里保留名字只为既有调用点不必同时改签名，
-/// 错误类型是业务侧的 [`crate::daemon_socket::DaemonSocketError`]，不与查询通道的
-/// [`SocketPathError`] 混用。
-pub fn daemon_socket_for(
-    runtime_dir: &Path,
-) -> Result<PathBuf, crate::daemon_socket::DaemonSocketError> {
-    crate::daemon_socket::daemon_socket_for(runtime_dir)
-}
-
 /// 共用内核：直通 → 回退 → 回退仍超长则报错。
 ///
 /// `hash_input` 与 `direct` 分开传：宿主规则哈希的是**目录**，插件通道哈希的是
 /// **直接路径**。把差异集中在调用处，内核只做一件事。
 ///
 /// `enforce_unix_limit` 为假时不施加任何长度约束（Windows 的 Named Pipe 不
-/// 受 `sun_path` 限制），直接路径原样返回——与 [`crate::daemon_socket`] 的
+/// 受 `sun_path` 限制），直接路径原样返回——与宿主 `yi_agent_store::scope` 的
 /// `#[cfg(unix)]` 判据一致，但做成参数就能在任意平台上测到两条分支。
 fn resolve_for_platform(
     enforce_unix_limit: bool,
@@ -147,7 +132,7 @@ mod tests {
 
     /// 查询通道（`plugin-` 前缀 + `$TMPDIR` 回退）的完整规则表。
     /// 业务通道（实例家目录 + 摘要 + 103 字节上限）的规则唯一来源是
-    /// `tests/daemon_socket_contract.rs`，这里不再重复。
+    /// `yi-agent-store` 的 `daemon_socket_contract` 测试，这里不再重复。
     #[test]
     fn plugin_query_socket_rules_are_stable() {
         let direct = long_query_socket();

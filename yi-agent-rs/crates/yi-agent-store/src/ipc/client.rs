@@ -61,20 +61,17 @@ fn classify_reply_error(error: std::io::Error, deadline: Duration) -> IpcError {
 /// smaller bound keeps one behaviour across platforms.
 pub use crate::scope::MAX_SOCKET_PATH_BYTES;
 
-/// The business daemon's socket for a runtime directory.
+/// The business daemon's socket for an explicitly known instance home.
 ///
-/// `<instance_home>/sockets/<hash>/runtime.sock` — the length depends on where the
-/// instance lives, never on how deep the project is. The previous layout put it
-/// beside the runtime directory, which overflowed `sun_path` on a deep checkout and
-/// failed `bind` with `AF_UNIX path too long`.
-///
-/// The instance home is resolved from the environment because most callers hold
-/// only a `runtime_dir`. A caller that already knows it should pass it to
-/// `crate::scope::daemon_socket` directly rather than relying on this.
-pub fn socket_path_for(runtime_dir: &Path) -> Result<PathBuf, IpcError> {
-    let home =
-        crate::scope::instance_home_for_sockets().ok_or(IpcError::InstanceHomeUnavailable)?;
-    let socket = crate::scope::daemon_socket(runtime_dir, &home);
+/// `<instance_home>/sockets/<hash>/runtime.sock` — the rule itself lives in
+/// [`crate::scope::daemon_socket`]; this wrapper adds the error mapping and the
+/// `sun_path` length check callers need. Tests that must inject a home rather
+/// than read the process environment call this directly.
+pub fn socket_path_with_home(
+    runtime_dir: &Path,
+    instance_home: &Path,
+) -> Result<PathBuf, IpcError> {
+    let socket = crate::scope::daemon_socket(runtime_dir, instance_home);
     // Windows maps the path onto a Named Pipe name derived from a hash, so
     // `sun_path`'s length limit does not apply there.
     #[cfg(unix)]
@@ -85,6 +82,22 @@ pub fn socket_path_for(runtime_dir: &Path) -> Result<PathBuf, IpcError> {
         });
     }
     Ok(socket)
+}
+
+/// The business daemon's socket for a runtime directory.
+///
+/// `<instance_home>/sockets/<hash>/runtime.sock` — the length depends on where the
+/// instance lives, never on how deep the project is. The previous layout put it
+/// beside the runtime directory, which overflowed `sun_path` on a deep checkout and
+/// failed `bind` with `AF_UNIX path too long`.
+///
+/// The instance home is resolved from the environment because most callers hold
+/// only a `runtime_dir`. A caller that already knows it should call
+/// [`socket_path_with_home`] instead.
+pub fn socket_path_for(runtime_dir: &Path) -> Result<PathBuf, IpcError> {
+    let home =
+        crate::scope::instance_home_for_sockets().ok_or(IpcError::InstanceHomeUnavailable)?;
+    socket_path_with_home(runtime_dir, &home)
 }
 
 pub fn send_request(

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::client::{ClientError, ProbeStage};
 
-/// `sun_path` 上限（不含结尾 NUL）。与 `daemon_socket::MAX_SOCKET_PATH_BYTES` 同值。
+/// `sun_path` 上限（不含结尾 NUL）。与 `yi_agent_store::scope::MAX_SOCKET_PATH_BYTES` 同值。
 const SUN_PATH_BYTES: usize = 103;
 
 /// 在 `deadline` 之前完成非阻塞 connect。

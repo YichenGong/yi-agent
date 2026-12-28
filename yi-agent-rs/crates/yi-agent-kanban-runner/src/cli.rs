@@ -1867,7 +1867,7 @@ fn run_daemon(args: Args) -> i32 {
     //
     // 这一步同时是探测循环的前提：有了确定的地址，后面的失败诊断才能打印
     // "到底探的是哪条路径"，而不是把不可达、超时、协议不符压成一句 daemon is gone。
-    let daemon = match yi_agent_kanban_ipc::client::socket_path(&args.runtime_dir) {
+    let daemon = match yi_agent_store::ipc::socket_path_for(&args.runtime_dir) {
         Ok(socket) => {
             eprintln!("yi-agent kanban: daemon socket at {}", socket.display());
             Arc::new(BoardDaemon::new(socket))
