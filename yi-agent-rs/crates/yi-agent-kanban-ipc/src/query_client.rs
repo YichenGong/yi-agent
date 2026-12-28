@@ -12,10 +12,10 @@
 //! 失败 {"type":"plugin.error","error":"<reason>"}\n
 //! ```
 //!
-//! **为什么放在本 crate**：socket 路径的解析（`query_socket_path` /
-//! `resolve_plugin_socket`）已经在这里，客户端与它同处才能保证「算出的路径」
-//! 与「连过去的路径」是同一套规则。本模块不出现任何插件名，因此不违反
-//! `supervisor` 里那条「生产代码不含插件名」的守门测试。
+//! **为什么放在本 crate**：插件通道的 socket 规则（[`crate::socket::plugin_socket_for`]）
+//! 已经在这里，客户端与它同处才能保证「算出的路径」与「连过去的路径」是同一套
+//! 规则。`yi-agent-supervisors` 只做重导出（`yi_agent_supervisors::query_client`），
+//! 既有的宿主/TUI 调用方无需改动。本模块不出现任何插件名，保持通用。
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -47,7 +47,15 @@ pub const MAX_FRAME_BYTES: usize = yi_agent_plugin_wire::MAX_FRAME_BYTES;
 #[derive(Debug)]
 pub enum QueryError {
     /// 连不上 socket（进程没起、socket 没 bind、权限）。带路径便于排障。
-    Connect { path: String, error: String },
+    ///
+    /// `kind` 保留连接失败的 [`std::io::ErrorKind`]（非 `IpcError::Io` 时归为
+    /// [`std::io::ErrorKind::Other`]），供 [`QueryError::is_not_listening`] 判定
+    /// 「确定没有 daemon 在听」。
+    Connect {
+        path: String,
+        error: String,
+        kind: std::io::ErrorKind,
+    },
     /// 连上了但写请求或读应答失败（对端提前关闭、超时）。
     Io(String),
     /// 应答不是一行合法 JSON，或不是约定的信封形状。
@@ -59,7 +67,7 @@ pub enum QueryError {
 impl std::fmt::Display for QueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            QueryError::Connect { path, error } => {
+            QueryError::Connect { path, error, .. } => {
                 write!(f, "cannot connect to the query socket at {path}: {error}")
             }
             QueryError::Io(message) => write!(f, "query I/O failed: {message}"),
@@ -70,6 +78,26 @@ impl std::fmt::Display for QueryError {
 }
 
 impl std::error::Error for QueryError {}
+
+impl QueryError {
+    /// 这次失败是否**确定**没有 daemon 在听（socket 不存在或被拒绝连接）。
+    ///
+    /// 只认 [`std::io::ErrorKind::NotFound`] 与
+    /// [`std::io::ErrorKind::ConnectionRefused`] 两种连接错误：它们是「拿不到
+    /// 连接」的唯一证据。`Io`（连上了却没说清）、`Protocol`（回帧坏了）与
+    /// `Refused`（对端明确拒绝）都**不**算——那时「有没有执行」不可知，调用方
+    /// 不能静默改走离线路径。
+    pub fn is_not_listening(&self) -> bool {
+        matches!(
+            self,
+            QueryError::Connect { kind, .. }
+                if matches!(
+                    kind,
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                )
+        )
+    }
+}
 
 /// 向 `socket` 发一条查询并读回应答的 `value`。
 ///
@@ -83,9 +111,14 @@ pub fn query(
 ) -> Result<Value, QueryError> {
     let deadline = Deadline::after(timeout);
     let mut stream = LocalStream::connect_with_deadline(socket, &deadline).map_err(|error| {
+        let kind = match &error {
+            yi_agent_store::ipc::IpcError::Io(io_error) => io_error.kind(),
+            _ => std::io::ErrorKind::Other,
+        };
         QueryError::Connect {
             path: socket.display().to_string(),
             error: error.to_string(),
+            kind,
         }
     })?;
     // `connect_with_deadline` leaves the stream non-blocking (it polls for
@@ -251,5 +284,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, QueryError::Protocol(_)));
+    }
+
+    #[test]
+    fn a_missing_socket_is_not_listening_but_other_failures_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("absent.sock");
+        let missing = query(
+            &socket,
+            "driver/next",
+            &serde_json::json!({}),
+            DEFAULT_TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(
+            missing.is_not_listening(),
+            "a missing socket is the one proof nobody is listening: {missing:?}"
+        );
+
+        for error in [
+            QueryError::Io("peer closed".to_string()),
+            QueryError::Protocol("bad frame".to_string()),
+            QueryError::Refused("no such method".to_string()),
+            QueryError::Connect {
+                path: "/tmp/x.sock".to_string(),
+                error: "permission denied".to_string(),
+                kind: std::io::ErrorKind::PermissionDenied,
+            },
+        ] {
+            assert!(
+                !error.is_not_listening(),
+                "only NotFound/ConnectionRefused mean nobody is listening: {error:?}"
+            );
+        }
+
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            let error = QueryError::Connect {
+                path: "/tmp/x.sock".to_string(),
+                error: "connect failed".to_string(),
+                kind,
+            };
+            assert!(
+                error.is_not_listening(),
+                "{kind:?} must count as not listening"
+            );
+        }
     }
 }

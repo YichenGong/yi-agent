@@ -13,7 +13,6 @@ yi-agent-paths = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-sha2 = "0.10"
 # 日志行的时间戳。workspace 已 pin；不手抄日历算法。
 chrono = { workspace = true }
 # 常驻登记（watch 读它）与 per-project daemon 的 socket IPC。
@@ -21,8 +20,8 @@ yi-agent-store = { workspace = true }
 # 全局开关来自 flags.json。supervisor 每 500ms 对账一次，必须自己读得到
 # 当前值：由上层传一次性结论会漏掉"进程跑着时用户改了开关"。
 yi-agent-flags = { workspace = true }
-# `plugin.query` 线格式信封的唯一真相源（只有 serde/serde_json 两个依赖）。
-yi-agent-plugin-wire = { workspace = true }
+# 插件通道 socket 规则与 `plugin.query` 客户端的单一定义（supervisors 重导出）。
+yi-agent-kanban-ipc = { workspace = true }
 # `daemon` 用 setsid 让子进程脱离会话；`watchman` 读 uid 拼 launchd 域名。
 libc = "0.2"
 
@@ -39,4 +38,6 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+# `tests/supervisor.rs` 从第一性原理独立推导 `plugin-` 回退名，需要自算 sha256。
+sha2 = "0.10"
 tempfile = "3"

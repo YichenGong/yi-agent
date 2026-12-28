@@ -5,7 +5,8 @@
 
 pub mod daemon;
 pub mod manifest;
-pub mod query_client;
+// 查询客户端已迁入 `yi-agent-kanban-ipc`；这里重导出，调用方路径零改动。
+pub use yi_agent_kanban_ipc::query_client;
 pub mod refresh;
 pub mod supervisor;
 pub mod watch;

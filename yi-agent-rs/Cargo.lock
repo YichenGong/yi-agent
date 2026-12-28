@@ -5086,7 +5086,6 @@ dependencies = [
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
  "yi-agent-paths",
- "yi-agent-plugin-wire",
  "yi-agent-store",
 ]
 
@@ -5267,8 +5266,8 @@ dependencies = [
  "tracing",
  "windows-sys 0.59.0",
  "yi-agent-flags",
+ "yi-agent-kanban-ipc",
  "yi-agent-paths",
- "yi-agent-plugin-wire",
  "yi-agent-store",
 ]
 

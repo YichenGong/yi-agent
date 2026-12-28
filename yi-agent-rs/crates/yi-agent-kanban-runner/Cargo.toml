@@ -9,9 +9,8 @@ license-file.workspace = true
 # `.yi-agent` 后缀规则的单源实现（零第三方依赖）。
 yi-agent-paths.workspace = true
 yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
+# `plugin.query` 服务端与客户端（`query_live_daemon` 复用它，不再手写信封）。
 yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
-# `plugin.query` 线格式信封的唯一真相源（只有 serde/serde_json 两个依赖）。
-yi-agent-plugin-wire.workspace = true
 clap = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
