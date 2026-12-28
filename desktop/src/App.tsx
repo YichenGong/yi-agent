@@ -1448,9 +1448,13 @@ export default function App() {
    * 用户在「特色功能」页关掉开关（`onToggleLiveStage` 落盘成功）、握手失败时的
    * fail-closed、重连后 `ui/settings/read` 带回关值，各路都会让
    * `livePreviewEnabled` 变假；收拾动作只在这里写一次：
-   * 1. 工作区若停在历史快照上，立刻 `checkout(null)` 还原 LIVE——否则用户的
+   * 1. 所有会话桶里的「实时演播台」标签一并移除——这一步只看**原始开关值**
+   *    （`liveStageEnabled` 从真翻假），必须排在早退之前：在远端槽位上
+   *    `effectiveLivePreviewEnabled` 早已是 false（见上），若等早退门放行才清，
+   *    本地会话记住的 preview 标签会漏清，切回本地就出现它们。
+   * 2. 工作区若停在历史快照上，立刻 `checkout(null)` 还原 LIVE——否则用户的
    *    文件永久卡在旧版本，而他连回到 LIVE 的按钮都没有了。
-   * 2. 正停在「实时演播台」Tab 就切回默认 Tab，否则会看到一张没有入口的空面板。
+   * 3. 正停在「实时演播台」Tab 就切回默认 Tab，否则会看到一张没有入口的空面板。
    *
    * 用 ref 记住上一帧而不是把副作用塞进 setter：开关可能被握手路径（非用户
    * 操作）改掉，只认 setter 会漏掉那条路。
@@ -1471,6 +1475,13 @@ export default function App() {
     const prevRaw = prevRawLivePreviewEnabledRef.current;
     prevLivePreviewEnabledRef.current = effectiveLivePreviewEnabled;
     prevRawLivePreviewEnabledRef.current = livePreviewEnabled;
+    // 用户真的关掉开关时把所有会话的 preview 标签都移除（切槽位不算，保留
+    // per-thread 记忆）。这一步必须排在下面的早退**之前**：在远端槽位上
+    // `effectiveLivePreviewEnabled` 早已是 false，关开关只会让「原始开关值」
+    // 翻假，若把清理放在早退之后，本地会话记住的 preview 标签就会漏清。
+    if (!livePreviewEnabled && prevRaw) {
+      workspaceTabsRef.current.removeSingletonTabEverywhere("preview");
+    }
     if (!prev || effectiveLivePreviewEnabled) return;
     // 还原 LIVE 只在「用户确实关掉了开关」时做：工作区若停在历史快照上，文件会
     // 永久卡在旧版本，而用户连回到 LIVE 的按钮都没有了。纯粹切走槽位不还原——
@@ -1479,11 +1490,6 @@ export default function App() {
     // 离开 preview 标签（开关关、切远端槽位等）时切回「子 agent」，避免空面板。
     if (activeWorkspaceKindRef.current === "preview") {
       workspaceTabsRef.current.openSingletonTab("subagents");
-    }
-    // 用户真的关掉开关时把所有会话的 preview 标签都移除（切槽位不算，保留
-    // per-thread 记忆）。
-    if (!livePreviewEnabled && prevRaw) {
-      workspaceTabsRef.current.removeSingletonTabEverywhere("preview");
     }
   }, [effectiveLivePreviewEnabled, livePreviewEnabled]);
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，

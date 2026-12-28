@@ -13168,6 +13168,54 @@ describe("App 实时演播台开关", () => {
     const subagentsTab = screen.getByRole("tab", { name: /子 agent/ });
     expect(subagentsTab.getAttribute("aria-selected")).toBe("true");
   });
+
+  it("在远端槽位关掉开关：本地会话记住的「实时演播台」标签也被清掉", async () => {
+    // 远端槽位上 `effectiveLivePreviewEnabled` 早已为假（预览只对本地槽位有效），
+    // 关开关时它不会再「变假」一次。若跨会话清理挂在早退之后，本地会话记住的
+    // preview 标签就会漏清——切回本地会露出一张没有入口的「实时演播台」标签。
+    const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    state.liveStagePreference = true;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 在本地会话 t1 上打开并停在「实时演播台」标签。
+    await openDetailTab("preview");
+    expect(screen.getByRole("tab", { name: "实时演播台" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    // 切到远端槽位：预览随槽位失效，但开关仍开着，t1 的标签记忆该留着。
+    const switcher = () => screen.getByRole("button", { name: "切换环境" });
+    fireEvent.click(switcher());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(switcher().textContent).toContain("构建机"));
+
+    // 在远端槽位上关掉开关：写的是活动槽位（远端连接），跨会话清理必须照样跑。
+    const toggle = await openLiveStageToggle();
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(clients[clients.length - 1].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { live_stage_enabled: false },
+      }),
+    );
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // 切回本地：t1 的 preview 标签必须已被清掉，活跃落在「子 agent」。
+    fireEvent.click(switcher());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
+    await waitFor(() => expect(switcher().textContent).toContain("本机"));
+    await ensureDetailPanelOpen();
+    expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
+    const subagentsTab = screen.getByRole("tab", { name: /子 agent/ });
+    expect(subagentsTab.getAttribute("aria-selected")).toBe("true");
+  });
 });
 
 /*
