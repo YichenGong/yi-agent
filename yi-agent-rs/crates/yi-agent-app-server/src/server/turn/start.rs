@@ -219,10 +219,6 @@ pub(crate) async fn start_thread_core(
             }
         }
     };
-    if persisted_ok {
-        // 反向索引:sid -> cwd,后续冷定位 O(1) 命中。
-        crate::server::thread_index::register_thread_dir(&thread_id, Path::new(cwd));
-    }
     // 记录到全局「最近目录」索引,供 thread/listAll 与侧栏复用。
     // 索引键统一为 canonical,与 workspace/remove 的规范化对齐;
     // thread 的 cwd / meta 仍保持 `resolve_thread_cwd` 的原样。
@@ -232,6 +228,13 @@ pub(crate) async fn start_thread_core(
             "[app-server] failed to record workspace {}: {e}",
             index_path.display()
         );
+    }
+    if persisted_ok {
+        // 反向索引:sid -> canonical 工作区目录,后续冷定位 O(1) 命中。
+        // 键与 `workspaces.add` 同一个 `index_path`,这样慢路径扫到的目录与
+        // 索引里的目录一致(都是 canonical),不会因 /var 与 /private/var 之类的
+        // 符号链接差出两份。
+        crate::server::thread_index::register_thread_dir(&thread_id, &index_path);
     }
 
     // 先建句柄:同一 `Arc` 既存进 session 供 `thread/list` 读,
