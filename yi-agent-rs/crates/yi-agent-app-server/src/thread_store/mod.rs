@@ -26,7 +26,7 @@ mod turns;
 pub use lock::{
     ThreadBusy, ThreadLockError, ThreadWriterLock, acquire_thread_lock, thread_lock_path,
 };
-pub use meta::{ThreadMeta, ThreadMode};
+pub use meta::{ThreadMeta, ThreadMode, TurnFinishMeta, TurnFinishMetaResult};
 pub use policy::{
     AVATAR_MAX_BYTES, AVATAR_MAX_SCALARS, LEAD_ROLE, TAG_IDS, is_lead_meta, is_valid_tag,
     normalize_avatar,
@@ -298,6 +298,23 @@ impl ThreadStore {
             return false;
         }
         self.meta_path(id).exists() || self.log_exists(id)
+    }
+
+    /// 该 thread 的 `.meta.json` 是否存在。纯一次 `stat`：不打开 SQLite、不读 JSON。
+    ///
+    /// 供「只关心是否已落盘」的调用方（`thread/start` 防覆盖检查、反向索引校验）
+    /// 使用，避免为一个新 UUID 开出空的 `threads.db`。
+    pub fn meta_exists(&self, id: &str) -> bool {
+        valid_id(id) && self.meta_path(id).exists()
+    }
+
+    /// 该 thread 是否有不需要开 SQLite 就能看到的痕迹（`.meta.json` 或未迁移的
+    /// `.jsonl`）。纯 `stat`，**绝不创建 `threads.db`**。
+    ///
+    /// 用于冷会话两阶段探测的第一遍：绝大多数会话都有 `.meta.json`，这一遍就能
+    /// 定位；只有极老的「只有 SQLite 行、无 meta」会话才会落到第二遍 `exists`。
+    pub(crate) fn exists_without_db(&self, id: &str) -> bool {
+        valid_id(id) && (self.meta_path(id).exists() || self.log_path(id).exists())
     }
 
     /// 删除该 thread 的全部痕迹;缺失不算错误。返回删除前是否存在。

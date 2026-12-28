@@ -156,10 +156,43 @@ where
     crate::session_sandbox::SandboxBaseline::deserialize(deserializer).map(Some)
 }
 
+/// 回合收尾时合并落盘的三段 meta 变更（见 [`ThreadStore::record_turn_finished`]）。
+///
+/// 每个字段 `None` = 本次不动该项。`title_hint` 的 `Some` 同时表达「算一次会话
+/// 活跃」（刷新 `updated_at`），与单独调用 [`ThreadStore::touch`] 等价。
+pub struct TurnFinishMeta<'a> {
+    pub last_item_id: Option<&'a str>,
+    pub title_hint: Option<&'a str>,
+    pub completed_at: Option<i64>,
+}
+
+/// [`ThreadStore::record_turn_finished`] 的结果：本次实际发生了什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TurnFinishMetaResult {
+    /// 本次确实写入了标题（即标题此前为空的首轮）。
+    pub title_written: bool,
+    /// 完成时间实际推进到的新值；未推进（更小/相等/未传）为 `None`。
+    pub completed_at_advanced: Option<i64>,
+}
+
 /// `#[serde(default = "…")]` 的显式默认：`bool` 的内建默认是 `false`，而本开关
 /// 的缺省语义必须为「保留」。
 fn default_true() -> bool {
     true
+}
+
+// 测试用：本线程内 `update_meta_with` 实际落盘的次数。
+//
+// 线程局部（而非全局）是为了在 `cargo test` 的多线程调度下不被并行用例扰动。
+// 供「合并后只剩一次写」与「无脏字段不写盘」这类断言给出可验证判据。
+#[cfg(test)]
+thread_local! {
+    static META_WRITES_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn meta_writes_for_test() -> u64 {
+    META_WRITES_ON_THIS_THREAD.with(std::cell::Cell::get)
 }
 
 impl ThreadStore {
@@ -275,7 +308,67 @@ impl ThreadStore {
         }
         let bytes = serde_json::to_vec_pretty(&meta).map_err(io_err)?;
         write_atomic(&path, &bytes)?;
+        #[cfg(test)]
+        META_WRITES_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
         Ok(Some(meta))
+    }
+
+    /// 回合收尾时一次性落盘三段 meta 变更：`last_item_id`、`touch`（刷新
+    /// `updated_at` + 必要时用 prompt 兜底标题）、`last_completed_at`。
+    ///
+    /// 原先收尾路径要串行调用 [`set_last_item_id`](Self::set_last_item_id) /
+    /// [`touch`](Self::touch) / [`mark_turn_completed`](Self::mark_turn_completed)，
+    /// 每个都是一次完整的「读 → 改 → 序列化 → 原子写 + fsync」。合并后在同一个
+    /// `meta_lock` 临界区里做一次读-改-写，**只在确有字段变化（dirty）时**执行
+    /// 唯一一次序列化 + [`write_atomic`]。
+    ///
+    /// 字段语义与拆分写法逐一等价：
+    /// - `last_item_id`：显式 `Some` 且与现值不同才覆盖（`None` 不动既有游标）。
+    /// - `title_hint`：显式 `Some` 即算一次会话活跃（刷新 `updated_at`）；仅在
+    ///   非组长 && 标题为空 && 规整后非空时填充标题（`title_written`）。
+    /// - `completed_at`：取 max 单调前进（更小的值不回退，`completed_at_advanced`
+    ///   只在实际推进时返回 `Some`）。
+    ///
+    /// 未知 id / 不可读 meta / 已删除的 thread：`update_meta_with` 返回 `Ok(None)`，
+    /// 这里静默返回 [`TurnFinishMetaResult::default()`] 且**绝不**重建 `.meta.json`。
+    pub fn record_turn_finished(
+        &self,
+        id: &str,
+        update: TurnFinishMeta<'_>,
+    ) -> io::Result<TurnFinishMetaResult> {
+        let mut result = TurnFinishMetaResult::default();
+        let updated = self.update_meta_with(id, |meta| {
+            let mut dirty = false;
+            if let Some(last) = update.last_item_id
+                && meta.last_item_id.as_deref() != Some(last)
+            {
+                meta.last_item_id = Some(last.to_string());
+                dirty = true;
+            }
+            if let Some(hint) = update.title_hint {
+                meta.updated_at = now_millis();
+                dirty = true;
+                if !is_lead_meta(meta) && meta.title.is_none() {
+                    let t = title_from(hint);
+                    if !t.is_empty() {
+                        meta.title = Some(t);
+                        result.title_written = true;
+                    }
+                }
+            }
+            if let Some(at) = update.completed_at
+                && at > meta.last_completed_at
+            {
+                meta.last_completed_at = at;
+                result.completed_at_advanced = Some(at);
+                dirty = true;
+            }
+            dirty
+        })?;
+        Ok(match updated {
+            Some(_) => result,
+            None => TurnFinishMetaResult::default(),
+        })
     }
 
     /// 列出所有 thread 的 meta,按 [`ThreadMeta::sort_key`] 降序（用户最后一次输入

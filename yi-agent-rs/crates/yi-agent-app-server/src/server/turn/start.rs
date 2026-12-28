@@ -204,13 +204,22 @@ pub(crate) async fn start_thread_core(
     };
     // 组长 meta 可能已由 `ensure_lead_meta` 落盘:此时**不得覆盖**,否则会把它
     // 的 `role: "lead"` 抹掉(本函数的 meta 不带 role),懒创建出来的组长就
-    // 成了一个普通会话。先探测再建,代价是一次 `meta.json` 读;`thread/start`
-    // 每次都用新铸的 uuid,故该路径行为不变(仍然是建)。
-    let already_persisted = thread_store.load(&thread_id).ok().flatten().is_some();
-    if !already_persisted && let Err(e) = thread_store.create(&meta) {
-        // 持久化是尽力而为:写失败不阻断 thread 创建。
-        eprintln!("[app-server] failed to create thread meta for {thread_id}: {e}");
-    }
+    // 成了一个普通会话。先探测再建:纯一次 `stat`(不打开 SQLite、不读 JSON),
+    // 故不会为新 uuid 开出空的 `threads.db`;`thread/start` 每次都用新铸的
+    // uuid,故该路径行为不变(仍然是建)。
+    let already_persisted = thread_store.meta_exists(&thread_id);
+    let persisted_ok = if already_persisted {
+        true
+    } else {
+        match thread_store.create(&meta) {
+            Ok(()) => true,
+            // 持久化是尽力而为:写失败不阻断 thread 创建。
+            Err(e) => {
+                eprintln!("[app-server] failed to create thread meta for {thread_id}: {e}");
+                false
+            }
+        }
+    };
     // 记录到全局「最近目录」索引,供 thread/listAll 与侧栏复用。
     // 索引键统一为 canonical,与 workspace/remove 的规范化对齐;
     // thread 的 cwd / meta 仍保持 `resolve_thread_cwd` 的原样。
@@ -220,6 +229,13 @@ pub(crate) async fn start_thread_core(
             "[app-server] failed to record workspace {}: {e}",
             index_path.display()
         );
+    }
+    if persisted_ok {
+        // 反向索引:sid -> canonical 工作区目录,后续冷定位 O(1) 命中。
+        // 键与 `workspaces.add` 同一个 `index_path`,这样慢路径扫到的目录与
+        // 索引里的目录一致(都是 canonical),不会因 /var 与 /private/var 之类的
+        // 符号链接差出两份。
+        crate::server::thread_index::register_thread_dir(&thread_id, &index_path);
     }
 
     // 先建句柄:同一 `Arc` 既存进 session 供 `thread/list` 读,

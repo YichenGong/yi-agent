@@ -4716,3 +4716,284 @@ fn partial_timing_fields_do_not_insert_a_timings_row() {
         .unwrap();
     assert!(page.turn_timings.is_empty());
 }
+
+// -----------------------------------------------------------------
+// Task 4: `meta_exists`（纯 stat）与 `record_turn_finished`（合并回合收尾写入）
+// -----------------------------------------------------------------
+
+/// `meta_exists` 只做一次 stat：对新 id 返回 false，且绝不创建空的 `threads.db`。
+#[test]
+fn meta_exists_does_not_open_or_create_sqlite() {
+    let (_d, s) = store();
+    assert!(!s.meta_exists("new-id"), "a brand-new id has no meta");
+    assert!(
+        !s.root().join("threads.db").exists(),
+        "meta_exists must never create an empty threads.db"
+    );
+
+    // 有 meta 时返回 true，仍然不碰 SQLite。
+    s.create(&meta("thread-a")).unwrap();
+    assert!(s.meta_exists("thread-a"));
+    assert!(
+        !s.root().join("threads.db").exists(),
+        "meta_exists on an existing meta must not touch SQLite either"
+    );
+
+    // 非法 id 永远不命中（不越界去 stat 别的文件）。
+    assert!(!s.meta_exists("../evil"));
+}
+
+/// 回合收尾的三段 meta 变更（`last_item_id`、`title` + `updated_at`、`last_completed_at`）
+/// 一次全部落盘；再次调用遵守既有不变量（标题不覆盖、完成时间单调、已删会话不复活）。
+#[test]
+fn record_turn_finished_merges_last_item_touch_and_completion_in_one_write() {
+    let (_d, s) = store();
+    let mut m = meta("thread-a");
+    m.updated_at = 1;
+    s.create(&m).unwrap();
+
+    let completed = now_millis().max(10);
+    let res = s
+        .record_turn_finished(
+            "thread-a",
+            TurnFinishMeta {
+                last_item_id: Some("i-1"),
+                title_hint: Some("  first   prompt  "),
+                completed_at: Some(completed),
+            },
+        )
+        .unwrap();
+    assert!(res.title_written, "first finish must fill the absent title");
+    assert_eq!(res.completed_at_advanced, Some(completed));
+
+    let after = s.read_meta("thread-a").unwrap().unwrap();
+    assert_eq!(
+        after.last_item_id.as_deref(),
+        Some("i-1"),
+        "last_item_id must land in the same write"
+    );
+    assert_eq!(after.title.as_deref(), Some("first prompt"));
+    assert!(after.updated_at > 1, "updated_at must be bumped");
+    assert_eq!(after.last_completed_at, completed);
+
+    // 二次调用：已有标题不被覆盖、较小 completed_at 不回退，但 last_item_id 仍前进。
+    let res2 = s
+        .record_turn_finished(
+            "thread-a",
+            TurnFinishMeta {
+                last_item_id: Some("i-2"),
+                title_hint: Some("ignored title"),
+                completed_at: Some(completed - 1),
+            },
+        )
+        .unwrap();
+    assert!(
+        !res2.title_written,
+        "an existing title must not be overwritten"
+    );
+    assert_eq!(
+        res2.completed_at_advanced, None,
+        "a smaller completion time must not move last_completed_at backwards"
+    );
+    let after2 = s.read_meta("thread-a").unwrap().unwrap();
+    assert_eq!(after2.title.as_deref(), Some("first prompt"));
+    assert_eq!(after2.last_completed_at, completed);
+    assert_eq!(after2.last_item_id.as_deref(), Some("i-2"));
+
+    // 已删除会话：静默 no-op，绝不复活 `.meta.json`。
+    assert!(s.delete("thread-a").unwrap());
+    assert!(!s.meta_path("thread-a").exists());
+    let res3 = s
+        .record_turn_finished(
+            "thread-a",
+            TurnFinishMeta {
+                last_item_id: Some("ghost"),
+                title_hint: Some("ghost"),
+                completed_at: Some(completed + 1000),
+            },
+        )
+        .unwrap();
+    assert_eq!(res3, TurnFinishMetaResult::default());
+    assert!(
+        !s.meta_path("thread-a").exists(),
+        "record_turn_finished must not resurrect a deleted thread"
+    );
+}
+
+/// 组长 meta 的标题永远不由 prompt 兜底填充；`updated_at` 与完成时间仍照常维护。
+#[test]
+fn record_turn_finished_never_writes_title_for_lead_meta() {
+    let (dir, s) = store();
+    let mut lead = meta("thread-lead");
+    lead.cwd = dir.path().display().to_string();
+    lead.role = Some(LEAD_ROLE.to_string());
+    s.create(&lead).unwrap();
+
+    let res = s
+        .record_turn_finished(
+            "thread-lead",
+            TurnFinishMeta {
+                last_item_id: Some("i-1"),
+                title_hint: Some("prompt"),
+                completed_at: Some(42),
+            },
+        )
+        .unwrap();
+    assert!(!res.title_written);
+    let after = s.read_meta("thread-lead").unwrap().unwrap();
+    assert_eq!(
+        after.title, None,
+        "a lead meta must stay without a prompt title"
+    );
+    assert!(after.updated_at > 1, "updated_at is still refreshed");
+    assert_eq!(after.last_completed_at, 42);
+}
+
+/// 空/纯空白 `title_hint` 不写标题，但仍算一次会话活跃（刷新 `updated_at`）。
+#[test]
+fn record_turn_finished_ignores_blank_title_hint_but_still_touches() {
+    let (_d, s) = store();
+    let mut m = meta("thread-a");
+    m.updated_at = 1;
+    s.create(&m).unwrap();
+
+    let res = s
+        .record_turn_finished(
+            "thread-a",
+            TurnFinishMeta {
+                last_item_id: None,
+                title_hint: Some("   \n\t "),
+                completed_at: None,
+            },
+        )
+        .unwrap();
+    assert!(!res.title_written);
+    let after = s.read_meta("thread-a").unwrap().unwrap();
+    assert_eq!(after.title, None, "a blank prompt must not create a title");
+    assert!(
+        after.updated_at > 1,
+        "a blank prompt still counts as activity"
+    );
+}
+
+/// 三个字段分别传 `None` 时各自不触碰既有值；全 `None` 是一次纯 no-op。
+#[test]
+fn record_turn_finished_none_fields_leave_existing_values_untouched() {
+    let (_d, s) = store();
+    let mut m = meta("thread-a");
+    m.last_item_id = Some("i-1".into());
+    m.last_completed_at = 500;
+    m.title = Some("kept".into());
+    m.updated_at = 7;
+    s.create(&m).unwrap();
+
+    let res = s
+        .record_turn_finished(
+            "thread-a",
+            TurnFinishMeta {
+                last_item_id: None,
+                title_hint: None,
+                completed_at: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(res, TurnFinishMetaResult::default());
+    let after = s.read_meta("thread-a").unwrap().unwrap();
+    assert_eq!(after.last_item_id.as_deref(), Some("i-1"));
+    assert_eq!(after.last_completed_at, 500);
+    assert_eq!(after.title.as_deref(), Some("kept"));
+    assert_eq!(after.updated_at, 7, "a no-op must not touch updated_at");
+}
+
+/// 无事可做（`dirty == false`）时**不写盘**：不得白改 meta 的 mtime。
+#[test]
+fn record_turn_finished_with_nothing_dirty_does_not_rewrite_meta() {
+    let (d, s) = store();
+    let mut m = meta("thread-a");
+    m.last_item_id = Some("i-1".into());
+    m.last_completed_at = 500;
+    s.create(&m).unwrap();
+    let path = d.path().join(".yi-agent/threads/thread-a.meta.json");
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    let res = s
+        .record_turn_finished(
+            "thread-a",
+            TurnFinishMeta {
+                // 与既有值相同
+                last_item_id: Some("i-1"),
+                title_hint: None,
+                // 与既有值相等：不推进
+                completed_at: Some(500),
+            },
+        )
+        .unwrap();
+    assert_eq!(res, TurnFinishMetaResult::default());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        stamp,
+        "a no-op turn finish must not rewrite the meta file"
+    );
+}
+
+/// 未知 id 静默返回 default，且不得创建 `.meta.json`。
+#[test]
+fn record_turn_finished_unknown_id_is_silent_noop() {
+    let (_d, s) = store();
+    let res = s
+        .record_turn_finished(
+            "nope",
+            TurnFinishMeta {
+                last_item_id: Some("i-1"),
+                title_hint: Some("x"),
+                completed_at: Some(1),
+            },
+        )
+        .unwrap();
+    assert_eq!(res, TurnFinishMetaResult::default());
+    assert!(!s.meta_path("nope").exists());
+}
+
+/// 合并写入的直接判据：三段都有变更时只发生**一次**原子写；无事可做时零次。
+#[test]
+fn record_turn_finished_performs_exactly_one_atomic_write() {
+    let (_d, s) = store();
+    s.create(&meta("thread-a")).unwrap();
+
+    let before = super::meta::meta_writes_for_test();
+    let res = s
+        .record_turn_finished(
+            "thread-a",
+            TurnFinishMeta {
+                last_item_id: Some("i-1"),
+                title_hint: Some("hello world"),
+                completed_at: Some(1234),
+            },
+        )
+        .unwrap();
+    let after = super::meta::meta_writes_for_test();
+    assert!(res.title_written);
+    assert_eq!(
+        after - before,
+        1,
+        "the three merged meta changes must land in exactly one write"
+    );
+
+    // 完全相同的参数再调一次：三个字段都已是最新值 ⇒ 零写。
+    let res2 = s
+        .record_turn_finished(
+            "thread-a",
+            TurnFinishMeta {
+                last_item_id: Some("i-1"),
+                title_hint: None,
+                completed_at: Some(1234),
+            },
+        )
+        .unwrap();
+    assert_eq!(res2, TurnFinishMetaResult::default());
+    assert_eq!(
+        super::meta::meta_writes_for_test() - after,
+        0,
+        "a no-op turn finish must perform zero writes"
+    );
+}

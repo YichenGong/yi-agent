@@ -4,11 +4,12 @@
 //! 读-改-写用进程内 `Mutex` 串行化,写入用 temp 文件 + rename 原子替换。
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct WorkspacesFile {
     #[serde(default)]
     dirs: Vec<String>,
@@ -33,6 +34,30 @@ impl std::fmt::Display for LinkError {
 pub struct WorkspaceIndex {
     path: PathBuf,
     lock: Mutex<()>,
+    /// 内存缓存：`(文件戳, 内容)`。文件不存在时戳为 `None`，同样缓存空态。
+    cache: RwLock<Option<(Option<FileStamp>, WorkspacesFile)>>,
+    /// 仅测试用：在 `read()` 缓存未命中路径的「读盘之后、复探文件戳之前」调用，
+    /// 让测试能把一次并发写确定性地落进这个窗口。
+    #[cfg(test)]
+    after_read_from_disk_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+/// 判断磁盘文件是否变过的便宜指纹：修改时间 + 长度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+/// 取文件戳。文件不存在或不可 stat 时为 `None`。
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Some(FileStamp {
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+        }),
+        Err(_) => None,
+    }
 }
 
 /// 全局索引默认路径：`<instance_home>/workspaces.json`。
@@ -46,6 +71,9 @@ impl WorkspaceIndex {
         Self {
             path,
             lock: Mutex::new(()),
+            cache: RwLock::new(None),
+            #[cfg(test)]
+            after_read_from_disk_hook: Mutex::new(None),
         }
     }
 
@@ -121,6 +149,56 @@ impl WorkspaceIndex {
     }
 
     fn read(&self) -> WorkspacesFile {
+        let stamp = file_stamp(&self.path);
+        {
+            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_stamp, cached_file)) = cache.as_ref()
+                && *cached_stamp == stamp
+            {
+                return cached_file.clone();
+            }
+        }
+        // 缓存未命中：在读盘与回填期间一直持有 cache 写锁。
+        // 这把读 MISS 路径与 `write()` 的缓存回填串行化（`write()` 持有
+        // `self.lock` 后也要拿 cache 写锁才回填），并配合下面的戳复探保证
+        // 绝不给「读到的是旧内容」配上「新文件戳」。锁序严格为
+        // `self.lock` -> `self.cache`；`read()` 不取 `self.lock`。
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        // 等锁期间其他线程可能已回填缓存，按最新文件戳复检一次。
+        let stamp_before = file_stamp(&self.path);
+        if let Some((cached_stamp, cached_file)) = cache.as_ref()
+            && *cached_stamp == stamp_before
+        {
+            return cached_file.clone();
+        }
+        let file = self.read_from_disk();
+        #[cfg(test)]
+        self.run_after_read_from_disk_hook();
+        let stamp_after = file_stamp(&self.path);
+        // 只有读盘前后文件戳未变才回填：戳变了说明期间有并发写（进程内或
+        // 外部）落盘，`file` 属于另一个版本，按 `stamp_after` 缓存它会把旧
+        // 内容永久钉在新戳上。损坏文件被挪成 `.bak` 时 `stamp_after` 为
+        // `None`（与 `Some` 不等）→ 本次不回填，下一次读看到文件已不存在，
+        // 再按 `(None, 空内容)` 回填；行为与容错语义不变。
+        if stamp_after == stamp_before {
+            *cache = Some((stamp_after, file.clone()));
+        }
+        file
+    }
+
+    /// 仅测试用：触发 MISS 路径里的确定性并发窗口钩子。
+    #[cfg(test)]
+    fn run_after_read_from_disk_hook(&self) {
+        let hook = self
+            .after_read_from_disk_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(hook) = hook.as_ref() {
+            hook();
+        }
+    }
+
+    fn read_from_disk(&self) -> WorkspacesFile {
         let raw = match std::fs::read_to_string(&self.path) {
             Ok(raw) => raw,
             Err(e) => {
@@ -148,7 +226,12 @@ impl WorkspaceIndex {
         }
         let bytes = serde_json::to_vec_pretty(file)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        crate::thread_store::write_atomic(&self.path, &bytes)
+        crate::thread_store::write_atomic(&self.path, &bytes)?;
+        // 取文件戳与回填在同一把 cache 写锁内完成（锁序 `self.lock` -> `self.cache`）。
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        let stamp = file_stamp(&self.path);
+        *cache = Some((stamp, file.clone()));
+        Ok(())
     }
 
     /// 把 `child` 关联到 `primary` 之下。两边都必须是已存在的目录。
@@ -384,6 +467,123 @@ mod tests {
     fn list_missing_file_is_empty() {
         let (_d, idx) = index();
         assert!(idx.list().is_empty());
+    }
+
+    #[test]
+    fn list_hits_memory_cache_and_refreshes_on_external_write() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let idx = WorkspaceIndex::new(path.clone());
+
+        idx.add(Path::new("/tmp/a")).unwrap();
+        // 写入后读回走内存缓存，内容与刚写的一致。
+        assert_eq!(idx.list(), vec!["/tmp/a".to_string()]);
+
+        // 外部直接覆写磁盘文件（内容与长度都变，不依赖 mtime 粒度）→ 缓存必须失效。
+        let external = serde_json::json!({
+            "dirs": ["/tmp/external", "/tmp/external-second-entry"]
+        });
+        std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+        assert_eq!(
+            idx.list(),
+            vec![
+                "/tmp/external".to_string(),
+                "/tmp/external-second-entry".to_string()
+            ]
+        );
+
+        // 外部删文件 → 缓存同样失效，回到空列表。
+        std::fs::remove_file(&path).unwrap();
+        assert!(idx.list().is_empty());
+    }
+
+    #[test]
+    fn cache_is_populated_on_read_and_updated_on_write() {
+        let (_d, idx) = index();
+        assert!(idx.read().dirs.is_empty());
+        assert!(
+            idx.cache.read().unwrap().is_some(),
+            "read() must populate the in-memory cache even when the file is missing"
+        );
+        idx.add(Path::new("/tmp/a")).unwrap();
+        let guard = idx.cache.read().unwrap();
+        let (stamp, file) = guard.as_ref().expect("write() must update the cache");
+        assert_eq!(file.dirs, vec!["/tmp/a".to_string()]);
+        assert_eq!(*stamp, file_stamp(&idx.path));
+    }
+
+    /// 回归：缓存 MISS 路径在读盘与复探文件戳之间若发生了并发写（这里用测试钩子
+    /// 在窗口里直接落盘新内容），绝不能把旧内容配上新文件戳写进缓存——否则后续
+    /// `list()` 永久返回旧内容，再 `add()` 会把旧版本写回磁盘冲掉并发写的变更。
+    #[test]
+    fn cache_miss_does_not_poison_cache_when_file_changes_mid_read() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("workspaces.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({ "dirs": ["/tmp/old-entry"] })).unwrap(),
+        )
+        .unwrap();
+        let idx = WorkspaceIndex::new(path.clone());
+
+        // 在 read() 的「读盘完成 → 复探文件戳」窗口里模拟一次并发写：换成长度不同的新内容。
+        {
+            let mut hook = idx
+                .after_read_from_disk_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *hook = Some(Box::new({
+                let path = path.clone();
+                move || {
+                    std::fs::write(
+                        &path,
+                        serde_json::to_vec(&serde_json::json!({
+                            "dirs": ["/tmp/new-entry", "/tmp/new-entry-2"]
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+
+        // 这一次 MISS 返回的是窗口内读到的旧内容（并发写已定局，允许返回旧值），
+        // 但不应缓存它：缓存必须留空。随后立刻摘掉钩子，再读必须看到新内容。
+        let first = idx.read();
+        assert_eq!(
+            first.dirs,
+            vec!["/tmp/old-entry".to_string()],
+            "this read raced with the write"
+        );
+        assert!(
+            idx.cache.read().unwrap().is_none(),
+            "a raced cache miss must not store old content under the new file stamp"
+        );
+
+        *idx.after_read_from_disk_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+
+        assert_eq!(
+            idx.list(),
+            vec!["/tmp/new-entry".to_string(), "/tmp/new-entry-2".to_string()],
+            "next read must see the concurrent write, not stale content"
+        );
+
+        // 之后的写入基于缓存中的新内容，不会把旧版本写回磁盘丢掉并发写。
+        idx.add(Path::new("/tmp/added")).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let dirs: Vec<&str> = persisted["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(dirs.contains(&"/tmp/added"), "dirs: {dirs:?}");
+        assert!(dirs.contains(&"/tmp/new-entry"), "dirs: {dirs:?}");
+        assert!(dirs.contains(&"/tmp/new-entry-2"), "dirs: {dirs:?}");
+        assert!(!dirs.contains(&"/tmp/old-entry"), "dirs: {dirs:?}");
     }
 
     #[test]

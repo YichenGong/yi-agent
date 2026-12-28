@@ -4,8 +4,10 @@
 //! `(thread_id, item_id)`) from latest-only LLM `thread_context` (`messages_json`),
 //! so paginated reads never deserialize conversation context snapshots.
 //!
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use yi_agent_core::Message;
@@ -99,6 +101,113 @@ fn wal_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Databases whose schema (`WAL` + the four `CREATE TABLE/INDEX` statements)
+/// this process has already initialized.
+///
+/// Re-running the DDL batch on every write connection turned every read into a
+/// write transaction; a path is only trusted while the database file still
+/// exists, so a deleted or recreated database is initialized again.
+static INITIALIZED_DBS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Test-only tally of how many times the full DDL batch ran, per database path.
+///
+/// Proves that concurrent first connections on a fresh database initialize the
+/// schema exactly once rather than each running the batch.
+#[cfg(test)]
+static DDL_INIT_RUNS: LazyLock<Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+fn record_ddl_init(path: &Path) {
+    *DDL_INIT_RUNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(path.to_path_buf())
+        .or_insert(0) += 1;
+}
+
+/// Open an existing database strictly read-only for the production read path.
+///
+/// Unlike [`open_read_only`], the connection is never opened with
+/// `?immutable=1`: that snapshot would silently miss rows a live writer has
+/// committed to `-wal` since the reader connected. `Ok(None)` when the file
+/// does not exist, so a cold read never creates an empty `threads.db`.
+fn open_read_only_live(path: &Path) -> io::Result<Option<Connection>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    // The file can disappear between the check and the open; treat that as "no
+    // database" rather than as a hard failure.
+    match Connection::open_with_flags(path, flags) {
+        Ok(conn) => {
+            conn.busy_timeout(std::time::Duration::from_millis(5000))
+                .map_err(db_err)?;
+            Ok(Some(conn))
+        }
+        Err(_) if !path.exists() => Ok(None),
+        Err(e) => Err(db_err(e)),
+    }
+}
+
+/// Whether `err` is SQLite reporting a missing table.
+///
+/// A database file that exists but has no schema yet (an empty file left by
+/// something outside this module) must read as "no data", not as an error.
+fn is_no_such_table(err: &rusqlite::Error) -> bool {
+    matches!(err, rusqlite::Error::SqliteFailure(..)) && err.to_string().contains("no such table")
+}
+
+/// Error of the internal read helpers.
+///
+/// "The database exists but has no schema yet" is its own variant rather than
+/// something sniffed back out of an [`io::Error`]'s kind or message, so
+/// `with_read_conn` can degrade it to `Ok(None)` without any string matching.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    /// SQLite reported `no such table`: the database has no schema yet.
+    NoSchema(io::Error),
+    /// Any other failure.
+    Db(io::Error),
+}
+
+impl ReadError {
+    /// Classify a read-path `rusqlite` error. Both variants keep the exact
+    /// `"thread db error: ..."` message [`db_err`] produces.
+    fn from_sqlite(err: rusqlite::Error) -> Self {
+        let no_schema = is_no_such_table(&err);
+        let io = db_err(err);
+        if no_schema {
+            Self::NoSchema(io)
+        } else {
+            Self::Db(io)
+        }
+    }
+
+    /// Collapse back to an [`io::Error`].
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::NoSchema(io) | Self::Db(io) => io,
+        }
+    }
+}
+
+impl From<io::Error> for ReadError {
+    fn from(err: io::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
+/// Result of the internal read helpers: [`ReadError::NoSchema`] lets
+/// [`ThreadDb::with_read_conn`] degrade a schema-less database to "no data".
+type ReadResult<T> = Result<T, ReadError>;
+
+/// Map a read-path `rusqlite` error into [`ReadError`].
+fn read_err(err: rusqlite::Error) -> ReadError {
+    ReadError::from_sqlite(err)
+}
+
 #[derive(Debug)]
 pub(crate) struct DbPageResult {
     pub items: Vec<Item>,
@@ -108,6 +217,21 @@ pub(crate) struct DbPageResult {
     pub usage: Option<TurnUsage>,
     pub totals: UsageTotals,
     pub turn_timings: Vec<TurnTimingRecord>,
+}
+
+impl DbPageResult {
+    /// No database (or no schema yet) — every field at its empty value.
+    pub(crate) fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            has_older: false,
+            total_count: 0,
+            anchor_missing: false,
+            usage: None,
+            totals: UsageTotals::default(),
+            turn_timings: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -156,13 +280,13 @@ fn decode_items(
     rows: impl Iterator<Item = rusqlite::Result<String>>,
     thread_id: &str,
     strict: bool,
-) -> io::Result<Vec<Item>> {
+) -> ReadResult<Vec<Item>> {
     let mut items = Vec::new();
     for row in rows {
-        let raw = row.map_err(db_err)?;
+        let raw = row.map_err(read_err)?;
         match serde_json::from_str::<Item>(&raw) {
             Ok(it) => items.push(it),
-            Err(e) if strict => return Err(json_err(e)),
+            Err(e) if strict => return Err(json_err(e).into()),
             Err(e) => eprintln!("[app-server] skipping corrupt db item ({thread_id}): {e}"),
         }
     }
@@ -178,10 +302,10 @@ fn decode_desc_page(
     rows: impl Iterator<Item = rusqlite::Result<String>>,
     thread_id: &str,
     limit: usize,
-) -> io::Result<(Vec<Item>, bool)> {
+) -> ReadResult<(Vec<Item>, bool)> {
     let mut raw_desc: Vec<String> = Vec::new();
     for row in rows {
-        raw_desc.push(row.map_err(db_err)?);
+        raw_desc.push(row.map_err(read_err)?);
     }
     let has_older = raw_desc.len() > limit;
     if has_older {
@@ -193,14 +317,14 @@ fn decode_desc_page(
 }
 
 /// Whether this thread has any row in either table, over an open connection.
-pub(crate) fn has_thread_data_on(conn: &Connection, thread_id: &str) -> io::Result<bool> {
+pub(crate) fn has_thread_data_on(conn: &Connection, thread_id: &str) -> ReadResult<bool> {
     let has_items: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id = ?1 LIMIT 1)",
             params![thread_id],
             |r| r.get(0),
         )
-        .map_err(db_err)?;
+        .map_err(read_err)?;
     if has_items {
         return Ok(true);
     }
@@ -210,7 +334,7 @@ pub(crate) fn has_thread_data_on(conn: &Connection, thread_id: &str) -> io::Resu
             params![thread_id],
             |r| r.get(0),
         )
-        .map_err(db_err)?;
+        .map_err(read_err)?;
     Ok(has_ctx)
 }
 
@@ -276,7 +400,8 @@ pub(crate) fn scan(
                 r.get::<_, String>(0)
             })
             .map_err(db_err)?;
-        let (items, _) = decode_desc_page(rows, thread_id, keep_tail)?;
+        let (items, _) =
+            decode_desc_page(rows, thread_id, keep_tail).map_err(ReadError::into_io)?;
         items
     };
 
@@ -300,38 +425,78 @@ impl ThreadDb {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Hold the guard across the marker check, the open and the DDL batch so
+        // concurrent first connections on a fresh database cannot both see
+        // `already_init == false` and each run the full batch. It is dropped
+        // before returning, so only the one-time init is serialized.
+        let mut initialized = INITIALIZED_DBS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The marker is only trusted while the file still exists: a deleted or
+        // recreated database must get the full DDL batch again.
+        let already_init = self.path.exists() && initialized.contains(&self.path);
         let conn = Connection::open(&self.path).map_err(db_err)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
-             CREATE TABLE IF NOT EXISTS thread_items (
-                 thread_id TEXT NOT NULL,
-                 seq INTEGER NOT NULL,
-                 item_id TEXT,
-                 item_json TEXT NOT NULL,
-                 PRIMARY KEY (thread_id, seq)
-             );
-             CREATE INDEX IF NOT EXISTS idx_thread_items_item_id
-                 ON thread_items (thread_id, item_id)
-                 WHERE item_id IS NOT NULL;
-             CREATE TABLE IF NOT EXISTS thread_context (
-                 thread_id TEXT PRIMARY KEY,
-                 messages_json TEXT NOT NULL,
-                 usage_json TEXT,
-                 totals_json TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS thread_turn_timings (
-                 thread_id TEXT NOT NULL,
-                 turn_id TEXT NOT NULL,
-                 started_at INTEGER NOT NULL,
-                 completed_at INTEGER NOT NULL,
-                 duration_ms INTEGER NOT NULL,
-                 PRIMARY KEY (thread_id, turn_id)
-             );",
-        )
-        .map_err(db_err)?;
+        if already_init {
+            conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")
+                .map_err(db_err)?;
+        } else {
+            initialized.remove(&self.path);
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA busy_timeout = 5000;
+                 CREATE TABLE IF NOT EXISTS thread_items (
+                     thread_id TEXT NOT NULL,
+                     seq INTEGER NOT NULL,
+                     item_id TEXT,
+                     item_json TEXT NOT NULL,
+                     PRIMARY KEY (thread_id, seq)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_thread_items_item_id
+                     ON thread_items (thread_id, item_id)
+                     WHERE item_id IS NOT NULL;
+                 CREATE TABLE IF NOT EXISTS thread_context (
+                     thread_id TEXT PRIMARY KEY,
+                     messages_json TEXT NOT NULL,
+                     usage_json TEXT,
+                     totals_json TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS thread_turn_timings (
+                     thread_id TEXT NOT NULL,
+                     turn_id TEXT NOT NULL,
+                     started_at INTEGER NOT NULL,
+                     completed_at INTEGER NOT NULL,
+                     duration_ms INTEGER NOT NULL,
+                     PRIMARY KEY (thread_id, turn_id)
+                 );",
+            )
+            .map_err(db_err)?;
+            #[cfg(test)]
+            record_ddl_init(&self.path);
+            initialized.insert(self.path.clone());
+        }
+        drop(initialized);
         Ok(conn)
+    }
+
+    /// Run a read-path query on a read-only connection.
+    ///
+    /// `Ok(None)` when the database file does not exist or has no schema yet
+    /// ([`ReadError::NoSchema`]): callers turn that into their empty result.
+    /// Every other error is surfaced. Never creates the file and never runs
+    /// DDL.
+    fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> ReadResult<T>,
+    ) -> io::Result<Option<T>> {
+        let Some(conn) = open_read_only_live(&self.path)? else {
+            return Ok(None);
+        };
+        match f(&conn) {
+            Ok(value) => Ok(Some(value)),
+            Err(ReadError::NoSchema(_)) => Ok(None),
+            Err(ReadError::Db(e)) => Err(e),
+        }
     }
 
     pub(crate) fn append_turn(&self, thread_id: &str, turn: &TurnLine) -> io::Result<()> {
@@ -460,17 +625,15 @@ impl ThreadDb {
     /// 这个入口留给测试与 `test-support` 观察，与同文件的 `observe_*` 同口径。
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn read_turn_timings(&self, thread_id: &str) -> io::Result<Vec<TurnTimingRecord>> {
-        if !self.exists() {
-            return Ok(Vec::new());
-        }
-        let conn = self.open_conn()?;
-        Self::read_turn_timings_on(&conn, thread_id)
+        Ok(self
+            .with_read_conn(|conn| Self::read_turn_timings_on(conn, thread_id))?
+            .unwrap_or_default())
     }
 
     fn read_turn_timings_on(
         conn: &Connection,
         thread_id: &str,
-    ) -> io::Result<Vec<TurnTimingRecord>> {
+    ) -> ReadResult<Vec<TurnTimingRecord>> {
         // 老库（本特性之前的 `threads.db`）没有这张表，且只读连接不会跑
         // `CREATE TABLE IF NOT EXISTS`：缺表等同「没有任何 timing」，不是错误。
         let has_table: bool = conn
@@ -480,7 +643,7 @@ impl ThreadDb {
                 [],
                 |r| r.get(0),
             )
-            .map_err(db_err)?;
+            .map_err(read_err)?;
         if !has_table {
             return Ok(Vec::new());
         }
@@ -491,7 +654,7 @@ impl ThreadDb {
                  WHERE thread_id = ?1
                  ORDER BY started_at ASC, turn_id ASC",
             )
-            .map_err(db_err)?;
+            .map_err(read_err)?;
         let rows = stmt
             .query_map(params![thread_id], |r| {
                 let duration_ms: i64 = r.get(3)?;
@@ -502,8 +665,8 @@ impl ThreadDb {
                     duration_ms: Some(duration_ms.max(0) as u64),
                 })
             })
-            .map_err(db_err)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+            .map_err(read_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(read_err)
     }
 
     /// 分叉会话：把源会话的 `thread_turn_timings` 原样复制到新 `thread_id` 下。
@@ -595,7 +758,7 @@ impl ThreadDb {
     fn read_usage_and_totals(
         conn: &Connection,
         thread_id: &str,
-    ) -> io::Result<(Option<TurnUsage>, UsageTotals)> {
+    ) -> ReadResult<(Option<TurnUsage>, UsageTotals)> {
         let row: Option<(Option<String>, String)> = conn
             .query_row(
                 "SELECT usage_json, totals_json FROM thread_context WHERE thread_id = ?1",
@@ -603,7 +766,7 @@ impl ThreadDb {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(db_err)?;
+            .map_err(read_err)?;
         match row {
             Some((u_raw, t_raw)) => {
                 let usage = u_raw.and_then(|s| serde_json::from_str::<TurnUsage>(&s).ok());
@@ -614,14 +777,14 @@ impl ThreadDb {
         }
     }
 
-    fn count_items(conn: &Connection, thread_id: &str) -> io::Result<usize> {
+    fn count_items(conn: &Connection, thread_id: &str) -> ReadResult<usize> {
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM thread_items WHERE thread_id = ?1",
                 params![thread_id],
                 |r| r.get(0),
             )
-            .map_err(db_err)?;
+            .map_err(read_err)?;
         Ok(count.max(0) as usize)
     }
 
@@ -629,7 +792,7 @@ impl ThreadDb {
         conn: &Connection,
         thread_id: &str,
         target_id: &str,
-    ) -> io::Result<Option<i64>> {
+    ) -> ReadResult<Option<i64>> {
         conn.query_row(
             "SELECT seq FROM thread_items
              WHERE thread_id = ?1 AND item_id = ?2
@@ -638,36 +801,39 @@ impl ThreadDb {
             |r| r.get(0),
         )
         .optional()
-        .map_err(db_err)
+        .map_err(read_err)
     }
 
     pub(crate) fn read_tail(&self, thread_id: &str, limit: usize) -> io::Result<DbPageResult> {
-        let conn = self.open_conn()?;
-        let (usage, totals) = Self::read_usage_and_totals(&conn, thread_id)?;
-        let total_count = Self::count_items(&conn, thread_id)?;
-        let fetch = (limit as i64).saturating_add(1);
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT item_json FROM thread_items
-                 WHERE thread_id = ?1
-                 ORDER BY seq DESC
-                 LIMIT ?2",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![thread_id, fetch], |r| r.get::<_, String>(0))
-            .map_err(db_err)?;
-        let (items, has_older) = decode_desc_page(rows, thread_id, limit)?;
-        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
-        Ok(DbPageResult {
-            items,
-            has_older,
-            total_count,
-            anchor_missing: false,
-            usage,
-            totals,
-            turn_timings,
-        })
+        Ok(self
+            .with_read_conn(|conn| {
+                let (usage, totals) = Self::read_usage_and_totals(conn, thread_id)?;
+                let total_count = Self::count_items(conn, thread_id)?;
+                let fetch = (limit as i64).saturating_add(1);
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT item_json FROM thread_items
+                         WHERE thread_id = ?1
+                         ORDER BY seq DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(read_err)?;
+                let rows = stmt
+                    .query_map(params![thread_id, fetch], |r| r.get::<_, String>(0))
+                    .map_err(read_err)?;
+                let (items, has_older) = decode_desc_page(rows, thread_id, limit)?;
+                let turn_timings = Self::read_turn_timings_on(conn, thread_id)?;
+                Ok(DbPageResult {
+                    items,
+                    has_older,
+                    total_count,
+                    anchor_missing: false,
+                    usage,
+                    totals,
+                    turn_timings,
+                })
+            })?
+            .unwrap_or_else(DbPageResult::empty))
     }
 
     pub(crate) fn read_before(
@@ -676,45 +842,52 @@ impl ThreadDb {
         before_item_id: &str,
         limit: usize,
     ) -> io::Result<DbPageResult> {
-        let conn = self.open_conn()?;
-        let (usage, totals) = Self::read_usage_and_totals(&conn, thread_id)?;
-        let total_count = Self::count_items(&conn, thread_id)?;
-        let Some(anchor_seq) = Self::find_anchor_seq(&conn, thread_id, before_item_id)? else {
-            return Ok(DbPageResult {
-                items: Vec::new(),
-                has_older: false,
+        let found = self.with_read_conn(|conn| {
+            let (usage, totals) = Self::read_usage_and_totals(conn, thread_id)?;
+            let total_count = Self::count_items(conn, thread_id)?;
+            let Some(anchor_seq) = Self::find_anchor_seq(conn, thread_id, before_item_id)? else {
+                return Ok(DbPageResult {
+                    items: Vec::new(),
+                    has_older: false,
+                    total_count,
+                    anchor_missing: true,
+                    usage,
+                    totals,
+                    turn_timings: Self::read_turn_timings_on(conn, thread_id)?,
+                });
+            };
+            let fetch = (limit as i64).saturating_add(1);
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT item_json FROM thread_items
+                     WHERE thread_id = ?1 AND seq < ?2
+                     ORDER BY seq DESC
+                     LIMIT ?3",
+                )
+                .map_err(read_err)?;
+            let rows = stmt
+                .query_map(params![thread_id, anchor_seq, fetch], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(read_err)?;
+            let (items, has_older) = decode_desc_page(rows, thread_id, limit)?;
+            let turn_timings = Self::read_turn_timings_on(conn, thread_id)?;
+            Ok(DbPageResult {
+                items,
+                has_older,
                 total_count,
-                anchor_missing: true,
+                anchor_missing: false,
                 usage,
                 totals,
-                turn_timings: Self::read_turn_timings_on(&conn, thread_id)?,
-            });
-        };
-        let fetch = (limit as i64).saturating_add(1);
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT item_json FROM thread_items
-                 WHERE thread_id = ?1 AND seq < ?2
-                 ORDER BY seq DESC
-                 LIMIT ?3",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![thread_id, anchor_seq, fetch], |r| {
-                r.get::<_, String>(0)
+                turn_timings,
             })
-            .map_err(db_err)?;
-        let (items, has_older) = decode_desc_page(rows, thread_id, limit)?;
-        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
-        Ok(DbPageResult {
-            items,
-            has_older,
-            total_count,
-            anchor_missing: false,
-            usage,
-            totals,
-            turn_timings,
-        })
+        })?;
+        // No database (or no schema) means the anchor cannot be in it, exactly
+        // as the old write-connection path reported it.
+        Ok(found.unwrap_or_else(|| DbPageResult {
+            anchor_missing: true,
+            ..DbPageResult::empty()
+        }))
     }
 
     pub(crate) fn read_after(
@@ -723,63 +896,71 @@ impl ThreadDb {
         after_item_id: &str,
         fallback_limit: Option<usize>,
     ) -> io::Result<DbPageResult> {
-        let conn = self.open_conn()?;
-        let Some(anchor_seq) = Self::find_anchor_seq(&conn, thread_id, after_item_id)? else {
-            return match fallback_limit {
+        let found = self.with_read_conn(|conn| {
+            let Some(anchor_seq) = Self::find_anchor_seq(conn, thread_id, after_item_id)? else {
+                return Ok(None);
+            };
+            let (usage, totals) = Self::read_usage_and_totals(conn, thread_id)?;
+            let total_count = Self::count_items(conn, thread_id)?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT item_json FROM thread_items
+                     WHERE thread_id = ?1 AND seq > ?2
+                     ORDER BY seq ASC",
+                )
+                .map_err(read_err)?;
+            let rows = stmt
+                .query_map(params![thread_id, anchor_seq], |r| r.get::<_, String>(0))
+                .map_err(read_err)?;
+            let items = decode_items(rows, thread_id, false)?;
+            let turn_timings = Self::read_turn_timings_on(conn, thread_id)?;
+            Ok(Some(DbPageResult {
+                items,
+                has_older: false,
+                total_count,
+                anchor_missing: false,
+                usage,
+                totals,
+                turn_timings,
+            }))
+        })?;
+        match found.flatten() {
+            Some(page) => Ok(page),
+            None => match fallback_limit {
                 Some(l) => self.read_tail(thread_id, l),
                 None => self.read_all_items(thread_id),
-            };
-        };
-        let (usage, totals) = Self::read_usage_and_totals(&conn, thread_id)?;
-        let total_count = Self::count_items(&conn, thread_id)?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT item_json FROM thread_items
-                 WHERE thread_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![thread_id, anchor_seq], |r| r.get::<_, String>(0))
-            .map_err(db_err)?;
-        let items = decode_items(rows, thread_id, false)?;
-        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
-        Ok(DbPageResult {
-            items,
-            has_older: false,
-            total_count,
-            anchor_missing: false,
-            usage,
-            totals,
-            turn_timings,
-        })
+            },
+        }
     }
 
     pub(crate) fn read_all_items(&self, thread_id: &str) -> io::Result<DbPageResult> {
-        let conn = self.open_conn()?;
-        let (usage, totals) = Self::read_usage_and_totals(&conn, thread_id)?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT item_json FROM thread_items
-                 WHERE thread_id = ?1
-                 ORDER BY seq ASC",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![thread_id], |r| r.get::<_, String>(0))
-            .map_err(db_err)?;
-        let items = decode_items(rows, thread_id, false)?;
-        let total_count = items.len();
-        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
-        Ok(DbPageResult {
-            items,
-            has_older: false,
-            total_count,
-            anchor_missing: false,
-            usage,
-            totals,
-            turn_timings,
-        })
+        Ok(self
+            .with_read_conn(|conn| {
+                let (usage, totals) = Self::read_usage_and_totals(conn, thread_id)?;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT item_json FROM thread_items
+                         WHERE thread_id = ?1
+                         ORDER BY seq ASC",
+                    )
+                    .map_err(read_err)?;
+                let rows = stmt
+                    .query_map(params![thread_id], |r| r.get::<_, String>(0))
+                    .map_err(read_err)?;
+                let items = decode_items(rows, thread_id, false)?;
+                let total_count = items.len();
+                let turn_timings = Self::read_turn_timings_on(conn, thread_id)?;
+                Ok(DbPageResult {
+                    items,
+                    has_older: false,
+                    total_count,
+                    anchor_missing: false,
+                    usage,
+                    totals,
+                    turn_timings,
+                })
+            })?
+            .unwrap_or_else(DbPageResult::empty))
     }
 
     /// Usage/totals plus the row count, with no items decoded.
@@ -789,40 +970,41 @@ impl ThreadDb {
     /// uncommitted partial or not at all. Reading them without touching
     /// `item_json` (let alone `messages_json`) keeps those branches cheap.
     pub(crate) fn read_page_meta(&self, thread_id: &str) -> io::Result<DbPageResult> {
-        let conn = self.open_conn()?;
-        let (usage, totals) = Self::read_usage_and_totals(&conn, thread_id)?;
-        let total_count = Self::count_items(&conn, thread_id)?;
-        let turn_timings = Self::read_turn_timings_on(&conn, thread_id)?;
-        Ok(DbPageResult {
-            items: Vec::new(),
-            has_older: false,
-            total_count,
-            anchor_missing: false,
-            usage,
-            totals,
-            turn_timings,
-        })
+        Ok(self
+            .with_read_conn(|conn| {
+                let (usage, totals) = Self::read_usage_and_totals(conn, thread_id)?;
+                let total_count = Self::count_items(conn, thread_id)?;
+                let turn_timings = Self::read_turn_timings_on(conn, thread_id)?;
+                Ok(DbPageResult {
+                    items: Vec::new(),
+                    has_older: false,
+                    total_count,
+                    anchor_missing: false,
+                    usage,
+                    totals,
+                    turn_timings,
+                })
+            })?
+            .unwrap_or_else(DbPageResult::empty))
     }
 
     pub(crate) fn load_full(&self, thread_id: &str, strict: bool) -> io::Result<DbFullThread> {
-        if !self.exists() {
-            return Ok(DbFullThread::empty());
-        }
-        let conn = self.open_conn()?;
-        Self::load_full_from(&conn, thread_id, strict)
+        Ok(self
+            .with_read_conn(|conn| Self::load_full_from(conn, thread_id, strict))?
+            .unwrap_or_else(DbFullThread::empty))
     }
 
     /// The decode half of [`ThreadDb::load_full`], over an already-open
     /// connection.
     ///
-    /// Split out so `side_cold` can run it on a **read-only** connection: a cold
-    /// read of a migrated parent must not create the database or take the writer
-    /// lock.
+    /// Split out so callers that already hold a connection (the `observe_*`
+    /// read-only helpers and `with_read_conn`) can reuse the decode half without
+    /// reopening the database.
     pub(crate) fn load_full_from(
         conn: &Connection,
         thread_id: &str,
         strict: bool,
-    ) -> io::Result<DbFullThread> {
+    ) -> ReadResult<DbFullThread> {
         let (saw_item_row, items) = {
             let mut stmt = conn
                 .prepare_cached(
@@ -830,10 +1012,10 @@ impl ThreadDb {
                      WHERE thread_id = ?1
                      ORDER BY seq ASC",
                 )
-                .map_err(db_err)?;
+                .map_err(read_err)?;
             let rows = stmt
                 .query_map(params![thread_id], |r| r.get::<_, String>(0))
-                .map_err(db_err)?;
+                .map_err(read_err)?;
             let mut saw_item_row = false;
             let items = decode_items(rows.inspect(|_| saw_item_row = true), thread_id, strict)?;
             (saw_item_row, items)
@@ -847,7 +1029,7 @@ impl ThreadDb {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(db_err)?;
+            .map_err(read_err)?;
 
         let has_rows = saw_item_row || ctx_row.is_some();
         let (messages, usage, totals) = match ctx_row {
@@ -899,7 +1081,7 @@ impl ThreadDb {
         let Some(conn) = open_read_only(&self.path)? else {
             return Ok(0);
         };
-        Self::count_items(&conn, thread_id)
+        Self::count_items(&conn, thread_id).map_err(ReadError::into_io)
     }
 
     /// See [`ThreadDb::observe_item_count`]. Loose decode, like `load_full(.., false)`.
@@ -908,15 +1090,17 @@ impl ThreadDb {
         let Some(conn) = open_read_only(&self.path)? else {
             return Ok(None);
         };
-        Self::load_full_from(&conn, thread_id, false).map(Some)
+        Self::load_full_from(&conn, thread_id, false)
+            .map(Some)
+            .map_err(ReadError::into_io)
     }
 
     pub(crate) fn contains_item_id(&self, thread_id: &str, target_id: &str) -> io::Result<bool> {
-        if !self.exists() {
-            return Ok(false);
-        }
-        let conn = self.open_conn()?;
-        Ok(Self::find_anchor_seq(&conn, thread_id, target_id)?.is_some())
+        Ok(self
+            .with_read_conn(
+                |conn| Ok(Self::find_anchor_seq(conn, thread_id, target_id)?.is_some()),
+            )?
+            .unwrap_or(false))
     }
 
     /// Read one item by `(thread_id, item_id)`, for `thread/readItem`.
@@ -931,35 +1115,33 @@ impl ThreadDb {
         thread_id: &str,
         item_id: &str,
     ) -> io::Result<Option<Item>> {
-        if !self.exists() {
-            return Ok(None);
-        }
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT item_json FROM thread_items
-                 WHERE thread_id = ?1 AND item_id = ?2
-                 ORDER BY seq ASC LIMIT 1",
-            )
-            .map_err(db_err)?;
-        let mut rows = stmt
-            .query_map(params![thread_id, item_id], |r| r.get::<_, String>(0))
-            .map_err(db_err)?;
-        let Some(raw) = rows.next() else {
-            return Ok(None);
-        };
-        let raw = raw.map_err(db_err)?;
-        serde_json::from_str::<Item>(&raw)
-            .map(Some)
-            .map_err(json_err)
+        Ok(self
+            .with_read_conn(|conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT item_json FROM thread_items
+                         WHERE thread_id = ?1 AND item_id = ?2
+                         ORDER BY seq ASC LIMIT 1",
+                    )
+                    .map_err(read_err)?;
+                let mut rows = stmt
+                    .query_map(params![thread_id, item_id], |r| r.get::<_, String>(0))
+                    .map_err(read_err)?;
+                let Some(raw) = rows.next() else {
+                    return Ok(None);
+                };
+                let raw = raw.map_err(read_err)?;
+                serde_json::from_str::<Item>(&raw)
+                    .map(Some)
+                    .map_err(|e| ReadError::from(json_err(e)))
+            })?
+            .flatten())
     }
 
     pub(crate) fn has_thread_data(&self, thread_id: &str) -> io::Result<bool> {
-        if !self.exists() {
-            return Ok(false);
-        }
-        let conn = self.open_conn()?;
-        has_thread_data_on(&conn, thread_id)
+        Ok(self
+            .with_read_conn(|conn| has_thread_data_on(conn, thread_id))?
+            .unwrap_or(false))
     }
 
     pub(crate) fn delete_thread(&self, thread_id: &str) -> io::Result<bool> {
@@ -1135,5 +1317,169 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(db.read_all_items("t1").unwrap().total_count, 3);
+    }
+
+    #[test]
+    fn read_methods_do_not_create_db_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("threads.db");
+        let db = ThreadDb::new(db_path.clone());
+
+        assert!(!db.has_thread_data("t1").unwrap());
+        assert!(db.read_tail("t1", 10).unwrap().items.is_empty());
+        assert!(db.read_before("t1", "item-0", 10).unwrap().items.is_empty());
+        assert!(
+            db.read_after("t1", "item-0", Some(10))
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(db.read_all_items("t1").unwrap().items.is_empty());
+        assert!(db.read_page_meta("t1").unwrap().items.is_empty());
+        let full = db.load_full("t1", true).unwrap();
+        assert!(full.items.is_empty());
+        assert!(full.messages.is_empty());
+        assert!(!full.has_rows);
+        assert!(!db.contains_item_id("t1", "item-0").unwrap());
+        assert!(db.read_item_by_id("t1", "item-0").unwrap().is_none());
+        assert!(db.read_turn_timings("t1").unwrap().is_empty());
+        assert!(
+            !db_path.exists(),
+            "the read path must never create threads.db"
+        );
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            assert!(
+                !sidecar.exists(),
+                "the read path must not create {}",
+                sidecar.display()
+            );
+        }
+    }
+
+    #[test]
+    fn read_sees_concurrent_wal_write_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ThreadDb::new(dir.path().join("threads.db"));
+
+        db.append_turn("t1", &turn_with(vec![user_item(0)], "turn1", 100))
+            .unwrap();
+        let tail = db.read_tail("t1", 10).unwrap();
+        assert_eq!(tail.total_count, 1);
+        assert_eq!(item_id(&tail.items[0]), Some("item-0"));
+        let full = db.load_full("t1", true).unwrap();
+        assert_eq!(full.items.len(), 1);
+        assert!(matches!(
+            &full.messages[0].content[0],
+            ContentBlock::Text(text) if text == "turn1"
+        ));
+
+        db.append_turn("t1", &turn_with(vec![user_item(1)], "turn2", 200))
+            .unwrap();
+        let tail = db.read_tail("t1", 10).unwrap();
+        assert_eq!(tail.total_count, 2);
+        assert_eq!(item_id(&tail.items[1]), Some("item-1"));
+        let full = db.load_full("t1", true).unwrap();
+        assert_eq!(full.items.len(), 2);
+        assert!(matches!(
+            &full.messages[0].content[0],
+            ContentBlock::Text(text) if text == "turn2"
+        ));
+    }
+
+    /// A `threads.db` that exists but has no schema yet (a stray 0-byte file)
+    /// must read as "no data" rather than erroring or being silently created.
+    #[test]
+    fn read_methods_treat_an_empty_db_file_as_no_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("threads.db");
+        std::fs::write(&db_path, b"").unwrap();
+        let db = ThreadDb::new(db_path);
+
+        assert!(!db.has_thread_data("t1").unwrap());
+        assert!(db.read_tail("t1", 10).unwrap().items.is_empty());
+        assert!(db.read_before("t1", "item-0", 10).unwrap().anchor_missing);
+        assert!(
+            db.read_after("t1", "item-0", Some(10))
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(db.read_all_items("t1").unwrap().items.is_empty());
+        assert!(db.read_page_meta("t1").unwrap().items.is_empty());
+        assert!(!db.load_full("t1", true).unwrap().has_rows);
+        assert!(!db.contains_item_id("t1", "item-0").unwrap());
+        assert!(db.read_item_by_id("t1", "item-0").unwrap().is_none());
+        assert!(db.read_turn_timings("t1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn schema_init_recovers_if_db_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("threads.db");
+        let db = ThreadDb::new(db_path.clone());
+
+        db.append_turn("t1", &turn_with(vec![user_item(0)], "turn1", 100))
+            .unwrap();
+
+        std::fs::remove_file(&db_path).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            if sidecar.exists() {
+                std::fs::remove_file(&sidecar).unwrap();
+            }
+        }
+
+        db.append_turn("t1", &turn_with(vec![user_item(1)], "turn2", 200))
+            .unwrap();
+        let full = db.load_full("t1", true).unwrap();
+        assert!(full.has_rows);
+        assert_eq!(full.items.len(), 1);
+        assert_eq!(item_id(&full.items[0]), Some("item-1"));
+    }
+
+    /// Concurrent first write connections on a fresh database must serialize
+    /// the one-time schema init: the marker check, the open and the DDL batch
+    /// have to be one critical section, otherwise every racing thread sees
+    /// `already_init == false` and re-runs the full batch.
+    #[test]
+    fn concurrent_open_conn_initializes_schema_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(ThreadDb::new(dir.path().join("threads.db")));
+        let threads = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let db = std::sync::Arc::clone(&db);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    db.open_conn().map(|_| ())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .unwrap()
+                .expect("concurrent open must succeed");
+        }
+
+        let runs = DDL_INIT_RUNS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&db.path)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(runs, 1, "the full DDL batch must run once per database");
+
+        // The initialized schema is usable for writes and reads.
+        db.append_turn("t1", &turn_with(vec![user_item(0)], "turn1", 100))
+            .unwrap();
+        assert_eq!(db.read_tail("t1", 10).unwrap().total_count, 1);
     }
 }
