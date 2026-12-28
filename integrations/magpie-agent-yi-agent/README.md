@@ -31,6 +31,7 @@ keeps the two files strictly separated:
 | `magpie.models.json` → `models[].context_length` | filled in when Magpie reports a valid positive context length |
 | `magpie.models.json` → `models[].reasoning_capabilities` | filled for the entry's active channel (`responses` or `chat`) when Magpie reports non-empty supported `efforts` |
 | `models.json` → `default_model` | written by Magpie's `startup` config as `magpie/` + the selected model id (backed up and restored on disconnect unless you switch to your own model inside Yi Agent) |
+| `~/.yi-agent/skills` | declared via `agent.library.skills`, so Magpie's Library can sync user-level skills directly to Yi Agent |
 
 The gateway translates requests to whatever API each model speaks, so Yi Agent
 talks to every Magpie model through its OpenAI-compatible `/v1` gateway, using
@@ -52,37 +53,46 @@ otherwise to avoid unnecessary protocol translation.
   Magpie's `magpie/...` entries and survive every model switch, catalog sync,
   and disconnect. If a user entry and a Magpie entry share the exact same
   `name`, the user entry in `models.json` takes precedence.
+- **Library skills sync (`~/.yi-agent/skills`).** The plugin declares
+  `library.skills: "~/.yi-agent/skills"`, which is Yi Agent's user-level skills
+  root. Skills enabled for Yi Agent in Magpie's Library land there and are
+  discovered automatically. `library.instructions` and `library.mcp` are
+  intentionally not declared because Yi Agent only reads project-level
+  `<workdir>/AGENTS.md` and `<workdir>/.yi-agent/mcp.json`.
 - **`subagent_model` and `subagent_role_models` remain user-owned.** Because
   your own entries stay in `models.json` while connected, existing
   `subagent_model` and per-role `subagent_role_models` (`explore`, `plan`,
   `coding`, `review`, `chore`) never become dangling references and are not
   overwritten by this plugin. You can also point `subagent_model` or any role
   override at a `magpie/...` entry inside Yi Agent Settings or TUI.
-  Note: Magpie's agent-plugin schema (`agentplug.Desc`) currently exposes only a
-  single primary model selector per plugin — it does not yet support extra
-  plugin-defined fields for `subagent_model` or per-role `subagent_role_models`
-  in Magpie's Agent detail UI.
-- **Switching to your own model inside Yi Agent.** Because this plugin uses
-  Magpie's `startup` field on `~/.yi-agent/models.json`, if you switch
-  `default_model` to one of your own models inside Yi Agent while connected,
-  Magpie keeps `magpie.models.json` synced without overwriting your
-  `default_model` (and leaves your `default_model` alone on disconnect).
+  Note: Magpie's agent-plugin schema (`agentplug.Desc`) exposes a single
+  primary model picker per plugin (its `settings` fields only support plain
+  text/toggle/choice inputs, not model pickers), so per-role subagent model
+  selection stays in Yi Agent Settings / TUI.
+- **Switching models inside Yi Agent.** Because this plugin uses Magpie's
+  `startup` field on `~/.yi-agent/models.json`, if you switch `default_model`
+  to one of your own models inside Yi Agent while connected, Magpie keeps
+  `magpie.models.json` synced without overwriting your `default_model` (and
+  leaves your `default_model` alone on disconnect). If you switch to another
+  `magpie/...` model inside Yi Agent, Magpie still treats the file as
+  Magpie-wired and restores your original `default_model` on disconnect.
 - **Reasoning effort capabilities are only written when known.** When Magpie
   reports a non-empty `efforts` list for a model, the plugin seeds
   `reasoning_capabilities.<channel>.supported` so Yi Agent's picker shows the
   right tiers immediately without probing. When Magpie reports `efforts: []`,
   the field is omitted (leaving capability unknown) so Yi Agent does not treat
   an uncatalogued model as supporting zero tiers.
-- **Path: a custom `YI_AGENT_HOME` is not supported.** The config paths are
-  fixed at `~/.yi-agent/magpie.models.json` and `~/.yi-agent/models.json`. Yi
-  Agent also reads `YI_AGENT_HOME`, but this plugin does not: it declares the
-  literal `~/.yi-agent/...` paths, so setting `YI_AGENT_HOME` for both programs
-  does not help — a Yi Agent started with it reads `$YI_AGENT_HOME/models.json`
-  and `$YI_AGENT_HOME/magpie.models.json` and never sees what Magpie writes.
-  Declaring `$YI_AGENT_HOME/...` instead is not an option either: Magpie expands
-  a `$VAR` in a declared path, and an unset variable expands to an empty string,
-  which would leave Magpie writing `/magpie.models.json`. Use the default
-  location, or leave this plugin off.
+- **Path: a custom `YI_AGENT_HOME` / `YI_AGENT_SKILLS_DIR` is not supported.**
+  The declared paths are fixed at `~/.yi-agent/magpie.models.json`,
+  `~/.yi-agent/models.json`, and `~/.yi-agent/skills`. Yi Agent also reads
+  `YI_AGENT_HOME` (and `YI_AGENT_SKILLS_DIR` for user skills), but this plugin
+  does not: it declares the literal `~/.yi-agent/...` paths, so setting
+  `YI_AGENT_HOME` or `YI_AGENT_SKILLS_DIR` for both programs does not help — a
+  Yi Agent started with them reads the overridden locations and never sees what
+  Magpie writes. Declaring `$YI_AGENT_HOME/...` instead is not an option either:
+  Magpie expands a `$VAR` in a declared path, and an unset variable expands to
+  an empty string, which would leave Magpie writing `/magpie.models.json`. Use
+  the default location, or leave this plugin off.
 - **Desktop reloads `magpie.models.json` and `models.json` lazily; a running TUI
   does not.** Yi Agent Desktop watches both files and re-reads them
   automatically for new or resumed threads, subagent spawns, and when you open
