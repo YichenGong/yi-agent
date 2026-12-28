@@ -51,7 +51,7 @@ YI_AGENT_WORKDIR=/tmp/nowhere
     );
 
     let websearch = yi_agent_tools::load_websearch_config_from(&websearch_path);
-    assert_eq!(websearch.engines["bocha"].api_key, "bocha-abc");
+    assert_eq!(websearch.bocha.api_key, "bocha-abc");
 
     assert!(!env_path.exists(), ".env must be renamed");
     assert!(instance.join(".env.migrated").exists());

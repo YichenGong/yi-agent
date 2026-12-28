@@ -509,19 +509,10 @@ pub fn migrate_env_settings(
     // 2) 再落 websearch.json：只在文件里没有非空 key 时写。
     let mut bocha_migrated = false;
     if let Some(key) = bocha_key {
-        let config = yi_agent_tools::load_websearch_config_from(websearch_path);
-        let already = config
-            .engines
-            .get("bocha")
-            .map(|engine| !engine.api_key.trim().is_empty())
-            .unwrap_or(false);
+        let mut config = yi_agent_tools::load_websearch_config_from(websearch_path);
+        let already = !config.bocha.api_key.trim().is_empty();
         if !already {
-            let mut config = config;
-            config
-                .engines
-                .entry("bocha".to_string())
-                .or_default()
-                .api_key = key;
+            config.bocha.api_key = key;
             match save_websearch_config(websearch_path, &config) {
                 Ok(()) => bocha_migrated = true,
                 Err(error) => {
@@ -1226,14 +1217,14 @@ YI_AGENT_SANDBOX=read-only
         ));
 
         let config = yi_agent_tools::load_websearch_config_from(&fixture.websearch());
-        assert_eq!(config.engines["bocha"].api_key, "bocha-abc");
+        assert_eq!(config.bocha.api_key, "bocha-abc");
     }
 
     #[test]
     fn an_existing_bocha_key_is_not_overwritten() {
         let fixture = MigrationFixture::new();
         let mut cfg = yi_agent_tools::WebSearchConfig::default();
-        cfg.engines.get_mut("bocha").unwrap().api_key = "keep-me".to_string();
+        cfg.bocha.api_key = "keep-me".to_string();
         let text = serde_json::to_string_pretty(&cfg).unwrap();
         std::fs::write(fixture.websearch(), text).unwrap();
 
@@ -1242,7 +1233,7 @@ YI_AGENT_SANDBOX=read-only
         fixture.run();
 
         let config = yi_agent_tools::load_websearch_config_from(&fixture.websearch());
-        assert_eq!(config.engines["bocha"].api_key, "keep-me");
+        assert_eq!(config.bocha.api_key, "keep-me");
     }
 
     /// `YI_AGENT_WORKDIR` 没有落点，丢弃即可；`YI_AGENT_YOLO` 是安全姿态，绝不能
