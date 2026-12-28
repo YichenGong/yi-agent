@@ -399,6 +399,8 @@ impl From<&Cli> for yi_agent_runtime::config::ConfigOverrides {
             max_turns: cli.max_turns,
             workdir: cli.workdir.clone(),
             system_prompt: cli.system_prompt.clone(),
+            // CLI `--append-system-prompt` 由后续任务接入；此处先显式置空。
+            append_system_prompt: None,
             model_context_length: cli.model_context_length,
             compact_ratio: cli.compact_ratio,
             compact_keep_turns: cli.compact_keep_turns,

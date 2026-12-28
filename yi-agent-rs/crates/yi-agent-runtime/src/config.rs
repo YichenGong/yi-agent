@@ -167,6 +167,9 @@ pub struct RuntimeConfig {
     pub max_direct_children: u16,
     pub workdir: PathBuf,
     pub system_prompt: Option<String>,
+    /// 额外追加到系统提示词后的用户指令（CLI `--append-system-prompt` 或
+    /// `YI_AGENT_APPEND_SYSTEM_PROMPT`）。仅会话级，不落 `settings.json`。
+    pub append_system_prompt: Option<String>,
     pub compact_threshold: u32, // computed: context_length * ratio / 100
     /// 触发自动压缩的上下文占比（百分数）。保留原值以便条目改写 context_length 时重算阈值。
     pub compact_ratio: u32,
@@ -243,6 +246,7 @@ pub struct ConfigOverrides {
     pub max_turns: Option<u32>,
     pub workdir: Option<PathBuf>,
     pub system_prompt: Option<String>,
+    pub append_system_prompt: Option<String>,
     pub model_context_length: Option<u32>,
     pub compact_ratio: Option<u32>,
     pub compact_keep_turns: Option<u32>,
@@ -465,6 +469,13 @@ impl RuntimeConfig {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
 
+        let append_system_prompt = overrides
+            .append_system_prompt
+            .clone()
+            .or_else(|| std::env::var("YI_AGENT_APPEND_SYSTEM_PROMPT").ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
         let model_context_length = overrides.model_context_length.or_else(|| {
             model_env
                 .get("YI_AGENT_MODEL_CONTEXT_LENGTH")
@@ -616,6 +627,7 @@ impl RuntimeConfig {
                 max_direct_children,
                 workdir,
                 system_prompt,
+                append_system_prompt,
                 compact_threshold,
                 compact_ratio,
                 model_context_length,
@@ -724,6 +736,7 @@ pub(crate) fn sample_config() -> RuntimeConfig {
         max_direct_children: DIRECT_CHILDREN_DEFAULT,
         workdir: PathBuf::from("/tmp/test-workdir"),
         system_prompt: None,
+        append_system_prompt: None,
         compact_threshold: 160_000,
         compact_ratio: 80,
         model_context_length: None,
@@ -829,6 +842,7 @@ mod tests {
             "YI_AGENT_SANDBOX",
             "YI_AGENT_MAX_TURNS",
             "YI_AGENT_SYSTEM_PROMPT",
+            "YI_AGENT_APPEND_SYSTEM_PROMPT",
             "YI_AGENT_MODEL_CONTEXT_LENGTH",
             "YI_AGENT_COMPACT_RATIO",
             "YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH",
@@ -861,6 +875,7 @@ mod tests {
             "YI_AGENT_SANDBOX",
             "YI_AGENT_MAX_TURNS",
             "YI_AGENT_SYSTEM_PROMPT",
+            "YI_AGENT_APPEND_SYSTEM_PROMPT",
             "YI_AGENT_MODEL_CONTEXT_LENGTH",
             "YI_AGENT_COMPACT_RATIO",
             "YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH",
@@ -1275,6 +1290,68 @@ mod tests {
         assert_eq!(cfg.system_prompt, None);
     }
 
+    /// `append_system_prompt` 覆盖项：首尾空白被裁掉，纯空白归一化为 `None`。
+    #[test]
+    fn append_system_prompt_override_and_blank_normalization() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = isolated_config_env();
+        let instance = IsolatedInstance::new();
+
+        let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
+            workdir: Some(instance.dir.path().to_path_buf()),
+            append_system_prompt: Some("  extra rules  ".into()),
+            ..Default::default()
+        })
+        .expect("load");
+        assert_eq!(cfg.append_system_prompt.as_deref(), Some("extra rules"));
+
+        let blank = RuntimeConfig::load_lenient(&ConfigOverrides {
+            workdir: Some(instance.dir.path().to_path_buf()),
+            append_system_prompt: Some("   \n\t ".into()),
+            ..Default::default()
+        })
+        .expect("load");
+        assert_eq!(blank.append_system_prompt, None);
+    }
+
+    /// `YI_AGENT_APPEND_SYSTEM_PROMPT` 在覆盖项为 `None` 时生效（同样裁剪/去空白），
+    /// 一旦给出覆盖项就以覆盖项为准。
+    #[test]
+    fn append_system_prompt_env_fallback_and_override_precedence() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = isolated_config_env();
+        let instance = IsolatedInstance::new();
+        env.set("YI_AGENT_HOME", instance.dir.path().join(".yi-agent"));
+        env.set("YI_AGENT_APPEND_SYSTEM_PROMPT", "  from env  ");
+
+        let from_env = RuntimeConfig::load_lenient(&ConfigOverrides {
+            workdir: Some(instance.dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .expect("load");
+        assert_eq!(from_env.append_system_prompt.as_deref(), Some("from env"));
+
+        let overridden = RuntimeConfig::load_lenient(&ConfigOverrides {
+            workdir: Some(instance.dir.path().to_path_buf()),
+            append_system_prompt: Some("from cli".into()),
+            ..Default::default()
+        })
+        .expect("load");
+        assert_eq!(overridden.append_system_prompt.as_deref(), Some("from cli"));
+
+        env.set("YI_AGENT_APPEND_SYSTEM_PROMPT", "   \n\t ");
+        let blank_env = RuntimeConfig::load_lenient(&ConfigOverrides {
+            workdir: Some(instance.dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .expect("load");
+        assert_eq!(blank_env.append_system_prompt, None);
+    }
+
     /// `YI_AGENT_WORKDIR` 已下线：设了也不影响工作目录。
     #[test]
     fn workdir_env_var_no_longer_overrides() {
@@ -1440,6 +1517,7 @@ mod tests {
             max_turns: Some(5),
             workdir: Some(PathBuf::from(".")),
             system_prompt: Some("custom prompt".into()),
+            append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
             compact_keep_turns: None,
@@ -1474,6 +1552,7 @@ mod tests {
             max_turns: None,
             workdir: Some(PathBuf::from("/nonexistent/path/that/should/not/exist")),
             system_prompt: None,
+            append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
             compact_keep_turns: None,
@@ -1519,6 +1598,7 @@ mod tests {
             max_turns: None,
             workdir: Some(home.path().to_path_buf()),
             system_prompt: None,
+            append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
             compact_keep_turns: None,
@@ -1595,6 +1675,7 @@ mod tests {
             max_turns: None,
             workdir: None,
             system_prompt: None,
+            append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
             compact_keep_turns: None,
@@ -1634,6 +1715,7 @@ mod tests {
             max_turns: None,
             workdir: None,
             system_prompt: None,
+            append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
             compact_keep_turns: None,

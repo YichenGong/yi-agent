@@ -136,6 +136,7 @@ pub(crate) fn test_config() -> RuntimeConfig {
         // 保留这个占位值只为了让「忘了经 Harness 构造」的调用点仍能跑起来。
         workdir: std::path::PathBuf::from(DEFAULT_TEST_WORKDIR),
         system_prompt: None,
+        append_system_prompt: None,
         compact_threshold: 160_000,
         compact_ratio: 80,
         model_context_length: None,
