@@ -1951,6 +1951,7 @@ fn fork_rewrites_tool_call_and_interjection_image_paths() {
                         result: None,
                         images: vec![img()],
                         truncated: false,
+                        generating_tokens: None,
                     },
                     crate::protocol::Item::UserInterjection {
                         id: "u2".into(),
@@ -3409,6 +3410,7 @@ fn read_item_finds_an_item_that_only_lives_in_the_uncommitted_partial() {
                 result: None,
                 images: Vec::new(),
                 truncated: false,
+                generating_tokens: None,
             }],
             ..Default::default()
         },
@@ -3482,6 +3484,7 @@ fn read_item_returns_the_untruncated_payload() {
                 result: None,
                 images: Vec::new(),
                 truncated: false,
+                generating_tokens: None,
             }],
             vec![],
         ),

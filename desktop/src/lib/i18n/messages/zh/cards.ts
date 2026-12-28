@@ -17,6 +17,7 @@ export const zhCards = {
   "tool.truncated": "内容已截断",
   "tool.inputLabel": "Input",
   "tool.resultLabel": "Result",
+  "tool.generatingTokens": "{count} tok",
   "tool.reasoning.label": "思考",
   "tool.reasoning.redacted": "已加密的思考",
   "tool.reasoning.empty": "已推理（无明文）",

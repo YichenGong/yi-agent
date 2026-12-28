@@ -47,6 +47,8 @@ struct ToolItem {
     item_id: String,
     name: String,
     input: Value,
+    /// 入参仍在流式生成时的累积状态；`ToolCall`（完整入参到达）之后清空。
+    streaming: Option<crate::streaming_tool::StreamingToolState>,
 }
 
 /// 单个 turn 内的用量快照。
@@ -502,6 +504,7 @@ impl Translator {
                 result,
                 images,
                 truncated: false,
+                generating_tokens: None,
             },
         });
     }
@@ -560,17 +563,32 @@ impl Translator {
             }
             AgentEvent::ToolCall { id, name, input } => {
                 self.finalize_agent_msg(&mut out);
-                let item_id = self.alloc_item_id();
-                // Overwrites any existing entry with the same `call_id`; provider
-                // tool ids are unique in practice.
-                self.tool_items.insert(
-                    id.clone(),
-                    ToolItem {
-                        item_id: item_id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                    },
-                );
+                // `ToolCallStart` may already have opened this tool card for the
+                // same `call_id`; reuse its `item_id` so the client updates the
+                // in-place WIP card instead of rendering a second one.
+                let item_id = match self.tool_items.get_mut(&id) {
+                    Some(tool) => {
+                        tool.name = name.clone();
+                        tool.input = input.clone();
+                        // Full input arrived: stop streaming, drop the WIP state.
+                        tool.streaming = None;
+                        tool.item_id.clone()
+                    }
+                    None => {
+                        let item_id = self.alloc_item_id();
+                        // Provider tool ids are unique in practice.
+                        self.tool_items.insert(
+                            id.clone(),
+                            ToolItem {
+                                item_id: item_id.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                                streaming: None,
+                            },
+                        );
+                        item_id
+                    }
+                };
                 out.push(Notification::ItemStarted {
                     thread_id: self.thread_id.clone(),
                     item: Item::ToolCall {
@@ -582,8 +600,76 @@ impl Translator {
                         result: None,
                         images: Vec::new(),
                         truncated: false,
+                        generating_tokens: None,
                     },
                 });
+            }
+            AgentEvent::ToolCallStart { id, name } => {
+                self.finalize_agent_msg(&mut out);
+                let item_id = self.alloc_item_id();
+                self.tool_items.insert(
+                    id.clone(),
+                    ToolItem {
+                        item_id: item_id.clone(),
+                        name: name.clone(),
+                        input: serde_json::json!({}),
+                        streaming: Some(crate::streaming_tool::StreamingToolState::new(&name)),
+                    },
+                );
+                out.push(Notification::ItemStarted {
+                    thread_id: self.thread_id.clone(),
+                    item: Item::ToolCall {
+                        id: item_id,
+                        call_id: id,
+                        name,
+                        input: serde_json::json!({}),
+                        status: ToolStatus::Running,
+                        result: None,
+                        images: Vec::new(),
+                        truncated: false,
+                        generating_tokens: Some(0),
+                    },
+                });
+            }
+            AgentEvent::ToolCallInputDelta { id, partial_json } => {
+                // Snapshot what the notification needs so the mutable borrow of
+                // `tool_items` ends before `self.thread_id` is read.
+                let emit = match self.tool_items.get_mut(&id) {
+                    Some(tool) => match tool.streaming.as_mut() {
+                        Some(streaming) => {
+                            let update = streaming.push_delta(&partial_json);
+                            if let Some((key, value)) = update.extracted_summary {
+                                tool.input = serde_json::json!({ key: value });
+                            }
+                            update.should_emit.then(|| {
+                                (
+                                    tool.item_id.clone(),
+                                    tool.name.clone(),
+                                    tool.input.clone(),
+                                    update.tokens,
+                                )
+                            })
+                        }
+                        None => None,
+                    },
+                    None => None,
+                };
+                if let Some((item_id, name, input, tokens)) = emit {
+                    out.push(Notification::ItemStarted {
+                        thread_id: self.thread_id.clone(),
+                        item: Item::ToolCall {
+                            id: item_id,
+                            call_id: id,
+                            name,
+                            input,
+                            status: ToolStatus::Running,
+                            result: None,
+                            images: Vec::new(),
+                            truncated: false,
+                            generating_tokens: Some(tokens),
+                        },
+                    });
+                }
             }
             AgentEvent::ToolOutputDelta { id, text, .. } => {
                 if let Some(tool) = self.tool_items.get(&id) {
@@ -737,6 +823,19 @@ impl Translator {
                 cause,
                 ..
             } => {
+                // A retry restarts the provider call from scratch; any tool call
+                // that was still streaming its arguments will never receive its
+                // full `ToolCall`. Close those WIP cards now so the UI never
+                // leaves a dangling `running` item across the retry.
+                let streaming_only: Vec<String> = self
+                    .tool_items
+                    .iter()
+                    .filter(|(_, tool)| tool.streaming.is_some())
+                    .map(|(call_id, _)| call_id.clone())
+                    .collect();
+                for call_id in streaming_only {
+                    self.complete_tool(&call_id, ToolStatus::Failed, None, Vec::new(), &mut out);
+                }
                 // The desktop client shows this so a stalled stream does not
                 // look like a hang during the backoff window. The cause lets it
                 // word the notice accurately.
@@ -1570,6 +1669,251 @@ mod tests {
             }
             other => panic!("expected ItemStarted ToolCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tool_call_start_and_deltas_emit_in_progress_path_and_tokens_then_reuse_item_id() {
+        let mut t = translator();
+        let started = t.on_event(AgentEvent::ToolCallStart {
+            id: "c1".into(),
+            name: "write".into(),
+        });
+        assert_eq!(started.len(), 1, "start emits one ItemStarted: {started:?}");
+        let item_id = match &started[0] {
+            Notification::ItemStarted {
+                item:
+                    Item::ToolCall {
+                        id,
+                        call_id,
+                        name,
+                        input,
+                        status,
+                        result,
+                        generating_tokens,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(name, "write");
+                assert_eq!(input, &json!({}));
+                assert!(matches!(status, ToolStatus::Running));
+                assert!(result.is_none());
+                assert_eq!(*generating_tokens, Some(0));
+                id.clone()
+            }
+            other => panic!("expected ItemStarted ToolCall, got {other:?}"),
+        };
+
+        // Half of the path arrives: still incomplete, nothing emitted.
+        let partial = t.on_event(AgentEvent::ToolCallInputDelta {
+            id: "c1".into(),
+            partial_json: r#"{"path":"src/foo"#.into(),
+        });
+        assert!(
+            partial.is_empty(),
+            "incomplete path must not emit: {partial:?}"
+        );
+
+        // Closing quote arrives: summary resolves and emits immediately.
+        let resolved = t.on_event(AgentEvent::ToolCallInputDelta {
+            id: "c1".into(),
+            partial_json: r#".rs""#.into(),
+        });
+        assert_eq!(resolved.len(), 1, "summary emit: {resolved:?}");
+        let first_tokens = match &resolved[0] {
+            Notification::ItemStarted {
+                item:
+                    Item::ToolCall {
+                        id,
+                        input,
+                        status,
+                        generating_tokens,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    id, &item_id,
+                    "must reuse the item_id opened by ToolCallStart"
+                );
+                assert_eq!(input, &json!({"path": "src/foo.rs"}));
+                assert!(matches!(status, ToolStatus::Running));
+                let tokens = generating_tokens.expect("in-progress tokens must be Some");
+                assert!(tokens > 0, "tokens must have accumulated: {tokens}");
+                tokens
+            }
+            other => panic!("expected ItemStarted ToolCall, got {other:?}"),
+        };
+
+        // A delta worth far more than 32 tokens emits a larger count.
+        let big = format!(r#","content":"{}"}}"#, "x".repeat(400));
+        let grown = t.on_event(AgentEvent::ToolCallInputDelta {
+            id: "c1".into(),
+            partial_json: big,
+        });
+        assert_eq!(grown.len(), 1, "token-step emit: {grown:?}");
+        match &grown[0] {
+            Notification::ItemStarted {
+                item:
+                    Item::ToolCall {
+                        id,
+                        input,
+                        generating_tokens,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    id, &item_id,
+                    "must reuse the item_id opened by ToolCallStart"
+                );
+                assert_eq!(input, &json!({"path": "src/foo.rs"}));
+                let tokens = generating_tokens.expect("in-progress tokens must be Some");
+                assert!(
+                    tokens > first_tokens,
+                    "large delta must grow tokens: {first_tokens} -> {tokens}"
+                );
+            }
+            other => panic!("expected ItemStarted ToolCall, got {other:?}"),
+        }
+
+        // Full tool call arrives: same item, complete input, generating_tokens cleared.
+        let full_input = json!({"path": "src/foo.rs", "content": "fn main() {}"});
+        let call = t.on_event(AgentEvent::ToolCall {
+            id: "c1".into(),
+            name: "write".into(),
+            input: full_input.clone(),
+        });
+        assert_eq!(call.len(), 1, "final ToolCall emit: {call:?}");
+        match &call[0] {
+            Notification::ItemStarted {
+                item:
+                    Item::ToolCall {
+                        id,
+                        input,
+                        status,
+                        generating_tokens,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    id, &item_id,
+                    "must reuse the item_id opened by ToolCallStart"
+                );
+                assert_eq!(input, &full_input);
+                assert!(matches!(status, ToolStatus::Running));
+                assert_eq!(*generating_tokens, None);
+            }
+            other => panic!("expected ItemStarted ToolCall, got {other:?}"),
+        }
+
+        // Tool result completes the same item; completed JSON omits generating_tokens.
+        let done = t.on_event(AgentEvent::ToolResult {
+            id: "c1".into(),
+            result: ToolResult::text("ok"),
+        });
+        assert_eq!(done.len(), 1, "tool result emit: {done:?}");
+        match &done[0] {
+            Notification::ItemCompleted { item, .. } => match item {
+                Item::ToolCall {
+                    id,
+                    status,
+                    generating_tokens,
+                    ..
+                } => {
+                    assert_eq!(
+                        id, &item_id,
+                        "must reuse the item_id opened by ToolCallStart"
+                    );
+                    assert!(matches!(status, ToolStatus::Completed));
+                    assert_eq!(*generating_tokens, None);
+                }
+                other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
+            },
+            other => panic!("expected ItemCompleted, got {other:?}"),
+        }
+        let serialized = serde_json::to_string(&done[0]).unwrap();
+        assert!(
+            !serialized.contains("\"generating_tokens\""),
+            "completed item JSON must not carry generating_tokens: {serialized}"
+        );
+    }
+
+    #[test]
+    fn provider_retry_closes_streaming_only_tool_items_as_failed() {
+        let mut t = translator();
+        t.on_event(AgentEvent::ToolCallStart {
+            id: "c1".into(),
+            name: "write".into(),
+        });
+        let out = t.on_event(AgentEvent::ProviderRetry {
+            attempt: 1,
+            max: 3,
+            idle_secs: 60,
+            cause: yi_agent_core::RetryCause::RequestTimeout,
+        });
+        let closed = out.iter().position(|n| {
+            matches!(
+                n,
+                Notification::ItemCompleted {
+                    item: Item::ToolCall {
+                        call_id,
+                        status: ToolStatus::Failed,
+                        result: None,
+                        generating_tokens: None,
+                        ..
+                    },
+                    ..
+                } if call_id == "c1"
+            )
+        });
+        let retried = out
+            .iter()
+            .position(|n| matches!(n, Notification::TurnRetry { .. }));
+        let (Some(closed), Some(retried)) = (closed, retried) else {
+            panic!("expected Failed ItemCompleted and TurnRetry, got {out:?}");
+        };
+        assert!(
+            closed < retried,
+            "the streaming-only tool must close before TurnRetry: {out:?}"
+        );
+        assert!(
+            !t.tool_items.contains_key("c1"),
+            "retry must drop the streaming tool item"
+        );
+        // A late delta for the closed call is a no-op.
+        let late = t.on_event(AgentEvent::ToolCallInputDelta {
+            id: "c1".into(),
+            partial_json: r#"{"path":"a.rs"}"#.into(),
+        });
+        assert!(late.is_empty(), "late delta must not emit: {late:?}");
+    }
+
+    #[test]
+    fn cancelled_turn_mid_tool_stream_closes_open_tool_as_failed() {
+        let mut t = translator();
+        t.on_event(AgentEvent::ToolCallStart {
+            id: "c1".into(),
+            name: "write".into(),
+        });
+        let out = t.on_event(AgentEvent::Cancelled);
+        assert!(
+            out.iter().any(|n| matches!(
+                n,
+                Notification::ItemCompleted {
+                    item: Item::ToolCall {
+                        call_id,
+                        status: ToolStatus::Failed,
+                        generating_tokens: None,
+                        ..
+                    },
+                    ..
+                } if call_id == "c1"
+            )),
+            "expected ItemCompleted Failed for streaming tool c1, got {out:?}"
+        );
     }
 
     #[test]

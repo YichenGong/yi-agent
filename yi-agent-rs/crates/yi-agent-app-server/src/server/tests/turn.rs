@@ -1742,7 +1742,12 @@ async fn permission_timeout_defaults_to_deny() {
     .await;
 
     let mut saw_request = false;
-    let mut saw_tool_started = false;
+    // A streaming tool call opens a WIP card (`generating_tokens: Some(..)`)
+    // while the model is still emitting its arguments — i.e. before the
+    // approval dialog. Execution only starts once the full `ToolCall` arrives,
+    // which carries `generating_tokens: None`; a denied tool must never reach it.
+    let mut saw_execution_start = false;
+    let mut closed_denied_as_failed = false;
     for _ in 0..20 {
         let v = h.read_value().await;
         match v.get("method").and_then(|m| m.as_str()) {
@@ -1752,7 +1757,10 @@ async fn permission_timeout_defaults_to_deny() {
                 break;
             }
             Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
-                saw_tool_started = true;
+                let item = &v["params"]["item"];
+                if item.get("generating_tokens").is_none() {
+                    saw_execution_start = true;
+                }
             }
             _ => {}
         }
@@ -1768,7 +1776,20 @@ async fn permission_timeout_defaults_to_deny() {
         let v = h.read_value().await;
         match v.get("method").and_then(|m| m.as_str()) {
             Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
-                saw_tool_started = true;
+                let item = &v["params"]["item"];
+                if item.get("generating_tokens").is_none() {
+                    saw_execution_start = true;
+                }
+            }
+            Some("item/completed")
+                if v["params"]["item"]["type"] == "toolCall"
+                    && v["params"]["item"]["status"] == "failed" =>
+            {
+                assert!(
+                    v["params"]["item"].get("generating_tokens").is_none(),
+                    "completed tool items must not carry generating_tokens: {v}"
+                );
+                closed_denied_as_failed = true;
             }
             Some("turn/completed") => {
                 completed = Some(v);
@@ -1783,8 +1804,12 @@ async fn permission_timeout_defaults_to_deny() {
         "the agent must not hang after a permission timeout"
     );
     assert!(
-        !saw_tool_started,
-        "a denied tool must not emit an item/started toolCall item"
+        !saw_execution_start,
+        "a denied tool must never reach execution start (generating_tokens: None)"
+    );
+    assert!(
+        closed_denied_as_failed,
+        "the streaming WIP card of a denied tool must close as failed"
     );
     h.shutdown().await;
 }
@@ -5588,7 +5613,15 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
         let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
         match v["method"].as_str() {
             Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
-                started_calls.push(v["params"]["item"]["call_id"].as_str().unwrap().to_string());
+                // Only execution-start frames (`AgentEvent::ToolCall`, which carries
+                // `generating_tokens: None`) count here. Streaming WIP frames
+                // (`ToolCallStart` / `ToolCallInputDelta`, `generating_tokens: Some(_)`)
+                // fire before `AgentEvent::ToolCall`; accepting them would let this
+                // assertion pass even if `live_preview` swallowed `AgentEvent::ToolCall`.
+                let item = &v["params"]["item"];
+                if item.get("generating_tokens").is_none() {
+                    started_calls.push(item["call_id"].as_str().unwrap().to_string());
+                }
             }
             Some("item/completed") if v["params"]["item"]["type"] == "toolCall" => {
                 let item = &v["params"]["item"];
@@ -5631,6 +5664,9 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
         Some("completed"),
         "the turn itself must complete normally"
     );
+    // `started_calls` only collects execution-start frames (`generating_tokens: None`,
+    // i.e. `AgentEvent::ToolCall`), so it must be exactly one frame per call in batch
+    // order: `live_preview` must never swallow `AgentEvent::ToolCall` for write/edit.
     assert_eq!(
         started_calls,
         vec!["call-read-1", "call-write-ok", "call-write-err"],
@@ -6008,7 +6044,13 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
         let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
         match v["method"].as_str() {
             Some("item/started") if v["params"]["item"]["type"] == "toolCall" => {
-                started_calls.push(v["params"]["item"]["call_id"].as_str().unwrap().to_string());
+                // Only execution-start frames (`AgentEvent::ToolCall`, `generating_tokens: None`)
+                // count as a bash tool start; streaming WIP frames (`generating_tokens: Some(_)`)
+                // fire before `AgentEvent::ToolCall` and must not satisfy this assertion.
+                let item = &v["params"]["item"];
+                if item.get("generating_tokens").is_none() {
+                    started_calls.push(item["call_id"].as_str().unwrap().to_string());
+                }
             }
             Some("item/completed") if v["params"]["item"]["type"] == "toolCall" => {
                 let item = &v["params"]["item"];
@@ -6057,7 +6099,9 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
     );
 
     // Every `bash` call still surfaces as a normal tool card: observing must never
-    // swallow the event that produces it.
+    // swallow the event that produces it. `started_calls` only collects execution-start
+    // frames (`AgentEvent::ToolCall`, `generating_tokens: None`) — not the streaming WIP
+    // frames — so it must be exactly one frame per call in batch order.
     assert_eq!(
         started_calls,
         vec!["call-bash-readonly", "call-bash-mutate", "call-bash-fail"],

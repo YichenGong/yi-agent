@@ -38,6 +38,30 @@ pub fn estimate_text_tokens(text: &str) -> usize {
         + (non_ascii * CJK_CHARS_PER_TOKEN_DEN).div_ceil(CJK_CHARS_PER_TOKEN_NUM)
 }
 
+/// O(chunk_len) 增量 token 计数器，使用与 [`estimate_text_tokens`] 完全相同的比率。
+#[derive(Debug, Clone, Default)]
+pub struct IncrementalTokenCounter {
+    ascii_chars: usize,
+    non_ascii_chars: usize,
+}
+
+impl IncrementalTokenCounter {
+    pub fn push(&mut self, text: &str) {
+        for c in text.chars() {
+            if c.is_ascii() {
+                self.ascii_chars += 1;
+            } else {
+                self.non_ascii_chars += 1;
+            }
+        }
+    }
+
+    pub fn tokens(&self) -> usize {
+        (self.ascii_chars * ASCII_CHARS_PER_TOKEN_DEN).div_ceil(ASCII_CHARS_PER_TOKEN_NUM)
+            + (self.non_ascii_chars * CJK_CHARS_PER_TOKEN_DEN).div_ceil(CJK_CHARS_PER_TOKEN_NUM)
+    }
+}
+
 /// `Thinking` 块的计价。
 ///
 /// - `Encrypted` 恒为 0：密文不按明文上行，按明文计会虚增。
@@ -150,6 +174,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn incremental_counter_matches_estimate_text_tokens_across_chunks() {
+        let mut counter = IncrementalTokenCounter::default();
+        let chunks = [
+            r#"{"path":"src/"#,
+            r#"main.rs","content":""#,
+            "你好",
+            "世界\\nfn main() ",
+            r#"{ println!(\"ok\"); }"}"#,
+        ];
+        for c in chunks {
+            counter.push(c);
+        }
+        assert_eq!(counter.tokens(), estimate_text_tokens(&chunks.concat()));
     }
 
     #[test]

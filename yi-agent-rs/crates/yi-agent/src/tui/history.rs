@@ -1287,6 +1287,8 @@ impl HistoryState {
             | AgentEvent::ToolExit { .. }
             | AgentEvent::ToolTimeout { .. }
             | AgentEvent::ToolRetry { .. }
+            | AgentEvent::ToolCallStart { .. }
+            | AgentEvent::ToolCallInputDelta { .. }
             | AgentEvent::EstimatedPrefill(_)
             | AgentEvent::DecodeDelta(_)
             // 推理遥测是右侧栏的实时仪表数据,不进对话历史。

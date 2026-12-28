@@ -134,6 +134,37 @@ describe("ToolCallCard", () => {
     expect(screen.getByText("Failed")).toBeTruthy();
   });
 
+  it("shows live generating token count while running and hides it when 0 or completed", () => {
+    const { rerender } = render(
+      <ToolCallCard
+        item={bash({ path: "src/app.rs" }, { name: "write", status: "running", generating_tokens: 420 })}
+      />,
+    );
+    expect(screen.getByText("src/app.rs")).toBeTruthy();
+    expect(screen.getByText("420 tok")).toBeTruthy();
+
+    rerender(
+      <ToolCallCard
+        item={bash({ path: "src/app.rs" }, { name: "write", status: "running", generating_tokens: 1500 })}
+      />,
+    );
+    expect(screen.getByText("1.5k tok")).toBeTruthy();
+
+    rerender(
+      <ToolCallCard
+        item={bash({ path: "src/app.rs" }, { name: "write", status: "running", generating_tokens: 0 })}
+      />,
+    );
+    expect(screen.queryByText(/tok$/)).toBeNull();
+
+    rerender(
+      <ToolCallCard
+        item={bash({ path: "src/app.rs" }, { name: "write", status: "completed", generating_tokens: 420 })}
+      />,
+    );
+    expect(screen.queryByText(/tok$/)).toBeNull();
+  });
+
   it("renders an aria-hidden tool kind icon that differs by tool kind", () => {
     const { container: bashBox } = render(
       <ToolCallCard item={bash({ command: "echo hi" })} />,

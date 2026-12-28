@@ -15,6 +15,7 @@ export const enCards: Record<keyof typeof zhCards, string> = {
   "tool.truncated": "Content truncated",
   "tool.inputLabel": "Input",
   "tool.resultLabel": "Result",
+  "tool.generatingTokens": "{count} tok",
   "tool.reasoning.label": "Thinking",
   "tool.reasoning.redacted": "Encrypted thinking",
   "tool.reasoning.empty": "Reasoned (no plaintext)",

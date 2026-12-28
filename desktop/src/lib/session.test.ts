@@ -67,6 +67,90 @@ describe("Session", () => {
     expect(s.items[0]).toMatchObject({ type: "toolCall", status: "completed", result: "ok" });
   });
 
+  it("updates a streaming tool call item in place across progress notifications", () => {
+    const s = new Session();
+    // 流式生成入参：先到一条同名、尚无摘要、估算 token 为 0 的占位……
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: {
+          type: "toolCall",
+          id: "i1",
+          call_id: "c1",
+          name: "write",
+          input: {},
+          status: "running",
+          generating_tokens: 0,
+        },
+      },
+    });
+    // ……随后同 id 的进度帧带回部分入参与当前累计 token 数……
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: {
+          type: "toolCall",
+          id: "i1",
+          call_id: "c1",
+          name: "write",
+          input: { path: "src/app.rs" },
+          status: "running",
+          generating_tokens: 420,
+        },
+      },
+    });
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0]).toMatchObject({
+      type: "toolCall",
+      input: { path: "src/app.rs" },
+      generating_tokens: 420,
+    });
+
+    // ……入参生成完毕、进入实际执行（`generating_tokens` 字段随之消失）……
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: {
+          type: "toolCall",
+          id: "i1",
+          call_id: "c1",
+          name: "write",
+          input: { path: "src/app.rs", content: "hello" },
+          status: "running",
+        },
+      },
+    });
+    expect(s.items).toHaveLength(1);
+    expect((s.items[0] as { generating_tokens?: number }).generating_tokens).toBeUndefined();
+
+    // ……最后是终态。
+    s.apply({
+      method: "item/completed",
+      params: {
+        thread_id: "t",
+        item: {
+          type: "toolCall",
+          id: "i1",
+          call_id: "c1",
+          name: "write",
+          input: { path: "src/app.rs", content: "hello" },
+          status: "completed",
+          result: "ok",
+        },
+      },
+    });
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0]).toMatchObject({
+      type: "toolCall",
+      input: { path: "src/app.rs", content: "hello" },
+      status: "completed",
+      result: "ok",
+    });
+  });
+
   it("ignores deltas targeting a non-agent item", () => {
     const s = new Session();
     s.apply({

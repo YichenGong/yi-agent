@@ -390,7 +390,8 @@ where
                     );
                     continue;
                 }
-                tool_uses.insert(id, (name, String::new()));
+                tool_uses.insert(id.clone(), (name.clone(), String::new()));
+                on_event(ProviderEvent::ToolUseStart { id, name });
             }
             ProviderEvent::ToolUseDelta { id, partial_json } => {
                 if tool_uses.contains_key(&id) {
@@ -1704,5 +1705,36 @@ mod tests {
             "wire order must be preserved: text buffered before the thinking block \
              must be flushed first, not coalesced after it"
         );
+    }
+
+    #[tokio::test]
+    async fn accumulate_stream_forwards_valid_tool_use_start_via_callback() {
+        let events = vec![
+            ProviderEvent::ToolUseStart {
+                id: "t1".into(),
+                name: "write".into(),
+            },
+            ProviderEvent::ToolUseDelta {
+                id: "t1".into(),
+                partial_json: r#"{"path":"a.txt"}"#.into(),
+            },
+            ProviderEvent::ToolUseEnd { id: "t1".into() },
+            ProviderEvent::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ];
+        let mut seen = Vec::new();
+        let (content, _, _) = accumulate_stream(
+            futures::stream::iter(events).boxed(),
+            |ev| seen.push(ev),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(content.len(), 1);
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            ProviderEvent::ToolUseStart { id, name } if id == "t1" && name == "write"
+        )));
     }
 }
