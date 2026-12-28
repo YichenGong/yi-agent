@@ -66,6 +66,13 @@
   --trace-warning: #fbbf24;
   --trace-danger: #f87171;
   --trace-info: #7dd3fc;
+  /* 看板年度提交活跃度热力图色阶（深色主题，仿 GitHub 经典绿） */
+  --heatmap-0: #161b22;
+  --heatmap-1: #0e4429;
+  --heatmap-2: #006d32;
+  --heatmap-3: #26a641;
+  --heatmap-4: #39d353;
+  --heatmap-cell-border: rgb(255 255 255 / 0.06);
   /* 推理遥测与主会话状态主色（参考图青绿/靛蓝/琥珀体系） */
   --inference-accent: #2dd4bf;
   --inference-prefill: #818cf8;
@@ -153,6 +160,13 @@
   --trace-warning: #b45309;
   --trace-danger: #b91c1c;
   --trace-info: #0369a1;
+  /* 看板年度提交活跃度热力图色阶（浅色主题） */
+  --heatmap-0: #ebedf0;
+  --heatmap-1: #9be9a8;
+  --heatmap-2: #40c463;
+  --heatmap-3: #30a14e;
+  --heatmap-4: #216e39;
+  --heatmap-cell-border: rgb(27 31 35 / 0.06);
   --inference-accent: #0f766e;
   --inference-prefill: #4f46e5;
   --inference-tool: #d97706;
