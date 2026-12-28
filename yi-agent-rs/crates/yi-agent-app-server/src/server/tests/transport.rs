@@ -259,6 +259,7 @@ async fn driver_reports_finished_when_writer_fails() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })

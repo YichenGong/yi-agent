@@ -342,6 +342,7 @@ impl LeadActionCtx<'_> {
                 prepared.attachments.clone(),
                 prepared.image_refs.clone(),
                 prepared.links.clone(),
+                prepared.quotes.clone(),
             ),
         )
         .await
@@ -366,6 +367,7 @@ impl LeadActionCtx<'_> {
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
             links: prepared.links,
+            quotes: prepared.quotes,
             started_at: Some(prepared.started_at),
             started_instant: Some(prepared.started_instant),
         }) {

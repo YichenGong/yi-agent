@@ -58,6 +58,7 @@ pub(crate) fn build_partial(
         input.user_attachments.to_vec(),
         input.user_image_refs.to_vec(),
         input.user_links.to_vec(),
+        input.user_quotes.to_vec(),
     ));
     items.extend(completed_items.iter().cloned());
     crate::thread_store::PartialTurn {
@@ -102,6 +103,7 @@ pub(crate) async fn persist_and_finish_turn(
     user_attachments: &[crate::protocol::Attachment],
     user_image_refs: &[crate::protocol::ImageRef],
     user_links: &[crate::protocol::InlineLink],
+    user_quotes: &[crate::protocol::TextQuote],
     agent: &yi_agent_core::Agent,
     completed_items: Vec<crate::protocol::Item>,
     last_usage: Option<crate::thread_store::TurnUsage>,
@@ -122,7 +124,7 @@ pub(crate) async fn persist_and_finish_turn(
             attachments: user_attachments.to_vec(),
             images: user_image_refs.to_vec(),
             links: user_links.to_vec(),
-            quotes: vec![],
+            quotes: user_quotes.to_vec(),
         });
     }
     items.extend(completed_items);

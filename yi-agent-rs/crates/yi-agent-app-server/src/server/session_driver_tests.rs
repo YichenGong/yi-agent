@@ -2021,6 +2021,7 @@ async fn deliver_to_lead_does_not_block_when_queue_is_full() {
                 image_refs: Vec::new(),
                 display_text: "filler".into(),
                 links: Vec::new(),
+                quotes: Vec::new(),
                 started_at: None,
                 started_instant: None,
             })

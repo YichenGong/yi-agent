@@ -632,6 +632,7 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -1121,6 +1122,7 @@ async fn a_turn_while_off_persists_without_credentials() {
         &[],
         &[],
         &[],
+        &[],
         &agent,
         Vec::new(),
         None,
@@ -1230,6 +1232,7 @@ async fn a_turn_with_default_retention_persists_the_session_verbatim() {
         &[],
         &[],
         &[],
+        &[],
         &agent,
         Vec::new(),
         None,
@@ -1327,6 +1330,7 @@ async fn persist_and_finish_turn_repairs_unpaired_tool_use_before_writing_store(
         None,
         None,
         None,
+        &[],
         &[],
         &[],
         &[],
@@ -1492,6 +1496,7 @@ async fn turn_driver_emits_failed_completion_when_event_stream_drops_without_ter
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -1639,6 +1644,7 @@ async fn driver_uses_unique_item_ids_across_turns() {
                 image_refs: Vec::new(),
                 display_text: "hi".into(),
                 links: Vec::new(),
+                quotes: Vec::new(),
                 started_at: None,
                 started_instant: None,
             })
@@ -1952,6 +1958,7 @@ async fn approval_request_survives_a_full_outbound_queue() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -2065,6 +2072,7 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -2874,6 +2882,7 @@ async fn spawn_approval_disconnect_driver(thread_id: &str) -> ApprovalDisconnect
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -5217,6 +5226,7 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
                     image_refs: Vec::new(),
                     display_text: "hi".into(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                     started_at: None,
                     started_instant: None,
                 })
@@ -5768,6 +5778,7 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
             image_refs: Vec::new(),
             display_text: "run tools".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -6204,6 +6215,7 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
             image_refs: Vec::new(),
             display_text: "run bash".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -6550,6 +6562,7 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
             image_refs: Vec::new(),
             display_text: "write a file".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -7311,6 +7324,7 @@ async fn turn_interrupt_cancels_during_slow_mcp_reload_before_stream_starts() {
             image_refs: Vec::new(),
             display_text: "hi".into(),
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: None,
             started_instant: None,
         })
@@ -7388,4 +7402,134 @@ async fn turn_interrupt_cancels_during_slow_mcp_reload_before_stream_starts() {
 
     drop(prompt_tx);
     let _ = tokio::time::timeout(EVENT_WAIT, handle).await;
+}
+
+/// `turn/start` 携带引用块（空主文本）：允许开启轮次；开启项与落盘 item 携带结构化
+/// `quotes`，而送给模型的 prompt 含拼装后的引用块与批注；从 SQLite 回放（`thread/readItems`）
+/// 后 quotes 完整保留。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_start_with_quotes_formats_prompt_and_persists_quotes() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+
+    let prompts: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prompts_factory = Arc::clone(&prompts);
+    let build = move |session: Option<yi_agent_core::Session>,
+                      cwd: &std::path::Path,
+                      mode: crate::thread_store::ThreadMode,
+                      ctx: &crate::server::SessionAssembleContext| {
+        let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingProvider {
+            prompts: Arc::clone(&prompts_factory),
+        });
+        build_test_agent_with_provider(provider, session, cwd, mode, ctx)
+    };
+    let mut h = Harness::with_config(cfg, build, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    h.send(
+        &json!({
+            "jsonrpc": "2.0", "id": 91, "method": "turn/start",
+            "params": {
+                "threadId": tid,
+                "input": [{
+                    "type": "quote",
+                    "id": "q1",
+                    "itemId": "agent-1",
+                    "text": "alpha",
+                    "comment": "check this",
+                }],
+            },
+        })
+        .to_string(),
+    )
+    .await;
+
+    // 逐帧读：响应与 item 通知交错到达，不能像 `rpc()` 那样丢掉非响应帧。
+    let mut resp: Option<serde_json::Value> = None;
+    let mut started_item: Option<serde_json::Value> = None;
+    let mut completed_item: Option<serde_json::Value> = None;
+    for _ in 0..200 {
+        let v = h.read_value().await;
+        if v.get("id") == Some(&json!(91)) {
+            resp = Some(v);
+            continue;
+        }
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("item/started") if v["params"]["item"]["type"] == "userMessage" => {
+                started_item = Some(v["params"]["item"].clone());
+            }
+            Some("item/completed") if v["params"]["item"]["type"] == "userMessage" => {
+                completed_item = Some(v["params"]["item"].clone());
+            }
+            Some("turn/completed") => break,
+            _ => {}
+        }
+    }
+    let resp = resp.expect("turn/start must answer with a response frame");
+    assert!(
+        resp.get("error").is_none(),
+        "a quote-only turn must be accepted: {resp}"
+    );
+    assert!(
+        resp["result"]["turn_id"].as_str().is_some(),
+        "turn/start must return a turn id: {resp}"
+    );
+    wait_until_turn_released(&mut h, &tid).await;
+
+    for (kind, item) in [("started", &started_item), ("completed", &completed_item)] {
+        let item = item
+            .as_ref()
+            .unwrap_or_else(|| panic!("the userMessage item must be {kind} and completed"));
+        assert_eq!(item["text"], "", "{kind}: {item}");
+        assert_eq!(item["quotes"][0]["id"], "q1", "{kind}: {item}");
+        assert_eq!(item["quotes"][0]["itemId"], "agent-1", "{kind}: {item}");
+        assert_eq!(item["quotes"][0]["text"], "alpha", "{kind}: {item}");
+        assert_eq!(item["quotes"][0]["comment"], "check this", "{kind}: {item}");
+    }
+
+    let seen = prompts.lock().unwrap().clone();
+    let sent = seen
+        .last()
+        .expect("the provider must have been called at least once");
+    assert!(
+        sent.contains("Referenced excerpts from the conversation:"),
+        "prompt must carry the quote block header: {sent:?}"
+    );
+    assert!(
+        sent.contains("> alpha"),
+        "prompt must carry the quoted excerpt: {sent:?}"
+    );
+    assert!(
+        sent.contains("User comment: check this"),
+        "prompt must carry the quote comment: {sent:?}"
+    );
+
+    // 从 SQLite 回放（thread/readItems）后 quotes 完整保留。
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 92, "method": "thread/readItems",
+            "params": { "threadId": tid },
+        })
+        .to_string(),
+    )
+    .await;
+    let read = read_response(&mut h, 92).await;
+    let items = read["result"]["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("readItems must return items: {read}"));
+    let persisted = items
+        .iter()
+        .find(|it| it["type"] == "userMessage")
+        .unwrap_or_else(|| panic!("readItems must return the user message: {read}"));
+    assert_eq!(persisted["text"], "", "{persisted}");
+    assert_eq!(persisted["quotes"][0]["id"], "q1", "{persisted}");
+    assert_eq!(persisted["quotes"][0]["itemId"], "agent-1", "{persisted}");
+    assert_eq!(persisted["quotes"][0]["text"], "alpha", "{persisted}");
+    assert_eq!(
+        persisted["quotes"][0]["comment"], "check this",
+        "{persisted}"
+    );
+
+    h.shutdown().await;
 }

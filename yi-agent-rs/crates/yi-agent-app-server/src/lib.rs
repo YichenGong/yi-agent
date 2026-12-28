@@ -50,6 +50,7 @@ pub(crate) mod preview_snapshot;
 /// 从托管后台进程输出中提取本机开发服务器 URL（实时预览台用）。
 pub(crate) mod preview_urls;
 pub mod protocol;
+pub mod quotes;
 pub(crate) mod rpc;
 /// 桌面壳经本地 stdio `initialize` 传入的窄授权。
 pub mod server;

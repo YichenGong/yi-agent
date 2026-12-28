@@ -78,6 +78,11 @@ pub struct TurnPrompt {
     /// 只用于回显与落盘；送给模型的 `prompt` 已由 `rewrite_links_for_prompt`
     /// 按位置改写成 Markdown 链接。
     pub links: Vec<crate::protocol::InlineLink>,
+    /// 本轮用户附加的划词引用（含可选批注）。
+    ///
+    /// 回显在开启项上（`Item::UserMessage.quotes`）并随 `TurnPrompt` 落盘；
+    /// 送给模型的 `prompt` 已由 `quotes::prompt_with_quotes` 拼入引用块。
+    pub quotes: Vec<crate::protocol::TextQuote>,
     /// 本轮开始时刻（墙钟 epoch 毫秒），供 `turn/completed`、checkpoint 与落盘。
     ///
     /// `None` 表示调用方未提供计时（既有测试路径）；此时下游不发 `started_at` /
