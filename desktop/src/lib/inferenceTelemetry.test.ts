@@ -985,22 +985,25 @@ describe("InferenceTelemetryStore buffered burst settlement guard", () => {
 });
 
 describe("inference telemetry preference helpers", () => {
-  it("parses only strict boolean true as enabled", () => {
-    expect(parseInferenceTelemetry(true)).toBe(true);
-    expect(parseInferenceTelemetry(false)).toBe(false);
-    expect(parseInferenceTelemetry("true")).toBe(false);
-    expect(parseInferenceTelemetry(1)).toBe(false);
-    expect(parseInferenceTelemetry(null)).toBe(false);
-    expect(parseInferenceTelemetry(undefined)).toBe(false);
-  });
-
-  it("extracts inference_telemetry_enabled from ui/settings/read payload", () => {
-    expect(inferenceTelemetryFromSettings(undefined)).toBe(false);
-    expect(inferenceTelemetryFromSettings(null)).toBe(false);
-    expect(inferenceTelemetryFromSettings({})).toBe(false);
-    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: true })).toBe(true);
-    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: false })).toBe(false);
-    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: "true" })).toBe(false);
+  it("parses only strict boolean true as enabled (parseInferenceTelemetry and inferenceTelemetryFromSettings)", () => {
+    const rows: Array<[string, unknown, boolean]> = [
+      ["boolean true", true, true],
+      ["boolean false", false, false],
+      ["string 'true'", "true", false],
+      ["number 1", 1, false],
+      ["null", null, false],
+      ["undefined", undefined, false],
+    ];
+    for (const [label, input, expected] of rows) {
+      expect(parseInferenceTelemetry(input), `parse: ${label}`).toBe(expected);
+      expect(
+        inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: input }),
+        `from settings: ${label}`,
+      ).toBe(expected);
+    }
+    expect(inferenceTelemetryFromSettings({}), "missing key").toBe(false);
+    expect(inferenceTelemetryFromSettings(null), "null settings").toBe(false);
+    expect(inferenceTelemetryFromSettings(undefined), "undefined settings").toBe(false);
   });
 
   it("writes inference_telemetry_enabled via ui/settings/write", async () => {

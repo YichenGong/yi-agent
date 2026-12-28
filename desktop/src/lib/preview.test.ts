@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { RPC } from "./routes";
 import {
-  LIVE_STAGE_KEY,
   VIEWPORT_PRESETS,
   activeSteps,
   buildIframeSrc,
@@ -27,25 +26,25 @@ function step(n: number, skipped = false): PreviewStep {
 }
 
 describe("live stage preference helpers", () => {
-  it("exports the preferences.json key name", () => {
-    expect(LIVE_STAGE_KEY).toBe("live_stage_enabled");
-  });
-
-  it("parses only strict boolean true as enabled", () => {
-    expect(parseLiveStage(true)).toBe(true);
-    expect(parseLiveStage(false)).toBe(false);
-    expect(parseLiveStage("true")).toBe(false);
-    expect(parseLiveStage(1)).toBe(false);
-    expect(parseLiveStage(null)).toBe(false);
-    expect(parseLiveStage(undefined)).toBe(false);
-  });
-
-  it("extracts live_stage_enabled from ui/settings/read payload", () => {
-    expect(liveStageFromSettings({ live_stage_enabled: true })).toBe(true);
-    expect(liveStageFromSettings({ live_stage_enabled: false })).toBe(false);
-    expect(liveStageFromSettings({})).toBe(false);
-    expect(liveStageFromSettings(null)).toBe(false);
-    expect(liveStageFromSettings(undefined)).toBe(false);
+  it("parses only strict boolean true as enabled (parseLiveStage and liveStageFromSettings)", () => {
+    const rows: Array<[string, unknown, boolean]> = [
+      ["boolean true", true, true],
+      ["boolean false", false, false],
+      ["string 'true'", "true", false],
+      ["number 1", 1, false],
+      ["null", null, false],
+      ["undefined", undefined, false],
+    ];
+    for (const [label, input, expected] of rows) {
+      expect(parseLiveStage(input), `parse: ${label}`).toBe(expected);
+      expect(
+        liveStageFromSettings({ live_stage_enabled: input }),
+        `from settings: ${label}`,
+      ).toBe(expected);
+    }
+    expect(liveStageFromSettings({}), "missing key").toBe(false);
+    expect(liveStageFromSettings(null), "null settings").toBe(false);
+    expect(liveStageFromSettings(undefined), "undefined settings").toBe(false);
   });
 
   it("writes live_stage_enabled via ui/settings/write", async () => {

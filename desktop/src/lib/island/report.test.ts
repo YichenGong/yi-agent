@@ -18,6 +18,109 @@ const withOneFinished: IslandModel = {
   finishedOverflow: 0,
 };
 
+const withOneAwaiting = (patch: Partial<{ threadId: string; title: string; awaitingSince: number }> = {}): IslandModel => ({
+  awaiting: [
+    {
+      slot: "local",
+      threadId: patch.threadId ?? "p1",
+      title: patch.title ?? "重构登录",
+      awaitingSince: patch.awaitingSince ?? 1000,
+    },
+  ],
+  running: [],
+  finished: [],
+  finishedOverflow: 0,
+});
+
+/**
+ * 逐字段的「变了就必须报」矩阵。按 running / finished / awaiting 分组：
+ * 缺了任一组时，删掉对应字段的比较仍会全绿，而「任务刚跑完 / 刚开始等审批」
+ * 正是本功能存在的理由（漏报等于灵动岛不响）。
+ */
+const CHANGED_FIELDS: Array<{ group: string; label: string; a: IslandModel; b: IslandModel }> = [
+  // running
+  {
+    group: "running",
+    label: "running title",
+    a: withOneRunning,
+    b: { ...withOneRunning, running: [{ slot: "local", threadId: "a", title: "A renamed" }] },
+  },
+  {
+    group: "running",
+    label: "running id",
+    a: withOneRunning,
+    b: { ...withOneRunning, running: [{ slot: "local", threadId: "b", title: "A" }] },
+  },
+  {
+    group: "running",
+    label: "running length",
+    a: withOneRunning,
+    b: empty,
+  },
+  // finished
+  {
+    group: "finished",
+    label: "finished outcome",
+    a: withOneFinished,
+    b: { ...withOneFinished, finished: [{ ...withOneFinished.finished[0], outcome: "failed" }] },
+  },
+  {
+    group: "finished",
+    label: "finished completedAt",
+    a: withOneFinished,
+    b: { ...withOneFinished, finished: [{ ...withOneFinished.finished[0], completedAt: 200 }] },
+  },
+  {
+    group: "finished",
+    label: "finished appearing from an empty list",
+    a: empty,
+    b: withOneFinished,
+  },
+  {
+    group: "finished",
+    label: "finished title",
+    a: withOneFinished,
+    b: { ...withOneFinished, finished: [{ ...withOneFinished.finished[0], title: "A renamed" }] },
+  },
+  {
+    group: "finished",
+    label: "finished id",
+    a: withOneFinished,
+    b: { ...withOneFinished, finished: [{ ...withOneFinished.finished[0], threadId: "b" }] },
+  },
+  {
+    group: "finished",
+    label: "finishedOverflow",
+    a: { ...empty, finishedOverflow: 2 },
+    b: empty,
+  },
+  // awaiting
+  {
+    group: "awaiting",
+    label: "awaiting item appearing",
+    a: empty,
+    b: withOneAwaiting(),
+  },
+  {
+    group: "awaiting",
+    label: "awaiting timestamp",
+    a: withOneAwaiting({ awaitingSince: 1000 }),
+    b: withOneAwaiting({ awaitingSince: 2000 }),
+  },
+  {
+    group: "awaiting",
+    label: "awaiting thread id",
+    a: withOneAwaiting({ threadId: "p1" }),
+    b: withOneAwaiting({ threadId: "p2" }),
+  },
+  {
+    group: "awaiting",
+    label: "awaiting title",
+    a: withOneAwaiting({ title: "重构登录" }),
+    b: withOneAwaiting({ title: "重构登录（改名）" }),
+  },
+];
+
 describe("islandModelsEqual", () => {
   it("treats null as different from anything", () => {
     expect(islandModelsEqual(null, empty)).toBe(false);
@@ -28,120 +131,17 @@ describe("islandModelsEqual", () => {
     expect(islandModelsEqual({ ...withOneRunning }, withOneRunning)).toBe(true);
   });
 
-  it("detects a changed running title", () => {
-    const renamed: IslandModel = {
-      ...withOneRunning,
-      running: [{ slot: "local", threadId: "a", title: "A renamed" }],
-    };
-    expect(islandModelsEqual(withOneRunning, renamed)).toBe(false);
-  });
-
-  it("detects a changed running id", () => {
-    const other: IslandModel = {
-      ...withOneRunning,
-      running: [{ slot: "local", threadId: "b", title: "A" }],
-    };
-    expect(islandModelsEqual(withOneRunning, other)).toBe(false);
-  });
-
-  it("detects a changed outcome", () => {
-    const failed: IslandModel = {
-      ...withOneFinished,
-      finished: [{ ...withOneFinished.finished[0], outcome: "failed" }],
-    };
-    expect(islandModelsEqual(withOneFinished, failed)).toBe(false);
-  });
-
-  it("detects a changed completedAt", () => {
-    const later: IslandModel = {
-      ...withOneFinished,
-      finished: [{ ...withOneFinished.finished[0], completedAt: 200 }],
-    };
-    expect(islandModelsEqual(withOneFinished, later)).toBe(false);
-  });
-
-  it("detects a different overflow count", () => {
-    expect(islandModelsEqual({ ...empty, finishedOverflow: 2 }, empty)).toBe(false);
-  });
-
-  it("detects a different length", () => {
-    expect(islandModelsEqual(withOneRunning, empty)).toBe(false);
-  });
-
-  // 以下三条补的是「已有一条完成项之后的变化」。缺了它们时，把 finished 的
-  // 长度判据或 title / threadId 比较删掉，上面 8 条仍会全过 —— 而「任务刚
-  // 跑完、完成项第一次出现」正是本功能存在的理由，漏报等于灵动岛不响。
-  it("detects a finished item appearing from an empty list", () => {
-    expect(islandModelsEqual(empty, withOneFinished)).toBe(false);
-  });
-
-  it("detects a changed finished title", () => {
-    const renamed: IslandModel = {
-      ...withOneFinished,
-      finished: [{ ...withOneFinished.finished[0], title: "A renamed" }],
-    };
-    expect(islandModelsEqual(withOneFinished, renamed)).toBe(false);
-  });
-
-  it("detects a changed finished id", () => {
-    const other: IslandModel = {
-      ...withOneFinished,
-      finished: [{ ...withOneFinished.finished[0], threadId: "b" }],
-    };
-    expect(islandModelsEqual(withOneFinished, other)).toBe(false);
-  });
-
-  // 以下五条补的是「等审批」。与上面完成项同理：只留「出现 / 时间变了」两条时，
-  // 把 threadId 或 title 的比较删掉仍会全过 —— 而「另一条会话开始等审批了」
-  // 同样必须上报，否则岛还停在旧内容上。
-  it("detects an awaiting item appearing", () => {
-    const a: IslandModel = { awaiting: [], running: [], finished: [], finishedOverflow: 0 };
-    const b: IslandModel = {
-      awaiting: [{ slot: "local", threadId: "p1", title: "重构登录", awaitingSince: 1000 }],
-      running: [],
-      finished: [],
-      finishedOverflow: 0,
-    };
-    expect(islandModelsEqual(a, b)).toBe(false);
-  });
-
-  it("detects a changed awaiting timestamp", () => {
-    const mk = (since: number): IslandModel => ({
-      awaiting: [{ slot: "local", threadId: "p1", title: "重构登录", awaitingSince: since }],
-      running: [],
-      finished: [],
-      finishedOverflow: 0,
-    });
-    expect(islandModelsEqual(mk(1000), mk(2000))).toBe(false);
-  });
-
-  it("detects a changed awaiting thread id", () => {
-    const mk = (threadId: string): IslandModel => ({
-      awaiting: [{ slot: "local", threadId, title: "重构登录", awaitingSince: 1000 }],
-      running: [],
-      finished: [],
-      finishedOverflow: 0,
-    });
-    expect(islandModelsEqual(mk("p1"), mk("p2"))).toBe(false);
-  });
-
-  it("detects a changed awaiting title", () => {
-    const mk = (title: string): IslandModel => ({
-      awaiting: [{ slot: "local", threadId: "p1", title, awaitingSince: 1000 }],
-      running: [],
-      finished: [],
-      finishedOverflow: 0,
-    });
-    expect(islandModelsEqual(mk("重构登录"), mk("重构登录（改名）"))).toBe(false);
+  it.each([
+    { group: "running", rows: CHANGED_FIELDS.filter((r) => r.group === "running") },
+    { group: "finished", rows: CHANGED_FIELDS.filter((r) => r.group === "finished") },
+    { group: "awaiting", rows: CHANGED_FIELDS.filter((r) => r.group === "awaiting") },
+  ])("detects a changed $group field", ({ rows }) => {
+    for (const { label, a, b } of rows) {
+      expect(islandModelsEqual(a, b), label).toBe(false);
+    }
   });
 
   it("does not report a change when awaiting is identical", () => {
-    const mk = (): IslandModel => ({
-      awaiting: [{ slot: "local", threadId: "p1", title: "重构登录", awaitingSince: 1000 }],
-      running: [],
-      finished: [],
-      finishedOverflow: 0,
-    });
-    expect(islandModelsEqual(mk(), mk())).toBe(true);
+    expect(islandModelsEqual(withOneAwaiting(), withOneAwaiting())).toBe(true);
   });
 });

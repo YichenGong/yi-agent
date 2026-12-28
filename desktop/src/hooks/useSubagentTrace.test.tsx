@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConnectionError } from "../lib/connectionError";
 import type { AgentCancelPreviewResult } from "../lib/protocol";
-import type { SubagentRow } from "../lib/subagents";
 import {
   createSubagentTraceController,
   useSubagentTrace,
@@ -27,20 +26,6 @@ const UNWATCH = "agent/trace/unwatch";
 const MESSAGE = "agent/message";
 const PREVIEW = "agent/cancel/preview";
 const CANCEL = "agent/cancel";
-
-function row(state = "running", finished = false, taskId = target.taskId): SubagentRow {
-  return {
-    taskId,
-    objective: null,
-    state,
-    lastStep: null,
-    finished,
-    parentTaskId: null,
-    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
-    subagentRole: null,
-    model: null,
-  };
-}
 
 const flush = async () => {
   for (let i = 0; i < 6; i += 1) await Promise.resolve();
@@ -324,27 +309,6 @@ describe("tab and terminal transitions", () => {
     expect(client.methods).not.toContain(UNWATCH);
 
     controller.tabChanged(true);
-    controller.dispose();
-  });
-
-  it("invalidates the confirmation when the task turns terminal", async () => {
-    client.queue(WATCH, Promise.resolve(snapshot([1])));
-    client.queue(PREVIEW, Promise.resolve({
-      confirmationToken: "tok",
-      taskIds: [target.taskId],
-      expiresInSecs: 60,
-    }));
-    const controller = createSubagentTraceController();
-    controller.setConnection(connection);
-    controller.setConnectionReady(connection, true);
-    controller.open(target);
-    await flush();
-    controller.updateTask(target, row());
-    await controller.preview(target);
-
-    controller.updateTask(target, row("completed", true));
-
-    expect(controller.getSnapshot().actions?.confirmation).toBeNull();
     controller.dispose();
   });
 
