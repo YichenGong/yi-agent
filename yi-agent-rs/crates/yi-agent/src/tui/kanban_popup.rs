@@ -1152,15 +1152,13 @@ fn render_footer(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiT
             theme.fg_faint,
         )
     } else {
-        let hint = match popup.snapshot.as_ref().map(|snapshot| &snapshot.mode) {
-            Some(BoardMode::Online) => {
+        match popup.snapshot.as_ref() {
+            Some(snapshot) if snapshot.mode == BoardMode::Online => {
                 // `R` only works when the snapshot carries a recoverable merge
                 // block; advertising it unconditionally would send the user to
                 // a "当前没有可恢复的合并锁" dead end.
-                let recover = popup
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.recoverable_merge_block())
+                let recover = snapshot
+                    .recoverable_merge_block()
                     .map(|_| "  R 恢复合并锁")
                     .unwrap_or_default();
                 let hint = format!(
@@ -1168,7 +1166,7 @@ fn render_footer(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiT
                 );
                 (hint, theme.fg_faint)
             }
-            Some(BoardMode::EmptyNoBoard | BoardMode::OfflineReadOnly { .. }) => (
+            Some(_) => (
                 "←/→ 切列  ↑/↓ 选择  Enter 详情  s 启动看板  r 刷新  Tab 切页  q 关闭".to_string(),
                 theme.fg_faint,
             ),
@@ -1176,8 +1174,7 @@ fn render_footer(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiT
                 "←/→ 切列  ↑/↓ 选择  Enter 详情  r 刷新  Tab 切页  q 关闭".to_string(),
                 theme.fg_faint,
             ),
-        };
-        hint
+        }
     };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(text, Style::new().fg(color)))),
