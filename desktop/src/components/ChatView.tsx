@@ -949,8 +949,6 @@ export function ChatView({
   // `blocks` / `items` 在本回调里按 ref 读取最新的，避免 `toggleFold` 的身份
   // 每次内容变化都重建（`items` 还是同一实例原地变更）。
   const blocksRef = useRef<TranscriptBlock[] | null>(null);
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
 
   const toggleFold = useCallback(
     (groupKey: string, expanded: boolean, source: TurnProcessToggleSource = "top") => {

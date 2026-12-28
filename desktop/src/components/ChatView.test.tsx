@@ -3103,12 +3103,12 @@ describe("collapsibleTurnProcess experimental mode", () => {
       expect(fold.getAttribute("data-collapsed")).toBe("true");
 
       // requestFocus remounts the turn's opening user message and pendingJump
-      // restores the viewport to it.
+      // restores the viewport to it (top 300 minus the shared 12px focus offset).
       await waitFor(
         () => expect(container.querySelector('[data-item-id="user-t0"]')).not.toBeNull(),
         { timeout: 3000 },
       );
-      expect(state.scrollTop).toBe(300);
+      expect(state.scrollTop).toBe(288);
       // The focus window is `[0, 61)` (after = 3*buffer): after expanding the fold
       // the mounted history is user-t0 + mid-0..mid-59 (mid-60 excluded), so an
       // unrelated upward page-fill cannot satisfy this test.
