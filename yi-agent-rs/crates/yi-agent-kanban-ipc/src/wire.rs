@@ -140,6 +140,9 @@ impl<'de> Deserialize<'de> for Reply {
 mod tests {
     use super::*;
 
+    /// 表驱动用例：`(case 名, 驱动闭包)`，失败消息必须带上 case 名。
+    type CaseFn = (&'static str, fn(&str));
+
     /// 与宿主共用的 IPC 协议版本契约（公共夹具，宿主 `yi-agent-store` 读同一份）。
     const IPC_CONTRACT: &str = include_str!("../../../contracts/fixtures/ipc-protocol.json");
 
@@ -158,7 +161,7 @@ mod tests {
 
     #[test]
     fn wire_payloads_match_the_daemon_shape() {
-        let cases: &[(&str, fn(&str))] = &[
+        let cases: &[CaseFn] = &[
             ("create_request_uses_the_daemons_tag", |name| {
                 let envelope = RequestEnvelope {
                     protocol_version: PROTOCOL_VERSION,

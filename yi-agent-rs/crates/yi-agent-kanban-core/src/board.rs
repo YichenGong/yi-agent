@@ -834,6 +834,9 @@ pub fn prequeued_id_base(title: &str, now: DateTime<Local>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 表驱动用例：`(case 名, 驱动闭包)`，失败消息必须带上 case 名。
+    type CaseFn = (&'static str, fn(&str));
     use chrono::TimeZone;
 
     /// 取到终态的板子（`queued -> running -> awaiting_merge -> done`）。
@@ -1370,7 +1373,7 @@ mod tests {
 
     #[test]
     fn set_depends_on_rejects_illegal_targets_and_dependencies() {
-        let cases: &[(&str, fn(&str))] = &[
+        let cases: &[CaseFn] = &[
             ("self_dependency", |name| {
                 let mut board = board_with(&["a"]);
                 let error = board.set_depends_on(&id("a"), vec![id("a")]).unwrap_err();
@@ -1525,7 +1528,7 @@ mod tests {
     /// 调度器与阻塞明细必须对每种前置状态给出同一套派生结果；本表是各派生入口的共同事实源。
     #[test]
     fn startability_and_blocked_by_derive_from_dependency_statuses() {
-        let cases: &[(&str, fn(&str))] = &[
+        let cases: &[CaseFn] = &[
             ("next_startable_skips_blocked_head", |name| {
                 let mut board = board_with(&["a", "b"]);
                 // a 队首但等 b：调度器必须跳过它去开 b。
@@ -1716,7 +1719,7 @@ mod tests {
 
     #[test]
     fn dependents_list_unarchived_waiters_in_start_order() {
-        let cases: &[(&str, fn(&str))] = &[
+        let cases: &[CaseFn] = &[
             ("lists_in_start_order", |name| {
                 let mut board = board_with(&["upstream", "first", "second"]);
                 board

@@ -613,6 +613,9 @@ fn decode_window(value: &serde_json::Value) -> Result<ConcurrencyWindow, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 表驱动用例：`(case 名, 驱动闭包)`，失败消息必须带上 case 名。
+    type CaseFn = (&'static str, fn(&str));
     use chrono::{TimeZone, Timelike};
     use std::path::Path;
 
@@ -686,7 +689,7 @@ max_tasks = 10
 
     #[test]
     fn calendar_defaults_match_builtin_values_and_can_be_overridden() {
-        let cases: &[(&str, fn(&str))] = &[
+        let cases: &[CaseFn] = &[
             ("no_windows_falls_back_to_default_max_tasks", |name| {
                 let calendar = ConcurrencyCalendar::from_toml("default_max_tasks = 7").unwrap();
                 assert_eq!(calendar.limit_at(at(10, 1, 12, 0)), 7, "case `{name}`");

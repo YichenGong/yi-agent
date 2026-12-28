@@ -431,6 +431,9 @@ fn read_one_frame(io: &mut impl ProbeIo, deadline: Instant) -> Result<Vec<u8>, C
 
 #[cfg(test)]
 mod tests {
+    /// 表驱动用例：`(case 名, 地址, 错误断言)`，失败消息必须带上 case 名。
+    type ConnectCase = (&'static str, PathBuf, fn(&str, ClientError));
+
     use super::*;
     use std::io::{BufRead as _, Write as _};
     use std::os::unix::net::UnixListener;
@@ -447,7 +450,7 @@ mod tests {
     fn invalid_addresses_are_rejected_before_connect() {
         use std::os::unix::ffi::OsStringExt;
 
-        let cases: &[(&str, PathBuf, fn(&str, ClientError))] = &[
+        let cases: &[ConnectCase] = &[
             (
                 "nul_byte",
                 PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/a\0b".to_vec())),

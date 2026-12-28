@@ -155,12 +155,15 @@ impl Card {
 mod tests {
     use super::*;
 
+    /// 表驱动用例：`(case 名, 驱动闭包)`，失败消息必须带上 case 名。
+    type CaseFn = (&'static str, fn(&str));
+
     /// 旧版 `board.json` 缺字段时必须正常反序列化并回落到默认值，不得整份解析失败。
     /// 每条 case 的断言消息都带 case 名，失败时能直接定位是哪一类旧文件。
     #[test]
     fn legacy_board_json_without_new_fields_defaults_safely() {
         const BASE_CARD: &str = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
-        let cases: &[(&str, fn(&str))] = &[
+        let cases: &[CaseFn] = &[
             (
                 "archive/detail/title/origin_thread/depends_on omitted",
                 |name| {
@@ -225,7 +228,7 @@ mod tests {
     #[test]
     fn card_payload_fields_survive_a_serialization_round_trip() {
         const BASE_CARD: &str = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
-        let cases: &[(&str, fn(&str))] = &[
+        let cases: &[CaseFn] = &[
             ("detail", |name| {
                 let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"failed","enqueued_at":"2026-10-01T00:00:00+08:00","order":0,"detail":"worktree not found"}"#;
                 let card: Card = serde_json::from_str(json).unwrap();
