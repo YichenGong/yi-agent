@@ -337,6 +337,22 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "chat.side.back": "Back to main session",
   "chat.side.backTitle": "Exit the side conversation and return to the main session: {title}",
   "chat.side.backTitleNoParent": "Exit the side conversation and return to the main session",
+
+  // —— Text selection quote & quote side chat ——
+  "chat.quote.addToChat": "Add to chat",
+  "chat.quote.askInSideChat": "Ask in side chat",
+  "chat.quote.commentPlaceholder": "Add a comment or instruction for this excerpt (optional)...",
+  "chat.quote.delete": "Delete quote",
+  "chat.quote.cancel": "Cancel",
+  "chat.quote.save": "Save",
+  "chat.quote.removeChip": "Remove quote: {preview}",
+  "chat.quote.withComment": "With comment",
+  "chat.quote.sourceUnavailable": "Original text is not in view; you can still edit or delete this note",
+  "chat.quote.sideTitle": "Side chat",
+  "chat.quote.sideClose": "Close side chat",
+  "chat.quote.sideQuoteLabel": "Quoted excerpt",
+  "chat.quote.removeSideQuote": "Remove quote",
+  "chat.quote.sideInputPlaceholder": "Ask a follow-up about this excerpt...",
   // —— Incoming session message bubble ——
   "chat.incoming.leadLabel": "Project Lead",
   "chat.incoming.peerAria": "Message from session {target}",
