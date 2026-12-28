@@ -1809,164 +1809,144 @@ mod tests {
     /// 这条走完整 dispatch，钉住三件容易写错的事：① 新参数确实被读进来；
     /// ② 旁路是在消费回报之前落盘的，所以同一拍 `list` 就读得到；
     /// ③ 观测不碰卡片状态（`thread_id` 原样）。
-    #[test]
-    fn kanban_observation_dispatch_finds_a_loaded_bound_thread() {
-        let workdir = tempfile::tempdir().unwrap();
-        let project = project_with_worktree(workdir.path());
-        let state = state_dir(&project);
-        let service = service_with_one_card(&project);
-        crate::persist::with_board(&state, |board| {
-            board
-                .transition(
-                    &yi_agent_kanban_core::card::CardId::new("card-1"),
-                    yi_agent_kanban_core::card::CardState::Running,
-                )
-                .map_err(|error| error.to_string())
-        })
-        .unwrap();
-        service.mark_running("card-1", "thread-1").unwrap();
-
-        let reply = dispatch_with_service(
-            &service,
-            &state,
-            None,
-            "driver/next",
-            &json!({
-                "threads": [],
-                "loaded_threads": [{"thread_id": "thread-1", "idle": true}],
-                "results": [],
-                "sessions": {"running": 0}
-            }),
-        )
-        .unwrap();
-        assert_eq!(reply["action"], Value::Null);
-
-        let card = &service.list()["cards"][0];
-        assert_eq!(card["session_observation"], "loaded");
-        assert_eq!(card["stale"], false);
-        assert_eq!(card["thread_id"], "thread-1");
-        assert!(card["observed_at"].as_str().is_some(), "{card}");
-    }
-
-    /// 完整快照里没有它 => 明确 `not_loaded`（stale），但卡片状态一点不动。
-    #[test]
-    fn kanban_observation_dispatch_reports_absence_without_moving_the_card() {
-        let workdir = tempfile::tempdir().unwrap();
-        let project = project_with_worktree(workdir.path());
-        let state = state_dir(&project);
-        let service = service_with_one_card(&project);
-        crate::persist::with_board(&state, |board| {
-            board
-                .transition(
-                    &yi_agent_kanban_core::card::CardId::new("card-1"),
-                    yi_agent_kanban_core::card::CardState::Running,
-                )
-                .map_err(|error| error.to_string())
-        })
-        .unwrap();
-        service.mark_running("card-1", "thread-1").unwrap();
-
-        dispatch_with_service(
-            &service,
-            &state,
-            None,
-            "driver/next",
-            &json!({"threads": [], "loaded_threads": [], "results": [], "sessions": {"running": 0}}),
-        )
-        .unwrap();
-
-        let card = &service.list()["cards"][0];
-        assert_eq!(card["state"], "running", "观测永不迁移状态");
-        assert_eq!(card["session_observation"], "not_loaded");
-        assert_eq!(card["stale"], true);
-        assert_eq!(card["thread_id"], "thread-1");
-    }
-
-    /// 混装 A：**旧宿主**（没有 `loaded_threads`）配新 runner。
     ///
-    /// 旧宿主只给 `threads[]`。插件必须读成「没有完整快照能力」——
-    /// 显式 `alive:false` 是展示证据（`not_loaded`），但结果必须是回报照常
-    /// 落账、Sessions 照常解析，绝不能崩或丢 reply。
+    /// 同一张表还覆盖：完整快照未命中 → 明确 `not_loaded`（stale）但状态不动；
+    /// 旧宿主（只有 `threads[]`）的显式 `alive:false` 是展示证据；
+    /// 新宿主快照压过冲突的旧 `threads[]`。
     #[test]
-    fn kanban_observation_legacy_host_request_still_drives_the_board() {
-        let workdir = tempfile::tempdir().unwrap();
-        let project = project_with_worktree(workdir.path());
-        let state = state_dir(&project);
-        let service = service_with_one_card(&project);
-        crate::persist::with_board(&state, |board| {
-            board
-                .transition(
-                    &yi_agent_kanban_core::card::CardId::new("card-1"),
-                    yi_agent_kanban_core::card::CardState::Running,
-                )
-                .map_err(|error| error.to_string())
-        })
-        .unwrap();
-        service.mark_running("card-1", "thread-1").unwrap();
+    fn kanban_observation_dispatch_follows_snapshot_evidence() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ReplyAction {
+            Null,
+            Unchecked,
+            Present,
+        }
+        enum Payload {
+            LoadedSnapshot,
+            EmptySnapshot,
+            LegacyThreads,
+            ConflictingLegacyList,
+        }
+        struct Expect {
+            session_observation: &'static str,
+            stale: Option<bool>,
+            state: Option<&'static str>,
+            reply_action: ReplyAction,
+        }
+        let cases: [(&str, Payload, Expect); 4] = [
+            (
+                "complete snapshot lists the bound thread",
+                Payload::LoadedSnapshot,
+                Expect {
+                    session_observation: "loaded",
+                    stale: Some(false),
+                    state: None,
+                    reply_action: ReplyAction::Null,
+                },
+            ),
+            (
+                "complete snapshot omits the bound thread",
+                Payload::EmptySnapshot,
+                Expect {
+                    session_observation: "not_loaded",
+                    stale: Some(true),
+                    state: Some("running"),
+                    reply_action: ReplyAction::Unchecked,
+                },
+            ),
+            (
+                "legacy host (threads[] only) with explicit alive=false",
+                Payload::LegacyThreads,
+                Expect {
+                    session_observation: "not_loaded",
+                    stale: None,
+                    state: None,
+                    reply_action: ReplyAction::Present,
+                },
+            ),
+            (
+                "new host snapshot beats a conflicting legacy list",
+                Payload::ConflictingLegacyList,
+                Expect {
+                    session_observation: "loaded",
+                    stale: Some(false),
+                    state: None,
+                    reply_action: ReplyAction::Unchecked,
+                },
+            ),
+        ];
+        for (label, payload, expected) in cases {
+            let workdir = tempfile::tempdir().unwrap();
+            let project = project_with_worktree(workdir.path());
+            let state = state_dir(&project);
+            let service = service_with_one_card(&project);
+            crate::persist::with_board(&state, |board| {
+                board
+                    .transition(
+                        &yi_agent_kanban_core::card::CardId::new("card-1"),
+                        yi_agent_kanban_core::card::CardState::Running,
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+            service.mark_running("card-1", "thread-1").unwrap();
 
-        let reply = dispatch_with_service(
-            &service,
-            &state,
-            None,
-            "driver/next",
-            &json!({
-                // 旧载荷：没有 loaded_threads，threads 带显式 alive。
-                "threads": [{"thread_id": "thread-1", "idle": true, "alive": false}],
-                "results": [],
-                "sessions": {"running": 1}
-            }),
-        )
-        .unwrap();
-        assert!(reply.get("action").is_some(), "旧宿主也必须拿到回复");
-
-        let card = &service.list()["cards"][0];
-        assert_eq!(
-            card["session_observation"], "not_loaded",
-            "legacy explicit alive=false is real evidence, not unknown"
-        );
-        assert_eq!(card["thread_id"], "thread-1", "旧宿主路径不改绑定");
-    }
-
-    /// 混装 B：**新宿主**给完整快照，但请求里夹着旧 `threads[]` 的冲突说法。
-    ///
-    /// 完整快照对这一拍是权威的：`threads[]` 说死了，快照说在，就是在。
-    #[test]
-    fn kanban_observation_new_host_snapshot_beats_a_conflicting_legacy_list() {
-        let workdir = tempfile::tempdir().unwrap();
-        let project = project_with_worktree(workdir.path());
-        let state = state_dir(&project);
-        let service = service_with_one_card(&project);
-        crate::persist::with_board(&state, |board| {
-            board
-                .transition(
-                    &yi_agent_kanban_core::card::CardId::new("card-1"),
-                    yi_agent_kanban_core::card::CardState::Running,
-                )
-                .map_err(|error| error.to_string())
-        })
-        .unwrap();
-        service.mark_running("card-1", "thread-1").unwrap();
-
-        dispatch_with_service(
-            &service,
-            &state,
-            None,
-            "driver/next",
-            &json!({
-                "threads": [{"thread_id": "thread-1", "idle": false, "alive": false}],
-                "loaded_threads": [{"thread_id": "thread-1", "idle": true}],
-                "results": [],
-                "sessions": {"running": 1}
-            }),
-        )
-        .unwrap();
-
-        let card = &service.list()["cards"][0];
-        assert_eq!(
-            card["session_observation"], "loaded",
-            "the complete snapshot is authoritative for this tick"
-        );
-        assert_eq!(card["stale"], false);
+            let params = match payload {
+                Payload::LoadedSnapshot => json!({
+                    "threads": [],
+                    "loaded_threads": [{"thread_id": "thread-1", "idle": true}],
+                    "results": [],
+                    "sessions": {"running": 0}
+                }),
+                Payload::EmptySnapshot => json!({
+                    "threads": [],
+                    "loaded_threads": [],
+                    "results": [],
+                    "sessions": {"running": 0}
+                }),
+                Payload::LegacyThreads => json!({
+                    // 旧载荷：没有 loaded_threads，threads 带显式 alive。
+                    "threads": [{"thread_id": "thread-1", "idle": true, "alive": false}],
+                    "results": [],
+                    "sessions": {"running": 1}
+                }),
+                Payload::ConflictingLegacyList => json!({
+                    "threads": [{"thread_id": "thread-1", "idle": false, "alive": false}],
+                    "loaded_threads": [{"thread_id": "thread-1", "idle": true}],
+                    "results": [],
+                    "sessions": {"running": 1}
+                }),
+            };
+            let reply =
+                dispatch_with_service(&service, &state, None, "driver/next", &params).unwrap();
+            match expected.reply_action {
+                ReplyAction::Null => {
+                    assert_eq!(reply["action"], Value::Null, "{label}: {reply}");
+                }
+                ReplyAction::Present => {
+                    assert!(reply.get("action").is_some(), "{label}: {reply}");
+                }
+                ReplyAction::Unchecked => {}
+            }
+            let card = &service.list()["cards"][0];
+            assert_eq!(
+                card["session_observation"], expected.session_observation,
+                "{label}: session observation"
+            );
+            if let Some(stale) = expected.stale {
+                assert_eq!(card["stale"], stale, "{label}: stale flag");
+            }
+            if let Some(state) = expected.state {
+                assert_eq!(card["state"], state, "{label}: observation never migrates");
+            }
+            assert_eq!(
+                card["thread_id"], "thread-1",
+                "{label}: thread binding unchanged"
+            );
+            if expected.session_observation == "loaded" {
+                assert!(card["observed_at"].as_str().is_some(), "{label}: {card}");
+            }
+        }
     }
 
     /// 坏的完整快照必须在**任何副作用之前**被拒：回报没消费、tick 没推进、
@@ -2509,42 +2489,70 @@ max_tasks = 5
             .unwrap_err();
         assert!(error.contains("threads"), "{error}");
     }
+    /// `list` 透出预排队卡的 `title` 与可选 `origin_thread_id`（宿主据它们画预排队列）。
     #[test]
-    fn list_reports_a_prequeued_card_with_its_title() {
-        // 本任务产出的另一半契约：`list()` 的每张卡多一个 `title` 字段，
-        // 且 `PreQueued` 状态如实透出（宿主据它画「预排队」列）。
-        let dir = tempfile::tempdir().unwrap();
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        board.enqueue_prequeued(
-            yi_agent_kanban_core::card::CardId::new("idea"),
-            "我的想法".into(),
-            None,
-            chrono::Local::now(),
-        );
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-
-        let value = dispatch_with_global(dir.path(), None, "list", &json!({})).unwrap();
-        let card = &value["cards"][0];
-        assert_eq!(card["id"], "idea");
-        assert_eq!(card["state"], "pre_queued");
-        assert_eq!(card["title"], "我的想法");
+    fn list_reports_prequeued_card_title_and_optional_origin_thread() {
+        let cases: [(&str, Option<&str>, bool); 2] = [
+            ("pre_queued title is exposed", None, false),
+            (
+                "origin thread is exposed when captured",
+                Some("thread-abc"),
+                true,
+            ),
+        ];
+        for (label, origin_thread, has_origin) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut board = yi_agent_kanban_core::board::Board::new();
+            board.enqueue_prequeued(
+                yi_agent_kanban_core::card::CardId::new("idea"),
+                "我的想法".into(),
+                origin_thread.map(str::to_string),
+                chrono::Local::now(),
+            );
+            crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+            let value = dispatch_with_global(dir.path(), None, "list", &json!({})).unwrap();
+            let card = &value["cards"][0];
+            assert_eq!(card["id"], "idea", "{label}");
+            assert_eq!(card["state"], "pre_queued", "{label}");
+            assert_eq!(card["title"], "我的想法", "{label}");
+            if has_origin {
+                assert_eq!(card["origin_thread_id"], "thread-abc", "{label}");
+            }
+        }
     }
 
+    /// `enqueue_prequeued` 落一份 `kind=prequeued` 的投递文件；可选
+    /// `origin_thread_id` 原样带入。
     #[test]
-    fn enqueue_prequeued_delivers_a_titled_card() {
-        let dir = tempfile::tempdir().unwrap();
-        let value = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue_prequeued",
-            &json!({ "title": "my idea" }),
-        )
-        .unwrap();
-        assert_eq!(value["id"], "my-idea");
-        let text = std::fs::read_to_string(dir.path().join("inbox/my-idea.json")).unwrap();
-        let delivery: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(delivery["kind"], "prequeued");
-        assert_eq!(delivery["title"], "my idea");
+    fn enqueue_prequeued_delivers_a_titled_card_with_optional_origin_thread() {
+        let cases: [(&str, Option<&str>); 2] = [
+            ("titled delivery without an origin thread", None),
+            (
+                "origin thread is carried into the delivery",
+                Some("thread-abc"),
+            ),
+        ];
+        for (label, origin_thread) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut params = json!({ "title": "my idea" });
+            if let Some(origin) = origin_thread {
+                params["origin_thread_id"] = json!(origin);
+            }
+            let value =
+                dispatch_with_global(dir.path(), None, "enqueue_prequeued", &params).unwrap();
+            assert_eq!(value["id"], "my-idea", "{label}");
+            let text = std::fs::read_to_string(dir.path().join("inbox/my-idea.json")).unwrap();
+            let delivery: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(delivery["kind"], "prequeued", "{label}");
+            assert_eq!(delivery["title"], "my idea", "{label}");
+            match origin_thread {
+                Some(origin) => assert_eq!(delivery["origin_thread_id"], origin, "{label}"),
+                None => assert!(
+                    delivery.get("origin_thread_id").is_none(),
+                    "{label}: no origin_thread_id key must be written: {delivery}"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -2589,36 +2597,5 @@ max_tasks = 5
                 .state,
             yi_agent_kanban_core::card::CardState::PreQueued,
         );
-    }
-
-    #[test]
-    fn enqueue_prequeued_passes_an_optional_origin_thread() {
-        let dir = tempfile::tempdir().unwrap();
-        let value = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue_prequeued",
-            &json!({ "title": "my idea", "origin_thread_id": "thread-abc" }),
-        )
-        .unwrap();
-        assert_eq!(value["id"], "my-idea");
-        let text = std::fs::read_to_string(dir.path().join("inbox/my-idea.json")).unwrap();
-        let delivery: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(delivery["origin_thread_id"], "thread-abc");
-    }
-
-    #[test]
-    fn list_reports_the_origin_thread_of_a_prequeued_card() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        board.enqueue_prequeued(
-            yi_agent_kanban_core::card::CardId::new("idea"),
-            "我的想法".into(),
-            Some("thread-abc".into()),
-            chrono::Local::now(),
-        );
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-        let value = dispatch_with_global(dir.path(), None, "list", &json!({})).unwrap();
-        assert_eq!(value["cards"][0]["origin_thread_id"], "thread-abc");
     }
 }
