@@ -2,7 +2,6 @@ thread/clear
 thread/compact
 thread/context/read
 thread/delete
-thread/diff/read
 thread/fork
 thread/group/create
 thread/group/delete
@@ -26,4 +25,3 @@ thread/setReasoningEffort
 thread/setTag
 thread/start
 thread/subscribe
-thread/view/read

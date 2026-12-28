@@ -289,7 +289,7 @@ export function ProcessDetail({
 
       {/* 启动失败是唯一「必须不点开就看到」的元数据：原因就是全部价值。 */}
       {backgroundReason !== null ? (
-        <div className="shrink-0 break-words border-b border-line bg-diff-del-bg px-3 py-1.5 text-xs text-trace-danger">
+        <div className="shrink-0 break-words border-b border-line bg-stop-bg px-3 py-1.5 text-xs text-trace-danger">
           {backgroundReason}
         </div>
       ) : null}
@@ -408,7 +408,7 @@ export function ProcessDetail({
                   setKillError(false);
                   setConfirming(true);
                 }}
-                className="rounded border border-trace-danger/40 px-2.5 py-1 text-xs text-trace-danger hover:bg-diff-del-bg"
+                className="rounded border border-trace-danger/40 px-2.5 py-1 text-xs text-trace-danger hover:bg-stop-bg"
               >
                 {t("process.detail.kill")}
               </button>

@@ -32,7 +32,6 @@ fn seed_cold_thread(
             avatar: None,
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: 0,

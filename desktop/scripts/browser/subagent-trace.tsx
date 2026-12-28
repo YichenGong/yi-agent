@@ -361,16 +361,6 @@ function Fixture() {
                 onDismiss: () => mutate({ actions: { ...state.actions, confirmation: null } }),
               }
         }
-        diffProps={{
-          diff: null,
-          loading: false,
-          error: null,
-          activeCommit: null,
-          onRefresh: () => {},
-          onOpenCommit: () => {},
-          onCloseCommit: () => {},
-          note: null,
-        }}
         processProps={{
           processes: PROCESSES,
           selectedProcessId: null,

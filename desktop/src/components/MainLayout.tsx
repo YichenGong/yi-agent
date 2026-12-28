@@ -46,7 +46,6 @@ import type { ComposerActions } from "../hooks/useComposerActions";
 import type { useSessionState } from "../hooks/useSessionState";
 import type { useSettingsState } from "../hooks/useSettingsState";
 import type { useProcessState } from "../hooks/useProcessState";
-import type { useDiffState } from "../hooks/useDiffState";
 import type { useSubagentTrace } from "../hooks/useSubagentTrace";
 import type { useTranscriptSearch } from "../hooks/useTranscriptSearch";
 import type { SettingsTabId } from "./SettingsDialog";
@@ -91,14 +90,13 @@ import { DelegationWarningNotice } from "./DelegationWarningNotice";
 type SessionState = ReturnType<typeof useSessionState>;
 type SettingsState = ReturnType<typeof useSettingsState>;
 type ProcessState = ReturnType<typeof useProcessState>;
-type DiffState = ReturnType<typeof useDiffState>;
 type TraceState = ReturnType<typeof useSubagentTrace>;
 type SearchState = ReturnType<typeof useTranscriptSearch>;
 
 /**
  * 一个「只读 + 几个 intent 回调」的模型。
  *
- * 分层刻意做粗：每个子对象对应 `App` 里一个关注点（会话、偏好、进程、diff …），
+ * 分层刻意做粗：每个子对象对应 `App` 里一个关注点（会话、偏好、进程、追踪 …），
  * 而不是逐个字段平铺。平铺 90 个标量 props 的组件边界，与原来那个 684 行的
  * `const` 在认知上没区别，还多一次「谁传了什么」的翻译成本。
  */
@@ -106,7 +104,6 @@ export interface MainLayoutModel {
   sess: SessionState;
   prefs: SettingsState;
   proc: ProcessState;
-  diff: DiffState;
   trace: TraceState;
   search: SearchState;
   /** 推理遥测快照；开关关着或还没收到帧时为 `null`。 */
@@ -209,7 +206,6 @@ export interface MainLayoutModel {
           threadId: string;
           state: PreviewState;
           processes: ProcessState["processes"];
-          onJumpToDiff: () => void;
           turnRunning?: boolean;
         }
       | undefined;
@@ -326,7 +322,7 @@ export interface MainLayoutModel {
 export function MainLayout({ model }: { model: MainLayoutModel }) {
   // 解构用与 `App` 相同的短名：搬来的注释与 JSX 因此不必改任何标识符，
   // 对照 git 历史能一眼看出这是纯搬移。
-  const { sess, prefs, proc, diff, trace, search, telemetrySnapshot, preview } = model;
+  const { sess, prefs, proc, trace, search, telemetrySnapshot, preview } = model;
   const { selectThread, loadOlderItems } = model.selection;
   const handleOpenIncomingThread = useCallback(
     (targetThreadId: string) => {
@@ -472,7 +468,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   } = model.misc;
 
   /*
-   * 右侧详情栏（子 agent + Git Diff）的**常驻**入口：收起动作够不着的地方必须
+   * 右侧详情栏的**常驻**入口：收起动作够不着的地方必须
    * 留一条回去的路，否则收起就成了单向操作。常驻图标在收起后仍在，故栏的开合
    * 可逆（面板的「关闭」是另一条路，两者都走 panelOpen）。手机端栏是抽屉、由
    * 媒体查询收口，入口不适用（与侧栏一致）。标签用「会话详情面板」而非
@@ -489,12 +485,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         aria-label={tr("app.aria.detailPanelToggle")}
         aria-expanded={sess.panelOpen}
         title={sess.panelOpen ? tr("app.detail.collapse") : tr("app.detail.expand")}
-        onClick={() => {
-          sess.setPanelOpen((v) => !v);
-          // 每次打开都拿一份当前 diff：面板可能开着很久，快照会过期。
-          if (!sess.panelOpen)
-            void diff.loadThreadDiff(sess.currentId!, diff.diffBase);
-        }}
+        onClick={() => sess.setPanelOpen((v) => !v)}
         className={`flex items-center gap-1 rounded p-1 hover:bg-raised/50 hover:text-fg ${
           panelRailRows.length > 0 || proc.processes.length > 0
             ? "text-fg-muted"
@@ -1339,7 +1330,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
             />
           </div>
           {/*
-          右侧详情栏：`[子 agent | Git Diff]`，与左侧会话侧栏同级的独立列。
+          右侧详情栏：`[子 agent | 后台进程 | 实时演播台 | 推理速度]`，与左侧会话侧栏同级的独立列。
           它取代了此前的两处——底部的详情面板、以及独立的子 agent 栏；子 agent 的
           卡片列表与轨迹详情都收在这个栏的「子 agent」Tab 内。
           可见性由主区顶部拖拽条右端那颗图标管（`panelOpen`）；手机端不渲染（窄屏
@@ -1401,39 +1392,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                     }
                   : null
               }
-              diffProps={{
-                // 只为**本会话**持有的快照发画面（`diffOwnerRef` 是判据，不是
-                // `currentId` 的影子）。在途响应回来时人可能已经切走，届时即使
-                // state 里还留着上一条，也不许它冒充当前会话的 diff。
-                diff:
-                  diff.diffOwnerRef.current === sess.currentId
-                    ? diff.threadDiff
-                    : null,
-                loading: diff.diffLoading,
-                // 错误是**具名**的：服务端文案里没有会话标识，错了会话谁都不知道，
-                // 故与快照同门——非本会话的错误宁可不显示。
-                error:
-                  diff.diffOwnerRef.current === sess.currentId
-                    ? diff.diffError
-                    : null,
-                activeCommit: diff.activeCommit,
-                note: diff.diffNote,
-                // 帧与快照同门：非本会话的帧不许冒充当前视图（`viewOwnerRef` 是判据）。
-                frame:
-                  diff.viewOwnerRef.current === sess.currentId
-                    ? diff.viewFrame
-                    : null,
-                onRefresh: () => {
-                  // 刷新要两样都重取：帧重跑模型那条命令，快照重算 commits/files。
-                  void diff.loadViewFrame(sess.currentId!, true);
-                  void diff.loadThreadDiff(sess.currentId!, diff.diffBase);
-                },
-                onOpenCommit: (sha) =>
-                  void diff.openCommit(sess.currentId!, sha),
-                onCloseCommit: () => diff.setActiveCommit(null),
-                // D1 单文件懒加载：正文缺席时按 path 取一次正文并并进快照。
-                onLoadFile: (path) => void diff.loadFile(sess.currentId!, path),
-              }}
               processProps={{
                 processes: proc.processes,
                 selectedProcessId: proc.openProcessId,
@@ -1480,8 +1438,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       />
       <SettingsDialog
         open={prefs.settingsOpen}
-        // 「切换到此服务器」：面板自己切不了槽位（牵动活动客户端、diff、
-        // 审批归属与三份列表），交回唯一的 `switchSlot`，并顺手关掉对话框
+        // 「切换到此服务器」：面板自己切不了槽位（牵动活动客户端、审批归属与
+        // 三份列表），交回唯一的 `switchSlot`，并顺手关掉对话框
         // ——用户要的是去那台机器上工作，不是继续看设置。
         onSwitchSlot={(slot) => {
           // 这也是关闭设置的一条路径：不清掉的话，下次普通打开会莫名落到「看板」页。

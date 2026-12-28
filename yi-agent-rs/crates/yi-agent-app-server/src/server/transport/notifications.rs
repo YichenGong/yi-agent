@@ -1,10 +1,10 @@
-//! 主题与 git-diff 的后台通知泵。
+//! 主题与设置变化的后台通知泵。
 
 use crate::protocol::Notification;
 use std::sync::Arc;
 
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
-use crate::server::{ViewFrames, write_notification};
+use crate::server::write_notification;
 
 /// 主题变化守望者:把 [`crate::theme_tool::ThemeHandle`] 的广播翻译成
 /// `ui/settings/updated`,经 hub 扇出——stdio 的 `local` 与每个 ws 客户端都要收到。
@@ -35,42 +35,6 @@ pub(crate) async fn pump_theme_notifications(
         }
     }
 }
-/// Git Diff 焦点守望者：把 [`crate::git_diff_tool::GitDiffHandle`] 的广播翻译成
-/// `ui/gitDiff/focus` 通知扇出。
-///
-/// 与 [`pump_theme_notifications`] 同构，`Lagged` 同样当作**继续**：它只是订阅者
-/// 一时落后，`recv()` 仍可继续调用；只有 `Closed`（所有发送端都没了）才结束。
-pub(crate) async fn pump_git_diff_notifications(
-    mut rx: tokio::sync::broadcast::Receiver<crate::git_diff_tool::GitDiffFocus>,
-    hub: Arc<crate::broadcast::Broadcaster>,
-    // 会话帧表。watcher 与 `thread/view/read` 必须写读**同一张**表,否则面板
-    // 读到的永远是空的;帧由工具算好随广播带来,这里只负责落表。
-    view_frames: ViewFrames,
-) {
-    loop {
-        let focus = match rx.recv().await {
-            Ok(focus) => focus,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                tracing::warn!(missed, "git diff watcher lagged; continuing");
-                continue;
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-        };
-        // 先落帧再发通知:通知到达前端时,前端随后的 `thread/view/read` 必须已经
-        // 能读到这一帧,否则面板会先画一次旧帧(甚至空帧)。
-        if let (Some(thread_id), Some(frame)) = (focus.thread_id.clone(), focus.frame) {
-            view_frames.lock().await.insert(thread_id, *frame);
-        }
-        let n = Notification::UiGitDiffFocus {
-            thread_id: focus.thread_id,
-            note: focus.note,
-        };
-        if write_notification(&hub, &n).await.is_err() {
-            return;
-        }
-    }
-}
-
 /// 观察到设置变化 → `settings/changed`（全局帧）。
 ///
 /// 只消费**外部**变化（[`yi_agent_runtime::live_settings::LiveSettings::subscribe_external`]）：

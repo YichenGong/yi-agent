@@ -508,16 +508,6 @@ function Fixture() {
               selectedTaskId={null}
               onOpenTask={noop}
               traceProps={null}
-              diffProps={{
-                diff: null,
-                loading: false,
-                error: null,
-                activeCommit: null,
-                onRefresh: noop,
-                onOpenCommit: noop,
-                onCloseCommit: noop,
-                note: null,
-              }}
               processProps={{
                 processes: PROCESSES,
                 selectedProcessId: null,
@@ -531,7 +521,6 @@ function Fixture() {
               previewProps={{
                 state,
                 processes: PROCESSES,
-                onJumpToDiff: noop,
                 threadId: `t-1-${s.view}-${remount}`,
               }}
             />

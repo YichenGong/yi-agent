@@ -5,6 +5,11 @@ use sha2::{Digest, Sha256};
 
 static ASSETS_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/assets");
 
+/// System skills that were bundled in earlier releases and have since been removed.
+/// `install_system_skills` deletes these directories from `cache_root` so upgraded
+/// installations do not keep advertising removed tools to the model.
+const RETIRED_SYSTEM_SKILLS: &[&str] = &["git-diff-review"];
+
 /// Install bundled system skills into `cache_root`.
 ///
 /// For each skill under `src/assets/`, writes its SKILL.md (and any other files)
@@ -25,6 +30,14 @@ pub fn install_system_skills(cache_root: &Path) -> std::io::Result<()> {
         let target_dir = cache_root.join(&name);
         std::fs::create_dir_all(&target_dir)?;
         write_dir_recursive(entry, &target_dir)?;
+    }
+    for name in RETIRED_SYSTEM_SKILLS {
+        let stale_dir = cache_root.join(name);
+        match std::fs::remove_dir_all(&stale_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }
@@ -114,45 +127,16 @@ mod tests {
     }
 
     #[test]
-    fn installs_the_git_diff_review_skill() {
-        let tmp = tempfile::tempdir().unwrap();
-        install_system_skills(tmp.path()).unwrap();
-        let path = tmp.path().join("git-diff-review/SKILL.md");
-        assert!(path.is_file());
-        let body = std::fs::read_to_string(path).unwrap();
-        assert!(body.contains("show_git_diff"), "skill must name the tool");
-    }
+    fn removes_retired_git_diff_review_skill() {
+        let tmp = TempDir::new().unwrap();
+        let stale_dir = tmp.path().join("git-diff-review");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("SKILL.md"), "old skill").unwrap();
 
-    #[test]
-    fn the_git_diff_skill_teaches_commands_not_just_a_base() {
-        let tmp = tempfile::tempdir().unwrap();
         install_system_skills(tmp.path()).unwrap();
-        let body = std::fs::read_to_string(tmp.path().join("git-diff-review/SKILL.md")).unwrap();
-        assert!(body.contains("show_git_diff"), "skill must name the tool");
-        assert!(
-            body.contains("command"),
-            "the tool now takes a command: {body}"
-        );
-        assert!(body.contains("git log"), "skill must give a log example");
-        // 旧版 skill 里也出现过「只读」二字（「只读探查」），故光看这个词是空的：
-        // 必须点名的是**沙箱**这条硬约束，模型照它才不去写 `git stash push` 之类。
-        assert!(
-            body.contains("read-only") || body.contains("只读沙箱"),
-            "skill must warn about the read-only SANDBOX, not merely use the word"
-        );
-        // 三个渲染原语是 `show_git_diff({ as })` 的合法取值，模型得知道可以声明；
-        // 少了这条，将来删掉整个 `as` 段落也不会有测试报警。
-        for kind in ["diff", "log", "text"] {
-            assert!(
-                body.contains(kind),
-                "the `as` primitives must be documented, missing {kind}"
-            );
-        }
-        // 命令样例是「命令即接口」的全部价值所在，一条都不给等于没教。
-        assert!(
-            body.contains("git diff"),
-            "skill must give a diff command example"
-        );
+
+        assert!(!stale_dir.exists());
+        assert!(tmp.path().join("skill-creator/SKILL.md").is_file());
     }
 
     /// 看板 skill 必须随主程序内置释放，而不是靠用户手工复制到用户层。

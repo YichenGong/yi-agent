@@ -277,7 +277,6 @@ pub(crate) fn attach_delegation(
     cwd: &str,
     thread_id: &str,
     theme: &crate::theme_tool::ThemeHandle,
-    git_diff: &crate::git_diff_tool::GitDiffHandle,
     // 本次会话的关联根（主根之外），由调用方在 `with_session_extra_roots` 的同一
     // 作用域内捕获后传入——**不在此处再读槽位**，否则调用点一旦漏设就会静默拿到
     // 空集（或残留值）。
@@ -285,12 +284,6 @@ pub(crate) fn attach_delegation(
     lead_inbox: &crate::lead::LeadInbox,
     // 组长动作信箱。转交 `build_runtime_tooling`,使组长会话拿到四个编排工具。
     lead_action_inbox: &crate::lead::LeadActionInbox,
-    // 本会话的起点 sha(默认 diff 基准)。**由调用方给出,不在本函数里读盘**:
-    // `thread/start` 走到这里时 meta 尚未落盘(`start_thread_core` 先 attach 再
-    // `create`),在这里读只会永远读到 `None`,工具就落不到会话起点上。调用方
-    // 才知道自己在哪个分支——新建取 `session_anchor(cwd)`,resume 取已落盘 meta
-    // 的 `anchor_sha`(旧会话没有该字段时传 `None`,表示「无起点」,不回填)。
-    anchor_sha: Option<String>,
     // 组长开关的判定函数。逐调用传入；`build_runtime_tooling` 在**装配这一刻**
     // 调一次，于是新会话与 `thread/resume` 立即按当前值生效（spec §4.5）。
     // `None` = 装配方漏传，按关处理（fail closed）。
@@ -365,7 +358,6 @@ pub(crate) fn attach_delegation(
             thread_id,
             built.yolo.clone(),
             theme.clone(),
-            git_diff.clone(),
             extra_roots,
             // 项目键从本次会话的 cwd 求得(与 `ask_lead` 的投递路由同一来源):
             // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
@@ -373,7 +365,6 @@ pub(crate) fn attach_delegation(
             lead_inbox.clone(),
             lead_action_inbox.clone(),
             workspaces,
-            anchor_sha,
             lead_gate,
             extra_session_env,
             peer_inbox.clone(),
@@ -961,7 +952,6 @@ mod tests {
             role: None,
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: 0,

@@ -800,7 +800,6 @@ async fn a_cold_parent_opens_through_load_for_activation() {
             preserve_thinking: false,
             extra_roots: Vec::new(),
             role: None,
-            anchor_sha: None,
             content_epoch: 0,
             last_item_id: None,
             last_read_at: 0,

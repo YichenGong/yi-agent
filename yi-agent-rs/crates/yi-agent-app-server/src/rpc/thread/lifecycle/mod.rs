@@ -231,7 +231,6 @@ pub(crate) async fn handle(
                 state.permission_timeout,
                 state.perm_seq,
                 state.theme_handle,
-                state.git_diff_handle,
                 state.workspaces,
                 model.clone(),
                 model_ref.clone(),

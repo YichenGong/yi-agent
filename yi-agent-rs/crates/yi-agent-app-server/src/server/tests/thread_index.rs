@@ -1,330 +1,6 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn thread_diff_read_reports_base_and_files() {
-    let dir = tempfile::TempDir::new().unwrap();
-    init_git_repo(dir.path());
-    // init_git_repo 只建空提交；补一个文件再改它，制造「已提交 + 未提交」两段改动。
-    std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
-    for args in [vec!["add", "."], vec!["commit", "-q", "-m", "add a"]] {
-        assert!(
-            std::process::Command::new("git")
-                .args(&args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    std::fs::write(dir.path().join("a.txt"), "x\ny\n").unwrap(); // 未提交改动
-
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":7,"method":"thread/diff/read","params":{{"threadId":"{tid}"}}}}"#
-    ))
-    .await;
-    // thread/start 之后流里可能还夹着通知（如 process/updated），故读到 id 7 为止。
-    let mut v = h.read_value().await;
-    while v.get("id") != Some(&serde_json::json!(7)) {
-        v = h.read_value().await;
-    }
-    assert_eq!(v["result"]["files"][0]["path"], "a.txt");
-    assert!(v["result"]["unifiedDiff"].as_str().unwrap().contains("+y"));
-    h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn thread_diff_read_rejects_unknown_thread() {
-    let mut h = Harness::new();
-    initialize(&mut h).await;
-    h.send(r#"{"jsonrpc":"2.0","id":8,"method":"thread/diff/read","params":{"threadId":"thread-nope"}}"#)
-        .await;
-    let mut v = h.read_value().await;
-    while v.get("id") != Some(&serde_json::json!(8)) {
-        v = h.read_value().await;
-    }
-    assert_eq!(
-        v["error"]["code"], -32011,
-        "unknown thread uses the shared code"
-    );
-    h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn thread_view_read_returns_null_before_any_frame() {
-    let mut cfg = test_config();
-    cfg.workdir = tempfile::TempDir::new().unwrap().path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":9,"method":"thread/view/read","params":{{"threadId":"{tid}"}}}}"#
-    ))
-    .await;
-    let mut v = h.read_value().await;
-    while v.get("id") != Some(&serde_json::json!(9)) {
-        v = h.read_value().await;
-    }
-    // `result` 必须是**成功响应里的 null**，不是「没有 result 键」——方法与错误
-    // 分支同样给不出 result，只断言 `is_null()` 会把 method_not_found 放过去。
-    assert!(v.get("error").is_none(), "must be a success: {v}");
-    assert!(v.as_object().unwrap().contains_key("result"), "{v}");
-    assert!(
-        v["result"].is_null(),
-        "no frame yet must read back as null: {v}"
-    );
-    h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn thread_view_read_refresh_produces_a_structured_frame() {
-    let dir = tempfile::TempDir::new().unwrap();
-    init_git_repo(dir.path());
-    std::fs::write(dir.path().join("a.txt"), "x\ny\n").unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":10,"method":"thread/view/read","params":{{"threadId":"{tid}","refresh":true}}}}"#
-    ))
-    .await;
-    let mut v = h.read_value().await;
-    while v.get("id") != Some(&serde_json::json!(10)) {
-        v = h.read_value().await;
-    }
-    // 无帧时 refresh 走结构化默认：应是 diff 原语、基准是会话锚点、含未跟踪内容。
-    assert_eq!(v["result"]["asKind"], "diff", "frame: {v}");
-    assert_eq!(
-        v["result"]["baseKind"], "session",
-        "the session anchor is the base: {v}"
-    );
-    assert_eq!(v["result"]["command"], serde_json::Value::Null);
-    assert!(
-        v["result"]["stdout"].as_str().unwrap().contains("+y"),
-        "frame: {v}"
-    );
-    h.shutdown().await;
-}
-
-/// 第二帧必须**重算**，不能是第一次的缓存：命令帧重跑同一条命令，故新写入的
-/// 内容会出现在重读结果里。没有这条断言，「refresh 只是把缓存又读了一遍」也
-/// 能让上面那条测试全绿。
-#[tokio::test(flavor = "multi_thread")]
-async fn thread_view_read_refresh_reruns_a_command_frame() {
-    let dir = tempfile::TempDir::new().unwrap();
-    init_git_repo(dir.path());
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-    {
-        // 帧表与主循环共享同一 `Arc`（`RuntimeAttachments::view_frames` 正是为此
-        // 注入）：这里塞进一条命令帧，模拟 Task 4 的工具写帧 / Task 9 的直接注入。
-        let mut frames = h.view_frames.lock().await;
-        frames.insert(
-            tid.clone(),
-            crate::git_diff::ViewFrame {
-                command: Some("git log --oneline".to_string()),
-                as_kind: "text".to_string(),
-                exit_code: Some(0),
-                stdout: "stale\n".to_string(),
-                stderr: String::new(),
-                truncated: false,
-                timed_out: false,
-                note: None,
-                base: None,
-                base_kind: String::new(),
-            },
-        );
-    }
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":12,"method":"thread/view/read","params":{{"threadId":"{tid}","refresh":true}}}}"#
-    ))
-    .await;
-    let mut v = h.read_value().await;
-    while v.get("id") != Some(&serde_json::json!(12)) {
-        v = h.read_value().await;
-    }
-    assert_eq!(
-        v["result"]["command"], "git log --oneline",
-        "a command frame keeps its command: {v}"
-    );
-    let stdout = v["result"]["stdout"].as_str().unwrap();
-    assert!(
-        stdout.contains("init"),
-        "the command must have been re-run, not re-read: {stdout:?}"
-    );
-    assert!(!stdout.contains("stale"), "stale frame: {stdout:?}");
-    h.shutdown().await;
-}
-
-/// refresh 重算结构化帧时必须**保留原基准的来历**：模型用 `base` 指定的帧
-/// (`baseKind == "explicit"`)重算后仍得是 `explicit`。若重算时丢掉那个 base、
-/// 只按会话锚点算，帧就从「跟 X 比」变成「本次会话以来」——回执与面板一起骗人，
-/// 正是 D3 要杜绝的那类误导。
-#[tokio::test(flavor = "multi_thread")]
-async fn refresh_preserves_an_explicit_base() {
-    let dir = tempfile::TempDir::new().unwrap();
-    init_git_repo(dir.path());
-    std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
-    for args in [vec!["add", "."], vec!["commit", "-q", "-m", "add a"]] {
-        assert!(
-            std::process::Command::new("git")
-                .args(&args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    // HEAD 之上再造一个可当显式基准的提交。
-    std::fs::write(dir.path().join("a.txt"), "x\ny\n").unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["commit", "-qam", "edit a"])
-            .current_dir(dir.path())
-            .status()
-            .unwrap()
-            .success()
-    );
-    // 显式基准取**第一个**提交（HEAD 的父），与会话锚点（= thread/start 时的
-    // HEAD）不同：这样 base 与 baseKind 两条断言都能真正区分「保留了原基准」
-    // 与「退化成了会话锚点」。
-    let base = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["rev-parse", "HEAD~1"])
-            .current_dir(dir.path())
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-    {
-        let mut frames = h.view_frames.lock().await;
-        frames.insert(
-            tid.clone(),
-            crate::git_diff::ViewFrame {
-                command: None,
-                as_kind: "diff".to_string(),
-                exit_code: Some(0),
-                stdout: String::new(),
-                stderr: String::new(),
-                truncated: false,
-                timed_out: false,
-                note: None,
-                base: Some(base.clone()),
-                base_kind: "explicit".to_string(),
-            },
-        );
-    }
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":14,"method":"thread/view/read","params":{{"threadId":"{tid}","refresh":true}}}}"#
-    ))
-    .await;
-    let mut v = h.read_value().await;
-    while v.get("id") != Some(&serde_json::json!(14)) {
-        v = h.read_value().await;
-    }
-    assert_eq!(
-        v["result"]["baseKind"], "explicit",
-        "a refresh must keep an explicit base explicit: {v}"
-    );
-    assert_eq!(
-        v["result"]["base"], base,
-        "the explicit base must survive: {v}"
-    );
-    h.shutdown().await;
-}
-
-/// refresh 重算期间若有更晚的写入者落帧，**不得**被这次 refresh 覆盖回去。
-///
-/// 窗口确实存在：「读缓存命令」与「写回新帧」之间隔了一次 await（重跑命令，
-/// 上限 `VIEW_TIMEOUT`）。老实现无条件覆盖，于是「刚请求的命令」会被一个更晚的
-/// 命令盖掉，面板显示的内容与回执不符——正是 D3 要杜绝的误导。
-///
-/// 用一条会睡 2 秒的命令把窗口撑开，使本测试确定可复现：先让 refresh 读到这条
-/// 慢命令并开始重跑，随后注入一条「更晚的」命令帧。老实现会在慢命令跑完后把
-/// 它盖回去（断言失败）；CAS 实现则让位，返回更晚的那帧。
-#[cfg(target_os = "macos")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_later_frame_written_during_a_refresh_is_not_clobbered() {
-    let dir = tempfile::TempDir::new().unwrap();
-    init_git_repo(dir.path());
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-    let frame = |command: Option<&str>, stdout: &str| crate::git_diff::ViewFrame {
-        command: command.map(str::to_string),
-        as_kind: "text".to_string(),
-        exit_code: Some(0),
-        stdout: stdout.to_string(),
-        stderr: String::new(),
-        truncated: false,
-        timed_out: false,
-        note: None,
-        base: None,
-        base_kind: String::new(),
-    };
-    {
-        // 播下一条「慢命令」帧：refresh 会读到它、并真的去重跑它。
-        let mut frames = h.view_frames.lock().await;
-        frames.insert(tid.clone(), frame(Some("sleep 2"), ""));
-    }
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":13,"method":"thread/view/read","params":{{"threadId":"{tid}","refresh":true}}}}"#
-    ))
-    .await;
-    // 给主循环留出「读快照 + 进入重跑」的时间，此时它正卡在 `sleep 2` 上。
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    {
-        // 更晚的写入者（真实场景是另一次 refresh，或 Task 4 的 watcher 写帧）。
-        let mut frames = h.view_frames.lock().await;
-        frames.insert(tid.clone(), frame(Some("git log --oneline"), "LATER\n"));
-    }
-    let mut v = h.read_value().await;
-    while v.get("id") != Some(&serde_json::json!(13)) {
-        v = h.read_value().await;
-    }
-    assert_eq!(
-        v["result"]["command"], "git log --oneline",
-        "a later frame must win over the stale refresh: {v}"
-    );
-    assert_eq!(
-        v["result"]["stdout"], "LATER\n",
-        "the refresh must not clobber a newer frame: {v}"
-    );
-    h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn thread_view_read_rejects_unknown_thread() {
-    let mut h = Harness::new();
-    initialize(&mut h).await;
-    h.send(r#"{"jsonrpc":"2.0","id":11,"method":"thread/view/read","params":{"threadId":"thread-nope"}}"#)
-        .await;
-    let mut v = h.read_value().await;
-    while v.get("id") != Some(&serde_json::json!(11)) {
-        v = h.read_value().await;
-    }
-    assert_eq!(
-        v["error"]["code"], -32011,
-        "unknown thread uses the shared code"
-    );
-    h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn unknown_method_returns_method_not_found() {
     let mut h = Harness::new();
     initialize(&mut h).await;
@@ -337,7 +13,7 @@ async fn unknown_method_returns_method_not_found() {
     // 每个域模块实现了的方法都必须路由到它自己的域。这是 `domain_for` 那张
     // 手维护表的回归网:漏掉一个前缀不会编译报错、也不会让任何测试失败,只会
     // 把一个**本来能工作**的 RPC 静默降级成 `method_not_found`(`device/*`
-    // 在重构期间就是这么坏的)。共 103 行,覆盖除 `initialize`(由 `serve()`
+    // 在重构期间就是这么坏的)。覆盖除 `initialize`(由 `serve()`
     // 自己处理)之外的全部域方法,分组顺序与 `Domain` 枚举一致。新增域方法时
     // 必须同步加一行。
     for (method, expected) in [
@@ -420,7 +96,6 @@ async fn unknown_method_returns_method_not_found() {
         ("thread/compact", Domain::Thread),
         ("thread/context/read", Domain::Thread),
         ("thread/delete", Domain::Thread),
-        ("thread/diff/read", Domain::Thread),
         ("thread/fork", Domain::Thread),
         ("thread/group/create", Domain::Thread),
         ("thread/group/delete", Domain::Thread),
@@ -444,7 +119,6 @@ async fn unknown_method_returns_method_not_found() {
         ("thread/setTag", Domain::Thread),
         ("thread/start", Domain::Thread),
         ("thread/subscribe", Domain::Thread),
-        ("thread/view/read", Domain::Thread),
         // ---- Side(旁支会话: `open` / `turnStart` / `turnInterrupt` / `close`,四个方法均需 `Control`) ----
         ("side/close", Domain::Side),
         ("side/open", Domain::Side),
@@ -637,8 +311,6 @@ async fn eof_exits_gracefully() {
             // 注入,否则解析器看到的不是本进程发布的那一张。
             side_bridge: None,
             theme: test_theme(),
-            git_diff: crate::git_diff_tool::GitDiffHandle::new(),
-            view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
@@ -725,8 +397,6 @@ async fn oversized_frame_returns_err() {
             // 注入,否则解析器看到的不是本进程发布的那一张。
             side_bridge: None,
             theme: test_theme(),
-            git_diff: crate::git_diff_tool::GitDiffHandle::new(),
-            view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
@@ -3028,228 +2698,6 @@ async fn mark_read_routes_to_the_thread_domain() {
     assert_eq!(domain_for("thread/markRead"), Domain::Thread);
 }
 
-/// `thread/delete` 必须把该会话的视图帧一并收走。
-///
-/// 帧表以 `thread_id` 为键、进程生命周期内常驻，且全仓库只有插没有删。
-/// `thread/view/read` 有 `require_known_thread` 前挡，故残留不影响正确性,
-/// 但每删一个看过 diff 的会话就永久留一份(单条上限 256 KiB)。
-#[tokio::test(flavor = "multi_thread")]
-async fn thread_delete_drops_the_view_frame() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-    {
-        // 直接注入一帧，等价于 `pump_git_diff_notifications` 写帧。
-        let mut frames = h.view_frames.lock().await;
-        frames.insert(
-            tid.clone(),
-            crate::git_diff::ViewFrame {
-                command: Some("git log --oneline".to_string()),
-                as_kind: "text".to_string(),
-                exit_code: Some(0),
-                stdout: "x".repeat(1024),
-                stderr: String::new(),
-                truncated: false,
-                timed_out: false,
-                note: None,
-                base: None,
-                base_kind: String::new(),
-            },
-        );
-    }
-    assert!(
-        h.view_frames.lock().await.contains_key(&tid),
-        "precondition: the frame must be present before delete"
-    );
-
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":30,"method":"thread/delete","params":{{"threadId":"{tid}","force":true}}}}"#
-    ))
-    .await;
-    let _ = h
-        .read_matching(64, |v| v.get("id") == Some(&serde_json::json!(30)))
-        .await;
-
-    assert!(
-        !h.view_frames.lock().await.contains_key(&tid),
-        "thread/delete must drop the view frame for {tid}"
-    );
-    h.shutdown().await;
-}
-
-/// `thread/diff/read` 不得把主循环占住。
-///
-/// 该臂在 async handler 里同步跑 git(5+ 次子进程)并全量读所有未跟踪文件。
-/// 判据:一条需要扫大量未跟踪文件的 diff 读取之后,紧随其后的 `thread/list`
-/// 必须很快应答——它证明主循环已经回到 `select!`。
-#[tokio::test(flavor = "multi_thread")]
-async fn diff_read_does_not_block_the_main_loop() {
-    let dir = tempfile::TempDir::new().unwrap();
-    init_git_repo(dir.path());
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-
-    // 一个没写进 .gitignore 的产物目录：60 个 8 MiB 未跟踪文件。
-    let junk = dir.path().join("dist");
-    std::fs::create_dir_all(&junk).unwrap();
-    let chunk = "y".repeat(1024 * 1024);
-    for n in 0..60 {
-        std::fs::write(junk.join(format!("chunk{n}.log")), &chunk).unwrap();
-    }
-
-    // 先量基线：空载下一条 thread/list 的往返。
-    let t0 = std::time::Instant::now();
-    h.send(r#"{"jsonrpc":"2.0","id":70,"method":"thread/list","params":{}}"#)
-        .await;
-    let _ = h
-        .read_matching(64, |v| v.get("id") == Some(&serde_json::json!(70)))
-        .await;
-    let baseline = t0.elapsed();
-
-    // 发一条 diff 读取，紧接着发 list：后者必须不被前者挡住。
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":71,"method":"thread/diff/read","params":{{"threadId":"{tid}"}}}}"#
-    ))
-    .await;
-    let t1 = std::time::Instant::now();
-    h.send(r#"{"jsonrpc":"2.0","id":72,"method":"thread/list","params":{}}"#)
-        .await;
-    let _ = h
-        .read_matching(256, |v| v.get("id") == Some(&serde_json::json!(72)))
-        .await;
-    let blocked = t1.elapsed();
-
-    // 相对判据：同一进程同一磁盘上，被挡住时是 1000 倍量级（实测 1101x）。
-    // 用 50 倍留足 CI 抖动余量，同时远小于阻塞量级。
-    assert!(
-        blocked < baseline * 50 + std::time::Duration::from_millis(100),
-        "a diff read must not block the main loop: \
-         baseline={baseline:?} list_behind_diff={blocked:?}"
-    );
-    // 两条响应都得回来，确认 diff 本身也没被弄坏。
-    let v = h
-        .read_matching(256, |v| v.get("id") == Some(&serde_json::json!(71)))
-        .await;
-    assert!(v["result"].is_object(), "diff/read must still answer: {v}");
-    h.shutdown().await;
-}
-
-/// `thread/diff/read` 的 panic 兜底必须按**调用方期望的形状**返回。
-///
-/// 整线程请求（只带 `threadId`，`useDiffState` 的 `loadThreadDiff` 发的就是
-/// 这个）期望 `ThreadDiffResult`；带 `commit` / `path` 的单文件请求期望
-/// `DiffTextResult`。两者字段不同，而前端 `setThreadDiff` 不做形状检查、
-/// `GitDiffView` 直接解引用 `files.length`——整线程请求若收到单文件形状，
-/// 面板必然崩。故钉死这两条兜底形状。
-#[test]
-fn diff_read_panic_fallback_matches_the_callers_shape() {
-    // 单文件请求：原样保留 DiffTextResult 形状。
-    let text =
-        crate::rpc::thread::content::diff_read::diff_read_fallback(true, Some("origin/main"));
-    assert_eq!(
-        text,
-        serde_json::json!({ "unifiedDiff": "", "truncated": false }),
-        "commit/path requests expect DiffTextResult and nothing else"
-    );
-
-    // 整线程请求：必须是字段齐全的空 ThreadDiffResult。
-    let whole =
-        crate::rpc::thread::content::diff_read::diff_read_fallback(false, Some("origin/main"));
-    assert_eq!(
-        whole,
-        serde_json::json!({
-            "base": "origin/main",
-            "baseKind": "none",
-            "mergeBase": serde_json::Value::Null,
-            "commits": [],
-            "files": [],
-            "unifiedDiff": "",
-            "truncated": false,
-        }),
-        "whole-thread requests expect a well-formed ThreadDiffResult"
-    );
-
-    // 无 `base` 时必须显式给 `null`，而不是把这个字段整个省掉。
-    let whole_no_base = crate::rpc::thread::content::diff_read::diff_read_fallback(false, None);
-    assert_eq!(whole_no_base["base"], serde_json::Value::Null);
-}
-
-/// `thread/view/read?refresh=true` 同样不得占住主循环。
-///
-/// 它的 `structured_frame` 分支同步跑 thread_diff(5+ 次 git);命令帧分支虽然
-/// 是 async,但 `command_frame` 开头同步构造 SandboxPolicy,后者调
-/// `Path::canonicalize`(在已卸载的挂载点上会卡住),也不经过任何 await。
-#[tokio::test(flavor = "multi_thread")]
-async fn view_read_refresh_does_not_block_the_main_loop() {
-    let dir = tempfile::TempDir::new().unwrap();
-    init_git_repo(dir.path());
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    let tid = start_thread(&mut h).await;
-
-    let junk = dir.path().join("dist");
-    std::fs::create_dir_all(&junk).unwrap();
-    let chunk = "y".repeat(1024 * 1024);
-    for n in 0..60 {
-        std::fs::write(junk.join(format!("chunk{n}.log")), &chunk).unwrap();
-    }
-    {
-        // 结构化帧(无 command)：refresh 会走 structured_frame -> thread_diff。
-        let mut frames = h.view_frames.lock().await;
-        frames.insert(
-            tid.clone(),
-            crate::git_diff::ViewFrame {
-                command: None,
-                as_kind: "diff".to_string(),
-                exit_code: Some(0),
-                stdout: String::new(),
-                stderr: String::new(),
-                truncated: false,
-                timed_out: false,
-                note: None,
-                base: None,
-                base_kind: String::new(),
-            },
-        );
-    }
-
-    let t0 = std::time::Instant::now();
-    h.send(r#"{"jsonrpc":"2.0","id":90,"method":"thread/list","params":{}}"#)
-        .await;
-    let _ = h
-        .read_matching(64, |v| v.get("id") == Some(&serde_json::json!(90)))
-        .await;
-    let baseline = t0.elapsed();
-
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":91,"method":"thread/view/read","params":{{"threadId":"{tid}","refresh":true}}}}"#
-    ))
-    .await;
-    let t1 = std::time::Instant::now();
-    h.send(r#"{"jsonrpc":"2.0","id":92,"method":"thread/list","params":{}}"#)
-        .await;
-    let _ = h
-        .read_matching(256, |v| v.get("id") == Some(&serde_json::json!(92)))
-        .await;
-    let blocked = t1.elapsed();
-
-    assert!(
-        blocked < baseline * 50 + std::time::Duration::from_millis(100),
-        "a view refresh must not block the main loop: \
-         baseline={baseline:?} list_behind_refresh={blocked:?}"
-    );
-    let v = h
-        .read_matching(256, |v| v.get("id") == Some(&serde_json::json!(91)))
-        .await;
-    assert!(v["result"].is_object(), "view/read must still answer: {v}");
-    h.shutdown().await;
-}
-
 // ---------------------------------------------------------------------------
 // Task 2: 跨进程会话写锁（app-server 侧）
 // ---------------------------------------------------------------------------
@@ -3295,7 +2743,6 @@ async fn writer_lock_refuses_a_second_writer_on_the_same_thread() {
             role: None,
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: 0,
@@ -3700,7 +3147,6 @@ fn collect_pinned_orders_by_last_input_inside_the_pinned_partition() {
             role: None,
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: input,
@@ -3792,7 +3238,6 @@ async fn list_all_orders_by_last_input_at() {
             role: None,
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: input,

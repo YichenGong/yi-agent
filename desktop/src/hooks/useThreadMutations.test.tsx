@@ -37,7 +37,6 @@ function makeDeps(
     captureTranscriptRef: { current: null },
     clientRef: { current: client },
     deleteCachedContent: vi.fn(),
-    diff: { resetThreadDiff: vi.fn() },
     dismissedApprovals: { current: new Set<string>() },
     evictedTranscripts: { current: new Set<string>() },
     modeForThread: () => null,

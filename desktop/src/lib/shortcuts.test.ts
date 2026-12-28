@@ -35,7 +35,7 @@ describe("shortcuts pure helpers", () => {
 
   it("validates known menu actions and rejects unknown values", () => {
     expect(parseAppShortcutAction("open-settings")).toBe("open-settings");
-    expect(parseAppShortcutAction("detail-tab-diff")).toBe("detail-tab-diff");
+    expect(parseAppShortcutAction("detail-tab-processes")).toBe("detail-tab-processes");
     expect(parseAppShortcutAction("unknown-action")).toBeNull();
     expect(parseAppShortcutAction(42)).toBeNull();
     expect(parseAppShortcutAction(null)).toBeNull();
@@ -52,8 +52,8 @@ describe("shortcuts pure helpers", () => {
     expect(matchShortcutKeydown(keyEvent({ key: "0", metaKey: true }))).toBe("zoom-reset");
     expect(matchShortcutKeydown(keyEvent({ key: ".", metaKey: true }))).toBe("stop-turn");
     expect(matchShortcutKeydown(keyEvent({ key: "1", metaKey: true }))).toBe("detail-tab-subagents");
-    expect(matchShortcutKeydown(keyEvent({ key: "2", metaKey: true }))).toBe("detail-tab-diff");
-    expect(matchShortcutKeydown(keyEvent({ key: "3", metaKey: true }))).toBe("detail-tab-processes");
+    expect(matchShortcutKeydown(keyEvent({ key: "2", metaKey: true }))).toBe("detail-tab-processes");
+    expect(matchShortcutKeydown(keyEvent({ key: "3", metaKey: true }))).toBeNull();
   });
 
   it("matches the same shortcuts with Ctrl as with Cmd (Windows/Linux)", () => {
@@ -68,8 +68,8 @@ describe("shortcuts pure helpers", () => {
     expect(matchShortcutKeydown(keyEvent({ key: "0", ctrlKey: true }))).toBe("zoom-reset");
     expect(matchShortcutKeydown(keyEvent({ key: ".", ctrlKey: true }))).toBe("stop-turn");
     expect(matchShortcutKeydown(keyEvent({ key: "1", ctrlKey: true }))).toBe("detail-tab-subagents");
-    expect(matchShortcutKeydown(keyEvent({ key: "2", ctrlKey: true }))).toBe("detail-tab-diff");
-    expect(matchShortcutKeydown(keyEvent({ key: "3", ctrlKey: true }))).toBe("detail-tab-processes");
+    expect(matchShortcutKeydown(keyEvent({ key: "2", ctrlKey: true }))).toBe("detail-tab-processes");
+    expect(matchShortcutKeydown(keyEvent({ key: "3", ctrlKey: true }))).toBeNull();
   });
 
   it("ignores keys without Cmd/Ctrl, during IME composition, or with Alt", () => {

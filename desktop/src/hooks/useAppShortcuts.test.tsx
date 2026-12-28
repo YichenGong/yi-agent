@@ -113,8 +113,8 @@ describe("useAppShortcuts", () => {
     expect(deps.onChangeFontScale).toHaveBeenCalledWith("small");
     expect(deps.onStopTurn).toHaveBeenCalledTimes(1);
     expect(deps.onOpenDetailTab).toHaveBeenNthCalledWith(1, "subagents");
-    expect(deps.onOpenDetailTab).toHaveBeenNthCalledWith(2, "diff");
-    expect(deps.onOpenDetailTab).toHaveBeenNthCalledWith(3, "processes");
+    expect(deps.onOpenDetailTab).toHaveBeenNthCalledWith(2, "processes");
+    expect(deps.onOpenDetailTab).toHaveBeenCalledTimes(2);
   });
 
   it("resets fontScale on Cmd+0 only when not already at default", () => {
@@ -161,6 +161,7 @@ describe("useAppShortcuts", () => {
     expect(deps.onChangeFontScale).toHaveBeenCalledWith("large");
     expect(deps.onChangeFontScale).toHaveBeenCalledWith("small");
     expect(deps.onStopTurn).toHaveBeenCalledTimes(1);
-    expect(deps.onOpenDetailTab).toHaveBeenCalledWith("diff");
+    expect(deps.onOpenDetailTab).toHaveBeenCalledTimes(1);
+    expect(deps.onOpenDetailTab).toHaveBeenCalledWith("processes");
   });
 });

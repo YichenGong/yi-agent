@@ -78,10 +78,6 @@ export type { ThreadClearParams } from "./generated/ThreadClearParams";
 export type { ThreadClearResult } from "./generated/ThreadClearResult";
 export type { ThreadCompactParams } from "./generated/ThreadCompactParams";
 export type { ThreadCompactResult } from "./generated/ThreadCompactResult";
-export type { CommitInfo } from "./generated/CommitInfo";
-export type { FileStat } from "./generated/FileStat";
-export type { ThreadDiffResult } from "./generated/ThreadDiffResult";
-export type { DiffTextResult } from "./generated/DiffTextResult";
 // 第二层镜像（源类型在 `yi-agent-core` / `yi-agent-tools`，在 app-server 建 Wire 镜像）。
 export type { RetryCause } from "./generated/RetryCause";
 export type { PermissionKind } from "./generated/PermissionKind";

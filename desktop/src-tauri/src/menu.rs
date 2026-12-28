@@ -18,7 +18,6 @@ pub const ID_ZOOM_OUT: &str = "zoom-out";
 pub const ID_ZOOM_RESET: &str = "zoom-reset";
 pub const ID_STOP_TURN: &str = "stop-turn";
 pub const ID_DETAIL_TAB_SUBAGENTS: &str = "detail-tab-subagents";
-pub const ID_DETAIL_TAB_DIFF: &str = "detail-tab-diff";
 pub const ID_DETAIL_TAB_PROCESSES: &str = "detail-tab-processes";
 
 const MAIN_WINDOW: &str = "main";
@@ -35,7 +34,6 @@ pub fn action_for_menu_id(id: &str) -> Option<&'static str> {
         ID_ZOOM_RESET => Some(ID_ZOOM_RESET),
         ID_STOP_TURN => Some(ID_STOP_TURN),
         ID_DETAIL_TAB_SUBAGENTS => Some(ID_DETAIL_TAB_SUBAGENTS),
-        ID_DETAIL_TAB_DIFF => Some(ID_DETAIL_TAB_DIFF),
         ID_DETAIL_TAB_PROCESSES => Some(ID_DETAIL_TAB_PROCESSES),
         _ => None,
     }
@@ -125,19 +123,12 @@ pub fn build_macos_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::
         true,
         Some("CmdOrCtrl+1"),
     )?;
-    let tab_diff = MenuItem::with_id(
-        app,
-        ID_DETAIL_TAB_DIFF,
-        "Git Diff Panel",
-        true,
-        Some("CmdOrCtrl+2"),
-    )?;
     let tab_processes = MenuItem::with_id(
         app,
         ID_DETAIL_TAB_PROCESSES,
         "Processes Panel",
         true,
-        Some("CmdOrCtrl+3"),
+        Some("CmdOrCtrl+2"),
     )?;
     let view_submenu = Submenu::with_items(
         app,
@@ -151,7 +142,6 @@ pub fn build_macos_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::
             &zoom_reset,
             &PredefinedMenuItem::separator(app)?,
             &tab_subagents,
-            &tab_diff,
             &tab_processes,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::fullscreen(app, None)?,
@@ -217,7 +207,6 @@ mod tests {
             ID_ZOOM_RESET,
             ID_STOP_TURN,
             ID_DETAIL_TAB_SUBAGENTS,
-            ID_DETAIL_TAB_DIFF,
             ID_DETAIL_TAB_PROCESSES,
         ];
         for id in all {

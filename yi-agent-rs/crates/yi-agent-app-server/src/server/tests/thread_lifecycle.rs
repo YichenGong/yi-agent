@@ -592,80 +592,6 @@ async fn degraded_thread_reports_real_reattach_cause_when_runtime_still_unavaila
     h.shutdown().await;
 }
 
-/// 新建会话时，`show_git_diff` 的默认基准必须落在**本会话的起点**上。
-///
-/// 只有走真实 `thread/start` 才验得出：起点在 `start_thread_core` 里取（那时
-/// meta 尚未落盘），若 `attach_delegation` 反过来去读盘拿锚点，读到的永远是
-/// `None`——工具默认基准就落到默认分支候选链（`local-default`），与它自己
-/// `description()` 的承诺不符，也和 refresh 路径（用真锚点）分叉。断言
-/// `baseKind == "session"` 正是钉住「先取起点、再交给工具」这个次序。
-#[tokio::test(flavor = "multi_thread")]
-async fn a_new_session_anchors_the_default_diff_to_its_starting_commit() {
-    let dir = tempfile::TempDir::new().unwrap();
-    init_git_repo(dir.path());
-    // 一次提交之后再改文件：会话起点应是那次提交，而不是「仅工作区」。
-    std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
-    for args in [vec!["add", "."], vec!["commit", "-q", "-m", "add a"]] {
-        assert!(
-            std::process::Command::new("git")
-                .args(&args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    let head = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir.path())
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_git_diff_tool_agent, PERMISSION_TIMEOUT);
-    let tid = start_thread(&mut h).await;
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"show me"}}]}}}}"#
-    ))
-    .await;
-    // 等这一轮收尾：工具跑完，帧已由 watcher 落表。帧的落表是另一条任务，
-    // 故按 id 收敛 + 轮询，不假设「一旦 turn/completed 就一定已落表」。
-    loop {
-        let v = h.read_value().await;
-        if v.get("method").and_then(|m| m.as_str()) == Some("turn/completed") {
-            break;
-        }
-    }
-    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
-    let frame = loop {
-        if let Some(frame) = h.view_frames.lock().await.get(&tid).cloned() {
-            break frame;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the tool must have filed a frame for this session"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert_eq!(
-        frame.base_kind, "session",
-        "a fresh session's default base must be its starting commit, not a candidate branch: {frame:?}"
-    );
-    assert_eq!(
-        frame.base.as_deref(),
-        Some(head.as_str()),
-        "the base must be the sha captured when the session started: {frame:?}"
-    );
-    h.shutdown().await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn thread_start_emits_thread_started_and_responds() {
     let mut h = Harness::new();
@@ -762,7 +688,6 @@ async fn thread_cwd_prefers_memory_then_the_index() {
             preserve_thinking: true,
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: 0,
@@ -2132,13 +2057,11 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         "thread-handle",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
-        None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
@@ -3577,7 +3500,6 @@ fn seed_cold_thread_with_history(dir: &std::path::Path, tid: &str, n: usize) -> 
             avatar: None,
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: 0,

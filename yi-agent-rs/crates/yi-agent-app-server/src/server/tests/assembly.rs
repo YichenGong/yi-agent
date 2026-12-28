@@ -80,13 +80,11 @@ async fn a_git_project_gets_the_delegation_tools() {
         "thread-test",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
-        None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
@@ -140,64 +138,6 @@ async fn a_git_project_gets_the_delegation_tools() {
     );
 }
 
-/// 会话的工具集里必须有 `show_git_diff`：模型没有它就无法把 diff 推到用户眼前。
-///
-/// 与 `a_git_project_gets_the_delegation_tools` 走同一条 setup，故两者一起失败时
-/// 说明是共享接线断了，而不是单点回归。
-#[test]
-fn a_git_project_gets_the_show_git_diff_tool() {
-    let repo = tempfile::TempDir::new().unwrap();
-    let runtime = tempfile::TempDir::new().unwrap();
-    init_git_repo(repo.path());
-    let mut cfg = test_config();
-    cfg.workdir = repo.path().to_path_buf();
-
-    let attached = Arc::new(
-        yi_agent_subagent::attach::attach_project_runtime(
-            &cfg,
-            runtime.path().to_path_buf(),
-            &isolated_models_path(runtime.path()),
-        )
-        .expect("a clean git repo must attach"),
-    );
-    let binding = RuntimeBinding::managed(
-        &cfg,
-        runtime.path().to_path_buf(),
-        isolated_models_path(runtime.path()),
-        Arc::clone(&attached),
-    );
-    let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
-
-    let tooling = build_runtime_tooling(
-        &cfg,
-        &root,
-        "thread-test",
-        yi_agent_core::autonomy::YoloSwitch::new(false),
-        test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
-        Vec::new(),
-        "proj-test".to_string(),
-        crate::lead::LeadInbox::new(),
-        crate::lead::LeadActionInbox::new(),
-        &crate::test_support::empty_workspace_index(),
-        None,
-        // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
-        // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
-        Vec::new(),
-        crate::peer_messaging::PeerInbox::new(),
-        None,
-        None,
-    )
-    .expect("tooling");
-    let names = tooling.registry.names();
-
-    assert!(
-        names.contains(&"show_git_diff".to_string()),
-        "an attached root must expose show_git_diff, got {names:?}"
-    );
-}
-
 /// One live controller backs both the root's builtin tools and the
 /// subagent spawn tools: flipping the thread's YOLO switch must move the
 /// root's `bash` sandbox, proving there is no second, static copy.
@@ -235,13 +175,11 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         "thread-test",
         switch.clone(),
         test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
-        None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
@@ -307,13 +245,11 @@ async fn the_session_env_reaches_the_bash_child() {
         "thread-test",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
-        None,
         Some(&crate::lead_gate::constant(false)),
         vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
         crate::peer_messaging::PeerInbox::new(),
@@ -376,13 +312,11 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         "thread-test",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
-        None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),
@@ -530,12 +464,9 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &cwd,
         "thread-a",
         &test_theme(),
-        &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
         &crate::lead::LeadActionInbox::new(),
-        // 这些测试直接调 attach_delegation，不起会话，故无起点。
-        None,
         // 组长开关：这些用例断言的是 root 复用，不涉组长工具，关着即可
         // （也顺带钉住「关掉时装配不报错」）。
         None,
@@ -561,12 +492,9 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &cwd,
         "thread-b",
         &test_theme(),
-        &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
         &crate::lead::LeadActionInbox::new(),
-        // 这些测试直接调 attach_delegation，不起会话，故无起点。
-        None,
         // 组长开关：这些用例断言的是 root 复用，不涉组长工具，关着即可
         // （也顺带钉住「关掉时装配不报错」）。
         None,
@@ -634,11 +562,9 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         &cwd,
         "thread-read-only",
         &test_theme(),
-        &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
         &crate::lead::LeadActionInbox::new(),
-        None,
         None,
         Vec::new(),
         &crate::test_support::empty_workspace_index(),
@@ -1178,13 +1104,11 @@ fn delegation_tooling_carries_the_theme_tool() {
         "thread-test",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
-        None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
         Some(&crate::lead_gate::constant(true)),

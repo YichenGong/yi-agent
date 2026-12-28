@@ -176,7 +176,6 @@ impl ThreadStore {
             // 锚点/已读/完成时刻都不能继承：继承 last_item_id 会让桌面端的
             // 锚点校验拒绝 fork 会话的首轮；新会话必须未读、从未完成。
             last_item_id: None,
-            anchor_sha: loaded.meta.anchor_sha.clone(),
             last_read_at: 0,
             last_completed_at: 0,
             // 新会话的用户输入时间为空：策略同 `last_completed_at`——不继承源会话的

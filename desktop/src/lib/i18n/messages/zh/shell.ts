@@ -140,7 +140,6 @@ export const zhShell = {
   "app.detail.close": "关闭详情",
   "app.detail.tab.subagents": "子 agent",
   "app.detail.tab.processes": "后台进程",
-  "app.detail.tab.diff": "Git Diff", // [both-en]
   "app.detail.tab.inference": "推理速度",
   "app.detail.tab.preview": "实时演播台",
 
@@ -184,7 +183,6 @@ export const zhShell = {
   "app.preview.hotReload": "Hot Reload",
   "app.preview.skipStep": "跳过此步",
   "app.preview.unskipStep": "恢复此步",
-  "app.preview.jumpToDiff": "在 Git Diff 中查看 {file}",
   "app.preview.noUrl": "尚未连接预览地址",
   "app.preview.waiting": "等待本地 dev server…",
   "app.preview.startHint": "启动一个本地 dev server，或在地址栏手动填写本机地址。",
@@ -202,7 +200,7 @@ export const zhShell = {
     "AI 修改文件后画面自动刷新；可按需切换视口宽度，或点击「演示加宽」放大舞台。",
   "app.preview.guide.step3Title": "时间轴回放",
   "app.preview.guide.step3Body":
-    "每次文件变更自动留快照，支持拖动进度条或自动回放历史画面、点击文件名跳 Git Diff，随时点「回到 LIVE」切回最新。",
+    "每次文件变更自动留快照，支持拖动进度条或自动回放历史画面，随时点「回到 LIVE」切回最新。",
   "app.preview.guide.promptLabel": "试试对 AI 说",
   "app.preview.guide.promptText":
     "帮我启动这个项目的本地 dev server，方便我在右侧实时演播台里预览效果。",

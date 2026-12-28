@@ -49,17 +49,6 @@ const traceProps = {
   onDismiss: () => {},
 };
 
-const diffProps = {
-  diff: null,
-  loading: false,
-  error: null,
-  activeCommit: null,
-  onRefresh: () => {},
-  onOpenCommit: () => {},
-  onCloseCommit: () => {},
-  note: null,
-};
-
 const processProps = {
   processes: [
     {
@@ -91,18 +80,18 @@ const baseProps = {
   selectedTaskId: null,
   onOpenTask: () => {},
   traceProps: null,
-  diffProps,
   processProps,
   isMobile: false,
 };
 
 describe("ThreadDetailPanel", () => {
-  it("renders both tabs and switches on click", () => {
+  it("renders the subagents and processes tabs and switches on click", () => {
     const onTabChange = vi.fn();
     render(<ThreadDetailPanel {...baseProps} tab="subagents" onTabChange={onTabChange} />);
     expect(screen.getByRole("tab", { name: "子 agent" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "Git Diff" }));
-    expect(onTabChange).toHaveBeenCalledWith("diff");
+    expect(screen.queryByRole("tab", { name: "Git Diff" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: /后台进程/ }));
+    expect(onTabChange).toHaveBeenCalledWith("processes");
   });
 
   it("shows the child list on the subagents tab and opens a card", () => {
@@ -195,11 +184,12 @@ describe("ThreadDetailPanel", () => {
     });
   });
 
-  it("shows the diff body on the diff tab", () => {
-    render(
-      <ThreadDetailPanel {...baseProps} tab="diff" diffProps={{ ...diffProps, error: "boom" }} />,
-    );
-    expect(screen.getByText("boom")).toBeTruthy();
+  it("renders no Git Diff tab on any live tab", () => {
+    for (const tab of ["subagents", "processes", "inference", "preview"] as const) {
+      render(<ThreadDetailPanel {...baseProps} tab={tab} livePreviewEnabled />);
+      expect(screen.queryByRole("tab", { name: "Git Diff" })).toBeNull();
+      cleanup();
+    }
   });
 
   it("offers a processes tab that switches on click", () => {
@@ -405,7 +395,6 @@ describe("ThreadDetailPanel", () => {
       threadId: "t1",
       state: previewState,
       processes: [],
-      onJumpToDiff: () => {},
     };
 
     const sectionWidth = (container: HTMLElement) =>
@@ -465,10 +454,10 @@ describe("ThreadDetailPanel", () => {
         />,
       );
       const previewTab = screen.getByRole("tab", { name: "实时演播台" });
-      const diffTab = screen.getByRole("tab", { name: "Git Diff" });
+      const subagentsTab = screen.getByRole("tab", { name: "子 agent" });
       expect(previewTab.className).toContain("text-accent-fg");
       expect(previewTab.className).toContain("border-accent-solid");
-      expect(diffTab.className).toContain("border-transparent");
+      expect(subagentsTab.className).toContain("border-transparent");
     });
 
     it("keeps the iframe mounted but hidden while on another tab (same thread)", () => {
@@ -485,7 +474,7 @@ describe("ThreadDetailPanel", () => {
       rerender(
         <ThreadDetailPanel
           {...baseProps}
-          tab="diff"
+          tab="processes"
           livePreviewEnabled
           previewProps={previewProps}
         />,
@@ -552,7 +541,7 @@ describe("ThreadDetailPanel", () => {
       rerender(
         <ThreadDetailPanel
           {...baseProps}
-          tab="diff"
+          tab="processes"
           livePreviewEnabled
           previewProps={{ ...previewProps, state: { ...previewState, demoWide: true } }}
         />,

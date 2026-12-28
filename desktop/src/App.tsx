@@ -19,7 +19,6 @@ import { createHeightBook } from "./lib/heightBook";
 import { DEFAULT_LIMITS } from "./lib/transcriptWindow";
 import type { TranscriptWindowApi } from "./hooks/useTranscriptWindow";
 import { useAppRpcSeams } from "./hooks/useAppServices";
-import { useDiffState } from "./hooks/useDiffState";
 import { createNotificationRouter } from "./hooks/useNotificationRouter";
 import { createHandshakeRecovery } from "./hooks/useHandshakeRecovery";
 import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
@@ -197,7 +196,7 @@ export default function App() {
   // Per-thread state lives in a mutable store; the `force` tick is how React
   // learns that a view changed (the views are mutated in place, not setState'd).
   // 远端默认 "cold"：命中本地缓存（cache_none）的会话不会走 readonly_tail，若默认
-  // "active" 会让首次发送/看 diff/压缩跳过懒激活直接撞 unknown_thread。
+  // "active" 会让首次发送/压缩跳过懒激活直接撞 unknown_thread。
   const storeRef = useRef<ThreadStore | null>(null);
   if (storeRef.current === null) {
     storeRef.current = new ThreadStore(isRemoteClient() ? "cold" : "active");
@@ -360,7 +359,7 @@ export default function App() {
   /**
    * 取当前的 RPC 客户端；未连接即 null。
    *
-   * 供附属视图的读取（diff）当接缝：拿不到客户端就静默返回——附属视图断线读不到，
+   * 供附属视图的读取当接缝：拿不到客户端就静默返回——附属视图断线读不到，
    * 不该在对话里留一条红字，也不该漏出一个没人 catch 的 rejection（故不学下面那几个
    * 宿主接缝的 `Promise.reject`）。只闭合 ref，空依赖即稳定。
    */
@@ -1018,7 +1017,7 @@ export default function App() {
   // **必须排在 `sess` 之前**：`useSessionState` 要拿 `prefs.pairingVersion` 判断
   // 「服务端换了没有」，写在后面会踩 TDZ。反过来 `useSettingsState` 只依赖
   // `rpc`/`force`/`setCurrentError`，三者此刻都已可用，不依赖 `sess`/`proc`/
-  // `diff`——两者没有循环，只是原先的书写顺序恰好相反。
+  // `proc`——两者没有循环，只是原先的书写顺序恰好相反。
   // `isMobile` 决定字号偏好的归属：两个平台各占 preferences.json 里的一个键，
   // 默认档也不同（手机 small、桌面 standard）。`isMobile` 在本函数开头就已求值
   // （`useIsMobile()`），故这里不踩 TDZ。
@@ -1111,9 +1110,8 @@ export default function App() {
   // 详情栏开合，连同它们的 ref 影子与读取器）整体搬进 hook，见
   // `hooks/useSessionState.ts`。跨关注点的编排不在这里：`selectThread`/
   // `newThread`/`deleteThread`/`send` 那些动作与生命周期 effect 留在 App，
-  // 只把引用改成 `sess.*`。顺序：`sess` 必须排在 `proc`/`diff` 之前——
-  // `proc` 取它的 `currentId`、`diff` 取它的 `currentIdRef`，二者都是「此刻
-  // 选中谁」的判据，而这份状态正是本 hook 持有的。
+  // 只把引用改成 `sess.*`。顺序：`sess` 必须排在 `proc` 之前——`proc` 取它的
+  // `currentId`，那是「此刻选中谁」的判据，而这份状态正是本 hook 持有的。
   const sess = useSessionState({
     rpc,
     store,
@@ -1321,7 +1319,7 @@ export default function App() {
    */
   const openSubagentTask = useCallback(
     (threadId: string, taskId: string) => {
-      // 点卡片即回到右栏：打开栏并把 Tab 拨回「子 agent」（它可能正停在 Git Diff）。
+      // 点卡片即回到右栏：打开栏并把 Tab 拨回「子 agent」。
       sess.setPanelOpen(true);
       sess.setDetailTab("subagents");
       // 手机端只读态下 `agent/*` 会被 `require_known_thread` 拒：先轻量激活。刻意
@@ -1343,7 +1341,7 @@ export default function App() {
    * 退回任务列表：只失效选择，栏保持打开。
    *
    * 与「关闭详情栏」是两件事：列表还在这个 Tab 里，用户只是不下钻了。把它们
-   * 合成一个动作会让「返回」顺手把整个栏收起来，`Git Diff` 的入口也随之消失。
+   * 合成一个动作会让「返回」顺手把整个栏收起来。
    */
   const leaveSubagentTask = useCallback(() => {
     trace.controller.close();
@@ -1359,16 +1357,13 @@ export default function App() {
   /**
    * Tab 的唯一入口：离开「子 agent」先让预览/确认失效，其它副作用按目标 Tab 收尾。
    *
-   * UI 点击、router 的程序跳转（`ui/gitDiff/focus`）都走这里；只要有一处直接调
-   * `sess.setDetailTab`，两条路的行为就会分叉。
+   * UI 点击、快捷键与菜单动作都走这里；只要有一处直接调 `sess.setDetailTab`，
+   * 两条路的行为就会分叉。
    */
   const changeDetailTab = useCallback(
     (tab: ThreadDetailTab) => {
       trace.controller.tabChanged(tab === "subagents");
       sess.setDetailTab(tab);
-      if (tab === "diff" && sess.currentIdRef.current !== null) {
-        void diff.loadThreadDiff(sess.currentIdRef.current, diff.diffBase);
-      }
       // 切走进程 tab 即离开当前进程详情:留着会让详情盖住别的 tab 的列表。
       if (tab !== "processes") {
         proc.setOpenProcessId(null);
@@ -1471,26 +1466,12 @@ export default function App() {
     if (!livePreviewEnabled && prevRaw) previewRef.current.checkout(null);
     if (detailTabRef.current === "preview") changeDetailTabRef.current("subagents");
   }, [effectiveLivePreviewEnabled, livePreviewEnabled]);
-  // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
-  // 见 `hooks/useDiffState.ts`。面板开合不在这里：它属会话关注点，由下面几处
-  // 调用点在重置 diff 的同一现场自己收起。
   // `ensureRuntimeActive` 定义在本函数更靠后的位置（它要读 `selectThread` 那一片的
-  // 状态）；而 `diff` 必须早在这里创建。用 ref 桥接拿到最新实现——与
-  // `notifySyncActivity` / `sideApiRef` 同一模式，避免 const 的 TDZ。
+  // 状态）；而 `openSubagentTask` 等更早建好的闭包要调它。用 ref 桥接拿到最新
+  // 实现——与 `notifySyncActivity` / `sideApiRef` 同一模式，避免 const 的 TDZ。
   const ensureRuntimeActiveRef = useRef<(threadId: string) => Promise<boolean>>(
     async () => true,
   );
-  const diff = useDiffState({
-    rpc,
-    currentIdRef: sess.currentIdRef,
-    activeSlotRef,
-    // 手机端在只读态打开 Diff/视图帧时先轻量激活运行环境：那些 RPC 在服务端先过
-    // `require_known_thread`，冷会话会被拒（spec §3.5 触发点清单）。桌面端不注入
-    // ——stdio 本地模式没有冷开路径，行为逐字节不变。
-    ensureActive: isRemoteClient()
-      ? (threadId: string) => ensureRuntimeActiveRef.current(threadId)
-      : undefined,
-  });
   /**
    * 重读「哪些项目装了看板」。
    *
@@ -1811,7 +1792,7 @@ export default function App() {
    * - 默认值按优先级解析：显式 `preferredCwd` → 当前会话 cwd → 记忆 cwd →
    *   第一个可用 workspace → null；
    * - mode / modelRef / reasoningEffort 取本槽位记忆，mode 回退 `"normal"`；
-   * - 清选中并收起会话附属视图（看板/旁支/轨迹/diff），发首条消息时才真正建线；
+   * - 清选中并收起会话附属视图（看板/旁支/轨迹），发首条消息时才真正建线；
    *   离开活动的旁问必须先 closeSide，否则 `conversation.kind === "side"` 会让用户
    *   停在旁支视图里，既看不到草稿首页也看不到工作区气泡。
    */
@@ -1848,7 +1829,6 @@ export default function App() {
     sideSessionRef.current.closeSide("new-draft");
     sess.setPanelOpen(false);
     trace.controller.close();
-    diff.resetThreadDiff();
     setKanbanProject(null);
   };
 
@@ -2251,7 +2231,6 @@ export default function App() {
     captureTranscriptRef,
     clientRef,
     confirmedHistory,
-    diff,
     adoptReadItems: adoptReadItemsForStore,
     evictIdleTranscripts,
     evictedTranscripts,
@@ -2286,8 +2265,8 @@ export default function App() {
     trace,
     warm,
   });
-  // `openSubagentTask`、diff 的 `ensureActive` 与握手恢复都在 Hook 调用之前就
-  // 建好了闭包，靠这个 ref 桥接到最新实现（原赋值点就在这几行之后）。
+  // `openSubagentTask` 与握手恢复都在 Hook 调用之前就建好了闭包，靠这个 ref
+  // 桥接到最新实现（原赋值点就在这几行之后）。
   ensureRuntimeActiveRef.current = ensureRuntimeActive;
 
   // 会话 / 工作区变更（新建、删除、重命名、复制、置顶、标签、权限模式、工作区
@@ -2327,7 +2306,6 @@ export default function App() {
     captureTranscriptRef,
     clientRef,
     deleteCachedContent,
-    diff,
     dismissedApprovals,
     evictedTranscripts,
     modeForThread,
@@ -2446,7 +2424,6 @@ export default function App() {
       activeSlotRef,
       sess,
       prefs,
-      diff,
       proc,
       railStore,
       store,
@@ -2474,7 +2451,6 @@ export default function App() {
         });
       },
       trace: trace.controller,
-      changeDetailTab,
       setListSynced: updateListSynced,
       // 遥测落点只在开关打开时才真的被喂数据；`enabled` 读 ref，用户运行中
       // 拨开关立刻生效（路由闭包只建一次，不能捕获建时的布尔值）。
@@ -3055,12 +3031,7 @@ export default function App() {
     onChangeFontScale: prefs.changeFontScale,
     onStopTurn: () => stopTurn(),
     onOpenDetailTab: (tab) => {
-      if (!sess.panelOpen) {
-        sess.setPanelOpen(true);
-        if (sess.currentId) {
-          void diff.loadThreadDiff(sess.currentId, diff.diffBase);
-        }
-      }
+      if (!sess.panelOpen) sess.setPanelOpen(true);
       changeDetailTab(tab);
     },
   });
@@ -3266,7 +3237,6 @@ export default function App() {
     syncActiveClientRef,
     sess,
     store,
-    diff,
     residencyRef,
     evictedTranscripts,
     pendingApprovalsRef,
@@ -3371,7 +3341,6 @@ export default function App() {
     sess,
     prefs,
     proc,
-    diff,
     trace,
     search,
     telemetrySnapshot,
@@ -3446,7 +3415,6 @@ export default function App() {
               threadId: sess.currentId,
               state: preview,
               processes: proc.processes,
-              onJumpToDiff: () => changeDetailTab("diff"),
               turnRunning: Boolean(current?.session.turnActive),
             }
           : undefined,

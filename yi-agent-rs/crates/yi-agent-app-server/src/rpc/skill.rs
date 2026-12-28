@@ -380,7 +380,8 @@ mod tests {
         let f = Fixture::new();
         assert!(f.has_skill(Some(&f.project), "system", "skill-creator"));
         assert!(f.has_skill(Some(&f.project), "system", "skill-installer"));
-        assert!(f.has_skill(Some(&f.project), "system", "git-diff-review"));
+        assert!(f.has_skill(Some(&f.project), "system", "mcp-setup"));
+        assert!(f.has_skill(Some(&f.project), "system", "superpowers-kanban"));
     }
 
     #[test]

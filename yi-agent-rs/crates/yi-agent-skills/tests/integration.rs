@@ -17,7 +17,6 @@ fn bundled_skills_install_and_discover_correctly() {
     // Verify files exist
     assert!(system_root.join("skill-creator/SKILL.md").is_file());
     assert!(system_root.join("skill-installer/SKILL.md").is_file());
-    assert!(system_root.join("git-diff-review/SKILL.md").is_file());
     assert!(system_root.join("mcp-setup/SKILL.md").is_file());
     assert!(system_root.join("superpowers-kanban/SKILL.md").is_file());
 
@@ -25,7 +24,7 @@ fn bundled_skills_install_and_discover_correctly() {
     let service = SkillsService::new(vec![(system_root.clone(), SkillScope::System)]);
 
     let skills = service.snapshot().unwrap();
-    assert_eq!(skills.len(), 5, "expected exactly 5 bundled skills");
+    assert_eq!(skills.len(), 4, "expected exactly 4 bundled skills");
 
     let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
     assert!(names.contains(&"skill-creator"), "missing skill-creator");
@@ -34,8 +33,8 @@ fn bundled_skills_install_and_discover_correctly() {
         "missing skill-installer"
     );
     assert!(
-        names.contains(&"git-diff-review"),
-        "missing git-diff-review"
+        !names.contains(&"git-diff-review"),
+        "git-diff-review should be retired"
     );
     assert!(names.contains(&"mcp-setup"), "missing mcp-setup");
     assert!(

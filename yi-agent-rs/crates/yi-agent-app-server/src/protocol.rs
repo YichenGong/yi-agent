@@ -777,15 +777,6 @@ pub enum Notification {
     /// 同理）。
     #[serde(rename = "ui/language/updated")]
     LanguageUpdated { language: String },
-    /// 模型（`show_git_diff` 工具）请求桌面端聚焦 Git Diff 视图。
-    ///
-    /// 不再携带 `base`：基准现在由**帧**承载（`thread/view/read` 读回），
-    /// 前端不必自己解析基准。
-    #[serde(rename = "ui/gitDiff/focus", rename_all = "camelCase")]
-    UiGitDiffFocus {
-        thread_id: Option<String>,
-        note: Option<String>,
-    },
     // ---- 推理速度遥测（偏好 `inference_telemetry_enabled` 门控）----
     //
     // 四条都**不落盘**：`.jsonl` / SQLite / `.partial.json` / `replay_history`
@@ -942,7 +933,6 @@ impl Notification {
             Notification::SideItemUpdated { payload } => Some(&payload.side_id),
             Notification::SideTurnCompleted { payload } => Some(&payload.side_id),
             Notification::SideClosed { payload } => Some(&payload.side_id),
-            Notification::UiGitDiffFocus { thread_id, .. } => thread_id.as_deref(),
             Notification::ToolCallApprovalResolved { .. }
             | Notification::UiSettingsUpdated { .. }
             | Notification::SettingsChanged { .. }

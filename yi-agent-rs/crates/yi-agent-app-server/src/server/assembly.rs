@@ -176,7 +176,6 @@ pub(crate) fn build_runtime_tooling(
     thread_id: &str,
     yolo: yi_agent_core::autonomy::YoloSwitch,
     theme: crate::theme_tool::ThemeHandle,
-    git_diff: crate::git_diff_tool::GitDiffHandle,
     // 本次会话的关联根（主根之外）。逐调用传入：它同时决定 FS 根集与 shell 沙箱的
     // 额外可写根，且不得跨会话共享。
     extra_roots: Vec<PathBuf>,
@@ -192,9 +191,6 @@ pub(crate) fn build_runtime_tooling(
     // `.worktrees/<ns>/<slug>` 里,不在项目根的 store 下,没有索引就完全看不见
     // (spec §5.1)。与 `thread/listAll` 用的是同一份实例。
     workspaces: &Arc<crate::workspace_index::WorkspaceIndex>,
-    // 本会话的起点 sha：`show_git_diff` 默认按它算 diff，并在回执里如实报出。
-    // 与 project_key 同理——模型看不到会话元数据，装配期注入是唯一来源。
-    anchor_sha: Option<String>,
     // 组长开关的判定函数。装配时现调一次，故新会话与 `thread/resume` 立即按
     // 当前值生效（spec §4.5）；`None` = 装配方漏传，按关处理（fail closed）。
     lead_gate: Option<&crate::lead_gate::LeadGate>,
@@ -276,14 +272,6 @@ pub(crate) fn build_runtime_tooling(
     let permission = yi_agent_runtime::bootstrap::load_permission_checker_with_roots(&roots, yolo)
         .map_err(|error| error.to_string())?;
     register_theme_tool(&mut registry, theme);
-    registry.register(Arc::new(crate::git_diff_tool::ShowGitDiffTool::new(
-        git_diff,
-        Some(thread_id.to_string()),
-        // 仓库取 `cfg.workdir`,与上面的 `store` 同源:此处它就是 thread cwd,
-        // 而不是 daemon 回传的 toplevel(见上文的注释)。
-        cfg.workdir.clone(),
-        anchor_sha,
-    )));
     // 普通会话用它给组长留言。`from_thread_id` 绑在装配期,与
     // `register_application_subagent_tools_in_thread` 的 thread marker 同理由:
     // 模型看不到自己的 thread id,只能由装配期注入。

@@ -4,8 +4,6 @@ pub mod attachments;
 pub mod broadcast;
 pub mod ces_demo_gate;
 pub mod device_store;
-pub(crate) mod git_diff;
-pub mod git_diff_tool;
 pub mod group_store;
 pub mod image_upload;
 pub mod inline_links;

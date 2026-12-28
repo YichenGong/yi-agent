@@ -24,7 +24,6 @@ struct Host {
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
     perm_seq: Arc<AtomicU64>,
     theme: crate::theme_tool::ThemeHandle,
-    git_diff: crate::git_diff_tool::GitDiffHandle,
     workspaces: Arc<WorkspaceIndex>,
     workdir: PathBuf,
     /// 委派链路要读的机器清单路径。指向本测试的隔离目录,避免读到开发者
@@ -68,7 +67,6 @@ impl Host {
             pending: Arc::new(Mutex::new(HashMap::new())),
             perm_seq: Arc::new(AtomicU64::new(1)),
             theme: crate::theme_tool::ThemeHandle::new(theme_dir.path().to_path_buf()),
-            git_diff: crate::git_diff_tool::GitDiffHandle::new(),
             workspaces: Arc::new(WorkspaceIndex::new(
                 workspace_dir.path().join("workspaces.json"),
             )),
@@ -120,7 +118,6 @@ impl Host {
             permission_timeout: PERMISSION_TIMEOUT,
             perm_seq: &self.perm_seq,
             theme: &self.theme,
-            git_diff: &self.git_diff,
             workspaces: &self.workspaces,
             live_side_parents: None,
             live_sessions: None,
@@ -776,7 +773,6 @@ fn resume_meta(
         role: None,
         content_epoch: 0,
         last_item_id: None,
-        anchor_sha: Some("deadbeef".into()),
         last_read_at: 0,
         last_completed_at: 0,
         last_input_at: 0,
@@ -880,7 +876,6 @@ async fn resume_append_cold_restores_the_same_thread_and_history() {
     assert_eq!(metas[0].thread_id, tid);
     assert_eq!(metas[0].title.as_deref(), Some("看板 · card-1"));
     assert_eq!(metas[0].driver_ref.as_deref(), Some("card-1"));
-    assert_eq!(metas[0].anchor_sha.as_deref(), Some("deadbeef"));
     assert_eq!(metas[0].reasoning_effort.as_deref(), Some("high"));
     assert!(!metas[0].preserve_thinking);
 

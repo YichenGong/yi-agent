@@ -66,7 +66,6 @@ function harness() {
     activeSlotRef: { current: LOCAL_SLOT },
     sess: sess as never,
     prefs: { repairingRef: { current: false }, repairDismissedRef: { current: false } } as never,
-    diff: {} as never,
     proc: {} as never,
     railStore,
     // 假 store 也要有 applyNotification：`thread/started`、`thread/status/updated`
@@ -85,7 +84,6 @@ function harness() {
     scheduleReconnect: () => {},
     acceptSideNotification: () => {},
     trace,
-    changeDetailTab: () => {},
     setListSynced: () => {},
   });
 
@@ -308,7 +306,6 @@ describe("非活动槽位状态隔离", () => {
         repairingRef: { current: false },
         repairDismissedRef: { current: false },
       } as never,
-      diff: {} as never,
       proc: {} as never,
       railStore: new SubagentRailStore(),
       store: {
@@ -329,7 +326,6 @@ describe("非活动槽位状态隔离", () => {
       scheduleReconnect,
       acceptSideNotification: () => {},
       trace,
-      changeDetailTab: () => {},
     });
 
     router(client as unknown as RpcClient, "build-box");
@@ -385,7 +381,6 @@ describe("ui/language/updated", () => {
         refreshThreads: vi.fn(),
       } as never,
       prefs: prefs as never,
-      diff: {} as never,
       proc: {} as never,
       railStore: new SubagentRailStore(),
       store: { applyNotification: () => false } as never,
@@ -402,7 +397,6 @@ describe("ui/language/updated", () => {
       scheduleReconnect: () => {},
       acceptSideNotification: () => {},
       trace: createSubagentTraceController(),
-      changeDetailTab: () => {},
       setListSynced: () => {},
     });
     router(client as unknown as RpcClient, LOCAL_SLOT);
@@ -492,7 +486,6 @@ describe("推理遥测的 item/delta 过滤", () => {
         repairingRef: { current: false },
         repairDismissedRef: { current: false },
       } as never,
-      diff: {} as never,
       proc: {} as never,
       railStore: new SubagentRailStore(),
       store: { applyNotification } as never,
@@ -509,7 +502,6 @@ describe("推理遥测的 item/delta 过滤", () => {
       scheduleReconnect: () => {},
       acceptSideNotification: () => {},
       trace: createSubagentTraceController(),
-      changeDetailTab: () => {},
       setListSynced: () => {},
       inferenceTelemetry: { store: telemetry, enabled: () => enabled },
     });

@@ -73,20 +73,13 @@ function makeState(over: Partial<PreviewState> = {}): PreviewState {
 function renderPanel(
   state: PreviewState,
   processes: ProcessInfo[] = [],
-  onJumpToDiff = vi.fn(),
   turnRunning = false,
 ) {
-  const utils = render(
+  return render(
     <I18nProvider language="zh-CN">
-      <LivePreviewPanel
-        state={state}
-        processes={processes}
-        onJumpToDiff={onJumpToDiff}
-        turnRunning={turnRunning}
-      />
+      <LivePreviewPanel state={state} processes={processes} turnRunning={turnRunning} />
     </I18nProvider>,
   );
-  return { ...utils, onJumpToDiff };
 }
 
 describe("LivePreviewPanel", () => {
@@ -212,11 +205,18 @@ describe("LivePreviewPanel", () => {
     expect(state.toggleSkipped).toHaveBeenCalledWith(1);
   });
 
-  it("jumps to the Git Diff tab from a changed-file chip", () => {
+  it("renders changed-file chips as read-only badges (no button, no jump)", () => {
     const state = makeState({ steps: [step(1, ["src/a.ts", "b.ts"])] });
-    const { onJumpToDiff } = renderPanel(state);
-    fireEvent.click(screen.getByTestId("preview-file-src/a.ts"));
-    expect(onJumpToDiff).toHaveBeenCalled();
+    renderPanel(state);
+    const chip = screen.getByTestId("preview-file-src/a.ts");
+    expect(chip.tagName).toBe("SPAN");
+    expect(chip.textContent).toBe("src/a.ts");
+    expect(chip.closest("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: /src\/a\.ts/ })).toBeNull();
+    expect(screen.getAllByTestId(/^preview-file-/).map((el) => el.textContent)).toEqual([
+      "src/a.ts",
+      "b.ts",
+    ]);
   });
 
   it("renders the Hot Reload pill only while the toast is live", () => {
@@ -229,7 +229,7 @@ describe("LivePreviewPanel", () => {
 
     rerender(
       <I18nProvider language="zh-CN">
-        <LivePreviewPanel state={makeState()} processes={[]} onJumpToDiff={vi.fn()} />
+        <LivePreviewPanel state={makeState()} processes={[]} />
       </I18nProvider>,
     );
     expect(screen.queryByTestId("preview-hot-reload")).toBeNull();
@@ -262,7 +262,6 @@ describe("LivePreviewPanel", () => {
         <LivePreviewPanel
           state={makeState({ reloadNonce: 0 })}
           processes={[]}
-          onJumpToDiff={vi.fn()}
         />
       </I18nProvider>,
     );
@@ -274,7 +273,6 @@ describe("LivePreviewPanel", () => {
         <LivePreviewPanel
           state={makeState({ reloadNonce: 1 })}
           processes={[]}
-          onJumpToDiff={vi.fn()}
         />
       </I18nProvider>,
     );
@@ -301,7 +299,6 @@ describe("LivePreviewPanel", () => {
         <LivePreviewPanel
           state={makeState({ viewport: "desktop" })}
           processes={[]}
-          onJumpToDiff={vi.fn()}
         />
       </I18nProvider>,
     );
@@ -331,7 +328,6 @@ describe("LivePreviewPanel", () => {
         <LivePreviewPanel
           state={makeState({ viewport: "auto" })}
           processes={[]}
-          onJumpToDiff={vi.fn()}
         />
       </I18nProvider>,
     );
@@ -372,7 +368,7 @@ describe("LivePreviewPanel", () => {
 
   it("disables replay controls and explains why while a turn is running", () => {
     const state = makeState({ steps: [step(1, ["a.ts"]), step(2, ["b.ts"])] });
-    renderPanel(state, [], vi.fn(), true);
+    renderPanel(state, [], true);
 
     const playBtn = screen.getByTestId("preview-play") as HTMLButtonElement;
     const progress = screen.getByTestId("preview-progress") as HTMLInputElement;

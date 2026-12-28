@@ -118,7 +118,6 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     pub(crate) permission_timeout: Duration,
     pub(crate) perm_seq: &'a Arc<AtomicU64>,
     pub(crate) theme: &'a crate::theme_tool::ThemeHandle,
-    pub(crate) git_diff: &'a crate::git_diff_tool::GitDiffHandle,
     pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
     /// 本进程正在驱动的父会话表（旁问来源）。`None` = 宿主无旁问能力。
     pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
@@ -316,7 +315,6 @@ where
             self.permission_timeout,
             self.perm_seq,
             self.theme,
-            self.git_diff,
             self.workspaces,
             // 驱动会话不带 model_ref;生效串取自上面实际建出的 agent,与
             // `thread/start`/`thread/resume` 同口径。
@@ -684,7 +682,6 @@ where
             self.permission_timeout,
             self.perm_seq,
             self.theme,
-            self.git_diff,
             self.workspaces,
             model,
             None,

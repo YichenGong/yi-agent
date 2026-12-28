@@ -289,15 +289,6 @@ pub struct ThreadCompactResult {
     pub after_tokens: Option<u64>,
 }
 
-/// `thread/diff/read` 的 `commit` / `path` 分支应答体。
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase")]
-pub struct DiffTextResult {
-    pub unified_diff: String,
-    pub truncated: bool,
-}
-
 /// `agent/children/list` 的应答体。
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
@@ -716,7 +707,6 @@ mod tests {
             role: None,
             content_epoch: 0,
             last_item_id: None,
-            anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
             last_input_at: 0,
@@ -908,18 +898,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&failed).unwrap(),
             json!({"status":"failed","error":"boom"})
-        );
-    }
-
-    #[test]
-    fn diff_text_result_uses_camel_case() {
-        let d = DiffTextResult {
-            unified_diff: "x".into(),
-            truncated: false,
-        };
-        assert_eq!(
-            serde_json::to_value(&d).unwrap(),
-            json!({"unifiedDiff":"x","truncated":false})
         );
     }
 

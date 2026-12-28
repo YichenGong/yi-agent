@@ -90,7 +90,6 @@ export interface ThreadSelectionDeps {
   captureTranscriptRef: { current: (() => void) | null };
   clientRef: { current: RpcClient | null };
   confirmedHistory: { current: WeakSet<Session> };
-  diff: { resetThreadDiff: () => void };
   evictIdleTranscripts: (keepIds: readonly string[]) => void;
   evictedTranscripts: { current: Set<string> };
   failSync: (id: string, error: string) => void;
@@ -185,7 +184,7 @@ export interface ThreadSelection {
 export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
   const {
     activeSlotRef, adoptReadItems, bumpNavRev, cacheMetaRef, cachedAt,
-    captureTranscriptRef, clientRef, confirmedHistory, diff,
+    captureTranscriptRef, clientRef, confirmedHistory,
     evictIdleTranscripts, evictedTranscripts, failSync,
     flushContent, getContentStore, inFlightResume, isEvictedAndEmpty, isMobile,
     kanbanProject, markThreadRead, pendingResumes, persistedFp, prefillFromCache,
@@ -263,7 +262,6 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
       // 先失效再收栏，任何在途回包都不会落进新会话的视图。
       trace.controller.close();
       sess.setPanelOpen(false);
-      diff.resetThreadDiff();
     }
     // 换会话的落盘（`store.select` 与各 `setX`）已各自通知订阅者；
     // `sess.setPanelOpen` 是 `useState` setter。故无需全局 `force`。
@@ -540,7 +538,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
       // 建出完整 agent 运行环境（系统提示词、工具、MCP、工作区）并把整条长历史切片
       // 回放——用户只是想看一眼最近几条消息，却要等完整初始化 + 全量中继传输。
       // 改为只读尾部：一条有界的 `thread/readItems({ limit })`，零运行环境开销；
-      // 运行环境留到用户真正要发消息/看 diff 时再轻量激活（`ensureRuntimeActive`）。
+      // 运行环境留到用户真正要发消息/看子任务时再轻量激活（`ensureRuntimeActive`）。
       //
       // 只有**真正冷**的会话走这里：命中缓存（`none`）的会话上方已置 warm 并做过
       // 静默尾部补齐，不能再被这里当成冷开——那会用一次范围受限的尾部读覆盖掉
@@ -1016,7 +1014,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
    * 轻量激活运行环境（spec §3.5）。
    *
    * 手机端冷开只读历史时**不**建 agent；只有用户真正要做依赖它的动作（发消息、
-   * 看 diff、看子任务）时才发一次 `thread/resume({ skipHistory: true })`——建环境
+   * 看子任务）时才发一次 `thread/resume({ skipHistory: true })`——建环境
    * 但**跳过历史回放**，避免把已经读过的那段再传一遍。
    *
    * 返回 `true` 表示服务端现在持有这条会话的 agent，可以直接 `turn/start`。

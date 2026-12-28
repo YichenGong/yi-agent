@@ -2,12 +2,12 @@
  * 切到另一个环境（本机 ↔ 某台 SSH 服务器）的**唯一**入口。
  *
  * 为什么必须收口成一个函数：槽位是「这一屏所有内容属于哪台机器」这个前提，
- * 它牵动的不只是一个 ref——活动客户端、diff 归属、审批归属、记住的会话、
+ * 它牵动的不只是一个 ref——活动客户端、审批归属、记住的会话、
  * 侧栏列表、模型清单，任何一处漏改，用户就会在一台机器上看到另一台的会话。
  * 分散在几个点击处理里改，漏一处不会有编译错误，只会有「切过去看到别人的
  * 对话」。所以这里按依赖顺序一次做完。
  *
- * 幂等：target 已经是活动槽位时直接返回（点一下自己不该清 diff、不该重拉）。
+ * 幂等：target 已经是活动槽位时直接返回（点一下自己不该清正文、不该重拉）。
  *
  * 抽成 hook 只为止行数与职责：它是一段「按序执行的外部资源切换」，不持有
  * 渲染状态（所有记账都是 App 传入的 ref）。行为逐字搬移。
@@ -19,7 +19,6 @@ import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ApprovalRequest as ApprovalRequest_ } from "../lib/protocol";
 import type { RpcClient } from "../lib/rpc";
 import type { ThreadStore } from "../lib/threadStore";
-import type { useDiffState } from "./useDiffState";
 import type { useSessionState } from "./useSessionState";
 import type { ClientRegistry } from "../lib/clientRegistry";
 import type { TranscriptResidencyTracker } from "../lib/transcriptEviction";
@@ -42,7 +41,6 @@ export interface UseSlotSwitchingDeps {
     | "setCurrentId"
   >;
   store: ThreadStore;
-  diff: Pick<ReturnType<typeof useDiffState>, "resetThreadDiff">;
   residencyRef: { current: TranscriptResidencyTracker };
   evictedTranscripts: { current: Set<string> };
   pendingApprovalsRef: { current: Record<Slot, ApprovalRequest_[]> };
@@ -68,7 +66,6 @@ export function useSlotSwitching({
   syncActiveClientRef,
   sess,
   store,
-  diff,
   residencyRef,
   evictedTranscripts,
   pendingApprovalsRef,
@@ -128,10 +125,7 @@ export function useSlotSwitching({
       // 3) 活动客户端指向新槽位。必须在刷新列表**之前**：`refreshWorkspaces` /
       //    `refreshThreads` / `model/list` 都经 `rpc()` 读 `clientRef`。
       syncActiveClientRef.current();
-      // 4) diff 是有主的（槽位 + 会话）：切槽位即清空，否则新槽位会先闪一眼旧
-      //    槽位的 diff。
-      diff.resetThreadDiff();
-      //    正文 LRU 与回收标记同样有主：旧槽位的 id 在新槽位上是**另一条**会话
+      // 4) 正文 LRU 与回收标记有主：旧槽位的 id 在新槽位上是**另一条**会话
       //    （甚至不存在），留着旧槽位的顺序或标记只会错裁新槽位的正文或误降级读路径。
       residencyRef.current.clear();
       evictedTranscripts.current.clear();
@@ -204,6 +198,6 @@ export function useSlotSwitching({
         store.setApproval(popped);
       }
     },
-    [diff, sess, store],
+    [sess, store],
   );
 }

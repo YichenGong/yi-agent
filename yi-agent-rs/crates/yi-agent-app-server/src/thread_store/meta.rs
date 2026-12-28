@@ -78,12 +78,6 @@ pub struct ThreadMeta {
     /// 旧 meta 缺字段一律读成 `None`(零迁移)。
     #[serde(default)]
     pub role: Option<String>,
-    /// 会话起点：`thread/start` 时的 `HEAD` sha。默认 diff 基准用它。
-    ///
-    /// `None` = 建会话时不是 git 仓库，或该 meta 早于本字段（**不回填**：读操作
-    /// 不产生写入，也不引入「首次打开时锚点 = 此刻」这种与「会话开始」不同的语义）。
-    #[serde(default)]
-    pub anchor_sha: Option<String>,
     /// 该会话**可见内容集合**的世代。只有会改变服务端 item 集合的操作才递增
     /// ——今天仅 `thread/clear`（`compact` 不递增：它落盘时 items 为空、历史
     /// item 分毫未动，见 spec §1.2）。旧 meta 缺字段必须解释为 0。

@@ -4,7 +4,6 @@ import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
 import type { useSettingsState } from "./useSettingsState";
 import type { useSessionState } from "./useSessionState";
-import type { useDiffState } from "./useDiffState";
 import type { useProcessState } from "./useProcessState";
 import type { SubagentRailStore } from "../lib/subagents";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
@@ -53,7 +52,6 @@ function isPreviewStep(v: unknown): v is PreviewStep {
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
-type DiffState = ReturnType<typeof useDiffState>;
 type ProcessState = ReturnType<typeof useProcessState>;
 
 /**
@@ -75,7 +73,6 @@ export interface NotificationRouterDeps {
   activeSlotRef: React.MutableRefObject<Slot>;
   sess: SessionState;
   prefs: SettingsState;
-  diff: DiffState;
   proc: ProcessState;
   railStore: SubagentRailStore;
   store: ThreadStore;
@@ -130,16 +127,6 @@ export interface NotificationRouterDeps {
    */
   trace: SubagentTraceController;
   /**
-   * Tab 的唯一入口。
-   *
-   * 直接调 `sess.setDetailTab` 会漏掉「离开子 agent Tab 先失效预览」这一步，
-   * 于是模型推来的 `ui/gitDiff/focus` 与用户点击会得到两种行为。所有生产调用点
-   * 都走这里，Tab 的副作用只有一处。
-   */
-  changeDetailTab: (
-    tab: "subagents" | "diff" | "processes" | "inference",
-  ) => void;
-  /**
    * 后台槽位（非活动）到达的审批请求。
    *
    * 不弹当前对话框——那会让用户在本地界面上批准一台远端服务器的命令，而对话框
@@ -166,7 +153,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     activeSlotRef,
     sess,
     prefs,
-    diff,
     proc,
     railStore,
     store,
@@ -182,7 +168,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     scheduleReconnect,
     acceptSideNotification,
     trace,
-    changeDetailTab,
     setListSynced,
     onBackgroundApproval,
     inferenceTelemetry,
@@ -498,32 +483,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
               (n.params.reasoning_capabilities as
                 ReasoningCapabilities | null | undefined) ?? null,
           });
-          return;
-        }
-        if (n.method === "ui/gitDiff/focus") {
-          // 模型通过 `show_git_diff` 工具要求聚焦某会话的 diff：`threadId` 可为
-          // null（=当前会话），闭包里读不到最新 state，故回退到 ref。
-          const target = n.params.threadId ?? sess.currentIdRef.current;
-          // 只认当前会话。推送给的是**别人**的 diff 时，直接不产生效果——面板
-          // 不打开、Tab 不改、提示语/基准不落，一次 `thread/diff/read` 都不发。
-          // 空看总好过错看：没有归属校验时，这条推送会把 `note` 挂到用户正看着
-          // 的另一条会话的 diff 上（用户看不到那处改动，却被一段提示指认，是
-          // 静默的错配）。`loadThreadDiff` 的归属门挡得住写入，但推送**本身**
-          // 不该先劫持当前视图，所以门设在这里。
-          if (target === null || target !== sess.currentIdRef.current) return;
-          changeDetailTab("diff");
-          sess.setPanelOpen(true);
-          // 提示语随快照走（见 `pendingNoteRef`）：此行只登记挂起值。
-          diff.setPendingDiffNote(n.params.note ?? null);
-          // 基准不再随通知携带（通知里已没有 `base`）：它现在由**帧**承载。
-          // 两条都取，各司其职：
-          //  - `loadViewFrame` 拿**模型给的命令帧**（`thread/view/read`）——focus 的
-          //    主角，头部命令条与三种原语都来自它；
-          //  - `loadThreadDiff` 仍拿结构化快照——它给的是 `commits/files` 列表与
-          //    汇总行的 `+X −Y`，也是**无帧**时的正文兜底（旧会话、纯结构化推送）。
-          // 帧到了就由帧渲染正文（`GitDiffView`），没到就退回这份快照。
-          void diff.loadViewFrame(target);
-          void diff.loadThreadDiff(target);
           return;
         }
         if (n.method === "agent/trace/event") {
