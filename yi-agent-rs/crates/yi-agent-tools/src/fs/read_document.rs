@@ -662,17 +662,14 @@ mod tests {
     }
 
     #[test]
-    fn repair_folds_radical_codepoints_to_han() {
+    fn repair_folds_radical_codepoints_and_expands_ucd_ranges_to_han() {
         // 这三个码位来自 spike 实测：PDF 的 ToUnicode CMap 把字形映到部首区。
         assert_eq!(repair_cjk("增⻓"), "增长"); // U+2ED3 -> U+957F
         assert_eq!(repair_cjk("第⼆⻚"), "第二页"); // U+2F02/U+2EDA -> U+4E8C/U+9875
         assert_eq!(repair_cjk("⻛险"), "风险"); // U+2EDB -> U+98CE
-    }
-
-    /// UCD 表的区间行（`SRC..SRC2 ; DST`）必须展开成逐个码位；这些码位 NFKC 不折叠，
-    /// 漏掉就会原样进入 agent 输出（与 `⻓` U+2ED3 同一缺陷类）。
-    #[test]
-    fn repair_expands_ucd_range_lines() {
+        assert_eq!(repair_cjk("季度经营分析报告"), "季度经营分析报告");
+        // UCD 表的区间行（`SRC..SRC2 ; DST`）必须展开成逐个码位；这些码位 NFKC 不折叠，
+        // 漏掉就会原样进入 agent 输出（与 `⻓` U+2ED3 同一缺陷类）。
         // 下面是 5 条区间行各自的端点。
         assert_eq!(repair_cjk("\u{2E8C}"), "\u{5C0F}"); // 2E8C..2E8D ; 5C0F
         assert_eq!(repair_cjk("\u{2E8D}"), "\u{5C0F}");
@@ -684,11 +681,6 @@ mod tests {
         assert_eq!(repair_cjk("\u{2ECE}"), "\u{8FB6}");
         assert_eq!(repair_cjk("\u{31D2}"), "\u{4E3F}"); // 31D2..31D3 ; 4E3F
         assert_eq!(repair_cjk("\u{31D3}"), "\u{4E3F}");
-    }
-
-    #[test]
-    fn repair_leaves_plain_han_untouched() {
-        assert_eq!(repair_cjk("季度经营分析报告"), "季度经营分析报告");
     }
 
     #[test]
@@ -747,17 +739,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_a_page_beyond_the_document() {
+    async fn rejects_out_of_range_and_invalid_pages_specs() {
         let tmp = TempDir::new().unwrap();
         std::fs::copy(fixture("cn-report.pdf"), tmp.path().join("cn-report.pdf")).unwrap();
 
-        let result = tool(&tmp)
+        // 越界页必须报错，不能伪装成「扫描件」。
+        let beyond = tool(&tmp)
             .call(serde_json::json!({ "path": "cn-report.pdf", "pages": "99" }))
             .await;
-        let text = format!("{result:?}");
-        // 越界页必须报错，不能伪装成「扫描件」。
-        assert!(text.contains("does not exist"), "got: {text}");
-        assert!(!text.contains("扫描"), "must not look like a scan: {text}");
+        let beyond_text = format!("{beyond:?}");
+        assert!(
+            beyond_text.contains("does not exist"),
+            "out-of-range page: got: {beyond_text}"
+        );
+        assert!(
+            !beyond_text.contains("扫描"),
+            "out-of-range page must not look like a scan: {beyond_text}"
+        );
+
+        let invalid = tool(&tmp)
+            .call(serde_json::json!({ "path": "cn-report.pdf", "pages": "9-2" }))
+            .await;
+        let invalid_text = format!("{invalid:?}");
+        assert!(
+            invalid_text.contains("invalid pages spec"),
+            "invalid pages spec: got: {invalid_text}"
+        );
     }
 
     #[tokio::test]
@@ -839,18 +846,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_an_invalid_pages_spec() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::copy(fixture("cn-report.pdf"), tmp.path().join("cn-report.pdf")).unwrap();
-
-        let result = tool(&tmp)
-            .call(serde_json::json!({ "path": "cn-report.pdf", "pages": "9-2" }))
-            .await;
-        let text = format!("{result:?}");
-        assert!(text.contains("invalid pages spec"), "got: {text}");
-    }
-
-    #[tokio::test]
     async fn reports_non_utf8_text_document() {
         let tmp = TempDir::new().unwrap();
         // 0xFF 不在合法 UTF-8 中；无扩展名路径走纯文本分支。
@@ -864,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn name_and_metadata() {
+    fn name_metadata_and_schema_expose_sheet_and_rows() {
         let tmp = TempDir::new().unwrap();
         let tool = tool(&tmp);
         assert_eq!(tool.name(), "read_document");
@@ -872,6 +867,12 @@ mod tests {
         assert!(meta.read_only);
         assert!(!meta.requires_confirmation);
         assert_eq!(meta.source, ToolSource::Builtin);
+        let schema = tool.schema();
+        let props = schema["properties"].as_object().expect("properties object");
+        let sheet = props.get("sheet").expect("missing sheet property");
+        assert_eq!(sheet["type"], "string");
+        let rows = props.get("rows").expect("missing rows property");
+        assert_eq!(rows["type"], "string");
     }
 
     // ---- spreadsheet (Task 2) fixture ----
@@ -1010,18 +1011,6 @@ mod tests {
         assert!(result.is_error, "invalid rows spec must be an error");
         let text = format!("{result:?}");
         assert!(text.contains("invalid rows spec"), "got: {text}");
-    }
-
-    #[test]
-    fn schema_exposes_sheet_and_rows_properties() {
-        let tmp = TempDir::new().unwrap();
-        let tool = tool(&tmp);
-        let schema = tool.schema();
-        let props = schema["properties"].as_object().expect("properties object");
-        let sheet = props.get("sheet").expect("missing sheet property");
-        assert_eq!(sheet["type"], "string");
-        let rows = props.get("rows").expect("missing rows property");
-        assert_eq!(rows["type"], "string");
     }
 
     #[test]

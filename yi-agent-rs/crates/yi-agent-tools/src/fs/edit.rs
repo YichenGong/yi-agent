@@ -152,7 +152,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edit_unique_match() {
+    async fn edit_handles_core_file_cases() {
+        // edit: unique match, then no match / multiple matches / empty / same all error.
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("file.txt"), "hello world").unwrap();
         let tool = make_tool(&tmp);
@@ -163,69 +164,29 @@ mod tests {
                 "new_string": "goodbye"
             }))
             .await;
-        assert!(!result.is_error);
-        let written = fs::read_to_string(tmp.path().join("file.txt")).unwrap();
-        assert_eq!(written, "goodbye world");
-    }
+        assert!(!result.is_error, "unique edit must succeed: {result:?}");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("file.txt")).unwrap(),
+            "goodbye world"
+        );
 
-    #[tokio::test]
-    async fn edit_no_match() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "hello world").unwrap();
-        let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({
-                "path": "file.txt",
-                "old_string": "missing",
-                "new_string": "x"
-            }))
-            .await;
-        assert!(result.is_error);
-    }
-
-    #[tokio::test]
-    async fn edit_multiple_matches() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "foo foo foo").unwrap();
-        let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({
-                "path": "file.txt",
-                "old_string": "foo",
-                "new_string": "bar"
-            }))
-            .await;
-        assert!(result.is_error);
-    }
-
-    #[tokio::test]
-    async fn edit_empty_old_string() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "hi").unwrap();
-        let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({
-                "path": "file.txt",
-                "old_string": "",
-                "new_string": "x"
-            }))
-            .await;
-        assert!(result.is_error);
-    }
-
-    #[tokio::test]
-    async fn edit_same_strings() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "hi").unwrap();
-        let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({
-                "path": "file.txt",
-                "old_string": "hi",
-                "new_string": "hi"
-            }))
-            .await;
-        assert!(result.is_error);
+        for (name, initial, old_string, new_string) in [
+            ("no_match", "hello world", "missing", "x"),
+            ("multiple_matches", "foo foo foo", "foo", "bar"),
+            ("empty_old_string", "hi", "", "x"),
+            ("same_strings", "hi", "hi", "hi"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            fs::write(tmp.path().join("file.txt"), initial).unwrap();
+            let result = make_tool(&tmp)
+                .call(serde_json::json!({
+                    "path": "file.txt",
+                    "old_string": old_string,
+                    "new_string": new_string
+                }))
+                .await;
+            assert!(result.is_error, "edit case {name} must be an error");
+        }
     }
 
     #[tokio::test]

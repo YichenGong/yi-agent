@@ -286,36 +286,6 @@ mod tests {
     }
 
     #[test]
-    fn wrap_command_checks_filesystem_provider() {
-        let wrapped = wrap_powershell_script("Write-Output 'hi'");
-        assert!(
-            wrapped.contains("(Get-Location).Provider.Name -eq 'FileSystem'"),
-            "wrapped script must gate the sentinel on the FileSystem provider: {wrapped}"
-        );
-        assert!(
-            wrapped.contains("(Get-Location).ProviderPath"),
-            "wrapped script must report the filesystem provider path: {wrapped}"
-        );
-    }
-
-    #[test]
-    fn cwd_sentinel_filter_strips_inline_sentinel_without_trailing_newline() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"hi__YI_AGENT_CWD_SENTINEL__:C:\\tmp\\repo\r\n");
-        out.extend(filter.finish());
-        assert_eq!(out, b"hi");
-    }
-
-    #[test]
-    fn cwd_sentinel_filter_handles_sentinel_split_across_chunks() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"hi__YI_AGENT_");
-        out.extend(filter.push(b"CWD_SENTINEL__:C:\\repo\r\n"));
-        out.extend(filter.finish());
-        assert_eq!(out, b"hi");
-    }
-
-    #[test]
     fn should_persist_cwd_rejects_nonexistent_psdrive_path() {
         assert!(!is_valid_filesystem_cwd(std::path::Path::new("Env:\\")));
         assert!(!is_valid_filesystem_cwd(std::path::Path::new("HKLM:\\")));
@@ -328,21 +298,59 @@ mod tests {
     }
 
     #[test]
-    fn windows_wrap_script_sets_utf8_and_emits_sentinel() {
+    fn windows_wrap_script_pins_utf8_sentinel_and_exit_contract() {
         let wrapped = wrap_powershell_script("Write-Output 'hi'");
+        assert!(
+            wrapped.contains("(Get-Location).Provider.Name -eq 'FileSystem'"),
+            "wrapped script must gate the sentinel on the FileSystem provider: {wrapped}"
+        );
+        assert!(
+            wrapped.contains("(Get-Location).ProviderPath"),
+            "wrapped script must report the filesystem provider path: {wrapped}"
+        );
         assert!(wrapped.contains("UTF8Encoding"));
         assert!(wrapped.contains("Write-Output 'hi'"));
         assert!(wrapped.contains(CWD_SENTINEL_PREFIX));
         assert!(wrapped.contains("exit $yi_rc"));
-    }
 
-    #[test]
-    fn windows_wrap_script_without_sentinel_keeps_utf8_and_exit_code() {
-        let wrapped = wrap_powershell_script_with("Write-Output 'hi'", false);
-        assert!(wrapped.contains("UTF8Encoding"));
-        assert!(wrapped.contains("Write-Output 'hi'"));
-        assert!(!wrapped.contains(CWD_SENTINEL_PREFIX));
-        assert!(wrapped.contains("exit $yi_rc"));
+        let without_sentinel = wrap_powershell_script_with("Write-Output 'hi'", false);
+        assert!(without_sentinel.contains("UTF8Encoding"));
+        assert!(without_sentinel.contains("Write-Output 'hi'"));
+        assert!(!without_sentinel.contains(CWD_SENTINEL_PREFIX));
+        assert!(without_sentinel.contains("exit $yi_rc"));
+
+        let commented = wrap_powershell_script("Write-Output ok # trailing comment");
+        let lines: Vec<&str> = commented.lines().collect();
+        let command_index = lines
+            .iter()
+            .position(|line| *line == "Write-Output ok # trailing comment")
+            .expect("command must be on its own line");
+        assert!(
+            lines[command_index - 1].starts_with("try {"),
+            "try block must open on the previous line: {commented}"
+        );
+        assert!(
+            lines[command_index + 1].starts_with("} finally {"),
+            "finally must start after the command line: {commented}"
+        );
+
+        let exit_code = wrap_powershell_script_with("Write-Output ok", false);
+        assert!(exit_code.contains("$global:LASTEXITCODE = $null;"));
+        let ok_capture = exit_code
+            .find("$yi_ok = $?;")
+            .expect("must capture $? after the command");
+        let exit_branch = exit_code
+            .find("if (-not $yi_ok)")
+            .expect("must branch on $yi_ok first");
+        assert!(
+            ok_capture < exit_branch,
+            "pipeline success must be captured before computing the exit code"
+        );
+        // The `$?`-false branch consults $LASTEXITCODE, the `$?`-true branch
+        // uses $LASTEXITCODE only when it is set.
+        assert!(exit_code.contains(
+            "if (-not $yi_ok) { if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } } elseif ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }"
+        ));
     }
 
     #[test]
@@ -357,45 +365,6 @@ mod tests {
         } else {
             assert_eq!(program, "sh");
         }
-    }
-
-    #[test]
-    fn windows_wrap_script_puts_command_on_its_own_line() {
-        let wrapped = wrap_powershell_script("Write-Output ok # trailing comment");
-        let lines: Vec<&str> = wrapped.lines().collect();
-        let command_index = lines
-            .iter()
-            .position(|line| *line == "Write-Output ok # trailing comment")
-            .expect("command must be on its own line");
-        assert!(
-            lines[command_index - 1].starts_with("try {"),
-            "try block must open on the previous line: {wrapped}"
-        );
-        assert!(
-            lines[command_index + 1].starts_with("} finally {"),
-            "finally must start after the command line: {wrapped}"
-        );
-    }
-
-    #[test]
-    fn windows_wrap_script_prioritises_dollar_question_over_last_exit_code() {
-        let wrapped = wrap_powershell_script_with("Write-Output ok", false);
-        assert!(wrapped.contains("$global:LASTEXITCODE = $null;"));
-        let ok_capture = wrapped
-            .find("$yi_ok = $?;")
-            .expect("must capture $? after the command");
-        let exit_branch = wrapped
-            .find("if (-not $yi_ok)")
-            .expect("must branch on $yi_ok first");
-        assert!(
-            ok_capture < exit_branch,
-            "pipeline success must be captured before computing the exit code"
-        );
-        // The `$?`-false branch consults $LASTEXITCODE, the `$?`-true branch
-        // uses $LASTEXITCODE only when it is set.
-        assert!(wrapped.contains(
-            "if (-not $yi_ok) { if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } } elseif ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }"
-        ));
     }
 
     #[test]
@@ -449,6 +418,18 @@ mod tests {
                 name: "drops_split_partial_sentinel_prefix_at_eof",
                 chunks: &[b"ok\n__YI_AG"],
                 expected_per_push: &[b"ok\n"],
+                expected_finish: b"",
+            },
+            Case {
+                name: "strips_inline_sentinel_without_trailing_newline",
+                chunks: &[b"hi__YI_AGENT_CWD_SENTINEL__:C:\\tmp\\repo\r\n"],
+                expected_per_push: &[b"hi"],
+                expected_finish: b"",
+            },
+            Case {
+                name: "handles_inline_sentinel_split_across_chunks",
+                chunks: &[b"hi__YI_AGENT_", b"CWD_SENTINEL__:C:\\repo\r\n"],
+                expected_per_push: &[b"", b"hi"],
                 expected_finish: b"",
             },
         ];

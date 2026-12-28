@@ -1321,7 +1321,7 @@ mod extra_roots_tests {
     }
 
     #[test]
-    fn extra_roots_round_trip_and_default_to_empty() {
+    fn extra_roots_round_trip_default_to_empty_and_store_sql_null() {
         let (mut repository, task, _directory) = repository_with_one_task();
         assert_eq!(
             repository.task_extra_roots(&task).unwrap(),
@@ -1334,6 +1334,19 @@ mod extra_roots_tests {
             repository.task_extra_roots(&task).unwrap(),
             vec!["/tmp/a".to_string(), "/tmp/b".to_string()]
         );
+
+        // An empty set is stored as SQL `NULL`, so a row written by this code is
+        // indistinguishable from one that predates the column.
+        repository.set_task_extra_roots(&task, &[]).unwrap();
+        let stored: Option<String> = repository
+            .connection_for_test()
+            .query_row(
+                "SELECT extra_roots FROM tasks WHERE id = ?1",
+                params![task.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.is_none(), "empty roots must clear the column");
     }
 
     /// `NULL` is what every row written before this change carries, and what a
@@ -1357,26 +1370,6 @@ mod extra_roots_tests {
                 "stored value {stored:?} must read as an empty root set"
             );
         }
-    }
-
-    /// An empty set is stored as SQL `NULL`, so a row written by this code is
-    /// indistinguishable from one that predates the column.
-    #[test]
-    fn setting_no_roots_stores_sql_null() {
-        let (mut repository, task, _directory) = repository_with_one_task();
-        repository
-            .set_task_extra_roots(&task, &["/tmp/a".to_string()])
-            .unwrap();
-        repository.set_task_extra_roots(&task, &[]).unwrap();
-        let stored: Option<String> = repository
-            .connection_for_test()
-            .query_row(
-                "SELECT extra_roots FROM tasks WHERE id = ?1",
-                params![task.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(stored.is_none(), "empty roots must clear the column");
     }
 
     /// v21 adds a nullable `subagent_role` column. A database written before the
