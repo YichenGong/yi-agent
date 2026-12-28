@@ -77,10 +77,13 @@ fn run_git_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> 
         }
     };
 
-    // kill 后管道关闭，读线程随即收尾；先收输出再判超时，避免泄漏线程。
+    // 先判超时：超时路径的 stdout/stderr 会被直接丢弃，绝不能等在管道上的读线程。
+    // `kill` 只杀掉直接子进程；若它派生的孙进程仍持有管道写端（hooks / fsmonitor /
+    // filter 等），读线程的 `read_to_end` 会一直阻塞，join 它们会把超时变成无限挂起。
+    let status = status?;
+    // 正常退出：读线程随管道 EOF 收尾，等它们把输出抽完再返回。
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
-    let status = status?;
     Some(Output {
         status,
         stdout,
@@ -517,11 +520,15 @@ mod tests {
     }
 
     /// 超时分支：慢命令必须在超时后被杀掉并返回 `None`，绝不能等它自己结束。
+    ///
+    /// 命令里用 `sleep 8; true` 而不是 `sleep 8`：`/bin/sh` 常会把后者 exec 优化成
+    /// 直接跑 `sleep`，那样 `kill` 杀的就是 `sleep` 本身、管道立刻 EOF，测不出
+    /// 「孙进程仍持有管道写端」时 join 读线程把超时拖成无限挂起的缺陷。
     #[cfg(unix)]
     #[test]
     fn run_git_with_timeout_returns_none_when_command_exceeds_deadline() {
         let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "sleep 30"]);
+        cmd.args(["-c", "sleep 8; true"]);
         let started = Instant::now();
         let out = run_git_with_timeout(&mut cmd, Duration::from_millis(200));
         assert!(
@@ -529,8 +536,8 @@ mod tests {
             "a command exceeding the timeout must yield None"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "helper must kill the slow command instead of waiting for it to exit; elapsed {:?}",
+            started.elapsed() < Duration::from_secs(3),
+            "helper must return at the timeout without waiting on the grandchild holding the pipe; elapsed {:?}",
             started.elapsed()
         );
     }
