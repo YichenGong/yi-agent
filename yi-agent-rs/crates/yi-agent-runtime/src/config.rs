@@ -1186,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn tui_notification_settings_reach_runtime_config() {
+    fn tui_notification_and_title_settings_reach_runtime_config() {
         // 端到端钉子：写进 settings.json 的三个值必须真的出现在 RuntimeConfig
         // 上。缺了这条，字段名写错（比如 `tui.notification`）在编译期毫无反应，
         // 用户改了配置却永远拿默认值。
@@ -1197,73 +1197,46 @@ mod tests {
         instance.write_settings(
             r#"{"tui":{"notifications":"false","notification_method":"bel","notification_condition":"always"}}"#,
         );
-
         let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
             workdir: Some(instance.dir.path().to_path_buf()),
             ..Default::default()
         })
         .unwrap();
-
         assert!(!cfg.notifications);
         assert_eq!(cfg.notification_method, "bel");
         assert_eq!(cfg.notification_condition, "always");
-    }
 
-    #[test]
-    fn tui_notification_defaults_apply_when_absent() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 写得对:通知键缺省时默认开启 / auto / unfocused。
         let instance = IsolatedInstance::new();
         instance.write_settings(r#"{}"#);
-
         let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
             workdir: Some(instance.dir.path().to_path_buf()),
             ..Default::default()
         })
         .unwrap();
-
         assert!(cfg.notifications, "通知默认开启");
         assert_eq!(cfg.notification_method, "auto");
         assert_eq!(cfg.notification_condition, "unfocused");
-    }
 
-    #[test]
-    fn tui_terminal_title_reaches_runtime_config() {
-        // 端到端钉子：写进 settings.json 的值必须真的出现在 RuntimeConfig
-        // 上。缺了这条，字段名写错（比如 `tui.terminaltitle`）在编译期毫无
-        // 反应，用户改了配置却永远拿默认值。
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 写得对:terminal_title=false 必须抵达 RuntimeConfig。
         let instance = IsolatedInstance::new();
         instance.write_settings(r#"{"tui":{"terminal_title":"false"}}"#);
-
         let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
             workdir: Some(instance.dir.path().to_path_buf()),
             ..Default::default()
         })
         .unwrap();
-
         assert!(!cfg.terminal_title, "explicit false must reach the config");
-    }
 
-    #[test]
-    fn tui_terminal_title_defaults_apply_when_absent() {
         // 钉住 `!matches!(.., Some("false"))` 那行：键缺失时必须是 true。
         // 若有人写成 `== Some("true")`，这条会红。
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let instance = IsolatedInstance::new();
         instance.write_settings(r#"{}"#);
-
         let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
             workdir: Some(instance.dir.path().to_path_buf()),
             ..Default::default()
         })
         .unwrap();
-
         assert!(cfg.terminal_title, "标题默认开启");
     }
 
@@ -1351,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_sandbox_mode_covers_all_variants() {
+    fn parse_sandbox_mode_accepts_all_variants_and_rejects_invalid() {
         use clap::ValueEnum;
         for variant in yi_agent_tools::SandboxMode::value_variants() {
             let name = variant.to_possible_value().expect("has possible value");
@@ -1367,10 +1340,6 @@ mod tests {
                 Some(*variant)
             );
         }
-    }
-
-    #[test]
-    fn parse_sandbox_mode_rejects_invalid_input() {
         for value in ["", " ", "  \t", "bogus", "read_only", "workspace_write"] {
             assert_eq!(
                 parse_sandbox_mode(value),

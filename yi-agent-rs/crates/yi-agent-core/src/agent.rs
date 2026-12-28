@@ -3899,68 +3899,27 @@ mod tests {
         assert_eq!(merged.preserve_thinking, static_config.preserve_thinking);
     }
 
-    /// `merge_static_and_live` 只改用户图片上限与最大长边；`request_max_images`
-    /// 是模型探测上限，热快照不得覆盖，且合并后的生效张数是两者取小。
-    #[test]
-    fn merge_static_and_live_updates_vision_fields_without_clobbering_model_cap() {
-        let static_config = super::AgentConfig {
-            request_max_images: Some(10),
-            user_max_history_images: Some(9),
-            max_image_dimension: 2048,
-            ..super::AgentConfig::default()
-        };
-        let live = LiveAgentSnapshot {
-            revision: "rev".into(),
-            max_turns: None,
-            compact_threshold: None,
-            compact_user_budget_tokens: 1,
-            compact_tool_budget_tokens: 1,
-            system_prompt: None,
-            max_history_images: Some(4),
-            max_image_dimension: 640,
-        };
-
-        let merged = super::merge_static_and_live(&static_config, Some(&live));
-
-        assert_eq!(merged.user_max_history_images, Some(4));
-        assert_eq!(merged.max_image_dimension, 640);
-        assert_eq!(
-            merged.request_max_images,
-            Some(10),
-            "the model probe cap must survive a live snapshot"
-        );
-        assert_eq!(
-            merged.effective_request_max_images(),
-            Some(4),
-            "effective cap is min(user, model)"
-        );
-    }
-
-    /// `min(user, model)` 的四种组合；两者都缺时为 `None`（不裁剪）。
-    #[test]
-    fn effective_max_images_takes_the_smaller_of_user_and_model() {
-        assert_eq!(super::effective_max_images(Some(10), Some(5)), Some(5));
-        assert_eq!(super::effective_max_images(Some(2), Some(5)), Some(2));
-        assert_eq!(super::effective_max_images(Some(4), None), Some(4));
-        assert_eq!(super::effective_max_images(None, Some(6)), Some(6));
-        assert_eq!(super::effective_max_images(None, None), None);
-    }
-
     /// `None` must be a pure clone: the static agent's request stays identical.
+    /// Also pins the `min(user, model)` combination matrix and the live-snapshot
+    /// semantics: `None` prompt clears the static prompt; vision fields update
+    /// without clobbering the model probe cap.
     #[test]
-    fn merge_without_live_snapshot_is_the_static_config() {
+    fn merge_static_and_live_matrix() {
+        // None snapshot = pure clone of the static config.
         let static_config = super::AgentConfig::default();
         let merged = super::merge_static_and_live(&static_config, None);
         assert_eq!(merged.system_prompt, static_config.system_prompt);
         assert_eq!(merged.max_turns, static_config.max_turns);
         assert_eq!(merged.model, static_config.model);
-    }
 
-    /// `None` inside a present snapshot means "resolved to no user segment",
-    /// not "keep the static value": the runtime already applied the full
-    /// override > env > settings > default chain.
-    #[test]
-    fn live_snapshot_none_prompt_clears_the_static_prompt() {
+        // `min(user, model)` combinations; both absent = None (no truncation).
+        assert_eq!(super::effective_max_images(Some(10), Some(5)), Some(5));
+        assert_eq!(super::effective_max_images(Some(2), Some(5)), Some(2));
+        assert_eq!(super::effective_max_images(Some(4), None), Some(4));
+        assert_eq!(super::effective_max_images(None, Some(6)), Some(6));
+        assert_eq!(super::effective_max_images(None, None), None);
+
+        // None prompt inside a present snapshot clears the static prompt.
         let static_config = super::AgentConfig {
             system_prompt: Some("static-prompt".into()),
             ..super::AgentConfig::default()
@@ -3979,6 +3938,37 @@ mod tests {
         assert_eq!(merged.system_prompt, None);
         assert_eq!(merged.max_turns, None);
         assert_eq!(merged.compact_threshold, None);
+
+        // Vision fields update without clobbering the model cap.
+        let static_config = super::AgentConfig {
+            request_max_images: Some(10),
+            user_max_history_images: Some(9),
+            max_image_dimension: 2048,
+            ..super::AgentConfig::default()
+        };
+        let live = LiveAgentSnapshot {
+            revision: "rev".into(),
+            max_turns: None,
+            compact_threshold: None,
+            compact_user_budget_tokens: 1,
+            compact_tool_budget_tokens: 1,
+            system_prompt: None,
+            max_history_images: Some(4),
+            max_image_dimension: 640,
+        };
+        let merged = super::merge_static_and_live(&static_config, Some(&live));
+        assert_eq!(merged.user_max_history_images, Some(4));
+        assert_eq!(merged.max_image_dimension, 640);
+        assert_eq!(
+            merged.request_max_images,
+            Some(10),
+            "the model probe cap must survive a live snapshot"
+        );
+        assert_eq!(
+            merged.effective_request_max_images(),
+            Some(4),
+            "effective cap is min(user, model)"
+        );
     }
 
     use super::*;
@@ -5657,23 +5647,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_tracks_and_clears_last_input_tokens() {
-        let mut session = Session::new();
-        assert_eq!(session.last_input_tokens(), None);
-        session.set_last_input_tokens(Some(160_000));
-        assert_eq!(session.last_input_tokens(), Some(160_000));
-        session.set_last_input_tokens(None);
-        assert_eq!(session.last_input_tokens(), None);
-    }
-
-    #[tokio::test]
-    async fn session_basic_ops() {
+    async fn session_basic_ops_and_last_input_tracking() {
         let mut s = Session::new();
         assert!(s.is_empty());
         s.push(Message::user("hi"));
         assert_eq!(s.len(), 1);
         s.truncate(0);
         assert!(s.is_empty());
+
+        let mut session = Session::new();
+        assert_eq!(session.last_input_tokens(), None);
+        session.set_last_input_tokens(Some(160_000));
+        assert_eq!(session.last_input_tokens(), Some(160_000));
+        session.set_last_input_tokens(None);
+        assert_eq!(session.last_input_tokens(), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -8163,14 +8150,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn default_think_idle_timeout_matches_300s_http_read_timeout() {
-        assert_eq!(
-            AgentConfig::default().think_idle_timeout,
-            Some(std::time::Duration::from_secs(300)),
-        );
-    }
-
     /// When the provider stream emits a TextDelta then stalls (no Stop event),
     /// the agent must not hang forever. It should detect the idle stall and
     /// emit a terminal event (Done or Error) within a bounded time.
@@ -8358,16 +8337,6 @@ mod tests {
         assert!(
             !events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
             "a cancelled run must not also report Done"
-        );
-    }
-
-    #[test]
-    fn agent_config_defaults_stall_retry_policy() {
-        let config = AgentConfig::default();
-        assert_eq!(config.think_stall_retry_limit, 3);
-        assert_eq!(
-            config.think_stall_backoff_base,
-            std::time::Duration::from_secs(2)
         );
     }
 
@@ -8708,11 +8677,23 @@ mod tests {
     }
 
     #[test]
-    fn agent_config_has_compact_fields() {
+    fn agent_config_defaults_matrix() {
         let config = AgentConfig::default();
+        // Compact fields.
         assert!(config.compact_threshold.is_some());
         assert_eq!(config.compact_user_budget_tokens, 20_000);
         assert_eq!(config.compact_tool_budget_tokens, 12_000);
+        // Stall retry policy.
+        assert_eq!(config.think_stall_retry_limit, 3);
+        assert_eq!(
+            config.think_stall_backoff_base,
+            std::time::Duration::from_secs(2)
+        );
+        // Think idle timeout matches the 300s HTTP read timeout.
+        assert_eq!(
+            config.think_idle_timeout,
+            Some(std::time::Duration::from_secs(300)),
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9103,27 +9084,20 @@ mod tests {
     }
 
     #[test]
-    fn default_system_prompt_contains_identity_and_strategy() {
+    fn default_system_prompt_contract() {
         let prompt = AgentConfig::default_system_prompt();
+        // Identity + strategy.
         assert!(prompt.contains("yi-agent"));
         assert!(prompt.contains("Gong Yichen"));
         assert!(prompt.contains("minimizing round-trips"));
         assert!(prompt.contains("MULTIPLE tool calls"));
         assert!(prompt.contains("&&"));
-    }
-
-    #[test]
-    fn default_system_prompt_discourages_unbounded_glob() {
-        let prompt = AgentConfig::default_system_prompt();
+        // Unbounded glob is discouraged.
         assert!(prompt.contains("glob({\"path\":\".\",\"pattern\":\"**/*\"})"));
         assert!(prompt.contains("rg --files"));
         assert!(prompt.contains("target/"));
         assert!(prompt.contains(".worktrees/"));
-    }
-
-    #[test]
-    fn default_system_prompt_requires_progress_narration() {
-        let prompt = AgentConfig::default_system_prompt();
+        // Progress narration section.
         assert!(
             prompt.contains("Progress narration:"),
             "prompt must name the narration section so a reviewer can find it"
@@ -9144,11 +9118,7 @@ mod tests {
             prompt.contains("in the language the user writes in"),
             "narration must follow the user's language"
         );
-    }
-
-    #[test]
-    fn default_system_prompt_asks_for_a_single_reconnaissance_pass() {
-        let prompt = AgentConfig::default_system_prompt();
+        // Single reconnaissance pass.
         assert!(
             prompt.contains("Reconnoitre before editing"),
             "prompt must name the reconnaissance rule so a reviewer can find it"
@@ -9239,12 +9209,43 @@ mod tests {
     }
 
     #[test]
-    fn agent_config_custom_system_prompt_overrides_default() {
+    fn agent_config_custom_values_matrix() {
         let config = AgentConfig {
             system_prompt: Some("be brief".into()),
             ..Default::default()
         };
         assert_eq!(config.system_prompt.as_deref(), Some("be brief"));
+
+        let config = AgentConfig {
+            model: "custom-model".into(),
+            system_prompt: Some("be brief".into()),
+            max_turns: Some(50),
+            gen_params: GenParams {
+                temperature: Some(0.7),
+                max_tokens: Some(4096),
+                ..Default::default()
+            },
+            compact_threshold: Some(50_000),
+            compact_user_budget_tokens: 20_000,
+            compact_tool_budget_tokens: 12_000,
+            think_idle_timeout: None,
+            think_stall_retry_limit: 0,
+            think_stall_backoff_base: std::time::Duration::from_secs(1),
+            provider_error_retry_limit: 3,
+            request_body_soft_limit: 2 * 1024 * 1024,
+            request_body_hard_limit: 8 * 1024 * 1024,
+            request_keep_full_images: 3,
+            request_max_images: Some(3),
+            user_max_history_images: None,
+            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
+            image_downscaler: None,
+            preserve_thinking: true,
+            persistent_mode: None,
+            persistent_mode_gate: None,
+        };
+        assert_eq!(config.model, "custom-model");
+        assert_eq!(config.max_turns, Some(50));
+        assert_eq!(config.gen_params.temperature, Some(0.7));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9286,40 +9287,6 @@ mod tests {
         let guard = provider.0.lock().unwrap();
         let seen = guard.as_ref().expect("provider was called");
         assert_eq!(seen.system.as_deref(), Some("refreshed"));
-    }
-
-    #[test]
-    fn agent_config_custom_values() {
-        let config = AgentConfig {
-            model: "custom-model".into(),
-            system_prompt: Some("be brief".into()),
-            max_turns: Some(50),
-            gen_params: GenParams {
-                temperature: Some(0.7),
-                max_tokens: Some(4096),
-                ..Default::default()
-            },
-            compact_threshold: Some(50_000),
-            compact_user_budget_tokens: 20_000,
-            compact_tool_budget_tokens: 12_000,
-            think_idle_timeout: None,
-            think_stall_retry_limit: 0,
-            think_stall_backoff_base: std::time::Duration::from_secs(1),
-            provider_error_retry_limit: 3,
-            request_body_soft_limit: 2 * 1024 * 1024,
-            request_body_hard_limit: 8 * 1024 * 1024,
-            request_keep_full_images: 3,
-            request_max_images: Some(3),
-            user_max_history_images: None,
-            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
-            image_downscaler: None,
-            preserve_thinking: true,
-            persistent_mode: None,
-            persistent_mode_gate: None,
-        };
-        assert_eq!(config.model, "custom-model");
-        assert_eq!(config.max_turns, Some(50));
-        assert_eq!(config.gen_params.temperature, Some(0.7));
     }
 
     #[test]
@@ -10327,7 +10294,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_judge_prefers_measured_prompt_plus_next_reply() {
+    fn compact_judge_tokens_matrix() {
         let mut session = Session::new();
         session.set_last_input_tokens(Some(1000));
         session.set_last_output_tokens(Some(200));
@@ -10337,17 +10304,11 @@ mod tests {
             Some(1200),
             "实测值优先，且要带上下一轮会多出来的那条回复"
         );
-    }
 
-    #[test]
-    fn compact_judge_falls_back_to_the_local_estimate() {
         let mut session = Session::new();
         session.set_last_request_estimate(Some(5000));
         assert_eq!(session.compact_judge_tokens(), Some(5000));
-    }
 
-    #[test]
-    fn compact_judge_is_none_without_any_measurement() {
         assert_eq!(Session::new().compact_judge_tokens(), None);
     }
 

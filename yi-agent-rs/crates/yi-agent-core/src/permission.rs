@@ -413,16 +413,12 @@ bash = true
     }
 
     #[test]
-    fn decision_variants_construct() {
+    fn decision_and_permission_kind_construct() {
         assert_eq!(Decision::AllowOnce, Decision::AllowOnce);
         assert_eq!(
             Decision::AlwaysAllowPrefix("git push".to_string()),
             Decision::AlwaysAllowPrefix("git push".to_string())
         );
-    }
-
-    #[test]
-    fn permission_kind_blacklisted_carries_reason() {
         let kind = PermissionKind::Blacklisted("rm -rf /".to_string());
         match kind {
             PermissionKind::Blacklisted(r) => assert_eq!(r, "rm -rf /"),
@@ -451,24 +447,15 @@ bash = true
     }
 
     #[test]
-    fn check_tool_level_bash_allow() {
-        let config = PermissionsConfig {
+    fn check_tool_level_and_prefix_level_allow_matrix() {
+        let tool_level_bash = PermissionsConfig {
             tool_level: ToolLevelConfig {
                 bash: true,
                 ..Default::default()
             },
             ..Default::default()
         };
-        let checker = checker_with(config, false);
-        assert!(matches!(
-            checker.check("bash", &bash_input("ls")),
-            CheckResult::Allow
-        ));
-    }
-
-    #[test]
-    fn check_prefix_level_bash_allow() {
-        let config = PermissionsConfig {
+        let git_push_prefix = PermissionsConfig {
             prefix_level: PrefixLevelConfig {
                 bash: BashPrefixConfig {
                     prefixes: vec!["git push".to_string()],
@@ -477,20 +464,7 @@ bash = true
             },
             ..Default::default()
         };
-        let checker = checker_with(config, false);
-        assert!(matches!(
-            checker.check("bash", &bash_input("git push origin main")),
-            CheckResult::Allow
-        ));
-        assert!(matches!(
-            checker.check("bash", &bash_input("git status")),
-            CheckResult::NeedConfirm(_)
-        ));
-    }
-
-    #[test]
-    fn check_process_start_uses_bash_prefix_permissions() {
-        let config = PermissionsConfig {
+        let process_start_prefix = PermissionsConfig {
             prefix_level: PrefixLevelConfig {
                 bash: BashPrefixConfig {
                     prefixes: vec!["python -m http.server".to_string()],
@@ -499,15 +473,58 @@ bash = true
             },
             ..Default::default()
         };
-        let checker = checker_with(config, false);
-        assert!(matches!(
-            checker.check("process_start", &bash_input("python -m http.server 8000")),
-            CheckResult::Allow
-        ));
-        assert!(matches!(
-            checker.check("process_start", &bash_input("npm run dev")),
-            CheckResult::NeedConfirm(_)
-        ));
+        let cases = [
+            (
+                "tool-level bash allow",
+                tool_level_bash,
+                "bash",
+                bash_input("ls"),
+                true,
+            ),
+            (
+                "prefix-level bash allow",
+                git_push_prefix.clone(),
+                "bash",
+                bash_input("git push origin main"),
+                true,
+            ),
+            (
+                "prefix-level bash non-matching needs confirm",
+                git_push_prefix,
+                "bash",
+                bash_input("git status"),
+                false,
+            ),
+            (
+                "process_start uses bash prefix allow",
+                process_start_prefix.clone(),
+                "process_start",
+                bash_input("python -m http.server 8000"),
+                true,
+            ),
+            (
+                "process_start non-matching prefix needs confirm",
+                process_start_prefix,
+                "process_start",
+                bash_input("npm run dev"),
+                false,
+            ),
+        ];
+        for (name, config, tool, input, expect_allow) in cases {
+            let checker = checker_with(config, false);
+            let result = checker.check(tool, &input);
+            if expect_allow {
+                assert!(
+                    matches!(result, CheckResult::Allow),
+                    "case `{name}`: expected Allow, got {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, CheckResult::NeedConfirm(_)),
+                    "case `{name}`: expected NeedConfirm, got {result:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -529,21 +546,25 @@ bash = true
     }
 
     #[test]
-    fn check_no_whitelist_yolo_allow() {
-        let checker = checker_with(PermissionsConfig::default(), true);
-        assert!(matches!(
-            checker.check("bash", &bash_input("ls")),
-            CheckResult::Allow
-        ));
-    }
-
-    #[test]
-    fn check_no_whitelist_no_yolo_need_confirm() {
-        let checker = checker_with(PermissionsConfig::default(), false);
-        assert!(matches!(
-            checker.check("bash", &bash_input("ls")),
-            CheckResult::NeedConfirm(_)
-        ));
+    fn check_no_whitelist_respects_yolo() {
+        for (name, yolo, expect_allow) in [
+            ("yolo allow", true, true),
+            ("non-yolo needs confirm", false, false),
+        ] {
+            let checker = checker_with(PermissionsConfig::default(), yolo);
+            let result = checker.check("bash", &bash_input("ls"));
+            if expect_allow {
+                assert!(
+                    matches!(result, CheckResult::Allow),
+                    "case `{name}`: got {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, CheckResult::NeedConfirm(_)),
+                    "case `{name}`: got {result:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -597,8 +618,8 @@ bash = true
     }
 
     #[test]
-    fn check_write_path_glob_allow() {
-        let config = PermissionsConfig {
+    fn check_path_tools_matrix() {
+        let write_paths = PermissionsConfig {
             prefix_level: PrefixLevelConfig {
                 write: PathPrefixConfig {
                     paths: vec!["src/**".to_string()],
@@ -607,28 +628,7 @@ bash = true
             },
             ..Default::default()
         };
-        let checker = checker_with(config, false);
-        let input = serde_json::json!({"path": "src/main.rs", "content": "x"});
-        assert!(matches!(checker.check("write", &input), CheckResult::Allow));
-        let input2 = serde_json::json!({"path": "tests/foo.rs", "content": "x"});
-        assert!(matches!(
-            checker.check("write", &input2),
-            CheckResult::NeedConfirm(_)
-        ));
-    }
-
-    #[test]
-    fn check_read_tool_allow() {
-        let checker = checker_with(PermissionsConfig::default(), false);
-        assert!(matches!(
-            checker.check("read", &serde_json::json!({})),
-            CheckResult::Allow
-        ));
-    }
-
-    #[test]
-    fn check_edit_path_glob_allow() {
-        let config = PermissionsConfig {
+        let edit_paths = PermissionsConfig {
             prefix_level: PrefixLevelConfig {
                 edit: PathPrefixConfig {
                     paths: vec!["src/**".to_string()],
@@ -637,62 +637,89 @@ bash = true
             },
             ..Default::default()
         };
-        let checker = checker_with(config, false);
-        let input = serde_json::json!({"path": "src/lib.rs", "old_string": "a", "new_string": "b"});
-        assert!(matches!(checker.check("edit", &input), CheckResult::Allow));
+        let cases = [
+            (
+                "write path in glob allows",
+                write_paths.clone(),
+                "write",
+                serde_json::json!({"path": "src/main.rs", "content": "x"}),
+                true,
+            ),
+            (
+                "write path outside glob needs confirm",
+                write_paths.clone(),
+                "write",
+                serde_json::json!({"path": "tests/foo.rs", "content": "x"}),
+                false,
+            ),
+            (
+                "write absolute path strips the root before matching",
+                write_paths,
+                "write",
+                serde_json::json!({"path": "/tmp/src/foo.rs", "content": "x"}),
+                true,
+            ),
+            (
+                "read tool always allows",
+                PermissionsConfig::default(),
+                "read",
+                serde_json::json!({}),
+                true,
+            ),
+            (
+                "edit path in glob allows",
+                edit_paths,
+                "edit",
+                serde_json::json!({"path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+                true,
+            ),
+        ];
+        for (name, config, tool, input, expect_allow) in cases {
+            let checker = checker_with(config, false);
+            let result = checker.check(tool, &input);
+            if expect_allow {
+                assert!(
+                    matches!(result, CheckResult::Allow),
+                    "case `{name}`: expected Allow, got {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, CheckResult::NeedConfirm(_)),
+                    "case `{name}`: expected NeedConfirm, got {result:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn check_bash_missing_command_field() {
+    fn check_malformed_or_unlisted_inputs_need_confirm() {
+        let cases = [
+            ("bash missing command field", "bash", serde_json::json!({})),
+            (
+                "bash non-string command",
+                "bash",
+                serde_json::json!({"command": 42}),
+            ),
+            ("write missing path field", "write", serde_json::json!({})),
+            (
+                "write non-string path",
+                "write",
+                serde_json::json!({"path": 123}),
+            ),
+            (
+                "process_kill needs confirmation without yolo",
+                "process_kill",
+                serde_json::json!({"process_id": "proc_1"}),
+            ),
+        ];
         let checker = checker_with(PermissionsConfig::default(), false);
-        assert!(matches!(
-            checker.check("bash", &serde_json::json!({})),
-            CheckResult::NeedConfirm(_)
-        ));
-    }
-
-    #[test]
-    fn check_bash_non_string_command() {
-        let checker = checker_with(PermissionsConfig::default(), false);
-        assert!(matches!(
-            checker.check("bash", &serde_json::json!({"command": 42})),
-            CheckResult::NeedConfirm(_)
-        ));
-    }
-
-    #[test]
-    fn check_write_missing_path_field() {
-        let checker = checker_with(PermissionsConfig::default(), false);
-        assert!(matches!(
-            checker.check("write", &serde_json::json!({})),
-            CheckResult::NeedConfirm(_)
-        ));
-    }
-
-    #[test]
-    fn check_write_non_string_path() {
-        let checker = checker_with(PermissionsConfig::default(), false);
-        assert!(matches!(
-            checker.check("write", &serde_json::json!({"path": 123})),
-            CheckResult::NeedConfirm(_)
-        ));
-    }
-
-    #[test]
-    fn check_write_absolute_path() {
-        let config = PermissionsConfig {
-            prefix_level: PrefixLevelConfig {
-                write: PathPrefixConfig {
-                    paths: vec!["src/**".to_string()],
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let checker = checker_with(config, false);
-        // 绝对路径 /tmp/src/foo.rs,strip_prefix(/tmp) 后 = src/foo.rs,匹配 src/**
-        let input = serde_json::json!({"path": "/tmp/src/foo.rs", "content": "x"});
-        assert!(matches!(checker.check("write", &input), CheckResult::Allow));
+        for (name, tool, input) in cases {
+            let result = checker.check(tool, &input);
+            assert!(
+                matches!(result, CheckResult::NeedConfirm(_)),
+                "case `{name}`: expected NeedConfirm, got {result:?}"
+            );
+        }
     }
 
     async fn checker_in_tempdir(
@@ -880,41 +907,33 @@ bash = true
     }
 
     #[test]
-    fn fallback_prefix_single_command() {
-        assert_eq!(fallback_prefix("ls"), Some("ls".to_string()));
-        assert_eq!(fallback_prefix("pwd"), Some("pwd".to_string()));
-    }
-
-    #[test]
-    fn fallback_prefix_with_subcommand() {
-        assert_eq!(
-            fallback_prefix("git push origin main"),
-            Some("git push".to_string())
-        );
-        assert_eq!(
-            fallback_prefix("cargo run --release"),
-            Some("cargo run".to_string())
-        );
-    }
-
-    #[test]
-    fn fallback_prefix_with_args_only() {
-        assert_eq!(fallback_prefix("ls -la"), Some("ls".to_string()));
-        assert_eq!(fallback_prefix("rm -rf build"), Some("rm".to_string()));
-    }
-
-    #[test]
-    fn fallback_prefix_pipe() {
-        assert_eq!(
-            fallback_prefix("git status | grep foo"),
-            Some("git status".to_string())
-        );
-    }
-
-    #[test]
-    fn fallback_prefix_empty() {
-        assert_eq!(fallback_prefix(""), None);
-        assert_eq!(fallback_prefix("   "), None);
+    fn fallback_prefix_table() {
+        let cases = [
+            ("single command ls", "ls", Some("ls".to_string())),
+            ("single command pwd", "pwd", Some("pwd".to_string())),
+            (
+                "subcommand git",
+                "git push origin main",
+                Some("git push".to_string()),
+            ),
+            (
+                "subcommand cargo",
+                "cargo run --release",
+                Some("cargo run".to_string()),
+            ),
+            ("args only ls", "ls -la", Some("ls".to_string())),
+            ("args only rm", "rm -rf build", Some("rm".to_string())),
+            (
+                "pipe keeps head",
+                "git status | grep foo",
+                Some("git status".to_string()),
+            ),
+            ("empty string", "", None),
+            ("whitespace only", "   ", None),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(fallback_prefix(input), expected, "case `{name}`");
+        }
     }
 
     #[test]
@@ -939,7 +958,7 @@ bash = true
     }
 
     #[test]
-    fn build_request_populates_prefix_for_bash() {
+    fn build_request_prefix_suggestion_matrix() {
         let blocklist: BlocklistFn = Arc::new(|_| None);
         let checker = PermissionChecker::new(
             PermissionsConfig::default(),
@@ -947,31 +966,27 @@ bash = true
             std::path::PathBuf::from("/tmp"),
             blocklist,
         );
-        let result = checker.check("bash", &bash_input("git push origin main"));
-        if let CheckResult::NeedConfirm(req) = result {
-            assert_eq!(req.prefix_suggestion, Some("git push".to_string()));
-        } else {
-            panic!("expected NeedConfirm");
-        }
-    }
-
-    #[test]
-    fn build_request_no_prefix_for_write() {
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            std::path::PathBuf::from("/tmp"),
-            blocklist,
-        );
-        let result = checker.check(
-            "write",
-            &serde_json::json!({"path": "a.rs", "content": "x"}),
-        );
-        if let CheckResult::NeedConfirm(req) = result {
-            assert_eq!(req.prefix_suggestion, None);
-        } else {
-            panic!("expected NeedConfirm");
+        let cases = [
+            (
+                "bash populates prefix",
+                "bash",
+                bash_input("git push origin main"),
+                Some("git push".to_string()),
+            ),
+            (
+                "write has no prefix",
+                "write",
+                serde_json::json!({"path": "a.rs", "content": "x"}),
+                None,
+            ),
+        ];
+        for (name, tool, input, expected) in cases {
+            match checker.check(tool, &input) {
+                CheckResult::NeedConfirm(req) => {
+                    assert_eq!(req.prefix_suggestion, expected, "case `{name}`");
+                }
+                other => panic!("case `{name}`: expected NeedConfirm, got {other:?}"),
+            }
         }
     }
 

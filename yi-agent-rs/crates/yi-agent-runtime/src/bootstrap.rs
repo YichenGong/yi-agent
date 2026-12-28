@@ -1753,23 +1753,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_catalog_budget_policy_explicit_returns_budget() {
+    fn resolve_catalog_budget_policy_matrix() {
+        // Explicit budget always wins.
         assert_eq!(
             resolve_catalog_budget_policy(100_000, 8192, true),
             Some(8192)
         );
         assert_eq!(resolve_catalog_budget_policy(0, 8192, true), Some(8192));
-    }
-
-    #[test]
-    fn resolve_catalog_budget_policy_under_budget_returns_budget() {
+        // Under (or equal to) budget: allow the full catalog.
         assert_eq!(resolve_catalog_budget_policy(4096, 8192, false), Some(8192));
         assert_eq!(resolve_catalog_budget_policy(8192, 8192, false), Some(8192));
         assert_eq!(resolve_catalog_budget_policy(0, 8192, false), Some(8192));
-    }
-
-    #[test]
-    fn resolve_catalog_budget_policy_non_interactive_returns_budget() {
         // Tests run non-interactive (stdin is not a TTY), so even when
         // total > budget and explicit=false, return the budget without prompting.
         assert_eq!(
@@ -2079,15 +2073,19 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_auto_allow_starts_with_switch_on() {
+    fn bootstrap_auto_allow_starts_with_switch_on_and_closes_the_decision_channel() {
         let cfg = sample_config();
         let b = bootstrap_agent(&cfg, PermissionMode::AutoAllow).expect("bootstrap");
         assert!(b.yolo.get(), "auto-allow starts with yolo on");
         assert!(b.permission.is_yolo());
+        assert!(b.decision_rx.is_none(), "auto-allow exposes no receiver");
+        // The sender is dropped inside `bootstrap_agent`, closing the channel so
+        // blacklisted commands resolve as Deny instead of blocking forever.
+        assert!(b.decision_tx.is_none(), "auto-allow exposes no sender");
     }
 
-    #[tokio::test]
-    async fn bootstrap_interactive_keeps_decision_channel_open() {
+    #[test]
+    fn bootstrap_interactive_keeps_decision_channel_open() {
         let cfg = sample_config();
         let b = bootstrap_agent(&cfg, PermissionMode::Interactive).expect("bootstrap");
         assert!(b.decision_rx.is_some(), "interactive keeps the receiver");
@@ -2099,16 +2097,6 @@ mod tests {
                 .is_ok(),
             "interactive sender must stay live"
         );
-    }
-
-    #[tokio::test]
-    async fn bootstrap_auto_allow_closes_decision_channel() {
-        let cfg = sample_config();
-        let b = bootstrap_agent(&cfg, PermissionMode::AutoAllow).expect("bootstrap");
-        assert!(b.decision_rx.is_none(), "auto-allow exposes no receiver");
-        // The sender is dropped inside `bootstrap_agent`, closing the channel so
-        // blacklisted commands resolve as Deny instead of blocking forever.
-        assert!(b.decision_tx.is_none(), "auto-allow exposes no sender");
     }
 
     /// 回归锁定（非 RED→GREEN）：`max_tokens` 是 Anthropic Messages API 的**必填**

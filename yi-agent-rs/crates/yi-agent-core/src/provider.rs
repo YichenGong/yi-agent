@@ -613,7 +613,8 @@ mod tests {
     }
 
     #[test]
-    fn merge_snapshot_keeps_earlier_input_when_later_reports_zero() {
+    fn merge_snapshot_matrix() {
+        // Case 1: 0 means "not reported", keep old; non-zero wins; None keeps old.
         let mut acc = TokenUsage {
             input_tokens: 100_000,
             output_tokens: 0,
@@ -632,10 +633,8 @@ mod tests {
         );
         assert_eq!(acc.output_tokens, 42, "non-zero wins");
         assert_eq!(acc.cache_read_input_tokens, Some(90_000), "None keeps old");
-    }
 
-    #[test]
-    fn merge_snapshot_lets_a_nonzero_later_value_win() {
+        // Case 2: a non-zero later value wins.
         let mut acc = TokenUsage {
             input_tokens: 10,
             ..Default::default()
@@ -645,6 +644,40 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(acc.input_tokens, 20);
+
+        // Case 3: Some overrides None and vice versa.
+        let mut acc = TokenUsage {
+            cache_creation_input_tokens: None,
+            reasoning_tokens: Some(7),
+            ..Default::default()
+        };
+        acc.merge_snapshot(&TokenUsage {
+            cache_creation_input_tokens: Some(5),
+            reasoning_tokens: None,
+            ..Default::default()
+        });
+        assert_eq!(acc.cache_creation_input_tokens, Some(5));
+        assert_eq!(acc.reasoning_tokens, Some(7));
+
+        // Case 4: never demote the exclude-cache marker.
+        let mut acc = TokenUsage {
+            input_tokens: 100,
+            cache_read_input_tokens: Some(900),
+            input_tokens_exclude_cache: true,
+            ..Default::default()
+        };
+        // Anthropic message_delta：input 为 0、标记未置（false）。
+        acc.merge_snapshot(&TokenUsage {
+            input_tokens: 0,
+            output_tokens: 42,
+            input_tokens_exclude_cache: false,
+            ..Default::default()
+        });
+        assert!(
+            acc.input_tokens_exclude_cache,
+            "后到的事件不得把 true 冲回 false"
+        );
+        assert_eq!(acc.prompt_total_tokens(), 1000);
     }
 
     #[test]
@@ -747,44 +780,6 @@ mod tests {
             input_tokens_exclude_cache: true,
         };
         assert_eq!(anthropic_full_hit.uncached_prefill_tokens(), 0);
-    }
-
-    #[test]
-    fn merge_snapshot_never_demotes_the_exclude_cache_marker() {
-        let mut acc = TokenUsage {
-            input_tokens: 100,
-            cache_read_input_tokens: Some(900),
-            input_tokens_exclude_cache: true,
-            ..Default::default()
-        };
-        // Anthropic message_delta：input 为 0、标记未置（false）。
-        acc.merge_snapshot(&TokenUsage {
-            input_tokens: 0,
-            output_tokens: 42,
-            input_tokens_exclude_cache: false,
-            ..Default::default()
-        });
-        assert!(
-            acc.input_tokens_exclude_cache,
-            "后到的事件不得把 true 冲回 false"
-        );
-        assert_eq!(acc.prompt_total_tokens(), 1000);
-    }
-
-    #[test]
-    fn merge_snapshot_some_overrides_none_and_vice_versa() {
-        let mut acc = TokenUsage {
-            cache_creation_input_tokens: None,
-            reasoning_tokens: Some(7),
-            ..Default::default()
-        };
-        acc.merge_snapshot(&TokenUsage {
-            cache_creation_input_tokens: Some(5),
-            reasoning_tokens: None,
-            ..Default::default()
-        });
-        assert_eq!(acc.cache_creation_input_tokens, Some(5));
-        assert_eq!(acc.reasoning_tokens, Some(7));
     }
 
     fn text_event(s: &str) -> ProviderEvent {
@@ -965,7 +960,7 @@ mod tests {
     /// Moved here from the deleted `llm_prefix.rs`, which was its only caller-side
     /// test; the method itself is still used by `schedule_intent.rs`.
     #[tokio::test]
-    async fn complete_collects_text_from_the_response() {
+    async fn complete_collects_text_and_propagates_a_stream_failure() {
         let provider = MockProvider {
             events: vec![
                 text_event("hello"),
@@ -977,18 +972,13 @@ mod tests {
         };
         let result = provider.complete("model", "prompt").await.unwrap();
         assert_eq!(result, "hello world");
-    }
 
-    /// A failed stream must surface as an error from `complete`, not an empty
-    /// string — otherwise callers cannot tell "no answer" from "empty answer".
-    #[tokio::test]
-    async fn complete_propagates_a_stream_failure() {
-        let provider = MockProvider {
+        let failing = MockProvider {
             events: vec![ProviderEvent::StreamError(ProviderError::Auth(
                 "bad key".into(),
             ))],
         };
-        let result = provider.complete("model", "prompt").await;
+        let result = failing.complete("model", "prompt").await;
         assert!(
             result.is_err(),
             "a failed stream must not look like success"
@@ -1084,20 +1074,14 @@ mod tests {
     }
 
     #[test]
-    fn gen_params_default() {
+    fn gen_params_and_usage_defaults_and_event_constructors() {
+        // GenParams defaults.
         let p = GenParams::default();
         assert!(p.temperature.is_none());
         assert!(p.max_tokens.is_none());
-    }
+        assert_eq!(p.reasoning_effort, None, "no reasoning effort by default");
 
-    #[test]
-    fn gen_params_defaults_to_no_reasoning_effort() {
-        let p = GenParams::default();
-        assert_eq!(p.reasoning_effort, None);
-    }
-
-    #[test]
-    fn reasoning_and_notice_events_are_constructible() {
+        // Event constructors.
         let a = ProviderEvent::ReasoningDelta {
             text: "thinking".into(),
             kind: ReasoningKind::Content,
@@ -1112,10 +1096,8 @@ mod tests {
         };
         assert_ne!(a, b);
         assert!(matches!(c, ProviderEvent::Notice { .. }));
-    }
 
-    #[test]
-    fn token_usage_carries_reasoning_and_cache_fields() {
+        // TokenUsage carries the reasoning and cache fields.
         let reasoning = TokenUsage {
             input_tokens: 1,
             output_tokens: 2,
@@ -1137,20 +1119,16 @@ mod tests {
         assert_eq!(cached.cache_creation_input_tokens, Some(20));
         assert_eq!(cached.cache_read_input_tokens, Some(10));
         assert_eq!(cached.input_tokens + cached.output_tokens, 150);
-    }
 
-    #[test]
-    fn token_usage_default_has_no_cache() {
+        // TokenUsage::default has no cache and zeros counters.
         let u = TokenUsage::default();
         assert_eq!(u.input_tokens, 0);
         assert_eq!(u.output_tokens, 0);
         assert_eq!(u.cache_creation_input_tokens, None);
         assert_eq!(u.cache_read_input_tokens, None);
-    }
 
-    #[test]
-    fn provider_event_usage_variant_exists() {
-        let u = TokenUsage {
+        // Usage event variant is constructible.
+        let usage = TokenUsage {
             input_tokens: 100,
             output_tokens: 50,
             cache_creation_input_tokens: Some(10),
@@ -1158,7 +1136,7 @@ mod tests {
             reasoning_tokens: None,
             input_tokens_exclude_cache: false,
         };
-        let e = ProviderEvent::Usage(u.clone());
+        let e = ProviderEvent::Usage(usage.clone());
         assert!(matches!(e, ProviderEvent::Usage(_)));
     }
 
@@ -1459,51 +1437,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accumulate_stream_stop_sequence_reason() {
-        let events = vec![
-            text_event("stopped"),
-            ProviderEvent::Stop {
-                reason: StopReason::StopSequence,
-            },
+    async fn accumulate_stream_stop_reason_matrix() {
+        let cases = [
+            (
+                "stop sequence",
+                StopReason::StopSequence,
+                "stopped",
+                StreamEnd::Stopped(StopReason::StopSequence),
+            ),
+            (
+                "other reason",
+                StopReason::Other("custom".into()),
+                "content",
+                StreamEnd::Stopped(StopReason::Other("custom".into())),
+            ),
         ];
-        let provider = MockProvider { events };
-        let stream = provider
-            .call_stream(ProviderRequest {
-                model: "test".into(),
-                system: None,
-                messages: vec![],
-                tools: vec![],
-                params: GenParams::default(),
-                request_id: None,
-            })
-            .await
-            .unwrap();
-        let (_, end, _) = accumulate_stream(stream, |_| {}, None).await.unwrap();
-        assert_eq!(end, StreamEnd::Stopped(StopReason::StopSequence));
-    }
-
-    #[tokio::test]
-    async fn accumulate_stream_other_stop_reason() {
-        let events = vec![
-            text_event("content"),
-            ProviderEvent::Stop {
-                reason: StopReason::Other("custom".into()),
-            },
-        ];
-        let provider = MockProvider { events };
-        let stream = provider
-            .call_stream(ProviderRequest {
-                model: "test".into(),
-                system: None,
-                messages: vec![],
-                tools: vec![],
-                params: GenParams::default(),
-                request_id: None,
-            })
-            .await
-            .unwrap();
-        let (_, end, _) = accumulate_stream(stream, |_| {}, None).await.unwrap();
-        assert_eq!(end, StreamEnd::Stopped(StopReason::Other("custom".into())));
+        for (name, reason, text, expected_end) in cases {
+            let events = vec![text_event(text), ProviderEvent::Stop { reason }];
+            let stream = futures::stream::iter(events).boxed();
+            let (_, end, _) = accumulate_stream(stream, |_| {}, None).await.unwrap();
+            assert_eq!(end, expected_end, "case `{name}`");
+        }
     }
 
     #[test]
@@ -1544,68 +1498,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ignores_tool_use_with_empty_name() {
-        let events = vec![
-            ProviderEvent::ToolUseStart {
-                id: String::new(),
-                name: String::new(),
+    async fn ignores_tool_use_with_empty_name_or_id() {
+        struct Case {
+            name: &'static str,
+            events: Vec<ProviderEvent>,
+            label: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "empty-name tool use is ignored and not forwarded",
+                events: vec![
+                    ProviderEvent::ToolUseStart {
+                        id: String::new(),
+                        name: String::new(),
+                    },
+                    ProviderEvent::ToolUseDelta {
+                        id: String::new(),
+                        partial_json: "{}".into(),
+                    },
+                    ProviderEvent::ToolUseEnd { id: String::new() },
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+                label: "empty-name",
             },
-            ProviderEvent::ToolUseDelta {
-                id: String::new(),
-                partial_json: "{}".into(),
-            },
-            ProviderEvent::ToolUseEnd { id: String::new() },
-            ProviderEvent::Stop {
-                reason: StopReason::EndTurn,
-            },
-        ];
-        let stream = futures::stream::iter(events).boxed();
-        let mut seen: Vec<ProviderEvent> = Vec::new();
-        let (content, _end, _usage) = accumulate_stream(stream, |ev| seen.push(ev), None)
-            .await
-            .unwrap();
-        assert!(
-            content
-                .iter()
-                .all(|b| !matches!(b, ContentBlock::ToolUse { .. })),
-            "empty-name tool use must not enter content: {content:?}"
-        );
-        assert!(
-            !seen
-                .iter()
-                .any(|e| matches!(e, ProviderEvent::ToolUseStart { .. })),
-            "empty-name tool use must not be forwarded: {seen:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn ignores_tool_use_with_empty_id() {
-        let events = vec![
-            ProviderEvent::ToolUseStart {
-                id: String::new(),
-                name: "read".into(),
-            },
-            ProviderEvent::Stop {
-                reason: StopReason::EndTurn,
+            Case {
+                name: "empty-id tool use is ignored and not forwarded",
+                events: vec![
+                    ProviderEvent::ToolUseStart {
+                        id: String::new(),
+                        name: "read".into(),
+                    },
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+                label: "empty-id",
             },
         ];
-        let stream = futures::stream::iter(events).boxed();
-        let mut seen: Vec<ProviderEvent> = Vec::new();
-        let (content, _end, _usage) = accumulate_stream(stream, |ev| seen.push(ev), None)
-            .await
-            .unwrap();
-        assert!(
-            content
-                .iter()
-                .all(|b| !matches!(b, ContentBlock::ToolUse { .. })),
-            "empty-id tool use must not enter content: {content:?}"
-        );
-        assert!(
-            !seen
-                .iter()
-                .any(|e| matches!(e, ProviderEvent::ToolUseStart { .. })),
-            "empty-id tool use must not be forwarded: {seen:?}"
-        );
+        for case in cases {
+            let stream = futures::stream::iter(case.events).boxed();
+            let mut seen: Vec<ProviderEvent> = Vec::new();
+            let (content, _end, _usage) = accumulate_stream(stream, |ev| seen.push(ev), None)
+                .await
+                .unwrap();
+            assert!(
+                content
+                    .iter()
+                    .all(|b| !matches!(b, ContentBlock::ToolUse { .. })),
+                "case `{}`: {} tool use must not enter content: {content:?}",
+                case.name,
+                case.label
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|e| matches!(e, ProviderEvent::ToolUseStart { .. })),
+                "case `{}`: {} tool use must not be forwarded: {seen:?}",
+                case.name,
+                case.label
+            );
+        }
     }
 
     #[tokio::test]
