@@ -1173,34 +1173,48 @@ mod tests {
     fn popup_filter_case_matrix() {
         // case: filter_empty_shows_all
         {
+            let case = "filter_empty_shows_all";
             let popup = CommandPopup::new();
-            assert_eq!(popup.filtered().len(), SlashCommand::completable().len());
+            assert_eq!(
+                popup.filtered().len(),
+                SlashCommand::completable().len(),
+                "case {case}: empty filter must list every completable command"
+            );
         }
 
         // case: filter_prefix_matches
         {
+            let case = "filter_prefix_matches";
             let mut popup = CommandPopup::new();
             popup.filter("cl");
             let names: Vec<&str> = popup.filtered().iter().map(|c| c.name()).collect();
-            assert_eq!(names, vec!["clear"]);
+            assert_eq!(names, vec!["clear"], "case {case}: prefix filter");
         }
 
         // case: filter_no_match
         {
+            let case = "filter_no_match";
             let mut popup = CommandPopup::new();
             popup.filter("xyz");
-            assert!(popup.filtered().is_empty());
-            assert!(popup.selected().is_none());
+            assert!(
+                popup.filtered().is_empty(),
+                "case {case}: a non-matching filter must leave no commands"
+            );
+            assert!(
+                popup.selected().is_none(),
+                "case {case}: a non-matching filter must clear the selection"
+            );
         }
 
         // case: filter_resets_selection
         {
+            let case = "filter_resets_selection";
             let mut popup = CommandPopup::new();
             popup.move_down();
             popup.move_down();
-            assert!(popup.selected > 0);
+            assert!(popup.selected > 0, "case {case}: selection must move down");
             popup.filter("c");
-            assert_eq!(popup.selected, 0);
+            assert_eq!(popup.selected, 0, "case {case}: filtering resets selection");
         }
     }
 
@@ -1344,39 +1358,84 @@ mod tests {
     /// filtered list, and an empty match.
     #[test]
     fn popup_height_case_matrix() {
-        // case: height_lists_every_command_until_the_cap
-        {
-            let popup = CommandPopup::new();
-            assert_eq!(
-                popup.height(24),
+        for (case_name, filter, expected_filtered_len, area_height, expected_height, message) in [
+            // case: height_lists_every_command_until_the_cap
+            (
+                "height_lists_every_command_until_the_cap",
+                None,
+                None,
+                24,
                 10,
-                "the full catalog is capped at 10 rows"
-            );
-            assert_eq!(popup.height(50), 10);
-        }
-
-        // case: height_reserves_rows_for_history_on_a_short_terminal
-        {
-            let popup = CommandPopup::new();
+                Some("the full catalog is capped at 10 rows"),
+            ),
+            (
+                "height_lists_every_command_until_the_cap",
+                None,
+                None,
+                50,
+                10,
+                None,
+            ),
+            // case: height_reserves_rows_for_history_on_a_short_terminal
             // 8 rows - 6 reserved = 2 available, even though the catalog is longer.
-            assert_eq!(popup.height(8), 2);
-            assert_eq!(popup.height(0), 1);
-        }
-
-        // case: height_shrinks_to_fit_a_filtered_list
-        {
+            (
+                "height_reserves_rows_for_history_on_a_short_terminal",
+                None,
+                None,
+                8,
+                2,
+                None,
+            ),
+            (
+                "height_reserves_rows_for_history_on_a_short_terminal",
+                None,
+                None,
+                0,
+                1,
+                None,
+            ),
+            // case: height_shrinks_to_fit_a_filtered_list
+            (
+                "height_shrinks_to_fit_a_filtered_list",
+                Some("cl"),
+                Some(1),
+                24,
+                3,
+                Some("one command plus borders"),
+            ),
+            // case: height_stays_minimal_when_nothing_matches
+            (
+                "height_stays_minimal_when_nothing_matches",
+                Some("zzz"),
+                Some(0),
+                24,
+                2,
+                Some("borders only: no blank rows budget"),
+            ),
+        ] {
             let mut popup = CommandPopup::new();
-            popup.filter("cl");
-            assert_eq!(popup.filtered().len(), 1);
-            assert_eq!(popup.height(24), 3, "one command plus borders");
-        }
-
-        // case: height_stays_minimal_when_nothing_matches
-        {
-            let mut popup = CommandPopup::new();
-            popup.filter("zzz");
-            assert_eq!(popup.filtered().len(), 0);
-            assert_eq!(popup.height(24), 2, "borders only: no blank rows budget");
+            if let Some(filter) = filter {
+                popup.filter(filter);
+            }
+            if let Some(expected_filtered_len) = expected_filtered_len {
+                assert_eq!(
+                    popup.filtered().len(),
+                    expected_filtered_len,
+                    "case {case_name}: filtered().len()"
+                );
+            }
+            match message {
+                Some(message) => assert_eq!(
+                    popup.height(area_height),
+                    expected_height,
+                    "case {case_name}: height({area_height}): {message}"
+                ),
+                None => assert_eq!(
+                    popup.height(area_height),
+                    expected_height,
+                    "case {case_name}: height({area_height})"
+                ),
+            }
         }
     }
 
@@ -1488,61 +1547,91 @@ mod tests {
         //
         // 空参与 `default` 分属两个动作（看状态 vs 清覆盖），绝不能混：否则
         // `/effort default` 会静默变成「打印状态」，用户的清覆盖意图就丢了。
-        {
-            assert_eq!(parse_effort_args(""), Ok(EffortAction::Status));
-            assert_eq!(parse_effort_args("status"), Ok(EffortAction::Status));
-            assert_eq!(parse_effort_args("  "), Ok(EffortAction::Status));
-            assert_eq!(parse_effort_args("default"), Ok(EffortAction::Clear));
-            for tier in REASONING_EFFORT_TIERS {
-                assert_eq!(
-                    parse_effort_args(tier),
-                    Ok(EffortAction::Set(tier.to_string())),
-                    "tier {tier} must parse"
-                );
-            }
+        for (case_name, input, expected) in [
+            (
+                "parse_effort_args_accepts_every_tier_clear_and_status",
+                "",
+                EffortAction::Status,
+            ),
+            (
+                "parse_effort_args_accepts_every_tier_clear_and_status",
+                "status",
+                EffortAction::Status,
+            ),
+            (
+                "parse_effort_args_accepts_every_tier_clear_and_status",
+                "  ",
+                EffortAction::Status,
+            ),
+            (
+                "parse_effort_args_accepts_every_tier_clear_and_status",
+                "default",
+                EffortAction::Clear,
+            ),
+        ] {
+            assert_eq!(
+                parse_effort_args(input),
+                Ok(expected),
+                "case {case_name}: parse_effort_args({input:?})"
+            );
+        }
+        for tier in REASONING_EFFORT_TIERS {
+            assert_eq!(
+                parse_effort_args(tier),
+                Ok(EffortAction::Set(tier.to_string())),
+                "case parse_effort_args_accepts_every_tier_clear_and_status: tier {tier} must parse"
+            );
         }
 
         // case: effort_rejects_a_tier_the_model_does_not_support
         {
+            let case = "effort_rejects_a_tier_the_model_does_not_support";
             let supported = vec!["low".to_string(), "high".to_string()];
-            let err = parse_effort_args_with_caps("max", Some(&supported)).unwrap_err();
+            let err = parse_effort_args_with_caps("max", Some(&supported))
+                .expect_err(&format!("case {case}: max must be rejected"));
             assert!(
                 err.contains("low") && err.contains("high"),
-                "error must list the supported tiers: {err}"
+                "case {case}: error must list the supported tiers: {err}"
             );
             assert_eq!(
                 parse_effort_args_with_caps("high", Some(&supported)),
-                Ok(EffortAction::Set("high".into()))
+                Ok(EffortAction::Set("high".into())),
+                "case {case}: a supported tier must parse"
             );
             // 能力未知时行为不变。
             assert_eq!(
                 parse_effort_args_with_caps("max", None),
-                Ok(EffortAction::Set("max".into()))
+                Ok(EffortAction::Set("max".into())),
+                "case {case}: unknown capability keeps the whitelist behavior"
             );
         }
 
         // case: effort_clear_and_status_ignore_the_capability_list
         {
+            let case = "effort_clear_and_status_ignore_the_capability_list";
             let none: Vec<String> = Vec::new();
             assert_eq!(
                 parse_effort_args_with_caps("default", Some(&none)),
                 Ok(EffortAction::Clear),
-                "clearing an override must stay possible even when no tier works"
+                "case {case}: clearing an override must stay possible even when no tier works"
             );
             assert_eq!(
                 parse_effort_args_with_caps("", Some(&none)),
-                Ok(EffortAction::Status)
+                Ok(EffortAction::Status),
+                "case {case}: status ignores the capability list"
             );
         }
 
         // case: effort_rejects_every_tier_when_the_model_supports_none
         {
+            let case = "effort_rejects_every_tier_when_the_model_supports_none";
             let none: Vec<String> = Vec::new();
-            let err = parse_effort_args_with_caps("low", Some(&none)).unwrap_err();
-            assert!(err.contains("不支持"), "got: {err}");
+            let err = parse_effort_args_with_caps("low", Some(&none))
+                .expect_err(&format!("case {case}: low must be rejected"));
+            assert!(err.contains("不支持"), "case {case}: got: {err}");
             assert!(
                 err.contains("default"),
-                "must point at the escape hatch: {err}"
+                "case {case}: must point at the escape hatch: {err}"
             );
         }
 
@@ -1552,9 +1641,29 @@ mod tests {
                 "用法: /effort [{}|default]",
                 REASONING_EFFORT_TIERS.join("|")
             );
-            assert_eq!(parse_effort_args("bogus"), Err(usage.clone()));
-            assert_eq!(parse_effort_args("high max"), Err(usage.clone()));
-            assert_eq!(parse_effort_args("HIGH"), Err(usage));
+            for (case_name, input, expected) in [
+                (
+                    "parse_effort_args_rejects_unknown_tier_and_extra_tokens",
+                    "bogus",
+                    usage.clone(),
+                ),
+                (
+                    "parse_effort_args_rejects_unknown_tier_and_extra_tokens",
+                    "high max",
+                    usage.clone(),
+                ),
+                (
+                    "parse_effort_args_rejects_unknown_tier_and_extra_tokens",
+                    "HIGH",
+                    usage,
+                ),
+            ] {
+                assert_eq!(
+                    parse_effort_args(input),
+                    Err(expected),
+                    "case {case_name}: parse_effort_args({input:?}) must be rejected"
+                );
+            }
         }
     }
 
@@ -1579,57 +1688,84 @@ mod tests {
     #[test]
     fn parse_mcp_args_case_matrix() {
         // case: parse_mcp_args_empty_and_status_mean_status
-        {
-            assert_eq!(parse_mcp_args(""), Ok(McpAction::Status));
-            assert_eq!(parse_mcp_args("status"), Ok(McpAction::Status));
-        }
-
         // case: parse_mcp_args_reload_is_its_own_action
-        {
-            assert_eq!(parse_mcp_args("reload"), Ok(McpAction::Reload));
-            // 不能把 `reload` 误当成 server 名。
-            assert_eq!(
-                parse_mcp_args("enable reload"),
-                Ok(McpAction::Server {
+        // case: parse_mcp_args_on_and_off_toggle_master
+        // case: parse_mcp_args_enable_disable_toggle_one_server
+        // 不能把 `reload` 误当成 server 名。
+        let ok_cases: [(&str, &str, McpAction); 8] = [
+            (
+                "parse_mcp_args_empty_and_status_mean_status",
+                "",
+                McpAction::Status,
+            ),
+            (
+                "parse_mcp_args_empty_and_status_mean_status",
+                "status",
+                McpAction::Status,
+            ),
+            (
+                "parse_mcp_args_reload_is_its_own_action",
+                "reload",
+                McpAction::Reload,
+            ),
+            (
+                "parse_mcp_args_reload_is_its_own_action",
+                "enable reload",
+                McpAction::Server {
                     name: "reload".into(),
                     on: true,
-                })
-            );
-        }
-
-        // case: parse_mcp_args_on_and_off_toggle_master
-        {
-            assert_eq!(parse_mcp_args("on"), Ok(McpAction::Master(true)));
-            assert_eq!(parse_mcp_args("off"), Ok(McpAction::Master(false)));
-        }
-
-        // case: parse_mcp_args_enable_disable_toggle_one_server
-        {
-            assert_eq!(
-                parse_mcp_args("enable fs"),
-                Ok(McpAction::Server {
+                },
+            ),
+            (
+                "parse_mcp_args_on_and_off_toggle_master",
+                "on",
+                McpAction::Master(true),
+            ),
+            (
+                "parse_mcp_args_on_and_off_toggle_master",
+                "off",
+                McpAction::Master(false),
+            ),
+            (
+                "parse_mcp_args_enable_disable_toggle_one_server",
+                "enable fs",
+                McpAction::Server {
                     name: "fs".into(),
-                    on: true
-                })
-            );
-            assert_eq!(
-                parse_mcp_args("disable fs"),
-                Ok(McpAction::Server {
+                    on: true,
+                },
+            ),
+            (
+                "parse_mcp_args_enable_disable_toggle_one_server",
+                "disable fs",
+                McpAction::Server {
                     name: "fs".into(),
-                    on: false
-                })
+                    on: false,
+                },
+            ),
+        ];
+        for (case_name, input, expected) in ok_cases {
+            assert_eq!(
+                parse_mcp_args(input),
+                Ok(expected),
+                "case {case_name}: parse_mcp_args({input:?})"
             );
         }
 
         // case: parse_mcp_args_rejects_bad_input_with_usage_message
-        {
+        for (case_name, input) in [
+            (
+                "parse_mcp_args_rejects_bad_input_with_usage_message",
+                "bogus",
+            ),
+            (
+                "parse_mcp_args_rejects_bad_input_with_usage_message",
+                "enable",
+            ),
+        ] {
             assert_eq!(
-                parse_mcp_args("bogus"),
-                Err("用法: /mcp [on|off|reload|enable <server>|disable <server>|status]".into())
-            );
-            assert_eq!(
-                parse_mcp_args("enable"),
-                Err("用法: /mcp [on|off|reload|enable <server>|disable <server>|status]".into())
+                parse_mcp_args(input),
+                Err("用法: /mcp [on|off|reload|enable <server>|disable <server>|status]".into()),
+                "case {case_name}: parse_mcp_args({input:?}) must report usage"
             );
         }
     }
@@ -1643,22 +1779,51 @@ mod tests {
     #[test]
     fn parse_daemon_args_case_matrix() {
         // case: parse_daemon_args_defaults_to_status
-        {
-            assert_eq!(parse_daemon_args(""), Ok(DaemonAction::Status));
-            assert_eq!(parse_daemon_args("status"), Ok(DaemonAction::Status));
-            assert_eq!(parse_daemon_args("stop"), Ok(DaemonAction::Stop));
+        for (case_name, input, expected) in [
+            (
+                "parse_daemon_args_defaults_to_status",
+                "",
+                DaemonAction::Status,
+            ),
+            (
+                "parse_daemon_args_defaults_to_status",
+                "status",
+                DaemonAction::Status,
+            ),
+            (
+                "parse_daemon_args_defaults_to_status",
+                "stop",
+                DaemonAction::Stop,
+            ),
+        ] {
+            assert_eq!(
+                parse_daemon_args(input),
+                Ok(expected),
+                "case {case_name}: parse_daemon_args({input:?})"
+            );
         }
 
         // case: parse_daemon_args_rejects_start_and_unknown
-        {
-            assert!(parse_daemon_args("start").is_err());
-            assert!(parse_daemon_args("bogus").is_err());
+        for (case_name, input) in [
+            ("parse_daemon_args_rejects_start_and_unknown", "start"),
+            ("parse_daemon_args_rejects_start_and_unknown", "bogus"),
+        ] {
+            assert!(
+                parse_daemon_args(input).is_err(),
+                "case {case_name}: parse_daemon_args({input:?}) must be rejected"
+            );
         }
 
         // case: daemon_usage_advertises_only_status_and_stop
         {
-            let usage = SlashCommand::Daemon.argument_usage().unwrap();
-            assert_eq!(usage, "[status|stop]");
+            let case = "daemon_usage_advertises_only_status_and_stop";
+            let usage = SlashCommand::Daemon
+                .argument_usage()
+                .unwrap_or_else(|| panic!("case {case}: /daemon must publish usage"));
+            assert_eq!(
+                usage, "[status|stop]",
+                "case {case}: usage advertises only status and stop"
+            );
         }
     }
 
@@ -1818,6 +1983,7 @@ mod tests {
     fn render_kanban_list_summary_case_matrix() {
         // case: render_kanban_list_summary_formats_columns_counts_and_merge_block
         {
+            let case = "render_kanban_list_summary_formats_columns_counts_and_merge_block";
             use crate::tui::kanban_client::{KanbanCardView, MergeBlockInfo};
 
             fn card(id: &str, title: &str, state: &str) -> KanbanCardView {
@@ -1874,53 +2040,78 @@ mod tests {
 
             let text = render_kanban_list_summary(&snapshot, false);
 
-            assert!(text.contains("只读离线"), "mode missing: {text}");
-            assert!(text.contains("开关"), "switch state missing: {text}");
+            assert!(
+                text.contains("只读离线"),
+                "case {case}: mode missing: {text}"
+            );
+            assert!(
+                text.contains("开关"),
+                "case {case}: switch state missing: {text}"
+            );
             for heading in ["排队中", "进行中", "待处理", "已完成"] {
-                assert!(text.contains(heading), "column {heading} missing: {text}");
+                assert!(
+                    text.contains(heading),
+                    "case {case}: column {heading} missing: {text}"
+                );
             }
             // 每列计数（这里各 1 张）。断言完整的表头，而不是裸的 `'1'`——
             // `card-q1` 里本来就有 1，那种断言在计数彻底坏掉时也会通过。
             assert!(
                 text.contains("**排队中 (1)**"),
-                "queued count missing: {text}"
+                "case {case}: queued count missing: {text}"
             );
             assert!(
                 text.contains("**进行中 (1)**"),
-                "doing count missing: {text}"
+                "case {case}: doing count missing: {text}"
             );
             assert!(
                 text.contains("**待处理 (1)**"),
-                "need-decision count missing: {text}"
+                "case {case}: need-decision count missing: {text}"
             );
             assert!(
                 text.contains("**已完成 (1)**"),
-                "done count missing: {text}"
+                "case {case}: done count missing: {text}"
             );
-            assert!(text.contains("card-q1"), "queued card id missing: {text}");
+            assert!(
+                text.contains("card-q1"),
+                "case {case}: queued card id missing: {text}"
+            );
             assert!(
                 text.contains("Queued title"),
-                "queued title missing: {text}"
+                "case {case}: queued title missing: {text}"
             );
-            assert!(text.contains("card-d1"), "doing card id missing: {text}");
-            assert!(text.contains("card-e1"), "done card id missing: {text}");
+            assert!(
+                text.contains("card-d1"),
+                "case {case}: doing card id missing: {text}"
+            );
+            assert!(
+                text.contains("card-e1"),
+                "case {case}: done card id missing: {text}"
+            );
             assert!(
                 text.contains("合并锁未释放"),
-                "merge block reason missing: {text}"
+                "case {case}: merge block reason missing: {text}"
             );
-            assert!(text.contains("card-d1"), "merge block card missing: {text}");
+            assert!(
+                text.contains("card-d1"),
+                "case {case}: merge block card missing: {text}"
+            );
             // This fixture is offline, and recovery requires an online board, so the
             // command must NOT be advertised even though the record is complete.
             assert!(
                 !text.contains("/kanban merge-recover"),
-                "offline mode must not advertise recovery: {text}"
+                "case {case}: offline mode must not advertise recovery: {text}"
             );
-            assert!(text.contains("无法恢复"), "offline banner: {text}");
+            assert!(
+                text.contains("无法恢复"),
+                "case {case}: offline banner: {text}"
+            );
         }
 
         // case: render_kanban_list_summary_advertises_recovery_when_online_and_complete
         // 在线且记录完整时才提示 `/kanban merge-recover`。
         {
+            let case = "render_kanban_list_summary_advertises_recovery_when_online_and_complete";
             use crate::tui::kanban_client::MergeBlockInfo;
 
             let snapshot = KanbanBoardSnapshot {
@@ -1940,15 +2131,19 @@ mod tests {
             let text = render_kanban_list_summary(&snapshot, false);
             assert!(
                 text.contains("/kanban merge-recover"),
-                "an online complete block must advertise recovery: {text}"
+                "case {case}: an online complete block must advertise recovery: {text}"
             );
-            assert!(text.contains("act-1"), "action id missing: {text}");
+            assert!(
+                text.contains("act-1"),
+                "case {case}: action id missing: {text}"
+            );
         }
 
         // case: render_kanban_list_summary_hides_recovery_for_incomplete_block
         // 记录不完整的合并锁不可恢复：不能引导用户去跑注定失败的
         // `/kanban merge-recover`。
         {
+            let case = "render_kanban_list_summary_hides_recovery_for_incomplete_block";
             use crate::tui::kanban_client::MergeBlockInfo;
 
             let snapshot = KanbanBoardSnapshot {
@@ -1966,10 +2161,13 @@ mod tests {
             };
 
             let text = render_kanban_list_summary(&snapshot, false);
-            assert!(text.contains("记录不完整"), "banner missing: {text}");
+            assert!(
+                text.contains("记录不完整"),
+                "case {case}: banner missing: {text}"
+            );
             assert!(
                 !text.contains("merge-recover"),
-                "an unrecoverable block must not advertise the command: {text}"
+                "case {case}: an unrecoverable block must not advertise the command: {text}"
             );
         }
     }
