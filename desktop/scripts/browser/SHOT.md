@@ -38,6 +38,12 @@ npm run shot -- --page transcript-window --viewport 900x932,1280x800 --full-page
 | `subagent-trace` | `window.traceProbe` |
 | `process-panel` | `window.processProbe` |
 | `live-stage` | `window.liveStageProbe` |
+| `turn-milestone-rail` | `window.railProbe` |
+
+`turn-milestone-rail` 的 `railProbe`：`open()`（聚焦首个刻度触发 `onFocus` 展开浮层）、
+`close()`（失焦收起）、`click(id)`（点击浮层里某条里程碑，走真实的 `onJump` + 自动收起）、
+`jumpCalls()` / `lastJump()`、`state()`（rail / popover 可见性、`leftSlack` 与几何）。
+宽屏 1280 下 `leftSlack` 约 256px（rail 可见），420 宽下约 16px（`< 48`，rail 不渲染）。
 
 ## 主题：`--theme dark|light`
 

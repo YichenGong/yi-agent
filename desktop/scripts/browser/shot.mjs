@@ -24,6 +24,7 @@ const PAGES = {
   "stream-live": "/scripts/browser/stream-live.html",
   "subagent-trace": "/scripts/browser/subagent-trace.html",
   "session-completeness": "/scripts/browser/session-completeness.html",
+  "turn-milestone-rail": "/scripts/browser/turn-milestone-rail.html",
   "runtime-settings": "/scripts/browser/runtime-settings.html",
   "process-panel": "/scripts/browser/process-panel.html",
   "inference-panel": "/scripts/browser/inference-panel.html",
