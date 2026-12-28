@@ -854,6 +854,11 @@ impl BoardService {
             },
             "dependencies": readiness.dependencies,
             "conflicts": readiness.conflicts,
+            // 过去一年（53 周 = 371 天）每日实现卡提交计数，包含已归档历史卡，
+            // 供桌面端「年度提交活跃度」热力图渲染（稀疏 map，体积通常 < 2 KB）。
+            "activity": {
+                "days": board.submission_activity(chrono::Local::now().date_naive(), 371),
+            },
             "cards": board.visible().map(|card| json!({
                 "id": card.id.0,
                 "state": card.state,
