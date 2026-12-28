@@ -9,6 +9,10 @@
 # 而「路径 → crate」这一步判据写宽/写窄都不报错，只能靠自测钉住。
 set -uo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib-git-diff.sh
+source "$SCRIPT_DIR/lib-git-diff.sh"
+
 # 读 workspace 成员：优先用环境变量（自测注入），否则问 cargo。
 # 必须处理 cwd：从仓库根调用时要指到 yi-agent-rs/Cargo.toml，否则 cargo
 # 找不到 manifest，输出为空 → 所有 crate 都被判成 unmapped（静默全错）。
@@ -149,27 +153,13 @@ cmd_crate() {
     return 1
 }
 
-# 取改动文件列表。FAKE_DIFF 存在时直接用它（自测注入），否则跑 git。
+# 取改动文件列表（含未追踪文件）。委托共享库 lib-git-diff.sh：它从仓库
+# toplevel 跑 git（子目录 cwd 不丢仓库根下的改动），并统一了 FAKE_DIFF 注入方式。
 # 默认基准是 merge-base 的两点 diff：三点 diff（main...HEAD）会漏掉未提交改动，
 # 而「刚改了点东西想跑相关测试」正是 L2 最常见的用法。
-#
 # 显式传 ref 时不做 merge-base：调用方要的就是「相对这个 ref 的改动」。
 diff_paths() {
-    if [ "${FAKE_DIFF+x}" = "x" ]; then
-        printf '%s' "$FAKE_DIFF"
-        return 0
-    fi
-    local ref="${1:-}"
-    if [ -z "$ref" ]; then
-        if git rev-parse --verify main >/dev/null 2>&1; then
-            ref="$(git merge-base main HEAD 2>/dev/null)" || ref=""
-        fi
-    fi
-    if [ -z "$ref" ]; then
-        git diff --name-only
-    else
-        git diff --name-only "$ref"
-    fi
+    yi_collect_changed_paths --ref "${1:-}" --include-untracked
 }
 
 cmd_affected() {

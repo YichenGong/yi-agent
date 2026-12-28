@@ -104,7 +104,7 @@ fi
 #     背景：旧实现所有 git 命令都按 cwd 作用域，从 yi-agent-rs/ 里看不到 scripts/audit-deps.sh。
 DG_GIT1="$TMP/dg-git1"
 mkdir -p "$DG_GIT1/yi-agent-rs/scripts" "$DG_GIT1/scripts"
-cp "$TARGET" "$DG_GIT1/yi-agent-rs/scripts/"
+cp "$TARGET" "$SCRIPT_DIR/lib-git-diff.sh" "$DG_GIT1/yi-agent-rs/scripts/"
 printf 'tracked\n' >"$DG_GIT1/yi-agent-rs/keep.txt"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$DG_GIT1/scripts/audit-deps.sh"
 git -C "$DG_GIT1" init -q
@@ -127,7 +127,7 @@ fi
 # 13. 真实 git 仓库（从 yi-agent-rs 子目录运行）：仓库根下的 untracked 文件必须可见。
 DG_GIT2="$TMP/dg-git2"
 mkdir -p "$DG_GIT2/yi-agent-rs/scripts" "$DG_GIT2/.cargo"
-cp "$TARGET" "$DG_GIT2/yi-agent-rs/scripts/"
+cp "$TARGET" "$SCRIPT_DIR/lib-git-diff.sh" "$DG_GIT2/yi-agent-rs/scripts/"
 printf 'tracked\n' >"$DG_GIT2/yi-agent-rs/keep.txt"
 git -C "$DG_GIT2" init -q
 git -C "$DG_GIT2" add -A

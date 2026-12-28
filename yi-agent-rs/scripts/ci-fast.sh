@@ -11,26 +11,10 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 TIERS="$SCRIPT_DIR/test-tiers.sh"
 SINCE="${1:-}"
 
-collect_paths() {
-  if [ "${FAKE_DIFF+x}" = "x" ]; then
-    printf '%s\n' "$FAKE_DIFF"
-    return 0
-  fi
-  local ref="$SINCE"
-  if [ -z "$ref" ] && git -C "$REPO_ROOT" rev-parse --verify main >/dev/null 2>&1; then
-    ref="$(git -C "$REPO_ROOT" merge-base main HEAD 2>/dev/null || true)"
-  fi
-  local tracked untracked
-  if [ -n "$ref" ]; then
-    tracked="$(git -C "$REPO_ROOT" diff --name-only "$ref")" || return 1
-  else
-    tracked="$(git -C "$REPO_ROOT" diff --name-only)" || return 1
-  fi
-  untracked="$(git -C "$REPO_ROOT" ls-files --others --exclude-standard)" || return 1
-  printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d' | sort -u
-}
+# shellcheck source=lib-git-diff.sh
+source "$SCRIPT_DIR/lib-git-diff.sh"
 
-if ! paths="$(collect_paths)"; then
+if ! paths="$(yi_collect_changed_paths --ref "$SINCE" --include-untracked)"; then
   printf 'error: ci-fast could not read changed paths from git\n' >&2
   exit 1
 fi

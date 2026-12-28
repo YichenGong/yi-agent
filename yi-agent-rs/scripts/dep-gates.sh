@@ -24,40 +24,9 @@ if is_truthy "${CI:-}" || is_truthy "${GITHUB_ACTIONS:-}" || is_truthy "${GITLAB
   exit $?
 fi
 
-collect_changed_paths() {
-  if [ "${FAKE_DIFF+x}" = "x" ]; then
-    printf '%s\n' "$FAKE_DIFF"
-    return 0
-  fi
-
-  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    return 1
-  fi
-
-  # 所有后续 git 命令都必须在仓库根执行：从子目录（如 just 的 cwd = yi-agent-rs/）
-  # 运行时，git diff / ls-files 只返回 cwd 范围内的路径，仓库根下的改动会被漏掉。
-  local toplevel
-  if ! toplevel="$(git rev-parse --show-toplevel 2>/dev/null)" || [ -z "$toplevel" ]; then
-    return 1
-  fi
-
-  local branch base="" tracked="" untracked=""
-  branch="$(git -C "$toplevel" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  if [ "$branch" != "main" ] && git -C "$toplevel" rev-parse --verify main >/dev/null 2>&1; then
-    base="$(git -C "$toplevel" merge-base main HEAD 2>/dev/null || true)"
-  elif git -C "$toplevel" rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-    base="HEAD~1"
-  fi
-
-  if [ -n "$base" ]; then
-    tracked="$(git -C "$toplevel" diff --name-only "$base" 2>/dev/null)" || return 1
-  else
-    tracked="$(git -C "$toplevel" diff --name-only 2>/dev/null)" || return 1
-  fi
-  untracked="$(git -C "$toplevel" ls-files --others --exclude-standard 2>/dev/null)" || return 1
-
-  printf '%s\n%s\n' "$tracked" "$untracked"
-}
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib-git-diff.sh
+source "$SCRIPT_DIR/lib-git-diff.sh"
 
 matches_dep_file() {
   local p="$1"
@@ -74,7 +43,7 @@ matches_dep_file() {
   esac
 }
 
-if ! paths="$(collect_changed_paths)"; then
+if ! paths="$(yi_collect_changed_paths --include-untracked --main-fallback-head1)"; then
   printf 'dep-gates: unable to read git diff; running msrv-check & audit conservatively\n' >&2
   run_gates
   exit $?
