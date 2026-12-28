@@ -136,6 +136,10 @@ pub(crate) async fn handle(
                     return Ok(Flow::Continue);
                 }
             };
+            // 冷会话已成功定位并加载：登记反向索引，后续同会话的定位 O(1)。
+            if let Some(dir) = thread_store.root().parent().and_then(Path::parent) {
+                crate::server::thread_index::register_thread_dir(&thread_id, dir);
+            }
 
             // 该 thread 持久化的自主权模式:决定重建 agent 时的 yolo 初值。
             let mode = loaded.meta.permission_mode;

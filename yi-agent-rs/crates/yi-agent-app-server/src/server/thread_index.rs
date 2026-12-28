@@ -9,7 +9,7 @@ use crate::workspace_index::WorkspaceIndex;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 use yi_agent_core::permission::Decision;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_subagent::thread_root::ThreadRoot;
@@ -738,13 +738,142 @@ pub(crate) fn parse_client_decision(result: Option<&serde_json::Value>) -> Decis
 pub fn saturate_u32(value: u64) -> u32 {
     value.min(u32::MAX as u64) as u32
 }
-/// 在全局索引的目录里定位 `thread_id` 所属目录。
-pub(crate) fn find_thread_dir(workspaces: &WorkspaceIndex, thread_id: &str) -> Option<PathBuf> {
-    workspaces
-        .list()
+/// 进程级冷会话反向索引：`thread_id -> 会话所属工作区目录`。
+///
+/// `thread/start` 建会话、`thread/listAll` 扫到会话、`thread/resume` 成功加载时
+/// 登记；`thread/delete` 成功后摘除。`find_thread_dir` 先查它（O(1)），未命中才
+/// 回落到遍历 `WorkspaceIndex` 的慢路径——重启后打开任意旧会话原先每次都要
+/// O(workspaces) 逐个探测。
+///
+/// 命中时用一次 `stat` 校验条目仍有效（会话文件还在），失效条目会被顺手摘除，
+/// 所以进程级状态不会因为 `TempDir` 测试或外部删除而残留错误映射。
+///
+/// 容量上限 [`THREAD_DIR_INDEX_CAP`]：到顶后整表 `clear()`。会话数超过五万才
+/// 会触发；清零只损失热身成本（下一次定位重新扫一遍），正确性不依赖缓存。
+static THREAD_DIR_INDEX: LazyLock<RwLock<HashMap<String, PathBuf>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// `THREAD_DIR_INDEX` 的条目上限；超限时整表 `clear()`。
+const THREAD_DIR_INDEX_CAP: usize = 50_000;
+
+/// 登记 `thread_id` 属于工作区目录 `dir`。
+///
+/// 只在映射缺失或路径变化时才取写锁：`thread/listAll` 会对每个已扫到的会话
+/// 调用它，绝大多数调用是「已登记且路径相同」，读锁即可跳过。
+pub(crate) fn register_thread_dir(thread_id: &str, dir: &Path) {
+    if !crate::thread_store::valid_id(thread_id) {
+        return;
+    }
+    {
+        let index = THREAD_DIR_INDEX.read().unwrap_or_else(|p| p.into_inner());
+        if index.get(thread_id).map(PathBuf::as_path) == Some(dir) {
+            return;
+        }
+    }
+    let mut index = THREAD_DIR_INDEX.write().unwrap_or_else(|p| p.into_inner());
+    if index.get(thread_id).map(PathBuf::as_path) == Some(dir) {
+        return;
+    }
+    if index.len() >= THREAD_DIR_INDEX_CAP {
+        index.clear();
+    }
+    index.insert(thread_id.to_string(), dir.to_path_buf());
+}
+
+/// 批量登记 `dir` 下的一批 `thread_id`（`thread/listAll` 扫完一个工作区后调用）。
+///
+/// 与逐条 `register_thread_dir` 语义相同，但整批只取一次写锁；当这批 id 全部
+/// 已登记且路径一致时连写锁都不取。批量大小受单个工作区的会话数约束，超限
+/// 判断只需在写入前看一次。
+pub(crate) fn register_thread_dirs<'a>(dir: &Path, thread_ids: impl IntoIterator<Item = &'a str>) {
+    let ids: Vec<&str> = thread_ids
         .into_iter()
-        .map(PathBuf::from)
-        .find(|d| crate::thread_store::ThreadStore::new(d).exists(thread_id))
+        .filter(|id| crate::thread_store::valid_id(id))
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    {
+        let index = THREAD_DIR_INDEX.read().unwrap_or_else(|p| p.into_inner());
+        if ids
+            .iter()
+            .all(|id| index.get(*id).map(PathBuf::as_path) == Some(dir))
+        {
+            return;
+        }
+    }
+    let mut index = THREAD_DIR_INDEX.write().unwrap_or_else(|p| p.into_inner());
+    if index.len() >= THREAD_DIR_INDEX_CAP {
+        index.clear();
+    }
+    for id in ids {
+        index.insert(id.to_string(), dir.to_path_buf());
+    }
+}
+
+/// 摘除 `thread_id` 的反向索引条目（`thread/delete` 成功后调用）。
+///
+/// 条目不存在时不取写锁：绝大多数删除的会话可能从未进过索引。
+pub(crate) fn unregister_thread_dir(thread_id: &str) {
+    {
+        let index = THREAD_DIR_INDEX.read().unwrap_or_else(|p| p.into_inner());
+        if !index.contains_key(thread_id) {
+            return;
+        }
+    }
+    THREAD_DIR_INDEX
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(thread_id);
+}
+
+/// 在全局索引的目录里定位 `thread_id` 所属目录。
+///
+/// 两阶段探测：
+/// 1. 快路径：查 `THREAD_DIR_INDEX`，命中后用一次 `stat`（`exists_without_db`，
+///    极老会话再兜底 `exists`）校验，有效即返回；失效则摘除条目继续。
+/// 2. 慢路径第 1 遍：遍历 `workspaces.list()` 只做纯 `stat`（`.meta.json` /
+///    `.jsonl`），零 SQLite 打开；绝大多数冷会话在这里命中。
+/// 3. 慢路径第 2 遍：只有「无 meta、仅在 SQLite 里有行」的极老会话才会落到
+///    这里，才走 `exists`（只读连接，目标库不存在时不创建文件）。
+///
+/// 命中后写入反向索引，下次 O(1)。
+pub(crate) fn find_thread_dir(workspaces: &WorkspaceIndex, thread_id: &str) -> Option<PathBuf> {
+    use crate::thread_store::{ThreadStore, valid_id};
+    if !valid_id(thread_id) {
+        return None;
+    }
+    let cached = THREAD_DIR_INDEX
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(thread_id)
+        .cloned();
+    if let Some(dir) = cached {
+        let store = ThreadStore::new(&dir);
+        if store.exists_without_db(thread_id) || store.exists(thread_id) {
+            return Some(dir);
+        }
+        // 失效（会话被删或迁走）：只摘除仍指向这个目录的条目，避免误删并发
+        // 刚登记的新位置。
+        let mut index = THREAD_DIR_INDEX.write().unwrap_or_else(|p| p.into_inner());
+        if index.get(thread_id).map(PathBuf::as_path) == Some(dir.as_path()) {
+            index.remove(thread_id);
+        }
+    }
+    let candidates: Vec<PathBuf> = workspaces.list().into_iter().map(PathBuf::from).collect();
+    for dir in &candidates {
+        if ThreadStore::new(dir).exists_without_db(thread_id) {
+            register_thread_dir(thread_id, dir);
+            return Some(dir.clone());
+        }
+    }
+    for dir in &candidates {
+        if ThreadStore::new(dir).exists(thread_id) {
+            register_thread_dir(thread_id, dir);
+            return Some(dir.clone());
+        }
+    }
+    None
 }
 /// 按 thread 定位其 store;索引找不到时回退 `cfg.workdir`。
 pub(crate) fn store_for(
@@ -923,6 +1052,166 @@ mod tests {
     /// 缓存的实现也同样成立。故这里必须从 **`collect_pinned` 的返回值**取证：
     /// 把置顶项 `.meta.json` 的内容换掉、同时把 `(mtime, len)` 指纹原样还原，
     /// 于是「走缓存」读到旧标题、「直接读盘」读到新标题——两者在返回值上分得开。
+    /// 冷会话反向索引：命中 O(1)、删除后失效，且两阶段探测绝不误建 `threads.db`。
+    ///
+    /// 3 个工作区里只有 1 个持有会话。第一次 `find_thread_dir` 必须走慢路径
+    /// 第 1 遍（纯 `stat`，零 SQLite）定位；把它从 `workspaces.list()` 里摘掉
+    /// 后第二次仍能返回，证明命中的是进程级 `THREAD_DIR_INDEX` 而不是重扫；
+    /// 删除会话并摘除索引后再查返回 `None`。
+    #[test]
+    fn find_thread_dir_caches_hit_and_invalidates_after_delete() {
+        let base = tempfile::TempDir::new().unwrap();
+        let thread_id = "thread-reverse-index-t3";
+        let mut roots = Vec::new();
+        for name in ["ws-a", "ws-b", "ws-c"] {
+            let root = base.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            roots.push(root.canonicalize().unwrap());
+        }
+        let owner = roots[1].clone();
+        let store = crate::thread_store::ThreadStore::new(&owner);
+        let meta = crate::thread_store::ThreadMeta {
+            thread_id: thread_id.into(),
+            cwd: owner.to_string_lossy().into(),
+            model: "m".into(),
+            created_at: 1,
+            updated_at: 1,
+            title: None,
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            avatar: None,
+            preserve_thinking: true,
+            extra_roots: Vec::new(),
+            role: None,
+            content_epoch: 0,
+            last_item_id: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+        };
+        store.create(&meta).unwrap();
+
+        let workspaces = WorkspaceIndex::new(base.path().join("workspaces.json"));
+        for root in &roots {
+            workspaces.add(root).unwrap();
+        }
+
+        // 首次冷定位：慢路径第 1 遍（纯 stat）命中 owner。
+        assert_eq!(find_thread_dir(&workspaces, thread_id), Some(owner.clone()));
+
+        // 其它两个工作区不得因这次探测生成 threads.db（全程零 SQLite 打开）。
+        for (i, root) in roots.iter().enumerate() {
+            let db = root.join(".yi-agent").join("threads").join("threads.db");
+            assert!(
+                !db.exists(),
+                "workspace {i} must not gain a threads.db: {}",
+                db.display()
+            );
+        }
+
+        // 反向索引命中：把 owner 从 workspaces 列表里摘掉后仍返回它——
+        // 证明走的是 O(1) 内存索引，而不是重新遍历 `workspaces.list()`。
+        workspaces.remove(&owner).unwrap();
+        assert_eq!(
+            find_thread_dir(&workspaces, thread_id),
+            Some(owner.clone()),
+            "second lookup must hit THREAD_DIR_INDEX instead of rescanning workspaces"
+        );
+
+        // 删除会话并摘除索引：把 owner 放回列表后再查也必须落空，
+        // 且这次探测同样不得生成 threads.db。
+        assert!(store.delete(thread_id).unwrap());
+        unregister_thread_dir(thread_id);
+        workspaces.add(&owner).unwrap();
+        assert_eq!(find_thread_dir(&workspaces, thread_id), None);
+        for (i, root) in roots.iter().enumerate() {
+            let db = root.join(".yi-agent").join("threads").join("threads.db");
+            assert!(
+                !db.exists(),
+                "workspace {i} must not gain a threads.db after delete: {}",
+                db.display()
+            );
+        }
+    }
+
+    /// 缓存命中后会话被删（且没走 `unregister_thread_dir`，例如另一个进程删除），
+    /// 快路径校验必须摘掉失效条目并回落到慢路径，返回 `None`。
+    #[test]
+    fn find_thread_dir_drops_stale_cache_entry_when_thread_disappears() {
+        let base = tempfile::TempDir::new().unwrap();
+        let thread_id = "thread-reverse-index-stale-t3";
+        let owner = base.path().join("ws-owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        let owner = owner.canonicalize().unwrap();
+        let store = crate::thread_store::ThreadStore::new(&owner);
+        store
+            .create(&crate::thread_store::ThreadMeta {
+                thread_id: thread_id.into(),
+                cwd: owner.to_string_lossy().into(),
+                model: "m".into(),
+                created_at: 1,
+                updated_at: 1,
+                title: None,
+                permission_mode: crate::thread_store::ThreadMode::Normal,
+                pin_seq: None,
+                driver_project: None,
+                driver_ref: None,
+                model_ref: None,
+                reasoning_effort: None,
+                tag: None,
+                avatar: None,
+                preserve_thinking: true,
+                extra_roots: Vec::new(),
+                role: None,
+                content_epoch: 0,
+                last_item_id: None,
+                last_read_at: 0,
+                last_completed_at: 0,
+                last_input_at: 0,
+                forked_from: None,
+                sandbox_baseline: None,
+            })
+            .unwrap();
+        let workspaces = WorkspaceIndex::new(base.path().join("workspaces.json"));
+        workspaces.add(&owner).unwrap();
+
+        assert_eq!(find_thread_dir(&workspaces, thread_id), Some(owner.clone()));
+
+        // 绕过索引钩子直接删掉会话文件，模拟另一进程/外部删除。
+        std::fs::remove_file(store.meta_path(thread_id)).unwrap();
+        assert_eq!(find_thread_dir(&workspaces, thread_id), None);
+        let index = THREAD_DIR_INDEX.read().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            !index.contains_key(thread_id),
+            "stale cache entry must be dropped after validation fails"
+        );
+    }
+
+    /// `ThreadStore` 的纯 stat 辅助判定不得创建或打开 SQLite。
+    #[test]
+    fn store_stat_helpers_do_not_create_threads_db() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::thread_store::ThreadStore::new(dir.path());
+        let db = store.root().join("threads.db");
+        assert!(!store.meta_exists("thread-stat-none"));
+        assert!(!store.exists_without_db("thread-stat-none"));
+        assert!(
+            !db.exists(),
+            "stat helpers must never create {}",
+            db.display()
+        );
+        // 非法 id 一律 false，不碰磁盘。
+        assert!(!store.meta_exists("../evil"));
+        assert!(!store.exists_without_db(""));
+    }
+
     #[test]
     fn collect_pinned_reuses_meta_cache() {
         use crate::rpc::thread::content::meta_cache::global_meta_cache;

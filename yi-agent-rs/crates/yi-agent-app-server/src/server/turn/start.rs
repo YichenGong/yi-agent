@@ -207,9 +207,21 @@ pub(crate) async fn start_thread_core(
     // 成了一个普通会话。先探测再建,代价是一次 `meta.json` 读;`thread/start`
     // 每次都用新铸的 uuid,故该路径行为不变(仍然是建)。
     let already_persisted = thread_store.load(&thread_id).ok().flatten().is_some();
-    if !already_persisted && let Err(e) = thread_store.create(&meta) {
-        // 持久化是尽力而为:写失败不阻断 thread 创建。
-        eprintln!("[app-server] failed to create thread meta for {thread_id}: {e}");
+    let persisted_ok = if already_persisted {
+        true
+    } else {
+        match thread_store.create(&meta) {
+            Ok(()) => true,
+            // 持久化是尽力而为:写失败不阻断 thread 创建。
+            Err(e) => {
+                eprintln!("[app-server] failed to create thread meta for {thread_id}: {e}");
+                false
+            }
+        }
+    };
+    if persisted_ok {
+        // 反向索引:sid -> cwd,后续冷定位 O(1) 命中。
+        crate::server::thread_index::register_thread_dir(&thread_id, Path::new(cwd));
     }
     // 记录到全局「最近目录」索引,供 thread/listAll 与侧栏复用。
     // 索引键统一为 canonical,与 workspace/remove 的规范化对齐;

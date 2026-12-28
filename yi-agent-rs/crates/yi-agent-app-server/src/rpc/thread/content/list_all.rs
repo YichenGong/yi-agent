@@ -157,6 +157,13 @@ pub(crate) fn scan_workspace_metas(
                 metas = fresh;
             }
         }
+        // 反向索引预热：这次列举扫到的所有会话都属于 `dir`，顺手登记进进程级
+        // 反向索引，这样重启后首次 `listAll` 就把全量冷会话预热好，后续打开任意
+        // 旧会话都是 O(1) 命中（整批只取一次写锁，已登记的条目跳过）。
+        crate::server::thread_index::register_thread_dirs(
+            path,
+            metas.iter().map(|m| m.thread_id.as_str()),
+        );
         out.push((dir.clone(), Some(metas)));
     }
     out

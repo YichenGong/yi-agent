@@ -416,6 +416,9 @@ pub(crate) async fn delete_thread_core(
             "failed to delete thread files: {error}; session retained"
         )));
     }
+    // 会话文件已摘除：反向索引条目同步失效（否则下次冷定位会先命中失效条目
+    // 再回落慢路径，白做一次 stat）。
+    crate::server::thread_index::unregister_thread_dir(thread_id);
     if let Some(paused) = paused_writer {
         paused.stop();
     }
