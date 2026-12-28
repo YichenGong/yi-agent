@@ -64,40 +64,24 @@ describe("PairingScreen browser defaults", () => {
     restoreTauriHost();
   });
 
-  it("needsPairing is true in a plain browser with no persisted config", () => {
+  it("decides whether pairing is needed from the Tauri host and persisted config", () => {
+    const persisted = storages({
+      [REMOTE_STORAGE_KEY]: JSON.stringify({ url: "ws://127.0.0.1:7292/ws", token: "yia_tok" }),
+    });
     expect(needsPairing(false, storages(), false)).toBe(true);
-  });
-
-  it("needsPairing is false on the Tauri desktop even with no persisted config", () => {
     expect(needsPairing(false, storages(), true)).toBe(false);
+    expect(needsPairing(false, persisted, false)).toBe(false);
   });
 
-  it("needsPairing is false once a config is persisted in a browser", () => {
-    expect(
-      needsPairing(
-        false,
-        storages({
-          [REMOTE_STORAGE_KEY]: JSON.stringify({ url: "ws://127.0.0.1:7292/ws", token: "yia_tok" }),
-        }),
-        false,
-      ),
-    ).toBe(false);
-  });
-
-  it("prefills the same-origin ws url in a browser when initialUrl is absent", () => {
+  it("defaults the address and device name for browser and Tauri hosts", () => {
     render(<PairingScreen redeem={vi.fn()} storage={storages()} />);
     expect(fields().url.value).toBe(sameOriginWsUrl());
-  });
+    expect(fields().name.value).toBe("Web Browser");
+    cleanup();
 
-  it("keeps the address empty on the Tauri desktop when initialUrl is absent", () => {
     stubTauriHost();
     render(<PairingScreen redeem={vi.fn()} storage={storages()} />);
     expect(fields().url.value).toBe("");
-  });
-
-  it('defaults the device name to "Web Browser" in a plain browser', () => {
-    render(<PairingScreen redeem={vi.fn()} storage={storages()} />);
-    expect(fields().name.value).toBe("Web Browser");
   });
 });
 
@@ -219,66 +203,44 @@ describe("PairingScreen submit", () => {
 });
 
 describe("PairingScreen error mapping", () => {
-  it("renders the invalid-code message for a 4401 close", async () => {
-    const redeem = vi
-      .fn()
-      .mockRejectedValue(
-        new Error("pairing rejected: invalid or used code (4401)"),
+  it("maps every redeem failure to the invalid-code or connect message", async () => {
+    const cases: Array<{ name: string; error: unknown; expected: string }> = [
+      {
+        name: "4401 close",
+        error: new Error("pairing rejected: invalid or used code (4401)"),
+        expected: INVALID_CODE_TEXT,
+      },
+      {
+        name: "structured 4401",
+        error: { code: 4401, message: "no token" },
+        expected: INVALID_CODE_TEXT,
+      },
+      {
+        // 中继路径（`?session=…`）不走 4401 关帧：`pair/redeem` 作为 JSON-RPC 调用失败，
+        // 服务端返回 -32001「invalid or expired pairing code」。
+        name: "relay -32001",
+        error: { code: -32001, message: "invalid or expired pairing code" },
+        expected: INVALID_CODE_TEXT,
+      },
+      {
+        name: "other failure",
+        error: new Error("pairing socket closed (1006)"),
+        expected: CONNECT_FAILED_TEXT,
+      },
+    ];
+
+    for (const { name, error, expected } of cases) {
+      cleanup();
+      const redeem = vi.fn().mockRejectedValue(error);
+      render(<PairingScreen redeem={redeem} storage={storages()} />);
+
+      fill(fields());
+      fireEvent.click(fields().submit);
+
+      await waitFor(() =>
+        expect(screen.getByRole("alert").textContent, name).toBe(expected),
       );
-    render(<PairingScreen redeem={redeem} storage={storages()} />);
-
-    fill(fields());
-    fireEvent.click(fields().submit);
-
-    await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toBe(INVALID_CODE_TEXT),
-    );
-  });
-
-  it("also recognises a structured 4401 rejection", async () => {
-    const redeem = vi
-      .fn()
-      .mockRejectedValue({ code: 4401, message: "no token" });
-    render(<PairingScreen redeem={redeem} storage={storages()} />);
-
-    fill(fields());
-    fireEvent.click(fields().submit);
-
-    await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toBe(INVALID_CODE_TEXT),
-    );
-  });
-
-  // 中继路径（`?session=…`）不走 4401 关帧：`pair/redeem` 作为 JSON-RPC 调用失败，
-  // 服务端返回 -32001「invalid or expired pairing code」。若只认 4401，过期/用过的码
-  // 就会被误报成「无法连接服务器」，把「重新生成码」引向「排查网络」的死路。
-  it("recognises the relay's -32001 invalid-code rejection", async () => {
-    const redeem = vi.fn().mockRejectedValue({
-      code: -32001,
-      message: "invalid or expired pairing code",
-    });
-    render(<PairingScreen redeem={redeem} storage={storages()} />);
-
-    fill(fields());
-    fireEvent.click(fields().submit);
-
-    await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toBe(INVALID_CODE_TEXT),
-    );
-  });
-
-  it("maps every other failure to the connect message", async () => {
-    const redeem = vi
-      .fn()
-      .mockRejectedValue(new Error("pairing socket closed (1006)"));
-    render(<PairingScreen redeem={redeem} storage={storages()} />);
-
-    fill(fields());
-    fireEvent.click(fields().submit);
-
-    await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toBe(CONNECT_FAILED_TEXT),
-    );
+    }
   });
 });
 

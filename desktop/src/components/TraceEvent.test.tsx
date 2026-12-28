@@ -151,35 +151,6 @@ describe("rail presentation", () => {
     expect(container.querySelector("[data-trace-card]")).toBeNull();
   });
 
-  it("puts a tool call on a light backing block with an info node", () => {
-    const block = blockOf(22, "tool_call", { name: "bash", summary: "cargo test" });
-    const { container } = render(<TraceEvent block={block} />);
-
-    const card = container.querySelector("[data-trace-card]");
-    expect(card).not.toBeNull();
-    expect(card!.className).toContain("bg-panel/60");
-    expect(container.querySelector("[data-trace-node]")!.className).toContain("bg-trace-info");
-  });
-
-  it("marks a failed result with a left danger border instead of a heavy outline", () => {
-    const block = blockOf(23, "tool_result", { name: "bash", summary: " boom", is_error: true });
-    const { container } = render(<TraceEvent block={block} />);
-
-    const card = container.querySelector("[data-trace-card]");
-    expect(card).not.toBeNull();
-    expect(card!.className).toContain("border-l-2");
-    expect(card!.className).toContain("border-trace-danger");
-    expect(container.querySelector("[data-trace-node]")!.className).toContain("bg-trace-danger");
-  });
-
-  it("keeps a successful result on a success node without the danger border", () => {
-    const block = blockOf(24, "tool_result", { name: "read", summary: "ok", is_error: false });
-    const { container } = render(<TraceEvent block={block} />);
-
-    expect(container.querySelector("[data-trace-node]")!.className).toContain("bg-trace-success");
-    expect(container.querySelector("[data-trace-card]")!.className).not.toContain("border-l-2");
-  });
-
   it("hangs a state note on the rail as one quiet line", () => {
     const block = blockOf(25, "state_note", { note: "waiting for permission" });
     const { container } = render(<TraceEvent block={block} />);

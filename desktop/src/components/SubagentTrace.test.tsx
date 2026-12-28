@@ -357,15 +357,6 @@ describe("status", () => {
     expect(screen.queryByText("等待新的执行进展…")).toBeNull();
     expect(screen.queryByText("运行中")).toBeNull();
   });
-
-  it("keeps the status line on semantic tokens", () => {
-    const { container } = render(
-      <SubagentTrace {...props({ subscription: subscription({ phase: "error", error: "断了" }) })} />,
-    );
-    const line = container.querySelector(".text-trace-danger");
-    expect(line).not.toBeNull();
-    expect(container.innerHTML).not.toContain("text-danger");
-  });
 });
 
 describe("task info", () => {

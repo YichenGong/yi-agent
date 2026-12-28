@@ -5,22 +5,21 @@ import { setActiveLocale } from "./i18n";
 const T = 1_000_000_000_000; // fixed "now"
 
 describe("formatRelativeTime", () => {
-  it("returns 'now' under a minute", () => {
-    expect(formatRelativeTime(T - 0, T)).toBe("now");
-    expect(formatRelativeTime(T - 59_000, T)).toBe("now");
-  });
-  it("returns minutes under an hour", () => {
-    expect(formatRelativeTime(T - 60_000, T)).toBe("1m");
-    expect(formatRelativeTime(T - 3 * 60_000, T)).toBe("3m");
-    expect(formatRelativeTime(T - 59 * 60_000, T)).toBe("59m");
-  });
-  it("returns hours under a day", () => {
-    expect(formatRelativeTime(T - 60 * 60_000, T)).toBe("1h");
-    expect(formatRelativeTime(T - 23 * 60 * 60_000, T)).toBe("23h");
-  });
-  it("returns days beyond a day", () => {
-    expect(formatRelativeTime(T - 24 * 60 * 60_000, T)).toBe("1d");
-    expect(formatRelativeTime(T - 5 * 24 * 60 * 60_000, T)).toBe("5d");
+  it("formats elapsed time into now / minutes / hours / days buckets", () => {
+    const cases: Array<[number, string]> = [
+      [T - 0, "now"],
+      [T - 59_000, "now"],
+      [T - 60_000, "1m"],
+      [T - 3 * 60_000, "3m"],
+      [T - 59 * 60_000, "59m"],
+      [T - 60 * 60_000, "1h"],
+      [T - 23 * 60 * 60_000, "23h"],
+      [T - 24 * 60 * 60_000, "1d"],
+      [T - 5 * 24 * 60 * 60_000, "5d"],
+    ];
+    for (const [ts, expected] of cases) {
+      expect(formatRelativeTime(ts, T)).toBe(expected);
+    }
   });
   it("clamps a future timestamp to 'now'", () => {
     expect(formatRelativeTime(T + 10_000, T)).toBe("now");

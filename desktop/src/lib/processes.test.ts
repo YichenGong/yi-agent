@@ -89,101 +89,67 @@ describe("processes folding", () => {
 });
 
 describe("processPresentation", () => {
-  it("presents starting as an active warning", () => {
-    expect(processPresentation(st("starting"))).toEqual({
-      label: "启动中",
-      active: true,
-      tone: "warning",
-      colorClass: "text-trace-warning",
-    });
-  });
-
-  it("presents running as an active info state", () => {
-    expect(processPresentation(st("running"))).toEqual({
-      label: "运行中",
-      active: true,
-      tone: "info",
-      colorClass: "text-trace-info",
-    });
-  });
-
-  it("presents ready as an active success", () => {
-    expect(processPresentation(st("ready"))).toEqual({
-      label: "就绪",
-      active: true,
-      tone: "success",
-      colorClass: "text-trace-success",
-    });
-  });
-
-  it("presents a clean exit as neutral", () => {
-    expect(processPresentation(st("exited"), 0)).toEqual({
+  it("presents every process state with its label, active flag, tone, and color class", () => {
+    const neutralExited = {
       label: "已退出",
       active: false,
       tone: "neutral",
       colorClass: "text-fg-subtle",
-    });
-  });
-
-  it("presents a non-zero exit as danger, from the wire code or the argument", () => {
-    // code 从线协议带出来（`{"state":"exited","code":1}`）
-    expect(processPresentation({ state: "exited", code: 1 })).toEqual({
+    };
+    const dangerExited = {
       label: "异常退出",
       active: false,
       tone: "danger",
       colorClass: "text-trace-danger",
-    });
-    // 显式传入覆盖线协议缺值；137 = SIGKILL，也是异常退出
-    expect(processPresentation(st("exited"), 137)).toEqual({
-      label: "异常退出",
-      active: false,
-      tone: "danger",
-      colorClass: "text-trace-danger",
-    });
-  });
-
-  it("presents an exit without a code as neutral, not as a failure", () => {
-    // `code: null` 只意味着「没有退出码」，不是「失败了」。别把 null 当 0 以外的
-    // 任何东西来做危险判定，否则正常关闭会被染红。
-    expect(processPresentation(st("exited", null))).toEqual({
-      label: "已退出",
-      active: false,
-      tone: "neutral",
-      colorClass: "text-fg-subtle",
-    });
-    expect(processPresentation(st("exited"), null)).toEqual({
-      label: "已退出",
-      active: false,
-      tone: "neutral",
-      colorClass: "text-fg-subtle",
-    });
-  });
-
-  it("presents killed as neutral (user-initiated, not a failure)", () => {
-    expect(processPresentation(st("killed"))).toEqual({
-      label: "已终止",
-      active: false,
-      tone: "neutral",
-      colorClass: "text-fg-subtle",
-    });
-  });
-
-  it("presents failed_to_start as danger", () => {
-    expect(processPresentation(st("failed_to_start"))).toEqual({
-      label: "启动失败",
-      active: false,
-      tone: "danger",
-      colorClass: "text-trace-danger",
-    });
-  });
-
-  it("echoes an unknown state verbatim instead of crashing", () => {
-    expect(processPresentation({ state: "some_future_state" })).toEqual({
-      label: "some_future_state",
-      active: false,
-      tone: "neutral",
-      colorClass: "text-fg-subtle",
-    });
+    };
+    const cases: Array<[string, () => ReturnType<typeof processPresentation>, unknown]> = [
+      [
+        "starting",
+        () => processPresentation(st("starting")),
+        { label: "启动中", active: true, tone: "warning", colorClass: "text-trace-warning" },
+      ],
+      [
+        "running",
+        () => processPresentation(st("running")),
+        { label: "运行中", active: true, tone: "info", colorClass: "text-trace-info" },
+      ],
+      [
+        "ready",
+        () => processPresentation(st("ready")),
+        { label: "就绪", active: true, tone: "success", colorClass: "text-trace-success" },
+      ],
+      ["clean exit", () => processPresentation(st("exited"), 0), neutralExited],
+      // code 从线协议带出来（`{"state":"exited","code":1}`）
+      ["non-zero exit from the wire", () => processPresentation({ state: "exited", code: 1 }), dangerExited],
+      // 显式传入覆盖线协议缺值；137 = SIGKILL，也是异常退出
+      ["non-zero exit from the argument", () => processPresentation(st("exited"), 137), dangerExited],
+      // `code: null` 只意味着「没有退出码」，不是「失败了」。
+      ["exit without a wire code", () => processPresentation(st("exited", null)), neutralExited],
+      ["exit without an argument code", () => processPresentation(st("exited"), null), neutralExited],
+      [
+        "killed",
+        () => processPresentation(st("killed")),
+        { label: "已终止", active: false, tone: "neutral", colorClass: "text-fg-subtle" },
+      ],
+      [
+        "failed_to_start",
+        () => processPresentation(st("failed_to_start")),
+        { label: "启动失败", active: false, tone: "danger", colorClass: "text-trace-danger" },
+      ],
+      [
+        "unknown state",
+        () => processPresentation({ state: "some_future_state" }),
+        {
+          label: "some_future_state",
+          active: false,
+          tone: "neutral",
+          colorClass: "text-fg-subtle",
+        },
+      ],
+    ];
+    for (const [name, actual, expected] of cases) {
+      expect(actual(), name).toEqual(expected);
+    }
   });
 });
 

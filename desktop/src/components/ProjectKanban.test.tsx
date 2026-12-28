@@ -47,49 +47,56 @@ describe("ProjectKanban", () => {
     expect(await screen.findByText(/看板暂时不可用/)).toBeTruthy();
   });
 
-  it("starting 时展示中性启动文案，不出现「看板不可用」", async () => {
-    const call = callWith({
+  it("explains each unavailable reason instead of leaving a blank region", async () => {
+    const cases: Array<{
+      name: string;
+      reason: string;
+      detail: string;
+      expected: RegExp;
+    }> = [
+      {
+        name: "starting",
+        reason: "starting",
+        detail: "spawning daemon",
+        expected: /正在启动看板服务/,
+      },
+      {
+        name: "busy",
+        reason: "busy",
+        detail: "read timed out",
+        expected: /看板响应较慢/,
+      },
+      {
+        name: "disabled",
+        reason: "disabled",
+        detail: "superpowers_kanban switch is off",
+        expected: /看板已暂停/,
+      },
+      {
+        name: "not_added",
+        reason: "not_added",
+        detail: "no manifest and not registered",
+        expected: /该项目尚未启用看板/,
+      },
+    ];
+
+    for (const { name, reason, detail, expected } of cases) {
+      cleanup();
+      const call = callWith({ state: "unavailable", reason, detail });
+      render(<ProjectKanban enabled project="/proj/a" call={call} />);
+      expect(await screen.findByText(expected), name).toBeTruthy();
+      expect(screen.queryByText(/看板暂时不可用/), name).toBeNull();
+    }
+    // starting 时也不该出现「立即重试」。
+    cleanup();
+    const startingCall = callWith({
       state: "unavailable",
       reason: "starting",
       detail: "spawning daemon",
     });
-    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+    render(<ProjectKanban enabled project="/proj/a" call={startingCall} />);
     expect(await screen.findByText(/正在启动看板服务/)).toBeTruthy();
-    expect(screen.queryByText(/看板暂时不可用/)).toBeNull();
     expect(screen.queryByText(/立即重试/)).toBeNull();
-  });
-
-  it("busy 时展示「看板响应较慢」", async () => {
-    const call = callWith({
-      state: "unavailable",
-      reason: "busy",
-      detail: "read timed out",
-    });
-    render(<ProjectKanban enabled project="/proj/a" call={call} />);
-    expect(await screen.findByText(/看板响应较慢/)).toBeTruthy();
-    expect(screen.queryByText(/看板暂时不可用/)).toBeNull();
-  });
-
-  it("disabled 时展示「看板已暂停」", async () => {
-    const call = callWith({
-      state: "unavailable",
-      reason: "disabled",
-      detail: "superpowers_kanban switch is off",
-    });
-    render(<ProjectKanban enabled project="/proj/a" call={call} />);
-    expect(await screen.findByText(/看板已暂停/)).toBeTruthy();
-    expect(screen.queryByText(/看板暂时不可用/)).toBeNull();
-  });
-
-  it("not_added 时说明该项目尚未启用看板", async () => {
-    const call = callWith({
-      state: "unavailable",
-      reason: "not_added",
-      detail: "no manifest and not registered",
-    });
-    render(<ProjectKanban enabled project="/proj/a" call={call} />);
-    expect(await screen.findByText(/该项目尚未启用看板/)).toBeTruthy();
-    expect(screen.queryByText(/看板暂时不可用/)).toBeNull();
   });
 
   it.each([
@@ -336,29 +343,47 @@ describe("ProjectKanban", () => {
     expect(reads[reads.length - 1][1]).toEqual({ project: "/proj/a" });
   });
 
-  it("已有卡在合并或已排队时，awaiting_merge 改显示「加入合并队列」", async () => {
-    const call = boardWith([
-      { id: "m1", title: "正在合并", state: "running", merging: true },
-      { id: "c1", title: "待合并卡", state: "awaiting_merge" },
-    ]);
-    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+  it("shows 加入合并队列 instead of 合并 when another card is merging or queued or a merge is uncertain", async () => {
+    const cases: Array<{
+      name: string;
+      call: ReturnType<typeof boardWith>;
+    }> = [
+      {
+        name: "another card is merging",
+        call: boardWith([
+          { id: "m1", title: "正在合并", state: "running", merging: true },
+          { id: "c1", title: "待合并卡", state: "awaiting_merge" },
+        ]),
+      },
+      {
+        name: "another card is in the merge queue",
+        call: boardWith([
+          { id: "q1", title: "排队卡", state: "merge_queued", merge_queue_position: 1 },
+          { id: "c1", title: "待合并卡", state: "awaiting_merge" },
+        ]),
+      },
+      {
+        name: "merge is uncertain (mergeBusy)",
+        call: boardWith(
+          [
+            { id: "c1", title: "已完成的卡", state: "done" },
+            { id: "c2", title: "待合并卡", state: "awaiting_merge" },
+          ],
+          undefined,
+          uncertainExtra,
+        ),
+      },
+    ];
 
-    expect(
-      await screen.findByRole("button", { name: "加入合并队列" }),
-    ).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "合并" })).toBeNull();
-  });
-
-  it("排队中的卡在合并队列里时，awaiting_merge 也显示「加入合并队列」", async () => {
-    const call = boardWith([
-      { id: "q1", title: "排队卡", state: "merge_queued", merge_queue_position: 1 },
-      { id: "c1", title: "待合并卡", state: "awaiting_merge" },
-    ]);
-    render(<ProjectKanban enabled project="/proj/a" call={call} />);
-
-    expect(
-      await screen.findByRole("button", { name: "加入合并队列" }),
-    ).toBeTruthy();
+    for (const { name, call } of cases) {
+      cleanup();
+      render(<ProjectKanban enabled project="/proj/a" call={call} />);
+      expect(
+        await screen.findByRole("button", { name: "加入合并队列" }),
+        name,
+      ).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "合并" }), name).toBeNull();
+    }
   });
 
   it("merge_queued 显示 1-based 队列号，取消排队调用 mergeCancel 并重读", async () => {
@@ -565,22 +590,6 @@ describe("ProjectKanban", () => {
     await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
   });
 
-  it("合并阻塞时别的 awaiting_merge 卡显示「加入合并队列」（mergeBusy）", async () => {
-    const call = boardWith(
-      [
-        { id: "c1", title: "已完成的卡", state: "done" },
-        { id: "c2", title: "待合并卡", state: "awaiting_merge" },
-      ],
-      undefined,
-      uncertainExtra,
-    );
-    render(<ProjectKanban enabled project="/proj/a" call={call} />);
-
-    expect(
-      await screen.findByRole("button", { name: "加入合并队列" }),
-    ).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "合并" })).toBeNull();
-  });
 
   it("uncertain + 卡仍 running：两个带结论的解锁按钮各自带上 targetState", async () => {
     const call = boardWith(
