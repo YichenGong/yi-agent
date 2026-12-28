@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { RPC } from "./routes";
 import {
-  LIVE_STAGE_KEY,
   VIEWPORT_PRESETS,
   activeSteps,
   buildIframeSrc,
@@ -27,17 +26,18 @@ function step(n: number, skipped = false): PreviewStep {
 }
 
 describe("live stage preference helpers", () => {
-  it("exports the preferences.json key name", () => {
-    expect(LIVE_STAGE_KEY).toBe("live_stage_enabled");
-  });
-
   it("parses only strict boolean true as enabled", () => {
-    expect(parseLiveStage(true)).toBe(true);
-    expect(parseLiveStage(false)).toBe(false);
-    expect(parseLiveStage("true")).toBe(false);
-    expect(parseLiveStage(1)).toBe(false);
-    expect(parseLiveStage(null)).toBe(false);
-    expect(parseLiveStage(undefined)).toBe(false);
+    const rows: Array<[string, unknown, boolean]> = [
+      ["boolean true", true, true],
+      ["boolean false", false, false],
+      ["string 'true'", "true", false],
+      ["number 1", 1, false],
+      ["null", null, false],
+      ["undefined", undefined, false],
+    ];
+    for (const [label, input, expected] of rows) {
+      expect(parseLiveStage(input), label).toBe(expected);
+    }
   });
 
   it("extracts live_stage_enabled from ui/settings/read payload", () => {

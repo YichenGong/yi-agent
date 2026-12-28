@@ -31,28 +31,70 @@ afterEach(() => {
 /**
  * 灵动岛固定纯黑，不再跟随主窗口主题（设计文档 §3.1）。
  *
- * 这组用例全部围绕「即使缓存/事件里写着 light，岛也必须是 dark」来写：物理
- * 摄像头刘海是纯黑硬件，岛一旦变亮，中间那块刘海占位就会露出一条白色断层，
- * 观感直接崩掉。所以主题这条路径必须钉死，而不是「大概率是深色」。
+ * 物理摄像头刘海是纯黑硬件，岛一旦变亮，中间那块刘海占位就会露出一条白色
+ * 断层。不同入口（缓存 / 对账 / 单值应用）都必须把主题钉死在 dark：这里用
+ * 一张表覆盖每条路径，再各留一条行为用例验证非主题语义。
  */
-describe("applyCachedAppearance", () => {
-  it("stays dark even when the cache says light", () => {
-    localStorage.setItem(THEME_STORAGE_KEY, "light");
-    applyCachedAppearance();
+const THEME_FORCING_ENTRIES: Array<{ label: string; arrange: () => void }> = [
+  {
+    label: "applyCachedAppearance with a cached light theme",
+    arrange: () => {
+      localStorage.setItem(THEME_STORAGE_KEY, "light");
+      applyCachedAppearance();
+    },
+  },
+  {
+    label: "applyCachedAppearance with nothing cached",
+    arrange: () => applyCachedAppearance(),
+  },
+  {
+    label: "applyCachedAppearance with a corrupt cached theme",
+    arrange: () => {
+      localStorage.setItem(THEME_STORAGE_KEY, "purple");
+      applyCachedAppearance();
+    },
+  },
+  {
+    label: "reconcileAppearance after the theme was mutated to light",
+    arrange: () => {
+      // `storage` 事件在跨 WebView 时不保证派发，这条对账是兜底。
+      document.documentElement.dataset.theme = "light";
+      localStorage.setItem(THEME_STORAGE_KEY, "light");
+      reconcileAppearance();
+    },
+  },
+  {
+    label: "reconcileAppearance when the theme is missing altogether",
+    arrange: () => reconcileAppearance(),
+  },
+  {
+    label: "reconcileAppearance after the cache entry disappears",
+    arrange: () => {
+      // 用户清掉缓存/退出登录后，浮窗必须自己回到默认，而不是停在亮色。
+      document.documentElement.dataset.theme = "light";
+      localStorage.removeItem(THEME_STORAGE_KEY);
+      reconcileAppearance();
+    },
+  },
+  {
+    label: "applyThemeValue with null, light or dark",
+    arrange: () => {
+      for (const value of [null, "light", "dark"] as const) {
+        applyThemeValue(value);
+        expect(theme()).toBe("dark");
+      }
+    },
+  },
+];
+
+describe("theme is pinned to dark from every entry point", () => {
+  it.each(THEME_FORCING_ENTRIES)("stays dark via $label", ({ arrange }) => {
+    arrange();
     expect(theme()).toBe("dark");
   });
+});
 
-  it("sets dark explicitly when nothing is cached", () => {
-    applyCachedAppearance();
-    expect(theme()).toBe("dark");
-  });
-
-  it("treats a corrupt theme value as dark rather than leaving it unset", () => {
-    localStorage.setItem(THEME_STORAGE_KEY, "purple");
-    applyCachedAppearance();
-    expect(theme()).toBe("dark");
-  });
-
+describe("applyCachedAppearance font scale", () => {
   it("applies a cached font scale", () => {
     localStorage.setItem(FONT_SCALE_STORAGE_KEY, "large");
     applyCachedAppearance();
@@ -118,20 +160,7 @@ describe("watchAppearance", () => {
   });
 });
 
-describe("reconcileAppearance", () => {
-  it("forces dark back when the theme was mutated to light", () => {
-    // `storage` 事件在跨 WebView 时不保证派发，这条对账是兜底。
-    document.documentElement.dataset.theme = "light";
-    localStorage.setItem(THEME_STORAGE_KEY, "light");
-    reconcileAppearance();
-    expect(theme()).toBe("dark");
-  });
-
-  it("sets dark when the theme is missing altogether", () => {
-    reconcileAppearance();
-    expect(theme()).toBe("dark");
-  });
-
+describe("reconcileAppearance behaviour", () => {
   it("corrects a font scale the island missed", () => {
     localStorage.setItem(FONT_SCALE_STORAGE_KEY, "large");
     reconcileAppearance();
@@ -174,29 +203,9 @@ describe("reconcileAppearance", () => {
       observer.disconnect();
     }
   });
-
-  it("falls back to dark when the cache entry disappears", () => {
-    // 用户清掉缓存/退出登录后，浮窗必须自己回到默认，而不是停在亮色。
-    document.documentElement.dataset.theme = "light";
-    localStorage.removeItem(THEME_STORAGE_KEY);
-    reconcileAppearance();
-    expect(theme()).toBe("dark");
-  });
 });
 
-describe("single-value appliers", () => {
-  it("treats a null theme as dark", () => {
-    applyThemeValue(null);
-    expect(theme()).toBe("dark");
-  });
-
-  it("pins the theme to dark whatever the incoming value is", () => {
-    applyThemeValue("light");
-    expect(theme()).toBe("dark");
-    applyThemeValue("dark");
-    expect(theme()).toBe("dark");
-  });
-
+describe("applyFontScaleValue", () => {
   it("does not clear the scale on an unknown value", () => {
     applyFontScaleValue("large");
     expect(scale()).toBe("large");

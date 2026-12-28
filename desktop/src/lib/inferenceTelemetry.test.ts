@@ -986,12 +986,17 @@ describe("InferenceTelemetryStore buffered burst settlement guard", () => {
 
 describe("inference telemetry preference helpers", () => {
   it("parses only strict boolean true as enabled", () => {
-    expect(parseInferenceTelemetry(true)).toBe(true);
-    expect(parseInferenceTelemetry(false)).toBe(false);
-    expect(parseInferenceTelemetry("true")).toBe(false);
-    expect(parseInferenceTelemetry(1)).toBe(false);
-    expect(parseInferenceTelemetry(null)).toBe(false);
-    expect(parseInferenceTelemetry(undefined)).toBe(false);
+    const rows: Array<[string, unknown, boolean]> = [
+      ["boolean true", true, true],
+      ["boolean false", false, false],
+      ["string 'true'", "true", false],
+      ["number 1", 1, false],
+      ["null", null, false],
+      ["undefined", undefined, false],
+    ];
+    for (const [label, input, expected] of rows) {
+      expect(parseInferenceTelemetry(input), label).toBe(expected);
+    }
   });
 
   it("extracts inference_telemetry_enabled from ui/settings/read payload", () => {

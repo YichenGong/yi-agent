@@ -292,6 +292,56 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** 毕业成偏好（只读 `ui/settings/read`）的四个布尔开关：逐开关断言同构。 */
+type SettingsSwitchRow = {
+  switch: string;
+  settingsKey: string;
+  eventPrefix: string;
+  touchedOption:
+    | "inferenceTelemetryTouched"
+    | "liveStageTouched"
+    | "cesDemoTouched"
+    | "islandTouched";
+};
+
+const SETTINGS_SWITCHES: SettingsSwitchRow[] = [
+  {
+    switch: "inference_telemetry",
+    settingsKey: "inference_telemetry_enabled",
+    eventPrefix: "inference:",
+    touchedOption: "inferenceTelemetryTouched",
+  },
+  {
+    switch: "live_stage",
+    settingsKey: "live_stage_enabled",
+    eventPrefix: "livePreview:",
+    touchedOption: "liveStageTouched",
+  },
+  {
+    switch: "ces_demo",
+    settingsKey: "ces_demo_enabled",
+    eventPrefix: "cesDemo:",
+    touchedOption: "cesDemoTouched",
+  },
+  {
+    switch: "dynamic_island",
+    settingsKey: "dynamic_island_enabled",
+    eventPrefix: "island:",
+    touchedOption: "islandTouched",
+  },
+];
+
+/** 历史遗留的 flags/list 行（毕业后应被忽略）与对应的偏好键。 */
+const LEGACY_FLAG_SWITCHES: Array<{
+  legacyFlag: string;
+  settingsKey: string;
+  eventPrefix: string;
+}> = [
+  { legacyFlag: "inference_telemetry", settingsKey: "inference_telemetry_enabled", eventPrefix: "inference:" },
+  { legacyFlag: "live_preview", settingsKey: "live_stage_enabled", eventPrefix: "livePreview:" },
+  { legacyFlag: "dynamic_island", settingsKey: "dynamic_island_enabled", eventPrefix: "island:" },
+];
+
 describe("握手与轨迹就绪的顺序", () => {
   it("看板已转正：握手照常读 flags/list，但不再消费 superpowers_kanban", async () => {
     // 看板已毕业成默认功能：`flags/list` 仍为组长开关读一次（这条不能丢），
@@ -513,113 +563,80 @@ describe("握手与轨迹就绪的顺序", () => {
     expect(events.filter((e) => e.startsWith("collapsibleTurnProcess:"))).toEqual([]);
   });
 
-  it("从 ui/settings/read 采纳推理速度可视化开关，缺省与读失败一律关（fail-closed）", async () => {
-    // 已从实验开关毕业成 preferences 里的普通偏好：与灵动岛同源，只认
-    // `ui/settings/read` 的 `inference_telemetry_enabled`，release 下同样可用。
-    const on = harness({
-      settings: { inference_telemetry_enabled: true },
-    });
-    await on.handshake();
-    expect(on.events).toContain("inference:true");
+  it.each(SETTINGS_SWITCHES)(
+    "$switch：从 ui/settings/read 采纳，缺省/读失败按关，只认 true，用户拨过后不被覆盖",
+    async ({ settingsKey, eventPrefix, touchedOption }) => {
+      // 已从实验开关毕业成 preferences 里的普通偏好：只认 ui/settings/read
+      // 的开关键，release 构建同样可用。
+      const on = harness({ settings: { [settingsKey]: true } });
+      await on.handshake();
+      expect(on.events, "on-state").toContain(`${eventPrefix}true`);
 
-    // 宿主没这个键（旧偏好文件）或 value 缺失：关。
-    const missing = harness();
-    await missing.handshake();
-    expect(missing.events).toContain("inference:false");
+      // 宿主没这个键（旧偏好文件）或 value 缺失：关。
+      const missing = harness();
+      await missing.handshake();
+      expect(missing.events, "missing defaults off").toContain(`${eventPrefix}false`);
 
-    // 读失败：关（按关渲染），且不阻塞握手其余部分。
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    const failed = harness({
-      methods: {
-        "ui/settings/read": () => Promise.reject(new Error("settings down")),
-      },
-    });
-    await failed.handshake();
-    expect(failed.events).not.toContain("inference:true");
-    expect(failed.events).toContain("listSynced:true");
-  });
+      // 读失败：关（按关渲染），且不阻塞握手其余部分。
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const failed = harness({
+        methods: {
+          "ui/settings/read": () => Promise.reject(new Error("settings down")),
+        },
+      });
+      await failed.handshake();
+      expect(failed.events, "failed read stays off").not.toContain(`${eventPrefix}true`);
+      expect(failed.events, "failed read does not block handshake").toContain("listSynced:true");
 
-  it("推理速度可视化开关只认 true，字符串与数字一律按关", async () => {
-    const stringly = harness({
-      settings: { inference_telemetry_enabled: "true" },
-    });
-    await stringly.handshake();
-    expect(stringly.events).toContain("inference:false");
+      // 严格布尔：字符串与数字一律按关。
+      for (const [valueLabel, value] of [
+        ["string 'true'", "true"],
+        ["number 1", 1],
+      ] as const) {
+        const h = harness({ settings: { [settingsKey]: value } });
+        await h.handshake();
+        expect(h.events, `strict boolean rejects ${valueLabel}`).toContain(`${eventPrefix}false`);
+      }
 
-    const numbery = harness({
-      settings: { inference_telemetry_enabled: 1 },
-    });
-    await numbery.handshake();
-    expect(numbery.events).toContain("inference:false");
-  });
+      // 用户此刻已在设置页拨过开关：在途 read 带回的旧值必须让位。
+      const settings = deferred<Record<string, unknown>>();
+      const touched = harness({
+        methods: { "ui/settings/read": () => settings.promise },
+        ...(Object.fromEntries([[touchedOption, true]]) as Partial<
+          NonNullable<Parameters<typeof harness>[0]>
+        >),
+      });
+      const run = touched.handshake();
+      await flush();
+      settings.resolve({ theme: "dark", [settingsKey]: true });
+      await run;
+      // 一次都不该写：在途回包的旧值会让开关弹回去。
+      expect(
+        touched.events.filter((e) => e.startsWith(eventPrefix)),
+        "user-touched switch is not overwritten",
+      ).toEqual([]);
+    },
+  );
 
-  it("flags/list 里的 inference_telemetry 行被忽略（不再从 flags 读）", async () => {
-    // 旧宿主磁盘上可能还留着这个 flag 行；毕业后前端只看 ui/settings/read，
-    // 残留的 flag 行不许把开关拨开。
-    const { handshake, events } = harness({
-      flags: [
-        { name: "lead_agent", enabled: true },
-        { name: "inference_telemetry", enabled: true },
-      ],
-    });
-    await handshake();
-    expect(events).toContain("inference:false");
-    expect(events).not.toContain("inference:true");
-  });
+  it.each(LEGACY_FLAG_SWITCHES)(
+    "flags/list 里的 $legacyFlag 行被忽略（不再从 flags 读，只认 ui/settings/read）",
+    async ({ legacyFlag, settingsKey, eventPrefix }) => {
+      // 旧宿主磁盘上可能还留着这个 flag 行；毕业后前端只看 ui/settings/read，
+      // 残留的 flag 行不许把开关拨开。
+      const { handshake, events } = harness({
+        flags: [
+          { name: "lead_agent", enabled: true },
+          { name: legacyFlag, enabled: true },
+        ],
+        settings: { [settingsKey]: false },
+      });
+      await handshake();
+      expect(events).toContain(`${eventPrefix}false`);
+      expect(events).not.toContain(`${eventPrefix}true`);
+    },
+  );
 
-  it("用户已经拨过推理速度可视化开关时，迟到的 ui/settings/read 不覆盖它", async () => {
-    const settings = deferred<Record<string, unknown>>();
-    const h = harness({
-      methods: { "ui/settings/read": () => settings.promise },
-      inferenceTelemetryTouched: true,
-    });
-    const run = h.handshake();
-    await flush();
-
-    // 用户此刻已在设置页拨过开关：在途 read 带回的旧值必须让位。
-    settings.resolve({ theme: "dark", inference_telemetry_enabled: true });
-    await run;
-
-    expect(h.events.filter((e) => e.startsWith("inference:"))).toEqual([]);
-  });
-
-  it("从 ui/settings/read 采纳实时演播台开关，缺省与读失败一律关（fail-closed）", async () => {
-    // 已从实验开关毕业成 preferences 里的普通偏好：只认 `ui/settings/read`
-    // 的 `live_stage_enabled`，release 构建同样可用。
-    const on = harness({ settings: { live_stage_enabled: true } });
-    await on.handshake();
-    expect(on.events).toContain("livePreview:true");
-
-    const missing = harness();
-    await missing.handshake();
-    expect(missing.events).toContain("livePreview:false");
-  });
-
-  it("实时演播台开关只认 true，字符串与数字一律按关", async () => {
-    const stringly = harness({ settings: { live_stage_enabled: "true" } });
-    await stringly.handshake();
-    expect(stringly.events).toContain("livePreview:false");
-
-    const numbery = harness({ settings: { live_stage_enabled: 1 } });
-    await numbery.handshake();
-    expect(numbery.events).toContain("livePreview:false");
-  });
-
-  it("flags/list 里的 live_preview 行被忽略（不再从 flags 读）", async () => {
-    // 旧宿主磁盘上可能还留着这个 flag 行；毕业后前端只看 ui/settings/read，
-    // 残留的 flag 行不许把开关拨开，flags/list 缺失也不该把它拨回去。
-    const { handshake, events } = harness({
-      flags: [
-        { name: "lead_agent", enabled: true },
-        { name: "live_preview", enabled: true },
-      ],
-      settings: { live_stage_enabled: false },
-    });
-    await handshake();
-    expect(events).toContain("livePreview:false");
-    expect(events).not.toContain("livePreview:true");
-
-    // flags/list 失败（release 构建）不影响偏好采纳：读到的 true 必须保留。
+  it("flags/list 读失败（release 构建）不影响实时演播台偏好采纳", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const failed = harness({
       methods: {
@@ -632,91 +649,11 @@ describe("握手与轨迹就绪的顺序", () => {
     expect(failed.events).not.toContain("livePreview:false");
   });
 
-  it("用户已经拨过实时演播台开关时，迟到的 ui/settings/read 不覆盖它", async () => {
-    const settings = deferred<Record<string, unknown>>();
-    const h = harness({
-      methods: { "ui/settings/read": () => settings.promise },
-      liveStageTouched: true,
-    });
-    const run = h.handshake();
-    await flush();
-
-    // 用户此刻已在设置页拨过开关：在途 read 带回的旧值必须让位。
-    settings.resolve({ theme: "dark", live_stage_enabled: true });
-    await run;
-
-    expect(h.events.filter((e) => e.startsWith("livePreview:"))).toEqual([]);
-  });
-
-  it("从 ui/settings/read 采纳 CES Demo 模式开关，缺省与读失败一律关（fail-closed）", async () => {
-    const on = harness({ settings: { ces_demo_enabled: true } });
-    await on.handshake();
-    expect(on.events).toContain("cesDemo:true");
-
-    const missing = harness();
-    await missing.handshake();
-    expect(missing.events).toContain("cesDemo:false");
-  });
-
-  it("CES Demo 模式开关只认 true，字符串与数字一律按关", async () => {
-    const stringly = harness({ settings: { ces_demo_enabled: "true" } });
-    await stringly.handshake();
-    expect(stringly.events).toContain("cesDemo:false");
-
-    const numbery = harness({ settings: { ces_demo_enabled: 1 } });
-    await numbery.handshake();
-    expect(numbery.events).toContain("cesDemo:false");
-  });
-
-  it("用户已经拨过 CES Demo 模式开关时，迟到的 ui/settings/read 不覆盖它", async () => {
-    const settings = deferred<Record<string, unknown>>();
-    const h = harness({
-      methods: { "ui/settings/read": () => settings.promise },
-      cesDemoTouched: true,
-    });
-    const run = h.handshake();
-    await flush();
-
-    settings.resolve({ theme: "dark", ces_demo_enabled: true });
-    await run;
-
-    expect(h.events.filter((e) => e.startsWith("cesDemo:"))).toEqual([]);
-  });
-
   it("读不到 flags 时也不派发看板开关状态", async () => {
     const { handshake, events, requests } = harness();
     await handshake();
     expect(requests.filter((m) => m === "flags/list")).toHaveLength(1);
     expect(events.filter((e) => e.startsWith("kanban:"))).toEqual([]);
-  });
-
-  it("从 ui/settings/read 采纳灵动岛开关，缺省关", async () => {
-    // 缺省（宿主没这个键）必须当关：旧实验开关用户升级后不该冒出浮窗。
-    const off = harness();
-    await off.handshake();
-    expect(off.events).toContain("island:false");
-
-    const on = harness({ settings: { dynamic_island_enabled: true } });
-    await on.handshake();
-    expect(on.events).toContain("island:true");
-  });
-
-  it("非布尔的灵动岛值按关处理", async () => {
-    const { handshake, events } = harness({
-      settings: { dynamic_island_enabled: "true" },
-    });
-    await handshake();
-    expect(events).toContain("island:false");
-  });
-
-  it("用户已经拨过灵动岛开关时，握手不再覆盖它", async () => {
-    const { handshake, events } = harness({
-      settings: { dynamic_island_enabled: true },
-      islandTouched: true,
-    });
-    await handshake();
-    // 一次都不该写：在途 read 的旧值会让开关弹回去。
-    expect(events.filter((e) => e.startsWith("island:"))).toEqual([]);
   });
 
   it("从 ui/settings/read 采纳界面语言", async () => {
@@ -749,15 +686,6 @@ describe("握手与轨迹就绪的顺序", () => {
     await handshake();
     // 在途 read 的旧值会让用户刚选的语言弹回去。
     expect(events.filter((e) => e.startsWith("lang:"))).toEqual([]);
-  });
-
-  it("不再从 flags/list 读灵动岛（它已毕业成普通偏好）", async () => {
-    const { handshake, events } = harness({
-      flags: [{ name: "dynamic_island", enabled: true }],
-    });
-    await handshake();
-    // flags 里残留的旧键不许影响开关状态：只认 ui/settings/read。
-    expect(events).toContain("island:false");
   });
 
   it("先声明开始，成功后才宣布就绪，并落在 connected 之前", async () => {
