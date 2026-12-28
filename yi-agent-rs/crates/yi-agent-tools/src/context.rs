@@ -9,6 +9,9 @@ use std::sync::Mutex;
 /// relative to the primary root.
 pub struct ToolsContext {
     roots: Vec<PathBuf>,
+    /// Additional read-only roots outside the writable workspace root set
+    /// (e.g. the user skills directory).
+    read_only_roots: Vec<PathBuf>,
     cwd: Mutex<PathBuf>,
     /// 注入给 shell 子进程的环境变量（如当前会话的 thread id）。默认空集，
     /// 此时子进程行为与今天完全一致。
@@ -30,6 +33,7 @@ impl ToolsContext {
         let cwd = roots.first().cloned().unwrap_or_default();
         Self {
             roots,
+            read_only_roots: Vec::new(),
             cwd: Mutex::new(cwd),
             session_env,
         }
@@ -51,6 +55,29 @@ impl ToolsContext {
     /// The whole root set, primary first.
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
+    }
+
+    /// Attach additional read-only roots (e.g. user skills directory).
+    /// Read tools accept paths inside `roots` or `read_only_roots`; write/edit
+    /// tools strictly stay within `roots`.
+    pub fn with_read_only_roots(mut self, read_only_roots: Vec<PathBuf>) -> Self {
+        self.read_only_roots = read_only_roots;
+        self
+    }
+
+    /// Additional read-only roots outside the writable workspace root set.
+    pub fn read_only_roots(&self) -> &[PathBuf] {
+        &self.read_only_roots
+    }
+
+    /// Combined root set for read-only FS tools: writable `roots` first (so
+    /// `read_roots()[0]` is always the primary root for relative paths),
+    /// followed by `read_only_roots`.
+    pub fn read_roots(&self) -> Vec<PathBuf> {
+        let mut combined = Vec::with_capacity(self.roots.len() + self.read_only_roots.len());
+        combined.extend(self.roots.iter().cloned());
+        combined.extend(self.read_only_roots.iter().cloned());
+        combined
     }
 
     /// `path` expressed relative to whichever root contains it; `None` when it
@@ -143,6 +170,29 @@ mod tests {
         assert_eq!(
             ctx.session_env(),
             &[("YI_AGENT_THREAD_ID".to_string(), "thread-abc".to_string())]
+        );
+    }
+
+    #[test]
+    fn with_read_only_roots_keeps_writable_roots_separate_and_primary_first() {
+        let ctx = ToolsContext::with_roots(vec![
+            PathBuf::from("/tmp/primary"),
+            PathBuf::from("/tmp/linked"),
+        ])
+        .with_read_only_roots(vec![PathBuf::from("/tmp/skills")]);
+        assert_eq!(ctx.root(), Path::new("/tmp/primary"));
+        assert_eq!(
+            ctx.roots(),
+            &[PathBuf::from("/tmp/primary"), PathBuf::from("/tmp/linked")]
+        );
+        assert_eq!(ctx.read_only_roots(), &[PathBuf::from("/tmp/skills")]);
+        assert_eq!(
+            ctx.read_roots(),
+            vec![
+                PathBuf::from("/tmp/primary"),
+                PathBuf::from("/tmp/linked"),
+                PathBuf::from("/tmp/skills"),
+            ]
         );
     }
 }

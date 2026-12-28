@@ -209,6 +209,53 @@ fn join_windows_root_relative(primary: &Path, path: &str) -> PathBuf {
     PathBuf::from(&normalized)
 }
 
+/// Expand leading `~` / `~/` (and `~\` on Windows) using `yi_agent_paths::os_home()`.
+/// Does not expand `~user/...`. Expanded paths still go through full root containment
+/// and symlink canonicalization checks.
+// Task 3 wires this into glob/grep argument parsing; `allow` rather than `expect`
+// so consuming it later needs no attribute cleanup.
+#[allow(dead_code)]
+pub(crate) fn expand_tilde(path: &str) -> String {
+    let home = yi_agent_paths::os_home();
+    expand_tilde_with(path, home.as_deref(), cfg!(windows))
+}
+
+pub(crate) fn expand_tilde_with(path: &str, home: Option<&Path>, windows: bool) -> String {
+    let Some(home) = home else {
+        return path.to_string();
+    };
+    let home_str = home.to_string_lossy();
+    if path == "~" {
+        return home_str.into_owned();
+    }
+    let rest = if let Some(r) = path.strip_prefix("~/") {
+        Some(r)
+    } else if windows {
+        path.strip_prefix(r"~\")
+    } else {
+        None
+    };
+    let Some(rest) = rest else {
+        return path.to_string();
+    };
+    if windows {
+        let normalized_rest = rest.replace('/', "\\");
+        let base = home_str.trim_end_matches(['\\', '/']);
+        if normalized_rest.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}\\{normalized_rest}")
+        }
+    } else {
+        let base = home_str.trim_end_matches('/');
+        if rest.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}/{rest}")
+        }
+    }
+}
+
 /// 针对 `windows` 语义构造候选绝对路径（拼主根 / 拒绝驱动相对 / 挂根相对）。
 ///
 /// 抽成纯逻辑以便跨平台测试:macOS 上 `Path::new("C:\\x").is_absolute()` 为
@@ -218,6 +265,8 @@ pub(crate) fn build_candidate(
     path: &str,
     windows: bool,
 ) -> Result<PathBuf, ToolsError> {
+    let expanded = expand_tilde_with(path, yi_agent_paths::os_home().as_deref(), windows);
+    let path = expanded.as_str();
     if !windows {
         return Ok(if Path::new(path).is_absolute() {
             PathBuf::from(path)
@@ -1301,5 +1350,32 @@ mod tests {
         let roots = [PathBuf::from(r"C:\workspace")];
         let resolved = resolve_for_write_roots_with(&roots, "new/dir/file.txt", true).unwrap();
         assert_eq!(resolved, PathBuf::from(r"C:\workspace\new\dir\file.txt"));
+    }
+
+    #[test]
+    fn expand_tilde_with_handles_posix_windows_and_non_home_cases() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(expand_tilde_with("~", Some(home), false), "/Users/alice");
+        assert_eq!(
+            expand_tilde_with("~/.yi-agent/skills/a/ref.md", Some(home), false),
+            "/Users/alice/.yi-agent/skills/a/ref.md"
+        );
+        assert_eq!(
+            expand_tilde_with("~bob/file.txt", Some(home), false),
+            "~bob/file.txt"
+        );
+        assert_eq!(
+            expand_tilde_with("~/.yi-agent/skills", None, false),
+            "~/.yi-agent/skills"
+        );
+        let win_home = Path::new(r"C:\Users\alice");
+        assert_eq!(
+            expand_tilde_with(r"~\.yi-agent\skills", Some(win_home), true),
+            r"C:\Users\alice\.yi-agent\skills"
+        );
+        assert_eq!(
+            expand_tilde_with("~/.yi-agent/skills", Some(win_home), true),
+            r"C:\Users\alice\.yi-agent\skills"
+        );
     }
 }
