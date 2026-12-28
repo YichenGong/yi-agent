@@ -505,7 +505,7 @@ pub fn build_agent_config(
 /// 来源，因此会话一旦启动就固定在本次装配的取值上。它保留给只读测试与不关心
 /// 热更新的调用方，行为与历史逐字一致。
 pub fn bootstrap_agent(cfg: &RuntimeConfig, mode: PermissionMode) -> Result<AgentBootstrap> {
-    bootstrap_agent_inner(cfg, mode, None)
+    bootstrap_agent_inner(cfg, mode, None, false)
 }
 
 /// 同 [`bootstrap_agent`]，但把每会话的运行期设置来源挂到 agent 上。
@@ -519,7 +519,39 @@ pub fn bootstrap_agent_with_binding(
     mode: PermissionMode,
     binding: crate::live_settings::binding::RuntimeSettingsBinding,
 ) -> Result<AgentBootstrap> {
-    bootstrap_agent_inner(cfg, mode, Some(binding))
+    bootstrap_agent_inner(cfg, mode, Some(binding), false)
+}
+
+/// 同 [`bootstrap_agent_with_binding`]，但**跳过工具集装配**，交出一份临时的空
+/// [`yi_agent_core::ToolRegistry`] 与占位的权限检查器。
+///
+/// # 为什么存在
+///
+/// 生产宿主(app-server 的 `start_thread_core` / `resume`)在装配出初始 agent 后
+/// 紧接着要用 [`yi_agent_core::Agent::rebuild`] 换上含委派工具的真实工具集。若
+/// 初始装配就跑一遍 [`build_tool_setup_owned`]（注册全部内置工具 + 启动 MCP 探测）
+/// 而随后立刻被丢弃，启动耗时等于白付两份。
+///
+/// # 契约(调用方必须遵守)
+///
+/// - 返回的 `Agent.tools` / `AgentBootstrap.tools` 是**空**注册表,`process_manager`
+///   是空根占位 manager(不可用于真实的进程工具)。
+/// - `AgentConfig`、skills catalog(`catalog`)、`live_settings` 来源与 `sandbox` 控制器
+///   与常规路径**逐字一致**,`provider` 也是同一类已构造的实例。
+/// - `permission` 是不读盘的占位检查器(`PermissionsConfig::default()` + 共享
+///   `YoloSwitch`);调用方**必须**在让会话进入运行期之前换上真实的权限检查器。
+/// - `mcp` 是 `Some(McpManager::empty())`:保持「非 naked 路径恒为 `Some`」的结构
+///   不变量;真正的 MCP manager 由后续工具装配(reload/重建)提供。
+///
+/// 因此这个函数**只**应传给「确认紧接着会重建工具集」的调用方;不允许空注册表
+/// 泄漏到会话运行期。常规 facade([`bootstrap_agent`] /
+/// [`bootstrap_agent_with_binding`])行为完全不变。
+pub fn bootstrap_agent_with_binding_deferred_tools(
+    cfg: &RuntimeConfig,
+    mode: PermissionMode,
+    binding: crate::live_settings::binding::RuntimeSettingsBinding,
+) -> Result<AgentBootstrap> {
+    bootstrap_agent_inner(cfg, mode, Some(binding), true)
 }
 
 /// Build the per-session live source from an already-assembled catalog handle.
@@ -612,6 +644,7 @@ fn bootstrap_agent_inner(
     cfg: &RuntimeConfig,
     mode: PermissionMode,
     binding: Option<crate::live_settings::binding::RuntimeSettingsBinding>,
+    defer_tool_setup: bool,
 ) -> Result<AgentBootstrap> {
     let provider = build_provider(cfg)?;
 
@@ -640,15 +673,47 @@ fn bootstrap_agent_inner(
             .with_windows_allow_unsandboxed(
                 crate::config::windows_default_allow_unsandboxed() && !cfg.windows_strict_sandbox,
             );
-    let setup = build_tool_setup_with_controller_and_image_dim(
-        cfg,
-        false,
-        &roots,
-        controller,
-        Vec::new(),
-        Some(image_max_dim),
-    )?;
-    let checker = load_permission_checker_with_roots(&roots, switch.clone())?;
+    // 延迟工具装配：跳过全部内置工具注册与 MCP 启动，只保留 prompt/catalog 等
+    // 与工具无关的装配，交出一份占位 `ToolSetup`（空注册表 + 空根进程管理器 +
+    // 空 MCP manager + 不读盘的占位权限检查器）。调用方(见函数文档)必须在会话
+    // 进入运行期前用真实工具集重建 agent。
+    let (setup, checker) = if defer_tool_setup {
+        let prompt = build_prompt_setup(cfg)?;
+        let process_manager = yi_agent_tools::ProcessManager::new(std::env::temp_dir());
+        let placeholder_checker =
+            Arc::new(yi_agent_core::permission::PermissionChecker::with_roots(
+                yi_agent_core::permission::PermissionsConfig::default(),
+                switch.clone(),
+                roots.clone(),
+                Arc::new(|cmd: &str| {
+                    yi_agent_tools::blocklist::is_blocked(cmd).map(|s| s.to_string())
+                }),
+            ));
+        (
+            ToolSetup {
+                tools: Arc::new(yi_agent_core::ToolRegistry::new()),
+                catalog: prompt.catalog,
+                system_prompt: prompt.system_prompt,
+                // 结构不变量：非 naked 路径 `mcp` 恒为 `Some`；这里给空 manager，
+                // 真正的 MCP manager 由后续真实工具装配提供。
+                mcp: Some(yi_agent_mcp::McpManager::empty()),
+                process_manager,
+                sandbox: controller,
+            },
+            placeholder_checker,
+        )
+    } else {
+        let setup = build_tool_setup_with_controller_and_image_dim(
+            cfg,
+            false,
+            &roots,
+            controller,
+            Vec::new(),
+            Some(image_max_dim),
+        )?;
+        let checker = load_permission_checker_with_roots(&roots, switch.clone())?;
+        (setup, checker)
+    };
 
     let (decision_tx, decision_rx) =
         tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
@@ -2188,6 +2253,128 @@ mod tests {
             .snapshot()
             .expect("snapshot");
         assert_eq!(snapshot.max_turns, Some(9), "保存后同一 agent 应读到新值");
+    }
+
+    /// 延迟工具装配：初始 `Agent` 必须携带空 `ToolRegistry`（未注册内置/MCP
+    /// 工具），但 `AgentConfig`、skills catalog 与 live settings 来源的装配结果
+    /// 必须与常规 `bootstrap_agent_with_binding` 完全一致——否则「先延迟、随后
+    /// 用真实工具集重建」会在重建时悄悄换掉提示词或运行期设置。
+    #[test]
+    fn deferred_tools_bootstrap_skips_tool_setup_and_keeps_provider_and_catalog() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            serde_json::json!({"agent": {"max_turns": 7}}).to_string(),
+        )
+        .unwrap();
+        let overrides = crate::config::ConfigOverrides {
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-test".to_string()),
+            model: Some("test-model".to_string()),
+            workdir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (cfg, binding) =
+            crate::config::RuntimeConfig::load_lenient_with_binding(&overrides, &settings_path)
+                .unwrap();
+
+        let normal = bootstrap_agent_with_binding(&cfg, PermissionMode::AutoAllow, binding.clone())
+            .expect("normal bootstrap");
+        let deferred = bootstrap_agent_with_binding_deferred_tools(
+            &cfg,
+            PermissionMode::AutoAllow,
+            binding.clone(),
+        )
+        .expect("deferred bootstrap");
+
+        // 1. 工具集为空：内置工具与 MCP 都不得被注册。
+        assert!(
+            !normal.agent.tools().is_empty(),
+            "常规路径必须注册了工具（precondition）"
+        );
+        assert_eq!(
+            deferred.agent.tools().len(),
+            0,
+            "延迟路径不得注册任何工具（内置或 MCP）"
+        );
+        assert_eq!(deferred.tools.len(), 0, "暴露的 tools 句柄同为空注册表");
+        assert_eq!(
+            deferred.agent.tools().len(),
+            deferred.tools.len(),
+            "agent 与 AgentBootstrap 必须暴露同一份空注册表"
+        );
+
+        // 2. AgentConfig 与常规路径一致。
+        let normal_cfg = normal.agent.config();
+        let deferred_cfg = deferred.agent.config();
+        assert_eq!(deferred_cfg.model, normal_cfg.model);
+        assert_eq!(deferred_cfg.system_prompt, normal_cfg.system_prompt);
+        assert!(
+            deferred_cfg.system_prompt.is_some(),
+            "非 naked 路径的 system prompt 不得为空"
+        );
+        assert_eq!(deferred_cfg.max_turns, normal_cfg.max_turns);
+        assert_eq!(deferred_cfg.gen_params, normal_cfg.gen_params);
+        assert_eq!(deferred_cfg.compact_threshold, normal_cfg.compact_threshold);
+        assert_eq!(
+            deferred_cfg.compact_user_budget_tokens,
+            normal_cfg.compact_user_budget_tokens
+        );
+        assert_eq!(
+            deferred_cfg.compact_tool_budget_tokens,
+            normal_cfg.compact_tool_budget_tokens
+        );
+        assert_eq!(
+            deferred_cfg.user_max_history_images,
+            normal_cfg.user_max_history_images
+        );
+        assert_eq!(
+            deferred_cfg.max_image_dimension,
+            normal_cfg.max_image_dimension
+        );
+
+        // 3. skills catalog 与常规路径一致（存在性、渲染出的 prompt）。
+        assert_eq!(
+            deferred.catalog.is_some(),
+            normal.catalog.is_some(),
+            "catalog 的存在性必须一致"
+        );
+        match (&normal.catalog, &deferred.catalog) {
+            (Some(normal_catalog), Some(deferred_catalog)) => {
+                assert_eq!(
+                    deferred_catalog.current_system_prompt(),
+                    normal_catalog.current_system_prompt(),
+                    "静态系统提示词必须逐字节一致"
+                );
+            }
+            (None, None) => {}
+            _ => panic!("catalog 存在性不一致"),
+        }
+
+        // 4. live settings 来源挂载且快照与常规路径一致。
+        let normal_snapshot = normal
+            .agent
+            .live_settings_source()
+            .expect("常规路径必须挂来源")
+            .snapshot()
+            .expect("normal snapshot");
+        let deferred_snapshot = deferred
+            .agent
+            .live_settings_source()
+            .expect("延迟路径必须挂来源")
+            .snapshot()
+            .expect("deferred snapshot");
+        assert_eq!(deferred_snapshot, normal_snapshot);
+        assert_eq!(
+            deferred_snapshot.system_prompt, deferred_cfg.system_prompt,
+            "live 来源的系统提示词必须与静态装配一致"
+        );
+        assert_eq!(deferred_snapshot.max_turns, Some(7), "来源必须读到共享设置");
+
+        // 5. Provider 已构造（通过 config 间接证明；provider 是同一类实例，无法
+        // 直接比较 trait 对象，这里用非空配置 + model 一致性作为可验证代理）。
+        assert_eq!(deferred.agent.config().model, "test-model");
     }
 
     /// 上一条只钉住「不为 `None`」，这条钉住「缺席时落到哪个值」：`GenParams` 显式
