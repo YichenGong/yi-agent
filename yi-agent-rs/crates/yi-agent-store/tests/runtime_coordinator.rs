@@ -13,8 +13,8 @@ use yi_agent_core::ProviderTurnGate;
 use yi_agent_core::RootSessionId;
 use yi_agent_core::subagent::scheduler::ResourceCoordinator;
 use yi_agent_core::subagent::task::{
-    AttemptId, BudgetKind, ChildWriteMode, DeliveryReport, InheritedSandbox, TaskId, TimeoutKind,
-    WorkspaceLeaseId,
+    AttemptId, BudgetKind, ChildWriteMode, DeliveryReport, InheritedSandbox, PermissionRequestId,
+    TaskId, TimeoutKind, WorkspaceLeaseId,
 };
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
@@ -2822,6 +2822,31 @@ async fn coordinator_persists_worker_usage_and_meaningful_progress() {
             .unwrap()
             .into_iter()
             .any(|event| event.event == RuntimeEvent::TaskProgress)
+    );
+}
+
+#[tokio::test]
+async fn coordinator_requests_permission_for_a_running_task() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let coordinator = RuntimeCoordinator::open(&database, Arc::new(RecordingFactory)).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let task = coordinator.root_task_id(&session).unwrap();
+    let request = PermissionRequestId::new();
+    coordinator.start_worker(&session, &task).await.unwrap();
+
+    coordinator
+        .request_permission(&session, &task, request.clone(), r#"{"tool":"shell"}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        coordinator.task_state(&task).unwrap(),
+        "waiting_for_permission"
+    );
+    let repository = RuntimeRepository::open(&database).unwrap();
+    assert_eq!(
+        repository.permission_request_state(&request).unwrap(),
+        "pending"
     );
 }
 
