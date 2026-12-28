@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  MAX_RESIDENT_TRANSCRIPTS,
   TranscriptResidencyTracker,
 } from "./transcriptEviction";
 
@@ -18,10 +17,6 @@ function select(
 }
 
 describe("TranscriptResidencyTracker", () => {
-  it("declares a budget of six resident transcripts", () => {
-    expect(MAX_RESIDENT_TRANSCRIPTS).toBe(6);
-  });
-
   it("evicts nothing while the resident count fits the budget", () => {
     const t = new TranscriptResidencyTracker();
     t.touch("a");

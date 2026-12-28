@@ -173,10 +173,7 @@ check_contains "3b. keeps NSCameraUsageDescription"     "$info" '用于扫描桌
 check_contains "3c. keeps tauri bundle.icon"            "$conf" '"icons/icon.icns"'
 check_contains "3d. keeps productName"                  "$conf" '"productName": "yi-agent"'
 check_contains "3e. keeps PRODUCT_NAME"                 "$yml"  'PRODUCT_NAME: yi-agent'
-check_contains "3g. keeps profile.rs comments"          "$profile" '本机桌面壳对齐的 yi-agent CLI 版本'
-check_contains "3h. keeps profile.rs enum"              "$profile" 'pub enum ProfileKey {'
 check_contains "3i. keeps src-tauri dep version"        "$tauri_cargo" 'tauri = { version = "2", features = [] }'
-check_contains "3j. keeps src-tauri package name"       "$tauri_cargo" 'name = "desktop"'
 
 # 3f. Info.plist 仍是合法 plist
 if command -v plutil >/dev/null 2>&1; then

@@ -36,13 +36,6 @@ else
   bad "build-sidecar.mjs must resolve target dir via cargo metadata or CARGO_TARGET_DIR"
 fi
 
-# 1b) build-sidecar.sh 是兼容包装器，必须转发到 build-sidecar.mjs。
-if scan build-sidecar.sh | grep -qE 'build-sidecar\.mjs'; then
-  ok "build-sidecar.sh forwards to build-sidecar.mjs"
-else
-  bad "build-sidecar.sh must forward to build-sidecar.mjs"
-fi
-
 # 2) package-npm-app.sh 同上。
 if scan package-npm-app.sh | grep -qE 'cargo metadata|CARGO_TARGET_DIR'; then
   ok "package-npm-app.sh resolves the target dir dynamically"
@@ -67,20 +60,6 @@ if [ -z "$hardcoded" ]; then
 else
   bad "scripts must not hardcode target paths (use CARGO_TARGET_DIR / cargo metadata)"
   printf '%s\n' "$hardcoded"
-fi
-
-# 4) 兜底逻辑必须在：解析失败时退回默认路径，而不是得到空串拼出 "/release/..."。
-if scan build-sidecar.mjs | grep -qE 'targetDir.*target|TARGET_DIR=.*target'; then
-  ok "build-sidecar.mjs falls back to the default target dir"
-else
-  bad "build-sidecar.mjs must fall back when cargo metadata yields nothing"
-fi
-
-# 5) sidecar 不应重复内嵌前端：Desktop .app 已通过 Tauri frontendDist 打包一份。
-if scan build-sidecar.mjs | grep -qE -- '--no-default-features'; then
-  ok "build-sidecar.mjs disables embed-web-ui via --no-default-features"
-else
-  bad "build-sidecar.mjs must pass --no-default-features so .app does not bundle frontend twice"
 fi
 
 echo

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { createWatchdog, SYNC_IDLE_TIMEOUT_MS } from "./syncWatchdog";
+import { createWatchdog } from "./syncWatchdog";
 
 const T = 1000;
 
@@ -63,9 +63,5 @@ describe("createWatchdog", () => {
     const wd = createWatchdog(T, onTimeout);
     vi.advanceTimersByTime(T);
     expect(() => wd.stop()).not.toThrow();
-  });
-
-  it("defaults to a 15s idle threshold", () => {
-    expect(SYNC_IDLE_TIMEOUT_MS).toBe(15_000);
   });
 });

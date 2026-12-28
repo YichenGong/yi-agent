@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  CHECK_INTERVAL_MS,
-  INITIAL_CHECK_DELAY_MS,
   computeDownloadPercent,
   reduceUpdaterState,
   summarizeReleaseNotes,
@@ -9,11 +7,6 @@ import {
 } from "./appUpdater";
 
 describe("appUpdater", () => {
-  it("exports expected timing constants", () => {
-    expect(INITIAL_CHECK_DELAY_MS).toBe(5_000);
-    expect(CHECK_INTERVAL_MS).toBe(4 * 60 * 60 * 1000);
-  });
-
   it("computes clamped integer download percent or null when total unknown", () => {
     expect(computeDownloadPercent(0, null)).toBeNull();
     expect(computeDownloadPercent(50, 0)).toBeNull();

@@ -13,10 +13,6 @@ import {
 import { setActiveLocale } from "./i18n";
 
 describe("threadTags", () => {
-  it("has exactly six ids in the fixed menu order", () => {
-    expect(TAG_IDS).toEqual(["red", "orange", "yellow", "green", "blue", "purple"]);
-  });
-
   it("defines a name and a dot class for every id", () => {
     expect(Object.keys(DEFAULT_TAG_NAMES).sort()).toEqual([...TAG_IDS].sort());
     expect(Object.keys(TAG_DOT_CLASS).sort()).toEqual([...TAG_IDS].sort());

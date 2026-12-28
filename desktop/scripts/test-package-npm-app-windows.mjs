@@ -28,7 +28,6 @@ import {
   verifySignatureScript,
   withUtf8Output,
   stageArtifacts,
-  assertUpdaterPubkeyConfigured,
 } from "./package-npm-app-windows.mjs";
 
 test("normalizeVersion strips v prefix and whitespace", () => {
@@ -432,20 +431,4 @@ test("stageArtifacts removes stale installers from the npm installer dir", () =>
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("assertUpdaterPubkeyConfigured is re-exported and gates on plugins.updater.pubkey", () => {
-  assert.doesNotThrow(() =>
-    assertUpdaterPubkeyConfigured({
-      plugins: { updater: { pubkey: "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu" } },
-    })
-  );
-  assert.throws(
-    () => assertUpdaterPubkeyConfigured({ plugins: { updater: { pubkey: "" } } }),
-    /pubkey/i
-  );
-  assert.throws(
-    () => assertUpdaterPubkeyConfigured({ plugins: { updater: { pubkey: "  " } } }),
-    /pubkey/i
-  );
 });

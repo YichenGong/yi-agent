@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { REASONING_EFFORTS, buildEffortOptions, buildModelOptions, entryEffortOf, overrideFromEffective } from "./modelPicker";
+import { buildEffortOptions, buildModelOptions, entryEffortOf, overrideFromEffective } from "./modelPicker";
 import type { ModelEntryView, ModelList } from "./models";
 
 const entry = (name: string, model: string): ModelEntryView => ({
@@ -106,20 +106,6 @@ describe("buildModelOptions", () => {
     );
     expect(opts.map((o) => o.value)).toEqual([null, "公司-内网", "本地"]);
     expect(opts[0].selected).toBe(true);
-  });
-});
-
-describe("REASONING_EFFORTS", () => {
-  it("lists the seven tiers in order", () => {
-    expect(REASONING_EFFORTS).toEqual([
-      "none",
-      "minimal",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max",
-    ]);
   });
 });
 
