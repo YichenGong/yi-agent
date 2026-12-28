@@ -113,48 +113,36 @@ pub(crate) async fn persist_and_finish_turn(
     status: &Arc<std::sync::Mutex<ThreadStatus>>,
     pending: &mut PendingPersistence,
 ) -> Result<(), String> {
-    let mut items = Vec::with_capacity(completed_items.len() + 1);
-    if let Some(prompt) = user_prompt {
-        // 基线 server 不 emit userMessage，必须在落盘时补齐，否则 resume 会丢用户提问。
-        items.push(crate::protocol::Item::UserMessage {
-            id: format!("user-{}", turn_id.unwrap_or("session-command")),
-            text: prompt.to_string(),
+    let prepared = crate::thread_store::prepare_turn_record(crate::thread_store::TurnRecordInput {
+        opening_user: user_prompt.map(|prompt| crate::thread_store::OpeningUserPrompt {
+            // 基线 server 不 emit userMessage，必须在落盘时补齐，否则 resume 会丢用户提问。
+            item_id: format!("user-{}", turn_id.unwrap_or("session-command")),
+            text: prompt,
             attachments: user_attachments.to_vec(),
             images: user_image_refs.to_vec(),
             links: user_links.to_vec(),
-        });
-    }
-    items.extend(completed_items);
-
-    // 落盘副本：关闭跨轮保留（`preserve_thinking == false`）时剥离思考块，使磁盘
-    // 与「已放弃跨轮保留」的会话状态一致——否则每轮追加的日志行仍携带刚产出的
-    // 凭证，重开会话即「复活」（spec §4.1/§7.4）。session 本体（展示与请求的权威）
-    // 不受影响：这里只剥**落盘副本**，与请求路径的剥离互不干扰。
-    // 默认 `true` 时逐字取会话内容 ⇒ 与今日落盘完全一致（零回归）。
-    let (repaired_messages, repaired) =
-        yi_agent_core::repair_unpaired_tool_uses(agent.session().messages().to_vec());
-    if repaired > 0 {
-        eprintln!(
-            "[app-server] repaired {repaired} unpaired tool_use block(s) before persisting thread {thread_id}"
-        );
-    }
-    let persisted_messages = if agent.config().preserve_thinking {
-        repaired_messages
-    } else {
-        yi_agent_core::strip_thinking(&repaired_messages)
-    };
-    // 计时只在**确实是回合收尾**（`turn_id` 有值）时落盘：`/clear`、`/compact`
-    // 这类会话命令传 `None`，不该给它们造一条 timing 记录。
-    let record = crate::thread_store::TurnLine::Turn {
-        items,
+        }),
+        completed_items,
+        // 落盘副本由 `prepare_turn_record` 统一剥离思考块（`preserve_thinking == false`
+        // 时），会话本体（展示与请求的权威）不受影响。
+        messages: agent.session().messages().to_vec(),
+        preserve_thinking: agent.config().preserve_thinking,
         usage: last_usage,
         usage_total,
-        messages: persisted_messages,
         turn_id: turn_id.map(str::to_string),
         started_at,
+        // 计时只在**确实是回合收尾**（`turn_id` 有值）时落盘：`/clear`、`/compact`
+        // 这类会话命令传 `None`，不该给它们造一条 timing 记录。
         completed_at: turn_id.map(|_| completed_at),
         duration_ms,
-    };
+    });
+    if prepared.repaired_unpaired_tool_uses > 0 {
+        eprintln!(
+            "[app-server] repaired {} unpaired tool_use block(s) before persisting thread {thread_id}",
+            prepared.repaired_unpaired_tool_uses
+        );
+    }
+    let record = prepared.record;
     // append 失败则跳过 meta 维护：避免出现"幽灵" thread。
     let persisted = store
         .append_turn(thread_id, &record)
