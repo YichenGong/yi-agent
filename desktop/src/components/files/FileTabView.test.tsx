@@ -17,12 +17,13 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
   revealItemInDir: revealSpy,
 }));
 
-// `PdfFileView` 静态导入 pdfjs-dist 与其 `?url` worker；本用例集不测 PDF，
+// `PdfFileView` 静态导入 pdfjs-dist 与其 `?url` worker；本用例集不测 PDF 渲染，
 // 但模块加载需要这两条解析成功（与 PdfFileView.test.tsx 同一口径）。
-vi.mock("pdfjs-dist", () => ({
+const pdfMock = vi.hoisted(() => ({
   getDocument: vi.fn(),
   GlobalWorkerOptions: { workerSrc: "" },
 }));
+vi.mock("pdfjs-dist", () => pdfMock);
 vi.mock("pdfjs-dist/build/pdf.worker.min.mjs?url", () => ({
   default: "test-pdf-worker-url",
 }));
@@ -33,6 +34,18 @@ const originalRevokeObjectURL = URL.revokeObjectURL;
 beforeEach(() => {
   URL.createObjectURL = vi.fn((_blob: Blob) => "blob:file-tab-view");
   URL.revokeObjectURL = vi.fn();
+  // PDF 用例只断言 `readBinary` 调用次数，不测渲染：给 `getDocument` 一个合法的
+  // loading task 桩，避免真实 `PdfFileView` 在加载后因 `doc` 为 undefined 抛错。
+  pdfMock.getDocument.mockReturnValue({
+    promise: Promise.resolve({
+      numPages: 1,
+      getPage: vi.fn(async () => ({
+        getViewport: () => ({ width: 100, height: 100, scale: 1 }),
+        render: vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() })),
+      })),
+    }),
+    destroy: vi.fn(async () => {}),
+  });
 });
 
 afterEach(() => {
@@ -40,6 +53,7 @@ afterEach(() => {
   setActiveLocale("zh-CN");
   restoreTauriHost();
   revealSpy.mockClear();
+  pdfMock.getDocument.mockReset();
   URL.createObjectURL = originalCreateObjectURL;
   URL.revokeObjectURL = originalRevokeObjectURL;
 });
@@ -469,6 +483,115 @@ describe("FileTabView", () => {
     unmount();
     expect(handler).toBeNull();
     expect(registerSaveHandler).toHaveBeenLastCalledWith(null);
+  });
+
+  it("shows Reload for non-SVG images and re-fetches the bytes on Reload", async () => {
+    const png = btoa("not-a-real-png");
+    const { call, calls } = makeBackend({
+      readBinary: (params) => ({
+        path: params.path,
+        mime: "image/png",
+        totalBytes: png.length,
+        offset: 0,
+        dataBase64: png,
+        eof: true,
+      }),
+    });
+    renderTab({ call, path: "assets/photo.png" });
+
+    await waitFor(() =>
+      expect(document.querySelector("[data-file-view='image']")).not.toBeNull(),
+    );
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readBinary")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readBinary")).toHaveLength(2));
+  });
+
+  it("re-fetches both the rendered bytes and the text buffer on Reload in SVG preview", async () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>';
+    const { call, calls } = makeBackend({
+      readText: () => readResult("assets/icon.svg", svg, 500),
+      readBinary: (params) => ({
+        path: params.path,
+        mime: "image/svg+xml",
+        totalBytes: svg.length,
+        offset: 0,
+        dataBase64: btoa(svg),
+        eof: true,
+      }),
+    });
+    renderTab({ call, path: "assets/icon.svg" });
+
+    await waitFor(() =>
+      expect(document.querySelector("[data-file-view='image']")).not.toBeNull(),
+    );
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readBinary")).toHaveLength(1));
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readText")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readBinary")).toHaveLength(2));
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readText")).toHaveLength(2));
+  });
+
+  it("shows Reload for PDF tabs and re-fetches the bytes on Reload", async () => {
+    const pdf = btoa("%PDF-1.4");
+    const { call, calls } = makeBackend({
+      readBinary: (params) => ({
+        path: params.path,
+        mime: "application/pdf",
+        totalBytes: pdf.length,
+        offset: 0,
+        dataBase64: pdf,
+        eof: true,
+      }),
+    });
+    renderTab({ call, path: "docs/report.pdf" });
+
+    await waitFor(() => expect(document.querySelector("[data-file-view='pdf']")).not.toBeNull());
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readBinary")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readBinary")).toHaveLength(2));
+  });
+
+  it("keeps Preview | Source available when an oversized SVG source falls back", async () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>';
+    const { call } = makeBackend({
+      readText: () => {
+        throw fsRpcError(
+          { code: "file_too_large", size: 3 * 1024 * 1024, maxBytes: 2 * 1024 * 1024 },
+          "too large",
+        );
+      },
+      readBinary: (params) => ({
+        path: params.path,
+        mime: "image/svg+xml",
+        totalBytes: svg.length,
+        offset: 0,
+        dataBase64: btoa(svg),
+        eof: true,
+      }),
+    });
+    renderTab({ call, path: "assets/big.svg" });
+
+    await waitFor(() =>
+      expect(document.querySelector("[data-file-view='image']")).not.toBeNull(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    await waitFor(() =>
+      expect(document.querySelector("[data-file-fallback='file_too_large']")).not.toBeNull(),
+    );
+
+    // 工具栏仍挂着 Preview | Source：用户可以切回预览，不会被卡在兜底卡片里。
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await waitFor(() =>
+      expect(document.querySelector("[data-file-view='image']")).not.toBeNull(),
+    );
   });
 
   describe("fallback card Reveal in file manager gating", () => {

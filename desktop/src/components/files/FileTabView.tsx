@@ -405,17 +405,11 @@ export function FileTabView({
   };
 
   // ---- 兜底卡片（二进制 / 超大） ----
-  const showFallback =
+  // 注意：文本类（含 SVG 源码）的兜底卡片渲染在正文区，**不**提前 return——工具栏
+  // 必须保持挂载，否则 >2 MiB 的 SVG 点 Source 后会丢掉 Preview | Source 切换、卡死。
+  const showTextFallback =
     fallback !== null &&
     (kind === "markdown" || kind === "code" || (svg && svgMode === "source"));
-
-  if (showFallback && fallback !== null) {
-    return (
-      <div data-file-tab="" data-kind={kind} className="flex min-h-0 flex-1 flex-col">
-        <FallbackCard path={path} fallback={fallback} workspaceRoot={workspaceRoot} />
-      </div>
-    );
-  }
 
   // ---- 顶部工具栏按钮按类型组装 ----
   const modeToggle = (mode: MarkdownFileMode, onChange: (next: MarkdownFileMode) => void) => (
@@ -520,6 +514,9 @@ export function FileTabView({
         {reloadButton}
       </>
     );
+  } else if (kind === "image") {
+    // 非 SVG 图片没有文本草稿，工具栏只需 Reload（查看器自带缩放工具栏）。
+    toolbarControls = reloadButton;
   } else if (kind === "pdf") {
     const numericZoom = pdfZoom === "fit" ? null : clampZoom(pdfZoom);
     const baseZoom = numericZoom ?? 1;
@@ -559,6 +556,7 @@ export function FileTabView({
             {t("app.files.pdf.pageOf", { page: pdfPage, total: pdfTotalPages })}
           </span>
         )}
+        {reloadButton}
       </>
     );
   }
@@ -588,7 +586,9 @@ export function FileTabView({
 
   let body: ReactNode = null;
 
-  if (kind === "markdown") {
+  if (showTextFallback && fallback !== null) {
+    body = <FallbackCard path={path} fallback={fallback} workspaceRoot={workspaceRoot} />;
+  } else if (kind === "markdown") {
     if (textLoad.status === "loading" || textLoad.status === "idle") {
       body = loadingBody;
     } else if (textLoad.status === "error") {
@@ -629,6 +629,7 @@ export function FileTabView({
     if (svgMode === "preview") {
       body = (
         <ImageFileView
+          key={reloadToken}
           threadId={threadId}
           path={path}
           call={call}
@@ -659,6 +660,7 @@ export function FileTabView({
   } else if (kind === "image") {
     body = (
       <ImageFileView
+        key={reloadToken}
         threadId={threadId}
         path={path}
         call={call}
@@ -671,6 +673,7 @@ export function FileTabView({
     // kind === "pdf"
     body = (
       <PdfFileView
+        key={reloadToken}
         threadId={threadId}
         path={path}
         call={call}
