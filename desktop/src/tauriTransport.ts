@@ -49,7 +49,18 @@ export function tauriTransport(slot: Slot = LOCAL_SLOT): Transport {
     respond: async (id, result) => {
       await invoke("rpc_respond", { id, result, slot });
     },
-    onMessage: (cb) => track(subscribe<unknown>(eventName("message", slot), cb)),
+    // 批处理（数组）与单帧（对象）共用同一个 `message` 事件：数组展开成逐条
+    // 回调，保证上层客户端与流式帧顺序无关地看到每一帧。
+    onMessage: (cb) =>
+      track(
+        subscribe<unknown>(eventName("message", slot), (payload) => {
+          if (Array.isArray(payload)) {
+            for (const item of payload) cb(item);
+          } else {
+            cb(payload);
+          }
+        }),
+      ),
     onRequest: (cb) => track(subscribe<ApprovalRequest>(eventName("request", slot), cb)),
     onStatus: (cb) =>
       track(subscribe<{ state: string; code?: number | null }>(eventName("status", slot), cb)),

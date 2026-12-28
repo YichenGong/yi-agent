@@ -78,4 +78,25 @@ describe("tauriTransport", () => {
     transport.dispose();
     await vi.waitFor(() => expect(listeners.size).toBe(0));
   });
+
+  it("dispatches both single message payloads and batched array payloads in order", async () => {
+    const transport = tauriTransport("alpha");
+    const seen: unknown[] = [];
+    transport.onMessage((m) => seen.push(m));
+    await vi.waitFor(() => expect(listeners.has("app-server://message/alpha")).toBe(true));
+
+    const single = { jsonrpc: "2.0", method: "turn/completed", params: {} };
+    const deltaA = { jsonrpc: "2.0", method: "item/delta", params: { itemId: "i1", delta: "a" } };
+    const deltaB = { jsonrpc: "2.0", method: "item/delta", params: { itemId: "i1", delta: "b" } };
+    const response = { jsonrpc: "2.0", id: 7, result: { ok: true } };
+    const deliver = listeners.get("app-server://message/alpha");
+
+    deliver?.({ payload: single });
+    deliver?.({ payload: [deltaA, deltaB] });
+    deliver?.({ payload: response });
+
+    expect(seen).toEqual([single, deltaA, deltaB, response]);
+    transport.dispose();
+    await vi.waitFor(() => expect(listeners.size).toBe(0));
+  });
 });
