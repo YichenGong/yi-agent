@@ -20,7 +20,7 @@
 - Create: `yi-agent-rs/crates/yi-agent-app-server/src/thread_store/turn_commit.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/thread_store/mod.rs`
 
-- [ ] **Step 1: 编写 `turn_commit.rs` 与单元测试**
+- [x] **Step 1: 编写 `turn_commit.rs` 与单元测试**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/thread_store/turn_commit.rs` 实现：
 - `OpeningUserPrompt<'a>`、`TurnRecordInput<'a>`、`PreparedTurnRecord`、`prepare_turn_record(input: TurnRecordInput<'_>) -> PreparedTurnRecord`
@@ -32,11 +32,11 @@
 3. `preserve_thinking == false` 时剥离 thinking 块，`true` 时原样保留；
 4. `ThreadStore::clear_history` 顺序清空对话、`content_epoch` 递增、且 `last_item_id` 被置为 `None`。
 
-- [ ] **Step 2: 在 `thread_store/mod.rs` 注册并 re-export**
+- [x] **Step 2: 在 `thread_store/mod.rs` 注册并 re-export**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/thread_store/mod.rs` 增加 `mod turn_commit;` 并 `pub use turn_commit::{ClearHistoryMetaReport, OpeningUserPrompt, PreparedTurnRecord, TurnRecordInput, prepare_turn_record};`。
 
-- [ ] **Step 3: 运行定向测试验证**
+- [x] **Step 3: 运行定向测试验证**
 
 ```bash
 cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(turn_commit)'
@@ -52,20 +52,20 @@ Expected: 新增单测全部 PASS。
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/server/turn/persist.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/server/turn/command.rs`
 
-- [ ] **Step 1: 改造 `persist.rs:116-157`**
+- [x] **Step 1: 改造 `persist.rs:116-157`**
 
 将 `persist_and_finish_turn` 中手工构造 `Item::UserMessage`、`repair_unpaired_tool_uses`、`strip_thinking` 和拼装 `TurnLine::Turn` 的逻辑替换为调用 `crate::thread_store::prepare_turn_record`：
 - 当 `user_prompt` 为 `Some(prompt)` 时，构造 `OpeningUserPrompt { item_id: format!("user-{}", turn_id.unwrap_or("session-command")), text: prompt, attachments: user_attachments.to_vec(), images: user_image_refs.to_vec(), links: user_links.to_vec() }`；
 - 若 `prepared.repaired_unpaired_tool_uses > 0`，保留原有 `[app-server] repaired ...` stderr 日志；
 - `let record = prepared.record;` 保持后续落盘、checkpoint、meta 记账与广播逻辑完全不变。
 
-- [ ] **Step 2: 改造 `command.rs:242-261`**
+- [x] **Step 2: 改造 `command.rs:242-261`**
 
 将 `SessionCommand::Clear` 中三段手写 `store.truncate` / `store.bump_content_epoch` / `store.set_last_item_id` 替换为调用 `store.clear_history(thread_id)`：
 - `Err(e)` 时打印原有 `[app-server] failed to truncate thread log ...`；
 - `Ok(report)` 时若 `report.bump_epoch_error` 或 `report.clear_last_item_id_error` 为 `Some(e)`，分别打印原有 stderr 日志，不中断 `/clear` 成功路径。
 
-- [ ] **Step 3: 运行 `yi-agent-app-server` 全量测试**
+- [x] **Step 3: 运行 `yi-agent-app-server` 全量测试**
 
 ```bash
 cd yi-agent-rs && just test-crate yi-agent-app-server
@@ -82,11 +82,11 @@ Expected: 全绿，零回归。
 - Modify: `yi-agent-rs/crates/yi-agent/src/session_store.rs`
 - Modify (如签名微调): `yi-agent-rs/crates/yi-agent/src/main.rs`（仅检查 `append_turn` / `TurnLog::finish` 调用点）
 
-- [ ] **Step 1: 为 CLI `/clear` 补写失败测试（验证 `last_item_id` 被清空）**
+- [x] **Step 1: 为 CLI `/clear` 补写失败测试（验证 `last_item_id` 被清空）**
 
 在 `yi-agent/src/session_store.rs` 的测试模块中新增测试：先写入一轮并设置 `last_item_id`，调用 `session.clear()` 后读取 `ThreadMeta`，断言 `content_epoch == 1` 且 `last_item_id.is_none()`。先运行确认旧实现下失败。
 
-- [ ] **Step 2: 改造 `session_store.rs::clear` 与 `append_turn`、`turn_log.rs`**
+- [x] **Step 2: 改造 `session_store.rs::clear` 与 `append_turn`、`turn_log.rs`**
 
 1. `TuiSessionStore::clear` 改为调用 `self.store.clear_history(&self.thread_id)?`；若 `report.bump_epoch_error` 或 `report.clear_last_item_id_error` 有错误，返回第一个 `Err`。
 2. `TurnLog::finish` 与 `TuiSessionStore::append_turn` 统一走 `yi_agent_app_server::thread_store::prepare_turn_record`：
@@ -95,7 +95,7 @@ Expected: 全绿，零回归。
    - 保留 `TurnLog::feed` 中 `Cancelled` 将 open tool 标回 `ToolStatus::Running` 的 TUI 专属逻辑。
 3. 核对 `yi-agent/src/main.rs` 中 `TurnLog::finish` 与 `append_turn` 调用点（约 `:2820`、`:4316`）保持编译和行为一致。
 
-- [ ] **Step 3: 运行 `yi-agent` 全量测试**
+- [x] **Step 3: 运行 `yi-agent` 全量测试**
 
 ```bash
 cd yi-agent-rs && just test-crate yi-agent
@@ -115,11 +115,11 @@ Expected: 新增 `/clear` 测试与既有全部测试 PASS。
 - Create: `desktop/src/lib/island/contract.test.ts`
 - Modify: `desktop/src-tauri/src/island.rs`
 
-- [ ] **Step 1: 删 `model.ts` 零引用死常量**
+- [x] **Step 1: 删 `model.ts` 零引用死常量**
 
 删除 `desktop/src/lib/island/model.ts:77-87` 的 `ISLAND_WIDTH_PX = 472` 及其过时注释块。用 `grep` 确认全仓无残留引用。
 
-- [ ] **Step 2: 创建 `desktop/src/lib/island/geometry.json` 并接入 TS 与 Rust**
+- [x] **Step 2: 创建 `desktop/src/lib/island/geometry.json` 并接入 TS 与 Rust**
 
 1. 创建 `desktop/src/lib/island/geometry.json`：
 ```json
@@ -140,7 +140,7 @@ Expected: 新增 `/clear` 测试与既有全部测试 PASS。
    - 更新单测 `initial_width_matches_the_compact_no_notch_width` 直接断言 `initial_dimensions() == (220.0, 32.0)` 且等于 `geometry.json` 推导值。
    - 确认 `desktop/src-tauri/Cargo.toml` 无任何改动。
 
-- [ ] **Step 3: 创建 `desktop/src/lib/island/model-contract.json` 与双端契约测试**
+- [x] **Step 3: 创建 `desktop/src/lib/island/model-contract.json` 与双端契约测试**
 
 1. 创建 `desktop/src/lib/island/model-contract.json`，含 `fullModel`、`legacyModelWithoutSlot`、`emptyModel`、`notchScreen`、`noNotchScreen`。
 2. 创建 `desktop/src/lib/island/contract.test.ts`，验证 TS 侧：
@@ -150,7 +150,7 @@ Expected: 新增 `/clear` 测试与既有全部测试 PASS。
 3. 在 `desktop/src-tauri/src/island.rs` 的 `#[cfg(test)] mod tests` 新增契约测试：
    - 用 `include_str!("../../src/lib/island/model-contract.json")` 反序列化 `fullModel`、`legacyModelWithoutSlot`（断言三条目的 `slot == "local"`）、`emptyModel`（断言 `is_empty()`）、`notchScreen`、`noNotchScreen`，并验证序列化往返键名一致。
 
-- [ ] **Step 4: 运行前端与 Tauri Rust 定向验证**
+- [x] **Step 4: 运行前端与 Tauri Rust 定向验证**
 
 ```bash
 cd desktop && npm test -- --run src/lib/island/ src/island.test.tsx src/components/DynamicIsland.test.tsx && npm run build
@@ -166,7 +166,7 @@ Expected: Vitest、Vite build、`cargo test` 全部 PASS。
 **Files:**
 - Modify (如对应模块条目有需补充处): `docs/project-management/README.md` 及相关模块进度文档（若无条目变更可跳过）
 
-- [ ] **Step 1: 格式化与完整 CI**
+- [x] **Step 1: 格式化与完整 CI**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && just ci
@@ -174,6 +174,6 @@ cd yi-agent-rs && cargo fmt --all && just ci
 
 Expected: `just ci` 全绿，无 clippy 警告，无未格式化文件。
 
-- [ ] **Step 2: 最终检查 git status 与 diff**
+- [x] **Step 2: 最终检查 git status 与 diff**
 
 确认无临时文件残留、`desktop/src-tauri/Cargo.toml` 未被修改、`yi-agent-paths` 仍保持零第三方依赖。
