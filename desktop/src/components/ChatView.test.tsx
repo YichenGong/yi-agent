@@ -1267,6 +1267,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.scrollTop],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1353,6 +1354,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1432,6 +1434,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1510,6 +1513,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1589,6 +1593,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -1693,6 +1698,7 @@ describe("ChatView auto-scroll", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (descriptor) Object.defineProperty(HTMLElement.prototype, name, descriptor);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -2011,6 +2017,7 @@ describe("window change compensates scrollTop", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -2140,6 +2147,7 @@ describe("anchor restore with windowing", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -2250,6 +2258,7 @@ describe("anchor restore with windowing", () => {
         ["scrollTop", saved.st],
       ] as const) {
         if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
       }
     }
   });
@@ -2869,6 +2878,248 @@ describe("collapsibleTurnProcess experimental mode", () => {
     expect(parseFloat(top.style.height)).toBeGreaterThan(0);
     // 过程项为空，不产生任何折叠外壳（不制造视觉噪音）。
     expect(container.querySelectorAll("[data-turn-process-fold]").length).toBe(0);
+  });
+
+  it("collapses an expanded turn from the bottom button and restores scroll to the turn user message when not following", () => {
+    const items: Item[] = [
+      { type: "userMessage", id: "user-t1", text: "first turn" },
+      { type: "agentMessage", id: "a1", text: "first reply" },
+      { type: "userMessage", id: "user-t2", text: "second long turn" },
+      { type: "thinking", id: "th2", text: "deep thinking", redacted: false },
+      { type: "toolCall", id: "tc2", call_id: "c2", name: "bash", input: {}, status: "completed" },
+      { type: "agentMessage", id: "a2", text: "second final report" },
+      { type: "userMessage", id: "user-t3", text: "third turn" },
+      { type: "agentMessage", id: "a3", text: "third reply" },
+    ];
+    const { container } = render(
+      <ChatView
+        items={items}
+        error={null}
+        threadId="t-bottom-collapse"
+        collapsibleTurnProcess={true}
+        turnActive={false}
+      />,
+    );
+
+    const scroller = container.querySelector<HTMLDivElement>("[data-transcript-scroller]")!;
+    // Expand turn 2 first
+    const fold2 = container.querySelector<HTMLElement>('[data-turn-process-fold="user-t2"]')!;
+    fireEvent.click(fold2.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+    expect(fold2.getAttribute("data-collapsed")).toBe("false");
+
+    // Simulate user scrolled to the middle (not following bottom)
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2400 });
+    scroller.scrollTop = 1200;
+    fireEvent.scroll(scroller);
+
+    // Mock geometry for remaining rows so user-t2 sits at content top 300
+    const user2Row = scroller.querySelector<HTMLElement>('[data-item-id="user-t2"]')!;
+    scroller.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        bottom: 400,
+        height: 400,
+        left: 0,
+        right: 600,
+        width: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => {},
+      }) as DOMRect;
+    user2Row.getBoundingClientRect = () =>
+      ({
+        top: 300 - scroller.scrollTop,
+        bottom: 340 - scroller.scrollTop,
+        height: 40,
+        left: 0,
+        right: 600,
+        width: 600,
+        x: 0,
+        y: 300 - scroller.scrollTop,
+        toJSON: () => {},
+      }) as DOMRect;
+
+    // Click bottom collapse button
+    const bottomBtn = fold2.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+    expect(bottomBtn).toBeTruthy();
+    fireEvent.click(bottomBtn);
+
+    expect(fold2.getAttribute("data-collapsed")).toBe("true");
+    expect(fold2.querySelector("[data-turn-process-bottom-toggle]")).toBeNull();
+    // Viewport anchored to user-t2 top (300) minus 12px breathing offset = 288
+    expect(scroller.scrollTop).toBe(288);
+  });
+
+  it("can re-expand from top button after collapsing from bottom button", () => {
+    const items: Item[] = [
+      { type: "userMessage", id: "user-t1", text: "question" },
+      { type: "thinking", id: "th1", text: "thinking", redacted: false },
+      { type: "agentMessage", id: "a1", text: "answer" },
+    ];
+    const { container } = render(
+      <ChatView
+        items={items}
+        error={null}
+        threadId="t-reexpand"
+        collapsibleTurnProcess={true}
+        turnActive={false}
+      />,
+    );
+
+    const fold = container.querySelector<HTMLElement>('[data-turn-process-fold="user-t1"]')!;
+    fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+    expect(fold.getAttribute("data-collapsed")).toBe("false");
+
+    fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!);
+    expect(fold.getAttribute("data-collapsed")).toBe("true");
+
+    fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+    expect(fold.getAttribute("data-collapsed")).toBe("false");
+  });
+
+  it("keeps following at the bottom when an active turn is collapsed from the bottom button", () => {
+    const { container } = render(
+      <ChatView
+        items={processTurn()}
+        error={null}
+        threadId="t-bottom-follow"
+        collapsibleTurnProcess={true}
+        turnActive
+        activeTurnId="t1"
+      />,
+    );
+
+    const scroller = container.querySelector<HTMLDivElement>("[data-transcript-scroller]")!;
+    const fold = foldOf(container, "user-t1")!;
+    expect(fold.getAttribute("data-collapsed")).toBe("false");
+    const bottomBtn = fold.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+    expect(bottomBtn).not.toBeNull();
+
+    const writes: number[] = [];
+    const state = { scrollTop: 0, scrollHeight: 2400, clientHeight: 400 };
+    Object.defineProperty(scroller, "scrollHeight", {
+      configurable: true,
+      get: () => state.scrollHeight,
+    });
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      get: () => state.clientHeight,
+    });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => state.scrollTop,
+      set: (v: number) => {
+        writes.push(v);
+        state.scrollTop = Math.min(Math.max(0, v), state.scrollHeight - state.clientHeight);
+      },
+    });
+
+    // User is following at the bottom (active stream output).
+    state.scrollTop = state.scrollHeight - state.clientHeight;
+    fireEvent.scroll(scroller);
+    writes.length = 0;
+
+    fireEvent.click(bottomBtn);
+
+    expect(fold.getAttribute("data-collapsed")).toBe("true");
+    expect(fold.querySelector("[data-turn-process-bottom-toggle]")).toBeNull();
+    // Keep-bottom path writes scrollHeight through the coordinator's following write.
+    expect(writes).toContain(state.scrollHeight);
+    expect(state.scrollTop).toBe(state.scrollHeight - state.clientHeight);
+  });
+
+  it("requestFocus-remounts the turn user message when bottom collapse finds it clipped out of the window", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+    const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+    const savedRect = proto.getBoundingClientRect;
+    const rect = (top: number, height = 0) =>
+      ({ top, left: 0, bottom: top + height, right: 0, width: 0, height, x: 0, y: top, toJSON() {} }) as DOMRect;
+    const state = { scrollTop: 500, scrollHeight: 3000, clientHeight: 400 };
+    let scroller: HTMLElement | null = null;
+    proto.getBoundingClientRect = function (this: HTMLElement) {
+      if (this === scroller || this.hasAttribute("data-transcript-scroller")) return rect(0, 400);
+      if (this.dataset.itemId === "user-t0") return rect(300 - state.scrollTop, 40);
+      return rect(0, 0);
+    };
+    try {
+      const items: Item[] = [
+        { type: "userMessage", id: "user-t0", text: "very long turn" },
+        ...Array.from({ length: 70 }, (_, i) => ({
+          type: "agentMessage" as const,
+          id: `mid-${i}`,
+          text: `progress ${i}`,
+        })),
+        { type: "agentMessage", id: "final-t0", text: "final report" },
+      ];
+      const { container } = render(
+        <ChatView
+          items={items}
+          error={null}
+          threadId="t-bottom-focus"
+          collapsibleTurnProcess={true}
+          turnActive={false}
+        />,
+      );
+      scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+      Object.defineProperty(scroller, "scrollHeight", {
+        configurable: true,
+        get: () => state.scrollHeight,
+      });
+      Object.defineProperty(scroller, "clientHeight", {
+        configurable: true,
+        get: () => state.clientHeight,
+      });
+      Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get: () => state.scrollTop,
+        set: (v: number) => {
+          state.scrollTop = Math.min(Math.max(0, v), state.scrollHeight - state.clientHeight);
+        },
+      });
+
+      // The trailing window mounts the tail 60 items: user-t0 is clipped out while
+      // the turn's process items (mid-12..mid-69) remain mounted, so the fold shows.
+      expect(container.querySelector('[data-item-id="user-t0"]')).toBeNull();
+      const fold = foldOf(container, "user-t0")!;
+      expect(fold).not.toBeNull();
+      expect(fold.getAttribute("data-collapsed")).toBe("true");
+
+      // Reader scrolled away from the bottom.
+      fireEvent.scroll(scroller);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+
+      // Expand from the top button so the bottom collapse button exists.
+      fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+      expect(fold.getAttribute("data-collapsed")).toBe("false");
+      expect(container.querySelector('[data-item-id="user-t0"]')).toBeNull();
+      const bottomBtn = fold.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+      expect(bottomBtn).not.toBeNull();
+
+      fireEvent.click(bottomBtn);
+      expect(fold.getAttribute("data-collapsed")).toBe("true");
+
+      // requestFocus remounts the turn's opening user message and pendingJump
+      // restores the viewport to it.
+      await waitFor(
+        () => expect(container.querySelector('[data-item-id="user-t0"]')).not.toBeNull(),
+        { timeout: 3000 },
+      );
+      expect(state.scrollTop).toBe(300);
+      // The focus window is `[0, 61)` (after = 3*buffer): after expanding the fold
+      // the mounted history is user-t0 + mid-0..mid-59 (mid-60 excluded), so an
+      // unrelated upward page-fill cannot satisfy this test.
+      fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+      expect(mountedIds(container)).toContain("user-t0");
+      expect(mountedIds(container)).toContain("mid-59");
+      expect(mountedIds(container)).not.toContain("mid-60");
+    } finally {
+      proto.getBoundingClientRect = savedRect;
+      vi.unstubAllGlobals();
+    }
   });
 });
 

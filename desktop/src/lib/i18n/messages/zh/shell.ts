@@ -362,6 +362,7 @@ export const zhShell = {
   "chat.turnProcess.completedStepsOnly": "查看执行过程（{count} 步）",
   "chat.turnProcess.stepsMeta": "{count} 次工具调用",
   "chat.turnProcess.toggleAria": "展开或收起执行过程",
+  "chat.turnProcess.collapseBottom": "收起执行过程",
 
   // —— 对话轮次时间线（Turn Milestone Rail） ——
   "chat.milestones.navAria": "对话轮次时间线",
