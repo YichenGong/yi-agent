@@ -17,6 +17,10 @@ pub const ISLAND_WINDOW: &str = "dynamic-island";
 const INITIAL_WIDTH: f64 = 220.0;
 const INITIAL_HEIGHT: f64 = 32.0;
 
+/// 屏幕几何缓存的存活时长（spec §2.3）：`island_resize` 在 2s 内重复触发时
+/// 复用上次探测结果，避免连续 resize 反复调 AppKit `NSScreen` API。
+const SCREEN_INFO_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// 槽位字段缺省值。老版本前端推来的模型没有 `slot`，那时还没引入远端环境，
 /// 一律按本机处理——与 `bridge.rs` 的 `ProfileKey::Local.as_str()` 同一口径。
 fn default_local_slot() -> String {
@@ -97,30 +101,79 @@ pub fn position_for_notch(screen_width: f64, window_width: f64) -> (f64, f64) {
 }
 
 /// 最近一次探测到的主屏刘海几何，用于在屏幕变化（外接屏插拔/切主屏）时推送。
-pub struct IslandScreenSnapshot(std::sync::Mutex<crate::island_macos::ScreenNotchInfo>);
+///
+/// 同时承担短窗口缓存（spec §2.3）：`island_resize` 会随尺寸变化连续触发，
+/// 每次都去问 AppKit（`NSScreen`）既慢又多余——2s 内的重复非强制同步直接
+/// 复用上次探测结果，过期或强制（`show_model`）时才重新探测。
+pub struct IslandScreenSnapshot(std::sync::Mutex<ScreenSnapshotState>);
+
+/// `IslandScreenSnapshot` 内部状态：几何本身 + 最近一次**真实探测**的时刻。
+///
+/// `last_queried` 只在探测写回时更新；`update_if_changed`（测试预置）不动它，
+/// 这样预置出来的快照仍然算「未探测」，下一次同步必定走一次真实探测。
+struct ScreenSnapshotState {
+    info: crate::island_macos::ScreenNotchInfo,
+    last_queried: Option<std::time::Instant>,
+}
 
 impl IslandScreenSnapshot {
     pub fn new() -> Self {
-        Self(std::sync::Mutex::new(
-            crate::island_macos::ScreenNotchInfo::default(),
-        ))
+        Self(std::sync::Mutex::new(ScreenSnapshotState {
+            info: crate::island_macos::ScreenNotchInfo::default(),
+            last_queried: None,
+        }))
     }
 
     pub fn current(&self) -> crate::island_macos::ScreenNotchInfo {
-        self.0.lock().map(|g| *g).unwrap_or_default()
+        self.0.lock().map(|g| g.info).unwrap_or_default()
     }
 
     /// 只有几何真的变了才返回 `true`，调用方据此决定要不要推 `island://screen`。
     /// `show_model` / `island_resize` 每帧都会走到这里，无条件推送会把事件流灌满。
+    ///
+    /// 刻意不更新 `last_queried`：这里的语义是「预置一份快照」，不代表刚探测过。
     pub fn update_if_changed(&self, next: crate::island_macos::ScreenNotchInfo) -> bool {
         let Ok(mut guard) = self.0.lock() else {
             return false;
         };
-        if *guard == next {
+        if guard.info == next {
             return false;
         }
-        *guard = next;
+        guard.info = next;
         true
+    }
+
+    /// 缓存是否仍在 TTL 内；命中时返回缓存的几何。
+    ///
+    /// 时刻由调用方注入而不是在这里读 `Instant::now()`：TTL 边界（`< 2s`）
+    /// 必须能被单测精确驱动，不依赖真实时间流逝。
+    fn cached_within_ttl(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<crate::island_macos::ScreenNotchInfo> {
+        let guard = self.0.lock().ok()?;
+        let last = guard.last_queried?;
+        if now.saturating_duration_since(last) < SCREEN_INFO_TTL {
+            Some(guard.info)
+        } else {
+            None
+        }
+    }
+
+    /// 记录一次真实探测的结果与时刻；返回几何是否相对上次发生了变化
+    /// （调用方据此决定要不要推 `island://screen`）。
+    fn record_probe(
+        &self,
+        next: crate::island_macos::ScreenNotchInfo,
+        now: std::time::Instant,
+    ) -> bool {
+        let Ok(mut guard) = self.0.lock() else {
+            return false;
+        };
+        let changed = guard.info != next;
+        guard.info = next;
+        guard.last_queried = Some(now);
+        changed
     }
 }
 
@@ -157,16 +210,46 @@ fn resolve_screen_info<R: tauri::Runtime>(
 /// 为什么要"探测 + 推送"绑在一起：插拔外接屏或切换主屏后，浮窗的刘海占位
 /// 必须跟着变，否则会留一块不存在的空白（或漏掉真实刘海）。唯一的探测时机
 /// 就是这里——`show_model` 与 `island_resize` 都会经过。
-fn sync_screen_info<R: tauri::Runtime>(
+///
+/// 2s 内的非强制同步直接复用缓存（spec §2.3）：`island_resize` 随内容尺寸
+/// 连续触发，没必要每次重问 AppKit。`force = true` 时无条件重新探测
+/// （`show_model` 显示前、初始建窗与浮窗主动拉取都用它），保证用户能看到
+/// 最新的屏幕几何。
+fn sync_screen_info_cached<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
+    force: bool,
 ) -> crate::island_macos::ScreenNotchInfo {
+    sync_screen_info_with(app, force, std::time::Instant::now(), || {
+        resolve_screen_info(window)
+    })
+}
+
+/// `sync_screen_info_cached` 的可测核心：探测来源（闭包）与当前时刻（`now`）
+/// 都由调用方注入，TTL 与强制语义可以在不碰真实 AppKit 的前提下精确断言。
+fn sync_screen_info_with<R: tauri::Runtime, F>(
+    app: &tauri::AppHandle<R>,
+    force: bool,
+    now: std::time::Instant,
+    probe: F,
+) -> crate::island_macos::ScreenNotchInfo
+where
+    F: FnOnce() -> crate::island_macos::ScreenNotchInfo,
+{
     use tauri::{Emitter, EventTarget, Manager};
 
-    let info = resolve_screen_info(window);
+    if !force {
+        if let Some(snap) = app.try_state::<IslandScreenSnapshot>() {
+            if let Some(cached) = snap.cached_within_ttl(now) {
+                return cached;
+            }
+        }
+    }
+
+    let info = probe();
     let changed = app
         .try_state::<IslandScreenSnapshot>()
-        .map(|snap| snap.update_if_changed(info))
+        .map(|snap| snap.record_probe(info, now))
         .unwrap_or(false);
     if changed {
         let _ = app.emit_to(
@@ -260,8 +343,9 @@ fn show_model<R: tauri::Runtime>(
     // 这里的 `show` 只保证「有内容就一定可见」。
     emit_model(app, model)?;
     // 每次真正要显示之前对一次屏幕几何：插拔外接屏 / 切主屏后，浮窗的刘海
-    // 占位与居中位置都要跟着变（设计文档 §2.3）。
-    sync_screen_info(app, window);
+    // 占位与居中位置都要跟着变（设计文档 §2.3）。这里 `force = true`：显示前
+    // 必须拿到最新的屏幕几何，不能吃 `island_resize` 留下的 2s 缓存。
+    sync_screen_info_cached(app, window, true);
     window.show()?;
     Ok(())
 }
@@ -319,7 +403,9 @@ pub fn ensure_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
 
         // 位置：主显示器顶部居中、紧贴 y=0。用主显示器而不是主窗口所在的那块：
         // 用户把主窗口拖到副屏时，岛不该跟着跑过去（设计文档 §12）。
-        let info = sync_screen_info(app, &window);
+        // `force = true`：新建窗口必须拿到当前几何来定初始位置，不能复用
+        // 之前窗口留下的缓存（比如关了开关又打开时屏幕已经换过）。
+        let info = sync_screen_info_cached(app, &window, true);
         if info.screen_width > 0.0 {
             let (x, y) = position_for_notch(info.screen_width, INITIAL_WIDTH);
             window.set_position(tauri::LogicalPosition::new(x, y))?;
@@ -471,7 +557,9 @@ pub fn island_resize<R: tauri::Runtime>(
 
     // 每次改尺寸都顺带对一次屏幕几何并重新居中：宽度变了，居中位置就得跟着变；
     // 屏幕本身变了，刘海占位也要同步（设计文档 §2.3 / §4.2）。
-    let info = sync_screen_info(&app, &window);
+    // `force = false`：这是最频繁的调用点（每次尺寸变化都来），2s 内复用缓存，
+    // 不在连续 resize 时反复问 AppKit。
+    let info = sync_screen_info_cached(&app, &window, false);
     if info.screen_width > 0.0 {
         let (x, y) = position_for_notch(info.screen_width, width);
         window
@@ -491,7 +579,8 @@ pub fn island_screen_info<R: tauri::Runtime>(
 
     require_caller(&webview, ISLAND_WINDOW)?;
     let app = webview.app_handle().clone();
-    Ok(sync_screen_info(&app, &webview))
+    // `force = true`：浮窗挂载时的主动拉取要拿最新几何，不吃别处留下的缓存。
+    Ok(sync_screen_info_cached(&app, &webview, true))
 }
 
 /// 浮窗加载完成后主动拉取当前模型。
@@ -1196,5 +1285,166 @@ mod tests {
             INITIAL_HEIGHT, 32.0,
             "must match COMPACT_MIN_HEIGHT_PX in notch.ts"
         );
+    }
+
+    /// spec §2.3 / §4.2：`island_resize` 连发时 2s 内的非强制同步必须复用缓存，
+    /// 不得每次都去问 AppKit（`NSScreen`）；TTL 过期或 `force = true` 时必须
+    /// 重新探测并更新缓存。用注入的探测闭包 + 注入的时刻做断言，不碰真实屏幕。
+    #[test]
+    fn screen_snapshot_cache_reuses_within_ttl() {
+        use std::cell::Cell;
+        use tauri::Manager;
+
+        let app = tauri::test::mock_app();
+        app.manage(IslandScreenSnapshot::new());
+
+        let geometry_a = crate::island_macos::ScreenNotchInfo {
+            has_notch: true,
+            notch_width: 180.0,
+            notch_height: 32.0,
+            screen_width: 1512.0,
+        };
+        let geometry_b = crate::island_macos::ScreenNotchInfo {
+            has_notch: false,
+            notch_width: 0.0,
+            notch_height: 0.0,
+            screen_width: 3000.0,
+        };
+        let geometry_c = crate::island_macos::ScreenNotchInfo {
+            has_notch: true,
+            notch_width: 200.0,
+            notch_height: 38.0,
+            screen_width: 1920.0,
+        };
+
+        assert_eq!(
+            SCREEN_INFO_TTL,
+            std::time::Duration::from_secs(2),
+            "the cache window is specified as 2s"
+        );
+
+        let probes = Cell::new(0u32);
+        let t0 = std::time::Instant::now();
+
+        // 冷缓存：第一次非强制同步必须探测。
+        let got = super::sync_screen_info_with(app.handle(), false, t0, || {
+            probes.set(probes.get() + 1);
+            geometry_a
+        });
+        assert_eq!(got, geometry_a);
+        assert_eq!(probes.get(), 1, "a cold cache must probe once");
+
+        // TTL 内（1s < 2s）：复用缓存，探测闭包一次都不能跑，即便它会给出新值。
+        let got = super::sync_screen_info_with(
+            app.handle(),
+            false,
+            t0 + std::time::Duration::from_secs(1),
+            || {
+                probes.set(probes.get() + 1);
+                geometry_b
+            },
+        );
+        assert_eq!(
+            got, geometry_a,
+            "within the TTL the cached geometry is reused"
+        );
+        assert_eq!(probes.get(), 1, "a cache hit must not re-query the screen");
+        assert_eq!(
+            app.state::<IslandScreenSnapshot>().current(),
+            geometry_a,
+            "a cache hit must not overwrite the snapshot"
+        );
+
+        // 到期（2s 整，不再「不足 2s」）：重新探测并写回快照。
+        let got = super::sync_screen_info_with(app.handle(), false, t0 + SCREEN_INFO_TTL, || {
+            probes.set(probes.get() + 1);
+            geometry_b
+        });
+        assert_eq!(
+            got, geometry_b,
+            "after the TTL expires the geometry refreshes"
+        );
+        assert_eq!(probes.get(), 2);
+        assert_eq!(app.state::<IslandScreenSnapshot>().current(), geometry_b);
+
+        // 即使还没到期，`force = true` 也必须重新探测（`show_model` 用）。
+        let got = super::sync_screen_info_with(
+            app.handle(),
+            true,
+            t0 + SCREEN_INFO_TTL + std::time::Duration::from_millis(500),
+            || {
+                probes.set(probes.get() + 1);
+                geometry_c
+            },
+        );
+        assert_eq!(got, geometry_c, "a forced sync must bypass the cache");
+        assert_eq!(probes.get(), 3);
+        assert_eq!(app.state::<IslandScreenSnapshot>().current(), geometry_c);
+    }
+
+    /// 缓存命中时不得重复推 `island://screen`；探测到新几何时恰好推一次。
+    #[test]
+    fn screen_snapshot_cache_emits_only_when_probe_changes_geometry() {
+        use std::cell::Cell;
+        use std::sync::{Arc, Mutex};
+        use tauri::{Listener, Manager};
+
+        let app = tauri::test::mock_app();
+        app.manage(IslandScreenSnapshot::new());
+        let island = tauri::WebviewWindowBuilder::new(&app, ISLAND_WINDOW, Default::default())
+            .build()
+            .expect("mock island window");
+
+        let screens: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&screens);
+        island.listen("island://screen", move |event| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap_or(serde_json::Value::Null));
+        });
+
+        let geometry_a = crate::island_macos::ScreenNotchInfo {
+            has_notch: true,
+            notch_width: 180.0,
+            notch_height: 32.0,
+            screen_width: 1512.0,
+        };
+        let geometry_b = crate::island_macos::ScreenNotchInfo {
+            screen_width: 3000.0,
+            ..geometry_a
+        };
+
+        let probes = Cell::new(0u32);
+        let t0 = std::time::Instant::now();
+        let probe = |info| {
+            probes.set(probes.get() + 1);
+            info
+        };
+
+        // 首次探测：默认快照 -> A，算变化，推一次。
+        super::sync_screen_info_with(app.handle(), false, t0, || probe(geometry_a));
+        assert_eq!(screens.lock().unwrap().len(), 1);
+
+        // TTL 内再次同步：缓存命中，探测闭包不跑，不推送。
+        super::sync_screen_info_with(
+            app.handle(),
+            false,
+            t0 + std::time::Duration::from_millis(500),
+            || probe(geometry_b),
+        );
+        assert_eq!(screens.lock().unwrap().len(), 1);
+        assert_eq!(probes.get(), 1);
+
+        // 到期后探测到新几何 B：更新快照并再推一次。
+        super::sync_screen_info_with(app.handle(), false, t0 + SCREEN_INFO_TTL, || {
+            probe(geometry_b)
+        });
+        assert_eq!(
+            screens.lock().unwrap().len(),
+            2,
+            "a refreshed probe with a new geometry must emit once more"
+        );
+        assert_eq!(screens.lock().unwrap()[1]["screenWidth"], 3000.0);
+        assert_eq!(probes.get(), 2);
     }
 }
