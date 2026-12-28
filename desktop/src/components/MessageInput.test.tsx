@@ -235,6 +235,41 @@ describe("MessageInput", () => {
     expect(card.contains(chips)).toBe(true);
   });
 
+  it("sends a quote-only message when the draft text is empty", async () => {
+    const onSend = vi.fn(async () => true);
+    renderInput({
+      onSend,
+      value: "",
+      quotes: [{ id: "q1", itemId: "m1", text: "quoted excerpt", textOffset: 0 }],
+    });
+    const sendBtn = screen.getByRole("button", { name: /send/i }) as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(false);
+    fireEvent.click(sendBtn);
+    expect(onSend).toHaveBeenCalledWith("");
+  });
+
+  it("renders QuoteChips in the composer card and wires select/remove callbacks", () => {
+    const onSelectQuote = vi.fn();
+    const onRemoveQuote = vi.fn();
+    renderInput({
+      quotes: [{ id: "q1", itemId: "m1", text: "quoted excerpt", textOffset: 0 }],
+      activeQuoteId: "q1",
+      onSelectQuote,
+      onRemoveQuote,
+    });
+    const card = screen.getByTestId("composer-card");
+    const chips = screen.getByTestId("quote-chips");
+    expect(card.contains(chips)).toBe(true);
+    expect(screen.getByTestId("quote-chip").getAttribute("data-active")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "quoted excerpt" }));
+    expect(onSelectQuote).toHaveBeenCalledWith("q1");
+
+    fireEvent.click(screen.getByRole("button", { name: "移除引用：quoted excerpt" }));
+    expect(onRemoveQuote).toHaveBeenCalledWith("q1");
+    expect(onSelectQuote).toHaveBeenCalledTimes(1);
+  });
+
   it("moves the model picker into the toolbar row inside the card", () => {
     renderInput({ modelPicker: <span data-testid="picker">picker</span> });
     // 工具栏是 textarea 的兄弟；"那一行"是它的父节点（与移动端用例同一锚点）。
