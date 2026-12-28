@@ -85,7 +85,7 @@ impl ThreadStore {
     ///
     /// 生产不调它——`new` 已装好 `feature_gates::live_preview_gate()`（进程级
     /// `AtomicBool`，由启动载入与 `ui/settings/write` 热切换）。测试用它把开关钉成
-    /// 固定值，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
+    /// 固定值，避免依赖其他测试对进程级 `preferences.json` / 原子闸门的改动。
     #[must_use]
     pub fn with_preview_gate(mut self, gate: crate::feature_gates::FeatureGate) -> Self {
         self.preview_gate = gate;
