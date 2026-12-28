@@ -212,21 +212,25 @@ describe("ModelPicker", () => {
     }
   });
 
-  it.each([
-    { name: "model", trigger: /模型/ },
-    { name: "effort", trigger: /推理档位/ },
-  ])("opens a $name menu with menuitemradio options and marks the selected item", async ({ trigger }) => {
-    const { call } = seam();
-    render(
-      <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
-    );
-    fireEvent.click(await screen.findByRole("button", { name: trigger }));
-    const menu = screen.getByRole("menu");
-    expect(menu).toBeTruthy();
-    const items = screen.getAllByRole("menuitemradio");
-    expect(items.length).toBeGreaterThan(0);
-    const checked = items.filter((el) => el.getAttribute("aria-checked") === "true");
-    expect(checked).toHaveLength(1);
+  it("opens each menu with menuitemradio options and marks the selected item", async () => {
+    const cases = [
+      { name: "model", trigger: /模型/ },
+      { name: "effort", trigger: /推理档位/ },
+    ];
+    for (const c of cases) {
+      const { call } = seam();
+      const view = render(
+        <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: c.trigger }));
+      const menu = screen.getByRole("menu");
+      expect(menu, `${c.name}: menu present`).toBeTruthy();
+      const items = screen.getAllByRole("menuitemradio");
+      expect(items.length, `${c.name}: has options`).toBeGreaterThan(0);
+      const checked = items.filter((el) => el.getAttribute("aria-checked") === "true");
+      expect(checked, `${c.name}: exactly one checked`).toHaveLength(1);
+      view.unmount();
+    }
   });
 
   it("re-reads the catalog when the menu opens, so a model added in settings shows up", async () => {
