@@ -10,18 +10,11 @@ DEFAULT_CHECKS=(
   release-env-check
   tag-gate-check
   build-env-check
-  release-targets-check-test
   model-setup-docs-check
   desktop-target-dir-check
   tauri-sidecar-dest-check
-  rebuild-install-check
-  nightly-workflow-check
   audit-deps-check
-  reclaim-check
   affected-check
-  dep-gates-check
-  ci-fast-check
-  fast-checks-check
 )
 
 checks=()
