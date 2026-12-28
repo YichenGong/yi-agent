@@ -55,6 +55,12 @@ test("agent declaration separates magpie.models.json config from models.json sta
   assert.equal(agent.name, "Yi Agent");
   assert.equal(agent.bin, "yi-agent");
   assert.equal(agent.dir, "~/.yi-agent");
+  assert.equal(agent.website, "https://github.com/YichenGong/yi-agent");
+  assert.equal(agent.description, "Connect Yi Agent to Magpie's gateway");
+  assert.deepEqual(agent.descriptions, {
+    en: "Connect Yi Agent to Magpie's gateway",
+    zh: "将 Yi Agent 接入 Magpie 网关",
+  });
   assert.equal(agent.config, "~/.yi-agent/magpie.models.json");
   assert.equal(agent.format, "json");
   assert.equal(agent.model, undefined);
@@ -63,11 +69,29 @@ test("agent declaration separates magpie.models.json config from models.json sta
     format: "json",
     model: "default_model",
   });
+  assert.deepEqual(agent.library, {
+    skills: "~/.yi-agent/skills",
+  });
   assert.equal(agent.prefix, _internal.PREFIX);
   assert.match(agent.notice, /Desktop/);
   assert.match(agent.notice, /magpie\.models\.json/);
   assert.match(agent.notice, /TUI/);
   assert.match(agent.notice, /\/model default/);
+});
+
+test("package.json declares magpie metadata, homepage, and bundled LICENSE", () => {
+  const pluginDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const pkg = JSON.parse(readFileSync(join(pluginDir, "package.json"), "utf8"));
+  assert.equal(pkg.version, "0.3.1");
+  assert.equal(pkg.homepage, agent.website);
+  assert.equal(pkg.license, "SEE LICENSE IN LICENSE");
+  assert.ok(pkg.files.includes("LICENSE"));
+  const rootLicense = readFileSync(join(pluginDir, "..", "..", "LICENSE"), "utf8");
+  const pkgLicense = readFileSync(join(pluginDir, "LICENSE"), "utf8");
+  assert.equal(pkgLicense, rootLicense);
+  assert.equal(pkg.magpie.name, "Yi Agent");
+  assert.equal(pkg.magpie.summary?.en, agent.descriptions.en);
+  assert.equal(pkg.magpie.summary?.zh, agent.descriptions.zh);
 });
 
 test("toEntry maps a Magpie model to an openai gateway entry", () => {

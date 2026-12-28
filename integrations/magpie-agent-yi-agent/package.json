@@ -1,11 +1,12 @@
 {
   "name": "@yi-agent/magpie-agent-yi-agent",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Magpie agent plugin: connect Yi Agent to Magpie's gateway.",
   "type": "module",
   "files": [
     "yi-agent.agent.js",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "keywords": [
     "magpie",
@@ -14,6 +15,7 @@
     "yi-agent"
   ],
   "license": "SEE LICENSE IN LICENSE",
+  "homepage": "https://github.com/YichenGong/yi-agent",
   "repository": {
     "type": "git",
     "url": "https://github.com/YichenGong/yi-agent.git",
