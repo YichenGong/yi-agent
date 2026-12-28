@@ -81,6 +81,75 @@ describe("QuoteCommentPopover", () => {
     expect(onSave).toHaveBeenCalledTimes(2);
   });
 
+  it("re-syncs the draft when initialComment changes (switching to another quote)", () => {
+    const { rerender } = render(
+      <QuoteCommentPopover
+        anchorRect={ANCHOR}
+        excerpt={EXCERPT}
+        initialComment="第一条的评论"
+        onSave={() => {}}
+        onCancel={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    const textarea = screen.getByPlaceholderText(
+      "添加针对这段内容的评论或要求（可选）…",
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("第一条的评论");
+
+    // 用户先改了一版草稿，随后父级切到另一条引用并传入新的 initialComment。
+    fireEvent.change(textarea, { target: { value: "未保存的草稿" } });
+    rerender(
+      <QuoteCommentPopover
+        anchorRect={ANCHOR}
+        excerpt={EXCERPT}
+        initialComment="第二条的评论"
+        onSave={() => {}}
+        onCancel={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(
+      (screen.getByPlaceholderText("添加针对这段内容的评论或要求（可选）…") as HTMLTextAreaElement)
+        .value,
+    ).toBe("第二条的评论");
+
+    // valueRef 也必须同步：Cmd+Enter 走的是 ref，而不是 React 状态。
+    const onSave = vi.fn();
+    rerender(
+      <QuoteCommentPopover
+        anchorRect={ANCHOR}
+        excerpt={EXCERPT}
+        initialComment="第二条的评论"
+        onSave={onSave}
+        onCancel={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    fireEvent.keyDown(document, { key: "Enter", metaKey: true });
+    expect(onSave).toHaveBeenCalledWith("第二条的评论");
+  });
+
+  it("ignores the IME-commit Enter for the Cmd/Ctrl+Enter save", () => {
+    const { onSave } = renderPopover();
+    fireEvent.change(
+      screen.getByPlaceholderText("添加针对这段内容的评论或要求（可选）…"),
+      { target: { value: "问题" } },
+    );
+
+    // composition 尚未结束的 Enter 不触发保存。
+    fireEvent.keyDown(document, { key: "Enter", metaKey: true, isComposing: true });
+    expect(onSave).not.toHaveBeenCalled();
+
+    // macOS WebKit 重建的确认候选 Enter：isComposing 已为 false，但 keyCode 是 229。
+    fireEvent.keyDown(document, { key: "Enter", metaKey: true, keyCode: 229 });
+    expect(onSave).not.toHaveBeenCalled();
+
+    // 真正按下时才保存。
+    fireEvent.keyDown(document, { key: "Enter", metaKey: true });
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
   it("cancels without saving when clicking 取消", () => {
     const { onCancel, onSave } = renderPopover({ initialComment: "已保存" });
     const textarea = screen.getByPlaceholderText(
@@ -144,6 +213,16 @@ describe("QuoteCommentPopover", () => {
       // 默认测宽 320：left = 100 + 100 + 8 = 208；top = anchor.top = 200。
       expect(popover.style.left).toBe("208px");
       expect(popover.style.top).toBe("200px");
+    });
+
+    it("clamps the right-placement left edge to the viewport inset", () => {
+      // 选区整个落在视口左边缘之外：rightLeft = -50 + 20 + 8 = -22，仍被钳到 EDGE = 12。
+      renderPopover({
+        anchorRect: { top: 200, bottom: 220, left: -50, width: 20, height: 20 },
+      });
+      const popover = screen.getByTestId("quote-comment-popover");
+      expect(popover.getAttribute("data-placement")).toBe("right");
+      expect(popover.style.left).toBe("12px");
     });
 
     it("flips below and clamps when the right side overflows the viewport", () => {

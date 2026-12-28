@@ -111,6 +111,21 @@ describe("SelectionPopover", () => {
       expect(popover.style.top).toBe("68px");
     });
 
+    it("keeps keyboard focus rings visible while preserving the pill shape", () => {
+      renderPopover();
+      const root = screen.getByTestId("selection-popover");
+      // overflow-hidden 会裁掉 focus-visible 外轮廓，根节点不能带它。
+      expect(root.className).not.toContain("overflow-hidden");
+
+      const addButton = screen.getByRole("button", { name: "添加到对话" });
+      const askButton = screen.getByRole("button", { name: "在侧边聊天中提问" });
+      expect(addButton.className).toContain("focus-visible:outline-fg-subtle");
+      expect(askButton.className).toContain("focus-visible:outline-fg-subtle");
+      // 胶囊两端圆角由首尾按钮提供。
+      expect(addButton.className).toContain("rounded-l-full");
+      expect(askButton.className).toContain("rounded-r-full");
+    });
+
     it("clamps horizontally inside the viewport", () => {
       // 视口默认 1024 宽，簇宽回退 200：左边缘下限 12、上限 1024 - 200 - 12 = 812。
       const { unmount } = render(

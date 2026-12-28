@@ -65,6 +65,13 @@ export function QuoteCommentPopover({
     height: window.innerHeight,
   }));
 
+  // 草稿只在挂载时用 initialComment 播种一次是不够的：父级切换到另一条引用
+  // （Task 7 的编辑流）时必须跟着重置草稿，否则会带着上一条的脏输入。
+  useEffect(() => {
+    setValue(initialComment);
+    valueRef.current = initialComment;
+  }, [initialComment]);
+
   useEffect(() => {
     textareaRef.current?.focus();
   }, []);
@@ -102,6 +109,9 @@ export function QuoteCommentPopover({
         return;
       }
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        // 输入法确认候选词的 Enter（macOS WebKit 会把它重建成 keyCode 229 且
+        // isComposing 已为 false）不能触发保存。
+        if (e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         save();
       }
@@ -122,7 +132,7 @@ export function QuoteCommentPopover({
   const fitsRight = rightLeft + size.width <= viewport.width - EDGE;
   const placement = fitsRight ? "right" : "below";
   const left = fitsRight
-    ? rightLeft
+    ? Math.max(EDGE, rightLeft)
     : clamp(
         anchorRect.left + anchorRect.width / 2 - size.width / 2,
         EDGE,

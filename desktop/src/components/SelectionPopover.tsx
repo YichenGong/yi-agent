@@ -114,7 +114,9 @@ export function SelectionPopover({
       data-testid="selection-popover"
       data-placement={placement}
       role="toolbar"
-      className="fixed z-50 flex items-center overflow-hidden rounded-full border border-line-strong bg-surface text-fg shadow-lg"
+      // 不能用 `overflow-hidden`：它会把按钮的 focus-visible 轮廓裁掉，键盘焦点就看不见了；
+      // 胶囊形状改由首尾按钮的 `rounded-l-full` / `rounded-r-full` 保持。
+      className="fixed z-50 flex items-center rounded-full border border-line-strong bg-surface text-fg shadow-lg"
       style={{ left: `${left}px`, top: `${top}px` }}
       // 保住浏览器原生选区：不要让 mousedown 先把它折叠掉。
       onMouseDown={(e) => e.preventDefault()}
@@ -122,7 +124,7 @@ export function SelectionPopover({
       <button
         type="button"
         onClick={onAddToChat}
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
+        className="inline-flex items-center gap-1.5 rounded-l-full px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
       >
         <svg
           viewBox="0 0 16 16"
@@ -139,7 +141,7 @@ export function SelectionPopover({
         type="button"
         disabled={!canAskSide}
         onClick={onAskInSideChat}
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:bg-raised disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
+        className="inline-flex items-center gap-1.5 rounded-r-full px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:bg-raised disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
       >
         <svg
           viewBox="0 0 16 16"
