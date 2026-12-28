@@ -9,9 +9,9 @@ pub struct SearchResult {
 }
 
 /// Trait for search engine providers.
-/// Implement this to add a new search engine (Bocha, Bing, etc.)
+/// Only Bocha ships as a real engine today; the trait is the injection seam for
+/// `WebSearchTool` (and for the `UnconfiguredProvider` placeholder).
 #[async_trait::async_trait]
 pub trait WebSearchProvider: Send + Sync {
-    fn name(&self) -> &str;
     async fn search(&self, query: &str, count: usize) -> Result<Vec<SearchResult>, ToolsError>;
 }

@@ -4,8 +4,9 @@
 //! 只在进程启动时读一次，改完必须重启。命名与 `models.json` 一致，故字段一律
 //! snake_case。
 //!
-//! `engines` 刻意做成 map：加新引擎只是加一个键 + 一个 provider 实现，
-//! `active_engine` 已经有位置放。
+//! 磁盘形状仍是历史的 `{ enabled, active_engine, engines: { bocha: {...} } }`
+//! 多引擎布局，但全仓只有 Bocha 一个真实引擎，故内存里只保留 `bocha` 一份配置；
+//! 读写兼容层（私有 wire 结构）让老文件与老客户端继续无损互通。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -119,48 +120,81 @@ impl EngineConfig {
 }
 
 /// 顶层配置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Bocha 是唯一真实引擎：内存里直接持有它的配置，不再保留 `active_engine`
+/// 伪分派与多引擎 map。磁盘 JSON 形状由下面手写的 `Serialize` / `Deserialize`
+/// 保持与历史文件 100% 兼容。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSearchConfig {
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_engine_id")]
-    pub active_engine: String,
-    #[serde(default = "default_engines")]
-    pub engines: BTreeMap<String, EngineConfig>,
+    pub bocha: EngineConfig,
 }
 
 fn default_true() -> bool {
     true
 }
 
-fn default_engine_id() -> String {
-    "bocha".to_string()
+/// 磁盘线格式：与既有 `~/.yi-agent/websearch.json` 完全一致的形状。
+///
+/// 未知顶层字段（以及 `engines` 里的未知引擎名、`EngineConfig` 里的未知字段）
+/// 都被 serde 默认忽略；缺省字段走默认值。
+#[derive(Deserialize)]
+struct WebSearchConfigFile {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    /// 只为兼容旧文件而读入：唯一引擎恒为 bocha，这里的值被忽略。
+    #[serde(default)]
+    active_engine: Option<String>,
+    #[serde(default)]
+    engines: BTreeMap<String, EngineConfig>,
 }
 
-fn default_engines() -> BTreeMap<String, EngineConfig> {
-    let mut map = BTreeMap::new();
-    map.insert("bocha".to_string(), EngineConfig::default());
-    map
+impl<'de> Deserialize<'de> for WebSearchConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let file = WebSearchConfigFile::deserialize(deserializer)?;
+        let _ignored_active_engine = file.active_engine;
+        let mut engines = file.engines;
+        let bocha = engines.remove("bocha").unwrap_or_default();
+        Ok(Self {
+            enabled: file.enabled,
+            bocha,
+        })
+    }
+}
+
+impl Serialize for WebSearchConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct BochaEngines<'a> {
+            bocha: &'a EngineConfig,
+        }
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            enabled: bool,
+            active_engine: &'static str,
+            engines: BochaEngines<'a>,
+        }
+        Wire {
+            enabled: self.enabled,
+            active_engine: "bocha",
+            engines: BochaEngines { bocha: &self.bocha },
+        }
+        .serialize(serializer)
+    }
 }
 
 impl Default for WebSearchConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            active_engine: default_engine_id(),
-            engines: default_engines(),
+            bocha: EngineConfig::default(),
         }
-    }
-}
-
-impl WebSearchConfig {
-    pub fn engine(&self, id: &str) -> Option<&EngineConfig> {
-        self.engines.get(id)
-    }
-
-    /// 当前生效引擎的配置。未知 id 已在加载期纠正回 bocha。
-    pub fn active(&self) -> Option<&EngineConfig> {
-        self.engine(&self.active_engine)
     }
 }
 
@@ -192,23 +226,13 @@ pub fn load_websearch_config_from(path: &Path) -> WebSearchConfig {
             return WebSearchConfig::default();
         }
     };
-    let mut cfg: WebSearchConfig = match serde_json::from_str(&text) {
+    match serde_json::from_str(&text) {
         Ok(cfg) => cfg,
         Err(error) => {
             tracing::warn!(error = %error, path = %path.display(), "invalid websearch.json; using defaults");
-            return WebSearchConfig::default();
+            WebSearchConfig::default()
         }
-    };
-    // 手改文件可能写错的引擎 id：静默纠正成 bocha，而不是让搜索整体失效。
-    if !cfg.engines.contains_key(&cfg.active_engine) {
-        cfg.active_engine = default_engine_id();
     }
-    // 部分文件的 engines 里可能只有别的引擎，bocha 缺失时补回默认条目，
-    // 让「active_engine 指向 bocha」这条不变量永远成立。
-    // `or_default()` 与 `or_insert_with(EngineConfig::default)` 等价（`EngineConfig`
-    // 有手写 `Default`），但后者会触发 clippy 的 `or_insert_with` 系列 lint。
-    cfg.engines.entry(default_engine_id()).or_default();
-    cfg
 }
 
 #[cfg(test)]
@@ -226,8 +250,7 @@ mod tests {
     fn defaults_are_bocha_with_25_results_and_no_limit() {
         let c = WebSearchConfig::default();
         assert!(c.enabled);
-        assert_eq!(c.active_engine, "bocha");
-        let e = c.engine("bocha").expect("bocha must exist by default");
+        let e = &c.bocha;
         assert_eq!(e.count, 25);
         assert_eq!(e.freshness, Freshness::NoLimit);
         assert_eq!(e.base_url, "https://api.bocha.cn/v1");
@@ -238,22 +261,22 @@ mod tests {
     fn a_missing_file_yields_defaults() {
         let dir = tempfile::TempDir::new().unwrap();
         let c = load_websearch_config_from(&dir.path().join("nope.json"));
-        assert_eq!(c.active_engine, "bocha");
         assert!(c.enabled);
+        assert_eq!(c.bocha.count, 25);
     }
 
     #[test]
     fn a_corrupt_file_yields_defaults_instead_of_failing() {
         let (_dir, path) = cfg_text("{ not json ");
         let c = load_websearch_config_from(&path);
-        assert_eq!(c.engine("bocha").unwrap().count, 25);
+        assert_eq!(c.bocha.count, 25);
     }
 
     #[test]
     fn a_partial_file_keeps_the_missing_fields_at_defaults() {
         let (_dir, path) = cfg_text(r#"{"engines":{"bocha":{"api_key":"k"}}}"#);
         let c = load_websearch_config_from(&path);
-        let e = c.engine("bocha").unwrap();
+        let e = &c.bocha;
         assert_eq!(e.api_key, "k");
         assert_eq!(e.count, 25, "an omitted count must fall back to 25");
         assert_eq!(e.freshness, Freshness::NoLimit);
@@ -262,40 +285,90 @@ mod tests {
     #[test]
     fn count_is_clamped_to_the_supported_range() {
         let (_dir, path) = cfg_text(r#"{"engines":{"bocha":{"count":900}}}"#);
-        assert_eq!(
-            load_websearch_config_from(&path)
-                .engine("bocha")
-                .unwrap()
-                .clamped_count(),
-            50
-        );
+        assert_eq!(load_websearch_config_from(&path).bocha.clamped_count(), 50);
         let (_dir2, path2) = cfg_text(r#"{"engines":{"bocha":{"count":0}}}"#);
-        assert_eq!(
-            load_websearch_config_from(&path2)
-                .engine("bocha")
-                .unwrap()
-                .clamped_count(),
-            1
-        );
+        assert_eq!(load_websearch_config_from(&path2).bocha.clamped_count(), 1);
     }
 
     #[test]
     fn an_unknown_freshness_falls_back_to_no_limit() {
         let (_dir, path) = cfg_text(r#"{"engines":{"bocha":{"freshness":"lastDecade"}}}"#);
         assert_eq!(
-            load_websearch_config_from(&path)
-                .engine("bocha")
-                .unwrap()
-                .freshness,
+            load_websearch_config_from(&path).bocha.freshness,
             Freshness::NoLimit
         );
     }
 
+    /// 旧文件里的 `active_engine`（无论指向哪个引擎）与未知引擎名都被忽略：
+    /// bocha 条目照常读入，未知引擎不造成失败。
     #[test]
-    fn an_unknown_active_engine_falls_back_to_bocha() {
-        let (_dir, path) = cfg_text(r#"{"active_engine":"tavily"}"#);
+    fn a_legacy_multi_engine_file_reads_the_bocha_entry_and_ignores_the_rest() {
+        let (_dir, path) = cfg_text(
+            r#"{
+                "enabled": false,
+                "active_engine": "tavily",
+                "engines": {
+                    "tavily": {"api_key": "tv-1", "count": 10},
+                    "bocha": {"api_key": "b-1", "base_url": "https://x.example", "count": 9, "freshness": "oneDay"}
+                },
+                "future_key": "ignored"
+            }"#,
+        );
         let c = load_websearch_config_from(&path);
-        assert_eq!(c.active_engine, "bocha");
+        assert!(!c.enabled);
+        assert_eq!(c.bocha.api_key, "b-1");
+        assert_eq!(c.bocha.base_url, "https://x.example");
+        assert_eq!(c.bocha.count, 9);
+        assert_eq!(c.bocha.freshness, Freshness::OneDay);
+    }
+
+    /// 只有未知引擎、没有 bocha 条目时回落默认配置，而不是丢掉整份文件。
+    #[test]
+    fn a_file_without_a_bocha_entry_falls_back_to_bocha_defaults() {
+        let (_dir, path) =
+            cfg_text(r#"{"active_engine":"tavily","engines":{"tavily":{"api_key":"tv-1"}}}"#);
+        let c = load_websearch_config_from(&path);
+        assert_eq!(c.bocha, EngineConfig::default());
+    }
+
+    /// 写回磁盘的形状必须与历史文件一致：`active_engine: "bocha"` + `engines.bocha.*`。
+    #[test]
+    fn serializes_to_the_legacy_on_disk_shape() {
+        let mut c = WebSearchConfig::default();
+        c.enabled = false;
+        c.bocha.api_key = "k".to_string();
+        c.bocha.count = 7;
+        let value = serde_json::to_value(&c).unwrap();
+        assert_eq!(value["enabled"], false);
+        assert_eq!(value["active_engine"], "bocha");
+        assert_eq!(value["engines"]["bocha"]["api_key"], "k");
+        assert_eq!(value["engines"]["bocha"]["count"], 7);
+        assert_eq!(value["engines"]["bocha"]["freshness"], "noLimit");
+        assert!(value["engines"]["bocha"]["base_url"].is_string());
+        // 屏上只有 bocha 一个引擎键。
+        assert_eq!(
+            value["engines"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["bocha"]
+        );
+    }
+
+    /// 读旧形状 → 写回 → 再读：无损。
+    #[test]
+    fn a_legacy_file_round_trips_through_serialization() {
+        let (_dir, path) = cfg_text(
+            r#"{"enabled":true,"active_engine":"bocha","engines":{"bocha":{"api_key":"rt","base_url":"","count":12,"freshness":"oneMonth"}}}"#,
+        );
+        let before = load_websearch_config_from(&path);
+        let text = serde_json::to_string(&before).unwrap();
+        let after: WebSearchConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(after.bocha.api_key, "rt");
+        assert_eq!(after.bocha.count, 12);
+        assert_eq!(after.bocha.freshness, Freshness::OneMonth);
     }
 
     /// 涉及 `BOCHA_API_KEY` 的测试必须串行：进程环境是全局量。
@@ -304,10 +377,7 @@ mod tests {
     #[test]
     fn resolved_api_key_reads_the_file_value() {
         let (_dir, path) = cfg_text(r#"{"engines":{"bocha":{"api_key":"from-file"}}}"#);
-        let e = load_websearch_config_from(&path)
-            .engine("bocha")
-            .unwrap()
-            .clone();
+        let e = load_websearch_config_from(&path).bocha;
         assert_eq!(e.resolved_api_key().as_deref(), Some("from-file"));
     }
 

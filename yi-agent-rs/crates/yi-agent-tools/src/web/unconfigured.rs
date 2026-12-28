@@ -13,10 +13,6 @@ pub struct UnconfiguredProvider;
 
 #[async_trait]
 impl WebSearchProvider for UnconfiguredProvider {
-    fn name(&self) -> &str {
-        "unconfigured"
-    }
-
     async fn search(&self, _query: &str, _count: usize) -> Result<Vec<SearchResult>, ToolsError> {
         Err(ToolsError::SearchEngine(
             "web search is not configured: set an API key in Settings > 网页搜索".to_string(),
@@ -35,10 +31,5 @@ mod tests {
         assert!(msg.contains("not configured"), "got: {msg}");
         // 必须指出去哪儿配，否则用户只看到「不可用」。
         assert!(msg.contains("网页搜索"), "got: {msg}");
-    }
-
-    #[test]
-    fn its_name_is_not_a_real_engine() {
-        assert_eq!(UnconfiguredProvider.name(), "unconfigured");
     }
 }
