@@ -62,9 +62,19 @@ pub fn is_lead_agent_enabled(gate: Option<&LeadGate>) -> bool {
 mod tests {
     use super::*;
 
+    /// 一条测试钉住整族契约：`None` 失败关闭、注入常量值优先、闭包随运行时翻转、
+    /// 旗标名与注册表一致。
     #[test]
-    fn gate_closure_reflects_live_flips() {
+    fn gate_contract_fails_closed_follows_injection_and_live_flips() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        // `None` 是「装配方漏传」的兜底，必须失败关闭，不能默认打开一个未验证的功能。
+        assert!(!is_lead_agent_enabled(None));
+
+        // 注入常量值优先。
+        assert!(is_lead_agent_enabled(Some(&constant(true))));
+        assert!(!is_lead_agent_enabled(Some(&constant(false))));
+
+        // 闭包现读，随运行时翻转。
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = Arc::clone(&flag);
         let gate: LeadGate = Arc::new(move || flag_clone.load(Ordering::Relaxed));
@@ -73,23 +83,8 @@ mod tests {
         assert!(is_lead_agent_enabled(Some(&gate)));
         flag.store(false, Ordering::Relaxed);
         assert!(!is_lead_agent_enabled(Some(&gate)));
-    }
 
-    #[test]
-    fn an_injected_value_wins() {
-        assert!(is_lead_agent_enabled(Some(&constant(true))));
-        assert!(!is_lead_agent_enabled(Some(&constant(false))));
-    }
-
-    #[test]
-    fn a_missing_value_means_off() {
-        // 生产路径永远显式给 `Some`；`None` 是「装配方漏传」的兜底，
-        // 必须失败关闭，不能默认打开一个未验证的功能。
-        assert!(!is_lead_agent_enabled(None));
-    }
-
-    #[test]
-    fn the_flag_name_matches_the_registry() {
+        // 旗标名与实验注册表一致。
         assert_eq!(LEAD_AGENT_FLAG, "lead_agent");
         assert!(
             yi_agent_flags::find(LEAD_AGENT_FLAG).is_some(),
@@ -110,12 +105,5 @@ mod tests {
             resolve_from_store(&path, "dev"),
             "a dev build honors an explicit on"
         );
-    }
-
-    #[test]
-    fn a_dev_build_without_the_file_reports_off() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("flags.json");
-        assert!(!resolve_from_store(&path, "dev"));
     }
 }

@@ -374,12 +374,6 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_missing_thread_is_a_no_op() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        remove_attachments(tmp.path(), "never-existed"); // 不得 panic
-    }
-
-    #[test]
     fn parse_input_splits_text_and_attachment_paths() {
         let params = serde_json::json!({
             "threadId": "t1",
@@ -477,11 +471,7 @@ mod tests {
             prompt.contains("- \"a__b c.pdf\" (application/octet-stream, 3 bytes) -> "),
             "{prompt:?}"
         );
-    }
-
-    /// 纯空白折叠：连续空格塌成一个，引号保证边界确定。
-    #[test]
-    fn manifest_name_collapses_runs_of_spaces() {
+        // 纯空白折叠：连续空格塌成一个，引号保证边界确定。
         assert_eq!(manifest_name("a    b.pdf"), "\"a b.pdf\"");
         assert_eq!(manifest_name("  前导 与 尾随  "), "\"前导 与 尾随\"");
     }

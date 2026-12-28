@@ -1151,13 +1151,19 @@ mod tests {
         );
     }
 
-    /// 压缩方式默认关闭：未协商的连接（桌面 stdio、老客户端）一个字节都不变。
+    /// 压缩方式默认关闭：未协商的连接（桌面 stdio、老客户端）一个字节都不变；
+    /// 未注册的 id 读压缩方式也不 panic，按不压缩处理。
     #[tokio::test]
     async fn compression_defaults_to_none() {
         let hub = Broadcaster::new();
         let id = ClientId::ws(uuid::Uuid::nil());
         let _rx = hub.register(id.clone());
         assert_eq!(hub.compression_for(&id), OutboundCompression::None);
+        assert_eq!(
+            hub.compression_for(&ClientId::ws(uuid::Uuid::nil())),
+            OutboundCompression::None,
+            "an unknown client id must read as uncompressed, never panic"
+        );
     }
 
     /// 协商后该连接转为 gzip，且不影响同一 hub 上的其它连接。
@@ -1171,15 +1177,5 @@ mod tests {
         hub.set_compression(&phone, OutboundCompression::Gzip);
         assert_eq!(hub.compression_for(&phone), OutboundCompression::Gzip);
         assert_eq!(hub.compression_for(&desktop), OutboundCompression::None);
-    }
-
-    /// 未注册的 id 读压缩方式不 panic，按不压缩处理。
-    #[test]
-    fn compression_for_an_unknown_client_is_none() {
-        let hub = Broadcaster::new();
-        assert_eq!(
-            hub.compression_for(&ClientId::ws(uuid::Uuid::nil())),
-            OutboundCompression::None
-        );
     }
 }

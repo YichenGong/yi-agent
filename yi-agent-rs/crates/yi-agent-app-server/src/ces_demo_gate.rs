@@ -33,23 +33,3 @@ impl Drop for CesDemoGateGuard {
         set_ces_demo_enabled(false);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn gate_guard_sets_and_resets_to_false() {
-        let _lock = CES_DEMO_GATE_TEST_LOCK.lock().await;
-        set_ces_demo_enabled(false);
-        assert!(!is_process_ces_demo_enabled());
-        assert!(!yi_agent_runtime::ces_demo_gate::is_process_ces_demo_enabled());
-        {
-            let _guard = CesDemoGateGuard::set(true);
-            assert!(is_process_ces_demo_enabled());
-            assert!(yi_agent_runtime::ces_demo_gate::is_process_ces_demo_enabled());
-        }
-        assert!(!is_process_ces_demo_enabled());
-        assert!(!yi_agent_runtime::ces_demo_gate::is_process_ces_demo_enabled());
-    }
-}

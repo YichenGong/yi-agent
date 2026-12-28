@@ -751,26 +751,6 @@ mod relay_tests {
             assert_eq!(load_relay_url(dir.path()), None, "body: {body}");
         }
     }
-
-    /// 保存同样不留临时文件（走的是同一个原子落盘辅助）。
-    #[test]
-    fn saving_the_relay_url_leaves_no_temp_file_behind() {
-        let dir = tempfile::TempDir::new().unwrap();
-        save_relay_url(
-            dir.path(),
-            Some("wss://relay.example.com/connect?session=x"),
-        )
-        .unwrap();
-        let stray: Vec<String> = std::fs::read_dir(dir.path().join(".yi-agent"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "preferences.json" && name != ".preferences.json.lock")
-            .collect();
-        assert!(
-            stray.is_empty(),
-            "no temp file may survive a save: {stray:?}"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -778,7 +758,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_file_defaults_to_auto() {
+    fn missing_theme_file_defaults_to_auto() {
         let dir = tempfile::TempDir::new().unwrap();
         assert_eq!(load(dir.path()), Theme::Auto);
     }
@@ -837,6 +817,12 @@ mod tests {
         save(dir.path(), Theme::Light).unwrap();
         save(dir.path(), Theme::Dark).unwrap();
         assert_eq!(load(dir.path()), Theme::Dark);
+        // relay_url 走同一个原子落盘辅助，同样不留临时文件。
+        save_relay_url(
+            dir.path(),
+            Some("wss://relay.example.com/connect?session=x"),
+        )
+        .unwrap();
         let stray: Vec<String> = std::fs::read_dir(dir.path().join(".yi-agent"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -882,13 +868,12 @@ mod tests {
     /// 名（默认名唯一持有者是前端 `threadTags.ts`）；`save_tag_names` 是**按键合并**
     /// 而非整体替换，且与 `theme`/`relay_url` 共处同一文件时互不覆盖。
     #[test]
-    fn load_tag_names_returns_empty_map_when_absent() {
+    fn load_tag_names_empty_absent_stored_and_corrupt() {
+        // 缺席 → 空映射。
         let dir = tempfile::TempDir::new().unwrap();
-        assert!(load_tag_names(dir.path()).is_empty());
-    }
+        assert!(load_tag_names(dir.path()).is_empty(), "absent → empty map");
 
-    #[test]
-    fn load_tag_names_returns_only_stored_overrides() {
+        // 只回磁盘上实际存过的覆盖项。
         let dir = tempfile::TempDir::new().unwrap();
         let mut updates = std::collections::BTreeMap::new();
         updates.insert("red".to_string(), "紧急".to_string());
@@ -896,6 +881,16 @@ mod tests {
         let got = load_tag_names(dir.path());
         assert_eq!(got.len(), 1, "只存了 1 个键就只该回 1 个: {got:?}");
         assert_eq!(got.get("red").map(String::as_str), Some("紧急"));
+
+        // 坏形状当空映射。
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
+        std::fs::write(
+            preferences_path(dir.path()),
+            r#"{"tag_names": "not-an-object"}"#,
+        )
+        .unwrap();
+        assert!(load_tag_names(dir.path()).is_empty(), "坏形状当空映射");
     }
 
     #[test]
@@ -929,159 +924,96 @@ mod tests {
         );
     }
 
-    /// 灵动岛开关（[`DYNAMIC_ISLAND_KEY`]）的读写。
+    /// 「特色功能」页的 4 个布尔开关共用一套读写语义，一条表驱动测试钉住全部：
     ///
-    /// 关键语义：**默认关闭**（它是「特色功能」，不是默认行为），且与
-    /// `theme` 同处一个 `preferences.json` 时互不覆盖。
+    /// - 缺文件默认关闭（fail-closed）；
+    /// - 落盘后读回 true，写回 false 读回 false；
+    /// - 与 `theme` 同处一个 `preferences.json`：两条写路径互不覆盖；
+    /// - 坏文件 / 缺键 / 非布尔值一律回退「关闭」——坏偏好绝不开功能。
     #[test]
-    fn dynamic_island_defaults_to_off_and_round_trips() {
-        let dir = tempfile::TempDir::new().unwrap();
-        assert!(!load_dynamic_island_enabled(dir.path()), "default is off");
-        save_dynamic_island_enabled(dir.path(), true).unwrap();
-        assert!(load_dynamic_island_enabled(dir.path()));
-        // 与 theme 共存，两条写路径不得互相覆盖。
-        save(dir.path(), Theme::Light).unwrap();
-        assert!(
-            load_dynamic_island_enabled(dir.path()),
-            "theme writes must not clobber the island switch"
-        );
-        assert_eq!(load(dir.path()), Theme::Light);
-        save_dynamic_island_enabled(dir.path(), false).unwrap();
-        assert!(!load_dynamic_island_enabled(dir.path()));
-        // 反向：关掉灵动岛不得抹掉 theme。
-        assert_eq!(load(dir.path()), Theme::Light);
-    }
+    fn boolean_feature_switches_default_off_round_trip_and_fail_closed() {
+        type Load = fn(&Path) -> bool;
+        type Save = fn(&Path, bool) -> std::io::Result<()>;
+        let switches: [(&str, Load, Save); 4] = [
+            (
+                DYNAMIC_ISLAND_KEY,
+                load_dynamic_island_enabled,
+                save_dynamic_island_enabled,
+            ),
+            (
+                INFERENCE_TELEMETRY_KEY,
+                load_inference_telemetry_enabled,
+                save_inference_telemetry_enabled,
+            ),
+            (
+                LIVE_STAGE_KEY,
+                load_live_stage_enabled,
+                save_live_stage_enabled,
+            ),
+            (CES_DEMO_KEY, load_ces_demo_enabled, save_ces_demo_enabled),
+        ];
 
-    /// 坏文件 / 缺键 / 非布尔一律回退「关闭」——坏偏好绝不把浮窗打开。
-    #[test]
-    fn dynamic_island_falls_back_to_off_on_broken_or_non_bool() {
-        for body in [
-            "not json",
-            "{}",
-            r#"{"dynamic_island_enabled":"yes"}"#,
-            r#"{"dynamic_island_enabled":null}"#,
-        ] {
+        for (key, read_switch, save_switch) in switches {
+            // 缺文件默认关闭。
             let dir = tempfile::TempDir::new().unwrap();
-            std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
-            std::fs::write(preferences_path(dir.path()), body).unwrap();
-            assert!(!load_dynamic_island_enabled(dir.path()), "body: {body}");
-        }
-    }
+            assert!(!read_switch(dir.path()), "{key}: default is off");
 
-    /// 推理速度可视化开关（[`INFERENCE_TELEMETRY_KEY`]）的读写。
-    ///
-    /// 关键语义：**默认关闭**（它是「特色功能」，不是默认行为），且与
-    /// `theme` 同处一个 `preferences.json` 时互不覆盖。
-    #[test]
-    fn inference_telemetry_defaults_to_off_and_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(
-            !load_inference_telemetry_enabled(dir.path()),
-            "default is off"
-        );
-        save_inference_telemetry_enabled(dir.path(), true).unwrap();
-        assert!(load_inference_telemetry_enabled(dir.path()));
-        // Saving another key preserves inference_telemetry_enabled.
-        save(dir.path(), Theme::Dark).unwrap();
-        assert!(load_inference_telemetry_enabled(dir.path()));
-        assert_eq!(load(dir.path()), Theme::Dark);
-        save_inference_telemetry_enabled(dir.path(), false).unwrap();
-        assert!(!load_inference_telemetry_enabled(dir.path()));
-    }
-
-    /// 坏文件 / 缺键 / 非布尔一律回退「关闭」——坏偏好绝不把遥测打开。
-    #[test]
-    fn inference_telemetry_falls_back_to_off_on_broken_or_non_bool() {
-        for body in [
-            "{ not json",
-            r#"{"inference_telemetry_enabled":"true"}"#,
-            r#"{"inference_telemetry_enabled":1}"#,
-            r#"{"inference_telemetry_enabled":null}"#,
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = preferences_path(dir.path());
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, body).unwrap();
+            // 落盘往返，且与 theme 互不覆盖。
+            save_switch(dir.path(), true).unwrap();
+            assert!(read_switch(dir.path()), "{key}: save true must round trip");
+            save(dir.path(), Theme::Light).unwrap();
             assert!(
-                !load_inference_telemetry_enabled(dir.path()),
-                "body: {body}"
+                read_switch(dir.path()),
+                "{key}: theme writes must not clobber the switch"
             );
+            assert_eq!(load(dir.path()), Theme::Light);
+            save_switch(dir.path(), false).unwrap();
+            assert!(
+                !read_switch(dir.path()),
+                "{key}: save false must round trip"
+            );
+            assert_eq!(
+                load(dir.path()),
+                Theme::Light,
+                "{key}: switch writes must not clobber the theme"
+            );
+
+            // 坏文件 / 缺键 / 非布尔一律回退关闭。
+            for body in [
+                "not json".to_string(),
+                "{}".to_string(),
+                format!(r#"{{"{key}":"yes"}}"#),
+                format!(r#"{{"{key}":1}}"#),
+                format!(r#"{{"{key}":null}}"#),
+            ] {
+                let dir = tempfile::TempDir::new().unwrap();
+                std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
+                std::fs::write(preferences_path(dir.path()), &body).unwrap();
+                assert!(
+                    !read_switch(dir.path()),
+                    "{key}: body {body} must fail closed"
+                );
+            }
         }
-    }
 
-    #[test]
-    fn live_stage_defaults_to_off_and_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!load_live_stage_enabled(dir.path()), "default is off");
-        save_live_stage_enabled(dir.path(), true).unwrap();
-        assert!(load_live_stage_enabled(dir.path()));
-        // Saving another key preserves live_stage_enabled.
-        save(dir.path(), Theme::Dark).unwrap();
-        assert!(load_live_stage_enabled(dir.path()));
-        assert_eq!(load(dir.path()), Theme::Dark);
-        save_live_stage_enabled(dir.path(), false).unwrap();
-        assert!(!load_live_stage_enabled(dir.path()));
-    }
-
-    #[test]
-    fn live_stage_falls_back_to_off_on_broken_or_non_bool() {
-        for body in [
-            "{ not json",
-            r#"{"live_stage_enabled":"true"}"#,
-            r#"{"live_stage_enabled":1}"#,
-            r#"{"live_stage_enabled":null}"#,
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = preferences_path(dir.path());
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, body).unwrap();
-            assert!(!load_live_stage_enabled(dir.path()), "body: {body}");
-        }
-    }
-
-    #[test]
-    fn ces_demo_defaults_to_false_and_round_trips() {
-        let dir = tempfile::TempDir::new().unwrap();
-        assert!(!load_ces_demo_enabled(dir.path()));
-
-        save_ces_demo_enabled(dir.path(), true).unwrap();
-        assert!(load_ces_demo_enabled(dir.path()));
-
-        save_ces_demo_enabled(dir.path(), false).unwrap();
-        assert!(!load_ces_demo_enabled(dir.path()));
-    }
-
-    #[test]
-    fn ces_demo_fails_closed_on_invalid_json_or_type_and_preserves_other_keys() {
+        // ces_demo 额外一条：写自己的键时保留同文件的其它开关。
         let dir = tempfile::TempDir::new().unwrap();
         let path = preferences_path(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-
         std::fs::write(
             &path,
             r#"{"ces_demo_enabled":"yes","live_stage_enabled":true}"#,
         )
         .unwrap();
         assert!(!load_ces_demo_enabled(dir.path()));
-
         save_ces_demo_enabled(dir.path(), true).unwrap();
         assert!(load_ces_demo_enabled(dir.path()));
-        assert!(load_live_stage_enabled(dir.path()));
-
+        assert!(
+            load_live_stage_enabled(dir.path()),
+            "saving ces_demo must preserve sibling switches"
+        );
         std::fs::write(&path, "not json").unwrap();
         assert!(!load_ces_demo_enabled(dir.path()));
-    }
-
-    #[test]
-    fn load_tag_names_is_empty_on_corrupt_value_shape() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
-        std::fs::write(
-            preferences_path(dir.path()),
-            r#"{"tag_names": "not-an-object"}"#,
-        )
-        .unwrap();
-        assert!(load_tag_names(dir.path()).is_empty(), "坏形状当空映射");
     }
 }
 
@@ -1124,119 +1056,106 @@ mod warning_tests {
         (out, logged)
     }
 
-    /// 缺文件是正常的首次运行,不能告警(否则日志被噪声淹没)。
+    /// 缺文件是正常的首次运行,不能告警(否则日志被噪声淹没)。存在却读不出来
+    /// (这里把 `preferences.json` 造成目录)必须 warn 且指明路径;存在但损坏
+    /// (非法 JSON)必须 warn 且与「读失败」措辞可区分——同时覆盖 `load` 与
+    /// `load_tag_names` 两条路径。
     #[test]
-    fn a_missing_file_is_not_logged() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Auto);
-        assert!(
-            logged.is_empty(),
-            "a genuinely missing file must not warn: {logged}"
-        );
-    }
-
-    /// 存在却读不出来(这里把 `preferences.json` 造成目录):必须 warn 且指明路径。
-    #[test]
-    fn an_unreadable_file_is_logged_and_falls_back_to_auto() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let prefs = dir.path().join(".yi-agent").join("preferences.json");
-        std::fs::create_dir_all(&prefs).unwrap(); // 目录 → read_to_string 失败且非 NotFound
-        let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Auto);
-        assert!(logged.contains("WARN"), "must be a warning: {logged}");
-        assert!(
-            logged.contains("preferences.json"),
-            "must name the file: {logged}"
-        );
-        assert!(
-            logged.contains("could not read"),
-            "must distinguish the read failure: {logged}"
-        );
-        assert!(
-            !logged.contains("invalid"),
-            "a read failure is not a parse failure: {logged}"
-        );
-    }
-
-    /// 存在但损坏(非法 JSON):必须 warn 且与「读失败」措辞可区分。
-    #[test]
-    fn a_corrupt_file_is_logged_and_falls_back_to_auto() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
-        std::fs::write(preferences_path(dir.path()), "not json at all").unwrap();
-        let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Auto);
-        assert!(logged.contains("WARN"), "must be a warning: {logged}");
-        assert!(
-            logged.contains("preferences.json"),
-            "must name the file: {logged}"
-        );
-        assert!(
-            logged.contains("invalid"),
-            "must distinguish the parse failure: {logged}"
-        );
-        assert!(
-            !logged.contains("could not read"),
-            "a parse failure is not a read failure: {logged}"
-        );
-    }
-
-    /// 缺文件是正常的首次运行,不能告警。
-    #[test]
-    fn a_missing_tag_names_file_is_not_logged() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let (_names, logged) = capture_logs(|| load_tag_names(dir.path()));
-        assert!(
-            logged.is_empty(),
-            "a genuinely missing file must not warn: {logged}"
-        );
-    }
-
-    /// 存在却读不出来:必须 warn 且指明路径,与「解析失败」措辞可区分。
-    #[test]
-    fn an_unreadable_tag_names_file_is_logged_and_falls_back_to_empty() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let prefs = dir.path().join(".yi-agent").join("preferences.json");
-        std::fs::create_dir_all(&prefs).unwrap(); // 目录 → read_to_string 失败且非 NotFound
-        let (names, logged) = capture_logs(|| load_tag_names(dir.path()));
-        assert!(names.is_empty());
-        assert!(logged.contains("WARN"), "must be a warning: {logged}");
-        assert!(
-            logged.contains("preferences.json"),
-            "must name the file: {logged}"
-        );
-        assert!(
-            logged.contains("could not read"),
-            "must distinguish the read failure: {logged}"
-        );
-        assert!(
-            !logged.contains("invalid"),
-            "a read failure is not a parse failure: {logged}"
-        );
-    }
-
-    /// 存在但损坏(非法 JSON):必须 warn 且与「读失败」措辞可区分。
-    #[test]
-    fn a_corrupt_tag_names_file_is_logged_and_falls_back_to_empty() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
-        std::fs::write(preferences_path(dir.path()), "not json at all").unwrap();
-        let (names, logged) = capture_logs(|| load_tag_names(dir.path()));
-        assert!(names.is_empty());
-        assert!(logged.contains("WARN"), "must be a warning: {logged}");
-        assert!(
-            logged.contains("preferences.json"),
-            "must name the file: {logged}"
-        );
-        assert!(
-            logged.contains("invalid"),
-            "must distinguish the parse failure: {logged}"
-        );
-        assert!(
-            !logged.contains("could not read"),
-            "a parse failure is not a read failure: {logged}"
-        );
+    fn load_logging_matrix() {
+        #[derive(Clone, Copy)]
+        enum Loader {
+            Theme,
+            TagNames,
+        }
+        #[derive(Clone, Copy)]
+        enum State {
+            Missing,
+            Unreadable,
+            Corrupt,
+        }
+        fn assert_logging(label: &str, state: State, logged: &str) {
+            match state {
+                State::Missing => assert!(
+                    logged.is_empty(),
+                    "{label}: a genuinely missing file must not warn: {logged}"
+                ),
+                State::Unreadable => {
+                    assert!(
+                        logged.contains("WARN"),
+                        "{label}: must be a warning: {logged}"
+                    );
+                    assert!(
+                        logged.contains("preferences.json"),
+                        "{label}: must name the file: {logged}"
+                    );
+                    assert!(
+                        logged.contains("could not read"),
+                        "{label}: must distinguish the read failure: {logged}"
+                    );
+                    assert!(
+                        !logged.contains("invalid"),
+                        "{label}: a read failure is not a parse failure: {logged}"
+                    );
+                }
+                State::Corrupt => {
+                    assert!(
+                        logged.contains("WARN"),
+                        "{label}: must be a warning: {logged}"
+                    );
+                    assert!(
+                        logged.contains("preferences.json"),
+                        "{label}: must name the file: {logged}"
+                    );
+                    assert!(
+                        logged.contains("invalid"),
+                        "{label}: must distinguish the parse failure: {logged}"
+                    );
+                    assert!(
+                        !logged.contains("could not read"),
+                        "{label}: a parse failure is not a read failure: {logged}"
+                    );
+                }
+            }
+        }
+        let loaders = [Loader::Theme, Loader::TagNames];
+        let states = [State::Missing, State::Unreadable, State::Corrupt];
+        for loader in loaders {
+            for state in states {
+                let label = match (loader, state) {
+                    (Loader::Theme, State::Missing) => "theme/missing",
+                    (Loader::Theme, State::Unreadable) => "theme/unreadable",
+                    (Loader::Theme, State::Corrupt) => "theme/corrupt",
+                    (Loader::TagNames, State::Missing) => "tag_names/missing",
+                    (Loader::TagNames, State::Unreadable) => "tag_names/unreadable",
+                    (Loader::TagNames, State::Corrupt) => "tag_names/corrupt",
+                };
+                let dir = tempfile::TempDir::new().unwrap();
+                match state {
+                    State::Missing => {}
+                    State::Unreadable => {
+                        let prefs = dir.path().join(".yi-agent").join("preferences.json");
+                        std::fs::create_dir_all(&prefs).unwrap();
+                        // 目录 → read_to_string 失败且非 NotFound
+                    }
+                    State::Corrupt => {
+                        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
+                        std::fs::write(preferences_path(dir.path()), "not json at all").unwrap();
+                    }
+                }
+                match loader {
+                    Loader::Theme => {
+                        let (theme, logged) = capture_logs(|| load(dir.path()));
+                        assert_eq!(theme, Theme::Auto, "{label}: fallback theme");
+                        assert_logging(label, state, &logged);
+                    }
+                    Loader::TagNames => {
+                        let (names, logged) = capture_logs(|| load_tag_names(dir.path()));
+                        assert!(names.is_empty(), "{label}: fallback tag names");
+                        assert_logging(label, state, &logged);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1397,7 +1316,7 @@ mod language_tests {
     use super::*;
 
     #[test]
-    fn missing_file_defaults_to_auto() {
+    fn missing_language_file_defaults_to_auto() {
         let dir = tempfile::TempDir::new().unwrap();
         assert_eq!(load_language(dir.path()), Language::Auto);
     }

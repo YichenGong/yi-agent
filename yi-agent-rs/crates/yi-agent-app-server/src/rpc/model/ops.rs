@@ -1379,65 +1379,162 @@ mod tests {
         assert_eq!(list["models"][0]["has_key"], false);
     }
 
+    /// 坏输入一律 `invalid_model` 且零落盘：空名、非字符串 api_key、未知 provider、
+    /// 未知 api_style、未知 reasoning_effort 逐条钉住；`context_length` 的 11 种非法
+    /// 形态要求文件字节逐字不变。
     #[test]
-    fn invalid_input_writes_nothing() {
-        let (_dir, path) = catalog_path();
-        call(&path, "model/upsert", entry_json("A")).unwrap();
-        let err = call(
-            &path,
-            "model/upsert",
-            json!({
-                "name": "B", "provider": "gemini", "api_url": "u", "model": "m"
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "invalid_model");
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert_eq!(list["models"].as_array().unwrap().len(), 1);
-        assert_eq!(list["models"][0]["name"], "A");
+    fn bad_upsert_inputs_are_rejected_without_writing() {
+        // 空清单上：拒绝后列表仍为空。
+        for (what, params) in [
+            (
+                "an empty name",
+                json!({ "name": "  ", "provider": "openai", "api_url": "u", "model": "m" }),
+            ),
+            (
+                "a non-string api_key",
+                json!({ "name": "A", "provider": "openai", "api_url": "u", "model": "m", "api_key": 42 }),
+            ),
+        ] {
+            let (_dir, path) = catalog_path();
+            let err = call(&path, "model/upsert", params).unwrap_err();
+            assert_eq!(
+                err.data.unwrap()["code"],
+                "invalid_model",
+                "{what} must be rejected"
+            );
+            let list = call(&path, "model/list", json!({})).unwrap();
+            assert!(
+                list["models"].as_array().unwrap().is_empty(),
+                "{what} must not write to disk"
+            );
+        }
+
+        // 已有一条 A 时：拒绝后仍是原来那一条，一个字节都不写。
+        for (what, params) in [
+            (
+                "an unknown provider",
+                json!({ "name": "B", "provider": "gemini", "api_url": "u", "model": "m" }),
+            ),
+            (
+                "an unknown api_style",
+                json!({
+                    "name": "B", "provider": "openai", "api_url": "u", "model": "m",
+                    "api_style": "grpc",
+                }),
+            ),
+            (
+                "an unknown reasoning_effort",
+                json!({
+                    "name": "B", "provider": "openai", "api_url": "u", "model": "m",
+                    "reasoning_effort": "ultra",
+                }),
+            ),
+        ] {
+            let (_dir, path) = catalog_path();
+            call(&path, "model/upsert", entry_json("A")).unwrap();
+            let err = call(&path, "model/upsert", params).unwrap_err();
+            assert_eq!(
+                err.data.unwrap()["code"],
+                "invalid_model",
+                "{what} must be rejected"
+            );
+            let list = call(&path, "model/list", json!({})).unwrap();
+            assert_eq!(
+                list["models"].as_array().unwrap().len(),
+                1,
+                "{what} must not append an entry"
+            );
+            assert_eq!(
+                list["models"][0]["name"], "A",
+                "{what}: existing entry kept"
+            );
+        }
+
+        // context_length 的非法形态：文件字节必须逐字不变。
+        for bad in [
+            json!("128000"),
+            json!(128_000.5),
+            json!(true),
+            json!([128_000]),
+            json!({"value": 128_000}),
+            json!(0),
+            json!(-1),
+            json!(999),
+            json!(10_000_001),
+            json!(4_294_967_296u64),
+            json!(u64::MAX),
+        ] {
+            let (_dir, path) = catalog_path();
+            call(
+                &path,
+                "model/upsert",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "context_length": 128_000,
+                }),
+            )
+            .unwrap();
+            let before = std::fs::read_to_string(&path).unwrap();
+
+            let err = call(
+                &path,
+                "model/upsert",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "context_length": bad,
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.data.unwrap()["code"],
+                "invalid_model",
+                "input {bad} must be rejected"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                before,
+                "a rejected context_length must not rewrite the file"
+            );
+        }
     }
 
     #[test]
-    fn an_empty_name_is_rejected_without_writing() {
-        let (_dir, path) = catalog_path();
-        let err = call(
-            &path,
-            "model/upsert",
-            json!({ "name": "  ", "provider": "openai", "api_url": "u", "model": "m" }),
-        )
-        .unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "invalid_model");
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert!(list["models"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_non_string_api_key_is_rejected_without_writing() {
-        let (_dir, path) = catalog_path();
-        let err = call(
-            &path,
-            "model/upsert",
-            json!({ "name": "A", "provider": "openai", "api_url": "u", "model": "m", "api_key": 42 }),
-        )
-        .unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "invalid_model");
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert!(list["models"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn set_default_to_an_unknown_name_is_rejected() {
-        let (_dir, path) = catalog_path();
-        let err = call(&path, "model/setDefault", json!({ "name": "nope" })).unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "model_not_found");
-        assert_eq!(err.code, -32025);
-    }
-
-    #[test]
-    fn set_subagent_to_an_unknown_name_is_rejected() {
-        let (_dir, path) = catalog_path();
-        let err = call(&path, "model/setSubagent", json!({ "name": "nope" })).unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "model_not_found");
+    fn mutating_an_unknown_model_name_is_rejected() {
+        struct Case {
+            name: &'static str,
+            method: &'static str,
+            expect_code: Option<i64>,
+        }
+        let cases = [
+            Case {
+                name: "model/setDefault",
+                method: "model/setDefault",
+                expect_code: Some(-32025),
+            },
+            Case {
+                name: "model/setSubagent",
+                method: "model/setSubagent",
+                expect_code: None,
+            },
+            Case {
+                name: "model/delete",
+                method: "model/delete",
+                expect_code: None,
+            },
+        ];
+        for case in cases {
+            let (_dir, path) = catalog_path();
+            let err = call(&path, case.method, json!({ "name": "nope" })).unwrap_err();
+            assert_eq!(
+                err.data.unwrap()["code"],
+                "model_not_found",
+                "{}: missing model must report model_not_found",
+                case.name
+            );
+            if let Some(code) = case.expect_code {
+                assert_eq!(err.code, code, "{}", case.name);
+            }
+        }
     }
 
     #[test]
@@ -1473,13 +1570,6 @@ mod tests {
         // 悬空引用必须清掉，否则解析会静默回退。
         assert!(list["default_model"].is_null());
         assert!(list["subagent_model"].is_null());
-    }
-
-    #[test]
-    fn delete_of_an_unknown_name_is_rejected() {
-        let (_dir, path) = catalog_path();
-        let err = call(&path, "model/delete", json!({ "name": "nope" })).unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "model_not_found");
     }
 
     #[test]
@@ -1706,46 +1796,7 @@ mod tests {
     }
 
     #[test]
-    fn upsert_rejects_an_unknown_api_style_without_writing() {
-        let (_dir, path) = catalog_path();
-        call(&path, "model/upsert", entry_json("A")).unwrap();
-        let err = call(
-            &path,
-            "model/upsert",
-            json!({
-                "name": "B", "provider": "openai", "api_url": "u", "model": "m",
-                "api_style": "grpc",
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "invalid_model");
-        // 一个字节都不写：仍是原来那一条。
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert_eq!(list["models"].as_array().unwrap().len(), 1);
-        assert_eq!(list["models"][0]["name"], "A");
-    }
-
-    #[test]
-    fn upsert_rejects_an_unknown_reasoning_effort_without_writing() {
-        let (_dir, path) = catalog_path();
-        call(&path, "model/upsert", entry_json("A")).unwrap();
-        let err = call(
-            &path,
-            "model/upsert",
-            json!({
-                "name": "B", "provider": "openai", "api_url": "u", "model": "m",
-                "reasoning_effort": "ultra",
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "invalid_model");
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert_eq!(list["models"].as_array().unwrap().len(), 1);
-        assert_eq!(list["models"][0]["name"], "A");
-    }
-
-    #[test]
-    fn upsert_accepts_every_documented_effort_tier() {
+    fn upsert_accepts_every_documented_effort_tier_and_api_style() {
         let (_dir, path) = catalog_path();
         for (i, tier) in ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
             .iter()
@@ -1762,11 +1813,6 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("tier {tier} must be accepted: {e:?}"));
         }
-    }
-
-    #[test]
-    fn upsert_accepts_the_three_api_styles() {
-        let (_dir, path) = catalog_path();
         for (i, style) in ["auto", "responses", "chat"].iter().enumerate() {
             let name = format!("s{i}");
             call(
@@ -1782,39 +1828,38 @@ mod tests {
     }
 
     #[test]
-    fn upsert_treats_a_null_new_field_as_unset() {
-        let (_dir, path) = catalog_path();
-        call(
-            &path,
-            "model/upsert",
-            json!({
-                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
-                "api_style": null, "reasoning_effort": null,
-            }),
-        )
-        .unwrap();
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert!(list["models"][0]["api_style"].is_null());
-        assert!(list["models"][0]["reasoning_effort"].is_null());
-    }
-
-    #[test]
-    fn upsert_treats_a_non_string_new_field_as_unset() {
-        let (_dir, path) = catalog_path();
+    fn upsert_treats_a_null_or_non_string_new_field_as_unset() {
         // 非字符串既不是合法值也不是拒绝理由：按「未声明」处理（契约见
         // `optional_string_field`）。
-        call(
-            &path,
-            "model/upsert",
-            json!({
-                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
-                "api_style": 42, "reasoning_effort": ["low"],
-            }),
-        )
-        .unwrap();
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert!(list["models"][0]["api_style"].is_null());
-        assert!(list["models"][0]["reasoning_effort"].is_null());
+        let payloads = [
+            (
+                "null new fields",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "api_style": null, "reasoning_effort": null,
+                }),
+            ),
+            (
+                "non-string new fields",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "api_style": 42, "reasoning_effort": ["low"],
+                }),
+            ),
+        ];
+        for (label, payload) in payloads {
+            let (_dir, path) = catalog_path();
+            call(&path, "model/upsert", payload).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let list = call(&path, "model/list", json!({})).unwrap();
+            assert!(
+                list["models"][0]["api_style"].is_null(),
+                "{label}: api_style must stay unset"
+            );
+            assert!(
+                list["models"][0]["reasoning_effort"].is_null(),
+                "{label}: reasoning_effort must stay unset"
+            );
+        }
     }
 
     /// 显式给出 api_key 时用它——新增模型/改过 key 的场景。
@@ -2421,56 +2466,6 @@ mod tests {
         // 新条目省略该键 = 未设置。
         call(&path, "model/upsert", entry_json("B")).unwrap();
         assert_eq!(context_length_of(&path, "B"), None);
-    }
-
-    /// 非法输入一律 `invalid_model`，且文件字节不变（零落盘）。
-    #[test]
-    fn upsert_rejects_invalid_context_length_without_writing() {
-        for bad in [
-            json!("128000"),
-            json!(128_000.5),
-            json!(true),
-            json!([128_000]),
-            json!({"value": 128_000}),
-            json!(0),
-            json!(-1),
-            json!(999),
-            json!(10_000_001),
-            json!(4_294_967_296u64),
-            json!(u64::MAX),
-        ] {
-            let (_dir, path) = catalog_path();
-            call(
-                &path,
-                "model/upsert",
-                json!({
-                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
-                    "context_length": 128_000,
-                }),
-            )
-            .unwrap();
-            let before = std::fs::read_to_string(&path).unwrap();
-
-            let err = call(
-                &path,
-                "model/upsert",
-                json!({
-                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
-                    "context_length": bad,
-                }),
-            )
-            .unwrap_err();
-            assert_eq!(
-                err.data.unwrap()["code"],
-                "invalid_model",
-                "input {bad} must be rejected"
-            );
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                before,
-                "a rejected context_length must not rewrite the file"
-            );
-        }
     }
 
     /// 只改 `context_length` 时，已探测的 `reasoning_capabilities` 与 `limits` 必须保留：

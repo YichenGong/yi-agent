@@ -1,5 +1,13 @@
 # yi-agent-app-server（GUI app-server）
 
+## `yi-agent-app-server` 低价值与冗余测试清理（spec 2026-12-28-prune-redundant-tests-app-server-design）
+
+设计见 [低价值与冗余测试清理设计](../superpowers/specs/2026-12-28-prune-redundant-tests-app-server-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-28-prune-redundant-tests-app-server.md)。删除源码文本扫描与重言式用例，把 gate 家族、布尔 UI 开关、protocol/RPC/thread_store/translate 的复制模板收口为表驱动测试；0 生产逻辑变更。
+
+- [x] 删除 9 个 `include_str!` 源码文本扫描测试与重言式/无断言用例 — `src/server/legacy_migration_tests.rs`（删 7 个 `include_str!` 测试及未使用 helper）、`src/rpc/mcp.rs`（删 `mcp_set_reloads_on_the_selected_thread_in_the_background`）、`src/server/tests/runtime_settings.rs`（删 `the_notification_pump_subscribes_between_baseline_and_catch_up`）及 `lead_gate.rs`/`ces_demo_gate.rs`/`kanban_gate.rs`/`side_gate.rs`/`broadcast.rs`/`lead.rs`/`attachments.rs`/`session.rs` 的常量函数、测 helper、无断言冒烟用例。判据：`cd yi-agent-rs && just test-crate yi-agent-app-server`（1,803 → 1,785 passed，3 skipped）
+- [x] gate 家族与布尔 UI 设置开关复制模板表驱动化 — `lead_gate.rs`/`peer_gate.rs`/`persistent_gate.rs`/`preview_gate.rs` 各合并为 1 条综合行为测试；`settings_store.rs` 4 布尔开关 8→1 表驱动；`server/tests/model_settings.rs` 12 条 read/write/reject 压缩为 3 条表驱动、`relay_url` 5→2、`thread_set_model` 2→1。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(gate) | test(ui_settings)'`
+- [x] protocol/RPC/thread_store/translate 近似族表驱动化 — `protocol.rs` 通知形状模板合并；`rpc/model/ops.rs` 坏输入拒绝 6→1、`rpc/mcp.rs` 两条 scope 负向合并；`thread_store/tests.rs` 未知 thread id 8→1、partial checkpoint 3→1、serde 默认值合并；`translate.rs` done/tool_exit/usage 近似族合并；`server/tests/thread_index.rs` tag 设置与清空合并。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server`（1,683 passed，3 skipped；较基线 1,803 净减 120，满足 spec 120–150 区间；阶段：1,803 → 1,785 → 1,755 → 1,731 → 1,711 → 1,683）
+
 ## 看板失联卡手动恢复 RPC（spec 2026-12-27-kanban-resume-stale-card-design）
 
 设计见 [看板失联卡手动「恢复并继续」设计](../superpowers/specs/2026-12-27-kanban-resume-stale-card-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-27-kanban-resume-stale-card.md)。宿主只做转发：`Scope::Control` 校验 → 解析已登记项目与 `cardId` → 向看板 socket 发内部方法 `resume_stale` 并把应答（`{"status":"queued"}` 或 `{"status":"denied","reason":...}`）原样交回；不判断卡片能否恢复，也不自动恢复任何卡。

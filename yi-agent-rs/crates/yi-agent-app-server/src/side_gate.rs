@@ -38,12 +38,4 @@ mod tests {
             "side_conversation graduated to a default feature and must not be in the experimental registry"
         );
     }
-
-    #[test]
-    fn the_process_environment_entry_is_always_on() {
-        assert!(
-            from_process_environment(),
-            "side conversation is a default feature in all build kinds"
-        );
-    }
 }

@@ -117,7 +117,7 @@ pub struct ThreadMeta {
     /// 从哪个 thread fork 而来。**仅用于展示**，任何读取路径都不看它。
     ///
     /// 既有 meta 文件都没有这个字段。`Option<T>` 在 serde 里缺失即 `None`，
-    /// 所以零迁移读得进来（`old_meta_without_forked_from_reads_as_none` 钉住
+    /// 所以零迁移读得进来（`legacy_meta_on_disk_loads_with_defaults` 钉住
     /// 这一点）。`skip_serializing_if` 保证未 fork 的会话不写这个键，避免给
     /// 所有既有 meta 平白加一个 `null`。
     #[serde(default, skip_serializing_if = "Option::is_none")]

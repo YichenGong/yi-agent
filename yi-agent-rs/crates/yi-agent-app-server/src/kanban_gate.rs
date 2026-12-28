@@ -48,12 +48,4 @@ mod tests {
             "the gate and `rpc::kanban::ops` keep the same key name for legacy manifests"
         );
     }
-
-    #[test]
-    fn the_process_environment_entry_is_always_on() {
-        assert!(
-            from_process_environment(),
-            "kanban is a default feature in all build kinds"
-        );
-    }
 }

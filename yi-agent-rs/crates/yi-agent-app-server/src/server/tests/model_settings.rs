@@ -685,36 +685,34 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
 }
 
 /// `mcp/set` 改用户的持久配置,必须 Control;只读客户端只能看不能改。
-#[tokio::test(flavor = "multi_thread")]
-async fn an_observe_client_may_not_write_mcp_config() {
-    let mut h = (Harness::with_scope(Scope::Observe)).await;
-    initialize(&mut h).await;
-    h.send(
-        r#"{"jsonrpc":"2.0","id":9,"method":"mcp/set","params":{"scope":"master","enabled":false}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 9).await;
-    assert_eq!(v["error"]["code"], -32014, "Observe 客户端必须被拒: {v}");
-    h.shutdown().await;
-}
-
 /// 反例:Control 客户端(手机)能改——门禁只挡最低档,不是挡所有人。
 #[tokio::test(flavor = "multi_thread")]
-async fn a_control_client_may_write_mcp_config() {
-    let mut h = Harness::with_scope(Scope::Control).await;
-    initialize(&mut h).await;
-    h.send(
-        r#"{"jsonrpc":"2.0","id":9,"method":"mcp/set","params":{"scope":"master","enabled":false}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 9).await;
-    // 该 harness 的 workdir 下没有 mcp.json,故这里是业务错误而非权限错误:
-    // 关键是它**没有**被判 -32014。
-    assert_ne!(
-        v["error"]["code"], -32014,
-        "Control 客户端不该被判权限不足: {v}"
-    );
-    h.shutdown().await;
+async fn mcp_set_requires_control_scope() {
+    for may_write in [false, true] {
+        let scope = if may_write {
+            Scope::Control
+        } else {
+            Scope::Observe
+        };
+        let mut h = Harness::with_scope(scope).await;
+        initialize(&mut h).await;
+        h.send(
+            r#"{"jsonrpc":"2.0","id":9,"method":"mcp/set","params":{"scope":"master","enabled":false}}"#,
+        )
+        .await;
+        let v = read_response(&mut h, 9).await;
+        if may_write {
+            // 该 harness 的 workdir 下没有 mcp.json,故这里是业务错误而非权限错误:
+            // 关键是它**没有**被判 -32014。
+            assert_ne!(
+                v["error"]["code"], -32014,
+                "Control 客户端不该被判权限不足: {v}"
+            );
+        } else {
+            assert_eq!(v["error"]["code"], -32014, "Observe 客户端必须被拒: {v}");
+        }
+        h.shutdown().await;
+    }
 }
 
 /// `model/list` 走宿主 dispatch 时也不回传明文 key:证明接线用的是注入的
@@ -1066,10 +1064,11 @@ async fn an_observe_client_cannot_apply_onboarding() {
     assert_eq!(v["error"]["code"], -32014, "got {v}");
 }
 
-/// `thread/setModel` 必须落盘 `model_ref` 与解析出的生效串,并在响应里回生效串;
-/// 之后 `thread/resume` 从盘上读回的 meta 与之一致。
+/// `thread/setModel` 全生命周期：落盘 `model_ref` 与解析出的生效串并在响应里回生效串，
+/// `thread/resume` 从盘上回放的 meta 与之一致；`name: null` 清除覆盖后 `model_ref`
+/// 归 `None`、生效串回落到清单全局默认(A)。
 #[tokio::test(flavor = "multi_thread")]
-async fn thread_set_model_persists_and_reports_the_effective_model() {
+async fn thread_set_model_lifecycle_sets_persists_and_clears_the_override() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();
     cfg.workdir = dir.path().to_path_buf();
@@ -1113,39 +1112,13 @@ async fn thread_set_model_persists_and_reports_the_effective_model() {
         .expect("setModel must persist meta");
     assert_eq!(loaded.meta.model_ref.as_deref(), Some("B"));
     assert_eq!(loaded.meta.model, "model-b");
-    h.shutdown().await;
-}
 
-/// `thread/setModel` 的 `name: null` 清除覆盖:meta 的 `model_ref` 归 `None`,
-/// 生效串回落到清单全局默认(A)。
-#[tokio::test(flavor = "multi_thread")]
-async fn thread_set_model_to_null_clears_the_override() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_cfg(cfg).await;
-    initialize(&mut h).await;
-    upsert_model(&mut h, 10, "A", "anthropic", "model-a").await;
-    upsert_model(&mut h, 11, "B", "openai", "model-b").await;
-    h.send(r#"{"jsonrpc":"2.0","id":12,"method":"model/setDefault","params":{"name":"A"}}"#)
-        .await;
-    read_response(&mut h, 12).await;
-
-    let tid = start_thread(&mut h).await;
+    // `name: null` 清除覆盖:meta 的 `model_ref` 归 `None`,生效串回落到清单全局默认(A)。
     h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":20,"method":"thread/setModel","params":{{"threadId":"{tid}","name":"B"}}}}"#
+        r#"{{"jsonrpc":"2.0","id":22,"method":"thread/setModel","params":{{"threadId":"{tid}","name":null}}}}"#
     ))
     .await;
-    assert_eq!(
-        read_response(&mut h, 20).await["result"]["model"],
-        "model-b"
-    );
-
-    h.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":21,"method":"thread/setModel","params":{{"threadId":"{tid}","name":null}}}}"#
-    ))
-    .await;
-    let v = read_response(&mut h, 21).await;
+    let v = read_response(&mut h, 22).await;
     assert_eq!(v["result"]["ok"], true, "clearing must succeed: {v}");
     assert_eq!(v["result"]["model"], "model-a");
 
@@ -1208,7 +1181,7 @@ async fn thread_set_model_to_unknown_name_is_rejected() {
 
 /// `thread/setReasoningEffort` 必须落盘 meta 的 `reasoning_effort` 并广播
 /// `thread/reasoningEffortChanged`(跨客户端同步 effort 控件的唯一通道)。
-/// 形状照 `thread_set_model_persists_and_reports_the_effective_model`。
+/// 形状照 `thread_set_model_lifecycle_sets_persists_and_clears_the_override`。
 #[tokio::test(flavor = "multi_thread")]
 async fn thread_set_reasoning_effort_persists_and_broadcasts() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1728,35 +1701,127 @@ async fn ui_settings_write_rejects_an_unknown_font_scale() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_read_reports_the_stored_relay_url() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    crate::settings_store::save_relay_url(
-        dir.path(),
-        Some("wss://relay.example.com/connect?session=x"),
-    )
-    .unwrap();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-
-    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(
-        v["result"]["relay_url"], "wss://relay.example.com/connect?session=x",
-        "{v}"
-    );
-    h.shutdown().await;
+/// 4 个「特色功能」布尔开关的描述表：RPC 键名、落盘读取器、对应进程级运行期闸门。
+#[derive(Clone, Copy)]
+enum TestGate {
+    InferenceTelemetry,
+    LiveStage,
+    CesDemo,
 }
 
-/// 灵动岛开关：缺省返回 `false`（它是「特色功能」，不是默认行为）。
+struct BooleanSwitchCase {
+    key: &'static str,
+    load: fn(&std::path::Path) -> bool,
+    gate: Option<TestGate>,
+    /// 原 `dynamic_island` 用例额外穿插 `theme: light` 写读，验证同文件互不覆盖。
+    theme_interleaved: bool,
+    /// 原 `ces_demo` 用例在写回 `false` 后再读一次响应。
+    read_back_after_false: bool,
+}
+
+const BOOLEAN_SWITCHES: [BooleanSwitchCase; 4] = [
+    BooleanSwitchCase {
+        key: crate::settings_store::DYNAMIC_ISLAND_KEY,
+        load: crate::settings_store::load_dynamic_island_enabled,
+        gate: None,
+        theme_interleaved: true,
+        read_back_after_false: false,
+    },
+    BooleanSwitchCase {
+        key: crate::settings_store::INFERENCE_TELEMETRY_KEY,
+        load: crate::settings_store::load_inference_telemetry_enabled,
+        gate: Some(TestGate::InferenceTelemetry),
+        theme_interleaved: false,
+        read_back_after_false: false,
+    },
+    BooleanSwitchCase {
+        key: crate::settings_store::LIVE_STAGE_KEY,
+        load: crate::settings_store::load_live_stage_enabled,
+        gate: Some(TestGate::LiveStage),
+        theme_interleaved: false,
+        read_back_after_false: false,
+    },
+    BooleanSwitchCase {
+        key: crate::settings_store::CES_DEMO_KEY,
+        load: crate::settings_store::load_ces_demo_enabled,
+        gate: Some(TestGate::CesDemo),
+        theme_interleaved: false,
+        read_back_after_false: true,
+    },
+];
+
+async fn lock_test_gate(gate: Option<TestGate>) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    match gate {
+        Some(TestGate::InferenceTelemetry) => Some(
+            crate::translate::INFERENCE_TELEMETRY_GATE_TEST_LOCK
+                .lock()
+                .await,
+        ),
+        Some(TestGate::LiveStage) => Some(
+            crate::preview_gate::LIVE_PREVIEW_GATE_TEST_LOCK
+                .lock()
+                .await,
+        ),
+        Some(TestGate::CesDemo) => Some(crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await),
+        None => None,
+    }
+}
+
+fn set_test_gate(gate: Option<TestGate>, enabled: bool) {
+    match gate {
+        Some(TestGate::InferenceTelemetry) => {
+            crate::translate::set_inference_telemetry_enabled(enabled)
+        }
+        Some(TestGate::LiveStage) => crate::preview_gate::set_live_preview_enabled(enabled),
+        Some(TestGate::CesDemo) => crate::ces_demo_gate::set_ces_demo_enabled(enabled),
+        None => {}
+    }
+}
+
+fn test_gate_enabled(gate: TestGate) -> bool {
+    match gate {
+        TestGate::InferenceTelemetry => crate::translate::is_inference_telemetry_enabled(),
+        TestGate::LiveStage => crate::preview_gate::is_process_live_preview_enabled(),
+        TestGate::CesDemo => crate::ces_demo_gate::is_process_ces_demo_enabled(),
+    }
+}
+
+async fn ui_settings_write_field(
+    h: &mut Harness,
+    id: u64,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "ui/settings/write",
+            "params": params,
+        })
+        .to_string(),
+    )
+    .await;
+    read_response(h, id).await
+}
+
+async fn write_boolean_switch(
+    h: &mut Harness,
+    id: u64,
+    key: &str,
+    enabled: bool,
+) -> serde_json::Value {
+    let mut params = serde_json::Map::new();
+    params.insert(key.to_string(), serde_json::json!(enabled));
+    ui_settings_write_field(h, id, serde_json::Value::Object(params)).await
+}
+
+/// 4 个「特色功能」布尔开关共用一套 RPC 契约：默认读 `false` 且键在、
+/// 写入翻转运行期闸门并落盘、非布尔值拒绝且零副作用。表驱动一次钉住全部。
 ///
 /// 这条用例穿过真实的 `ui/settings/read`：键名与 `settings_store` 常量之间
 /// 的接线错误（比如回成了 `dynamic_island`）只在 RPC 层能暴露出来。
 #[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_read_reports_dynamic_island_off_by_default() {
+async fn ui_settings_read_reports_feature_switches_off_by_default() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();
     cfg.workdir = dir.path().to_path_buf();
@@ -1766,417 +1831,172 @@ async fn ui_settings_read_reports_dynamic_island_off_by_default() {
     h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
         .await;
     let v = read_response(&mut h, 2).await;
-    assert_eq!(
-        v["result"][crate::settings_store::DYNAMIC_ISLAND_KEY],
-        false,
-        "the island must default to off: {v}"
-    );
-    assert!(
-        v["result"]
-            .get(crate::settings_store::DYNAMIC_ISLAND_KEY)
-            .is_some(),
-        "key must be present even when unset: {v}"
-    );
+    for case in BOOLEAN_SWITCHES {
+        assert_eq!(
+            v["result"][case.key], false,
+            "{} must default to off: {v}",
+            case.key
+        );
+        assert!(
+            v["result"].get(case.key).is_some(),
+            "{}: key must be present even when unset: {v}",
+            case.key
+        );
+    }
     h.shutdown().await;
 }
 
-/// 写 `dynamic_island_enabled` 后读回 `true`，且落盘可被桌面壳（另一个进程）
-/// 从 `preferences.json` 读回；随后写回 `false` 同样生效。
+/// 4 个布尔开关的写入生命周期：写 `true` → 运行期闸门（若有）同步翻转、
+/// 落盘可供下一次启动、读回 `true`；写 `false` 同样生效。
+/// 其中 `dynamic_island` 与 `theme` 共处一个 `preferences.json` 且互不覆盖；
+/// `ces_demo` 写回 `false` 后还要再读一次确认。
 #[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_then_read_round_trips_dynamic_island() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
+async fn ui_settings_write_round_trips_feature_switches_and_toggles_their_gates() {
+    for case in BOOLEAN_SWITCHES {
+        let _gate_lock = lock_test_gate(case.gate).await;
+        let _ces_gate_guard = matches!(case.gate, Some(TestGate::CesDemo))
+            .then(|| crate::ces_demo_gate::CesDemoGateGuard::set(false));
+        set_test_gate(case.gate, false);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config();
+        cfg.workdir = dir.path().to_path_buf();
+        let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+        initialize(&mut h).await;
 
-    h.send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"dynamic_island_enabled":true}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
+        // 写 true：响应 ok、闸门翻转、落盘、读回 true。
+        let v = write_boolean_switch(&mut h, 2, case.key, true).await;
+        assert_eq!(v["result"]["ok"], true, "{}: {v}", case.key);
+        if let Some(gate) = case.gate {
+            assert!(
+                test_gate_enabled(gate),
+                "{}: the runtime gate must flip with the write",
+                case.key
+            );
+        }
+        assert!(
+            (case.load)(dir.path()),
+            "{}: the switch must be on disk for the next startup",
+            case.key
+        );
 
-    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 3).await;
-    assert_eq!(
-        v["result"][crate::settings_store::DYNAMIC_ISLAND_KEY],
-        true,
-        "{v}"
-    );
-    assert!(
-        crate::settings_store::load_dynamic_island_enabled(dir.path()),
-        "the switch must be on disk for the desktop shell to read at startup"
-    );
+        h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
+            .await;
+        let v = read_response(&mut h, 3).await;
+        assert_eq!(v["result"][case.key], true, "{}: {v}", case.key);
 
-    // 同一请求里的其它键不被这场写入抹掉（反向：theme 也不抹掉灵动岛）。
-    h.send(r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"theme":"light"}}"#)
-        .await;
-    let v = read_response(&mut h, 4).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
-    assert!(
-        crate::settings_store::load_dynamic_island_enabled(dir.path()),
-        "a theme write must not clobber the island switch"
-    );
+        // 同一请求里的其它键不被这场写入抹掉（反向：theme 也不抹掉灵动岛）。
+        if case.theme_interleaved {
+            h.send(
+                r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"theme":"light"}}"#,
+            )
+            .await;
+            let v = read_response(&mut h, 4).await;
+            assert_eq!(v["result"]["ok"], true, "{v}");
+            assert!(
+                (case.load)(dir.path()),
+                "{}: a theme write must not clobber the switch",
+                case.key
+            );
+        }
 
-    h.send(
-        r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/write","params":{"dynamic_island_enabled":false}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 5).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
-    assert!(
-        !crate::settings_store::load_dynamic_island_enabled(dir.path()),
-        "turning it off must land on disk"
-    );
-    assert_eq!(
-        crate::settings_store::load(dir.path()),
-        crate::settings_store::Theme::Light,
-        "the island write must not clobber the theme"
-    );
-    h.shutdown().await;
+        // 写回 false：闸门关闭、落盘 false。
+        let v = write_boolean_switch(&mut h, 5, case.key, false).await;
+        assert_eq!(v["result"]["ok"], true, "{}: {v}", case.key);
+        if let Some(gate) = case.gate {
+            assert!(
+                !test_gate_enabled(gate),
+                "{}: writing false must close the gate again",
+                case.key
+            );
+        }
+        assert!(
+            !(case.load)(dir.path()),
+            "{}: turning it off must land on disk",
+            case.key
+        );
+
+        if case.theme_interleaved {
+            assert_eq!(
+                crate::settings_store::load(dir.path()),
+                crate::settings_store::Theme::Light,
+                "{}: the switch write must not clobber the theme",
+                case.key
+            );
+        }
+        if case.read_back_after_false {
+            h.send(r#"{"jsonrpc":"2.0","id":6,"method":"ui/settings/read","params":{}}"#)
+                .await;
+            let v = read_response(&mut h, 6).await;
+            assert_eq!(v["result"][case.key], false, "{}: {v}", case.key);
+        }
+
+        // 进程级闸门复位，免得把 `true` 泄漏给同进程并发的其它用例。
+        set_test_gate(case.gate, false);
+        h.shutdown().await;
+    }
 }
 
-/// 推理速度可视化开关：缺省返回 `false`（它是「特色功能」，不是默认行为）。
+/// 非布尔值返回 `-32602`（`invalid_params`），且不改动磁盘与运行期闸门，
+/// 也不得把同一请求里的其它键写一半（`theme` 仍保持原值）。
 #[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_read_reports_inference_telemetry_off_by_default() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
+async fn ui_settings_write_rejects_non_bool_feature_switches_without_side_effects() {
+    // (key, 非布尔载荷, 同一请求是否再带 `theme: light` 观察部分写)。
+    // `dynamic_island_enabled` 的非布尔值在生产侧是静默忽略而非拒绝，故不入表。
+    let rejects: [(&str, &str, bool); 3] = [
+        (crate::settings_store::INFERENCE_TELEMETRY_KEY, "yes", false),
+        (crate::settings_store::LIVE_STAGE_KEY, "yes", false),
+        (crate::settings_store::CES_DEMO_KEY, "true", true),
+    ];
 
-    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(
-        v["result"][crate::settings_store::INFERENCE_TELEMETRY_KEY],
-        false,
-        "telemetry must default to off: {v}"
-    );
-    assert!(
-        v["result"]
-            .get(crate::settings_store::INFERENCE_TELEMETRY_KEY)
-            .is_some(),
-        "key must be present even when unset: {v}"
-    );
-    h.shutdown().await;
-}
+    for (key, non_bool, sibling_theme) in rejects {
+        let case = BOOLEAN_SWITCHES
+            .iter()
+            .find(|case| case.key == key)
+            .expect("reject samples only cover gated switches");
+        let _gate_lock = lock_test_gate(case.gate).await;
+        let _ces_gate_guard = matches!(case.gate, Some(TestGate::CesDemo))
+            .then(|| crate::ces_demo_gate::CesDemoGateGuard::set(false));
+        set_test_gate(case.gate, false);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config();
+        cfg.workdir = dir.path().to_path_buf();
+        let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+        initialize(&mut h).await;
+        if sibling_theme {
+            assert_eq!(
+                crate::settings_store::load(dir.path()),
+                crate::settings_store::Theme::Auto,
+                "sanity: theme starts at its default so a partial write is observable"
+            );
+        }
 
-/// 写 `inference_telemetry_enabled` 后读回 `true`，运行期闸门同步打开，
-/// 落盘可供下一次启动载入；写回 `false` 同样生效。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_updates_inference_telemetry_gate_and_reads_back() {
-    let _guard = crate::translate::INFERENCE_TELEMETRY_GATE_TEST_LOCK
-        .lock()
-        .await;
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-    crate::translate::set_inference_telemetry_enabled(false);
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"inference_telemetry_enabled":true}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
-    assert!(
-        crate::translate::is_inference_telemetry_enabled(),
-        "the runtime gate must flip with the write"
-    );
-    assert!(
-        crate::settings_store::load_inference_telemetry_enabled(dir.path()),
-        "the switch must be on disk for the next startup"
-    );
-
-    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 3).await;
-    assert_eq!(
-        v["result"][crate::settings_store::INFERENCE_TELEMETRY_KEY],
-        true,
-        "{v}"
-    );
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"inference_telemetry_enabled":false}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 4).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
-    assert!(!crate::translate::is_inference_telemetry_enabled());
-    assert!(!crate::settings_store::load_inference_telemetry_enabled(
-        dir.path()
-    ));
-    h.shutdown().await;
-}
-
-/// 非布尔值返回 `-32602`（`invalid_params`），且不改动磁盘与运行期闸门。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_rejects_non_bool_inference_telemetry() {
-    let _guard = crate::translate::INFERENCE_TELEMETRY_GATE_TEST_LOCK
-        .lock()
-        .await;
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-    crate::translate::set_inference_telemetry_enabled(false);
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"inference_telemetry_enabled":"yes"}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(v["error"]["code"], -32602, "got {v}");
-    assert!(
-        !crate::settings_store::load_inference_telemetry_enabled(dir.path()),
-        "a rejected write must not touch disk"
-    );
-    assert!(
-        !crate::translate::is_inference_telemetry_enabled(),
-        "a rejected write must not flip the gate"
-    );
-    h.shutdown().await;
-}
-
-/// 实时演播台开关：缺省返回 `false`（它是「特色功能」，不是默认行为）。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_read_reports_live_stage_off_by_default() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-
-    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(
-        v["result"][crate::settings_store::LIVE_STAGE_KEY],
-        false,
-        "live stage must default to off: {v}"
-    );
-    assert!(
-        v["result"]
-            .get(crate::settings_store::LIVE_STAGE_KEY)
-            .is_some(),
-        "key must be present even when unset: {v}"
-    );
-    h.shutdown().await;
-}
-
-/// 写 `live_stage_enabled` 后读回 `true`，运行期闸门同步打开，落盘可供下一次
-/// 启动载入；写回 `false` 同样生效。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_updates_live_stage_gate_and_reads_back() {
-    let _guard = crate::preview_gate::LIVE_PREVIEW_GATE_TEST_LOCK
-        .lock()
-        .await;
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-    crate::preview_gate::set_live_preview_enabled(false);
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"live_stage_enabled":true}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
-    assert!(
-        crate::preview_gate::is_process_live_preview_enabled(),
-        "the runtime gate must flip with the write"
-    );
-    assert!(
-        crate::settings_store::load_live_stage_enabled(dir.path()),
-        "the switch must be on disk for the next startup"
-    );
-
-    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 3).await;
-    assert_eq!(
-        v["result"][crate::settings_store::LIVE_STAGE_KEY],
-        true,
-        "{v}"
-    );
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"live_stage_enabled":false}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 4).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
-    assert!(!crate::preview_gate::is_process_live_preview_enabled());
-    assert!(!crate::settings_store::load_live_stage_enabled(dir.path()));
-    crate::preview_gate::set_live_preview_enabled(false);
-    h.shutdown().await;
-}
-
-/// 非布尔值返回 `-32602`（`invalid_params`），且不改动磁盘与运行期闸门。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_rejects_non_bool_live_stage() {
-    let _guard = crate::preview_gate::LIVE_PREVIEW_GATE_TEST_LOCK
-        .lock()
-        .await;
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-    crate::preview_gate::set_live_preview_enabled(false);
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"live_stage_enabled":"yes"}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(v["error"]["code"], -32602, "got {v}");
-    assert!(
-        !crate::settings_store::load_live_stage_enabled(dir.path()),
-        "a rejected write must not touch disk"
-    );
-    assert!(
-        !crate::preview_gate::is_process_live_preview_enabled(),
-        "a rejected write must not flip the gate"
-    );
-    crate::preview_gate::set_live_preview_enabled(false);
-    h.shutdown().await;
-}
-
-/// CES Demo 模式开关：缺省返回 `false`（「特色功能」不是默认行为）。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_read_defaults_ces_demo_to_false() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-
-    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(
-        v["result"][crate::settings_store::CES_DEMO_KEY],
-        false,
-        "ces demo mode must default to off: {v}"
-    );
-    assert!(
-        v["result"]
-            .get(crate::settings_store::CES_DEMO_KEY)
-            .is_some(),
-        "key must be present even when unset: {v}"
-    );
-    h.shutdown().await;
-}
-
-/// 写 `ces_demo_enabled` 后读回 `true`，运行期闸门同步打开，落盘可供下一次启动
-/// 载入；写回 `false` 同样生效。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_ces_demo_round_trips_and_toggles_gate() {
-    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
-    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(false);
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"ces_demo_enabled":true}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
-    assert!(
-        crate::ces_demo_gate::is_process_ces_demo_enabled(),
-        "the runtime gate must flip with the write"
-    );
-    assert!(
-        crate::settings_store::load_ces_demo_enabled(dir.path()),
-        "the switch must be on disk for the next startup"
-    );
-
-    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 3).await;
-    assert_eq!(
-        v["result"][crate::settings_store::CES_DEMO_KEY],
-        true,
-        "{v}"
-    );
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"ces_demo_enabled":false}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 4).await;
-    assert_eq!(v["result"]["ok"], true, "{v}");
-    assert!(
-        !crate::ces_demo_gate::is_process_ces_demo_enabled(),
-        "writing false must close the gate again"
-    );
-    assert!(
-        !crate::settings_store::load_ces_demo_enabled(dir.path()),
-        "writing false must persist false"
-    );
-
-    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 5).await;
-    assert_eq!(
-        v["result"][crate::settings_store::CES_DEMO_KEY],
-        false,
-        "{v}"
-    );
-    h.shutdown().await;
-}
-
-/// 非布尔值返回 `-32602`（`invalid_params`），且不得把同一请求里的其它键
-/// 写一半（`theme` 仍保持原值），也不得翻转运行期闸门。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_rejects_non_bool_ces_demo_without_partial_write() {
-    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
-    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(false);
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
-    assert_eq!(
-        crate::settings_store::load(dir.path()),
-        crate::settings_store::Theme::Auto,
-        "sanity: theme starts at its default so a partial write is observable"
-    );
-
-    h.send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"ces_demo_enabled":"true","theme":"light"}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(v["error"]["code"], -32602, "got {v}");
-    assert!(
-        !crate::ces_demo_gate::is_process_ces_demo_enabled(),
-        "a rejected write must not flip the gate"
-    );
-    assert!(
-        !crate::settings_store::load_ces_demo_enabled(dir.path()),
-        "a rejected write must not touch disk"
-    );
-    assert_eq!(
-        crate::settings_store::load(dir.path()),
-        crate::settings_store::Theme::Auto,
-        "a rejected write must not partially apply sibling keys (theme)"
-    );
-    h.shutdown().await;
+        let mut params = serde_json::Map::new();
+        params.insert(key.to_string(), json!(non_bool));
+        if sibling_theme {
+            params.insert("theme".to_string(), json!("light"));
+        }
+        let v = ui_settings_write_field(&mut h, 2, serde_json::Value::Object(params)).await;
+        assert_eq!(v["error"]["code"], -32602, "{key}: got {v}");
+        if let Some(gate) = case.gate {
+            assert!(
+                !test_gate_enabled(gate),
+                "{key}: a rejected write must not flip the gate"
+            );
+        }
+        assert!(
+            !(case.load)(dir.path()),
+            "{key}: a rejected write must not touch disk"
+        );
+        if sibling_theme {
+            assert_eq!(
+                crate::settings_store::load(dir.path()),
+                crate::settings_store::Theme::Auto,
+                "{key}: a rejected write must not partially apply sibling keys (theme)"
+            );
+        }
+        set_test_gate(case.gate, false);
+        h.shutdown().await;
+    }
 }
 
 /// 关掉 `live_stage_enabled` 时，已缓存（回放态）的预览快照仓库被还原到 LIVE。
@@ -2271,40 +2091,54 @@ async fn disabling_live_stage_restores_cached_preview_to_live() {
 }
 
 /// 未配置时 `relay_url` 是显式的 `null`（不是缺键）：桌面设置页据此回填空串，
-/// 缺键与 `null` 在 JSON 里对前端是两码事。
+/// 缺键与 `null` 在 JSON 里对前端是两码事；已配置时返回存储的地址。
 #[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_read_reports_null_when_no_relay_url_is_stored() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
-    initialize(&mut h).await;
+async fn ui_settings_read_reports_the_relay_url_null_or_stored() {
+    for stored in [None, Some("wss://relay.example.com/connect?session=x")] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config();
+        cfg.workdir = dir.path().to_path_buf();
+        if let Some(url) = stored {
+            crate::settings_store::save_relay_url(dir.path(), Some(url)).unwrap();
+        }
+        let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+        initialize(&mut h).await;
 
-    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
-        .await;
-    let v = read_response(&mut h, 2).await;
-    assert_eq!(v["result"]["relay_url"], json!(null), "{v}");
-    assert!(
-        v["result"].get("relay_url").is_some(),
-        "key must be present: {v}"
-    );
-    h.shutdown().await;
+        h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
+            .await;
+        let v = read_response(&mut h, 2).await;
+        match stored {
+            None => {
+                assert_eq!(v["result"]["relay_url"], json!(null), "{v}");
+                assert!(
+                    v["result"].get("relay_url").is_some(),
+                    "key must be present: {v}"
+                );
+            }
+            Some(url) => assert_eq!(v["result"]["relay_url"], url, "{v}"),
+        }
+        h.shutdown().await;
+    }
 }
 
-/// 写 `relay_url` 后读回一致，且落盘可被另一个进程（如侧车）读回。
+/// `relay_url` 的写入生命周期：写入后读回一致且落盘可被另一个进程（如侧车）读回；
+/// `null` / 空串 / 空白 → 清除并读回 `null`；非串非 null（写错类型）不改动既有配置；
+/// 只有 `relay_url` 的写不能影响共处一个文件的 `theme`。
 #[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_then_read_round_trips_the_relay_url() {
+async fn ui_settings_write_relay_url_lifecycle_round_trips_clears_and_keeps_theme() {
+    // 写入后读回一致，且落盘可被另一个进程读回。
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();
     cfg.workdir = dir.path().to_path_buf();
     let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
     initialize(&mut h).await;
 
-    h.send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"relay_url":"wss://relay.example.com/connect?session=x"}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 2).await;
+    let mut params = serde_json::Map::new();
+    params.insert(
+        "relay_url".to_string(),
+        json!("wss://relay.example.com/connect?session=x"),
+    );
+    let v = ui_settings_write_field(&mut h, 2, serde_json::Value::Object(params)).await;
     assert_eq!(v["result"]["ok"], true, "{v}");
 
     h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
@@ -2319,11 +2153,8 @@ async fn ui_settings_write_then_read_round_trips_the_relay_url() {
         Some("wss://relay.example.com/connect?session=x")
     );
     h.shutdown().await;
-}
 
-/// `null` / 空串 → 清除；清除后 read 报 `null`。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_clears_the_relay_url() {
+    // `null` / 空串 / 空白 → 清除；清除后 read 报 `null`。
     for clear in [json!(null), json!(""), json!("   ")] {
         let dir = tempfile::TempDir::new().unwrap();
         let mut cfg = test_config();
@@ -2336,17 +2167,9 @@ async fn ui_settings_write_clears_the_relay_url() {
         let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
         initialize(&mut h).await;
 
-        h.send(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "ui/settings/write",
-                "params": { "relay_url": clear },
-            })
-            .to_string(),
-        )
-        .await;
-        let v = read_response(&mut h, 2).await;
+        let mut params = serde_json::Map::new();
+        params.insert("relay_url".to_string(), clear.clone());
+        let v = ui_settings_write_field(&mut h, 2, serde_json::Value::Object(params)).await;
         assert_eq!(v["result"]["ok"], true, "clear={clear}: {v}");
 
         h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
@@ -2360,11 +2183,8 @@ async fn ui_settings_write_clears_the_relay_url() {
         );
         h.shutdown().await;
     }
-}
 
-/// 写错类型（非串非 null）不改动既有配置：静默清除是破坏性的。
-#[tokio::test(flavor = "multi_thread")]
-async fn ui_settings_write_ignores_a_mistyped_relay_url() {
+    // 写错类型（非串非 null）不改动既有配置：静默清除是破坏性的。
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();
     cfg.workdir = dir.path().to_path_buf();
@@ -2372,9 +2192,9 @@ async fn ui_settings_write_ignores_a_mistyped_relay_url() {
     let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
     initialize(&mut h).await;
 
-    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"relay_url":5}}"#)
-        .await;
-    let v = read_response(&mut h, 2).await;
+    let mut params = serde_json::Map::new();
+    params.insert("relay_url".to_string(), json!(5));
+    let v = ui_settings_write_field(&mut h, 2, serde_json::Value::Object(params)).await;
     assert_eq!(v["result"]["ok"], true, "{v}");
     assert_eq!(
         crate::settings_store::load_relay_url(dir.path()).as_deref(),
@@ -2382,11 +2202,8 @@ async fn ui_settings_write_ignores_a_mistyped_relay_url() {
         "a mistyped field must not wipe the stored url"
     );
     h.shutdown().await;
-}
 
-/// 只有 `relay_url` 的写不能影响 theme：两者共处一个文件。
-#[tokio::test(flavor = "multi_thread")]
-async fn writing_the_relay_url_keeps_the_theme() {
+    // 只有 `relay_url` 的写不能影响 theme：两者共处一个文件。
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();
     cfg.workdir = dir.path().to_path_buf();
@@ -2396,11 +2213,9 @@ async fn writing_the_relay_url_keeps_the_theme() {
     h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"theme":"light"}}"#)
         .await;
     let _ = read_response(&mut h, 2).await;
-    h.send(
-        r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/write","params":{"relay_url":"wss://r/connect?session=x"}}"#,
-    )
-    .await;
-    let _ = read_response(&mut h, 3).await;
+    let mut params = serde_json::Map::new();
+    params.insert("relay_url".to_string(), json!("wss://r/connect?session=x"));
+    let _ = ui_settings_write_field(&mut h, 3, serde_json::Value::Object(params)).await;
 
     h.send(r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/read","params":{}}"#)
         .await;

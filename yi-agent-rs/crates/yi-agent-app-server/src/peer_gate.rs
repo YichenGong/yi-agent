@@ -63,8 +63,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// 一条测试钉住整族契约：`None` 失败关闭、注入常量值优先、闭包随运行时翻转、
+    /// 旗标名与注册表一致。
     #[test]
-    fn gate_closure_reflects_live_flips() {
+    fn gate_contract_fails_closed_follows_injection_and_live_flips() {
+        // `None` 是「装配方漏传」的兜底，必须失败关闭，不能默认打开一个未验证的功能。
+        assert!(!is_session_messaging_enabled(None));
+
+        // 注入常量值优先。
+        assert!(is_session_messaging_enabled(Some(&constant(true))));
+        assert!(!is_session_messaging_enabled(Some(&constant(false))));
+
+        // 闭包现读，随运行时翻转。
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = Arc::clone(&flag);
         let gate: PeerMessagingGate = Arc::new(move || flag_clone.load(Ordering::Relaxed));
@@ -73,17 +83,8 @@ mod tests {
         assert!(is_session_messaging_enabled(Some(&gate)));
         flag.store(false, Ordering::Relaxed);
         assert!(!is_session_messaging_enabled(Some(&gate)));
-    }
 
-    #[test]
-    fn missing_gate_fails_closed() {
-        assert!(!is_session_messaging_enabled(None));
-        assert!(is_session_messaging_enabled(Some(&constant(true))));
-        assert!(!is_session_messaging_enabled(Some(&constant(false))));
-    }
-
-    #[test]
-    fn the_flag_name_matches_the_registry() {
+        // 旗标名与实验注册表一致。
         assert_eq!(SESSION_MESSAGING_FLAG, "session_messaging");
         assert!(
             yi_agent_flags::find(SESSION_MESSAGING_FLAG).is_some(),

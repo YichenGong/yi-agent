@@ -1970,49 +1970,271 @@ mod tests {
         assert_eq!(v["params"]["total_cache_read_input_tokens"], 700);
     }
 
+    /// 通知形状模板：构造 `Notification::X` → `to_value` → 断言 `method`、完整
+    /// `params` 线上形状与投递路由（`delivery()` / `thread_key()`）。
+    ///
+    /// 这些变体都是「直接携带权威值」的纯形状帧，此前每条复制一份同样的断言；
+    /// 收成一张表后增改变体只需改一行。`delivery()` 与 `thread_key()` 的路由
+    /// 语义逐行钉住（列表层恒推 / 全局层恒推 / 内容层按 thread 过滤），改错
+    /// 任一分类都会在这里失败。`None` 省略、显式 `null`、`Side*` `deny_unknown_fields`
+    /// 与错误码防碰撞各有专门用例，不在此表。
     #[test]
-    fn model_changed_notification_carries_the_method_and_model() {
-        let n = Notification::ModelChanged {
-            thread_id: "t1".into(),
-            model: "model-b".into(),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/modelChanged");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["model"], "model-b");
-    }
+    fn notification_wire_shapes_and_routing_match_the_table() {
+        struct Case {
+            name: &'static str,
+            notification: Notification,
+            method: &'static str,
+            params: Value,
+            delivery: Delivery,
+            thread_key: Option<&'static str>,
+        }
 
-    /// mode 变更通知的 wire 形状:`thread/permissionModeChanged`,参数 snake_case。
-    #[test]
-    fn permission_mode_changed_notification_carries_method_and_mode() {
-        let n = Notification::PermissionModeChanged {
-            thread_id: "t1".into(),
-            mode: crate::thread_store::ThreadMode::Yolo,
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/permissionModeChanged");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["mode"], "yolo");
-        // 投递层级:与 `modelChanged` 同为列表层。远程客户端只订阅少量暖会话,
-        // 若按内容层过滤,窗口外会话的模式变更永远收不到——「概率性不同步」的成因。
-        assert_eq!(n.delivery(), Delivery::List);
-        assert_eq!(n.thread_key(), Some("t1"));
-    }
+        let tag_names = std::collections::BTreeMap::from([("red".to_string(), "紧急".to_string())]);
+        let cases = [
+            Case {
+                name: "thread/modelChanged",
+                notification: Notification::ModelChanged {
+                    thread_id: "t1".into(),
+                    model: "model-b".into(),
+                },
+                method: "thread/modelChanged",
+                params: serde_json::json!({ "thread_id": "t1", "model": "model-b" }),
+                delivery: Delivery::List,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/permissionModeChanged",
+                notification: Notification::PermissionModeChanged {
+                    thread_id: "t1".into(),
+                    mode: crate::thread_store::ThreadMode::Yolo,
+                },
+                method: "thread/permissionModeChanged",
+                params: serde_json::json!({ "thread_id": "t1", "mode": "yolo" }),
+                delivery: Delivery::List,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/reasoningEffortChanged",
+                notification: Notification::ReasoningEffortChanged {
+                    thread_id: "t1".into(),
+                    effort: Some("high".into()),
+                },
+                method: "thread/reasoningEffortChanged",
+                params: serde_json::json!({ "thread_id": "t1", "effort": "high" }),
+                delivery: Delivery::List,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/preserveThinkingChanged",
+                notification: Notification::PreserveThinkingChanged {
+                    thread_id: "t1".into(),
+                    preserve: false,
+                },
+                method: "thread/preserveThinkingChanged",
+                params: serde_json::json!({ "thread_id": "t1", "preserve": false }),
+                delivery: Delivery::List,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/titleChanged",
+                notification: Notification::TitleChanged {
+                    thread_id: "t1".into(),
+                    title: "修复登录报错".into(),
+                },
+                method: "thread/titleChanged",
+                params: serde_json::json!({ "thread_id": "t1", "title": "修复登录报错" }),
+                delivery: Delivery::List,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/tagChanged",
+                notification: Notification::TagChanged {
+                    thread_id: "t1".into(),
+                    tag: Some("red".into()),
+                },
+                method: "thread/tagChanged",
+                params: serde_json::json!({ "thread_id": "t1", "tag": "red" }),
+                delivery: Delivery::List,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/avatarChanged",
+                notification: Notification::AvatarChanged {
+                    thread_id: "t1".into(),
+                    avatar: Some("🦊".into()),
+                },
+                method: "thread/avatarChanged",
+                params: serde_json::json!({ "thread_id": "t1", "avatar": "🦊" }),
+                delivery: Delivery::List,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/groupsChanged",
+                notification: Notification::GroupsChanged {
+                    workspace: "/p".into(),
+                },
+                method: "thread/groupsChanged",
+                params: serde_json::json!({ "workspace": "/p" }),
+                delivery: Delivery::List,
+                thread_key: None,
+            },
+            Case {
+                name: "thread/listChanged",
+                notification: Notification::ListChanged {},
+                method: "thread/listChanged",
+                params: serde_json::json!({}),
+                delivery: Delivery::List,
+                thread_key: None,
+            },
+            Case {
+                name: "ui/tagNames/updated",
+                notification: Notification::TagNamesUpdated { tag_names },
+                method: "ui/tagNames/updated",
+                params: serde_json::json!({ "tag_names": { "red": "紧急" } }),
+                delivery: Delivery::Global,
+                thread_key: None,
+            },
+            Case {
+                name: "ui/language/updated",
+                notification: Notification::LanguageUpdated {
+                    language: "en".to_string(),
+                },
+                method: "ui/language/updated",
+                params: serde_json::json!({ "language": "en" }),
+                delivery: Delivery::Global,
+                thread_key: None,
+            },
+            Case {
+                name: "thread/notice",
+                notification: Notification::Notice {
+                    thread_id: "t1".into(),
+                    level: yi_agent_core::NoticeLevel::Warn,
+                    text: "该模型不支持所配推理档，已忽略".into(),
+                },
+                method: "thread/notice",
+                params: serde_json::json!({
+                    "thread_id": "t1",
+                    "level": "Warn",
+                    "text": "该模型不支持所配推理档，已忽略",
+                }),
+                delivery: Delivery::Content,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/reasoningDelta",
+                notification: Notification::ReasoningDelta {
+                    thread_id: "t1".into(),
+                    text: "thinking".into(),
+                    kind: yi_agent_core::ReasoningKind::Summary,
+                },
+                method: "thread/reasoningDelta",
+                params: serde_json::json!({
+                    "thread_id": "t1",
+                    "text": "thinking",
+                    "kind": "Summary",
+                }),
+                delivery: Delivery::Content,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/status/updated",
+                notification: Notification::ThreadStatusUpdated {
+                    thread_id: "t1".into(),
+                    status: ThreadStatus::AwaitingApproval,
+                },
+                method: "thread/status/updated",
+                params: serde_json::json!({
+                    "thread_id": "t1",
+                    "status": "awaiting_approval",
+                }),
+                delivery: Delivery::List,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "process/updated",
+                notification: Notification::ProcessUpdated {
+                    thread_id: "t1".into(),
+                    process_id: "proc_1".into(),
+                    state: "running".into(),
+                },
+                method: "process/updated",
+                params: serde_json::json!({
+                    "thread_id": "t1",
+                    "process_id": "proc_1",
+                    "state": "running",
+                }),
+                delivery: Delivery::Content,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "ui/settings/updated",
+                notification: Notification::UiSettingsUpdated {
+                    theme: "light".into(),
+                },
+                method: "ui/settings/updated",
+                params: serde_json::json!({ "theme": "light" }),
+                delivery: Delivery::Global,
+                thread_key: None,
+            },
+            Case {
+                name: "items/completed",
+                notification: Notification::ItemsCompleted {
+                    thread_id: "t1".to_string(),
+                    items: vec![Item::UserMessage {
+                        id: "user-1".to_string(),
+                        text: "hi".to_string(),
+                        attachments: Vec::new(),
+                        images: Vec::new(),
+                        links: Vec::new(),
+                    }],
+                },
+                method: "items/completed",
+                params: serde_json::json!({
+                    "thread_id": "t1",
+                    "items": [{ "type": "userMessage", "id": "user-1", "text": "hi" }],
+                }),
+                delivery: Delivery::Content,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "thread/historyReady",
+                notification: Notification::ThreadHistoryReady {
+                    thread_id: "t1".to_string(),
+                    request_token: "tok-9".to_string(),
+                },
+                method: "thread/historyReady",
+                params: serde_json::json!({ "thread_id": "t1", "request_token": "tok-9" }),
+                delivery: Delivery::Content,
+                thread_key: Some("t1"),
+            },
+            Case {
+                name: "agent/runningCount/updated",
+                notification: Notification::AgentRunningCountUpdated { count: 3 },
+                method: "agent/runningCount/updated",
+                params: serde_json::json!({ "count": 3 }),
+                delivery: Delivery::List,
+                thread_key: None,
+            },
+        ];
 
-    /// effort 变更通知的 wire 形状:`thread/reasoningEffortChanged`,参数
-    /// snake_case。与 `permissionModeChanged` 同为列表层恒推,且按 thread 路由。
-    #[test]
-    fn reasoning_effort_changed_notification_carries_method_and_effort() {
-        let n = Notification::ReasoningEffortChanged {
-            thread_id: "t1".into(),
-            effort: Some("high".into()),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/reasoningEffortChanged");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["effort"], "high");
-        assert_eq!(n.delivery(), Delivery::List);
-        assert_eq!(n.thread_key(), Some("t1"));
+        for case in &cases {
+            let v: Value =
+                serde_json::to_value(NotificationEnvelope::new(&case.notification)).unwrap();
+            assert_eq!(v["method"], case.method, "{}: method", case.name);
+            assert_eq!(v["params"], case.params, "{}: params", case.name);
+            assert_eq!(
+                case.notification.delivery(),
+                case.delivery,
+                "{}: delivery",
+                case.name
+            );
+            assert_eq!(
+                case.notification.thread_key(),
+                case.thread_key,
+                "{}: thread_key",
+                case.name
+            );
+        }
     }
 
     /// 清覆盖(`effort: None`)时 `effort` 键必须缺省,而不是显式 `null`:
@@ -2029,111 +2251,6 @@ mod tests {
             v["params"].get("effort").is_none(),
             "a cleared override must omit the field: {v}"
         );
-    }
-
-    /// 保留开关通知的 wire 形状:`thread/preserveThinkingChanged`,参数 snake_case。
-    /// 与 `reasoningEffortChanged` 同为列表层恒推,且按 thread 路由。
-    #[test]
-    fn preserve_thinking_changed_notification_carries_method_and_flag() {
-        let n = Notification::PreserveThinkingChanged {
-            thread_id: "t1".into(),
-            preserve: false,
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/preserveThinkingChanged");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["preserve"], false);
-        // 与 `reasoningEffortChanged` 同为会话元数据:必须列表层恒推,否则窗口外
-        // 会话的控件在不同客户端之间「概率性不同步」。
-        assert_eq!(n.delivery(), Delivery::List);
-        assert_eq!(n.thread_key(), Some("t1"));
-    }
-
-    /// 标题变更通知的 wire 形状:`thread/titleChanged`,参数 snake_case。
-    ///
-    /// 与 `modelChanged` / `permissionModeChanged` 同为**会话元数据**:必须列表层
-    /// 恒推,否则窗口外会话的标题在手机上「概率性不同步」;并按 thread 路由。
-    /// 它**直接携带权威标题**,客户端就地落笔,不必再拉一次 `thread/listAll`。
-    #[test]
-    fn title_changed_notification_carries_method_and_title() {
-        let n = Notification::TitleChanged {
-            thread_id: "t1".into(),
-            title: "修复登录报错".into(),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/titleChanged");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["title"], "修复登录报错");
-        assert_eq!(n.delivery(), Delivery::List);
-        assert_eq!(n.thread_key(), Some("t1"));
-    }
-
-    /// 标签变更通知的 wire 形状：`thread/tagChanged`，参数 snake_case。
-    ///
-    /// 与 `titleChanged` 同族：会话元数据、列表层恒推、按 thread 路由、直接携带
-    /// 权威值（`null` = 已清除）。窗口外会话的标签变更同样要送达，否则手机端
-    /// 「概率性不同步」。
-    #[test]
-    fn tag_changed_notification_carries_method_and_tag() {
-        let n = Notification::TagChanged {
-            thread_id: "t1".into(),
-            tag: Some("red".into()),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/tagChanged");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["tag"], "red");
-        assert_eq!(n.delivery(), Delivery::List);
-        assert_eq!(n.thread_key(), Some("t1"));
-    }
-
-    /// 分组变更通知的 wire 形状：`thread/groupsChanged`，参数 snake_case。
-    ///
-    /// 它**不带** thread_id（分组属于目录不属于某条会话），故 `thread_key()` 为
-    /// `None`，但仍在列表层恒推——它只关一个目录，不关正文流。
-    #[test]
-    fn groups_changed_notification_carries_the_workspace() {
-        let n = Notification::GroupsChanged {
-            workspace: "/p".into(),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/groupsChanged");
-        assert_eq!(v["params"]["workspace"], "/p");
-        assert_eq!(n.delivery(), Delivery::List);
-        assert_eq!(n.thread_key(), None);
-    }
-
-    /// 列表结构变更通知的 wire 形状：`thread/listChanged`，参数为空对象。
-    ///
-    /// 它与 `thread/groupsChanged` 同形：不带 thread_id（它描述的是整份列表的
-    /// 结构，不属于任何一条会话），故 `thread_key()` 为 `None`；但必须在列表层
-    /// 恒推——远端订阅客户端只订阅寥寥几条暖会话，若按内容层过滤，别的客户端
-    /// 删除/分叉/置顶后这边永远收不到信号。
-    #[test]
-    fn list_changed_notification_is_list_delivery_with_no_thread_key() {
-        let n = Notification::ListChanged {};
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/listChanged");
-        assert_eq!(v["params"], serde_json::json!({}));
-        assert_eq!(n.delivery(), Delivery::List);
-        assert_eq!(n.thread_key(), None);
-    }
-
-    /// 头像变更通知的 wire 形状：`thread/avatarChanged`，参数 snake_case，
-    /// 投递层级 `List`（与 `TagChanged` / `TitleChanged` 一致：头像展示在侧栏列表，
-    /// 未订阅该会话的远端客户端也需要同步更新），按 thread 路由。
-    #[test]
-    fn avatar_changed_notification_carries_method_and_avatar() {
-        let n = Notification::AvatarChanged {
-            thread_id: "t1".into(),
-            avatar: Some("🦊".into()),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/avatarChanged");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["avatar"], "🦊");
-        assert_eq!(n.delivery(), Delivery::List);
-        assert_eq!(n.thread_key(), Some("t1"));
     }
 
     /// 清除头像必须是**显式 null**，而不是键被省略：客户端读 `avatar === null`
@@ -2168,69 +2285,6 @@ mod tests {
         assert!(v["params"]["tag"].is_null(), "清除必须是显式 null: {v}");
     }
 
-    /// 标签显示名变更通知：**全局**帧，不属于任何 thread。
-    #[test]
-    fn tag_names_updated_notification_is_global() {
-        let mut names = std::collections::BTreeMap::new();
-        names.insert("red".to_string(), "紧急".to_string());
-        let n = Notification::TagNamesUpdated { tag_names: names };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "ui/tagNames/updated");
-        assert_eq!(v["params"]["tag_names"]["red"], "紧急");
-        assert_eq!(n.delivery(), Delivery::Global);
-        assert_eq!(n.thread_key(), None);
-    }
-
-    /// 界面语言变更通知：**全局**帧，不属于任何 thread。
-    #[test]
-    fn language_updated_notification_is_global() {
-        let n = Notification::LanguageUpdated {
-            language: "en".to_string(),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "ui/language/updated");
-        assert_eq!(v["params"]["language"], "en");
-        assert_eq!(n.delivery(), Delivery::Global);
-        assert_eq!(n.thread_key(), None);
-    }
-
-    /// 运行期告知的 wire 形状:`thread/notice`,参数 snake_case,带 level。
-    ///
-    /// 投递层级与 `item/delta` 一致为**内容层**:它描述这一次运行的走法,按 thread
-    /// 路由,不该把窗口外会话的控件刷成脏。
-    #[test]
-    fn notice_notification_carries_method_level_and_text() {
-        let n = Notification::Notice {
-            thread_id: "t1".into(),
-            level: yi_agent_core::NoticeLevel::Warn,
-            text: "该模型不支持所配推理档，已忽略".into(),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/notice");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["level"], "Warn");
-        assert_eq!(v["params"]["text"], "该模型不支持所配推理档，已忽略");
-        assert_eq!(n.delivery(), Delivery::Content);
-        assert_eq!(n.thread_key(), Some("t1"));
-    }
-
-    /// 推理增量的 wire 形状:`thread/reasoningDelta`,参数带 kind 判别。
-    #[test]
-    fn reasoning_delta_notification_carries_method_text_and_kind() {
-        let n = Notification::ReasoningDelta {
-            thread_id: "t1".into(),
-            text: "thinking".into(),
-            kind: yi_agent_core::ReasoningKind::Summary,
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/reasoningDelta");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["text"], "thinking");
-        assert_eq!(v["params"]["kind"], "Summary");
-        assert_eq!(n.delivery(), Delivery::Content);
-        assert_eq!(n.thread_key(), Some("t1"));
-    }
-
     #[test]
     fn thread_status_serializes_snake_case() {
         assert_eq!(
@@ -2245,42 +2299,6 @@ mod tests {
             serde_json::to_value(ThreadStatus::AwaitingApproval).unwrap(),
             serde_json::json!("awaiting_approval")
         );
-    }
-
-    #[test]
-    fn thread_status_notification_serializes_with_method_tag() {
-        let n = Notification::ThreadStatusUpdated {
-            thread_id: "t1".into(),
-            status: ThreadStatus::AwaitingApproval,
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "thread/status/updated");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["status"], "awaiting_approval");
-    }
-
-    #[test]
-    fn process_updated_notification_serializes_with_snake_case_params() {
-        let n = Notification::ProcessUpdated {
-            thread_id: "t1".into(),
-            process_id: "proc_1".into(),
-            state: "running".into(),
-        };
-        let v = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "process/updated");
-        assert_eq!(v["params"]["thread_id"], "t1");
-        assert_eq!(v["params"]["process_id"], "proc_1");
-        assert_eq!(v["params"]["state"], "running");
-    }
-
-    #[test]
-    fn ui_settings_notification_uses_its_wire_shape() {
-        let n = Notification::UiSettingsUpdated {
-            theme: "light".into(),
-        };
-        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], "ui/settings/updated");
-        assert_eq!(v["params"]["theme"], "light");
     }
 
     #[test]
@@ -2528,28 +2546,6 @@ mod tests {
     }
 
     #[test]
-    fn items_completed_serializes_with_method_and_params() {
-        let n = Notification::ItemsCompleted {
-            thread_id: "t1".to_string(),
-            items: vec![Item::UserMessage {
-                id: "user-1".to_string(),
-                text: "hi".to_string(),
-                attachments: Vec::new(),
-                images: Vec::new(),
-                links: Vec::new(),
-            }],
-        };
-        let v = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], serde_json::json!("items/completed"));
-        assert_eq!(v["params"]["thread_id"], serde_json::json!("t1"));
-        assert_eq!(
-            v["params"]["items"][0]["type"],
-            serde_json::json!("userMessage")
-        );
-        assert_eq!(n.thread_key(), Some("t1"));
-    }
-
-    #[test]
     fn interjection_queued_serializes_with_method_and_is_content_delivery() {
         let n = Notification::InterjectionQueued {
             thread_id: "thread-1".into(),
@@ -2565,23 +2561,6 @@ mod tests {
         assert_eq!(v["params"]["text"], "[来自项目组长] 补充一条约束");
         assert_eq!(n.thread_key(), Some("thread-1"));
         assert_eq!(n.delivery(), Delivery::Content);
-    }
-
-    /// The marker that ends the early replay phase: content delivery (so a
-    /// subscription filter applies to it like any other thread frame), keyed by
-    /// the thread, with the caller's token echoed verbatim.
-    #[test]
-    fn history_ready_notification_is_content_scoped_and_correlates() {
-        let n = Notification::ThreadHistoryReady {
-            thread_id: "t1".to_string(),
-            request_token: "tok-9".to_string(),
-        };
-        let v = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
-        assert_eq!(v["method"], serde_json::json!("thread/historyReady"));
-        assert_eq!(v["params"]["thread_id"], serde_json::json!("t1"));
-        assert_eq!(v["params"]["request_token"], serde_json::json!("tok-9"));
-        assert_eq!(n.delivery(), Delivery::Content);
-        assert_eq!(n.thread_key(), Some("t1"));
     }
 
     /// 推理遥测四帧：都带 thread 键、都走内容层按订阅过滤，且线上方法名
@@ -2653,20 +2632,5 @@ mod tests {
         assert_eq!(v["params"]["duration_ms"], serde_json::json!(18));
         assert_eq!(tool.thread_key(), Some("t1"));
         assert_eq!(tool.delivery(), Delivery::Content);
-    }
-
-    /// 全局运行中 subagent 数的变化帧：无 thread 键、走列表层恒推。
-    ///
-    /// 侧栏底部走马灯需要与「当前打开/订阅了哪条会话」无关的全局实时总数，
-    /// 所以它必须和主题、列表存在性一样恒推（`Delivery::List`），而不是按
-    /// `thread_key` 过滤的内容层。
-    #[test]
-    fn agent_running_count_updated_serializes_and_routes_to_list_delivery() {
-        let notif = Notification::AgentRunningCountUpdated { count: 3 };
-        let v = serde_json::to_value(&notif).expect("serialize");
-        assert_eq!(v["method"], "agent/runningCount/updated");
-        assert_eq!(v["params"]["count"], 3);
-        assert_eq!(notif.thread_key(), None);
-        assert_eq!(notif.delivery(), Delivery::List);
     }
 }

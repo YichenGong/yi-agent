@@ -785,55 +785,6 @@ async fn a_health_regression_is_broadcast_even_with_no_changed_keys() {
     h.shutdown().await;
 }
 
-/// The pump's start-up handshake must be baseline → subscribe → catch up.
-///
-/// Both naive orders have a real window, so the ordering is the guarantee and a
-/// source assertion is what can pin it:
-///
-/// * subscribe-then-baseline: the baseline read already returns the new content,
-///   so when `changed()` fires the comparison says "no difference" and the frame
-///   is dropped.
-/// * baseline-then-subscribe without the catch-up: `refresh()` publishes *then*
-///   notifies, so a publish that lands before the subscription is invisible to
-///   `changed()` forever.
-///
-/// Timing that window from a test would need to suspend the task between two
-/// adjacent statements, which no public API allows; asserting the sequence reads
-/// the actual guarantee instead of a proxy for it.
-#[test]
-fn the_notification_pump_subscribes_between_baseline_and_catch_up() {
-    let source = include_str!("../transport/notifications.rs");
-    let body = source
-        .split("pub(crate) async fn pump_settings_notifications(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .expect("pump_settings_notifications must exist");
-    let baseline = body
-        .find("let mut last = live.published()")
-        .expect("the pump must take a baseline before subscribing");
-    let subscribe = body
-        .find("let mut changes = live.subscribe_external()")
-        .expect("the pump must subscribe to external changes");
-    let catch_up = body
-        .find("// 补齐")
-        .expect("the pump must catch up on content published before its subscription");
-    let pump_loop = body.find("loop {").expect("the pump must loop");
-    assert!(
-        baseline < subscribe,
-        "the baseline must be read before subscribing, otherwise the first wake-up \
-         has nothing to compare against"
-    );
-    assert!(
-        subscribe < catch_up && catch_up < pump_loop,
-        "the catch-up must run after subscribing and before the loop: it is what \
-         recovers a publish that landed inside the window"
-    );
-    assert!(
-        !body[..subscribe].contains("changes.changed()"),
-        "no frame may be emitted before the baseline exists"
-    );
-}
-
 /// 本地 `settings/write` 只广播一次：观察器读到同一版本时不得再播一遍。
 ///
 /// 两个独立通道（本地提交自己播、外部观察另外播）很容易写成双播——用户在设置页

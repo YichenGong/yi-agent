@@ -1917,27 +1917,56 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_completes_item() {
-        let mut t = translator();
-        t.on_event(AgentEvent::ToolCall {
-            id: "c1".into(),
-            name: "bash".into(),
-            input: json!({}),
-        });
-        let out = t.on_event(AgentEvent::ToolResult {
-            id: "c1".into(),
-            result: ToolResult::text("ok"),
-        });
-        assert_eq!(out.len(), 1);
-        match &out[0] {
-            Notification::ItemCompleted {
-                item: Item::ToolCall { status, result, .. },
-                ..
-            } => {
-                assert!(matches!(status, ToolStatus::Completed));
-                assert_eq!(result.as_deref(), Some("ok"));
+    fn tool_result_status_and_payload() {
+        struct Case {
+            name: &'static str,
+            result: ToolResult,
+            expect_completed: bool,
+            expect_result: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "text result completes the item with the payload",
+                result: ToolResult::text("ok"),
+                expect_completed: true,
+                expect_result: Some("ok"),
+            },
+            Case {
+                name: "error result maps to failed",
+                result: ToolResult::error("nope"),
+                expect_completed: false,
+                expect_result: None,
+            },
+        ];
+        for case in cases {
+            let mut t = translator();
+            t.on_event(AgentEvent::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: json!({}),
+            });
+            let out = t.on_event(AgentEvent::ToolResult {
+                id: "c1".into(),
+                result: case.result,
+            });
+            match &out[0] {
+                Notification::ItemCompleted {
+                    item: Item::ToolCall { status, result, .. },
+                    ..
+                } => {
+                    if case.expect_completed {
+                        assert_eq!(out.len(), 1, "{}: unexpected extra emissions", case.name);
+                        assert!(matches!(status, ToolStatus::Completed), "{}", case.name);
+                        assert_eq!(result.as_deref(), case.expect_result, "{}", case.name);
+                    } else {
+                        assert!(matches!(status, ToolStatus::Failed), "{}", case.name);
+                    }
+                }
+                other => panic!(
+                    "{}: expected ItemCompleted ToolCall, got {other:?}",
+                    case.name
+                ),
             }
-            other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
         }
     }
 
@@ -2058,27 +2087,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_error_maps_to_failed() {
-        let mut t = translator();
-        t.on_event(AgentEvent::ToolCall {
-            id: "c1".into(),
-            name: "bash".into(),
-            input: json!({}),
-        });
-        let out = t.on_event(AgentEvent::ToolResult {
-            id: "c1".into(),
-            result: ToolResult::error("nope"),
-        });
-        match &out[0] {
-            Notification::ItemCompleted {
-                item: Item::ToolCall { status, .. },
-                ..
-            } => assert!(matches!(status, ToolStatus::Failed)),
-            other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn tool_output_delta_emits_item_delta() {
         let mut t = translator();
         let started = t.on_event(AgentEvent::ToolCall {
@@ -2120,45 +2128,44 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// 工具结束事件的状态映射：exit 0 → Completed，exit 非 0 与超时 → Failed。
     #[test]
-    fn tool_exit_zero_completes_item() {
-        let mut t = translator();
-        t.on_event(AgentEvent::ToolCall {
-            id: "c1".into(),
-            name: "bash".into(),
-            input: json!({}),
-        });
-        let out = t.on_event(AgentEvent::ToolExit {
-            id: "c1".into(),
-            code: Some(0),
-        });
-        match &out[0] {
-            Notification::ItemCompleted {
-                item: Item::ToolCall { status, .. },
-                ..
-            } => assert!(matches!(status, ToolStatus::Completed)),
-            other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tool_exit_nonzero_fails_item() {
-        let mut t = translator();
-        t.on_event(AgentEvent::ToolCall {
-            id: "c1".into(),
-            name: "bash".into(),
-            input: json!({}),
-        });
-        let out = t.on_event(AgentEvent::ToolExit {
-            id: "c1".into(),
-            code: Some(2),
-        });
-        match &out[0] {
-            Notification::ItemCompleted {
-                item: Item::ToolCall { status, .. },
-                ..
-            } => assert!(matches!(status, ToolStatus::Failed)),
-            other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
+    fn tool_end_events_map_to_the_expected_item_status() {
+        let cases = [
+            (
+                AgentEvent::ToolExit {
+                    id: "c1".into(),
+                    code: Some(0),
+                },
+                ToolStatus::Completed,
+            ),
+            (
+                AgentEvent::ToolExit {
+                    id: "c1".into(),
+                    code: Some(2),
+                },
+                ToolStatus::Failed,
+            ),
+            (
+                AgentEvent::ToolTimeout { id: "c1".into() },
+                ToolStatus::Failed,
+            ),
+        ];
+        for (end_event, expected) in cases {
+            let mut t = translator();
+            t.on_event(AgentEvent::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: json!({}),
+            });
+            let out = t.on_event(end_event);
+            match &out[0] {
+                Notification::ItemCompleted {
+                    item: Item::ToolCall { status, .. },
+                    ..
+                } => assert_eq!(status, &expected),
+                other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
+            }
         }
     }
 
@@ -2182,37 +2189,20 @@ mod tests {
         assert!(second.is_empty(), "already-completed tool must be a no-op");
     }
 
+    /// 正常结束与达到轮次上限都映射为 Completed（无 error）。
     #[test]
-    fn tool_timeout_fails_item() {
-        let mut t = translator();
-        t.on_event(AgentEvent::ToolCall {
-            id: "c1".into(),
-            name: "bash".into(),
-            input: json!({}),
-        });
-        let out = t.on_event(AgentEvent::ToolTimeout { id: "c1".into() });
-        match &out[0] {
-            Notification::ItemCompleted {
-                item: Item::ToolCall { status, .. },
-                ..
-            } => assert!(matches!(status, ToolStatus::Failed)),
-            other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn done_end_turn_completes() {
-        let mut t = translator();
-        let out = t.on_event(AgentEvent::Done {
-            reason: DoneReason::EndTurn,
-        });
-        assert_eq!(out.len(), 1);
-        match &out[0] {
-            Notification::TurnCompleted { status, error, .. } => {
-                assert!(matches!(status, TurnStatus::Completed));
-                assert!(error.is_none());
+    fn done_end_turn_and_max_turns_both_complete() {
+        for reason in [DoneReason::EndTurn, DoneReason::MaxTurns] {
+            let mut t = translator();
+            let out = t.on_event(AgentEvent::Done { reason });
+            assert_eq!(out.len(), 1);
+            match &out[0] {
+                Notification::TurnCompleted { status, error, .. } => {
+                    assert!(matches!(status, TurnStatus::Completed));
+                    assert!(error.is_none());
+                }
+                other => panic!("expected TurnCompleted, got {other:?}"),
             }
-            other => panic!("expected TurnCompleted, got {other:?}"),
         }
     }
 
@@ -2265,48 +2255,174 @@ mod tests {
     }
 
     #[test]
-    fn done_finalizes_open_agent_message_first() {
-        let mut t = translator();
-        t.on_event(AgentEvent::AssistantText("hello".into()));
-        let out = t.on_event(AgentEvent::Done {
-            reason: DoneReason::EndTurn,
-        });
-        assert_eq!(out.len(), 2, "expected ItemCompleted then TurnCompleted");
-        match &out[0] {
-            Notification::ItemCompleted {
-                item: Item::AgentMessage { text, .. },
-                ..
-            } => assert_eq!(text, "hello"),
-            other => panic!("expected ItemCompleted AgentMessage, got {other:?}"),
+    fn terminal_events_finalize_open_agent_message_first() {
+        #[derive(Clone, Copy)]
+        enum Expected {
+            /// Only shape is pinned, matching the original done-case assertion.
+            AnyTurnCompleted,
+            Interrupted,
+            FailedWithBoom,
         }
-        assert!(matches!(out[1], Notification::TurnCompleted { .. }));
+        struct Case {
+            name: &'static str,
+            text: &'static str,
+            event: AgentEvent,
+            expected: Expected,
+        }
+        let cases = [
+            Case {
+                name: "done finalizes open agent message first",
+                text: "hello",
+                event: AgentEvent::Done {
+                    reason: DoneReason::EndTurn,
+                },
+                expected: Expected::AnyTurnCompleted,
+            },
+            Case {
+                name: "cancelled finalizes open agent message",
+                text: "hi",
+                event: AgentEvent::Cancelled,
+                expected: Expected::Interrupted,
+            },
+            Case {
+                name: "error finalizes open agent message",
+                text: "hi",
+                event: AgentEvent::Error(AgentError::ProviderTurnAdmission("boom".into())),
+                expected: Expected::FailedWithBoom,
+            },
+        ];
+        for case in cases {
+            let mut t = translator();
+            t.on_event(AgentEvent::AssistantText(case.text.into()));
+            let out = t.on_event(case.event);
+            assert_eq!(
+                out.len(),
+                2,
+                "{}: expected ItemCompleted then TurnCompleted",
+                case.name
+            );
+            match &out[0] {
+                Notification::ItemCompleted {
+                    item: Item::AgentMessage { text, .. },
+                    ..
+                } => assert_eq!(text, case.text, "{}", case.name),
+                other => panic!(
+                    "{}: expected ItemCompleted AgentMessage, got {other:?}",
+                    case.name
+                ),
+            }
+            match (&out[1], case.expected) {
+                (Notification::TurnCompleted { .. }, Expected::AnyTurnCompleted) => {}
+                (Notification::TurnCompleted { status, .. }, Expected::Interrupted) => {
+                    assert!(
+                        matches!(status, TurnStatus::Interrupted),
+                        "{}: expected Interrupted status",
+                        case.name
+                    );
+                }
+                (Notification::TurnCompleted { status, error, .. }, Expected::FailedWithBoom) => {
+                    assert!(
+                        matches!(status, TurnStatus::Failed),
+                        "{}: expected Failed status",
+                        case.name
+                    );
+                    assert!(
+                        error.as_deref().is_some_and(|e| e.contains("boom")),
+                        "{}: error should carry the agent error text, got {error:?}",
+                        case.name
+                    );
+                }
+                (other, _) => panic!("{}: expected TurnCompleted, got {other:?}", case.name),
+            }
+        }
     }
 
+    /// `Usage` 事件 → `TokenUsage` 通知：model/input/output 透传，cache 字段有值透传、
+    /// 缺省按 0。
     #[test]
-    fn usage_emits_token_usage() {
-        let mut t = translator();
-        let usage = TokenUsage {
-            input_tokens: 3,
-            output_tokens: 5,
-            ..Default::default()
-        };
-        let out = t.on_event(AgentEvent::Usage {
-            model: "m".into(),
-            usage,
-        });
-        assert_eq!(out.len(), 1);
-        match &out[0] {
-            Notification::TokenUsage {
-                model,
-                input_tokens,
-                output_tokens,
-                ..
-            } => {
-                assert_eq!(model, "m");
-                assert_eq!(*input_tokens, 3);
-                assert_eq!(*output_tokens, 5);
+    fn usage_maps_to_token_usage_with_cache_defaults() {
+        struct Case {
+            name: &'static str,
+            usage: TokenUsage,
+            input_tokens: u32,
+            output_tokens: u32,
+            cache_creation: u32,
+            cache_read: u32,
+        }
+        let cases = [
+            Case {
+                name: "emits token usage",
+                usage: TokenUsage {
+                    input_tokens: 3,
+                    output_tokens: 5,
+                    ..Default::default()
+                },
+                input_tokens: 3,
+                output_tokens: 5,
+                cache_creation: 0,
+                cache_read: 0,
+            },
+            Case {
+                name: "carries cache tokens",
+                usage: TokenUsage {
+                    input_tokens_exclude_cache: false,
+                    input_tokens: 3,
+                    output_tokens: 5,
+                    cache_creation_input_tokens: Some(100),
+                    cache_read_input_tokens: Some(200),
+                    reasoning_tokens: None,
+                },
+                input_tokens: 3,
+                output_tokens: 5,
+                cache_creation: 100,
+                cache_read: 200,
+            },
+            Case {
+                name: "defaults missing cache tokens to zero",
+                usage: TokenUsage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    ..Default::default()
+                },
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_creation: 0,
+                cache_read: 0,
+            },
+        ];
+        for case in cases {
+            let mut t = translator();
+            let out = t.on_event(AgentEvent::Usage {
+                model: "m".into(),
+                usage: case.usage,
+            });
+            assert_eq!(
+                out.len(),
+                1,
+                "{}: usage must emit one notification",
+                case.name
+            );
+            match &out[0] {
+                Notification::TokenUsage {
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cache_creation_input_tokens,
+                    cache_read_input_tokens,
+                    ..
+                } => {
+                    assert_eq!(model, "m", "{}", case.name);
+                    assert_eq!(*input_tokens, case.input_tokens, "{}", case.name);
+                    assert_eq!(*output_tokens, case.output_tokens, "{}", case.name);
+                    assert_eq!(
+                        *cache_creation_input_tokens, case.cache_creation,
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(*cache_read_input_tokens, case.cache_read, "{}", case.name);
+                }
+                other => panic!("{}: expected TokenUsage, got {other:?}", case.name),
             }
-            other => panic!("expected TokenUsage, got {other:?}"),
         }
     }
 
@@ -2598,59 +2714,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_carries_cache_tokens() {
-        let mut t = translator();
-        let usage = TokenUsage {
-            input_tokens_exclude_cache: false,
-            input_tokens: 3,
-            output_tokens: 5,
-            cache_creation_input_tokens: Some(100),
-            cache_read_input_tokens: Some(200),
-            reasoning_tokens: None,
-        };
-        let out = t.on_event(AgentEvent::Usage {
-            model: "m".into(),
-            usage,
-        });
-        match &out[0] {
-            Notification::TokenUsage {
-                cache_creation_input_tokens,
-                cache_read_input_tokens,
-                ..
-            } => {
-                assert_eq!(*cache_creation_input_tokens, 100);
-                assert_eq!(*cache_read_input_tokens, 200);
-            }
-            other => panic!("expected TokenUsage, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn usage_missing_cache_tokens_defaults_to_zero() {
-        let mut t = translator();
-        let usage = TokenUsage {
-            input_tokens: 1,
-            output_tokens: 1,
-            ..Default::default()
-        };
-        let out = t.on_event(AgentEvent::Usage {
-            model: "m".into(),
-            usage,
-        });
-        match &out[0] {
-            Notification::TokenUsage {
-                cache_creation_input_tokens,
-                cache_read_input_tokens,
-                ..
-            } => {
-                assert_eq!(*cache_creation_input_tokens, 0);
-                assert_eq!(*cache_read_input_tokens, 0);
-            }
-            other => panic!("expected TokenUsage, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn anthropic_split_events_still_derive_a_full_prompt_total() {
         let mut t = translator();
         // message_start：input 不含缓存，标记为 true。
@@ -2858,57 +2921,67 @@ mod tests {
     }
 
     #[test]
-    fn permission_request_is_noop_in_translator() {
-        let mut t = translator();
-        let out = t.on_event(AgentEvent::PermissionRequest {
-            request_id: 1,
-            tool_name: "bash".into(),
-            tool_input: json!({}),
-            prefix_suggestion: None,
-            kind: PermissionKind::Normal,
-        });
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn permission_resolved_is_noop_in_translator() {
-        let mut t = translator();
-        let out = t.on_event(AgentEvent::PermissionResolved {
-            request_id: 1,
-            decision: yi_agent_core::permission::Decision::AllowOnce,
-        });
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn benign_events_are_noops() {
-        let mut t = translator();
-        assert!(t.on_event(AgentEvent::Start).is_empty());
-        assert!(
-            t.on_event(AgentEvent::ToolRetry { id: "c1".into() })
-                .is_empty()
-        );
-        assert!(t.on_event(AgentEvent::EstimatedPrefill(10)).is_empty());
-        assert!(
-            t.on_event(AgentEvent::AutoCompacting {
-                old_msg_count: 9,
-                new_msg_count: 3,
-            })
-            .is_empty()
-        );
-        assert!(
-            t.on_event(AgentEvent::ManualCompacted {
-                old_msg_count: 9,
-                new_msg_count: 3,
-            })
-            .is_empty()
-        );
-        assert!(
-            t.on_event(AgentEvent::ManualCompactFailed {
-                message: "nope".into(),
-            })
-            .is_empty()
-        );
+    fn noop_events_emit_nothing() {
+        struct Case {
+            name: &'static str,
+            event: AgentEvent,
+        }
+        let cases = [
+            Case {
+                name: "PermissionRequest is a no-op in translator",
+                event: AgentEvent::PermissionRequest {
+                    request_id: 1,
+                    tool_name: "bash".into(),
+                    tool_input: json!({}),
+                    prefix_suggestion: None,
+                    kind: PermissionKind::Normal,
+                },
+            },
+            Case {
+                name: "PermissionResolved is a no-op in translator",
+                event: AgentEvent::PermissionResolved {
+                    request_id: 1,
+                    decision: yi_agent_core::permission::Decision::AllowOnce,
+                },
+            },
+            Case {
+                name: "Start",
+                event: AgentEvent::Start,
+            },
+            Case {
+                name: "ToolRetry",
+                event: AgentEvent::ToolRetry { id: "c1".into() },
+            },
+            Case {
+                name: "EstimatedPrefill",
+                event: AgentEvent::EstimatedPrefill(10),
+            },
+            Case {
+                name: "AutoCompacting",
+                event: AgentEvent::AutoCompacting {
+                    old_msg_count: 9,
+                    new_msg_count: 3,
+                },
+            },
+            Case {
+                name: "ManualCompacted",
+                event: AgentEvent::ManualCompacted {
+                    old_msg_count: 9,
+                    new_msg_count: 3,
+                },
+            },
+            Case {
+                name: "ManualCompactFailed",
+                event: AgentEvent::ManualCompactFailed {
+                    message: "nope".into(),
+                },
+            },
+        ];
+        for case in cases {
+            let mut t = translator();
+            let out = t.on_event(case.event);
+            assert!(out.is_empty(), "{} must be a no-op, got {out:?}", case.name);
+        }
     }
 
     #[test]
@@ -3228,70 +3301,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn done_max_turns_completes() {
-        let mut t = translator();
-        let out = t.on_event(AgentEvent::Done {
-            reason: DoneReason::MaxTurns,
-        });
-        assert_eq!(out.len(), 1);
-        match &out[0] {
-            Notification::TurnCompleted { status, error, .. } => {
-                assert!(matches!(status, TurnStatus::Completed));
-                assert!(error.is_none());
-            }
-            other => panic!("expected TurnCompleted, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn cancelled_finalizes_open_agent_message() {
-        let mut t = translator();
-        t.on_event(AgentEvent::AssistantText("hi".into()));
-        let out = t.on_event(AgentEvent::Cancelled);
-        assert_eq!(out.len(), 2, "expected ItemCompleted then TurnCompleted");
-        match &out[0] {
-            Notification::ItemCompleted {
-                item: Item::AgentMessage { text, .. },
-                ..
-            } => assert_eq!(text, "hi"),
-            other => panic!("expected ItemCompleted AgentMessage, got {other:?}"),
-        }
-        match &out[1] {
-            Notification::TurnCompleted { status, .. } => {
-                assert!(matches!(status, TurnStatus::Interrupted));
-            }
-            other => panic!("expected TurnCompleted, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn error_finalizes_open_agent_message() {
-        let mut t = translator();
-        t.on_event(AgentEvent::AssistantText("hi".into()));
-        let out = t.on_event(AgentEvent::Error(AgentError::ProviderTurnAdmission(
-            "boom".into(),
-        )));
-        assert_eq!(out.len(), 2, "expected ItemCompleted then TurnCompleted");
-        match &out[0] {
-            Notification::ItemCompleted {
-                item: Item::AgentMessage { text, .. },
-                ..
-            } => assert_eq!(text, "hi"),
-            other => panic!("expected ItemCompleted AgentMessage, got {other:?}"),
-        }
-        match &out[1] {
-            Notification::TurnCompleted { status, error, .. } => {
-                assert!(matches!(status, TurnStatus::Failed));
-                assert!(
-                    error.as_deref().is_some_and(|e| e.contains("boom")),
-                    "error should carry the agent error text, got {error:?}"
-                );
-            }
-            other => panic!("expected TurnCompleted, got {other:?}"),
-        }
     }
 
     #[test]

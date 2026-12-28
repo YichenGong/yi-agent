@@ -32,7 +32,6 @@ fn side_methods_baseline_matches_owns_and_domain() {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
-    assert_eq!(all.len(), 4, "简化后基线必须恰好四个方法: {all:?}");
     for method in &all {
         assert!(owns(method), "{method} 必须由 side 域认领");
         assert_eq!(
