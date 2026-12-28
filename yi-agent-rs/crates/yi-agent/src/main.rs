@@ -2733,11 +2733,15 @@ fn run_headless(
 
     let agent_config =
         yi_agent_runtime::bootstrap::build_agent_config(&config, setup.system_prompt);
-    let live_settings = yi_agent_runtime::bootstrap::live_source_for(
-        &config,
-        setup.catalog.as_ref(),
-        Some(&settings_binding),
-    );
+    let live_settings = if naked {
+        yi_agent_runtime::bootstrap::live_source_for_naked(&config, Some(&settings_binding))
+    } else {
+        yi_agent_runtime::bootstrap::live_source_for(
+            &config,
+            setup.catalog.as_ref(),
+            Some(&settings_binding),
+        )
+    };
     let mcp = setup.mcp;
 
     // resume 的种子已在解析模型 / effort 时提前读过（见上）：升格崩溃残留后
@@ -6398,6 +6402,141 @@ mod tests {
         assert!(
             sp.contains("Current date:"),
             "default system_prompt should contain current date marker, got: {sp}"
+        );
+    }
+
+    /// Temp workdir that carries one project skill, so the skills catalog is
+    /// deterministic regardless of what the host instance has installed.
+    fn workdir_with_project_skill() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join(".yi-agent/skills/demo-skill");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: demo catalog entry\n---\nbody",
+        )
+        .expect("skill file");
+        dir
+    }
+
+    #[test]
+    fn build_headless_setup_system_prompt_replaces_default_and_keeps_skills_and_tools() {
+        let workdir = workdir_with_project_skill();
+        let mut config = test_config();
+        config.workdir = workdir.path().to_path_buf();
+        config.system_prompt = Some("CUSTOM-HEAD".into());
+
+        let setup = build_headless_setup(&config, false).expect("setup should succeed");
+        let sp = setup
+            .system_prompt
+            .as_ref()
+            .expect("non-naked setup must produce a system prompt");
+        let default = yi_agent_core::AgentConfig::default_system_prompt();
+        assert!(
+            sp.starts_with("CUSTOM-HEAD"),
+            "--system-prompt must replace the head, got: {sp}"
+        );
+        assert!(
+            !sp.contains(&default),
+            "--system-prompt must drop the built-in default instructions"
+        );
+        assert!(
+            !sp.contains("User-provided instructions:"),
+            "a replacement prompt is not an append, got: {sp}"
+        );
+        assert!(
+            sp.contains("Current date:"),
+            "stable tail must survive replacement, got: {sp}"
+        );
+        assert!(
+            sp.contains("## Skills"),
+            "skills catalog must survive replacement, got: {sp}"
+        );
+        assert!(
+            !setup.tools.schemas().is_empty(),
+            "tools stay on the request regardless of prompt replacement"
+        );
+    }
+
+    #[test]
+    fn build_headless_setup_append_system_prompt_keeps_default() {
+        let mut config = test_config();
+        config.append_system_prompt = Some("EXTRA-NOTE".into());
+
+        let setup = build_headless_setup(&config, false).expect("setup should succeed");
+        let sp = setup
+            .system_prompt
+            .as_ref()
+            .expect("non-naked setup must produce a system prompt");
+        let default = yi_agent_core::AgentConfig::default_system_prompt();
+        assert!(
+            sp.starts_with(&default),
+            "append must keep the built-in default head, got: {sp}"
+        );
+        assert!(
+            sp.contains("User-provided instructions:\nEXTRA-NOTE"),
+            "append segment missing, got: {sp}"
+        );
+    }
+
+    #[test]
+    fn build_headless_setup_system_and_append_prompt_compose_together() {
+        let mut config = test_config();
+        config.system_prompt = Some("CUSTOM-HEAD".into());
+        config.append_system_prompt = Some("EXTRA-NOTE".into());
+
+        let setup = build_headless_setup(&config, false).expect("setup should succeed");
+        let sp = setup
+            .system_prompt
+            .as_ref()
+            .expect("non-naked setup must produce a system prompt");
+        let default = yi_agent_core::AgentConfig::default_system_prompt();
+        assert!(
+            sp.starts_with("CUSTOM-HEAD"),
+            "replacement head must come first, got: {sp}"
+        );
+        assert!(
+            !sp.contains(&default),
+            "replacement must drop the built-in default instructions"
+        );
+        assert!(
+            sp.contains("User-provided instructions:\nEXTRA-NOTE"),
+            "append must follow the replacement head, got: {sp}"
+        );
+    }
+
+    /// `--naked` stays naked even when a prompt is supplied three ways: the live
+    /// snapshot the agent receives must never carry a system prompt.
+    #[test]
+    fn naked_live_source_ignores_cli_and_settings_system_prompt() {
+        use yi_agent_runtime::live_settings::LiveSettings;
+        use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
+        use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
+        use yi_agent_runtime::settings::store::PatchMode;
+
+        let project = tempfile::tempdir().expect("tempdir");
+        let live = LiveSettings::shared(project.path().join("settings.json"));
+        live.commit(
+            &serde_json::json!({ "agent.system_prompt": "SETTINGS-PROMPT" }),
+            PatchMode::ReplaceProvided,
+        )
+        .expect("commit settings");
+        let binding = RuntimeSettingsBinding {
+            live,
+            sources: Arc::new(FrozenRuntimeSources::default()),
+        };
+
+        let mut config = test_config();
+        config.system_prompt = Some("CLI-PROMPT".into());
+        config.append_system_prompt = Some("CLI-APPEND".into());
+
+        let source = yi_agent_runtime::bootstrap::live_source_for_naked(&config, Some(&binding))
+            .expect("naked live source");
+        let snapshot = source.snapshot().expect("snapshot");
+        assert!(
+            snapshot.system_prompt.is_none(),
+            "naked live snapshot must stay None, got: {:?}",
+            snapshot.system_prompt
         );
     }
 
