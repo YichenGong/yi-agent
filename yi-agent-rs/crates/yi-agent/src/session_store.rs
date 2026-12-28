@@ -6,12 +6,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use yi_agent_app_server::protocol::Item;
 use yi_agent_app_server::thread_store::{
-    ThreadLockError, ThreadMeta, ThreadMode, ThreadStore, ThreadWriterLock, TurnLine, TurnUsage,
-    UsageTotals, acquire_thread_lock, now_millis,
+    OpeningUserPrompt, ThreadLockError, ThreadMeta, ThreadMode, ThreadStore, ThreadWriterLock,
+    TurnLine, TurnRecordInput, UsageTotals, acquire_thread_lock, now_millis, prepare_turn_record,
 };
 use yi_agent_core::Message;
+
+use crate::turn_log::TurnLogOutput;
 
 /// 打开既有会话时的失败原因。
 ///
@@ -177,26 +178,38 @@ impl TuiSessionStore {
     }
 
     /// 一轮结束后的落盘。失败由调用方记日志，不阻断对话。
-    pub fn append_turn(
-        &self,
-        items: &[Item],
-        messages: &[Message],
-        usage: Option<TurnUsage>,
-        usage_total: Option<TurnUsage>,
-    ) -> std::io::Result<()> {
-        self.store.append_turn(
-            &self.thread_id,
-            &TurnLine::Turn {
-                items: items.to_vec(),
-                usage,
-                usage_total,
-                messages: messages.to_vec(),
-                turn_id: None,
-                started_at: None,
-                completed_at: None,
-                duration_ms: None,
-            },
-        )
+    ///
+    /// 组装统一交给 `thread_store::prepare_turn_record`：补齐队首
+    /// `Item::UserMessage`（`user-<uuid>`）、修复悬空 `tool_use`、拼
+    /// `TurnLine::Turn`，与 `app-server` 同一条口径。此前这里手拼条目，
+    /// 漏了未配对工具调用修复。
+    pub fn append_turn(&self, turn: &TurnLogOutput, messages: &[Message]) -> std::io::Result<()> {
+        let prepared = prepare_turn_record(TurnRecordInput {
+            opening_user: Some(OpeningUserPrompt {
+                item_id: format!("user-{}", uuid::Uuid::new_v4()),
+                text: &turn.prompt,
+                attachments: Vec::new(),
+                images: Vec::new(),
+                links: Vec::new(),
+            }),
+            completed_items: turn.completed_items.clone(),
+            messages: messages.to_vec(),
+            // 与 `ThreadMeta.preserve_thinking` 的默认值一致：跨轮保留思考块。
+            preserve_thinking: true,
+            usage: turn.usage.clone(),
+            usage_total: turn.usage_total.clone(),
+            turn_id: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+        });
+        if prepared.repaired_unpaired_tool_uses > 0 {
+            eprintln!(
+                "[yi-agent] repaired {} unpaired tool_use block(s) before persisting thread {}",
+                prepared.repaired_unpaired_tool_uses, self.thread_id
+            );
+        }
+        self.store.append_turn(&self.thread_id, &prepared.record)
     }
 
     /// 更新 `updated_at` 并在标题为空时用首轮 prompt 兜底。
@@ -234,13 +247,22 @@ impl TuiSessionStore {
         self.store.set_reasoning_effort(&self.thread_id, effort)
     }
 
-    /// `/clear`：删对话记录 + 清 partial + 递增 `content_epoch`。
+    /// `/clear`：删对话记录 + 清 partial + 递增 `content_epoch` + 清空
+    /// `last_item_id` 游标。
     ///
-    /// 复用既有 `truncate`——它同时做前两件事，注释里写明了这就是 `/clear`
-    /// 的持久化语义。`content_epoch` 另外递增：客户端靠它判断要不要全量重同步。
+    /// 三步顺序固定在 `ThreadStore::clear_history` 单一真源里，与 `app-server`
+    /// 的 `SessionCommand::Clear` 共用。`content_epoch` 递增让客户端全量重同步；
+    /// 游标必须清掉，否则 `thread/listAll` 继续报已被删除的 item id。
+    /// 与原先的 `?` 语义一致：`truncate` 失败直接返回，meta 收尾若有错误则返回
+    /// 第一个错误。
     pub fn clear(&self) -> std::io::Result<()> {
-        self.store.truncate(&self.thread_id)?;
-        self.store.bump_content_epoch(&self.thread_id)?;
+        let report = self.store.clear_history(&self.thread_id)?;
+        if let Some(e) = report.bump_epoch_error {
+            return Err(e);
+        }
+        if let Some(e) = report.clear_last_item_id_error {
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -341,6 +363,17 @@ mod tests {
     use super::*;
     use yi_agent_core::Role;
 
+    /// 一轮的落盘输入（无已完成条目、无用量）。用户消息由
+    /// `prepare_turn_record` 按 `prompt` 补齐，测试不再自己拼 `Item`。
+    fn turn(prompt: &str) -> TurnLogOutput {
+        TurnLogOutput {
+            prompt: prompt.to_string(),
+            completed_items: Vec::new(),
+            usage: None,
+            usage_total: None,
+        }
+    }
+
     /// 有界轮询重开一个刚刚 `drop` 过的会话。
     ///
     /// `drop` 只关掉本进程那个描述符，内核释放 `flock` 与 `close()` 之间没有
@@ -410,18 +443,11 @@ mod tests {
         .unwrap();
         let id = store.thread_id().to_string();
 
-        let items = vec![Item::UserMessage {
-            id: "u1".into(),
-            text: "hello".into(),
-            attachments: Vec::new(),
-            images: Vec::new(),
-            links: Vec::new(),
-        }];
         let messages = vec![Message {
             role: Role::User,
             content: vec![yi_agent_core::ContentBlock::Text("hello".into())],
         }];
-        store.append_turn(&items, &messages, None, None).unwrap();
+        store.append_turn(&turn("hello"), &messages).unwrap();
         store.touch("hello").unwrap();
         drop(store);
 
@@ -444,20 +470,7 @@ mod tests {
         )
         .unwrap();
         let id = store.thread_id().to_string();
-        store
-            .append_turn(
-                &[Item::UserMessage {
-                    id: "u1".into(),
-                    text: "x".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                    links: Vec::new(),
-                }],
-                &[],
-                None,
-                None,
-            )
-            .unwrap();
+        store.append_turn(&turn("x"), &[]).unwrap();
 
         store.clear().unwrap();
 
@@ -470,6 +483,46 @@ mod tests {
             .join(format!("{id}.meta.json"));
         assert!(meta_path.exists(), "meta 必须保留");
         assert_eq!(loaded.meta.content_epoch, 1, "content_epoch 必须递增");
+    }
+
+    /// `/clear` 必须把 `last_item_id` 游标也清掉。
+    ///
+    /// `app-server` 的 `SessionCommand::Clear` 早就这么做：清空后游标还指着已被
+    /// 删除的 item id，`thread/listAll` 会继续报陈旧锚点。CLI 此前只做
+    /// `truncate` + `bump_content_epoch`，漏了这一步。
+    #[test]
+    fn clear_resets_the_last_item_id_cursor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session = TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+        let id = session.thread_id().to_string();
+        session.append_turn(&turn("清空前的一轮"), &[]).unwrap();
+        session.store.set_last_item_id(&id, Some("u1")).unwrap();
+        assert_eq!(
+            session
+                .load_for_test()
+                .unwrap()
+                .meta
+                .last_item_id
+                .as_deref(),
+            Some("u1"),
+            "前置条件：清空前游标指向最后一条 item"
+        );
+
+        session.clear().unwrap();
+
+        let loaded = session.load_for_test().unwrap();
+        assert_eq!(loaded.meta.content_epoch, 1, "content_epoch 必须递增");
+        assert_eq!(
+            loaded.meta.last_item_id, None,
+            "/clear 后游标必须清空：否则 thread/listAll 继续报已被删除的 item id"
+        );
     }
 
     #[test]
@@ -577,19 +630,11 @@ mod tests {
 
         store
             .append_turn(
-                &[Item::UserMessage {
-                    id: "u1".into(),
-                    text: "first".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                    links: Vec::new(),
-                }],
+                &turn("first"),
                 &[Message {
                     role: Role::User,
                     content: vec![yi_agent_core::ContentBlock::Text("first".into())],
                 }],
-                None,
-                None,
             )
             .unwrap();
 
@@ -647,7 +692,25 @@ mod tests {
                 }],
             },
         ];
-        store.append_turn(&[], &messages, None, None).unwrap();
+        // 直接写底层 `ThreadStore`，模拟这份未修复的「老日志」：CLI 的
+        // `append_turn` 现在会在落盘前修复悬空 tool_use（见下方修复测试），
+        // 而历史日志仍然是原样，`load_seed` 的兜底截断必须依旧生效。
+        store
+            .store
+            .append_turn(
+                &store.thread_id,
+                &TurnLine::Turn {
+                    items: Vec::new(),
+                    usage: None,
+                    usage_total: None,
+                    messages,
+                    turn_id: None,
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
+                },
+            )
+            .unwrap();
 
         let seed = store.load_seed_with_meta().unwrap().messages;
         // 末尾那条孤立 tool_use 必须被丢掉：带着它发下一轮请求，API 会 400
@@ -659,6 +722,53 @@ mod tests {
             seed.len()
         );
         assert_eq!(seed[2].role, Role::User);
+    }
+
+    /// 新落盘的一轮若带悬空 `tool_use`，`append_turn` 必须当场修复：
+    /// 与 `app-server` 的 `persist_and_finish_turn` 共用
+    /// `prepare_turn_record` 的 `repair_unpaired_tool_uses`。
+    #[test]
+    fn append_turn_repairs_a_trailing_unpaired_tool_use() {
+        use yi_agent_core::ContentBlock;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+
+        let messages = vec![
+            Message::user("run it"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "tool-1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"cmd": "ls"}),
+                }],
+            },
+        ];
+        store.append_turn(&turn("run it"), &messages).unwrap();
+
+        let loaded = store.load_for_test().unwrap();
+        let last = loaded.messages.last().expect("必须有修复后的消息");
+        assert_eq!(
+            last.role,
+            Role::Tool,
+            "悬空 tool_use 必须被补一条 tool_result"
+        );
+        assert!(
+            matches!(
+                last.content.as_slice(),
+                [ContentBlock::ToolResult { tool_use_id, is_error: true, .. }]
+                    if tool_use_id == "tool-1"
+            ),
+            "必须合成 error tool_result 来配对悬空 tool_use"
+        );
     }
 
     #[test]
@@ -674,17 +784,20 @@ mod tests {
         .unwrap();
         store
             .append_turn(
-                &[],
+                &TurnLogOutput {
+                    prompt: "hi".into(),
+                    completed_items: Vec::new(),
+                    usage: Some(yi_agent_app_server::thread_store::TurnUsage {
+                        model: "m".into(),
+                        input_tokens: 100,
+                        output_tokens: 40,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 900,
+                        prompt_total_tokens: Some(1000),
+                    }),
+                    usage_total: None,
+                },
                 &[Message::user("hi")],
-                Some(yi_agent_app_server::thread_store::TurnUsage {
-                    model: "m".into(),
-                    input_tokens: 100,
-                    output_tokens: 40,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 900,
-                    prompt_total_tokens: Some(1000),
-                }),
-                None,
             )
             .unwrap();
 
@@ -710,17 +823,20 @@ mod tests {
         .unwrap();
         store
             .append_turn(
-                &[],
+                &TurnLogOutput {
+                    prompt: "hi".into(),
+                    completed_items: Vec::new(),
+                    usage: Some(yi_agent_app_server::thread_store::TurnUsage {
+                        model: "m".into(),
+                        input_tokens: 100,
+                        output_tokens: 40,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                        prompt_total_tokens: None,
+                    }),
+                    usage_total: None,
+                },
                 &[Message::user("hi")],
-                Some(yi_agent_app_server::thread_store::TurnUsage {
-                    model: "m".into(),
-                    input_tokens: 100,
-                    output_tokens: 40,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 0,
-                    prompt_total_tokens: None,
-                }),
-                None,
             )
             .unwrap();
 
@@ -777,20 +893,7 @@ mod tests {
             true,
         )
         .unwrap();
-        store
-            .append_turn(
-                &[Item::UserMessage {
-                    id: "u1".into(),
-                    text: "回放我".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                    links: Vec::new(),
-                }],
-                &[],
-                None,
-                None,
-            )
-            .unwrap();
+        store.append_turn(&turn("回放我"), &[]).unwrap();
 
         let loaded = store.load_for_replay().unwrap();
         assert_eq!(loaded.items.len(), 1, "回放要的是 items，不是 messages");
@@ -829,19 +932,11 @@ mod tests {
         .unwrap();
         store
             .append_turn(
-                &[Item::UserMessage {
-                    id: "u1".into(),
-                    text: "问".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                    links: Vec::new(),
-                }],
+                &turn("问"),
                 &[Message {
                     role: Role::User,
                     content: vec![yi_agent_core::ContentBlock::Text("问".into())],
                 }],
-                None,
-                None,
             )
             .unwrap();
         assert!(store.has_resumable_content().unwrap());
@@ -884,19 +979,11 @@ mod tests {
         .unwrap();
         store
             .append_turn(
-                &[Item::UserMessage {
-                    id: "u1".into(),
-                    text: "问".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                    links: Vec::new(),
-                }],
+                &turn("问"),
                 &[Message {
                     role: Role::User,
                     content: vec![yi_agent_core::ContentBlock::Text("问".into())],
                 }],
-                None,
-                None,
             )
             .unwrap();
         store.clear().unwrap();

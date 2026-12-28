@@ -3427,17 +3427,14 @@ fn side_events_never_reach_main_turn_log() {
     let thread_id = store.thread_id().to_string();
 
     // 主会话落一轮：只有主消息，旁问文本不在其中。
-    let main_items = vec![yi_agent_app_server::protocol::Item::UserMessage {
-        id: "user-main".into(),
-        text: "主会话的问题".into(),
-        attachments: Vec::new(),
-        images: Vec::new(),
-        links: Vec::new(),
-    }];
+    let main_turn = crate::turn_log::TurnLogOutput {
+        prompt: "主会话的问题".into(),
+        completed_items: Vec::new(),
+        usage: None,
+        usage_total: None,
+    };
     let main_messages = vec![yi_agent_core::Message::user("主会话的问题")];
-    store
-        .append_turn(&main_items, &main_messages, None, None)
-        .unwrap();
+    store.append_turn(&main_turn, &main_messages).unwrap();
 
     // 旁问走了它自己的通道（`ConversationPayload::SideItems`），
     // 这段文本只出现在旁支视图里，从不经过 `TurnLog`。

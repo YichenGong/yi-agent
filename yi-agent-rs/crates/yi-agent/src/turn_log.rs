@@ -3,9 +3,12 @@
 //! 抽出来的唯一理由是**避免第二套映射与裁剪规则**。这条链上有三个容易写错
 //! 却不显眼的地方，复制一份就等于给未来的漂移开闸：
 //!
-//! 1. 用户消息必须自己补。`Translator::on_event` 只翻译 agent 侧事件，从不
+//! 1. 用户消息必须补。`Translator::on_event` 只翻译 agent 侧事件，从不
 //!    产出 `Item::UserMessage`（`server.rs` 的 userPrompt 补齐注释同样处理）。
-//!    漏了这一步，resume 出来的会话只有回答没有问题。
+//!    漏了这一步，resume 出来的会话只有回答没有问题。补这一步统一由
+//!    `thread_store::prepare_turn_record` 负责（`TuiSessionStore::append_turn`
+//!    调用并生成 `user-<uuid>` 的 item id），本模块只把提问原文交出去，
+//!    不自己拼条目。
 //! 2. 取消路径不发 `Done`。`agent.rs` 里取消是 `truncate(keep)` → 发
 //!    `Cancelled` → `return`，所以落盘必须挂在 stream 结束上，不能挂在 `Done`。
 //! 3. `items` 全部落盘，不再按 `messages.len()` 裁剪。`messages`（发给 provider
@@ -20,6 +23,21 @@
 use yi_agent_app_server::protocol::{Item, Notification};
 use yi_agent_app_server::thread_store::TurnUsage;
 use yi_agent_app_server::translate::Translator;
+
+/// 一轮收集产出的落盘输入：提问原文、已完成条目与用量。
+///
+/// 不在这里拼 `Item::UserMessage`：统一由 `thread_store::prepare_turn_record`
+/// 在落盘时补齐，CLI 与 `app-server` 共用同一条组装口径。
+pub struct TurnLogOutput {
+    /// 本轮用户提问原文。
+    pub prompt: String,
+    /// `Translator` 产出的全部已完成条目（不含用户消息）。
+    pub completed_items: Vec<Item>,
+    /// 本轮最后一次请求的用量。
+    pub usage: Option<TurnUsage>,
+    /// 含历史在内的累计用量。
+    pub usage_total: Option<TurnUsage>,
+}
 
 /// 收集一轮的 items 与用量，结束时拼成可落盘的一轮。
 pub struct TurnLog {
@@ -142,35 +160,27 @@ impl TurnLog {
         }
     }
 
-    /// 把本轮拼成可落盘的一轮：`(items, usage, usage_total)`。
+    /// 把本轮收集结果交给落盘调用方：不在这里拼 `Item::UserMessage`。
     ///
-    /// 与 `app-server` 的 `persist_and_finish_turn` 同口径：补一条 `UserMessage`，
-    /// 再原样追加本轮 `Translator` 产出的**全部**已完成条目。**不按
-    /// `messages.len()` 裁剪**——两者单位不同（思考块、多工具调用、auto-compact
-    /// 都会让条目数远多于消息净增），裁剪只会静默丢掉用户已经看到的内容。
+    /// 与 `app-server` 的 `persist_and_finish_turn` 同口径：`TuiSessionStore::append_turn`
+    /// 把本结构交给 `thread_store::prepare_turn_record`，由后者补齐
+    /// `UserMessage` 并原样追加本轮 `Translator` 产出的**全部**已完成条目。
+    /// **不按 `messages.len()` 裁剪**——两者单位不同（思考块、多工具调用、
+    /// auto-compact 都会让条目数远多于消息净增），裁剪只会静默丢掉用户已经
+    /// 看到的内容。
     ///
     /// 返回 `None` 表示没有会话存储，调用方不必落盘。
-    pub fn finish(
-        &self,
-        prompt: &str,
-        has_store: bool,
-    ) -> Option<(Vec<Item>, Option<TurnUsage>, Option<TurnUsage>)> {
+    pub fn finish(&self, prompt: &str, has_store: bool) -> Option<TurnLogOutput> {
         if !has_store {
             return None;
         }
 
-        // 用户消息自己补：translator 不产出它。
-        let mut items: Vec<Item> = Vec::with_capacity(self.items.len() + 1);
-        items.push(Item::UserMessage {
-            id: format!("user-{}", uuid::Uuid::new_v4()),
-            text: prompt.to_string(),
-            attachments: Vec::new(),
-            images: Vec::new(),
-            links: Vec::new(),
-        });
-        items.extend(self.items.iter().cloned());
-
-        Some((items, self.usage.clone(), self.usage_total.clone()))
+        Some(TurnLogOutput {
+            prompt: prompt.to_string(),
+            completed_items: self.items.clone(),
+            usage: self.usage.clone(),
+            usage_total: self.usage_total.clone(),
+        })
     }
 }
 
@@ -187,15 +197,15 @@ mod tests {
     }
 
     #[test]
-    fn finish_always_writes_the_user_message() {
+    fn finish_carries_the_prompt_without_building_the_user_message() {
         let mut log = log_with_translator();
         log.begin_turn();
         let out = log.finish("你好", true).expect("有 store 就该落盘");
-        assert_eq!(out.0.len(), 1);
-        assert!(matches!(
-            &out.0[0],
-            Item::UserMessage { text, .. } if text == "你好"
-        ));
+        assert_eq!(out.prompt, "你好");
+        assert!(
+            out.completed_items.is_empty(),
+            "用户消息由 prepare_turn_record 统一补齐，finish 不得自己拼"
+        );
     }
 
     #[test]
@@ -214,15 +224,16 @@ mod tests {
             reason: yi_agent_core::DoneReason::EndTurn,
         });
 
-        let (items, _, _) = log.finish("问题", true).expect("有 store 必须落盘");
+        let out = log.finish("问题", true).expect("有 store 必须落盘");
+        assert_eq!(out.prompt, "问题");
+        let items = out.completed_items;
         assert_eq!(
             items.len(),
-            3,
-            "UserMessage + Thinking + AgentMessage 必须全部保留"
+            2,
+            "Thinking + AgentMessage 必须全部保留（UserMessage 由 prepare_turn_record 补齐）"
         );
-        assert!(matches!(&items[0], Item::UserMessage { text, .. } if text == "问题"));
-        assert!(matches!(&items[1], Item::Thinking { text, .. } if text == "先想一步"));
-        assert!(matches!(&items[2], Item::AgentMessage { text, .. } if text == "最终回答"));
+        assert!(matches!(&items[0], Item::Thinking { text, .. } if text == "先想一步"));
+        assert!(matches!(&items[1], Item::AgentMessage { text, .. } if text == "最终回答"));
     }
 
     #[test]
@@ -249,10 +260,11 @@ mod tests {
             reason: yi_agent_core::DoneReason::EndTurn,
         });
 
-        let (items, _, _) = log.finish("读三个文件", true).unwrap();
-        // 1 UserMessage + 3 ToolCall + 1 AgentMessage = 5
-        assert_eq!(items.len(), 5);
-        assert!(matches!(&items[4], Item::AgentMessage { text, .. } if text == "汇总完成"));
+        let out = log.finish("读三个文件", true).unwrap();
+        let items = out.completed_items;
+        // 3 ToolCall + 1 AgentMessage = 4（UserMessage 由 prepare_turn_record 补齐）
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[3], Item::AgentMessage { text, .. } if text == "汇总完成"));
     }
 
     #[test]
@@ -284,15 +296,16 @@ mod tests {
         });
         log.feed(yi_agent_core::AgentEvent::Cancelled);
 
-        let (items, _, _) = log.finish("跑命令", true).unwrap();
+        let out = log.finish("跑命令", true).unwrap();
+        let items = out.completed_items;
         assert_eq!(
             items.len(),
-            4,
-            "UserMessage + 失败的 ToolCall + AgentMessage + 被取消的 ToolCall"
+            3,
+            "失败的 ToolCall + AgentMessage + 被取消的 ToolCall（UserMessage 由 prepare_turn_record 补齐）"
         );
         assert!(
             matches!(
-                &items[1],
+                &items[0],
                 Item::ToolCall {
                     call_id,
                     status: yi_agent_app_server::protocol::ToolStatus::Failed,
@@ -301,10 +314,10 @@ mod tests {
             ),
             "本轮早先已经失败的工具调用不得被 Cancelled 误改成 Running"
         );
-        assert!(matches!(&items[2], Item::AgentMessage { text, .. } if text == "已输出一半"));
+        assert!(matches!(&items[1], Item::AgentMessage { text, .. } if text == "已输出一半"));
         assert!(
             matches!(
-                &items[3],
+                &items[2],
                 Item::ToolCall {
                     call_id,
                     status: yi_agent_app_server::protocol::ToolStatus::Running,
@@ -334,6 +347,11 @@ mod tests {
             text: "压缩后仍然说过的回答".into(),
         }];
         let out = log.finish("问", true).unwrap();
-        assert_eq!(out.0.len(), 2, "1 UserMessage + 1 AgentMessage 全部保留");
+        assert_eq!(out.prompt, "问");
+        assert_eq!(
+            out.completed_items.len(),
+            1,
+            "AgentMessage 全部保留（UserMessage 由 prepare_turn_record 补齐）"
+        );
     }
 }
