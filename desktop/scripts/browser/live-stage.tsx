@@ -35,6 +35,13 @@ import { createRoot } from "react-dom/client";
 
 import { ThreadSidebar } from "../../src/components/ThreadSidebar";
 import { ThreadDetailPanel } from "../../src/components/ThreadDetailPanel";
+import type { RpcCall } from "../../src/lib/rpcCall";
+import {
+  createInitialWorkspaceState,
+  openSingletonTab,
+  type SingletonTabKind,
+  type UseWorkspaceTabsResult,
+} from "../../src/hooks/useWorkspaceTabs";
 import type { PreviewIntervalMs, PreviewState } from "../../src/hooks/usePreviewState";
 import { DEFAULT_TAG_NAMES } from "../../src/lib/threadTags";
 import type { ProcessInfo, ThreadSummary, Workspace, WorkspaceGroup } from "../../src/lib/protocol";
@@ -174,6 +181,36 @@ const DETECTED = [
     processName: "dev-web",
   },
 ];
+
+
+/** `ThreadDetailPanel` now needs an RPC call handle; this fixture has no backend. */
+const fakeCall: RpcCall = () => Promise.reject(new Error("no rpc in fixture"));
+
+/** Static tab set for the fixture (no interactivity needed; the check script only reads DOM). */
+function stubWorkspaceTabs(
+  kinds: SingletonTabKind[],
+  active: SingletonTabKind,
+): UseWorkspaceTabsResult {
+  let state = kinds.reduce(
+    (acc, kind) => openSingletonTab(acc, kind),
+    createInitialWorkspaceState(),
+  );
+  state = openSingletonTab(state, active);
+  const activeTab = state.tabs.find((tab) => tab.id === state.activeTabId)!;
+  return {
+    tabs: state.tabs,
+    activeTab,
+    openNewTab: () => {},
+    openSingletonTab: () => {},
+    openFileTab: () => {},
+    activateTab: () => {},
+    closeTab: () => {},
+    setFileTabDirty: () => {},
+    removeSingletonTab: () => {},
+  };
+}
+
+const PREVIEW_TABS = stubWorkspaceTabs(["preview"], "preview");
 
 const noop = () => {};
 const noopAsync = async (): Promise<void> => {};
@@ -500,8 +537,10 @@ function Fixture() {
           />
           <div className="flex min-h-0 flex-1 justify-end">
             <ThreadDetailPanel
-              tab="preview"
-              onTabChange={noop}
+              workspaceTabs={PREVIEW_TABS}
+              threadId={`t-1-${s.view}-${remount}`}
+              workspaceRoot={null}
+              call={fakeCall}
               onClose={noop}
               railRows={[]}
               activeCount={0}

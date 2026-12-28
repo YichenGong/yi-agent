@@ -163,6 +163,40 @@ export function closeTab(
 }
 
 /**
+ * 移除某个单例标签（实验开关关掉时用）；与 `closeTab` 的区别只在「当前激活的
+ * 就是它」时的回退目标：优先落到仍在的「子 agent」标签，没有才按邻居规则选。
+ * - 该单例不存在：原样返回（同一引用）。
+ * - 被移除的不是当前标签：当前激活不变。
+ * - 被移除的是当前标签：有 `subagents` 就激活它，否则右邻居、再左邻居；
+ *   一个不剩时换成全新的 `new_tab` 启动器。
+ */
+export function removeSingletonTab(
+  state: ThreadWorkspaceState,
+  kind: SingletonTabKind,
+): ThreadWorkspaceState {
+  const index = state.tabs.findIndex((tab) => tab.kind === kind);
+  if (index === -1) return state;
+
+  const target = state.tabs[index];
+  const remaining = state.tabs.filter((tab) => tab.id !== target.id);
+  if (remaining.length === 0) return createInitialWorkspaceState();
+
+  if (target.id !== state.activeTabId) {
+    return { tabs: remaining, activeTabId: state.activeTabId };
+  }
+
+  const subagents = remaining.find((tab) => tab.kind === "subagents");
+  if (subagents) {
+    return { tabs: remaining, activeTabId: subagents.id };
+  }
+
+  const right = state.tabs[index + 1];
+  const left = state.tabs[index - 1];
+  const nextActive = right ?? left;
+  return { tabs: remaining, activeTabId: nextActive.id };
+}
+
+/**
  * 标记文件标签的未保存（dirty）状态；只替换目标文件标签对象，其余标签保持
  * 原引用。非文件标签、未知标签或值未变化时原样返回。
  */
@@ -195,6 +229,8 @@ export interface UseWorkspaceTabsResult {
   activateTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
   setFileTabDirty: (tabId: string, dirty: boolean) => void;
+  /** 移除指定单例标签；激活中时优先回退到「子 agent」，否则按邻居规则。 */
+  removeSingletonTab: (kind: SingletonTabKind) => void;
 }
 
 /**
@@ -252,6 +288,11 @@ export function useWorkspaceTabs(
       apply((current) => setFileTabDirty(current, tabId, dirty)),
     [apply],
   );
+  const removeSingleton = useCallback(
+    (kind: SingletonTabKind) =>
+      apply((current) => removeSingletonTab(current, kind)),
+    [apply],
+  );
 
   const activeTab =
     state.tabs.find((tab) => tab.id === state.activeTabId) ?? state.tabs[0];
@@ -265,5 +306,6 @@ export function useWorkspaceTabs(
     activateTab: focusTab,
     closeTab: removeTab,
     setFileTabDirty: markFileDirty,
+    removeSingletonTab: removeSingleton,
   };
 }

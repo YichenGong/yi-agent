@@ -23,11 +23,47 @@ import type { AgentTraceRow, ProcessInfo } from "../../src/lib/protocol";
 import type { TraceActionSnapshot } from "../../src/lib/subagentTraceActions";
 import type { TraceSubscriptionSnapshot } from "../../src/lib/subagentTraceSubscription";
 import { activeSubagentCount, type SubagentRow } from "../../src/lib/subagents";
+import type { RpcCall } from "../../src/lib/rpcCall";
+import {
+  createInitialWorkspaceState,
+  openSingletonTab,
+  type SingletonTabKind,
+  type UseWorkspaceTabsResult,
+} from "../../src/hooks/useWorkspaceTabs";
 import "../../src/index.css";
 
 type Scenario = "long" | "emptyMetadata" | "error" | "children" | "images";
 
 const THREAD = "thread-1";
+
+/** `ThreadDetailPanel` now needs an RPC call handle; this fixture has no backend. */
+const fakeCall: RpcCall = () => Promise.reject(new Error("no rpc in fixture"));
+
+/** Static tab set for the fixture (no interactivity needed; the check script only reads DOM). */
+function stubWorkspaceTabs(
+  kinds: SingletonTabKind[],
+  active: SingletonTabKind,
+): UseWorkspaceTabsResult {
+  let state = kinds.reduce(
+    (acc, kind) => openSingletonTab(acc, kind),
+    createInitialWorkspaceState(),
+  );
+  state = openSingletonTab(state, active);
+  const activeTab = state.tabs.find((tab) => tab.id === state.activeTabId)!;
+  return {
+    tabs: state.tabs,
+    activeTab,
+    openNewTab: () => {},
+    openSingletonTab: () => {},
+    openFileTab: () => {},
+    activateTab: () => {},
+    closeTab: () => {},
+    setFileTabDirty: () => {},
+    removeSingletonTab: () => {},
+  };
+}
+
+const SUBAGENT_TABS = stubWorkspaceTabs(["subagents", "diff"], "subagents");
 
 /** One trace row exactly as `IpcTraceRow` serialises it. */
 function row(eventId: number, kind: string, payload: unknown, taskId = "task-a"): AgentTraceRow {
@@ -328,8 +364,10 @@ function Fixture() {
       <div style={{ flex: 1, minWidth: 0 }} />
       <ThreadDetailPanel
         key={state.panelKey}
-        tab="subagents"
-        onTabChange={() => {}}
+        workspaceTabs={SUBAGENT_TABS}
+        threadId={THREAD}
+        workspaceRoot={null}
+        call={fakeCall}
         onClose={() => {}}
         railRows={railRows}
         activeCount={activeSubagentCount(railRows)}

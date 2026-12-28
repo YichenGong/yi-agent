@@ -29,11 +29,47 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 
 import { ThreadDetailPanel } from "../../src/components/ThreadDetailPanel";
+import type { RpcCall } from "../../src/lib/rpcCall";
+import {
+  createInitialWorkspaceState,
+  openSingletonTab,
+  type SingletonTabKind,
+  type UseWorkspaceTabsResult,
+} from "../../src/hooks/useWorkspaceTabs";
 import type { ProcessInfo } from "../../src/lib/protocol";
 import { applyTheme, type Theme } from "../../src/lib/theme";
 import "../../src/index.css";
 
 type View = "empty" | "list" | "detail" | "detailFailed";
+
+/** `ThreadDetailPanel` now needs an RPC call handle; this fixture has no backend. */
+const fakeCall: RpcCall = () => Promise.reject(new Error("no rpc in fixture"));
+
+/** Static tab set for the fixture (no interactivity needed; the check script only reads DOM). */
+function stubWorkspaceTabs(
+  kinds: SingletonTabKind[],
+  active: SingletonTabKind,
+): UseWorkspaceTabsResult {
+  let state = kinds.reduce(
+    (acc, kind) => openSingletonTab(acc, kind),
+    createInitialWorkspaceState(),
+  );
+  state = openSingletonTab(state, active);
+  const activeTab = state.tabs.find((tab) => tab.id === state.activeTabId)!;
+  return {
+    tabs: state.tabs,
+    activeTab,
+    openNewTab: () => {},
+    openSingletonTab: () => {},
+    openFileTab: () => {},
+    activateTab: () => {},
+    closeTab: () => {},
+    setFileTabDirty: () => {},
+    removeSingletonTab: () => {},
+  };
+}
+
+const PROCESS_TABS = stubWorkspaceTabs(["processes"], "processes");
 type Layout = "gallery" | "single";
 type Stream = "stdout" | "stderr";
 
@@ -277,8 +313,10 @@ function panelProps(view: View) {
     view === "detail" ? READY.process_id : view === "detailFailed" ? FAILED.process_id : null;
 
   return {
-    tab: "processes" as const,
-    onTabChange: () => {},
+    workspaceTabs: PROCESS_TABS,
+    threadId: "t-1",
+    workspaceRoot: null,
+    call: fakeCall,
     onClose: () => {},
     railRows: [],
     activeCount: 0,

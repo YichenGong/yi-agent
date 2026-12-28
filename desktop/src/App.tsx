@@ -28,6 +28,10 @@ import { usePreviewState } from "./hooks/usePreviewState";
 import { useSessionState } from "./hooks/useSessionState";
 import { useSubagentRailVersion, useThreadStoreVersion } from "./hooks/useThreadStore";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
+import {
+  useWorkspaceTabs,
+  type SingletonTabKind,
+} from "./hooks/useWorkspaceTabs";
 import { useThreadSelection } from "./hooks/useThreadSelection";
 import { useThreadMutations } from "./hooks/useThreadMutations";
 import { useComposerActions } from "./hooks/useComposerActions";
@@ -85,7 +89,6 @@ import { SubscriptionWindow } from "./lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "./lib/transcriptEviction";
 import type { UsageTotals } from "./lib/protocol";
 import type { CurrentConversation } from "./lib/currentConversation";
-import type { Tab as ThreadDetailTab } from "./components/ThreadDetailPanel";
 import type { ImageReadCall } from "./lib/useImageData";
 import type { ViewAnchor } from "./lib/viewAnchor";
 import type { Watchdog } from "./lib/syncWatchdog";
@@ -1124,6 +1127,27 @@ export default function App() {
     pairingVersion: prefs.pairingVersion,
   });
 
+  // 右侧详情栏的浏览器式多标签状态（按会话 id 隔离）。放在 `sess` 之后：它按
+  // 「此刻选中哪条会话」取桶。程序化入口（快捷键、router、`openSubagentTask` 等）
+  // 都经 `workspaceTabsRef` 调用，因为 `useWorkspaceTabs` 暴露的动作身份随每次
+  // 标签变更而变，不能进长生命周期 effect 的依赖。
+  const workspaceTabs = useWorkspaceTabs(sess.currentId);
+  const workspaceTabsRef = useRef(workspaceTabs);
+  workspaceTabsRef.current = workspaceTabs;
+  const activeWorkspaceKindRef = useRef(workspaceTabs.activeTab.kind);
+  activeWorkspaceKindRef.current = workspaceTabs.activeTab.kind;
+
+  /**
+   * 关闭实验开关时收拾对应标签：若正停在它上面，先切回「子 agent」（避免落到
+   * 空标签/启动器），再移除该单例。标签本来就不存在时什么都不做。
+   */
+  const closeFeatureTab = useCallback((kind: "inference" | "preview") => {
+    const wt = workspaceTabsRef.current;
+    if (!wt.tabs.some((tab) => tab.kind === kind)) return;
+    if (wt.activeTab.kind === kind) wt.openSingletonTab("subagents");
+    wt.removeSingletonTab(kind);
+  }, []);
+
   // 子 agent 暂留区也有自己的版本流：`useSessionState.refreshSubagents` 与
   // 通知路由都会往 `railStore` 里写，写后自行广播。挂上它，那些写入就不再需要
   // App 层的 `force` 才能上屏（`railStore` 是可变实例，读到的永远是当前值）。
@@ -1186,22 +1210,6 @@ export default function App() {
     getTelemetrySnapshot,
     () => null,
   );
-  /**
-   * `sess.detailTab` 的 ref 影子。
-   *
-   * `flagsCall` 的依赖是空的（它只闭合 ref 与稳定 setter），拿不到最新渲染帧
-   * 里的 `sess.detailTab`。关开关时「是否正停在推理 Tab」必须按**此刻**判定，
-   * 读到建回调那一刻的值会导致该切回去却不切。
-   */
-  const detailTabRef = useRef(sess.detailTab);
-  useEffect(() => {
-    detailTabRef.current = sess.detailTab;
-  }, [sess.detailTab]);
-  /**
-   * `changeDetailTab` 的 ref 影子（理由同上）：`flagsCall` 依赖为空，却在
-   * 关开关时要把 Tab 切回默认值，而切 Tab 的副作用只应有一处实现。
-   */
-  const changeDetailTabRef = useRef<(tab: ThreadDetailTab) => void>(() => {});
   /** 草稿编辑写回父会话（`useSideSession` 首问失败时要把原问题还回输入框）。 */
   const changeDraftRef = useRef<(text: string, id?: string | null) => void>(() => {});
   /**
@@ -1321,9 +1329,9 @@ export default function App() {
    */
   const openSubagentTask = useCallback(
     (threadId: string, taskId: string) => {
-      // 点卡片即回到右栏：打开栏并把 Tab 拨回「子 agent」（它可能正停在 Git Diff）。
+      // 点卡片即回到右栏：打开栏并把标签拨回「子 agent」（它可能正停在别的标签）。
       sess.setPanelOpen(true);
-      sess.setDetailTab("subagents");
+      workspaceTabsRef.current.openSingletonTab("subagents");
       // 手机端只读态下 `agent/*` 会被 `require_known_thread` 拒：先轻量激活。刻意
       // **不 await**——轨迹控制器自己会重试，等它只会让点击多一顿。
       if (isRemoteClient()) void ensureRuntimeActiveRef.current(threadId);
@@ -1357,35 +1365,22 @@ export default function App() {
   }, [trace.controller]);
 
   /**
-   * Tab 的唯一入口：离开「子 agent」先让预览/确认失效，其它副作用按目标 Tab 收尾。
+   * Tab 的唯一程序化入口：把目标单例标签打开/聚焦。
    *
-   * UI 点击、router 的程序跳转（`ui/gitDiff/focus`）都走这里；只要有一处直接调
-   * `sess.setDetailTab`，两条路的行为就会分叉。
+   * UI 点击、router 的程序跳转（`ui/gitDiff/focus`）、快捷键都走这里或面板内部
+   * 同一组 `workspaceTabs` 动作。真正的副作用（离开「子 agent」让预览失效、切到
+   * diff 时重读快照、切走进程标签收起详情等）由下面那条「活跃标签种类变化」的
+   * effect 统一处理，故 UI 点击与程序跳转不会分叉。
    */
-  const changeDetailTab = useCallback(
-    (tab: ThreadDetailTab) => {
-      trace.controller.tabChanged(tab === "subagents");
-      sess.setDetailTab(tab);
-      if (tab === "diff" && sess.currentIdRef.current !== null) {
-        void diff.loadThreadDiff(sess.currentIdRef.current, diff.diffBase);
-      }
-      // 切走进程 tab 即离开当前进程详情:留着会让详情盖住别的 tab 的列表。
-      if (tab !== "processes") {
-        proc.setOpenProcessId(null);
-        proc.setProcessOutput(null);
-      }
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    },
-    [trace.controller],
-  );
-  changeDetailTabRef.current = changeDetailTab;
+  const changeDetailTab = useCallback((tab: SingletonTabKind) => {
+    workspaceTabsRef.current.openSingletonTab(tab);
+  }, []);
 
   /**
-   * 状态栏 `tok/s` 徽章的点击动作：打开详情栏并落在「推理速度」Tab。
+   * 状态栏 `tok/s` 徽章的点击动作：打开详情栏并落在「推理速度」标签。
    *
-   * 与 `openSubagentTask` 同一形态——先开栏再切 Tab，两步都在同一个回调里，
-   * 否则用户会看到栏先闪一下默认 Tab。走 `changeDetailTab` 而不是直接
-   * `sess.setDetailTab`：Tab 的副作用只能有一处。
+   * 与 `openSubagentTask` 同一形态——先开栏再切标签，两步都在同一个回调里，
+   * 否则用户会看到栏先闪一下默认标签。
    */
   const openInferenceTab = useCallback(() => {
     sess.setPanelOpen(true);
@@ -1469,7 +1464,14 @@ export default function App() {
     // 永久卡在旧版本，而用户连回到 LIVE 的按钮都没有了。纯粹切走槽位不还原——
     // 下一次本地槽位的 `turn/start` 会由 `ensure_live_head()` 兜住。
     if (!livePreviewEnabled && prevRaw) previewRef.current.checkout(null);
-    if (detailTabRef.current === "preview") changeDetailTabRef.current("subagents");
+    // 离开 preview 标签（开关关、切远端槽位等）时切回「子 agent」，避免空面板。
+    if (activeWorkspaceKindRef.current === "preview") {
+      workspaceTabsRef.current.openSingletonTab("subagents");
+    }
+    // 用户真的关掉开关时把 preview 标签也移除（切槽位不算，保留 per-thread 记忆）。
+    if (!livePreviewEnabled && prevRaw) {
+      workspaceTabsRef.current.removeSingletonTab("preview");
+    }
   }, [effectiveLivePreviewEnabled, livePreviewEnabled]);
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
   // 见 `hooks/useDiffState.ts`。面板开合不在这里：它属会话关注点，由下面几处
@@ -1491,6 +1493,35 @@ export default function App() {
       ? (threadId: string) => ensureRuntimeActiveRef.current(threadId)
       : undefined,
   });
+  /**
+   * 活跃标签切换的唯一副作用出口。
+   *
+   * 面板 UI 直接调 `workspaceTabs` 动作（点标签、关标签、点启动器卡片），程序
+   * 入口则经 `changeDetailTab`；两边都不各自做副作用——这里只在「激活标签种类」
+   * 真的变了时收尾：
+   * - 离开「子 agent」让取消预览/确认失效，回来时恢复已选中的任务；
+   * - 离开「后台进程」收起当前进程详情，免得详情盖住别的标签；
+   * - 切到「Git Diff」重读一次快照（面板可能开着很久，快照会过期）。
+   * 首次挂载 `prev === cur`，不触发任何动作。
+   */
+  const prevActiveKindRef = useRef(workspaceTabs.activeTab.kind);
+  useEffect(() => {
+    const cur = workspaceTabs.activeTab.kind;
+    const prev = prevActiveKindRef.current;
+    if (prev === cur) return;
+    prevActiveKindRef.current = cur;
+    if (prev === "subagents") trace.controller.tabChanged(false);
+    if (cur === "subagents") trace.controller.tabChanged(true);
+    if (prev === "processes") {
+      proc.setOpenProcessId(null);
+      proc.setProcessOutput(null);
+    }
+    if (cur === "diff") {
+      const id = sess.currentIdRef.current;
+      if (id !== null) void diff.loadThreadDiff(id, diff.diffBase);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceTabs.activeTab.kind]);
   /**
    * 重读「哪些项目装了看板」。
    *
@@ -1706,16 +1737,14 @@ export default function App() {
           setInferenceTelemetryEnabled(next);
           if (!next) {
             telemetryStoreRef.current?.clearAll();
-            if (detailTabRef.current === "inference") {
-              changeDetailTabRef.current("subagents");
-            }
+            closeFeatureTab("inference");
           }
         })
         .catch(() => {
           // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
         });
     },
-    [hostCall],
+    [hostCall, closeFeatureTab],
   );
 
   /**
@@ -3055,11 +3084,9 @@ export default function App() {
     onChangeFontScale: prefs.changeFontScale,
     onStopTurn: () => stopTurn(),
     onOpenDetailTab: (tab) => {
-      if (!sess.panelOpen) {
-        sess.setPanelOpen(true);
-        if (sess.currentId) {
-          void diff.loadThreadDiff(sess.currentId, diff.diffBase);
-        }
+      sess.setPanelOpen(true);
+      if (tab === "diff" && sess.currentId) {
+        void diff.loadThreadDiff(sess.currentId, diff.diffBase);
       }
       changeDetailTab(tab);
     },
@@ -3385,7 +3412,7 @@ export default function App() {
       changeThreadEffort,
       setThreadMode,
     },
-    seams: { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem },
+    seams: { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem, hostCall },
     composer: {
       send,
       onSlashCommand,
@@ -3457,7 +3484,7 @@ export default function App() {
       panelActiveChildren,
       panelActiveProcesses,
       panelProcessStatus,
-      changeDetailTab,
+      workspaceTabs,
       closeSubagentPanel,
       openSubagentTask,
       leaveSubagentTask,

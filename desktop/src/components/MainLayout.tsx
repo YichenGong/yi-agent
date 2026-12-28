@@ -75,7 +75,7 @@ import { ApprovalDialog } from "./ApprovalDialog";
 import { ApprovalBanner } from "./ApprovalBanner";
 import { StatusBar } from "./StatusBar";
 import { ThreadDetailPanel } from "./ThreadDetailPanel";
-import type { Tab as ThreadDetailTab } from "./ThreadDetailPanel";
+import type { UseWorkspaceTabsResult } from "../hooks/useWorkspaceTabs";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
 import { ProcessStatusIcon } from "./ProcessStatusIcon";
@@ -129,6 +129,7 @@ export interface MainLayoutModel {
     kanbanCall: RpcCall;
     imageCall: ImageReadCall;
     loadFullToolItem: (itemId: string) => Promise<void>;
+    hostCall: (method: string, params: unknown) => Promise<unknown>;
   };
   composer: Pick<
     ComposerActions,
@@ -215,14 +216,14 @@ export interface MainLayoutModel {
       | undefined;
   };
 
-  /** 子 agent 详情栈与详情栏 Tab。 */
+  /** 子 agent 详情栈与详情栏标签。 */
   rail: {
     store: SubagentRailStore;
     panelRailRows: SessionState["railRows"];
     panelActiveChildren: number;
     panelActiveProcesses: number;
     panelProcessStatus: { state: "running" | "ready" };
-    changeDetailTab: (tab: ThreadDetailTab) => void;
+    workspaceTabs: UseWorkspaceTabsResult;
     closeSubagentPanel: () => void;
     openSubagentTask: (threadId: string, taskId: string) => void;
     leaveSubagentTask: () => void;
@@ -342,7 +343,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     changeThreadEffort,
     setThreadMode,
   } = model.mutations;
-  const { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem } = model.seams;
+  const { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem, hostCall } =
+    model.seams;
   const {
     send,
     onSlashCommand,
@@ -401,7 +403,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     panelActiveChildren,
     panelActiveProcesses,
     panelProcessStatus,
-    changeDetailTab,
+    workspaceTabs,
     closeSubagentPanel,
     openSubagentTask,
     leaveSubagentTask,
@@ -1347,8 +1349,10 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         */}
           {sess.currentId && sess.panelOpen && !isMobile && (
             <ThreadDetailPanel
-              tab={sess.detailTab}
-              onTabChange={changeDetailTab}
+              workspaceTabs={workspaceTabs}
+              threadId={sess.currentId}
+              workspaceRoot={current?.info?.cwd ?? null}
+              call={hostCall as RpcCall}
               onClose={() => closeSubagentPanel()}
               // 开关与快照都在这里一次性交给面板：面板本身不持有开关，
               // 也不决定何时可用——门控只有一个来源。

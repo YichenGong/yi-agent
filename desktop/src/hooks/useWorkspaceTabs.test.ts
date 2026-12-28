@@ -17,6 +17,7 @@ import {
   openFileTab,
   openNewTab,
   openSingletonTab,
+  removeSingletonTab,
   setFileTabDirty,
   useWorkspaceTabs,
   type ThreadWorkspaceState,
@@ -297,5 +298,105 @@ describe("useWorkspaceTabs", () => {
     act(() => result.current.closeTab(readmeId));
     expect(result.current.tabs.map((t) => t.kind)).toEqual(["files", "new_tab"]);
     expect(result.current.activeTab.id).toBe(filesId);
+  });
+
+  it("removeSingletonTab routes to the active thread and preserves other buckets", () => {
+    const { result, rerender } = renderHook(
+      ({ threadId }: { threadId: string }) => useWorkspaceTabs(threadId),
+      { initialProps: { threadId: "thread-rm-a" } },
+    );
+
+    act(() => {
+      result.current.openSingletonTab("inference");
+      result.current.openSingletonTab("subagents");
+    });
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["inference", "subagents"]);
+    expect(result.current.activeTab.kind).toBe("subagents");
+
+    rerender({ threadId: "thread-rm-b" });
+    act(() => result.current.openSingletonTab("preview"));
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["preview"]);
+
+    // Removing on thread A must not touch thread B's bucket.
+    rerender({ threadId: "thread-rm-a" });
+    act(() => result.current.removeSingletonTab("inference"));
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["subagents"]);
+    expect(result.current.activeTab.kind).toBe("subagents");
+
+    rerender({ threadId: "thread-rm-b" });
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["preview"]);
+    expect(result.current.activeTab.kind).toBe("preview");
+  });
+});
+
+describe("removeSingletonTab", () => {
+  it("returns the same reference when the singleton is absent", () => {
+    const state = openSingletonTab(createInitialWorkspaceState(), "subagents");
+    expect(removeSingletonTab(state, "preview")).toBe(state);
+  });
+
+  it("removes an inactive singleton without changing the active tab", () => {
+    let state = openSingletonTab(createInitialWorkspaceState(), "inference");
+    state = openSingletonTab(state, "subagents");
+    // Make inference active, then remove subagents (inactive).
+    const inference = state.tabs.find((tab) => tab.kind === "inference")!;
+    const activeBefore = activateTab(state, inference.id);
+    const next = removeSingletonTab(activeBefore, "subagents");
+    expect(next).not.toBe(activeBefore);
+    expect(kinds(next)).toEqual(["inference"]);
+    expect(next.activeTabId).toBe(inference.id);
+    // Input is not mutated.
+    expect(activeBefore.tabs).toHaveLength(2);
+  });
+
+  it("activates the remaining subagents tab when the active singleton is removed", () => {
+    let state = openSingletonTab(createInitialWorkspaceState(), "subagents");
+    state = openSingletonTab(state, "inference");
+    state = openSingletonTab(state, "preview");
+    // Active is preview; subagents and inference remain.
+    const preview = state.tabs.find((tab) => tab.kind === "preview")!;
+    expect(state.activeTabId).toBe(preview.id);
+    const next = removeSingletonTab(state, "preview");
+    const subagents = next.tabs.find((tab) => tab.kind === "subagents")!;
+    expect(kinds(next)).toEqual(["subagents", "inference"]);
+    expect(next.activeTabId).toBe(subagents.id);
+  });
+
+  it("falls back to the right or left neighbor when no subagents tab remains", () => {
+    let state = openSingletonTab(createInitialWorkspaceState(), "files");
+    state = openSingletonTab(state, "preview");
+    const files = state.tabs.find((tab) => tab.kind === "files")!;
+    const preview = state.tabs.find((tab) => tab.kind === "preview")!;
+
+    // Active is preview → removing it picks the left neighbor (files).
+    const left = removeSingletonTab(state, "preview");
+    expect(kinds(left)).toEqual(["files"]);
+    expect(left.activeTabId).toBe(files.id);
+
+    // Active is preview, remove the inactive files: active stays preview.
+    const inactive = removeSingletonTab(state, "files");
+    expect(kinds(inactive)).toEqual(["preview"]);
+    expect(inactive.activeTabId).toBe(preview.id);
+
+    // Removing the active files while preview is to its right picks the right neighbor.
+    const right = removeSingletonTab(left, "files");
+    expect(right.tabs).toHaveLength(1);
+    expect(right.tabs[0].kind).toBe("new_tab");
+    expect(right.activeTabId).toBe(right.tabs[0].id);
+
+    // Explicit right-neighbor case: [files, preview] with files active.
+    const withFilesActive = activateTab(state, files.id);
+    const rightNeighbor = removeSingletonTab(withFilesActive, "files");
+    expect(kinds(rightNeighbor)).toEqual(["preview"]);
+    expect(rightNeighbor.activeTabId).toBe(preview.id);
+  });
+
+  it("replaces the last remaining singleton with a fresh new_tab", () => {
+    const state = openSingletonTab(createInitialWorkspaceState(), "preview");
+    const next = removeSingletonTab(state, "preview");
+    expect(next.tabs).toHaveLength(1);
+    expect(next.tabs[0].kind).toBe("new_tab");
+    expect(next.tabs[0].id).not.toBe(state.tabs[0].id);
+    expect(next.activeTabId).toBe(next.tabs[0].id);
   });
 });

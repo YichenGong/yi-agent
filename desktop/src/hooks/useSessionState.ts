@@ -127,16 +127,9 @@ export function useSessionState({
   useEffect(() => {
     pinnedRef.current = pinned;
   }, [pinned]);
-  // 右侧会话详情栏的开合与当前 Tab。栏由状态栏那颗图标开合；Tab 还受两条外部
-  // 路径驱动——点子 agent 卡片（回到「子 agent」Tab 的轨迹）与模型推送的
-  // `ui/gitDiff/focus`（切到 diff）。
+  // 右侧会话详情栏的开合。栏由主区顶部拖拽条右端那颗图标开合；面板里的标签状态
+  // （浏览器式多标签）由 `useWorkspaceTabs` 按会话独立维护，不在这里。
   const [panelOpen, setPanelOpen] = useState(false);
-  // `truthy` 以外的 Tab 只由开关门控决定是否可达：`"inference"` / `"preview"`
-  // 在各自的实验开关关着时连按钮都不渲染，但类型上仍是合法目标（关开关的那一刻
-  // 要先能把它切回去）。
-  const [detailTab, setDetailTab] = useState<
-    "subagents" | "diff" | "processes" | "inference" | "preview"
-  >("subagents");
 
   /**
    * 每条会话的阅读位置。`null` = 上次离开时贴底；没有键 = 从没记过。
@@ -392,8 +385,7 @@ export function useSessionState({
     // 故在此派生一次，不在 JSX 里重复取。
     railRows: currentId ? railStore.get(currentId) : [],
     panelOpen,
-    detailTab,
-    // setters：编排者与 JSX 直接写它们（切会话收起栏、切 Tab、标题就地更新等）。
+    // setters：编排者与 JSX 直接写它们（切会话收起栏、标题就地更新等）。
     setCurrentId,
     setGroups,
     setPinned,
@@ -402,7 +394,6 @@ export function useSessionState({
     setSidebarOpen,
     toggleSidebarCollapsed,
     setPanelOpen,
-    setDetailTab,
     // refs：App 的一次性通知闭包直接读——`ui/gitDiff/focus` 认领当前会话，
     // `thread/titleChanged` 认领当前列表。子 agent 详情不再经过这里：它的归属
     // 判据在 `useSubagentTrace` 的控制器里，闭包读不到 React state 也照样安全。
