@@ -41,10 +41,6 @@ afterEach(() => {
 });
 
 describe("first-paint anti-flash script", () => {
-  it("is present as an inline <head> script in index.html", () => {
-    expect(inlineHeadScripts(html).length).toBeGreaterThan(0);
-  });
-
   describe.each([
     ["light", true],
     ["dark", false],

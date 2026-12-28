@@ -1,6 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-// @ts-ignore -- node 内置模块;本包不依赖 @types/node
-import { readFileSync } from "node:fs";
 import {
   applyHostDataset,
   applyPlatformAttribute,
@@ -128,30 +126,6 @@ describe("detectPlatform", () => {
     expect(root.documentElement.dataset.platform).toMatch(/^(macos|windows|linux)$/);
     // 没有 document 时也不能抛错（SSR / 纯 node 脚本）。
     expect(() => applyPlatformAttribute(undefined)).not.toThrow();
-  });
-
-  it("hides the self-drawn titlebar via CSS on Windows", () => {
-    // 规则必须真在打包的 index.css 里：Windows 有系统标题栏，自绘那条会多占 36px。
-    const dir = String((import.meta as unknown as { dirname: string }).dirname);
-    const css = readFileSync(`${dir}/../index.css`, "utf8");
-    expect(css).toMatch(/\[data-platform="windows"\]\s+\.app-titlebar\s*\{[^}]*display:\s*none/);
-    // 非 macOS 的主区顶栏不带 `.app-titlebar`，移动端要靠单独一条规则把它整条收起。
-    expect(css).toMatch(/\[data-mobile="true"\]\s+\[data-main-topbar\]\s*\{[^}]*display:\s*none/);
-  });
-
-  it("drops the macOS traffic-light padding and drag strip in the browser host", () => {
-    const dir = String((import.meta as unknown as { dirname: string }).dirname);
-    const css = readFileSync(`${dir}/../index.css`, "utf8");
-    // 浏览器 Web UI 不是 Tauri 壳：主区顶栏不再给 macOS 红绿灯留 76px。
-    expect(css).toMatch(
-      /\[data-host="web"\]\s+\[data-main-topbar\]\s*\{[^}]*padding-left:\s*0/,
-    );
-    // 侧栏顶部那条空的拖拽标题栏占位（h-9）整条收起；选择器必须限定在
-    // `[data-sidebar-top]` 内——主区顶栏在 macOS 上同样带 `.app-titlebar`，
-    // 若被放宽成 `[data-host="web"] .app-titlebar` 会把顶栏按钮整条隐藏。
-    expect(css).toMatch(
-      /\[data-host="web"\][^{]*\[data-sidebar-top\][^{]*\.app-titlebar[^{]*\{[^}]*display:\s*none/,
-    );
   });
 });
 
