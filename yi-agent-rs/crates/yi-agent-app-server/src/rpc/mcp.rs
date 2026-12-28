@@ -346,27 +346,22 @@ mod tests {
     }
 
     #[test]
-    fn set_rejects_a_server_scope_without_a_name() {
-        let dir = project_with_config(r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
-        let err = handle_mcp_request_at(
-            dir.path(),
-            "mcp/set",
-            &json!({"scope": "server", "enabled": false}),
-        )
-        .unwrap_err();
-        assert!(err.message.contains("name"), "got {}", err.message);
-    }
-
-    #[test]
-    fn set_rejects_an_unknown_server() {
-        let dir = project_with_config(r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
-        let err = handle_mcp_request_at(
-            dir.path(),
-            "mcp/set",
-            &json!({"scope": "server", "name": "nope", "enabled": false}),
-        )
-        .unwrap_err();
-        assert!(err.message.contains("nope"), "got {}", err.message);
+    fn set_rejects_a_server_scope_without_a_name_or_for_an_unknown_server() {
+        for (params, needle) in [
+            (json!({"scope": "server", "enabled": false}), "name"),
+            (
+                json!({"scope": "server", "name": "nope", "enabled": false}),
+                "nope",
+            ),
+        ] {
+            let dir = project_with_config(r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
+            let err = handle_mcp_request_at(dir.path(), "mcp/set", &params).unwrap_err();
+            assert!(
+                err.message.contains(needle),
+                "{params} must mention {needle}: got {}",
+                err.message
+            );
+        }
     }
 
     #[test]
