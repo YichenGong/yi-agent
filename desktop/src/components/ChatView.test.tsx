@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, cleanup, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import type { Item } from "../lib/protocol";
+import type { TranscriptWindowApi } from "../hooks/useTranscriptWindow";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
 import { Session } from "../lib/session";
 
@@ -2266,6 +2267,105 @@ describe("anchor restore with windowing", () => {
       />,
     );
     expect(mountedIds(container)).toContain("m2999");
+  });
+});
+
+describe("ChatView requestFocus for an in-window target", () => {
+  it("scrolls to an already-mounted item with a top offset of 12px and releases follow", async () => {
+    // 回归：目标条号已落在当前挂载窗口 `[win.start, win.end)` 内时，
+    // `windowApi.requestFocus` 算出的窗口区间不变，消费 `pendingJumpRef` 的
+    // effect 不会重跑——旧实现点了没有任何滚动反应（且不释放贴底跟随）。
+    // 现在必须当场 `requestRestore({ offset: 12 })` + `planLayout()`。
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+
+    const PAD = 12; // 容器 py-3
+    const ROW = 100;
+    const VIEWPORT = 400;
+    const list = Array.from({ length: 10 }, (_, i) => ({
+      type: "userMessage" as const,
+      id: `user-t${i}`,
+      text: `turn ${i}`,
+    })) as Item[];
+    const state = { scrollTop: 0, contentH: list.length * ROW };
+    const windowApiRef: { current: TranscriptWindowApi | null } = { current: null };
+    const rect = (top: number, height = 0) =>
+      ({
+        top,
+        left: 0,
+        bottom: top + height,
+        right: 0,
+        width: 0,
+        height,
+        x: 0,
+        y: top,
+        toJSON: () => {},
+      }) as DOMRect;
+
+    try {
+      const { container, rerender } = render(
+        <ChatView
+          items={list}
+          error={null}
+          threadId="t-in-window"
+          windowApiRef={windowApiRef}
+        />,
+      );
+      const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+      Object.defineProperty(scroller, "scrollHeight", {
+        configurable: true,
+        get: () => state.contentH + PAD * 2,
+      });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => VIEWPORT });
+      Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get: () => state.scrollTop,
+        set: (v: number) => {
+          state.scrollTop = Math.max(0, Math.min(v, state.contentH + PAD * 2 - VIEWPORT));
+        },
+      });
+      scroller.getBoundingClientRect = () => rect(0, VIEWPORT);
+      const rows = Array.from(scroller.querySelectorAll<HTMLElement>("[data-item-id]"));
+      // 短会话全挂载：10 条都在 DOM 里。
+      expect(rows.map((n) => n.dataset.itemId)).toEqual(list.map((it) => it.id));
+      rows.forEach((row, idx) => {
+        row.getBoundingClientRect = () => rect(PAD + idx * ROW - state.scrollTop, ROW);
+      });
+
+      // 让首帧的 rAF 驱动窗口与贴底落定：短会话全挂载且处于贴底跟随态。
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(windowApiRef.current).not.toBeNull();
+      expect(state.scrollTop).toBe(list.length * ROW + PAD * 2 - VIEWPORT);
+
+      act(() => {
+        windowApiRef.current?.requestFocus({ index: 2, before: 20, after: 60 });
+      });
+
+      // 目标行内容坐标 = py-3(12) + 2 * 100 = 212；offset 12 → scrollTop 200。
+      expect(state.scrollTop).toBe(PAD + 2 * ROW - 12);
+      // 该行顶边留在离视口顶 12px 的呼吸间距上，而不是贴死视口顶。
+      expect(rows[2].getBoundingClientRect().top).toBe(12);
+
+      // 跟随已释放：内容继续变高时不能把视口拽回底部。
+      state.contentH += 300;
+      await act(async () => {
+        rerender(
+          <ChatView
+            items={list}
+            error={null}
+            threadId="t-in-window"
+            textVersion={1}
+            windowApiRef={windowApiRef}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(state.scrollTop).toBe(PAD + 2 * ROW - 12);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

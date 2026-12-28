@@ -363,6 +363,16 @@ export const zhShell = {
   "chat.turnProcess.stepsMeta": "{count} 次工具调用",
   "chat.turnProcess.toggleAria": "展开或收起执行过程",
 
+  // —— 对话轮次时间线（Turn Milestone Rail） ——
+  "chat.milestones.navAria": "对话轮次时间线",
+  "chat.milestones.header": "对话时间线 · 共 {count} 轮",
+  "chat.milestones.jumpLatest": "最新",
+  "chat.milestones.jumpLatestAria": "跳转到上一次交互",
+  "chat.milestones.latestBadge": "最新",
+  "chat.milestones.attachmentFallback": "[附件消息]",
+  "chat.milestones.olderHint": "更早对话需向上滚动加载",
+  "chat.milestones.itemAria": "跳转到第 {ordinal} 轮：{preview}",
+
   // ══════════════════════════════════════════════════════════════════════════
   // input.* —— 输入区、模型 / 档位选择、附件 chip
   // ══════════════════════════════════════════════════════════════════════════
