@@ -431,11 +431,13 @@ fn read_one_frame(io: &mut impl ProbeIo, deadline: Instant) -> Result<Vec<u8>, C
 
 #[cfg(test)]
 mod tests {
+    /// 表驱动用例：`(case 名, 地址, 错误断言)`，失败消息必须带上 case 名。
+    type ConnectCase = (&'static str, PathBuf, fn(&str, ClientError));
+
     use super::*;
     use std::io::{BufRead as _, Write as _};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn short_root(prefix: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -444,39 +446,72 @@ mod tests {
             .expect("short temp root")
     }
 
-    /// 反复连接，直到内核 backlog 拒绝为止。
     #[test]
-    fn nul_is_rejected_before_connect() {
+    fn invalid_addresses_are_rejected_before_connect() {
         use std::os::unix::ffi::OsStringExt;
-        let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/a\0b".to_vec()));
-        let error = connect_before(&path, Instant::now() + Duration::from_secs(1))
-            .expect_err("NUL must be rejected");
-        match error {
-            ClientError::Io(error) => assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput),
-            other => panic!("expected InvalidInput, got {other:?}"),
+
+        let cases: &[ConnectCase] = &[
+            (
+                "nul_byte",
+                PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/a\0b".to_vec())),
+                |name, error| match error {
+                    ClientError::Io(error) => assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidInput,
+                        "case `{name}`"
+                    ),
+                    other => panic!("case `{name}`: expected InvalidInput, got {other:?}"),
+                },
+            ),
+            (
+                "too_long",
+                PathBuf::from("/".repeat(0)).join("x".repeat(200)),
+                |name, error| {
+                    assert!(
+                        matches!(error, ClientError::Io(_)),
+                        "case `{name}`: {error:?}"
+                    )
+                },
+            ),
+        ];
+        for (name, path, check) in cases {
+            let error = connect_before(path, Instant::now() + Duration::from_secs(1))
+                .expect_err("invalid address must be rejected before connect");
+            check(name, error);
         }
     }
 
+    /// 连接阶段的两类真实场景都必须**有界**：
+    /// 正常 backlog 在 deadline 内成功；满 backlog 要么重试到 deadline 报
+    /// `Timeout(Connect)`，要么被内核直接拒绝（macOS `listen(1)` 常见）报
+    /// `Io(ConnectionRefused)`——都不允许无限阻塞或误判成功。
     #[test]
-    fn too_long_is_rejected_before_connect() {
-        let path = std::path::PathBuf::from("/".repeat(0)).join("x".repeat(200));
-        let error = connect_before(&path, Instant::now() + Duration::from_secs(1))
-            .expect_err("oversized path must be rejected");
-        assert!(matches!(error, ClientError::Io(_)), "{error:?}");
-    }
+    fn connect_obeys_deadline_across_backlog_states() {
+        // 正常 backlog：connect 必须在 deadline 内成功。
+        {
+            let root = short_root("kd-ok");
+            let path = root.path().join("s.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let _accept = std::thread::spawn(move || {
+                let _ = listener.accept();
+            });
+            let outcome = connect_once(
+                path.as_os_str().as_bytes(),
+                Instant::now() + Duration::from_secs(2),
+            );
+            assert!(
+                outcome.is_ok(),
+                "case `normal_backlog`: connect must succeed"
+            );
+        }
 
-    #[test]
-    fn connect_backlog_obeys_deadline() {
-        use std::os::fd::AsRawFd;
-
+        // 满 backlog。
         let root = short_root("kd-backlog");
         let path = root.path().join("s.sock");
-        // 手工 bind + listen(1)：默认 backlog 在 macOS 上会被内核抬到几十，
-        // 想稳定撞满队列就必须自己给一个极小的值。
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let rc = unsafe { libc::listen(listener.as_raw_fd(), 1) };
-        assert_eq!(rc, 0, "listen(1) must succeed");
+        assert_eq!(rc, 0, "case `full_backlog`: listen(1) must succeed");
 
         // 填满 backlog，并保持这些连接存活（不 shutdown、不 drop）。
         let mut held = Vec::new();
@@ -488,67 +523,107 @@ mod tests {
         }
         assert!(
             !held.is_empty(),
-            "precondition: at least one connection fits"
+            "case `full_backlog`: precondition: at least one connection fits"
         );
 
-        // 满队列的两种真实表现都必须被**有界**处理：
-        //  * 内核把连接挂起 -> 重试到 deadline，报 Timeout(Connect)；
-        //  * 内核直接拒绝（macOS listen(1) 常见）-> 立即报 Io(ConnectionRefused)。
-        // 两者都不允许无限阻塞，也不允许被误当成成功。
         let started = Instant::now();
         let outcome = connect_before(&path, started + Duration::from_millis(100));
         let elapsed = started.elapsed();
         match outcome {
             Err(ClientError::Timeout { stage }) => {
-                assert_eq!(stage, ProbeStage::Connect, "超时必须标在 connect 阶段");
+                assert_eq!(
+                    stage,
+                    ProbeStage::Connect,
+                    "case `full_backlog`: 超时必须标在 connect 阶段"
+                );
             }
             Err(ClientError::Io(error))
                 if error.kind() == std::io::ErrorKind::ConnectionRefused =>
             {
                 // 内核直接拒绝同样是「队列满」的有界结果。
             }
-            other => panic!("queue not saturated ({} held), got {other:?}", held.len()),
+            other => panic!(
+                "case `full_backlog`: queue not saturated ({} held), got {other:?}",
+                held.len()
+            ),
         }
-        assert!(elapsed < Duration::from_secs(1), "elapsed {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "case `full_backlog`: elapsed {elapsed:?}"
+        );
         drop(held);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn connect_retries_keep_original_deadline() {
-        // 注入式：第一次 EAGAIN，第二次成功，并记录两次拿到的 deadline 相同。
-        let root = short_root("kd-retry");
-        let path = root.path().join("s.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let _accept = std::thread::spawn(move || {
-            let _ = listener.accept();
-        });
-        let calls = AtomicUsize::new(0);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let first = connect_once(path.as_os_str().as_bytes(), deadline);
-        // 真实 connect 在正常 backlog 下直接成功；证明申请的是同一个 deadline。
-        assert!(first.is_ok(), "normal connect must succeed");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
+    fn poll_wait_matrix_obeys_deadline_and_error_contract() {
+        let deadline = Instant::now() + Duration::from_secs(1);
 
-    #[test]
-    fn poll_eintr_keeps_deadline() {
-        let deadline = Instant::now() + Duration::from_millis(80);
+        // poll 先返回 0（无事发生），下一次就绪 -> 返回 revents 并重试一次。
         let mut calls = 0;
+        let revents = wait_ready_with(0, libc::POLLIN, deadline, ProbeStage::Read, |_, _, _| {
+            calls += 1;
+            if calls == 1 { Ok(0) } else { Ok(libc::POLLIN) }
+        })
+        .expect("case `zero_then_ready`");
+        assert_eq!(revents, libc::POLLIN, "case `zero_then_ready`: revents");
+        assert_eq!(calls, 2, "case `zero_then_ready`: calls");
+
+        // poll 一直返回 0（对端活着但永远不说话）：必须在原 deadline 截止。
+        let started = Instant::now();
         let outcome = wait_ready_with(
             0,
             libc::POLLIN,
-            deadline,
+            Instant::now() + Duration::from_millis(60),
+            ProbeStage::Read,
+            |_, _, _| Ok(0),
+        );
+        match outcome {
+            Err(ClientError::Timeout { stage }) => {
+                assert_eq!(stage, ProbeStage::Read, "case `never_ready`: stage")
+            }
+            other => panic!("case `never_ready`: expected Timeout(Read), got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "case `never_ready`: elapsed {:?}",
+            started.elapsed()
+        );
+
+        // EINTR 必须重试，而不是当成就绪；仍受原 deadline 约束。
+        let mut eintr_calls = 0;
+        let outcome = wait_ready_with(
+            0,
+            libc::POLLIN,
+            Instant::now() + Duration::from_millis(80),
             ProbeStage::Connect,
-            |_fd, _events, _ms| {
-                calls += 1;
+            |_, _, _| {
+                eintr_calls += 1;
                 Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
             },
         );
-        assert!(calls > 1, "EINTR must be retried, not treated as ready");
+        assert!(
+            eintr_calls > 1,
+            "case `eintr`: EINTR must be retried, not treated as ready"
+        );
         match outcome {
-            Err(ClientError::Timeout { stage }) => assert_eq!(stage, ProbeStage::Connect),
-            other => panic!("expected Timeout(Connect), got {other:?}"),
+            Err(ClientError::Timeout { stage }) => {
+                assert_eq!(stage, ProbeStage::Connect, "case `eintr`: stage")
+            }
+            other => panic!("case `eintr`: expected Timeout(Connect), got {other:?}"),
+        }
+
+        // POLLNVAL 是损坏的 fd，必须映射为 InvalidInput。
+        let outcome = wait_ready_with(0, libc::POLLIN, deadline, ProbeStage::Read, |_, _, _| {
+            Ok(libc::POLLNVAL)
+        });
+        match outcome {
+            Err(ClientError::Io(error)) => assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "case `pollnval`"
+            ),
+            other => panic!("case `pollnval`: expected InvalidInput, got {other:?}"),
         }
     }
 
@@ -597,39 +672,6 @@ mod tests {
             after, before,
             "descriptor leak: {before} -> {after} after 30 failed attempts"
         );
-    }
-
-    #[test]
-    fn poll_zero_then_ready_returns_revents() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut calls = 0;
-        let revents = wait_ready_with(
-            0,
-            libc::POLLIN,
-            deadline,
-            ProbeStage::Read,
-            |_fd, _events, _ms| {
-                calls += 1;
-                if calls == 1 { Ok(0) } else { Ok(libc::POLLIN) }
-            },
-        )
-        .unwrap();
-        assert_eq!(revents, libc::POLLIN);
-        assert_eq!(calls, 2);
-    }
-
-    /// poll 一直返回 0（没有任何事件）时也必须在原 deadline 截止：
-    /// 这是「对端活着但永远不说话」的最小复现。
-    #[test]
-    fn poll_that_never_gets_ready_times_out() {
-        let deadline = Instant::now() + Duration::from_millis(60);
-        let started = Instant::now();
-        let outcome = wait_ready_with(0, libc::POLLIN, deadline, ProbeStage::Read, |_, _, _| Ok(0));
-        match outcome {
-            Err(ClientError::Timeout { stage }) => assert_eq!(stage, ProbeStage::Read),
-            other => panic!("expected Timeout(Read), got {other:?}"),
-        }
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// 部分写 + EINTR：必须写满整个 request，且所有 wait 用的是同一个 deadline。
@@ -820,24 +862,6 @@ mod tests {
                 eprintln!("KANBAN_SIGPIPE_RESULT=other {other:?}");
                 std::process::exit(3);
             }
-        }
-    }
-
-    #[test]
-    fn pollnval_is_invalid_input() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let outcome = wait_ready_with(
-            0,
-            libc::POLLIN,
-            deadline,
-            ProbeStage::Read,
-            |_fd, _events, _ms| Ok(libc::POLLNVAL),
-        );
-        match outcome {
-            Err(ClientError::Io(error)) => {
-                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput)
-            }
-            other => panic!("expected InvalidInput, got {other:?}"),
         }
     }
 }

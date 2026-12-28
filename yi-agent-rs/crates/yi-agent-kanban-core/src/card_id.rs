@@ -47,27 +47,66 @@ pub fn card_id_for(spec: &str, plan: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::card_id_for;
+    use super::{card_id_for, merge_card_id_for};
 
+    /// slug 规则：只留 ASCII 字母数字、折叠为 `-`、去首尾 `-`；非法输入回落到 `card`。
     #[test]
-    fn derives_the_id_from_both_file_stems() {
-        assert_eq!(
-            card_id_for("docs/a.spec.md", "docs/a.plan.md"),
-            "a-spec-a-plan"
-        );
-    }
+    fn slug_rules_derive_the_same_id_on_both_ends() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "derives_the_id_from_both_file_stems",
+                "docs/a.spec.md",
+                "docs/a.plan.md",
+                "a-spec-a-plan",
+            ),
+            (
+                "slugs_punctuation_and_case",
+                "My Spec.md",
+                "My Plan.md",
+                "my-spec-my-plan",
+            ),
+            (
+                "stripes_directories_and_extension",
+                "/tmp/x/2026-10-01-foo.md",
+                "/tmp/y/2026-10-01-foo-plan.md",
+                "2026-10-01-foo-2026-10-01-foo-plan",
+            ),
+            (
+                "falls_back_to_card_when_nothing_usable_remains",
+                "",
+                "",
+                "card",
+            ),
+        ];
+        for (name, spec, plan, expected) in cases {
+            assert_eq!(
+                card_id_for(spec, plan),
+                *expected,
+                "case `{name}`: card_id_for({spec:?}, {plan:?})"
+            );
+        }
 
-    #[test]
-    fn slugs_punctuation_and_case() {
-        assert_eq!(card_id_for("My Spec.md", "My Plan.md"), "my-spec-my-plan");
-    }
-
-    #[test]
-    fn stripes_directories_and_extension() {
-        assert_eq!(
-            card_id_for("/tmp/x/2026-10-01-foo.md", "/tmp/y/2026-10-01-foo-plan.md"),
-            "2026-10-01-foo-2026-10-01-foo-plan"
-        );
+        let merge_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "merge_id_from_source_and_base",
+                "kanban/card-1",
+                "main",
+                "merge-kanban-card-1-into-main",
+            ),
+            (
+                "merge_id_slugs_case_and_punctuation",
+                "Feature/X",
+                "release-2",
+                "merge-feature-x-into-release-2",
+            ),
+        ];
+        for (name, source, base, expected) in merge_cases {
+            assert_eq!(
+                merge_card_id_for(source, base),
+                *expected,
+                "case `{name}`: merge_card_id_for({source:?}, {base:?})"
+            );
+        }
     }
 
     /// 与宿主共享的样例。`yi-agent-app-server` 的
@@ -78,23 +117,6 @@ mod tests {
         assert_eq!(
             card_id_for("docs/a-feature.spec.md", "docs/a-feature.plan.md"),
             "a-feature-spec-a-feature-plan"
-        );
-    }
-
-    #[test]
-    fn falls_back_to_card_when_nothing_usable_remains() {
-        assert_eq!(card_id_for("", ""), "card");
-    }
-
-    #[test]
-    fn builds_a_merge_id_from_source_and_base() {
-        assert_eq!(
-            super::merge_card_id_for("kanban/card-1", "main"),
-            "merge-kanban-card-1-into-main"
-        );
-        assert_eq!(
-            super::merge_card_id_for("Feature/X", "release-2"),
-            "merge-feature-x-into-release-2"
         );
     }
 }

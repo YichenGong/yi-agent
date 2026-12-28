@@ -613,6 +613,9 @@ fn decode_window(value: &serde_json::Value) -> Result<ConcurrencyWindow, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 表驱动用例：`(case 名, 驱动闭包)`，失败消息必须带上 case 名。
+    type CaseFn = (&'static str, fn(&str));
     use chrono::{TimeZone, Timelike};
     use std::path::Path;
 
@@ -646,44 +649,93 @@ max_tasks = 10
 "#;
 
     #[test]
-    fn workday_daytime_is_three() {
+    fn workday_and_weekend_windows_follow_the_spec_config() {
         let calendar = ConcurrencyCalendar::from_toml(SPEC_CONFIG).unwrap();
-        assert_eq!(calendar.limit_at(at(10, 1, 9, 0)), 3);
-        assert_eq!(calendar.limit_at(at(10, 1, 12, 30)), 3);
-        assert_eq!(calendar.limit_at(at(10, 1, 23, 59)), 3);
+        let cases: &[(&str, u32, u32, u32, u32, u16)] = &[
+            // 2026-10-01 是周四，2026-10-03 是周六，2026-10-04 是周日。
+            ("workday_daytime_is_three", 10, 1, 9, 0, 3),
+            ("workday_daytime_is_three", 10, 1, 12, 30, 3),
+            ("workday_daytime_is_three", 10, 1, 23, 59, 3),
+            ("workday_early_morning_is_ten", 10, 1, 0, 0, 10),
+            ("workday_early_morning_is_ten", 10, 1, 8, 59, 10),
+            (
+                "the_0900_boundary_is_exclusive_on_the_early_side",
+                10,
+                1,
+                8,
+                59,
+                10,
+            ),
+            (
+                "the_0900_boundary_is_exclusive_on_the_early_side",
+                10,
+                1,
+                9,
+                0,
+                3,
+            ),
+            ("weekends_are_ten_all_day", 10, 3, 3, 0, 10),
+            ("weekends_are_ten_all_day", 10, 3, 14, 0, 10),
+            ("weekends_are_ten_all_day", 10, 4, 14, 0, 10),
+        ];
+        for (name, month, day, hour, minute, expected) in cases {
+            assert_eq!(
+                calendar.limit_at(at(*month, *day, *hour, *minute)),
+                *expected,
+                "case `{name}`: 2026-{month:02}-{day:02} {hour:02}:{minute:02}"
+            );
+        }
     }
 
     #[test]
-    fn workday_early_morning_is_ten() {
-        let calendar = ConcurrencyCalendar::from_toml(SPEC_CONFIG).unwrap();
-        assert_eq!(calendar.limit_at(at(10, 1, 0, 0)), 10);
-        assert_eq!(calendar.limit_at(at(10, 1, 8, 59)), 10);
+    fn calendar_defaults_match_builtin_values_and_can_be_overridden() {
+        let cases: &[CaseFn] = &[
+            ("no_windows_falls_back_to_default_max_tasks", |name| {
+                let calendar = ConcurrencyCalendar::from_toml("default_max_tasks = 7").unwrap();
+                assert_eq!(calendar.limit_at(at(10, 1, 12, 0)), 7, "case `{name}`");
+            }),
+            ("interval_secs_defaults_to_ten", |name| {
+                let calendar = ConcurrencyCalendar::from_toml("default_max_tasks = 3").unwrap();
+                assert_eq!(
+                    calendar.interval_secs, DEFAULT_INTERVAL_SECS,
+                    "case `{name}`"
+                );
+            }),
+            (
+                "archive_grace_defaults_to_24_and_can_be_overridden",
+                |name| {
+                    assert_eq!(
+                        ConcurrencyCalendar::default().archive_grace_hours,
+                        DEFAULT_ARCHIVE_GRACE_HOURS,
+                        "case `{name}`: default"
+                    );
+                    let c = ConcurrencyCalendar::from_toml(
+                        "default_max_tasks = 3\narchive_grace_hours = 0\n",
+                    )
+                    .unwrap();
+                    assert_eq!(c.archive_grace_hours, 0, "case `{name}`: 0 = 立即归档");
+                },
+            ),
+            (
+                "instance_wait_defaults_to_ten_and_can_be_overridden",
+                |name| {
+                    assert_eq!(
+                        ConcurrencyCalendar::default().instance_wait_secs,
+                        10,
+                        "case `{name}`: default"
+                    );
+                    let c = ConcurrencyCalendar::from_toml("instance_wait_secs = 0\n").unwrap();
+                    assert_eq!(c.instance_wait_secs, 0, "case `{name}`: override");
+                },
+            ),
+        ];
+        for (name, run) in cases {
+            run(name);
+        }
     }
 
     #[test]
-    fn the_0900_boundary_is_exclusive_on_the_early_side() {
-        let calendar = ConcurrencyCalendar::from_toml(SPEC_CONFIG).unwrap();
-        assert_eq!(calendar.limit_at(at(10, 1, 8, 59)), 10);
-        assert_eq!(calendar.limit_at(at(10, 1, 9, 0)), 3);
-    }
-
-    #[test]
-    fn weekends_are_ten_all_day() {
-        let calendar = ConcurrencyCalendar::from_toml(SPEC_CONFIG).unwrap();
-        // 2026-10-03 is a Saturday, 2026-10-04 a Sunday.
-        assert_eq!(calendar.limit_at(at(10, 3, 3, 0)), 10);
-        assert_eq!(calendar.limit_at(at(10, 3, 14, 0)), 10);
-        assert_eq!(calendar.limit_at(at(10, 4, 14, 0)), 10);
-    }
-
-    #[test]
-    fn a_calendar_without_windows_falls_back_to_the_default() {
-        let calendar = ConcurrencyCalendar::from_toml("default_max_tasks = 7").unwrap();
-        assert_eq!(calendar.limit_at(at(10, 1, 12, 0)), 7);
-    }
-
-    #[test]
-    fn prefers_the_new_calendar_file_over_the_legacy_name() {
+    fn project_calendar_file_prefers_new_name_then_legacy() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("kanban.toml"), "default_max_tasks = 3\n").unwrap();
         std::fs::write(
@@ -693,56 +745,115 @@ max_tasks = 10
         .unwrap();
         assert_eq!(
             ConcurrencyCalendar::load_project(dir.path()).default_max_tasks,
-            10
+            10,
+            "case `prefers_new_name`: superpowers-kanban.toml wins over kanban.toml"
         );
-    }
 
-    #[test]
-    fn falls_back_to_the_legacy_calendar_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("kanban.toml"), "default_max_tasks = 3\n").unwrap();
+        let legacy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            legacy_dir.path().join("kanban.toml"),
+            "default_max_tasks = 3\n",
+        )
+        .unwrap();
         assert_eq!(
-            ConcurrencyCalendar::load_project(dir.path()).default_max_tasks,
-            3
+            ConcurrencyCalendar::load_project(legacy_dir.path()).default_max_tasks,
+            3,
+            "case `falls_back_to_legacy`: kanban.toml is read when the new file is absent"
         );
     }
 
     #[test]
-    fn broken_toml_is_rejected_by_from_toml() {
-        assert!(ConcurrencyCalendar::from_toml("this is not toml = = =").is_err());
-    }
+    fn unreadable_calendar_falls_back_to_the_conservative_default() {
+        assert!(
+            ConcurrencyCalendar::from_toml("this is not toml = = =").is_err(),
+            "case `broken_toml_is_rejected`: from_toml must reject broken TOML"
+        );
 
-    #[test]
-    fn a_broken_file_loads_the_conservative_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kanban.toml");
         std::fs::write(&path, "this is not toml = = =").unwrap();
-        let calendar = ConcurrencyCalendar::load_or_default(&path);
-        assert_eq!(calendar.limit_at(at(10, 1, 12, 0)), 3);
-        assert_eq!(calendar.default_max_tasks, 3);
+        let broken = ConcurrencyCalendar::load_or_default(&path);
+        assert_eq!(
+            broken.default_max_tasks, 3,
+            "case `broken_file_loads_default`: default_max_tasks"
+        );
+        assert_eq!(
+            broken.limit_at(at(10, 1, 12, 0)),
+            3,
+            "case `broken_file_loads_default`: limit_at"
+        );
+
+        let missing = ConcurrencyCalendar::load_or_default(Path::new("/nonexistent/kanban.toml"));
+        assert_eq!(
+            missing.default_max_tasks, 3,
+            "case `missing_file_loads_default`: default_max_tasks"
+        );
+        assert_eq!(
+            missing.limit_at(at(10, 1, 12, 0)),
+            3,
+            "case `missing_file_loads_default`: limit_at"
+        );
     }
 
     #[test]
-    fn a_missing_file_loads_the_conservative_default() {
-        let calendar = ConcurrencyCalendar::load_or_default(Path::new("/nonexistent/kanban.toml"));
-        assert_eq!(calendar.limit_at(at(10, 1, 12, 0)), 3);
-        assert_eq!(calendar.default_max_tasks, 3);
-    }
-
-    #[test]
-    fn all_day_windows_ignore_start_and_end() {
-        let config = r#"
+    fn window_matching_rules_follow_day_range_order_and_minute_precision() {
+        // all_day windows ignore start/end.
+        let all_day = ConcurrencyCalendar::from_toml(
+            r#"
 default_max_tasks = 1
 
 [[window]]
 days = "Wed"
 all_day = true
 max_tasks = 5
-"#;
-        let calendar = ConcurrencyCalendar::from_toml(config).unwrap();
+"#,
+        )
+        .unwrap();
         // 2026-10-07 is a Wednesday.
-        assert_eq!(calendar.limit_at(at(10, 7, 0, 0)), 5);
-        assert_eq!(calendar.limit_at(at(10, 7, 23, 59)), 5);
+        assert_eq!(
+            all_day.limit_at(at(10, 7, 0, 0)),
+            5,
+            "case `all_day_windows_ignore_start_and_end`: 00:00"
+        );
+        assert_eq!(
+            all_day.limit_at(at(10, 7, 23, 59)),
+            5,
+            "case `all_day_windows_ignore_start_and_end`: 23:59"
+        );
+
+        // The first matching window wins.
+        let first_wins = ConcurrencyCalendar::from_toml(
+            r#"
+default_max_tasks = 1
+
+[[window]]
+days = "Thu"
+start = "00:00"
+end = "24:00"
+max_tasks = 4
+
+[[window]]
+days = "Thu"
+start = "12:00"
+end = "13:00"
+max_tasks = 99
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            first_wins.limit_at(at(10, 1, 12, 30)),
+            4,
+            "case `the_first_matching_window_wins`: earlier window wins"
+        );
+
+        // limit_at ignores seconds.
+        let spec = ConcurrencyCalendar::from_toml(SPEC_CONFIG).unwrap();
+        let nine = at(10, 1, 9, 0).with_second(59).unwrap();
+        assert_eq!(
+            spec.limit_at(nine),
+            3,
+            "case `limit_at_ignores_seconds`: 09:00:59 is inside [09:00, 24:00)"
+        );
     }
 
     #[test]
@@ -771,47 +882,9 @@ max_tasks = 7
         );
     }
 
-    #[test]
-    fn the_first_matching_window_wins() {
-        let config = r#"
-default_max_tasks = 1
-
-[[window]]
-days = "Thu"
-start = "00:00"
-end = "24:00"
-max_tasks = 4
-
-[[window]]
-days = "Thu"
-start = "12:00"
-end = "13:00"
-max_tasks = 99
-"#;
-        let calendar = ConcurrencyCalendar::from_toml(config).unwrap();
-        assert_eq!(
-            calendar.limit_at(at(10, 1, 12, 30)),
-            4,
-            "earlier window wins"
-        );
-    }
-
-    #[test]
-    fn limit_at_ignores_seconds() {
-        let calendar = ConcurrencyCalendar::from_toml(SPEC_CONFIG).unwrap();
-        let nine = at(10, 1, 9, 0).with_second(59).unwrap();
-        assert_eq!(calendar.limit_at(nine), 3);
-    }
-
-    #[test]
-    fn a_calendar_without_interval_secs_defaults_to_ten() {
-        let calendar = ConcurrencyCalendar::from_toml("default_max_tasks = 3").unwrap();
-        assert_eq!(calendar.interval_secs, DEFAULT_INTERVAL_SECS);
-    }
-
     /// 读路径（runner 每 tick 重读的文件）必须把越界的 `interval_secs` 归一，
     /// 否则手改的 `0` 会让 runner 以 0 秒睡眠忙转、`> 3600` 被静默接受。
-    /// 写路径仍拒绝越界，见 `from_settings_json_rejects_an_out_of_range_interval`。
+    /// 写路径仍拒绝越界，见 `from_settings_json_rejects_invalid_concurrency_values`。
     #[test]
     fn from_toml_clamps_an_out_of_range_interval() {
         let zero = ConcurrencyCalendar::from_toml("interval_secs = 0").unwrap();
@@ -822,34 +895,18 @@ max_tasks = 99
     }
 
     #[test]
-    fn archive_grace_defaults_to_24_and_can_be_overridden() {
+    fn toml_round_trip_preserves_all_fields() {
+        let interval = ConcurrencyCalendar::from_toml("interval_secs = 30").unwrap();
         assert_eq!(
-            ConcurrencyCalendar::default().archive_grace_hours,
-            DEFAULT_ARCHIVE_GRACE_HOURS
+            interval.interval_secs, 30,
+            "case `interval_secs_round_trips`: parsed"
         );
-        let c = ConcurrencyCalendar::from_toml("default_max_tasks = 3\narchive_grace_hours = 0\n")
-            .unwrap();
-        assert_eq!(c.archive_grace_hours, 0, "0 = 立即归档");
-    }
+        let reparsed_interval = ConcurrencyCalendar::from_toml(&interval.to_toml()).unwrap();
+        assert_eq!(
+            reparsed_interval.interval_secs, 30,
+            "case `interval_secs_round_trips`: reparsed"
+        );
 
-    #[test]
-    fn instance_wait_defaults_to_ten_and_can_be_overridden() {
-        assert_eq!(ConcurrencyCalendar::default().instance_wait_secs, 10);
-        let c = ConcurrencyCalendar::from_toml("instance_wait_secs = 0\n").unwrap();
-        assert_eq!(c.instance_wait_secs, 0);
-    }
-
-    #[test]
-    fn interval_secs_round_trips_through_toml() {
-        let calendar = ConcurrencyCalendar::from_toml("interval_secs = 30").unwrap();
-        assert_eq!(calendar.interval_secs, 30);
-        let text = calendar.to_toml();
-        let reparsed = ConcurrencyCalendar::from_toml(&text).unwrap();
-        assert_eq!(reparsed.interval_secs, 30);
-    }
-
-    #[test]
-    fn to_toml_round_trips_windows_semantically() {
         // `archive_grace_hours` 与 `instance_wait_secs` 取非默认且互不相同的值：
         // `to_toml` 用同一个 `format!` 按顺序写这两个旋钮，把参数写反了必须被
         // 下面的断言抓住（相同或缺省值都抓不住）。
@@ -867,17 +924,36 @@ max_tasks = 3
 "#;
         let calendar = ConcurrencyCalendar::from_toml(source).unwrap();
         let reparsed = ConcurrencyCalendar::from_toml(&calendar.to_toml()).unwrap();
-        assert_eq!(reparsed.default_max_tasks, calendar.default_max_tasks);
-        assert_eq!(reparsed.interval_secs, calendar.interval_secs);
-        assert_eq!(reparsed.archive_grace_hours, calendar.archive_grace_hours);
-        assert_eq!(reparsed.instance_wait_secs, calendar.instance_wait_secs);
-        assert_eq!(reparsed.windows.len(), calendar.windows.len());
+        assert_eq!(
+            reparsed.default_max_tasks, calendar.default_max_tasks,
+            "case `windows_round_trip`: default_max_tasks"
+        );
+        assert_eq!(
+            reparsed.interval_secs, calendar.interval_secs,
+            "case `windows_round_trip`: interval_secs"
+        );
+        assert_eq!(
+            reparsed.archive_grace_hours, calendar.archive_grace_hours,
+            "case `windows_round_trip`: archive_grace_hours"
+        );
+        assert_eq!(
+            reparsed.instance_wait_secs, calendar.instance_wait_secs,
+            "case `windows_round_trip`: instance_wait_secs"
+        );
+        assert_eq!(
+            reparsed.windows.len(),
+            calendar.windows.len(),
+            "case `windows_round_trip`: windows.len"
+        );
         for (a, b) in reparsed.windows.iter().zip(calendar.windows.iter()) {
-            assert_eq!(a.days, b.days);
-            assert_eq!(a.start, b.start);
-            assert_eq!(a.end, b.end);
-            assert_eq!(a.all_day, b.all_day);
-            assert_eq!(a.max_tasks, b.max_tasks);
+            assert_eq!(a.days, b.days, "case `windows_round_trip`: days");
+            assert_eq!(a.start, b.start, "case `windows_round_trip`: start");
+            assert_eq!(a.end, b.end, "case `windows_round_trip`: end");
+            assert_eq!(a.all_day, b.all_day, "case `windows_round_trip`: all_day");
+            assert_eq!(
+                a.max_tasks, b.max_tasks,
+                "case `windows_round_trip`: max_tasks"
+            );
         }
     }
 
@@ -933,32 +1009,112 @@ max_tasks = 3
     }
 
     #[test]
-    fn from_settings_json_rejects_an_out_of_range_interval() {
-        let json = serde_json::json!({
+    fn from_settings_json_rejects_invalid_concurrency_values() {
+        let out_of_range = serde_json::json!({
             "default_max_tasks": 3,
             "interval_secs": 0,
             "windows": []
         });
-        let error = ConcurrencyCalendar::from_settings_json(&json).unwrap_err();
-        assert!(error.to_string().contains("interval_secs"), "{error}");
+        let error = ConcurrencyCalendar::from_settings_json(&out_of_range).unwrap_err();
+        assert!(
+            error.to_string().contains("interval_secs"),
+            "case `interval`: {error}"
+        );
+
+        let reversed = serde_json::json!({
+            "default_max_tasks": 3,
+            "interval_secs": 10,
+            "windows": [
+                { "days": "Mon", "start": "12:00", "end": "09:00", "max_tasks": 3 }
+            ]
+        });
+        assert!(
+            ConcurrencyCalendar::from_settings_json(&reversed).is_err(),
+            "case `reversed_window`: start after end must be rejected"
+        );
+
+        // 65536 truncates to 0 in u16；必须在写入前拒绝，否则落盘结果与载荷矛盾。
+        let too_big_default = serde_json::json!({
+            "default_max_tasks": 65536,
+            "interval_secs": 10,
+            "windows": []
+        });
+        let error = ConcurrencyCalendar::from_settings_json(&too_big_default).unwrap_err();
+        assert!(
+            error.to_string().contains("default_max_tasks"),
+            "case `default_above_u16`: {error}"
+        );
+
+        let too_big_window = serde_json::json!({
+            "default_max_tasks": 3,
+            "interval_secs": 10,
+            "windows": [
+                { "days": "Mon", "all_day": true, "max_tasks": 65536 }
+            ]
+        });
+        let error = ConcurrencyCalendar::from_settings_json(&too_big_window).unwrap_err();
+        assert!(
+            error.to_string().contains("max_tasks"),
+            "case `window_above_u16`: {error}"
+        );
+
+        // 65537 若被截断成 1 会静默通过校验——正是必须堵住的路径。
+        let truncating_window = serde_json::json!({
+            "default_max_tasks": 3,
+            "interval_secs": 10,
+            "windows": [
+                { "days": "Mon", "all_day": true, "max_tasks": 65537 }
+            ]
+        });
+        assert!(
+            ConcurrencyCalendar::from_settings_json(&truncating_window).is_err(),
+            "case `window_65537_must_not_truncate`"
+        );
     }
 
     #[test]
-    fn from_settings_json_accepts_zero_max_tasks() {
-        let payload = serde_json::json!({
+    fn from_settings_json_accepts_boundary_max_tasks() {
+        let zero = serde_json::json!({
             "default_max_tasks": 0,
             "interval_secs": 10,
             "windows": [
                 { "days": "Mon-Fri", "start": "00:00", "end": "09:00", "max_tasks": 0 }
             ]
         });
-        let parsed = ConcurrencyCalendar::from_settings_json(&payload).unwrap();
-        assert_eq!(parsed.default_max_tasks, 0);
-        assert_eq!(parsed.windows.len(), 1);
-        assert_eq!(parsed.windows[0].max_tasks, 0);
+        let parsed = ConcurrencyCalendar::from_settings_json(&zero).unwrap();
+        assert_eq!(parsed.default_max_tasks, 0, "case `zero_default`");
+        assert_eq!(parsed.windows.len(), 1, "case `zero_window_count`");
+        assert_eq!(parsed.windows[0].max_tasks, 0, "case `zero_window_max`");
         // 2026-10-01 是周四，08:00 命中窗口，10:00 回退默认，两者均为 0。
-        assert_eq!(parsed.limit_at(at(10, 1, 8, 0)), 0);
-        assert_eq!(parsed.limit_at(at(10, 1, 10, 0)), 0);
+        assert_eq!(
+            parsed.limit_at(at(10, 1, 8, 0)),
+            0,
+            "case `zero_window_limit`"
+        );
+        assert_eq!(
+            parsed.limit_at(at(10, 1, 10, 0)),
+            0,
+            "case `zero_default_limit`"
+        );
+
+        let maximum = serde_json::json!({
+            "default_max_tasks": 65535,
+            "interval_secs": 10,
+            "windows": [
+                { "days": "Mon", "all_day": true, "max_tasks": 65535 }
+            ]
+        });
+        let calendar = ConcurrencyCalendar::from_settings_json(&maximum).unwrap();
+        assert_eq!(
+            calendar.default_max_tasks,
+            u16::MAX,
+            "case `u16_max_default`"
+        );
+        assert_eq!(
+            calendar.windows[0].max_tasks,
+            u16::MAX,
+            "case `u16_max_window`"
+        );
     }
 
     #[test]
@@ -1011,64 +1167,6 @@ max_tasks = 3
             ]
         });
         assert!(base.from_global_patch_json(&bad_patch).is_err());
-    }
-
-    #[test]
-    fn from_settings_json_rejects_a_reversed_window() {
-        let json = serde_json::json!({
-            "default_max_tasks": 3,
-            "interval_secs": 10,
-            "windows": [
-                { "days": "Mon", "start": "12:00", "end": "09:00", "max_tasks": 3 }
-            ]
-        });
-        assert!(ConcurrencyCalendar::from_settings_json(&json).is_err());
-    }
-
-    #[test]
-    fn from_settings_json_rejects_max_tasks_above_u16() {
-        // 65536 truncates to 0 in u16；必须在写入前拒绝，否则落盘结果与载荷矛盾。
-        let too_big_default = serde_json::json!({
-            "default_max_tasks": 65536,
-            "interval_secs": 10,
-            "windows": []
-        });
-        let error = ConcurrencyCalendar::from_settings_json(&too_big_default).unwrap_err();
-        assert!(error.to_string().contains("default_max_tasks"), "{error}");
-
-        let too_big_window = serde_json::json!({
-            "default_max_tasks": 3,
-            "interval_secs": 10,
-            "windows": [
-                { "days": "Mon", "all_day": true, "max_tasks": 65536 }
-            ]
-        });
-        let error = ConcurrencyCalendar::from_settings_json(&too_big_window).unwrap_err();
-        assert!(error.to_string().contains("max_tasks"), "{error}");
-
-        // 65537 若被截断成 1 会静默通过校验——正是必须堵住的路径。
-        let truncating_window = serde_json::json!({
-            "default_max_tasks": 3,
-            "interval_secs": 10,
-            "windows": [
-                { "days": "Mon", "all_day": true, "max_tasks": 65537 }
-            ]
-        });
-        assert!(ConcurrencyCalendar::from_settings_json(&truncating_window).is_err());
-    }
-
-    #[test]
-    fn from_settings_json_accepts_the_u16_maximum_without_truncating() {
-        let json = serde_json::json!({
-            "default_max_tasks": 65535,
-            "interval_secs": 10,
-            "windows": [
-                { "days": "Mon", "all_day": true, "max_tasks": 65535 }
-            ]
-        });
-        let calendar = ConcurrencyCalendar::from_settings_json(&json).unwrap();
-        assert_eq!(calendar.default_max_tasks, u16::MAX);
-        assert_eq!(calendar.windows[0].max_tasks, u16::MAX);
     }
 
     #[test]

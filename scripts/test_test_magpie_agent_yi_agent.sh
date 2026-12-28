@@ -3,6 +3,10 @@
 # check itself must fail, above all "no Node" having to exit 2 (an
 # infrastructure failure) rather than pass green.
 #
+# The happy path (Node present -> full run exits 0) is already exercised by
+# .github/workflows/magpie-agent-yi-agent.yml and `just magpie-agent-yi-agent-check`,
+# so it is not re-run here.
+#
 # Run it with bash, by absolute path if you like — it does not depend on
 # being found through PATH:
 #
@@ -52,13 +56,6 @@ else
   env -i PATH="$emptydir" "$bashbin" "$SCRIPT" >/dev/null 2>&1
   check "missing node is an infra failure (exit 2)" 2 $?
 fi
-
-# A normal environment: exit 0 (the syntax check and the behavior tests
-# really ran). Called by absolute path, with the caller's PATH intact.
-{
-  bash "$SCRIPT"
-} >/dev/null 2>&1
-check "a full run passes (exit 0)" 0 $?
 
 echo
 if [ "$failn" -ne 0 ]; then echo "$failn failed, $pass passed"; exit 1; fi

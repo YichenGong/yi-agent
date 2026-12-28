@@ -298,10 +298,12 @@ mod tests {
         );
     }
 
+    /// 宿主契约与插件常量的唯一静态一致性校验：排空阶段清单、保留环境变量、
+    /// 以及清单里不写编造的 semver。三份 fixture 只在 `include_str!` 的编译期
+    /// 依赖里读一次，不再在各模块重复比对。
     #[test]
-    fn the_phase_list_matches_the_host_schema() {
-        // 与宿主 `contracts/fixtures/lifecycle-v1.schema.json` 的枚举逐项一致。
-        // include_str! 让它成为编译期依赖：契约改名而这里没跟，测试就红。
+    fn host_contracts_stay_aligned_with_the_plugin() {
+        // 1) 排空阶段与 `contracts/fixtures/lifecycle-v1.schema.json` 的枚举一致。
         let schema = include_str!("../../../contracts/fixtures/lifecycle-v1.schema.json");
         let value: serde_json::Value = serde_json::from_str(schema).unwrap();
         let phases: Vec<&str> = value["properties"]["phase"]["enum"]
@@ -311,6 +313,30 @@ mod tests {
             .map(|phase| phase.as_str().unwrap())
             .collect();
         assert_eq!(phases, KNOWN_PHASES.to_vec());
+
+        // 2) 保留环境变量与 `kanban/contract/host-v1.json` 的 `reservedEnv` 逐字一致。
+        let host = include_str!("../../../kanban/contract/host-v1.json");
+        let host: serde_json::Value = serde_json::from_str(host).expect("host fixture parses");
+        let reserved: Vec<String> = host["reservedEnv"]
+            .as_array()
+            .expect("reservedEnv is an array")
+            .iter()
+            .map(|item| item.as_str().expect("names are strings").to_string())
+            .collect();
+        assert_eq!(reserved, crate::managed::RESERVED_ENV);
+
+        // 3) 发布的 `plugin.json` 不声明编造的版本范围（G3 §7.2）。
+        let manifest = include_str!("../../../kanban/plugin.json");
+        let declared =
+            crate::readiness::declared_workflows(manifest).expect("the shipped manifest parses");
+        for workflow in declared {
+            assert!(
+                workflow.range.is_none(),
+                "`{}` declares a version range; a plain skill dependency must be expressed \
+                 as a capability, not a fabricated semver",
+                workflow.name
+            );
+        }
     }
 
     #[test]

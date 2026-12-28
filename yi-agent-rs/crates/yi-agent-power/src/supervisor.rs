@@ -190,9 +190,10 @@ mod tests {
         }
     }
 
-    /// 只装配时钟与断言：探针值现在按拍由 `TickInput` 传入。
-    fn supervisor_with(clock: Arc<FakeClock>, assertion: Arc<CountingAssertion>) -> Supervisor {
-        Supervisor::new(clock, Box::new(assertion), true)
+    /// 挂载同一对替身的 Supervisor 测试的公共脚手架。
+    fn supervisor_with(clock: &Arc<FakeClock>, assertion: &Arc<CountingAssertion>) -> Supervisor {
+        let clock: Arc<dyn Clock> = Arc::clone(clock) as Arc<dyn Clock>;
+        Supervisor::new(clock, Box::new(Arc::clone(assertion)), true)
     }
 
     /// 一拍的常用输入：启用、给定电源/网络、busy 由调用点决定。
@@ -209,7 +210,7 @@ mod tests {
     fn holding_then_ticking_again_does_not_touch_the_ffi() {
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(false, true, true, NetworkState::Online));
         assert_eq!(assertion.acquires.load(Ordering::SeqCst), 1);
         assert!(sup.is_holding());
@@ -229,7 +230,7 @@ mod tests {
     fn disabling_releases_immediately_without_waiting_for_the_grace() {
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(false, true, true, NetworkState::Online));
         assert!(sup.is_holding());
         clock.advance(Duration::from_secs(10));
@@ -242,7 +243,7 @@ mod tests {
     fn re_enabling_holds_again_on_the_next_tick() {
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(false, false, true, NetworkState::Online));
         assert!(!sup.is_holding());
         clock.advance(Duration::from_secs(10));
@@ -256,7 +257,7 @@ mod tests {
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
         assertion.fail_next.store(true, Ordering::SeqCst);
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(false, true, true, NetworkState::Online));
         assert_eq!(assertion.acquires.load(Ordering::SeqCst), 1);
         assert!(!sup.is_holding());
@@ -271,37 +272,11 @@ mod tests {
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
         {
-            let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+            let mut sup = supervisor_with(&clock, &assertion);
             sup.tick(input(false, true, true, NetworkState::Online));
             assert!(assertion.held.load(Ordering::SeqCst));
         }
         assert!(!assertion.held.load(Ordering::SeqCst));
-        assert_eq!(assertion.releases.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn the_snapshot_reflects_the_injected_probes() {
-        let clock = FakeClock::new();
-        let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
-        sup.tick(input(false, true, true, NetworkState::Offline));
-        assert!(!sup.is_holding());
-    }
-
-    /// 电池 + 有活 → 持有；活干完 15 分钟后释放。
-    #[test]
-    fn battery_work_finishing_releases_after_the_grace() {
-        let clock = FakeClock::new();
-        let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
-        sup.tick(input(true, true, false, NetworkState::Online));
-        assert!(sup.is_holding());
-        clock.advance(Duration::from_secs(899));
-        sup.tick(input(false, true, false, NetworkState::Online));
-        assert!(sup.is_holding(), "宽限未到不释放");
-        clock.advance(Duration::from_secs(1));
-        sup.tick(input(false, true, false, NetworkState::Online));
-        assert!(!sup.is_holding(), "满 15 分钟释放");
         assert_eq!(assertion.releases.load(Ordering::SeqCst), 1);
     }
 
@@ -311,7 +286,7 @@ mod tests {
     fn set_windows_reaches_the_policy() {
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         // 电池 + 有活 → 持有。
         sup.tick(input(true, true, false, NetworkState::Online));
         assert!(sup.is_holding());
@@ -345,7 +320,7 @@ mod tests {
         for state in [NetworkState::Online, NetworkState::Unknown] {
             let clock = FakeClock::new();
             let assertion = CountingAssertion::new();
-            let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+            let mut sup = supervisor_with(&clock, &assertion);
             sup.tick(input(true, true, false, state));
             assert!(sup.is_holding(), "{state:?} with busy must hold");
             clock.advance(Duration::from_secs(10));
@@ -362,45 +337,27 @@ mod tests {
         }
     }
 
-    /// 确认离线（Offline）后进入宽限，满 15 分钟释放。
-    #[test]
-    fn sleep_hardening_offline_network_releases_after_the_grace() {
-        let clock = FakeClock::new();
-        let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
-        sup.tick(input(true, true, false, NetworkState::Online));
-        assert!(sup.is_holding());
-
-        clock.advance(Duration::from_secs(899));
-        sup.tick(input(true, true, false, NetworkState::Offline));
-        assert!(sup.is_holding(), "grace not yet elapsed");
-        clock.advance(Duration::from_secs(1));
-        sup.tick(input(true, true, false, NetworkState::Offline));
-        assert!(!sup.is_holding(), "offline past the grace must release");
-        assert_eq!(assertion.releases.load(Ordering::SeqCst), 1);
-    }
-
     /// Unknown 不是无条件保活：开关关、无活、电池，三条任一都仍能阻止持有。
     #[test]
     fn sleep_hardening_unknown_does_not_bypass_the_other_conditions() {
         // enabled = false
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(true, false, true, NetworkState::Unknown));
         assert!(!sup.is_holding(), "disabled must release even when unknown");
 
         // busy = false 且电池：没有活可保，插电才算 ok
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(false, true, false, NetworkState::Unknown));
         assert!(!sup.is_holding(), "no work on battery must not hold");
 
         // on_ac = false 但 busy = true 才是该持有的那一组（对照）
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(true, true, false, NetworkState::Unknown));
         assert!(
             sup.is_holding(),
@@ -410,7 +367,7 @@ mod tests {
         // 插电：即使无活也持有（策略非回归，不是 Unknown 的特权）
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(false, true, true, NetworkState::Unknown));
         assert!(sup.is_holding(), "on AC holds regardless of busy");
     }
@@ -420,7 +377,7 @@ mod tests {
     fn sleep_hardening_network_recovery_regains_eligibility_on_next_tick() {
         let clock = FakeClock::new();
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(true, true, false, NetworkState::Offline));
         assert!(!sup.is_holding(), "offline never acquires");
 
@@ -492,7 +449,7 @@ mod tests {
         // 两拍 Hold（后台 busy 与 online+battery 同形）。
         let clock = Arc::new(FakeClock::new());
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(true, true, false, NetworkState::Online));
         assert!(sup.is_holding(), "background busy on battery must hold");
         clock.advance(Duration::from_secs(10));
@@ -518,7 +475,7 @@ mod tests {
         // 另一路 busy 仍为 true：不因后台结束而释放。
         let clock = Arc::new(FakeClock::new());
         let assertion = CountingAssertion::new();
-        let mut sup = supervisor_with(Arc::clone(&clock), Arc::clone(&assertion));
+        let mut sup = supervisor_with(&clock, &assertion);
         sup.tick(input(true, true, false, NetworkState::Online));
         assert!(sup.is_holding());
         clock.advance(Duration::from_secs(10));

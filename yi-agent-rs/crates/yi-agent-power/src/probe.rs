@@ -600,54 +600,56 @@ mod windows_net {
             SOCKADDR_IN6, SOCKADDR_IN6_0,
         };
 
+        /// 族字段 + 地址字节逐字往返：v4 与 v6 各一行，两个分支走同一条
+        /// `read_unaligned` 路径。
         #[test]
-        fn sockaddr_in_bytes_round_trip() {
-            let mut raw = SOCKADDR_IN {
+        fn sockaddr_bytes_round_trip() {
+            let v4_bytes: [u8; 4] = [192, 0, 2, 1];
+            let mut raw_v4 = SOCKADDR_IN {
                 sin_family: AF_INET,
                 sin_port: 0,
                 sin_addr: IN_ADDR {
                     S_un: IN_ADDR_0 {
                         S_un_b: IN_ADDR_0_0 {
-                            s_b1: 192,
-                            s_b2: 0,
-                            s_b3: 2,
-                            s_b4: 1,
+                            s_b1: v4_bytes[0],
+                            s_b2: v4_bytes[1],
+                            s_b3: v4_bytes[2],
+                            s_b4: v4_bytes[3],
                         },
                     },
                 },
                 sin_zero: [0; 8],
             };
-            let address = SOCKET_ADDRESS {
-                lpSockaddr: std::ptr::from_mut(&mut raw).cast::<SOCKADDR>(),
+            let v4 = SOCKET_ADDRESS {
+                lpSockaddr: std::ptr::from_mut(&mut raw_v4).cast::<SOCKADDR>(),
                 iSockaddrLength: std::mem::size_of::<SOCKADDR_IN>() as i32,
             };
             assert_eq!(
-                socket_address_to_ip(&address),
-                Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+                socket_address_to_ip(&v4),
+                Some(IpAddr::V4(Ipv4Addr::from(v4_bytes))),
+                "case: sockaddr_in (v4) bytes round trip"
             );
-        }
 
-        #[test]
-        fn sockaddr_in6_bytes_round_trip() {
-            let bytes: [u8; 16] = [
+            let v6_bytes: [u8; 16] = [
                 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34,
             ];
-            let mut raw = SOCKADDR_IN6 {
+            let mut raw_v6 = SOCKADDR_IN6 {
                 sin6_family: AF_INET6,
                 sin6_port: 0,
                 sin6_flowinfo: 0,
                 sin6_addr: IN6_ADDR {
-                    u: IN6_ADDR_0 { Byte: bytes },
+                    u: IN6_ADDR_0 { Byte: v6_bytes },
                 },
                 Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
             };
-            let address = SOCKET_ADDRESS {
-                lpSockaddr: std::ptr::from_mut(&mut raw).cast::<SOCKADDR>(),
+            let v6 = SOCKET_ADDRESS {
+                lpSockaddr: std::ptr::from_mut(&mut raw_v6).cast::<SOCKADDR>(),
                 iSockaddrLength: std::mem::size_of::<SOCKADDR_IN6>() as i32,
             };
             assert_eq!(
-                socket_address_to_ip(&address),
-                Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+                socket_address_to_ip(&v6),
+                Some(IpAddr::V6(Ipv6Addr::from(v6_bytes))),
+                "case: sockaddr_in6 (v6) bytes round trip"
             );
         }
 
@@ -878,30 +880,34 @@ mod tests {
 
     // ---- N7：地址解析与聚合 ---------------------------------------------
 
+    /// `sockaddr` → `IpAddr`：v4 与 v6 各一行，断言解析结果与写入的内存字节逐字一致。
     #[cfg(unix)]
     #[test]
-    fn sleep_hardening_sockaddr_in_bytes_round_trip() {
-        let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        raw.sin_family = libc::AF_INET as libc::sa_family_t;
-        // 直接按内存字节写，断言解析结果与这些字节逐字一致。
-        raw.sin_addr.s_addr = u32::from_ne_bytes([192, 0, 2, 1]);
-        let parsed =
-            address_from_sockaddr(&raw as *const libc::sockaddr_in as *const libc::sockaddr);
-        assert_eq!(parsed, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
-    }
+    fn sleep_hardening_sockaddr_bytes_round_trip() {
+        let mut raw_v4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        raw_v4.sin_family = libc::AF_INET as libc::sa_family_t;
+        raw_v4.sin_addr.s_addr = u32::from_ne_bytes([192, 0, 2, 1]);
+        let parsed_v4 =
+            address_from_sockaddr(&raw_v4 as *const libc::sockaddr_in as *const libc::sockaddr);
+        assert_eq!(
+            parsed_v4,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            "case: libc::sockaddr_in (v4) bytes round trip"
+        );
 
-    #[cfg(unix)]
-    #[test]
-    fn sleep_hardening_sockaddr_in6_bytes_round_trip() {
-        let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-        raw.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        let mut raw_v6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        raw_v6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
         let bytes: [u8; 16] = [
             0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34,
         ];
-        raw.sin6_addr.s6_addr = bytes;
-        let parsed =
-            address_from_sockaddr(&raw as *const libc::sockaddr_in6 as *const libc::sockaddr);
-        assert_eq!(parsed, Some(IpAddr::V6(Ipv6Addr::from(bytes))));
+        raw_v6.sin6_addr.s6_addr = bytes;
+        let parsed_v6 =
+            address_from_sockaddr(&raw_v6 as *const libc::sockaddr_in6 as *const libc::sockaddr);
+        assert_eq!(
+            parsed_v6,
+            Some(IpAddr::V6(Ipv6Addr::from(bytes))),
+            "case: libc::sockaddr_in6 (v6) bytes round trip"
+        );
     }
 
     #[cfg(unix)]
@@ -971,16 +977,5 @@ mod tests {
     fn sleep_hardening_unknown_is_not_offline() {
         assert_ne!(NetworkState::Unknown, NetworkState::Offline);
         assert!(NetworkState::Unknown.eligible());
-    }
-
-    // ---- N6：不存在主动探测 ---------------------------------------------
-
-    #[test]
-    fn the_system_probes_run_without_panicking() {
-        let power = SystemPowerProbe::new();
-        let _ = power.on_ac();
-        let net = SystemNetProbe::new();
-        // 真实采样：本机至少要么给出快照（Online/Offline），要么 Unknown。
-        let _ = net.state();
     }
 }

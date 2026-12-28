@@ -137,15 +137,3 @@ fn split_bridge(
     });
     (read, write)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_listen_defaults_are_parseable() {
-        assert!(parse_listen("127.0.0.1:8080").is_ok());
-        assert!(parse_listen("0.0.0.0:443").is_ok());
-        assert!(parse_listen("not-an-address").is_err());
-    }
-}

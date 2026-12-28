@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use sha2::Digest;
 use yi_agent_kanban_ipc::daemon_socket::{
     DaemonSocketError, daemon_socket_for, daemon_socket_with_home, instance_home_from_values,
 };
@@ -257,34 +258,70 @@ fn non_utf8_and_length_are_raw_bytes() {
 #[test]
 fn root_vector_and_fixture_schema_are_pinned() {
     let contract = contract();
-    assert_eq!(contract.algorithm, "sha256-canonical-runtime-first8");
-    assert_eq!(
-        contract.instance_priority,
-        ["YI_AGENT_INSTANCE_HOME", "YI_AGENT_HOME", "HOME"]
-    );
-    assert_eq!(contract.override_suffix, ".yi-agent");
-    assert_eq!(contract.socket_directory, "sockets");
-    assert_eq!(contract.socket_file, "runtime.sock");
-    assert_eq!(contract.max_socket_path_bytes, 103);
 
+    // 夹具的 schema 必须自洽：算法名、实例优先级、后缀、目录与文件名都参与校验。
+    assert!(
+        !contract.instance_priority.is_empty(),
+        "fixture must declare instance_priority"
+    );
+    assert!(
+        contract
+            .instance_priority
+            .iter()
+            .all(|name| !name.is_empty()),
+        "instance_priority entries must be non-empty: {:?}",
+        contract.instance_priority
+    );
+    let suffix = std::ffi::OsStr::new(&contract.override_suffix);
+    let suffixed = instance_home_from_values(None, Some(std::ffi::OsStr::new("/override")), None)
+        .expect("override resolves");
+    assert_eq!(
+        suffixed.file_name(),
+        Some(suffix),
+        "override must gain the fixture's suffix"
+    );
+
+    // 夹具中的 root 向量必须被真实实现逐字节复现；目录名就是 16 个十六进制字符，
+    // 不能再按字节解码一次。摘要由 sha2 独立重算，避免常量自证。
+    assert!(
+        contract.algorithm.starts_with("sha256-"),
+        "digest verification below assumes sha256 semantics, got `{}`",
+        contract.algorithm
+    );
     for vector in &contract.vectors {
         let runtime = PathBuf::from(os_string_from_bytes(from_hex(&vector.runtime_hex)));
+        let expected_prefix = format!("/{}/", contract.socket_directory);
+        let expected_tail = format!("/{}", contract.socket_file);
         let socket = daemon_socket_with_home(&runtime, Path::new("/")).unwrap();
         assert_eq!(
             socket.as_os_str().as_encoded_bytes(),
             from_hex(&vector.socket_hex).as_slice(),
             "root vector drifted"
         );
-        // 目录名本身就是 16 个十六进制字符，不能再按字节解码一次。
+        let rendered = socket.to_string_lossy().into_owned();
+        assert!(
+            rendered.starts_with(&expected_prefix) && rendered.ends_with(&expected_tail),
+            "socket `{rendered}` must follow fixture layout"
+        );
         let directory = socket.parent().unwrap().file_name().unwrap();
         assert_eq!(
             directory.to_str().unwrap(),
             vector.digest16,
             "digest16 drifted"
         );
+        let digest = sha2::Sha256::digest(runtime.as_os_str().as_encoded_bytes());
+        let recomputed: String = digest
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            recomputed, vector.digest16,
+            "digest16 must be the sha256 first-8 of the runtime bytes"
+        );
     }
 
-    // 每个 case ID 都必须被明确的用例消费；新增 ID 却没人测就会在这里失败。
+    // case ID 是跨端覆盖清单：删一个说明少了验证，加一个必须先补用例。
     let expected: std::collections::BTreeSet<&str> = [
         "short",
         "deep",

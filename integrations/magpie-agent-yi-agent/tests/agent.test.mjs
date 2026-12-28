@@ -24,20 +24,24 @@ after(() => {
 
 // ---- pure mapping ---------------------------------------------------------
 
-test("agent export carries the icon Magpie's Agents page draws", () => {
+const pluginDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+const pkg = JSON.parse(readFileSync(join(pluginDir, "package.json"), "utf8"));
+
+test("agent and package.json carry the metadata Magpie renders", () => {
   // Magpie renders the Agents row from `agent.icon` (agentplug Desc.Icon); it
   // does not fall back to package.json's `magpie.icon`, which only feeds the
-  // Installed list. Without this field the row shows the generic placeholder.
-  const expectedUrl =
-    "https://raw.githubusercontent.com/YichenGong/yi-agent/main/integrations/magpie-agent-yi-agent/icon.png";
-  assert.equal(typeof agent.icon, "string");
-  assert.equal(agent.icon, expectedUrl);
+  // Installed list. Without this field the row shows the generic placeholder,
+  // so the two must agree. Field presence and agreement are pinned here; the
+  // exact version and the hosted icon URL are release data, not contracts.
+  assert.equal(typeof pkg.magpie.name, "string");
+  assert.ok(pkg.magpie.name.length > 0);
+  assert.equal(typeof pkg.magpie.summary?.en, "string");
+  assert.ok(pkg.magpie.summary.en.length > 0);
+  assert.equal(typeof pkg.magpie.summary?.zh, "string");
+  assert.ok(pkg.magpie.summary.zh.length > 0);
 
-  // Same picture as the one the Installed list uses, so both rows match.
-  const pluginDir = join(dirname(fileURLToPath(import.meta.url)), "..");
-  const pkg = JSON.parse(
-    readFileSync(join(pluginDir, "package.json"), "utf8"),
-  );
+  assert.equal(typeof agent.icon, "string");
+  assert.ok(agent.icon.length > 0);
   assert.equal(agent.icon, pkg.magpie.icon);
 
   // The referenced icon.png in this directory is a real PNG (signature + IHDR).
@@ -64,18 +68,6 @@ test("agent declaration separates magpie.models.json config from models.json sta
   assert.match(agent.notice, /magpie\.models\.json/);
   assert.match(agent.notice, /TUI/);
   assert.match(agent.notice, /\/model default/);
-});
-
-test("package.json declares magpie metadata for Installed list and Discover cards", () => {
-  const pkg = JSON.parse(
-    readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"),
-  );
-  assert.equal(pkg.version, "0.3.0");
-  assert.equal(pkg.magpie.name, "Yi Agent");
-  assert.equal(typeof pkg.magpie.summary?.en, "string");
-  assert.ok(pkg.magpie.summary.en.length > 0);
-  assert.equal(typeof pkg.magpie.summary?.zh, "string");
-  assert.ok(pkg.magpie.summary.zh.length > 0);
 });
 
 test("toEntry maps a Magpie model to an openai gateway entry", () => {

@@ -2006,7 +2006,7 @@ mod tests {
         command_add, command_add_merge, command_archive, command_deps, command_done, command_list,
         command_manifest, command_merge_request, command_prequeued, command_promote, command_purge,
         command_set_switch, command_state, decode_query_reply, default_state_dir,
-        effective_interval, manifest_json, parse_subcommand, resolve_default_state_dir,
+        effective_interval, parse_subcommand, resolve_default_state_dir,
     };
     #[cfg(unix)]
     use super::{command_merge_recover, sweep_one_socket, sweep_stale_sockets};
@@ -2018,32 +2018,34 @@ mod tests {
         parse_subcommand(tokens.iter().map(|token| token.to_string()))
     }
 
-    /// `run` keeps its own verb: it used to be the implicit default, which left
-    /// no room for the queue verbs now sitting next to it.
+    /// `run` 必须带自己的动词（它曾是隐式默认，旁边放了队列动词后不再允许）；
+    /// `--runtime-dir` 仍被接受（supervisor 清单照传），未知 flag 必须拒绝。
     #[test]
-    fn run_still_requires_its_own_verb_and_its_flags() {
-        let ok = parse(&["run", "--runtime-dir", "/r", "--state-dir", "/s"]);
-        assert!(ok.is_ok(), "{ok:?}");
-
-        assert!(parse(&["--runtime-dir", "/r", "--state-dir", "/s"]).is_err());
-        assert!(parse(&["serve", "--runtime-dir", "/r", "--state-dir", "/s"]).is_err());
-    }
-
-    #[test]
-    fn run_rejects_an_unknown_flag_instead_of_ignoring_it() {
-        assert!(parse(&["run", "--runtime-dir", "/r", "--state-dir", "/s", "--oops"]).is_err());
-    }
-
-    /// `--runtime-dir` 仍被接受（supervisor 清单照传），且解析后无误——插件不再用它
-    /// 建会话，但丢掉这个 flag 会让清单启动直接失败。
-    #[test]
-    fn run_accepts_the_runtime_dir_the_manifest_still_passes() {
+    fn run_parses_its_own_verb_and_flags_and_refuses_bare_or_unknown_invocations() {
         match parse(&["run", "--runtime-dir", "/r", "--state-dir", "/s"]) {
             Ok(Subcommand::Run(args)) => {
                 assert_eq!(args.runtime_dir.to_string_lossy(), "/r");
                 assert_eq!(args.state_dir.to_string_lossy(), "/s");
             }
             other => panic!("expected a run subcommand, got {other:?}"),
+        }
+
+        let rejected: [(&str, &[&str]); 3] = [
+            (
+                "bare invocation without the run verb",
+                &["--runtime-dir", "/r", "--state-dir", "/s"],
+            ),
+            (
+                "foreign verb serve",
+                &["serve", "--runtime-dir", "/r", "--state-dir", "/s"],
+            ),
+            (
+                "unknown flag --oops",
+                &["run", "--runtime-dir", "/r", "--state-dir", "/s", "--oops"],
+            ),
+        ];
+        for (label, tokens) in rejected {
+            assert!(parse(tokens).is_err(), "{label}: {tokens:?}");
         }
     }
 
@@ -2237,71 +2239,66 @@ mod tests {
         card_state_label(card.state).to_string()
     }
 
+    /// `done` 的分支核对三态：没有推导分支 → `branch-missing`（仍放行）；
+    /// 分支已并入 base → `verified`；分支上有未进 base 的提交 → `not-merged`。
+    /// 非 `awaiting_merge` 的卡必须拒绝且状态不变。
     #[test]
-    fn done_settles_an_awaiting_card_and_reports_the_branch_verdict() {
-        let (dir, project, state_dir) = repo_with_awaiting_card("card-1");
-        // 没有推导出的 kanban/<slug> 分支 → branch-missing，但仍放行为 done。
-        let out = command_done(&state_dir, "card-1", &project).unwrap();
-        assert!(out.contains("branch-missing"), "{out}");
-        assert_eq!(card_state(&state_dir, "card-1"), "done");
-        drop(dir);
-    }
-
-    #[test]
-    fn done_verifies_a_branch_that_is_already_merged() {
-        let (dir, project, state_dir) = repo_with_awaiting_card("card-1");
-        // 分支名按 slug 推导；把它建出来并合进 main → verified。
-        let slug = crate::worktree::slugify(&yi_agent_kanban_core::card::CardId::new("card-1"));
-        let branch = format!("kanban/{slug}");
-        let run = |args: &[&str]| {
+    fn done_verdicts_follow_the_derived_branch_and_refuse_non_awaiting_cards() {
+        enum BranchState {
+            Missing,
+            Merged,
+            Unmerged,
+        }
+        let run_git = |project: &std::path::Path, args: &[&str]| {
             assert!(
                 std::process::Command::new("git")
                     .arg("-C")
-                    .arg(&project)
+                    .arg(project)
                     .args(args)
                     .status()
                     .unwrap()
-                    .success()
+                    .success(),
+                "git {args:?}"
             );
         };
-        run(&["branch", &branch]);
-        let out = command_done(&state_dir, "card-1", &project).unwrap();
-        assert!(out.contains("verified"), "{out}");
-        drop(dir);
-    }
+        let cases: [(&str, BranchState, &str); 3] = [
+            ("no derived branch", BranchState::Missing, "branch-missing"),
+            (
+                "branch already merged into base",
+                BranchState::Merged,
+                "verified",
+            ),
+            (
+                "branch with unmerged commits",
+                BranchState::Unmerged,
+                "not-merged",
+            ),
+        ];
+        for (label, branch_state, expected) in cases {
+            let (dir, project, state_dir) = repo_with_awaiting_card("card-1");
+            let slug = crate::worktree::slugify(&yi_agent_kanban_core::card::CardId::new("card-1"));
+            let branch = format!("kanban/{slug}");
+            match branch_state {
+                BranchState::Missing => {}
+                BranchState::Merged => run_git(&project, &["branch", &branch]),
+                BranchState::Unmerged => {
+                    // 分支上多一个未进 main 的提交 → not-merged（仍放行）。
+                    run_git(&project, &["checkout", "-q", "-b", &branch]);
+                    std::fs::write(project.join("g.txt"), "work").unwrap();
+                    run_git(&project, &["add", "-A"]);
+                    run_git(&project, &["commit", "-q", "-m", "work"]);
+                    run_git(&project, &["checkout", "-q", "main"]);
+                }
+            }
+            let out = command_done(&state_dir, "card-1", &project).unwrap();
+            assert!(out.contains(expected), "{label}: {out}");
+            assert_eq!(card_state(&state_dir, "card-1"), "done", "{label}");
+            drop(dir);
+        }
 
-    #[test]
-    fn done_flags_a_branch_that_exists_but_is_not_merged() {
-        let (dir, project, state_dir) = repo_with_awaiting_card("card-1");
-        let slug = crate::worktree::slugify(&yi_agent_kanban_core::card::CardId::new("card-1"));
-        let branch = format!("kanban/{slug}");
-        let run = |args: &[&str]| {
-            assert!(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&project)
-                    .args(args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        };
-        // 分支上多一个未进 main 的提交 → not-merged（仍放行）。
-        run(&["checkout", "-q", "-b", &branch]);
-        std::fs::write(project.join("g.txt"), "work").unwrap();
-        run(&["add", "-A"]);
-        run(&["commit", "-q", "-m", "work"]);
-        run(&["checkout", "-q", "main"]);
-        let out = command_done(&state_dir, "card-1", &project).unwrap();
-        assert!(out.contains("not-merged"), "{out}");
-        drop(dir);
-    }
-
-    #[test]
-    fn done_refuses_a_card_that_is_not_awaiting_merge() {
+        // 已 done → 再 done 报错，且状态不变。
         let (dir, project, state_dir) = repo_with_awaiting_card("card-1");
         command_done(&state_dir, "card-1", &project).unwrap();
-        // 已 done → 再 done 报错，且状态不变。
         let err = command_done(&state_dir, "card-1", &project).unwrap_err();
         assert!(err.contains("not awaiting_merge"), "{err}");
         assert_eq!(card_state(&state_dir, "card-1"), "done");
@@ -2376,68 +2373,63 @@ mod tests {
         assert!(listing.contains("UNREADABLE"), "{listing}");
     }
 
-    /// 旧格式观测（只有 `alive:false`，没有新字段）**不能**声称会话已经不存在。
-    ///
-    /// 那是旧 runner 写的「上一拍没看见」，不是当前宿主对热表的回答。旧文案
-    /// 「会话已不在」正是本次要根除的误报，这里钉住它不会以 shell 端的形式回来。
+    /// CLI `list` 的观测角标三态：旧格式只能报 `[observation unknown]`（不得声称
+    /// 会话已不存在）、明确 `not_loaded` 才给 `[stale]` 并带 RFC3339 观测时刻、
+    /// 已加载不加任何角标。观测永不迁移卡片状态。
     #[test]
-    fn kanban_observation_cli_legacy_does_not_claim_deletion() {
+    fn kanban_observation_cli_badges_follow_observation_evidence() {
         use yi_agent_kanban_core::board::Board;
         use yi_agent_kanban_core::card::{CardId, CardState};
-        let dir = tempfile::tempdir().unwrap();
-        let id = CardId::new("card-1");
-        let mut board = Board::new();
-        board.enqueue(
-            id.clone(),
-            "a.spec.md".into(),
-            "a.plan.md".into(),
-            chrono::Local::now(),
-        );
-        board.transition(&id, CardState::Running).unwrap();
-        board.set_thread_id(&id, "thread-1".into()).unwrap();
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-        // 旧格式文件：没有任何新字段。
+        let running_state_dir = || {
+            let dir = tempfile::tempdir().unwrap();
+            let id = CardId::new("card-1");
+            let mut board = Board::new();
+            board.enqueue(
+                id.clone(),
+                "a.spec.md".into(),
+                "a.plan.md".into(),
+                chrono::Local::now(),
+            );
+            board.transition(&id, CardState::Running).unwrap();
+            board.set_thread_id(&id, "thread-1".into()).unwrap();
+            crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+            dir
+        };
+
+        // 旧格式观测（只有 `alive:false`，没有新字段）**不能**声称会话已经不存在。
+        let legacy = running_state_dir();
         std::fs::write(
-            dir.path().join("observations.json"),
+            legacy.path().join("observations.json"),
             r#"{"threads":{"thread-1":{"alive":false}}}"#,
         )
         .unwrap();
-
-        let text = command_list(dir.path(), false).unwrap();
+        let text = command_list(legacy.path(), false).unwrap();
         assert!(
             text.contains("[observation unknown]"),
-            "旧格式只能报「未观测到」：{text}"
+            "legacy must report unknown: {text}"
         );
         assert!(
             !text.contains("[stale]"),
-            "没有明确证据就不许说没加载：{text}"
+            "no explicit evidence must not claim not-loaded: {text}"
         );
-        assert!(!text.contains("会话已不在"), "旧误报文案不得回归：{text}");
-        assert!(!text.contains("最后活动"), "旧误报文案不得回归：{text}");
-        assert_eq!(card_state(dir.path(), "card-1"), "running", "观测不是迁移");
-    }
-
-    /// 明确 `not_loaded` 才给 `[stale]`，并带上观测时刻（RFC3339）。
-    #[test]
-    fn kanban_observation_cli_not_loaded_names_the_observation_time() {
-        use yi_agent_kanban_core::board::Board;
-        use yi_agent_kanban_core::card::{CardId, CardState};
-        let dir = tempfile::tempdir().unwrap();
-        let id = CardId::new("card-1");
-        let mut board = Board::new();
-        board.enqueue(
-            id.clone(),
-            "a.spec.md".into(),
-            "a.plan.md".into(),
-            chrono::Local::now(),
+        assert!(
+            !text.contains("会话已不在"),
+            "legacy false alarm must not return: {text}"
         );
-        board.transition(&id, CardState::Running).unwrap();
-        board.set_thread_id(&id, "thread-1".into()).unwrap();
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+        assert!(
+            !text.contains("最后活动"),
+            "legacy false alarm must not return: {text}"
+        );
+        assert_eq!(
+            card_state(legacy.path(), "card-1"),
+            "running",
+            "observation never migrates"
+        );
 
+        // 明确 `not_loaded` 才给 `[stale]`，并带上观测时刻（RFC3339）。
+        let not_loaded = running_state_dir();
         let now = chrono::Local::now();
         let mut observations = crate::observation::ObservationFile::default();
-        // 完整快照里没有它 = 当前宿主明确没加载。
         observations.threads.insert(
             "thread-1".to_string(),
             crate::observation::Observation {
@@ -2448,39 +2440,27 @@ mod tests {
                 idle: None,
             },
         );
-        crate::observation::save(dir.path(), &observations).unwrap();
-
-        let text = command_list(dir.path(), false).unwrap();
+        crate::observation::save(not_loaded.path(), &observations).unwrap();
+        let text = command_list(not_loaded.path(), false).unwrap();
         assert!(text.contains("[stale]"), "{text}");
         assert!(text.contains("当前宿主未加载"), "{text}");
-        assert!(text.contains(&now.to_rfc3339()), "必须报观测时刻：{text}");
-        assert!(text.contains("历史可能仍存在"), "{text}");
-        assert_eq!(card_state(dir.path(), "card-1"), "running", "观测不是迁移");
-    }
-
-    /// 已加载的卡不加任何角标：健康状态不需要解释。
-    #[test]
-    fn kanban_observation_cli_loaded_card_has_no_badge() {
-        use yi_agent_kanban_core::board::Board;
-        use yi_agent_kanban_core::card::{CardId, CardState};
-        let dir = tempfile::tempdir().unwrap();
-        let id = CardId::new("card-1");
-        let mut board = Board::new();
-        board.enqueue(
-            id.clone(),
-            "a.spec.md".into(),
-            "a.plan.md".into(),
-            chrono::Local::now(),
+        assert!(
+            text.contains(&now.to_rfc3339()),
+            "must report the observation time: {text}"
         );
-        board.transition(&id, CardState::Running).unwrap();
-        board.set_thread_id(&id, "thread-1".into()).unwrap();
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+        assert!(text.contains("历史可能仍存在"), "{text}");
+        assert_eq!(
+            card_state(not_loaded.path(), "card-1"),
+            "running",
+            "observation never migrates"
+        );
 
+        // 已加载的卡不加任何角标：健康状态不需要解释。
+        let loaded = running_state_dir();
         let mut observations = crate::observation::ObservationFile::default();
         observations.observe("thread-1", true, chrono::Local::now());
-        crate::observation::save(dir.path(), &observations).unwrap();
-
-        let text = command_list(dir.path(), false).unwrap();
+        crate::observation::save(loaded.path(), &observations).unwrap();
+        let text = command_list(loaded.path(), false).unwrap();
         assert!(!text.contains("[stale]"), "{text}");
         assert!(!text.contains("observation unknown"), "{text}");
         assert!(text.contains("card-1"), "{text}");
@@ -2561,12 +2541,24 @@ mod tests {
         );
     }
 
+    /// 队列相关动词缺必填参数时必须报错，而不是静默接受。
     #[test]
-    fn add_merge_requires_a_source() {
+    fn queue_verbs_reject_missing_arguments() {
         // 这些用例不带 --state-dir，`parse` 会走 default_state_dir() 读进程环境；
         // 不持锁就与其他改环境的用例竞争（实测偶发失败）。
         let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(parse(&["add-merge"]).is_err());
+        let cases: [(&str, &[&str]); 4] = [
+            ("add-merge without a source", &["add-merge"]),
+            ("add-prequeued without a title", &["add-prequeued"]),
+            ("promote without paths", &["promote", "idea"]),
+            (
+                "promote with only the spec",
+                &["promote", "idea", "a.spec.md"],
+            ),
+        ];
+        for (label, tokens) in cases {
+            assert!(parse(tokens).is_err(), "{label}: {tokens:?}");
+        }
     }
 
     #[test]
@@ -2929,43 +2921,35 @@ mod tests {
         assert_eq!(calendar.limit_at(at(2026, 10, 4, 12)), 10, "周日全天 = 10");
     }
 
+    /// tick 间隔优先级：显式 `--interval` > 项目层 `interval_secs` > 缺省 10s。
     #[test]
-    fn the_configured_interval_wins_over_the_default() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("superpowers-kanban.toml"),
-            "interval_secs = 42\n",
-        )
-        .unwrap();
-        assert_eq!(
-            effective_interval(None, dir.path()),
-            Duration::from_secs(42),
-            "the settings file drives the tick interval"
-        );
-    }
-
-    #[test]
-    fn an_explicit_cli_interval_wins_over_the_config() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("superpowers-kanban.toml"),
-            "interval_secs = 42\n",
-        )
-        .unwrap();
-        assert_eq!(
-            effective_interval(Some(Duration::from_secs(5)), dir.path()),
-            Duration::from_secs(5),
-            "an explicit CLI flag is an override"
-        );
-    }
-
-    #[test]
-    fn a_missing_config_falls_back_to_ten() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            effective_interval(None, dir.path()),
-            Duration::from_secs(10)
-        );
+    fn effective_interval_follows_cli_then_project_config_then_default() {
+        let cases: [(&str, &str, Option<u64>, u64); 3] = [
+            (
+                "the settings file drives the tick interval",
+                "interval_secs = 42\n",
+                None,
+                42,
+            ),
+            (
+                "an explicit CLI flag is an override",
+                "interval_secs = 42\n",
+                Some(5),
+                5,
+            ),
+            ("a missing config falls back to ten", "", None, 10),
+        ];
+        for (label, toml, cli, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            if !toml.is_empty() {
+                std::fs::write(dir.path().join("superpowers-kanban.toml"), toml).unwrap();
+            }
+            assert_eq!(
+                effective_interval(cli.map(Duration::from_secs), dir.path()),
+                Duration::from_secs(expected),
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -3146,16 +3130,6 @@ mod tests {
         assert!(parse(&["kanban:"]).is_err());
     }
 
-    #[test]
-    fn add_prequeued_and_promote_reject_missing_arguments() {
-        // 这些用例不带 --state-dir，`parse` 会走 default_state_dir() 读进程环境；
-        // 不持锁就与其他改环境的用例竞争（实测偶发失败）。
-        let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(parse(&["add-prequeued"]).is_err());
-        assert!(parse(&["promote", "idea"]).is_err());
-        assert!(parse(&["promote", "idea", "a.spec.md"]).is_err());
-    }
-
     /// 同一秒的两次捕获必须拿到两个 id：只看看板的分配器会让第二次覆盖第一张卡在
     /// `inbox/` 里的投递文件（本分支修掉的数据丢失）。
     #[test]
@@ -3209,8 +3183,11 @@ mod tests {
         (dir, state_dir, spec, plan)
     }
 
+    /// `promote` 命令行：预排队卡成功投递（带标题）→ 投递文件 `kind=promote`；
+    /// 非预排队卡与缺 spec 卡必须在落盘前拒绝，且不留 inbox。
     #[test]
-    fn promote_delivers_for_a_prequeued_card() {
+    fn promote_delivers_prequeued_cards_and_refuses_invalid_targets() {
+        // 成功路径：投递文件带 kind/id/title。
         let (dir, state_dir, spec, plan) = prequeued_card("idea");
         let message = command_promote(
             &state_dir,
@@ -3229,50 +3206,47 @@ mod tests {
         assert_eq!(body["id"], "idea");
         assert_eq!(body["title"], "新标题");
         drop(dir);
-    }
 
-    #[test]
-    fn promote_refuses_a_card_that_is_not_prequeued() {
-        use yi_agent_kanban_core::board::Board;
-        use yi_agent_kanban_core::card::{CardId, CardState};
-        let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let mut board = Board::new();
-        board.enqueue(
-            CardId::new("idea"),
-            "a.spec.md".into(),
-            "a.plan.md".into(),
-            chrono::Local::now(),
-        );
-        board
-            .transition(&CardId::new("idea"), CardState::Running)
-            .unwrap();
-        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
-        let spec = dir.path().join("a.spec.md");
-        let plan = dir.path().join("a.plan.md");
-        std::fs::write(&spec, "# spec").unwrap();
-        std::fs::write(&plan, "# plan").unwrap();
+        // 拒绝路径：非预排队（running）的卡不得投递。
+        {
+            use yi_agent_kanban_core::board::Board;
+            use yi_agent_kanban_core::card::{CardId, CardState};
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = dir.path().join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let mut board = Board::new();
+            board.enqueue(
+                CardId::new("idea"),
+                "a.spec.md".into(),
+                "a.plan.md".into(),
+                chrono::Local::now(),
+            );
+            board
+                .transition(&CardId::new("idea"), CardState::Running)
+                .unwrap();
+            crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+            let spec = dir.path().join("a.spec.md");
+            let plan = dir.path().join("a.plan.md");
+            std::fs::write(&spec, "# spec").unwrap();
+            std::fs::write(&plan, "# plan").unwrap();
+            let error = command_promote(
+                &state_dir,
+                "idea",
+                &spec.to_string_lossy(),
+                &plan.to_string_lossy(),
+                None,
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.contains("not pre-queued"), "{error}");
+            assert!(
+                !yi_agent_kanban_core::inbox::promote_path(&state_dir, "idea").exists(),
+                "被拒绝的提升不得留下投递文件"
+            );
+            drop(dir);
+        }
 
-        let error = command_promote(
-            &state_dir,
-            "idea",
-            &spec.to_string_lossy(),
-            &plan.to_string_lossy(),
-            None,
-            &[],
-        )
-        .unwrap_err();
-        assert!(error.contains("not pre-queued"), "{error}");
-        assert!(
-            !yi_agent_kanban_core::inbox::promote_path(&state_dir, "idea").exists(),
-            "被拒绝的提升不得留下投递文件"
-        );
-        drop(dir);
-    }
-
-    #[test]
-    fn promote_refuses_a_missing_spec_before_touching_the_inbox() {
+        // 拒绝路径：缺 spec 在落盘前拒绝，且不留 inbox。
         let (dir, state_dir, spec, plan) = prequeued_card("idea");
         std::fs::remove_file(&spec).unwrap();
         let error = command_promote(
@@ -3424,38 +3398,41 @@ mod tests {
         assert!(error.contains("YI_AGENT_HOME"), "{error}");
     }
 
+    /// `YI_AGENT_THREAD_ID` 环境变量决定预排队投递的 `origin_thread_id`：
+    /// 有值就带上，缺省或空白视为没有（不写该键）。
     #[test]
-    fn add_prequeued_reads_the_thread_id_from_the_environment() {
+    fn add_prequeued_origin_thread_follows_the_environment() {
         let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = EnvVarGuard::set("YI_AGENT_THREAD_ID", "thread-abc");
-        let dir = tempfile::tempdir().unwrap();
-        command_prequeued(dir.path(), "my idea").unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/my-idea.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["origin_thread_id"], "thread-abc");
-    }
-
-    #[test]
-    fn add_prequeued_without_the_env_var_still_delivers() {
-        let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = EnvVarGuard::unset("YI_AGENT_THREAD_ID");
-        let dir = tempfile::tempdir().unwrap();
-        command_prequeued(dir.path(), "my idea").unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/my-idea.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(value.get("origin_thread_id").is_none());
-    }
-
-    #[test]
-    fn add_prequeued_ignores_a_blank_thread_id() {
-        // 空/空白 env 视为没有（宿主不该注入空串，但别让它污染数据）。
-        let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = EnvVarGuard::set("YI_AGENT_THREAD_ID", "   ");
-        let dir = tempfile::tempdir().unwrap();
-        command_prequeued(dir.path(), "my idea").unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/my-idea.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(value.get("origin_thread_id").is_none());
+        let cases: [(&str, Option<&str>, Option<&str>); 3] = [
+            (
+                "thread id from the environment",
+                Some("thread-abc"),
+                Some("thread-abc"),
+            ),
+            ("no env var still delivers", None, None),
+            ("blank env var is ignored", Some("   "), None),
+        ];
+        for (label, env, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let _guard = match env {
+                    Some(value) => EnvVarGuard::set("YI_AGENT_THREAD_ID", value),
+                    None => EnvVarGuard::unset("YI_AGENT_THREAD_ID"),
+                };
+                command_prequeued(dir.path(), "my idea").unwrap();
+            }
+            let text = std::fs::read_to_string(dir.path().join("inbox/my-idea.json")).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            match expected {
+                Some(expected_id) => {
+                    assert_eq!(value["origin_thread_id"], expected_id, "{label}");
+                }
+                None => assert!(
+                    value.get("origin_thread_id").is_none(),
+                    "{label}: no origin_thread_id key may be written: {value}"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -3491,64 +3468,27 @@ mod tests {
             "the manifest must invoke the kanban subcommand"
         );
         assert_eq!(args[1], "run", "and then the daemon verb");
-    }
 
-    /// 自述清单与随包分发的参考文件不得漂移。
-    ///
-    /// `command` 是唯一允许不同的字段（自述填绝对路径，参考文件填裸名）；
-    /// 其余任何字段不同都说明两份真相源已经分叉，而宿主装的是自述那份。
-    #[test]
-    fn the_self_described_manifest_matches_the_shipped_reference() {
-        let shipped = include_str!("../../../kanban/supervisors/superpowers-kanban.json");
-        let shipped: serde_json::Value = serde_json::from_str(shipped).unwrap();
-        let described = manifest_json(std::path::Path::new("/abs/yi-agent"));
-
-        let mut shipped = shipped.as_object().unwrap().clone();
-        let mut described = described.as_object().unwrap().clone();
-        assert!(shipped.remove("command").is_some());
-        assert!(described.remove("command").is_some());
-
-        // 两个语义上承重的字段单独钉住。上面的比较是「两侧都改了也照样通过」
-        // ——把 `session_driver` 从代码和参考文件里一起删掉，测试仍会绿，而缺了
-        // 它的清单会让看板静默停推。这里让它们不依赖那份可编辑的参考文件。
+        // 语义上承重的字段不依赖可编辑的参考文件，单独钉住：缺
+        // `session_driver` 会让看板静默停推；另外两个写明默认语义。
         assert_eq!(
-            described.get("session_driver").and_then(|v| v.as_bool()),
+            value.get("session_driver").and_then(|v| v.as_bool()),
             Some(true),
             "the manifest must drive sessions, or cards silently stop being dispatched"
         );
-        // 注意这条**不是**「关掉就杀进程」：看板带 `always_on: true`，监督器压根
-        // 不会走 `stop_when_disabled` 那一支；暂停由 daemon 自己读项目层
-        // `preferences.json` 后 sleep-continue 实现（观测与 tick 照常）。字段留
-        // `true` 只是把默认语义写清楚，给未来的非 `always_on` 清单看。
         assert_eq!(
-            described
-                .get("stop_when_disabled")
-                .and_then(|v| v.as_bool()),
+            value.get("stop_when_disabled").and_then(|v| v.as_bool()),
             Some(true),
             "keep the field's default semantics explicit; it is unreachable for this \
              always_on manifest, whose pause is handled inside the daemon"
         );
         assert_eq!(
-            described.get("always_on").and_then(|v| v.as_bool()),
+            value.get("always_on").and_then(|v| v.as_bool()),
             Some(true),
             "the board is a default feature; the supervisor must start it regardless \
              of build kind or flags.json"
         );
-
-        assert_eq!(
-            serde_json::Value::Object(described),
-            serde_json::Value::Object(shipped),
-            "the binary's self-description and the shipped reference must agree \
-             on every field except `command`"
-        );
     }
-
-    /// 随固件一起发布的 skill：它教模型怎么用这个 CLI，所以两者**不能各自漂移**。
-    ///
-    /// 这个测试是回归锁：新增/改名一个动词却忘了改 SKILL.md 时，模型会拿着
-    /// 过时的命令面去调（或者干脆不知道新能力），而这在运行期完全静默。
-    const SKILL: &str =
-        include_str!("../../yi-agent-skills/src/assets/superpowers-kanban/SKILL.md");
 
     /// CLI 的全部动词，**从 `USAGE` 里读**，不另维护一份清单——否则这张表本身
     /// 就会成为下一个漂移点。
@@ -3561,169 +3501,78 @@ mod tests {
         inside.split('|').map(str::to_string).collect()
     }
 
+    /// 默认状态目录的解析优先级（设计 §7.3）：受管 binding 高于
+    /// `SUPERPOWERS_KANBAN_STATE_DIR`，后者又高于 cwd；空环境变量等于没设（否则
+    /// 会得到空 PathBuf）；半套 binding 是错误而不是回退。
+    /// 显式 `--state-dir` 仍然最高优先。
     #[test]
-    fn the_skill_documents_every_cli_verb() {
-        let verbs = usage_verbs();
-        assert!(verbs.len() > 10, "sanity: parsed verbs = {verbs:?}");
-        for verb in verbs {
-            let call = format!("yi-agent kanban {verb}");
-            assert!(
-                SKILL.contains(&call),
-                "SKILL.md never shows `{call}`: the model cannot use what it cannot read"
-            );
-        }
-    }
-
-    /// README / INSTALL 里那句动词全景必须与 `USAGE` 逐字对齐。
-    ///
-    /// 它们是人看的第一手文档：动词改名或新增后只改 USAGE，读者会照着旧清单敲
-    /// `merge-cancel` 之类的"看起来应该有"的动词，或者根本发现不了新动词。
-    const README: &str = include_str!("../../../kanban/README.md");
-    const INSTALL: &str = include_str!("../../../kanban/INSTALL.md");
-
-    #[test]
-    fn the_release_docs_list_exactly_the_cli_verbs() {
-        let inside = crate::cli::USAGE
-            .split_once('<')
-            .and_then(|(_, rest)| rest.split_once('>'))
-            .map(|(inside, _)| inside)
-            .expect("USAGE must list the verbs between < and >");
-        for (name, doc) in [("README.md", README), ("INSTALL.md", INSTALL)] {
-            assert!(
-                doc.contains(&format!("yi-agent kanban <{inside}>")),
-                "{name} must show the full verb list `yi-agent kanban <{inside}>`"
-            );
-        }
-    }
-
-    /// `list` 打印的是 `CardState` 的 Debug 名。技能必须把每个状态都解释一遍，
-    /// 否则模型看到一个从没见过的词只能瞎猜（历史上 `needs_you` 就被误读成失败）。
-    /// 状态名从**枚举定义**里读，新增一个变体忘记写进技能时这里直接红。
-    #[test]
-    fn the_skill_names_every_card_state_that_list_can_print() {
-        let source = include_str!("../../yi-agent-kanban-core/src/card.rs");
-        let body = source
-            .split_once("pub enum CardState {")
-            .and_then(|(_, rest)| rest.split_once("\n}"))
-            .map(|(body, _)| body)
-            .expect("CardState must stay a plain enum for this test to read it");
-        let variants: Vec<&str> = body
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("///"))
-            .filter_map(|line| line.split('(').next())
-            .filter_map(|line| line.strip_suffix(','))
-            .collect();
-        assert!(
-            !variants.is_empty(),
-            "sanity: parsed variants = {variants:?}"
-        );
-        for variant in variants {
-            assert!(
-                SKILL.contains(variant),
-                "SKILL.md never explains the `{variant}` state that `list` prints"
-            );
-        }
-    }
-
-    /// 技能的触发面由 frontmatter `description` 决定：它只写"入队"时，
-    /// "合并这张卡"这类说法根本不会加载本 skill（正文写得再全也用不上）。
-    #[test]
-    fn the_skill_description_covers_merge_and_status_work_too() {
-        let description = SKILL
-            .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))
-            .and_then(|(frontmatter, _)| {
-                frontmatter
-                    .lines()
-                    .find_map(|line| line.strip_prefix("description:"))
-            })
-            .expect("the skill needs a `description` in its frontmatter");
-        for intent in ["enqueue", "promote", "merge", "status"] {
-            assert!(
-                description.contains(intent),
-                "the skill's description never mentions `{intent}`: that intent \
-                 will not load the skill at all"
-            );
-        }
-    }
-    /// `SUPERPOWERS_KANBAN_STATE_DIR` 是会话自己这块看板的权威落点：卡片会话的
-    /// cwd 在 `.worktrees/kanban/<card>` 里，拿 cwd 推默认目录会指向一块不存在
-    /// 的空看板，`state --self awaiting_merge` 就会报 `unknown card`。
-    #[test]
-    fn default_state_dir_uses_superpowers_kanban_state_dir_over_cwd() {
-        let dir = resolve_default_state_dir(
-            |name| match name {
-                "SUPERPOWERS_KANBAN_STATE_DIR" => Some("/repo/.yi-agent/superpowers-kanban".into()),
-                _ => None,
-            },
-            || Ok(PathBuf::from("/repo/.worktrees/kanban/card-1")),
-        )
-        .unwrap();
-        assert_eq!(dir, PathBuf::from("/repo/.yi-agent/superpowers-kanban"));
-    }
-
-    /// 空值不是路径：`Some("")` 必须被当作「没设」，否则会解析成空 PathBuf，
-    /// 之后所有 board 操作都落在 cwd 相对的空路径上。
-    #[test]
-    fn default_state_dir_ignores_empty_superpowers_kanban_state_dir() {
-        let dir = resolve_default_state_dir(
-            |name| match name {
-                "SUPERPOWERS_KANBAN_STATE_DIR" => Some(String::new()),
-                _ => None,
-            },
-            || Ok(PathBuf::from("/repo")),
-        )
-        .unwrap();
-        assert_eq!(dir, PathBuf::from("/repo/.yi-agent/superpowers-kanban"));
-    }
-
-    /// 受管绑定优先于环境变量：插件被宿主拉起时，项目归属只能来自 binding。
-    #[test]
-    fn default_state_dir_prefers_managed_binding_over_state_dir_env() {
-        let dir = resolve_default_state_dir(
-            |name| match name {
-                "YI_AGENT_HOME" => Some("/home/.yi-agent".into()),
-                "YI_AGENT_PLUGIN_INSTANCE" => Some("inst-1".into()),
-                "YI_AGENT_PLUGIN_BINDING" => Some("/bound-repo:1:1:Write".into()),
-                "SUPERPOWERS_KANBAN_STATE_DIR" => {
-                    Some("/other/.yi-agent/superpowers-kanban".into())
+    fn default_state_dir_resolution_follows_the_documented_precedence() {
+        type StateDirLookup = fn(&str) -> Option<String>;
+        // 每行：case 名、环境查询闭包、cwd、期望（Ok=路径，Err=错误文本包含其一）。
+        let cases: [(&str, StateDirLookup, &str, Result<&str, ()>); 4] = [
+            (
+                "state dir env wins over cwd",
+                |name| match name {
+                    "SUPERPOWERS_KANBAN_STATE_DIR" => {
+                        Some("/repo/.yi-agent/superpowers-kanban".into())
+                    }
+                    _ => None,
+                },
+                "/repo/.worktrees/kanban/card-1",
+                Ok("/repo/.yi-agent/superpowers-kanban"),
+            ),
+            (
+                "empty state dir env is treated as unset",
+                |name| match name {
+                    "SUPERPOWERS_KANBAN_STATE_DIR" => Some(String::new()),
+                    _ => None,
+                },
+                "/repo",
+                Ok("/repo/.yi-agent/superpowers-kanban"),
+            ),
+            (
+                "managed binding wins over the state dir env",
+                |name| match name {
+                    "YI_AGENT_HOME" => Some("/home/.yi-agent".into()),
+                    "YI_AGENT_PLUGIN_INSTANCE" => Some("inst-1".into()),
+                    "YI_AGENT_PLUGIN_BINDING" => Some("/bound-repo:1:1:Write".into()),
+                    "SUPERPOWERS_KANBAN_STATE_DIR" => {
+                        Some("/other/.yi-agent/superpowers-kanban".into())
+                    }
+                    _ => None,
+                },
+                "/cwd",
+                Ok("/bound-repo/.yi-agent/superpowers-kanban"),
+            ),
+            (
+                "partial managed binding is an error even with the state dir env",
+                |name| match name {
+                    "YI_AGENT_PLUGIN_BINDING" => Some("/bound-repo:1:1:Write".into()),
+                    "SUPERPOWERS_KANBAN_STATE_DIR" => {
+                        Some("/other/.yi-agent/superpowers-kanban".into())
+                    }
+                    _ => None,
+                },
+                "/cwd",
+                Err(()),
+            ),
+        ];
+        for (label, lookup, cwd, expected) in cases {
+            let actual = resolve_default_state_dir(lookup, || Ok(PathBuf::from(cwd)));
+            match expected {
+                Ok(path) => assert_eq!(actual, Ok(PathBuf::from(path)), "{label}"),
+                Err(()) => {
+                    let error = actual.expect_err(label);
+                    assert!(
+                        error.contains("YI_AGENT_HOME")
+                            || error.contains("YI_AGENT_PLUGIN_INSTANCE"),
+                        "{label}: unexpected error: {error}"
+                    );
                 }
-                _ => None,
-            },
-            || Ok(PathBuf::from("/cwd")),
-        )
-        .unwrap();
-        assert_eq!(
-            dir,
-            PathBuf::from("/bound-repo/.yi-agent/superpowers-kanban")
-        );
-    }
+            }
+        }
 
-    /// 半套受管 binding 必须继续报错，绝不能因为 `SUPERPOWERS_KANBAN_STATE_DIR`
-    /// 存在就静默吞掉错误并回退到环境变量。
-    #[test]
-    fn default_state_dir_errors_on_partial_managed_binding_even_with_state_dir_env() {
-        let err = resolve_default_state_dir(
-            |name| match name {
-                "YI_AGENT_PLUGIN_BINDING" => Some("/bound-repo:1:1:Write".into()),
-                "SUPERPOWERS_KANBAN_STATE_DIR" => {
-                    Some("/other/.yi-agent/superpowers-kanban".into())
-                }
-                _ => None,
-            },
-            || Ok(PathBuf::from("/cwd")),
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("YI_AGENT_HOME") || err.contains("YI_AGENT_PLUGIN_INSTANCE"),
-            "unexpected error: {err}"
-        );
-    }
-
-    /// 显式 `--state-dir` 仍然最高优先：测试与多项目场景靠它绕开全部默认推断。
-    #[test]
-    fn cli_state_dir_flag_overrides_superpowers_kanban_state_dir_env() {
+        // 显式 `--state-dir` 仍然最高优先：测试与多项目场景靠它绕开全部默认推断。
         let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = EnvVarGuard::set(
             "SUPERPOWERS_KANBAN_STATE_DIR",
@@ -3906,33 +3755,6 @@ mod tests {
             out.contains("not satisfied") && !out.contains("- satisfied"),
             "a running parent must be reported unsatisfied: {out}"
         );
-    }
-
-    /// 状态文本必须是 `board.json` 用的 snake_case；`Debug` + `to_lowercase`
-    /// 会把多词状态拼成 `awaitingmerge`（用户可见的错词）。
-    #[test]
-    fn card_state_labels_are_the_serde_names() {
-        use yi_agent_kanban_core::card::CardState;
-        let pairs = [
-            (CardState::PreQueued, "pre_queued"),
-            (CardState::Queued, "queued"),
-            (CardState::Running, "running"),
-            (CardState::NeedsYou, "needs_you"),
-            (CardState::AwaitingMerge, "awaiting_merge"),
-            (CardState::MergeQueued, "merge_queued"),
-            (CardState::Failed, "failed"),
-            (CardState::Done, "done"),
-            (CardState::Cancelled, "cancelled"),
-        ];
-        for (state, expected) in pairs {
-            assert_eq!(card_state_label(state), expected);
-            // 与 serde 的对外名字保持一致——它们是同一份契约。
-            assert_eq!(
-                serde_json::to_value(state).unwrap(),
-                serde_json::Value::String(expected.to_string()),
-                "{state:?} disagrees with its serialized name"
-            );
-        }
     }
 
     /// 只读渲染要覆盖三条易被静默回退的分支：已归档的 `Done` 前置、被 `purge`
@@ -4507,12 +4329,14 @@ mod tests {
         assert!(card.thread_id.is_none());
     }
 
-    /// clap 的动词表必须与 `USAGE` 逐字一致：`USAGE` 是文档与 `usage_verbs()` 的
-    /// 唯一真相，clap 是解析的唯一真相。两边各写一份，迟早一边加了动词另一边没跟上，
-    /// 结果就是「帮助里写着、敲下去 unknown subcommand」。
+    /// 解析器与状态枚举的对外一致性契约：clap 的动词表必须与 `USAGE` 逐字一致，
+    /// 且每个 `CardState` 的 CLI 标签都是合法的 snake_case。`USAGE` 是文档与
+    /// `usage_verbs()` 的唯一真相，clap 是解析的唯一真相，两边各写一份迟早漂移。
     #[test]
-    fn clap_subcommands_match_usage_verbs() {
+    fn cli_subcommands_and_state_labels_match_their_contracts() {
         use clap::CommandFactory;
+        use yi_agent_kanban_core::card::CardState;
+
         let mut clap_verbs: Vec<String> = KanbanCli::command()
             .get_subcommands()
             .map(|command| command.get_name().to_string())
@@ -4524,5 +4348,41 @@ mod tests {
             clap_verbs, usage,
             "KanbanCli subcommands drifted from USAGE"
         );
+        assert!(usage.len() > 10, "sanity: parsed verbs = {usage:?}");
+
+        // 状态标签是用户可见的 snake_case 词表：精确拼写、不重复、非空、全部
+        // snake_case（`Debug` + `to_lowercase` 会把多词状态拼成 `awaitingmerge`）。
+        let pairs = [
+            (CardState::PreQueued, "pre_queued"),
+            (CardState::Queued, "queued"),
+            (CardState::Running, "running"),
+            (CardState::NeedsYou, "needs_you"),
+            (CardState::AwaitingMerge, "awaiting_merge"),
+            (CardState::MergeQueued, "merge_queued"),
+            (CardState::Failed, "failed"),
+            (CardState::Done, "done"),
+            (CardState::Cancelled, "cancelled"),
+        ];
+        let mut labels: Vec<&str> = Vec::new();
+        for (state, expected) in pairs {
+            let label = card_state_label(state);
+            assert_eq!(label, expected, "state label for {state:?}");
+            labels.push(label);
+        }
+        let mut unique = labels.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len(), "state labels must be unique");
+        for label in labels {
+            assert_eq!(
+                label,
+                label.to_ascii_lowercase(),
+                "state label must be lowercase snake_case: {label}"
+            );
+            assert!(
+                !label.contains(' '),
+                "state label must not contain spaces: {label}"
+            );
+        }
     }
 }

@@ -859,6 +859,9 @@ pub fn prequeued_id_base(title: &str, now: DateTime<Local>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 表驱动用例：`(case 名, 驱动闭包)`，失败消息必须带上 case 名。
+    type CaseFn = (&'static str, fn(&str));
     use chrono::TimeZone;
 
     /// 取到终态的板子（`queued -> running -> awaiting_merge -> done`）。
@@ -1394,67 +1397,85 @@ mod tests {
     }
 
     #[test]
-    fn set_depends_on_rejects_self_dependency() {
-        let mut board = board_with(&["a"]);
-        let error = board.set_depends_on(&id("a"), vec![id("a")]).unwrap_err();
-        assert_eq!(error, DependencyError::SelfDependency(id("a")));
-        assert!(board.get(&id("a")).unwrap().depends_on.is_empty());
-    }
-
-    #[test]
-    fn set_depends_on_rejects_an_unknown_card() {
-        let mut board = board_with(&["a"]);
-        let error = board.set_depends_on(&id("ghost"), vec![]).unwrap_err();
-        assert_eq!(error, DependencyError::UnknownCard(id("ghost")));
-    }
-
-    #[test]
-    fn set_depends_on_rejects_an_unknown_dependency() {
-        let mut board = board_with(&["a"]);
-        let error = board
-            .set_depends_on(&id("a"), vec![id("nope")])
-            .unwrap_err();
-        assert_eq!(error, DependencyError::UnknownDependency(id("nope")));
-    }
-
-    #[test]
-    fn set_depends_on_rejects_a_pre_queued_dependency() {
-        let mut board = board_with(&["a"]);
-        board.enqueue_prequeued(id("idea"), "想法".into(), None, at(2, 0));
-        let error = board
-            .set_depends_on(&id("a"), vec![id("idea")])
-            .unwrap_err();
-        assert_eq!(error, DependencyError::PreQueuedDependency(id("idea")));
-    }
-
-    #[test]
-    fn set_depends_on_rejects_a_card_that_is_no_longer_queued() {
-        let mut board = board_with(&["a", "b"]);
-        board.claim_next_launch(); // a -> Running
-        let error = board.set_depends_on(&id("a"), vec![id("b")]).unwrap_err();
-        assert_eq!(
-            error,
-            DependencyError::NotEditable {
-                id: id("a"),
-                state: CardState::Running,
-                kind: CardKind::Implementation,
-            }
-        );
-    }
-
-    #[test]
-    fn set_depends_on_rejects_a_merge_card() {
-        let mut board = Board::new();
-        board.enqueue_merge(id("m1"), "kanban/a".into(), "main".into(), None, at(1, 0));
-        let error = board.set_depends_on(&id("m1"), vec![]).unwrap_err();
-        assert_eq!(
-            error,
-            DependencyError::NotEditable {
-                id: id("m1"),
-                state: CardState::MergeQueued,
-                kind: CardKind::Merge,
-            }
-        );
+    fn set_depends_on_rejects_illegal_targets_and_dependencies() {
+        let cases: &[CaseFn] = &[
+            ("self_dependency", |name| {
+                let mut board = board_with(&["a"]);
+                let error = board.set_depends_on(&id("a"), vec![id("a")]).unwrap_err();
+                assert_eq!(
+                    error,
+                    DependencyError::SelfDependency(id("a")),
+                    "case `{name}`: error"
+                );
+                assert!(
+                    board.get(&id("a")).unwrap().depends_on.is_empty(),
+                    "case `{name}`: rejected write must not mutate"
+                );
+            }),
+            ("unknown_card", |name| {
+                let mut board = board_with(&["a"]);
+                let error = board.set_depends_on(&id("ghost"), vec![]).unwrap_err();
+                assert_eq!(
+                    error,
+                    DependencyError::UnknownCard(id("ghost")),
+                    "case `{name}`"
+                );
+            }),
+            ("unknown_dependency", |name| {
+                let mut board = board_with(&["a"]);
+                let error = board
+                    .set_depends_on(&id("a"), vec![id("nope")])
+                    .unwrap_err();
+                assert_eq!(
+                    error,
+                    DependencyError::UnknownDependency(id("nope")),
+                    "case `{name}`"
+                );
+            }),
+            ("pre_queued_dependency", |name| {
+                let mut board = board_with(&["a"]);
+                board.enqueue_prequeued(id("idea"), "想法".into(), None, at(2, 0));
+                let error = board
+                    .set_depends_on(&id("a"), vec![id("idea")])
+                    .unwrap_err();
+                assert_eq!(
+                    error,
+                    DependencyError::PreQueuedDependency(id("idea")),
+                    "case `{name}`"
+                );
+            }),
+            ("target_no_longer_queued", |name| {
+                let mut board = board_with(&["a", "b"]);
+                board.claim_next_launch(); // a -> Running
+                let error = board.set_depends_on(&id("a"), vec![id("b")]).unwrap_err();
+                assert_eq!(
+                    error,
+                    DependencyError::NotEditable {
+                        id: id("a"),
+                        state: CardState::Running,
+                        kind: CardKind::Implementation,
+                    },
+                    "case `{name}`"
+                );
+            }),
+            ("merge_card_target", |name| {
+                let mut board = Board::new();
+                board.enqueue_merge(id("m1"), "kanban/a".into(), "main".into(), None, at(1, 0));
+                let error = board.set_depends_on(&id("m1"), vec![]).unwrap_err();
+                assert_eq!(
+                    error,
+                    DependencyError::NotEditable {
+                        id: id("m1"),
+                        state: CardState::MergeQueued,
+                        kind: CardKind::Merge,
+                    },
+                    "case `{name}`"
+                );
+            }),
+        ];
+        for (name, run) in cases {
+            run(name);
+        }
     }
 
     #[test]
@@ -1529,49 +1550,135 @@ mod tests {
         assert_eq!(error, DependencyError::PreQueuedDependency(id("idea")));
     }
 
+    /// 调度器与阻塞明细必须对每种前置状态给出同一套派生结果；本表是各派生入口的共同事实源。
     #[test]
-    fn next_startable_skips_a_blocked_head_card() {
-        let mut board = board_with(&["a", "b"]);
-        // a 队首但等 b：调度器必须跳过它去开 b。
-        board.set_depends_on(&id("a"), vec![id("b")]).unwrap();
-        assert_eq!(board.next_startable(), Some(id("b")));
-        board.claim_next_launch();
-        assert_eq!(board.next_startable(), None, "a 仍被 b 阻塞");
-    }
-
-    #[test]
-    fn a_blocked_card_unlocks_once_its_dependency_is_done() {
-        let mut board = board_with(&["a", "b"]);
-        board.set_depends_on(&id("a"), vec![id("b")]).unwrap();
-        board.claim_next_launch(); // b -> Running
-        board.transition(&id("b"), CardState::Done).unwrap();
-        assert_eq!(board.next_startable(), Some(id("a")), "前置 Done 即解锁");
-    }
-
-    #[test]
-    fn an_archived_done_dependency_still_satisfies() {
-        let mut board = board_with(&["a", "b"]);
-        board.set_depends_on(&id("a"), vec![id("b")]).unwrap();
-        board.claim_next_launch();
-        board.transition(&id("b"), CardState::Done).unwrap();
-        board.archive(&id("b")).unwrap();
-        assert!(board.get(&id("b")).unwrap().archived, "前提：前置卡已归档");
-        assert_eq!(board.next_startable(), Some(id("a")));
-    }
-
-    #[test]
-    fn next_startable_returns_none_when_every_queued_card_is_blocked() {
-        let mut board = board_with(&["a", "b", "upstream"]);
-        board
-            .set_depends_on(&id("a"), vec![id("upstream")])
-            .unwrap();
-        board
-            .set_depends_on(&id("b"), vec![id("upstream")])
-            .unwrap();
-        // upstream 自己先跑起来，于是队列里只剩两张被阻塞的卡。
-        assert_eq!(board.next_startable(), Some(id("upstream")));
-        board.claim_next_launch();
-        assert_eq!(board.next_startable(), None);
+    fn startability_and_blocked_by_derive_from_dependency_statuses() {
+        let cases: &[CaseFn] = &[
+            ("next_startable_skips_blocked_head", |name| {
+                let mut board = board_with(&["a", "b"]);
+                // a 队首但等 b：调度器必须跳过它去开 b。
+                board.set_depends_on(&id("a"), vec![id("b")]).unwrap();
+                assert_eq!(
+                    board.next_startable(),
+                    Some(id("b")),
+                    "case `{name}`: skips blocked head"
+                );
+                board.claim_next_launch();
+                assert_eq!(
+                    board.next_startable(),
+                    None,
+                    "case `{name}`: a remains blocked"
+                );
+            }),
+            ("blocked_card_unlocks_when_dependency_is_done", |name| {
+                let mut board = board_with(&["a", "b"]);
+                board.set_depends_on(&id("a"), vec![id("b")]).unwrap();
+                board.claim_next_launch(); // b -> Running
+                board.transition(&id("b"), CardState::Done).unwrap();
+                assert_eq!(
+                    board.next_startable(),
+                    Some(id("a")),
+                    "case `{name}`: 前置 Done 即解锁"
+                );
+            }),
+            ("archived_done_dependency_still_satisfies", |name| {
+                let mut board = board_with(&["a", "b"]);
+                board.set_depends_on(&id("a"), vec![id("b")]).unwrap();
+                board.claim_next_launch();
+                board.transition(&id("b"), CardState::Done).unwrap();
+                board.archive(&id("b")).unwrap();
+                assert!(
+                    board.get(&id("b")).unwrap().archived,
+                    "case `{name}`: 前提：前置卡已归档"
+                );
+                assert_eq!(board.next_startable(), Some(id("a")), "case `{name}`");
+            }),
+            ("next_startable_none_when_all_queued_blocked", |name| {
+                let mut board = board_with(&["a", "b", "upstream"]);
+                board
+                    .set_depends_on(&id("a"), vec![id("upstream")])
+                    .unwrap();
+                board
+                    .set_depends_on(&id("b"), vec![id("upstream")])
+                    .unwrap();
+                // upstream 自己先跑起来，于是队列里只剩两张被阻塞的卡。
+                assert_eq!(
+                    board.next_startable(),
+                    Some(id("upstream")),
+                    "case `{name}`: upstream runs first"
+                );
+                board.claim_next_launch();
+                assert_eq!(
+                    board.next_startable(),
+                    None,
+                    "case `{name}`: only blocked cards left"
+                );
+            }),
+            (
+                "is_ready_to_start_false_while_dependency_unsatisfied",
+                |name| {
+                    let mut board = board_with(&["target", "dep"]);
+                    assert!(
+                        board.is_ready_to_start(board.get(&id("target")).unwrap()),
+                        "case `{name}`: no deps -> ready"
+                    );
+                    board
+                        .set_depends_on(&id("target"), vec![id("dep")])
+                        .unwrap();
+                    assert!(
+                        !board.is_ready_to_start(board.get(&id("target")).unwrap()),
+                        "case `{name}`: unsatisfied dep -> not ready"
+                    );
+                },
+            ),
+            ("blocked_by_lists_only_unsatisfied", |name| {
+                let mut board = board_with(&["target", "ready", "waiting", "failed"]);
+                board.transition(&id("ready"), CardState::Done).unwrap();
+                board.transition(&id("failed"), CardState::Failed).unwrap();
+                board
+                    .set_depends_on(
+                        &id("target"),
+                        vec![id("ready"), id("waiting"), id("failed")],
+                    )
+                    .unwrap();
+                let blocked = board.blocked_by(board.get(&id("target")).unwrap());
+                assert_eq!(
+                    blocked
+                        .iter()
+                        .map(|entry| (entry.id.clone(), entry.reason))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        (id("waiting"), DependencyStatus::Waiting),
+                        (id("failed"), DependencyStatus::Failed),
+                    ],
+                    "case `{name}`"
+                );
+            }),
+            ("blocked_by_empty_for_non_queued", |name| {
+                let mut board = board_with(&["target", "dep"]);
+                board
+                    .set_depends_on(&id("target"), vec![id("dep")])
+                    .unwrap();
+                // 直接迁移而不是 claim：被阻塞的 target 不会被调度器认领。
+                board.transition(&id("target"), CardState::Running).unwrap();
+                let blocked = board.blocked_by(board.get(&id("target")).unwrap());
+                assert!(
+                    blocked.is_empty(),
+                    "case `{name}`: 非 Queued 卡不派生阻塞明细"
+                );
+                // 而 dependency_items 仍然给出完整解析结果（抽屉只读展示要用）。
+                assert_eq!(
+                    board
+                        .dependency_items(board.get(&id("target")).unwrap())
+                        .len(),
+                    1,
+                    "case `{name}`: dependency_items still resolves"
+                );
+            }),
+        ];
+        for (name, run) in cases {
+            run(name);
+        }
     }
 
     /// 一条前置在每种状态下的派生结果。这张表就是 spec §2.3 的单一事实源。
@@ -1621,10 +1728,8 @@ mod tests {
         let gone = items.iter().find(|item| item.id == id("gone")).unwrap();
         assert_eq!(gone.state, None, "已删除的前置没有状态");
         assert_eq!(gone.title, "gone");
-    }
 
-    #[test]
-    fn an_archived_done_dependency_reports_satisfied_and_archived() {
+        // 已归档的 Done 前置：仍然 Satisfied，且 archived 标记可读。
         let mut board = board_with(&["target", "old"]);
         board.transition(&id("old"), CardState::Done).unwrap();
         board.archive(&id("old")).unwrap();
@@ -1638,90 +1743,46 @@ mod tests {
     }
 
     #[test]
-    fn blocked_by_lists_only_unsatisfied_dependencies() {
-        let mut board = board_with(&["target", "ready", "waiting", "failed"]);
-        board.transition(&id("ready"), CardState::Done).unwrap();
-        board.transition(&id("failed"), CardState::Failed).unwrap();
-        board
-            .set_depends_on(
-                &id("target"),
-                vec![id("ready"), id("waiting"), id("failed")],
-            )
-            .unwrap();
-        let blocked = board.blocked_by(board.get(&id("target")).unwrap());
-        assert_eq!(
-            blocked
-                .iter()
-                .map(|entry| (entry.id.clone(), entry.reason))
-                .collect::<Vec<_>>(),
-            vec![
-                (id("waiting"), DependencyStatus::Waiting),
-                (id("failed"), DependencyStatus::Failed),
-            ]
-        );
-    }
-
-    #[test]
-    fn blocked_by_is_empty_for_cards_that_are_not_queued() {
-        let mut board = board_with(&["target", "dep"]);
-        board
-            .set_depends_on(&id("target"), vec![id("dep")])
-            .unwrap();
-        // 直接迁移而不是 claim：被阻塞的 target 不会被调度器认领。
-        board.transition(&id("target"), CardState::Running).unwrap();
-        let blocked = board.blocked_by(board.get(&id("target")).unwrap());
-        assert!(blocked.is_empty(), "非 Queued 卡不派生阻塞明细");
-        // 而 dependency_items 仍然给出完整解析结果（抽屉只读展示要用）。
-        assert_eq!(
-            board
-                .dependency_items(board.get(&id("target")).unwrap())
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn is_ready_to_start_is_false_while_any_dependency_is_unsatisfied() {
-        let mut board = board_with(&["target", "dep"]);
-        assert!(board.is_ready_to_start(board.get(&id("target")).unwrap()));
-        board
-            .set_depends_on(&id("target"), vec![id("dep")])
-            .unwrap();
-        assert!(!board.is_ready_to_start(board.get(&id("target")).unwrap()));
-    }
-
-    #[test]
-    fn dependents_lists_unarchived_waiters_in_start_order() {
-        let mut board = board_with(&["upstream", "first", "second"]);
-        board
-            .set_depends_on(&id("second"), vec![id("upstream")])
-            .unwrap();
-        board
-            .set_depends_on(&id("first"), vec![id("upstream")])
-            .unwrap();
-        let dependents = board.dependents(&id("upstream"));
-        // 按 order 排序，不是按写入顺序。
-        assert_eq!(
-            dependents
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect::<Vec<_>>(),
-            vec![id("first"), id("second")]
-        );
-        assert_eq!(dependents[0].state, CardState::Queued);
-    }
-
-    #[test]
-    fn dependents_exclude_archived_cards() {
-        let mut board = board_with(&["upstream", "waiter"]);
-        board
-            .set_depends_on(&id("waiter"), vec![id("upstream")])
-            .unwrap();
-        board
-            .transition(&id("waiter"), CardState::Cancelled)
-            .unwrap();
-        board.archive(&id("waiter")).unwrap();
-        assert!(board.dependents(&id("upstream")).is_empty());
+    fn dependents_list_unarchived_waiters_in_start_order() {
+        let cases: &[CaseFn] = &[
+            ("lists_in_start_order", |name| {
+                let mut board = board_with(&["upstream", "first", "second"]);
+                board
+                    .set_depends_on(&id("second"), vec![id("upstream")])
+                    .unwrap();
+                board
+                    .set_depends_on(&id("first"), vec![id("upstream")])
+                    .unwrap();
+                let dependents = board.dependents(&id("upstream"));
+                // 按 order 排序，不是按写入顺序。
+                assert_eq!(
+                    dependents
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .collect::<Vec<_>>(),
+                    vec![id("first"), id("second")],
+                    "case `{name}`"
+                );
+                assert_eq!(dependents[0].state, CardState::Queued, "case `{name}`");
+            }),
+            ("excludes_archived", |name| {
+                let mut board = board_with(&["upstream", "waiter"]);
+                board
+                    .set_depends_on(&id("waiter"), vec![id("upstream")])
+                    .unwrap();
+                board
+                    .transition(&id("waiter"), CardState::Cancelled)
+                    .unwrap();
+                board.archive(&id("waiter")).unwrap();
+                assert!(
+                    board.dependents(&id("upstream")).is_empty(),
+                    "case `{name}`"
+                );
+            }),
+        ];
+        for (name, run) in cases {
+            run(name);
+        }
     }
 
     #[test]
