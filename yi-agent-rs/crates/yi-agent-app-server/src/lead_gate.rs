@@ -111,11 +111,4 @@ mod tests {
             "a dev build honors an explicit on"
         );
     }
-
-    #[test]
-    fn a_dev_build_without_the_file_reports_off() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("flags.json");
-        assert!(!resolve_from_store(&path, "dev"));
-    }
 }

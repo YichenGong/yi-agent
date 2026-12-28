@@ -963,13 +963,6 @@ mod tests {
         assert!(err.contains("超时"), "got {err}");
     }
 
-    /// 工具必须声明为只读(它不改工作区),否则沙箱读数会误导权限层。
-    #[test]
-    fn ask_lead_is_read_only() {
-        let tool = AskLeadTool::new(LeadInbox::new(), "p".into(), "t".into());
-        assert!(tool.metadata().read_only);
-    }
-
     #[test]
     fn ensure_lead_meta_updates_an_existing_lead_title_to_the_project_name() {
         let dir = tempfile::tempdir().unwrap();

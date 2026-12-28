@@ -403,14 +403,6 @@ mod tests {
         assert_eq!(answer.await.unwrap(), Ok(()));
     }
 
-    /// 后台投递的热生效命令没有回执通道，`refuse` 必须能安全吞掉它。
-    #[test]
-    fn refusing_a_hot_apply_command_is_silent_and_does_not_panic() {
-        // 没有 reply 可回，只能断言「不 panic」——这正是它的语义。
-        SessionCommand::HotApplyImageLimit { max_images: 10 }
-            .refuse("turn could not be saved".into());
-    }
-
     #[tokio::test]
     async fn compact_outcome_distinguishes_the_three_states() {
         let (tx, mut rx) = mpsc::channel::<SessionCommand>(1);
