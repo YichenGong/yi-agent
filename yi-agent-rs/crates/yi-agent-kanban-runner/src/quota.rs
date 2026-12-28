@@ -139,7 +139,7 @@ impl QuotaDomain {
 ///
 /// `Drop` 关闭描述符即释放 `flock`，别的实例下一轮就看不到这一行。
 pub struct ActivityClaim {
-    lock: crate::file_lock::FileLock,
+    lock: yi_agent_paths::flock::FileLock,
 }
 
 impl ActivityClaim {
@@ -178,11 +178,11 @@ impl LocalActivity {
             let path = dir.join(format!("{}.activity", sanitize(&self.owner)));
             // `try_lock` 会自建父目录，并对真实 I/O 错误与「被占用」分别返回
             // `Err` / `Contended`，两者都不能当成"拿到了"。
-            match crate::file_lock::FileLock::try_lock(&path) {
-                Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+            match yi_agent_paths::flock::try_lock(&path) {
+                Ok(yi_agent_paths::flock::TryLockOutcome::Acquired(lock)) => {
                     self.claim = Some(ActivityClaim { lock });
                 }
-                Ok(crate::file_lock::TryLockOutcome::Contended) => {
+                Ok(yi_agent_paths::flock::TryLockOutcome::Contended) => {
                     // 同名登记被别人占着：说明同名 owner 还活着。这不是常见路径
                     // （owner 里带 pid），报出来比静默覆盖安全。
                     return Err(format!(
@@ -272,7 +272,7 @@ pub fn observe_machine(domain: &QuotaDomain) -> Result<MachineActivity, String> 
         // 探活规则只有一条：拿得到锁 = 持有者已死；拿不到 = 活着。
         // `Err`（含文件刚被删的 NotFound）不能证明已死，保守按活着计入：
         // 多算一个人只是少发名额，少算一个人会让整机超发。
-        if let Ok(false) = crate::file_lock::probe_contended(&path) {
+        if let Ok(false) = yi_agent_paths::flock::probe_contended(&path) {
             activity.dead_claims += 1;
             continue;
         }

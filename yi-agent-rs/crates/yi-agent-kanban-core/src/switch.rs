@@ -76,28 +76,13 @@ pub fn read_layer(path: &Path) -> Option<SwitchValue> {
 ///
 /// `preferences.json` 同时被桌面侧车与 kanban 插件读写，只靠进程内串行化会
 /// 互相覆盖掉顶层键。锁文件永不 unlink，drop 关闭描述符即释放。
-fn acquire_cross_process_lock(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+fn acquire_cross_process_lock(path: &Path) -> std::io::Result<yi_agent_paths::flock::FileLock> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("preferences.json");
     let lock_path = path.with_file_name(format!(".{file_name}.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    loop {
-        match file.lock() {
-            Ok(()) => return Ok(file),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
+    yi_agent_paths::flock::lock_blocking(&lock_path)
 }
 
 /// 写一层偏好：读-改-写整个 JSON 对象（保留 `subagent_runtime` 等其他键），

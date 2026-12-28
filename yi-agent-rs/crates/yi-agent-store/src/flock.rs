@@ -1,13 +1,13 @@
-use std::fs::{File, OpenOptions, TryLockError};
+//! 进程级建议性文件锁的 store 门面。
+//!
+//! 锁原语统一在 [`yi_agent_paths::flock`]（零依赖 crate，全工作区唯一调用文件锁
+//! 原语的地方）；本模块保留 store 原有的路径 helper 与对外 API 形状。锁文件本身
+//! 保留不删除，Drop 关闭 fd 时内核自动释放锁，包括进程崩溃或 `kill -9`。
+
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// 进程级建议性文件锁句柄。Drop 关闭 fd 时内核自动释放锁，
-/// 包括进程崩溃或 `kill -9`。锁文件本身保留不删除，避免与并发打开者发生 inode 竞态。
-#[derive(Debug)]
-pub struct FileLock {
-    _file: File,
-}
+pub use yi_agent_paths::flock::FileLock;
 
 pub fn app_server_lock_path(instance_home: &Path) -> PathBuf {
     instance_home.join("app-server.lock")
@@ -25,51 +25,21 @@ pub fn session_driver_lock_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("session-driver.lock")
 }
 
-fn open_lock_file(path: &Path) -> io::Result<File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-}
-
 pub fn try_acquire_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
-    let file = open_lock_file(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(FileLock { _file: file })),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(err)) => Err(err),
+    match yi_agent_paths::flock::try_lock(path)? {
+        yi_agent_paths::flock::TryLockOutcome::Acquired(lock) => Ok(Some(lock)),
+        yi_agent_paths::flock::TryLockOutcome::Contended => Ok(None),
     }
 }
 
 pub fn acquire_shared(path: &Path) -> io::Result<FileLock> {
-    let file = open_lock_file(path)?;
-    loop {
-        match file.lock_shared() {
-            Ok(()) => return Ok(FileLock { _file: file }),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
+    yi_agent_paths::flock::acquire_shared(path)
 }
 
 /// 非阻塞探测 `path` 上是否已有其他句柄持锁。文件不存在时直接返回 `Ok(false)`，
 /// 不产生磁盘副作用。
 pub fn is_exclusive_held(path: &Path) -> io::Result<bool> {
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(err)) => Err(err),
-    }
+    yi_agent_paths::flock::is_exclusive_held(path)
 }
 
 #[cfg(test)]
@@ -77,53 +47,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exclusive_lock_blocks_second_holder_and_releases_on_drop() {
+    fn path_helpers_join_the_expected_file_names() {
+        let dir = Path::new("/tmp/example");
+        assert_eq!(
+            app_server_lock_path(dir),
+            dir.join("app-server.lock"),
+            "desktop online marker path"
+        );
+        assert_eq!(tui_kanban_lease_path(dir), dir.join("tui-kanban.lease"));
+        assert_eq!(
+            tui_kanban_host_lock_path(dir),
+            dir.join("tui-kanban-host.lock")
+        );
+        assert_eq!(
+            session_driver_lock_path(dir),
+            dir.join("session-driver.lock")
+        );
+    }
+
+    /// API 兼容冒烟：`try_acquire_exclusive` 把 `Contended` 映射为 `Ok(None)`。
+    /// 锁行为本身的回归在 `yi-agent-paths::flock` 的单元测试里。
+    #[test]
+    fn try_acquire_exclusive_maps_contended_to_none() {
         let dir = tempfile::tempdir().unwrap();
         let lock_path = app_server_lock_path(dir.path());
 
         assert!(!is_exclusive_held(&lock_path).unwrap());
-
         let first = try_acquire_exclusive(&lock_path)
             .unwrap()
             .expect("first acquire must succeed");
-        assert!(is_exclusive_held(&lock_path).unwrap());
         assert!(try_acquire_exclusive(&lock_path).unwrap().is_none());
 
         drop(first);
         assert!(!is_exclusive_held(&lock_path).unwrap());
         assert!(try_acquire_exclusive(&lock_path).unwrap().is_some());
-    }
-
-    #[test]
-    fn shared_leases_block_exclusive_until_last_holder_drops() {
-        let dir = tempfile::tempdir().unwrap();
-        let lease_path = tui_kanban_lease_path(dir.path());
-
-        let lease_1 = acquire_shared(&lease_path).unwrap();
-        let lease_2 = acquire_shared(&lease_path).unwrap();
-        assert!(try_acquire_exclusive(&lease_path).unwrap().is_none());
-
-        drop(lease_1);
-        assert!(
-            try_acquire_exclusive(&lease_path).unwrap().is_none(),
-            "one shared lease still held"
-        );
-
-        drop(lease_2);
-        assert!(
-            try_acquire_exclusive(&lease_path).unwrap().is_some(),
-            "all shared leases released"
-        );
-    }
-
-    #[test]
-    fn is_exclusive_held_returns_false_when_lock_file_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir
-            .path()
-            .join("nonexistent-subdir")
-            .join("app-server.lock");
-        assert!(!is_exclusive_held(&missing).unwrap());
-        assert!(!missing.exists(), "probing must not create missing files");
     }
 }

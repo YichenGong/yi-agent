@@ -337,10 +337,10 @@ impl OperationLedger {
     ///
     /// 不在 drop 时 unlink：删文件会让另一个进程在旧 inode 上持锁、在新
     /// inode 上再取到锁，等于没锁（与 `persist.rs` 同理由）。
-    /// 该不变量由 [`crate::file_lock::FileLock`] 统一保证。
-    fn lock(&self) -> Result<crate::file_lock::FileLock, LedgerError> {
+    /// 该不变量由 [`yi_agent_paths::flock::FileLock`] 统一保证。
+    fn lock(&self) -> Result<yi_agent_paths::flock::FileLock, LedgerError> {
         let path = self.path.with_extension("lock");
-        crate::file_lock::FileLock::lock_blocking(&path)
+        yi_agent_paths::flock::lock_blocking(&path)
             .map_err(|error| LedgerError::Io(error.to_string()))
     }
 }

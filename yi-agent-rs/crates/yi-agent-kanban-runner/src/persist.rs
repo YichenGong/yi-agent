@@ -76,7 +76,7 @@ pub fn save_board(path: &Path, board: &Board) -> Result<(), PersistError> {
 /// 混用会让一次性的 CLI 动词被误判为「第二实例」而遭拒。
 struct BoardLock {
     /// 持有 `board.lock` 的排他锁；drop 关闭描述符即释放。
-    _lock: crate::file_lock::FileLock,
+    _lock: yi_agent_paths::flock::FileLock,
 }
 
 /// 取 `<state_dir>/board.lock` 的独占锁，**阻塞**直到拿到。
@@ -87,9 +87,9 @@ struct BoardLock {
 ///
 /// 与 `merge_lock.rs` / `single_instance.rs` 同理由，**不在 drop 时 unlink**：
 /// 删除文件会让另一个进程在旧 inode 上持锁、在新 inode 上再取到锁，等于没锁。
-/// 该不变量由 [`crate::file_lock::FileLock`] 统一保证。
+/// 该不变量由 [`yi_agent_paths::flock::FileLock`] 统一保证。
 fn acquire_board_lock(state_dir: &Path) -> std::io::Result<BoardLock> {
-    let lock = crate::file_lock::FileLock::lock_blocking(&state_dir.join("board.lock"))?;
+    let lock = yi_agent_paths::flock::lock_blocking(&state_dir.join("board.lock"))?;
     Ok(BoardLock { _lock: lock })
 }
 
