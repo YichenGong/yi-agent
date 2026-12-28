@@ -41,7 +41,7 @@ export type SideCommand =
  * - `sendMain`：作为普通消息发给父会话。
  * - `sendSide`：发给旁支。
  * - `executeSideCommand`：执行 `side`/`btw`/`back`/`side-close`。
- * - `stop`：显示 Stop（旁支跑着的时候，或手机主视图跑着且无有效输入）。
+ * - `stop`：显示 Stop（旁支跑着的时候，或手机主视图跑着且无有效文本/带待发附件）。
  * - `blocked`：不执行、不清稿，只给出 `reason`。
  */
 export type SideInputAction =
@@ -151,10 +151,10 @@ export function sideInputPolicy(input: SideInputPolicyInput): SideInputDecision 
     return { action: input.running ? "stop" : "sendSide" };
   }
   if (input.platform === "mobile" && input.running) {
-    // 手机主视图运行中：没有有效输入（空或纯空格且无附件）时显示 Stop；
-    // 一旦有文字或附件就允许走主会话发送——上层按既有 `turn/interject` 投递，
-    // 与桌面的运行中插话是同一条路径，不需要新的协议。
-    if (input.text.trim() === "" && input.attachmentCount === 0) {
+    // 手机主视图运行中：无有效文字或存在待发附件时保留 Stop。
+    // 运行中不允许带附件插话（插话只支持纯文本），若把唯一的 Stop 换成 Send，
+    // 点击只会被上层拒绝并保留附件——用户反而失去停止入口。
+    if (input.attachmentCount > 0 || input.text.trim() === "") {
       return { action: "stop" };
     }
   }
@@ -202,8 +202,8 @@ function validateSideCommand(
         // 也没有了（服务端定向通知只发给 owner 连接，旁支不再有多端旁观）。
         return { action: "blocked", reason: t("common.side.blocked.readonlyOpen") };
       }
-      // 父会话跑着也能开旁支——这正是它存在的理由。手机运行中的 Stop 只出现在
-      // 「无有效输入」时，所以显式命令在这里仍先被识别为命令并直接执行，
+      // 父会话跑着也能开旁支——这正是它存在的理由。手机运行中的 Stop 会在
+      // 「空文本或带待发附件」时占位，所以显式命令在这里仍先被识别为命令并直接执行，
       // 而不是被当成普通文字发出去（spec §9.3「精确例外」）。
       return { action: "executeSideCommand", command };
   }

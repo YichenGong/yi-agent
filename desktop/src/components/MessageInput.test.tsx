@@ -546,21 +546,30 @@ describe("MessageInput", () => {
       expect(screen.getByTestId("slash-popup")).toBeTruthy();
     });
 
-    it("switches Stop to Send on mobile running turn when attachments are pending with empty text", () => {
-      // 运行中附带附件也视作有效输入，展示 Send，由上层 App 守卫给出提示并保留附件。
+    it("keeps Stop on mobile running turn when attachments are pending", () => {
+      // 运行中不允许带附件插话（只支持纯文本）：已选附件时仍保留唯一的 Stop，
+      // 避免把 Stop 换成必然被上层拒绝的 Send。
       const onSend = vi.fn(async () => false);
+      const onInterrupt = vi.fn();
       renderInput({
         isMobile: true,
         turnActive: true,
         onSend,
+        onInterrupt,
         value: "",
         attachments: [{ path: "/tmp/note.pdf", name: "note.pdf", size: 12, kind: "document" }],
       });
-      expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
-      const sendBtn = screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement;
-      expect(sendBtn.disabled).toBe(false);
-      fireEvent.click(sendBtn);
-      expect(onSend).toHaveBeenCalledWith("");
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+      const stopBtn = screen.getByRole("button", { name: /^stop$/i }) as HTMLButtonElement;
+      expect(stopBtn.disabled).toBe(false);
+      fireEvent.click(stopBtn);
+      expect(onInterrupt).toHaveBeenCalledTimes(1);
+      expect(onSend).not.toHaveBeenCalled();
+
+      // 带正文 + 附件依然保持 Stop（附件存在即不可插话）。
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "hello" } });
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+      expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
     });
 
     it("shows disabled Send with blocked reason on mobile running turn, then restores Stop when cleared", () => {

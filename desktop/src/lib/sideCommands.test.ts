@@ -96,18 +96,26 @@ describe("sideInputPolicy: main view", () => {
     ).toEqual({ action: "sendMain" });
   });
 
-  it("returns stop on a running mobile parent only when input is empty or whitespace", () => {
+  it("returns stop on a running mobile parent when input is empty or whitespace", () => {
     const mobile = base({ platform: "mobile", view: "main", running: true });
     expect(sideInputPolicy({ ...mobile, text: "" })).toEqual({ action: "stop" });
     expect(sideInputPolicy({ ...mobile, text: "   \n\t  " })).toEqual({ action: "stop" });
   });
 
+  it("keeps stop action on mobile main view while running when attachments are present", () => {
+    const mobile = base({ platform: "mobile", view: "main", running: true });
+    // 运行中不允许带附件插话：附件还没有正文时也必须保留唯一的 Stop。
+    expect(sideInputPolicy({ ...mobile, text: "", attachmentCount: 1 })).toEqual({
+      action: "stop",
+    });
+    expect(sideInputPolicy({ ...mobile, text: "hello", attachmentCount: 1 })).toEqual({
+      action: "stop",
+    });
+  });
+
   it("allows mid-turn main send and exact side commands on mobile when input is non-empty", () => {
     const mobile = base({ platform: "mobile", view: "main", running: true });
     expect(sideInputPolicy({ ...mobile, text: "ordinary" })).toEqual({
-      action: "sendMain",
-    });
-    expect(sideInputPolicy({ ...mobile, text: "", attachmentCount: 1 })).toEqual({
       action: "sendMain",
     });
     expect(sideInputPolicy({ ...mobile, text: "/sidebar" })).toEqual({
