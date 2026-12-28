@@ -192,7 +192,7 @@ pub(crate) fn build_runtime_tooling(
     workspaces: &Arc<crate::workspace_index::WorkspaceIndex>,
     // 组长开关的判定函数。装配时现调一次，故新会话与 `thread/resume` 立即按
     // 当前值生效（spec §4.5）；`None` = 装配方漏传，按关处理（fail closed）。
-    lead_gate: Option<&crate::lead_gate::LeadGate>,
+    lead_gate: Option<&crate::feature_gates::FeatureGate>,
     // 调用方额外注入给本会话 shell 的环境变量（目前只有被驱动的会话用：插件
     // 在 `launch` 动作里给它自己起的那张卡一个句柄）。宿主不认识其中任何一个
     // 键名——它只是把插件给的东西转交给 bash。
@@ -201,7 +201,7 @@ pub(crate) fn build_runtime_tooling(
     // 共享主循环那一份实例，开关在装配这一刻现调一次（新会话与 resume 立即按
     // 当前值生效）；`None` = 装配方漏传，按关处理（fail closed）。
     peer_inbox: crate::peer_messaging::PeerInbox,
-    peer_gate: Option<&crate::peer_gate::PeerMessagingGate>,
+    peer_gate: Option<&crate::feature_gates::FeatureGate>,
     // 宿主级活会话表（只读视图），给 `list_sessions` 报实时状态用。
     live_sessions: Option<Arc<crate::live_sessions::LiveSessions>>,
 ) -> Result<RuntimeTooling, String> {
@@ -286,7 +286,7 @@ pub(crate) fn build_runtime_tooling(
     let is_lead = crate::lead_memory::is_lead_thread(&store, thread_id);
     // 组长开关只做「与」运算：它能让组长能力消失，**不能**把一个普通会话变成
     // 组长（那条链路的唯一权威仍是落盘 `ThreadMeta.role`）。
-    let lead_enabled = crate::lead_gate::is_lead_agent_enabled(lead_gate);
+    let lead_enabled = crate::feature_gates::is_enabled(lead_gate);
     let state_dir = Path::new(&project_key);
     let session_cwd = state_dir.parent().unwrap_or(state_dir);
     if lead_enabled && !is_lead && !crate::driver_worktree::is_driver_worktree(session_cwd) {
@@ -299,11 +299,11 @@ pub(crate) fn build_runtime_tooling(
     // 普通会话跨项目互聊（spec `session_messaging` §3）：仅当实时开关为 `true`，且
     // 本会话是普通会话（不是组长、不在看板卡片 worktree 里）时注册。与 `ask_lead`
     // 同一组排除条件——组长与卡片会话都不在互聊范围内。
-    let peer_enabled = crate::peer_gate::is_session_messaging_enabled(peer_gate);
+    let peer_enabled = crate::feature_gates::is_enabled(peer_gate);
     if peer_enabled && !is_lead && !crate::driver_worktree::is_driver_worktree(session_cwd) {
         let live_gate = peer_gate
             .cloned()
-            .unwrap_or_else(|| crate::peer_gate::constant(false));
+            .unwrap_or_else(|| crate::feature_gates::constant(false));
         registry.register(Arc::new(crate::peer_messaging::ListSessionsTool::new(
             thread_id.to_string(),
             Arc::clone(workspaces),
@@ -465,7 +465,7 @@ pub(crate) fn rebuild_thread_agent_with_theme(
 /// 只在根会话调用：subagent worker 与 side conversation 不挂、不注册。
 pub(crate) fn attach_persistent_mode(
     built: BuiltAgent,
-    gate: &crate::persistent_gate::PersistentGate,
+    gate: &crate::feature_gates::FeatureGate,
 ) -> (BuiltAgent, yi_agent_core::PersistentModeController) {
     let BuiltAgent {
         agent,

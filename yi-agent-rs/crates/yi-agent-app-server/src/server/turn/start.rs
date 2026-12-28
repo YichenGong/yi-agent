@@ -79,7 +79,7 @@ pub(crate) async fn start_thread_core(
     // 组长开关的判定函数。由调用方从实例状态取好后传入（见 `lead_gate` 的模块
     // 文档：不在这里读全局量，那在并行测试里会互相污染）。装配这一刻现调一次，
     // 于是新会话与 `thread/resume` 立即按当前值生效（spec §4.5）。
-    lead_gate: Option<&crate::lead_gate::LeadGate>,
+    lead_gate: Option<&crate::feature_gates::FeatureGate>,
     // 调用方额外注入给本会话 shell 的环境变量。被驱动的会话用它带插件给的卡片
     // 句柄；RPC 起的会话传空集（与改动前逐字一致）。
     extra_session_env: Vec<(String, String)>,
@@ -95,10 +95,10 @@ pub(crate) async fn start_thread_core(
     // 普通会话跨项目互聊的信箱与开关：转交 `attach_delegation`，使新会话的
     // 工具集与主循环共享同一个信箱、且开关按当前值现读。
     peer_inbox: &crate::peer_messaging::PeerInbox,
-    peer_gate: &crate::peer_gate::PeerMessagingGate,
+    peer_gate: &crate::feature_gates::FeatureGate,
     // 主会话持久模式总开关：交给 attach_persistent_mode，使新会话拿到独立的
     // 关闭态 controller，并在关闭总开关时自动退场。
-    persistent_gate: &crate::persistent_gate::PersistentGate,
+    persistent_gate: &crate::feature_gates::FeatureGate,
 ) -> anyhow::Result<Option<String>> {
     let thread_store = Arc::new(crate::thread_store::ThreadStore::new(Path::new(cwd)));
 

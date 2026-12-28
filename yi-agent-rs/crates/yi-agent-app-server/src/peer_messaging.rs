@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 use yi_agent_core::{Tool, ToolMetadata, ToolResult, ToolSource};
 
 use crate::driver_worktree::is_driver_worktree;
+use crate::feature_gates::{FeatureGate, is_enabled};
 use crate::live_sessions::LiveSessions;
-use crate::peer_gate::{PeerMessagingGate, is_session_messaging_enabled};
 use crate::thread_store::{ThreadStore, is_lead_meta};
 use crate::workspace_index::WorkspaceIndex;
 
@@ -191,7 +191,7 @@ pub struct ListSessionsTool {
     self_thread_id: String,
     workspaces: Arc<WorkspaceIndex>,
     live_sessions: Option<Arc<LiveSessions>>,
-    peer_gate: PeerMessagingGate,
+    peer_gate: FeatureGate,
 }
 
 impl ListSessionsTool {
@@ -199,7 +199,7 @@ impl ListSessionsTool {
         self_thread_id: String,
         workspaces: Arc<WorkspaceIndex>,
         live_sessions: Option<Arc<LiveSessions>>,
-        peer_gate: PeerMessagingGate,
+        peer_gate: FeatureGate,
     ) -> Self {
         Self {
             self_thread_id,
@@ -240,7 +240,7 @@ impl Tool for ListSessionsTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
-        if !is_session_messaging_enabled(Some(&self.peer_gate)) {
+        if !is_enabled(Some(&self.peer_gate)) {
             return ToolResult::error("会话互聊实验功能未开启。");
         }
         let parsed: ListSessionsArgs = match serde_json::from_value(args) {
@@ -327,7 +327,7 @@ pub struct SendToSessionTool {
     inbox: PeerInbox,
     from_thread_id: String,
     from_cwd: PathBuf,
-    peer_gate: PeerMessagingGate,
+    peer_gate: FeatureGate,
 }
 
 impl SendToSessionTool {
@@ -335,7 +335,7 @@ impl SendToSessionTool {
         inbox: PeerInbox,
         from_thread_id: String,
         from_cwd: PathBuf,
-        peer_gate: PeerMessagingGate,
+        peer_gate: FeatureGate,
     ) -> Self {
         Self {
             inbox,
@@ -375,7 +375,7 @@ impl Tool for SendToSessionTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
-        if !is_session_messaging_enabled(Some(&self.peer_gate)) {
+        if !is_enabled(Some(&self.peer_gate)) {
             return ToolResult::error("会话互聊实验功能未开启。");
         }
         let parsed: SendToSessionArgs = match serde_json::from_value(args) {
@@ -425,8 +425,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use crate::feature_gates::constant;
     use crate::live_sessions::LiveSessionRegistration;
-    use crate::peer_gate::constant;
     use crate::protocol::ThreadStatus;
     use crate::thread_store::{LEAD_ROLE, ThreadMeta, ThreadMode, ThreadStore};
 
@@ -849,7 +849,7 @@ mod tests {
     async fn tools_reject_when_gate_flipped_off_at_runtime() {
         let flag = Arc::new(AtomicBool::new(true));
         let flag_read = Arc::clone(&flag);
-        let gate: PeerMessagingGate = Arc::new(move || flag_read.load(Ordering::Relaxed));
+        let gate: FeatureGate = Arc::new(move || flag_read.load(Ordering::Relaxed));
 
         let root = tempfile::tempdir().unwrap();
         let index = Arc::new(WorkspaceIndex::new(root.path().join("workspaces.json")));

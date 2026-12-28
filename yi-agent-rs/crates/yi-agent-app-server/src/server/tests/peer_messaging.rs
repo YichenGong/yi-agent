@@ -201,10 +201,10 @@ fn peer_tools_registration_respects_flag_and_session_kind() {
         .display()
         .to_string();
 
-    let lead_gate = crate::lead_gate::constant(true);
+    let lead_gate = crate::feature_gates::constant(true);
     let build = |thread_id: &str,
                  project_key: &str,
-                 peer_gate: Option<&crate::peer_gate::PeerMessagingGate>| {
+                 peer_gate: Option<&crate::feature_gates::FeatureGate>| {
         build_runtime_tooling(
             &cfg,
             &root,
@@ -232,8 +232,8 @@ fn peer_tools_registration_respects_flag_and_session_kind() {
             && names.contains(&"send_to_session".to_string())
     };
 
-    let peer_off = crate::peer_gate::constant(false);
-    let peer_on = crate::peer_gate::constant(true);
+    let peer_off = crate::feature_gates::constant(false);
+    let peer_on = crate::feature_gates::constant(true);
 
     // Flag off: an ordinary session gets neither peer tool (and the registry is
     // not empty — `ask_lead` is still there).
@@ -332,7 +332,7 @@ async fn list_sessions_discovers_across_two_projects_and_filters() {
         "thread-self-peer".to_string(),
         Arc::clone(&index),
         None,
-        crate::peer_gate::constant(true),
+        crate::feature_gates::constant(true),
     );
 
     let result = tool.call(json!({})).await;
@@ -411,7 +411,7 @@ async fn list_sessions_discovers_across_two_projects_and_filters() {
         "thread-self-peer".to_string(),
         Arc::clone(&index),
         None,
-        crate::peer_gate::constant(false),
+        crate::feature_gates::constant(false),
     );
     let off_result = off_tool.call(json!({})).await;
     assert!(off_result.is_error);

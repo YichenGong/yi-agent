@@ -1318,18 +1318,18 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
 
         // 具名局部变量：`&Arc<closure>` 不会自动擦成 `&SideGate`，且在结构体
         // 字面量里取临时值引用要靠生命周期延长，显式绑定更清楚。
-        let side_gate: crate::side_gate::SideGate = Arc::new(|| true);
+        let side_gate: crate::feature_gates::FeatureGate = Arc::new(|| true);
         // 本用例不触达组长工具：恒关。具名绑定同 `side_gate` 的理由。
-        let lead_gate: crate::lead_gate::LeadGate = crate::lead_gate::constant(false);
+        let lead_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
         // 本用例只走 `agent/trace/unwatch`：看板写操作不可达，恒关。
-        let kanban_gate: crate::kanban_gate::KanbanGate = Arc::new(|| false);
+        let kanban_gate: crate::feature_gates::FeatureGate = Arc::new(|| false);
         let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
         let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
         let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
         let peer_inbox = crate::peer_messaging::PeerInbox::new();
-        let peer_gate: crate::peer_gate::PeerMessagingGate = crate::peer_gate::constant(false);
-        let persistent_gate: crate::persistent_gate::PersistentGate =
-            crate::persistent_gate::constant(false);
+        let peer_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
+        let persistent_gate: crate::feature_gates::FeatureGate =
+            crate::feature_gates::constant(false);
         let flow = {
             let mut state = crate::rpc::AppState {
                 hub: &hub,

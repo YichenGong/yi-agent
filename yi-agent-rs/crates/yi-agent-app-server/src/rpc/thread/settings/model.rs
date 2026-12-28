@@ -190,8 +190,8 @@ pub(crate) async fn handle(
         "thread/setPersistentMode" => {
             // 总开关关闭时统一 `-32601`（spec §3.1.3）：能力不存在时权限档不构成回答，
             // 所以门禁必须先于作用域检查。
-            let gate: Option<&crate::persistent_gate::PersistentGate> = Some(state.persistent_gate);
-            if !crate::persistent_gate::is_persistent_mode_enabled(gate) {
+            let gate: Option<&crate::feature_gates::FeatureGate> = Some(state.persistent_gate);
+            if !crate::feature_gates::is_enabled(gate) {
                 state
                     .err(id, RpcError::method_not_found("thread/setPersistentMode"))
                     .await?;

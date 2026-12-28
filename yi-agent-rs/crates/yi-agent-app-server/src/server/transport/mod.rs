@@ -1213,7 +1213,7 @@ where
             } => {
                 // 实时门控:与 `ask_lead` 同一判定,运行期关掉开关后旧会话也不能
                 // 再让组长动手。
-                if !crate::lead_gate::is_lead_agent_enabled(Some(&lead_gate)) {
+                if !crate::feature_gates::is_enabled(Some(&lead_gate)) {
                     let _ = req
                         .reply
                         .send(Err("lead_agent 开关已关闭，操作已拒绝。".to_string()));
@@ -1280,7 +1280,7 @@ where
                 };
                 // 实时门控(spec §4.5):开关在运行期关闭后,已打开的旧普通会话若再调用
                 // `ask_lead`,主循环不再懒建组长也不再投递,避免绕过关闭语义。
-                if !crate::lead_gate::is_lead_agent_enabled(Some(&lead_gate)) {
+                if !crate::feature_gates::is_enabled(Some(&lead_gate)) {
                     reject(reply, "lead_agent 开关已关闭，投递已拒绝。");
                     continue;
                 }

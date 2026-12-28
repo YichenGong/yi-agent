@@ -257,7 +257,7 @@ pub(crate) async fn handle(
                 .with_reasoning_effort(loaded.meta.reasoning_effort.clone())
                 .with_preserve_thinking(Some(loaded.meta.preserve_thinking))
                 .with_is_lead(
-                    crate::lead_gate::is_lead_agent_enabled(Some(state.lead_gate))
+                    crate::feature_gates::is_enabled(Some(state.lead_gate))
                         && crate::thread_store::is_lead_meta(&loaded.meta),
                 )
                 // 与 `production_factory_with_binding` 同一判据：仅在持有进程级
