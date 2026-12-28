@@ -75,6 +75,21 @@ describe("toCards", () => {
         expected: { mergeQueuePosition: 2 },
       },
       {
+        label: "preserves awaiting_merge state and classifies into needDecision",
+        input: { id: "m1", state: "awaiting_merge" },
+        expected: { state: "awaiting_merge", column: "needDecision" },
+      },
+      {
+        label: "missing state falls back to empty string and doing column",
+        input: { id: "m2" },
+        expected: { state: "", column: "doing" },
+      },
+      {
+        label: "non-string state falls back to empty string and doing column",
+        input: { id: "m3", state: 42 },
+        expected: { state: "", column: "doing" },
+      },
+      {
         label: "enqueued_at and terminal_at parse strings",
         input: {
           id: "j",
@@ -116,36 +131,6 @@ describe("toCards", () => {
     const card: Record<string, unknown> = { id: "a", state: "merge_queued" };
     if (value !== undefined) card.merge_queue_position = value;
     expect(toCards({ cards: [card] })[0].mergeQueuePosition).toBeUndefined();
-  });
-
-  it("解析 enqueued_at 与 terminal_at，空白或非字符串归为 undefined", () => {
-    const cards = toCards({
-      cards: [
-        {
-          id: "a",
-          state: "done",
-          enqueued_at: "2026-11-29T09:00:00+08:00",
-          terminal_at: "2026-11-29T10:00:00+08:00",
-        },
-        {
-          id: "b",
-          state: "done",
-          enqueued_at: "   ",
-          terminal_at: null,
-        },
-        {
-          id: "c",
-          state: "done",
-          enqueued_at: 123,
-          terminal_at: false,
-        },
-      ],
-    });
-    expect(cards.map((c) => [c.enqueuedAt, c.terminalAt])).toEqual([
-      ["2026-11-29T09:00:00+08:00", "2026-11-29T10:00:00+08:00"],
-      [undefined, undefined],
-      [undefined, undefined],
-    ]);
   });
 
   it("不认识的形状返回空数组，而不是抛错", () => {
@@ -538,6 +523,8 @@ describe("localization", () => {
       for (const value of Object.values(zh.titles)) expect(value).not.toBe("");
       for (const value of Object.values(en.titles)) expect(value).not.toBe("");
       expect(en.titles).not.toEqual(zh.titles);
+      expect(en.running).not.toBe("");
+      expect(en.relative).not.toBe("");
       expect(en.running).not.toBe(zh.running);
       expect(en.relative).not.toBe(zh.relative);
     } finally {

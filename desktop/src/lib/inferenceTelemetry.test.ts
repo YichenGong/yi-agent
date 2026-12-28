@@ -985,7 +985,7 @@ describe("InferenceTelemetryStore buffered burst settlement guard", () => {
 });
 
 describe("inference telemetry preference helpers", () => {
-  it("parses only strict boolean true as enabled", () => {
+  it("parses only strict boolean true as enabled (parseInferenceTelemetry and inferenceTelemetryFromSettings)", () => {
     const rows: Array<[string, unknown, boolean]> = [
       ["boolean true", true, true],
       ["boolean false", false, false],
@@ -995,17 +995,15 @@ describe("inference telemetry preference helpers", () => {
       ["undefined", undefined, false],
     ];
     for (const [label, input, expected] of rows) {
-      expect(parseInferenceTelemetry(input), label).toBe(expected);
+      expect(parseInferenceTelemetry(input), `parse: ${label}`).toBe(expected);
+      expect(
+        inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: input }),
+        `from settings: ${label}`,
+      ).toBe(expected);
     }
-  });
-
-  it("extracts inference_telemetry_enabled from ui/settings/read payload", () => {
-    expect(inferenceTelemetryFromSettings(undefined)).toBe(false);
-    expect(inferenceTelemetryFromSettings(null)).toBe(false);
-    expect(inferenceTelemetryFromSettings({})).toBe(false);
-    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: true })).toBe(true);
-    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: false })).toBe(false);
-    expect(inferenceTelemetryFromSettings({ [INFERENCE_TELEMETRY_KEY]: "true" })).toBe(false);
+    expect(inferenceTelemetryFromSettings({}), "missing key").toBe(false);
+    expect(inferenceTelemetryFromSettings(null), "null settings").toBe(false);
+    expect(inferenceTelemetryFromSettings(undefined), "undefined settings").toBe(false);
   });
 
   it("writes inference_telemetry_enabled via ui/settings/write", async () => {

@@ -48,12 +48,12 @@ describe("countRunningSessions", () => {
 
 describe("running labels", () => {
   it.each([
-    { label: "runningSessionsLabel(3)", actual: runningSessionsLabel(3), expected: "3 个会话运行中" },
-    { label: "runningSessionsLabel(1)", actual: runningSessionsLabel(1), expected: "1 个会话运行中" },
-    { label: "runningAgentsLabel(5)", actual: runningAgentsLabel(5), expected: "5 个智能体运行中" },
-    { label: "runningAgentsLabel(1)", actual: runningAgentsLabel(1), expected: "1 个智能体运行中" },
+    { label: "runningSessionsLabel(3)", actual: () => runningSessionsLabel(3), expected: "3 个会话运行中" },
+    { label: "runningSessionsLabel(1)", actual: () => runningSessionsLabel(1), expected: "1 个会话运行中" },
+    { label: "runningAgentsLabel(5)", actual: () => runningAgentsLabel(5), expected: "5 个智能体运行中" },
+    { label: "runningAgentsLabel(1)", actual: () => runningAgentsLabel(1), expected: "1 个智能体运行中" },
   ])("renders the exact copy for $label", ({ actual, expected }) => {
-    expect(actual).toBe(expected);
+    expect(actual()).toBe(expected);
   });
 });
 

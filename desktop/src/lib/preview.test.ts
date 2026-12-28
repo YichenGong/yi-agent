@@ -26,7 +26,7 @@ function step(n: number, skipped = false): PreviewStep {
 }
 
 describe("live stage preference helpers", () => {
-  it("parses only strict boolean true as enabled", () => {
+  it("parses only strict boolean true as enabled (parseLiveStage and liveStageFromSettings)", () => {
     const rows: Array<[string, unknown, boolean]> = [
       ["boolean true", true, true],
       ["boolean false", false, false],
@@ -36,16 +36,15 @@ describe("live stage preference helpers", () => {
       ["undefined", undefined, false],
     ];
     for (const [label, input, expected] of rows) {
-      expect(parseLiveStage(input), label).toBe(expected);
+      expect(parseLiveStage(input), `parse: ${label}`).toBe(expected);
+      expect(
+        liveStageFromSettings({ live_stage_enabled: input }),
+        `from settings: ${label}`,
+      ).toBe(expected);
     }
-  });
-
-  it("extracts live_stage_enabled from ui/settings/read payload", () => {
-    expect(liveStageFromSettings({ live_stage_enabled: true })).toBe(true);
-    expect(liveStageFromSettings({ live_stage_enabled: false })).toBe(false);
-    expect(liveStageFromSettings({})).toBe(false);
-    expect(liveStageFromSettings(null)).toBe(false);
-    expect(liveStageFromSettings(undefined)).toBe(false);
+    expect(liveStageFromSettings({}), "missing key").toBe(false);
+    expect(liveStageFromSettings(null), "null settings").toBe(false);
+    expect(liveStageFromSettings(undefined), "undefined settings").toBe(false);
   });
 
   it("writes live_stage_enabled via ui/settings/write", async () => {

@@ -623,16 +623,24 @@ describe("握手与轨迹就绪的顺序", () => {
     async ({ legacyFlag, settingsKey, eventPrefix }) => {
       // 旧宿主磁盘上可能还留着这个 flag 行；毕业后前端只看 ui/settings/read，
       // 残留的 flag 行不许把开关拨开。
-      const { handshake, events } = harness({
-        flags: [
-          { name: "lead_agent", enabled: true },
-          { name: legacyFlag, enabled: true },
-        ],
-        settings: { [settingsKey]: false },
-      });
-      await handshake();
-      expect(events).toContain(`${eventPrefix}false`);
-      expect(events).not.toContain(`${eventPrefix}true`);
+      const flags = [
+        { name: "lead_agent", enabled: true },
+        { name: legacyFlag, enabled: true },
+      ];
+      // 两种设置载荷都必须只认 ui/settings/read：宿主缺键（旧偏好文件）时
+      // 不得回落到 flags/list，显式 false 时也不得被 flags 拨开。
+      for (const [label, settings] of [
+        ["settings omitted", undefined],
+        ["settings explicitly false", { [settingsKey]: false }],
+      ] as const) {
+        const { handshake, events } = harness({
+          flags,
+          ...(settings ? { settings } : {}),
+        });
+        await handshake();
+        expect(events, label).toContain(`${eventPrefix}false`);
+        expect(events, label).not.toContain(`${eventPrefix}true`);
+      }
     },
   );
 

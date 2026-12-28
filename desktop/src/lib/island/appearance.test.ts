@@ -77,13 +77,16 @@ const THEME_FORCING_ENTRIES: Array<{ label: string; arrange: () => void }> = [
     },
   },
   {
-    label: "applyThemeValue with null, light or dark",
-    arrange: () => {
-      for (const value of [null, "light", "dark"] as const) {
-        applyThemeValue(value);
-        expect(theme()).toBe("dark");
-      }
-    },
+    label: "applyThemeValue with null",
+    arrange: () => applyThemeValue(null),
+  },
+  {
+    label: "applyThemeValue with light",
+    arrange: () => applyThemeValue("light"),
+  },
+  {
+    label: "applyThemeValue with dark",
+    arrange: () => applyThemeValue("dark"),
   },
 ];
 
