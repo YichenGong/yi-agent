@@ -272,9 +272,12 @@ fn silent_status_peer_exits_under_empty_loop_budget() {
         3,
         "three silent probes, three diagnostics:\n{log}"
     );
+    // Shared `yi_agent_store::ipc::send_status_until` timeout wording: the probe
+    // budgets connect+write+read together, so the diagnostic names the deadline
+    // instead of the old read-stage-only probe error.
     assert!(
-        log.contains("timeout during read"),
-        "the diagnostic must name the read-stage timeout, not just 'daemon is gone':\n{log}"
+        log.contains("the business socket did not answer within the budget"),
+        "the diagnostic must name the timeout, not just 'daemon is gone':\n{log}"
     );
     assert!(
         !log.contains("daemon is gone"),

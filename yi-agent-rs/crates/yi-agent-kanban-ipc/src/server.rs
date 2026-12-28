@@ -81,7 +81,8 @@ fn evaluate_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> EvaluatedReply {
 }
 
 /// 处理一条请求行，回一行应答。纯函数，测试不必起 socket。
-pub fn respond_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> Vec<u8> {
+#[cfg(test)]
+fn respond_line<D: Dispatch>(dispatch: &D, line: &[u8]) -> Vec<u8> {
     evaluate_line(dispatch, line).frame
 }
 

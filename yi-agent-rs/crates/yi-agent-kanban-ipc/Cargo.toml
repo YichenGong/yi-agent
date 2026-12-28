@@ -10,9 +10,9 @@ license-file.workspace = true
 yi-agent-plugin-wire.workspace = true
 # 跨平台本地 IPC 传输层（Unix domain socket / Windows Named Pipe）。
 yi-agent-store = { workspace = true }
-serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10"
+# `server.rs` 在生产路径上判定 macOS 探活连接的 `EINVAL`（`#[cfg(unix)]`）。
 libc = "0.2"
 
 [dev-dependencies]

@@ -5064,7 +5064,6 @@ name = "yi-agent-kanban-ipc"
 version = "0.1.27"
 dependencies = [
  "libc",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
