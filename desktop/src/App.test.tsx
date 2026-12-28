@@ -5194,10 +5194,10 @@ describe("App 附件接线", () => {
 
     // 乐观回显只带文档：图片由服务端在回显的 item 上带 `images` 引用（本地此刻
     // 不知道 media_type/size）。文档 chip 出现在气泡里，图片名不在。
+    // 正文现在包在 `[data-quotable="true"]` 容器里（文本引用功能），不再是气泡
+    // div 的直接文本子节点；改用 textContent 包含匹配（仅限用户气泡，输入框不在其中）。
     const bubbles = Array.from(container.querySelectorAll("div.self-end")).filter((d) =>
-      Array.from(d.childNodes).some(
-        (n) => n.nodeType === Node.TEXT_NODE && n.textContent === "看看这些",
-      ),
+      (d.textContent ?? "").includes("看看这些"),
     );
     expect(bubbles).toHaveLength(1);
     expect(within(bubbles[0] as HTMLElement).getByText("报告.pdf")).toBeTruthy();
@@ -5270,13 +5270,12 @@ describe("App 附件接线", () => {
       expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(true),
     );
     // 乐观气泡回滚：失败的发送不能留下一条幻觉用户消息。
-    // 只看用户气泡本身——不能扫 div 的 textContent（输入框也叫"总结一下"），
-    // 也不能靠文本相等（带附件的气泡含 chip 子元素，textContent 不再等于纯文本）。
+    // 只看用户气泡本身——不扫整个 document（输入框也叫"总结一下"），也不用文本
+    // 相等（带附件的气泡含 chip 子元素，textContent 不再等于纯文本）；正文包在
+    // `[data-quotable="true"]` 容器里，用包含匹配。
     const bubbles = () =>
       Array.from(container.querySelectorAll("div.self-end")).filter((d) =>
-        Array.from(d.childNodes).some(
-          (n) => n.nodeType === Node.TEXT_NODE && n.textContent === "总结一下",
-        ),
+        (d.textContent ?? "").includes("总结一下"),
       );
     await waitFor(() => expect(bubbles()).toHaveLength(0));
     // 但附件**留着**：用户的文件必须能直接重试，而不是重新挑一遍。

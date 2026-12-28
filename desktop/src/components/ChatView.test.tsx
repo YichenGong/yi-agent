@@ -3381,3 +3381,190 @@ describe("ChatView transcript window flicker & echo guard", () => {
     }
   });
 });
+
+describe("ChatView text selection quotes", () => {
+  const quoteItems = (): (Item | NoticeItem | ReasoningItem)[] => [
+    { type: "userMessage", id: "u1", text: "do the thing" },
+    {
+      type: "toolCall",
+      id: "tc1",
+      call_id: "c1",
+      name: "bash",
+      input: { cmd: "ls" },
+      status: "completed",
+      result: "ok",
+    },
+    { type: "reasoning", id: "r1", text: "let me think" },
+    { type: "agentMessage", id: "a1", text: "hello world" },
+  ];
+
+  it("marks only AgentMessage and UserMessage text wrappers as quotable", () => {
+    const { container } = render(<ChatView items={quoteItems()} />);
+    expect(container.querySelector('[data-item-id="a1"] [data-quotable="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-item-id="u1"] [data-quotable="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-item-id="tc1"] [data-quotable="true"]')).toBeNull();
+    expect(container.querySelector('[data-item-id="r1"] [data-quotable="true"]')).toBeNull();
+  });
+
+  it("renders UserMessageQuotes above the user message text", () => {
+    const list: (Item | NoticeItem | ReasoningItem)[] = [
+      {
+        type: "userMessage",
+        id: "u1",
+        text: "message body",
+        quotes: [{ id: "q1", itemId: "a1", text: "quoted excerpt", comment: "my note" }],
+      },
+      { type: "agentMessage", id: "a1", text: "hello world" },
+    ];
+    const { container } = render(<ChatView items={list} />);
+    const itemEl = container.querySelector('[data-item-id="u1"]') as HTMLElement;
+    const excerpt = itemEl.querySelector('[data-testid="user-message-quotes"]');
+    const body = screen.getByText("message body");
+    expect(excerpt).not.toBeNull();
+    expect(excerpt?.textContent).toContain("quoted excerpt");
+    expect(excerpt?.textContent).toContain("my note");
+    // The quote card sits before the message body in document order.
+    expect(
+      excerpt!.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("highlights pending quotes and opens the comment popover wired to callbacks", async () => {
+    const rects: DOMRect[] = [
+      { left: 10, top: 20, width: 50, height: 16 } as DOMRect,
+    ];
+    const origGetClientRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = vi.fn(() => rects as unknown as DOMRectList);
+    const onUpdate = vi.fn();
+    const onClose = vi.fn();
+    const onDelete = vi.fn();
+    try {
+      render(
+        <ChatView
+          items={quoteItems()}
+          pendingQuotes={[{ id: "q1", itemId: "a1", text: "hello world", textOffset: 0 }]}
+          activeQuoteId="q1"
+          onUpdateQuoteComment={onUpdate}
+          onDeleteQuote={onDelete}
+          onCloseQuoteComment={onClose}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getAllByTestId("quote-highlight-rect").length).toBeGreaterThan(0);
+      });
+      const popover = screen.getByTestId("quote-comment-popover");
+      expect(popover).toBeTruthy();
+      const textarea = popover.querySelector("textarea") as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "check this" } });
+      fireEvent.click(screen.getByText("保存"));
+      expect(onUpdate).toHaveBeenCalledWith("q1", "check this");
+      expect(onClose).toHaveBeenCalled();
+
+      // Cancel and delete wire through as well.
+      onClose.mockClear();
+      fireEvent.click(screen.getByText("取消"));
+      expect(onClose).toHaveBeenCalled();
+
+      fireEvent.click(screen.getByLabelText("删除引用"));
+      expect(onDelete).toHaveBeenCalledWith("q1");
+    } finally {
+      Range.prototype.getClientRects = origGetClientRects;
+    }
+  });
+
+  it("captures a selection on mouseUp and offers add-to-chat / ask-in-side-chat", () => {
+    const onAdd = vi.fn();
+    const onAskSide = vi.fn();
+    const { container } = render(
+      <ChatView
+        items={quoteItems()}
+        enableTextSelection
+        canAskSide
+        onAddQuote={onAdd}
+        onAskSideQuote={onAskSide}
+      />,
+    );
+    const scroller = container.querySelector('[data-transcript-scroller]') as HTMLElement;
+    const quotable = container.querySelector('[data-item-id="a1"] [data-quotable="true"]') as HTMLElement;
+    const textNode = quotable.querySelector("div")?.firstChild ?? quotable.firstChild;
+    expect(textNode).not.toBeNull();
+    const range = document.createRange();
+    range.setStart(textNode as Node, 0);
+    range.setEnd(textNode as Node, 5);
+    const origGetSelection = window.getSelection;
+    window.getSelection = (() =>
+      ({
+        rangeCount: 1,
+        isCollapsed: false,
+        getRangeAt: () => range,
+        removeAllRanges: () => {},
+      }) as unknown as Selection) as typeof window.getSelection;
+    try {
+      fireEvent.mouseUp(scroller);
+      const popover = screen.getByTestId("selection-popover");
+      expect(popover).toBeTruthy();
+      fireEvent.click(screen.getByText("添加到对话"));
+      expect(onAdd).toHaveBeenCalledTimes(1);
+      const added = onAdd.mock.calls[0][0];
+      expect(added.itemId).toBe("a1");
+      expect(added.text).toBe("hello");
+      expect(added.textOffset).toBe(0);
+
+      // Re-open and exercise the side-chat action.
+      fireEvent.mouseUp(scroller);
+      fireEvent.click(screen.getByText("在侧边聊天中提问"));
+      expect(onAskSide).toHaveBeenCalledWith({ itemId: "a1", text: "hello" });
+      expect(screen.queryByTestId("selection-popover")).toBeNull();
+    } finally {
+      window.getSelection = origGetSelection;
+    }
+  });
+
+  it("disables ask-in-side-chat when the host does not support it", () => {
+    render(
+      <ChatView items={quoteItems()} enableTextSelection canAskSide={false} />,
+    );
+    const scroller = document.querySelector('[data-transcript-scroller]') as HTMLElement;
+    const quotable = document.querySelector('[data-item-id="a1"] [data-quotable="true"]') as HTMLElement;
+    const textNode = quotable.querySelector("div")?.firstChild ?? quotable.firstChild;
+    const range = document.createRange();
+    range.setStart(textNode as Node, 0);
+    range.setEnd(textNode as Node, 5);
+    const origGetSelection = window.getSelection;
+    window.getSelection = (() =>
+      ({
+        rangeCount: 1,
+        isCollapsed: false,
+        getRangeAt: () => range,
+        removeAllRanges: () => {},
+      }) as unknown as Selection) as typeof window.getSelection;
+    try {
+      fireEvent.mouseUp(scroller);
+      const askButton = screen.getByText("在侧边聊天中提问").closest("button") as HTMLButtonElement;
+      expect(askButton.disabled).toBe(true);
+    } finally {
+      window.getSelection = origGetSelection;
+    }
+  });
+
+  it("does not show selection popover when text selection is disabled", () => {
+    const { container } = render(<ChatView items={quoteItems()} />);
+    const scroller = container.querySelector('[data-transcript-scroller]') as HTMLElement;
+    const origGetSelection = window.getSelection;
+    window.getSelection = (() =>
+      ({
+        rangeCount: 0,
+        isCollapsed: true,
+        getRangeAt: () => {
+          throw new Error("no range");
+        },
+        removeAllRanges: () => {},
+      }) as unknown as Selection) as typeof window.getSelection;
+    try {
+      fireEvent.mouseUp(scroller);
+      expect(screen.queryByTestId("selection-popover")).toBeNull();
+    } finally {
+      window.getSelection = origGetSelection;
+    }
+  });
+});
