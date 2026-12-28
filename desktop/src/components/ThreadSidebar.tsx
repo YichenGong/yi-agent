@@ -361,6 +361,7 @@ export function ThreadSidebar({
   pinned,
   statuses,
   unread,
+  clientInterrupted,
   onSelect: onSelectProp,
   onRename: onRenameProp,
   onDelete: onDeleteProp,
@@ -410,6 +411,12 @@ export function ThreadSidebar({
   statuses: Map<string, ThreadStatus>;
   /** thread_id → 最近一轮结束状态；含 key 即有未读点。 */
   unread: Map<string, TurnStatus>;
+  /**
+   * 客户端观测到的「未恢复中断」会话（sidecar 退出时仍在跑的会话，见
+   * `ThreadStore.markThreadsInterrupted`）。与 `thread.has_interrupted_turn`（服务端
+   * 快照）取并集；缺省按空集处理，既有用法行为不变。
+   */
+  clientInterrupted?: ReadonlySet<string>;
   onSelect?: (id: string) => void;
   onRename?: (id: string, title: string) => void;
   onDelete?: (id: string) => void;
@@ -1474,6 +1481,14 @@ export function ThreadSidebar({
     const active = thread.thread_id === currentId;
     const st = statuses.get(thread.thread_id) ?? "idle";
     const un = unread.get(thread.thread_id);
+    // 未恢复中断徽标：服务端快照（`has_interrupted_turn`，仅 idle 且磁盘留有
+    // 未完成回合）与客户端侧集合（sidecar 退出时仍在跑）取并集；只在 idle 时
+    // 亮，running / awaiting_approval 有自己的状态徽标。与未读点不同，它**不**
+    // 受「当前选中会话不显示」的过滤限制——用户正看着它时也应该知道上次没跑完。
+    const interrupted =
+      st === "idle" &&
+      (thread.has_interrupted_turn === true ||
+        (clientInterrupted !== undefined && clientInterrupted.has(thread.thread_id)));
     const isPinned = thread.pinned ?? false;
     const dragging = opts.rowAttr === "pinned";
     // 整行可拖：手柄几乎没人发现，而拖拽是「把会话放进框」最直觉的表达。
@@ -1715,6 +1730,14 @@ export function ThreadSidebar({
                 {sidebarAge(thread)}
               </div>
             </div>
+            {interrupted && (
+              <span
+                data-testid="thread-interrupted-dot"
+                aria-label={t("sidebar.thread.interruptedTooltip")}
+                title={t("sidebar.thread.interruptedTooltip")}
+                className="size-2 shrink-0 rounded-full bg-amber-500"
+              />
+            )}
             {un && !active && (
               <span
                 aria-label={t("sidebar.unreadAria")}

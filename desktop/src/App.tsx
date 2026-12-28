@@ -3399,6 +3399,7 @@ export default function App() {
       status,
       statuses,
       unread,
+      clientInterrupted: store.getClientInterruptedIds(),
       offline,
       syncStale,
       mainSyncing,

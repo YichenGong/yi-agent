@@ -693,6 +693,79 @@ describe("ThreadStore reactivity", () => {
 });
 
 describe("ThreadStore explicit mutation methods", () => {
+  it("markThreadsInterrupted adds ids, is idempotent, and notifies only new ones", () => {
+    const store = new ThreadStore();
+    const globalSpy = vi.fn();
+    const t1Spy = vi.fn();
+    store.subscribe(globalSpy);
+    store.subscribeThread("t1", t1Spy);
+
+    store.markThreadsInterrupted(["t1", "t2"]);
+    expect(store.isClientInterrupted("t1")).toBe(true);
+    expect(store.isClientInterrupted("t2")).toBe(true);
+    expect(store.getClientInterruptedIds().size).toBe(2);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+
+    // Re-marking the same ids (or an empty list) is a no-op.
+    store.markThreadsInterrupted(["t1", "t2"]);
+    store.markThreadsInterrupted([]);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("clearThreadInterrupted clears one id and is a no-op when absent", () => {
+    const store = new ThreadStore();
+    store.markThreadsInterrupted(["t1", "t2"]);
+    const globalSpy = vi.fn();
+    store.subscribe(globalSpy);
+
+    store.clearThreadInterrupted("t1");
+    expect(store.isClientInterrupted("t1")).toBe(false);
+    expect(store.isClientInterrupted("t2")).toBe(true);
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+
+    store.clearThreadInterrupted("t1");
+    expect(globalSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the client-side interrupted mark on select and on a new turn", () => {
+    const store = new ThreadStore();
+    store.markThreadsInterrupted(["t1", "t2"]);
+
+    // Opening the thread acknowledges the interruption.
+    store.select("t1");
+    expect(store.isClientInterrupted("t1")).toBe(false);
+    expect(store.isClientInterrupted("t2")).toBe(true);
+
+    // A fresh turn/started supersedes the previous interruption.
+    store.applyNotification({
+      method: "turn/started",
+      params: { thread_id: "t2", turn_id: "u1" },
+    });
+    expect(store.isClientInterrupted("t2")).toBe(false);
+  });
+
+  it("drop and reset clear the client-side interrupted marks", () => {
+    const store = new ThreadStore();
+    store.markThreadsInterrupted(["t1", "t2"]);
+    store.drop("t1");
+    expect(store.isClientInterrupted("t1")).toBe(false);
+    expect(store.isClientInterrupted("t2")).toBe(true);
+    store.reset();
+    expect(store.getClientInterruptedIds().size).toBe(0);
+  });
+
+  it("forgetPushStatuses keeps the client-side interrupted marks", () => {
+    // The router marks affected threads before calling forgetPushStatuses;
+    // that call must not wipe the marks it just recorded.
+    const store = new ThreadStore();
+    store.view("t1").status = "running";
+    store.markThreadsInterrupted(["t1"]);
+    store.forgetPushStatuses();
+    expect(store.isClientInterrupted("t1")).toBe(true);
+  });
+
   it("setSyncState writes syncState and syncError and notifies", () => {
     const store = new ThreadStore();
     const globalSpy = vi.fn();

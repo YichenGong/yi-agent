@@ -699,6 +699,29 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           // 这次握手已经废了:重新从 base 起算退避(handshake 成功时本就会归零,
           // 这里针对的是"连上后立刻断"——attempt 不能被永久抬到高位)。
           warm.current.clear();
+          // sidecar 退出时仍有会话处于 running / awaiting_approval：新进程不会
+          // 替它们收尾（旧进程里的 memory agent 已随进程消失），本地必须留下
+          // 「未恢复中断」的痕迹并把提示写进已打开的会话。在 forgetPushStatuses
+          // 之前扫描——那之后 push 状态作废，就看不出谁「原本在跑」了。
+          const affectedIds = store.ids().filter((id) => {
+            const st = store.peek(id)?.status;
+            return st === "running" || st === "awaiting_approval";
+          });
+          if (affectedIds.length > 0) {
+            // 合并成一次通知：中断集合与各会话横幅同时落定。
+            store.batch(() => {
+              store.markThreadsInterrupted(affectedIds);
+              // 已打开（在客户端 views 里）的会话复用 Task 5 的本地化 warning
+              // 横幅：`lastInterruptedReason` 优先于普通 `lastError` 渲染，且
+              // `lastStatus = "interrupted"` 让横幅落到 warning 色调。
+              for (const id of affectedIds) {
+                store.mutateSession(id, (session) => {
+                  session.lastStatus = "interrupted";
+                  session.lastInterruptedReason = "sidecar_exited";
+                });
+              }
+            });
+          }
           // 推送来的运行状态同样不再成立：新进程对任何会话都没有内存 agent。
           // 不清它的话，一条崩溃前正在跑、而 `listAll` 现已报 `idle` 的会话会
           // 停在 `running`，`selectThread` 会因此跳过 resume，新进程里那个 agent

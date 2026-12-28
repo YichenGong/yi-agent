@@ -146,6 +146,8 @@ export interface MainLayoutModel {
     status: string;
     statuses: Map<string, ThreadStatus>;
     unread: Map<string, TurnStatus>;
+    /** 客户端观测到的未恢复中断会话集合（sidecar 退出时仍在跑的会话）。 */
+    clientInterrupted: ReadonlySet<string>;
     offline: boolean;
     syncStale: boolean;
     mainSyncing: boolean;
@@ -357,6 +359,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     status,
     statuses,
     unread,
+    clientInterrupted,
     offline,
     syncStale,
     mainSyncing,
@@ -888,6 +891,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   statuses={statuses}
                   runningSubagents={sess.runningSubagents}
                   unread={unread}
+                  clientInterrupted={clientInterrupted}
                   tagNames={tagNames}
                   // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
                   kanbanAdded={kanbanAdded}
