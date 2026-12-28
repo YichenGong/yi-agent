@@ -1710,6 +1710,8 @@ impl TuiApp {
                             &self.env.channels,
                             &mut self.popups.popup,
                             frame.input_width,
+                            frame.history_width,
+                            frame.history_height,
                         ) {
                             KeyOutcome::Quit => break,
                             _ => {
@@ -1897,6 +1899,12 @@ impl TuiApp {
                     // 父 `handle_paste` 还会被父的待审批守卫整条挡掉——旁支的粘贴
                     // 与父审批无关，用户的字节不该因为别处的审批消失。
                     if self.side.in_side() {
+                        // runtime popup 是模态：它开着时粘贴不能漏进旁支草稿，
+                        // 否则字节落在用户看不见的输入行上（主视图的 `handle_paste`
+                        // 早已有同一道守卫，旁支分支漏了）。
+                        if self.popups.runtime_popup.blocks_text_input() {
+                            continue;
+                        }
                         handle_side_paste(text, &mut self.side, &mut self.popups.popup);
                     } else {
                         let persistent_enabled = self.persistent_enabled();

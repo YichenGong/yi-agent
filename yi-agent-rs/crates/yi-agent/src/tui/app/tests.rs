@@ -2510,6 +2510,8 @@ fn closing_a_side_from_its_own_view_returns_to_the_parent() {
             &channels,
             &mut popup,
             80,
+            80,
+            24
         ),
         KeyOutcome::None
     ));
@@ -2521,6 +2523,8 @@ fn closing_a_side_from_its_own_view_returns_to_the_parent() {
             &channels,
             &mut popup,
             80,
+            80,
+            24,
         );
     }
     handle_side_key(
@@ -2529,6 +2533,8 @@ fn closing_a_side_from_its_own_view_returns_to_the_parent() {
         &channels,
         &mut popup,
         80,
+        80,
+        24,
     );
 
     assert!(
@@ -12034,6 +12040,8 @@ fn side_up_down_moves_input_cursor_across_wrapped_rows() {
             &channels,
             &mut popup,
             12,
+            80,
+            24,
         )
     };
 
@@ -13088,6 +13096,8 @@ mod notification_tests {
                 channels,
                 &mut popup,
                 80,
+                80,
+                24,
             );
         }
     }
@@ -13100,6 +13110,8 @@ mod notification_tests {
             channels,
             &mut popup,
             80,
+            80,
+            24,
         )
     }
 
@@ -13225,6 +13237,8 @@ mod notification_tests {
                 &h.channels,
                 &mut popup,
                 80,
+                80,
+                24,
             );
             sync_popup(&mut popup, &side.input.buffer, PopupScope::Side, false);
         }
@@ -13240,6 +13254,8 @@ mod notification_tests {
             &h.channels,
             &mut popup,
             80,
+            80,
+            24,
         );
         assert_eq!(side.input.buffer, "/side-close", "Tab 写入可见输入行");
         assert!(popup.is_none(), "补全之后弹窗关闭");
@@ -13289,6 +13305,8 @@ mod notification_tests {
                 &h.channels,
                 &mut popup,
                 80,
+                80,
+                24,
             );
             sync_popup(&mut popup, &side.input.buffer, PopupScope::Side, false);
         }
@@ -13300,6 +13318,8 @@ mod notification_tests {
             &h.channels,
             &mut popup,
             80,
+            80,
+            24,
         );
         assert!(popup.is_none(), "Esc 的第一职责是关掉补全");
         assert!(
@@ -14344,6 +14364,8 @@ fn side_flow_ignores_key_release_events() {
             &channels,
             &mut popup,
             80,
+            80,
+            24,
         );
     }
 
@@ -14351,4 +14373,340 @@ fn side_flow_ignores_key_release_events() {
         side.input.buffer, "hi",
         "a release must not type its letter a second time into the side input"
     );
+}
+
+/// Task 6：旁问（Side View）4 处边界修复的回归测试。
+///
+/// 这四条各钉一个「用户按了没反应 / 字节跑到错地方 / 上界算错」的缺陷，
+/// 不共用夹具，免得一条夹具的改动让另一条悄悄失去意义。
+mod side_view_edge_cases {
+    use super::*;
+    use crate::tui::side::ApprovalInputMode;
+
+    fn channels_with_side(
+        side: tokio::sync::mpsc::Sender<crate::side_driver::SideDriverCommand>,
+    ) -> (
+        TuiChannels,
+        tokio::sync::mpsc::Receiver<(u64, yi_agent_core::permission::Decision)>,
+    ) {
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
+        let (decision_tx, decision_rx) =
+            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(4);
+        let mut channels = TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        );
+        channels.side = Some(side);
+        (channels, decision_rx)
+    }
+
+    /// 父审批命令模式下输入非白名单命令（`/clear`）并回车：
+    /// 历史里有拒绝提示，模式仍停在 `Command`，输入行仍保留 `"/clear"`，
+    /// 且进入命令模式时保存的裁决草稿没有被消耗。
+    #[test]
+    fn side_view_approval_rejected_command_keeps_command_mode_and_input() {
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
+        let (decision_tx, mut decision_rx) =
+            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(4);
+        let channels = TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        );
+
+        let mut mode = ApprovalInputMode::Command;
+        let mut saved_draft = Some("decision-draft".to_string());
+        let mut input = InputLine::new();
+        input.insert_str("/clear");
+        let mut history = HistoryState::new();
+        let mut side = SideSession::new(TuiTheme::DARK);
+
+        let route = route_parent_approval_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut mode,
+            &mut saved_draft,
+            &mut input,
+            &mut history,
+            80,
+            &mut side,
+            &channels,
+            true,
+        );
+
+        assert!(
+            matches!(route, ApprovalRoute::Handled(KeyOutcome::None)),
+            "被拒的命令仍必须被审批路由消费，绝不能回落到裁决"
+        );
+        assert_eq!(
+            mode,
+            ApprovalInputMode::Command,
+            "被拒命令后必须留在命令模式：用户想改命令，不是回到裁决"
+        );
+        assert_eq!(
+            input.buffer, "/clear",
+            "被拒命令必须留在输入行，不能被 saved_draft 顶掉"
+        );
+        assert_eq!(
+            saved_draft.as_deref(),
+            Some("decision-draft"),
+            "被拒时不能消耗进入命令模式时保存的裁决草稿"
+        );
+        let labels = separator_labels(&history);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("/clear") && label.contains("不能在审批中使用")),
+            "历史里必须有明确的拒绝提示，实际: {labels:?}"
+        );
+        assert!(decision_rx.try_recv().is_err(), "命令绝不能变成审批裁决");
+    }
+
+    /// 主视图 `/side` 在 `SideDriverCommand` 通道满或已关闭时：
+    /// 主历史必须写入明确的失败分隔线，且首次创建的 `entry_id` 回滚。
+    #[test]
+    fn side_view_open_failure_is_visible_and_rolls_back_the_first_entry() {
+        use crate::side_driver::SideDriverCommand;
+        use crate::tui::side::SideInput;
+
+        // 满：容量 1 且被占位命令塞满，任何 try_send 都得到 Full。
+        let (full_tx, _full_rx) = tokio::sync::mpsc::channel::<SideDriverCommand>(1);
+        full_tx
+            .try_send(SideDriverCommand::Leave {
+                entry_id: "occupied".into(),
+            })
+            .unwrap();
+        // 关闭：接收端已丢弃，任何 try_send 都得到 Closed。
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::channel::<SideDriverCommand>(4);
+        drop(closed_rx);
+
+        for (case, tx, needle) in [
+            ("通道已满", full_tx, "未送达"),
+            ("通道已关闭", closed_tx, "已退出"),
+        ] {
+            let (channels, _decision_rx) = channels_with_side(tx);
+            let mut history = HistoryState::new();
+            let mut side = SideSession::new(TuiTheme::DARK);
+
+            let outcome = execute_side_command_in_main(
+                SideInput::Open {
+                    question: Some("hello".into()),
+                },
+                &mut history,
+                80,
+                &mut side,
+                &channels,
+                true,
+            );
+
+            assert!(matches!(outcome, KeyOutcome::None));
+            let labels = separator_labels(&history);
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.contains("打开旁问失败") && label.contains(needle)),
+                "{case}: 启动命令下发失败必须在主历史留下明确提示，实际: {labels:?}"
+            );
+            assert!(
+                side.entry_id.is_none(),
+                "{case}: 首次创建的 entry 发送失败必须回滚，否则重试会沿用没打开的 entry"
+            );
+            assert!(
+                !side.in_side(),
+                "{case}: 还没有活着的旁支，不该切进旁支视图"
+            );
+        }
+    }
+
+    /// 已有 entry 时发送失败不丢原 entry：它是上一次成功进入的标识，仍然有效。
+    #[test]
+    fn side_view_open_failure_keeps_an_existing_entry() {
+        use crate::side_driver::SideDriverCommand;
+        use crate::tui::side::SideInput;
+
+        let (side_tx, side_rx) = tokio::sync::mpsc::channel::<SideDriverCommand>(4);
+        drop(side_rx);
+        let (channels, _decision_rx) = channels_with_side(side_tx);
+        let mut history = HistoryState::new();
+        let mut side = SideSession::new(TuiTheme::DARK);
+        side.entry_id = Some("entry-existing".into());
+
+        execute_side_command_in_main(
+            SideInput::Open {
+                question: Some("hello".into()),
+            },
+            &mut history,
+            80,
+            &mut side,
+            &channels,
+            true,
+        );
+
+        assert_eq!(
+            side.entry_id.as_deref(),
+            Some("entry-existing"),
+            "重复 /side 失败不能清掉仍然有效的原 entry"
+        );
+        assert!(
+            separator_labels(&history)
+                .iter()
+                .any(|label| label.contains("打开旁问失败")),
+            "失败提示仍然必须可见，实际: {:?}",
+            separator_labels(&history)
+        );
+    }
+
+    /// 主视图真敲 `/side hello`：通道已关闭/已满时屏幕必须出现失败提示，
+    /// 而不是静默无输出。
+    #[test]
+    fn side_view_open_command_failure_is_visible_in_main_view() {
+        for (case, capacity, prefill, drop_receiver, needle) in [
+            ("通道已关闭", 8usize, false, true, "已退出"),
+            ("通道已满", 1, true, false, "未送达"),
+        ] {
+            let h = run_exit_loop(
+                vec![Event::Paste("/side hello".into()), enter(), ctrl('q')],
+                None,
+                false,
+                false,
+                prefill,
+                Vec::new(),
+                capacity,
+                drop_receiver,
+            );
+            assert!(
+                h.screen.contains("打开旁问失败"),
+                "{case}: /side 启动失败必须在主视图给出提示（屏幕:\n{}）",
+                h.screen
+            );
+            assert!(
+                h.screen.contains(needle),
+                "{case}: 提示必须说清失败原因（含「{needle}」），实际屏幕:\n{}",
+                h.screen
+            );
+        }
+    }
+
+    /// 旁支视图里打开 Ctrl+P runtime popup 后粘贴：字节不能漏进旁支草稿。
+    #[test]
+    fn side_view_paste_is_ignored_while_runtime_popup_is_open() {
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+        let (decision_tx, _decision_rx) =
+            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(8);
+        let (side_cmd_tx, _side_cmd_rx) =
+            tokio::sync::mpsc::channel::<crate::side_driver::SideDriverCommand>(8);
+        let (side_tx, side_rx) = tokio::sync::mpsc::channel(8);
+        // 首帧的旁支状态帧把视图切进旁支（entry 与 SideRuntime 种子一致才授权）。
+        side_tx.try_send(side_repair_status_frame()).unwrap();
+        drop(side_tx);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(8);
+        let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let project = tempfile::TempDir::new().unwrap();
+        let mut app = TuiTestHarness::new(
+            agent_rx,
+            TuiChannels::from_senders(
+                &input_tx,
+                &interrupt_tx,
+                &kill_tx,
+                &control_tx,
+                &decision_tx,
+            ),
+            &is_running,
+            &snapshot_for_tests(),
+            &catalog_for_tests(),
+        )
+        .side_runtime(
+            crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx)
+                .with_entry_seed(SIDE_REPAIR_ENTRY),
+        )
+        .process_manager(yi_agent_tools::ProcessManager::new(
+            project.path().to_path_buf(),
+        ))
+        .workdir(project.path().to_path_buf())
+        .build_app();
+
+        // `poll` 从尾部弹出，所以交付顺序要反过来存：
+        // Ctrl+P 打开 runtime popup → 粘贴 → Ctrl+Q 退出。
+        let events = ScriptedEvents {
+            events: Rc::new(RefCell::new(vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+                Event::Paste("leaked".into()),
+                Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            ])),
+        };
+        app.run(&mut terminal, &events).unwrap();
+
+        assert!(
+            app.side.in_side(),
+            "测试前提：首帧的旁支状态帧应把视图切进旁支"
+        );
+        assert!(
+            app.popups.runtime_popup.blocks_text_input(),
+            "测试前提：Ctrl+P 应已打开 runtime popup"
+        );
+        assert!(
+            !app.side.input.buffer.contains("leaked"),
+            "runtime popup 打开时粘贴不能漏进旁支草稿，实际: {:?}",
+            app.side.input.buffer
+        );
+    }
+
+    /// 旁支视图在宽/矮终端（120×10）按 Ctrl+U：滚动上界必须按当前帧的
+    /// 真实历史区宽高计算，而不是写死的 80×24。
+    #[test]
+    fn side_view_ctrl_u_scroll_bound_uses_the_real_frame_size() {
+        let (mut app, _handles) = test_tui_app();
+        app.side.views.open("side-1".into(), 1);
+        for _ in 0..60 {
+            app.side
+                .history
+                .push(HistoryCell::Separator { label: None }, 120);
+        }
+
+        let frame = app.plan_frame(ratatui::layout::Rect::new(0, 0, 120, 10), &[]);
+        let real_max = frame.max_scroll_offset;
+        let hardcoded_max = app.side.history.max_scroll_offset(80, 24);
+        assert_ne!(
+            real_max, hardcoded_max,
+            "测试前提：真实尺寸（{}×{}）与写死的 80×24 滚动上界必须不同（real={real_max}, hardcoded={hardcoded_max}）",
+            frame.history_width, frame.history_height
+        );
+        assert!(real_max > 0, "测试前提：历史内容必须超出视口");
+
+        let mut popup = None;
+        for _ in 0..6 {
+            let outcome = handle_side_key(
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                &mut app.side,
+                &app.env.channels,
+                &mut popup,
+                frame.input_width,
+                frame.history_width,
+                frame.history_height,
+            );
+            assert!(matches!(outcome, KeyOutcome::None));
+        }
+
+        assert_eq!(
+            app.side.history.scroll_offset, real_max,
+            "Ctrl+U 的滚动上界必须按当前帧真实历史区尺寸（{}×{}）算（= {real_max}），而不是写死的 80×24（= {hardcoded_max}）",
+            frame.history_width, frame.history_height
+        );
+    }
 }
