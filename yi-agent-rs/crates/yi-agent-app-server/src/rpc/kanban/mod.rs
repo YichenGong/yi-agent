@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::protocol::{RequestEnvelope, RequestId};
+use crate::protocol::{KanbanBoardResult, KanbanInstalledResult, RequestEnvelope, RequestId};
 use crate::rpc::{AppState, Flow};
 
 pub(crate) mod ops;
@@ -30,7 +30,11 @@ pub(crate) async fn handle(
         "kanban/installed" => {
             let installed = crate::kanban_install::installed_among(&projects_param(&req.params));
             state
-                .ok(id, serde_json::json!({ "installed": installed }))
+                .ok(
+                    id,
+                    serde_json::to_value(KanbanInstalledResult { installed })
+                        .unwrap_or(serde_json::Value::Null),
+                )
                 .await?;
         }
         // 给单个项目装配看板。写操作，需要 Control。
@@ -378,12 +382,12 @@ pub(crate) async fn handle(
                 detail: format!("kanban board probe task failed: {error}"),
             });
 
-            let payload = match outcome {
+            let result = match outcome {
                 ops::BoardOutcome::Ok(board) => {
                     if let Some(proj) = project.as_deref() {
                         state.kanban_wakes.reset(proj);
                     }
-                    serde_json::json!({ "state": "ok", "board": board })
+                    KanbanBoardResult::Ok { board }
                 }
                 ops::BoardOutcome::Unavailable { reason, detail } => {
                     if let Some(proj) = project.as_deref()
@@ -425,10 +429,10 @@ pub(crate) async fn handle(
                                         }
                                     }
                                 });
-                                ops::unavailable_payload(ops::UnavailableReason::Starting, detail)
+                                ops::unavailable_result(ops::UnavailableReason::Starting, detail)
                             }
                             crate::kanban_wake::ClaimOutcome::AlreadyInFlight => {
-                                ops::unavailable_payload(ops::UnavailableReason::Starting, detail)
+                                ops::unavailable_result(ops::UnavailableReason::Starting, detail)
                             }
                             crate::kanban_wake::ClaimOutcome::CoolingDown { last_error } => {
                                 let combined = match last_error {
@@ -437,18 +441,23 @@ pub(crate) async fn handle(
                                     }
                                     _ => detail,
                                 };
-                                ops::unavailable_payload(
+                                ops::unavailable_result(
                                     ops::UnavailableReason::NotRunning,
                                     combined,
                                 )
                             }
                         }
                     } else {
-                        ops::unavailable_payload(reason, detail)
+                        ops::unavailable_result(reason, detail)
                     }
                 }
             };
-            state.ok(id, payload).await?;
+            state
+                .ok(
+                    id,
+                    serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
+                )
+                .await?;
         }
         // 全机并发设置：读是纯文件事实，与 `kanban/installed` 同档（Observe）。
         // 直接读 `~/.yi-agent` 下的全局日历，不经项目 daemon——没装看板或

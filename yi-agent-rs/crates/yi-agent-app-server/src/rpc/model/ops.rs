@@ -22,7 +22,9 @@ use yi_agent_runtime::models::{
 };
 use yi_agent_runtime::reasoning_probe::ProbeOutcome;
 
-use crate::protocol::RpcError;
+use crate::protocol::{
+    EffectiveModel, ModelEntryView, ModelListResult, RpcError, SubagentRoleWire,
+};
 
 /// 可测核心：清单文件路径与兜底 cfg 均由调用方注入。
 pub fn handle_model_request_at(
@@ -34,16 +36,16 @@ pub fn handle_model_request_at(
     match method {
         "model/list" => {
             let catalog = load_catalog_from(path);
-            Ok(json!({
-                "models": catalog.models.iter().map(entry_view).collect::<Vec<_>>(),
-                "default_model": catalog.default_model,
-                "subagent_model": catalog.subagent_model,
-                // 显式序列化成对象：清单字段带 `skip_serializing_if`，空 map 时
-                // `json!` 会把它整个省掉，而前端要的是 `{}`（键缺失与空对象的
-                // 区别在 JS 侧要额外兜底）。
-                "subagent_role_models": role_models_view(&catalog),
-                "effective": effective_view(&catalog, fallback),
-            }))
+            let result = ModelListResult {
+                models: catalog.models.iter().map(ModelEntryView::from).collect(),
+                default_model: catalog.default_model.clone(),
+                subagent_model: catalog.subagent_model.clone(),
+                // 恒为对象：空 map 序列化成 `{}`（不是省略/null），页面直接按
+                // 对象读取（键缺失与空对象的区别在 JS 侧要额外兜底）。
+                subagent_role_models: role_models_view(&catalog),
+                effective: Some(effective_view(&catalog, fallback)),
+            };
+            Ok(serde_json::to_value(result).unwrap_or(Value::Null))
         }
         // 只做条目存在性校验；真正的探测在 app-server 的 async 分支里跑
         // （它要发网络请求，不能放在这个同步纯函数里）。
@@ -177,35 +179,23 @@ impl ProbeRegistry {
 ///
 /// `api_style` / `reasoning_effort` 同 `resolve_effective` 的语义：命中条目即
 /// 取条目的值（缺省 = 未设置），否则回退 cfg。二者是「生效值」，UI 据此回显。
-fn effective_view(catalog: &ModelCatalog, cfg: &RuntimeConfig) -> Value {
+fn effective_view(catalog: &ModelCatalog, cfg: &RuntimeConfig) -> EffectiveModel {
     match effective_entry_for(cfg, catalog, None) {
-        Some(entry) => json!({
-            "source": "catalog",
-            "model_ref": entry.name,
-            "provider": entry.provider.as_str(),
-            "api_url": entry.api_url,
-            "model": entry.model,
-            "context_length": entry.context_length,
-            "api_style": entry.api_style,
-            "reasoning_effort": entry.reasoning_effort,
-            "reasoning_capabilities": entry.reasoning_capabilities,
-            "has_key": !entry.api_key.is_empty(),
-            "api_key_masked": mask_key(&entry.api_key),
-        }),
-        None => json!({
-            "source": "env",
-            "model_ref": Value::Null,
-            "provider": cfg.provider,
-            "api_url": cfg.api_url,
-            "model": cfg.model,
-            "context_length": cfg.model_context_length,
-            "api_style": cfg.api_style.as_str(),
-            "reasoning_effort": cfg.reasoning_effort,
+        Some(entry) => EffectiveModel::from(entry),
+        None => EffectiveModel {
+            source: "env".to_string(),
+            model_ref: None,
+            provider: cfg.provider.clone(),
+            api_url: cfg.api_url.clone(),
+            model: cfg.model.clone(),
+            context_length: cfg.model_context_length,
+            api_style: Some(cfg.api_style.as_str().to_string()),
+            reasoning_effort: cfg.reasoning_effort.clone(),
             // env 来源没有能力数据：只有清单条目才有探测记录。
-            "reasoning_capabilities": Value::Null,
-            "has_key": !cfg.api_key.is_empty(),
-            "api_key_masked": mask_key(&cfg.api_key),
-        }),
+            reasoning_capabilities: None,
+            has_key: !cfg.api_key.is_empty(),
+            api_key_masked: mask_key(&cfg.api_key),
+        },
     }
 }
 
@@ -220,31 +210,21 @@ fn effective_view(catalog: &ModelCatalog, cfg: &RuntimeConfig) -> Value {
 /// 把该不变量钉住：万一真的失败，宁可炸出告警也不要静默回一个 `{}` —— 那会让
 /// `model/list` 谎报「没有任何角色覆写」，而磁盘上明明有，前端随后据此写入
 /// 就会改错东西。
-fn role_models_view(catalog: &ModelCatalog) -> Value {
-    serde_json::to_value(&catalog.subagent_role_models)
-        .expect("a role->name map is always serializable")
+fn role_models_view(
+    catalog: &ModelCatalog,
+) -> std::collections::BTreeMap<SubagentRoleWire, String> {
+    catalog
+        .subagent_role_models
+        .iter()
+        .map(|(role, name)| (SubagentRoleWire::from(*role), name.clone()))
+        .collect()
 }
 
 /// One entry as the wire sees it: masked key + a `has_key` flag, **never** the
 /// raw `api_key`.
+#[cfg(test)]
 fn entry_view(entry: &ModelEntry) -> Value {
-    json!({
-        "name": entry.name,
-        "provider": entry.provider.as_str(),
-        "api_url": entry.api_url,
-        "model": entry.model,
-        "context_length": entry.context_length,
-        "api_style": entry.api_style,
-        "reasoning_effort": entry.reasoning_effort,
-        // `None` = 未探测（或探测失败到无法归因）：UI 据此平铺全部档位，
-        // 与探测功能上线前的行为一致。
-        "reasoning_capabilities": entry.reasoning_capabilities,
-        // `None` = 从未探到单请求图片张数上限，按「不限」处理（与探测上线前
-        // 的行为一致）。有值时下游据此在发送副本上裁掉多余的图。
-        "limits": entry.limits,
-        "has_key": !entry.api_key.is_empty(),
-        "api_key_masked": mask_key(&entry.api_key),
-    })
+    serde_json::to_value(ModelEntryView::from(entry)).unwrap_or(Value::Null)
 }
 
 /// `model/upsert`：全量校验 → 改内存 → 落盘。校验失败直接 `Err`，

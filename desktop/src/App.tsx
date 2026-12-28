@@ -11,14 +11,7 @@ import { resolveAppVersion } from "./lib/appVersion";
 import { storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
 import { useMobileViewport } from "./hooks/useMobileViewport";
-import {
-  useTranscriptSearch,
-  SEARCH_DEBOUNCE_MS,
-} from "./hooks/useTranscriptSearch";
-import { useEscapeKey } from "./ui/useEscapeKey";
-import { createHeightBook } from "./lib/heightBook";
-import { DEFAULT_LIMITS } from "./lib/transcriptWindow";
-import type { TranscriptWindowApi } from "./hooks/useTranscriptWindow";
+import { useInThreadSearch } from "./hooks/useInThreadSearch";
 import { useAppRpcSeams } from "./hooks/useAppServices";
 import { createNotificationRouter } from "./hooks/useNotificationRouter";
 import { createHandshakeRecovery } from "./hooks/useHandshakeRecovery";
@@ -33,6 +26,8 @@ import { useThreadMutations } from "./hooks/useThreadMutations";
 import { useComposerActions } from "./hooks/useComposerActions";
 import { useAppShortcuts } from "./hooks/useAppShortcuts";
 import { useSettingsState } from "./hooks/useSettingsState";
+import { useContentCache } from "./hooks/useContentCache";
+import { useDraftThreadLifecycle } from "./hooks/useDraftThreadLifecycle";
 import { I18nProvider, t as translate } from "./lib/i18n";
 import {
   InferenceTelemetryStore,
@@ -48,8 +43,6 @@ import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import type { DraftInlineLink } from "./lib/inlineLinks";
 import { reconcileLinksAfterTextChange } from "./lib/inlineLinks";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "./lib/draftThread";
-import { patchNewThreadDefaults, readNewThreadDefaults, resolveDraftCwd } from "./lib/newThreadDefaults";
-import { clearUnsupportedRememberedEffort } from "./lib/newThreadEffort";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
 import { useAppUpdater } from "./hooks/useAppUpdater";
@@ -99,25 +92,11 @@ import type { SettingsTabId } from "./components/SettingsDialog";
 import { needsPairing } from "./components/PairingScreen";
 import { consumePairCodeFromUrl } from "./lib/pairingUrl";
 import { readListCache, DESKTOP_THREAD_LIST_CACHE_KEY } from "./lib/sessionCache";
-import type { Session } from "./lib/session";
 import { resetCacheScope } from "./lib/cacheScope";
 import {
   contentFingerprintOf,
-  createContentStore,
   normalizeForCache,
-  persistContent,
-  type AsyncContentStore,
-  type PersistOptions,
-  type PersistOutcome,
 } from "./lib/contentStore";
-import {
-  contentMetaKeyFor,
-  readContentMetaIndex,
-  toContentMetaItem,
-  writeContentMetaIndex,
-  type ContentMetaItem,
-} from "./lib/contentMetaIndex";
-import type { SyncAction } from "./lib/syncPlan";
 import {
   derivePaginationFromRead,
   REMOTE_HISTORY_LIMITS,
@@ -715,284 +694,31 @@ export default function App() {
    * 把这三道闸门明确限定在远端，桌面端行为保持不变。
    */
   const syncStale = isRemoteClient() && !listSynced;
-  // 正文快照：本地 desktop 与配对 remote 分库。非 local 槽位不缓存。
-  const contentStoreRef = useRef<AsyncContentStore | null>(null);
-  const getContentStore = (): AsyncContentStore =>
-    (contentStoreRef.current ??= createContentStore({ desktop: !isRemoteClient() }));
-  const canCacheContent = useCallback(
-    () => isRemoteClient() || activeSlotRef.current === LOCAL_SLOT,
-    [],
-  );
-  const cacheLocal = useCallback(() => activeSlotRef.current === LOCAL_SLOT, []);
-  // 防抖落盘定时器，按 thread 隔离：一个会话的写入不能被另一个的盖掉。
-  const persistTimers = useRef(new Map<string, number>());
-  // 内容来自缓存、尚未被服务端覆盖的会话 → 其 `savedAt`（供离线提示）。
-  const cachedAt = useRef(new Map<string, number>());
-  /**
-   * 每个会话的缓存元数据（epoch / 游标 / 是否被裁剪），用于组装 hints 与裁决。
-   *
-   * 值类型是 `ContentMetaItem`（hints 真正需要的五个字段），不是整条
-   * `ContentEntry`：它同时是 `localStorage` 同步索引的镜像，两边必须同形。
-   *
-   * **挂载时同步读 `localStorage`**：首次 `initialize` 的 `resumeHints` 必须与建连
-   * 在同一拍带上，而下面的 IDB 遍历是异步的。借 `useState` 惰性初始化保证只在
-   * 挂载时解析一次（直接写在 `useRef(...)` 参数里会在每次渲染都重跑 JSON.parse）。
-   * 读不到就退回空表（见 contentMetaIndex）。
-   */
-  const [initialContentMeta] = useState(() => {
-    const seeded = new Map<string, ContentMetaItem>();
-    if (isRemoteClient() || activeSlotRef.current === LOCAL_SLOT) {
-      for (const m of readContentMetaIndex(
-        localStorage,
-        contentMetaKeyFor(!isRemoteClient()),
-      )) {
-        seeded.set(m.threadId, m);
-      }
-    }
-    return seeded;
-  });
-  const cacheMetaRef = useRef(initialContentMeta);
-
-  /**
-   * 把内存镜像整份写回同步索引。
-   *
-   * 每次内存镜像变化后都必须调用：漏掉一处，冷启的 `resumeHints` 就会少一条，
-   * 那条会话退化为全量 `thread/resume`（缓存快路径失效，但不会出错）。
-   */
-  const syncMetaIndex = () => {
-    writeContentMetaIndex(
-      localStorage,
-      cacheMetaRef.current.values(),
-      contentMetaKeyFor(!isRemoteClient()),
-    );
-  };
-  // Once authority has spoken, even an empty transcript beats a late disk read.
-  const confirmedHistory = useRef(new WeakSet<Session>());
-  /**
-   * 正文被 LRU 回收过、还没重新加载的会话。
-   *
-   * `evictTranscript` 留下的是一条「空正文 + 盘上有缓存」的会话，光看内存分不清
-   * 它和「服务端真的没有内容」。远端 plan 判 `none` 时会把 `lastServerItemId`
-   * 当作续读起点发差量读，而锚点之前的历史已经不在内存里；这个集合让那次判读
-   * 降级成完整的尾部读。确认重新加载成功后即摘除。
-   */
-  const evictedTranscripts = useRef(new Set<string>());
-  /**
-   * 这条会话是否「正文因 LRU 被清空、且仍未重新加载」。
-   *
-   * 标记只是提示，内存为空才是事实：标记可能在磁盘预填把它填回来之后仍然留着，
-   * 那时它已经不成立。判据合并两者，标记就**自愈**——任何一次把正文补回来的读
-   * 都让它自动失效，不必依赖每条成功/失败路径各自记得摘除。
-   */
-  const isEvictedAndEmpty = (id: string): boolean =>
-    evictedTranscripts.current.has(id) &&
-    (store.peek(id)?.session.items.length ?? 0) === 0;
-  /**
-   * 「盘上是什么」的内存镜像：threadId → 内容指纹。
-   *
-   * 与 `cacheMetaRef`（盘上条目的元数据，供 hints 用）职责不同，不要合并。
-   * **只能在写成功之后更新**：先记指纹再写，一次 IndexedDB 失败就会把该会话
-   * 永久标记为「已落盘」，此后 flushAll 都判「没变」而不再重试——静默永久丢缓存。
-   */
-  const persistedFp = useRef(new Map<string, string>());
-  /** 本连接的 syncPlan（`initialize` 的响应），按 threadId 索引。 */
-  const syncPlanRef = useRef(
-    new Map<string, { action: SyncAction; epoch: number }>(),
-  );
-
-  /**
-   * 从内容缓存预填某会话的对话。服务端 item 到达后按 id 就地替换，
-   * 所以这里的旧内容只会短暂停留；若服务端已先填好了内容则整段跳过。
-   *
-   * 预填**不**置 warm：那会让连上后的 `thread/resume` 被跳过，服务端历史
-   * 永远合不进来。缓存（cachedAt）与 warm 是两套东西，必须分开。
-   */
-  const prefillFromCache = (id: string) => {
-    if (!canCacheContent()) return;
-    const slot = activeSlotRef.current;
-    const session = store.peek(id)?.session;
-    const store0 = getContentStore();
-    void store0
-      .read(id)
-      .then((entry) => {
-        if (!entry || entry.items.length === 0 || slot !== activeSlotRef.current ||
-            store.peek(id)?.session !== session ||
-            (session && confirmedHistory.current.has(session))) return;
-        // 记下元数据供 hints 与裁决使用（即使本次不注入内容）。
-        // 投影成 `ContentMetaItem`（不带 items/bytes），并同步回写索引：下一次
-        // 冷启的首帧 hints 就靠这份同步镜像。
-        cacheMetaRef.current.set(entry.threadId, toContentMetaItem(entry));
-        syncMetaIndex();
-        const v = store.peek(id);
-        if (!v) return;
-        // 已被判过过期（世代变化）⇒ 绝不把旧内容注回（spec §6.4）。
-        if (v.session.epochInvalidated) return;
-        if (v.session.items.length > 0) return; // 服务端已经填过
-        cachedAt.current.set(id, entry.savedAt);
-        // 内容与分页状态一起落在一次 `mutateThread` 里：两者同属「缓存预填」这一
-        // 次变更，分两次通知会让首帧多渲染一遍。
-        store.mutateThread(id, (view) => {
-          view.session.upsertItems(entry.items);
-          view.session.lastServerItemId =
-            view.session.lastServerItemId ?? entry.lastServerItemId;
-          // 从一条被裁过的缓存恢复：头部缺口是分页的事，与「缓存是否过期」无关。
-          // 这里也置一次（不只是 `none` 裁决路径），因为增量补齐的会话不会经过那一支；
-          // 冷开在 readItems 回来后会按服务端 `hasOlder` 覆盖它（spec §3.2 第 2 点）。
-          if (entry.trimmed) {
-            view.hasOlder = true;
-            view.oldestItemId = view.oldestItemId ?? view.session.firstServerItemId();
-          }
-        });
-      })
-      .catch(() => {
-        // 预填是附加能力：读失败保留空态，由 resume 兜底。
-      });
-  };
-
-  /**
-   * Declare what this client holds, on the very first frame (spec §4.1).
-   * Only remote clients send it; the desktop path stays byte-identical.
-   */
-  const buildResumeHints = () => {
-    const metas = [...cacheMetaRef.current.values()];
-    return metas
-      .sort((a, b) => b.savedAt - a.savedAt)
-      .slice(0, 20)
-      .map((e) => ({
-        threadId: e.threadId,
-        contentEpoch: e.contentEpoch ?? 0,
-        lastItemId: e.lastServerItemId,
-        cachedAt: e.savedAt,
-      }));
-  };
-
-  // 冷启首帧：把缓存里已有的条目读进内存元数据，供首次 initialize 的 hints 使用。
-  // `contentStore.keys()` 已存在；读失败静默跳过（hints 是优化，不能挡住握手）。
-  useEffect(() => {
-    if (!canCacheContent()) return;
-    const cs = getContentStore();
-    // 快照挂载时从 `localStorage` 播种进来的条目引用：遍历完 IDB 后，若某条在
-    // IDB 中已不存在、且遍历期间没有被新的写入替换掉，说明是僵尸条目，必须剪掉。
-    const seededAtMount = new Map(cacheMetaRef.current);
-    void (async () => {
-      try {
-        const seenInIdb = new Set<string>();
-        for (const id of await cs.keys()) {
-          const entry = await cs.read(id);
-          if (entry) {
-            seenInIdb.add(entry.threadId);
-            cacheMetaRef.current.set(entry.threadId, toContentMetaItem(entry));
-            // 用盘上条目反算指纹，而不是留空。留空的话冷启后第一次 flushAll
-            // 会把每个有缓存的会话都重写一遍、savedAt 全部抬到当下，又一次
-            // 抹平 LRU。entry.items 已是归一化后的写入结果，与写入时记下的
-            // 指纹天然同源。
-            persistedFp.current.set(
-              entry.threadId,
-              contentFingerprintOf(entry.items, entry.lastServerItemId, entry.contentEpoch),
-            );
-          }
-        }
-        // IDB 是权威、索引只是镜像：删掉只在旧索引里残留、IDB 已不存在且未被本轮
-        // 新写入覆盖的僵尸条目，再整份写回 `localStorage`。
-        for (const [id, seededItem] of seededAtMount) {
-          if (!seenInIdb.has(id) && cacheMetaRef.current.get(id) === seededItem) {
-            cacheMetaRef.current.delete(id);
-          }
-        }
-        syncMetaIndex();
-      } catch {
-        /* hints 是优化：读失败就按"没有缓存"声明 */
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  /**
-   * 把「这个会话已读到最新」上报给服务端（共享已读水位）。
-   *
-   * 未读由服务端两个水位派生（`last_completed_at > last_read_at`），所以「清本地
-   * 蓝点」和「让别的端也不再亮」是两件事：前者是 `store.select()`，后者必须走这个
-   * RPC。服务端推进水位后会向**所有**客户端广播 `thread/readStateChanged`，桌面与
-   * 手机的蓝点因此同时消失。
-   *
-   * 刻意 fire-and-forget：已读是幂等的收敛动作，失败最坏让蓝点多留一会儿，不该
-   * 阻塞切会话或让 UI 报错。
-   */
-  const markThreadRead = (id: string) => {
-    void clientRef.current
-      ?.request("thread/markRead", { threadId: id })
-      .catch(() => {});
-  };
-
-  /** 节流：内容变更后延迟落盘，避免逐字 delta 每次都写 IndexedDB。 */
-  const CONTENT_PERSIST_DEBOUNCE_MS = 800;
-  const schedulePersist = (id: string) => {
-    if (!canCacheContent()) return;
-    const timers = persistTimers.current;
-    const existing = timers.get(id);
-    if (existing !== undefined) window.clearTimeout(existing);
-    const slot = activeSlotRef.current;
-    const timer = window.setTimeout(() => {
-      timers.delete(id);
-      if (slot === activeSlotRef.current) void flushContent(id);
-    }, CONTENT_PERSIST_DEBOUNCE_MS);
-    timers.set(id, timer);
-  };
-  /**
-   * 落盘一条会话，并维护 `persistedFp`。
-   *
-   * 返回「动了盘上什么」，而不是 boolean：`written` 与 `deleted` 都算「没失败」，
-   * 但 `persistedFp` 要做相反的操作（set / delete）。`skipped` 表示盘上没动过。
-   * 抛错或前置条件不满足 → 返回 null，表示什么都没记，下次自然重试。
-   */
-  const flushContent = async (
-    id: string,
-    options?: PersistOptions,
-  ): Promise<PersistOutcome | null> => {
-    if (!canCacheContent()) return null;
-    const v = store.peek(id);
-    if (!v) return null;                      // 会话已不存在（如刚被 drop）
-    try {
-      // 内存里只持有尾部时也要让条目带上 `trimmed`（见 `PersistOptions.hasOlder`）：
-      // 否则下次冷启会误以为头部齐全，永远不显示「加载更早消息」，用户静默看到一段
-      // 从中间开始的会话（spec §3.2 第 3 点）。
-      const outcome = await persistContent(getContentStore(), id, v.session, {
-        ...options,
-        hasOlder: v.hasOlder === true,
-      });
-      // 只有 persistContent 成功返回才更新「盘上是什么」；顺序不可颠倒。
-      if (outcome.action === "deleted") {
-        persistedFp.current.delete(id);
-        cacheMetaRef.current.delete(id);
-        syncMetaIndex();
-      } else if (outcome.action === "written") {
-        persistedFp.current.set(id, outcome.fingerprint);
-        // 元数据用 `persistContent` 真正写下去的那份（含它算出的 savedAt 与
-        // trimmed）：在这里重新组装必然与盘上不一致，hints 就会与缓存对不上。
-        cacheMetaRef.current.set(id, outcome.meta);
-        // LRU 被淘汰的会话已从盘上消失，指纹与元数据都必须跟着删。留着的话，
-        // `flushAll` 会判「它与盘上一致、没变过」而跳过，它再也写不回来；
-        // 而 hints 会为一条盘上并不存在的缓存做声明。
-        for (const gone of outcome.evicted) {
-          persistedFp.current.delete(gone);
-          cacheMetaRef.current.delete(gone);
-        }
-        syncMetaIndex();
-      }
-      // skipped：盘上没动过，persistedFp 保持原值。
-      return outcome;
-    } catch {
-      return null;                            // 写失败：不抛给调用方，也不记指纹
-    }
-  };
-  /** 删除当前缓存域中某会话的正文。 */
-  const deleteCachedContent = (id: string) => {
-    if (!canCacheContent()) return;
-    cacheMetaRef.current.delete(id);
-    cachedAt.current.delete(id);
-    persistedFp.current.delete(id);      // 新增：否则指纹会永久偏旧
-    syncMetaIndex();
-    void getContentStore().delete(id).catch(() => {});
-  };
+  // 正文快照（本地 desktop 与配对 remote 分库）连同内存镜像（cacheMetaRef/
+  // persistedFp/cachedAt/syncPlanRef/confirmedHistory/evictedTranscripts）、冷启
+  // IDB 遍历、预填/去抖落盘/flush/删除与 resume hints 整体搬进 hook，见
+  // `hooks/useContentCache.ts`。返回的 ref 身份在 hook 生命周期内不变，
+  // `useThreadSelection`、连接生命周期与重连重置都直接读写同一份。
+  const {
+    getContentStore,
+    canCacheContent,
+    cacheLocal,
+    persistTimers,
+    cachedAt,
+    cacheMetaRef,
+    syncMetaIndex,
+    confirmedHistory,
+    evictedTranscripts,
+    isEvictedAndEmpty,
+    persistedFp,
+    syncPlanRef,
+    prefillFromCache,
+    buildResumeHints,
+    markThreadRead,
+    schedulePersist,
+    flushContent,
+    deleteCachedContent,
+  } = useContentCache({ activeSlotRef, store, clientRef });
 
   /**
    * 往当前会话的 `Session` 写一条错误。
@@ -1774,239 +1500,57 @@ export default function App() {
   const current = sess.currentId ? store.view(sess.currentId) : null;
 
   /**
-   * 退出新建草稿态：清 `draftThread`、草稿错误与 `__draft__` 附件。
+   * 新建会话草稿态生命周期（进入/清空、字段修改、目录浏览、默认值记忆、看板
+   * 项目安全切换）已抽到 `useDraftThreadLifecycle`：它们共用草稿重入清理、旁支
+   * 退出与切模型后的 effort 清理，散在组件体里最难看出边界。函数体逐字搬移，
+   * 依赖仍是 App 的闭包与 ref，行为不变。
    *
-   * 注意不能先调 `store.view`/`setDraftState` 之类去「清空」草稿——草稿没有
-   * 真实 thread id，不往 store 写任何东西。
+   * `ensureDraftCwd` 由后面的 `useThreadMutations` 返回（它反过来消费这里的
+   * `enterDraftThread`），故经 ref 桥接拿最新实现——与 `ensureRuntimeActiveRef`
+   * 同一模式。`browseDraftWorkspace` 只在用户交互后调用，届时 ref 已就位。
    */
-  const clearDraftState = (): void => {
-    draftThreadRef.current = null;
-    setDraftThread(null);
-    setDraftError(null);
-    setPending((prev) => {
-      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
-      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
-    });
-  };
-
-  /**
-   * 进入新建会话草稿态（spec §2.1 / §3.1）。
-   *
-   * - 先抓当前会话的工作区（清选中后就读不到了）；
-   * - 默认值按优先级解析：显式 `preferredCwd` → 当前会话 cwd → 记忆 cwd →
-   *   第一个可用 workspace → null；
-   * - mode / modelRef / reasoningEffort 取本槽位记忆，mode 回退 `"normal"`；
-   * - 清选中并收起会话附属视图（看板/旁支/轨迹），发首条消息时才真正建线；
-   *   离开活动的旁问必须先 closeSide，否则 `conversation.kind === "side"` 会让用户
-   *   停在旁支视图里，既看不到草稿首页也看不到工作区气泡。
-   */
-  const enterDraftThread = (preferredCwd?: string | null): void => {
-    const currentThreadCwd = current?.info?.cwd ?? null;
-    const defaults = readNewThreadDefaults(activeSlotRef.current);
-    const cwd = resolveDraftCwd({
-      preferredCwd: preferredCwd ?? undefined,
-      currentThreadCwd,
-      rememberedCwd: defaults.cwd ?? undefined,
-      workspaces: sess.workspaces,
-    });
-    const draft: DraftThread = {
-      cwd,
-      mode: defaults.mode ?? "normal",
-      modelRef: defaults.modelRef ?? null,
-      reasoningEffort: defaults.reasoningEffort ?? null,
-      text: "",
-      links: [],
-    };
-    draftThreadRef.current = draft;
-    setDraftThread(draft);
-    setDraftError(null);
-    // 草稿态重入（如草稿 A 里挂了附件，又从工作区 B 右键「新建会话」）：旧草稿的
-    // 文本/链接随新 draft 重置，待发附件也必须一并清掉，否则 A 的附件会带给 B。
-    setPending((prev) => {
-      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
-      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
-    });
-    store.clearSelection();
-    sess.setCurrentId(null);
-    // 与切会话同款：新建草稿也是导航，活动旁问要退出并销毁（迟到的 `side/open`
-    // 回包不得把用户拽回旁支，且草稿首页要求 `conversation.kind === "main"`）。
-    sideSessionRef.current.closeSide("new-draft");
-    sess.setPanelOpen(false);
-    trace.controller.close();
-    setKanbanProject(null);
-  };
-
-  const dismissDraftError = (): void => setDraftError(null);
-
-  /** 当前草稿对象的更新（同步 ref，保证连续调用读到最新值）。 */
-  const updateDraft = (updater: (draft: DraftThread) => DraftThread): void => {
-    const prev = draftThreadRef.current;
-    if (prev === null) return;
-    const next = updater(prev);
-    draftThreadRef.current = next;
-    setDraftThread(next);
-  };
-
-  /** 草稿工作区切换：记住新工作区并更新草稿。 */
-  const changeDraftWorkspace = (cwd: string | null): void => {
-    if (cwd !== null) {
-      patchNewThreadDefaults(activeSlotRef.current, { cwd });
-    }
-    updateDraft((d) => ({ ...d, cwd: cwd ?? d.cwd }));
-  };
-
-  /** 草稿权限模式切换：实时记忆（spec §2.3）。 */
-  const changeDraftMode = (mode: ThreadMode): void => {
-    patchNewThreadDefaults(activeSlotRef.current, { mode });
-    updateDraft((d) => ({ ...d, mode }));
-  };
-
-  const changeDraftModel = (ref: string | null, _model: string | null): void => {
-    const slot = activeSlotRef.current;
-    patchNewThreadDefaults(slot, { modelRef: ref });
-    updateDraft((d) => ({ ...d, modelRef: ref }));
-    // 规格 §2.3：切模型后若记忆的 reasoningEffort 不被新模型支持，同步清掉；
-    // 草稿仍在同一模型时一并清空（与已有会话路径共用同一条清理口径）。
-    const call = clientRef.current;
-    if (call === null) return;
-    void clearUnsupportedRememberedEffort((m, params) => call.request(m, params), slot, ref)
-      .then((res) => {
-        if (!res.cleared) return;
-        updateDraft((d) => (d.modelRef === ref ? { ...d, reasoningEffort: null } : d));
-      })
-      .catch(() => {});
-  };
-
-  const changeDraftEffort = (effort: string | null): void => {
-    patchNewThreadDefaults(activeSlotRef.current, { reasoningEffort: effort });
-    updateDraft((d) => ({ ...d, reasoningEffort: effort }));
-  };
-
-  /**
-   * 草稿态从 WorkspaceBubble 浏览目录或提交时补 cwd：走目录选择（本机原生 /
-   * 远端 picker），选中后加入工作区、刷新列表并更新草稿。
-   */
-  const browseDraftWorkspace = (): void => {
-    void ensureDraftCwd().then((picked) => {
-      if (picked === null) return;
-      changeDraftWorkspace(picked);
-    });
-  };
-
-  /** 草稿态选工作区（WorkspaceBubble 菜单项）：只改草稿 + 记忆。 */
-  const selectDraftWorkspace = (cwd: string): void => {
-    changeDraftWorkspace(cwd);
-  };
-
-  /** 记忆补丁：供 composer 草稿提交与切换时清理使用。 */
-  const persistNewThreadDefaults = (patch: Parameters<typeof patchNewThreadDefaults>[1]): void => {
-    patchNewThreadDefaults(activeSlotRef.current, patch);
-  };
-
-  /** 打开看板时退出草稿态；关闭看板（null）不动草稿。 */
-  const setKanbanProjectSafe = (cwd: string | null): void => {
-    if (cwd !== null) clearDraftState();
-    setKanbanProject(cwd);
-  };
-
-  /**
-   * 会话内搜索（Cmd+F）的三份状态。
-   *
-   * `searchInput` 是输入框原文，`searchQuery` 是**防抖后**真正喂给 `ChatView` 的
-   * 值——每次敲字都会让可见消息重解析 markdown，不防抖长会话会卡。
-   */
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchInput, setSearchInput] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  /**
-   * 转录**真正的滚动容器**句柄，由 `ChatView` 的 `scrollerRef` 回填。
-   *
-   * 不能用 App 自己那层 `relative` 容器：它不滚动，`scrollTop` 恒为 0，
-   * `initialActiveIndex` 的"视口"会退化成"内容最顶端"，每次打开都跳第一个命中。
-   */
-  const transcriptRef = useRef<HTMLDivElement>(null);
-  const captureTranscriptRef = useRef<(() => void) | null>(null);
-
-  /**
-   * 搜索的估算高度簿记。**独立于** `ChatView` 里那本：搜索只需要「未挂载区间
-   * 大致在哪」，不需要与渲染的容差收敛同步，分开可避免两处互相干扰。
-   */
-  const [searchBook] = useState(() => createHeightBook());
-  /** `ChatView` 回填的窗口 API：搜索跳转要在事件处理器里命令式开窗。 */
-  const transcriptWindowRef = useRef<TranscriptWindowApi | null>(null);
-
-  const search = useTranscriptSearch({
-    containerRef: transcriptRef,
-    open: searchOpen,
-    query: searchQuery,
-    // 计数必须覆盖全量历史：窗口化后 DOM 里只有一页。
-    items: current?.session.items ?? [],
-    structuralVersion: current?.session.structuralVersion ?? 0,
-    book: searchBook,
-    // 命中多半不在挂载区，必须请求开窗；`ChatView` 那边负责等待挂载后对位。
-    onJump: (index) => {
-      transcriptWindowRef.current?.requestFocus({
-        index,
-        before: DEFAULT_LIMITS.buffer,
-        after: 3 * DEFAULT_LIMITS.buffer,
-      });
-    },
+  const ensureDraftCwdRef = useRef<() => Promise<string | null>>(() =>
+    Promise.resolve(null),
+  );
+  const {
+    clearDraftState,
+    enterDraftThread,
+    dismissDraftError,
+    updateDraft,
+    changeDraftMode,
+    changeDraftModel,
+    changeDraftEffort,
+    browseDraftWorkspace,
+    selectDraftWorkspace,
+    persistNewThreadDefaults,
+    setKanbanProjectSafe,
+  } = useDraftThreadLifecycle({
+    activeSlotRef,
+    clientRef,
+    current,
+    draftThreadRef,
+    ensureDraftCwdRef,
+    sess,
+    setDraftError,
+    setDraftThread,
+    setKanbanProject,
+    setPending,
+    sideSessionRef,
+    store,
+    trace,
   });
 
-  // 输入防抖：只有停手 120ms 才让 ChatView 重新解析 markdown。
-  useEffect(() => {
-    if (!searchOpen) return;
-    const id = setTimeout(
-      () => setSearchQuery(searchInput),
-      SEARCH_DEBOUNCE_MS,
-    );
-    return () => clearTimeout(id);
-  }, [searchInput, searchOpen]);
-
-  // mark 落地后按视口选当前命中。用 rAF 等一帧，确保 rehype 的输出已在 DOM。
-  useEffect(() => {
-    if (!searchOpen || searchQuery.trim() === "") return;
-    const id = requestAnimationFrame(() => search.reselect());
-    return () => cancelAnimationFrame(id);
-  }, [searchOpen, searchQuery, search.reselect]);
-
-  const closeSearch = useCallback(() => {
-    setSearchOpen(false);
-    setSearchInput("");
-    setSearchQuery("");
-  }, []);
-
-  // 切换会话即关闭：旧 DOM 的命中序号没有意义。
-  useEffect(() => {
-    closeSearch();
-  }, [sess.currentId, closeSearch]);
-
-  /**
-   * Cmd/Ctrl+F 的进入条件，收敛进 ref。
-   *
-   * 监听器只装一次；直接闭包读 state 会读到**首次渲染**时的值（那时会话还
-   * 没选上），于是进了会话 Cmd+F 仍然没反应。
-   */
-  const canSearchRef = useRef(false);
-  canSearchRef.current =
-    sess.currentId !== null &&
-    !prefs.settingsOpen &&
-    current?.approval == null;
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "f") return;
-      if (!canSearchRef.current) return;
-      // 拦掉 webview 自带的查找：我们要的是会话内查找条，不是整页查找。
-      e.preventDefault();
-      setSearchOpen(true);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
-
-  // Esc 关闭并清空。
-  useEscapeKey(searchOpen, closeSearch);
+  const {
+    searchOpen,
+    searchInput,
+    setSearchInput,
+    searchQuery,
+    transcriptRef,
+    captureTranscriptRef,
+    transcriptWindowRef,
+    search,
+    closeSearch,
+  } = useInThreadSearch({ currentId: sess.currentId, settingsOpen: prefs.settingsOpen, current });
 
   // 首屏：把缓存里的会话播种进 store（标题/cwd/model/状态徽标），并预填选中会话
   // 的内容。预填**不**置 warm：那会让连上后的 `thread/resume` 被跳过，服务端历史
@@ -2337,6 +1881,9 @@ export default function App() {
     warm,
     serverBindingGeneration,
   });
+  // `ensureDraftCwd` 的 ref 桥接：`useDraftThreadLifecycle` 在本 hook 之前创建，
+  // 而它的 `browseDraftWorkspace` 要用这里返回的实现（调用只在用户交互之后）。
+  ensureDraftCwdRef.current = ensureDraftCwd;
 
   // 输入框动作（发送、斜杠命令、压缩、附件、中断）已抽到 `useComposerActions`：
   // 它们都以当前会话为中心，失败时把错误摆到同一处。职责边界参见该文件头。

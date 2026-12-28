@@ -5,10 +5,13 @@
 //! 三处改写：`continue` → `return Ok(Flow::Continue)`、`method.as_str()` →
 //! `req.method.as_str()`、裸局部量 → `state.<字段>`。
 
-use crate::protocol::{Item, RequestEnvelope, RequestId, RpcError};
+use crate::protocol::{
+    Item, RequestEnvelope, RequestId, RpcError, ThreadListResult, ThreadReadItemResult,
+    ThreadReadItemsResult, ThreadStatus, ThreadSubscribeResult, ThreadSummary, WireSubagentTotals,
+    WireTotals, WireTurnTiming, WireUsage,
+};
 use crate::rpc::{AppState, Flow};
-use crate::server::{require_thread_id, store_lookup, thread_summary_json};
-use serde_json::json;
+use crate::server::{require_thread_id, store_lookup, thread_status};
 use std::sync::Arc;
 
 pub(crate) mod context_read;
@@ -136,34 +139,28 @@ fn read_items_result(
     page: crate::thread_store::ReadItemsPage,
     subagent_totals: Option<crate::protocol::SubagentTotals>,
 ) -> serde_json::Value {
-    let mut result = json!({
-        "items": page.items,
-        "usage": page.usage,
-        "totals": page.totals,
-        "hasOlder": page.has_older,
-        "oldestItemId": page.oldest_item_id,
-        "totalCount": page.total_count,
-    });
-    // 仅锚点缺失时附带；省略即表示 false（设计 §2.1）。
-    if page.anchor_missing {
-        result["anchorMissing"] = json!(true);
-    }
-    // 子 agent 累计用量同样「有才给」：daemon 不可达时传 `None`，响应与老服务端
-    // 逐字节一致，客户端把它当成「没什么可垫底的」，而不是「归零」。
-    if let Some(totals) = subagent_totals {
-        result["subagentTotals"] =
-            serde_json::to_value(crate::protocol::WireSubagentTotals::from(totals))
-                .unwrap_or(serde_json::Value::Null);
-    }
-    // 每回合耗时同样「有才给」：没有 timing 记录（空会话 / 旧历史）时整键省略，
-    // 老服务端与空会话的响应因此与之前逐字节一致。键名 camelCase，条目内部沿用
-    // `TurnTimingRecord` 的 snake_case 字段（`turn_id` / `started_at` /
-    // `completed_at` / `duration_ms`），缺省字段由 `skip_serializing_if` 省掉。
-    if !page.turn_timings.is_empty() {
-        result["turnTimings"] =
-            serde_json::to_value(&page.turn_timings).unwrap_or(serde_json::Value::Null);
-    }
-    result
+    let anchor_missing = page.anchor_missing.then_some(true);
+    let turn_timings = (!page.turn_timings.is_empty())
+        .then(|| page.turn_timings.iter().map(WireTurnTiming::from).collect());
+    let result = ThreadReadItemsResult {
+        items: page.items,
+        usage: page.usage.as_ref().map(WireUsage::from),
+        totals: Some(WireTotals::from(&page.totals)),
+        has_older: page.has_older,
+        oldest_item_id: page.oldest_item_id,
+        total_count: page.total_count,
+        // 仅锚点缺失时附带；省略即表示 false（设计 §2.1）。
+        anchor_missing,
+        // 子 agent 累计用量同样「有才给」：daemon 不可达时传 `None`，响应与老服务端
+        // 逐字节一致，客户端把它当成「没什么可垫底的」，而不是「归零」。
+        subagent_totals: subagent_totals.map(WireSubagentTotals::from),
+        // 每回合耗时同样「有才给」：没有 timing 记录（空会话 / 旧历史）时整键省略，
+        // 老服务端与空会话的响应因此与之前逐字节一致。键名 camelCase，条目内部沿用
+        // `TurnTimingRecord` 的 snake_case 字段（`turn_id` / `started_at` /
+        // `completed_at` / `duration_ms`），缺省字段由 `skip_serializing_if` 省掉。
+        turn_timings,
+    };
+    serde_json::to_value(result).unwrap_or(serde_json::Value::Null)
 }
 
 /// 本组认领的 method。`threads` 是 `thread/list` 的旧名，同一个臂兼收二者，
@@ -201,17 +198,23 @@ pub(crate) async fn handle(
                 Ok(metas) => {
                     // 显式映射而非直接序列化 ThreadMeta:wire 契约与存储结构解耦,
                     // 存储字段重命名不会悄悄改变 RPC 输出。
-                    let threads: Vec<serde_json::Value> = metas
+                    let threads: Vec<ThreadSummary> = metas
                         .into_iter()
                         .map(|m| {
-                            thread_summary_json(
-                                &m,
-                                state.threads,
-                                store.has_pending_turn(&m.thread_id),
-                            )
+                            let status = thread_status(state.threads, &m.thread_id);
+                            let has_interrupted_turn = matches!(status, ThreadStatus::Idle)
+                                && store.has_pending_turn(&m.thread_id);
+                            ThreadSummary::from_meta(&m, status)
+                                .with_interrupted_turn(has_interrupted_turn)
                         })
                         .collect();
-                    state.ok(id, json!({ "threads": threads })).await?;
+                    state
+                        .ok(
+                            id,
+                            serde_json::to_value(ThreadListResult { threads })
+                                .unwrap_or(serde_json::Value::Null),
+                        )
+                        .await?;
                 }
                 Err(e) => {
                     state.err(id, RpcError::internal(e.to_string())).await?;
@@ -250,7 +253,13 @@ pub(crate) async fn handle(
                 return Ok(Flow::Continue);
             }
             state.hub.subscribe(state.client, ids.clone());
-            state.ok(id, json!({ "subscribed": ids })).await?;
+            state
+                .ok(
+                    id,
+                    serde_json::to_value(ThreadSubscribeResult { subscribed: ids })
+                        .unwrap_or(serde_json::Value::Null),
+                )
+                .await?;
         }
         "thread/readItems" => {
             // 只读补齐：读已落盘的 items，**不 resume、不重建 agent、
@@ -394,7 +403,10 @@ pub(crate) async fn handle(
                 }
             };
             let reply = match lookup {
-                crate::thread_store::ReadItemLookup::Found(item) => Ok(json!({ "item": item })),
+                crate::thread_store::ReadItemLookup::Found(item) => {
+                    Ok(serde_json::to_value(ThreadReadItemResult { item })
+                        .unwrap_or(serde_json::Value::Null))
+                }
                 crate::thread_store::ReadItemLookup::UnknownThread => {
                     Err(RpcError::unknown_thread(&thread_id))
                 }
@@ -416,6 +428,7 @@ mod read_items_tests {
     use crate::thread_store::{
         ReadItemsPage, ReadItemsQuery, ThreadMeta, ThreadStore, TurnLine, TurnUsage, UsageTotals,
     };
+    use serde_json::json;
 
     // ---- 响应体契约 -------------------------------------------------------
     // 这些键就是线上契约；Task 4 的手机端分页直接依赖 hasOlder/oldestItemId。

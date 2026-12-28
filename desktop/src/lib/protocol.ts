@@ -87,8 +87,33 @@ export type { ProcessStatus } from "./generated/ProcessStatus";
 export type { ProcessInfo } from "./generated/ProcessInfo";
 export type { ProcessListResult } from "./generated/ProcessListResult";
 export type { ProcessReadResult } from "./generated/ProcessReadResult";
+// 组 1：`thread/readItems`、`thread/readItem`、`thread/list`、`thread/subscribe`。
+export type { WireTurnTiming } from "./generated/WireTurnTiming";
+export type { ThreadReadItemsResult } from "./generated/ThreadReadItemsResult";
+export type { ThreadReadItemResult } from "./generated/ThreadReadItemResult";
+export type { ThreadListResult } from "./generated/ThreadListResult";
+export type { ThreadSubscribeResult } from "./generated/ThreadSubscribeResult";
+// 组 2：`thread/start`、`thread/resume`、`turn/start`、`turn/interject`。
+export type { ThreadStartResult } from "./generated/ThreadStartResult";
+export type { ThreadResumeResult } from "./generated/ThreadResumeResult";
+export type { TurnStartResult } from "./generated/TurnStartResult";
+export type { TurnInterjectResult } from "./generated/TurnInterjectResult";
+// 组 3：`model/list` 及模型子视图。
+export type { ModelListResult } from "./generated/ModelListResult";
+export type { ModelEntryView } from "./generated/ModelEntryView";
+export type { ModelLimits } from "./generated/ModelLimits";
+export type { ChannelCapability } from "./generated/ChannelCapability";
+export type { ReasoningCapabilities } from "./generated/ReasoningCapabilities";
+export type { EffectiveModel } from "./generated/EffectiveModel";
+export type { ModelProvider } from "./generated/ModelProvider";
+export type { SubagentRole } from "./generated/SubagentRole";
+// 组 4：`kanban/board`、`kanban/installed`。
+export type { KanbanBoardResult } from "./generated/KanbanBoardResult";
+export type { KanbanUnavailableReason } from "./generated/KanbanUnavailableReason";
+export type { KanbanInstalledResult } from "./generated/KanbanInstalledResult";
 
 import type { ApprovalRequestParams } from "./generated/ApprovalRequestParams";
+import type { WireTurnTiming } from "./generated/WireTurnTiming";
 import type { WireSubagentTotals as WireSubagentTotalsShape } from "./generated/WireSubagentTotals";
 import type { WireTotals as WireTotalsShape } from "./generated/WireTotals";
 import type { WireUsage as WireUsageShape } from "./generated/WireUsage";
@@ -157,17 +182,11 @@ export const NO_SUBAGENTS: SubagentTotals = { input: 0, output: 0, cacheRead: 0 
 
 /**
  * 单回合耗时的线形状（`thread/readItems` 回包里 `turnTimings` 数组的条目，
- * Rust 侧 `TurnTimingRecord` 的镜像）。
+ * Rust 侧 `TurnTimingRecord` 的镜像）。现由 ts-rs 生成（见上方 re-export）。
  *
  * 字段沿用 snake_case；`completed_at` / `duration_ms` 只会在回合收尾后出现。
  * 老服务端整键省略 `turnTimings`：调用方把缺失当作「没有可合入的历史」。
  */
-export interface WireTurnTiming {
-  turn_id: string;
-  started_at: number;
-  completed_at?: number | null;
-  duration_ms?: number | null;
-}
 
 /**
  * 单个回合的耗时记录（前端形状，`Session.turnTimings` 的 value）。

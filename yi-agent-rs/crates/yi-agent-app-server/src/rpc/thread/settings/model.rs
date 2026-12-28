@@ -106,7 +106,7 @@ pub(crate) async fn handle(
                 return Ok(Flow::Continue);
             }
             // 让内存里的 `ThreadSession.model` 与实际生效值保持一致。注意:
-            // `thread/list(All)` 目前是从**盘上 meta**(`thread_summary_json`)
+            // `thread/list(All)` 目前是从**盘上 meta**(`ThreadSummary::from_meta`)
             // 渲染 model 的,`ThreadSession.model` 在当前 crate 内尚无读取方;
             // 这里仍同步刷新,是为了让内存视图与刚落盘的 meta 同源、不残留旧串
             // (供将来的读取方或排查时使用),而不是因为 list 会读它。

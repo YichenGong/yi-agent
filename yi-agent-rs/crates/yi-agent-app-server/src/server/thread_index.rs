@@ -682,17 +682,12 @@ pub(crate) fn record_last_item_id(record: &crate::thread_store::TurnLine) -> Opt
 }
 /// 把 thread meta 渲染成 wire 上的 ThreadSummary（含 `pinned` / `has_interrupted_turn`）。
 ///
+/// 状态由调用方给：`thread/listAll` 用主循环快照，`thread/list` 直接用实时状态表
+/// 构造 `ThreadSummary::from_meta`（不再经过本函数）。
+///
 /// `has_pending_turn` 是调用方从 `ThreadStore::has_pending_turn` 读到的磁盘事实；
 /// 只有状态为 `Idle` 时它才成为 `has_interrupted_turn: true`（运行中的
 /// `.partial.json` 是正常 checkpoint，不能误报为中断）。
-pub(crate) fn thread_summary_json(
-    m: &crate::thread_store::ThreadMeta,
-    threads: &HashMap<String, ThreadSession>,
-    has_pending_turn: bool,
-) -> serde_json::Value {
-    thread_summary_json_with_status(m, thread_status(threads, &m.thread_id), has_pending_turn)
-}
-/// 与 [`thread_summary_json`] 同形，但状态由调用方给。
 ///
 /// `thread/listAll` 把目录扫描搬出了主循环（否则一次长扫描会把
 /// `turn/interrupt` 一起堵住）。扫描任务拿不到 `&mut threads`，所以主循环先

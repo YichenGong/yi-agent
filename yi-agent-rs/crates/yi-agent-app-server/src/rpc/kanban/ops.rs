@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::protocol::{KanbanBoardResult, KanbanUnavailableReason};
+
 /// 清单名。与看板二进制的 `MANIFEST_NAME`、`switch_key` 是同一套约定。
 const MANIFEST_NAME: &str = "superpowers-kanban";
 /// 开关名。看板已是默认功能，`always_on: true` 让监督器无条件启动；
@@ -61,6 +63,7 @@ pub(crate) enum UnavailableReason {
 
 impl UnavailableReason {
     /// 稳定的线协议字符串名，与桌面端 `KanbanUnavailableReason` 一一对应。
+    #[cfg(test)]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             UnavailableReason::Starting => "starting",
@@ -83,13 +86,34 @@ pub(crate) enum BoardOutcome {
     },
 }
 
-/// 构造向后兼容的 `unavailable` 线协议载荷。
+impl From<UnavailableReason> for KanbanUnavailableReason {
+    fn from(reason: UnavailableReason) -> Self {
+        match reason {
+            UnavailableReason::Starting => Self::Starting,
+            UnavailableReason::NotRunning => Self::NotRunning,
+            UnavailableReason::Busy => Self::Busy,
+            UnavailableReason::Disabled => Self::Disabled,
+            UnavailableReason::NotAdded => Self::NotAdded,
+            UnavailableReason::Error => Self::Error,
+        }
+    }
+}
+
+/// 构造强类型的 `unavailable` 应答体（`reason` 恒带）。
+pub(crate) fn unavailable_result(
+    reason: UnavailableReason,
+    detail: impl Into<String>,
+) -> KanbanBoardResult {
+    KanbanBoardResult::Unavailable {
+        reason: KanbanUnavailableReason::from(reason),
+        detail: detail.into(),
+    }
+}
+
+/// 构造向后兼容的 `unavailable` 线协议载荷（强类型结构体的序列化视图）。
+#[cfg(test)]
 pub(crate) fn unavailable_payload(reason: UnavailableReason, detail: impl Into<String>) -> Value {
-    json!({
-        "state": "unavailable",
-        "reason": reason.as_str(),
-        "detail": detail.into(),
-    })
+    serde_json::to_value(unavailable_result(reason, detail)).unwrap_or(Value::Null)
 }
 
 /// 判断 `QueryError::Io` 的错误文案是否表示读写超时。
@@ -206,10 +230,11 @@ pub(crate) fn board_payload_for(
     project: Option<&Path>,
     timeout: std::time::Duration,
 ) -> Value {
-    match board_outcome_for(workdir, project, true, timeout) {
-        BoardOutcome::Ok(board) => json!({ "state": "ok", "board": board }),
-        BoardOutcome::Unavailable { reason, detail } => unavailable_payload(reason, detail),
-    }
+    let result = match board_outcome_for(workdir, project, true, timeout) {
+        BoardOutcome::Ok(board) => KanbanBoardResult::Ok { board },
+        BoardOutcome::Unavailable { reason, detail } => unavailable_result(reason, detail),
+    };
+    serde_json::to_value(result).unwrap_or(Value::Null)
 }
 
 /// 探测一个项目的看板进程：区分「没有在跑」与「问了但没答上」。

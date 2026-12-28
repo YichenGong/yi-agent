@@ -13,13 +13,7 @@
  * `hasOlder` is the only non-obvious part of the response, so it lives here
  * (with tests) instead of being re-derived inline in `App.tsx`.
  */
-import type {
-  Item,
-  WireSubagentTotals,
-  WireTotals,
-  WireTurnTiming,
-  WireUsage,
-} from "./protocol";
+import type { ThreadReadItemsResult } from "./protocol";
 
 /**
  * Mobile/remote client paging bounds.
@@ -33,36 +27,13 @@ export const REMOTE_HISTORY_LIMITS = {
   pageSize: 20,
 } as const;
 
-/** `thread/readItems` result, as far as the remote history path reads it. */
-export interface ReadItemsResponse {
-  items: Item[];
-  usage?: WireUsage | null;
-  totals?: WireTotals | null;
-  /** Present from stage-2 servers: there is history older than this window. */
-  hasOlder?: boolean;
-  /** Id of the oldest item in this window; the `beforeItemId` cursor for paging. */
-  oldestItemId?: string | null;
-  /** Total items the server holds for this thread (diagnostics only). */
-  totalCount?: number;
-  /** The `beforeItemId` we sent no longer exists in the server's log. */
-  anchorMissing?: boolean;
-  /**
-   * Best-effort subagent usage total for the conversation.
-   *
-   * Optional: a server that cannot reach the store daemon omits the key. The
-   * client treats a missing value as "nothing to adopt" and keeps its own
-   * state, which starts at zero.
-   */
-  subagentTotals?: WireSubagentTotals | null;
-  /**
-   * 已落盘的每回合耗时（`thread_turn_timings`）与进行中回合的 `started_at`。
-   *
-   * 可选：老服务端与空会话（没有 timing 记录）整键省略。客户端把缺失当作
-   * 「没有可合入的历史」，保持自己从通知流攒下的 `Session.turnTimings`。
-   * 条目为 snake_case 线形状（见 `WireTurnTiming`）。
-   */
-  turnTimings?: WireTurnTiming[] | null;
-}
+/**
+ * `thread/readItems` result, as far as the remote history path reads it.
+ *
+ * 形状由 Rust 侧 `ThreadReadItemsResult` 经 ts-rs 生成（`desktop/src/lib/generated/`），
+ * 此处仅保留历史名字；可选性 / 可空性由生成类型锁定。
+ */
+export type ReadItemsResponse = ThreadReadItemsResult;
 
 /**
  * Turn a `thread/readItems` response into the view's paging state.

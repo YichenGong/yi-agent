@@ -27,6 +27,7 @@ import {
   wireUsageToUsage,
   type Item,
   type ProcessInfo,
+  type ThreadResumeResult,
   type ThreadSummary,
   type WireSubagentTotals,
   type WireTotals,
@@ -781,11 +782,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
           if (currentAttempt()) failSync(id, tr("app.loadTimeout"));
         });
         syncWatchdogs.current.set(id, watchdog);
-        const resumed = await c.request<{
-          permission_mode?: ThreadMode;
-          reasoning_effort?: string | null;
-          turnTimings?: WireTurnTiming[] | null;
-        }>("thread/resume", {
+        const resumed = await c.request<ThreadResumeResult>("thread/resume", {
           threadId: id,
           ...(!isRemoteClient() ? { historyFirst: true, historyToken: token } : {}),
         });
@@ -1056,7 +1053,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     let timer: number | undefined;
     try {
       const resumed = await Promise.race([
-        c.request<{ permission_mode?: ThreadMode; reasoning_effort?: string | null }>(
+        c.request<ThreadResumeResult>(
           "thread/resume",
           { threadId: id, skipHistory: true },
         ),

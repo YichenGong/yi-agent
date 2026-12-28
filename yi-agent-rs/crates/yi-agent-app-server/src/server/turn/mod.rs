@@ -7,10 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
-use crate::protocol::{Notification, RequestId, RpcError, ThreadStatus};
+use crate::protocol::{Notification, RequestId, RpcError, ThreadStatus, TurnStartResult};
 use crate::server::{err_response, ok_response, update_status, write_notification, write_response};
 use crate::session::{ThreadSession, TurnPrompt};
-use serde_json::json;
 use tokio::sync::mpsc;
 use yi_agent_subagent::thread_root::ThreadRoot;
 
@@ -552,7 +551,13 @@ async fn start_turn_core_inner(
         write_response(
             hub,
             client,
-            ok_response(id, json!({ "turn_id": turn_id.clone() })),
+            ok_response(
+                id,
+                serde_json::to_value(TurnStartResult {
+                    turn_id: turn_id.clone(),
+                })
+                .unwrap_or(serde_json::Value::Null),
+            ),
         )
         .await?;
         Ok(())
