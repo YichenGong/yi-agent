@@ -24,7 +24,7 @@ const RELAY_URL_KEY: &str = "relay_url";
 const DYNAMIC_ISLAND_KEY: &str = "dynamic_island_enabled";
 
 /// Classification of one line received on the sidecar's stdout.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frame {
     /// Server→client notification (has `method`, no `id`).
     Notification,
@@ -177,6 +177,12 @@ impl Sidecar {
         }
     }
 
+    /// 取某槽位的句柄，未登记时返回带槽位名的错误。
+    fn slot_cell(&self, slot: &ProfileKey) -> Result<Arc<Mutex<Option<CommandChild>>>, String> {
+        self.slot(slot)
+            .ok_or_else(|| format!("sidecar not running for slot `{}`", slot.as_str()))
+    }
+
     /// 取某槽位的锁，不创建。外层锁在这里**立刻释放**。
     fn slot(&self, key: &ProfileKey) -> Option<Arc<Mutex<Option<CommandChild>>>> {
         self.slots
@@ -270,9 +276,9 @@ impl Sidecar {
     /// 所有迁移都必须走这里。分散地 `emit` 会让「内存说什么」与「UI 看到什么」
     /// 在某个分支上悄悄分叉，而这类分叉只能靠用户报告「界面显示已连上但没反应」
     /// 才发现。
-    fn set_state(
+    fn set_state<R: tauri::Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         key: &ProfileKey,
         state: SlotState,
         reason: Option<String>,
@@ -287,7 +293,7 @@ impl Sidecar {
             self.note_error(key, reason.clone());
         }
         let payload = status_payload(&state, reason, error_code);
-        let _ = app.emit(&event_name(EventKind::Status, key), payload);
+        emit_with_log(app, &event_name(EventKind::Status, key), payload);
     }
 }
 
@@ -399,22 +405,15 @@ fn slot_key(raw: &str) -> ProfileKey {
     }
 }
 
-fn write_line(state: &Sidecar, slot: &ProfileKey, value: &serde_json::Value) -> Result<(), String> {
-    let mut buf = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    buf.push(b'\n');
-    write_bytes(state, slot, &buf)
-}
-
-/// 把一段已编码的字节写进槽位的 stdin。
+/// 在 blocking 线程池内把已编码的字节写进槽位 stdin（只在非 async 上下文调用）。
 ///
-/// 与 [`write_line`] 共用同一把槽位锁与同一条"槽位必须有活进程"的判定：一条
-/// 已编码的帧必须和业务写入走同一条路径，否则"进程还在不在"会被判两次、也可能
-/// 判得不一样。
-fn write_bytes(state: &Sidecar, slot: &ProfileKey, buf: &[u8]) -> Result<(), String> {
-    // 外层锁已在这一行内释放；下面只持本槽位的锁。
-    let cell = state
-        .slot(slot)
-        .ok_or_else(|| format!("sidecar not running for slot `{}`", slot.as_str()))?;
+/// 与 [`write_line_async`] 共用同一把槽位锁与同一条"槽位必须有活进程"的判定：
+/// 取锁与 `child.write` 都在这里，调用方负责把它放进 `spawn_blocking`。
+fn write_child_locked(
+    cell: &Arc<Mutex<Option<CommandChild>>>,
+    slot: &ProfileKey,
+    buf: &[u8],
+) -> Result<(), String> {
     let mut guard = cell.lock().map_err(|e| e.to_string())?;
     let child = guard
         .as_mut()
@@ -422,9 +421,32 @@ fn write_bytes(state: &Sidecar, slot: &ProfileKey, buf: &[u8]) -> Result<(), Str
     child.write(buf).map_err(|e| e.to_string())
 }
 
+/// 把一条 JSON-RPC 帧异步写入槽位 stdin。
+///
+/// 序列化在调用线程完成（轻量 CPU 活），真正的阻塞 IO——取槽位锁 +
+/// `child.write`——交给 tokio blocking 线程池，主线程（`WKURLSchemeHandler`
+/// 调用栈）不再被远端 SSH 管道背压拖住。写顺序仍由每槽位的 `Mutex` 串行保护：
+/// 同一槽位的并发帧不会字节交错。
+async fn write_line_async(
+    state: &Sidecar,
+    slot: &ProfileKey,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let mut buf = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    buf.push(b'\n');
+
+    // 外层表锁只持极短时间；只把槽位 `Arc` 交给 blocking 线程。
+    let cell = state.slot_cell(slot)?;
+    let slot_name = slot.as_str().to_string();
+    let key = slot.clone();
+    tokio::task::spawn_blocking(move || write_child_locked(&cell, &key, &buf))
+        .await
+        .map_err(|e| format!("write task failed (slot `{slot_name}`): {e}"))?
+}
+
 /// Frontend → sidecar: write one JSON-RPC request line.
 #[tauri::command]
-pub fn rpc(
+pub async fn rpc(
     state: State<'_, Sidecar>,
     slot: String,
     id: u64,
@@ -432,26 +454,29 @@ pub fn rpc(
     params: serde_json::Value,
 ) -> Result<(), String> {
     let key = slot_key(&slot);
-    write_line(
+    write_line_async(
         &state,
         &key,
         &serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
     )
+    .await
 }
 
 /// Frontend → sidecar: reply to a reverse request (permission approval).
 #[tauri::command]
-pub fn rpc_respond(
+pub async fn rpc_respond(
     state: State<'_, Sidecar>,
     slot: String,
     id: String,
     result: serde_json::Value,
 ) -> Result<(), String> {
-    write_line(
+    let key = slot_key(&slot);
+    write_line_async(
         &state,
-        &slot_key(&slot),
+        &key,
         &serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}),
     )
+    .await
 }
 
 /// How long to wait before respawning a sidecar that exited, given how many
@@ -580,34 +605,71 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                     // 起来过就不再显示上一次的原因：设置页的红字要回答「现在
                     // 为什么没连上」，进程已经在跑时答案是「没有」。
                     app.state::<Sidecar>().clear_error(&key);
-                    while let Some(event) = rx.recv().await {
+                    // 流式通知先缓冲到 16ms 窗口/上限再一次性投递；空闲时（缓冲为空）
+                    // 不挂定时器，监督循环只在 `rx.recv()` 上等待，零额外唤醒。
+                    let mut batcher = StdoutBatcher::new();
+                    let mut batch_deadline: Option<tokio::time::Instant> = None;
+                    loop {
                         if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
                             return;
                         }
-                        match event {
-                            CommandEvent::Stdout(bytes) => {
-                                if forward_stdout(&app, &key, &bytes) {
+                        let deadline =
+                            if batcher.is_empty() {
+                                batch_deadline = None;
+                                None
+                            } else {
+                                Some(*batch_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + BATCH_WINDOW
+                                }))
+                            };
+                        // 定时分支只在有缓冲时才会就绪；空闲时 `await_batch_deadline(None)`
+                        // 是 `pending()`，不创建任何定时器。
+                        let next = tokio::select! {
+                            event = rx.recv() => Next::Event(event),
+                            _ = await_batch_deadline(deadline) => Next::WindowElapsed,
+                        };
+                        // 被新一轮 `spawn` 接管的旧监督循环，任何事件（包括旧子进程
+                        // 的 `Terminated` / 尾巴 stdout）都不能再处理，否则会给新
+                        // 进程发假的 `exited` 或把新状态提前置成 `Connected`。
+                        if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                            return;
+                        }
+                        match next {
+                            Next::WindowElapsed => {
+                                flush_buffered(&app, &key, &mut batcher);
+                                continue;
+                            }
+                            Next::Event(Some(CommandEvent::Stdout(bytes))) => {
+                                if forward_stdout(&app, &key, &bytes, &mut batcher) {
                                     reached_connected = true;
                                 }
                             }
-                            CommandEvent::Stderr(bytes) => {
+                            Next::Event(Some(CommandEvent::Stderr(bytes))) => {
                                 let text = String::from_utf8_lossy(&bytes);
                                 eprintln!("[{}] {text}", key.as_str());
                                 append_tail(&mut stderr_buf, &text);
                             }
-                            CommandEvent::Terminated(payload) => {
+                            Next::Event(Some(CommandEvent::Terminated(payload))) => {
+                                // 终止前先把缓冲里还没发的帧排空，保证不丢尾帧。
+                                flush_buffered(&app, &key, &mut batcher);
                                 // 本地槽位保留历史上的 `exited` 语义：前端靠它
                                 // 判定「宿主没了，需要重新握手」。远端槽位改由
                                 // 下面的 set_state 统一给出 `disconnected`，
                                 // 免得 UI 同时处理两种「断了」的表示。
                                 if matches!(key, ProfileKey::Local) {
-                                    let _ = app.emit(
+                                    emit_with_log(
+                                        &app,
                                         &event_name(EventKind::Status, &key),
                                         serde_json::json!({"state":"exited","code":payload.code}),
                                     );
                                 }
                             }
-                            _ => {}
+                            Next::Event(Some(_)) => {}
+                            Next::Event(None) => {
+                                // 事件流关闭：同样先排空缓冲再走清理流程。
+                                flush_buffered(&app, &key, &mut batcher);
+                                break;
+                            }
                         }
                     }
                     // 若在等待期间已被新一轮 spawn 接管，绝不能 clear_child 或改状态，
@@ -1725,7 +1787,11 @@ fn clear_child(app: &AppHandle, key: &ProfileKey) {
 
 /// 以限流日志转发 `app.emit`：sidecar stdout 每帧都会走这里，持续失败时
 /// 只在首次与每 100 次打印一次，避免日志淹没 stderr 又不至于静默失败。
-fn emit_with_log<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+fn emit_with_log<R: tauri::Runtime, S: serde::Serialize + Clone>(
+    app: &AppHandle<R>,
+    event: &str,
+    payload: S,
+) {
     static EMIT_ERR_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Err(err) = app.emit(event, payload) {
         let n = EMIT_ERR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1735,22 +1801,167 @@ fn emit_with_log<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payl
     }
 }
 
+/// 流式通知合批的时间窗口：约一帧，既摊薄 `evaluateJavaScript` 次数又不引入可感知延迟。
+const BATCH_WINDOW: Duration = Duration::from_millis(16);
+
+/// 单批最多帧数：防止一轮高频 delta 把一次 `evaluateJavaScript` 的载荷撑爆。
+const BATCH_MAX_FRAMES: usize = 64;
+
+/// 单批累计字节上限（256 KiB）。
+const BATCH_MAX_BYTES: usize = 256 * 1024;
+
+/// 只有高频流式通知可以合并进同一批；其余 method 必须立即直发，保证
+/// 「先排空缓冲再发本帧」的严格 FIFO 语义。
+fn is_coalescible_notification(value: &Value) -> bool {
+    matches!(
+        value.get("method").and_then(Value::as_str),
+        Some("item/delta" | "thread/reasoningDelta" | "item/updated")
+    )
+}
+
+/// `StdoutBatcher::push` 的决策结果。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BatchDecision {
+    /// 已进缓冲，等时间窗口或后续帧触发排空。
+    Buffered,
+    /// 缓冲达到帧数或字节上限：调用方应立即 `flush()` 并发出。
+    FlushBatch,
+    /// 非合批帧：返回值已按 FIFO 排好（此前缓冲在前，本帧在最后），
+    /// 调用方直接按序发出。
+    Immediate(Vec<Value>),
+}
+
+/// 每槽位的 stdout 合批状态机（无 Tauri 依赖，纯逻辑，便于单测）。
+///
+/// 只缓冲高频流式通知；任何响应、反向请求或非流式通知都会把此前的缓冲
+/// 原样带出来，确保帧顺序与侧车 stdout 完全一致。
+pub(crate) struct StdoutBatcher {
+    buf: Vec<Value>,
+    bytes: usize,
+}
+
+impl StdoutBatcher {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// 处理一帧：合批通知进入缓冲（触顶则要求调用方 flush），其余帧把缓冲
+    /// 连同自身按 FIFO 顺序一次交出并清空内部状态。
+    pub(crate) fn push(
+        &mut self,
+        value: Value,
+        frame: Frame,
+        approx_bytes: usize,
+    ) -> BatchDecision {
+        if frame == Frame::Notification && is_coalescible_notification(&value) {
+            self.buf.push(value);
+            self.bytes = self.bytes.saturating_add(approx_bytes);
+            if self.buf.len() >= BATCH_MAX_FRAMES || self.bytes >= BATCH_MAX_BYTES {
+                return BatchDecision::FlushBatch;
+            }
+            return BatchDecision::Buffered;
+        }
+        let mut frames = std::mem::take(&mut self.buf);
+        self.bytes = 0;
+        frames.push(value);
+        BatchDecision::Immediate(frames)
+    }
+
+    /// 排空缓冲并返回已缓冲的帧（FIFO）。空缓冲返回空 `Vec`。
+    pub(crate) fn flush(&mut self) -> Vec<Value> {
+        self.bytes = 0;
+        std::mem::take(&mut self.buf)
+    }
+}
+
+/// 把一批 `app-server://message/<slot>` 帧投递给前端：单帧发单对象（与原线格式
+/// 完全一致），多帧发一个 JSON 数组（单次 `evaluateJavaScript`）。统一走限频日志。
+fn emit_message_batch<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    slot: &ProfileKey,
+    frames: Vec<Value>,
+) {
+    let event = event_name(EventKind::Message, slot);
+    match frames.len() {
+        0 => {}
+        1 => emit_with_log(app, &event, &frames[0]),
+        _ => emit_with_log(app, &event, &Value::Array(frames)),
+    }
+}
+
+/// 排空缓冲并通过 message 事件发出。
+fn flush_buffered<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    slot: &ProfileKey,
+    batcher: &mut StdoutBatcher,
+) {
+    let frames = batcher.flush();
+    if !frames.is_empty() {
+        emit_message_batch(app, slot, frames);
+    }
+}
+
+/// 监督循环 `select!` 的一步：要么收到事件（`None` = 事件流关闭），要么 16ms 窗口到期。
+enum Next {
+    Event(Option<CommandEvent>),
+    WindowElapsed,
+}
+
+/// 等待合批 deadline；`None` 时永远挂起（空闲时不创建定时器，零定时唤醒）。
+async fn await_batch_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// 把一帧 stdout 分发给前端。返回「这一帧是否让远端槽位首次进入 `Connected`」。
 ///
 /// 返回而不是自己判「已经连过没有」是有意的：监督循环的每一次尝试都需要知道
 /// **本轮**是否连上过，才能决定「从未连上就退出」时要不要把 stderr 尾部和
 /// `host_key_untrusted` 报出去。
-fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) -> bool {
+///
+/// `bytes` 按 `\n` 逐行处理：`tauri-plugin-shell` 的 `read_line` 通常一次给一行，
+/// 但多行 chunk 也要正确拆开逐帧归类，不能把两帧粘成一行丢掉。
+fn forward_stdout<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    slot: &ProfileKey,
+    bytes: &[u8],
+    batcher: &mut StdoutBatcher,
+) -> bool {
     let text = String::from_utf8_lossy(bytes);
-    let line = text.trim();
-    if line.is_empty() {
-        return false;
+    let mut became_connected = false;
+    for line in text.split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            eprintln!("[sidecar] dropping non-JSON line: {line}");
+            continue;
+        };
+        if forward_frame(app, slot, value, line.len(), batcher) {
+            became_connected = true;
+        }
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        eprintln!("[sidecar] dropping non-JSON line: {line}");
-        return false;
-    };
+    became_connected
+}
 
+/// 单帧分发：更新远端连接态，再按帧类型决定合批或直发。
+fn forward_frame<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    slot: &ProfileKey,
+    value: Value,
+    approx_bytes: usize,
+    batcher: &mut StdoutBatcher,
+) -> bool {
     // 第一帧能解析成 JSON-RPC = 远端 app-server 真的在说话（ssh 已连上且进程
     // 已 exec）。真正的 `initialize` 由前端发，桥接层只凭「有合法协议帧」判定
     // 可用——在那之前调用方看到的一直是 `Connecting`。
@@ -1770,21 +1981,34 @@ fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) -> bool {
     }
 
     match frame {
-        Frame::ReverseRequest => {
-            emit_with_log(app, &event_name(EventKind::Request, slot), &value);
-        }
-        Frame::Notification | Frame::Response => {
-            emit_with_log(app, &event_name(EventKind::Message, slot), &value);
-        }
         Frame::Garbage => {
             // 只报"有一帧非协议帧"，不打内容：静默丢弃会让排查变难，而整帧
             // 打印曾把凭据写进 stderr。
             eprintln!(
                 "[{}] dropping a non-protocol frame ({} bytes)",
                 slot.as_str(),
-                line.len()
+                approx_bytes
             );
         }
+        Frame::ReverseRequest => {
+            // 反向请求走 `request` 事件，绝不进 message 批次；此前缓冲的 message
+            // 帧必须先按 FIFO 发出，本帧随后单独直发（零额外延迟）。
+            let mut frames = match batcher.push(value, frame, approx_bytes) {
+                BatchDecision::Immediate(frames) => frames,
+                BatchDecision::Buffered | BatchDecision::FlushBatch => {
+                    unreachable!("a reverse request is never coalescible")
+                }
+            };
+            if let Some(request) = frames.pop() {
+                emit_message_batch(app, slot, frames);
+                emit_with_log(app, &event_name(EventKind::Request, slot), &request);
+            }
+        }
+        Frame::Notification | Frame::Response => match batcher.push(value, frame, approx_bytes) {
+            BatchDecision::Buffered => {}
+            BatchDecision::FlushBatch => flush_buffered(app, slot, batcher),
+            BatchDecision::Immediate(frames) => emit_message_batch(app, slot, frames),
+        },
     }
     became_connected
 }
@@ -2129,16 +2353,170 @@ mod tests {
     #[test]
     fn writing_to_an_unknown_slot_is_an_error_not_a_silent_misdelivery() {
         let state = Sidecar::new();
-        let result = write_line(
+        let result = tauri::async_runtime::block_on(write_line_async(
             &state,
             &ProfileKey::Remote("nobody-home".into()),
             &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
-        );
+        ));
         let err = result.expect_err("unknown slot must fail");
         assert!(
             err.contains("nobody-home"),
             "error must name the slot so the UI can tell which project broke: {err}"
         );
+    }
+
+    /// 读一行 `cat` 回显的 stdout 字节（测试辅助）。
+    #[cfg(unix)]
+    async fn read_echo_line(rx: &mut tauri::async_runtime::Receiver<CommandEvent>) -> Vec<u8> {
+        loop {
+            match rx.recv().await {
+                Some(CommandEvent::Stdout(bytes)) => break bytes,
+                Some(_) => continue,
+                None => panic!("cat exited before echoing the written line"),
+            }
+        }
+    }
+
+    /// `rpc` / `rpc_respond` 的异步命令路径：真实写入一整行 JSON + `\n`，
+    /// 未知槽位返回带槽位名的错误。
+    ///
+    /// 用 shell 插件在 mock app 上起一个 `cat` 子进程充当"sidecar 的 stdin"：
+    /// `cat` 会把写进去的字节原样回显到 stdout，使测试验证的是真实的 pipe 写入
+    /// 路径（序列化、追加换行、取槽位锁、`child.write`），而不是 mock 出来的
+    /// `CommandChild`（它的字段私有，无法构造）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_async_writes_complete_line_and_errors_on_unknown_slot() {
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_shell::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with the shell plugin");
+        app.manage(Sidecar::new());
+
+        let (mut rx, child) = app
+            .shell()
+            .command("cat")
+            .spawn()
+            .expect("spawn cat as a stand-in sidecar");
+        app.state::<Sidecar>()
+            .set_slot(ProfileKey::Local, Arc::new(Mutex::new(Some(child))));
+
+        // rpc 路径：写入一条 JSON-RPC 请求行。
+        rpc(
+            app.state::<Sidecar>(),
+            "local".into(),
+            7,
+            "ping".into(),
+            json!({ "x": 1 }),
+        )
+        .await
+        .expect("rpc write must succeed");
+        let echoed = tokio::time::timeout(Duration::from_secs(5), read_echo_line(&mut rx))
+            .await
+            .expect("timed out waiting for cat to echo the rpc line");
+        assert!(
+            echoed.ends_with(b"\n"),
+            "a written frame must end with a newline: {:?}",
+            String::from_utf8_lossy(&echoed)
+        );
+        let value: Value =
+            serde_json::from_slice(&echoed).expect("echoed bytes must be one JSON frame");
+        assert_eq!(
+            value,
+            json!({"jsonrpc":"2.0","id":7,"method":"ping","params":{"x":1}})
+        );
+
+        // rpc_respond 路径：写入一条对反向请求的应答行。
+        rpc_respond(
+            app.state::<Sidecar>(),
+            "local".into(),
+            "req-1".into(),
+            json!({ "ok": true }),
+        )
+        .await
+        .expect("rpc_respond write must succeed");
+        let echoed = tokio::time::timeout(Duration::from_secs(5), read_echo_line(&mut rx))
+            .await
+            .expect("timed out waiting for cat to echo the rpc_respond line");
+        let value: Value =
+            serde_json::from_slice(&echoed).expect("echoed bytes must be one JSON frame");
+        assert_eq!(
+            value,
+            json!({"jsonrpc":"2.0","id":"req-1","result":{"ok":true}})
+        );
+
+        // 未知槽位：两个命令都必须报错，且错误里带上槽位名。
+        for err in [
+            rpc(
+                app.state::<Sidecar>(),
+                "nobody-home".into(),
+                1,
+                "ping".into(),
+                json!({}),
+            )
+            .await
+            .expect_err("rpc must reject an unknown slot"),
+            rpc_respond(
+                app.state::<Sidecar>(),
+                "nobody-home".into(),
+                "req-1".into(),
+                json!({}),
+            )
+            .await
+            .expect_err("rpc_respond must reject an unknown slot"),
+        ] {
+            assert!(
+                err.contains("nobody-home"),
+                "error must name the slot so the UI can tell which project broke: {err}"
+            );
+        }
+
+        // 结束 cat：取走句柄并 kill，避免测试留下孤儿进程。
+        if let Ok(cell) = app.state::<Sidecar>().slot_cell(&ProfileKey::Local) {
+            if let Some(child) = cell.lock().unwrap().take() {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    /// 异步命令不得占住异步执行器线程等待槽位锁。
+    ///
+    /// 让另一个线程持住槽位锁 200ms（模拟慢写入 / 远端 SSH 管道背压），再在
+    /// 50ms 超时内轮询 `write_line_async`：若阻塞写发生在当前 async 线程里，
+    /// 轮询会卡到锁释放后直接完成（得到 `Ok(Err(...))`）；只有把阻塞写交给
+    /// `spawn_blocking`，future 才会在等待期间保持 pending、让超时先触发。
+    #[tokio::test]
+    async fn write_line_async_yields_the_executor_while_the_slot_lock_is_busy() {
+        let state = Sidecar::new();
+        let cell: Arc<Mutex<Option<CommandChild>>> = Arc::new(Mutex::new(None));
+        state.set_slot(ProfileKey::Local, Arc::clone(&cell));
+
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let cell = Arc::clone(&cell);
+            std::thread::spawn(move || {
+                let _guard = cell.lock().unwrap();
+                acquired_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            })
+        };
+        acquired_rx.recv().unwrap();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(50),
+            write_line_async(
+                &state,
+                &ProfileKey::Local,
+                &json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
+            ),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "the write must yield to the executor instead of blocking it on the slot lock; got {outcome:?}"
+        );
+
+        holder.join().unwrap();
     }
 
     /// 槽位状态只反映该槽位，不会因别的槽位有空句柄而误报。
@@ -2888,6 +3266,284 @@ mod tests {
         assert!(
             state.is_current_generation(&b, gen_b1),
             "bumping slot a must not invalidate slot b"
+        );
+    }
+
+    // ---- stdout 批处理（spec §2.1）----
+
+    /// 连续流式 delta 合并入缓冲；遇到 RPC 响应时先按 FIFO 排空缓冲，再直发响应。
+    #[test]
+    fn stdout_batcher_coalesces_deltas_and_flushes_before_response() {
+        let mut batcher = StdoutBatcher::new();
+        assert!(batcher.is_empty());
+
+        let d1 =
+            json!({"jsonrpc":"2.0","method":"item/delta","params":{"itemId":"i1","delta":"a"}});
+        let d2 =
+            json!({"jsonrpc":"2.0","method":"item/delta","params":{"itemId":"i1","delta":"b"}});
+        let d3 =
+            json!({"jsonrpc":"2.0","method":"item/delta","params":{"itemId":"i1","delta":"c"}});
+        assert_eq!(
+            batcher.push(d1.clone(), Frame::Notification, 64),
+            BatchDecision::Buffered
+        );
+        assert_eq!(
+            batcher.push(d2.clone(), Frame::Notification, 64),
+            BatchDecision::Buffered
+        );
+        assert_eq!(
+            batcher.push(d3.clone(), Frame::Notification, 64),
+            BatchDecision::Buffered
+        );
+        assert!(
+            !batcher.is_empty(),
+            "deltas must stay buffered inside the window"
+        );
+
+        let response = json!({"jsonrpc":"2.0","id":7,"result":{"ok":true}});
+        assert_eq!(
+            batcher.push(response.clone(), Frame::Response, 48),
+            BatchDecision::Immediate(vec![d1, d2, d3, response]),
+            "a response must flush earlier deltas first, then itself, in strict FIFO order"
+        );
+        assert!(
+            batcher.is_empty(),
+            "the buffer must be drained by the immediate frame"
+        );
+        assert!(batcher.flush().is_empty());
+    }
+
+    /// 非流式通知（`turn/completed`）与反向请求（审批）都必须先排空缓冲再立即发送。
+    #[test]
+    fn stdout_batcher_flushes_before_turn_completed_and_reverse_request() {
+        let mut batcher = StdoutBatcher::new();
+
+        let delta = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"a"}});
+        let turn_completed = json!({"jsonrpc":"2.0","method":"turn/completed","params":{}});
+        assert_eq!(
+            batcher.push(delta.clone(), Frame::Notification, 64),
+            BatchDecision::Buffered
+        );
+        assert_eq!(
+            batcher.push(turn_completed.clone(), Frame::Notification, 64),
+            BatchDecision::Immediate(vec![delta, turn_completed]),
+            "turn/completed is not coalescible and must drain the buffer first"
+        );
+        assert!(batcher.is_empty());
+
+        // 其余两个合批方法同样进入缓冲，直到反向请求把它们排空。
+        let reasoning =
+            json!({"jsonrpc":"2.0","method":"thread/reasoningDelta","params":{"delta":"think"}});
+        let updated = json!({"jsonrpc":"2.0","method":"item/updated","params":{"item":{}}});
+        assert_eq!(
+            batcher.push(reasoning.clone(), Frame::Notification, 64),
+            BatchDecision::Buffered
+        );
+        assert_eq!(
+            batcher.push(updated.clone(), Frame::Notification, 64),
+            BatchDecision::Buffered
+        );
+        let request =
+            json!({"jsonrpc":"2.0","id":"req-1","method":"item/approval/request","params":{}});
+        assert_eq!(
+            batcher.push(request.clone(), Frame::ReverseRequest, 64),
+            BatchDecision::Immediate(vec![reasoning, updated, request]),
+            "a reverse request must flush earlier streaming frames first"
+        );
+        assert!(batcher.is_empty());
+    }
+
+    /// 达到帧数上限（64）或累计字节上限（256KiB）时立即返回 `FlushBatch`。
+    #[test]
+    fn stdout_batcher_flushes_when_frame_or_byte_cap_reached() {
+        assert_eq!(BATCH_WINDOW, Duration::from_millis(16));
+        assert_eq!(BATCH_MAX_FRAMES, 64);
+        assert_eq!(BATCH_MAX_BYTES, 256 * 1024);
+
+        let mut batcher = StdoutBatcher::new();
+        for i in 0..BATCH_MAX_FRAMES - 1 {
+            let frame = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":i}});
+            assert_eq!(
+                batcher.push(frame, Frame::Notification, 16),
+                BatchDecision::Buffered,
+                "frame {i} must stay below the frame cap"
+            );
+        }
+        let last = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"last"}});
+        assert_eq!(
+            batcher.push(last.clone(), Frame::Notification, 16),
+            BatchDecision::FlushBatch,
+            "the 64th frame must trigger an immediate flush"
+        );
+        let flushed = batcher.flush();
+        assert_eq!(flushed.len(), BATCH_MAX_FRAMES);
+        assert_eq!(flushed.last(), Some(&last));
+        assert!(batcher.is_empty());
+
+        let first = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"big"}});
+        assert_eq!(
+            batcher.push(first.clone(), Frame::Notification, BATCH_MAX_BYTES - 1),
+            BatchDecision::Buffered
+        );
+        let second = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"big2"}});
+        assert_eq!(
+            batcher.push(second.clone(), Frame::Notification, 2),
+            BatchDecision::FlushBatch,
+            "crossing the byte cap must trigger an immediate flush"
+        );
+        assert_eq!(batcher.flush(), vec![first, second]);
+        assert!(batcher.is_empty());
+
+        // 单帧本身就超过字节上限时也要立即 flush，不能留在缓冲里。
+        let huge = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"huge"}});
+        assert_eq!(
+            batcher.push(huge.clone(), Frame::Notification, BATCH_MAX_BYTES + 1),
+            BatchDecision::FlushBatch
+        );
+        assert_eq!(batcher.flush(), vec![huge]);
+    }
+
+    /// 只有三种高频流式通知可合批；其余 method 与任何非 Notification 帧都不可合批。
+    #[test]
+    fn is_coalescible_notification_matches_only_streaming_methods() {
+        for method in ["item/delta", "thread/reasoningDelta", "item/updated"] {
+            assert!(
+                is_coalescible_notification(&json!({"method": method})),
+                "{method} must be coalescible"
+            );
+        }
+        for other in [
+            "turn/started",
+            "turn/completed",
+            "item/started",
+            "thread/status/updated",
+        ] {
+            assert!(
+                !is_coalescible_notification(&json!({"method": other})),
+                "{other} must not be coalesced"
+            );
+        }
+        assert!(!is_coalescible_notification(
+            &json!({"id": 1, "result": {}})
+        ));
+        assert!(!is_coalescible_notification(&json!({"method": 42})));
+    }
+
+    /// 单帧发单对象（与既有行为一致），多帧发 JSON 数组（单次投递）。
+    #[test]
+    fn emit_message_batch_wraps_multiple_frames_in_one_array() {
+        use tauri::Listener;
+
+        let app = tauri::test::mock_app();
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        app.listen_any("app-server://message/local", move |event| {
+            sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        let slot = ProfileKey::Local;
+        let single = json!({"jsonrpc":"2.0","method":"item/updated","params":{"item":{}}});
+        emit_message_batch(app.handle(), &slot, vec![single.clone()]);
+
+        let a = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"a"}});
+        let b = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"b"}});
+        emit_message_batch(app.handle(), &slot, vec![a.clone(), b.clone()]);
+
+        let payloads = received.lock().unwrap();
+        assert_eq!(payloads.len(), 2, "each batch must be a single emit");
+        let first: Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert_eq!(first, single, "a lone frame must stay a single object");
+        let second: Value = serde_json::from_str(&payloads[1]).unwrap();
+        assert_eq!(
+            second,
+            Value::Array(vec![a, b]),
+            "multiple frames must be emitted as one array in FIFO order"
+        );
+    }
+
+    /// 多行 chunk 逐行解析；非合批帧触发排空时，缓冲帧与本帧同批按 FIFO 发出；
+    /// 反向请求之前缓冲的 message 帧先按序发出，请求随后单独走 `request` 事件。
+    #[test]
+    fn forward_stdout_splits_multiline_chunks_and_keeps_request_out_of_batches() {
+        use tauri::Listener;
+
+        let app = tauri::test::mock_app();
+        app.manage(Sidecar::new());
+        let slot = ProfileKey::Local;
+
+        let messages: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let msg_sink = Arc::clone(&messages);
+        let req_sink = Arc::clone(&requests);
+        app.listen_any("app-server://message/local", move |event| {
+            msg_sink
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+        app.listen_any("app-server://request/local", move |event| {
+            req_sink
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+
+        let mut batcher = StdoutBatcher::new();
+        let delta1 = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"a"}});
+        let delta2 = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"b"}});
+        let completed = json!({"jsonrpc":"2.0","method":"turn/completed","params":{}});
+        let request =
+            json!({"jsonrpc":"2.0","id":"req-1","method":"item/approval/request","params":{}});
+        let chunk = format!("{delta1}\n{delta2}\n{completed}\n{request}\n");
+        let became_connected = forward_stdout(app.handle(), &slot, chunk.as_bytes(), &mut batcher);
+        assert!(
+            !became_connected,
+            "local slot never reports became_connected"
+        );
+        assert!(
+            batcher.is_empty(),
+            "the reverse request must drain the buffer"
+        );
+
+        {
+            let emitted = messages.lock().unwrap();
+            assert_eq!(
+                emitted.len(),
+                1,
+                "buffered deltas + turn/completed go in one batch"
+            );
+            assert_eq!(
+                emitted[0],
+                Value::Array(vec![delta1.clone(), delta2.clone(), completed]),
+                "FIFO order must be preserved: deltas first, then the immediate frame"
+            );
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.as_slice(), &[request]);
+    }
+
+    /// 远端槽位的第一帧合法协议帧让状态进入 `Connected` 并返回 `true`，此后恒 `false`。
+    #[test]
+    fn forward_stdout_reports_became_connected_on_remote_first_frame() {
+        let app = tauri::test::mock_app();
+        app.manage(Sidecar::new());
+        let slot = ProfileKey::Remote("alpha".into());
+        let mut batcher = StdoutBatcher::new();
+
+        let delta = json!({"jsonrpc":"2.0","method":"item/delta","params":{"delta":"a"}});
+        let line = format!("{delta}\n");
+        assert!(
+            forward_stdout(app.handle(), &slot, line.as_bytes(), &mut batcher),
+            "first non-garbage frame must report became_connected"
+        );
+        assert_eq!(app.state::<Sidecar>().state_of(&slot), SlotState::Connected);
+        assert!(
+            !forward_stdout(app.handle(), &slot, line.as_bytes(), &mut batcher),
+            "a second frame must not report became_connected again"
+        );
+        assert!(
+            !forward_stdout(app.handle(), &slot, b"not json\n", &mut batcher),
+            "garbage lines must not report became_connected"
         );
     }
 }

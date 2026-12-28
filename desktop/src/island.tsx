@@ -59,7 +59,7 @@ function clearTimer(slot: { current: number | null }): void {
   slot.current = null;
 }
 
-function IslandRoot() {
+export function IslandRoot() {
   const [model, setModel] = useState<IslandModel>(EMPTY);
   // 界面语言偏好：首帧直接读主窗口缓存，避免先画一帧中文再跳英文。主窗口切换
   // 语言时靠下面的 appearance 订阅（storage 事件 + 每秒对账）把新偏好推进来。
@@ -155,15 +155,22 @@ function IslandRoot() {
   }, []);
 
   // ── 时间 + 外观对账 ─────────────────────────────────────────────────────
+  // 隐藏态（`phase === "hidden"`）停表：空闲时岛的 `#root` 什么都不渲染，
+  // 每秒醒一次只是白耗电（spec §2.3「隐藏态降耗」）。进入可见态时先立刻跑
+  // 一次（相对时间可能已经停了几分钟，不能等第一个 1s tick 才刷新），再挂
+  // 1000ms 定时器持续推进相对时间并顺带和主窗口的外观对账。
   useEffect(() => {
+    if (phase === "hidden") return;
     // 这一秒一跳同时承担两件事：推进相对时间，以及顺带和主窗口的外观对账。
     // 后者不能只靠 `storage` 事件（跨 WebView 是否派发不可靠），见 appearance.ts。
+    setNow(Date.now());
+    reconcileAppearance(setLanguage);
     const timer = setInterval(() => {
       setNow(Date.now());
       reconcileAppearance(setLanguage);
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [phase]);
 
   // 字号与界面语言跟随主窗口；主题由 appearance.ts 锁成纯黑，这里不用管。
   useEffect(() => watchAppearance(setLanguage), []);
@@ -282,18 +289,32 @@ function IslandRoot() {
   useEffect(() => {
     const root = document.getElementById("root");
     if (!root) return;
+    // 同一渲染帧内的多次尺寸回调（多个元素变化、浏览器把多批 observation
+    // 合在一帧里交付）只报一次：先记下一帧的 id，已有挂起帧就不再排队。
+    // 阶段切换的 `useLayoutEffect` 不走这条路径，仍同步直报（首帧无延迟）。
+    let pendingFrame: number | null = null;
     const observer = new ResizeObserver(() => {
-      // 错峰期间一个字都不许报：窗口由上面那个 layout effect 与
-      // `onCollapseTransitionEnd` 显式负责，不归观察器管。
-      // （宽度本身也是插值的，所以宽度一律按阶段推导，见 `widthForPhase`。）
-      const current = phaseRef.current;
-      if (current === "expanding" || current === "collapsing") return;
-      void reportSize(widthForPhase(current, screenRef.current), measureHeight());
+      if (pendingFrame !== null) return;
+      pendingFrame = window.requestAnimationFrame(() => {
+        pendingFrame = null;
+        // 错峰期间一个字都不许报：窗口由上面那个 layout effect 与
+        // `onCollapseTransitionEnd` 显式负责，不归观察器管。
+        // （宽度本身也是插值的，所以宽度一律按阶段推导，见 `widthForPhase`。）
+        const current = phaseRef.current;
+        if (current === "expanding" || current === "collapsing") return;
+        void reportSize(widthForPhase(current, screenRef.current), measureHeight());
+      });
     });
     observer.observe(root);
     // 观察器只在变化时回调，首帧没有变化就不会触发，所以这里补量一次。
     void reportSize(widthForPhase(phaseRef.current, screenRef.current), measureHeight());
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (pendingFrame !== null) {
+        window.cancelAnimationFrame(pendingFrame);
+        pendingFrame = null;
+      }
+    };
   }, []);
 
   // ── 交互 ────────────────────────────────────────────────────────────────

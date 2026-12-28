@@ -33,9 +33,12 @@ serde_json = "1"
 tauri-plugin-shell = "2.3.6"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
-# The sidecar supervisor sleeps between respawn attempts; `tauri::async_runtime`
-# has no timer, so depend on tokio's time driver directly (`tokio::time::sleep`).
-tokio = { version = "1", features = ["time"] }
+# The sidecar supervisor sleeps between respawn attempts and arms a 16ms
+# batching window; `tauri::async_runtime` has no timer, so depend on tokio's
+# time driver directly (`tokio::time::sleep`). `macros` is needed for the
+# supervisor's `tokio::select!`; tauri enables `rt` transitively but declaring
+# it here keeps our own usage (macros + rt) explicit.
+tokio = { version = "1", features = ["time", "macros", "rt"] }
 # `bridge::home_dir` must resolve the same directory as the app (whose
 # `app.path().home_dir()` drives the sidecar's cwd) without an `AppHandle`:
 # `set_relay_url` has the handle, but the pure `configured_relay_in` used by
