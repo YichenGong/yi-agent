@@ -10,8 +10,14 @@
  * - 连续纵向滚动 + `IntersectionObserver`（`rootMargin: "300px"`）懒渲染：
  *   没进入视口的页面只留占位盒撑住滚动高度，进入后才挂 `<canvas>` 并按
  *   `window.devicePixelRatio` 放大绘制，Retina 下不发虚。
- * - 每页渲染独立成 `PdfPageCanvas`：缩放变化时该页 effect 重跑，先 `cancel`
- *   在途 `renderTask` 再按新尺寸重画；卸载同样取消。
+ * - 每页渲染独立成 `PdfPageCanvas`：同一个 `<canvas>` 上不能并发 `render()`（pdfjs
+ *   在旧任务未收尾时会抛 `Cannot use the same canvas during multiple render() operations.`）。
+ *   在途 `RenderTask` 存在跨 effect 的 ref 里：清理时 `cancel()`，下一次渲染先
+ *   `await` 旧任务 `promise` 落地（并再次确认未被取消）再启动新的 `render()`。
+ * - 滚动容器 `overflow-auto` 内不做 flex 居中（`items-center`/`justify-center` 会
+ *   把溢出内容推到滚动原点左侧、滚不到）；内层列 `w-fit min-w-full`、每页 `w-fit mx-auto`，
+ *   窄页居中、宽页左右都能滚到。
+ * - `"fit"` 宽度测量要扣掉内层列的 `p-3` 水平内边距（24px），否则会出现永久横向滚动条。
  * - 工具栏的上一页/下一页与页码输入都只回调 `onPageChange`；`page` 变化时把
  *   对应页容器滚进视口。
  */
@@ -44,6 +50,10 @@ const MIN_SCALE = 0.25;
 const MAX_SCALE = 4;
 /** 未渲染页的占位宽高比（A4 近似），只用于撑住滚动高度。 */
 const PLACEHOLDER_ASPECT = "1 / 1.414";
+/** 内层页面列的 `p-3` 水平内边距合计（左右各 12px），`"fit"` 测宽时需扣除。 */
+const PAGE_COLUMN_H_PADDING = 24;
+/** 占位盒的最大宽度（px），窄视口下按列宽收缩。 */
+const PLACEHOLDER_MAX_WIDTH = 640;
 
 const TOOLBAR_BUTTON =
   "rounded px-1.5 py-0.5 text-fg-muted transition-colors hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none";
@@ -59,11 +69,19 @@ interface PdfPageCanvasProps {
   containerWidth: number;
 }
 
+/** 跨 effect 持有在途渲染任务，保证同一 `<canvas>` 上同一时刻只有一次 `render()`。 */
+interface InFlightRender {
+  task: RenderTask;
+  cancelled: boolean;
+}
+
 /**
- * 单页画布：挂载后按当前缩放渲染；缩放变化或卸载时取消在途 `renderTask`。
+ * 单页画布：挂载后按当前缩放渲染；缩放变化或卸载时取消在途 `renderTask`，
+ * 并在再次绘制前等待旧任务真正收尾。
  */
 function PdfPageCanvas({ doc, pageNumber, zoom, containerWidth }: PdfPageCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const inFlightRef = useRef<InFlightRender | null>(null);
   // 只有 `"fit"` 依赖容器宽度：数值缩放时宽度测量不应触发重画。
   const fitWidth = zoom === "fit" ? containerWidth : 0;
 
@@ -72,9 +90,20 @@ function PdfPageCanvas({ doc, pageNumber, zoom, containerWidth }: PdfPageCanvasP
     if (!canvas) return;
 
     let cancelled = false;
-    let task: RenderTask | null = null;
 
     const draw = async () => {
+      // 上一次（已被清理取消的）渲染必须先落地，pdfjs 才允许复用同一 canvas。
+      const previous = inFlightRef.current;
+      if (previous) {
+        if (!previous.cancelled) {
+          previous.cancelled = true;
+          previous.task.cancel();
+        }
+        await previous.task.promise.catch(() => {});
+        if (inFlightRef.current === previous) inFlightRef.current = null;
+      }
+      if (cancelled) return;
+
       const page = await doc.getPage(pageNumber);
       if (cancelled) return;
 
@@ -96,12 +125,18 @@ function PdfPageCanvas({ doc, pageNumber, zoom, containerWidth }: PdfPageCanvasP
       canvas.style.height = `${Math.round(viewport.height)}px`;
       if (cancelled) return;
 
-      task = page.render({
+      const task = page.render({
         canvas,
         viewport,
         transform: [dpr, 0, 0, dpr, 0, 0],
       });
-      await task.promise;
+      const inFlight: InFlightRender = { task, cancelled: false };
+      inFlightRef.current = inFlight;
+      try {
+        await task.promise;
+      } finally {
+        if (inFlightRef.current === inFlight) inFlightRef.current = null;
+      }
     };
 
     draw().catch(() => {
@@ -111,8 +146,12 @@ function PdfPageCanvas({ doc, pageNumber, zoom, containerWidth }: PdfPageCanvasP
 
     return () => {
       cancelled = true;
-      task?.cancel();
-      task = null;
+      const current = inFlightRef.current;
+      if (current && !current.cancelled) {
+        current.cancelled = true;
+        current.task.cancel();
+      }
+      // 不清空 ref：下一次 effect 运行要 `await` 这个任务的 promise 落地后再画。
     };
   }, [doc, pageNumber, zoom, fitWidth]);
 
@@ -211,7 +250,7 @@ export function PdfFileView({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const measure = () => setContainerWidth(el.clientWidth);
+    const measure = () => setContainerWidth(Math.max(0, el.clientWidth - PAGE_COLUMN_H_PADDING));
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
@@ -358,7 +397,7 @@ export function PdfFileView({
           </div>
 
           <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto bg-surface">
-            <div className="flex flex-col items-center gap-3 p-3">
+            <div className="flex w-fit min-w-full flex-col gap-3 p-3">
               {Array.from({ length: numPages }, (_, index) => index + 1).map(
                 (pageNumber) => {
                   const visible = visiblePages.has(pageNumber);
@@ -370,7 +409,7 @@ export function PdfFileView({
                         if (element) pageRefs.current.set(pageNumber, element);
                         else pageRefs.current.delete(pageNumber);
                       }}
-                      className="flex w-full items-center justify-center"
+                      className="mx-auto w-fit"
                     >
                       {visible && doc ? (
                         <PdfPageCanvas
@@ -383,8 +422,12 @@ export function PdfFileView({
                         <div
                           data-page-placeholder={pageNumber}
                           aria-hidden="true"
-                          className="w-full max-w-[640px] rounded border border-line bg-raised/40"
-                          style={{ aspectRatio: PLACEHOLDER_ASPECT }}
+                          className="rounded border border-line bg-raised/40"
+                          style={{
+                            aspectRatio: PLACEHOLDER_ASPECT,
+                            width: PLACEHOLDER_MAX_WIDTH,
+                            maxWidth: "100%",
+                          }}
                         />
                       )}
                     </div>

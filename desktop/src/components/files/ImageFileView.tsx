@@ -8,6 +8,9 @@
  * - 画布底铺一层棋盘格（透明 PNG / WebP / SVG 的边缘靠它看清），本体是滚动容器。
  * - 缩放由父级 `zoom` 受控：`"fit"` 时按容器自适应（`object-contain`），
  *   数值倍率限制在 0.25–4.0，按原图像素尺寸直接定宽高。
+ * - 画布是 `overflow-auto` 滚动容器但不做 flex 居中（`items-center`/`justify-center`
+ *   会让溢出部分滚不到左/上边缘），居中交给 `<img>` 的 `m-auto`；数值缩放时
+ *   `<img>` 用 `shrink-0 max-w-none`，避免被 flex 收缩裁切。
  * - 图片 `onLoad` 读取 `naturalWidth` / `naturalHeight` 上报 `onNaturalSize`，
  *   供外层工具栏显示 `W × H`。
  */
@@ -214,7 +217,7 @@ export function ImageFileView({
       {view.status === "ready" && (
         <div
           data-image-canvas
-          className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4"
+          className="flex min-h-0 flex-1 overflow-auto p-4"
           style={CHECKERBOARD_STYLE}
         >
           <img
@@ -223,7 +226,9 @@ export function ImageFileView({
             draggable={false}
             onLoad={handleLoad}
             className={
-              numericZoom === null ? "max-w-full max-h-full object-contain" : "block"
+              numericZoom === null
+                ? "m-auto max-w-full max-h-full object-contain"
+                : "m-auto block shrink-0 max-w-none"
             }
             style={imgStyle}
           />

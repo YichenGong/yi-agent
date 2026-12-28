@@ -46,8 +46,19 @@ function createFakePage(baseWidth = 600, baseHeight = 800, pendingRender = false
       scale,
     })),
     render: vi.fn(() => {
-      const promise = pendingRender ? new Promise<void>(() => {}) : Promise.resolve();
-      const task: FakeRenderTask = { promise, cancel: vi.fn() };
+      let rejectPending: ((reason: unknown) => void) | null = null;
+      const promise = pendingRender
+        ? new Promise<void>((_resolve, reject) => {
+            rejectPending = reject;
+          })
+        : Promise.resolve();
+      const task: FakeRenderTask = {
+        promise,
+        cancel: vi.fn(() => {
+          // pdfjs settles a cancelled render asynchronously with a rejection.
+          rejectPending?.(new Error("Rendering cancelled"));
+        }),
+      };
       renderTasks.push(task);
       return task;
     }),
@@ -372,6 +383,133 @@ describe("PdfFileView", () => {
     expect(secondTask.cancel).toHaveBeenCalledTimes(1);
     expect(observer.disconnect).toHaveBeenCalled();
     expect(loadingTask.destroy).toHaveBeenCalled();
+  });
+
+  it("serializes render() on the same canvas across rapid zoom changes", async () => {
+    const inUse = new WeakSet<HTMLCanvasElement>();
+    const renderTasks: FakeRenderTask[] = [];
+    const page = {
+      getViewport: vi.fn(({ scale }: { scale: number }) => ({
+        width: 600 * scale,
+        height: 800 * scale,
+        scale,
+      })),
+      render: vi.fn(({ canvas }: { canvas: HTMLCanvasElement }) => {
+        if (inUse.has(canvas)) {
+          throw new Error(
+            "Cannot use the same canvas during multiple render() operations. " +
+              "Use different canvas or ensure previous operations were cancelled or completed.",
+          );
+        }
+        inUse.add(canvas);
+        let rejectPromise: (reason: unknown) => void = () => {};
+        const promise = new Promise<void>((_resolve, reject) => {
+          rejectPromise = reject;
+        });
+        const task: FakeRenderTask = {
+          promise,
+          cancel: vi.fn(() => {
+            // pdfjs finishes the cancelled task asynchronously.
+            setTimeout(() => {
+              inUse.delete(canvas);
+              rejectPromise(new Error("Rendering cancelled"));
+            }, 0);
+          }),
+        };
+        renderTasks.push(task);
+        return task;
+      }),
+    };
+    const doc = {
+      numPages: 1,
+      getPage: vi.fn(async () => page),
+    };
+    pdfMock.getDocument.mockReturnValue({
+      promise: Promise.resolve(doc),
+      destroy: vi.fn(async () => {}),
+      destroyed: false,
+    });
+
+    const view = renderPdf({ page: 1, zoom: 1 });
+    await waitFor(() =>
+      expect(view.container.querySelectorAll("[data-page-number]").length).toBe(1),
+    );
+    const page1 = view.container.querySelector('[data-page-number="1"]') as Element;
+    await triggerIntersections([[page1, true]]);
+    await waitFor(() => expect(page.render).toHaveBeenCalledTimes(1));
+
+    // Rapid zoom changes while the previous render is still in flight.
+    view.rerenderPdf({ zoom: 1.5 });
+    view.rerenderPdf({ zoom: 2 });
+    view.rerenderPdf({ zoom: 3 });
+
+    // No "Cannot use the same canvas" error: only the latest zoom renders, after
+    // the cancelled task settles.
+    await waitFor(() => expect(page.render.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const lastCall = page.render.mock.calls[page.render.mock.calls.length - 1]?.[0] as {
+      viewport?: { width: number };
+    };
+    expect(lastCall.viewport?.width).toBe(1800);
+    const canvas = view.container.querySelector(
+      'canvas[data-pdf-canvas="1"]',
+    ) as HTMLCanvasElement;
+    expect(canvas.style.width).toBe("1800px");
+    expect(renderTasks[0].cancel).toHaveBeenCalledTimes(1);
+    expect(inUse.has(canvas)).toBe(true);
+
+    view.rerenderPdf({ zoom: 1 });
+    await waitFor(() => expect(canvas.style.width).toBe("600px"));
+    view.unmount();
+  });
+
+  it("measures fit width minus the page column padding and scrolls without flex-centering", async () => {
+    installDocument(1, { pageWidth: 600, pageHeight: 800 });
+    const originalClientWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientWidth",
+    );
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return 624;
+      },
+    });
+    try {
+      const view = renderPdf({ page: 1, zoom: "fit" });
+      await waitFor(() =>
+        expect(view.container.querySelectorAll("[data-page-number]").length).toBe(1),
+      );
+      const page1 = view.container.querySelector('[data-page-number="1"]') as Element;
+      await triggerIntersections([[page1, true]]);
+
+      const canvas = (await waitFor(() => {
+        const el = view.container.querySelector(
+          'canvas[data-pdf-canvas="1"]',
+        ) as HTMLCanvasElement | null;
+        expect(el).toBeTruthy();
+        return el as HTMLCanvasElement;
+      })) as HTMLCanvasElement;
+      // fitWidth = 624 - 24 = 600 => scale 1 => 600 CSS px.
+      await waitFor(() => expect(canvas.style.width).toBe("600px"));
+      expect(canvas.style.height).toBe("800px");
+
+      const scrollEl = page1.closest(".overflow-auto") as HTMLElement | null;
+      expect(scrollEl).toBeTruthy();
+      expect(scrollEl?.className).not.toContain("items-center");
+      expect(scrollEl?.className).not.toContain("justify-center");
+      expect(page1.className).toContain("mx-auto");
+      const column = page1.parentElement;
+      expect(column?.className).toContain("w-fit");
+      expect(column?.className).toContain("min-w-full");
+      view.unmount();
+    } finally {
+      if (originalClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+      } else {
+        delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth;
+      }
+    }
   });
 
   it("shows an error state on document load failure and recovers on retry", async () => {

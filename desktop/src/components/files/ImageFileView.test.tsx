@@ -100,6 +100,10 @@ describe("ImageFileView", () => {
     const canvas = view.container.querySelector("[data-image-canvas]") as HTMLElement | null;
     expect(canvas).toBeTruthy();
     expect(canvas?.style.backgroundImage ?? "").toContain("repeating-conic-gradient");
+    // overflow-auto canvas must not flex-center, otherwise top/left overflow is unreachable.
+    expect(canvas?.className).not.toContain("items-center");
+    expect(canvas?.className).not.toContain("justify-center");
+    expect(img.className).toContain("m-auto");
     expect(view.container.querySelector('[data-file-view="image"]')?.getAttribute("data-zoom")).toBe(
       "fit",
     );
@@ -133,6 +137,9 @@ describe("ImageFileView", () => {
     expect(scaled.style.width).toBe("800px");
     expect(scaled.style.height).toBe("400px");
     expect(scaled.className).not.toContain("object-contain");
+    expect(scaled.className).toContain("shrink-0");
+    expect(scaled.className).toContain("max-w-none");
+    expect(scaled.className).toContain("m-auto");
     expect(view.container.querySelector('[data-file-view="image"]')?.getAttribute("data-zoom")).toBe(
       "2",
     );
