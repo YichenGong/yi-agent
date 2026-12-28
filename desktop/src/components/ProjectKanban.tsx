@@ -456,8 +456,6 @@ export function ProjectKanban({
     setOnlyAttention(false);
   }, []);
 
-  if (!enabled) return null;
-
   const unavailable: Extract<KanbanBoardPayload, { state: "unavailable" }> | null =
     payload?.state === "unavailable" ? payload : null;
   const reason = unavailable?.reason;
@@ -485,6 +483,15 @@ export function ProjectKanban({
         reason === "not_added" ||
         payload.state === "unavailable")
     );
+
+  // 板面一旦不可用就关掉活跃度弹窗：若只按 `activityOpen && isReadyBoard` 隐藏，
+  // 板面「就绪 → 不可用 → 恢复就绪」时弹窗会自己弹回来，用户没再点过它。
+  // effect 必须在 `if (!enabled) return null;` 之前，保证 hooks 调用次序稳定。
+  useEffect(() => {
+    if (!isReadyBoard) setActivityOpen(false);
+  }, [isReadyBoard]);
+
+  if (!enabled) return null;
 
   const filterActive = searchQuery.trim() !== "" || onlyAttention;
 

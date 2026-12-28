@@ -79,8 +79,8 @@ export function KanbanActivityModal({
   const [hoveredCell, setHoveredCell] = useState<ActivityDayCell | null>(null);
 
   const heatmap = useMemo(
-    () => buildActivityHeatmap(days, today),
-    [days, today],
+    () => (open ? buildActivityHeatmap(days, today) : null),
+    [open, days, today],
   );
 
   // 打开时聚焦弹窗、重置悬浮态，并在窄屏下默认滚到最右侧（最近月份）。
@@ -109,7 +109,7 @@ export function KanbanActivityModal({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!open || !heatmap) return null;
 
   const projectName = pathBasename(project) || project;
   const gridWidth = heatmap.weeks.length * COLUMN_PITCH - CELL_GAP;
@@ -152,7 +152,7 @@ export function KanbanActivityModal({
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="w-full max-w-[820px] rounded-xl border border-line bg-panel p-5 text-fg shadow-xl outline-none"
+        className="w-full max-w-[860px] rounded-xl border border-line bg-panel p-5 text-fg shadow-xl outline-none"
       >
         {/* 标题栏 */}
         <div className="flex items-start justify-between gap-3">

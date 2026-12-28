@@ -2,7 +2,16 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { buildActivityHeatmap } from "../lib/kanbanActivity";
 import { KanbanActivityModal } from "./KanbanActivityModal";
+
+vi.mock("../lib/kanbanActivity", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/kanbanActivity")>();
+  return {
+    ...actual,
+    buildActivityHeatmap: vi.fn(actual.buildActivityHeatmap),
+  };
+});
 
 afterEach(cleanup);
 
@@ -52,6 +61,43 @@ describe("KanbanActivityModal", () => {
     fireEvent.focus(emptyCell);
     expect(screen.getByRole("tooltip").textContent).toContain("2026-12-26");
     expect(screen.getByRole("tooltip").textContent).toContain("无提交");
+  });
+
+  it("关闭时不计算热力图，打开后再计算一次", () => {
+    const spy = vi.mocked(buildActivityHeatmap);
+    spy.mockClear();
+    const props = {
+      project: "/repo/yi-agent",
+      days: { "2026-12-27": 1 },
+      onClose: () => {},
+      today: fixedToday,
+    };
+    const { rerender } = render(
+      <KanbanActivityModal open={false} {...props} />,
+    );
+    expect(spy).not.toHaveBeenCalled();
+
+    rerender(<KanbanActivityModal open={true} {...props} />);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
+  it("弹窗宽度足以完整容纳 53 周网格，不出现常驻横向滚动", () => {
+    render(
+      <KanbanActivityModal
+        open={true}
+        project="/repo/yi-agent"
+        days={{}}
+        onClose={() => {}}
+        today={fixedToday}
+      />,
+    );
+
+    // 53 周网格需要 22（星期列宽）+ 8（gap-2）+ (53 * 14 - 3)（格子）= 769px。
+    // 面板 max-w-[820px] 减去自身 border(2) + p-5(40) 以及网格卡 border(2) +
+    // p-3.5(28) 后只剩 748px < 769px，会常驻横向滚动条；max-w-[860px] 给出
+    // 788px >= 769px，桌面端一屏能看到全部 53 周。
+    expect(screen.getByRole("dialog").className).toContain("max-w-[860px]");
   });
 
   it("reserves top space so the Sunday-row (row 0) tooltip is not clipped by the scroll container", () => {

@@ -1461,4 +1461,43 @@ describe("ProjectKanban 年度活跃度热力图", () => {
     expect(await screen.findByText(/看板暂时不可用/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "活跃度" })).toBeNull();
   });
+
+  it("板面掉线时关闭活跃度弹窗，且恢复后不会自动重新弹出", async () => {
+    vi.useFakeTimers();
+    const todayKey = formatLocalDateKey(new Date());
+    const okBoard = {
+      state: "ok",
+      board: { cards: [], activity: { days: { [todayKey]: 2 } } },
+    };
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce(okBoard)
+      .mockResolvedValueOnce({
+        state: "unavailable",
+        reason: "disabled",
+        detail: "paused",
+      })
+      .mockResolvedValue(okBoard);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "活跃度" }));
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    // 下一轮轮询 daemon 报 disabled：板面不可用，弹窗必须关掉。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 再下一轮恢复 ok：板面重新可用，但用户没点，弹窗不该自己弹回来。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByRole("button", { name: "活跃度" })).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    vi.useRealTimers();
+  });
 });
