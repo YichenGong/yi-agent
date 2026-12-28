@@ -79,8 +79,7 @@
       `_usable_single_addresses_are_online`（v4 公网、v4 私网、v6 global、v6 ULA）/
       `_unusable_addresses_do_not_qualify`（N3 地址）/ `_interfaces_without_a_live_link_are_offline`
       （N4 DOWN、只有 UP、loopback、utun/awdl/llw/bridge）/
-      `_successful_empty_snapshot_is_offline`（N5）/ `_sockaddr_in_bytes_round_trip`、
-      `_sockaddr_in6_bytes_round_trip`、`_same_interface_keeps_both_families`、
+      `_successful_empty_snapshot_is_offline`（N5）/ `_sockaddr_bytes_round_trip`（2026-12-28 由 v4/v6 两条合并为一条参数化表）、`_same_interface_keeps_both_families`、
       `_snapshot_holder_releases_exactly_once`（N7）/
       `supervisor::tests::sleep_hardening_unknown_network_still_holds`、
       `_unknown_does_not_bypass_the_other_conditions`、
@@ -172,7 +171,7 @@
 
 设计见 [Windows 支持与双端共存版本设计](../superpowers/specs/2026-12-19-windows-support-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-19-windows-support.md)。Windows 上三条平台原语从「编译成 no-op」改为真实 Win32 调用（`windows-sys` 0.59，`[target.'cfg(windows)'.dependencies]` 见 `Cargo.toml`）。
 
-- [x] 防休眠断言 `WindowsAssertion` — `src/assertion.rs:47` 的 `windows_impl`：`acquire` 调 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`，`release` 回到 `ES_CONTINUOUS`，`held` 保证 `Drop` 幂等；`platform_assertion`（`src/assertion.rs:8`）在 Windows 上返回它。判据：`cargo test -p yi-agent-power assertion`（5 passed，含 `acquire_then_release_flips_state`、`release_is_idempotent_when_guarded_by_is_held`、`a_real_assertion_can_be_acquired_and_released`）
+- [x] 防休眠断言 `WindowsAssertion` — `src/assertion.rs:47` 的 `windows_impl`：`acquire` 调 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`，`release` 回到 `ES_CONTINUOUS`，`held` 保证 `Drop` 幂等；`platform_assertion`（`src/assertion.rs:8`）在 Windows 上返回它。判据：`cargo test -p yi-agent-power assertion`（2 passed，`a_real_assertion_can_be_acquired_and_released`；`acquire_then_release_flips_state` 与 `release_is_idempotent_when_guarded_by_is_held` 属 `FakeAssertion` 自证用例，2026-12-28 随冗余测试精简删除，`!Send`/`!Sync` 编译期证明保留）
 - [x] 电源状态 `on_ac()` — `src/probe.rs:191` 的 `windows_impl::on_ac` 调 `GetSystemPowerStatus`，`ACLineStatus == 1` 算接交流电，查询失败按插电处理（宁可不误判掉保活）；`probe.rs:120` 的 `on_ac()` 在 Windows 转到这里。判据：`cargo test -p yi-agent-power probe`（17 passed）
 - [x] 单调时钟 `platform_monotonic()` — `src/clock.rs:55` 调 `GetTickCount64`（`Win32_System_SystemInformation`，`Cargo.toml:24`）返回自开机以来的毫秒数（**包含**系统睡眠/休眠时间，与 Linux `CLOCK_BOOTTIME` / macOS `CLOCK_MONOTONIC_RAW` 语义一致，宽限期跨睡眠照常推进；2026-12-27 审计修复由 `QueryUnbiasedInterruptTime` 切换，见下方「Windows 全仓审计缺陷修复」一节）。判据：`cargo test -p yi-agent-power clock`（12 passed）
 
