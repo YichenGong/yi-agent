@@ -1464,6 +1464,14 @@ mod tests {
     }
 
     #[test]
+    fn single_backtick_code_span_ignores_longer_backtick_runs() {
+        let rendered =
+            render_markdown_with(r"`triple ``` then \(\alpha\) end`", 80, TuiTheme::DARK);
+
+        assert_eq!(spans_text(&rendered[0]), r"triple ``` then \(\alpha\) end");
+    }
+
+    #[test]
     fn fenced_code_preserves_math_delimiters_in_containers_and_unclosed() {
         for (name, src) in [
             ("blockquote", "> ```text\n> \\(x\\)"),
