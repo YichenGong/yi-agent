@@ -124,7 +124,7 @@ yi-agent 的 **daemon / subagent 运行时状态存储** crate。它负责 daemo
 
 - [x] **Named Pipe overlapped 完成 / 关闭 / 超时与哈希归一** — `src/ipc/transport.rs:826` 的 `finish_overlapped` 在 `WAIT_TIMEOUT` 后调 `:881` 的 `cancel_and_drain`，`Ok(transferred)`（含 0=EOF）原样返回，仅 `ERROR_OPERATION_ABORTED` 映射为超时；`:87` 的 `timeout_millis` 亚毫秒向上取 `1`、上限钳位 `u32::MAX-1`；`:1051` 的 `WindowsListener.closed: AtomicBool`，`:1218` 在池锁内复检 closed 并在锁外丢弃陈旧实例，`:1285` 的 `close` 先置位并 `wake_accept` 再取池锁（不再与 `accept_with_timeout` 死锁）；`:69` 的 `normalize_path_for_hash` 先 `strip_verbatim_prefix_str` 再折叠路径。判据：`cargo test -p yi-agent-store ipc::transport`（`normalize_path_for_hash_strips_verbatim_prefix` `:1639`、`timeout_millis_rounds_sub_ms_up_and_avoids_infinite` `:1648`、`close_unblocks_a_concurrent_accept_without_deadlock` `:1665`、`close_raced_with_a_queued_accept_recreates_no_pipe_instances` `:1703`、`nonblocking_stream_detects_peer_disconnect_instead_of_spinning_to_timeout` `:1778`）
 
-## 第一批 Overdesign 清理：删除 6 个零生产调用的 IPC 命令与代号（spec 2026-12-28-batch1-cleanup-rust-backend-design W2）
+## 第一批 Overdesign 清理：删除 6 个零生产调用的 IPC 命令与代码（spec 2026-12-28-batch1-cleanup-rust-backend-design W2）
 
 设计见 [第一批 Overdesign 清理（Rust 后端）设计](../superpowers/specs/2026-12-28-batch1-cleanup-rust-backend-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-28-batch1-cleanup-rust-backend.md) Task 3。
 
