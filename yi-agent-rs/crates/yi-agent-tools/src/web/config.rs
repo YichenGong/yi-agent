@@ -8,7 +8,6 @@
 //! 多引擎布局，但全仓只有 Bocha 一个真实引擎，故内存里只保留 `bocha` 一份配置；
 //! 读写兼容层（私有 wire 结构）让老文件与老客户端继续无损互通。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -136,17 +135,24 @@ fn default_true() -> bool {
 
 /// 磁盘线格式：与既有 `~/.yi-agent/websearch.json` 完全一致的形状。
 ///
-/// 未知顶层字段（以及 `engines` 里的未知引擎名、`EngineConfig` 里的未知字段）
-/// 都被 serde 默认忽略；缺省字段走默认值。
+/// 未知顶层字段（包括 `active_engine`，无论 JSON 类型）由 serde 默认忽略；
+/// `engines` 里只声明 `bocha` 一个键，其余引擎名连同任意类型的值一并跳过——
+/// 若用 `BTreeMap<String, EngineConfig>`，未知引擎的非 `EngineConfig` 形状
+/// （如 `{"tavily": {"count": "auto"}}`）会让整个反序列化失败、连带丢掉用户
+/// 有效的 bocha 配置。`EngineConfig` 里的未知字段同样被忽略；缺省字段走默认。
 #[derive(Deserialize)]
 struct WebSearchConfigFile {
     #[serde(default = "default_true")]
     enabled: bool,
-    /// 只为兼容旧文件而读入：唯一引擎恒为 bocha，这里的值被忽略。
     #[serde(default)]
-    active_engine: Option<String>,
+    engines: EnginesFile,
+}
+
+/// `engines` 对象里唯一被识别的键：其余引擎名一律跳过（serde 默认忽略未知字段）。
+#[derive(Default, Deserialize)]
+struct EnginesFile {
     #[serde(default)]
-    engines: BTreeMap<String, EngineConfig>,
+    bocha: Option<EngineConfig>,
 }
 
 impl<'de> Deserialize<'de> for WebSearchConfig {
@@ -155,12 +161,9 @@ impl<'de> Deserialize<'de> for WebSearchConfig {
         D: serde::Deserializer<'de>,
     {
         let file = WebSearchConfigFile::deserialize(deserializer)?;
-        let _ignored_active_engine = file.active_engine;
-        let mut engines = file.engines;
-        let bocha = engines.remove("bocha").unwrap_or_default();
         Ok(Self {
             enabled: file.enabled,
-            bocha,
+            bocha: file.engines.bocha.unwrap_or_default(),
         })
     }
 }
@@ -320,6 +323,28 @@ mod tests {
         assert_eq!(c.bocha.base_url, "https://x.example");
         assert_eq!(c.bocha.count, 9);
         assert_eq!(c.bocha.freshness, Freshness::OneDay);
+    }
+
+    /// 未知引擎的值可以是任意 JSON 形状：即便非 `EngineConfig`（如 `{"custom": true}`
+    /// 或 `{"count": "auto"}`）也必须跳过，绝不能因为整个反序列化失败而丢掉有效的 bocha 配置。
+    #[test]
+    fn unknown_engines_of_any_shape_are_ignored_without_losing_bocha() {
+        let (_dir, path) = cfg_text(
+            r#"{
+                "enabled": true,
+                "active_engine": 42,
+                "engines": {
+                    "custom": true,
+                    "tavily": {"count": "auto", "freshness": ["nope"]},
+                    "bocha": {"api_key": "b-keep", "count": 13, "freshness": "oneWeek"}
+                }
+            }"#,
+        );
+        let c = load_websearch_config_from(&path);
+        assert!(c.enabled);
+        assert_eq!(c.bocha.api_key, "b-keep");
+        assert_eq!(c.bocha.count, 13);
+        assert_eq!(c.bocha.freshness, Freshness::OneWeek);
     }
 
     /// 只有未知引擎、没有 bocha 条目时回落默认配置，而不是丢掉整份文件。
