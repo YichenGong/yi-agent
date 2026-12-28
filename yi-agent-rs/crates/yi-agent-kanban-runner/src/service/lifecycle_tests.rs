@@ -1,68 +1,83 @@
 use super::*;
 
-/// 受管实例：登记归宿主，插件一个字节都不写宿主登记文件。
+/// 安装 / 卸载期的宿主登记写入表（同构分支：同一套「临时 home + 临时项目」
+/// 夹具，只差受管与否 + create/remove）：
+/// - 受管 create 不写宿主登记（但照建自己的状态目录）；
+/// - 受管 remove 不碰宿主登记（宿主的既有条目逐字节不变）；
+/// - standalone（无宿主可代劳）仍写共享登记。
 #[test]
-fn a_managed_install_does_not_write_the_hosts_registry() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-    let service = BoardService::new(
-        dir.path().join(".yi-agent/superpowers-kanban"),
-        project.clone(),
-        Some(dir.path().join("home")),
-    )
-    .with_managed(true);
-
-    service.lifecycle_create(&project).unwrap();
-
-    // 自己的状态目录照建——那是插件的数据目录，不归宿主。
-    assert!(project.join(".yi-agent/superpowers-kanban").is_dir());
-    // 宿主登记文件**不存在**：设计 §7.1 说这由宿主管。
-    assert!(
-        !registry(dir.path()).exists(),
-        "a managed plugin must not write the host's resident registry"
-    );
-}
-
-/// 受管实例的 remove 也不去动宿主登记（否则会把宿主别的条目一起重写）。
-#[test]
-fn a_managed_install_leaves_the_hosts_registry_alone_on_remove() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-    // 先由"宿主"写一条别的项目的登记，再让受管插件 remove。
-    std::fs::create_dir_all(dir.path().join("home/.yi-agent")).unwrap();
-    let other = dir.path().join("other");
-    resident::require(&dir.path().join("home/.yi-agent"), &other, "someone-else").unwrap();
-    let before = std::fs::read_to_string(registry(dir.path())).unwrap();
-
-    let service = BoardService::new(
-        dir.path().join(".yi-agent/superpowers-kanban"),
-        project.clone(),
-        Some(dir.path().join("home")),
-    )
-    .with_managed(true);
-    service.lifecycle_remove(&project).unwrap();
-
-    let after = std::fs::read_to_string(registry(dir.path())).unwrap();
-    assert_eq!(before, after, "the host's registry must be byte-identical");
-}
-
-/// standalone（无宿主）仍写共享登记：那时没有宿主可以代劳。
-#[test]
-fn a_standalone_install_still_registers_as_resident() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-    let service = BoardService::new(
-        dir.path().join(".yi-agent/superpowers-kanban"),
-        project.clone(),
-        Some(dir.path().join("home")),
-    );
-
-    service.lifecycle_create(&project).unwrap();
-
-    assert!(registry(dir.path()).exists());
+fn install_registry_writes_are_table_driven() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        ManagedCreate,
+        ManagedRemove,
+        StandaloneCreate,
+    }
+    let cases = [
+        (
+            "a managed install does not write the host's registry",
+            Case::ManagedCreate,
+        ),
+        (
+            "a managed install leaves the host's registry alone on remove",
+            Case::ManagedRemove,
+        ),
+        (
+            "a standalone install still registers as resident",
+            Case::StandaloneCreate,
+        ),
+    ];
+    for (label, case) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let managed = !matches!(case, Case::StandaloneCreate);
+        let mut before_remove = None;
+        if matches!(case, Case::ManagedRemove) {
+            // 先由"宿主"写一条别的项目的登记，再让受管插件 remove。
+            std::fs::create_dir_all(dir.path().join("home/.yi-agent")).unwrap();
+            let other = dir.path().join("other");
+            resident::require(&dir.path().join("home/.yi-agent"), &other, "someone-else").unwrap();
+            before_remove = Some(std::fs::read_to_string(registry(dir.path())).unwrap());
+        }
+        let service = BoardService::new(
+            dir.path().join(".yi-agent/superpowers-kanban"),
+            project.clone(),
+            Some(dir.path().join("home")),
+        );
+        let service = if managed {
+            service.with_managed(true)
+        } else {
+            service
+        };
+        match case {
+            Case::ManagedCreate => {
+                service.lifecycle_create(&project).unwrap();
+                // 自己的状态目录照建——那是插件的数据目录，不归宿主。
+                assert!(
+                    project.join(".yi-agent/superpowers-kanban").is_dir(),
+                    "{label}"
+                );
+                assert!(
+                    !registry(dir.path()).exists(),
+                    "{label}: a managed plugin must not write the host's resident registry"
+                );
+            }
+            Case::ManagedRemove => {
+                service.lifecycle_remove(&project).unwrap();
+                let after = std::fs::read_to_string(registry(dir.path())).unwrap();
+                assert_eq!(
+                    Some(after),
+                    before_remove,
+                    "{label}: the host's registry must be byte-identical"
+                );
+            }
+            Case::StandaloneCreate => {
+                service.lifecycle_create(&project).unwrap();
+                assert!(registry(dir.path()).exists(), "{label}");
+            }
+        }
+    }
 }
 
 /// 建一个把 `home` 指到临时目录的 service（登记与租约都不碰真实 HOME）。
@@ -76,67 +91,89 @@ fn registry(dir: &Path) -> PathBuf {
     dir.join("home/.yi-agent/resident-daemons.json")
 }
 
+/// create/remove 生命周期的同构分支表：每条都只差「调用次数 / 调用前是否
+/// 先建过」，断言登记文件的内容、幂等与状态目录的存在性。
 #[test]
-fn lifecycle_create_registers_the_project() {
-    let dir = tempfile::tempdir().unwrap();
-    let service = service(dir.path());
-    let project = dir.path().join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-
-    service.lifecycle_create(&project).unwrap();
-
-    // 登记落在宿主读的那个文件里，形状与宿主契约一致。
-    let text = std::fs::read_to_string(registry(dir.path())).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        value["projects"][0]["project"],
-        project.to_string_lossy().as_ref()
-    );
-    assert_eq!(value["projects"][0]["required_by"][0], "superpowers-kanban");
-    // 插件自己的状态目录也建出来了。
-    assert!(project.join(".yi-agent/superpowers-kanban").is_dir());
-}
-
-#[test]
-fn lifecycle_create_is_idempotent() {
-    let dir = tempfile::tempdir().unwrap();
-    let service = service(dir.path());
-    let project = dir.path().join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-
-    service.lifecycle_create(&project).unwrap();
-    service.lifecycle_create(&project).unwrap();
-
-    let text = std::fs::read_to_string(registry(dir.path())).unwrap();
-    assert_eq!(text.matches("superpowers-kanban").count(), 1, "{text}");
-}
-
-#[test]
-fn lifecycle_remove_unregisters_and_stops() {
-    let dir = tempfile::tempdir().unwrap();
-    let service = service(dir.path());
-    let project = dir.path().join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-    service.lifecycle_create(&project).unwrap();
-
-    service.lifecycle_remove(&project).unwrap();
-
-    // 「不再登记」+「状态目录已删」——不是「进程已停」（那是宿主的活）。
-    let projects = resident::list(&dir.path().join("home/.yi-agent"));
-    assert!(projects.is_empty(), "{projects:?}");
-    assert!(!project.join(".yi-agent/superpowers-kanban").exists());
-}
-
-#[test]
-fn lifecycle_remove_is_safe_to_repeat() {
-    let dir = tempfile::tempdir().unwrap();
-    let service = service(dir.path());
-    let project = dir.path().join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-
-    // 从未 create 过也能 remove（幂等），再来一次也安全。
-    service.lifecycle_remove(&project).unwrap();
-    service.lifecycle_remove(&project).unwrap();
+fn lifecycle_create_and_remove_outcomes_are_table_driven() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        CreateRegisters,
+        CreateTwiceIsIdempotent,
+        RemoveUnregistersAndDeletesState,
+        RemoveNeverCreatedIsSafe,
+    }
+    let cases = [
+        (
+            "lifecycle_create_registers_the_project",
+            Case::CreateRegisters,
+        ),
+        (
+            "lifecycle_create_is_idempotent",
+            Case::CreateTwiceIsIdempotent,
+        ),
+        (
+            "lifecycle_remove_unregisters_and_stops",
+            Case::RemoveUnregistersAndDeletesState,
+        ),
+        (
+            "lifecycle_remove_is_safe_to_repeat",
+            Case::RemoveNeverCreatedIsSafe,
+        ),
+    ];
+    for (label, case) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        match case {
+            Case::CreateRegisters => {
+                service.lifecycle_create(&project).unwrap();
+                // 登记落在宿主读的那个文件里，形状与宿主契约一致。
+                let text = std::fs::read_to_string(registry(dir.path())).unwrap();
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    value["projects"][0]["project"],
+                    project.to_string_lossy().as_ref(),
+                    "{label}"
+                );
+                assert_eq!(
+                    value["projects"][0]["required_by"][0], "superpowers-kanban",
+                    "{label}"
+                );
+                // 插件自己的状态目录也建出来了。
+                assert!(
+                    project.join(".yi-agent/superpowers-kanban").is_dir(),
+                    "{label}"
+                );
+            }
+            Case::CreateTwiceIsIdempotent => {
+                service.lifecycle_create(&project).unwrap();
+                service.lifecycle_create(&project).unwrap();
+                let text = std::fs::read_to_string(registry(dir.path())).unwrap();
+                assert_eq!(
+                    text.matches("superpowers-kanban").count(),
+                    1,
+                    "{label}: {text}"
+                );
+            }
+            Case::RemoveUnregistersAndDeletesState => {
+                service.lifecycle_create(&project).unwrap();
+                service.lifecycle_remove(&project).unwrap();
+                // 「不再登记」+「状态目录已删」——不是「进程已停」（那是宿主的活）。
+                let projects = resident::list(&dir.path().join("home/.yi-agent"));
+                assert!(projects.is_empty(), "{label}: {projects:?}");
+                assert!(
+                    !project.join(".yi-agent/superpowers-kanban").exists(),
+                    "{label}"
+                );
+            }
+            Case::RemoveNeverCreatedIsSafe => {
+                // 从未 create 过也能 remove（幂等），再来一次也安全。
+                service.lifecycle_remove(&project).unwrap();
+                service.lifecycle_remove(&project).unwrap();
+            }
+        }
+    }
 }
 
 #[test]

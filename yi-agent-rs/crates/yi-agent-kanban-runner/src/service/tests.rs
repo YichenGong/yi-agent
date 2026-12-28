@@ -744,24 +744,50 @@ fn a_merged_branch_never_flips_a_card_to_done_by_itself() {
     assert_eq!(state_of(&service, "card-1"), "awaiting_merge");
 }
 
-/// 排队中的**实现卡**还不能合并：它必须先在会话里干活。这是唯一还留着的
-/// 准入限制——其余状态由模型自己负责。
+/// `merge_request` 的准入判据与排队语义（同构分支表驱动）：只有
+/// `awaiting_merge` 能入队，其它状态与未知卡一律 `Denied`（话里带出当前
+/// 状态或 `not awaiting_merge`）；入队只写 `merge_queued` 一个状态，重复申请
+/// 幂等且**不拿门**。
 #[test]
-fn merge_request_denies_a_queued_implementation_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    match service.merge_request("card-1").unwrap() {
-        MergeRequest::Denied(reason) => {
-            assert!(reason.contains("not awaiting_merge"), "{reason}")
+fn merge_request_admission_and_queueing_contract() {
+    // 1) 拒绝分支：状态不对 / 未知卡。
+    for (label, setup, expected) in [
+        (
+            "queued implementation card is denied",
+            (|_s: &BoardService| {}) as fn(&BoardService),
+            "not awaiting_merge",
+        ),
+        (
+            "running card is denied",
+            (|s: &BoardService| {
+                s.set_state("card-1", CardState::Running, None).unwrap();
+            }) as fn(&BoardService),
+            "not awaiting_merge",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        setup(&service);
+        match service.merge_request("card-1").unwrap() {
+            MergeRequest::Denied(reason) => assert!(reason.contains(expected), "{label}: {reason}"),
+            other => panic!("{label}: expected Denied, got {other:?}"),
         }
-        other => panic!("expected Denied, got {other:?}"),
     }
-}
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        assert!(
+            matches!(
+                service.merge_request("nope").unwrap(),
+                MergeRequest::Denied(_)
+            ),
+            "an unknown card is denied, not an error"
+        );
+    }
 
-/// 入队不拿锁：两张卡可以同时排着队。这是「排队」存在的全部前提。
-#[test]
-fn merge_request_only_queues_the_card() {
+    // 2) 通过分支：排队、第二个卡、幂等、入队不碰门。
     let dir = tempfile::tempdir().unwrap();
     let project = project_with_worktree(dir.path());
     let (service, source) = service_with_awaiting_card(&project);
@@ -771,6 +797,15 @@ fn merge_request_only_queues_the_card() {
         MergeRequest::Queued { position: 0 }
     );
     assert_eq!(state_of(&service, "card-1"), "merge_queued");
+    assert!(
+        crate::merge_lock::read_holder(&service.state_dir).is_none(),
+        "queueing must not take the gate"
+    );
+    assert_eq!(
+        service.merge_request("card-1").unwrap(),
+        MergeRequest::Queued { position: 0 },
+        "asking twice must not move the card to the back of the queue"
+    );
     service.enqueue_card_for_test("card-2");
     service
         .set_state("card-2", CardState::AwaitingMerge, None)
@@ -780,120 +815,90 @@ fn merge_request_only_queues_the_card() {
         MergeRequest::Queued { position: 1 },
         "a second card must be able to queue: queueing takes no lock"
     );
+    assert_eq!(state_of(&service, "card-2"), "merge_queued");
 }
 
+/// `merge_cancel` / `merge_finish` 的边界：取消只在 `merge_queued` 上生效并
+/// 清掉队列时间戳；`merge_finish` 只放门从不动状态，按「真释放 / 清死人
+/// 残留 / 本来就没占」三种输入给出对应返回值。
 #[test]
-fn merge_request_refuses_a_card_that_is_not_awaiting_merge() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    assert_eq!(state_of(&service, "card-1"), "running");
-    match service.merge_request("card-1").unwrap() {
-        MergeRequest::Denied(reason) => {
-            assert!(
-                reason.contains("not awaiting_merge"),
-                "must name why: {reason}"
+fn merge_cancel_and_finish_boundaries() {
+    // 1) merge_cancel：排队中可退，已开跑则拒绝。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, source) = service_with_awaiting_card(&project);
+        git_run(&project, &["branch", &source]);
+        service.merge_request("card-1").unwrap();
+        assert_eq!(state_of(&service, "card-1"), "merge_queued");
+        service.merge_cancel("card-1").unwrap();
+        assert_eq!(state_of(&service, "card-1"), "awaiting_merge");
+        assert!(
+            listed_card(&service, "card-1")["merge_queued_at"].is_null(),
+            "the timestamp must be cleared too"
+        );
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, source) = service_with_awaiting_card(&project);
+        git_run(&project, &["branch", &source]);
+        service.merge_request("card-1").unwrap();
+        service
+            .set_state("card-1", CardState::Running, None)
+            .unwrap();
+        let error = service.merge_cancel("card-1").unwrap_err();
+        assert!(error.contains("merge_queued"), "{error}");
+    }
+
+    // 2) merge_finish：真持有 → Released 且门可再次拿到、状态一动不动。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, source) = service_with_awaiting_card(&project);
+        git_run(&project, &["branch", &source]);
+        match crate::merge_lock::acquire_with_holder(&service.state_dir, "card-1") {
+            Ok(crate::merge_lock::MergeAttempt::Granted(lock)) => {
+                service.lock().merge_gate = Some(lock)
+            }
+            other => panic!("expected Granted, got {other:?}"),
+        }
+        assert_eq!(
+            service.merge_finish("card-1").unwrap(),
+            MergeFinish::Released
+        );
+        assert_eq!(state_of(&service, "card-1"), "awaiting_merge");
+        assert!(
+            wait_until(|| matches!(
+                crate::merge_lock::acquire_with_holder(&service.state_dir, "other"),
+                Ok(crate::merge_lock::MergeAttempt::Granted(_))
+            )),
+            "the gate must be free after merge_finish"
+        );
+    }
+
+    // 3) merge_finish：死人残留 holder → Cleared 并清掉记录；本来没占 → Cleared。
+    for (label, write_holder) in [("dead holder", true), ("nothing held", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        if write_holder {
+            std::fs::write(
+                service.state_dir.join("merge.lock.holder"),
+                r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
             )
+            .unwrap();
         }
-        other => panic!("expected Denied, got {other:?}"),
+        assert_eq!(
+            service.merge_finish("card-1").unwrap(),
+            MergeFinish::Cleared,
+            "{label}"
+        );
+        assert!(
+            crate::merge_lock::read_holder(&service.state_dir).is_none(),
+            "{label}: a dead holder's note must not outlive it"
+        );
     }
-}
-
-#[test]
-fn merge_request_is_idempotent_and_keeps_the_queue_position() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, source) = service_with_awaiting_card(&project);
-    git_run(&project, &["branch", &source]);
-    service.merge_request("card-1").unwrap();
-    assert_eq!(
-        service.merge_request("card-1").unwrap(),
-        MergeRequest::Queued { position: 0 },
-        "asking twice must not move the card to the back of the queue"
-    );
-}
-
-/// 入队只写「排队」这一个状态：它不会顺手把卡推到执行态，也不碰 `merge.lock`。
-#[test]
-fn merge_request_never_starts_the_merge_itself() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, source) = service_with_awaiting_card(&project);
-    git_run(&project, &["branch", &source]);
-    service.merge_request("card-1").unwrap();
-    assert_eq!(state_of(&service, "card-1"), "merge_queued");
-    assert!(
-        crate::merge_lock::read_holder(&service.state_dir).is_none(),
-        "queueing must not take the gate"
-    );
-}
-
-/// 释放名额：只放锁，状态一动不动，且放掉之后别人能拿到。
-#[test]
-fn merge_finish_only_releases_the_gate_and_never_touches_git_or_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, source) = service_with_awaiting_card(&project);
-    git_run(&project, &["branch", &source]);
-    // 名额由 daemon 在开跑那一拍拿到（这里模拟那一拍）。
-    match crate::merge_lock::acquire_with_holder(&service.state_dir, "card-1") {
-        Ok(crate::merge_lock::MergeAttempt::Granted(lock)) => {
-            service.lock().merge_gate = Some(lock)
-        }
-        other => panic!("expected Granted, got {other:?}"),
-    }
-    assert_eq!(
-        service.merge_finish("card-1").unwrap(),
-        MergeFinish::Released
-    );
-    // 状态一动不动：合没合上由模型自己判断并 `state ... done`。
-    assert_eq!(state_of(&service, "card-1"), "awaiting_merge");
-    // 名额已放掉，别人能拿到。`drop` 经内核解 flock 是同步的，但同一进程里
-    // 另一条线程若恰在扫描同名 slot 也不该影响这里——所以直接断言，失败时
-    // 把真实结局打出来。
-    assert!(
-        wait_until(|| matches!(
-            crate::merge_lock::acquire_with_holder(&service.state_dir, "other"),
-            Ok(crate::merge_lock::MergeAttempt::Granted(_))
-        )),
-        "the gate must be free after merge_finish"
-    );
-}
-
-/// 记录在、人已死：`merge-finish` 要顺手清掉这条残留，否则界面永远显示
-/// `[merging]`。`flock` 本身早由内核释放，清记录不会制造「假免费」。
-#[test]
-fn merge_finish_clears_a_holder_record_left_by_a_dead_process() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    std::fs::write(
-        service.state_dir.join("merge.lock.holder"),
-        r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        service.merge_finish("card-1").unwrap(),
-        MergeFinish::Cleared
-    );
-    assert!(
-        crate::merge_lock::read_holder(&service.state_dir).is_none(),
-        "a dead holder's note must not outlive it"
-    );
-}
-
-#[test]
-fn merge_finish_reports_cleared_when_nothing_was_held() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    assert_eq!(
-        service.merge_finish("card-1").unwrap(),
-        MergeFinish::Cleared
-    );
 }
 
 /// 实现卡没有 `source_ref`,它的分支是 `kanban/<slug>`。指令里若拼进空串,
@@ -960,95 +965,82 @@ fn the_queue_head_starts_merging_when_the_gate_is_free() {
     assert_eq!(holder.card_id, "card-1");
 }
 
-/// 全机峰值 4、宿主说全机已有 4 个会话在跑、看板内 0 个 → 一个都不许起。
-///
-/// 这是本改造最核心的回归锁：限的是**总流量**，看板只是调度工具。旧口径
-/// （`free_slots(4)`）会看到「本看板 0 个在跑」，于是再起 4 个——全机变成 8。
+/// 全机预算口径（表驱动）：峰值来自全局日历；宿主上报的全机在跑数
+/// `sessions` **已经包含**本看板那张卡，不得再减一次；旧宿主缺字段退回
+/// 全机租约池口径；超过峰值饱和为 0，绝不能下溢。
 #[test]
-fn outside_sessions_consume_the_same_budget() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    peak_of(&service, 4);
-
-    let action = service.driver_step(&[], &[], Some(4), &no_caps()).unwrap();
-    assert!(
-        action.is_none(),
-        "全机 4 个在跑、峰值 4：看板再起就是超发，实际得到 {action:?}"
-    );
-    assert_eq!(state_of(&service, "card-1"), "queued");
-    assert_eq!(state_of(&service, "card-2"), "queued");
+fn whole_machine_budget_is_table_driven() {
+    for (label, peak, sessions, already_running, expected_launch) in [
+        (
+            "sessions at the peak leave no room",
+            4u16,
+            Some(4u32),
+            false,
+            false,
+        ),
+        (
+            "one free slot lets the queue head start",
+            5,
+            Some(4),
+            false,
+            true,
+        ),
+        (
+            "a running card already counted by the host is not subtracted twice",
+            4,
+            Some(4),
+            true,
+            false,
+        ),
+        (
+            "a host that does not report sessions falls back to the lease pool",
+            4,
+            None,
+            false,
+            true,
+        ),
+        (
+            "sessions above the peak saturate to zero",
+            2,
+            Some(7),
+            false,
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        peak_of(&service, peak);
+        let threads = if already_running {
+            let claim = service.next_launch(peak as usize, at()).unwrap().unwrap();
+            service.mark_running(&claim.card_id, "thread-1").unwrap();
+            assert_eq!(service.board_running_count(), 1, "{label}");
+            busy(&["thread-1"])
+        } else {
+            Vec::new()
+        };
+        let action = service
+            .driver_step(&threads, &[], sessions, &no_caps())
+            .unwrap();
+        assert_eq!(
+            matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-1"),
+            expected_launch,
+            "{label}: {action:?}"
+        );
+        assert_eq!(
+            state_of(&service, "card-1"),
+            if expected_launch || already_running {
+                "running"
+            } else {
+                "queued"
+            },
+            "{label}"
+        );
+        assert_eq!(state_of(&service, "card-2"), "queued", "{label}");
+    }
 }
-/// 同上但峰值 5：全机已有 4 个，余量 1 → 恰好起一张。
-#[test]
-fn a_launch_is_allowed_when_the_whole_machine_has_room() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    peak_of(&service, 5);
 
-    let action = service.driver_step(&[], &[], Some(4), &no_caps()).unwrap();
-    assert!(
-        matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-1"),
-        "余量 1 → 队首那张走"
-    );
-    assert_eq!(state_of(&service, "card-2"), "queued", "一拍只走一张");
-}
-/// 看板内已有 1 张在跑、宿主报的全机数里**已经包含**它 → 不得再扣一次。
-///
-/// 峰值 4、全机 4（含本看板那张）→ 余量 0。若实现仍在 `claim_next_launch` 里
-/// 减一遍看板内的 `running_count`，就会算出「还有 3 个空位」而超发。
-#[test]
-fn a_running_card_is_not_subtracted_twice() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    peak_of(&service, 4);
-    let claim = service.next_launch(4, at()).unwrap().unwrap();
-    service.mark_running(&claim.card_id, "thread-1").unwrap();
-    assert_eq!(service.board_running_count(), 1);
-
-    let action = service
-        .driver_step(&busy(&["thread-1"]), &[], Some(4), &no_caps())
-        .unwrap();
-    assert!(
-        action.is_none(),
-        "全机 4 已达峰值，本看板那张已在其中，不能再起：{action:?}"
-    );
-    assert_eq!(state_of(&service, "card-2"), "queued");
-}
-/// 旧宿主不带 `sessions` → 退回**全机租约**口径（`budget = 峰值`），照常调度。
-///
-/// 租约本来就按活会话记、跨项目共享，比按卡片状态数「在跑」更接近真相；
-/// 这里唯一不能做的是因为缺字段就整拍拒单——那会让旧宿主上的看板彻底停摆。
-#[test]
-fn a_host_that_does_not_report_sessions_falls_back_to_the_lease_pool() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    peak_of(&service, 4);
-
-    let action = service.driver_step(&[], &[], None, &no_caps()).unwrap();
-    assert!(
-        matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-1"),
-        "缺字段不能拒绝调度，否则旧宿主上的看板彻底停摆"
-    );
-}
-/// 全机运行数超过峰值（例如别的进程先占了额度）：余量必须归零，不能下溢。
-#[test]
-fn a_running_count_above_the_peak_yields_zero_budget() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    peak_of(&service, 2);
-
-    let action = service.driver_step(&[], &[], Some(7), &no_caps()).unwrap();
-    assert!(action.is_none(), "saturating_sub：多于峰值也只会是 0");
-    assert_eq!(state_of(&service, "card-1"), "queued");
-}
 /// 合并回合也吃全机额度：余量为 0 时队首留在队列里，不进 `running`。
 ///
 /// 合并要跑一次真实的模型回合，和实现会话抢的是同一份额度。不设这道闸，
@@ -1503,38 +1495,156 @@ fn attempt_for(
     }
 }
 
-/// 进程在写完记录、还没收到结果时死掉，且**卡片还在跑**：没有任何证据表明
-/// 那一轮结束了，必须阻塞等人工确认。
-///
-/// （卡片已收尾 + 主仓库干净的那条自动收敛路径见
-/// `startup_pending_with_settled_card_and_clean_repo_auto_clears`。）
+/// 启动时的合并安全恢复（表驱动）：`Pending` 残留按「卡片是否收尾 + 主仓库
+/// 是否干净」决定自动清掉还是转 `Uncertain`；孤儿 holder 与坏记录绝不静默丢弃。
 #[test]
-fn merge_recovery_blocks_a_graph_that_was_left_in_flight() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    // 进程在写完记录、还没收到结果时死掉。
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_for(
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Pending,
+fn startup_merge_recovery_outcomes_are_table_driven() {
+    use crate::merge_attempt::MergePhase;
+    enum Expect {
+        Cleared,
+        Blocked {
+            needle: &'static str,
+            record_phase: Option<MergePhase>,
+        },
+        CorruptRecord,
+    }
+    type Setup = fn(&BoardService, &std::path::Path);
+    let cases: [(&str, Setup, Expect); 5] = [
+        (
+            "pending record on a still-running card turns uncertain naming the card",
+            |service, _project| {
+                service
+                    .set_state("card-1", CardState::Running, None)
+                    .unwrap();
+                crate::merge_attempt::save(
+                    &service.state_dir,
+                    &attempt_for("card-1", "act-old", MergePhase::Pending),
+                )
+                .unwrap();
+            },
+            Expect::Blocked {
+                needle: "Running",
+                record_phase: Some(MergePhase::Uncertain),
+            },
         ),
-    )
-    .unwrap();
-    let reason = service
-        .recover_merge_attempt_on_startup()
-        .unwrap()
-        .expect("a leftover attempt blocks merges");
-    assert!(reason.contains("card-1"), "{reason}");
-    let record = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.phase, crate::merge_attempt::MergePhase::Uncertain);
+        (
+            "pending record on a settled card with a clean repo auto-clears",
+            |service, _project| {
+                service
+                    .set_state("card-1", CardState::Running, None)
+                    .unwrap();
+                service.set_state("card-1", CardState::Done, None).unwrap();
+                crate::merge_attempt::save(
+                    &service.state_dir,
+                    &attempt_bound_to(service, "card-1", "act-old", MergePhase::Pending),
+                )
+                .unwrap();
+                std::fs::write(
+                    service.state_dir.join("merge.lock.holder"),
+                    r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
+                )
+                .unwrap();
+            },
+            Expect::Cleared,
+        ),
+        (
+            "pending record on a settled card with index.lock turns uncertain naming the marker",
+            |service, project| {
+                service
+                    .set_state("card-1", CardState::Running, None)
+                    .unwrap();
+                service.set_state("card-1", CardState::Done, None).unwrap();
+                crate::merge_attempt::save(
+                    &service.state_dir,
+                    &attempt_bound_to(service, "card-1", "act-old", MergePhase::Pending),
+                )
+                .unwrap();
+                std::fs::write(project.join(".git/index.lock"), b"").unwrap();
+            },
+            Expect::Blocked {
+                needle: "index.lock",
+                record_phase: Some(MergePhase::Uncertain),
+            },
+        ),
+        (
+            "orphan holder without a record blocks until confirmed by hand",
+            |service, _project| {
+                std::fs::write(
+                    service.state_dir.join("merge.lock.holder"),
+                    r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
+                )
+                .unwrap();
+            },
+            Expect::Blocked {
+                needle: "holder",
+                record_phase: None,
+            },
+        ),
+        (
+            "corrupt record errors and is never silently discarded",
+            |service, _project| {
+                std::fs::write(service.state_dir.join("merge.attempt.json"), b"{").unwrap();
+            },
+            Expect::CorruptRecord,
+        ),
+    ];
+    for (label, setup, expect) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        setup(&service, &project);
+        match expect {
+            Expect::Cleared => {
+                let outcome = service.recover_merge_attempt_on_startup().unwrap();
+                assert_eq!(
+                    outcome, None,
+                    "{label}: a settled card on a clean repo needs no one"
+                );
+                assert_eq!(
+                    crate::merge_attempt::read(&service.state_dir).unwrap(),
+                    None,
+                    "{label}"
+                );
+                assert_eq!(
+                    crate::merge_lock::read_holder_strict(&service.state_dir).unwrap(),
+                    None,
+                    "{label}: the orphan holder must be cleared with the record"
+                );
+            }
+            Expect::Blocked {
+                needle,
+                record_phase,
+            } => {
+                let reason = service
+                    .recover_merge_attempt_on_startup()
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{label}: a blocking state must be reported"));
+                assert!(reason.contains("card-1"), "{label}: {reason}");
+                assert!(reason.contains(needle), "{label}: {reason}");
+                if let Some(phase) = record_phase {
+                    let record = crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{label}: the record stays as evidence"));
+                    assert_eq!(record.phase, phase, "{label}");
+                }
+            }
+            Expect::CorruptRecord => {
+                assert!(
+                    service.recover_merge_attempt_on_startup().is_err(),
+                    "{label}"
+                );
+                assert!(
+                    service.recover_merge_attempt_on_startup().is_err(),
+                    "{label}: repeated startup must still refuse"
+                );
+                assert_eq!(
+                    std::fs::read(service.state_dir.join("merge.attempt.json")).unwrap(),
+                    b"{",
+                    "{label}: a corrupt record is never silently discarded"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1604,499 +1714,342 @@ fn attempt_bound_to(
     }
 }
 
-/// 重启前**已受理**（`Accepted`）的合并：新 daemon 必须接管它，并在卡片收尾
-/// 且宿主报告该会话 `alive && idle` 之后自动放门——而不是把门永久锁死。
+/// 重启接管（`Accepted` 记录）的分支表（同构场景：同一套「上一进程留下
+/// Accepted 记录 → 启动接管 → 按卡/会话/git/锁事实推进」夹具，只差一个事实）：
 ///
-/// 这条测试是本次需求的回归锁，四个阶段各自钉住一条安全判据：
-/// 1. 重启接管：记录仍是 `Accepted`，holder 刷新成本进程 pid；
-/// 2. 卡还在 `Running`（即便会话已空闲）→ 不放门；
-/// 3. 卡已 `Done` 但会话仍忙 → 不放门；
-/// 4. 卡 `Done` + 会话 `alive && idle` → 清记录、清 holder，并推进排队中的
-///    下一张合并卡。
+/// - 活会话 + 卡 Running → 不放门；卡 Done 但会话忙 → 不放门；Done + idle
+///   → 清记录并把排队中的下一张合并卡推进去（主用例）；
+/// - 卡被改回 `MergeQueued` → 既不结算也不重派，记录保持 Accepted 原样；
+/// - 启动时合并锁被别的活进程持有 → 降级成 `Uncertain` 并写明原因；
+/// - 卡 Done 而原会话未加载 + 主仓库干净 → 自动放门并推进下一张；
+/// - 卡 Done 而原会话未加载 + `MERGE_HEAD` 残留 → 转 `Uncertain` 写明
+///   标记、卡不再显示「合并中」。
 #[test]
-fn accepted_merge_survives_restart_and_releases_once_done_and_idle() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    // 上一进程留下的 holder：pid 0 永远不会被当作存活进程。
-    std::fs::write(
-        service.state_dir.join("merge.lock.holder"),
-        r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
-    )
-    .unwrap();
-    // 重启前这张卡正在跑合并回合。
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    let record = attempt_bound_to(
-        &service,
-        "card-1",
-        "act-old",
-        crate::merge_attempt::MergePhase::Accepted,
-    );
-    crate::merge_attempt::save(&service.state_dir, &record).unwrap();
-    // 第二张已授权、正在排队的合并卡：它必须等到第一张真的结算完才动。
-    service.enqueue_card_for_test("card-2");
-    persist::with_board(&service.state_dir, |board| {
-        let id = CardId::new("card-2");
-        board
-            .set_thread_id(&id, "thread-2".to_string())
-            .map_err(|error| error.to_string())?;
-        board
-            .set_workdir(&id, PathBuf::from("/dev/tree-2"))
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    })
-    .unwrap();
-    service
-        .set_state("card-2", CardState::AwaitingMerge, None)
-        .unwrap();
-    service.merge_request("card-2").unwrap();
-
-    // 1) 接管：已受理的记录原样保留，holder 被刷新为当前进程。
-    let reason = service
-        .recover_merge_attempt_on_startup()
-        .unwrap()
-        .expect("adoption must be reported");
-    assert!(reason.contains("adopted"), "{reason}");
-    assert_eq!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .expect("the attempt stays on record"),
-        record,
-        "an accepted attempt must not be demoted on restart"
-    );
-    assert_eq!(
-        crate::merge_lock::read_holder_strict(&service.state_dir)
-            .unwrap()
-            .expect("the adopted gate is recorded")
-            .pid,
-        std::process::id(),
-        "adoption must refresh the holder to this daemon"
-    );
-
-    // 2) 卡还在跑：会话即使已空闲也不放门。
-    assert_eq!(state_of(&service, "card-1"), "running");
-    assert!(
-        resume_action(&service, &[facts("thread-1", true, true)]).is_none(),
-        "a running merge must keep the gate"
-    );
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_some(),
-        "the attempt stays accepted while the card is still running"
-    );
-
-    // 3) 卡已收尾，但会话还忙：仍不放门。
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    assert!(
-        resume_action(&service, &[facts("thread-1", false, true)]).is_none(),
-        "a busy session must keep the gate"
-    );
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_some(),
-        "the attempt stays accepted while the session is busy"
-    );
-
-    // 4) 收尾 + 明确空闲：放门，并把排队中的第二张合并卡推进去。
-    let action = resume_action(&service, &[facts("thread-1", true, true)])
-        .expect("the next queued merge starts once the gate is released");
-    assert!(
-        matches!(action, DriverAction::ResumeAppend { ref card_id, ref thread_id, .. }
-                if card_id == "card-2" && thread_id == "thread-2"),
-        "the next merge must resume its own session: {action:?}"
-    );
-    assert_eq!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .map(|next| next.card_id),
-        Some("card-2".to_string()),
-        "the first attempt is settled and replaced by the next one"
-    );
-    assert_eq!(
-        crate::merge_lock::read_holder_strict(&service.state_dir)
-            .unwrap()
-            .map(|holder| holder.card_id),
-        Some("card-2".to_string()),
-        "the gate moved to the next merge"
-    );
-}
-
-/// 重启接管后原会话已经死了（app-server 也重启了）：不能替它放门，转
-/// `Uncertain` 交人工核对。
-#[test]
-fn accepted_merge_after_restart_stays_blocked_when_git_state_is_unfinished() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_bound_to(
-            &service,
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Accepted,
-        ),
-    )
-    .unwrap();
-    service.recover_merge_attempt_on_startup().unwrap();
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    // 主仓库停在一场没做完的合并里：这才是「不能自动放门」的真正理由。
-    std::fs::write(project.join(".git/MERGE_HEAD"), b"deadbeef\n").unwrap();
-    assert!(
-        resume_action(&service, &[facts("thread-1", true, false)]).is_none(),
-        "an unfinished git transaction must not release the gate"
-    );
-    let record = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .expect("the record blocks rather than disappears");
-    assert_eq!(record.phase, crate::merge_attempt::MergePhase::Uncertain);
-    assert!(
-        record
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("MERGE_HEAD")),
-        "the reason must name the blocking marker: {:?}",
-        record.reason
-    );
-    assert_eq!(
-        crate::merge_lock::read_holder_strict(&service.state_dir)
-            .unwrap()
-            .map(|holder| holder.card_id),
-        Some("card-1".to_string()),
-        "an uncertain attempt keeps holding the gate"
-    );
-}
-
-/// 重启接管时合并锁已被**别的活进程**持有：不能假装接管成功，降级为
-/// `Uncertain` 并说明原因。
-#[test]
-fn accepted_merge_after_restart_blocks_as_uncertain_when_lock_is_busy() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_for(
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Accepted,
-        ),
-    )
-    .unwrap();
-    let held = crate::merge_lock::acquire(&service.state_dir).expect("test holds the gate");
-    let reason = service
-        .recover_merge_attempt_on_startup()
-        .unwrap()
-        .expect("a busy gate must be reported");
-    assert!(reason.contains("uncertain"), "{reason}");
-    let on_disk = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .expect("the record stays as evidence");
-    assert_eq!(on_disk.phase, crate::merge_attempt::MergePhase::Uncertain);
-    assert_eq!(on_disk.reason.as_deref(), Some(reason.as_str()));
-    drop(held);
-}
-
-/// 重启后卡片仍停在合并排队态：那不是「合并收尾了」，既不放门也不重派。
-#[test]
-fn accepted_merge_after_restart_does_not_release_while_card_is_merge_queued() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_for(
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Accepted,
-        ),
-    )
-    .unwrap();
-    service.recover_merge_attempt_on_startup().unwrap();
-    // 卡片回到合并队列（用户改主意又排了一次）。
-    persist::with_board(&service.state_dir, |board| {
-        board
-            .transition(&CardId::new("card-1"), CardState::MergeQueued)
-            .map_err(|error| error.to_string())
-    })
-    .unwrap();
-    assert!(
-        resume_action(&service, &[facts("thread-1", true, true)]).is_none(),
-        "a merge-queued card is not a settled merge, and must not be redispatched"
-    );
-    let record = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .expect("the attempt must stay accepted");
-    assert_eq!(record.phase, crate::merge_attempt::MergePhase::Accepted);
-    assert_eq!(
-        record.action_id, "act-old",
-        "the attempt is never re-minted"
-    );
-}
-
-/// 重启后原合并会话已经卸载（`alive: false`），但卡片已明确收尾、主仓库也
-/// 没有任何进行中的 git 事务：这就是「那一轮其实结束了」。必须自动放门并推进
-/// 排队中的下一张合并卡，而不是把它写成 `uncertain` 锁死整条队列。
-#[test]
-fn accepted_merge_with_unloaded_session_and_clean_repo_auto_releases_and_promotes_next() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    // 上一进程留下的 holder：pid 0 永远不会被当作存活进程。
-    std::fs::write(
-        service.state_dir.join("merge.lock.holder"),
-        r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
-    )
-    .unwrap();
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_bound_to(
-            &service,
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Accepted,
-        ),
-    )
-    .unwrap();
-    // 第二张已授权的合并卡在排队：第一张一结算，它必须被推进去。
-    service.enqueue_card_for_test("card-2");
-    persist::with_board(&service.state_dir, |board| {
-        let id = CardId::new("card-2");
-        board
-            .set_thread_id(&id, "thread-2".to_string())
-            .map_err(|error| error.to_string())?;
-        board
-            .set_workdir(&id, PathBuf::from("/dev/tree-2"))
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    })
-    .unwrap();
-    service
-        .set_state("card-2", CardState::AwaitingMerge, None)
-        .unwrap();
-    service.merge_request("card-2").unwrap();
-
-    service.recover_merge_attempt_on_startup().unwrap();
-    service.set_state("card-1", CardState::Done, None).unwrap();
-
-    // 会话没加载、仓库干净：这一拍就该结算并放门。
-    let action = service
-        .driver_step(
-            &[facts("thread-1", false, false)],
-            &[],
-            Some(0),
-            &caps(&["resume_append"]),
+fn accepted_merge_adoption_outcomes_are_table_driven() {
+    use crate::merge_attempt::MergePhase;
+    #[derive(Clone, Copy)]
+    enum Expect {
+        /// 全流程四阶段（接管 → running 不放 → busy 不放 → done+idle 放并把下一张推进去）
+        FullLifecycle,
+        MergeQueuedNoRelease,
+        BusyLockUncertain,
+        AutoReleasePromotesNext,
+        MergeHeadUncertain,
+    }
+    struct Case {
+        label: &'static str,
+        with_next_merge_card: bool,
+        pre_running: bool,
+        lock_busy: bool,
+        after_startup: fn(&BoardService, &std::path::Path),
+        step_facts: Option<(bool, bool)>,
+        expect: Expect,
+    }
+    let accepted = |service: &BoardService| {
+        crate::merge_attempt::save(
+            &service.state_dir,
+            &attempt_bound_to(service, "card-1", "act-old", MergePhase::Accepted),
         )
         .unwrap();
-    assert_eq!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .map(|record| record.card_id),
-        Some("card-2".to_string()),
-        "the settled attempt is cleared and replaced by the next queued merge"
-    );
-    assert_eq!(
-        crate::merge_lock::read_holder_strict(&service.state_dir)
-            .unwrap()
-            .map(|holder| holder.card_id),
-        Some("card-2".to_string()),
-        "the gate must move on to the next card, not stay on card-1"
-    );
-    assert!(
-        matches!(action, Some(DriverAction::ResumeAppend { ref card_id, .. }) if card_id == "card-2"),
-        "the next queued merge starts once the gate is released: {action:?}"
-    );
-}
-
-/// 会话没加载、卡片也已收尾，但主仓库停在未完成的合并事务里（`MERGE_HEAD`）：
-/// 绝不能放门——那份目标树可能正被写坏。记录转 `uncertain` 并写明原因，
-/// 同时卡片不再被标成「合并中」。
-#[test]
-fn accepted_merge_with_unloaded_session_and_merge_head_turns_uncertain_with_reason() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service
-        .set_state("card-1", CardState::Running, None)
+    };
+    let add_next_merge_card = |service: &BoardService| {
+        service.enqueue_card_for_test("card-2");
+        persist::with_board(&service.state_dir, |board| {
+            let id = CardId::new("card-2");
+            board
+                .set_thread_id(&id, "thread-2".to_string())
+                .map_err(|error| error.to_string())?;
+            board
+                .set_workdir(&id, PathBuf::from("/dev/tree-2"))
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
         .unwrap();
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_bound_to(
-            &service,
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Accepted,
-        ),
-    )
-    .unwrap();
-    service.recover_merge_attempt_on_startup().unwrap();
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    // 主仓库停在一场没做完的合并里。
-    std::fs::write(project.join(".git/MERGE_HEAD"), b"deadbeef\n").unwrap();
-
-    service
-        .driver_step(
-            &[facts("thread-1", false, false)],
-            &[],
-            Some(0),
-            &caps(&["resume_append"]),
+        service
+            .set_state("card-2", CardState::AwaitingMerge, None)
+            .unwrap();
+        service.merge_request("card-2").unwrap();
+    };
+    let cases = [
+        Case {
+            label: "a running card, then a busy session, then done+idle",
+            with_next_merge_card: true,
+            pre_running: true,
+            lock_busy: false,
+            after_startup: |_, _| {},
+            step_facts: None,
+            expect: Expect::FullLifecycle,
+        },
+        Case {
+            label: "a card back in merge_queued is neither settled nor redispatched",
+            with_next_merge_card: false,
+            pre_running: false,
+            lock_busy: false,
+            after_startup: |service, _| {
+                persist::with_board(&service.state_dir, |board| {
+                    board
+                        .transition(&CardId::new("card-1"), CardState::MergeQueued)
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            },
+            step_facts: Some((true, true)),
+            expect: Expect::MergeQueuedNoRelease,
+        },
+        Case {
+            label: "a merge lock held by another live process is reported as uncertain",
+            with_next_merge_card: false,
+            pre_running: false,
+            lock_busy: true,
+            after_startup: |_, _| {},
+            step_facts: None,
+            expect: Expect::BusyLockUncertain,
+        },
+        Case {
+            label: "an unloaded session with a clean repo auto-releases and promotes the next card",
+            with_next_merge_card: true,
+            pre_running: true,
+            lock_busy: false,
+            after_startup: |service, _| {
+                service.set_state("card-1", CardState::Done, None).unwrap();
+            },
+            step_facts: Some((false, false)),
+            expect: Expect::AutoReleasePromotesNext,
+        },
+        Case {
+            label: "an unfinished MERGE_HEAD turns the attempt uncertain and names the marker",
+            with_next_merge_card: false,
+            pre_running: true,
+            lock_busy: false,
+            after_startup: |service, project| {
+                service.set_state("card-1", CardState::Done, None).unwrap();
+                std::fs::write(project.join(".git/MERGE_HEAD"), b"deadbeef\n").unwrap();
+            },
+            step_facts: Some((false, false)),
+            expect: Expect::MergeHeadUncertain,
+        },
+    ];
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        // 上一进程留下的 holder：pid 0 永远不会被当作存活进程。
+        std::fs::write(
+            service.state_dir.join("merge.lock.holder"),
+            r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
         )
         .unwrap();
+        if case.pre_running {
+            service
+                .set_state("card-1", CardState::Running, None)
+                .unwrap();
+        }
+        accepted(&service);
+        if case.with_next_merge_card {
+            add_next_merge_card(&service);
+        }
 
-    let record = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .expect("the record blocks rather than disappears");
-    assert_eq!(
-        record.phase,
-        crate::merge_attempt::MergePhase::Uncertain,
-        "an in-progress git state must not release the gate"
-    );
-    assert!(
-        record
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("MERGE_HEAD")),
-        "the reason must name what blocked it: {:?}",
-        record.reason
-    );
+        if case.lock_busy {
+            let held = crate::merge_lock::acquire(&service.state_dir).expect("test holds the gate");
+            let reason = service
+                .recover_merge_attempt_on_startup()
+                .unwrap()
+                .expect("a busy gate must be reported");
+            assert!(reason.contains("uncertain"), "{}: {reason}", case.label);
+            let on_disk = crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .expect("the record stays as evidence");
+            assert_eq!(on_disk.phase, MergePhase::Uncertain, "{}", case.label);
+            assert_eq!(
+                on_disk.reason.as_deref(),
+                Some(reason.as_str()),
+                "{}",
+                case.label
+            );
+            drop(held);
+            continue;
+        }
 
-    let listing = service.list();
-    assert_eq!(listing["merge_attempt"]["phase"], "uncertain");
-    assert!(
-        listing["merge_attempt"]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("MERGE_HEAD")),
-        "the reason must reach the UI: {}",
-        listing["merge_attempt"]
-    );
-    let card = listing["cards"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|card| card["id"] == "card-1")
-        .cloned()
-        .unwrap();
-    assert_eq!(
-        card["merging"], false,
-        "an uncertain attempt is not a running merge; it must not show 合并中"
-    );
-}
-
-/// 启动时遇到 `Pending` 残留，但卡片已收尾、主仓库干净：直接清掉记录与
-/// holder，不必阻塞，也不必让人手动确认。
-#[test]
-fn startup_pending_with_settled_card_and_clean_repo_auto_clears() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_bound_to(
-            &service,
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Pending,
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        service.state_dir.join("merge.lock.holder"),
-        r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
-    )
-    .unwrap();
-
-    let outcome = service.recover_merge_attempt_on_startup().unwrap();
-    assert_eq!(outcome, None, "a settled card on a clean repo needs no one");
-    assert_eq!(
-        crate::merge_attempt::read(&service.state_dir).unwrap(),
-        None
-    );
-    assert_eq!(
-        crate::merge_lock::read_holder_strict(&service.state_dir).unwrap(),
-        None,
-        "the orphan holder must be cleared with the record"
-    );
-}
-
-/// 启动时遇到 `Pending` 残留，但没有任何证据表明那轮合并结束了：
-/// 卡片还在跑，或主仓库有 `index.lock`。两种都必须降级为 `Uncertain`
-/// 并写明具体原因，绝不自动删记录。
-#[test]
-fn startup_pending_with_running_card_or_index_lock_turns_uncertain_with_reason() {
-    // A) 卡片还在跑。
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    // 夹具给的是 `awaiting_merge`（属收尾态）；这里要的是一张还在跑的卡。
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_bound_to(
-            &service,
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Pending,
-        ),
-    )
-    .unwrap();
-    let reason = service
-        .recover_merge_attempt_on_startup()
-        .unwrap()
-        .expect("a running card cannot be settled automatically");
-    assert!(reason.contains("Running"), "{reason}");
-    let record = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .expect("the record stays as evidence");
-    assert_eq!(record.phase, crate::merge_attempt::MergePhase::Uncertain);
-    assert_eq!(record.reason.as_deref(), Some(reason.as_str()));
-
-    // B) 卡片已收尾，但主仓库正在写索引。
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_bound_to(
-            &service,
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Pending,
-        ),
-    )
-    .unwrap();
-    std::fs::write(project.join(".git/index.lock"), b"").unwrap();
-    let reason = service
-        .recover_merge_attempt_on_startup()
-        .unwrap()
-        .expect("an in-progress git state cannot be settled automatically");
-    assert!(reason.contains("index.lock"), "{reason}");
-    assert_eq!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .expect("the record stays as evidence")
-            .phase,
-        crate::merge_attempt::MergePhase::Uncertain
-    );
+        let startup = service.recover_merge_attempt_on_startup().unwrap();
+        (case.after_startup)(&service, &project);
+        match case.expect {
+            Expect::FullLifecycle => {
+                // 1) 接管：记录原样保留，holder 刷新为当前进程。
+                let reason = startup.expect("adoption must be reported");
+                assert!(reason.contains("adopted"), "{}: {reason}", case.label);
+                assert_eq!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .expect("the attempt stays on record"),
+                    attempt_bound_to(&service, "card-1", "act-old", MergePhase::Accepted),
+                    "{}: an accepted attempt must not be demoted on restart",
+                    case.label
+                );
+                assert_eq!(
+                    crate::merge_lock::read_holder_strict(&service.state_dir)
+                        .unwrap()
+                        .expect("the adopted gate is recorded")
+                        .pid,
+                    std::process::id(),
+                    "{}: adoption must refresh the holder to this daemon",
+                    case.label
+                );
+                // 2) 卡还在跑：即使会话空闲也不放门。
+                assert_eq!(state_of(&service, "card-1"), "running", "{}", case.label);
+                assert!(
+                    resume_action(&service, &[facts("thread-1", true, true)]).is_none(),
+                    "{}: a running merge must keep the gate",
+                    case.label
+                );
+                assert!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .is_some(),
+                    "{}: the attempt stays accepted while the card is still running",
+                    case.label
+                );
+                // 3) 卡已收尾但会话还忙：仍不放门。
+                service.set_state("card-1", CardState::Done, None).unwrap();
+                assert!(
+                    resume_action(&service, &[facts("thread-1", false, true)]).is_none(),
+                    "{}: a busy session must keep the gate",
+                    case.label
+                );
+                assert!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .is_some(),
+                    "{}: the attempt stays accepted while the session is busy",
+                    case.label
+                );
+                // 4) 收尾 + 明确空闲：放门并推进排队中的下一张。
+                let action = resume_action(&service, &[facts("thread-1", true, true)])
+                    .expect("the next queued merge starts once the gate is released");
+                assert!(
+                    matches!(action, DriverAction::ResumeAppend { ref card_id, ref thread_id, .. }
+                        if card_id == "card-2" && thread_id == "thread-2"),
+                    "{}: the next merge must resume its own session: {action:?}",
+                    case.label
+                );
+                assert_eq!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .map(|next| next.card_id),
+                    Some("card-2".to_string()),
+                    "{}: the first attempt is settled and replaced by the next one",
+                    case.label
+                );
+                assert_eq!(
+                    crate::merge_lock::read_holder_strict(&service.state_dir)
+                        .unwrap()
+                        .map(|holder| holder.card_id),
+                    Some("card-2".to_string()),
+                    "{}: the gate moved to the next merge",
+                    case.label
+                );
+            }
+            Expect::MergeQueuedNoRelease => {
+                startup.unwrap();
+                let (idle, alive) = case.step_facts.unwrap();
+                assert!(
+                    resume_action(&service, &[facts("thread-1", idle, alive)]).is_none(),
+                    "{}: a merge-queued card is not a settled merge, and must not be redispatched",
+                    case.label
+                );
+                let record = crate::merge_attempt::read(&service.state_dir)
+                    .unwrap()
+                    .expect("the attempt must stay accepted");
+                assert_eq!(record.phase, MergePhase::Accepted, "{}", case.label);
+                assert_eq!(
+                    record.action_id, "act-old",
+                    "{}: the attempt is never re-minted",
+                    case.label
+                );
+            }
+            Expect::AutoReleasePromotesNext => {
+                startup.unwrap();
+                let (idle, alive) = case.step_facts.unwrap();
+                let action = service
+                    .driver_step(
+                        &[facts("thread-1", idle, alive)],
+                        &[],
+                        Some(0),
+                        &caps(&["resume_append"]),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .map(|record| record.card_id),
+                    Some("card-2".to_string()),
+                    "{}: the settled attempt is cleared and replaced by the next queued merge",
+                    case.label
+                );
+                assert_eq!(
+                    crate::merge_lock::read_holder_strict(&service.state_dir)
+                        .unwrap()
+                        .map(|holder| holder.card_id),
+                    Some("card-2".to_string()),
+                    "{}: the gate must move on to the next card, not stay on card-1",
+                    case.label
+                );
+                assert!(
+                    matches!(action, Some(DriverAction::ResumeAppend { ref card_id, .. }) if card_id == "card-2"),
+                    "{}: the next queued merge starts once the gate is released: {action:?}",
+                    case.label
+                );
+            }
+            Expect::MergeHeadUncertain => {
+                startup.unwrap();
+                let (idle, alive) = case.step_facts.unwrap();
+                service
+                    .driver_step(
+                        &[facts("thread-1", idle, alive)],
+                        &[],
+                        Some(0),
+                        &caps(&["resume_append"]),
+                    )
+                    .unwrap();
+                let record = crate::merge_attempt::read(&service.state_dir)
+                    .unwrap()
+                    .expect("the record blocks rather than disappears");
+                assert_eq!(
+                    record.phase,
+                    MergePhase::Uncertain,
+                    "{}: an in-progress git state must not release the gate",
+                    case.label
+                );
+                assert!(
+                    record
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("MERGE_HEAD")),
+                    "{}: the reason must name what blocked it: {:?}",
+                    case.label,
+                    record.reason
+                );
+                let listing = service.list();
+                assert_eq!(
+                    listing["merge_attempt"]["phase"], "uncertain",
+                    "{}",
+                    case.label
+                );
+                let card = listing["cards"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|card| card["id"] == "card-1")
+                    .cloned()
+                    .unwrap();
+                assert_eq!(
+                    card["merging"], false,
+                    "{}: an uncertain attempt is not a running merge",
+                    case.label
+                );
+            }
+            Expect::BusyLockUncertain => unreachable!(),
+        }
+    }
 }
 
 /// 一条已经 `uncertain` 的记录 + 卡片已收尾 + 主仓库干净：在线恢复必须
@@ -2303,132 +2256,106 @@ fn merge_recover_rejects_accepted_pending_mismatched_action_and_dirty_git() {
     );
 }
 
+/// 离线人工恢复 `recover_offline` 的前置拒绝表（同构分支：只差一个拒绝条件）：
+/// 未确认停工具 / 精确 action 与 card 不匹配 / 卡仍在 Running / daemon 还持
+/// 实例锁——每种都必须拒绝且原样保留记录；确认匹配后则清掉记录与 gate。
 #[test]
-fn merge_recovery_blocks_on_an_old_holder_without_a_record() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    // 旧版:只有 holder,没有 journal。pid 已经死了也不算"工具停了"。
-    std::fs::write(
-        service.state_dir.join("merge.lock.holder"),
-        r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
-    )
-    .unwrap();
-    let reason = service.recover_merge_attempt_on_startup().unwrap();
-    assert!(
-        reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("holder")),
-        "an orphaned holder must block, not be assumed harmless: {reason:?}"
-    );
-}
-
-#[test]
-fn merge_recovery_blocks_on_a_corrupt_record_instead_of_dropping_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    std::fs::write(service.state_dir.join("merge.attempt.json"), b"{").unwrap();
-    assert!(service.recover_merge_attempt_on_startup().is_err());
-    assert!(service.recover_merge_attempt_on_startup().is_err());
-    assert_eq!(
-        std::fs::read(service.state_dir.join("merge.attempt.json")).unwrap(),
-        b"{",
-        "a corrupt record is never silently discarded"
-    );
-}
-
-#[test]
-fn merge_recovery_refuses_without_acknowledging_a_stop() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_for(
+fn offline_merge_recovery_refusals_are_table_driven() {
+    use crate::merge_attempt::MergePhase;
+    enum Expect {
+        Refused(&'static str),
+    }
+    type Setup = fn(&BoardService, &mut Option<crate::single_instance::InstanceLock>);
+    let cases: [(&str, Setup, &str, &str, bool, Expect); 5] = [
+        (
+            "no explicit stop acknowledgement is refused",
+            |_service, _lock| {},
             "card-1",
             "act-old",
-            crate::merge_attempt::MergePhase::Uncertain,
+            false,
+            Expect::Refused("ack"),
         ),
-    )
-    .unwrap();
-    let outcome =
-        crate::merge_attempt::recover_offline(&service.state_dir, "card-1", "act-old", false);
-    assert!(
-        outcome.is_err(),
-        "recovery needs an explicit stop confirmation"
-    );
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_some()
-    );
-}
-
-#[test]
-fn merge_recovery_requires_the_exact_action_and_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_for(
+        (
+            "a near-miss action id must not clear the record",
+            |_service, _lock| {},
+            "card-1",
+            "act-other",
+            true,
+            Expect::Refused("act-old"),
+        ),
+        (
+            "the wrong card must not clear the record",
+            |_service, _lock| {},
+            "card-9",
+            "act-old",
+            true,
+            Expect::Refused("card-1"),
+        ),
+        (
+            "a running card must be decided before the record is cleared",
+            |service, _lock| {
+                service
+                    .set_state("card-1", CardState::Running, None)
+                    .unwrap();
+            },
             "card-1",
             "act-old",
-            crate::merge_attempt::MergePhase::Uncertain,
+            true,
+            Expect::Refused("still running"),
         ),
-    )
-    .unwrap();
-    assert!(
-        crate::merge_attempt::recover_offline(&service.state_dir, "card-1", "act-other", true)
-            .is_err(),
-        "a near-miss action id must not clear the record"
-    );
-    assert!(
-        crate::merge_attempt::recover_offline(&service.state_dir, "card-9", "act-old", true)
-            .is_err(),
-        "the wrong card must not clear the record"
-    );
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_some()
-    );
-}
+        (
+            "a live daemon instance lock refuses offline recovery",
+            |_service, lock| {
+                *lock = Some(
+                    crate::single_instance::acquire(&_service.state_dir).expect("daemon lock"),
+                );
+            },
+            "card-1",
+            "act-old",
+            true,
+            Expect::Refused("daemon"),
+        ),
+    ];
+    for (label, setup, card, action, ack, expect) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        let mut lock = None;
+        setup(&service, &mut lock);
+        // 前置检查都在读记录之前，所以每种情形都先放一条与 card/action 精确
+        // 匹配的 `Uncertain` 记录；被拒绝时它必须原样保留。
+        crate::merge_attempt::save(
+            &service.state_dir,
+            &attempt_for("card-1", "act-old", MergePhase::Uncertain),
+        )
+        .unwrap();
+        let outcome = crate::merge_attempt::recover_offline(&service.state_dir, card, action, ack);
+        match expect {
+            Expect::Refused(needle) => {
+                let error = match outcome {
+                    Err(error) => error,
+                    Ok(value) => panic!("{label}: must refuse, got {value:?}"),
+                };
+                assert!(error.to_lowercase().contains(needle), "{label}: {error}");
+                assert!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .is_some(),
+                    "{label}: a refused recovery must leave the record alone"
+                );
+            }
+        }
+        drop(lock);
+    }
 
-#[test]
-fn merge_recovery_refuses_while_the_card_is_still_running() {
+    // The one positive path: an unknown (purged) card whose record still matches
+    // can be cleared once confirmed.
     let dir = tempfile::tempdir().unwrap();
     let project = project_with_worktree(dir.path());
     let (service, _source) = service_with_merge_bound_card(&project);
-    service.merge_request("card-1").unwrap();
-    resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
-    let action_id = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .unwrap()
-        .action_id;
-    assert_eq!(state_of(&service, "card-1"), "running");
-    let outcome =
-        crate::merge_attempt::recover_offline(&service.state_dir, "card-1", &action_id, true);
-    assert!(
-        outcome.is_err(),
-        "the outcome must be decided before the record is cleared"
-    );
-}
-
-#[test]
-fn merge_recovery_clears_an_unknown_card_after_confirmation() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    // 卡被 purge 了:记录独立于卡片,所以还在;人核对过就能清。
     crate::merge_attempt::save(
         &service.state_dir,
-        &attempt_for(
-            "card-gone",
-            "act-old",
-            crate::merge_attempt::MergePhase::Uncertain,
-        ),
+        &attempt_for("card-gone", "act-old", MergePhase::Uncertain),
     )
     .unwrap();
     crate::merge_attempt::recover_offline(&service.state_dir, "card-gone", "act-old", true)
@@ -2441,32 +2368,37 @@ fn merge_recovery_clears_an_unknown_card_after_confirmation() {
     assert!(crate::merge_lock::read_holder(&service.state_dir).is_none());
 }
 
+/// `list` 对合并安全记录的两种展示（同构分支：可解析记录 vs 损坏记录）：
+/// 前者原样透出 card/action/phase（哪怕卡已被清掉），后者把「记录损坏」
+/// 作为 `merge_blocked_reason` 报出来。
 #[test]
-fn merge_recovery_refuses_while_the_daemon_still_holds_the_instance_lock() {
+fn list_reports_the_merge_attempt_or_its_corruption() {
+    use crate::merge_attempt::MergePhase;
+    // 1) 可解析记录、卡已不在看板上。
     let dir = tempfile::tempdir().unwrap();
     let project = project_with_worktree(dir.path());
     let (service, _source) = service_with_merge_bound_card(&project);
     crate::merge_attempt::save(
         &service.state_dir,
-        &attempt_for(
-            "card-1",
-            "act-old",
-            crate::merge_attempt::MergePhase::Uncertain,
-        ),
+        &attempt_for("card-gone", "act-old", MergePhase::Uncertain),
     )
     .unwrap();
-    let daemon = crate::single_instance::acquire(&service.state_dir).expect("daemon lock");
-    let outcome =
-        crate::merge_attempt::recover_offline(&service.state_dir, "card-1", "act-old", true);
+    let listed = service.list();
+    assert_eq!(listed["merge_attempt"]["card_id"], "card-gone");
+    assert_eq!(listed["merge_attempt"]["action_id"], "act-old");
+    assert_eq!(listed["merge_attempt"]["phase"], "uncertain");
+
+    // 2) 损坏记录：没有记录可透出，但必须报出阻塞原因。
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    std::fs::write(service.state_dir.join("merge.attempt.json"), b"{").unwrap();
+    let listed = service.list();
     assert!(
-        outcome.is_err(),
-        "recovering under a live daemon would race it"
-    );
-    drop(daemon);
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_some()
+        listed["merge_blocked_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("corrupt")),
+        "{listed:?}"
     );
 }
 
@@ -2498,41 +2430,6 @@ fn merge_recovery_leaves_a_pending_record_for_the_daemon_to_settle() {
     );
     assert!(crate::merge_lock::read_holder(&service.state_dir).is_some());
     let _ = action_id;
-}
-
-#[test]
-fn merge_recovery_lists_the_blocking_record_even_without_the_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_for(
-            "card-gone",
-            "act-old",
-            crate::merge_attempt::MergePhase::Uncertain,
-        ),
-    )
-    .unwrap();
-    let listed = service.list();
-    assert_eq!(listed["merge_attempt"]["card_id"], "card-gone");
-    assert_eq!(listed["merge_attempt"]["action_id"], "act-old");
-    assert_eq!(listed["merge_attempt"]["phase"], "uncertain");
-}
-
-#[test]
-fn merge_recovery_reports_a_corrupt_record_through_list() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    std::fs::write(service.state_dir.join("merge.attempt.json"), b"{").unwrap();
-    let listed = service.list();
-    assert!(
-        listed["merge_blocked_reason"]
-            .as_str()
-            .is_some_and(|r| r.contains("corrupt")),
-        "{listed:?}"
-    );
 }
 
 // Task 6 的纯判据:五条缺一条就不该放。
@@ -2848,194 +2745,221 @@ fn merge_resume_does_not_report_running_when_the_attempt_cannot_be_written() {
     );
 }
 
+/// 合并续跑的结果结算表（同构分支：同一套「派发续跑 → 回报到达 → 结算」
+/// 夹具，只差一个结果/前置状态）：`busy` 干净退队且不覆盖模型已写的状态、
+/// `ok` 受理且不改状态、未分类错误与串线成功都转 `Uncertain` 保住门、
+/// `thread_not_found` 交人工且不留门。
 #[test]
-fn merge_resume_keeps_the_original_queue_time_when_the_session_is_busy() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service.merge_request("card-1").unwrap();
-    let queued_at = service.list()["cards"][0]["merge_queued_at"].clone();
-    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
-    let DriverAction::ResumeAppend { action_id, .. } = &action else {
-        panic!("{action:?}");
+fn merge_resume_settlement_outcomes_are_table_driven() {
+    use crate::merge_attempt::MergePhase;
+    #[derive(Clone, Copy)]
+    enum Facts {
+        None,
+        Busy,
+    }
+    #[derive(Clone, Copy)]
+    enum Expect {
+        Requeued,
+        Accepted,
+        Uncertain,
+        NeedsYou,
+    }
+    enum Outcome {
+        Ok {
+            thread: Option<&'static str>,
+        },
+        Fail {
+            code: Option<&'static str>,
+            error: &'static str,
+        },
+    }
+    struct Case {
+        label: &'static str,
+        pre_state: Option<CardState>,
+        facts: Facts,
+        outcome: Outcome,
+        expect: Expect,
+    }
+    let ok = || Outcome::Ok {
+        thread: Some("thread-1"),
     };
-    let busy = DriverResult {
-        action_id: action_id.clone(),
-        ok: false,
-        thread_id: None,
-        error: Some("the session is busy".to_string()),
-        error_code: Some("busy".to_string()),
-    };
-    service
-        .driver_step(
-            &[facts("thread-1", false, true)],
-            &[busy],
-            Some(1),
-            &caps(&["resume_append"]),
-        )
-        .unwrap();
-    assert_eq!(state_of(&service, "card-1"), "merge_queued");
-    assert_eq!(
-        service.list()["cards"][0]["merge_queued_at"],
-        queued_at,
-        "requeueing must keep the original position"
-    );
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_none(),
-        "a provably undelivered merge must not keep the gate"
-    );
-    assert!(crate::merge_lock::read_holder(&service.state_dir).is_none());
-}
-
-#[test]
-fn merge_resume_does_not_overwrite_a_state_the_model_already_wrote() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service.merge_request("card-1").unwrap();
-    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
-    let DriverAction::ResumeAppend { action_id, .. } = &action else {
-        panic!("{action:?}");
-    };
-    // 用户在宿主的 busy 回报之前就把它标成了 done。
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    let busy = DriverResult {
-        action_id: action_id.clone(),
-        ok: false,
-        thread_id: None,
-        error: Some("busy".to_string()),
-        error_code: Some("busy".to_string()),
-    };
-    service
-        .driver_step(&[], &[busy], Some(0), &caps(&["resume_append"]))
-        .unwrap();
-    assert_eq!(
-        state_of(&service, "card-1"),
-        "done",
-        "the user's verdict wins"
-    );
-}
-
-#[test]
-fn merge_resume_success_does_not_write_the_card_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service.merge_request("card-1").unwrap();
-    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
-    let DriverAction::ResumeAppend { action_id, .. } = &action else {
-        panic!("{action:?}");
-    };
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    service
-        .driver_step(
-            &[facts("thread-1", false, true)],
-            &[resume_ok(action_id.as_str())],
-            Some(1),
-            &caps(&["resume_append"]),
-        )
-        .unwrap();
-    assert_eq!(state_of(&service, "card-1"), "done");
-    let record = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.phase, crate::merge_attempt::MergePhase::Accepted);
-    assert_eq!(
-        record.thread_id.as_deref(),
-        Some("thread-1"),
-        "an accepted merge keeps the card's original session"
-    );
-    assert_eq!(thread_of(&service, "card-1").as_deref(), Some("thread-1"));
-}
-
-#[test]
-fn merge_resume_treats_an_unknown_failure_code_as_uncertain() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service.merge_request("card-1").unwrap();
-    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
-    let DriverAction::ResumeAppend { action_id, .. } = &action else {
-        panic!("{action:?}");
-    };
-    let unknown = DriverResult {
-        action_id: action_id.clone(),
-        ok: false,
-        thread_id: None,
-        error: Some("something odd".to_string()),
-        error_code: None,
-    };
-    service
-        .driver_step(&[], &[unknown], Some(0), &caps(&["resume_append"]))
-        .unwrap();
-    let record = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .expect("an unclassified failure must keep the safety gate");
-    assert_eq!(record.phase, crate::merge_attempt::MergePhase::Uncertain);
-    assert!(
-        crate::merge_lock::read_holder(&service.state_dir).is_some(),
-        "an uncertain merge must keep the gate"
-    );
-}
-
-#[test]
-fn merge_resume_sends_the_card_to_you_when_the_session_cannot_be_found() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service.merge_request("card-1").unwrap();
-    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
-    let DriverAction::ResumeAppend { action_id, .. } = &action else {
-        panic!("{action:?}");
-    };
-    let missing = DriverResult {
-        action_id: action_id.clone(),
-        ok: false,
-        thread_id: None,
-        error: Some("no such thread".to_string()),
-        error_code: Some("thread_not_found".to_string()),
-    };
-    service
-        .driver_step(&[], &[missing], Some(0), &caps(&["resume_append"]))
-        .unwrap();
-    assert_eq!(state_of(&service, "card-1"), "needs_you");
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_none(),
-        "a binding that cannot come back must not leave a gate behind"
-    );
-    assert!(crate::merge_lock::read_holder(&service.state_dir).is_none());
-}
-
-#[test]
-fn merge_resume_ignores_a_result_that_does_not_match_the_attempt_on_record() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, _source) = service_with_merge_bound_card(&project);
-    service.merge_request("card-1").unwrap();
-    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
-    let DriverAction::ResumeAppend { action_id, .. } = &action else {
-        panic!("{action:?}");
-    };
-    // 一份指向别处的"成功"回报:错 thread id 不能把绑定写坏。
-    let wrong_thread = DriverResult {
-        action_id: action_id.clone(),
-        ok: true,
-        thread_id: Some("thread-999".to_string()),
-        error: None,
-        error_code: None,
-    };
-    service
-        .driver_step(&[], &[wrong_thread], Some(0), &caps(&["resume_append"]))
-        .unwrap();
-    assert_eq!(thread_of(&service, "card-1").as_deref(), Some("thread-1"));
-    let record = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.phase, crate::merge_attempt::MergePhase::Uncertain);
+    let cases = [
+        Case {
+            label: "busy requeues a delivered-but-blocked merge and keeps its position",
+            pre_state: None,
+            facts: Facts::Busy,
+            outcome: Outcome::Fail {
+                code: Some("busy"),
+                error: "the session is busy",
+            },
+            expect: Expect::Requeued,
+        },
+        Case {
+            label: "busy never overwrites a state the model already wrote",
+            pre_state: Some(CardState::Done),
+            facts: Facts::None,
+            outcome: Outcome::Fail {
+                code: Some("busy"),
+                error: "busy",
+            },
+            expect: Expect::Requeued,
+        },
+        Case {
+            label: "ok accepts the attempt and leaves the card state to the model",
+            pre_state: Some(CardState::Done),
+            facts: Facts::Busy,
+            outcome: ok(),
+            expect: Expect::Accepted,
+        },
+        Case {
+            label: "a failure code outside the contract keeps the gate as uncertain",
+            pre_state: None,
+            facts: Facts::None,
+            outcome: Outcome::Fail {
+                code: None,
+                error: "something odd",
+            },
+            expect: Expect::Uncertain,
+        },
+        Case {
+            label: "an ok carrying a foreign thread is treated as uncertain",
+            pre_state: None,
+            facts: Facts::None,
+            outcome: Outcome::Ok {
+                thread: Some("thread-999"),
+            },
+            expect: Expect::Uncertain,
+        },
+        Case {
+            label: "thread_not_found hands the card to the user and frees the gate",
+            pre_state: None,
+            facts: Facts::None,
+            outcome: Outcome::Fail {
+                code: Some("thread_not_found"),
+                error: "no such thread",
+            },
+            expect: Expect::NeedsYou,
+        },
+    ];
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        service.merge_request("card-1").unwrap();
+        let queued_at = service.list()["cards"][0]["merge_queued_at"].clone();
+        let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
+        let DriverAction::ResumeAppend { action_id, .. } = &action else {
+            panic!("{}: {action:?}", case.label);
+        };
+        if let Some(state) = case.pre_state.clone() {
+            service.set_state("card-1", state, None).unwrap();
+        }
+        let observations: Vec<ThreadFacts> = match case.facts {
+            Facts::None => Vec::new(),
+            Facts::Busy => vec![facts("thread-1", false, true)],
+        };
+        let result = match case.outcome {
+            Outcome::Ok { thread } => DriverResult {
+                action_id: action_id.clone(),
+                ok: true,
+                thread_id: thread.map(str::to_string),
+                error: None,
+                error_code: None,
+            },
+            Outcome::Fail { code, error } => DriverResult {
+                action_id: action_id.clone(),
+                ok: false,
+                thread_id: None,
+                error: Some(error.to_string()),
+                error_code: code.map(str::to_string),
+            },
+        };
+        service
+            .driver_step(&observations, &[result], Some(0), &caps(&["resume_append"]))
+            .unwrap();
+        let record = crate::merge_attempt::read(&service.state_dir).unwrap();
+        let holder = crate::merge_lock::read_holder(&service.state_dir);
+        match case.expect {
+            Expect::Requeued => {
+                let expected = match case.pre_state.clone().unwrap_or(CardState::MergeQueued) {
+                    CardState::Done => "done",
+                    CardState::MergeQueued => "merge_queued",
+                    other => panic!("{}: unexpected state {other:?}", case.label),
+                };
+                assert_eq!(state_of(&service, "card-1"), expected, "{}", case.label);
+                if expected == "merge_queued" {
+                    // 干净的退队：位置保住、记录和门一起还回去。
+                    assert_eq!(
+                        service.list()["cards"][0]["merge_queued_at"],
+                        queued_at,
+                        "{}: requeueing must keep the original position",
+                        case.label
+                    );
+                    assert!(
+                        record.is_none(),
+                        "{}: a provably undelivered merge must not keep the gate",
+                        case.label
+                    );
+                    assert!(holder.is_none(), "{}", case.label);
+                } else {
+                    // 模型已收尾（done）：busy 回报只保留它的判词，结算走
+                    // 「卡已离开派发状态」的保守分支。
+                    assert!(
+                        record.is_some(),
+                        "{}: the attempt stays as evidence",
+                        case.label
+                    );
+                }
+            }
+            Expect::Accepted => {
+                assert_eq!(state_of(&service, "card-1"), "done", "{}", case.label);
+                let record = record
+                    .unwrap_or_else(|| panic!("{}: the attempt must stay on record", case.label));
+                assert_eq!(record.phase, MergePhase::Accepted, "{}", case.label);
+                assert_eq!(
+                    record.thread_id.as_deref(),
+                    Some("thread-1"),
+                    "{}: an accepted merge keeps the card's original session",
+                    case.label
+                );
+                assert_eq!(
+                    thread_of(&service, "card-1").as_deref(),
+                    Some("thread-1"),
+                    "{}",
+                    case.label
+                );
+            }
+            Expect::Uncertain => {
+                let record = record.unwrap_or_else(|| {
+                    panic!(
+                        "{}: an unclassified failure must keep the safety gate",
+                        case.label
+                    )
+                });
+                assert_eq!(record.phase, MergePhase::Uncertain, "{}", case.label);
+                assert!(
+                    holder.is_some(),
+                    "{}: an uncertain merge must keep the gate",
+                    case.label
+                );
+                assert_eq!(
+                    thread_of(&service, "card-1").as_deref(),
+                    Some("thread-1"),
+                    "{}: a foreign thread must never overwrite the binding",
+                    case.label
+                );
+            }
+            Expect::NeedsYou => {
+                assert_eq!(state_of(&service, "card-1"), "needs_you", "{}", case.label);
+                assert!(
+                    record.is_none(),
+                    "{}: a binding that cannot come back must not leave a gate behind",
+                    case.label
+                );
+                assert!(holder.is_none(), "{}", case.label);
+            }
+        }
+    }
 }
 
 #[test]
@@ -3248,181 +3172,190 @@ fn launch_result(action_id: &str, ok: bool, thread_id: Option<&str>) -> DriverRe
     }
 }
 
-/// 独立合并卡的成功回报必须把安全记录从 `Pending` 升到 `Accepted` 并回填
-/// `thread_id`；随后卡片收尾 + 会话 `alive && idle` 就能自动放门。
+/// 独立合并卡的启动回报结算表（同构分支：同一套「派独立合并卡 → 回报到达」
+/// 夹具，只差「回报成功/失败」与「安全记录还在/已被外部抹掉」两个条件）。
 ///
-/// 旧实现只写 `card_id → thread_id`，记录永远停在 `Pending`，而 `Pending`
-/// 在放门判据里是**不会**被释放的——那张独立合并卡的合并门于是永远开不了局。
+/// 覆盖的三条边界：成功回报把 `Pending` 升到 `Accepted` 并让收尾+idle 自动
+/// 放门；失败回报把记录/holder/gate 一起还回去（记录被外部抹掉时也必须
+/// 还门，否则 gate 永久卡死）；记录已不在时到达的成功回报整条忽略，连
+/// `card → thread` 都不写。
 #[test]
-fn standalone_merge_launch_ok_promotes_attempt_to_accepted_and_releases_on_idle() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let (card_id, action_id) =
-        dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
-
-    // 派发那一刻记录是 `Pending`，还没有 thread。
-    let pending = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .expect("dispatching records the attempt");
-    assert_eq!(pending.phase, crate::merge_attempt::MergePhase::Pending);
-    assert_eq!(pending.action_id, action_id);
-    assert_eq!(pending.thread_id, None);
-
-    // 宿主回报成功 + 新会话 id。
-    service
-        .driver_step(
-            &[facts("thread-m1", false, true)],
-            &[launch_result(&action_id, true, Some("thread-m1"))],
-            None,
-            &no_caps(),
-        )
-        .unwrap();
-    let accepted = crate::merge_attempt::read(&service.state_dir)
-        .unwrap()
-        .expect("the attempt stays on record");
-    assert_eq!(accepted.phase, crate::merge_attempt::MergePhase::Accepted);
-    assert_eq!(accepted.thread_id.as_deref(), Some("thread-m1"));
-    assert_eq!(thread_of(&service, &card_id).as_deref(), Some("thread-m1"));
-    assert!(
-        crate::merge_lock::read_holder_strict(&service.state_dir)
-            .unwrap()
-            .is_some(),
-        "the gate is still held while the merge turn runs"
-    );
-
-    // 卡片收尾、会话空闲 → 自动放门。
-    service.set_state(&card_id, CardState::Done, None).unwrap();
-    service
-        .driver_step(&[facts("thread-m1", true, true)], &[], None, &no_caps())
-        .unwrap();
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_none(),
-        "a settled standalone merge must clear its attempt"
-    );
-    assert!(
-        crate::merge_lock::read_holder_strict(&service.state_dir)
-            .unwrap()
-            .is_none(),
-        "a settled standalone merge must hand the gate back"
-    );
-}
-
-/// 独立合并卡的启动失败回报必须把安全记录、holder、gate 与租约一起还回去。
-///
-/// 旧实现调的是 `merge_finish`，而记录还在时它只会返回 `Waiting`——名额于是
-/// 永久卡在本进程手里，本项目再也不能合并。
-#[test]
-fn standalone_merge_launch_failure_clears_attempt_and_releases_gate() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let (_card_id, action_id) =
-        dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
-    assert!(
+fn standalone_merge_launch_outcomes_are_table_driven() {
+    #[derive(Clone, Copy)]
+    enum Expect {
+        AcceptedThenReleased,
+        FailedClears,
+        Ignored,
+    }
+    struct Case {
+        label: &'static str,
+        ok: bool,
+        drop_record: bool,
+        expect: Expect,
+    }
+    let cases = [
+        Case {
+            label: "an ok promotes the attempt to accepted and releases once done and idle",
+            ok: true,
+            drop_record: false,
+            expect: Expect::AcceptedThenReleased,
+        },
+        Case {
+            label: "a failed launch clears the attempt and hands the gate back",
+            ok: false,
+            drop_record: false,
+            expect: Expect::FailedClears,
+        },
+        Case {
+            label: "an ok with no matching record is ignored whole",
+            ok: true,
+            drop_record: true,
+            expect: Expect::Ignored,
+        },
+        Case {
+            label: "a failed launch still hands the gate back without a record",
+            ok: false,
+            drop_record: true,
+            expect: Expect::Ignored,
+        },
+    ];
+    let gate_held = |service: &BoardService| {
         crate::merge_lock::read_holder_strict(&service.state_dir)
             .unwrap()
             .is_some()
-    );
-
-    service
-        .driver_step(
-            &[],
-            &[launch_result(&action_id, false, None)],
-            None,
-            &no_caps(),
-        )
-        .unwrap();
-
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
+    };
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        let (card_id, action_id) =
+            dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
+        let pending = crate::merge_attempt::read(&service.state_dir)
             .unwrap()
-            .is_none(),
-        "a failed launch must not leave a safety record behind"
-    );
-    assert!(
-        crate::merge_lock::read_holder_strict(&service.state_dir)
-            .unwrap()
-            .is_none(),
-        "a failed launch must clear its holder record"
-    );
-    assert!(
-        wait_until(|| matches!(
-            crate::merge_lock::acquire_with_holder(&service.state_dir, "other"),
-            Ok(crate::merge_lock::MergeAttempt::Granted(_))
-        )),
-        "a failed launch must hand the gate back for the next merge"
-    );
-}
+            .expect("dispatching records the attempt");
+        assert_eq!(
+            pending.phase,
+            crate::merge_attempt::MergePhase::Pending,
+            "{}",
+            case.label
+        );
+        assert_eq!(pending.action_id, action_id, "{}", case.label);
+        assert_eq!(pending.thread_id, None, "{}", case.label);
+        assert!(gate_held(&service), "{}", case.label);
+        if case.drop_record {
+            std::fs::remove_file(service.state_dir.join("merge.attempt.json")).unwrap();
+        }
 
-/// 盘上记录对不上的成功回报必须整条忽略：连 `card → thread` 映射都不能写。
-///
-/// 记录被外部清掉（人工恢复、另一个进程收尾）之后再到的旧回报，若仍然写
-/// `set_thread_id`，就等于把一张卡的 thread 记到一次已经不存在的动作上；
-/// 之后任何按 thread 归属的判断都会认错人。
-#[test]
-fn standalone_merge_launch_ok_ignores_a_result_without_a_matching_record() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let (card_id, action_id) =
-        dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
-    // 外部把记录抹掉：这一回报从此没有归属。
-    std::fs::remove_file(service.state_dir.join("merge.attempt.json")).unwrap();
+        let reported = if case.ok { Some("thread-m1") } else { None };
+        let live = [facts("thread-m1", false, true)];
+        let no_live: [ThreadFacts; 0] = [];
+        service
+            .driver_step(
+                if case.ok { &live[..] } else { &no_live[..] },
+                &[launch_result(&action_id, case.ok, reported)],
+                None,
+                &no_caps(),
+            )
+            .unwrap();
 
-    service
-        .driver_step(
-            &[],
-            &[launch_result(&action_id, true, Some("thread-stale"))],
-            None,
-            &no_caps(),
-        )
-        .unwrap();
-
-    assert_eq!(
-        thread_of(&service, &card_id),
-        None,
-        "a stale ok must not attach a thread to the card"
-    );
-    assert!(
-        crate::merge_attempt::read(&service.state_dir)
-            .unwrap()
-            .is_none(),
-        "an unowned ok must not resurrect a safety record"
-    );
-}
-
-/// 记录已经被抹掉时到达的失败回报，仍然必须把名额还回去。
-///
-/// 没有这一步兜底，`merge_gate` 会永久卡在本进程手里：记录是 `merge_finish`
-/// 唯一的「还要等」依据，记录不在时它本来就该放门。
-#[test]
-fn standalone_merge_launch_failure_still_releases_the_gate_without_a_record() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let (_card_id, action_id) =
-        dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
-    std::fs::remove_file(service.state_dir.join("merge.attempt.json")).unwrap();
-
-    service
-        .driver_step(
-            &[],
-            &[launch_result(&action_id, false, None)],
-            None,
-            &no_caps(),
-        )
-        .unwrap();
-
-    assert!(
-        wait_until(|| matches!(
-            crate::merge_lock::acquire_with_holder(&service.state_dir, "other"),
-            Ok(crate::merge_lock::MergeAttempt::Granted(_))
-        )),
-        "a failed launch must hand the gate back even when its record is gone"
-    );
+        match case.expect {
+            Expect::AcceptedThenReleased => {
+                let accepted = crate::merge_attempt::read(&service.state_dir)
+                    .unwrap()
+                    .expect("the attempt stays on record");
+                assert_eq!(
+                    accepted.phase,
+                    crate::merge_attempt::MergePhase::Accepted,
+                    "{}",
+                    case.label
+                );
+                assert_eq!(
+                    accepted.thread_id.as_deref(),
+                    Some("thread-m1"),
+                    "{}",
+                    case.label
+                );
+                assert_eq!(
+                    thread_of(&service, &card_id).as_deref(),
+                    Some("thread-m1"),
+                    "{}",
+                    case.label
+                );
+                assert!(
+                    gate_held(&service),
+                    "{}: the gate is still held while the merge turn runs",
+                    case.label
+                );
+                // 卡片收尾、会话空闲 → 自动放门。
+                service.set_state(&card_id, CardState::Done, None).unwrap();
+                service
+                    .driver_step(&[facts("thread-m1", true, true)], &[], None, &no_caps())
+                    .unwrap();
+                assert!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .is_none(),
+                    "{}: a settled standalone merge must clear its attempt",
+                    case.label
+                );
+                assert!(
+                    !gate_held(&service),
+                    "{}: a settled standalone merge must hand the gate back",
+                    case.label
+                );
+            }
+            Expect::FailedClears => {
+                assert!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .is_none(),
+                    "{}: a failed launch must not leave a safety record behind",
+                    case.label
+                );
+                assert!(
+                    !gate_held(&service),
+                    "{}: a failed launch must clear its holder record",
+                    case.label
+                );
+                assert!(
+                    wait_until(|| matches!(
+                        crate::merge_lock::acquire_with_holder(&service.state_dir, "other"),
+                        Ok(crate::merge_lock::MergeAttempt::Granted(_))
+                    )),
+                    "{}: a failed launch must hand the gate back for the next merge",
+                    case.label
+                );
+            }
+            Expect::Ignored => {
+                assert_eq!(
+                    thread_of(&service, &card_id),
+                    None,
+                    "{}: an unowned result must not attach a thread to the card",
+                    case.label
+                );
+                assert!(
+                    crate::merge_attempt::read(&service.state_dir)
+                        .unwrap()
+                        .is_none(),
+                    "{}: an unowned result must not resurrect a safety record",
+                    case.label
+                );
+                if case.ok {
+                    // 成功回报不归本进程待办，什么都不碰；gate 的状态留给
+                    // 其它用例（失败的兜底才必须还门）。
+                } else {
+                    assert!(
+                        wait_until(|| matches!(
+                            crate::merge_lock::acquire_with_holder(&service.state_dir, "other"),
+                            Ok(crate::merge_lock::MergeAttempt::Granted(_))
+                        )),
+                        "{}: a failed launch must hand the gate back even when its record is gone",
+                        case.label
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -3506,55 +3439,6 @@ fn a_busy_original_session_does_not_take_the_gate() {
 }
 
 #[test]
-fn merge_cancel_returns_a_queued_card_to_awaiting_merge() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, source) = service_with_awaiting_card(&project);
-    git_run(&project, &["branch", &source]);
-    service.merge_request("card-1").unwrap();
-    assert_eq!(state_of(&service, "card-1"), "merge_queued");
-    service.merge_cancel("card-1").unwrap();
-    assert_eq!(state_of(&service, "card-1"), "awaiting_merge");
-    let card = service.list()["cards"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|card| card["id"] == "card-1")
-        .cloned()
-        .unwrap();
-    assert!(
-        card["merge_queued_at"].is_null(),
-        "the timestamp must be cleared too"
-    );
-}
-
-/// 已经开跑的合并不能再退：那会与一个正在跑的回合打架（spec §4.2）。
-#[test]
-fn merge_cancel_refuses_a_card_that_is_already_running_the_merge() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let (service, source) = service_with_awaiting_card(&project);
-    git_run(&project, &["branch", &source]);
-    service.merge_request("card-1").unwrap();
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    let error = service.merge_cancel("card-1").unwrap_err();
-    assert!(error.contains("merge_queued"), "{error}");
-}
-
-#[test]
-fn merge_request_rejects_an_unknown_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    assert!(matches!(
-        service.merge_request("nope").unwrap(),
-        MergeRequest::Denied(_)
-    ));
-}
-
-#[test]
 fn a_write_through_with_board_is_visible_to_the_service_list() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("state");
@@ -3625,84 +3509,73 @@ fn driver_step_launches_the_head_of_the_queue_when_a_slot_is_free() {
     assert_eq!(state_of(&service, "card-2"), "queued", "一拍只走一张");
 }
 
-/// 开关**关掉**时：一拍不派活，但仍然照常观测与落账。
-///
-/// 这是用户要求的核心行为——「开关关闭只观察不派发」。两条都要钉住：
-/// ① 没有动作；② 回报不被丢弃（否则宿主会每拍重发同一批）。
-///
-/// 关闭走全局偏好层（`<home>/.yi-agent/preferences.json`）：看板已转正，
-/// 不再有宿主 `flags.json` 这一层。
+/// 开关偏好三层（全局 / 项目 / 默认开）的同构分支表：`driver_step` 的
+/// 唯一区别就是「这一拍派不派」；关掉时卡留在队里、tick 序号照常推进。
 #[test]
-fn a_closed_switch_stops_dispatch_but_still_records_the_tick() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    // 在隔离的全局层写 false，显式暂停推进。
-    std::fs::write(
-        dir.path().join("home/.yi-agent/preferences.json"),
-        r#"{"superpowers_kanban":false}"#,
-    )
-    .unwrap();
-
-    let action = service.driver_step(&[], &[], None, &no_caps()).unwrap();
-    assert!(action.is_none(), "关掉的开关必须一拍都不派");
-    assert_eq!(
-        state_of(&service, "card-1"),
-        "queued",
-        "卡片必须留在队里，不能被认领"
-    );
-    // 观测与序号照常推进：这一拍确实被处理了，只是没有调度。
-    assert_eq!(
-        service.lock().driver_tick_seq,
-        1,
-        "关掉开关也要推进 tick 序号，否则排障时看不出'这一拍到底跑没跑'"
-    );
-}
-
-/// 默认（两层偏好都没写）就必须派出同一张卡——与上一条构成对照，证明
-/// "关掉不派"不是因为别的什么原因（比如依赖缺失或名额不足）导致的假象，
-/// 同时钉住「默认开启」这条转正后的新契约。
-#[test]
-fn the_default_switch_dispatches_the_same_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-
-    let action = service.driver_step(&[], &[], None, &no_caps()).unwrap();
-    assert!(action.is_some(), "两层都未设置时默认开启，必须能派出");
-    assert_eq!(state_of(&service, "card-1"), "running");
-}
-
-/// 项目层显式关掉时，即使全局层显式开着也不派——项目层仍是
-/// "这个项目干不干活"的更细闸门，且优先于默认开启与全局层。
-#[test]
-fn a_project_layer_off_wins_over_the_default_and_global_layer() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    // 全局层显式开（证明结论不是"全局缺失 → 默认开"带来的）。
-    std::fs::write(
-        dir.path().join("home/.yi-agent/preferences.json"),
-        r#"{"superpowers_kanban":true}"#,
-    )
-    .unwrap();
-    // 项目层显式关，必须压过全局层。
-    std::fs::write(
-        dir.path().join(".yi-agent/preferences.json"),
-        r#"{"superpowers_kanban":false}"#,
-    )
-    .unwrap();
-
-    assert!(
-        service
-            .driver_step(&[], &[], None, &no_caps())
-            .unwrap()
-            .is_none(),
-        "项目层关着就不该派，即使全局层开着"
-    );
+fn switch_preference_layers_are_table_driven() {
+    #[derive(Clone, Copy)]
+    enum Setup {
+        GlobalOff,
+        Default,
+        ProjectOffOverGlobalOn,
+    }
+    let cases = [
+        (
+            "global off stops dispatch but still records the tick",
+            Setup::GlobalOff,
+            false,
+        ),
+        (
+            "default switch dispatches the same card",
+            Setup::Default,
+            true,
+        ),
+        (
+            "project-layer off wins over the default and the global layer",
+            Setup::ProjectOffOverGlobalOn,
+            false,
+        ),
+    ];
+    for (label, setup, expect_launch) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        match setup {
+            Setup::GlobalOff => {
+                std::fs::write(
+                    dir.path().join("home/.yi-agent/preferences.json"),
+                    r#"{"superpowers_kanban":false}"#,
+                )
+                .unwrap();
+            }
+            Setup::Default => {}
+            Setup::ProjectOffOverGlobalOn => {
+                std::fs::write(
+                    dir.path().join("home/.yi-agent/preferences.json"),
+                    r#"{"superpowers_kanban":true}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.path().join(".yi-agent/preferences.json"),
+                    r#"{"superpowers_kanban":false}"#,
+                )
+                .unwrap();
+            }
+        }
+        let action = service.driver_step(&[], &[], None, &no_caps()).unwrap();
+        assert_eq!(action.is_some(), expect_launch, "{label}: {action:?}");
+        if expect_launch {
+            assert_eq!(state_of(&service, "card-1"), "running", "{label}");
+        } else {
+            assert_eq!(state_of(&service, "card-1"), "queued", "{label}");
+            assert_eq!(
+                service.lock().driver_tick_seq,
+                1,
+                "{label}: a closed switch still advances the tick sequence"
+            );
+        }
+    }
 }
 
 /// launch 必须带上**归属**（会话所属项目根 + 卡片句柄），否则被驱动会话在
@@ -3790,116 +3663,202 @@ fn driver_step_leaves_a_running_card_alone_while_its_session_is_not_idle() {
     assert_eq!(card["session_observation"], "unknown");
 }
 
-/// 一拍完整的「Launch → 回报」：绑定还没落盘时，观测旁路就已经记下了这个
-/// 会话。
-///
-/// 顺序是安全性质：`related_thread_ids` 会把命中本进程待办的成功回报 ID
-/// 纳入本拍范围，而保存发生在消费之前，所以同一拍的 `list` 就看得到
-/// `loaded`。反过来（先消费再保存），这里会看到 `unknown`。
+/// 观测旁路只认「归属明确」的动作结果（同构分支：同一套
+/// `driver_step_with_loaded` 夹具，只差结果带回来的 action_id / thread_id）：
+/// - 陌生 action_id 带来的会话不进旁路；
+/// - 续跑回报带回的 thread 与派发身份不一致 → 不写新绑定，卡自己的绑定仍在
+///   观测范围内；
+/// - 命中待办的成功回报在绑定落盘前就把会话带进观测范围（`loaded`），同批
+///   结果再来一次时待办已摘除，不得重新生效。
 #[test]
-fn kanban_observation_observes_a_launch_before_the_binding_lands() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let claim = service.next_launch(1, at()).unwrap().unwrap();
-    // 手写一条待办，模拟 `driver_step` 刚刚交出这个 launch。
-    service.remember_pending(
-        "act-1",
-        &yi_agent_kanban_core::card::CardId::new(claim.card_id.clone()),
-        PendingKind::Launch,
-    );
-    let result = DriverResult {
-        action_id: "act-1".to_string(),
-        ok: true,
-        thread_id: Some("thread-9".to_string()),
-        error: None,
-        error_code: None,
-    };
-    service
-        .driver_step_with_loaded(
-            &loaded_input(&["thread-9"]),
-            std::slice::from_ref(&result),
-            Some(1),
-            &no_caps(),
-        )
-        .unwrap();
-    assert_eq!(thread_of(&service, "card-1").as_deref(), Some("thread-9"));
-    assert_eq!(
-        service.list()["cards"][0]["session_observation"],
-        "loaded",
-        "绑定落盘前就该被观测到"
-    );
-
-    // 同一批回报再来一次：待办已摘除，不得重新生效，也不得写旁路。
-    let before = std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap();
-    service
-        .driver_step_with_loaded(&loaded_input(&[]), &[result], Some(1), &no_caps())
-        .unwrap();
-    let after = std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap();
-    assert_ne!(before, after, "本拍的完整快照仍然会推进观测时间");
-    assert_eq!(
-        service.list()["cards"][0]["session_observation"],
-        "not_loaded",
-        "重复回报不再把 ID 带进本拍范围"
-    );
+fn observation_sidecar_only_admits_owned_action_results() {
+    #[derive(Clone, Copy)]
+    enum Setup {
+        Stranger,
+        ResumeWrongThread,
+        OwnedLaunchRedelivered,
+    }
+    let cases = [
+        ("a stranger action id is ignored", Setup::Stranger),
+        (
+            "a resume reporting another thread is rejected",
+            Setup::ResumeWrongThread,
+        ),
+        (
+            "an owned launch is observed before the binding lands, once",
+            Setup::OwnedLaunchRedelivered,
+        ),
+    ];
+    for (label, setup) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        match setup {
+            Setup::Stranger => {
+                let result = DriverResult {
+                    action_id: "act-stranger".to_string(),
+                    ok: true,
+                    thread_id: Some("thread-foreign".to_string()),
+                    error: None,
+                    error_code: None,
+                };
+                service
+                    .driver_step_with_loaded(&loaded_input(&[]), &[result], None, &no_caps())
+                    .unwrap();
+                assert!(
+                    !crate::observation::load(&service.state_dir)
+                        .threads
+                        .contains_key("thread-foreign"),
+                    "{label}: a stranger action must not write into this project's sidecar"
+                );
+            }
+            Setup::ResumeWrongThread => {
+                service.mark_running("card-1", "thread-1").unwrap();
+                service.remember_pending_with_resume(
+                    "act-resume",
+                    &yi_agent_kanban_core::card::CardId::new("card-1"),
+                    PendingKind::ResumeForMerge,
+                    "thread-1",
+                );
+                let result = DriverResult {
+                    action_id: "act-resume".to_string(),
+                    ok: true,
+                    thread_id: Some("thread-elsewhere".to_string()),
+                    error: None,
+                    error_code: None,
+                };
+                service
+                    .driver_step_with_loaded(&loaded_input(&[]), &[result], None, &no_caps())
+                    .unwrap();
+                let file = crate::observation::load(&service.state_dir);
+                assert!(
+                    !file.threads.contains_key("thread-elsewhere"),
+                    "{label}: a foreign resume id must not be recorded"
+                );
+                assert!(
+                    file.threads.contains_key("thread-1"),
+                    "{label}: the card's own binding stays observed"
+                );
+            }
+            Setup::OwnedLaunchRedelivered => {
+                let claim = service.next_launch(1, at()).unwrap().unwrap();
+                service.remember_pending(
+                    "act-1",
+                    &yi_agent_kanban_core::card::CardId::new(claim.card_id.clone()),
+                    PendingKind::Launch,
+                );
+                let result = DriverResult {
+                    action_id: "act-1".to_string(),
+                    ok: true,
+                    thread_id: Some("thread-9".to_string()),
+                    error: None,
+                    error_code: None,
+                };
+                service
+                    .driver_step_with_loaded(
+                        &loaded_input(&["thread-9"]),
+                        std::slice::from_ref(&result),
+                        Some(1),
+                        &no_caps(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    thread_of(&service, "card-1").as_deref(),
+                    Some("thread-9"),
+                    "{label}"
+                );
+                assert_eq!(
+                    service.list()["cards"][0]["session_observation"],
+                    "loaded",
+                    "{label}: the session is observed before the binding lands"
+                );
+                // 同一批回报再来一次：待办已摘除，不得重新生效。
+                let before =
+                    std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap();
+                service
+                    .driver_step_with_loaded(&loaded_input(&[]), &[result], Some(1), &no_caps())
+                    .unwrap();
+                let after =
+                    std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap();
+                assert_ne!(
+                    before, after,
+                    "{label}: this tick's complete snapshot still advances the observation time"
+                );
+                assert_eq!(
+                    service.list()["cards"][0]["session_observation"],
+                    "not_loaded",
+                    "{label}: a redelivered result must not bring the id back into range"
+                );
+            }
+        }
+    }
 }
 
-/// 陌生 `action_id` 带回的会话不进旁路：宿主手里可能有别的项目的动作 id，
-/// 照单全收就把无关会话写进了本项目。
+/// 观测前置读取失败的两种同构拒绝（坏 `merge.attempt.json` / 坏 `board.json`）：
+/// 整拍拒绝（回报未消费），且发生在任何落盘之前——观测文件都不该被改写或创建。
 #[test]
-fn kanban_observation_ignores_a_stranger_action_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let result = DriverResult {
-        action_id: "act-stranger".to_string(),
-        ok: true,
-        thread_id: Some("thread-foreign".to_string()),
-        error: None,
-        error_code: None,
-    };
-    service
-        .driver_step_with_loaded(&loaded_input(&[]), &[result], None, &no_caps())
-        .unwrap();
-    let file = crate::observation::load(&service.state_dir);
-    assert!(
-        !file.threads.contains_key("thread-foreign"),
-        "陌生动作带来的会话不得落进本项目旁路"
-    );
-}
-
-/// 续跑回报带回的 ID 必须**等于**派发身份；串线的 ID 不建立新绑定。
-#[test]
-fn kanban_observation_rejects_a_resume_with_the_wrong_thread() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.mark_running("card-1", "thread-1").unwrap();
-    service.remember_pending_with_resume(
-        "act-resume",
-        &yi_agent_kanban_core::card::CardId::new("card-1"),
-        PendingKind::ResumeForMerge,
-        "thread-1",
-    );
-    let result = DriverResult {
-        action_id: "act-resume".to_string(),
-        ok: true,
-        thread_id: Some("thread-elsewhere".to_string()),
-        error: None,
-        error_code: None,
-    };
-    service
-        .driver_step_with_loaded(&loaded_input(&[]), &[result], None, &no_caps())
-        .unwrap();
-    let file = crate::observation::load(&service.state_dir);
-    assert!(
-        !file.threads.contains_key("thread-elsewhere"),
-        "串线的续跑 ID 不能写进旁路"
-    );
-    assert!(
-        file.threads.contains_key("thread-1"),
-        "卡自己的绑定仍在观测范围内"
-    );
+fn observation_precondition_corruption_is_rejected_before_any_effect() {
+    #[derive(Clone, Copy)]
+    enum Corrupt {
+        Attempt,
+        Board,
+    }
+    for (label, corrupt) in [
+        (
+            "a corrupt attempt record rejects the tick before any effect",
+            Corrupt::Attempt,
+        ),
+        (
+            "a corrupt board rejects the tick before saving",
+            Corrupt::Board,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        let mut before = None;
+        if matches!(corrupt, Corrupt::Attempt) {
+            let claim = service.next_launch(1, at()).unwrap().unwrap();
+            service.mark_running(&claim.card_id, "thread-1").unwrap();
+            service
+                .driver_step(&[facts("thread-1", false, true)], &[], Some(1), &no_caps())
+                .unwrap();
+            assert_eq!(service.lock().leases.len(), 1, "{label}");
+            std::fs::write(
+                service.state_dir.join(crate::merge_attempt::ATTEMPT_FILE),
+                "{ not json",
+            )
+            .unwrap();
+            before =
+                Some(std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap());
+        } else {
+            std::fs::write(service.state_dir.join("board.json"), "{ not json").unwrap();
+        }
+        let error = service
+            .driver_step(&[facts("thread-1", false, true)], &[], Some(1), &no_caps())
+            .unwrap_err();
+        assert!(error.contains("corrupt"), "{label}: {error}");
+        match corrupt {
+            Corrupt::Attempt => {
+                assert_eq!(
+                    service.lock().leases.len(),
+                    1,
+                    "{label}: leases must not move"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap(),
+                    before.unwrap(),
+                    "{label}: the sidecar is written after the precondition"
+                );
+            }
+            Corrupt::Board => {
+                assert!(
+                    !service.state_dir.join("observations.json").exists(),
+                    "{label}: a failed precondition must not leave half an observation file"
+                );
+            }
+        }
+    }
 }
 
 /// 已受理（`Accepted`）那一拍就算 idle 也**不放**门：同一份请求里的 idle
@@ -4221,44 +4180,6 @@ fn kanban_observation_zero_budget_still_adopts_exactly_one_lease() {
     }
 }
 
-/// 坏 journal：整拍**前置拒绝**（回报未消费），租约保持原样。
-///
-/// 为什么不「跳过合并、照常派发」：读不懂的记录说明门的归属不可知。这一拍
-/// 仍然可以派新会话，但一旦派了，宿主就会认为上一批 results 已送达；而
-/// 我们其实连「那次合并到底交没交出去」都答不上来。
-#[test]
-fn kanban_observation_corrupt_attempt_is_rejected_before_any_effect() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let claim = service.next_launch(1, at()).unwrap().unwrap();
-    service.mark_running(&claim.card_id, "thread-1").unwrap();
-    service
-        .driver_step(&[facts("thread-1", false, true)], &[], Some(1), &no_caps())
-        .unwrap();
-    assert_eq!(service.lock().leases.len(), 1);
-    std::fs::write(
-        service.state_dir.join(crate::merge_attempt::ATTEMPT_FILE),
-        "{ not json",
-    )
-    .unwrap();
-    let before = std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap();
-    let error = service
-        .driver_step(&[facts("thread-1", false, true)], &[], Some(1), &no_caps())
-        .unwrap_err();
-    assert!(error.contains("corrupt"), "{error}");
-    assert_eq!(
-        service.lock().leases.len(),
-        1,
-        "坏记录不得导致租约被提前释放"
-    );
-    assert_eq!(
-        std::fs::read_to_string(service.state_dir.join("observations.json")).unwrap(),
-        before,
-        "前置拒绝发生在保存之前"
-    );
-}
-
 /// 观测落盘失败时**整拍不生效**：不消费回报、不推进序号、不动租约。
 ///
 /// 用目录占据临时文件名让 `fs::write` 明确失败（不用 chmod：root／ACL
@@ -4339,161 +4260,180 @@ fn kanban_observation_save_failure_consumes_nothing() {
     assert!(service.lock().pending_actions.is_empty());
 }
 
-/// 坏 board：同样在前置阶段拒绝，观测文件都不该被创建或改写。
+/// 会话观测 → 槽位账本的边界表（同构场景：同一套「一张 running 的 card-1 +
+/// 可选排队 card-2」夹具，只差观测事实与卡态）：会话 idle 永不改卡态（核心
+/// 误报回归锁）、宿主忘了会话也不改卡态、对已完成（done）卡而言活会话仍占
+/// 名额 / 忙会话继续占 / 只有明确 idle 才归还并让排队的下一张同拍启动。
 #[test]
-fn kanban_observation_corrupt_board_is_rejected_before_saving() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    std::fs::write(service.state_dir.join("board.json"), "{ not json").unwrap();
-    let error = service
-        .driver_step_with_loaded(&loaded_input(&[]), &[], None, &no_caps())
-        .unwrap_err();
-    assert!(error.contains("corrupt"), "{error}");
-    assert!(
-        !service.state_dir.join("observations.json").exists(),
-        "前置读取失败不得留下半份观测"
-    );
-}
-
-/// 会话空闲**不再**等于「跑完了」：一张 running 卡在会话 idle 时状态必须
-/// 原样不动。这是误报的核心回归锁。
-#[test]
-fn an_idle_session_never_changes_a_running_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let claim = service.next_launch(1, at()).unwrap().unwrap();
-    service.mark_running(&claim.card_id, "thread-1").unwrap();
-    let threads = vec![facts("thread-1", true, true)];
-    assert!(
-        service
-            .driver_step(&threads, &[], None, &no_caps())
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(state_of(&service, "card-1"), "running");
-}
-
-/// 宿主重启后它什么都不记得：卡也**不得**降级，只标 stale。
-#[test]
-fn a_session_the_host_forgot_never_changes_the_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let claim = service.next_launch(1, at()).unwrap().unwrap();
-    service.mark_running(&claim.card_id, "thread-1").unwrap();
-    assert!(
-        service
-            .driver_step(&[], &[], None, &no_caps())
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(state_of(&service, "card-1"), "running");
-}
-
-/// 并发按**活会话**计：一张卡被模型标了 done，但会话还活着，仍占名额。
-#[test]
-fn a_live_session_keeps_its_slot_even_after_the_card_is_done() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    one_slot_only(&service);
-
-    let claim = service.next_launch(1, at()).unwrap().unwrap();
-    service.mark_running(&claim.card_id, "thread-1").unwrap();
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    // 会话仍活着 → 名额继续占着，第二张起不来。
-    let threads = vec![facts("thread-1", false, true)];
-    assert!(
-        service
-            .driver_step(&threads, &[], None, &no_caps())
-            .unwrap()
-            .is_none()
-    );
-    // 会话死了 → 名额归还，第二张起得来。
-    let threads = vec![facts("thread-1", false, false)];
-    assert!(
-        wait_until(|| service
-            .driver_step(&threads, &[], None, &no_caps())
-            .unwrap()
-            .is_some_and(|action| matches!(
-                action,
-                DriverAction::Launch { ref card_id, .. } if card_id == "card-2"
-            ))),
-        "the slot frees for card-2"
-    );
-}
-
-/// 本次 bug 的核心回归：卡片已经 `done`，会话仍留在宿主热表里
-/// （`session_observation == "loaded"`），但早已空闲——它不得再占全局槽位，
-/// 排队卡本拍就该拿到唯一的名额。
-///
-/// 关键是「展示态」与「并发口径」解耦：`loaded` 照旧展示，租约却要还。
-#[test]
-fn done_card_with_loaded_idle_session_releases_its_slot_for_queued_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    one_slot_only(&service);
-
-    let claim = service.next_launch(1, at()).unwrap().unwrap();
-    assert_eq!(claim.card_id, "card-1");
-    service.mark_running(&claim.card_id, "thread-1").unwrap();
-    service.set_state("card-1", CardState::Done, None).unwrap();
-    assert_eq!(service.lock().leases.len(), 1, "the launch holds the slot");
-
-    // 宿主仍在热表里带着这个会话，但它已空闲（没有活跃回合）。
-    let action = service
-        .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(0), &no_caps())
-        .unwrap();
-
-    assert_eq!(
-        crate::observation::load(&service.state_dir).threads["thread-1"].presentation(),
-        crate::observation::SessionObservation::Loaded,
-        "the idle session is still recorded as loaded; the slot release is separate"
-    );
-    assert!(
-        matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-2"),
-        "the released slot must let the queued card start in the same tick: {action:?}"
-    );
-}
-
-/// 安全不变量：卡片已 `done`，但会话还在跑回合（`idle: false`）——名额必须
-/// 继续算在它头上，直到下一拍观测到它空闲。否则同一时刻会超发一个并发位。
-#[test]
-fn done_card_with_loaded_busy_session_still_keeps_its_slot_until_idle() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    one_slot_only(&service);
-
-    let claim = service.next_launch(1, at()).unwrap().unwrap();
-    service.mark_running(&claim.card_id, "thread-1").unwrap();
-    service.set_state("card-1", CardState::Done, None).unwrap();
-
-    // 会话仍在烧 token：唯一名额还是它的，card-2 起不来。
-    let action = service
-        .driver_step_with_loaded(&loaded_busy_input(&["thread-1"]), &[], Some(1), &no_caps())
-        .unwrap();
-    assert!(
-        action.is_none(),
-        "a busy session must keep the slot even though the card is done: {action:?}"
-    );
-    assert_eq!(service.lock().leases.len(), 1);
-    assert_eq!(state_of(&service, "card-2"), "queued");
-
-    // 下一拍会话空闲：名额归还，card-2 立即启动。
-    let action = service
-        .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(0), &no_caps())
-        .unwrap();
-    assert!(
-        matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-2"),
-        "once the session is idle the slot frees for card-2: {action:?}"
-    );
+fn session_observation_and_slot_accounting_are_table_driven() {
+    /// 这一行自己驱动一或多拍，返回最后一步拿到的行动。
+    type Run = fn(&BoardService) -> Option<DriverAction>;
+    struct Case {
+        label: &'static str,
+        card_done: bool,
+        enqueue_second: bool,
+        one_slot: bool,
+        /// 返回的最后一步是否必须恰好启动 `card-2`（`None` = 不检查）。
+        last_launches_second: Option<bool>,
+        stale: Option<bool>,
+        observation: Option<&'static str>,
+        run: Run,
+    }
+    let cases = [
+        Case {
+            label: "an idle session never changes a running card",
+            card_done: false,
+            enqueue_second: false,
+            one_slot: false,
+            last_launches_second: Some(false),
+            stale: Some(false),
+            observation: None,
+            run: |service| {
+                let threads = [facts("thread-1", true, true)];
+                service
+                    .driver_step(&threads, &[], None, &no_caps())
+                    .unwrap()
+            },
+        },
+        Case {
+            label: "a session the host forgot never changes the card",
+            card_done: false,
+            enqueue_second: false,
+            one_slot: false,
+            last_launches_second: Some(false),
+            stale: Some(false),
+            observation: Some("unknown"),
+            run: |service| service.driver_step(&[], &[], None, &no_caps()).unwrap(),
+        },
+        Case {
+            label: "a live session keeps its slot even after the card is done",
+            card_done: true,
+            enqueue_second: true,
+            one_slot: true,
+            last_launches_second: Some(true),
+            stale: None,
+            observation: None,
+            run: |service| {
+                // 会话仍活着 → 名额继续占着，第二张起不来。
+                let action = service
+                    .driver_step(&[facts("thread-1", false, true)], &[], None, &no_caps())
+                    .unwrap();
+                assert!(
+                    action.is_none(),
+                    "a live session keeps the slot: {action:?}"
+                );
+                // 会话死了 → 名额归还，第二张起得来。
+                let threads = [facts("thread-1", false, false)];
+                let mut last = None;
+                assert!(
+                    wait_until(|| {
+                        last = service
+                            .driver_step(&threads, &[], None, &no_caps())
+                            .unwrap();
+                        last.as_ref().is_some_and(|action| {
+                            matches!(
+                                action,
+                                DriverAction::Launch { card_id, .. } if card_id == "card-2"
+                            )
+                        })
+                    }),
+                    "the slot frees for card-2"
+                );
+                last
+            },
+        },
+        Case {
+            label: "a done card with a loaded idle session releases its slot in the same tick",
+            card_done: true,
+            enqueue_second: true,
+            one_slot: true,
+            last_launches_second: Some(true),
+            stale: None,
+            observation: None,
+            run: |service| {
+                let action = service
+                    .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(0), &no_caps())
+                    .unwrap();
+                assert_eq!(
+                    crate::observation::load(&service.state_dir).threads["thread-1"].presentation(),
+                    crate::observation::SessionObservation::Loaded,
+                    "the idle session is still recorded as loaded; the slot release is separate"
+                );
+                Some(action.expect("the released slot must let the queued card start"))
+            },
+        },
+        Case {
+            label: "a done card with a loaded busy session keeps its slot until idle",
+            card_done: true,
+            enqueue_second: true,
+            one_slot: true,
+            last_launches_second: Some(true),
+            stale: None,
+            observation: None,
+            run: |service| {
+                // 会话仍在烧 token：唯一名额还是它的。
+                let action = service
+                    .driver_step_with_loaded(
+                        &loaded_busy_input(&["thread-1"]),
+                        &[],
+                        Some(1),
+                        &no_caps(),
+                    )
+                    .unwrap();
+                assert!(
+                    action.is_none(),
+                    "a busy session must keep the slot even though the card is done: {action:?}"
+                );
+                assert_eq!(service.lock().leases.len(), 1);
+                assert_eq!(state_of(service, "card-2"), "queued");
+                // 下一拍会话空闲：名额归还，card-2 立即启动。
+                service
+                    .driver_step_with_loaded(&loaded_input(&["thread-1"]), &[], Some(0), &no_caps())
+                    .unwrap()
+            },
+        },
+    ];
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        if case.enqueue_second {
+            service.enqueue_card_for_test("card-2");
+        }
+        if case.one_slot {
+            one_slot_only(&service);
+        }
+        if case.card_done {
+            let claim = service.next_launch(1, at()).unwrap().unwrap();
+            assert_eq!(claim.card_id, "card-1", "{}", case.label);
+            service.mark_running(&claim.card_id, "thread-1").unwrap();
+            service.set_state("card-1", CardState::Done, None).unwrap();
+        } else {
+            service.mark_running("card-1", "thread-1").unwrap();
+        }
+        let last = (case.run)(&service);
+        if let Some(should_launch) = case.last_launches_second {
+            let is_second = matches!(
+                last,
+                Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-2"
+            );
+            assert_eq!(is_second, should_launch, "{}: {last:?}", case.label);
+        }
+        let expected_state = if case.card_done { "done" } else { "running" };
+        assert_eq!(
+            state_of(&service, "card-1"),
+            expected_state,
+            "{}",
+            case.label
+        );
+        let card = listed_card(&service, "card-1");
+        if let Some(stale) = case.stale {
+            assert_eq!(card["stale"], stale, "{}", case.label);
+        }
+        if let Some(observation) = case.observation {
+            assert_eq!(card["session_observation"], observation, "{}", case.label);
+        }
+    }
 }
 
 /// 合并队列不得被「已空闲的旧卡」挡住：`promote_merge_queue` 之前必须先
@@ -4851,97 +4791,107 @@ fn driver_step_marks_the_card_running_from_a_launch_result() {
     );
 }
 
-/// launch 失败回报 → 卡 `failed`（原因取 `error`）**并让出名额**：
-/// 失败的启动是可恢复的，不是死胡同。
+/// 启动失败回报的三条同构路径（同一套「启动一张卡 → 回报失败 → 断死因」夹具）：
+/// `driver_step` 收到 `ok:false` 的回报把卡标 failed 并把名额让给队里下一张；
+/// 没带 `error` 时也要有兜底判词；`board.release` 通路同样要把原因落到卡上。
 #[test]
-fn driver_step_fails_the_card_when_a_launch_result_reports_an_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    service.enqueue_card_for_test("card-2");
-    let DriverAction::Launch { action_id, .. } = launched(&service) else {
-        panic!("expected a launch");
-    };
-
-    let result = DriverResult {
-        action_id,
-        ok: false,
-        thread_id: None,
-        error: Some("worktree not found".to_string()),
-        error_code: None,
-    };
-    // 同一拍就把名额让出来给队里下一张：失败的启动不是死胡同。
-    let next = service
-        .driver_step(&[], &[result], None, &no_caps())
-        .unwrap()
-        .expect("the freed slot goes to the next card");
-    assert!(
-        matches!(next, DriverAction::Launch { ref card_id, .. } if card_id == "card-2"),
-        "{next:?}"
-    );
-    assert_eq!(state_of(&service, "card-1"), "failed");
-    assert_eq!(state_of(&service, "card-2"), "running", "认领即 running");
-    // spec §4.6：「失败 → 卡 `failed`（原因取 `error`）」。原因必须**可读**——
-    // 经 `list` 落到卡片上，而不是只出现在 daemon 的 stderr 里（人问的是
-    // 「这张卡为什么失败」）。
-    assert_eq!(
-        detail_of(&service, "card-1").as_deref(),
-        Some("worktree not found"),
-        "失败原因取回报的 `error`，且经 list 可读"
-    );
-    assert_eq!(
-        detail_of(&service, "card-2"),
-        None,
-        "刚交出去、还在跑的卡不该挂着别人的判词"
-    );
-}
-
-/// 回报 `ok:false` 却没带 `error`：仍要有话说（兜底判词），不能留一张
-/// 「失败了但说不出为什么」的卡。
-#[test]
-fn a_launch_failure_without_a_reason_still_records_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let DriverAction::Launch { action_id, .. } = launched(&service) else {
-        panic!("expected a launch");
-    };
-
-    let result = DriverResult {
-        action_id,
-        ok: false,
-        thread_id: None,
-        error: None,
-        error_code: None,
-    };
-    service
-        .driver_step(&[], &[result], None, &no_caps())
-        .unwrap();
-
-    assert_eq!(state_of(&service, "card-1"), "failed");
-    assert_eq!(
-        detail_of(&service, "card-1").as_deref(),
-        Some("launch failed")
-    );
-}
-
-/// `board.release` 与 CMD 启动通路是同一处旧缺口（启动没成 → `failed`）：它的
-/// `detail` 也必须落到卡片上，否则「为什么失败」在这条通路上照样无人可答。
-/// （该方法的去留见 `BoardService::release` 上的说明：spec §6 保留它。）
-#[test]
-fn release_records_the_detail_it_was_given() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-    let claim = service.next_launch(1, at()).unwrap().unwrap();
-    service
-        .release(&claim.card_id, "thread/start failed")
-        .unwrap();
-    assert_eq!(state_of(&service, "card-1"), "failed");
-    assert_eq!(
-        detail_of(&service, "card-1").as_deref(),
-        Some("thread/start failed")
-    );
+fn launch_failure_paths_always_record_a_readable_reason() {
+    #[derive(Clone, Copy)]
+    enum Path {
+        ResultWithError,
+        ResultWithoutReason,
+        ReleaseMethod,
+    }
+    for (label, path) in [
+        (
+            "a launch result error fails the card and frees the slot",
+            Path::ResultWithError,
+        ),
+        (
+            "a launch failure without a reason still records one",
+            Path::ResultWithoutReason,
+        ),
+        (
+            "release records the detail it was given",
+            Path::ReleaseMethod,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        match path {
+            Path::ResultWithError => {
+                service.enqueue_card_for_test("card-2");
+                let DriverAction::Launch { action_id, .. } = launched(&service) else {
+                    panic!("{label}: expected a launch");
+                };
+                let result = DriverResult {
+                    action_id,
+                    ok: false,
+                    thread_id: None,
+                    error: Some("worktree not found".to_string()),
+                    error_code: None,
+                };
+                let next = service
+                    .driver_step(&[], &[result], None, &no_caps())
+                    .unwrap()
+                    .expect("the freed slot goes to the next card");
+                assert!(
+                    matches!(next, DriverAction::Launch { ref card_id, .. } if card_id == "card-2"),
+                    "{label}: {next:?}"
+                );
+                assert_eq!(state_of(&service, "card-1"), "failed", "{label}");
+                assert_eq!(
+                    state_of(&service, "card-2"),
+                    "running",
+                    "{label}: 认领即 running"
+                );
+                assert_eq!(
+                    detail_of(&service, "card-1").as_deref(),
+                    Some("worktree not found"),
+                    "{label}: the failure reason comes from the result's error"
+                );
+                assert_eq!(
+                    detail_of(&service, "card-2"),
+                    None,
+                    "{label}: a freshly launched card must not carry someone else's verdict"
+                );
+            }
+            Path::ResultWithoutReason => {
+                let DriverAction::Launch { action_id, .. } = launched(&service) else {
+                    panic!("{label}: expected a launch");
+                };
+                let result = DriverResult {
+                    action_id,
+                    ok: false,
+                    thread_id: None,
+                    error: None,
+                    error_code: None,
+                };
+                service
+                    .driver_step(&[], &[result], None, &no_caps())
+                    .unwrap();
+                assert_eq!(state_of(&service, "card-1"), "failed", "{label}");
+                assert_eq!(
+                    detail_of(&service, "card-1").as_deref(),
+                    Some("launch failed"),
+                    "{label}"
+                );
+            }
+            Path::ReleaseMethod => {
+                let claim = service.next_launch(1, at()).unwrap().unwrap();
+                service
+                    .release(&claim.card_id, "thread/start failed")
+                    .unwrap();
+                assert_eq!(state_of(&service, "card-1"), "failed", "{label}");
+                assert_eq!(
+                    detail_of(&service, "card-1").as_deref(),
+                    Some("thread/start failed"),
+                    "{label}"
+                );
+            }
+        }
+    }
 }
 
 /// worktree 建不出来时 `next_launch` 自己把卡记为 `failed`：那条原因同样
@@ -5020,47 +4970,23 @@ fn driver_step_ignores_a_redelivered_launch_result() {
     );
 }
 
-/// 交出的动作 JSON 就是跨进程契约：字段名与宿主逐字对齐，且**不含** `card_id`
-/// （宿主不认识看板，spec D3）。
-#[test]
-fn the_driver_action_json_uses_the_agreed_field_names() {
-    let launch = DriverAction::Launch {
-        action_id: "act-1".to_string(),
-        card_id: "card-1".to_string(),
-        workdir: PathBuf::from("/w/card-1"),
-        title: "看板 · a.spec".to_string(),
-        objective: "objective".to_string(),
-        driver_project: "/proj".to_string(),
-        driver_ref: "card-1".to_string(),
-        env: vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
-    };
-    let value = launch.to_json();
-    assert_eq!(value["action_id"], "act-1");
-    assert_eq!(value["kind"], "launch");
-    assert_eq!(value["workdir"], "/w/card-1");
-    assert_eq!(value["title"], "看板 · a.spec");
-    assert_eq!(value["objective"], "objective");
-    assert!(value.get("card_id").is_none(), "{value}");
-    assert_eq!(
-        value["env"]["SUPERPOWERS_KANBAN_CARD"], "card-1",
-        "插件自己决定要注入的键，宿主只透传: {value}"
-    );
-}
-
 /// 宿主与插件共用的 `driver/next` 契约（**与宿主 `session_driver.rs` 的测试读
 /// 同一份公共夹具**，位于 `contracts/fixtures/`）。
 ///
-/// 这里钉住插件这一侧的两件事：① `DriverAction::to_json` 交出的形状与契约字面量
-/// **按值**相等（键序不是契约，故比较解析后的 `Value`）；② 契约里的 `results[]`
-/// 条目能反序列化成 `DriverResult`。插件若改字段名，这两条就红——否则宿主
-/// `parse_action` 会悄悄回 `None`，或插件的 `DriverResult` 反序列化失败。
+/// 一条快照钉住插件这一侧的全部线上形状：
+/// 1. 契约里的 `request.threads[]` / `request.results[]` 字段名就是插件手工
+///    解析 `driver/next` 参数时认的那几个，且 `results[]` 能反序列化成
+///    `DriverResult`；
+/// 2. `DriverAction::Launch` / `DriverAction::ResumeAppend` 交出的 JSON 键集合
+///    与契约 `answers` 按值对齐（`card_id` 是插件内部记账键，绝不出现在线上）；
+/// 3. 契约声称的 `capabilities.actions` 就是插件认的那几个动作名。
 const DRIVER_CONTRACT: &str = include_str!("../../../../contracts/fixtures/driver-protocol.json");
 
-/// 契约里的**请求**字段名，插件手工解析 `driver/next` 参数时认的就是它们
-/// （`dispatch.rs`）。宿主改了发出侧的名字，这条会红。
 #[test]
-fn the_driver_contract_request_uses_the_field_names_the_plugin_parses() {
+fn the_driver_contract_snapshot_matches_the_plugin() {
     let contract: Value = serde_json::from_str(DRIVER_CONTRACT).expect("契约必须是合法 JSON");
+
+    // 1) request：threads[] 只有 thread_id + idle；results[] 四键齐全。
     let threads = contract["request"]["threads"]
         .as_array()
         .expect("契约必须钉住 threads[] 条目形状");
@@ -5081,36 +5007,25 @@ fn the_driver_contract_request_uses_the_field_names_the_plugin_parses() {
             );
         }
     }
-    // 契约的 results[] 条目就是插件 `DriverResult` 认的形状。
     let parsed: Vec<DriverResult> = serde_json::from_value(contract["request"]["results"].clone())
         .expect("契约的 results[] 必须能反序列化成 DriverResult");
     assert_eq!(parsed[0].action_id, "act-1");
     assert!(parsed[0].ok);
     assert_eq!(parsed[0].thread_id.as_deref(), Some("thread-1"));
     assert_eq!(parsed[0].error, None);
-}
 
-/// 插件**交出**的动作形状与契约字面量按值相等：宿主 `parse_action` 认的就是这份
-/// 契约里的键名（`launch` 的 workdir/title/objective，`append` 的 thread_id/
-/// objective）。改一侧的名字而没同步契约，这条就红。
-#[test]
-fn the_driver_contract_answers_match_what_the_plugin_emits() {
-    let contract: Value = serde_json::from_str(DRIVER_CONTRACT).expect("契约必须是合法 JSON");
+    // 2) answers：launch 的键集合与契约一致，且值是字符串 / env 是对象。
     let answers = &contract["answers"];
-
     let launch = DriverAction::Launch {
         action_id: "act-2".to_string(),
         card_id: "card-1".to_string(),
         workdir: PathBuf::from("/w/card-1"),
-        title: "item · a.spec".to_string(),
+        title: "看板 · item".to_string(),
         objective: "do the item".to_string(),
         driver_project: "/proj".to_string(),
         driver_ref: "card-1".to_string(),
-        env: vec![("PLUGIN_ITEM".to_string(), "card-1".to_string())],
+        env: vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
     };
-    // 公共夹具只冻结**形状**，取值是通用示例；插件产出的是自己的业务取值
-    // （标题、env 键名都不该被公共契约绑死）。因此比较键集合 + 值类型，
-    // 字段名漂移照样会红——那才是这条契约要防的东西。
     let emitted = launch.to_json();
     assert_eq!(
         sorted_keys(&emitted),
@@ -5129,26 +5044,15 @@ fn the_driver_contract_answers_match_what_the_plugin_emits() {
         assert!(emitted[key].is_string(), "`{key}` 必须是字符串：{emitted}");
     }
     assert!(emitted["env"].is_object(), "`env` 必须是对象：{emitted}");
-
-    // 插件不再发 `append`：合并由用户在会话里发话触发，插件只负责启动。
+    assert_eq!(emitted["kind"], "launch");
     assert!(
-        answers.get("append").is_none(),
-        "契约里不该再有 append 应答"
+        emitted.get("card_id").is_none(),
+        "card_id 是插件内部记账键，不能外泄给宿主：{emitted}"
     );
 
-    // 「无事可做」的契约形状：`{"action": null}`。
-    assert_eq!(answers["nothing"], serde_json::json!({ "action": null }));
-}
-
-/// `resume_append` 的线上形状同样是契约：宿主 `parse_action` 认的就是这几个
-/// 键（`thread_id` / `workdir` / `objective` / `env`）。尤其 `card_id` 是插件
-/// 内部记账键，**绝不能**出现在 JSON 里——宿主不认识看板。
-#[test]
-fn the_driver_contract_resume_append_matches_what_the_plugin_emits() {
-    let contract: Value = serde_json::from_str(DRIVER_CONTRACT).expect("契约必须是合法 JSON");
-    let expected = &contract["answers"]["resume_append"];
-
-    let action = DriverAction::ResumeAppend {
+    // 3) resume_append：线上形状与契约逐字段一致，同样不含 `card_id`。
+    let expected = &answers["resume_append"];
+    let resume = DriverAction::ResumeAppend {
         action_id: "act-resume".to_string(),
         card_id: "card-1".to_string(),
         thread_id: "thread-1".to_string(),
@@ -5157,28 +5061,24 @@ fn the_driver_contract_resume_append_matches_what_the_plugin_emits() {
         env: vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
     };
     assert_eq!(
-        action.to_json(),
+        resume.to_json(),
         *expected,
         "resume_append 的线上形状必须与契约逐字段一致"
     );
     assert!(
-        action.to_json().get("card_id").is_none(),
+        resume.to_json().get("card_id").is_none(),
         "card_id 是插件内部记账键，不能外泄给宿主：{}",
-        action.to_json()
+        resume.to_json()
     );
 
-    // 两端同一份 JSON：宿主的 `resume_append_is_a_distinct_action` 断言的是
-    // 同一组字段值（thread_id/workdir/objective/env）。
-    assert_eq!(expected["thread_id"], "thread-1");
-    assert_eq!(expected["workdir"], "/w/card");
-    assert_eq!(expected["objective"], "merge authorized");
-}
+    // 4) 契约不再有 append 应答；「无事可做」是 `{"action": null}`。
+    assert!(
+        answers.get("append").is_none(),
+        "契约里不该再有 append 应答"
+    );
+    assert_eq!(answers["nothing"], serde_json::json!({ "action": null }));
 
-/// 契约里声明的能力列表就是插件认的那几个动作名：宿主少报/多报都会让调度
-/// 做出错误决定（永远排队，或派一个执行不了的动作）。
-#[test]
-fn the_driver_contract_declares_the_actions_the_plugin_understands() {
-    let contract: Value = serde_json::from_str(DRIVER_CONTRACT).expect("契约必须是合法 JSON");
+    // 5) capabilities.actions 与插件认的动作名一致。
     let actions = contract["request"]["capabilities"]["actions"]
         .as_array()
         .expect("契约必须钉住 capabilities.actions");
@@ -5187,32 +5087,6 @@ fn the_driver_contract_declares_the_actions_the_plugin_understands() {
         .map(|action| action.as_str().expect("能力名必须是字符串"))
         .collect();
     assert_eq!(names, vec!["launch", "append", "resume_append"]);
-
-    let capabilities = caps(&names);
-    assert!(capabilities.supports("resume_append"));
-    assert!(capabilities.supports("launch"));
-    assert!(!capabilities.supports("rebase"));
-}
-
-/// **缺能力就当不支持**：旧宿主不发表格时，默认值必须是空集。默认成「全都
-/// 支持」会让插件派出宿主执行不了的动作，最后卡在不确定状态。
-#[test]
-fn a_host_that_declares_no_capabilities_supports_nothing() {
-    let capabilities = DriverCapabilities::default();
-    assert!(capabilities.actions.is_empty());
-    assert!(!capabilities.supports("launch"));
-    assert!(!capabilities.supports("append"));
-    assert!(!capabilities.supports("resume_append"));
-}
-
-/// 能力名是精确匹配：大小写或前缀不同的名字不能被当成同一个动作。
-#[test]
-fn capabilities_are_matched_exactly() {
-    let capabilities = &caps(&["resume_append"]);
-    assert!(capabilities.supports("resume_append"));
-    assert!(!capabilities.supports("Resume_Append"));
-    assert!(!capabilities.supports("resume"));
-    assert!(!capabilities.supports("resume_append "));
 }
 
 /// 旧宿主回报的 `results[]` 没有 `error_code`：必须默认为 `None`（= 未归类），
@@ -5234,10 +5108,22 @@ fn an_old_result_without_error_code_defaults_to_none() {
     assert_eq!(failure.error_code.as_deref(), Some("busy"));
 }
 
-/// `capabilities` 真的从 `driver/next` 的参数进了调度：解析出的集合与参数
-/// 一致，缺字段时为空集（不是「全都支持」）。
+/// 缺能力就当不支持（旧宿主不发表格时默认空集，而不是「全都支持」），能力名
+/// 是精确匹配，且 `driver/next` 的参数真的被解析成这份集合。
 #[test]
-fn driver_next_reads_capabilities_from_the_request() {
+fn driver_capabilities_parse_and_match_exactly() {
+    let none = DriverCapabilities::default();
+    assert!(none.actions.is_empty());
+    assert!(!none.supports("launch"));
+    assert!(!none.supports("append"));
+    assert!(!none.supports("resume_append"));
+
+    let single = caps(&["resume_append"]);
+    assert!(single.supports("resume_append"));
+    assert!(!single.supports("Resume_Append"));
+    assert!(!single.supports("resume"));
+    assert!(!single.supports("resume_append "));
+
     let params = serde_json::json!({
         "threads": [], "results": [], "sessions": { "running": 0 },
         "capabilities": { "actions": ["launch", "resume_append"] }
@@ -5838,154 +5724,179 @@ fn launch_result_arriving_on_expiry_tick_is_consumed_instead_of_expired() {
     assert_eq!(card.thread_id.as_deref(), Some("thread-just-in-time"));
 }
 
+/// 异步 worktree 预建的状态机分支表（同构场景：同一套 with_async_worktree
+/// 夹具，只差「排队卡数 / 预建槽位是否在途 / 仓库是否能建树」）：
+/// 预建期间返回 None 且卡保持 Queued 不占租约、就绪后下一拍 Launch；
+/// 多张排队卡逐张串行预建；`.git` 已存在但在途仍要等；建树失败把卡落成
+/// Failed 并把原因写进 detail。
 #[test]
-fn async_worktree_returns_none_while_preparing_then_launches_once_ready() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project).with_async_worktree(true);
-    one_slot_only(&service);
-
-    // 第一拍：worktree 尚未就绪 -> 返回 None，卡片保持 Queued，不占租约。
-    let first = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
-    assert!(
-        first.is_none(),
-        "first tick should trigger background prep and return None"
-    );
-    let card = persist::read_board(&service.state_dir)
-        .get(&CardId::new("card-1"))
-        .unwrap()
-        .clone();
-    assert_eq!(card.state, CardState::Queued);
-    assert!(service.lock().leases.is_empty());
-
-    // 等待后台建树完成。
-    let target = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
-    assert!(
-        wait_until(|| target.join(".git").exists() && service.lock().worktree_prep.is_none()),
-        "background worktree prep should finish"
-    );
-
-    // 下一拍：worktree 已就绪 -> 立刻认领并返回 Launch。
-    let second = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
-    assert!(matches!(second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1"));
-}
-
-#[test]
-fn async_worktree_prepares_one_card_at_a_time_for_multiple_queued_cards() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project).with_async_worktree(true);
-    peak_of(&service, 2);
-
-    // 追加第二张排队卡。
-    persist::with_board(&service.state_dir, |board| {
-        board.enqueue(
-            CardId::new("card-2"),
-            PathBuf::from("b.spec.md"),
-            PathBuf::from("b.plan.md"),
-            at(),
-        );
-        Ok(())
-    })
-    .unwrap();
-
-    // 连续触发两拍：第一张在准备时绝不并发为第二张建树。
-    assert!(
-        service
-            .driver_step(&[], &[], Some(0), &no_caps())
-            .unwrap()
-            .is_none()
-    );
-    let target1 = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
-    let target2 = crate::worktree::worktree_path(&project, &CardId::new("card-2"));
-    assert!(
-        wait_until(|| target1.join(".git").exists() && service.lock().worktree_prep.is_none()),
-        "card-1 worktree should finish first"
-    );
-
-    // card-1 启动成功。
-    let first = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
-    assert!(matches!(first, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1"));
-
-    // 下一拍为 card-2 触发后台建树。
-    assert!(
-        service
-            .driver_step(&[], &[], Some(1), &no_caps())
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        wait_until(|| target2.join(".git").exists() && service.lock().worktree_prep.is_none()),
-        "card-2 worktree should finish next"
-    );
-    let second = service.driver_step(&[], &[], Some(1), &no_caps()).unwrap();
-    assert!(matches!(second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-2"));
-}
-
-#[test]
-fn async_worktree_waits_while_prep_in_flight_even_if_dot_git_exists() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project).with_async_worktree(true);
-    one_slot_only(&service);
-
-    // 模拟 `git worktree add` 已建出 `<target>/.git` 但仍在检出工作树。
-    let target = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
-    std::fs::create_dir_all(target.join(".git")).unwrap();
-    service.lock().worktree_prep = Some(WorktreePrep {
-        card_id: CardId::new("card-1"),
-    });
-
-    // 预建在途：即使 `.git` 已存在，本拍也必须等待（不认领、不占租约）。
-    let waiting = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
-    assert!(
-        waiting.is_none(),
-        "tick should wait while background prep is in flight"
-    );
-    let card = persist::read_board(&service.state_dir)
-        .get(&CardId::new("card-1"))
-        .unwrap()
-        .clone();
-    assert_eq!(card.state, CardState::Queued);
-    assert!(service.lock().leases.is_empty());
-
-    // 预建结束清空槽位后，下一拍看到 `.git` 即可正常认领并 Launch。
-    service.lock().worktree_prep = None;
-    let launched = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
-    assert!(matches!(launched, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1"));
-}
-
-#[test]
-fn async_worktree_failure_marks_queued_card_failed_with_detail() {
-    let dir = tempfile::tempdir().unwrap();
-    // 刻意不初始化 git 仓库，使 ensure_worktree 必然失败。
-    let service = service_with_card(dir.path()).with_async_worktree(true);
-    one_slot_only(&service);
-
-    assert!(
-        service
-            .driver_step(&[], &[], Some(0), &no_caps())
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        wait_until(|| {
-            service.lock().worktree_prep.is_none()
-                && persist::read_board(&service.state_dir)
+fn async_worktree_prep_states_are_table_driven() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        ReadyAfterPrep,
+        TwoQueuedCardsSerial,
+        PreppingWithDotGitPresent,
+        PrepFailure,
+    }
+    let cases = [
+        (
+            "async worktree returns none while preparing then launches once ready",
+            Case::ReadyAfterPrep,
+        ),
+        (
+            "async worktree prepares one card at a time for multiple queued cards",
+            Case::TwoQueuedCardsSerial,
+        ),
+        (
+            "async worktree waits while prep is in flight even if dot git exists",
+            Case::PreppingWithDotGitPresent,
+        ),
+        (
+            "async worktree failure marks queued card failed with detail",
+            Case::PrepFailure,
+        ),
+    ];
+    for (label, case) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        match case {
+            Case::PrepFailure => {
+                // 刻意不初始化 git 仓库，使 ensure_worktree 必然失败。
+                let service = service_with_card(dir.path()).with_async_worktree(true);
+                one_slot_only(&service);
+                assert!(
+                    service
+                        .driver_step(&[], &[], Some(0), &no_caps())
+                        .unwrap()
+                        .is_none(),
+                    "{label}"
+                );
+                assert!(
+                    wait_until(|| {
+                        service.lock().worktree_prep.is_none()
+                            && persist::read_board(&service.state_dir)
+                                .get(&CardId::new("card-1"))
+                                .is_some_and(|c| c.state == CardState::Failed)
+                    }),
+                    "{label}: failed background worktree prep should mark queued card Failed"
+                );
+                assert!(
+                    detail_of(&service, "card-1")
+                        .is_some_and(|d| d.contains("worktree for card-1 failed")),
+                    "{label}"
+                );
+            }
+            Case::PreppingWithDotGitPresent => {
+                let project = project_with_worktree(dir.path());
+                let service = service_with_card(&project).with_async_worktree(true);
+                one_slot_only(&service);
+                // 模拟 `git worktree add` 已建出 `<target>/.git` 但仍在检出工作树。
+                let target = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+                std::fs::create_dir_all(target.join(".git")).unwrap();
+                service.lock().worktree_prep = Some(WorktreePrep {
+                    card_id: CardId::new("card-1"),
+                });
+                let waiting = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+                assert!(
+                    waiting.is_none(),
+                    "{label}: tick waits while prep is in flight"
+                );
+                let card = persist::read_board(&service.state_dir)
                     .get(&CardId::new("card-1"))
-                    .is_some_and(|c| c.state == CardState::Failed)
-        }),
-        "failed background worktree prep should mark queued card Failed"
-    );
-    let card = persist::read_board(&service.state_dir)
-        .get(&CardId::new("card-1"))
-        .unwrap()
-        .clone();
-    assert!(
-        card.detail
-            .as_deref()
-            .is_some_and(|d| d.contains("worktree for card-1 failed"))
-    );
+                    .unwrap()
+                    .clone();
+                assert_eq!(card.state, CardState::Queued, "{label}");
+                assert!(service.lock().leases.is_empty(), "{label}");
+                service.lock().worktree_prep = None;
+                let launched = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+                assert!(
+                    matches!(&launched, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1"),
+                    "{label}: {launched:?}"
+                );
+            }
+            Case::TwoQueuedCardsSerial => {
+                let project = project_with_worktree(dir.path());
+                let service = service_with_card(&project).with_async_worktree(true);
+                peak_of(&service, 2);
+                persist::with_board(&service.state_dir, |board| {
+                    board.enqueue(
+                        CardId::new("card-2"),
+                        PathBuf::from("b.spec.md"),
+                        PathBuf::from("b.plan.md"),
+                        at(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+                // 连续触发两拍：第一张在准备时绝不并发为第二张建树。
+                assert!(
+                    service
+                        .driver_step(&[], &[], Some(0), &no_caps())
+                        .unwrap()
+                        .is_none(),
+                    "{label}"
+                );
+                let target1 = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+                let target2 = crate::worktree::worktree_path(&project, &CardId::new("card-2"));
+                assert!(
+                    wait_until(
+                        || target1.join(".git").exists() && service.lock().worktree_prep.is_none()
+                    ),
+                    "{label}: card-1 worktree should finish first"
+                );
+                let first = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+                assert!(
+                    matches!(&first, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1"),
+                    "{label}: {first:?}"
+                );
+                assert!(
+                    service
+                        .driver_step(&[], &[], Some(1), &no_caps())
+                        .unwrap()
+                        .is_none(),
+                    "{label}: card-2 prep starts on the next tick"
+                );
+                assert!(
+                    wait_until(
+                        || target2.join(".git").exists() && service.lock().worktree_prep.is_none()
+                    ),
+                    "{label}: card-2 worktree should finish next"
+                );
+                let second = service.driver_step(&[], &[], Some(1), &no_caps()).unwrap();
+                assert!(
+                    matches!(&second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-2"),
+                    "{label}: {second:?}"
+                );
+            }
+            Case::ReadyAfterPrep => {
+                let project = project_with_worktree(dir.path());
+                let service = service_with_card(&project).with_async_worktree(true);
+                one_slot_only(&service);
+                let first = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+                assert!(
+                    first.is_none(),
+                    "{label}: first tick triggers background prep and returns None"
+                );
+                let card = persist::read_board(&service.state_dir)
+                    .get(&CardId::new("card-1"))
+                    .unwrap()
+                    .clone();
+                assert_eq!(card.state, CardState::Queued, "{label}");
+                assert!(service.lock().leases.is_empty(), "{label}");
+                let target = crate::worktree::worktree_path(&project, &CardId::new("card-1"));
+                assert!(
+                    wait_until(
+                        || target.join(".git").exists() && service.lock().worktree_prep.is_none()
+                    ),
+                    "{label}: background worktree prep should finish"
+                );
+                let second = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+                assert!(
+                    matches!(&second, Some(DriverAction::Launch { card_id, .. }) if card_id == "card-1"),
+                    "{label}: {second:?}"
+                );
+            }
+        }
+    }
 }
 
 // ---- manual stale resume ----
@@ -6071,173 +5982,404 @@ fn settle_stale_resume(service: &BoardService, result: DriverResult, alive: bool
         .unwrap();
 }
 
+/// 手动 stale resume 的结果结算表（同构分支：同一套「派发 → 回报到达」
+/// 夹具，只差一个回报）。`busy` 保持 Running 让用户再点；其余失败码全部
+/// 交人工且把码与文案写进 detail；串线成功（别的/缺席的 thread id）交人工
+/// 并写明原因；模型已写的新状态不被失败回报覆盖。
 #[test]
-fn resume_stale_denies_invalid_states_and_missing_bindings() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project_with_worktree(dir.path());
-    let service = service_with_card(&project);
-
-    // 1) unknown card
-    assert_eq!(
-        service.resume_stale("missing").unwrap(),
-        ResumeStaleRequest::Denied("unknown card: missing".to_string())
-    );
-
-    // 2) a merge card is rejected by kind before its state is even consulted
-    persist::with_board(&service.state_dir, |board| {
-        board.enqueue_merge(
-            CardId::new("merge-1"),
-            "feat".to_string(),
-            "main".to_string(),
-            None,
-            at(),
-        );
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(
-        service.resume_stale("merge-1").unwrap(),
-        ResumeStaleRequest::Denied(
-            "only implementation cards can be resumed from stale".to_string()
-        )
-    );
-
-    // 3) queued card
-    assert_eq!(
-        service.resume_stale("card-1").unwrap(),
-        ResumeStaleRequest::Denied("card is not running".to_string())
-    );
-
-    // 4) running but its session is loaded (not stale)
-    let workdir = project.join(".worktrees").join("wt-1");
-    std::fs::create_dir_all(&workdir).unwrap();
-    service.mark_running("card-1", "thread-1").unwrap();
-    service
-        .set_state("card-1", CardState::Running, None)
-        .unwrap();
-    persist::with_board(&service.state_dir, |board| {
-        board
-            .set_workdir(&CardId::new("card-1"), workdir.clone())
-            .map_err(|error| error.to_string())
-    })
-    .unwrap();
-    save_observation(&service, "thread-1", true);
-    assert_eq!(
-        service.resume_stale("card-1").unwrap(),
-        ResumeStaleRequest::Denied("card session is not stale".to_string())
-    );
-
-    // 5) stale, but its workdir is missing on disk
-    save_observation(&service, "thread-1", false);
-    std::fs::remove_dir_all(&workdir).unwrap();
-    assert_eq!(
-        service.resume_stale("card-1").unwrap(),
-        ResumeStaleRequest::Denied("card workdir does not exist".to_string())
-    );
-
-    // 6) stale, but a running card without a workdir is missing its binding
-    service.enqueue_card_for_test("card-2");
-    persist::with_board(&service.state_dir, |board| {
-        board
-            .set_thread_id(&CardId::new("card-2"), "thread-2".to_string())
-            .map_err(|error| error.to_string())
-    })
-    .unwrap();
-    service
-        .set_state("card-2", CardState::Running, None)
-        .unwrap();
-    save_observations(&service, &[("thread-1", false), ("thread-2", false)]);
-    assert_eq!(
-        service.resume_stale("card-2").unwrap(),
-        ResumeStaleRequest::Denied("card is missing thread_id or workdir".to_string())
-    );
-    // Nothing was queued by any of the denied requests.
-    assert!(service.lock().pending_stale_resumes.is_empty());
-    assert_eq!(listed_card(&service, "card-1")["resume_pending"], false);
-    assert_eq!(listed_card(&service, "card-2")["resume_pending"], false);
+fn stale_resume_settlement_outcomes_are_table_driven() {
+    #[derive(Clone, Copy)]
+    enum Expect {
+        KeepsRunning,
+        NeedsYou {
+            detail_contains: &'static [&'static str],
+            detail_is: Option<&'static str>,
+        },
+        ModelStateWins(&'static str),
+    }
+    enum Outcome {
+        Ok {
+            thread: Option<&'static str>,
+        },
+        Fail {
+            code: Option<&'static str>,
+            error: &'static str,
+        },
+    }
+    struct Case {
+        label: &'static str,
+        pre_state: Option<CardState>,
+        outcome: Outcome,
+        expect: Expect,
+    }
+    let mismatched_detail =
+        "the stale resume reported a different thread id than the card's own session";
+    let cases = [
+        Case {
+            label: "busy keeps the card running so the user can ask again",
+            pre_state: None,
+            outcome: Outcome::Fail {
+                code: Some("busy"),
+                error: "turn in flight",
+            },
+            expect: Expect::KeepsRunning,
+        },
+        Case {
+            label: "thread_not_found hands the card to the user",
+            pre_state: None,
+            outcome: Outcome::Fail {
+                code: Some("thread_not_found"),
+                error: "no such thread",
+            },
+            expect: Expect::NeedsYou {
+                detail_contains: &["no such thread", "thread_not_found"],
+                detail_is: None,
+            },
+        },
+        Case {
+            label: "workdir_missing hands the card to the user",
+            pre_state: None,
+            outcome: Outcome::Fail {
+                code: Some("workdir_missing"),
+                error: "workdir gone",
+            },
+            expect: Expect::NeedsYou {
+                detail_contains: &["workdir gone", "workdir_missing"],
+                detail_is: None,
+            },
+        },
+        Case {
+            label: "restore_failed hands the card to the user",
+            pre_state: None,
+            outcome: Outcome::Fail {
+                code: Some("restore_failed"),
+                error: "corrupt transcript",
+            },
+            expect: Expect::NeedsYou {
+                detail_contains: &["corrupt transcript", "restore_failed"],
+                detail_is: None,
+            },
+        },
+        Case {
+            label: "delivery_failed hands the card to the user",
+            pre_state: None,
+            outcome: Outcome::Fail {
+                code: Some("delivery_failed"),
+                error: "turn was not delivered",
+            },
+            expect: Expect::NeedsYou {
+                detail_contains: &["turn was not delivered", "delivery_failed"],
+                detail_is: None,
+            },
+        },
+        Case {
+            label: "an unknown failure code hands the card to the user",
+            pre_state: None,
+            outcome: Outcome::Fail {
+                code: Some("something_new"),
+                error: "mystery failure",
+            },
+            expect: Expect::NeedsYou {
+                detail_contains: &["mystery failure", "something_new"],
+                detail_is: None,
+            },
+        },
+        Case {
+            label: "an unclassified failure hands the card to the user",
+            pre_state: None,
+            outcome: Outcome::Fail {
+                code: None,
+                error: "unclassified failure",
+            },
+            expect: Expect::NeedsYou {
+                detail_contains: &["unclassified failure", "none reported"],
+                detail_is: None,
+            },
+        },
+        Case {
+            label: "an ok reporting another thread hands the card to the user",
+            pre_state: None,
+            outcome: Outcome::Ok {
+                thread: Some("thread-other"),
+            },
+            expect: Expect::NeedsYou {
+                detail_contains: &[],
+                detail_is: Some(mismatched_detail),
+            },
+        },
+        Case {
+            label: "an ok reporting no thread hands the card to the user",
+            pre_state: None,
+            outcome: Outcome::Ok { thread: None },
+            expect: Expect::NeedsYou {
+                detail_contains: &[],
+                detail_is: Some(mismatched_detail),
+            },
+        },
+        Case {
+            label: "a failure never overwrites a state the model already set",
+            pre_state: Some(CardState::AwaitingMerge),
+            outcome: Outcome::Fail {
+                code: Some("restore_failed"),
+                error: "corrupt transcript",
+            },
+            expect: Expect::ModelStateWins("awaiting_merge"),
+        },
+    ];
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("case");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (service, _workdir) = service_with_stale_running_card(&sub);
+        let action_id = dispatch_stale_resume(&service);
+        if let Some(state) = case.pre_state.clone() {
+            service.set_state("card-1", state, None).unwrap();
+        }
+        let result = match case.outcome {
+            Outcome::Ok { thread } => DriverResult {
+                action_id: action_id.clone(),
+                ok: true,
+                thread_id: thread.map(str::to_string),
+                error: None,
+                error_code: None,
+            },
+            Outcome::Fail { code, error } => DriverResult {
+                action_id: action_id.clone(),
+                ok: false,
+                thread_id: None,
+                error: Some(error.to_string()),
+                error_code: code.map(str::to_string),
+            },
+        };
+        settle_stale_resume(&service, result, false);
+        let card = listed_card(&service, "card-1");
+        match case.expect {
+            Expect::KeepsRunning => {
+                assert_eq!(card["state"], "running", "{}", case.label);
+                assert_eq!(card["resume_pending"], false, "{}", case.label);
+                assert!(card["detail"].is_null(), "{}: {card}", case.label);
+            }
+            Expect::NeedsYou {
+                detail_contains,
+                detail_is,
+            } => {
+                assert_eq!(card["state"], "needs_you", "{}", case.label);
+                assert_eq!(card["resume_pending"], false, "{}", case.label);
+                let detail = card["detail"].as_str().unwrap_or("");
+                for needle in detail_contains {
+                    assert!(detail.contains(needle), "{}: {detail}", case.label);
+                }
+                if let Some(expected) = detail_is {
+                    assert_eq!(detail, expected, "{}", case.label);
+                }
+            }
+            Expect::ModelStateWins(state) => {
+                assert_eq!(card["state"], state, "{}", case.label);
+                assert!(card["detail"].is_null(), "{}: {card}", case.label);
+            }
+        }
+    }
 }
 
+/// `resume_stale` 的准入拒绝表（同构分支：只差一个拒绝条件）：未知卡 /
+/// 合并卡按 kind 先拒 / 态不对 / 会话不 stale / workdir 不在 / 缺绑定——
+/// 每种都不入队；而记录与 holder 属于「正在合并」或损坏时，分别按
+/// `Denied` / `Err` 处理。
+/// `resume_stale` 的准入拒绝表（同构分支：只差一个拒绝条件）：未知卡 /
+/// 合并卡按 kind 先拒 / 态不对 / 会话不 stale / workdir 不在 / 缺绑定——
+/// 每种都不入队；而记录与 holder 属于「正在合并」或损坏时，分别按
+/// `Denied` / `Err` 处理。
 #[test]
-fn resume_stale_refuses_a_merging_card_and_errors_on_corrupt_merge_records() {
-    let root = tempfile::tempdir().unwrap();
-    let fresh = |name: &str| {
-        let sub = root.path().join(name);
+fn resume_stale_refusals_are_table_driven() {
+    type Setup = fn(&BoardService, &std::path::Path);
+    #[derive(Clone, Copy)]
+    enum Expect {
+        Denied(&'static str),
+        Queued,
+        Error,
+    }
+    let cases: [(&str, Setup, &str, Expect); 6] = [
+        (
+            "unknown",
+            |_, _| {},
+            "missing",
+            Expect::Denied("unknown card: missing"),
+        ),
+        (
+            "merge-card",
+            |service, _| {
+                persist::with_board(&service.state_dir, |board| {
+                    board.enqueue_merge(
+                        CardId::new("merge-1"),
+                        "feat".to_string(),
+                        "main".to_string(),
+                        None,
+                        at(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            },
+            "merge-1",
+            Expect::Denied("only implementation cards can be resumed from stale"),
+        ),
+        (
+            "queued",
+            |service, _| {
+                // 把运行中的夹具卡还原成排队态：新建看板最简单。
+                let mut board = persist::read_board(&service.state_dir);
+                board
+                    .transition(&CardId::new("card-1"), CardState::Queued)
+                    .map_err(|error| error.to_string())
+                    .unwrap();
+                persist::save_board(&service.state_dir.join("board.json"), &board).unwrap();
+            },
+            "card-1",
+            Expect::Denied("card is not running"),
+        ),
+        (
+            "loaded",
+            |service, _| save_observation(service, "thread-1", true),
+            "card-1",
+            Expect::Denied("card session is not stale"),
+        ),
+        (
+            "workdir-gone",
+            |_service, workdir| {
+                std::fs::remove_dir_all(workdir).unwrap();
+            },
+            "card-1",
+            Expect::Denied("card workdir does not exist"),
+        ),
+        (
+            "missing-workdir",
+            |service, _| {
+                service.enqueue_card_for_test("card-2");
+                persist::with_board(&service.state_dir, |board| {
+                    board
+                        .set_thread_id(&CardId::new("card-2"), "thread-2".to_string())
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+                service
+                    .set_state("card-2", CardState::Running, None)
+                    .unwrap();
+                save_observations(service, &[("thread-1", false), ("thread-2", false)]);
+            },
+            "card-2",
+            Expect::Denied("card is missing thread_id or workdir"),
+        ),
+    ];
+    for (name, setup, card, expect) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join(name);
         std::fs::create_dir_all(&sub).unwrap();
-        service_with_stale_running_card(&sub).0
-    };
-
-    // holder-only (no attempt record): the legacy gate holder is "merging"
-    let service = fresh("holder");
-    std::fs::write(
-        service.state_dir.join("merge.lock.holder"),
-        r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        service.resume_stale("card-1").unwrap(),
-        ResumeStaleRequest::Denied("card is currently merging".to_string())
-    );
-
-    // a holder for another card does not block this one
-    let service = fresh("other-holder");
-    std::fs::write(
-        service.state_dir.join("merge.lock.holder"),
-        r#"{"card_id":"someone-else","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        service.resume_stale("card-1").unwrap(),
-        ResumeStaleRequest::Queued
-    );
-
-    // Pending / Accepted attempt records mean "merging"
-    for (name, phase) in [
-        ("pending", crate::merge_attempt::MergePhase::Pending),
-        ("accepted", crate::merge_attempt::MergePhase::Accepted),
-    ] {
-        let service = fresh(name);
-        crate::merge_attempt::save(
-            &service.state_dir,
-            &attempt_bound_to(&service, "card-1", "act-merge", phase),
-        )
-        .unwrap();
-        assert_eq!(
-            service.resume_stale("card-1").unwrap(),
-            ResumeStaleRequest::Denied("card is currently merging".to_string()),
-            "{name}"
+        let (service, workdir) = service_with_stale_running_card(&sub);
+        setup(&service, &workdir);
+        let outcome = service.resume_stale(card);
+        match expect {
+            Expect::Denied(reason) => {
+                assert_eq!(
+                    outcome.unwrap(),
+                    ResumeStaleRequest::Denied(reason.to_string()),
+                    "{name}"
+                );
+            }
+            Expect::Queued => assert_eq!(outcome.unwrap(), ResumeStaleRequest::Queued, "{name}"),
+            Expect::Error => assert!(outcome.is_err(), "{name}"),
+        }
+        assert!(
+            service.lock().pending_stale_resumes.is_empty(),
+            "{name}: a refused request must not enqueue"
         );
     }
 
-    // Uncertain is not a running merge: same rule as `list()`'s `merging`
-    let service = fresh("uncertain");
-    crate::merge_attempt::save(
-        &service.state_dir,
-        &attempt_bound_to(
-            &service,
-            "card-1",
-            "act-merge",
-            crate::merge_attempt::MergePhase::Uncertain,
+    #[derive(Clone)]
+    enum GateSetup {
+        Holder(&'static str),
+        Attempt(crate::merge_attempt::MergePhase),
+        CorruptAttempt,
+        CorruptHolder,
+    }
+
+    // 合并记录 / holder 对 `resume_stale` 的判定：属于本卡且仍在进行的合并
+    // （holder 或 Pending/Accepted 记录）拒绝；别的卡的 holder 与 Uncertain
+    // 不拦；损坏的记录 / holder 必须报错，绝不猜「没在合并」。
+    let gate_cases = [
+        (
+            "holder",
+            GateSetup::Holder("card-1"),
+            Expect::Denied("card is currently merging"),
         ),
-    )
-    .unwrap();
-    assert_eq!(
-        service.resume_stale("card-1").unwrap(),
-        ResumeStaleRequest::Queued
-    );
-
-    // a corrupt attempt record must error, never guess "not merging"
-    let service = fresh("corrupt-attempt");
-    std::fs::write(
-        service.state_dir.join(crate::merge_attempt::ATTEMPT_FILE),
-        "{ not json",
-    )
-    .unwrap();
-    assert!(service.resume_stale("card-1").is_err());
-
-    // a corrupt holder (with no attempt record) must error as well
-    let service = fresh("corrupt-holder");
-    std::fs::write(service.state_dir.join("merge.lock.holder"), "{ not json").unwrap();
-    assert!(service.resume_stale("card-1").is_err());
+        (
+            "other-holder",
+            GateSetup::Holder("someone-else"),
+            Expect::Queued,
+        ),
+        (
+            "pending",
+            GateSetup::Attempt(crate::merge_attempt::MergePhase::Pending),
+            Expect::Denied("card is currently merging"),
+        ),
+        (
+            "accepted",
+            GateSetup::Attempt(crate::merge_attempt::MergePhase::Accepted),
+            Expect::Denied("card is currently merging"),
+        ),
+        (
+            "uncertain",
+            GateSetup::Attempt(crate::merge_attempt::MergePhase::Uncertain),
+            Expect::Queued,
+        ),
+        ("corrupt-attempt", GateSetup::CorruptAttempt, Expect::Error),
+        ("corrupt-holder", GateSetup::CorruptHolder, Expect::Error),
+    ];
+    for (name, gate, expect) in gate_cases {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let (service, _workdir) = service_with_stale_running_card(&sub);
+        match gate {
+            GateSetup::Holder(card) => {
+                std::fs::write(
+                    service.state_dir.join("merge.lock.holder"),
+                    format!(
+                        r#"{{"card_id":"{card}","pid":0,"since":"2026-10-01T00:00:00+08:00"}}"#
+                    ),
+                )
+                .unwrap();
+            }
+            GateSetup::Attempt(phase) => {
+                crate::merge_attempt::save(
+                    &service.state_dir,
+                    &attempt_bound_to(&service, "card-1", "act-merge", phase),
+                )
+                .unwrap();
+            }
+            GateSetup::CorruptAttempt => {
+                std::fs::write(
+                    service.state_dir.join(crate::merge_attempt::ATTEMPT_FILE),
+                    "{ not json",
+                )
+                .unwrap();
+            }
+            GateSetup::CorruptHolder => {
+                std::fs::write(service.state_dir.join("merge.lock.holder"), "{ not json").unwrap();
+            }
+        }
+        let outcome = service.resume_stale("card-1");
+        match expect {
+            Expect::Denied(reason) => {
+                assert_eq!(
+                    outcome.unwrap(),
+                    ResumeStaleRequest::Denied(reason.to_string()),
+                    "{name}"
+                );
+            }
+            Expect::Queued => assert_eq!(outcome.unwrap(), ResumeStaleRequest::Queued, "{name}"),
+            Expect::Error => assert!(outcome.is_err(), "{name}"),
+        }
+    }
 }
 
 #[test]
@@ -6347,129 +6489,6 @@ fn driver_step_dispatches_resume_append_for_stale_card_and_settles_outcomes() {
     assert_eq!(card["resume_pending"], false);
     assert_eq!(card["stale"], false);
     assert_eq!(card["session_observation"], "loaded");
-}
-
-#[test]
-fn stale_resume_failure_transitions_to_needs_you_but_busy_keeps_running() {
-    let dir = tempfile::tempdir().unwrap();
-    let (service, _workdir) = service_with_stale_running_card(dir.path());
-
-    // 1) busy -> keeps Running, and the user can ask again
-    let action_id = dispatch_stale_resume(&service);
-    let busy = DriverResult {
-        action_id,
-        ok: false,
-        thread_id: None,
-        error: Some("turn in flight".to_string()),
-        error_code: Some("busy".to_string()),
-    };
-    settle_stale_resume(&service, busy, false);
-    let card = listed_card(&service, "card-1");
-    assert_eq!(card["state"], "running");
-    assert_eq!(card["resume_pending"], false);
-    assert!(card["detail"].is_null());
-
-    // 2) restore_failed -> transitions to NeedsYou with detail
-    let action_id = dispatch_stale_resume(&service);
-    let failed = DriverResult {
-        action_id,
-        ok: false,
-        thread_id: None,
-        error: Some("corrupt transcript".to_string()),
-        error_code: Some("restore_failed".to_string()),
-    };
-    settle_stale_resume(&service, failed, false);
-    let card = listed_card(&service, "card-1");
-    assert_eq!(card["state"], "needs_you");
-    let detail = card["detail"].as_str().unwrap_or("");
-    assert!(detail.contains("restore_failed"), "{detail}");
-    assert!(detail.contains("corrupt transcript"), "{detail}");
-}
-
-#[test]
-fn stale_resume_failure_codes_all_hand_the_card_to_human() {
-    let root = tempfile::tempdir().unwrap();
-    for (index, (code, error_text)) in [
-        (Some("thread_not_found"), "no such thread"),
-        (Some("workdir_missing"), "workdir gone"),
-        (Some("restore_failed"), "corrupt transcript"),
-        (Some("delivery_failed"), "turn was not delivered"),
-        (Some("something_new"), "mystery failure"),
-        (None, "unclassified failure"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let sub = root.path().join(format!("case-{index}"));
-        std::fs::create_dir_all(&sub).unwrap();
-        let (service, _workdir) = service_with_stale_running_card(&sub);
-        let action_id = dispatch_stale_resume(&service);
-        let failed = DriverResult {
-            action_id,
-            ok: false,
-            thread_id: None,
-            error: Some(error_text.to_string()),
-            error_code: code.map(str::to_string),
-        };
-        settle_stale_resume(&service, failed, false);
-        let card = listed_card(&service, "card-1");
-        assert_eq!(card["state"], "needs_you", "{code:?}");
-        let detail = card["detail"].as_str().unwrap_or("");
-        assert!(detail.contains(error_text), "{code:?}: {detail}");
-        assert!(
-            detail.contains(code.unwrap_or("none reported")),
-            "{code:?}: {detail}"
-        );
-        assert_eq!(card["resume_pending"], false, "{code:?}");
-    }
-}
-
-#[test]
-fn stale_resume_with_a_mismatched_thread_id_hands_the_card_to_human() {
-    for (index, reported) in [Some("thread-other"), None].into_iter().enumerate() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join(format!("case-{index}"));
-        std::fs::create_dir_all(&sub).unwrap();
-        let (service, _workdir) = service_with_stale_running_card(&sub);
-        let action_id = dispatch_stale_resume(&service);
-        let ok = DriverResult {
-            action_id,
-            ok: true,
-            thread_id: reported.map(str::to_string),
-            error: None,
-            error_code: None,
-        };
-        settle_stale_resume(&service, ok, false);
-        let card = listed_card(&service, "card-1");
-        assert_eq!(card["state"], "needs_you", "{reported:?}");
-        assert_eq!(
-            card["detail"],
-            "the stale resume reported a different thread id than the card's own session",
-            "{reported:?}"
-        );
-    }
-}
-
-#[test]
-fn a_failed_stale_resume_does_not_overwrite_a_state_the_model_already_set() {
-    let dir = tempfile::tempdir().unwrap();
-    let (service, _workdir) = service_with_stale_running_card(dir.path());
-    let action_id = dispatch_stale_resume(&service);
-    // The model finishes the card before the failure result arrives.
-    service
-        .set_state("card-1", CardState::AwaitingMerge, None)
-        .unwrap();
-    let failed = DriverResult {
-        action_id,
-        ok: false,
-        thread_id: None,
-        error: Some("corrupt transcript".to_string()),
-        error_code: Some("restore_failed".to_string()),
-    };
-    settle_stale_resume(&service, failed, false);
-    let card = listed_card(&service, "card-1");
-    assert_eq!(card["state"], "awaiting_merge");
-    assert!(card["detail"].is_null(), "{card}");
 }
 
 #[test]

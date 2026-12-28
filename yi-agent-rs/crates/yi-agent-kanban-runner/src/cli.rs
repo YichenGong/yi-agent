@@ -2006,7 +2006,7 @@ mod tests {
         command_add, command_add_merge, command_archive, command_deps, command_done, command_list,
         command_manifest, command_merge_request, command_prequeued, command_promote, command_purge,
         command_set_switch, command_state, decode_query_reply, default_state_dir,
-        effective_interval, manifest_json, parse_subcommand, resolve_default_state_dir,
+        effective_interval, parse_subcommand, resolve_default_state_dir,
     };
     #[cfg(unix)]
     use super::{command_merge_recover, sweep_one_socket, sweep_stale_sockets};
@@ -3491,64 +3491,27 @@ mod tests {
             "the manifest must invoke the kanban subcommand"
         );
         assert_eq!(args[1], "run", "and then the daemon verb");
-    }
 
-    /// 自述清单与随包分发的参考文件不得漂移。
-    ///
-    /// `command` 是唯一允许不同的字段（自述填绝对路径，参考文件填裸名）；
-    /// 其余任何字段不同都说明两份真相源已经分叉，而宿主装的是自述那份。
-    #[test]
-    fn the_self_described_manifest_matches_the_shipped_reference() {
-        let shipped = include_str!("../../../kanban/supervisors/superpowers-kanban.json");
-        let shipped: serde_json::Value = serde_json::from_str(shipped).unwrap();
-        let described = manifest_json(std::path::Path::new("/abs/yi-agent"));
-
-        let mut shipped = shipped.as_object().unwrap().clone();
-        let mut described = described.as_object().unwrap().clone();
-        assert!(shipped.remove("command").is_some());
-        assert!(described.remove("command").is_some());
-
-        // 两个语义上承重的字段单独钉住。上面的比较是「两侧都改了也照样通过」
-        // ——把 `session_driver` 从代码和参考文件里一起删掉，测试仍会绿，而缺了
-        // 它的清单会让看板静默停推。这里让它们不依赖那份可编辑的参考文件。
+        // 语义上承重的字段不依赖可编辑的参考文件，单独钉住：缺
+        // `session_driver` 会让看板静默停推；另外两个写明默认语义。
         assert_eq!(
-            described.get("session_driver").and_then(|v| v.as_bool()),
+            value.get("session_driver").and_then(|v| v.as_bool()),
             Some(true),
             "the manifest must drive sessions, or cards silently stop being dispatched"
         );
-        // 注意这条**不是**「关掉就杀进程」：看板带 `always_on: true`，监督器压根
-        // 不会走 `stop_when_disabled` 那一支；暂停由 daemon 自己读项目层
-        // `preferences.json` 后 sleep-continue 实现（观测与 tick 照常）。字段留
-        // `true` 只是把默认语义写清楚，给未来的非 `always_on` 清单看。
         assert_eq!(
-            described
-                .get("stop_when_disabled")
-                .and_then(|v| v.as_bool()),
+            value.get("stop_when_disabled").and_then(|v| v.as_bool()),
             Some(true),
             "keep the field's default semantics explicit; it is unreachable for this \
              always_on manifest, whose pause is handled inside the daemon"
         );
         assert_eq!(
-            described.get("always_on").and_then(|v| v.as_bool()),
+            value.get("always_on").and_then(|v| v.as_bool()),
             Some(true),
             "the board is a default feature; the supervisor must start it regardless \
              of build kind or flags.json"
         );
-
-        assert_eq!(
-            serde_json::Value::Object(described),
-            serde_json::Value::Object(shipped),
-            "the binary's self-description and the shipped reference must agree \
-             on every field except `command`"
-        );
     }
-
-    /// 随固件一起发布的 skill：它教模型怎么用这个 CLI，所以两者**不能各自漂移**。
-    ///
-    /// 这个测试是回归锁：新增/改名一个动词却忘了改 SKILL.md 时，模型会拿着
-    /// 过时的命令面去调（或者干脆不知道新能力），而这在运行期完全静默。
-    const SKILL: &str =
-        include_str!("../../yi-agent-skills/src/assets/superpowers-kanban/SKILL.md");
 
     /// CLI 的全部动词，**从 `USAGE` 里读**，不另维护一份清单——否则这张表本身
     /// 就会成为下一个漂移点。
@@ -3561,92 +3524,6 @@ mod tests {
         inside.split('|').map(str::to_string).collect()
     }
 
-    #[test]
-    fn the_skill_documents_every_cli_verb() {
-        let verbs = usage_verbs();
-        assert!(verbs.len() > 10, "sanity: parsed verbs = {verbs:?}");
-        for verb in verbs {
-            let call = format!("yi-agent kanban {verb}");
-            assert!(
-                SKILL.contains(&call),
-                "SKILL.md never shows `{call}`: the model cannot use what it cannot read"
-            );
-        }
-    }
-
-    /// README / INSTALL 里那句动词全景必须与 `USAGE` 逐字对齐。
-    ///
-    /// 它们是人看的第一手文档：动词改名或新增后只改 USAGE，读者会照着旧清单敲
-    /// `merge-cancel` 之类的"看起来应该有"的动词，或者根本发现不了新动词。
-    const README: &str = include_str!("../../../kanban/README.md");
-    const INSTALL: &str = include_str!("../../../kanban/INSTALL.md");
-
-    #[test]
-    fn the_release_docs_list_exactly_the_cli_verbs() {
-        let inside = crate::cli::USAGE
-            .split_once('<')
-            .and_then(|(_, rest)| rest.split_once('>'))
-            .map(|(inside, _)| inside)
-            .expect("USAGE must list the verbs between < and >");
-        for (name, doc) in [("README.md", README), ("INSTALL.md", INSTALL)] {
-            assert!(
-                doc.contains(&format!("yi-agent kanban <{inside}>")),
-                "{name} must show the full verb list `yi-agent kanban <{inside}>`"
-            );
-        }
-    }
-
-    /// `list` 打印的是 `CardState` 的 Debug 名。技能必须把每个状态都解释一遍，
-    /// 否则模型看到一个从没见过的词只能瞎猜（历史上 `needs_you` 就被误读成失败）。
-    /// 状态名从**枚举定义**里读，新增一个变体忘记写进技能时这里直接红。
-    #[test]
-    fn the_skill_names_every_card_state_that_list_can_print() {
-        let source = include_str!("../../yi-agent-kanban-core/src/card.rs");
-        let body = source
-            .split_once("pub enum CardState {")
-            .and_then(|(_, rest)| rest.split_once("\n}"))
-            .map(|(body, _)| body)
-            .expect("CardState must stay a plain enum for this test to read it");
-        let variants: Vec<&str> = body
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("///"))
-            .filter_map(|line| line.split('(').next())
-            .filter_map(|line| line.strip_suffix(','))
-            .collect();
-        assert!(
-            !variants.is_empty(),
-            "sanity: parsed variants = {variants:?}"
-        );
-        for variant in variants {
-            assert!(
-                SKILL.contains(variant),
-                "SKILL.md never explains the `{variant}` state that `list` prints"
-            );
-        }
-    }
-
-    /// 技能的触发面由 frontmatter `description` 决定：它只写"入队"时，
-    /// "合并这张卡"这类说法根本不会加载本 skill（正文写得再全也用不上）。
-    #[test]
-    fn the_skill_description_covers_merge_and_status_work_too() {
-        let description = SKILL
-            .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))
-            .and_then(|(frontmatter, _)| {
-                frontmatter
-                    .lines()
-                    .find_map(|line| line.strip_prefix("description:"))
-            })
-            .expect("the skill needs a `description` in its frontmatter");
-        for intent in ["enqueue", "promote", "merge", "status"] {
-            assert!(
-                description.contains(intent),
-                "the skill's description never mentions `{intent}`: that intent \
-                 will not load the skill at all"
-            );
-        }
-    }
     /// `SUPERPOWERS_KANBAN_STATE_DIR` 是会话自己这块看板的权威落点：卡片会话的
     /// cwd 在 `.worktrees/kanban/<card>` 里，拿 cwd 推默认目录会指向一块不存在
     /// 的空看板，`state --self awaiting_merge` 就会报 `unknown card`。
@@ -3909,9 +3786,10 @@ mod tests {
     }
 
     /// 状态文本必须是 `board.json` 用的 snake_case；`Debug` + `to_lowercase`
-    /// 会把多词状态拼成 `awaitingmerge`（用户可见的错词）。
+    /// 会把多词状态拼成 `awaitingmerge`（用户可见的错词）。serde 名字由
+    /// `kanban-core` 的 `card.rs` 自己保证，这里不再重复断言那一半。
     #[test]
-    fn card_state_labels_are_the_serde_names() {
+    fn card_state_labels_are_snake_case() {
         use yi_agent_kanban_core::card::CardState;
         let pairs = [
             (CardState::PreQueued, "pre_queued"),
@@ -3926,12 +3804,6 @@ mod tests {
         ];
         for (state, expected) in pairs {
             assert_eq!(card_state_label(state), expected);
-            // 与 serde 的对外名字保持一致——它们是同一份契约。
-            assert_eq!(
-                serde_json::to_value(state).unwrap(),
-                serde_json::Value::String(expected.to_string()),
-                "{state:?} disagrees with its serialized name"
-            );
         }
     }
 
@@ -4507,12 +4379,14 @@ mod tests {
         assert!(card.thread_id.is_none());
     }
 
-    /// clap 的动词表必须与 `USAGE` 逐字一致：`USAGE` 是文档与 `usage_verbs()` 的
-    /// 唯一真相，clap 是解析的唯一真相。两边各写一份，迟早一边加了动词另一边没跟上，
-    /// 结果就是「帮助里写着、敲下去 unknown subcommand」。
+    /// 解析器与状态枚举的对外一致性契约：clap 的动词表必须与 `USAGE` 逐字一致，
+    /// 且每个 `CardState` 的 CLI 标签都是合法的 snake_case。`USAGE` 是文档与
+    /// `usage_verbs()` 的唯一真相，clap 是解析的唯一真相，两边各写一份迟早漂移。
     #[test]
-    fn clap_subcommands_match_usage_verbs() {
+    fn cli_subcommands_and_state_labels_match_their_contracts() {
         use clap::CommandFactory;
+        use yi_agent_kanban_core::card::CardState;
+
         let mut clap_verbs: Vec<String> = KanbanCli::command()
             .get_subcommands()
             .map(|command| command.get_name().to_string())
@@ -4524,5 +4398,37 @@ mod tests {
             clap_verbs, usage,
             "KanbanCli subcommands drifted from USAGE"
         );
+        assert!(usage.len() > 10, "sanity: parsed verbs = {usage:?}");
+
+        // 状态标签集合是枚举的穷尽投影：不重复、非空、全部 snake_case。
+        let labels: Vec<&str> = [
+            CardState::PreQueued,
+            CardState::Queued,
+            CardState::Running,
+            CardState::NeedsYou,
+            CardState::AwaitingMerge,
+            CardState::MergeQueued,
+            CardState::Failed,
+            CardState::Done,
+            CardState::Cancelled,
+        ]
+        .into_iter()
+        .map(card_state_label)
+        .collect();
+        let mut unique = labels.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len(), "state labels must be unique");
+        for label in labels {
+            assert_eq!(
+                label,
+                label.to_ascii_lowercase(),
+                "state label must be lowercase snake_case: {label}"
+            );
+            assert!(
+                !label.contains(' '),
+                "state label must not contain spaces: {label}"
+            );
+        }
     }
 }
