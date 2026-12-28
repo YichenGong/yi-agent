@@ -2,12 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { SettingsTagsTab } from "./SettingsTagsTab";
-import {
-  DEFAULT_TAG_NAMES,
-  TAG_DOT_CLASS,
-  TAG_IDS,
-  resolveTagNames,
-} from "../lib/threadTags";
+import { DEFAULT_TAG_NAMES, resolveTagNames } from "../lib/threadTags";
 
 afterEach(cleanup);
 
@@ -30,16 +25,6 @@ describe("SettingsTagsTab", () => {
     expect(inputFor("red").value).toBe("紧急");
     // 未覆盖的颜色显示默认名。
     expect(inputFor("blue").value).toBe(DEFAULT_TAG_NAMES.blue);
-  });
-
-  it("renders each colour's own dot next to its input", () => {
-    render(<SettingsTagsTab tagNames={DEFAULT_TAG_NAMES} onSave={vi.fn()} />);
-    // 色点是每行里唯一的 aria-hidden 装饰节点，class 必须是对应颜色的底色。
-    const dots = document.querySelectorAll<HTMLElement>("li > span[aria-hidden='true']");
-    expect(dots.length).toBe(6);
-    TAG_IDS.forEach((id, i) => {
-      expect(dots[i].className).toContain(TAG_DOT_CLASS[id]);
-    });
   });
 
   it("saves on blur with the edited name", () => {

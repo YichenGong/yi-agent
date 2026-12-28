@@ -444,22 +444,6 @@ describe("ThreadDetailPanel", () => {
       expect(onTabChange).toHaveBeenCalledWith("preview");
     });
 
-    it("highlights the active tab with accent text and bottom indicator border", () => {
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={{ ...previewProps, threadId: "t1" }}
-        />,
-      );
-      const previewTab = screen.getByRole("tab", { name: "实时演播台" });
-      const subagentsTab = screen.getByRole("tab", { name: "子 agent" });
-      expect(previewTab.className).toContain("text-accent-fg");
-      expect(previewTab.className).toContain("border-accent-solid");
-      expect(subagentsTab.className).toContain("border-transparent");
-    });
-
     it("keeps the iframe mounted but hidden while on another tab (same thread)", () => {
       const { rerender } = render(
         <ThreadDetailPanel

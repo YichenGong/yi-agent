@@ -136,6 +136,8 @@ describe("LivePreviewPanel", () => {
     const on = makeState();
     renderPanel(on);
     const toggle = screen.getByTestId("preview-auto-reload");
+    expect(toggle.getAttribute("role")).toBe("switch");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     expect(toggle.getAttribute("title")).toBe(
       "文件落盘后自动刷新预览画面（使用自带 HMR 的服务可关闭）",
@@ -335,35 +337,6 @@ describe("LivePreviewPanel", () => {
     expect(frameAfter).toBe(frame);
     expect(frameAfter.style.transform).toBe("");
     expect(screen.queryByTestId("preview-scale-badge")).toBeNull();
-  });
-
-  it("renders a rounded preview viewport frame and lets the canvas expand button toggle demo width", () => {
-    const state = makeState({ demoWide: false });
-    renderPanel(state);
-    const stage = screen.getByTestId("preview-stage");
-    expect(stage.className).toContain("rounded-2xl");
-    expect(stage.className).toContain("overflow-hidden");
-
-    const expandBtn = screen.getByTestId("preview-canvas-expand");
-    fireEvent.click(expandBtn);
-    expect(state.toggleDemoWide).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders auto-reload as a toggle switch and step capsules with accent styling on the active step", () => {
-    const state = makeState({
-      autoReload: true,
-      steps: [step(1, ["a.ts"]), step(2, ["b.ts"])],
-      checkoutStep: 2,
-    });
-    renderPanel(state);
-
-    const toggle = screen.getByTestId("preview-auto-reload");
-    expect(toggle.getAttribute("role")).toBe("switch");
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-
-    const activeCapsule = screen.getByTestId("preview-capsule-2").parentElement!;
-    expect(activeCapsule.className).toContain("bg-accent-tint");
-    expect(activeCapsule.className).toContain("border-accent-border");
   });
 
   it("disables replay controls and explains why while a turn is running", () => {

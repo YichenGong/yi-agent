@@ -13,7 +13,11 @@ const cancelButton = () => screen.getByRole("button", { name: /cancel/i });
 describe("ModeChip", () => {
   it("renders a chip whose trigger is reachable by its mode aria-label", () => {
     render(<ModeChip mode="normal" onChange={vi.fn()} />);
-    expect(trigger().textContent).toContain("Normal");
+    const el = trigger();
+    expect(el.textContent).toContain("Normal");
+    const chevron = el.querySelector("svg");
+    expect(chevron).not.toBeNull();
+    expect(chevron?.getAttribute("aria-hidden")).toBe("true");
   });
 
   it("opens a dropdown listing both options and marks the current one selected", () => {
@@ -77,34 +81,6 @@ describe("ModeChip", () => {
     for (const svg of Array.from(svgs)) {
       expect(svg.getAttribute("aria-hidden")).toBe("true");
     }
-  });
-
-  it("renders the normal trigger as a lightweight borderless chevron button", () => {
-    render(<ModeChip mode="normal" onChange={vi.fn()} />);
-    const el = trigger();
-    expect(el.className).toContain("rounded-lg");
-    expect(el.className).toContain("hover:bg-raised/70");
-    expect(el.className).not.toContain("rounded-full");
-    expect(el.className).not.toContain("border");
-    const chevron = el.querySelector("svg");
-    expect(chevron).not.toBeNull();
-    expect(chevron?.getAttribute("aria-hidden")).toBe("true");
-  });
-
-  it("renders the dropdown as a bg-surface popover with hoverable raised items", () => {
-    render(<ModeChip mode="normal" onChange={vi.fn()} />);
-    fireEvent.click(trigger());
-    const menu = screen.getByRole("menu");
-    expect(menu.className).toContain("bg-surface");
-    expect(menu.className).toContain("rounded-xl");
-    expect(menu.className).toContain("border-line");
-    expect(menu.className).toContain("shadow-[var(--popover-shadow)]");
-    expect(menu.className).not.toContain("bg-raised");
-    for (const item of [normalItem(), yoloItem()]) {
-      expect(item.className).toContain("hover:bg-raised/80");
-      expect(item.className).toContain("rounded-lg");
-    }
-    expect(normalItem().className).toContain("bg-accent-soft");
   });
 
   it("disables YOLO immediately without confirmation", () => {

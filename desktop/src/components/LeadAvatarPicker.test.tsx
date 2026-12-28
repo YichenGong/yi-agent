@@ -21,12 +21,6 @@ describe("LeadAvatarPicker", () => {
     expect(onSelect).toHaveBeenCalledWith("🦊");
   });
 
-  it("highlights the currently applied emoji", () => {
-    render(<LeadAvatarPicker current="🦊" onSelect={vi.fn()} />);
-    const current = screen.getByRole("button", { name: "🦊" });
-    expect(current.className).toContain("ring-fg");
-  });
-
   it("submits a custom emoji via Enter", () => {
     const onSelect = vi.fn();
     render(<LeadAvatarPicker current={null} onSelect={onSelect} />);

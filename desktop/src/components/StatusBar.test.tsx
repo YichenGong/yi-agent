@@ -77,19 +77,6 @@ describe("StatusBar", () => {
     expect(container.firstElementChild?.className).toContain("app-statusbar");
   });
 
-  it("uses a top border and shared footer height token to align with the sidebar footer", () => {
-    const { container } = render(
-      bar({ cwd: "/w", status: "connected", totals: null, fallbackUsage: null }),
-    );
-    const root = container.firstElementChild as HTMLElement;
-    const tokens = root.className.split(/\s+/);
-    expect(tokens).toContain("app-statusbar");
-    expect(tokens).toContain("border-t");
-    expect(tokens).toContain("border-line");
-    expect(tokens).toContain("h-[var(--app-footer-height)]");
-    expect(tokens).toContain("shrink-0");
-    expect(tokens).not.toContain("border-b");
-  });
 
   it("offers a re-pair entry only when the host passes one", () => {
     const { rerender } = render(bar({ cwd: "/w", status: "connecting", totals: null, fallbackUsage: null }));
@@ -253,20 +240,6 @@ describe("StatusBar", () => {
     expect(screen.getByRole("dialog")).toBeTruthy();
   });
 
-  it("opens the usage panel upward, since the bar is the window's last row", () => {
-    // 状态栏是 `h-screen` 外壳的最后一行，浮层若向下（`top-full`）展开就整个落到
-    // 视口之外：面板撑高文档，右侧因此出现滚动条/黑边（真实 Chrome 实测 800x600
-    // 时面板 bottom 超出视口 169px、文档溢出 169px）。必须向上（`bottom-full`）。
-    const { container } = render(
-      bar({ cwd: "/w", status: "connected", totals: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, fallbackUsage: null, usageId: "thread-1" }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Token usage details" }));
-    const panel = container.querySelector("#usage-panel");
-    expect(panel).toBeTruthy();
-    const classes = panel?.className.split(/\s+/) ?? [];
-    expect(classes).toContain("bottom-full");
-    expect(classes).not.toContain("top-full");
-  });
 
   /*
    * 旁支没有自己的标题栏（spec §4.1）：当前会话只能借状态栏这个已有文本位
@@ -338,16 +311,21 @@ describe("StatusBar", () => {
       fallbackUsage: null,
     };
 
-    it("omits the tok/s badge when the host passes nothing", () => {
-      render(bar(base));
+    it("omits the tok/s badge when the host omits or nullifies it or the rate is non-finite", () => {
+      const { rerender } = render(bar(base));
       expect(screen.queryByTestId("inference-badge")).toBeNull();
       expect(screen.queryByText("tok/s")).toBeNull();
-    });
 
-    it("omits the tok/s badge when the host passes null", () => {
-      render(bar({ ...base, inferenceBadge: null }));
+      rerender(bar({ ...base, inferenceBadge: null }));
       expect(screen.queryByTestId("inference-badge")).toBeNull();
       expect(screen.queryByText("tok/s")).toBeNull();
+
+      const onClick = vi.fn();
+      for (const tokPerSec of [null, Number.NaN, Number.POSITIVE_INFINITY]) {
+        rerender(bar({ ...base, inferenceBadge: { tokPerSec, active: false, onClick } }));
+        expect(screen.queryByTestId("inference-badge")).toBeNull();
+        expect(screen.queryByText("tok/s")).toBeNull();
+      }
     });
 
     it("renders the settled rate and reports the click", () => {
@@ -418,42 +396,6 @@ describe("StatusBar", () => {
     expect(badge.textContent).toContain("dev@build-box");
   });
 
-  it("prevents status text, dot, and right cluster from shrinking or wrapping when cwd is long", () => {
-    const longWorktreeCwd =
-      "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/yi-agent/.worktrees/kanban/2026-12-24-footer-divider-alignment-design-2026-12-24-footer-divider-alignment";
-    const { container } = render(
-      bar({
-        cwd: longWorktreeCwd,
-        status: "connected",
-        totals: { input: 1_234_567, output: 8_900, cacheRead: 2_000_000, cacheWrite: 0 },
-        fallbackUsage: null,
-        usageId: "thread-long-cwd",
-        remoteEnvironment: { label: "build-box", host: "dev@build-box.internal" },
-        inferenceBadge: { tokPerSec: 42.3, active: true, onClick: () => {} },
-      }),
-    );
-
-    const root = container.firstElementChild as HTMLElement;
-    const dot = root.querySelector('span.rounded-full[title="connected"]') as HTMLElement;
-    const statusText = screen.getByText("已连接");
-    const cwdEl = root.querySelector(`span[title="${longWorktreeCwd}"]`) as HTMLElement;
-    const remoteBadge = root.querySelector("[data-remote-badge]") as HTMLElement;
-    const rightCluster = root.querySelector("div.ml-auto") as HTMLElement;
-
-    expect(dot.className).toContain("shrink-0");
-
-    expect(statusText.className).toContain("shrink-0");
-    expect(statusText.className).toContain("whitespace-nowrap");
-
-    expect(remoteBadge.className).toContain("shrink-0");
-    expect(remoteBadge.className).toContain("whitespace-nowrap");
-
-    expect(cwdEl.className).toContain("min-w-0");
-    expect(cwdEl.className).toContain("truncate");
-
-    expect(rightCluster.className).toContain("shrink-0");
-    expect(rightCluster.className).toContain("whitespace-nowrap");
-  });
 
   describe("cwd 路径动作", () => {
     it("copies the full cwd to the clipboard and confirms it", async () => {

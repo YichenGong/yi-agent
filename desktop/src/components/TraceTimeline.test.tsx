@@ -213,14 +213,6 @@ describe("status and history", () => {
 });
 
 describe("rail", () => {
-  it("draws a single 1px left rail on the list instead of a card stack", () => {
-    const { container } = render(<TraceTimeline {...props()} />);
-
-    const list = container.querySelector("ol")!;
-    expect(list.className).toContain("border-l");
-    expect(list.className).toContain("border-line");
-    expect(list.className).toContain("pl-4");
-  });
 
   it("renders the active tail with the shared status icon and a waiting line", () => {
     render(

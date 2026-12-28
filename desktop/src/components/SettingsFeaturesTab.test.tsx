@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { SettingsFeaturesTab } from "./SettingsFeaturesTab";
@@ -11,22 +12,77 @@ afterEach(() => {
 });
 
 describe("SettingsFeaturesTab (desktop)", () => {
-  it("renders the island toggle reflecting the current value", () => {
+  it("renders each feature toggle reflecting the current value, with its label and description", () => {
+    const cases: Array<{
+      name: string;
+      label: string;
+      title: string;
+      description: string;
+      element: ReactElement;
+    }> = [
+      {
+        name: "dynamic island",
+        label: "灵动岛开关",
+        title: "灵动岛",
+        description:
+          "开启后在屏幕顶部显示常驻浮窗，实时展示进行中、待确认与已完成的任务。默认关闭。",
+        element: (
+          <SettingsFeaturesTab
+            isMobile={false}
+            dynamicIslandEnabled={false}
+            onToggleDynamicIsland={() => {}}
+          />
+        ),
+      },
+      {
+        name: "inference telemetry",
+        label: "推理速度可视化开关",
+        title: "推理速度可视化",
+        description:
+          "开启后实时采集 TTFT 与解码速率，在状态栏与右侧详情栏显示 tok/s 遥测仪。默认关闭。",
+        element: (
+          <SettingsFeaturesTab
+            inferenceTelemetryEnabled={false}
+            onToggleInferenceTelemetry={() => {}}
+          />
+        ),
+      },
+      {
+        name: "Live Stage",
+        label: "实时演播台开关",
+        title: "实时演播台",
+        description:
+          "开启后在右侧详情栏提供本地 dev server 热重载预览、多文件变更节点记录与历史快照倒带回放。默认关闭。",
+        element: (
+          <SettingsFeaturesTab liveStageEnabled={false} onToggleLiveStage={() => {}} />
+        ),
+      },
+      {
+        name: "CES Demo Mode",
+        label: "CES Demo 模式开关",
+        title: "CES Demo 模式",
+        description:
+          "为 CES 现场演示启用专用限制与约束：开启后在单并发板卡下首轮会话自动重命名将推迟到主回复结束后执行，且历史图片数量上限自动设为 1（不改写运行参数，关闭后恢复原设置）。默认关闭。",
+        element: (
+          <SettingsFeaturesTab cesDemoEnabled={false} onToggleCesDemo={() => {}} />
+        ),
+      },
+    ];
+
+    for (const { name, label, title, description, element } of cases) {
+      cleanup();
+      render(element);
+      const box = screen.getByRole("checkbox", { name: label }) as HTMLInputElement;
+      expect(box.checked, name).toBe(false);
+      expect(screen.getByText(title), name).toBeTruthy();
+      expect(screen.getByText(description), name).toBeTruthy();
+    }
+    // CES Demo Mode 的描述里额外强调历史图片数量上限。
+    cleanup();
     render(
-      <SettingsFeaturesTab
-        isMobile={false}
-        dynamicIslandEnabled={false}
-        onToggleDynamicIsland={() => {}}
-      />,
+      <SettingsFeaturesTab cesDemoEnabled={false} onToggleCesDemo={() => {}} />,
     );
-    const box = screen.getByRole("checkbox", { name: "灵动岛开关" }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    expect(screen.getByText("灵动岛")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "开启后在屏幕顶部显示常驻浮窗，实时展示进行中、待确认与已完成的任务。默认关闭。",
-      ),
-    ).toBeTruthy();
+    expect(screen.getByText(/历史图片数量上限自动设为 1/)).toBeTruthy();
   });
 
   it.each([
@@ -61,16 +117,75 @@ describe("SettingsFeaturesTab (desktop)", () => {
     ).toBe(true);
   });
 
-  it("reports the requested next value on change", () => {
-    const onToggle = vi.fn();
+  it("reports the requested next value on change for every feature toggle", () => {
+    const cases: Array<{
+      name: string;
+      label: string;
+      element: (onToggle: (next: boolean) => void) => ReactElement;
+      expected: boolean;
+    }> = [
+      {
+        name: "dynamic island",
+        label: "灵动岛开关",
+        element: (onToggle) => (
+          <SettingsFeaturesTab
+            dynamicIslandEnabled={false}
+            onToggleDynamicIsland={onToggle}
+          />
+        ),
+        expected: true,
+      },
+      {
+        name: "inference telemetry",
+        label: "推理速度可视化开关",
+        element: (onToggle) => (
+          <SettingsFeaturesTab
+            inferenceTelemetryEnabled={false}
+            onToggleInferenceTelemetry={onToggle}
+          />
+        ),
+        expected: true,
+      },
+      {
+        name: "Live Stage (off -> on)",
+        label: "实时演播台开关",
+        element: (onToggle) => (
+          <SettingsFeaturesTab
+            liveStageEnabled={false}
+            onToggleLiveStage={onToggle}
+          />
+        ),
+        expected: true,
+      },
+      {
+        name: "CES Demo Mode",
+        label: "CES Demo 模式开关",
+        element: (onToggle) => (
+          <SettingsFeaturesTab
+            cesDemoEnabled={false}
+            onToggleCesDemo={onToggle}
+          />
+        ),
+        expected: true,
+      },
+    ];
+
+    for (const { name, label, element, expected } of cases) {
+      cleanup();
+      const onToggle = vi.fn();
+      render(element(onToggle));
+      fireEvent.click(screen.getByRole("checkbox", { name: label }));
+      expect(onToggle, name).toHaveBeenCalledWith(expected);
+    }
+
+    // Live Stage 的开启态取消勾选时也回报 false。
+    cleanup();
+    const onToggleBack = vi.fn();
     render(
-      <SettingsFeaturesTab
-        dynamicIslandEnabled={false}
-        onToggleDynamicIsland={onToggle}
-      />,
+      <SettingsFeaturesTab liveStageEnabled onToggleLiveStage={onToggleBack} />,
     );
-    fireEvent.click(screen.getByRole("checkbox", { name: "灵动岛开关" }));
-    expect(onToggle).toHaveBeenCalledWith(true);
+    fireEvent.click(screen.getByRole("checkbox", { name: "实时演播台开关" }));
+    expect(onToggleBack).toHaveBeenCalledWith(false);
   });
 
   it("renders nothing but the shell when the host cannot toggle it", () => {
@@ -82,50 +197,57 @@ describe("SettingsFeaturesTab (desktop)", () => {
     expect(screen.queryByRole("checkbox", { name: "推理速度可视化开关" })).toBeNull();
   });
 
-  it("renders the inference telemetry toggle reflecting the current value", () => {
-    render(
-      <SettingsFeaturesTab
-        inferenceTelemetryEnabled={false}
-        onToggleInferenceTelemetry={() => {}}
-      />,
-    );
-    const box = screen.getByRole("checkbox", {
-      name: "推理速度可视化开关",
-    }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    expect(screen.getByText("推理速度可视化")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "开启后实时采集 TTFT 与解码速率，在状态栏与右侧详情栏显示 tok/s 遥测仪。默认关闭。",
-      ),
-    ).toBeTruthy();
-  });
+  it("does not render a toggle when the host omits its props", () => {
+    const cases: Array<{
+      name: string;
+      label: string;
+      title: string;
+      renderWith: () => ReactElement;
+    }> = [
+      {
+        name: "inference telemetry",
+        label: "推理速度可视化开关",
+        title: "推理速度可视化",
+        renderWith: () => (
+          <SettingsFeaturesTab
+            dynamicIslandEnabled={false}
+            onToggleDynamicIsland={() => {}}
+          />
+        ),
+      },
+      {
+        name: "Live Stage",
+        label: "实时演播台开关",
+        title: "实时演播台",
+        renderWith: () => <SettingsFeaturesTab liveStageEnabled />,
+      },
+      {
+        name: "CES Demo Mode",
+        label: "CES Demo 模式开关",
+        title: "CES Demo 模式",
+        renderWith: () => <SettingsFeaturesTab cesDemoEnabled />,
+      },
+    ];
 
-  it("reports the requested next inference telemetry value on change", () => {
-    const onToggleTelemetry = vi.fn();
-    render(
-      <SettingsFeaturesTab
-        inferenceTelemetryEnabled={false}
-        onToggleInferenceTelemetry={onToggleTelemetry}
-      />,
-    );
-    fireEvent.click(
-      screen.getByRole("checkbox", { name: "推理速度可视化开关" }),
-    );
-    expect(onToggleTelemetry).toHaveBeenCalledWith(true);
-  });
+    for (const { name, label, title, renderWith } of cases) {
+      cleanup();
+      render(renderWith());
+      expect(screen.queryByRole("checkbox", { name: label }), name).toBeNull();
+      expect(screen.queryByText(title), name).toBeNull();
+    }
 
-  it("does not render the inference telemetry toggle when the host omits its props", () => {
-    render(
-      <SettingsFeaturesTab
-        dynamicIslandEnabled={false}
-        onToggleDynamicIsland={() => {}}
-      />,
-    );
-    expect(
-      screen.queryByRole("checkbox", { name: "推理速度可视化开关" }),
-    ).toBeNull();
-    expect(screen.queryByText("推理速度可视化")).toBeNull();
+    // 只缺回调（有状态、无 onToggle）同样不渲染。
+    cleanup();
+    const { rerender } = render(<SettingsFeaturesTab liveStageEnabled />);
+    rerender(<SettingsFeaturesTab onToggleLiveStage={() => {}} />);
+    expect(screen.queryByRole("checkbox", { name: "实时演播台开关" })).toBeNull();
+    expect(screen.queryByText("实时演播台")).toBeNull();
+
+    cleanup();
+    const ces = render(<SettingsFeaturesTab cesDemoEnabled />);
+    ces.rerender(<SettingsFeaturesTab onToggleCesDemo={() => {}} />);
+    expect(screen.queryByRole("checkbox", { name: "CES Demo 模式开关" })).toBeNull();
+    expect(screen.queryByText("CES Demo 模式")).toBeNull();
   });
 
   it("renders the inference telemetry toggle in English", () => {
@@ -148,48 +270,6 @@ describe("SettingsFeaturesTab (desktop)", () => {
     ).toBeTruthy();
   });
 
-  it("renders the Live Stage toggle reflecting the current value", () => {
-    render(
-      <SettingsFeaturesTab
-        liveStageEnabled={false}
-        onToggleLiveStage={() => {}}
-      />,
-    );
-    const box = screen.getByRole("checkbox", {
-      name: "实时演播台开关",
-    }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    expect(screen.getByText("实时演播台")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "开启后在右侧详情栏提供本地 dev server 热重载预览、多文件变更节点记录与历史快照倒带回放。默认关闭。",
-      ),
-    ).toBeTruthy();
-  });
-
-  it("reports the requested next Live Stage value on change", () => {
-    const onToggle = vi.fn();
-    render(
-      <SettingsFeaturesTab
-        liveStageEnabled={false}
-        onToggleLiveStage={onToggle}
-      />,
-    );
-    fireEvent.click(screen.getByRole("checkbox", { name: "实时演播台开关" }));
-    expect(onToggle).toHaveBeenCalledWith(true);
-
-    cleanup();
-    const onToggleBack = vi.fn();
-    render(
-      <SettingsFeaturesTab
-        liveStageEnabled
-        onToggleLiveStage={onToggleBack}
-      />,
-    );
-    fireEvent.click(screen.getByRole("checkbox", { name: "实时演播台开关" }));
-    expect(onToggleBack).toHaveBeenCalledWith(false);
-  });
-
   it("renders the Live Stage toggle in English", () => {
     render(
       <I18nProvider language="en">
@@ -208,62 +288,6 @@ describe("SettingsFeaturesTab (desktop)", () => {
         "Adds a Live Stage tab in the right detail panel with local dev server hot-reload preview, file change step recording, and snapshot time-travel replay. Off by default.",
       ),
     ).toBeTruthy();
-  });
-
-  it("does not render the Live Stage toggle when either prop is omitted", () => {
-    const { rerender } = render(
-      <SettingsFeaturesTab liveStageEnabled />,
-    );
-    expect(screen.queryByRole("checkbox", { name: "实时演播台开关" })).toBeNull();
-    expect(screen.queryByText("实时演播台")).toBeNull();
-
-    rerender(
-      <SettingsFeaturesTab onToggleLiveStage={() => {}} />,
-    );
-    expect(screen.queryByRole("checkbox", { name: "实时演播台开关" })).toBeNull();
-    expect(screen.queryByText("实时演播台")).toBeNull();
-  });
-
-  it("renders the CES Demo Mode toggle reflecting the current value", () => {
-    render(
-      <SettingsFeaturesTab
-        cesDemoEnabled={false}
-        onToggleCesDemo={() => {}}
-      />,
-    );
-    const box = screen.getByRole("checkbox", {
-      name: "CES Demo 模式开关",
-    }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    expect(screen.getByText("CES Demo 模式")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "为 CES 现场演示启用专用限制与约束：开启后在单并发板卡下首轮会话自动重命名将推迟到主回复结束后执行，且历史图片数量上限自动设为 1（不改写运行参数，关闭后恢复原设置）。默认关闭。",
-      ),
-    ).toBeTruthy();
-    expect(screen.getByText(/历史图片数量上限自动设为 1/)).toBeTruthy();
-  });
-
-  it("reports the requested next CES Demo Mode value on change", () => {
-    const onToggle = vi.fn();
-    render(
-      <SettingsFeaturesTab
-        cesDemoEnabled={false}
-        onToggleCesDemo={onToggle}
-      />,
-    );
-    fireEvent.click(screen.getByRole("checkbox", { name: "CES Demo 模式开关" }));
-    expect(onToggle).toHaveBeenCalledWith(true);
-  });
-
-  it("does not render the CES Demo Mode toggle when either prop is omitted", () => {
-    const { rerender } = render(<SettingsFeaturesTab cesDemoEnabled />);
-    expect(screen.queryByRole("checkbox", { name: "CES Demo 模式开关" })).toBeNull();
-    expect(screen.queryByText("CES Demo 模式")).toBeNull();
-
-    rerender(<SettingsFeaturesTab onToggleCesDemo={() => {}} />);
-    expect(screen.queryByRole("checkbox", { name: "CES Demo 模式开关" })).toBeNull();
-    expect(screen.queryByText("CES Demo 模式")).toBeNull();
   });
 });
 
