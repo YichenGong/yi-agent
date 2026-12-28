@@ -1,6 +1,5 @@
 # GitLab CI 配置
 # push 到分支时在 Mac mini self-hosted runner 上跑
-# MR 走云端 runner(不进 Mac mini,安全考虑)
 
 stages:
   - check
