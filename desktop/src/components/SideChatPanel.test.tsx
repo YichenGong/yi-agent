@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SideSession } from "../hooks/useSideSession";
@@ -330,8 +330,50 @@ describe("SideChatPanel", () => {
     rerender(makePanel(quoteB));
     expect(screen.getByTestId("side-quote-card").textContent).toContain("second excerpt");
 
-    resolveSubmit!(true);
-    await waitFor(() => expect(screen.getByTestId("side-quote-card")).toBeTruthy());
+    await act(async () => {
+      resolveSubmit!(true);
+    });
+    expect(screen.getByTestId("side-quote-card").textContent).toContain("second excerpt");
+    expect(onClearQuote).not.toHaveBeenCalled();
+  });
+
+  it("does not clear a re-attached identical quote when an in-flight quote resolves", async () => {
+    let resolveSubmit: ((value: boolean) => void) | null = null;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+    const onClearQuote = vi.fn();
+    const quoteA: PendingSideQuote = { itemId: "a1", text: "first excerpt" };
+    const makePanel = (quote: PendingSideQuote, quoteRevision: number) => (
+      <SideChatPanel
+        side={makeSide()}
+        phase="open"
+        pendingSideQuote={quote}
+        quoteRevision={quoteRevision}
+        onClearQuote={onClearQuote}
+        onSubmit={onSubmit}
+        supported
+        canControl
+        onStop={vi.fn()}
+        onClose={vi.fn()}
+        draft=""
+        onDraftChange={vi.fn()}
+      />
+    );
+    const { rerender } = render(makePanel(quoteA, 1));
+    fireEvent.keyDown(screen.getByTestId("side-chat-input"), { key: "Enter" });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+
+    // 在途期间用户对同一段原文再次「在侧边聊天中提问」：内容相同但版本号递增。
+    rerender(makePanel({ ...quoteA }, 2));
+
+    await act(async () => {
+      resolveSubmit!(true);
+    });
+    expect(screen.getByTestId("side-quote-card")).toBeTruthy();
     expect(onClearQuote).not.toHaveBeenCalled();
   });
 

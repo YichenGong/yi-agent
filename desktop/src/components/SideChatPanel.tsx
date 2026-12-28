@@ -100,6 +100,9 @@ export function SideChatPanel({
   /** 最新待发引用的镜像：在途提交 resolve 时据此判断引用是否已被换掉。 */
   const latestQuoteRef = useRef(pendingSideQuote);
   latestQuoteRef.current = pendingSideQuote;
+  /** 最新引用版本号的镜像：同一段原文被重新发起也算换了引用。 */
+  const latestQuoteRevisionRef = useRef(quoteRevision);
+  latestQuoteRevisionRef.current = quoteRevision;
 
   // 草稿由宿主按旁支会话保存（切走/切回都在）：外部值变化或换代时同步回本地。
   useEffect(() => {
@@ -159,9 +162,11 @@ export function SideChatPanel({
       return;
     }
     if (!hasQuote && question.trim() === "") return;
-    // 快照这次提交的引用：在途期间用户可能从主会话重新划词并「在侧边聊天中
-    // 提问」换上一张新引用卡片；旧提交 resolve 时不能把新引用清掉。
+    // 快照这次提交的引用（含版本号）：在途期间用户可能从主会话重新划词并
+    // 「在侧边聊天中提问」换上一张新引用卡片（甚至同一段原文重新发起，版本号
+    // 会变）；旧提交 resolve 时不能把新引用清掉。
     const submittedQuote = pendingSideQuote;
+    const submittedRevision = quoteRevision;
     const payload =
       submittedQuote !== null
         ? formatSideQuoteMessage(submittedQuote, question)
@@ -183,9 +188,14 @@ export function SideChatPanel({
         setText("");
         onDraftChange("");
       }
-      // 引用同理：只有当前待发引用仍是这次提交的那条时才清掉（按内容比较，
-      // 宿主每次渲染重建同值对象也不算换了引用；换了新引用则保留）。
-      if (submittedQuote !== null && sameQuote(latestQuoteRef.current, submittedQuote)) {
+      // 引用同理：只有当前待发引用仍是这次提交的那条（内容与版本号都未变）时才
+      // 清掉；宿主每次渲染重建同值对象不算换了引用，换了新引用（或同一段原文重新
+      // 发起）则保留。
+      if (
+        submittedQuote !== null &&
+        sameQuote(latestQuoteRef.current, submittedQuote) &&
+        latestQuoteRevisionRef.current === submittedRevision
+      ) {
         onClearQuote();
       }
     } catch {
