@@ -48,17 +48,13 @@ impl BelBackend {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bel_is_a_single_byte() {
-        assert_eq!(BEL_SEQUENCE, "\u{7}");
-    }
-
-    /// 断言 `Command` 真正写出的字节，而不只是常量。`notify` 走的是
+    /// 断言 `Command` 真正写出的 golden 字节，而不只是常量。`notify` 走的是
     /// `crossterm::execute!` → `write_ansi` 这条链，只测常量的话把
     /// `write_ansi` 改成空实现仍然全绿，用户却收不到任何通知。
     #[test]
-    fn the_command_writes_exactly_one_bel() {
+    fn golden_bel_sequence() {
         use crossterm::Command;
+        assert_eq!(BEL_SEQUENCE, "\u{7}");
         let mut out = String::new();
         PostNotification.write_ansi(&mut out).unwrap();
         assert_eq!(out, "\u{7}");

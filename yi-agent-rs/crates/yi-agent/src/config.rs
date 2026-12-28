@@ -661,392 +661,368 @@ mod tests {
         assert_eq!(overrides.max_image_dimension, Some(1_024));
     }
 
-    /// 视觉图片上限：解析成功、边界值被接受。
+    /// 所有 clap derive 标志与默认值的表驱动矩阵。
+    ///
+    /// 每个 case 用名字标识；失败信息会点名出错的 case。
     #[test]
-    fn cli_parses_vision_image_limits() {
-        use yi_agent_runtime::config::{
-            MAX_HISTORY_IMAGES_MAX, MAX_HISTORY_IMAGES_MIN, MAX_IMAGE_DIMENSION_MAX,
-            MAX_IMAGE_DIMENSION_MIN,
-        };
-
-        let cli = Cli::try_parse_from([
-            "yi-agent",
-            "--max-history-images",
-            "8",
-            "--max-image-dimension",
-            "1024",
-        ])
-        .expect("in-range vision flags must parse");
-        assert_eq!(cli.max_history_images, Some(8));
-        assert_eq!(cli.max_image_dimension, Some(1_024));
-
-        // 区间两端恰好可解析：闭区间语义由 clap 的 range 定义。
-        let low = Cli::try_parse_from([
-            "yi-agent",
-            "--max-history-images",
-            &MAX_HISTORY_IMAGES_MIN.to_string(),
-            "--max-image-dimension",
-            &MAX_IMAGE_DIMENSION_MIN.to_string(),
-        ])
-        .expect("lower bounds must be accepted");
-        assert_eq!(low.max_history_images, Some(MAX_HISTORY_IMAGES_MIN));
-        assert_eq!(low.max_image_dimension, Some(MAX_IMAGE_DIMENSION_MIN));
-
-        let high = Cli::try_parse_from([
-            "yi-agent",
-            "--max-history-images",
-            &MAX_HISTORY_IMAGES_MAX.to_string(),
-            "--max-image-dimension",
-            &MAX_IMAGE_DIMENSION_MAX.to_string(),
-        ])
-        .expect("upper bounds must be accepted");
-        assert_eq!(high.max_history_images, Some(MAX_HISTORY_IMAGES_MAX));
-        assert_eq!(high.max_image_dimension, Some(MAX_IMAGE_DIMENSION_MAX));
-    }
-
-    /// 越界必须让解析失败，而不是在配置层被静默夹紧。
-    #[test]
-    fn cli_rejects_out_of_range_vision_image_limits() {
-        for args in [
-            vec!["yi-agent", "--max-history-images", "0"],
-            vec!["yi-agent", "--max-history-images", "1001"],
-            vec!["yi-agent", "--max-image-dimension", "255"],
-            vec!["yi-agent", "--max-image-dimension", "6001"],
-        ] {
-            assert!(
-                Cli::try_parse_from(args.clone()).is_err(),
-                "out-of-range value must be rejected: {args:?}"
-            );
-        }
-    }
-
-    /// CLI 直接引用运行时常量作为区间；这条测试把常量钉在 spec 的文档值上，
-    /// 防止有人改常量却不改文档（或反之）。
-    #[test]
-    fn vision_flag_ranges_match_documented_values() {
-        use yi_agent_runtime::config::{
-            MAX_HISTORY_IMAGES_MAX, MAX_HISTORY_IMAGES_MIN, MAX_IMAGE_DIMENSION_MAX,
-            MAX_IMAGE_DIMENSION_MIN,
-        };
-
-        assert_eq!((MAX_HISTORY_IMAGES_MIN, MAX_HISTORY_IMAGES_MAX), (1, 1_000));
-        assert_eq!(
-            (MAX_IMAGE_DIMENSION_MIN, MAX_IMAGE_DIMENSION_MAX),
-            (256, 6_000)
-        );
-
-        // 帮助文本必须写出区间与默认值（spec 4.4 的可见契约）。
-        use clap::CommandFactory;
-        let help = Cli::command()
-            .get_arguments()
-            .map(|arg| arg.get_help().map(|h| h.to_string()).unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            help.contains("(1-1000)"),
-            "help text missing history range: {help}"
-        );
-        assert!(
-            help.contains("(256-6000, default: 2048)"),
-            "help text missing dimension range/default: {help}"
-        );
-    }
-
-    /// 未传任何 flag 时,所有覆盖项都必须为空,让环境变量 / 默认值生效。
-    #[test]
-    fn cli_adapter_defaults_have_no_overrides() {
-        let cli = Cli::parse_from(["yi-agent"]);
-
-        let overrides: ConfigOverrides = (&cli).into();
-
-        assert_eq!(overrides.provider, None);
-        assert_eq!(overrides.api_url, None);
-        assert_eq!(overrides.api_key, None);
-        assert_eq!(overrides.model, None);
-        assert_eq!(overrides.max_turns, None);
-        assert_eq!(overrides.workdir, None);
-        assert_eq!(overrides.system_prompt, None);
-        assert_eq!(overrides.model_context_length, None);
-        assert_eq!(overrides.compact_ratio, None);
-        assert_eq!(overrides.compact_keep_turns, None);
-        assert_eq!(overrides.compact_user_budget_tokens, None);
-        assert_eq!(overrides.compact_tool_budget_tokens, None);
-        assert!(!overrides.yolo);
-        assert!(!overrides.skip_permissions);
-        assert_eq!(overrides.sandbox, None);
-        assert!(overrides.sandbox_writable_roots.is_empty());
-        assert_eq!(overrides.skills_catalog_budget, None);
-        assert_eq!(overrides.max_history_images, None);
-        assert_eq!(overrides.max_image_dimension, None);
-    }
-
-    #[test]
-    fn cli_parses_web_subcommand() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "web", "--host", "0.0.0.0", "--port", "9999"]);
-        match cli.command {
-            Some(Command::Web {
-                host,
-                port,
-                dist,
-                open,
-            }) => {
-                assert_eq!(host, "0.0.0.0");
-                assert_eq!(port, 9999);
-                assert!(dist.is_none());
-                assert!(!open);
+    fn cli_flag_matrix() {
+        fn case(name: &str, check: impl FnOnce() + std::panic::UnwindSafe) {
+            let outcome = std::panic::catch_unwind(check);
+            if let Err(payload) = outcome {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&'static str>().copied())
+                    .unwrap_or("unknown panic");
+                panic!("cli_flag_matrix case `{name}` failed: {message}");
             }
-            other => panic!("expected Web command, got {:?}", other),
         }
-    }
 
-    #[test]
-    fn cli_parses_web_subcommand_defaults() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "web"]);
-        match cli.command {
-            Some(Command::Web {
-                host,
-                port,
-                dist,
-                open,
-            }) => {
-                assert_eq!(host, "127.0.0.1");
-                assert_eq!(port, 7292);
-                assert!(dist.is_none());
-                assert!(!open);
-            }
-            other => panic!("expected Web command, got {:?}", other),
-        }
-    }
+        case("vision image limits accept in-range and bounds", || {
+            use yi_agent_runtime::config::{
+                MAX_HISTORY_IMAGES_MAX, MAX_HISTORY_IMAGES_MIN, MAX_IMAGE_DIMENSION_MAX,
+                MAX_IMAGE_DIMENSION_MIN,
+            };
 
-    #[test]
-    fn cli_parses_app_server_stdio() {
-        let cli = Cli::parse_from(["yi-agent", "app-server", "--listen", "stdio://"]);
-        assert!(matches!(cli.command, Some(Command::AppServer { .. })));
-    }
+            let cli = Cli::try_parse_from([
+                "yi-agent",
+                "--max-history-images",
+                "8",
+                "--max-image-dimension",
+                "1024",
+            ])
+            .expect("in-range vision flags must parse");
+            assert_eq!(cli.max_history_images, Some(8));
+            assert_eq!(cli.max_image_dimension, Some(1_024));
 
-    #[test]
-    fn cli_app_server_defaults_to_stdio() {
-        let cli = Cli::parse_from(["yi-agent", "app-server"]);
-        match cli.command {
-            Some(Command::AppServer { listen, relay }) => {
-                assert_eq!(listen, "stdio://");
-                assert!(relay.is_none(), "no relay unless asked for");
-            }
-            other => panic!("expected AppServer command, got {other:?}"),
-        }
-    }
+            // 区间两端恰好可解析：闭区间语义由 clap 的 range 定义。
+            let low = Cli::try_parse_from([
+                "yi-agent",
+                "--max-history-images",
+                &MAX_HISTORY_IMAGES_MIN.to_string(),
+                "--max-image-dimension",
+                &MAX_IMAGE_DIMENSION_MIN.to_string(),
+            ])
+            .expect("lower bounds must be accepted");
+            assert_eq!(low.max_history_images, Some(MAX_HISTORY_IMAGES_MIN));
+            assert_eq!(low.max_image_dimension, Some(MAX_IMAGE_DIMENSION_MIN));
 
-    /// `--relay <url>` 是 `--listen relay://<url>` 的等价写法,二者都接受的字段。
-    #[test]
-    fn cli_parses_app_server_relay_flag() {
-        let cli = Cli::parse_from([
-            "yi-agent",
-            "app-server",
-            "--relay",
-            "wss://relay.example/connect?session=abc",
-        ]);
-        match cli.command {
-            Some(Command::AppServer { relay, .. }) => {
-                assert_eq!(
-                    relay.as_deref(),
-                    Some("wss://relay.example/connect?session=abc")
+            let high = Cli::try_parse_from([
+                "yi-agent",
+                "--max-history-images",
+                &MAX_HISTORY_IMAGES_MAX.to_string(),
+                "--max-image-dimension",
+                &MAX_IMAGE_DIMENSION_MAX.to_string(),
+            ])
+            .expect("upper bounds must be accepted");
+            assert_eq!(high.max_history_images, Some(MAX_HISTORY_IMAGES_MAX));
+            assert_eq!(high.max_image_dimension, Some(MAX_IMAGE_DIMENSION_MAX));
+        });
+
+        case("vision image limits reject out-of-range values", || {
+            for args in [
+                vec!["yi-agent", "--max-history-images", "0"],
+                vec!["yi-agent", "--max-history-images", "1001"],
+                vec!["yi-agent", "--max-image-dimension", "255"],
+                vec!["yi-agent", "--max-image-dimension", "6001"],
+            ] {
+                assert!(
+                    Cli::try_parse_from(args.clone()).is_err(),
+                    "out-of-range value must be rejected: {args:?}"
                 );
             }
-            other => panic!("expected AppServer command, got {other:?}"),
-        }
-    }
+        });
 
-    #[test]
-    fn cli_parses_run_subagents_flag() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "run", "--subagents", "delegate"]);
-        let Some(Command::Run { subagents, .. }) = cli.command else {
-            panic!("expected run command");
-        };
-        assert!(subagents);
-    }
+        case(
+            "vision flag ranges and help text match documented values",
+            || {
+                use yi_agent_runtime::config::{
+                    MAX_HISTORY_IMAGES_MAX, MAX_HISTORY_IMAGES_MIN, MAX_IMAGE_DIMENSION_MAX,
+                    MAX_IMAGE_DIMENSION_MIN,
+                };
 
-    #[test]
-    fn cli_defaults_run_subagents_to_false() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "run", "ordinary"]);
-        let Some(Command::Run { subagents, .. }) = cli.command else {
-            panic!("expected run command");
-        };
-        assert!(!subagents);
-    }
+                assert_eq!((MAX_HISTORY_IMAGES_MIN, MAX_HISTORY_IMAGES_MAX), (1, 1_000));
+                assert_eq!(
+                    (MAX_IMAGE_DIMENSION_MIN, MAX_IMAGE_DIMENSION_MAX),
+                    (256, 6_000)
+                );
 
-    #[test]
-    fn cli_parses_run_naked_flag() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "run", "--naked", "hi"]);
-        match cli.command {
-            Some(Command::Run {
-                prompt,
-                json: _,
-                stdin: _,
-                naked,
-                subagents: _,
-                resume: _,
-            }) => {
-                assert_eq!(prompt.as_deref(), Some("hi"));
-                assert!(naked, "naked flag should be true");
-            }
-            other => panic!("expected Run command, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn cli_parses_run_default_naked_false() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "run", "hi"]);
-        match cli.command {
-            Some(Command::Run {
-                prompt,
-                json: _,
-                stdin: _,
-                naked,
-                subagents: _,
-                resume: _,
-            }) => {
-                assert_eq!(prompt.as_deref(), Some("hi"));
-                assert!(!naked, "naked flag should default to false");
-            }
-            other => panic!("expected Run command, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn cli_no_subcommand_has_none_command() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "--api-key", "test"]);
-        assert!(cli.command.is_none());
-    }
-
-    #[test]
-    fn cli_parses_daemon_status_and_stop() {
-        use clap::Parser;
-        for (argument, expected) in [
-            ("start", DaemonAction::Start),
-            ("status", DaemonAction::Status),
-            ("stop", DaemonAction::Stop),
-        ] {
-            let cli = Cli::parse_from(["yi-agent", "daemon", argument]);
-            assert!(matches!(cli.command, Some(Command::Daemon { action }) if action == expected));
-        }
-    }
-
-    #[test]
-    fn cli_parses_yolo_flag() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "--yolo", "--api-key", "test"]);
-        assert!(cli.yolo);
-        assert!(!cli.skip_permissions);
-    }
-
-    #[test]
-    fn cli_parses_sandbox_mode_and_writable_roots() {
-        use clap::Parser;
-        let cli = Cli::parse_from([
-            "yi-agent",
-            "--sandbox",
-            "read-only",
-            "--sandbox-writable-root",
-            "/tmp/one",
-            "--sandbox-writable-root",
-            "/tmp/two",
-            "--api-key",
-            "test",
-        ]);
-        assert_eq!(cli.sandbox, Some(yi_agent_tools::SandboxMode::ReadOnly));
-        assert_eq!(
-            cli.sandbox_writable_roots,
-            vec![PathBuf::from("/tmp/one"), PathBuf::from("/tmp/two")]
+                // 帮助文本必须写出区间与默认值（spec 4.4 的可见契约）。
+                use clap::CommandFactory;
+                let help = Cli::command()
+                    .get_arguments()
+                    .map(|arg| arg.get_help().map(|h| h.to_string()).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    help.contains("(1-1000)"),
+                    "help text missing history range: {help}"
+                );
+                assert!(
+                    help.contains("(256-6000, default: 2048)"),
+                    "help text missing dimension range/default: {help}"
+                );
+            },
         );
-    }
 
-    #[test]
-    fn cli_parses_dangerously_skip_permissions_flag() {
-        use clap::Parser;
-        let cli = Cli::parse_from([
-            "yi-agent",
-            "--dangerously-skip-permissions",
-            "--api-key",
-            "test",
-        ]);
-        assert!(!cli.yolo);
-        assert!(cli.skip_permissions);
-    }
+        case("adapter defaults have no overrides", || {
+            let cli = Cli::parse_from(["yi-agent"]);
 
-    #[test]
-    fn cli_parses_debug_flag() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "--debug", "--api-key", "test"]);
-        assert!(cli.debug);
-    }
+            let overrides: ConfigOverrides = (&cli).into();
 
-    #[test]
-    fn cli_debug_defaults_false() {
-        use clap::Parser;
-        let cli = Cli::parse_from(["yi-agent", "--api-key", "test"]);
-        assert!(!cli.debug);
-    }
+            assert_eq!(overrides.provider, None);
+            assert_eq!(overrides.api_url, None);
+            assert_eq!(overrides.api_key, None);
+            assert_eq!(overrides.model, None);
+            assert_eq!(overrides.max_turns, None);
+            assert_eq!(overrides.workdir, None);
+            assert_eq!(overrides.system_prompt, None);
+            assert_eq!(overrides.model_context_length, None);
+            assert_eq!(overrides.compact_ratio, None);
+            assert_eq!(overrides.compact_keep_turns, None);
+            assert_eq!(overrides.compact_user_budget_tokens, None);
+            assert_eq!(overrides.compact_tool_budget_tokens, None);
+            assert!(!overrides.yolo);
+            assert!(!overrides.skip_permissions);
+            assert_eq!(overrides.sandbox, None);
+            assert!(overrides.sandbox_writable_roots.is_empty());
+            assert_eq!(overrides.skills_catalog_budget, None);
+            assert_eq!(overrides.max_history_images, None);
+            assert_eq!(overrides.max_image_dimension, None);
+        });
 
-    #[test]
-    fn cli_parses_all_documented_task_controls_and_daemon_controls() {
-        use clap::Parser;
+        case("web subcommand flags", || {
+            let cli = Cli::parse_from(["yi-agent", "web", "--host", "0.0.0.0", "--port", "9999"]);
+            match cli.command {
+                Some(Command::Web {
+                    host,
+                    port,
+                    dist,
+                    open,
+                }) => {
+                    assert_eq!(host, "0.0.0.0");
+                    assert_eq!(port, 9999);
+                    assert!(dist.is_none());
+                    assert!(!open);
+                }
+                other => panic!("expected Web command, got {:?}", other),
+            }
+        });
 
-        for argv in [
-            vec!["yi-agent", "agents"],
-            vec!["yi-agent", "agent", "show", "task"],
-            vec!["yi-agent", "agent", "events", "task"],
-            vec!["yi-agent", "agent", "mailbox", "task"],
-            vec!["yi-agent", "agent", "diff", "task"],
-            vec!["yi-agent", "agent", "cancel", "task"],
-            vec!["yi-agent", "agent", "retry", "task"],
-            vec!["yi-agent", "agent", "pause", "task"],
-            vec!["yi-agent", "agent", "resume", "task"],
-            vec!["yi-agent", "daemon", "status"],
-            vec!["yi-agent", "daemon", "stop"],
-        ] {
-            assert!(Cli::try_parse_from(argv).is_ok());
-        }
-    }
+        case("web subcommand defaults", || {
+            let cli = Cli::parse_from(["yi-agent", "web"]);
+            match cli.command {
+                Some(Command::Web {
+                    host,
+                    port,
+                    dist,
+                    open,
+                }) => {
+                    assert_eq!(host, "127.0.0.1");
+                    assert_eq!(port, 7292);
+                    assert!(dist.is_none());
+                    assert!(!open);
+                }
+                other => panic!("expected Web command, got {:?}", other),
+            }
+        });
 
-    #[test]
-    fn cli_rejects_missing_required_task_control_arguments() {
-        use clap::Parser;
+        case("app-server stdio listen", || {
+            let cli = Cli::parse_from(["yi-agent", "app-server", "--listen", "stdio://"]);
+            assert!(matches!(cli.command, Some(Command::AppServer { .. })));
+        });
 
-        assert!(Cli::try_parse_from(["yi-agent", "agent", "cancel"]).is_err());
-    }
+        case("app-server defaults to stdio", || {
+            let cli = Cli::parse_from(["yi-agent", "app-server"]);
+            match cli.command {
+                Some(Command::AppServer { listen, relay }) => {
+                    assert_eq!(listen, "stdio://");
+                    assert!(relay.is_none(), "no relay unless asked for");
+                }
+                other => panic!("expected AppServer command, got {other:?}"),
+            }
+        });
 
-    #[test]
-    fn cli_parses_documented_agent_control_grammar() {
-        use clap::Parser;
+        case("app-server relay flag", || {
+            // `--relay <url>` 是 `--listen relay://<url>` 的等价写法,二者都接受的字段。
+            let cli = Cli::parse_from([
+                "yi-agent",
+                "app-server",
+                "--relay",
+                "wss://relay.example/connect?session=abc",
+            ]);
+            match cli.command {
+                Some(Command::AppServer { relay, .. }) => {
+                    assert_eq!(
+                        relay.as_deref(),
+                        Some("wss://relay.example/connect?session=abc")
+                    );
+                }
+                other => panic!("expected AppServer command, got {other:?}"),
+            }
+        });
 
-        let agents = Cli::parse_from(["yi-agent", "agents", "--all"]);
-        assert!(matches!(
-            agents.command,
-            Some(Command::Agents { all: true, .. })
-        ));
+        case("run --subagents", || {
+            let cli = Cli::parse_from(["yi-agent", "run", "--subagents", "delegate"]);
+            let Some(Command::Run { subagents, .. }) = cli.command else {
+                panic!("expected run command");
+            };
+            assert!(subagents);
+        });
 
-        let cancel = Cli::parse_from([
-            "yi-agent",
-            "agent",
-            "cancel",
-            "task-123",
-            "--recursive",
-            "--yes",
-            "--confirmation",
-            "preview-token",
-        ]);
-        assert!(matches!(
-            cancel.command,
-            Some(Command::Agent { action: AgentAction::Cancel { task_id, recursive: true, yes: true, confirmation: Some(confirmation) } })
-                if task_id == "task-123" && confirmation == "preview-token"
-        ));
+        case("run defaults subagents to false", || {
+            let cli = Cli::parse_from(["yi-agent", "run", "ordinary"]);
+            let Some(Command::Run { subagents, .. }) = cli.command else {
+                panic!("expected run command");
+            };
+            assert!(!subagents);
+        });
+
+        case("run --naked", || {
+            let cli = Cli::parse_from(["yi-agent", "run", "--naked", "hi"]);
+            match cli.command {
+                Some(Command::Run {
+                    prompt,
+                    json: _,
+                    stdin: _,
+                    naked,
+                    subagents: _,
+                    resume: _,
+                }) => {
+                    assert_eq!(prompt.as_deref(), Some("hi"));
+                    assert!(naked, "naked flag should be true");
+                }
+                other => panic!("expected Run command, got {:?}", other),
+            }
+        });
+
+        case("run defaults naked to false", || {
+            let cli = Cli::parse_from(["yi-agent", "run", "hi"]);
+            match cli.command {
+                Some(Command::Run {
+                    prompt,
+                    json: _,
+                    stdin: _,
+                    naked,
+                    subagents: _,
+                    resume: _,
+                }) => {
+                    assert_eq!(prompt.as_deref(), Some("hi"));
+                    assert!(!naked, "naked flag should default to false");
+                }
+                other => panic!("expected Run command, got {:?}", other),
+            }
+        });
+
+        case("no subcommand yields no command", || {
+            let cli = Cli::parse_from(["yi-agent", "--api-key", "test"]);
+            assert!(cli.command.is_none());
+        });
+
+        case("daemon status and stop", || {
+            for (argument, expected) in [
+                ("start", DaemonAction::Start),
+                ("status", DaemonAction::Status),
+                ("stop", DaemonAction::Stop),
+            ] {
+                let cli = Cli::parse_from(["yi-agent", "daemon", argument]);
+                assert!(
+                    matches!(cli.command, Some(Command::Daemon { action }) if action == expected)
+                );
+            }
+        });
+
+        case("yolo flag", || {
+            let cli = Cli::parse_from(["yi-agent", "--yolo", "--api-key", "test"]);
+            assert!(cli.yolo);
+            assert!(!cli.skip_permissions);
+        });
+
+        case("sandbox mode and writable roots", || {
+            let cli = Cli::parse_from([
+                "yi-agent",
+                "--sandbox",
+                "read-only",
+                "--sandbox-writable-root",
+                "/tmp/one",
+                "--sandbox-writable-root",
+                "/tmp/two",
+                "--api-key",
+                "test",
+            ]);
+            assert_eq!(cli.sandbox, Some(yi_agent_tools::SandboxMode::ReadOnly));
+            assert_eq!(
+                cli.sandbox_writable_roots,
+                vec![PathBuf::from("/tmp/one"), PathBuf::from("/tmp/two")]
+            );
+        });
+
+        case("dangerously-skip-permissions flag", || {
+            let cli = Cli::parse_from([
+                "yi-agent",
+                "--dangerously-skip-permissions",
+                "--api-key",
+                "test",
+            ]);
+            assert!(!cli.yolo);
+            assert!(cli.skip_permissions);
+        });
+
+        case("debug flag", || {
+            let cli = Cli::parse_from(["yi-agent", "--debug", "--api-key", "test"]);
+            assert!(cli.debug);
+        });
+
+        case("debug defaults false", || {
+            let cli = Cli::parse_from(["yi-agent", "--api-key", "test"]);
+            assert!(!cli.debug);
+        });
+
+        case("documented task controls and daemon controls parse", || {
+            for argv in [
+                vec!["yi-agent", "agents"],
+                vec!["yi-agent", "agent", "show", "task"],
+                vec!["yi-agent", "agent", "events", "task"],
+                vec!["yi-agent", "agent", "mailbox", "task"],
+                vec!["yi-agent", "agent", "diff", "task"],
+                vec!["yi-agent", "agent", "cancel", "task"],
+                vec!["yi-agent", "agent", "retry", "task"],
+                vec!["yi-agent", "agent", "pause", "task"],
+                vec!["yi-agent", "agent", "resume", "task"],
+                vec!["yi-agent", "daemon", "status"],
+                vec!["yi-agent", "daemon", "stop"],
+            ] {
+                assert!(Cli::try_parse_from(argv).is_ok());
+            }
+        });
+
+        case("missing required task control arguments rejected", || {
+            assert!(Cli::try_parse_from(["yi-agent", "agent", "cancel"]).is_err());
+        });
+
+        case("documented agent control grammar", || {
+            let agents = Cli::parse_from(["yi-agent", "agents", "--all"]);
+            assert!(matches!(
+                agents.command,
+                Some(Command::Agents { all: true, .. })
+            ));
+
+            let cancel = Cli::parse_from([
+                "yi-agent",
+                "agent",
+                "cancel",
+                "task-123",
+                "--recursive",
+                "--yes",
+                "--confirmation",
+                "preview-token",
+            ]);
+            assert!(matches!(
+                cancel.command,
+                Some(Command::Agent { action: AgentAction::Cancel { task_id, recursive: true, yes: true, confirmation: Some(confirmation) } })
+                    if task_id == "task-123" && confirmation == "preview-token"
+            ));
+        });
     }
 }
 

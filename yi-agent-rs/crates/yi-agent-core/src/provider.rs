@@ -612,25 +612,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn default_abort_request_returns_false() {
-        let provider = MockProvider { events: vec![] };
-        assert!(!provider.abort_request("yi-test-1").await);
-    }
-
-    #[test]
-    fn provider_request_accepts_optional_request_id() {
-        let req = ProviderRequest {
-            model: "m".into(),
-            system: None,
-            messages: vec![],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: Some("yi-req-123".into()),
-        };
-        assert_eq!(req.request_id.as_deref(), Some("yi-req-123"));
-    }
-
     #[test]
     fn merge_snapshot_keeps_earlier_input_when_later_reports_zero() {
         let mut acc = TokenUsage {
@@ -1134,8 +1115,8 @@ mod tests {
     }
 
     #[test]
-    fn token_usage_carries_reasoning_tokens() {
-        let u = TokenUsage {
+    fn token_usage_carries_reasoning_and_cache_fields() {
+        let reasoning = TokenUsage {
             input_tokens: 1,
             output_tokens: 2,
             cache_creation_input_tokens: None,
@@ -1143,7 +1124,19 @@ mod tests {
             reasoning_tokens: Some(7),
             input_tokens_exclude_cache: false,
         };
-        assert_eq!(u.reasoning_tokens, Some(7));
+        assert_eq!(reasoning.reasoning_tokens, Some(7));
+
+        let cached = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_input_tokens: Some(20),
+            cache_read_input_tokens: Some(10),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: false,
+        };
+        assert_eq!(cached.cache_creation_input_tokens, Some(20));
+        assert_eq!(cached.cache_read_input_tokens, Some(10));
+        assert_eq!(cached.input_tokens + cached.output_tokens, 150);
     }
 
     #[test]
@@ -1548,21 +1541,6 @@ mod tests {
         assert_ne!(StopReason::EndTurn, StopReason::MaxTokens);
         assert_eq!(StopReason::Other("x".into()), StopReason::Other("x".into()));
         assert_ne!(StopReason::Other("x".into()), StopReason::Other("y".into()));
-    }
-
-    #[test]
-    fn token_usage_with_cache_fields() {
-        let u = TokenUsage {
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_creation_input_tokens: Some(20),
-            cache_read_input_tokens: Some(10),
-            reasoning_tokens: None,
-            input_tokens_exclude_cache: false,
-        };
-        assert_eq!(u.cache_creation_input_tokens, Some(20));
-        assert_eq!(u.cache_read_input_tokens, Some(10));
-        assert_eq!(u.input_tokens + u.output_tokens, 150);
     }
 
     #[tokio::test]

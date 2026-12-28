@@ -606,39 +606,58 @@ mod tests {
     }
 
     #[test]
-    fn sync_is_a_no_op_when_running_is_unchanged() {
-        let (mut writer, probe, mut state) = writer_with_probe(true, false);
-        for _ in 0..5 {
-            writer.sync(&mut state, "p", true).unwrap();
+    fn sync_state_transition_matrix() {
+        // (name, running/project sequence, expected writes, special step)
+        struct Case {
+            name: &'static str,
+            steps: &'static [(&'static str, bool)],
+            expected: Vec<&'static str>,
         }
-        assert_eq!(probe.calls(), vec!["● p".to_string()]);
-    }
+        for case in [
+            Case {
+                name: "no-op when running is unchanged",
+                steps: &[("p", true); 5],
+                expected: vec!["● p"],
+            },
+            Case {
+                name: "rewrites when running flips",
+                steps: &[("p", true), ("p", false)],
+                expected: vec!["● p", "p"],
+            },
+            Case {
+                name: "rewrites when project changes",
+                steps: &[("p", true), ("p", true), ("q", true)],
+                expected: vec!["● p", "● q"],
+            },
+        ] {
+            let (mut writer, probe, mut state) = writer_with_probe(true, false);
+            for (step, (project, running)) in case.steps.iter().enumerate() {
+                if case.name == "rewrites when project changes" && step == 2 {
+                    // 运行态未变（true → true），但项目名变了：直接把
+                    // `observed_running` 置回 `None` 模拟「下一次观察」。
+                    state.observed_running = None;
+                }
+                writer.sync(&mut state, project, *running).unwrap();
+                if case.name == "rewrites when project changes" && step == 1 {
+                    assert_eq!(
+                        probe.calls().len(),
+                        1,
+                        "case `{}`: unchanged running must not rewrite",
+                        case.name
+                    );
+                }
+            }
+            assert_eq!(
+                probe.calls(),
+                case.expected
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+                "case `{}`",
+                case.name
+            );
+        }
 
-    #[test]
-    fn sync_rewrites_when_running_flips() {
-        let (mut writer, probe, mut state) = writer_with_probe(true, false);
-        writer.sync(&mut state, "p", true).unwrap();
-        writer.sync(&mut state, "p", false).unwrap();
-        assert_eq!(probe.calls(), vec!["● p".to_string(), "p".to_string()]);
-    }
-
-    #[test]
-    fn sync_rewrites_when_project_changes() {
-        // 运行态未变（true → true），但项目名变了：第 2 步会挡住这次 sync。
-        // 现实中项目名在会话内不变，所以这里直接把 `observed_running` 置回
-        // `None` 模拟「下一次观察」，验证第 3 步的 diff 用的是最新目标串。
-        let (mut writer, probe, mut state) = writer_with_probe(true, false);
-        writer.sync(&mut state, "p", true).unwrap();
-        writer.sync(&mut state, "p", true).unwrap();
-        assert_eq!(probe.calls().len(), 1, "unchanged running must not rewrite");
-
-        state.observed_running = None;
-        writer.sync(&mut state, "q", true).unwrap();
-        assert_eq!(probe.calls(), vec!["● p".to_string(), "● q".to_string()]);
-    }
-
-    #[test]
-    fn sync_skips_when_target_equals_written() {
         // 运行态翻转，但截断后的目标串与上次写过的完全相同 → 不写。
         let long = "a".repeat(40);
         let (mut writer, probe, mut state) = writer_with_probe(true, false);
@@ -646,7 +665,11 @@ mod tests {
         state.written = Some(already);
         state.observed_running = Some(false);
         writer.sync(&mut state, &long, true).unwrap();
-        assert_eq!(probe.calls(), Vec::<String>::new());
+        assert_eq!(
+            probe.calls(),
+            Vec::<String>::new(),
+            "case `skip when target equals written`"
+        );
     }
 
     #[test]

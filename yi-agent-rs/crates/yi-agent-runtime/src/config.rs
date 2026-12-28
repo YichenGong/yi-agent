@@ -1268,95 +1268,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_json_supplies_values_when_nothing_else_does() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let instance = IsolatedInstance::new();
-        instance.write_settings(
-            r#"{"agent":{"max_turns":321},"compact":{"ratio":55},"startup":{"sandbox":"read-only"}}"#,
-        );
-
-        let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
-            workdir: Some(instance.dir.path().to_path_buf()),
-            ..Default::default()
-        })
-        .unwrap();
-
-        assert_eq!(cfg.max_turns, 321);
-        assert_eq!(cfg.compact_ratio, 55);
-        assert_eq!(cfg.sandbox, yi_agent_tools::SandboxMode::ReadOnly);
-        // 配置出来的沙箱不是「显式指定」，故仍可运行期提权。
-        assert!(
-            cfg.sandbox_promotable,
-            "a sandbox from settings.json must stay promotable"
-        );
-    }
-
-    /// 真实进程环境变量压过 settings.json——这是 spec 定的第二/第三层。
-    #[test]
-    fn real_env_beats_settings_json() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let instance = IsolatedInstance::new();
-        instance.write_settings(r#"{"agent":{"max_turns":321}}"#);
-
-        let mut env = isolated_config_env();
-        env.set("YI_AGENT_HOME", instance.dir.path().join(".yi-agent"));
-        env.set("YI_AGENT_MAX_TURNS", "654");
-
-        let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
-            workdir: Some(instance.dir.path().to_path_buf()),
-            ..Default::default()
-        })
-        .unwrap();
-
-        assert_eq!(cfg.max_turns, 654);
-    }
-
-    /// CLI 覆盖压过两者。
-    #[test]
-    fn override_beats_env_and_settings() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let instance = IsolatedInstance::new();
-        instance.write_settings(r#"{"agent":{"max_turns":321}}"#);
-
-        let mut env = isolated_config_env();
-        env.set("YI_AGENT_HOME", instance.dir.path().join(".yi-agent"));
-        env.set("YI_AGENT_MAX_TURNS", "654");
-
-        let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
-            workdir: Some(instance.dir.path().to_path_buf()),
-            max_turns: Some(999),
-            ..Default::default()
-        })
-        .unwrap();
-
-        assert_eq!(cfg.max_turns, 999);
-    }
-
-    #[test]
-    fn missing_settings_json_falls_back_to_defaults() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let instance = IsolatedInstance::new();
-
-        let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
-            workdir: Some(instance.dir.path().to_path_buf()),
-            ..Default::default()
-        })
-        .unwrap();
-
-        assert_eq!(cfg.max_turns, MAX_TURNS_DEFAULT);
-        assert_eq!(cfg.compact_ratio, COMPACT_RATIO_DEFAULT);
-        assert_eq!(cfg.skills_catalog_budget, SKILLS_CATALOG_BUDGET_DEFAULT);
-    }
-
-    #[test]
     fn corrupt_settings_json_does_not_block_startup() {
         let _lock = ENV_TEST_MUTEX
             .lock()
@@ -1582,140 +1493,6 @@ mod tests {
     }
 
     #[test]
-    fn load_defaults_the_url_but_not_a_model() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let overrides = ConfigOverrides {
-            provider: Some("anthropic".into()),
-            api_url: None,
-            api_key: Some("test-key".into()),
-            model: None,
-            max_turns: None,
-            workdir: Some(PathBuf::from(".")),
-            system_prompt: None,
-            model_context_length: None,
-            compact_ratio: None,
-            compact_keep_turns: None,
-            compact_user_budget_tokens: None,
-            compact_tool_budget_tokens: None,
-            max_history_images: None,
-            max_image_dimension: None,
-            yolo: false,
-            sandbox: None,
-            sandbox_writable_roots: Vec::new(),
-            skip_permissions: false,
-            skills_catalog_budget: None,
-        };
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert_eq!(config.api_url, "https://api.anthropic.com");
-        // 地址有客观默认值,模型名没有:没有显式注入就必须是空串,由调用方
-        // 自己判断"未配置"并报可识别的错误,而不是凭空猜一个名字发出去。
-        assert_eq!(config.model, "");
-        assert_eq!(
-            config.max_turns, 5000,
-            "an interactive session must not be capped at a turn count a real \
-             task exhausts; YI_AGENT_MAX_TURNS still overrides this"
-        );
-        assert!(config.system_prompt.is_none());
-    }
-
-    #[test]
-    fn load_includes_compact_defaults() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let overrides = ConfigOverrides {
-            provider: Some("anthropic".into()),
-            api_url: None,
-            api_key: Some("test-key".into()),
-            model: None,
-            max_turns: None,
-            workdir: Some(PathBuf::from(".")),
-            system_prompt: None,
-            model_context_length: None,
-            compact_ratio: None,
-            compact_keep_turns: None,
-            compact_user_budget_tokens: None,
-            compact_tool_budget_tokens: None,
-            max_history_images: None,
-            max_image_dimension: None,
-            yolo: false,
-            sandbox: None,
-            sandbox_writable_roots: Vec::new(),
-            skip_permissions: false,
-            skills_catalog_budget: None,
-        };
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert_eq!(config.compact_threshold, 160_000); // 200000 * 80 / 100
-        assert_eq!(config.compact_user_budget_tokens, 20_000);
-        assert_eq!(config.compact_tool_budget_tokens, 12_000);
-    }
-
-    #[test]
-    fn load_computes_threshold_from_context_and_ratio() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let overrides = ConfigOverrides {
-            provider: Some("anthropic".into()),
-            api_url: None,
-            api_key: Some("test-key".into()),
-            model: None,
-            max_turns: None,
-            workdir: Some(PathBuf::from(".")),
-            system_prompt: None,
-            model_context_length: Some(100_000),
-            compact_ratio: Some(50),
-            compact_keep_turns: None,
-            compact_user_budget_tokens: None,
-            compact_tool_budget_tokens: None,
-            max_history_images: None,
-            max_image_dimension: None,
-            yolo: false,
-            sandbox: None,
-            sandbox_writable_roots: Vec::new(),
-            skip_permissions: false,
-            skills_catalog_budget: None,
-        };
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert_eq!(config.compact_threshold, 50_000); // 100000 * 50 / 100
-    }
-
-    #[test]
-    fn load_falls_back_to_default_context_length() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let overrides = ConfigOverrides {
-            provider: Some("anthropic".into()),
-            api_url: None,
-            api_key: Some("test-key".into()),
-            model: None,
-            max_turns: None,
-            workdir: Some(PathBuf::from(".")),
-            system_prompt: None,
-            model_context_length: None,
-            compact_ratio: Some(80),
-            compact_keep_turns: None,
-            compact_user_budget_tokens: None,
-            compact_tool_budget_tokens: None,
-            max_history_images: None,
-            max_image_dimension: None,
-            yolo: false,
-            sandbox: None,
-            sandbox_writable_roots: Vec::new(),
-            skip_permissions: false,
-            skills_catalog_budget: None,
-        };
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert_eq!(config.compact_threshold, 160_000); // 200000 * 80 / 100
-    }
-
-    #[test]
     fn load_rejects_nonexistent_workdir() {
         let _lock = ENV_TEST_MUTEX
             .lock()
@@ -1743,77 +1520,6 @@ mod tests {
         };
         let result = RuntimeConfig::load_lenient(&overrides);
         assert!(result.is_err());
-    }
-
-    /// 真正覆盖「未注入 provider 时的回退」。
-    ///
-    /// 旧版本这个位置的测试名叫 `load_defaults_provider_to_anthropic`，却传了
-    /// `provider: Some("anthropic")` —— 断言的是显式配置，回退路径其实从未被测。
-    /// 这里全部覆盖项留空，走真正的默认分支。
-    #[test]
-    fn defaults_provider_to_openai_when_nothing_is_configured() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let overrides = ConfigOverrides {
-            provider: None,
-            api_url: None,
-            api_key: None,
-            model: None,
-            max_turns: None,
-            workdir: Some(PathBuf::from(".")),
-            system_prompt: None,
-            model_context_length: None,
-            compact_ratio: None,
-            compact_keep_turns: None,
-            compact_user_budget_tokens: None,
-            compact_tool_budget_tokens: None,
-            max_history_images: None,
-            max_image_dimension: None,
-            yolo: false,
-            sandbox: None,
-            sandbox_writable_roots: Vec::new(),
-            skip_permissions: false,
-            skills_catalog_budget: None,
-        };
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert_eq!(config.provider, "openai");
-        assert_eq!(config.api_url, "https://api.openai.com/v1");
-        assert_eq!(config.model, "", "no default model name may be invented");
-    }
-
-    #[test]
-    fn load_defaults_openai_provider() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let overrides = ConfigOverrides {
-            provider: Some("openai".into()),
-            api_url: None,
-            api_key: Some("test-key".into()),
-            model: None,
-            max_turns: None,
-            workdir: Some(PathBuf::from(".")),
-            system_prompt: None,
-            model_context_length: None,
-            compact_ratio: None,
-            compact_keep_turns: None,
-            compact_user_budget_tokens: None,
-            compact_tool_budget_tokens: None,
-            max_history_images: None,
-            max_image_dimension: None,
-            yolo: false,
-            sandbox: None,
-            sandbox_writable_roots: Vec::new(),
-            skip_permissions: false,
-            skills_catalog_budget: None,
-        };
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert_eq!(config.provider, "openai");
-        assert_eq!(config.api_url, "https://api.openai.com/v1");
-        assert_eq!(config.model, "", "no default model name may be invented");
     }
 
     /// 非模型键来自 `settings.json`，模型键则只认真实进程环境变量。
@@ -1981,220 +1687,6 @@ mod tests {
     }
 
     #[test]
-    fn yolo_env_var_enables_yolo() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut env = EnvVarGuard::new(["YI_AGENT_YOLO"]);
-        env.set("YI_AGENT_YOLO", "true");
-        let yolo = std::env::var("YI_AGENT_YOLO")
-            .map(|v| v == "true")
-            .unwrap_or(false);
-        assert!(yolo);
-    }
-
-    #[test]
-    fn yolo_env_var_false_by_default() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut env = EnvVarGuard::new(["YI_AGENT_YOLO"]);
-        env.remove("YI_AGENT_YOLO");
-        let yolo = std::env::var("YI_AGENT_YOLO")
-            .map(|v| v == "true")
-            .unwrap_or(false);
-        assert!(!yolo);
-    }
-
-    #[test]
-    fn load_yolo_from_cli_flag() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut env = EnvVarGuard::new(["YI_AGENT_SANDBOX"]);
-        env.remove("YI_AGENT_SANDBOX");
-        let mut overrides = test_overrides();
-        overrides.yolo = true;
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert!(config.yolo);
-        assert_eq!(
-            config.sandbox,
-            yi_agent_tools::SandboxMode::DangerFullAccess
-        );
-    }
-
-    #[test]
-    fn explicit_cli_sandbox_overrides_yolo() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut overrides = test_overrides();
-        overrides.yolo = true;
-        overrides.sandbox = Some(yi_agent_tools::SandboxMode::ReadOnly);
-        assert_eq!(
-            RuntimeConfig::load_lenient(&overrides).unwrap().sandbox,
-            yi_agent_tools::SandboxMode::ReadOnly
-        );
-    }
-
-    #[test]
-    fn environment_sandbox_overrides_yolo() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut env = EnvVarGuard::new(["YI_AGENT_SANDBOX"]);
-        env.set("YI_AGENT_SANDBOX", "read-only");
-        let mut overrides = test_overrides();
-        overrides.yolo = true;
-        assert_eq!(
-            RuntimeConfig::load_lenient(&overrides).unwrap().sandbox,
-            yi_agent_tools::SandboxMode::ReadOnly
-        );
-    }
-
-    #[test]
-    fn sandbox_promotable_false_when_sandbox_explicit() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut overrides = test_overrides();
-        overrides.yolo = true;
-        overrides.sandbox = Some(yi_agent_tools::SandboxMode::ReadOnly);
-        let cfg = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert!(!cfg.sandbox_promotable);
-        assert_eq!(cfg.sandbox, yi_agent_tools::SandboxMode::ReadOnly);
-    }
-
-    #[test]
-    fn sandbox_promotable_false_when_sandbox_from_env() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut env = EnvVarGuard::new(["YI_AGENT_SANDBOX"]);
-        env.set("YI_AGENT_SANDBOX", "read-only");
-        let mut overrides = test_overrides();
-        overrides.yolo = true;
-        let cfg = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert!(!cfg.sandbox_promotable);
-        assert_eq!(cfg.sandbox, yi_agent_tools::SandboxMode::ReadOnly);
-    }
-
-    #[test]
-    fn sandbox_promotable_false_when_skip_permissions() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let mut overrides = test_overrides();
-        overrides.skip_permissions = true;
-        let cfg = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert_eq!(cfg.sandbox, yi_agent_tools::SandboxMode::WorkspaceWrite);
-        assert!(!cfg.sandbox_promotable);
-    }
-
-    #[test]
-    fn sandbox_promotable_false_when_yolo_flag() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let mut overrides = test_overrides();
-        overrides.yolo = true;
-        let cfg = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert_eq!(cfg.sandbox, yi_agent_tools::SandboxMode::DangerFullAccess);
-        assert!(!cfg.sandbox_promotable);
-    }
-
-    #[test]
-    fn sandbox_promotable_true_by_default() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let cfg = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
-        assert!(cfg.sandbox_promotable);
-    }
-
-    #[test]
-    fn windows_strict_sandbox_is_false_by_default() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = isolated_config_env();
-        let cfg = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
-        assert!(!cfg.windows_strict_sandbox);
-        assert!(windows_default_allow_unsandboxed());
-    }
-
-    #[test]
-    fn windows_strict_sandbox_true_via_environment_switches_off_the_opt_in() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut env = isolated_config_env();
-        env.set("YI_AGENT_WINDOWS_STRICT_SANDBOX", "true");
-        let cfg = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
-        assert!(cfg.windows_strict_sandbox);
-    }
-
-    #[test]
-    fn skip_permissions_keeps_default_sandbox() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut env = EnvVarGuard::new(["YI_AGENT_SANDBOX"]);
-        env.remove("YI_AGENT_SANDBOX");
-        let mut overrides = test_overrides();
-        overrides.skip_permissions = true;
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert!(config.yolo);
-        assert_eq!(config.sandbox, yi_agent_tools::SandboxMode::WorkspaceWrite);
-    }
-
-    #[test]
-    fn yolo_environment_variable_keeps_default_sandbox() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut env = EnvVarGuard::new(["YI_AGENT_YOLO", "YI_AGENT_SANDBOX"]);
-        env.set("YI_AGENT_YOLO", "true");
-        env.remove("YI_AGENT_SANDBOX");
-        let config = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
-        assert!(config.yolo);
-        assert_eq!(config.sandbox, yi_agent_tools::SandboxMode::WorkspaceWrite);
-    }
-
-    #[test]
-    fn load_yolo_defaults_false() {
-        let _lock = ENV_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let overrides = ConfigOverrides {
-            provider: Some("anthropic".into()),
-            api_url: None,
-            api_key: Some("test-key".into()),
-            model: None,
-            max_turns: None,
-            workdir: Some(PathBuf::from(".")),
-            system_prompt: None,
-            model_context_length: None,
-            compact_ratio: None,
-            compact_keep_turns: None,
-            compact_user_budget_tokens: None,
-            compact_tool_budget_tokens: None,
-            max_history_images: None,
-            max_image_dimension: None,
-            yolo: false,
-            sandbox: None,
-            sandbox_writable_roots: Vec::new(),
-            skip_permissions: false,
-            skills_catalog_budget: None,
-        };
-        let config = RuntimeConfig::load_lenient(&overrides).unwrap();
-        assert!(!config.yolo);
-    }
-
-    #[test]
     fn redacted_view_hides_api_key() {
         let cfg = sample_config();
         let view = cfg.redacted_view();
@@ -2337,6 +1829,312 @@ mod tests {
             compact_threshold_for(u32::MAX, 1),
             (u64::from(u32::MAX) / 100) as u32
         );
+    }
+
+    /// 配置层优先级矩阵：settings.json < 真实环境变量 < CLI 覆盖；
+    /// 以及 compact 阈值 = `combine_context_length(...) * compact.ratio`。
+    #[test]
+    fn config_source_priority_matrix() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        struct PriorityCase {
+            label: &'static str,
+            settings_json: Option<&'static str>,
+            env: Option<(&'static str, &'static str)>,
+            override_max_turns: Option<u32>,
+            expected_max_turns: u32,
+            expected_compact_ratio: Option<u32>,
+        }
+
+        let cases: &[PriorityCase] = &[
+            PriorityCase {
+                label: "settings.json supplies values when nothing else does",
+                settings_json: Some(
+                    r#"{"agent":{"max_turns":321},"compact":{"ratio":55},"startup":{"sandbox":"read-only"}}"#,
+                ),
+                env: None,
+                override_max_turns: None,
+                expected_max_turns: 321,
+                expected_compact_ratio: Some(55),
+            },
+            PriorityCase {
+                label: "real env beats settings.json",
+                settings_json: Some(r#"{"agent":{"max_turns":321}}"#),
+                env: Some(("YI_AGENT_MAX_TURNS", "654")),
+                override_max_turns: None,
+                expected_max_turns: 654,
+                expected_compact_ratio: None,
+            },
+            PriorityCase {
+                label: "CLI override beats env and settings",
+                settings_json: Some(r#"{"agent":{"max_turns":321}}"#),
+                env: Some(("YI_AGENT_MAX_TURNS", "654")),
+                override_max_turns: Some(999),
+                expected_max_turns: 999,
+                expected_compact_ratio: None,
+            },
+        ];
+        let _ = cases;
+
+        for case in cases {
+            let mut env = isolated_config_env();
+            let dir = tempfile::TempDir::new().unwrap();
+            let home = dir.path().join(".yi-agent");
+            env.set("YI_AGENT_HOME", &home);
+            if let Some(json) = case.settings_json {
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(home.join("settings.json"), json).unwrap();
+            }
+            if let Some((key, value)) = case.env {
+                env.set(key, value);
+            }
+            let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
+                workdir: Some(dir.path().to_path_buf()),
+                max_turns: case.override_max_turns,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                cfg.max_turns, case.expected_max_turns,
+                "case `{}`",
+                case.label
+            );
+            if let Some(expected_ratio) = case.expected_compact_ratio {
+                assert_eq!(
+                    cfg.compact_ratio, expected_ratio,
+                    "case `{}`: compact ratio",
+                    case.label
+                );
+                assert_eq!(
+                    cfg.sandbox,
+                    yi_agent_tools::SandboxMode::ReadOnly,
+                    "case `{}`: sandbox",
+                    case.label
+                );
+                assert!(
+                    cfg.sandbox_promotable,
+                    "case `{}`: a sandbox from settings.json must stay promotable",
+                    case.label
+                );
+            }
+        }
+
+        // compact 阈值：默认上下文 200_000、默认 ratio 80 → 160_000。
+        let cases: &[(&str, Option<u32>, Option<u32>, u32)] = &[
+            (
+                "default context length with default ratio",
+                None,
+                None,
+                160_000,
+            ),
+            (
+                "default context length with explicit ratio",
+                None,
+                Some(80),
+                160_000,
+            ),
+            (
+                "explicit context length and ratio",
+                Some(100_000),
+                Some(50),
+                50_000,
+            ),
+            (
+                "explicit context length with default ratio",
+                Some(100_000),
+                None,
+                80_000,
+            ),
+        ];
+        for (label, model_context_length, compact_ratio, expected_threshold) in cases {
+            let _env = isolated_config_env();
+            let dir = tempfile::TempDir::new().unwrap();
+            let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
+                workdir: Some(dir.path().to_path_buf()),
+                model_context_length: *model_context_length,
+                compact_ratio: *compact_ratio,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                cfg.compact_threshold, *expected_threshold,
+                "case `{label}`: compact threshold"
+            );
+        }
+    }
+
+    /// 无任何来源时的默认值：provider / url / 模型名 / 轮数 / compact 预算。
+    #[test]
+    fn config_default_values_match_constants() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = isolated_config_env();
+        let dir = tempfile::TempDir::new().unwrap();
+        let workdir = Some(dir.path().to_path_buf());
+
+        let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
+            workdir: workdir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cfg.provider, "openai");
+        assert_eq!(cfg.api_url, "https://api.openai.com/v1");
+        // 模型名没有客观默认值：未注入时必须是空串，不得凭空猜一个名字。
+        assert_eq!(cfg.model, "");
+        assert_eq!(cfg.api_key, "");
+        assert_eq!(cfg.max_turns, MAX_TURNS_DEFAULT);
+        assert_eq!(cfg.max_turns, 5000);
+        assert_eq!(cfg.compact_ratio, COMPACT_RATIO_DEFAULT);
+        assert_eq!(cfg.compact_ratio, 80);
+        assert_eq!(cfg.compact_threshold, 160_000); // 200000 * 80 / 100
+        assert_eq!(cfg.compact_user_budget_tokens, COMPACT_USER_BUDGET_DEFAULT);
+        assert_eq!(cfg.compact_user_budget_tokens, 20_000);
+        assert_eq!(cfg.compact_tool_budget_tokens, COMPACT_TOOL_BUDGET_DEFAULT);
+        assert_eq!(cfg.compact_tool_budget_tokens, 12_000);
+        assert_eq!(cfg.skills_catalog_budget, SKILLS_CATALOG_BUDGET_DEFAULT);
+        assert!(cfg.system_prompt.is_none());
+        assert!(!cfg.yolo);
+        assert!(!cfg.windows_strict_sandbox);
+        assert!(windows_default_allow_unsandboxed());
+
+        // 显式 provider 决定默认地址；模型名仍为空。
+        for (provider, expected_url) in [
+            ("openai", "https://api.openai.com/v1"),
+            ("anthropic", "https://api.anthropic.com"),
+        ] {
+            let cfg = RuntimeConfig::load_lenient(&ConfigOverrides {
+                provider: Some(provider.into()),
+                api_key: Some("test-key".into()),
+                workdir: workdir.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(cfg.api_url, expected_url, "provider={provider}");
+            assert_eq!(cfg.model, "", "provider={provider}: no default model");
+            assert!(cfg.system_prompt.is_none(), "provider={provider}");
+        }
+    }
+
+    /// yolo / sandbox 的显式性与可提权性矩阵（含 Windows 严格沙箱开关）。
+    #[test]
+    fn sandbox_and_yolo_promotable_matrix() {
+        use yi_agent_tools::SandboxMode;
+
+        struct Case {
+            label: &'static str,
+            env: Option<(&'static str, &'static str)>,
+            yolo_flag: bool,
+            skip_permissions: bool,
+            cli_sandbox: Option<SandboxMode>,
+            expect_yolo: bool,
+            expect_sandbox: SandboxMode,
+            expect_promotable: bool,
+        }
+
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let cases = [
+            Case {
+                label: "default: workspace-write stays promotable",
+                env: None,
+                yolo_flag: false,
+                skip_permissions: false,
+                cli_sandbox: None,
+                expect_yolo: false,
+                expect_sandbox: SandboxMode::WorkspaceWrite,
+                expect_promotable: true,
+            },
+            Case {
+                label: "yolo CLI flag grants full access and is not promotable",
+                env: None,
+                yolo_flag: true,
+                skip_permissions: false,
+                cli_sandbox: None,
+                expect_yolo: true,
+                expect_sandbox: SandboxMode::DangerFullAccess,
+                expect_promotable: false,
+            },
+            Case {
+                label: "skip-permissions keeps default sandbox and is not promotable",
+                env: None,
+                yolo_flag: false,
+                skip_permissions: true,
+                cli_sandbox: None,
+                expect_yolo: true,
+                expect_sandbox: SandboxMode::WorkspaceWrite,
+                expect_promotable: false,
+            },
+            Case {
+                label: "YI_AGENT_YOLO=true keeps default sandbox and is not promotable",
+                env: Some(("YI_AGENT_YOLO", "true")),
+                yolo_flag: false,
+                skip_permissions: false,
+                cli_sandbox: None,
+                expect_yolo: true,
+                expect_sandbox: SandboxMode::WorkspaceWrite,
+                expect_promotable: false,
+            },
+            Case {
+                label: "explicit CLI sandbox overrides yolo and is not promotable",
+                env: None,
+                yolo_flag: true,
+                skip_permissions: false,
+                cli_sandbox: Some(SandboxMode::ReadOnly),
+                expect_yolo: true,
+                expect_sandbox: SandboxMode::ReadOnly,
+                expect_promotable: false,
+            },
+            Case {
+                label: "environment sandbox overrides yolo and is not promotable",
+                env: Some(("YI_AGENT_SANDBOX", "read-only")),
+                yolo_flag: true,
+                skip_permissions: false,
+                cli_sandbox: None,
+                expect_yolo: true,
+                expect_sandbox: SandboxMode::ReadOnly,
+                expect_promotable: false,
+            },
+        ];
+
+        for case in cases {
+            let mut env = isolated_config_env();
+            if let Some((key, value)) = case.env {
+                env.set(key, value);
+            }
+            let mut overrides = test_overrides();
+            overrides.yolo = case.yolo_flag;
+            overrides.skip_permissions = case.skip_permissions;
+            overrides.sandbox = case.cli_sandbox;
+            let cfg = RuntimeConfig::load_lenient(&overrides).unwrap();
+            assert_eq!(cfg.yolo, case.expect_yolo, "case `{}`: yolo", case.label);
+            assert_eq!(
+                cfg.sandbox, case.expect_sandbox,
+                "case `{}`: sandbox",
+                case.label
+            );
+            assert_eq!(
+                cfg.sandbox_promotable, case.expect_promotable,
+                "case `{}`: sandbox_promotable",
+                case.label
+            );
+            drop(env);
+        }
+
+        // 默认 Windows 不启用严格沙箱；环境变量 `true` 打开 fail-closed。
+        let _env = isolated_config_env();
+        let cfg = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
+        assert!(!cfg.windows_strict_sandbox);
+        assert!(windows_default_allow_unsandboxed());
+
+        let mut env = isolated_config_env();
+        env.set("YI_AGENT_WINDOWS_STRICT_SANDBOX", "true");
+        let cfg = RuntimeConfig::load_lenient(&test_overrides()).unwrap();
+        assert!(cfg.windows_strict_sandbox);
     }
 }
 

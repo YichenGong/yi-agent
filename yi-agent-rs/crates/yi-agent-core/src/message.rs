@@ -188,21 +188,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_message_constructor() {
+    fn message_constructors() {
         let m = Message::user("hello");
         assert_eq!(m.role, Role::User);
         assert_eq!(m.content, vec![ContentBlock::Text("hello".to_string())]);
-    }
 
-    #[test]
-    fn assistant_message_constructor() {
         let m = Message::assistant(vec![ContentBlock::Text("hi".into())]);
         assert_eq!(m.role, Role::Assistant);
         assert_eq!(m.content.len(), 1);
-    }
 
-    #[test]
-    fn tool_results_message_has_tool_role() {
         let result = ContentBlock::ToolResult {
             tool_use_id: "t1".into(),
             content: vec![ContentBlock::Text("ok".into())],
@@ -211,92 +205,123 @@ mod tests {
         let m = Message::tool_results(vec![result]);
         assert_eq!(m.role, Role::Tool);
         assert_eq!(m.content.len(), 1);
-    }
 
-    #[test]
-    fn system_message_constructor() {
         let m = Message::system("be helpful");
         assert_eq!(m.role, Role::System);
+
+        let msg = Message::assistant(vec![
+            ContentBlock::Text("thinking...".into()),
+            ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "read".into(),
+                input: serde_json::json!({"path": "/a"}),
+            },
+            ContentBlock::Text("more text".into()),
+        ]);
+        assert_eq!(msg.role, Role::Assistant);
+        assert_eq!(msg.content.len(), 3);
+        assert!(matches!(msg.content[0], ContentBlock::Text(_)));
+        assert!(matches!(msg.content[1], ContentBlock::ToolUse { .. }));
+        assert!(matches!(msg.content[2], ContentBlock::Text(_)));
     }
 
+    /// Table-driven serde shape and default roundtrip matrix.
     #[test]
-    fn content_block_serde_roundtrip() {
-        let block = ContentBlock::ToolUse {
-            id: "t1".into(),
-            name: "read".into(),
-            input: serde_json::json!({"path": "/tmp"}),
+    fn content_block_serde_roundtrip_matrix() {
+        let base64_image = |detail: ImageDetail, path: Option<&str>| ContentBlock::Image {
+            source: ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "base64data".into(),
+            },
+            detail,
+            path: path.map(str::to_string),
         };
-        let json = serde_json::to_string(&block).unwrap();
-        let back: ContentBlock = serde_json::from_str(&json).unwrap();
-        assert_eq!(block, back);
-    }
-
-    #[test]
-    fn nested_tool_result_content() {
-        let block = ContentBlock::ToolResult {
-            tool_use_id: "t1".into(),
-            content: vec![
-                ContentBlock::Text("summary".into()),
+        let cases: Vec<(&str, ContentBlock, Option<&str>)> = vec![
+            (
+                "tool use roundtrip",
+                ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({"path": "/tmp"}),
+                },
+                None,
+            ),
+            (
+                "nested tool result content",
+                ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: vec![
+                        ContentBlock::Text("summary".into()),
+                        base64_image(ImageDetail::High, None),
+                    ],
+                    is_error: false,
+                },
+                None,
+            ),
+            (
+                "image url source",
                 ContentBlock::Image {
-                    source: ImageSource::Base64 {
-                        media_type: "image/png".into(),
-                        data: "base64data".into(),
-                    },
+                    source: ImageSource::Url("https://example.com/img.png".into()),
                     detail: ImageDetail::High,
                     path: None,
                 },
-            ],
-            is_error: false,
-        };
-        let json = serde_json::to_string(&block).unwrap();
-        let back: ContentBlock = serde_json::from_str(&json).unwrap();
-        assert_eq!(block, back);
-    }
+                None,
+            ),
+            (
+                "image detail original roundtrip",
+                base64_image(ImageDetail::Original, None),
+                None,
+            ),
+            (
+                "image block carries optional source path",
+                base64_image(
+                    ImageDetail::High,
+                    Some(".yi-agent/attachments/t1/deadbeef-x.png"),
+                ),
+                None,
+            ),
+            (
+                "tool result is_error flag",
+                ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: vec![ContentBlock::Text("failed".into())],
+                    is_error: true,
+                },
+                Some(
+                    r#"{"ToolResult":{"tool_use_id":"t1","content":[{"Text":"failed"}],"is_error":true}}"#,
+                ),
+            ),
+        ];
+        for (name, block, expected_json) in cases {
+            let json = serde_json::to_string(&block).unwrap();
+            if let Some(expected) = expected_json {
+                assert_eq!(json, expected, "case `{name}`: serialized shape");
+            }
+            let back: ContentBlock = serde_json::from_str(&json).unwrap();
+            assert_eq!(block, back, "case `{name}`: roundtrip");
+        }
 
-    #[test]
-    fn image_source_url_serde_roundtrip() {
-        let source = ImageSource::Url("https://example.com/img.png".into());
-        let block = ContentBlock::Image {
-            source,
-            detail: ImageDetail::High,
-            path: None,
-        };
-        let json = serde_json::to_string(&block).unwrap();
-        let back: ContentBlock = serde_json::from_str(&json).unwrap();
-        assert_eq!(block, back);
-    }
+        // Wire strings for ImageDetail.
+        assert_eq!(ImageDetail::High.as_wire_str(), "high");
+        assert_eq!(ImageDetail::Original.as_wire_str(), "original");
 
-    #[test]
-    fn image_detail_defaults_to_high_when_absent() {
-        // A block deserialized without `detail` must default to High so old
-        // serialized sessions keep loading.
+        // Default detail when absent on the wire.
         let json = r#"{"Image":{"source":{"Base64":{"media_type":"image/png","data":"AAA"}}}}"#;
         let block: ContentBlock = serde_json::from_str(json).unwrap();
         match block {
-            ContentBlock::Image { detail, .. } => assert_eq!(detail, ImageDetail::High),
+            ContentBlock::Image { detail, path, .. } => {
+                assert_eq!(detail, ImageDetail::High, "missing detail defaults to high");
+                assert!(path.is_none(), "missing path defaults to none");
+            }
             _ => panic!("expected Image"),
         }
-    }
-
-    #[test]
-    fn image_detail_roundtrips_original() {
-        let block = ContentBlock::Image {
-            source: ImageSource::Base64 {
-                media_type: "image/png".into(),
-                data: "AAA".into(),
-            },
-            detail: ImageDetail::Original,
-            path: None,
-        };
-        let json = serde_json::to_string(&block).unwrap();
-        let back: ContentBlock = serde_json::from_str(&json).unwrap();
-        assert_eq!(block, back);
-    }
-
-    #[test]
-    fn image_detail_wire_str() {
-        assert_eq!(ImageDetail::High.as_wire_str(), "high");
-        assert_eq!(ImageDetail::Original.as_wire_str(), "original");
+        // Also check path default when detail is explicit.
+        let json = r#"{"Image":{"source":{"Base64":{"media_type":"image/png","data":"AAA"}},"detail":"High"}}"#;
+        let block: ContentBlock = serde_json::from_str(json).unwrap();
+        match block {
+            ContentBlock::Image { path, .. } => assert!(path.is_none()),
+            _ => panic!("expected Image"),
+        }
     }
 
     #[test]
@@ -309,69 +334,8 @@ mod tests {
     }
 
     #[test]
-    fn message_with_multiple_mixed_content_blocks() {
-        let msg = Message::assistant(vec![
-            ContentBlock::Text("thinking...".into()),
-            ContentBlock::ToolUse {
-                id: "t1".into(),
-                name: "read".into(),
-                input: serde_json::json!({"path": "/a"}),
-            },
-            ContentBlock::Text("more text".into()),
-        ]);
-        assert_eq!(msg.role, Role::Assistant);
-        assert_eq!(msg.content.len(), 3);
-        // Verify order preserved
-        assert!(matches!(msg.content[0], ContentBlock::Text(_)));
-        assert!(matches!(msg.content[1], ContentBlock::ToolUse { .. }));
-        assert!(matches!(msg.content[2], ContentBlock::Text(_)));
-    }
-
-    #[test]
-    fn tool_result_block_is_error_flag_serde() {
-        let block = ContentBlock::ToolResult {
-            tool_use_id: "t1".into(),
-            content: vec![ContentBlock::Text("failed".into())],
-            is_error: true,
-        };
-        let json = serde_json::to_string(&block).unwrap();
-        let back: ContentBlock = serde_json::from_str(&json).unwrap();
-        assert_eq!(block, back);
-        match back {
-            ContentBlock::ToolResult { is_error, .. } => assert!(is_error),
-            _ => panic!("expected ToolResult"),
-        }
-    }
-
-    #[test]
-    fn image_block_carries_an_optional_source_path() {
-        let block = ContentBlock::Image {
-            source: ImageSource::Base64 {
-                media_type: "image/png".into(),
-                data: "AAA".into(),
-            },
-            detail: ImageDetail::High,
-            path: Some(".yi-agent/attachments/t1/deadbeef-x.png".into()),
-        };
-        let json = serde_json::to_string(&block).unwrap();
-        let back: ContentBlock = serde_json::from_str(&json).unwrap();
-        assert_eq!(block, back);
-    }
-
-    #[test]
-    fn image_block_without_path_defaults_to_none() {
-        // 旧会话里没有 `path` 字段，必须仍能反序列化。
-        let json = r#"{"Image":{"source":{"Base64":{"media_type":"image/png","data":"AAA"}},"detail":"High"}}"#;
-        let block: ContentBlock = serde_json::from_str(json).unwrap();
-        match block {
-            ContentBlock::Image { path, .. } => assert!(path.is_none()),
-            _ => panic!("expected Image"),
-        }
-    }
-
-    #[test]
-    fn thinking_block_roundtrips_all_token_kinds() {
-        let cases = vec![
+    fn thinking_token_serde_matrix() {
+        let tokens = vec![
             ThinkingToken::Signature("sig-abc".into()),
             ThinkingToken::Redacted("red-xyz".into()),
             ThinkingToken::Encrypted {
@@ -380,7 +344,7 @@ mod tests {
             },
             ThinkingToken::None,
         ];
-        for token in cases {
+        for token in tokens {
             let block = ContentBlock::Thinking {
                 text: "summary".into(),
                 token: token.clone(),
@@ -389,12 +353,8 @@ mod tests {
             let back: ContentBlock = serde_json::from_str(&json).unwrap();
             assert_eq!(block, back, "thinking block must round-trip losslessly");
         }
-    }
 
-    #[test]
-    fn encrypted_token_roundtrips_its_summary_verbatim() {
-        // reasoning item 回放必须带 `summary`，故凭证须保存上游原文（空数组也一样），
-        // 且逐字保真——不得解析、不得重编码（设计铁律）。
+        // reasoning item 回放必须带 `summary`，且逐字保真。
         let token = ThinkingToken::Encrypted {
             encrypted_content: "enc-123".into(),
             summary: vec![serde_json::json!({"type": "summary_text", "text": "hi"})],
@@ -406,12 +366,8 @@ mod tests {
         let json = serde_json::to_string(&block).unwrap();
         let back: ContentBlock = serde_json::from_str(&json).unwrap();
         assert_eq!(block, back, "encrypted credential must round-trip verbatim");
-    }
 
-    #[test]
-    fn legacy_encrypted_token_without_summary_still_deserializes() {
         // 旧 transcript 把该凭证序列化成 `{"Encrypted":"<blob>"}`（无 summary）。
-        // 必须能反序列化，否则旧会话回放会静默丢凭证——`summary` 缺省为空数组。
         let back: ThinkingToken = serde_json::from_str(r#"{"Encrypted":"legacy-blob"}"#).unwrap();
         assert_eq!(
             back,
@@ -420,10 +376,7 @@ mod tests {
                 summary: vec![],
             }
         );
-    }
 
-    #[test]
-    fn thinking_block_preserves_empty_text_with_token() {
         // display:"omitted" 场景：明文为空串，凭证必须仍在。
         let block = ContentBlock::Thinking {
             text: String::new(),

@@ -71,11 +71,24 @@ impl Osc9Backend {
 mod tests {
     use super::*;
 
-    /// `write_ansi` 是 `notify` 真正走的路径，必须与 `encode` 逐字节一致。
+    /// Golden byte sequences (including the `write_ansi` path `notify` uses).
     #[test]
-    fn the_command_writes_the_encoded_bytes() {
-        use crossterm::Command;
-        for (message, dcs) in [("hi", false), ("hi", true), ("a\u{1b}b", false)] {
+    fn golden_encoded_bytes() {
+        for (message, dcs, expected) in [
+            ("hello", false, "\u{1b}]9;hello\u{7}"),
+            ("done", true, "\u{1b}Ptmux;\u{1b}\u{1b}]9;done\u{7}\u{1b}\\"),
+            (
+                "danger\u{1b}[31m",
+                true,
+                "\u{1b}Ptmux;\u{1b}\u{1b}]9;danger\u{1b}\u{1b}[31m\u{7}\u{1b}\\",
+            ),
+        ] {
+            assert_eq!(
+                encode(message, dcs),
+                expected,
+                "dcs={dcs} message={message:?}"
+            );
+            use crossterm::Command;
             let mut out = String::new();
             PostNotification {
                 message: message.to_string(),
@@ -83,29 +96,8 @@ mod tests {
             }
             .write_ansi(&mut out)
             .unwrap();
-            assert_eq!(out, encode(message, dcs), "dcs={dcs} message={message:?}");
+            assert_eq!(out, expected, "write_ansi dcs={dcs} message={message:?}");
         }
-    }
-
-    #[test]
-    fn plain_encodes_osc9() {
-        assert_eq!(encode("hello", false), "\u{1b}]9;hello\u{7}");
-    }
-
-    #[test]
-    fn tmux_wraps_in_dcs_passthrough() {
-        assert_eq!(
-            encode("done", true),
-            "\u{1b}Ptmux;\u{1b}\u{1b}]9;done\u{7}\u{1b}\\"
-        );
-    }
-
-    #[test]
-    fn tmux_doubles_esc_inside_payload() {
-        assert_eq!(
-            encode("danger\u{1b}[31m", true),
-            "\u{1b}Ptmux;\u{1b}\u{1b}]9;danger\u{1b}\u{1b}[31m\u{7}\u{1b}\\"
-        );
     }
 
     #[test]

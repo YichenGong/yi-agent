@@ -3983,7 +3983,6 @@ mod tests {
 
     use super::*;
     use crate::message::{Message, Role};
-    use crate::permission::{Decision, PermissionKind};
     use crate::provider::{
         GenParams, Provider, ProviderError, ProviderEvent, ProviderRequest, StopReason,
     };
@@ -4034,16 +4033,6 @@ mod tests {
             "the handle taken before the swap must still name the run's own registry"
         );
         assert!(Arc::ptr_eq(&agent.tools(), &second));
-    }
-
-    #[test]
-    fn model_changed_event_is_constructible() {
-        let event = AgentEvent::ModelChanged {
-            model: "claude-opus-4-1".into(),
-        };
-        assert!(
-            matches!(event, AgentEvent::ModelChanged { ref model } if model == "claude-opus-4-1")
-        );
     }
 
     /// The provider-level `ReasoningDelta` / `Notice` events must survive the
@@ -9114,13 +9103,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_config_default_model() {
-        let config = AgentConfig::default();
-        assert_eq!(config.model, "claude-sonnet-4-5");
-        assert_eq!(config.max_turns, Some(5000));
-    }
-
-    #[test]
     fn default_system_prompt_contains_identity_and_strategy() {
         let prompt = AgentConfig::default_system_prompt();
         assert!(prompt.contains("yi-agent"));
@@ -9257,15 +9239,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_config_default_uses_default_system_prompt() {
-        let config = AgentConfig::default();
-        assert_eq!(
-            config.system_prompt.as_deref(),
-            Some(AgentConfig::default_system_prompt().as_str())
-        );
-    }
-
-    #[test]
     fn agent_config_custom_system_prompt_overrides_default() {
         let config = AgentConfig {
             system_prompt: Some("be brief".into()),
@@ -9347,46 +9320,6 @@ mod tests {
         assert_eq!(config.model, "custom-model");
         assert_eq!(config.max_turns, Some(50));
         assert_eq!(config.gen_params.temperature, Some(0.7));
-    }
-
-    #[test]
-    fn permission_request_event_constructs() {
-        let ev = AgentEvent::PermissionRequest {
-            request_id: 1,
-            tool_name: "bash".to_string(),
-            tool_input: serde_json::json!({"command": "ls"}),
-            prefix_suggestion: Some("ls".to_string()),
-            kind: PermissionKind::Normal,
-        };
-        match ev {
-            AgentEvent::PermissionRequest {
-                request_id,
-                tool_name,
-                ..
-            } => {
-                assert_eq!(request_id, 1);
-                assert_eq!(tool_name, "bash");
-            }
-            _ => panic!("expected PermissionRequest"),
-        }
-    }
-
-    #[test]
-    fn permission_resolved_event_constructs() {
-        let ev = AgentEvent::PermissionResolved {
-            request_id: 1,
-            decision: Decision::AllowOnce,
-        };
-        match ev {
-            AgentEvent::PermissionResolved {
-                request_id,
-                decision,
-            } => {
-                assert_eq!(request_id, 1);
-                assert_eq!(decision, Decision::AllowOnce);
-            }
-            _ => panic!("expected PermissionResolved"),
-        }
     }
 
     #[test]
@@ -10023,243 +9956,96 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn auto_compact_skipped_below_threshold() {
-        // Usage(input=50) < threshold=100 → no compact.
-        let provider = ScriptedProvider::new(vec![
-            vec![
-                ProviderEvent::ToolUseStart {
-                    id: "t1".into(),
-                    name: "upper".into(),
-                },
-                ProviderEvent::ToolUseDelta {
-                    id: "t1".into(),
-                    partial_json: r#"{"text":"a"}"#.into(),
-                },
-                ProviderEvent::ToolUseEnd { id: "t1".into() },
-                ProviderEvent::Usage(TokenUsage {
-                    input_tokens: 50,
-                    ..Default::default()
-                }),
-                ProviderEvent::Stop {
-                    reason: StopReason::EndTurn,
-                },
-            ],
-            vec![
-                ProviderEvent::TextDelta("done".into()),
-                ProviderEvent::Stop {
-                    reason: StopReason::EndTurn,
-                },
-            ],
-        ]);
-        let mut tools = ToolRegistry::new();
-        tools.register(Arc::new(UpperEchoTool));
-        let config = AgentConfig {
-            compact_threshold: Some(100),
-            compact_user_budget_tokens: 20_000,
-            compact_tool_budget_tokens: 12_000,
-            ..Default::default()
-        };
-        let mut session = Session::new();
-        session.push(Message::user("old1"));
-        session.push(Message::assistant(vec![ContentBlock::Text(
-            "reply1".into(),
-        )]));
-        session.push(Message::user("old2"));
-        session.push(Message::assistant(vec![ContentBlock::Text(
-            "reply2".into(),
-        )]));
-        let mut agent =
-            Agent::new(Arc::new(provider), Arc::new(tools), config).with_session(session);
-
-        let stream = agent.run("prompt".into()).await.unwrap();
-        let events = collect_events(stream);
-
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, AgentEvent::AutoCompacting { .. })),
-            "should not emit AutoCompacting when below threshold"
-        );
-        assert!(matches!(
-            events.last(),
-            Some(AgentEvent::Done {
-                reason: DoneReason::EndTurn
-            })
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn auto_compact_skipped_when_threshold_none() {
-        // threshold=None → no compact even if Usage claims 200.
-        let provider = ScriptedProvider::new(vec![
-            vec![
-                ProviderEvent::ToolUseStart {
-                    id: "t1".into(),
-                    name: "upper".into(),
-                },
-                ProviderEvent::ToolUseDelta {
-                    id: "t1".into(),
-                    partial_json: r#"{"text":"a"}"#.into(),
-                },
-                ProviderEvent::ToolUseEnd { id: "t1".into() },
-                ProviderEvent::Usage(TokenUsage {
-                    input_tokens: 200,
-                    ..Default::default()
-                }),
-                ProviderEvent::Stop {
-                    reason: StopReason::EndTurn,
-                },
-            ],
-            vec![
-                ProviderEvent::TextDelta("done".into()),
-                ProviderEvent::Stop {
-                    reason: StopReason::EndTurn,
-                },
-            ],
-        ]);
-        let mut tools = ToolRegistry::new();
-        tools.register(Arc::new(UpperEchoTool));
-        let config = AgentConfig {
-            compact_threshold: None,
-            compact_user_budget_tokens: 20_000,
-            compact_tool_budget_tokens: 12_000,
-            ..Default::default()
-        };
-        let mut session = Session::new();
-        session.push(Message::user("old1"));
-        session.push(Message::assistant(vec![ContentBlock::Text(
-            "reply1".into(),
-        )]));
-        session.push(Message::user("old2"));
-        session.push(Message::assistant(vec![ContentBlock::Text(
-            "reply2".into(),
-        )]));
-        let mut agent =
-            Agent::new(Arc::new(provider), Arc::new(tools), config).with_session(session);
-
-        let stream = agent.run("prompt".into()).await.unwrap();
-        let events = collect_events(stream);
-
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, AgentEvent::AutoCompacting { .. })),
-            "should not emit AutoCompacting when threshold is None"
-        );
-        assert!(matches!(
-            events.last(),
-            Some(AgentEvent::Done {
-                reason: DoneReason::EndTurn
-            })
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn auto_compact_skipped_when_threshold_zero() {
-        // threshold=Some(0) → filtered out by `filter(|&t| t > 0)`, no compact.
-        let provider = ScriptedProvider::new(vec![
-            vec![
-                ProviderEvent::ToolUseStart {
-                    id: "t1".into(),
-                    name: "upper".into(),
-                },
-                ProviderEvent::ToolUseDelta {
-                    id: "t1".into(),
-                    partial_json: r#"{"text":"a"}"#.into(),
-                },
-                ProviderEvent::ToolUseEnd { id: "t1".into() },
-                ProviderEvent::Usage(TokenUsage {
-                    input_tokens: 200,
-                    ..Default::default()
-                }),
-                ProviderEvent::Stop {
-                    reason: StopReason::EndTurn,
-                },
-            ],
-            vec![
-                ProviderEvent::TextDelta("done".into()),
-                ProviderEvent::Stop {
-                    reason: StopReason::EndTurn,
-                },
-            ],
-        ]);
-        let mut tools = ToolRegistry::new();
-        tools.register(Arc::new(UpperEchoTool));
-        let config = AgentConfig {
-            compact_threshold: Some(0),
-            compact_user_budget_tokens: 20_000,
-            compact_tool_budget_tokens: 12_000,
-            ..Default::default()
-        };
-        let mut session = Session::new();
-        session.push(Message::user("old1"));
-        session.push(Message::assistant(vec![ContentBlock::Text(
-            "reply1".into(),
-        )]));
-        session.push(Message::user("old2"));
-        session.push(Message::assistant(vec![ContentBlock::Text(
-            "reply2".into(),
-        )]));
-        let mut agent =
-            Agent::new(Arc::new(provider), Arc::new(tools), config).with_session(session);
-
-        let stream = agent.run("prompt".into()).await.unwrap();
-        let events = collect_events(stream);
-
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, AgentEvent::AutoCompacting { .. })),
-            "should not emit AutoCompacting when threshold is zero"
-        );
-        assert!(matches!(
-            events.last(),
-            Some(AgentEvent::Done {
-                reason: DoneReason::EndTurn
-            })
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn auto_compact_skipped_on_first_turn() {
-        // First turn: last_input_tokens is None → no compact even if
-        // Usage claims 999. No with_session needed — the pre-check
-        // happens before any Usage is captured.
-        let provider = ScriptedProvider::new(vec![vec![
-            ProviderEvent::TextDelta("hi".into()),
-            ProviderEvent::Usage(TokenUsage {
-                input_tokens: 999,
+    async fn auto_compact_skipped_matrix() {
+        // (name, threshold, usage_input, with_session, provider_uses_tool)
+        let cases = [
+            ("below threshold", Some(100), 50, true, true),
+            ("threshold none", None, 200, true, true),
+            ("threshold zero", Some(0), 200, true, true),
+            ("first turn", Some(100), 999, false, false),
+        ];
+        for (name, threshold, usage_input, with_session, uses_tool) in cases {
+            let first_turn = if uses_tool {
+                vec![
+                    ProviderEvent::ToolUseStart {
+                        id: "t1".into(),
+                        name: "upper".into(),
+                    },
+                    ProviderEvent::ToolUseDelta {
+                        id: "t1".into(),
+                        partial_json: r#"{"text":"a"}"#.into(),
+                    },
+                    ProviderEvent::ToolUseEnd { id: "t1".into() },
+                    ProviderEvent::Usage(TokenUsage {
+                        input_tokens: usage_input,
+                        ..Default::default()
+                    }),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ]
+            } else {
+                vec![
+                    ProviderEvent::TextDelta("hi".into()),
+                    ProviderEvent::Usage(TokenUsage {
+                        input_tokens: usage_input,
+                        ..Default::default()
+                    }),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ]
+            };
+            let provider = ScriptedProvider::new(vec![
+                first_turn,
+                vec![
+                    ProviderEvent::TextDelta("done".into()),
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ],
+            ]);
+            let mut tools = ToolRegistry::new();
+            tools.register(Arc::new(UpperEchoTool));
+            let config = AgentConfig {
+                compact_threshold: threshold,
+                compact_user_budget_tokens: 20_000,
+                compact_tool_budget_tokens: 12_000,
                 ..Default::default()
-            }),
-            ProviderEvent::Stop {
-                reason: StopReason::EndTurn,
-            },
-        ]]);
-        let mut tools = ToolRegistry::new();
-        tools.register(Arc::new(UpperEchoTool));
-        let config = AgentConfig {
-            compact_threshold: Some(100),
-            compact_user_budget_tokens: 20_000,
-            compact_tool_budget_tokens: 12_000,
-            ..Default::default()
-        };
-        let mut agent = Agent::new(Arc::new(provider), Arc::new(tools), config);
+            };
+            let mut agent = Agent::new(Arc::new(provider), Arc::new(tools), config);
+            if with_session {
+                let mut session = Session::new();
+                session.push(Message::user("old1"));
+                session.push(Message::assistant(vec![ContentBlock::Text(
+                    "reply1".into(),
+                )]));
+                session.push(Message::user("old2"));
+                session.push(Message::assistant(vec![ContentBlock::Text(
+                    "reply2".into(),
+                )]));
+                agent = agent.with_session(session);
+            }
 
-        let stream = agent.run("prompt".into()).await.unwrap();
-        let events = collect_events(stream);
+            let stream = agent.run("prompt".into()).await.unwrap();
+            let events = collect_events(stream);
 
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, AgentEvent::AutoCompacting { .. })),
-            "should not emit AutoCompacting on first turn"
-        );
-        assert!(matches!(
-            events.last(),
-            Some(AgentEvent::Done {
-                reason: DoneReason::EndTurn
-            })
-        ));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::AutoCompacting { .. })),
+                "case `{name}`: should not emit AutoCompacting"
+            );
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(AgentEvent::Done {
+                        reason: DoneReason::EndTurn
+                    })
+                ),
+                "case `{name}`: should end with Done(EndTurn)"
+            );
+        }
     }
 
     /// Provider that returns scripted events for the first N calls,

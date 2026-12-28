@@ -29,34 +29,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_and_flip() {
+    fn yolo_switch_flag_semantics() {
         let s = YoloSwitch::new(false);
         assert!(!s.get());
         s.set(true);
         assert!(s.get());
         s.set(false);
         assert!(!s.get());
-    }
 
-    #[test]
-    fn clones_share_one_flag() {
-        let a = YoloSwitch::new(false);
+        let a = YoloSwitch::new(true);
+        assert!(a.get(), "constructing with true starts on");
         let b = a.clone();
-        a.set(true);
-        assert!(b.get()); // 克隆共享同一开关
-    }
+        b.set(false);
+        assert!(!a.get(), "clones share one flag");
 
-    #[test]
-    fn new_true_starts_on() {
-        let s = YoloSwitch::new(true);
-        assert!(s.get()); // 构造为 true 时初始即开启
-    }
-
-    #[test]
-    fn distinct_instances_are_independent() {
-        let a = YoloSwitch::new(false);
-        let b = YoloSwitch::new(false);
+        let distinct = YoloSwitch::new(false);
         a.set(true);
-        assert!(!b.get()); // 不同实例互不影响
+        assert!(!distinct.get(), "distinct instances are independent");
     }
 }

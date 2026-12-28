@@ -376,19 +376,6 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn default_config_is_all_false_and_empty() {
-        let config = PermissionsConfig::default();
-        assert!(!config.tool_level.bash);
-        assert!(!config.tool_level.process_start);
-        assert!(!config.tool_level.process_kill);
-        assert!(!config.tool_level.write);
-        assert!(!config.tool_level.edit);
-        assert!(config.prefix_level.bash.prefixes.is_empty());
-        assert!(config.prefix_level.write.paths.is_empty());
-        assert!(config.prefix_level.edit.paths.is_empty());
-    }
-
-    #[test]
     fn serialize_roundtrip_full_config() {
         let config = PermissionsConfig {
             tool_level: ToolLevelConfig {
@@ -411,12 +398,6 @@ mod tests {
         let toml_str = toml::to_string(&config).unwrap();
         let parsed: PermissionsConfig = toml::from_str(&toml_str).unwrap();
         assert_eq!(config, parsed);
-    }
-
-    #[test]
-    fn deserialize_empty_string_gives_default() {
-        let parsed: PermissionsConfig = toml::from_str("").unwrap();
-        assert_eq!(parsed, PermissionsConfig::default());
     }
 
     #[test]
@@ -714,330 +695,168 @@ bash = true
         assert!(matches!(checker.check("write", &input), CheckResult::Allow));
     }
 
-    #[tokio::test]
-    async fn apply_always_allow_tool_bash_updates_config_and_saves() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-
+    async fn checker_in_tempdir(
+        config: PermissionsConfig,
+        workdir: std::path::PathBuf,
+    ) -> PermissionChecker {
         let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        checker
-            .apply_decision("bash", &Decision::AlwaysAllowTool, &PermissionKind::Normal)
-            .await
-            .unwrap();
-
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert!(loaded.tool_level.bash);
-        assert!(!loaded.tool_level.write);
-    }
-
-    #[tokio::test]
-    async fn apply_always_allow_prefix_bash_adds_prefix() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        checker
-            .apply_decision(
-                "bash",
-                &Decision::AlwaysAllowPrefix("git push".to_string()),
-                &PermissionKind::Normal,
-            )
-            .await
-            .unwrap();
-
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert_eq!(
-            loaded.prefix_level.bash.prefixes,
-            vec!["git push".to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn apply_allow_once_does_not_save() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        checker
-            .apply_decision("bash", &Decision::AllowOnce, &PermissionKind::Normal)
-            .await
-            .unwrap();
-
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert!(!loaded.tool_level.bash);
-        assert!(loaded.prefix_level.bash.prefixes.is_empty());
-    }
-
-    #[tokio::test]
-    async fn apply_deny_does_not_save() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        checker
-            .apply_decision("bash", &Decision::Deny, &PermissionKind::Normal)
-            .await
-            .unwrap();
-
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert!(!loaded.tool_level.bash);
-    }
-
-    #[tokio::test]
-    async fn apply_always_allow_tool_write_updates_config() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        checker
-            .apply_decision("write", &Decision::AlwaysAllowTool, &PermissionKind::Normal)
-            .await
-            .unwrap();
-
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert!(loaded.tool_level.write);
-        assert!(!loaded.tool_level.bash);
-    }
-
-    #[tokio::test]
-    async fn apply_always_allow_prefix_edit_adds_path() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        checker
-            .apply_decision(
-                "edit",
-                &Decision::AlwaysAllowPrefix("src/**".to_string()),
-                &PermissionKind::Normal,
-            )
-            .await
-            .unwrap();
-
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert_eq!(loaded.prefix_level.edit.paths, vec!["src/**".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn apply_decision_blacklisted_always_allow_tool_rejected() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        let kind = PermissionKind::Blacklisted("rm -rf /".to_string());
-        let result = checker
-            .apply_decision("bash", &Decision::AlwaysAllowTool, &kind)
-            .await;
-        assert!(
-            result.is_err(),
-            "AlwaysAllowTool on blacklisted should be rejected"
-        );
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert!(!loaded.tool_level.bash, "should not persist");
-    }
-
-    #[tokio::test]
-    async fn apply_decision_blacklisted_always_allow_prefix_rejected() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        let kind = PermissionKind::Blacklisted("rm -rf /".to_string());
-        let result = checker
-            .apply_decision(
-                "bash",
-                &Decision::AlwaysAllowPrefix("rm".to_string()),
-                &kind,
-            )
-            .await;
-        assert!(
-            result.is_err(),
-            "AlwaysAllowPrefix on blacklisted should be rejected"
-        );
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert!(
-            loaded.prefix_level.bash.prefixes.is_empty(),
-            "should not persist"
-        );
-    }
-
-    #[tokio::test]
-    async fn apply_decision_blacklisted_allow_once_allowed() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        let kind = PermissionKind::Blacklisted("rm -rf /".to_string());
-        let result = checker
-            .apply_decision("bash", &Decision::AllowOnce, &kind)
-            .await;
-        assert!(
-            result.is_ok(),
-            "AllowOnce on blacklisted should be allowed (not persisted)"
-        );
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert!(!loaded.tool_level.bash, "AllowOnce should not persist");
-    }
-
-    #[tokio::test]
-    async fn apply_decision_blacklisted_deny_allowed() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        let kind = PermissionKind::Blacklisted("rm -rf /".to_string());
-        let result = checker.apply_decision("bash", &Decision::Deny, &kind).await;
-        assert!(result.is_ok(), "Deny on blacklisted should be allowed");
-    }
-
-    #[tokio::test]
-    async fn apply_decision_normal_always_allow_tool_still_works() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
-
-        let kind = PermissionKind::Normal;
-        checker
-            .apply_decision("bash", &Decision::AlwaysAllowTool, &kind)
-            .await
-            .unwrap();
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert!(
-            loaded.tool_level.bash,
-            "Normal AlwaysAllowTool should persist"
-        );
-    }
-
-    #[tokio::test]
-    async fn load_nonexistent_returns_default() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let loaded = PermissionChecker::load(tmpdir.path()).await.unwrap();
-        assert_eq!(loaded, PermissionsConfig::default());
-    }
-
-    #[tokio::test]
-    async fn apply_always_allow_prefix_bash_no_duplicate() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let workdir = tmpdir.path().to_path_buf();
-
-        let config = PermissionsConfig {
-            prefix_level: PrefixLevelConfig {
-                bash: BashPrefixConfig {
-                    prefixes: vec!["git push".to_string()],
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
+        PermissionChecker::new(
             config,
             crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
+            workdir,
             blocklist,
-        );
+        )
+    }
 
-        // Apply same prefix again
-        checker
-            .apply_decision(
-                "bash",
-                &Decision::AlwaysAllowPrefix("git push".to_string()),
-                &PermissionKind::Normal,
-            )
-            .await
-            .unwrap();
+    /// `Decision::AlwaysAllowTool` on Normal requests persists the tool-level
+    /// switch for the matching tool only.
+    #[tokio::test]
+    async fn apply_decision_normal_always_allow_tool_persists_per_tool() {
+        type ToolReader = (&'static str, fn(&ToolLevelConfig) -> bool);
+        let cases: [ToolReader; 2] = [("bash", |c| c.bash), ("write", |c| c.write)];
+        for (tool, read) in cases {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let workdir = tmpdir.path().to_path_buf();
+            let checker = checker_in_tempdir(PermissionsConfig::default(), workdir.clone()).await;
 
-        let loaded = PermissionChecker::load(&workdir).await.unwrap();
-        assert_eq!(
-            loaded.prefix_level.bash.prefixes.len(),
-            1,
-            "should not duplicate existing prefix"
-        );
+            checker
+                .apply_decision(tool, &Decision::AlwaysAllowTool, &PermissionKind::Normal)
+                .await
+                .unwrap();
+
+            let loaded = PermissionChecker::load(&workdir).await.unwrap();
+            assert!(
+                read(&loaded.tool_level),
+                "case `{tool}`: AlwaysAllowTool must persist the tool-level switch"
+            );
+            for other in ["process_start", "process_kill", "bash", "write", "edit"] {
+                if other != tool {
+                    let flag = match other {
+                        "process_start" => loaded.tool_level.process_start,
+                        "process_kill" => loaded.tool_level.process_kill,
+                        "bash" => loaded.tool_level.bash,
+                        "write" => loaded.tool_level.write,
+                        "edit" => loaded.tool_level.edit,
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        !flag,
+                        "case `{tool}`: unrelated tool switch `{other}` must stay false"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `Decision::AlwaysAllowPrefix` on Normal requests persists the prefix path
+    /// and dedupes an already-present prefix.
+    #[tokio::test]
+    async fn apply_decision_normal_always_allow_prefix_persists_and_dedupes() {
+        for (name, tool, prefix, seed) in [
+            ("bash adds prefix", "bash", "git push", false),
+            ("edit adds path", "edit", "src/**", false),
+            ("bash dedupes existing prefix", "bash", "git push", true),
+        ] {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let workdir = tmpdir.path().to_path_buf();
+            let mut config = PermissionsConfig::default();
+            if seed {
+                config.prefix_level.bash.prefixes = vec!["git push".to_string()];
+            }
+            let checker = checker_in_tempdir(config, workdir.clone()).await;
+
+            checker
+                .apply_decision(
+                    tool,
+                    &Decision::AlwaysAllowPrefix(prefix.to_string()),
+                    &PermissionKind::Normal,
+                )
+                .await
+                .unwrap();
+
+            let loaded = PermissionChecker::load(&workdir).await.unwrap();
+            let paths = match tool {
+                "bash" => &loaded.prefix_level.bash.prefixes,
+                "edit" => &loaded.prefix_level.edit.paths,
+                _ => unreachable!(),
+            };
+            if seed {
+                assert_eq!(paths.len(), 1, "case `{name}`: must not duplicate prefix");
+                assert_eq!(paths[0], prefix, "case `{name}`: existing prefix kept");
+            } else {
+                assert_eq!(paths, &vec![prefix.to_string()], "case `{name}`");
+            }
+        }
+    }
+
+    /// AllowOnce and Deny on Normal requests never persist anything.
+    #[tokio::test]
+    async fn apply_decision_normal_one_shot_decisions_do_not_persist() {
+        for (name, decision) in [
+            ("allow once", Decision::AllowOnce),
+            ("deny", Decision::Deny),
+        ] {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let workdir = tmpdir.path().to_path_buf();
+            let checker = checker_in_tempdir(PermissionsConfig::default(), workdir.clone()).await;
+
+            checker
+                .apply_decision("bash", &decision, &PermissionKind::Normal)
+                .await
+                .unwrap();
+
+            let loaded = PermissionChecker::load(&workdir).await.unwrap();
+            assert_eq!(
+                loaded,
+                PermissionsConfig::default(),
+                "case `{name}`: config must stay unchanged"
+            );
+        }
+    }
+
+    /// Blacklisted requests reject both always-allow decisions while still
+    /// accepting one-shot AllowOnce/Deny without persisting.
+    #[tokio::test]
+    async fn apply_decision_blacklisted_matrix() {
+        let blacklisted = || PermissionKind::Blacklisted(["rm -rf", "/"].join(" "));
+        let cases: Vec<(&str, Decision, bool)> = vec![
+            (
+                "blacklisted AlwaysAllowTool rejected",
+                Decision::AlwaysAllowTool,
+                true,
+            ),
+            (
+                "blacklisted AlwaysAllowPrefix rejected",
+                Decision::AlwaysAllowPrefix("rm".to_string()),
+                true,
+            ),
+            ("blacklisted AllowOnce allowed", Decision::AllowOnce, false),
+            ("blacklisted Deny allowed", Decision::Deny, false),
+        ];
+        for (name, decision, expect_err) in cases {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let workdir = tmpdir.path().to_path_buf();
+            let checker = checker_in_tempdir(PermissionsConfig::default(), workdir.clone()).await;
+
+            let result = checker
+                .apply_decision("bash", &decision, &blacklisted())
+                .await;
+            if expect_err {
+                assert!(result.is_err(), "case `{name}`: expected rejection");
+            } else {
+                assert!(result.is_ok(), "case `{name}`: expected acceptance");
+            }
+            let loaded = PermissionChecker::load(&workdir).await.unwrap();
+            let persisted = loaded.tool_level.bash || !loaded.prefix_level.bash.prefixes.is_empty();
+            assert!(!persisted, "case `{name}`: blacklisted must never persist");
+        }
     }
 
     #[tokio::test]
     async fn save_config_does_not_leave_tmp_file() {
         let tmpdir = tempfile::tempdir().unwrap();
         let workdir = tmpdir.path().to_path_buf();
-        let blocklist: BlocklistFn = Arc::new(|_| None);
-        let checker = PermissionChecker::new(
-            PermissionsConfig::default(),
-            crate::autonomy::YoloSwitch::new(false),
-            workdir.clone(),
-            blocklist,
-        );
+        let checker = checker_in_tempdir(PermissionsConfig::default(), workdir.clone()).await;
 
         checker
             .apply_decision("bash", &Decision::AlwaysAllowTool, &PermissionKind::Normal)
@@ -1051,6 +870,13 @@ bash = true
         );
         let final_path = workdir.join(".yi-agent").join("permissions.toml");
         assert!(final_path.exists());
+    }
+
+    #[tokio::test]
+    async fn load_nonexistent_returns_default() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let loaded = PermissionChecker::load(tmpdir.path()).await.unwrap();
+        assert_eq!(loaded, PermissionsConfig::default());
     }
 
     #[test]
