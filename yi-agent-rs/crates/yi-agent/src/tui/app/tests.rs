@@ -2510,6 +2510,8 @@ fn closing_a_side_from_its_own_view_returns_to_the_parent() {
             &channels,
             &mut popup,
             80,
+            80,
+            24
         ),
         KeyOutcome::None
     ));
@@ -2521,6 +2523,8 @@ fn closing_a_side_from_its_own_view_returns_to_the_parent() {
             &channels,
             &mut popup,
             80,
+            80,
+            24,
         );
     }
     handle_side_key(
@@ -2529,6 +2533,8 @@ fn closing_a_side_from_its_own_view_returns_to_the_parent() {
         &channels,
         &mut popup,
         80,
+        80,
+        24,
     );
 
     assert!(
@@ -4842,6 +4848,7 @@ fn bash_panel_kill_sends_the_tool_call_id_to_the_driver() {
         &registry,
         &kill_tx,
         80,
+        24,
     );
 
     assert_eq!(
@@ -4849,6 +4856,94 @@ fn bash_panel_kill_sends_the_tool_call_id_to_the_driver() {
         Ok("call_1"),
         "confirming the kill must ask the driver to cancel that tool call"
     );
+}
+
+#[test]
+fn bash_popup_detail_up_from_follow_moves_one_line_above_bottom() {
+    const VIEWPORT: u16 = 10;
+    const WIDTH: u16 = 60;
+    let mut registry = RunningTaskRegistry::new();
+    registry.on_tool_call("call_1", "bash", "echo hi", 120);
+    let stdout: String = (0..40).map(|i| format!("stdout-line-{i:02}\n")).collect();
+    registry.on_output_delta("call_1", OutputStream::Stdout, &stdout);
+    let total = crate::tui::bash_popup::detail_line_count(registry.get("call_1").unwrap(), WIDTH);
+    let max_scroll = total.saturating_sub(VIEWPORT as usize);
+    assert!(max_scroll > 1, "fixture must overflow: total={total}");
+
+    let mut bash_popup = BashPopup::Detail(DetailPopup::new("call_1".into()));
+    assert!(matches!(&bash_popup, BashPopup::Detail(d) if d.scroll_locked));
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+
+    handle_bash_popup_key(
+        key(KeyCode::Up),
+        &mut bash_popup,
+        &registry,
+        &kill_tx,
+        WIDTH,
+        VIEWPORT,
+    );
+
+    match bash_popup {
+        BashPopup::Detail(d) => {
+            assert!(!d.scroll_locked, "Up must leave follow mode");
+            assert_eq!(
+                d.scroll,
+                max_scroll - 1,
+                "Up from follow must anchor at the bottom and move one line up, not jump to 0"
+            );
+        }
+        _ => panic!("expected detail popup"),
+    }
+}
+
+#[test]
+fn bash_popup_detail_down_is_bounded_by_max_scroll_and_relocks_at_bottom() {
+    const VIEWPORT: u16 = 10;
+    const WIDTH: u16 = 60;
+    let mut registry = RunningTaskRegistry::new();
+    registry.on_tool_call("call_1", "bash", "echo hi", 120);
+    let stdout: String = (0..40).map(|i| format!("stdout-line-{i:02}\n")).collect();
+    registry.on_output_delta("call_1", OutputStream::Stdout, &stdout);
+    let total = crate::tui::bash_popup::detail_line_count(registry.get("call_1").unwrap(), WIDTH);
+    let max_scroll = total.saturating_sub(VIEWPORT as usize);
+    assert!(max_scroll > 1, "fixture must overflow: total={total}");
+
+    let mut bash_popup = BashPopup::Detail(DetailPopup::new("call_1".into()));
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+
+    // Leave follow mode first, then scroll down well past the bottom.
+    handle_bash_popup_key(
+        key(KeyCode::Up),
+        &mut bash_popup,
+        &registry,
+        &kill_tx,
+        WIDTH,
+        VIEWPORT,
+    );
+    for _ in 0..(max_scroll as u16 + 10) {
+        handle_bash_popup_key(
+            key(KeyCode::Down),
+            &mut bash_popup,
+            &registry,
+            &kill_tx,
+            WIDTH,
+            VIEWPORT,
+        );
+    }
+
+    match bash_popup {
+        BashPopup::Detail(d) => {
+            assert_eq!(
+                d.scroll, max_scroll,
+                "Down must clamp to total_lines - viewport_height, never past it"
+            );
+            assert!(
+                d.scroll_locked,
+                "reaching the bottom must re-lock follow mode"
+            );
+        }
+        _ => panic!("expected detail popup"),
+    }
 }
 
 /// `n`/Esc must back out without killing anything.
@@ -4867,6 +4962,7 @@ fn bash_panel_kill_cancel_does_not_send_a_request() {
         &registry,
         &kill_tx,
         80,
+        24,
     );
 
     assert!(
@@ -9307,6 +9403,55 @@ fn config_command_renders_snapshot() {
     assert!(!rendered.contains("api_key"));
 }
 
+/// `/mcp off` 之后 `/config` 必须显示实时的 `mcp master: off`，而不是启动快照。
+#[test]
+fn config_command_reflects_live_mcp_master_after_toggle() {
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(1);
+    let mcp = yi_agent_mcp::McpManager::empty();
+    let snapshot = snapshot_for_tests();
+    assert!(snapshot.mcp_master, "fixture starts with mcp master on");
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        mcp,
+        snapshot,
+        catalog_for_tests(),
+    );
+    let outcome = app.execute_slash_command(
+        SlashCommand::Mcp,
+        Some("off".into()),
+        &test_frame(0, 80, 24, 80),
+    );
+    assert_eq!(outcome, KeyOutcome::None);
+    let outcome = app.execute_slash_command(SlashCommand::Config, None, &test_frame(0, 80, 24, 80));
+    assert_eq!(outcome, KeyOutcome::None);
+    let rendered: String = app
+        .main_history
+        .cells
+        .iter()
+        .filter_map(|c| match c {
+            HistoryCell::Markdown { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        rendered.contains("mcp master: off"),
+        "config must show live mcp master, got: {rendered}"
+    );
+}
+
 #[test]
 fn cost_command_empty_shows_no_data() {
     let cost = CostTracker::default();
@@ -9978,6 +10123,64 @@ fn permission_key_e_toggles_expanded() {
 }
 
 #[test]
+fn permission_ctrl_o_toggles_expanded() {
+    let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, mut decision_rx) =
+        mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = Arc::new(AtomicBool::new(false));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+
+    app.main_history
+        .push_event(make_permission_request_normal(1), 80);
+
+    let frame = test_frame(0, 80, 20, 80);
+    let outcome = app.handle_key(make_key(KeyCode::Char('o'), KeyModifiers::CONTROL), &frame);
+    assert!(matches!(outcome, KeyOutcome::None));
+    assert!(
+        decision_rx.try_recv().is_err(),
+        "Ctrl+O must not resolve the permission"
+    );
+    match &app.main_history.cells[0] {
+        HistoryCell::PermissionRequest { expanded, .. } => {
+            assert!(*expanded, "Ctrl+O should expand the pending request")
+        }
+        _ => panic!("expected PermissionRequest"),
+    }
+
+    let outcome = app.handle_key(make_key(KeyCode::Char('o'), KeyModifiers::CONTROL), &frame);
+    assert!(matches!(outcome, KeyOutcome::None));
+    assert!(
+        decision_rx.try_recv().is_err(),
+        "second Ctrl+O must not resolve the permission"
+    );
+    match &app.main_history.cells[0] {
+        HistoryCell::PermissionRequest { expanded, .. } => {
+            assert!(
+                !*expanded,
+                "second Ctrl+O should collapse the pending request"
+            )
+        }
+        _ => panic!("expected PermissionRequest"),
+    }
+}
+
+#[test]
 fn scroll_keys_work_while_permission_pending() {
     let (input_tx, _input_rx) = mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
@@ -10486,10 +10689,12 @@ fn review_saving_with_stale_empty_snapshot_does_not_switch_session() {
         &mut history,
         80,
     );
+    assert!(command.saved, "写盘成功必须回报 saved");
     assert_eq!(
-        command, None,
+        command.command, None,
         "锁内已有默认模型，不得因旧快照而切换当前会话"
     );
+    assert_eq!(command.save_error, None);
     assert_eq!(
         yi_agent_runtime::models::load_catalog_from(&path)
             .default_model
@@ -10647,7 +10852,7 @@ fn saving_a_first_model_writes_the_catalog_and_selects_it() {
 
     let mut history = HistoryState::new();
     let mut probe = None;
-    let command = handle_wizard_action(
+    let outcome = handle_wizard_action(
         WizardAction::Save(wizard.settings()),
         &catalog,
         &models_path,
@@ -10656,8 +10861,10 @@ fn saving_a_first_model_writes_the_catalog_and_selects_it() {
         80,
     );
 
+    assert!(outcome.saved, "写盘成功必须回报 saved");
+    assert_eq!(outcome.save_error, None);
     assert_eq!(
-        command,
+        outcome.command,
         Some(crate::DriverControl::SetModel(Some("claude-x".into()))),
         "清单原本没有默认模型，本会话应直接用它"
     );
@@ -10725,7 +10932,7 @@ fn saving_an_additional_model_leaves_the_current_session_alone() {
 
     let mut history = HistoryState::new();
     let mut probe = None;
-    let command = handle_wizard_action(
+    let outcome = handle_wizard_action(
         WizardAction::Save(wizard.settings()),
         &catalog,
         &models_path,
@@ -10734,7 +10941,9 @@ fn saving_an_additional_model_leaves_the_current_session_alone() {
         80,
     );
 
-    assert_eq!(command, None, "已有默认模型时不该切换本会话");
+    assert!(outcome.saved, "写盘成功必须回报 saved");
+    assert_eq!(outcome.save_error, None);
+    assert_eq!(outcome.command, None, "已有默认模型时不该切换本会话");
     let saved = yi_agent_runtime::models::load_catalog_from(&models_path);
     assert_eq!(saved.models.len(), 2);
     // 默认模型没被新条目抢走。
@@ -10803,7 +11012,7 @@ fn a_colliding_name_is_saved_with_a_suffix_and_selected_by_that_name() {
 
     let mut history = HistoryState::new();
     let mut probe = None;
-    let command = handle_wizard_action(
+    let outcome = handle_wizard_action(
         WizardAction::Save(wizard.settings()),
         &catalog,
         &models_path,
@@ -10812,8 +11021,10 @@ fn a_colliding_name_is_saved_with_a_suffix_and_selected_by_that_name() {
         80,
     );
 
+    assert!(outcome.saved, "写盘成功必须回报 saved");
+    assert_eq!(outcome.save_error, None);
     assert_eq!(
-        command,
+        outcome.command,
         Some(crate::DriverControl::SetModel(Some("Dup-2".into()))),
         "必须用盘上的真名，而不是用户输入的 Dup"
     );
@@ -10862,7 +11073,7 @@ fn a_corrupt_catalog_makes_saving_fail_without_destroying_it() {
 
     let mut history = HistoryState::new();
     let mut probe = None;
-    let command = handle_wizard_action(
+    let outcome = handle_wizard_action(
         WizardAction::Save(wizard.settings()),
         &catalog,
         &models_path,
@@ -10871,11 +11082,248 @@ fn a_corrupt_catalog_makes_saving_fail_without_destroying_it() {
         80,
     );
 
-    assert_eq!(command, None);
+    assert!(!outcome.saved, "损坏清单写盘失败不得回报 saved");
+    assert_eq!(outcome.command, None);
+    let reason = outcome
+        .save_error
+        .expect("写盘失败必须回报原因，主循环据此保持向导打开");
+    assert!(!reason.is_empty());
     assert_eq!(
         std::fs::read_to_string(&models_path).unwrap(),
         "{not json",
         "损坏的文件绝不能因为保存而被覆盖"
+    );
+}
+
+// ---- Task 5: 保存失败不关闭向导 ----
+
+/// 走到确认页、填好 model 与 key，返回可直接产出一份 `settings()` 的向导。
+///
+/// 探测结果成功后的落盘读的就是 `wizard.settings()`，所以测试只用到这一份
+/// 表单值，不需要真的发起一次网络探测。
+fn wizard_ready_to_save(
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+    model: &str,
+) -> crate::tui::model_wizard::ModelWizard {
+    use crate::tui::model_wizard::ModelWizard;
+    let enter = || {
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        )
+    };
+    let typed = |wizard: &mut ModelWizard, text: &str| {
+        for ch in text.chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                catalog,
+            );
+        }
+    };
+    let mut wizard = ModelWizard::new(catalog);
+    wizard.handle_key(enter(), catalog); // → api_url
+    wizard.handle_key(enter(), catalog); // 空 → model
+    typed(&mut wizard, model);
+    wizard.handle_key(enter(), catalog); // → api_key
+    typed(&mut wizard, "sk-secret-1234");
+    wizard.handle_key(enter(), catalog); // → confirm
+    wizard
+}
+
+/// 探测通过但写盘失败：主循环必须保持向导打开、把原因回灌到向导状态，
+/// 并且不能重载清单或下发模型切换。
+///
+/// 这是本任务的核心缺陷：旧实现把「写盘失败」与「成功但无需切换」都压成
+/// 同一个 `None`，主循环无从分辨，一律关掉向导，用户填了五步的东西没了。
+#[test]
+fn a_failed_save_after_a_passing_probe_keeps_the_wizard_open() {
+    let dir = TempDir::new().unwrap();
+    // 把 models.json 放进一个「父路径是文件」的位置：`create_dir_all` 与
+    // 锁文件创建都必定失败，因此 `append_model_with_outcome` 确定返回 Err
+    // （不依赖 chmod，root 下也成立）。
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, "x").unwrap();
+    let models_path = blocker.join("models.json");
+    let catalog = model_catalog_for_tests();
+
+    let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = mpsc::channel::<String>(8);
+    let (control_tx, mut control_rx) = mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = Arc::new(AtomicBool::new(false));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        dir.path().to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog.clone(),
+    );
+    app.models = ModelState::new(catalog.clone(), models_path.clone());
+    app.popups.model_wizard = Some(wizard_ready_to_save(&catalog, "fresh-model"));
+
+    app.finish_model_probe(
+        &yi_agent_runtime::onboarding::ConnectionOutcome {
+            ok: true,
+            reason: None,
+        },
+        80,
+    );
+
+    let wizard = app
+        .popups
+        .model_wizard
+        .as_ref()
+        .expect("写盘失败时向导必须保持打开，用户不该丢掉已填的五步");
+    let reason = wizard
+        .save_error()
+        .expect("保存失败的原因必须回灌到向导状态");
+    assert!(!reason.is_empty());
+    assert!(
+        separator_labels(&app.main_history)
+            .iter()
+            .any(|label| label.contains("保存失败")),
+        "历史里必须留下失败说明: {:?}",
+        separator_labels(&app.main_history)
+    );
+    assert!(
+        control_rx.try_recv().is_err(),
+        "写盘失败不得下发任何模型切换"
+    );
+    assert_eq!(
+        app.models.catalog().models.len(),
+        catalog.models.len(),
+        "写盘失败不得把清单快照改成新的"
+    );
+}
+
+/// 探测通过且写盘成功（非首次默认）：向导关闭、清单重读、不下发切换。
+#[test]
+fn a_successful_save_after_a_passing_probe_closes_the_wizard_and_reloads() {
+    let dir = TempDir::new().unwrap();
+    let models_path = dir.path().join("models.json");
+    let catalog = model_catalog_for_tests();
+    yi_agent_runtime::models::save_catalog_to(&models_path, &catalog).unwrap();
+    let seeded = yi_agent_runtime::models::load_catalog_from(&models_path);
+    assert_eq!(seeded.default_model.as_deref(), Some("A"));
+
+    let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = mpsc::channel::<String>(8);
+    let (control_tx, mut control_rx) = mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = Arc::new(AtomicBool::new(false));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        dir.path().to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        seeded.clone(),
+    );
+    app.models = ModelState::new(seeded.clone(), models_path.clone());
+    app.popups.model_wizard = Some(wizard_ready_to_save(&seeded, "fresh-model"));
+
+    app.finish_model_probe(
+        &yi_agent_runtime::onboarding::ConnectionOutcome {
+            ok: true,
+            reason: None,
+        },
+        80,
+    );
+
+    assert!(app.popups.model_wizard.is_none(), "写盘成功后向导才该关闭");
+    assert_eq!(
+        app.models.catalog().models.len(),
+        seeded.models.len() + 1,
+        "关闭前必须重读清单，下一帧的 /model 列表才看得到新条目"
+    );
+    assert_eq!(
+        app.models.catalog().default_model.as_deref(),
+        Some("A"),
+        "已有默认模型时不该抢走默认"
+    );
+    assert!(control_rx.try_recv().is_err(), "非首次默认不该下发模型切换");
+    assert!(
+        separator_labels(&app.main_history)
+            .iter()
+            .any(|label| label.contains("已保存模型")),
+        "成功提示必须写进历史: {:?}",
+        separator_labels(&app.main_history)
+    );
+}
+
+/// 首次保存（清单原本没有默认）：落盘成功后向导关闭并下发 `SetModel`。
+#[test]
+fn a_first_model_saved_after_a_passing_probe_switches_the_session() {
+    let dir = TempDir::new().unwrap();
+    let models_path = dir.path().join("models.json");
+    let empty = yi_agent_runtime::models::ModelCatalog::default();
+
+    let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, _kill_rx) = mpsc::channel::<String>(8);
+    let (control_tx, mut control_rx) = mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = Arc::new(AtomicBool::new(false));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        dir.path().to_path_buf(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        empty.clone(),
+    );
+    app.models = ModelState::new(empty.clone(), models_path.clone());
+    app.popups.model_wizard = Some(wizard_ready_to_save(&empty, "fresh-model"));
+
+    app.finish_model_probe(
+        &yi_agent_runtime::onboarding::ConnectionOutcome {
+            ok: true,
+            reason: None,
+        },
+        80,
+    );
+
+    assert!(app.popups.model_wizard.is_none());
+    assert_eq!(
+        control_rx.try_recv().unwrap(),
+        crate::DriverControl::SetModel(Some("fresh-model".into())),
+        "首次配置：本会话必须直接切到刚保存的模型"
+    );
+    assert_eq!(
+        app.session.current_model_ref.as_deref(),
+        Some("fresh-model")
+    );
+    assert_eq!(app.models.catalog().models.len(), 1);
+    assert_eq!(
+        app.models.catalog().default_model.as_deref(),
+        Some("fresh-model")
     );
 }
 
@@ -11641,6 +12089,8 @@ fn side_up_down_moves_input_cursor_across_wrapped_rows() {
             &channels,
             &mut popup,
             12,
+            80,
+            24,
         )
     };
 
@@ -12357,6 +12807,7 @@ mod notification_tests {
             ),
             &mut loop_bk,
             &mut title,
+            false,
         );
         assert_eq!(
             loop_bk.notifications.pending_text(),
@@ -12389,7 +12840,7 @@ mod notification_tests {
             crate::tui::notify::Condition::Unfocused,
             true,
         );
-        apply_live_controls(&mut current, off, &mut loop_bk, &mut title);
+        apply_live_controls(&mut current, off, &mut loop_bk, &mut title, false);
         apply_live_controls(
             &mut current,
             controls(
@@ -12400,6 +12851,7 @@ mod notification_tests {
             ),
             &mut loop_bk,
             &mut title,
+            false,
         );
         assert_eq!(
             loop_bk.notifications.pending_text(),
@@ -12428,6 +12880,7 @@ mod notification_tests {
             ),
             &mut loop_bk,
             &mut title,
+            false,
         );
         assert_eq!(loop_bk.notifier.effective_backend(), "osc9");
         assert_eq!(
@@ -12456,6 +12909,7 @@ mod notification_tests {
             ),
             &mut loop_bk,
             &mut title,
+            false,
         );
         assert_eq!(
             probe.calls(),
@@ -12484,9 +12938,72 @@ mod notification_tests {
         );
         let mut current = same;
         for _ in 0..3 {
-            apply_live_controls(&mut current, same, &mut loop_bk, &mut title);
+            apply_live_controls(&mut current, same, &mut loop_bk, &mut title, false);
         }
         assert_eq!(probe.calls(), vec!["app".to_string()]);
+    }
+
+    /// 终端拒绝焦点事件时，热更新把 condition 改成 `unfocused` 必须仍然
+    /// 落到 `Always`：否则会把启动时的降级兜底冲掉，通知静默失效。
+    #[test]
+    fn focus_degraded_live_controls_keep_the_unfocused_clamp() {
+        let (mut loop_bk, mut title, _probe) = controls_fixture();
+        let mut current = controls(
+            true,
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Always,
+            true,
+        );
+        apply_live_controls(
+            &mut current,
+            controls(
+                true,
+                crate::tui::notify::Method::Bel,
+                crate::tui::notify::Condition::Unfocused,
+                true,
+            ),
+            &mut loop_bk,
+            &mut title,
+            true,
+        );
+        assert_eq!(
+            loop_bk.notifier.condition(),
+            crate::tui::notify::Condition::Always,
+            "focus_degraded must clamp unfocused to always even after hot-reload"
+        );
+        // controls 保留用户配置意图，notifier 拿到钳制后的有效值。
+        assert_eq!(
+            current.notification_condition,
+            crate::tui::notify::Condition::Unfocused
+        );
+    }
+
+    /// 无降级时，`unfocused` 原样下发给 notifier。
+    #[test]
+    fn non_degraded_live_controls_pass_unfocused_through() {
+        let (mut loop_bk, mut title, _probe) = controls_fixture();
+        let mut current = controls(
+            true,
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Always,
+            true,
+        );
+        apply_live_controls(
+            &mut current,
+            controls(
+                true,
+                crate::tui::notify::Method::Bel,
+                crate::tui::notify::Condition::Unfocused,
+                true,
+            ),
+            &mut loop_bk,
+            &mut title,
+            false,
+        );
+        assert_eq!(
+            loop_bk.notifier.condition(),
+            crate::tui::notify::Condition::Unfocused
+        );
     }
 
     #[test]
@@ -12695,6 +13212,8 @@ mod notification_tests {
                 channels,
                 &mut popup,
                 80,
+                80,
+                24,
             );
         }
     }
@@ -12707,6 +13226,8 @@ mod notification_tests {
             channels,
             &mut popup,
             80,
+            80,
+            24,
         )
     }
 
@@ -12832,6 +13353,8 @@ mod notification_tests {
                 &h.channels,
                 &mut popup,
                 80,
+                80,
+                24,
             );
             sync_popup(&mut popup, &side.input.buffer, PopupScope::Side, false);
         }
@@ -12847,6 +13370,8 @@ mod notification_tests {
             &h.channels,
             &mut popup,
             80,
+            80,
+            24,
         );
         assert_eq!(side.input.buffer, "/side-close", "Tab 写入可见输入行");
         assert!(popup.is_none(), "补全之后弹窗关闭");
@@ -12896,6 +13421,8 @@ mod notification_tests {
                 &h.channels,
                 &mut popup,
                 80,
+                80,
+                24,
             );
             sync_popup(&mut popup, &side.input.buffer, PopupScope::Side, false);
         }
@@ -12907,6 +13434,8 @@ mod notification_tests {
             &h.channels,
             &mut popup,
             80,
+            80,
+            24,
         );
         assert!(popup.is_none(), "Esc 的第一职责是关掉补全");
         assert!(
@@ -13951,6 +14480,8 @@ fn side_flow_ignores_key_release_events() {
             &channels,
             &mut popup,
             80,
+            80,
+            24,
         );
     }
 
@@ -13958,4 +14489,340 @@ fn side_flow_ignores_key_release_events() {
         side.input.buffer, "hi",
         "a release must not type its letter a second time into the side input"
     );
+}
+
+/// Task 6：旁问（Side View）4 处边界修复的回归测试。
+///
+/// 这四条各钉一个「用户按了没反应 / 字节跑到错地方 / 上界算错」的缺陷，
+/// 不共用夹具，免得一条夹具的改动让另一条悄悄失去意义。
+mod side_view_edge_cases {
+    use super::*;
+    use crate::tui::side::ApprovalInputMode;
+
+    fn channels_with_side(
+        side: tokio::sync::mpsc::Sender<crate::side_driver::SideDriverCommand>,
+    ) -> (
+        TuiChannels,
+        tokio::sync::mpsc::Receiver<(u64, yi_agent_core::permission::Decision)>,
+    ) {
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
+        let (decision_tx, decision_rx) =
+            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(4);
+        let mut channels = TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        );
+        channels.side = Some(side);
+        (channels, decision_rx)
+    }
+
+    /// 父审批命令模式下输入非白名单命令（`/clear`）并回车：
+    /// 历史里有拒绝提示，模式仍停在 `Command`，输入行仍保留 `"/clear"`，
+    /// 且进入命令模式时保存的裁决草稿没有被消耗。
+    #[test]
+    fn side_view_approval_rejected_command_keeps_command_mode_and_input() {
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
+        let (decision_tx, mut decision_rx) =
+            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(4);
+        let channels = TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        );
+
+        let mut mode = ApprovalInputMode::Command;
+        let mut saved_draft = Some("decision-draft".to_string());
+        let mut input = InputLine::new();
+        input.insert_str("/clear");
+        let mut history = HistoryState::new();
+        let mut side = SideSession::new(TuiTheme::DARK);
+
+        let route = route_parent_approval_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut mode,
+            &mut saved_draft,
+            &mut input,
+            &mut history,
+            80,
+            &mut side,
+            &channels,
+            true,
+        );
+
+        assert!(
+            matches!(route, ApprovalRoute::Handled(KeyOutcome::None)),
+            "被拒的命令仍必须被审批路由消费，绝不能回落到裁决"
+        );
+        assert_eq!(
+            mode,
+            ApprovalInputMode::Command,
+            "被拒命令后必须留在命令模式：用户想改命令，不是回到裁决"
+        );
+        assert_eq!(
+            input.buffer, "/clear",
+            "被拒命令必须留在输入行，不能被 saved_draft 顶掉"
+        );
+        assert_eq!(
+            saved_draft.as_deref(),
+            Some("decision-draft"),
+            "被拒时不能消耗进入命令模式时保存的裁决草稿"
+        );
+        let labels = separator_labels(&history);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("/clear") && label.contains("不能在审批中使用")),
+            "历史里必须有明确的拒绝提示，实际: {labels:?}"
+        );
+        assert!(decision_rx.try_recv().is_err(), "命令绝不能变成审批裁决");
+    }
+
+    /// 主视图 `/side` 在 `SideDriverCommand` 通道满或已关闭时：
+    /// 主历史必须写入明确的失败分隔线，且首次创建的 `entry_id` 回滚。
+    #[test]
+    fn side_view_open_failure_is_visible_and_rolls_back_the_first_entry() {
+        use crate::side_driver::SideDriverCommand;
+        use crate::tui::side::SideInput;
+
+        // 满：容量 1 且被占位命令塞满，任何 try_send 都得到 Full。
+        let (full_tx, _full_rx) = tokio::sync::mpsc::channel::<SideDriverCommand>(1);
+        full_tx
+            .try_send(SideDriverCommand::Leave {
+                entry_id: "occupied".into(),
+            })
+            .unwrap();
+        // 关闭：接收端已丢弃，任何 try_send 都得到 Closed。
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::channel::<SideDriverCommand>(4);
+        drop(closed_rx);
+
+        for (case, tx, needle) in [
+            ("通道已满", full_tx, "未送达"),
+            ("通道已关闭", closed_tx, "已退出"),
+        ] {
+            let (channels, _decision_rx) = channels_with_side(tx);
+            let mut history = HistoryState::new();
+            let mut side = SideSession::new(TuiTheme::DARK);
+
+            let outcome = execute_side_command_in_main(
+                SideInput::Open {
+                    question: Some("hello".into()),
+                },
+                &mut history,
+                80,
+                &mut side,
+                &channels,
+                true,
+            );
+
+            assert!(matches!(outcome, KeyOutcome::None));
+            let labels = separator_labels(&history);
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.contains("打开旁问失败") && label.contains(needle)),
+                "{case}: 启动命令下发失败必须在主历史留下明确提示，实际: {labels:?}"
+            );
+            assert!(
+                side.entry_id.is_none(),
+                "{case}: 首次创建的 entry 发送失败必须回滚，否则重试会沿用没打开的 entry"
+            );
+            assert!(
+                !side.in_side(),
+                "{case}: 还没有活着的旁支，不该切进旁支视图"
+            );
+        }
+    }
+
+    /// 已有 entry 时发送失败不丢原 entry：它是上一次成功进入的标识，仍然有效。
+    #[test]
+    fn side_view_open_failure_keeps_an_existing_entry() {
+        use crate::side_driver::SideDriverCommand;
+        use crate::tui::side::SideInput;
+
+        let (side_tx, side_rx) = tokio::sync::mpsc::channel::<SideDriverCommand>(4);
+        drop(side_rx);
+        let (channels, _decision_rx) = channels_with_side(side_tx);
+        let mut history = HistoryState::new();
+        let mut side = SideSession::new(TuiTheme::DARK);
+        side.entry_id = Some("entry-existing".into());
+
+        execute_side_command_in_main(
+            SideInput::Open {
+                question: Some("hello".into()),
+            },
+            &mut history,
+            80,
+            &mut side,
+            &channels,
+            true,
+        );
+
+        assert_eq!(
+            side.entry_id.as_deref(),
+            Some("entry-existing"),
+            "重复 /side 失败不能清掉仍然有效的原 entry"
+        );
+        assert!(
+            separator_labels(&history)
+                .iter()
+                .any(|label| label.contains("打开旁问失败")),
+            "失败提示仍然必须可见，实际: {:?}",
+            separator_labels(&history)
+        );
+    }
+
+    /// 主视图真敲 `/side hello`：通道已关闭/已满时屏幕必须出现失败提示，
+    /// 而不是静默无输出。
+    #[test]
+    fn side_view_open_command_failure_is_visible_in_main_view() {
+        for (case, capacity, prefill, drop_receiver, needle) in [
+            ("通道已关闭", 8usize, false, true, "已退出"),
+            ("通道已满", 1, true, false, "未送达"),
+        ] {
+            let h = run_exit_loop(
+                vec![Event::Paste("/side hello".into()), enter(), ctrl('q')],
+                None,
+                false,
+                false,
+                prefill,
+                Vec::new(),
+                capacity,
+                drop_receiver,
+            );
+            assert!(
+                h.screen.contains("打开旁问失败"),
+                "{case}: /side 启动失败必须在主视图给出提示（屏幕:\n{}）",
+                h.screen
+            );
+            assert!(
+                h.screen.contains(needle),
+                "{case}: 提示必须说清失败原因（含「{needle}」），实际屏幕:\n{}",
+                h.screen
+            );
+        }
+    }
+
+    /// 旁支视图里打开 Ctrl+P runtime popup 后粘贴：字节不能漏进旁支草稿。
+    #[test]
+    fn side_view_paste_is_ignored_while_runtime_popup_is_open() {
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+        let (decision_tx, _decision_rx) =
+            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(8);
+        let (side_cmd_tx, _side_cmd_rx) =
+            tokio::sync::mpsc::channel::<crate::side_driver::SideDriverCommand>(8);
+        let (side_tx, side_rx) = tokio::sync::mpsc::channel(8);
+        // 首帧的旁支状态帧把视图切进旁支（entry 与 SideRuntime 种子一致才授权）。
+        side_tx.try_send(side_repair_status_frame()).unwrap();
+        drop(side_tx);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let (_agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(8);
+        let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let project = tempfile::TempDir::new().unwrap();
+        let mut app = TuiTestHarness::new(
+            agent_rx,
+            TuiChannels::from_senders(
+                &input_tx,
+                &interrupt_tx,
+                &kill_tx,
+                &control_tx,
+                &decision_tx,
+            ),
+            &is_running,
+            &snapshot_for_tests(),
+            &catalog_for_tests(),
+        )
+        .side_runtime(
+            crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx)
+                .with_entry_seed(SIDE_REPAIR_ENTRY),
+        )
+        .process_manager(yi_agent_tools::ProcessManager::new(
+            project.path().to_path_buf(),
+        ))
+        .workdir(project.path().to_path_buf())
+        .build_app();
+
+        // `poll` 从尾部弹出，所以交付顺序要反过来存：
+        // Ctrl+P 打开 runtime popup → 粘贴 → Ctrl+Q 退出。
+        let events = ScriptedEvents {
+            events: Rc::new(RefCell::new(vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+                Event::Paste("leaked".into()),
+                Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            ])),
+        };
+        app.run(&mut terminal, &events).unwrap();
+
+        assert!(
+            app.side.in_side(),
+            "测试前提：首帧的旁支状态帧应把视图切进旁支"
+        );
+        assert!(
+            app.popups.runtime_popup.blocks_text_input(),
+            "测试前提：Ctrl+P 应已打开 runtime popup"
+        );
+        assert!(
+            !app.side.input.buffer.contains("leaked"),
+            "runtime popup 打开时粘贴不能漏进旁支草稿，实际: {:?}",
+            app.side.input.buffer
+        );
+    }
+
+    /// 旁支视图在宽/矮终端（120×10）按 Ctrl+U：滚动上界必须按当前帧的
+    /// 真实历史区宽高计算，而不是写死的 80×24。
+    #[test]
+    fn side_view_ctrl_u_scroll_bound_uses_the_real_frame_size() {
+        let (mut app, _handles) = test_tui_app();
+        app.side.views.open("side-1".into(), 1);
+        for _ in 0..60 {
+            app.side
+                .history
+                .push(HistoryCell::Separator { label: None }, 120);
+        }
+
+        let frame = app.plan_frame(ratatui::layout::Rect::new(0, 0, 120, 10), &[]);
+        let real_max = frame.max_scroll_offset;
+        let hardcoded_max = app.side.history.max_scroll_offset(80, 24);
+        assert_ne!(
+            real_max, hardcoded_max,
+            "测试前提：真实尺寸（{}×{}）与写死的 80×24 滚动上界必须不同（real={real_max}, hardcoded={hardcoded_max}）",
+            frame.history_width, frame.history_height
+        );
+        assert!(real_max > 0, "测试前提：历史内容必须超出视口");
+
+        let mut popup = None;
+        for _ in 0..6 {
+            let outcome = handle_side_key(
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                &mut app.side,
+                &app.env.channels,
+                &mut popup,
+                frame.input_width,
+                frame.history_width,
+                frame.history_height,
+            );
+            assert!(matches!(outcome, KeyOutcome::None));
+        }
+
+        assert_eq!(
+            app.side.history.scroll_offset, real_max,
+            "Ctrl+U 的滚动上界必须按当前帧真实历史区尺寸（{}×{}）算（= {real_max}），而不是写死的 80×24（= {hardcoded_max}）",
+            frame.history_width, frame.history_height
+        );
+    }
 }

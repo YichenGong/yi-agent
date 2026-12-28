@@ -161,35 +161,56 @@ pub(crate) fn execute_side_command_in_main(
         notice(history, "本次会话未启用旁支（/side 不可用）".to_string());
         return KeyOutcome::None;
     }
-    let Some(commands) = channels.side.as_ref() else {
+    if channels.side.is_none() {
         notice(history, "本次会话未启用旁支（/side 不可用）".to_string());
         return KeyOutcome::None;
-    };
+    }
 
     match command {
         SideInput::Open { question } => {
-            // 已经把旁支建出来了就先把视图切回去,别等 driver 回帧:
-            // 已有旁支时 driver 走幂等路径,只补一帧 `SideStatus`,而那个帧
-            // 更新状态但不切视图（否则后台流式输出会把正在看主会话的人拽走）。
-            // 用户显式敲 `/side` 才是「我要看旁支」的信号,必须当场生效。
-            if let Some(view) = side.active_side()
-                && view.is_live()
-            {
-                let (side_id, generation) = (view.side_id.clone(), view.generation);
-                side.views.open(side_id, generation);
-            }
             // 首次进入才分配 entry：重复 `/side` 是「定位当前环境」，沿用
             // 同一个 entry，于是迟到的重复首问不会被当成新的进入。
+            //
+            // 发送失败时必须把「本次首次分配」的 entry 回滚：否则这个 entry
+            // 指向一次从未送达的进入，用户重试时会沿用它，driver 那边却根本
+            // 没有这次进入的记录。
+            let first_entry = side.entry_id.is_none();
             let entry_id = side
                 .entry_id
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             side.entry_id = Some(entry_id.clone());
-            let _ = commands.try_send(crate::side_driver::SideDriverCommand::Open {
-                entry_id,
-                request_id: uuid::Uuid::new_v4().to_string(),
-                question,
-            });
+            match send_side_command(
+                channels,
+                crate::side_driver::SideDriverCommand::Open {
+                    entry_id,
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    question,
+                },
+                SideOperation::Open,
+            ) {
+                Ok(()) => {
+                    // 已经把旁支建出来了就先把视图切回去,别等 driver 回帧:
+                    // 已有旁支时 driver 走幂等路径,只补一帧 `SideStatus`,而那个帧
+                    // 更新状态但不切视图（否则后台流式输出会把正在看主会话的人拽走）。
+                    // 用户显式敲 `/side` 才是「我要看旁支」的信号,必须当场生效。
+                    //
+                    // 只在发送成功后才切：失败时用户仍在主视图,那里才看得见
+                    // 上面那条失败提示；先切进旁支再漏掉提示等于把失败藏起来。
+                    if let Some(view) = side.active_side()
+                        && view.is_live()
+                    {
+                        let (side_id, generation) = (view.side_id.clone(), view.generation);
+                        side.views.open(side_id, generation);
+                    }
+                }
+                Err(message) => {
+                    if first_entry {
+                        side.entry_id = None;
+                    }
+                    notice(history, message);
+                }
+            }
         }
         SideInput::Back => {
             notice(history, "已经在主会话了，无需 /back".to_string());
@@ -565,6 +586,8 @@ pub(crate) fn handle_side_key(
     channels: &TuiChannels,
     popup: &mut Option<CommandPopup>,
     input_width: u16,
+    history_width: u16,
+    history_height: u16,
 ) -> KeyOutcome {
     // Windows delivers a `KeyEventKind::Release` after every `Press`. The main
     // loop already drops releases, but `handle_side_key` is `pub(crate)` and
@@ -684,7 +707,10 @@ pub(crate) fn handle_side_key(
             return KeyOutcome::None;
         }
         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-            let max = side.history.max_scroll_offset(80, 24);
+            // 滚动上界按**当前帧**的历史区真实宽高算：写死 80×24 会让宽/矮
+            // 终端上的上界偏小（滚不到顶）或偏大（滚出空白行）。
+            let text_width = side.history.text_width(history_width, history_height);
+            let max = side.history.max_scroll_offset(text_width, history_height);
             side.history.scroll_up(10, max);
             return KeyOutcome::None;
         }
@@ -775,19 +801,29 @@ pub(crate) fn route_parent_approval_key(
                     channels,
                     side_capable,
                 );
-                if matches!(outcome, KeyOutcome::Quit) {
-                    return ApprovalRoute::Handled(outcome);
+                match outcome {
+                    ApprovalCommandOutcome::Executed(KeyOutcome::Quit) => {
+                        return ApprovalRoute::Handled(KeyOutcome::Quit);
+                    }
+                    ApprovalCommandOutcome::Executed(_) => {
+                        // 执行完一条命令就回到裁决模式:用户敲命令是为了「办一件事」,
+                        // 不是为了离开审批。继续停在命令模式下,下一次回车会又一次
+                        // 被当成命令,而用户以为自己在裁决——两者混淆比多按一次 `/` 危险得多。
+                        // 进入命令模式时保存的原草稿也要还回去,否则草稿被命令顶掉。
+                        *mode = ApprovalInputMode::Decision;
+                        input.clear();
+                        if let Some(draft) = saved_draft.take() {
+                            input.insert_str(&draft);
+                        }
+                        return ApprovalRoute::Handled(KeyOutcome::None);
+                    }
+                    ApprovalCommandOutcome::Rejected => {
+                        // 被拒的命令仍留在输入行（用户改一改就能重试）。这里**不能**
+                        // 退回裁决模式、清输入或恢复规范草稿：那样用户刚敲的命令
+                        // 会被清掉，而他仍以为自己在命令模式里改它。
+                        return ApprovalRoute::Handled(KeyOutcome::None);
+                    }
                 }
-                // 执行完一条命令就回到裁决模式:用户敲命令是为了「办一件事」,
-                // 不是为了离开审批。继续停在命令模式下,下一次回车会又一次
-                // 被当成命令,而用户以为自己在裁决——两者混淆比多按一次 `/` 危险得多。
-                // 进入命令模式时保存的原草稿也要还回去,否则草稿被命令顶掉。
-                *mode = ApprovalInputMode::Decision;
-                input.clear();
-                if let Some(draft) = saved_draft.take() {
-                    input.insert_str(&draft);
-                }
-                return ApprovalRoute::Handled(KeyOutcome::None);
             }
             // 命令模式下的普通编辑键：只改输入行，不碰裁决。
             let _ = input.handle_key(key);
@@ -799,6 +835,18 @@ pub(crate) fn route_parent_approval_key(
         }
         ApprovalKeyAction::DecisionKey(_) => ApprovalRoute::PassThrough,
     }
+}
+
+/// 父审批态「命令模式」里执行一条命令的结果。
+///
+/// 为什么要区分「执行了」和「被拒」：两者都要写历史，但对输入行与模式的
+/// 后果相反。执行掉的命令该退出命令模式并还回裁决草稿；被拒的命令必须把
+/// 原文留在输入行并停在命令模式，用户才能就地改它。
+pub(crate) enum ApprovalCommandOutcome {
+    /// 白名单内的命令已执行（或给出执行结果）。
+    Executed(KeyOutcome),
+    /// 白名单外的命令被拒绝；原文已写回 `input`，历史里已有拒绝提示。
+    Rejected,
 }
 
 /// 父审批态「命令模式」里执行一条命令。
@@ -818,10 +866,11 @@ pub(crate) fn exec_approval_command(
     side: &mut SideSession,
     channels: &TuiChannels,
     side_capable: bool,
-) -> KeyOutcome {
+) -> ApprovalCommandOutcome {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return KeyOutcome::None;
+        // 空命令：按已执行处理（没有可拒绝的内容，也不该留下空行）。
+        return ApprovalCommandOutcome::Executed(KeyOutcome::None);
     }
     let name = trimmed
         .trim_start_matches('/')
@@ -832,14 +881,14 @@ pub(crate) fn exec_approval_command(
 
     // 退出类：与主视图一致。
     if is_exit_command(trimmed) {
-        return KeyOutcome::Quit;
+        return ApprovalCommandOutcome::Executed(KeyOutcome::Quit);
     }
 
     // 旁支命令在这里与主视图共用同一份执行逻辑:审批态不是另一套命令语义,
     // 只是「Enter 的默认含义」不同。共用可以保证 /back 在主视图与审批态里
     // 给出同一句话,而不是两处各写一份、慢慢长出分歧。
     if side_command_name(trimmed).is_some() {
-        return match crate::tui::side::classify_conversation_input(trimmed, false) {
+        let outcome = match crate::tui::side::classify_conversation_input(trimmed, false) {
             Ok(crate::tui::side::RoutedInput::Side(command)) => execute_side_command_in_main(
                 command,
                 history,
@@ -859,6 +908,7 @@ pub(crate) fn exec_approval_command(
                 KeyOutcome::None
             }
         };
+        return ApprovalCommandOutcome::Executed(outcome);
     }
 
     if name == "help" {
@@ -872,7 +922,7 @@ pub(crate) fn exec_approval_command(
             },
             history_width,
         );
-        return KeyOutcome::None;
+        return ApprovalCommandOutcome::Executed(KeyOutcome::None);
     }
 
     // 拒绝但保留原文：用户可能只是打错了，直接清空会让他重打一遍。
@@ -886,7 +936,7 @@ pub(crate) fn exec_approval_command(
         },
         history_width,
     );
-    KeyOutcome::None
+    ApprovalCommandOutcome::Rejected
 }
 
 /// 审批命令模式的白名单文案。

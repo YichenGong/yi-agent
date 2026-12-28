@@ -1408,6 +1408,7 @@ impl TuiApp {
                         next,
                         &mut self.loop_bk,
                         &mut self.io.title,
+                        self.env.config.focus_degraded,
                     );
                 }
             }
@@ -1614,39 +1615,7 @@ impl TuiApp {
                 .and_then(|probe| probe.rx.try_recv().ok());
             if let Some(outcome) = probe_outcome {
                 self.popups.model_probe = None;
-                let mut saved = false;
-                if let Some(wizard) = self.popups.model_wizard.as_mut() {
-                    wizard.apply_probe_result(&outcome);
-                    if outcome.ok {
-                        // 测试通过即保存：这是「验证后才落盘」的一次性流程，
-                        // 没有「测过了但先不存」这个中间态。
-                        let action =
-                            crate::tui::model_wizard::WizardAction::Save(wizard.settings());
-                        let command = handle_wizard_action(
-                            action,
-                            self.models.catalog(),
-                            self.models.path(),
-                            &mut self.popups.model_probe,
-                            &mut self.main_history,
-                            frame.history_width,
-                        );
-                        if let Some(command) = command {
-                            dispatch_saved_model(
-                                command,
-                                &self.env.channels.control,
-                                &mut self.session,
-                                &mut self.main_history,
-                                frame.history_width,
-                            );
-                        }
-                        saved = true;
-                    }
-                }
-                if saved {
-                    // 写入后立刻重读：下一帧的 `/model` 列表必须能看到它。
-                    self.models.reload();
-                    self.popups.model_wizard = None;
-                }
+                self.finish_model_probe(&outcome, frame.history_width);
             }
 
             // 看板异步结果：每帧排空。只采纳当前代号、且弹窗仍在 Kanban 页的
@@ -1742,6 +1711,8 @@ impl TuiApp {
                             &self.env.channels,
                             &mut self.popups.popup,
                             frame.input_width,
+                            frame.history_width,
+                            frame.history_height,
                         ) {
                             KeyOutcome::Quit => break,
                             _ => {
@@ -1929,6 +1900,12 @@ impl TuiApp {
                     // 父 `handle_paste` 还会被父的待审批守卫整条挡掉——旁支的粘贴
                     // 与父审批无关，用户的字节不该因为别处的审批消失。
                     if self.side.in_side() {
+                        // runtime popup 是模态：它开着时粘贴不能漏进旁支草稿，
+                        // 否则字节落在用户看不见的输入行上（主视图的 `handle_paste`
+                        // 早已有同一道守卫，旁支分支漏了）。
+                        if self.popups.runtime_popup.blocks_text_input() {
+                            continue;
+                        }
                         handle_side_paste(text, &mut self.side, &mut self.popups.popup);
                     } else {
                         let persistent_enabled = self.persistent_enabled();

@@ -298,11 +298,24 @@ pub(crate) fn daemon_diff(workdir: &std::path::Path, task_id: &str) -> Result<St
     daemon_diff_at(&socket, task_id)
 }
 
+/// `/diff` output: the delivery record, then the produced unified diff body.
+///
+/// A missing or blank diff must not leave a dangling separator, so the patch
+/// is appended only when there is something to read.
+fn format_task_diff(task_id: &str, diff: &yi_agent_store::ipc::IpcTaskDiff) -> String {
+    let mut out = format!("Diff {task_id}\n{}", diff.delivery_json);
+    if let Some(patch) = diff.diff.as_deref().filter(|s| !s.trim().is_empty()) {
+        out.push_str("\n\n");
+        out.push_str(patch);
+    }
+    out
+}
+
 pub(crate) fn daemon_diff_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
     let diff = yi_agent_store::ipc::DaemonClient::with_socket(socket.to_path_buf())
         .read_diff(task_id)
         .map_err(|error| daemon_rejection("diff 请求", error))?;
-    Ok(format!("Diff {task_id}\n{}", diff.delivery_json))
+    Ok(format_task_diff(task_id, &diff))
 }
 
 pub(crate) fn daemon_mailbox(workdir: &std::path::Path, task_id: &str) -> Result<String, String> {
@@ -556,5 +569,101 @@ mod rejection_tests {
             transport.contains("socket missing"),
             "the transport cause must survive verbatim, got: {transport}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod diff_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    /// A one-shot daemon that answers the next `ReadTaskDiff` with `diff`.
+    ///
+    /// The returned `TempDir` must stay alive for the whole test: dropping it
+    /// unlinks the socket and turns a failed assertion into a confusing
+    /// "connection refused" instead of the rendered output.
+    fn serve_task_diff(
+        task_id: &str,
+        delivery_json: &str,
+        diff: Option<&str>,
+    ) -> (tempfile::TempDir, std::thread::JoinHandle<()>) {
+        let directory = tempfile::TempDir::new().unwrap();
+        let socket = directory.path().join("runtime.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let reply = yi_agent_store::ipc::IpcResponse::TaskDiff {
+            task_id: task_id.to_owned(),
+            delivery_json: delivery_json.to_owned(),
+            diff: diff.map(str::to_owned),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = Vec::new();
+            {
+                let mut reader = BufReader::new(&stream);
+                reader.read_until(b'\n', &mut line).unwrap();
+            }
+            let envelope: yi_agent_store::ipc::RequestEnvelope =
+                serde_json::from_slice(&line).unwrap();
+            let reply = yi_agent_store::ipc::ResponseEnvelope {
+                protocol_version: yi_agent_store::ipc::PROTOCOL_VERSION,
+                request_id: envelope.request_id,
+                event_id: None,
+                event: None,
+                result: reply,
+            };
+            let mut frame = serde_json::to_vec(&reply).unwrap();
+            frame.push(b'\n');
+            stream.write_all(&frame).unwrap();
+        });
+        (directory, server)
+    }
+
+    /// `/diff` is supposed to show the change, not just the delivery record.
+    ///
+    /// The daemon already produces a unified diff; dropping it here left the
+    /// user reading a JSON blob and then opening a shell to see what changed.
+    #[test]
+    fn daemon_diff_at_includes_unified_diff_body_when_present() {
+        let delivery = r#"{"delivery":"ready"}"#;
+        let patch = "--- a/foo.rs\n+++ b/foo.rs\n+hello";
+        let (directory, server) = serve_task_diff("task-1", delivery, Some(patch));
+        let output = daemon_diff_at(&directory.path().join("runtime.sock"), "task-1").unwrap();
+        server.join().unwrap();
+
+        assert!(
+            output.contains("Diff task-1"),
+            "header missing, got: {output}"
+        );
+        assert!(
+            output.contains(delivery),
+            "delivery json missing, got: {output}"
+        );
+        assert!(
+            output.contains("--- a/foo.rs"),
+            "the unified diff body must reach /diff, got: {output}"
+        );
+        assert!(
+            output.ends_with(patch),
+            "the patch must be rendered verbatim after the header, got: {output}"
+        );
+    }
+
+    /// No diff (never delivered, worktree reclaimed) must not add a dangling
+    /// separator or trailing blank lines: `/diff` would look truncated.
+    #[test]
+    fn daemon_diff_at_omits_diff_when_absent_or_blank() {
+        let delivery = r#"{"delivery":"ready"}"#;
+        let expected = format!("Diff task-1\n{delivery}");
+        for diff in [None, Some("   "), Some("\n\t \n")] {
+            let (directory, server) = serve_task_diff("task-1", delivery, diff);
+            let output = daemon_diff_at(&directory.path().join("runtime.sock"), "task-1").unwrap();
+            server.join().unwrap();
+
+            assert_eq!(
+                output, expected,
+                "a missing or blank diff must render exactly the header and delivery (diff: {diff:?})"
+            );
+        }
     }
 }

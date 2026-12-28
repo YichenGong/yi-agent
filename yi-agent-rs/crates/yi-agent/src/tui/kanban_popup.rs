@@ -1148,20 +1148,33 @@ fn render_footer(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiT
         (status.clone(), theme.fg)
     } else if popup.is_detail_open() {
         (
-            "↑/↓ 滚动  m 合并  r 刷新  Esc 返回看板".to_string(),
+            "↑/↓ 滚动  PgUp/PgDn 翻页  m 合并  r 刷新  Esc 返回看板".to_string(),
             theme.fg_faint,
         )
     } else {
-        let hint = match popup.snapshot.as_ref().map(|snapshot| &snapshot.mode) {
-            Some(BoardMode::Online) => {
-                "←/→ 切列  ↑/↓ 选择  Enter 详情  m 合并  t 开关  X 停止看板  r 刷新  Tab 切页  q 关闭"
+        match popup.snapshot.as_ref() {
+            Some(snapshot) if snapshot.mode == BoardMode::Online => {
+                // `R` only works when the snapshot carries a recoverable merge
+                // block; advertising it unconditionally would send the user to
+                // a "当前没有可恢复的合并锁" dead end.
+                let recover = snapshot
+                    .recoverable_merge_block()
+                    .map(|_| "  R 恢复合并锁")
+                    .unwrap_or_default();
+                let hint = format!(
+                    "←/→ 切列  ↑/↓ 选择  Enter 详情  m 合并{recover}  t 开关  a 展开/收起已完成  X 停止看板  r 刷新  Tab 切页  q 关闭"
+                );
+                (hint, theme.fg_faint)
             }
-            Some(BoardMode::EmptyNoBoard | BoardMode::OfflineReadOnly { .. }) => {
-                "←/→ 切列  ↑/↓ 选择  Enter 详情  s 启动看板  r 刷新  Tab 切页  q 关闭"
-            }
-            None => "←/→ 切列  ↑/↓ 选择  Enter 详情  m 合并  t 开关  r 刷新  Tab 切页  q 关闭",
-        };
-        (hint.to_string(), theme.fg_faint)
+            Some(_) => (
+                "←/→ 切列  ↑/↓ 选择  Enter 详情  s 启动看板  r 刷新  Tab 切页  q 关闭".to_string(),
+                theme.fg_faint,
+            ),
+            None => (
+                "←/→ 切列  ↑/↓ 选择  Enter 详情  r 刷新  Tab 切页  q 关闭".to_string(),
+                theme.fg_faint,
+            ),
+        }
     };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(text, Style::new().fg(color)))),
@@ -2042,6 +2055,78 @@ mod tests {
         assert!(
             !text.contains("s 启动看板"),
             "online must not advertise start:\n{text}"
+        );
+    }
+
+    /// The board footer line, identified by the column-switch hint it carries
+    /// (the outer border title also mentions `q 关闭`).
+    fn board_footer_line(text: &str) -> String {
+        text.lines()
+            .find(|line| line.contains("←/→ 切列"))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn detail_footer_advertises_page_keys() {
+        let mut popup = popup_with(vec![card("c1", "Card", "queued")], BoardMode::Online, None);
+        popup.handle_key(key(KeyCode::Enter));
+        assert!(popup.is_detail_open());
+        let text = render(&popup, 120, 30);
+        assert!(
+            text.contains("PgUp/PgDn"),
+            "the detail footer must advertise paging:\n{text}"
+        );
+    }
+
+    #[test]
+    fn online_board_footer_advertises_done_toggle_and_recovery() {
+        let clean = popup_with(vec![card("c1", "Card", "queued")], BoardMode::Online, None);
+        let footer = board_footer_line(&render(&clean, 120, 30));
+        assert!(
+            footer.contains("a 展开/收起已完成"),
+            "online footer must advertise the done-collapse toggle: {footer}"
+        );
+        assert!(
+            !footer.contains("R 恢复合并锁"),
+            "no merge block means no recovery hint: {footer}"
+        );
+
+        // A complete online merge block is recoverable: the footer advertises
+        // `R` just like the banner does.
+        let block = MergeBlockInfo {
+            card_id: "c9".to_string(),
+            action_id: Some("act-9".to_string()),
+            reason: "合并结果不确定".to_string(),
+            phase: Some("uncertain".to_string()),
+        };
+        let stuck = popup_with(
+            vec![card("c9", "Stuck card", "done")],
+            BoardMode::Online,
+            Some(block),
+        );
+        let footer = board_footer_line(&render(&stuck, 120, 30));
+        assert!(
+            footer.contains("R 恢复合并锁"),
+            "a recoverable merge block advertises R in the footer: {footer}"
+        );
+    }
+
+    #[test]
+    fn loading_footer_drops_actions_that_need_a_snapshot() {
+        let loading = KanbanPopup::new_loading();
+        let footer = board_footer_line(&render(&loading, 120, 30));
+        assert!(
+            footer.contains("r 刷新"),
+            "loading footer keeps refresh: {footer}"
+        );
+        assert!(
+            !footer.contains("m 合并"),
+            "loading must not advertise merge: {footer}"
+        );
+        assert!(
+            !footer.contains("t 开关"),
+            "loading must not advertise the switch toggle: {footer}"
         );
     }
 }

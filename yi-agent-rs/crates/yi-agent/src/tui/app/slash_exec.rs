@@ -74,6 +74,10 @@ impl TuiApp {
         let current_model = &self.session.current_model;
         let context_inspector = self.env.context_inspector.as_ref();
         let workdir = self.env.workdir.as_path();
+        // `TuiLiveControls` is Copy and `effective_backend` is `&'static str`, so
+        // taking them by value here keeps `config`/`mcp`/`history` borrows simple.
+        let live_controls = self.controls;
+        let effective_backend = self.loop_bk.notifier.effective_backend();
         match cmd {
             SlashCommand::Quit => KeyOutcome::Quit,
             SlashCommand::Persistent => {
@@ -161,8 +165,16 @@ impl TuiApp {
                         width,
                     );
                 } else {
-                    let mut text = config.render(current_model);
-                    if config.focus_degraded && config.notification_condition == "unfocused" {
+                    let mut text = config.render_with_live(
+                        current_model,
+                        mcp.master(),
+                        &live_controls,
+                        effective_backend,
+                    );
+                    if config.focus_degraded
+                        && live_controls.notification_condition
+                            == crate::tui::notify::Condition::Unfocused
+                    {
                         text.push_str(
                             "\n  注意: 本终端不支持焦点事件，notify condition 已从 unfocused 退化为 always",
                         );

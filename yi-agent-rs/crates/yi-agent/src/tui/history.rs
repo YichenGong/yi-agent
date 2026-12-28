@@ -10,6 +10,12 @@ use yi_agent_core::{AgentEvent, DoneReason, RetryCause};
 use super::cell::{CallState, HistoryCell};
 use super::theme::{TuiTheme, TuiThemeKind};
 
+/// 加密或省略的思考块在转录里的占位文案。
+///
+/// 实时路径（`AgentEvent::ThinkingBlock`）与回放路径（`Item::Thinking`）共用，
+/// 否则同一条思考块在会话重开后换了形态。
+pub(crate) const REDACTED_THINKING_PLACEHOLDER: &str = "（思考内容已加密或省略）";
+
 /// Render a runtime notice for the status line.
 ///
 /// `Warn` gets a `⚠` marker and `Info` a `ℹ`, because "该模型不支持所配推理档" is a
@@ -1034,6 +1040,10 @@ impl HistoryState {
             )
         });
         let Some(index) = hit else {
+            // 没有待替换的进度行（例如压缩事件直接到达而没先压 pending 行）：
+            // 结果仍必须可见，追加一条分隔线而不是静默丢弃。
+            self.cells
+                .push(HistoryCell::Separator { label: Some(label) });
             return;
         };
         if let HistoryCell::Separator {
@@ -1179,6 +1189,38 @@ impl HistoryState {
                 });
             }
             AgentEvent::Cancelled => {
+                // 取消可能发生在工具执行中途：停在 Running 且还没有结果行的工具卡
+                // 若只压分隔线，会永远显示为运行中；与回放路径
+                // （`replay.rs` 的 `ToolStatus::Running`）一致地补一条「中断」结果。
+                let resolved_ids: Vec<&str> = self
+                    .cells
+                    .iter()
+                    .filter_map(|cell| match cell {
+                        HistoryCell::ToolResult { id, .. } => Some(id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut open_ids: Vec<String> = Vec::new();
+                for cell in &self.cells {
+                    if let HistoryCell::ToolCall {
+                        id,
+                        state: CallState::Running,
+                        ..
+                    } = cell
+                        && !resolved_ids.contains(&id.as_str())
+                        && !open_ids.contains(id)
+                    {
+                        open_ids.push(id.clone());
+                    }
+                }
+                for id in open_ids {
+                    self.cells.push(HistoryCell::ToolResult {
+                        id,
+                        result_text: "中断".to_string(),
+                        is_error: false,
+                        expanded: false,
+                    });
+                }
                 self.cells.push(HistoryCell::Separator {
                     label: Some("Interrupted".into()),
                 });
@@ -1302,9 +1344,24 @@ impl HistoryState {
                 // Not tracked in history
             }
             // 块级凭证事件：凭证已随 session 落盘，明文增量也已由
-            // `ReasoningDelta` 累积进推理 cell（见上），故此处无需另建 cell。
-            // 独立的 thinking 展示条目属于 Task 13。
-            AgentEvent::ThinkingBlock { .. } => {}
+            // `ReasoningDelta` 累积进推理 cell（见上）。这里只在末尾还没有推理块时
+            // 补一句：没有明文增量（redacted / display:"omitted"）压占位文案，
+            // 有明文但没增量则用块文本。已有推理块时不再压第二条，避免重复。
+            AgentEvent::ThinkingBlock { text, .. } => {
+                let has_reasoning_tail =
+                    matches!(self.cells.last(), Some(HistoryCell::Reasoning { .. }));
+                if !has_reasoning_tail {
+                    let body = if text.is_empty() {
+                        REDACTED_THINKING_PLACEHOLDER.to_string()
+                    } else {
+                        text
+                    };
+                    self.cells.push(HistoryCell::Reasoning {
+                        text: body,
+                        expanded: false,
+                    });
+                }
+            }
         }
 
         self.note_content_change();
@@ -4549,5 +4606,186 @@ mod tests {
             80,
         );
         assert_eq!(s.last_assistant_text(), None);
+    }
+
+    /// 取消时未闭合的工具卡必须补一条「中断」结果行再压 `Interrupted` 分隔线，
+    /// 与回放路径（`replay.rs` 的 `ToolStatus::Running`）形态一致：否则实时
+    /// 屏幕上的工具卡永远停在运行中。
+    #[test]
+    fn cancelled_appends_interrupted_result_for_running_tool_call() {
+        let mut s = HistoryState::new();
+        s.push_event(
+            AgentEvent::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({"command": "sleep 99"}),
+            },
+            80,
+        );
+        s.push_event(AgentEvent::Cancelled, 80);
+
+        assert_eq!(s.cells.len(), 3, "ToolCall + 中断 ToolResult + Interrupted");
+        assert!(matches!(
+            &s.cells[0],
+            HistoryCell::ToolCall { id, state: CallState::Running, .. } if id == "c1"
+        ));
+        match &s.cells[1] {
+            HistoryCell::ToolResult {
+                id,
+                result_text,
+                is_error,
+                expanded,
+            } => {
+                assert_eq!(id, "c1");
+                assert_eq!(result_text, "中断");
+                assert!(!is_error, "中断不是错误");
+                assert!(!expanded);
+            }
+            other => panic!("期望为运行中的工具补 ToolResult，实际 {other:?}"),
+        }
+        assert!(matches!(
+            &s.cells[2],
+            HistoryCell::Separator { label: Some(label) } if label == "Interrupted"
+        ));
+    }
+
+    #[test]
+    fn cancelled_does_not_duplicate_results_for_completed_tool_calls() {
+        let mut s = HistoryState::new();
+        s.push_event(
+            AgentEvent::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({"command": "echo done"}),
+            },
+            80,
+        );
+        s.push_event(
+            AgentEvent::ToolResult {
+                id: "c1".into(),
+                result: ToolResult::text("done"),
+            },
+            80,
+        );
+        s.push_event(
+            AgentEvent::ToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                input: serde_json::json!({"command": "sleep 99"}),
+            },
+            80,
+        );
+        s.push_event(AgentEvent::Cancelled, 80);
+
+        // 已完成的历史工具只补「运行中」且尚无结果的那张卡。
+        let c1_results = s
+            .cells
+            .iter()
+            .filter(|cell| matches!(cell, HistoryCell::ToolResult { id, .. } if id == "c1"))
+            .count();
+        assert_eq!(c1_results, 1, "已完成的工具卡不得被重复补结果");
+        assert_eq!(s.cells.len(), 5, "c1 调用/结果 + c2 调用/中断结果 + 分隔线");
+        match &s.cells[3] {
+            HistoryCell::ToolResult {
+                id,
+                result_text,
+                is_error,
+                ..
+            } => {
+                assert_eq!(id, "c2");
+                assert_eq!(result_text, "中断");
+                assert!(!is_error);
+            }
+            other => panic!("期望 c2 的中断 ToolResult，实际 {other:?}"),
+        }
+        assert!(matches!(
+            s.cells.last(),
+            Some(HistoryCell::Separator { label: Some(label) }) if label == "Interrupted"
+        ));
+    }
+
+    /// 加密 / 省略的思考块必须有占位块可折叠，而不是整块消失。
+    #[test]
+    fn redacted_thinking_block_pushes_folded_placeholder() {
+        let mut s = HistoryState::new();
+        s.push_event(
+            AgentEvent::ThinkingBlock {
+                text: String::new(),
+                token: yi_agent_core::ThinkingToken::Redacted("enc".into()),
+            },
+            80,
+        );
+        assert_eq!(s.cells.len(), 1);
+        match &s.cells[0] {
+            HistoryCell::Reasoning { text, expanded } => {
+                assert_eq!(text, "（思考内容已加密或省略）");
+                assert!(!*expanded, "占位块默认折叠");
+            }
+            other => panic!("期望 Reasoning 占位块，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_text_thinking_block_pushes_folded_reasoning_when_no_delta_arrived() {
+        let mut s = HistoryState::new();
+        s.push_event(
+            AgentEvent::ThinkingBlock {
+                text: "明文思考".into(),
+                token: yi_agent_core::ThinkingToken::None,
+            },
+            80,
+        );
+        assert_eq!(s.cells.len(), 1);
+        assert!(matches!(
+            &s.cells[0],
+            HistoryCell::Reasoning { text, expanded: false } if text == "明文思考"
+        ));
+    }
+
+    #[test]
+    fn thinking_block_after_reasoning_delta_does_not_push_a_second_block() {
+        let mut s = HistoryState::new();
+        s.push_event(
+            AgentEvent::ReasoningDelta {
+                text: "已流式的思考".into(),
+                kind: yi_agent_core::ReasoningKind::Content,
+            },
+            80,
+        );
+        s.push_event(
+            AgentEvent::ThinkingBlock {
+                text: "已流式的思考".into(),
+                token: yi_agent_core::ThinkingToken::Signature("sig".into()),
+            },
+            80,
+        );
+        s.push_event(
+            AgentEvent::ThinkingBlock {
+                text: String::new(),
+                token: yi_agent_core::ThinkingToken::Redacted("enc".into()),
+            },
+            80,
+        );
+        let blocks: Vec<&str> = s
+            .cells
+            .iter()
+            .filter_map(|cell| match cell {
+                HistoryCell::Reasoning { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocks, ["已流式的思考"], "明文增量已占位时不得再压占位块");
+    }
+
+    #[test]
+    fn replace_pending_compaction_appends_separator_when_none_is_pending() {
+        let mut s = HistoryState::new();
+        s.push_event(AgentEvent::AssistantText("回答".into()), 80);
+        s.replace_pending_compaction("压缩完成".into());
+        assert_eq!(s.cells.len(), 2);
+        assert!(matches!(
+            s.cells.last(),
+            Some(HistoryCell::Separator { label: Some(label) }) if label == "压缩完成"
+        ));
     }
 }

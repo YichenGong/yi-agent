@@ -142,6 +142,9 @@ pub struct ModelWizard {
     api_key: InputLine,
     plaintext_key: bool,
     probe: ProbeState,
+    /// 最近一次落盘失败的原因。写盘由主循环执行，所以这个字段由调用方通过
+    /// [`Self::set_save_error`] 回灌；确认页会把它画出来并允许原地重试。
+    save_error: Option<String>,
 }
 
 impl ModelWizard {
@@ -161,6 +164,7 @@ impl ModelWizard {
             api_key: InputLine::new(),
             plaintext_key: false,
             probe: ProbeState::Idle,
+            save_error: None,
         }
     }
 
@@ -181,6 +185,17 @@ impl ModelWizard {
     /// `&String` 直接与 `&str` 比较。
     pub fn probe_state(&self) -> ProbeState {
         self.probe.clone()
+    }
+
+    /// 回灌一次落盘失败的原因。调用方在主循环里写盘失败时调用，向导保持
+    /// 打开并在确认页展示原因，用户可按 Enter 重试而不必重新填表。
+    pub fn set_save_error(&mut self, error: String) {
+        self.save_error = Some(error);
+    }
+
+    /// 当前展示中的落盘失败原因（若有）。
+    pub fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
     }
 
     /// 将要保存的名字，含去重后缀。显示名 = 模型标识，所以第 3 步填的
@@ -303,6 +318,9 @@ impl ModelWizard {
             WizardStep::Confirm => match key.code {
                 KeyCode::Esc => {
                     self.probe = ProbeState::Idle;
+                    // 退回修改配置：上一次的落盘失败原因说的是旧值，跟着走
+                    // 只会让改完后的确认页挂着一条已经过时的错误。
+                    self.save_error = None;
                     self.step = WizardStep::ApiKey;
                     WizardAction::Pending
                 }
@@ -313,6 +331,8 @@ impl ModelWizard {
                     }
                     // 失败后 Enter = 用同一份配置重试，所以这里不区分
                     // Idle 与 Failed，两种都置为 Running 再探测。
+                    // 新的探测作废上一次落盘失败的原因，否则成功后还挂着旧错。
+                    self.save_error = None;
                     self.probe = ProbeState::Running;
                     WizardAction::Probe(self.settings())
                 }
@@ -498,8 +518,18 @@ pub fn render_model_wizard(
                     lines.push(hint("Esc 取消（不会保存任何东西）".to_string()));
                 }
                 (None, ProbeState::Idle) => {
-                    lines.push(Line::from("Enter 开始测试连接（测试通过才保存）"));
-                    lines.push(hint("Esc 返回上一步".to_string()));
+                    if let Some(reason) = wizard.save_error() {
+                        // 探测已通过、写盘失败：原因必须留在框里，否则用户只
+                        // 看到向导被关掉（或卡在原地）而不知道发生了什么。
+                        lines.push(Line::from(Span::styled(
+                            format!("保存失败: {reason}"),
+                            warn,
+                        )));
+                        lines.push(hint("Enter 重试 · Esc 返回修改".to_string()));
+                    } else {
+                        lines.push(Line::from("Enter 开始测试连接（测试通过才保存）"));
+                        lines.push(hint("Esc 返回上一步".to_string()));
+                    }
                 }
             }
         }
@@ -981,6 +1011,47 @@ mod tests {
         let rendered = render_to_string(&wizard, &catalog);
         assert!(rendered.contains("401 unauthorized"), "{rendered}");
         assert!(rendered.contains("Enter 重试"), "{rendered}");
+    }
+
+    /// 落盘失败的原因要画在确认页上，且用户能原地重试（Enter），不必重填。
+    #[test]
+    fn a_save_error_is_drawn_on_the_confirm_page_and_retry_keeps_the_config() {
+        let catalog = catalog();
+        let mut wizard = wizard_at_confirm("claude-x", "sk-abc");
+        wizard.set_save_error("permission denied: models.json".into());
+
+        assert_eq!(
+            wizard.save_error(),
+            Some("permission denied: models.json"),
+            "错误必须留在状态里供渲染读取"
+        );
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(rendered.contains("保存失败"), "{rendered}");
+        assert!(rendered.contains("permission denied"), "{rendered}");
+
+        // 重试走的是同一份配置：Enter 应产出 Probe，而不是丢掉已填内容。
+        let action = wizard.handle_key(key(KeyCode::Enter), &catalog);
+        assert!(
+            matches!(action, WizardAction::Probe(_)),
+            "保存失败后 Enter 应重试同一份配置，实际 {action:?}"
+        );
+    }
+
+    /// 一旦重新发起探测（或用户主动修改配置），旧的落盘失败提示必须清掉，
+    /// 否则重试成功后框里还挂着上一次的错误。
+    #[test]
+    fn retrying_a_probe_clears_the_stale_save_error() {
+        let catalog = catalog();
+        let mut wizard = wizard_at_confirm("claude-x", "sk-abc");
+        wizard.set_save_error("disk full".into());
+
+        wizard.handle_key(key(KeyCode::Enter), &catalog);
+
+        assert_eq!(
+            wizard.save_error(),
+            None,
+            "重新发起探测必须清掉旧的落盘失败原因"
+        );
     }
 
     /// 保留字必须在第 3 步就画出来，而不是等确认页。

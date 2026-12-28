@@ -80,7 +80,13 @@ impl ControlCommand {
             Self::Message => spec(self, "message", "<task-id> <text>", "向任务发送消息", false),
             Self::Pause => spec(self, "pause", "<task-id>", "请求安全暂停", false),
             Self::Resume => spec(self, "resume", "<task-id>", "恢复任务", false),
-            Self::Cancel => spec(self, "cancel", "<task-id> [--recursive]", "取消任务", true),
+            Self::Cancel => spec(
+                self,
+                "cancel",
+                "<task-id> [--recursive] [--confirm <token>]",
+                "取消任务",
+                true,
+            ),
             Self::Retry => spec(self, "retry", "<task-id>", "创建新的重试 attempt", false),
             Self::Priority => spec(
                 self,
@@ -131,5 +137,18 @@ const fn spec(
         usage,
         description,
         requires_confirmation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_usage_advertises_the_confirmation_token() {
+        assert_eq!(
+            ControlCommand::Cancel.spec().usage,
+            "<task-id> [--recursive] [--confirm <token>]"
+        );
     }
 }

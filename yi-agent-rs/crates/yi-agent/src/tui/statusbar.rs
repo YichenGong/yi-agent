@@ -249,11 +249,23 @@ pub enum PersistentBadge {
 }
 
 impl PersistentBadge {
-    /// `∞ Persistent` / `∞ Sleeping`.
-    pub fn label(&self) -> &'static str {
+    /// `∞ Persistent` / `∞ Sleeping 30s` / `∞ Sleeping 30s · reason`.
+    ///
+    /// `reason` 会被截断到 24 显示列（附 `…`），避免撑爆状态栏的宽度预算。
+    pub fn label(&self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
         match self {
-            Self::Persistent => "∞ Persistent",
-            Self::Sleeping { .. } => "∞ Sleeping",
+            Self::Persistent => Cow::Borrowed("∞ Persistent"),
+            Self::Sleeping { seconds, reason } => {
+                let reason = reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+                match reason {
+                    Some(reason) => {
+                        let short = crate::tui::wrap::truncate_to_width(reason, 24);
+                        Cow::Owned(format!("∞ Sleeping {seconds}s · {short}"))
+                    }
+                    None => Cow::Owned(format!("∞ Sleeping {seconds}s")),
+                }
+            }
         }
     }
 }
@@ -1222,6 +1234,58 @@ mod tests {
                 "宽度 {width} 时状态栏溢出: {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn persistent_badge_label_includes_sleep_seconds_and_reason() {
+        assert_eq!(PersistentBadge::Persistent.label(), "∞ Persistent");
+        assert_eq!(
+            PersistentBadge::Sleeping {
+                seconds: 30,
+                reason: None
+            }
+            .label(),
+            "∞ Sleeping 30s"
+        );
+        let label = PersistentBadge::Sleeping {
+            seconds: 30,
+            reason: Some("  等待 CI 完成  ".into()),
+        }
+        .label();
+        assert_eq!(label, "∞ Sleeping 30s · 等待 CI 完成");
+    }
+
+    #[test]
+    fn persistent_badge_label_truncates_long_reason_with_ellipsis() {
+        let label = PersistentBadge::Sleeping {
+            seconds: 120,
+            reason: Some("waiting for the continuous integration pipeline".into()),
+        }
+        .label();
+        let reason = label
+            .split_once(" · ")
+            .expect("reason must follow the separator")
+            .1;
+        assert!(reason.ends_with('…'), "超长原因必须带省略号: {label}");
+        assert!(
+            UnicodeWidthStr::width(reason) <= 24,
+            "原因截断后不得超过 24 列，实际宽度 {}: {label}",
+            UnicodeWidthStr::width(reason)
+        );
+        assert!(label.starts_with("∞ Sleeping 120s"));
+    }
+
+    #[test]
+    fn persistent_badge_label_omits_blank_reason() {
+        assert_eq!(
+            PersistentBadge::Sleeping {
+                seconds: 5,
+                reason: Some("   ".into())
+            }
+            .label(),
+            "∞ Sleeping 5s",
+            "纯空白原因等同于没有原因"
+        );
     }
 
     /// Resume 播种必须一步到位：展示值与目标值同时对齐，且随后 `tick()` 不回弹。

@@ -103,14 +103,25 @@ pub(crate) fn apply_live_controls(
     next: crate::tui::slash::TuiLiveControls,
     loop_bk: &mut LoopBookkeeping,
     title: &mut crate::tui::title::TitleHandle,
+    focus_degraded: bool,
 ) {
     if *controls == next {
         return;
     }
     let notifications_were_on = controls.notifications;
+    // 终端拒绝了焦点事件时 `unfocused` 无从判定，按 always 处理（与初始构造
+    // 的兜底一致）。热更新不能把这层降级冲掉，否则通知会静默失效。
+    // `controls` 仍保存用户配置意图，只有下发给 notifier 的才是钳制后的值。
+    let effective_condition = if focus_degraded
+        && next.notification_condition == crate::tui::notify::Condition::Unfocused
+    {
+        crate::tui::notify::Condition::Always
+    } else {
+        next.notification_condition
+    };
     loop_bk
         .notifier
-        .configure(next.notification_method, next.notification_condition);
+        .configure(next.notification_method, effective_condition);
     if notifications_were_on && !next.notifications {
         // 关掉时丢弃候选：它是旧开关下攒的，之后补发等于「关了还弹」。
         loop_bk.notifications.discard();

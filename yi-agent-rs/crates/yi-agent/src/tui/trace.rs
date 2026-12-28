@@ -717,7 +717,7 @@ pub fn render_subagent_list_with(
                 .borders(Borders::ALL)
                 .title(list_top_title(popup, children, &nodes, area))
                 .title_bottom(Line::raw(truncate_to_width(
-                    "Enter 详情 · Space/←→ 折叠 · f 筛选 · Tab 切页签 · Esc 关闭",
+                    "↑/↓(j/k) 选择 · Enter 详情 · Space/←→ 折叠 · f 筛选 · Tab 切页签 · Esc 关闭",
                     inner_width,
                 ))),
         )
@@ -1470,7 +1470,7 @@ fn footer_lines(
         return lines;
     }
     lines.push(Line::styled(
-        "m 发消息 · k 取消 · 1-9 进入子任务(有子任务时) · ↑↓/PgUp/PgDn/g/G 滚动 · Esc 返回",
+        "m 发消息 · k 取消 · Enter/1-9 进入子任务 · c 展开/收起子任务 · ↑↓/PgUp/PgDn/g/G 滚动 · Esc 返回",
         Style::default().fg(theme.fg_faint),
     ));
     lines
@@ -2539,10 +2539,12 @@ mod tests {
         assert!(!detail.feed().is_empty(), "the feed must render a body");
         let prompt = DetailPrompt::default();
 
-        // (x, y) at 80x20: the header's identity row, the trace body (filled by
-        // `HistoryView`, which paints foregrounds only), and the footer.
-        let buffer = drawn_detail(&detail, &state, &prompt, TuiTheme::LIGHT, 80, 20);
-        for (x, y) in [(78, 1), (78, 6), (78, 18)] {
+        // (x, y) at 120x20: the header's identity row, the trace body (filled
+        // by `HistoryView`, which paints foregrounds only), and the footer.
+        // The viewport is 120 wide so the footer hint row ends before the right
+        // edge and the sampled cell stays blank.
+        let buffer = drawn_detail(&detail, &state, &prompt, TuiTheme::LIGHT, 120, 20);
+        for (x, y) in [(118, 1), (118, 6), (118, 18)] {
             assert_eq!(buffer[(x, y)].symbol(), " ", "({x}, {y}) must be blank");
             assert_eq!(
                 buffer[(x, y)].bg,
@@ -2551,10 +2553,10 @@ mod tests {
             );
         }
 
-        let dark = drawn_detail(&detail, &state, &prompt, TuiTheme::DARK, 80, 20);
-        assert_eq!(dark[(78, 1)].bg, TuiTheme::DARK.bg_raised);
+        let dark = drawn_detail(&detail, &state, &prompt, TuiTheme::DARK, 120, 20);
+        assert_eq!(dark[(118, 1)].bg, TuiTheme::DARK.bg_raised);
         assert_ne!(
-            dark[(78, 1)].bg,
+            dark[(118, 1)].bg,
             TuiTheme::LIGHT.bg_raised,
             "the card surface must follow the passed theme"
         );
@@ -2990,6 +2992,45 @@ mod tests {
         );
         detail.input_push_str("!");
         assert_eq!(detail.input(), "line one line two three!");
+    }
+
+    #[test]
+    fn agents_list_footer_advertises_selection_keys() {
+        let state = SubagentListState::new(vec![
+            item_with_parent("child", Some("root")),
+            item_with_parent("grandchild", Some("child")),
+        ]);
+        let text = rendered_list(&TraceListPopup::new(), &state, 80, 8);
+        assert!(
+            text.contains("↑/↓(j/k)选择"),
+            "the list footer must advertise selection keys: {text}"
+        );
+        assert!(
+            text.contains("Enter详情"),
+            "the enter-detail hint survives: {text}"
+        );
+    }
+
+    #[test]
+    fn detail_footer_advertises_enter_and_c_for_children() {
+        let state = SubagentListState::new(vec![
+            item_with_parent("child", Some("root")),
+            item_with_parent("grandchild", Some("child")),
+        ]);
+        let detail = TraceDetailPopup::new("child".into());
+        let text = detail_text_at(&detail, &state, &DetailPrompt::default(), 120, 24);
+        assert!(
+            text.contains("Enter/1-9进入子任务"),
+            "the detail footer must advertise Enter drill-down: {text}"
+        );
+        assert!(
+            text.contains("c展开/收起子任务"),
+            "the detail footer must advertise c folding: {text}"
+        );
+        assert!(
+            text.contains("m发消息") && text.contains("k取消"),
+            "the existing action hints survive: {text}"
+        );
     }
 
     #[test]

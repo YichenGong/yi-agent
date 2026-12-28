@@ -66,7 +66,7 @@ impl TuiApp {
                 .expect("just checked is_some")
                 .handle_key(key, model_state.catalog());
             let close = matches!(key_action, crate::tui::model_wizard::WizardAction::Close);
-            let command = handle_wizard_action(
+            let outcome = handle_wizard_action(
                 key_action,
                 model_state.catalog(),
                 model_state.path(),
@@ -74,7 +74,7 @@ impl TuiApp {
                 history,
                 layout.chunks[0].width,
             );
-            if let Some(command) = command {
+            if let Some(command) = outcome.command {
                 // try_send 而不是 blocking_send：向导在按键路径上，通道满（driver
                 // 卡住）时宁可丢掉这条命令让用户重试，也不能冻结界面。
                 if channels.control.try_send(command).is_err() {
@@ -84,6 +84,13 @@ impl TuiApp {
                         },
                         layout.chunks[0].width,
                     );
+                }
+            }
+            if let Some(error) = outcome.save_error {
+                // 按键路径今天不会产出 `Save`，但新结果里的错误字段不能悄
+                // 悄丢掉：真有写盘失败时用户要能在框里看到原因。
+                if let Some(wizard) = popup_stack.model_wizard.as_mut() {
+                    wizard.set_save_error(error);
                 }
             }
             if close {
@@ -468,6 +475,10 @@ impl TuiApp {
                 // Fall through to global key handling below
             } else {
                 if key.code == KeyCode::Char('e') && key.modifiers.is_empty() {
+                    history.toggle_pending_permission_expanded();
+                    return KeyOutcome::None;
+                }
+                if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
                     history.toggle_pending_permission_expanded();
                     return KeyOutcome::None;
                 }
