@@ -13,7 +13,7 @@
  * 类型一律从既有 hook 推导，不手抄接口：手抄的副本不会随源改，漏一个字段只会
  * 在运行期变成 `undefined`，而推导版本漏掉就是编译错误。
  */
-import { type ReactNode, useCallback, useMemo } from "react";
+import { type ReactNode, useCallback } from "react";
 
 import type { Item } from "../lib/generated/Item";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
@@ -74,6 +74,7 @@ import { SideBackBar } from "./SideBackBar";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { ChatView } from "./ChatView";
+import { ThreadContentBoundary, ThreadDraftBoundary } from "./ThreadBoundaries";
 import { TurnMilestoneRail } from "./TurnMilestoneRail";
 import { ApprovalDialog } from "./ApprovalDialog";
 import { ApprovalBanner } from "./ApprovalBanner";
@@ -607,6 +608,158 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
    * 两种主布局共用同一份 JSX：`MessageInput` 的 props 近百行，复制一份就意味着
    * 以后每加一个输入相关的能力都要记得改两处。形态差异只由 `variant` 承担。
    */
+  /**
+   * 输入卡片本体。把 `value` / `draftLinks` 作为参数而不是闭包读 `current`：
+   * 主会话分支包在 `ThreadDraftBoundary` 里，由草稿频道驱动重渲染；草稿态与旁支
+   * 仍走各自的非 store 数据源（`draftThread` / 旁支视图），逐字保持原行为。
+   */
+  const renderMessageInput = (
+    value: string,
+    draftLinks: DraftInlineLink[],
+  ) => (
+    <MessageInput
+      // 空会话首页用无明显底栏的 home 形态；对话态保持停靠底部。
+      variant={isHomeEmpty ? "home" : "chat"}
+      // 侧栏里「这一轮在跑」指**当前显示的那条**会话在跑。
+      turnActive={
+        draftActive
+          ? false
+          : conversation.kind === "side"
+            ? conversation.view.running
+            : (current?.session.turnActive ?? false)
+      }
+      onSend={send}
+      onInterrupt={
+        conversation.kind === "side"
+          ? () => void sideSessionRef.current.stop()
+          : stopTurn
+      }
+      // 旁支的 stopping 状态来自它自己的 stop()；主会话用
+      // `useComposerActions` 的按会话 stopping。
+      stopping={
+        draftActive
+          ? false
+          : conversation.kind === "side"
+            ? conversation.view.stopping
+            : stopping
+      }
+      // 模式属于父会话的权限设置。旁支只读、没有自己的权限模式，
+      // 传 `null` 让 chip 自身置灰（不是「继承父的 YOLO」）。
+      mode={
+        draftActive
+          ? draftThread.mode
+          : conversation.kind === "side"
+            ? null
+            : (current?.mode ?? null)
+      }
+      onModeChange={draftActive ? (m) => onDraftModeChange?.(m) : setThreadMode}
+      onSlashCommand={onSlashCommand}
+      // 主视图也要接旁支命令：`/btw`、`/side`、`/back`、
+      // `/side-close` 必须能与 Enter/Send/按钮走同一条策略。
+      // 不接的话它们会被当成普通文本发给模型（"模型收到 /btw"）。
+      onSideCommand={runSideCommand}
+      // 旁支正文由单活 hook 受理：受理成功才清稿，运行中提交保留
+      // 草稿并提示，不经父 `send` 的「true 就清稿」分支。
+      onSubmitSide={
+        conversation.kind === "side"
+          ? (text) => sideSessionRef.current.submit(text)
+          : null
+      }
+      conversationKey={composerConversationKey}
+      conversation={composerConversation}
+      // 正文身份与输入身份来自同一份投影：旁支读它自己的草稿，
+      // 主会话读父的。失效目标保留空白且不可发送。
+      value={value}
+      onDraftChange={
+        draftActive
+          ? (text) => changeDraft(text, null)
+          : conversation.kind === "side"
+            ? (text) => sideSessionRef.current.setDraft(text)
+            : changeDraft
+      }
+      // 行内链接与草稿同属主会话：旁支没有链接编辑，传空数组且不接回调，
+      // 避免把父会话的链接串进旁支输入框。
+      draftLinks={draftLinks}
+      onDraftStateChange={
+        draftActive
+          ? (text, links) => changeDraftState(text, links, null)
+          : conversation.kind === "side"
+            ? undefined
+            : (text, links, id) => changeDraftState(text, links, id ?? sess.currentId)
+      }
+      cardRef={composerCardRef}
+      // 拖放落点判定的是父输入卡片的矩形；旁支没有附件入口，
+      // 因此不在旁支里高亮（也不接 drop）。
+      dropActive={conversation.kind === "main" && dragDrop.active}
+      caretSeek={caretSeek}
+      onCaretChange={(caret) => {
+        composerCaret.current = caret;
+      }}
+      // 待发附件按会话取：切会话时 chip 行随当前会话变，绝不会串。
+      // 旁支**不显示任何附件**（spec §4.2），父的保持原位。
+      attachments={
+        draftActive
+          ? (pending[DRAFT_ATTACHMENT_KEY] ?? [])
+          : conversation.kind === "side"
+            ? []
+            : sess.currentId
+              ? (pending[sess.currentId] ?? [])
+              : []
+      }
+      onPickAttachments={() => void pickAttachments()}
+      onRemoveAttachment={removePendingAttachment}
+      threadId={draftActive ? null : conversation.kind === "side" ? null : sess.currentId}
+      // 稳定的 `imageCall`（见上）：待发图片 chip 的缩略图也经它读取，
+      // 内联箭头会让每张缩略图每次渲染都重拉。
+      call={imageCall}
+      disabled={conversation.kind === "main" && current === null && !draftActive}
+      isMobile={isMobile}
+      // 本会话压缩中时把 Send 切成「压缩中…」并拦提交；旁支没有压缩，
+      // 恒为 false（否则旁支里会借父会话的锁把自己锁住）。
+      compacting={
+        draftActive
+          ? false
+          : conversation.kind === "main"
+            ? (current?.compacting ?? false)
+            : false
+      }
+      // 模型切换改的是父会话的落盘配置，旁支里不提供（spec §4.2）。
+      modelPicker={
+        draftActive ? (
+          <ModelPicker
+            call={modelCall}
+            threadId={null}
+            draftMode
+            currentRef={draftThread.modelRef}
+            currentModel={null}
+            currentEffort={draftThread.reasoningEffort}
+            onChanged={() => {}}
+            onDraftModelChange={(ref, model) =>
+              onDraftModelChange?.(ref, model)
+            }
+            onDraftEffortChange={(effort) => onDraftEffortChange?.(effort)}
+          />
+        ) : conversation.kind === "main" &&
+          current !== null &&
+          sess.currentId !== null ? (
+          <ModelPicker
+            call={modelCall}
+            threadId={sess.currentId}
+            currentRef={current.info?.model_ref ?? null}
+            currentModel={current.info?.model ?? null}
+            currentEffort={current.reasoningEffort}
+            onChanged={(id, ref, model) =>
+              changeThreadModel(id, ref, model)
+            }
+            onEffortChanged={(id, effort) =>
+              changeThreadEffort(id, effort)
+            }
+          />
+        ) : null
+      }
+    />
+  );
+
   const composerSection = (
     <>
       {/*
@@ -664,159 +817,15 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                 : undefined
         }
       />
-      <MessageInput
-        // 空会话首页用无明显底栏的 home 形态；对话态保持停靠底部。
-        variant={isHomeEmpty ? "home" : "chat"}
-        // 侧栏里「这一轮在跑」指**当前显示的那条**会话在跑。
-        turnActive={
-          draftActive
-            ? false
-            : conversation.kind === "side"
-              ? conversation.view.running
-              : (current?.session.turnActive ?? false)
-        }
-        onSend={send}
-        onInterrupt={
-          conversation.kind === "side"
-            ? () => void sideSessionRef.current.stop()
-            : stopTurn
-        }
-        // 旁支的 stopping 状态来自它自己的 stop()；主会话用
-        // `useComposerActions` 的按会话 stopping。
-        stopping={
-          draftActive
-            ? false
-            : conversation.kind === "side"
-              ? conversation.view.stopping
-              : stopping
-        }
-        // 模式属于父会话的权限设置。旁支只读、没有自己的权限模式，
-        // 传 `null` 让 chip 自身置灰（不是「继承父的 YOLO」）。
-        mode={
-          draftActive
-            ? draftThread.mode
-            : conversation.kind === "side"
-              ? null
-              : (current?.mode ?? null)
-        }
-        onModeChange={draftActive ? (m) => onDraftModeChange?.(m) : setThreadMode}
-        onSlashCommand={onSlashCommand}
-        // 主视图也要接旁支命令：`/btw`、`/side`、`/back`、
-        // `/side-close` 必须能与 Enter/Send/按钮走同一条策略。
-        // 不接的话它们会被当成普通文本发给模型（"模型收到 /btw"）。
-        onSideCommand={runSideCommand}
-        // 旁支正文由单活 hook 受理：受理成功才清稿，运行中提交保留
-        // 草稿并提示，不经父 `send` 的「true 就清稿」分支。
-        onSubmitSide={
-          conversation.kind === "side"
-            ? (text) => sideSessionRef.current.submit(text)
-            : null
-        }
-        conversationKey={composerConversationKey}
-        conversation={composerConversation}
-        // 正文身份与输入身份来自同一份投影：旁支读它自己的草稿，
-        // 主会话读父的。失效目标保留空白且不可发送。
-        value={
-          draftActive
-            ? draftThread.text
-            : conversation.kind === "side"
-              ? conversation.view.draft
-              : (current?.draft ?? "")
-        }
-        onDraftChange={
-          draftActive
-            ? (text) => changeDraft(text, null)
-            : conversation.kind === "side"
-              ? (text) => sideSessionRef.current.setDraft(text)
-              : changeDraft
-        }
-        // 行内链接与草稿同属主会话：旁支没有链接编辑，传空数组且不接回调，
-        // 避免把父会话的链接串进旁支输入框。
-        draftLinks={
-          draftActive
-            ? draftThread.links
-            : conversation.kind === "side"
-              ? []
-              : (current?.draftLinks ?? [])
-        }
-        onDraftStateChange={
-          draftActive
-            ? (text, links) => changeDraftState(text, links, null)
-            : conversation.kind === "side"
-              ? undefined
-              : (text, links, id) => changeDraftState(text, links, id ?? sess.currentId)
-        }
-        cardRef={composerCardRef}
-        // 拖放落点判定的是父输入卡片的矩形；旁支没有附件入口，
-        // 因此不在旁支里高亮（也不接 drop）。
-        dropActive={conversation.kind === "main" && dragDrop.active}
-        caretSeek={caretSeek}
-        onCaretChange={(caret) => {
-          composerCaret.current = caret;
-        }}
-        // 待发附件按会话取：切会话时 chip 行随当前会话变，绝不会串。
-        // 旁支**不显示任何附件**（spec §4.2），父的保持原位。
-        attachments={
-          draftActive
-            ? (pending[DRAFT_ATTACHMENT_KEY] ?? [])
-            : conversation.kind === "side"
-              ? []
-              : sess.currentId
-                ? (pending[sess.currentId] ?? [])
-                : []
-        }
-        onPickAttachments={() => void pickAttachments()}
-        onRemoveAttachment={removePendingAttachment}
-        threadId={draftActive ? null : conversation.kind === "side" ? null : sess.currentId}
-        // 稳定的 `imageCall`（见上）：待发图片 chip 的缩略图也经它读取，
-        // 内联箭头会让每张缩略图每次渲染都重拉。
-        call={imageCall}
-        disabled={conversation.kind === "main" && current === null && !draftActive}
-        isMobile={isMobile}
-        // 本会话压缩中时把 Send 切成「压缩中…」并拦提交；旁支没有压缩，
-        // 恒为 false（否则旁支里会借父会话的锁把自己锁住）。
-        compacting={
-          draftActive
-            ? false
-            : conversation.kind === "main"
-              ? (current?.compacting ?? false)
-              : false
-        }
-        // 模型切换改的是父会话的落盘配置，旁支里不提供（spec §4.2）。
-        modelPicker={
-          draftActive ? (
-            <ModelPicker
-              call={modelCall}
-              threadId={null}
-              draftMode
-              currentRef={draftThread.modelRef}
-              currentModel={null}
-              currentEffort={draftThread.reasoningEffort}
-              onChanged={() => {}}
-              onDraftModelChange={(ref, model) =>
-                onDraftModelChange?.(ref, model)
-              }
-              onDraftEffortChange={(effort) => onDraftEffortChange?.(effort)}
-            />
-          ) : conversation.kind === "main" &&
-            current !== null &&
-            sess.currentId !== null ? (
-            <ModelPicker
-              call={modelCall}
-              threadId={sess.currentId}
-              currentRef={current.info?.model_ref ?? null}
-              currentModel={current.info?.model ?? null}
-              currentEffort={current.reasoningEffort}
-              onChanged={(id, ref, model) =>
-                changeThreadModel(id, ref, model)
-              }
-              onEffortChanged={(id, effort) =>
-                changeThreadEffort(id, effort)
-              }
-            />
-          ) : null
-        }
-      />
+      {draftActive ? (
+        renderMessageInput(draftThread.text, draftThread.links)
+      ) : conversation.kind === "side" ? (
+        renderMessageInput(conversation.view.draft, [])
+      ) : (
+        <ThreadDraftBoundary store={store} threadId={sess.currentId}>
+          {(draft, draftLinks) => renderMessageInput(draft ?? "", draftLinks ?? [])}
+        </ThreadDraftBoundary>
+      )}
       {/*
         会话级提示：只说「这条会话」的事，因此随会话分支一起卸载。
         它曾经跟在三元之外，于是一个后台会话的委派降级横幅会悬在
@@ -824,36 +833,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       */}
       <DelegationWarningNotice warning={current?.delegationWarning ?? null} />
     </>
-  );
-
-  /*
-   * 左侧空白区 Turn Milestone 时间线的数据来源（spec §2 / §3.1）。
-   * `Session.items` 原地变异，所以除 `mainItems` 引用外还必须依赖
-   * length / structuralVersion / textVersion 才能触发重算。
-   */
-  const mainItems = current?.session.items ?? EMPTY_ITEMS;
-  const mainStructuralVersion = current?.session.structuralVersion ?? 0;
-  const mainTextVersion = current?.session.textVersion ?? 0;
-  const mainTurnTimings = current?.session.turnTimings;
-  const mainActiveTurnId = current?.session.activeTurnId ?? null;
-  const turnMilestones = useMemo(
-    () =>
-      conversation.kind === "main"
-        ? extractTurnMilestones(mainItems, {
-            turnTimings: mainTurnTimings,
-            activeTurnId: mainActiveTurnId,
-          })
-        : [],
-    // `Session.items` 原地变异，依赖 length / structuralVersion / textVersion 触发重算
-    [
-      conversation.kind,
-      mainItems,
-      mainItems.length,
-      mainStructuralVersion,
-      mainTextVersion,
-      mainTurnTimings,
-      mainActiveTurnId,
-    ],
   );
 
   const body = (
@@ -1196,79 +1175,83 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                             captureViewRef={captureTranscriptRef}
                           />
                         ) : (
-                          <ChatView
-                            items={current?.session.items ?? []}
-                            error={null}
-                            retrying={current?.session.retrying ?? null}
-                            threadId={sess.currentId}
-                            // 稳定的 `imageCall`（见上），别在这里内联箭头：它会进
-                            // `useImageData` 的依赖数组，换身份即等于每次渲染重拉图片。
-                            call={imageCall}
-                            // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
-                            // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
-                            onLoadFullItem={loadFullToolItem}
-                            // 跨会话来信气泡的来源徽标：点击切到来源会话并定位。
-                            onOpenThread={handleOpenIncomingThread}
-                            structuralVersion={current?.session.structuralVersion ?? 0}
-                            // 折叠态 CoT 走马灯只驱动「仍在流式思考」的那一块：只有尾部
-                            // 且 id 命中 activeReasoningId 的块会拿到 streaming=true，
-                            // 历史块恒为 false，保持 HistoryWindow 冻结不重绘。
-                            activeReasoningId={current?.session.activeReasoningId ?? null}
-                            // 纯文本增长（流式 delta / CoT 摘要）不会动结构版本，但
-                            // 跟随贴底必须知道它：回答被 CoT 块或工具卡顶到非尾部时，
-                            // 「尾部文本」信号恒为空，视口会冻住（真机可复现）。
-                            textVersion={current?.session.textVersion ?? 0}
-                            query={searchQuery}
-                            windowApiRef={transcriptWindowRef}
-                            activeHit={search.activeHit}
-                            anchor={
-                              sess.currentId
-                                ? sess.anchorFor(sess.currentId)
-                                : undefined
-                            }
-                            // 内容是否仍在从服务端补齐：冷会话回放分帧到达，恢复要能分清
-                            // "还没到"（继续等）与"真的没了"（回退到底部）。
-                            // 向上翻页入口（spec §3.4）：仅主视图透传；旁支快照没有分页。
-                            hasOlder={current?.hasOlder}
-                            loadingOlder={current?.loadingOlder}
-                            olderError={current?.olderError}
-                            onLoadOlder={() => {
-                              const id = sess.currentId;
-                              if (id) void loadOlderItems(id);
-                            }}
-                            // 与 `isHomeEmpty` 同源（见上）：两处各写一遍同一段 `store.peek`
-                            // 就会漂移——表现为「会话还在同步，却先闪了一下空首页」。
-                            syncing={mainSyncing}
-                            // 失败原因：非 null 即失败态。有内容时不渲染占位（ChatView 内判）。
-                            syncError={mainSyncError}
-                            onRetrySync={() => {
-                              const id = sess.currentId;
-                              // `forceResume` 跳过 selectThread 的全部早退，是唯一可靠的
-                              // 强制重同步路径（设计 §4.3）。
-                              if (id) void selectThread(id, { forceResume: true });
-                            }}
-                            // 只有远端才渲染骨架屏：桌面端不加任何新视觉元素（设计 §6.1）。
-                            isRemote={isRemoteClient()}
-                            // 每次采集都按**当时屏幕上那条**会话归属（见 ChatView 的属性
-                            // 注释），所以直接透传，不在闭包里另读 currentId。
-                            onRememberView={sess.rememberView}
-                            // 失败卡上的「重试」：按当前会话原地重跑同一条 `runCompact`。
-                            onRetryCompact={handleRetryCompact}
-                            // 用与 `runCompact` 内部那道门**完全一致**的判据禁用重试：只要它会拒绝，
-                            // 按钮就必须变灰，避免留下点了毫无反馈的死按钮。
-                            compactRetryDisabled={Boolean(
-                              current && (current.compacting || isCompactBlockedByTurn(current)),
+                          <ThreadContentBoundary store={store} threadId={sess.currentId}>
+                            {(view) => (
+                              <ChatView
+                                items={view?.session.items ?? []}
+                                error={null}
+                                retrying={view?.session.retrying ?? null}
+                                threadId={sess.currentId}
+                                // 稳定的 `imageCall`（见上），别在这里内联箭头：它会进
+                                // `useImageData` 的依赖数组，换身份即等于每次渲染重拉图片。
+                                call={imageCall}
+                                // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
+                                // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
+                                onLoadFullItem={loadFullToolItem}
+                                // 跨会话来信气泡的来源徽标：点击切到来源会话并定位。
+                                onOpenThread={handleOpenIncomingThread}
+                                structuralVersion={view?.session.structuralVersion ?? 0}
+                                // 折叠态 CoT 走马灯只驱动「仍在流式思考」的那一块：只有尾部
+                                // 且 id 命中 activeReasoningId 的块会拿到 streaming=true，
+                                // 历史块恒为 false，保持 HistoryWindow 冻结不重绘。
+                                activeReasoningId={view?.session.activeReasoningId ?? null}
+                                // 纯文本增长（流式 delta / CoT 摘要）不会动结构版本，但
+                                // 跟随贴底必须知道它：回答被 CoT 块或工具卡顶到非尾部时，
+                                // 「尾部文本」信号恒为空，视口会冻住（真机可复现）。
+                                textVersion={view?.session.textVersion ?? 0}
+                                query={searchQuery}
+                                windowApiRef={transcriptWindowRef}
+                                activeHit={search.activeHit}
+                                anchor={
+                                  sess.currentId
+                                    ? sess.anchorFor(sess.currentId)
+                                    : undefined
+                                }
+                                // 内容是否仍在从服务端补齐：冷会话回放分帧到达，恢复要能分清
+                                // "还没到"（继续等）与"真的没了"（回退到底部）。
+                                // 向上翻页入口（spec §3.4）：仅主视图透传；旁支快照没有分页。
+                                hasOlder={view?.hasOlder}
+                                loadingOlder={view?.loadingOlder}
+                                olderError={view?.olderError}
+                                onLoadOlder={() => {
+                                  const id = sess.currentId;
+                                  if (id) void loadOlderItems(id);
+                                }}
+                                // 与 `isHomeEmpty` 同源（见上）：两处各写一遍同一段 `store.peek`
+                                // 就会漂移——表现为「会话还在同步，却先闪了一下空首页」。
+                                syncing={mainSyncing}
+                                // 失败原因：非 null 即失败态。有内容时不渲染占位（ChatView 内判）。
+                                syncError={mainSyncError}
+                                onRetrySync={() => {
+                                  const id = sess.currentId;
+                                  // `forceResume` 跳过 selectThread 的全部早退，是唯一可靠的
+                                  // 强制重同步路径（设计 §4.3）。
+                                  if (id) void selectThread(id, { forceResume: true });
+                                }}
+                                // 只有远端才渲染骨架屏：桌面端不加任何新视觉元素（设计 §6.1）。
+                                isRemote={isRemoteClient()}
+                                // 每次采集都按**当时屏幕上那条**会话归属（见 ChatView 的属性
+                                // 注释），所以直接透传，不在闭包里另读 currentId。
+                                onRememberView={sess.rememberView}
+                                // 失败卡上的「重试」：按当前会话原地重跑同一条 `runCompact`。
+                                onRetryCompact={handleRetryCompact}
+                                // 用与 `runCompact` 内部那道门**完全一致**的判据禁用重试：只要它会拒绝，
+                                // 按钮就必须变灰，避免留下点了毫无反馈的死按钮。
+                                compactRetryDisabled={Boolean(
+                                  view && (view.compacting || isCompactBlockedByTurn(view)),
+                                )}
+                                // 实验 flag `collapsible_turn_process`（默认关）：只对**主**
+                                // 对话流生效，旁支 ChatView 刻意不传（保持平铺）。开关在
+                                // 设置「实验功能」里拨动后立即热切换。
+                                collapsibleTurnProcess={collapsibleTurnProcessEnabled}
+                                turnActive={view?.session.turnActive ?? false}
+                                activeTurnId={view?.session.activeTurnId ?? null}
+                                turnTimings={view?.session.turnTimings}
+                                scrollerRef={transcriptRef}
+                                captureViewRef={captureTranscriptRef}
+                              />
                             )}
-                            // 实验 flag `collapsible_turn_process`（默认关）：只对**主**
-                            // 对话流生效，旁支 ChatView 刻意不传（保持平铺）。开关在
-                            // 设置「实验功能」里拨动后立即热切换。
-                            collapsibleTurnProcess={collapsibleTurnProcessEnabled}
-                            turnActive={current?.session.turnActive ?? false}
-                            activeTurnId={current?.session.activeTurnId ?? null}
-                            turnTimings={current?.session.turnTimings}
-                            scrollerRef={transcriptRef}
-                            captureViewRef={captureTranscriptRef}
-                          />
+                          </ThreadContentBoundary>
                         )}
                       </ErrorBoundary>
                       {/*
@@ -1278,19 +1261,30 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                        无里程碑）由 `TurnMilestoneRail` 自身判定。
                       */}
                       {conversation.kind === "main" && (
-                        <TurnMilestoneRail
-                          milestones={turnMilestones}
-                          scrollerRef={transcriptRef}
-                          isMobile={isMobile}
-                          hasOlder={current?.hasOlder ?? false}
-                          onJump={(milestone) => {
-                            transcriptWindowRef.current?.requestFocus({
-                              index: milestone.index,
-                              before: DEFAULT_LIMITS.buffer,
-                              after: 3 * DEFAULT_LIMITS.buffer,
+                        <ThreadContentBoundary store={store} threadId={sess.currentId}>
+                          {(view) => {
+                            const items = view?.session.items ?? EMPTY_ITEMS;
+                            const milestones = extractTurnMilestones(items, {
+                              turnTimings: view?.session.turnTimings,
+                              activeTurnId: view?.session.activeTurnId ?? null,
                             });
+                            return (
+                              <TurnMilestoneRail
+                                milestones={milestones}
+                                scrollerRef={transcriptRef}
+                                isMobile={isMobile}
+                                hasOlder={view?.hasOlder ?? false}
+                                onJump={(milestone) => {
+                                  transcriptWindowRef.current?.requestFocus({
+                                    index: milestone.index,
+                                    before: DEFAULT_LIMITS.buffer,
+                                    after: 3 * DEFAULT_LIMITS.buffer,
+                                  });
+                                }}
+                              />
+                            );
                           }}
-                        />
+                        </ThreadContentBoundary>
                       )}
                       {/*
                        会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里

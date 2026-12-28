@@ -13,6 +13,7 @@ import type { SubscriptionWindow } from "../lib/subscriptionWindow";
 import type { TranscriptResidencyTracker } from "../lib/transcriptEviction";
 import type { Session } from "../lib/session";
 import type { ThreadStore } from "../lib/threadStore";
+import { MAX_RESIDENT_TRANSCRIPTS } from "../lib/transcriptEviction";
 
 export interface EvictIdleTranscriptsDeps {
   store: ThreadStore;
@@ -43,6 +44,11 @@ export function evictIdleTranscripts(
     warm,
     toppedUp,
   } = deps;
+
+  // 快速门槛：正文驻留数未超过预算时，`residency.selectEvictions` 必然返回空
+  // （`excess <= 0`）。先在 O(1) 计数（仍要遍历视图，但跳过 protected 集合、订阅
+  // 窗口与 LRU 选择三遍扫描）——热路径每次切会话都能省掉后三段。
+  if (store.hydratedCount() <= MAX_RESIDENT_TRANSCRIPTS) return;
 
   const residentIds: string[] = [];
   const protectedIds = new Set<string>(keepIds);

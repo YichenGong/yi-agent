@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import { resetNewThreadDefaultsCache } from "../lib/newThreadDefaults";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -98,6 +99,7 @@ function seedIdle(store: ThreadStore, id = "t1"): void {
 
 afterEach(() => {
   localStorage.clear();
+  resetNewThreadDefaultsCache();
   vi.restoreAllMocks();
 });
 

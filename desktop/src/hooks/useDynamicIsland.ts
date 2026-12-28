@@ -33,6 +33,14 @@ export interface UseDynamicIslandDeps {
   groups: Parameters<typeof collectIslandInputs>[0];
   pinned: Parameters<typeof collectIslandInputs>[1];
   currentId: string | null;
+  /**
+   * 摘要频道版本号（`useThreadStoreSummaryVersion`）：`ThreadStore` 上的可变
+   * 元状态（status / unread / lastCompletedAt / awaitingSince）不是 React state，
+   * React 看不见它们的写入。它在这里充当这些字段的**失效信号**——`item/delta`
+   * 与草稿写入绝不递增它，所以流式 delta 与击键不会触发下面 O(N) 的模型计算；
+   * 任务跑完 / 状态翻转会递增它，从而让「任务完成」事件进入 effect。
+   */
+  summaryVersion: number;
   activeSlotRef: { current: Slot };
   /**
    * 跨槽位跳转：先切槽位再选会话。
@@ -59,6 +67,7 @@ export function useDynamicIsland({
   groups,
   pinned,
   currentId,
+  summaryVersion,
   activeSlotRef,
   switchSlotRef,
   selectThread,
@@ -103,19 +112,17 @@ export function useDynamicIsland({
   /**
    * 浮窗上报：模型变了才发。
    *
-   * **刻意不写依赖数组。** 这不是漏写：`status` / `unread` / `lastCompletedAt`
-   * 全挂在 `ThreadStore` 这个可变对象上，React 看不见它们的写入（store 的订阅是
-   * 通过 `useThreadStoreVersion` 订阅**版本号**，不是这些字段的引用）。
-   * `turn/completed` 只改 store 并通知订阅者，而 `groups` / `pinned` 两个数组的
-   * 引用**不会变**。所以写成 `useEffect(..., [groups, pinned])` 会让「任务跑完」
-   * 这个核心事件永远不进 effect——岛不再报告完成。要加依赖就必须先把 store 的
-   * 变更提升成 state，那是另一个量级的改动，不在本期。
+   * 显式依赖 `[islandEnabled, groups, pinned, currentId, summaryVersion]`：
+   * `status` / `unread` / `lastCompletedAt` 全挂在 `ThreadStore` 这个可变对象上，
+   * React 看不见它们的写入（store 的订阅是通过 `useThreadStoreVersion` 订阅
+   * **版本号**，不是这些字段的引用），`turn/completed` 只改 store 并通知订阅者，
+   * 而 `groups` / `pinned` 两个数组的引用**不会变**。`summaryVersion`（Task 1
+   * 的摘要频道）在 seed/select/status/unread/审批/回合起止等元状态变化时递增，
+   * 而 `item/delta`、`thread/reasoningDelta`、草稿写入绝不递增它，所以它正是
+   * 这些可变字段的失效信号：流式 delta 与击键不再每帧重算 O(N) 的
+   * `collectIslandInputs` + `buildIslandModel`，同时「任务跑完」仍会进 effect。
    *
-   * 每帧的代价已经量过：`collectIslandInputs` 是一次 `Map` 构建 + N 次
-   * `store.peek`（O(N)，N = 会话条数，量级几十到几百），微秒级。真正贵的是
-   * IPC，而 IPC 由下面的 `islandModelsEqual` 挡掉了（设计文档 §7.3）。
-   * 所以这里接受「每帧算一遍、变了才发」，不要再用 `useMemo` 包一层——
-   * 包了反而会因为依赖不全而漏掉完成事件。
+   * 真正贵的是 IPC，由下面的 `islandModelsEqual` 挡掉（设计文档 §7.3）。
    */
   const islandModelRef = useRef<IslandModel | null>(null);
   useEffect(() => {
@@ -150,7 +157,10 @@ export function useDynamicIsland({
         if (islandModelRef.current === next) islandModelRef.current = null;
       }
     })();
-  });
+    // `summaryVersion` 是 store 可变元状态的失效信号（见上方注释）；其余是
+    // 真正进入 `buildIslandModel` 的渲染输入。任何一条不变就不该重算。
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- summaryVersion 是 store 可变字段的失效信号
+  }, [islandEnabled, groups, pinned, currentId, summaryVersion]);
 
   /**
    * 浮窗要求打开某条会话。

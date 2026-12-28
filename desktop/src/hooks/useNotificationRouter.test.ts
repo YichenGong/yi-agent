@@ -1,14 +1,21 @@
 /** @vitest-environment jsdom */
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createNotificationRouter } from "./useNotificationRouter";
+import {
+  COALESCIBLE_METHODS,
+  NotificationCoalescer,
+  createNotificationRouter,
+  defaultFlushScheduler,
+  type FlushScheduler,
+} from "./useNotificationRouter";
 import { createSubagentTraceController } from "./useSubagentTrace";
 import { InferenceTelemetryStore } from "../lib/inferenceTelemetry";
 import { SubagentRailStore } from "../lib/subagents";
 import { LOCAL_SLOT } from "../lib/slots";
 import { ThreadStore } from "../lib/threadStore";
 import type { RpcClient } from "../lib/rpc";
-import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
+import type { ApprovalRequest, ThreadSummary, WorkspaceGroup } from "../lib/protocol";
+import type { Notification } from "../lib/generated/Notification";
 
 /**
  * 路由层只负责一件事：**把帧连同送它来的那条连接一起交给控制器**。
@@ -32,6 +39,7 @@ const target = {
 function storeStub(overrides: Record<string, unknown> = {}) {
   return {
     applyNotification: () => false,
+    batch: <T,>(fn: () => T): T => fn(),
     ids: () => [] as string[],
     peek: () => undefined,
     markThreadsInterrupted: () => {},
@@ -738,6 +746,418 @@ describe("推理遥测的 item/delta 过滤", () => {
     expect(onDelta).toHaveBeenCalledWith(THREAD_ID, "text", "模型正文");
     expect(telemetry.snapshot(THREAD_ID).waterfall.map((l) => l.text)).toEqual([
       "模型正文",
+    ]);
+  });
+});
+
+/**
+ * 流式通知的保序 rAF 批处理（spec §2.2 / §3 不变量 1）。
+ *
+ * 单测显式注入手动调度器：`push` 只排队，直到「帧」被手动推进才批量应用。
+ * 这样既能断言「一帧一次 `store.batch`」，也能断言非合批通知到达前必须先
+ * 同步排空队列（FIFO，零乱序）。
+ */
+function manualScheduler() {
+  const pending: Array<() => void> = [];
+  const scheduler: FlushScheduler = (flush) => {
+    pending.push(flush);
+    return () => {
+      const i = pending.indexOf(flush);
+      if (i >= 0) pending.splice(i, 1);
+    };
+  };
+  return {
+    scheduler,
+    pending,
+    /** 模拟一帧到来：触发并清空当前挂起的 flush 回调。 */
+    runPending: () => {
+      for (const flush of pending.splice(0)) flush();
+    },
+  };
+}
+
+function coalesceHarness(options: {
+  scheduler?: FlushScheduler;
+  currentId?: string;
+} = {}) {
+  const store = new ThreadStore();
+  const batch = vi.spyOn(store, "batch");
+  const markThreadRead = vi.fn();
+  const schedulePersist = vi.fn();
+  const notifySyncActivity = vi.fn();
+  const refreshThreads = vi.fn();
+  const clientDispose = vi.fn();
+  const handlers = {
+    notification: null as null | ((n: Notification) => void),
+    approval: null as null | ((r: ApprovalRequest) => void),
+    status: null as null | ((s: { state: string; code?: number }) => void),
+  };
+  const client = {
+    request: vi.fn().mockResolvedValue({}),
+    onNotification: (cb: (n: Notification) => void) => {
+      handlers.notification = cb;
+      return () => {};
+    },
+    onApproval: (cb: (r: ApprovalRequest) => void) => {
+      handlers.approval = cb;
+      return () => {};
+    },
+    onStatus: (cb: (s: { state: string; code?: number }) => void) => {
+      handlers.status = cb;
+      return () => {};
+    },
+    dispose: clientDispose,
+  };
+  const router = createNotificationRouter({
+    activeSlotRef: { current: LOCAL_SLOT },
+    sess: {
+      groupsRef: { current: [] },
+      pinnedRef: { current: [] },
+      currentIdRef: { current: options.currentId ?? "t1" },
+      refreshThreads,
+      setRunningSubagents: vi.fn(),
+    } as never,
+    prefs: {
+      repairingRef: { current: false },
+      repairDismissedRef: { current: false },
+    } as never,
+    proc: {} as never,
+    railStore: new SubagentRailStore(),
+    store,
+    subWindow: { current: {} } as never,
+    toppedUp: { current: new Set<string>() },
+    warm: { current: new Set<string>() },
+    setStatus: () => {},
+    setTagOverrides: () => {},
+    markThreadRead,
+    schedulePersist,
+    selectThread: async () => "unknown" as const,
+    notifySyncActivity,
+    disposed: false,
+    scheduleReconnect: () => {},
+    acceptSideNotification: () => {},
+    trace: createSubagentTraceController(),
+    setListSynced: () => {},
+    flushScheduler: options.scheduler,
+  });
+  router(client as unknown as RpcClient, LOCAL_SLOT);
+  return {
+    store,
+    batch,
+    markThreadRead,
+    schedulePersist,
+    notifySyncActivity,
+    refreshThreads,
+    clientDispose,
+    handlers,
+    router,
+  };
+}
+
+const delta = (itemId: string, d: string, threadId = "t1"): Notification => ({
+  method: "item/delta",
+  params: { thread_id: threadId, item_id: itemId, delta: d },
+});
+
+/** 记录 `store.applyNotification` 的真实调用顺序（仍调用真实实现）。 */
+function recordApplyOrder(store: ThreadStore, prefix = ""): string[] {
+  const order: string[] = [];
+  const real = store.applyNotification.bind(store);
+  vi.spyOn(store, "applyNotification").mockImplementation((n) => {
+    order.push(prefix + n.method);
+    return real(n);
+  });
+  return order;
+}
+
+describe("流式通知的保序 rAF 批处理", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("coalesces rapid item/delta notifications into a single store batch per frame", () => {
+    const manual = manualScheduler();
+    const h = coalesceHarness({ scheduler: manual.scheduler });
+
+    for (let i = 0; i < 20; i += 1) {
+      h.handlers.notification!(delta("a1", `d${i}|`));
+    }
+
+    // 帧触发前：全部只排入队列，不写 store、不开 batch。
+    expect(manual.pending).toHaveLength(1);
+    expect(h.batch).not.toHaveBeenCalled();
+    expect(h.store.peek("t1")).toBeUndefined();
+    // 与存储无关的同步副作用（resume 停滞检测续命）仍按到达顺序立即发生。
+    expect(h.notifySyncActivity).toHaveBeenCalledTimes(20);
+    expect(h.notifySyncActivity).toHaveBeenLastCalledWith("t1");
+
+    manual.runPending();
+
+    // 20 条 delta 合并成 1 次 store.batch，文本按到达顺序拼接完整。
+    expect(h.batch).toHaveBeenCalledTimes(1);
+    expect(h.store.peek("t1")!.session.items).toEqual([
+      {
+        type: "agentMessage",
+        id: "a1",
+        text: Array.from({ length: 20 }, (_, i) => `d${i}|`).join(""),
+      },
+    ]);
+    // 同一 batch 内同一 thread 只排一次落盘。
+    expect(h.schedulePersist).toHaveBeenCalledTimes(1);
+    expect(h.schedulePersist).toHaveBeenCalledWith("t1");
+    expect(manual.pending).toHaveLength(0);
+  });
+
+  it("flushes queued deltas synchronously before turn/completed", () => {
+    const manual = manualScheduler();
+    const h = coalesceHarness({ scheduler: manual.scheduler });
+    const order = recordApplyOrder(h.store);
+
+    for (let i = 0; i < 5; i += 1) {
+      h.handlers.notification!(delta("a1", String(i)));
+    }
+    expect(manual.pending).toHaveLength(1);
+    expect(order).toEqual([]);
+
+    h.handlers.notification!({
+      method: "turn/completed",
+      params: { thread_id: "t1", turn_id: "turn-1", status: "completed" },
+    });
+
+    // 5 条 delta 先按到达顺序应用，然后才是 turn/completed：零乱序。
+    expect(order).toEqual([
+      "item/delta",
+      "item/delta",
+      "item/delta",
+      "item/delta",
+      "item/delta",
+      "turn/completed",
+    ]);
+    // 队列已同步排空，挂起的帧被作废。
+    expect(manual.pending).toHaveLength(0);
+    expect(h.batch).toHaveBeenCalledTimes(1);
+
+    const view = h.store.peek("t1")!;
+    expect(view.session.items).toEqual([
+      { type: "agentMessage", id: "a1", text: "01234" },
+    ]);
+    expect(view.status).toBe("idle");
+    expect(h.markThreadRead).toHaveBeenCalledWith("t1");
+    expect(h.refreshThreads).toHaveBeenCalledTimes(1);
+    // 批内 5 条合并 1 次 + turn/completed 自身直通路径 1 次（分别属于两个应用单元）。
+    expect(h.schedulePersist.mock.calls.map((c) => c[0])).toEqual(["t1", "t1"]);
+  });
+
+  it("flushes queued deltas synchronously before an approval request", () => {
+    const manual = manualScheduler();
+    const h = coalesceHarness({ scheduler: manual.scheduler });
+    const order = recordApplyOrder(h.store, "apply:");
+    const realSetApproval = h.store.setApproval.bind(h.store);
+    vi.spyOn(h.store, "setApproval").mockImplementation((r) => {
+      order.push("approval");
+      realSetApproval(r);
+    });
+
+    for (let i = 0; i < 3; i += 1) {
+      h.handlers.notification!(delta("a1", `x${i}`));
+    }
+    expect(order).toEqual([]);
+    expect(manual.pending).toHaveLength(1);
+
+    h.handlers.approval!({
+      id: "req-1",
+      params: {
+        thread_id: "t1",
+        turn_id: "turn-1",
+        request_id: 1,
+        tool_name: "bash",
+        tool_input: {},
+        prefix_suggestion: null,
+        kind: "Normal",
+      },
+    });
+
+    expect(order).toEqual([
+      "apply:item/delta",
+      "apply:item/delta",
+      "apply:item/delta",
+      "approval",
+    ]);
+    expect(manual.pending).toHaveLength(0);
+    expect(h.store.peek("t1")!.approval?.id).toBe("req-1");
+    expect(h.store.peek("t1")!.session.items).toEqual([
+      { type: "agentMessage", id: "a1", text: "x0x1x2" },
+    ]);
+  });
+
+  it("drops queued deltas and cancels the pending frame when the connection exits", () => {
+    const manual = manualScheduler();
+    // 留住原始回调引用，模拟「已取消但迟到」的帧回调仍被调用：必须被 token 守卫丢弃。
+    const lateCallbacks: Array<() => void> = [];
+    const scheduler: FlushScheduler = (flush) => {
+      lateCallbacks.push(flush);
+      return manual.scheduler(flush);
+    };
+    const h = coalesceHarness({ scheduler });
+
+    h.handlers.notification!(delta("a1", "stale"));
+    expect(manual.pending).toHaveLength(1);
+
+    h.handlers.status!({ state: "exited" });
+
+    expect(manual.pending).toHaveLength(0);
+    expect(h.clientDispose).toHaveBeenCalledTimes(1);
+    for (const cb of lateCallbacks) cb();
+    expect(h.store.peek("t1")).toBeUndefined();
+    expect(h.batch).not.toHaveBeenCalled();
+  });
+
+  it("schedules persistence once per distinct thread in a batch", () => {
+    const manual = manualScheduler();
+    const h = coalesceHarness({ scheduler: manual.scheduler });
+
+    h.handlers.notification!(delta("a1", "x", "t1"));
+    h.handlers.notification!(delta("b1", "y", "t2"));
+    h.handlers.notification!(delta("a1", "z", "t1"));
+    h.handlers.notification!(delta("b1", "w", "t2"));
+    h.handlers.notification!(delta("a1", "!", "t1"));
+    expect(h.schedulePersist).not.toHaveBeenCalled();
+
+    manual.runPending();
+
+    expect(h.batch).toHaveBeenCalledTimes(1);
+    // 按首次出现顺序去重：t1 先于 t2。
+    expect(h.schedulePersist.mock.calls.map((c) => c[0])).toEqual(["t1", "t2"]);
+    expect(h.store.peek("t1")!.session.items).toEqual([
+      { type: "agentMessage", id: "a1", text: "xz!" },
+    ]);
+    expect(h.store.peek("t2")!.session.items).toEqual([
+      { type: "agentMessage", id: "b1", text: "yw" },
+    ]);
+  });
+
+  it("flushes once when a non-coalescible notification arrives", () => {
+    const manual = manualScheduler();
+    const h = coalesceHarness({ scheduler: manual.scheduler });
+    const order = recordApplyOrder(h.store);
+
+    h.handlers.notification!(delta("a1", "a"));
+    h.handlers.notification!(delta("a1", "b"));
+    h.handlers.notification!(delta("a1", "c"));
+    expect(manual.pending).toHaveLength(1);
+
+    h.handlers.notification!({
+      method: "thread/notice",
+      params: { thread_id: "t1", level: "Info", text: "提示" },
+    });
+
+    expect(h.batch).toHaveBeenCalledTimes(1);
+    expect(manual.pending).toHaveLength(0);
+    expect(order).toEqual([
+      "item/delta",
+      "item/delta",
+      "item/delta",
+      "thread/notice",
+    ]);
+
+    // 队列已空：再来一条非合批通知不会多开一次 batch。
+    h.handlers.notification!({
+      method: "thread/notice",
+      params: { thread_id: "t1", level: "Info", text: "第二条" },
+    });
+    expect(h.batch).toHaveBeenCalledTimes(1);
+    expect(order).toHaveLength(5);
+  });
+
+  it("applies coalescible notifications synchronously under the default vitest scheduler", () => {
+    // App.test.tsx 有大量「派发 delta 后立刻断言 DOM」的同步契约（spec §3.3）。
+    const flushed = vi.fn();
+    const cancel = defaultFlushScheduler()(flushed);
+    expect(flushed).toHaveBeenCalledTimes(1);
+    cancel();
+
+    const h = coalesceHarness();
+    h.handlers.notification!(delta("a1", "he"));
+    h.handlers.notification!(delta("a1", "llo"));
+    expect(h.store.peek("t1")!.session.items).toEqual([
+      { type: "agentMessage", id: "a1", text: "hello" },
+    ]);
+  });
+});
+
+describe("NotificationCoalescer", () => {
+  it("flushes in arrival order and ignores cancelled callbacks", () => {
+    const manual = manualScheduler();
+    const batches: Notification[][] = [];
+    const coalescer = new NotificationCoalescer(
+      (batch) => batches.push([...batch]),
+      manual.scheduler,
+    );
+    const n1 = delta("a1", "1");
+    const n2 = delta("a1", "2");
+
+    coalescer.push(n1);
+    coalescer.push(n2);
+    expect(coalescer.hasPending).toBe(true);
+    expect(batches).toEqual([]);
+
+    coalescer.flush();
+    expect(batches).toEqual([[n1, n2]]);
+    expect(coalescer.hasPending).toBe(false);
+
+    // 帧已手动排空后，之前挂起的回调再被触发不得重复应用。
+    manual.runPending();
+    expect(batches).toHaveLength(1);
+  });
+
+  it("dispose drops the queue and ignores a late frame callback", () => {
+    const late: Array<() => void> = [];
+    const scheduler: FlushScheduler = (flush) => {
+      late.push(flush);
+      return () => {};
+    };
+    const batches: Notification[][] = [];
+    const coalescer = new NotificationCoalescer(
+      (batch) => batches.push([...batch]),
+      scheduler,
+    );
+
+    coalescer.push(delta("a1", "1"));
+    coalescer.dispose();
+    expect(coalescer.hasPending).toBe(false);
+    // dispose 之后迟到的 push 也不得重新入队。
+    coalescer.push(delta("a1", "2"));
+    expect(coalescer.hasPending).toBe(false);
+    for (const cb of late) cb();
+    expect(batches).toEqual([]);
+  });
+
+  it("drops the previous connection's pending frame when the same slot is rewired", () => {
+    const manual = manualScheduler();
+    const h = coalesceHarness({ scheduler: manual.scheduler });
+
+    h.handlers.notification!(delta("a1", "stale"));
+    expect(manual.pending).toHaveLength(1);
+
+    // 同槽位换一条新连接（重连）：上一条连接的队列必须作废。
+    const replacement = {
+      request: vi.fn().mockResolvedValue({}),
+      onNotification: () => () => {},
+      onApproval: () => () => {},
+      onStatus: () => () => {},
+    };
+    h.router(replacement as unknown as RpcClient, LOCAL_SLOT);
+
+    expect(manual.pending).toHaveLength(0);
+    expect(h.store.peek("t1")).toBeUndefined();
+    expect(h.batch).not.toHaveBeenCalled();
+  });
+
+  it("exposes exactly the streaming incremental methods as coalescible", () => {
+    expect([...COALESCIBLE_METHODS].sort()).toEqual([
+      "item/delta",
+      "item/updated",
+      "thread/reasoningDelta",
     ]);
   });
 });

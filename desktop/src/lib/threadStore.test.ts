@@ -607,32 +607,53 @@ describe("applyNotification: list-level notifications without a thread_id", () =
 });
 
 describe("ThreadStore reactivity", () => {
-  it("increments global and per-thread versions on mutations", () => {
+  it("keeps legacy global version/subscribe on drafts but isolates thread and summary channels", () => {
     const store = new ThreadStore();
     const globalSpy = vi.fn();
     const t1Spy = vi.fn();
     const t2Spy = vi.fn();
+    const summarySpy = vi.fn();
+    const draftSpy = vi.fn();
 
     const unsubGlobal = store.subscribe(globalSpy);
     const unsubT1 = store.subscribeThread("t1", t1Spy);
     const unsubT2 = store.subscribeThread("t2", t2Spy);
+    store.subscribeSummary(summarySpy);
+    store.subscribeDraft("t1", draftSpy);
 
     const v0 = store.getVersion();
+    const s0 = store.getSummaryVersion();
     const t1v0 = store.getThreadVersion("t1");
+    const d1v0 = store.getDraftVersion("t1");
 
     store.setDraft("t1", "hello");
+    // Backward compatibility: the legacy global channel still fires on every write.
     expect(store.getVersion()).toBe(v0 + 1);
-    expect(store.getThreadVersion("t1")).toBe(t1v0 + 1);
     expect(globalSpy).toHaveBeenCalledTimes(1);
-    expect(t1Spy).toHaveBeenCalledTimes(1);
+    // The fine-grained channels: only the target thread's draft channel moved.
+    expect(store.getThreadVersion("t1")).toBe(t1v0);
+    expect(store.getSummaryVersion()).toBe(s0);
+    expect(store.getDraftVersion("t1")).toBe(d1v0 + 1);
+    expect(draftSpy).toHaveBeenCalledTimes(1);
+    expect(t1Spy).toHaveBeenCalledTimes(0);
     expect(t2Spy).toHaveBeenCalledTimes(0);
+    expect(summarySpy).toHaveBeenCalledTimes(0);
+
+    // A status/structural mutation is a summary-scope change: it bumps the
+    // target thread's content version too, so existing thread subscribers see it.
+    store.setStatus("t1", "running");
+    expect(store.getThreadVersion("t1")).toBe(t1v0 + 1);
+    expect(t1Spy).toHaveBeenCalledTimes(1);
+    expect(store.getSummaryVersion()).toBe(s0 + 1);
+    expect(summarySpy).toHaveBeenCalledTimes(1);
 
     unsubGlobal();
     unsubT1();
     unsubT2();
     store.setDraft("t1", "world");
-    expect(globalSpy).toHaveBeenCalledTimes(1);
+    expect(globalSpy).toHaveBeenCalledTimes(2);
     expect(t1Spy).toHaveBeenCalledTimes(1);
+    expect(draftSpy).toHaveBeenCalledTimes(2);
   });
 
   it("coalesces notifications inside nested batch()", () => {
@@ -643,10 +664,10 @@ describe("ThreadStore reactivity", () => {
     store.subscribeThread("t1", t1Spy);
 
     const ret = store.batch(() => {
-      store.setDraft("t1", "a");
+      store.setStatus("t1", "running");
       store.batch(() => {
-        store.setDraft("t1", "b");
-        store.setDraft("t2", "c");
+        store.setStatus("t1", "idle");
+        store.setStatus("t2", "running");
       });
       expect(globalSpy).toHaveBeenCalledTimes(0);
       expect(t1Spy).toHaveBeenCalledTimes(0);
@@ -926,7 +947,7 @@ describe("draft inline links", () => {
     const l = link("l1", 3, 6, "文档");
     store.setDraftState("t1", "请看 @文档 吧", [l]);
     const spy = vi.fn();
-    store.subscribeThread("t1", spy);
+    store.subscribeDraft("t1", spy);
     store.setDraftState("t1", "请看 @文档 吧", [{ ...l }]);
     expect(spy).toHaveBeenCalledTimes(0);
   });
@@ -936,7 +957,7 @@ describe("draft inline links", () => {
     const text = "请看 @文档 吧";
     store.setDraftState("t1", text, [link("l1", 3, 6, "文档")]);
     const spy = vi.fn();
-    store.subscribeThread("t1", spy);
+    store.subscribeDraft("t1", spy);
     store.setDraftState("t1", text, []);
     expect(spy).toHaveBeenCalledTimes(1);
     expect(store.view("t1").draftLinks).toEqual([]);
@@ -975,7 +996,7 @@ describe("draft inline links", () => {
     const text = "请看 @文档 吧";
     store.setDraftState("t1", text, [link("l1", 3, 6, "文档")]);
     const spy = vi.fn();
-    store.subscribeThread("t1", spy);
+    store.subscribeDraft("t1", spy);
     store.setDraft("t1", text);
     expect(spy).toHaveBeenCalledTimes(0);
   });
@@ -1205,5 +1226,144 @@ describe("live turn notifications protect status from stale snapshots", () => {
 
     store.seed([summary("t1", "running")]);
     expect(store.view("t1").status).toBe("idle");
+  });
+});
+
+/**
+ * Tiered subscription channels (spec §2.1): the summary channel powers App's
+ * list/badge/status reads, the per-thread channel powers ChatView, and the draft
+ * channel powers the composer. High-frequency text/draft writes must not leak
+ * into the summary channel; content deltas must not leak into the summary
+ * channel either.
+ */
+describe("ThreadStore tiered channels", () => {
+  const delta = (id: string, itemId: string, text: string): Notification => ({
+    method: "item/delta",
+    params: { thread_id: id, item_id: itemId, delta: text },
+  });
+  const reasoningDelta = (id: string, text: string): Notification => ({
+    method: "thread/reasoningDelta",
+    params: { thread_id: id, text, kind: "Content" },
+  });
+
+  it("does not bump summaryVersion on item/reasoning deltas or drafts", () => {
+    const store = new ThreadStore();
+    const summarySpy = vi.fn();
+    const summaryUnsub = store.subscribeSummary(summarySpy);
+    store.view("t1");
+    const v0 = store.getSummaryVersion();
+
+    store.applyNotification(delta("t1", "a1", "hello"));
+    store.applyNotification(reasoningDelta("t1", "thinking"));
+    store.setDraft("t1", "typing");
+    store.setDraftState("t1", "typing more", []);
+
+    expect(store.getSummaryVersion()).toBe(v0);
+    expect(summarySpy).toHaveBeenCalledTimes(0);
+    summaryUnsub();
+  });
+
+  it("bumps summaryVersion on status, selection, and turn completion", () => {
+    const store = new ThreadStore();
+    const summarySpy = vi.fn();
+    store.subscribeSummary(summarySpy);
+    const v0 = store.getSummaryVersion();
+
+    store.setStatus("t1", "running");
+    expect(store.getSummaryVersion()).toBe(v0 + 1);
+    expect(summarySpy).toHaveBeenCalledTimes(1);
+
+    store.select("t1");
+    expect(store.getSummaryVersion()).toBe(v0 + 2);
+    expect(summarySpy).toHaveBeenCalledTimes(2);
+
+    store.applyNotification({
+      method: "turn/completed",
+      params: { thread_id: "t1", turn_id: "u1", status: "completed" },
+    });
+    expect(store.getSummaryVersion()).toBe(v0 + 3);
+    expect(summarySpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("emits delta as content scope: thread listeners fire, summary does not", () => {
+    const store = new ThreadStore();
+    const summarySpy = vi.fn();
+    const threadSpy = vi.fn();
+    store.subscribeSummary(summarySpy);
+    store.subscribeThread("t1", threadSpy);
+    store.view("t1");
+
+    const s0 = store.getSummaryVersion();
+    const t0 = store.getThreadVersion("t1");
+    store.applyNotification(delta("t1", "a1", "hello"));
+    expect(threadSpy).toHaveBeenCalledTimes(1);
+    expect(store.getThreadVersion("t1")).toBe(t0 + 1);
+    expect(store.getSummaryVersion()).toBe(s0);
+    expect(summarySpy).toHaveBeenCalledTimes(0);
+
+    store.applyNotification(reasoningDelta("t1", "think"));
+    expect(threadSpy).toHaveBeenCalledTimes(2);
+    expect(store.getThreadVersion("t1")).toBe(t0 + 2);
+    expect(store.getSummaryVersion()).toBe(s0);
+    expect(summarySpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("draft listener only notifies the target thread and leaves thread version untouched", () => {
+    const store = new ThreadStore();
+    const summarySpy = vi.fn();
+    const t1DraftSpy = vi.fn();
+    const t2DraftSpy = vi.fn();
+    const t1ThreadSpy = vi.fn();
+    store.subscribeSummary(summarySpy);
+    store.subscribeDraft("t1", t1DraftSpy);
+    store.subscribeDraft("t2", t2DraftSpy);
+    store.subscribeThread("t1", t1ThreadSpy);
+
+    const s0 = store.getSummaryVersion();
+    const t1v0 = store.getThreadVersion("t1");
+    const d1v0 = store.getDraftVersion("t1");
+
+    store.setDraft("t1", "hello");
+    expect(t1DraftSpy).toHaveBeenCalledTimes(1);
+    expect(t2DraftSpy).toHaveBeenCalledTimes(0);
+    expect(store.getDraftVersion("t1")).toBe(d1v0 + 1);
+    expect(store.getThreadVersion("t1")).toBe(t1v0);
+    expect(t1ThreadSpy).toHaveBeenCalledTimes(0);
+    expect(store.getSummaryVersion()).toBe(s0);
+    expect(summarySpy).toHaveBeenCalledTimes(0);
+
+    store.setDraftState("t2", "other", []);
+    expect(t1DraftSpy).toHaveBeenCalledTimes(1);
+    expect(t2DraftSpy).toHaveBeenCalledTimes(1);
+    expect(store.getDraftVersion("t1")).toBe(d1v0 + 1);
+  });
+
+  it("batch flushes summary and draft channels once and keeps delta content-only", () => {
+    const store = new ThreadStore();
+    const summarySpy = vi.fn();
+    const t1ThreadSpy = vi.fn();
+    const t1DraftSpy = vi.fn();
+    store.subscribeSummary(summarySpy);
+    store.subscribeThread("t1", t1ThreadSpy);
+    store.subscribeDraft("t1", t1DraftSpy);
+    store.view("t1");
+
+    const s0 = store.getSummaryVersion();
+    const t0 = store.getThreadVersion("t1");
+    const d0 = store.getDraftVersion("t1");
+    store.batch(() => {
+      store.applyNotification(delta("t1", "a1", "a"));
+      store.applyNotification(delta("t1", "a1", "b"));
+      store.setDraft("t1", "typed");
+      store.setDraft("t1", "typed!");
+      store.setStatus("t1", "running");
+    });
+
+    expect(summarySpy).toHaveBeenCalledTimes(1);
+    expect(store.getSummaryVersion()).toBe(s0 + 1);
+    expect(t1ThreadSpy).toHaveBeenCalledTimes(1);
+    expect(store.getThreadVersion("t1")).toBe(t0 + 1);
+    expect(t1DraftSpy).toHaveBeenCalledTimes(1);
+    expect(store.getDraftVersion("t1")).toBe(d0 + 1);
   });
 });

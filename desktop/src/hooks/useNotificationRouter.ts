@@ -55,6 +55,153 @@ type SessionState = ReturnType<typeof useSessionState>;
 type ProcessState = ReturnType<typeof useProcessState>;
 
 /**
+ * 高频流式通知：同一帧内到达的这些帧可以合并成一次 `store.batch` 应用（spec §2.2）。
+ *
+ * 只收「纯增量、彼此不可乱序」的帧。任何不在集合里的通知都是 FIFO 屏障：
+ * 到达时先把已排队的 delta 同步排空，再处理它自己——`item/delta` 绝不会晚于
+ * 对应的 `item/completed` / `turn/completed` 应用（spec §3 不变量 1）。
+ */
+export const COALESCIBLE_METHODS: ReadonlySet<string> = new Set([
+  "item/delta",
+  "thread/reasoningDelta",
+  "item/updated",
+]);
+
+/**
+ * 调度一次 flush；返回取消函数。
+ *
+ * 生产路径是 `requestAnimationFrame`（无 rAF 时退回 `queueMicrotask`）；单测
+ * 注入手动调度器以确定性地控制「帧」何时推进。
+ */
+export type FlushScheduler = (flush: () => void) => () => void;
+
+/** rAF 调度：每帧至多一次 flush，天然与渲染同频。 */
+export const rafFlushScheduler: FlushScheduler = (flush) => {
+  const id = requestAnimationFrame(() => flush());
+  return () => cancelAnimationFrame(id);
+};
+
+/** 无 rAF 环境的兜底：微任务排空（仍合并同一同步块里连续到达的帧）。 */
+export const microtaskFlushScheduler: FlushScheduler = (flush) => {
+  let cancelled = false;
+  queueMicrotask(() => {
+    if (!cancelled) flush();
+  });
+  return () => {
+    cancelled = true;
+  };
+};
+
+/**
+ * 默认调度器。
+ *
+ * Vitest（jsdom）下 rAF 由测试时钟控制，而既有 `App.test.tsx` 有大量「派发
+ * delta 后立刻断言 DOM」的同步契约；测试环境因此默认同步排空（spec §3.3）。
+ * 需要验证合帧语义的单测显式注入手动调度器（{@link FlushScheduler}），不依赖
+ * 这个默认行为。
+ */
+export function defaultFlushScheduler(): FlushScheduler {
+  if (typeof import.meta !== "undefined" && import.meta.env?.MODE === "test") {
+    return (flush) => {
+      flush();
+      return () => {};
+    };
+  }
+  if (typeof requestAnimationFrame === "function") return rafFlushScheduler;
+  return microtaskFlushScheduler;
+}
+
+/**
+ * 流式通知的帧合并队列（spec §2.2）。
+ *
+ * - `push` 把可合批通知排进队列，并在尚未挂起时调度一次 flush；
+ * - `flush` 同步作废挂起的调度并排空队列（非合批帧到达前调用，保证 FIFO）；
+ * - `dispose` 作废挂起的调度并丢弃队列（连接已死/被替换时用）。
+ */
+export class NotificationCoalescer {
+  private queue: Notification[] = [];
+  private pendingCancel: (() => void) | null = null;
+  private token = 0;
+  private disposed = false;
+
+  constructor(
+    private readonly applyBatch: (batch: readonly Notification[]) => void,
+    private readonly scheduler: FlushScheduler = defaultFlushScheduler(),
+  ) {}
+
+  /** 是否有尚未应用的排队通知。 */
+  get hasPending(): boolean {
+    return this.queue.length > 0;
+  }
+
+  push(n: Notification): void {
+    // 已作废的连接（被替换/已退出）不得再入队：否则迟到帧会重新挂起一帧并
+    // 在 dispose 之后落地。
+    if (this.disposed) return;
+    this.queue.push(n);
+    if (this.pendingCancel !== null) return;
+    this.schedule();
+  }
+
+  private schedule(): void {
+    const token = ++this.token;
+    let ranSync = false;
+    const cancel = this.scheduler(() => {
+      // 已被 flush/dispose 作废的陈旧回调：忽略。
+      if (this.token !== token) return;
+      ranSync = true;
+      this.pendingCancel = null;
+      this.drain();
+    });
+    // 同步调度器（测试环境默认）会在 scheduler 返回前就跑完回调；此时不能把
+    // 取消句柄写回 pendingCancel，否则后续 push 会误以为仍有挂起帧。
+    if (!ranSync) this.pendingCancel = cancel;
+  }
+
+  /** 同步排空队列：作废挂起调度后按到达顺序把全部排队帧交给 `applyBatch`。 */
+  flush(): void {
+    this.invalidateScheduled();
+    this.drain();
+  }
+
+  /** 作废挂起调度并丢弃队列（死连接/被替换的旧连接）。 */
+  dispose(): void {
+    this.disposed = true;
+    this.invalidateScheduled();
+    this.queue = [];
+  }
+
+  private invalidateScheduled(): void {
+    this.token += 1;
+    const cancel = this.pendingCancel;
+    this.pendingCancel = null;
+    if (cancel !== null) cancel();
+  }
+
+  private drain(): void {
+    if (this.queue.length === 0) return;
+    const batch = this.queue;
+    this.queue = [];
+    this.applyBatch(batch);
+  }
+}
+
+/**
+ * 这条通知应排哪条会话的内容落盘；`null` = 不需要排（无 `thread_id`，或仅有的
+ * 两条纯元数据通知——标题/标签在上方已提前返回）。
+ */
+function persistThreadId(n: Notification): string | null {
+  if (!("thread_id" in n.params)) return null;
+  if (
+    n.method === "thread/readStateChanged" ||
+    n.method === "thread/delegationStatus/updated"
+  ) {
+    return null;
+  }
+  return n.params.thread_id;
+}
+
+/**
  * 通知/审批/状态回调的**全部**接线（原 `App.tsx` 巨型 effect 内 `wireClient`，
  * 221 行，L1727–L1945）。
  *
@@ -146,6 +293,13 @@ export interface NotificationRouterDeps {
     store: InferenceTelemetryStore;
     enabled: () => boolean;
   };
+  /**
+   * 流式帧的 flush 调度器（spec §2.2 的可注入接缝）。
+   *
+   * 省略时走 {@link defaultFlushScheduler}：生产用 rAF（无 rAF 退回微任务），
+   * Vitest 下同步排空以保既有同步契约。单测注入手动调度器以确定性推进「帧」。
+   */
+  flushScheduler?: FlushScheduler;
 }
 
 export function createNotificationRouter(deps: NotificationRouterDeps) {
@@ -186,9 +340,57 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
    * 后续正文全被误判成非遥测帧。
    */
   const agentMessageIdsByThread = new Map<string, Set<string>>();
+  /**
+   * 每条连接（按槽位）当前的合并队列。
+   *
+   * 队列必须是**每条连接一份**：旧连接被替换（重连/换槽位）时它的挂起帧必须
+   * 连同队列一起作废，否则旧帧会在新连接建立后才落地（内容重复/陈旧）。按槽位
+   * 记还让「换掉某个槽位的客户端」能顺手摘掉上一条连接的队列。
+   */
+  const coalescersBySlot = new Map<Slot, NotificationCoalescer>();
 
   return (client: RpcClient, slot: Slot = LOCAL_SLOT) => {
-      client.onNotification((n) => {
+    // 上一条连接（同槽位）若还有挂起的流式帧，先作废：它已经不代表当前连接。
+    coalescersBySlot.get(slot)?.dispose();
+
+    /**
+     * 把一帧内排队的流式通知合并成**一次** `store.batch` 应用。
+     *
+     * 批内按到达顺序 `applyNotification`，并合并同一 `thread_id` 的
+     * `schedulePersist`（每批每个 thread 至多一次）。批里只可能是
+     * {@link COALESCIBLE_METHODS} 的纯增量帧——`turn/completed` / `item/*` 这类
+     * 带额外副作用的边界帧是 FIFO 屏障，先排空队列再走直通路径，不会进这里。
+     */
+    const applyBatch = (batch: readonly Notification[]) => {
+      const persistThreads: string[] = [];
+      const seenPersist = new Set<string>();
+      store.batch(() => {
+        for (const n of batch) {
+          store.applyNotification(n);
+          const threadId = persistThreadId(n);
+          if (threadId !== null && !seenPersist.has(threadId)) {
+            seenPersist.add(threadId);
+            persistThreads.push(threadId);
+          }
+        }
+        for (const threadId of persistThreads) {
+          schedulePersist(threadId);
+        }
+      });
+    };
+
+    const coalescer = new NotificationCoalescer(
+      applyBatch,
+      deps.flushScheduler ?? defaultFlushScheduler(),
+    );
+    coalescersBySlot.set(slot, coalescer);
+
+    client.onNotification((n) => {
+      // 非合批帧是 FIFO 屏障：先把已经排队的流式帧同步排空，再处理它自己。
+      // 放在最前（先于任何副作用分支）是为了「`item/delta` 绝不晚于对应的
+      // `item/completed` / `turn/completed` 应用」这一不变量（spec §3 不变量 1）。
+      // 可合批帧本身不在此列——它只排队，等帧触发时合并应用。
+      if (!COALESCIBLE_METHODS.has(n.method)) coalescer.flush();
         // 旁支帧先按**连接身份**路由，再做视图归属判定。
         //
         // 顺序反了会有具体后果：`ownsThreadView` 只让活动槽位写视图，而旁支
@@ -561,6 +763,13 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           setTagOverrides(n.params.tag_names ?? {});
           return;
         }
+        // 可合批的流式帧：排进队列，由帧调度器合并成一次 store.batch 应用。
+        // 走到这里之前的副作用（续命、遥测、agentMessageIds 记账）已经同步按
+        // 到达顺序发生；store 写入与落盘调度交给批，保证合帧不多次重渲染。
+        if (COALESCIBLE_METHODS.has(n.method)) {
+          coalescer.push(n);
+          return;
+        }
         // 按 thread_id 路由:后台 thread 的流式输出照常累积,切回去即最新。
         //
         // `ThreadStore.applyNotification` 自己在**真有可见变化**时 `emit`，故这里
@@ -595,6 +804,9 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         if (n.method === "turn/completed") void sess.refreshThreads();
       });
       client.onApproval((r) => {
+        // 审批是 FIFO 屏障：先把该连接上排队的流式帧同步排空，再登记审批，
+        // 保证 delta 不会晚于其后的审批/状态边界落地。
+        coalescer.flush();
         // 审批绑定来源槽位：`respond` 必须回到**发出它的那条连接**。审批 id 只在
         // 那条 app-server 里有意义，发到别的槽位是一个必然被拒的请求（甚至可能
         // 撞上另一个槽位里同 id 的请求）。
@@ -645,6 +857,10 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           // `app-server://message` 是全局事件名，宿主拉起新侧车后，陈旧监听照样
           // 会收到新进程的帧——不摘掉就会与重连后的新客户端各应用一遍（逐字流
           // 重复，直到 item/completed 按 id 整条替换才"收敛"）。
+          // 同一时刻作废这条连接的合并队列：挂起的 rAF 若还在，会把死连接上
+          // 积压的 delta 在重连后才落地（陈旧帧/重复内容）。
+          coalescer.dispose();
+          if (coalescersBySlot.get(slot) === coalescer) coalescersBySlot.delete(slot);
           client.dispose();
           // 下面几项（listSynced / warm / pushStatuses / subWindow / toppedUp /
           // scheduleReconnect）全部描述**活动槽位**的当前视图与重连器。非活动

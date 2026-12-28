@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 
 /**
@@ -141,6 +141,42 @@ describe("useTranscriptScroll: owner 稳定性", () => {
     rerender({ key: "t2" });
     // 新会话默认跟随（冷会话打开时落在最新内容上，除非有入场锚点）。
     expect(result.current.isFollowing()).toBe(true);
+  });
+});
+
+describe("useTranscriptScroll: 贴底 O(1) 快路径", () => {
+  it("仍在跟随且无锚点时 planLayout 不逐行读几何；放弃跟随后恢复完整测量", () => {
+    const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "t1" }));
+    const { el, state } = mount(result.current, {
+      scrollHeight: 6000,
+      clientHeight: 400,
+      scrollTop: 5600,
+    });
+    const rectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect");
+    for (const id of ["m-100", "m-101", "m-102"]) {
+      const row = document.createElement("div");
+      row.dataset.itemId = id;
+      el.appendChild(row);
+    }
+
+    rectSpy.mockClear();
+    act(() => {
+      result.current.planLayout();
+    });
+    // 跟随中不需要任何锚点几何：不逐行测量（只读 scrollHeight/scrollTop）。
+    expect(rectSpy).not.toHaveBeenCalled();
+    expect(state.scrollTop).toBe(5600);
+
+    // 放弃跟随（用户在阅读）：之后必须回到完整几何路径，才能做锚点位移纠正。
+    act(() => {
+      result.current.releaseFollow();
+    });
+    rectSpy.mockClear();
+    act(() => {
+      result.current.planLayout();
+    });
+    expect(rectSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+    rectSpy.mockRestore();
   });
 });
 
@@ -285,6 +321,85 @@ describe("useTranscriptScroll: 上滑防颤抖与 ResizeObserver 增量观察", 
       rerender({ tick: 3 });
       expect(unobserveCalls).toContain(row);
       expect(disconnectCount).toBe(disconnectAfterFirst);
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      globalThis.requestAnimationFrame = origRAF;
+    }
+  });
+
+  it("传入 windowSignature 时仅签名变化才同步观察集合（纯文本重渲染不重扫 DOM）", () => {
+    const origRO = globalThis.ResizeObserver;
+    const origRAF = globalThis.requestAnimationFrame;
+    const observeCalls: Element[] = [];
+    let roCallback: ResizeObserverCallback | null = null;
+    class FakeRO implements ResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        roCallback = cb;
+      }
+      observe(target: Element) {
+        observeCalls.push(target);
+        roCallback?.(
+          [
+            {
+              target,
+              contentRect: { height: 100, width: 600 } as DOMRectReadOnly,
+            } as unknown as ResizeObserverEntry,
+          ],
+          this,
+        );
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = FakeRO;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      const { result, rerender } = renderHook(
+        ({
+          textVersion,
+          structuralVersion,
+        }: {
+          textVersion: number;
+          structuralVersion: number;
+        }) => {
+          void textVersion;
+          return useTranscriptScroll({
+            ownerKey: "t1",
+            windowSignature: ["t1", 0, 10, structuralVersion],
+          });
+        },
+        { initialProps: { textVersion: 0, structuralVersion: 1 } },
+      );
+      const { el } = mount(result.current, {
+        scrollHeight: 3000,
+        clientHeight: 400,
+        scrollTop: 500,
+      });
+      const row = document.createElement("div");
+      row.dataset.itemId = "m-1";
+      el.appendChild(row);
+
+      // 纯文本 delta：textVersion 变、窗口签名不变 → 不重扫 DOM，新行不被 observe。
+      rerender({ textVersion: 1, structuralVersion: 1 });
+      rerender({ textVersion: 2, structuralVersion: 1 });
+      expect(observeCalls).not.toContain(row);
+
+      // 结构变化（签名变）→ 同步观察集合，新行被 observe。
+      rerender({ textVersion: 3, structuralVersion: 2 });
+      expect(observeCalls).toContain(row);
+
+      // 之后再次纯文本重渲染：又挂载的新行不重扫，直到下次签名变化。
+      const row2 = document.createElement("div");
+      row2.dataset.itemId = "m-2";
+      el.appendChild(row2);
+      rerender({ textVersion: 4, structuralVersion: 2 });
+      expect(observeCalls).not.toContain(row2);
+      rerender({ textVersion: 5, structuralVersion: 3 });
+      expect(observeCalls).toContain(row2);
     } finally {
       globalThis.ResizeObserver = origRO;
       globalThis.requestAnimationFrame = origRAF;

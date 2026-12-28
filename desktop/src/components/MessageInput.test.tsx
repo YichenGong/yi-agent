@@ -2126,4 +2126,124 @@ describe("MessageInput auto-grow", () => {
     expect(textarea.style.height).toBe("210px");
     expect(mirror.style.height).toBe("210px");
   });
+
+  it("单行短文本且宽度未变时跳过 style.height=auto 强制重排", () => {
+    // 每次击键都用 `style.height = "auto"` 强制同步布局是输入框的日常卡顿源。
+    // 稳定在原生 rows 高度的单行短文本在宽度未变时无需重排：直接保持高度。
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: 900,
+    });
+    const baseProps = {
+      turnActive: false,
+      onSend: vi.fn().mockResolvedValue(true),
+      onInterrupt: vi.fn(),
+      mode: "normal" as const,
+      onModeChange: vi.fn(),
+      onSlashCommand: vi.fn().mockResolvedValue(true),
+      onDraftChange: vi.fn(),
+      attachments: [],
+      onPickAttachments: vi.fn(),
+      onRemoveAttachment: vi.fn(),
+      call: vi.fn().mockResolvedValue({}),
+    };
+
+    const { rerender } = render(<MessageInput {...baseProps} value="a" variant="chat" />);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    // 给一个真实宽度：jsdom 无布局，clientWidth 恒为 0。
+    Object.defineProperty(textarea, "clientWidth", { configurable: true, get: () => 400 });
+    // 让字号可读：保守容量 = floor(内容宽 / 字号) * 3 = floor(400/14)*3 = 84。
+    const styleSpy = vi.spyOn(window, "getComputedStyle").mockReturnValue({
+      fontSize: "14px",
+      lineHeight: "20px",
+      paddingTop: "0",
+      paddingBottom: "0",
+      borderTopWidth: "0",
+      borderBottomWidth: "0",
+      paddingLeft: "0",
+      paddingRight: "0",
+      borderLeftWidth: "0",
+      borderRightWidth: "0",
+    } as unknown as CSSStyleDeclaration);
+    // 入口文本有真实 scrollHeight（完整测量建立基线）。
+    mockTextareaLayout(textarea, 60, 60);
+    rerender(<MessageInput {...baseProps} value="ab" variant="chat" />);
+    expect(textarea.style.height).toBe("");
+    expect(textarea.style.overflowY).toBe("hidden");
+
+    // 记录此后对 style.height 的写入：短单行增量不应再触发 `"auto"`。
+    let heightWrites: string[] = [];
+    const realStyle = textarea.style;
+    const origDescriptor = Object.getOwnPropertyDescriptor(realStyle, "height");
+    Object.defineProperty(realStyle, "height", {
+      configurable: true,
+      get: () => origDescriptor?.get?.call(realStyle) ?? "",
+      set: (v: string) => {
+        heightWrites.push(v);
+        origDescriptor?.set?.call(realStyle, v);
+      },
+    });
+
+    // 单行短文本继续输入：仍在保守容量内、宽度未变 → 跳过强制重排。
+    rerender(<MessageInput {...baseProps} value="abc" variant="chat" />);
+    rerender(<MessageInput {...baseProps} value="abcd" variant="chat" />);
+    expect(heightWrites).toEqual([]);
+    expect(textarea.style.height).toBe("");
+    expect(styleSpy).toHaveBeenCalled();
+
+    // 含换行 → 必须恢复完整测量（允许写 height）。
+    heightWrites = [];
+    rerender(<MessageInput {...baseProps} value={"abc\ndef"} variant="chat" />);
+    expect(heightWrites.length).toBeGreaterThan(0);
+    expect(heightWrites).toContain("auto");
+    styleSpy.mockRestore();
+  });
+
+  it("宽度变化时必须重新完整测量（短路径失效）", () => {
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: 900,
+    });
+    const baseProps = {
+      turnActive: false,
+      onSend: vi.fn().mockResolvedValue(true),
+      onInterrupt: vi.fn(),
+      mode: "normal" as const,
+      onModeChange: vi.fn(),
+      onSlashCommand: vi.fn().mockResolvedValue(true),
+      onDraftChange: vi.fn(),
+      attachments: [],
+      onPickAttachments: vi.fn(),
+      onRemoveAttachment: vi.fn(),
+      call: vi.fn().mockResolvedValue({}),
+    };
+    let width = 400;
+    const { rerender } = render(<MessageInput {...baseProps} value="a" variant="chat" />);
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    Object.defineProperty(textarea, "clientWidth", { configurable: true, get: () => width });
+    const styleSpy = vi.spyOn(window, "getComputedStyle").mockReturnValue({
+      fontSize: "14px",
+      lineHeight: "20px",
+      paddingTop: "0",
+      paddingBottom: "0",
+      borderTopWidth: "0",
+      borderBottomWidth: "0",
+      paddingLeft: "0",
+      paddingRight: "0",
+      borderLeftWidth: "0",
+      borderRightWidth: "0",
+    } as unknown as CSSStyleDeclaration);
+    mockTextareaLayout(textarea, 60, 60);
+    rerender(<MessageInput {...baseProps} value="ab" variant="chat" />);
+    expect(textarea.style.height).toBe("");
+
+    // 宽度变了（侧栏拖动/窗口缩放）：即使仍是短文本也得重排一次。
+    width = 200;
+    mockTextareaLayout(textarea, 120, 120);
+    rerender(<MessageInput {...baseProps} value="abc" variant="chat" />);
+    expect(textarea.style.height).toBe("120px");
+    styleSpy.mockRestore();
+  });
 });

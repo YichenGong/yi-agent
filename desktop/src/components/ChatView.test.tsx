@@ -1874,6 +1874,54 @@ describe("capture() only measures the mounted window", () => {
   });
 });
 
+describe("ChatView streaming layout measurement is O(1)", () => {
+  it("纯文本流式（仅 textVersion 变化）只对尾部节点调用 getBoundingClientRect", () => {
+    const list = Array.from({ length: 8 }, (_, i) => ({
+      type: "agentMessage" as const,
+      id: `s${i}`,
+      text: `row ${i}`,
+    })) as Item[];
+    const { container, rerender } = render(
+      <ChatView items={list} threadId="t-stream" textVersion={0} />,
+    );
+    const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 1000 });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 400 });
+    Object.defineProperty(scroller, "scrollTop", { configurable: true, value: 0, writable: true });
+    const rows = Array.from(scroller.querySelectorAll<HTMLElement>("[data-item-id]"));
+    expect(rows.length).toBe(8);
+
+    // 逐行实例计数：不依赖原型 spy（前序测试可能留下自有属性覆盖），
+    // 只记录「这一帧对哪些挂载行真的量了几何」。
+    const measured: string[] = [];
+    rows.forEach((row, i) => {
+      row.getBoundingClientRect = () => {
+        measured.push(row.dataset.itemId ?? "");
+        return {
+          top: i * 100,
+          bottom: i * 100 + 100,
+          height: 100,
+          width: 600,
+          left: 0,
+          right: 600,
+        } as DOMRect;
+      };
+    });
+    // 容器本身也计数，但它不在挂载行集合里。
+    scroller.getBoundingClientRect = () => {
+      measured.push("__scroller__");
+      return { top: 0, bottom: 400, height: 400, width: 600, left: 0, right: 600 } as DOMRect;
+    };
+
+    // 结构与窗口不变，只推进 textVersion（流式 token）。
+    (list[7] as { text: string }).text = "row 7 streamed";
+    rerender(<ChatView items={list} threadId="t-stream" textVersion={1} />);
+
+    // O(1)：只量尾部那一条，不逐行量挂载区。
+    expect(measured).toEqual([rows[rows.length - 1].dataset.itemId]);
+  });
+});
+
 describe("window change compensates scrollTop", () => {
   /**
    * jsdom 不实现布局，`scrollHeight` 恒为 0，因此这里给滚动容器装一对受控的

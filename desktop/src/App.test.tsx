@@ -5,6 +5,7 @@ import { StrictMode } from "react";
 import type { ReactElement } from "react";
 import { CONNECTION_DISCONNECTED_TEXT, ConnectionError } from "./lib/connectionError";
 import { notifyRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
+import { resetNewThreadDefaultsCache } from "./lib/newThreadDefaults";
 
 type Mode = "normal" | "yolo";
 type ThreadSeed = {
@@ -650,6 +651,7 @@ import { FOREGROUND_PROBE_TIMEOUT_MS } from "./hooks/connectionLifecycle";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
 import { restoreTauriHost, stubTauriHost } from "./test/tauriHost";
+import * as appVersionModule from "./lib/appVersion";
 
 const PHONE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
@@ -719,6 +721,7 @@ beforeEach(() => {
   // 主题是全局 DOM 状态，用例间必须清掉，否则首例会污染后续。
   delete document.documentElement.dataset.theme;
   localStorage.clear();
+  resetNewThreadDefaultsCache();
   // 侧栏工作区自 2026-12-09 起**默认收起**，展开态持久化在
   // `EXPANDED_WORKSPACES_STORAGE_KEY`。本文件绝大多数用例断言的是「侧栏里能看到
   // 某条会话行」这类与折叠无关的事，故统一预置为「全部展开」，保持改动前的语义；
@@ -13806,5 +13809,87 @@ describe("App unexpected interruption banner", () => {
     });
     await waitFor(() => expect(requireBanner()).toBeTruthy());
     expect(requireBanner().getAttribute("data-tone")).toBe("error");
+  });
+});
+
+// Task 1（2026-12-28 desktop render/switch perf）：App 只订阅摘要频道。
+//
+// 这两条用例守的是**架构边界**而不是某个 UI 细节：流式 delta 与输入草稿属于
+// 各自会话的细粒度频道，绝不能把整棵 `App → MainLayout` 重渲染一遍（曾经
+// 每个 delta / 每次击键都这样做）。反过来，摘要类变更（`thread/status/updated`）
+// 必须仍能让 App 刷新侧栏徽标。
+//
+// `resolveAppVersion` 在 App 渲染体末尾调用一次且无缓存，故它的调用次数就是
+// App 的渲染次数：比包一层 Profiler 轻，也不会改变组件树。
+describe("App render isolation (summary vs content/draft channels)", () => {
+  it("does not re-render App for streaming deltas or draft keystrokes, but still re-renders on summary changes", async () => {
+    const appRenders = vi.spyOn(appVersionModule, "resolveAppVersion");
+    try {
+      render(<App />);
+      await waitFor(() =>
+        expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      );
+      const notify = (n: unknown) =>
+        act(() => {
+          for (const cb of state.notifHandlers) cb(n);
+        });
+
+      // 先建立对话态：开启项走摘要频道（App 必须为它重渲染一次）。
+      notify({
+        method: "item/started",
+        params: { thread_id: "t1", item: { type: "userMessage", id: "u1", text: "question" } },
+      });
+      notify({
+        method: "item/started",
+        params: { thread_id: "t1", item: { type: "agentMessage", id: "a1", text: "" } },
+      });
+      await waitFor(() => expect(screen.getByText("question")).toBeTruthy());
+
+      const settled = appRenders.mock.calls.length;
+
+      // 流式正文：三条 delta 必须出现在 DOM 里，但 App 一次都不该重渲染。
+      notify({ method: "item/delta", params: { thread_id: "t1", item_id: "a1", delta: "hel" } });
+      notify({ method: "item/delta", params: { thread_id: "t1", item_id: "a1", delta: "lo" } });
+      notify({
+        method: "thread/reasoningDelta",
+        params: { thread_id: "t1", text: "thinking", kind: "Content" },
+      });
+      await waitFor(() => expect(screen.getByText("hello")).toBeTruthy());
+      expect(appRenders.mock.calls.length).toBe(settled);
+
+      // 击键：草稿频道驱动输入框自己更新，App 同样不重渲染。
+      const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "drafting" } });
+      expect(textarea.value).toBe("drafting");
+      expect(appRenders.mock.calls.length).toBe(settled);
+
+      // 摘要类变更（侧栏状态徽标）必须仍能让 App 刷新。
+      notify({ method: "thread/status/updated", params: { thread_id: "t1", status: "running" } });
+      await waitFor(() =>
+        expect(appRenders.mock.calls.length).toBeGreaterThan(settled),
+      );
+    } finally {
+      appRenders.mockRestore();
+    }
+  });
+
+  it("leaves the empty-session home layout once the first content item arrives", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    expect(await screen.findByTestId("home-hero")).toBeTruthy();
+
+    // `item/started` 是结构事件（摘要频道），但首页判定读的是按会话内容频道的
+    // 布尔快照（`useThreadHasContent`）——空会话收到第一条内容后首页必须退场。
+    act(() => {
+      for (const cb of state.notifHandlers)
+        cb({
+          method: "item/started",
+          params: { thread_id: "t1", item: { type: "userMessage", id: "u1", text: "first" } },
+        });
+    });
+    await waitFor(() => expect(screen.queryByTestId("home-hero")).toBeNull());
+    expect(screen.getByText("first")).toBeTruthy();
   });
 });

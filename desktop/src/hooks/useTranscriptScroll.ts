@@ -25,6 +25,15 @@ export interface UseTranscriptScrollArgs {
   onUserScroll?: () => void;
   /** 视口/挂载行尺寸变化时通知外层（重新测量）。 */
   onLayoutChange?: () => void;
+  /**
+   * 挂载窗口签名：条目集合可能变化的输入（`threadId` + `win.start` +
+   * `win.end` + `structuralVersion`）。
+   *
+   * `ResizeObserver` 的观察集合只随它同步——纯文本 delta（`textVersion`）不改
+   * 窗口区间也不改结构，不该每次重渲染全量 `querySelectorAll`。省略时退化为
+   * 每次重渲染同步（未接入窗口的调用方保持旧行为）。
+   */
+  windowSignature?: readonly unknown[];
 }
 
 export interface TranscriptScrollApi {
@@ -99,6 +108,7 @@ export function useTranscriptScroll({
   ownerKey,
   onUserScroll,
   onLayoutChange,
+  windowSignature,
 }: UseTranscriptScrollArgs): TranscriptScrollApi {
   const elRef = useRef<HTMLDivElement | null>(null);
   /**
@@ -181,25 +191,48 @@ export function useTranscriptScroll({
     const coord = coordRef.current;
     if (!el || !coord) return null;
     layoutGenerationRef.current += 1;
-    const { anchor, anchorTop, positions } = readAnchor(el);
+    const maxTop = el.scrollHeight - el.clientHeight;
+    const scrollTop = el.scrollTop;
     const pendingId = coord.pendingRestoreId();
     const readingId = coord.readingAnchorId();
-    const target =
-      pendingId !== null && positions[pendingId] !== undefined
-        ? { itemId: pendingId, top: positions[pendingId] }
-        : null;
-    const readingAnchorTop = readingId !== null ? (positions[readingId] ?? null) : null;
-    const layout: ScrollLayout = {
-      owner: coord.owner,
-      generation: layoutGenerationRef.current,
-      maxTop: el.scrollHeight - el.clientHeight,
-      scrollTop: el.scrollTop,
-      anchor,
-      anchorTop,
-      readingAnchorTop,
-      positions,
-      target,
-    };
+    // **贴底且无锚点的 O(1) 快路径**：`planLayout` 的 §1/§2 都不走，唯一需要的
+    // 几何是 `maxTop` / `scrollTop`。这里若仍调 `readAnchor(el)`，流式每帧都会对
+    // 最多 160 条挂载行逐条 `getBoundingClientRect()`（强制同步布局）；既然跟随
+    // 中没有任何锚点需要比对，直接把坐标留空即可。`lastLayout` 仍由 acceptLayout
+    // 更新，下一次离开贴底会走完整几何路径重新建基线。
+    const needsGeometry = !coord.isFollowing() || pendingId !== null || readingId !== null;
+    let layout: ScrollLayout;
+    if (!needsGeometry) {
+      layout = {
+        owner: coord.owner,
+        generation: layoutGenerationRef.current,
+        maxTop,
+        scrollTop,
+        anchor: null,
+        anchorTop: null,
+        readingAnchorTop: null,
+        positions: null,
+        target: null,
+      };
+    } else {
+      const { anchor, anchorTop, positions } = readAnchor(el);
+      const target =
+        pendingId !== null && positions[pendingId] !== undefined
+          ? { itemId: pendingId, top: positions[pendingId] }
+          : null;
+      const readingAnchorTop = readingId !== null ? (positions[readingId] ?? null) : null;
+      layout = {
+        owner: coord.owner,
+        generation: layoutGenerationRef.current,
+        maxTop,
+        scrollTop,
+        anchor,
+        anchorTop,
+        readingAnchorTop,
+        positions,
+        target,
+      };
+    }
     // **先决策、后记账**：`acceptLayout` 记录的是「上一份几何」，决策要用它之前
     // 的值。反过来（先 accept 再 plan）等于把上一份当场覆盖成这一份，任何
     // 「与上一条消息比位移」的纠正都恒等于 0（实测视口停在 5000 不动）。
@@ -310,7 +343,18 @@ export function useTranscriptScroll({
    * - 粗暴 `disconnect()` + 重新 `observe()` 全部 400 行，会在每次重渲染的下一帧
    *   引发全量初始 `ResizeObserver` 回调，在用户上滑期间不断调度额外 `planLayout()`。
    * 增量 diff 只对新挂载节点 `observe`、对已卸载节点 `unobserve`。
+   *
+   * 依赖：窗口签名（条目集合可能变化的输入）。纯文本 delta 不改签名，不会每次
+   * 重渲染全量 `querySelectorAll`。`mounted` 必须在内：callback ref 挂载节点与
+   * observer 创建发生在那次提交里，签名可能没变但 `observerRef` 刚就位。
+   * 省略 `windowSignature` 时退化为每次重渲染同步（旧行为）。
    */
+  const noSignatureTickRef = useRef(0);
+  noSignatureTickRef.current += 1;
+  const windowKey =
+    windowSignature === undefined
+      ? `every-render:${noSignatureTickRef.current}`
+      : windowSignature.map((v) => String(v)).join("\u0000");
   useEffect(() => {
     const el = elRef.current;
     const observer = observerRef.current;
@@ -335,7 +379,7 @@ export function useTranscriptScroll({
         observed.add(node);
       }
     }
-  });
+  }, [mounted, ownerKey, windowKey]);
 
   return {
     ref,

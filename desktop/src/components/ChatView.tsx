@@ -864,10 +864,76 @@ export function ChatView({
   // `onLayoutChange` 用 ref 转达（hook 内部按 ref 读），所以这里传一个稳定函数。
   const layoutTickRef = useRef<() => void>(() => {});
   const userScrollTickRef = useRef<() => void>(() => {});
+
+  // 未挂载区的高度估算（Spec §4.4 第 1 条）。
+  //
+  // 账本属于**布局归属**而不是组件实例：上一条会话的消息高度对这条毫无意义，
+  // 沿用就会让短会话继承长会话的中位数，切过去的第一屏 spacer 按错误高度预留，
+  // 滚动条比例与跳转位置一起失真（实测换会话后 spacer 仍是 5600px）。
+  // `layoutOwnerKey` 变化即换新账本；旧的那本随闭包被回收，不做全局缓存。
+  const windowBook = useMemo(() => createHeightBook(), [layoutOwnerKey]);
+
+  // 测量当前视口。`elRef` 在下面才声明，但闭包只在 rAF 里执行，那时已赋值。
+  //
+  // 两条口径都在 `measureTranscript` 里钉住：绝对 index 直接读 DOM 属性
+  // （`tail` 不在历史窗口内，旧实现 `window.start + 相对序号` 会把边界比错），
+  // 历史 gap 只由历史区行计算（恒挂的 LiveTail 会把首末挂载行撑到视口内，
+  // 读成「已覆盖」后不再开窗，必须切走再切回才补上）。
+  const measureVisible = useCallback((): WindowMeasurement | null => {
+    const el = elRef.current;
+    // 未布局（jsdom、首帧、`scrollHeight` 为 0）时返回 null：`nextWindow` 会保持
+    // 跟随且不翻页。这条守卫同时让测试能确定地断言首屏条数。
+    if (!el || el.scrollHeight === 0) return null;
+    return measureTranscript(el);
+  }, []);
+
+  // 条目 id 顺序：视口落进未挂载区间时，用它把 `scrollTop` 换算成条号并发一次
+  // focus。依赖 `items.length` 而不是 `items`：`items` 是同一个数组实例原地变化，
+  // 按引用比较永远不会更新；长度变化已经覆盖「结构性增删」，而纯文本增长不影响
+  // 条号对应关系。
+  const anchorIds = useMemo(
+    () => items.map((it) => it.id ?? ""),
+    // `items` 是同一个数组实例原地变化（`Session.apply` 直接改它），按引用做依赖
+    // 等于永不更新；`items.length` 覆盖结构性增删，`structuralVersion` 覆盖「同长度
+    // 换槽」。纯文本增长不改变 id 顺序，不需要重建。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [items.length, structuralVersion, threadId],
+  );
+
+  // 窗口 hook 必须先于滚动 hook：滚动 hook 的 `windowSignature` 要读 `win.start`/
+  // `win.end`，让 `ResizeObserver` 的观察集合只在条目集合可能变化时重扫，而不是
+  // 每次纯文本 delta 都全量 `querySelectorAll`。而窗口 hook 又要读滚动协调器的
+  // 「是否跟随」——用 ref 打一通：`following` 只在 rAF 里经 ref 读取，不在渲染期求值。
+  const followingIntentRef = useRef<() => boolean>(() => true);
+  // 这里**不传** `focus` prop：锚点恢复（Task 10）与搜索跳转（Task 11）都走
+  // 命令式的一次性 `requestFocus()`。传 `focus={ref.current}` 属于渲染期读可变
+  // 值，且值恒为 null，等于给 hook 加一条走不通的分支。
+  // `requestFocus` 由 Task 10（锚点恢复）与 Task 11（搜索跳转）消费；现在不取，
+  // 否则 `noUnusedLocals` 会报错。
+  const windowApi = useTranscriptWindow({
+    itemCount: items.length,
+    threadId,
+    measure: measureVisible,
+    book: windowBook,
+    following: () => followingIntentRef.current(),
+    anchorIds,
+  });
+  const { window: win, nudge, requestFocus } = windowApi;
+
   const scrollApi = useTranscriptScroll({
     ownerKey: layoutOwnerKey,
     onUserScroll: () => userScrollTickRef.current(),
     onLayoutChange: () => layoutTickRef.current(),
+    // 只有条目集合可能变化的输入才触发观察集合重扫：纯文本 delta（`textVersion`）
+    // 不改这些，不重扫 DOM。
+    windowSignature: [
+      threadId,
+      win.start,
+      win.end,
+      structuralVersion,
+      items.length,
+      collapsibleTurnProcess,
+    ],
   });
   const {
     ref: attachScroller,
@@ -880,6 +946,11 @@ export function ChatView({
     planLayout,
     hasPendingRestore,
   } = scrollApi;
+  followingIntentRef.current = isFollowing;
+  // 滚动驱动窗口翻页：只接 `useTranscriptScroll` 过滤程序化回声后的 `onUserScroll`，
+  // 避免 `planLayout()` 写 `el.scrollTop` 触发的回声反复调用 `nudge()` 清空收敛预算。
+  userScrollTickRef.current = () => nudge();
+
   // 合并 ref：同一个 DOM 节点交给两方。依赖是两个 ref 本身（稳定引用），
   // 所以不会每次渲染都重设。
   const setScroller = useCallback(
@@ -1151,59 +1222,6 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collapsibleTurnProcess, anchor, items.length, threadId, expandGroupForItem]);
 
-  // 未挂载区的高度估算（Spec §4.4 第 1 条）。
-  //
-  // 账本属于**布局归属**而不是组件实例：上一条会话的消息高度对这条毫无意义，
-  // 沿用就会让短会话继承长会话的中位数，切过去的第一屏 spacer 按错误高度预留，
-  // 滚动条比例与跳转位置一起失真（实测换会话后 spacer 仍是 5600px）。
-  // `layoutOwnerKey` 变化即换新账本；旧的那本随闭包被回收，不做全局缓存。
-  const windowBook = useMemo(() => createHeightBook(), [layoutOwnerKey]);
-
-  // 测量当前视口。`elRef` 在下面才声明，但闭包只在 rAF 里执行，那时已赋值。
-  // 测量当前视口。`elRef` 在下面才声明，但闭包只在 rAF 里执行，那时已赋值。
-  //
-  // 两条口径都在 `measureTranscript` 里钉住：绝对 index 直接读 DOM 属性
-  // （`tail` 不在历史窗口内，旧实现 `window.start + 相对序号` 会把边界比错），
-  // 历史 gap 只由历史区行计算（恒挂的 LiveTail 会把首末挂载行撑到视口内，
-  // 读成「已覆盖」后不再开窗，必须切走再切回才补上）。
-  const measureVisible = useCallback((): WindowMeasurement | null => {
-    const el = elRef.current;
-    // 未布局（jsdom、首帧、`scrollHeight` 为 0）时返回 null：`nextWindow` 会保持
-    // 跟随且不翻页。这条守卫同时让测试能确定地断言首屏条数。
-    if (!el || el.scrollHeight === 0) return null;
-    return measureTranscript(el);
-  }, []);
-
-  // 这里**不传** `focus` prop：锚点恢复（Task 10）与搜索跳转（Task 11）都走
-  // 命令式的一次性 `requestFocus()`。传 `focus={ref.current}` 属于渲染期读可变
-  // 值，且值恒为 null，等于给 hook 加一条走不通的分支。
-  // `requestFocus` 由 Task 10（锚点恢复）与 Task 11（搜索跳转）消费；现在不取，
-  // 否则 `noUnusedLocals` 会报错。
-  // 条目 id 顺序：视口落进未挂载区间时，用它把 `scrollTop` 换算成条号并发一次
-  // focus。依赖 `items.length` 而不是 `items`：`items` 是同一个数组实例原地变化，
-  // 按引用比较永远不会更新；长度变化已经覆盖「结构性增删」，而纯文本增长不影响
-  // 条号对应关系。
-  const anchorIds = useMemo(
-    () => items.map((it) => it.id ?? ""),
-    // `items` 是同一个数组实例原地变化（`Session.apply` 直接改它），按引用做依赖
-    // 等于永不更新；`items.length` 覆盖结构性增删，`structuralVersion` 覆盖「同长度
-    // 换槽」。纯文本增长不改变 id 顺序，不需要重建。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [items.length, structuralVersion, threadId],
-  );
-  const windowApi = useTranscriptWindow({
-    itemCount: items.length,
-    threadId,
-    measure: measureVisible,
-    book: windowBook,
-    following: isFollowing,
-    anchorIds,
-  });
-  const { window: win, nudge, requestFocus } = windowApi;
-  // 滚动驱动窗口翻页：只接 `useTranscriptScroll` 过滤程序化回声后的 `onUserScroll`，
-  // 避免 `planLayout()` 写 `el.scrollTop` 触发的回声反复调用 `nudge()` 清空收敛预算。
-  userScrollTickRef.current = () => nudge();
-
   /**
    * 宿主（搜索跳转）请求开窗的**目标条号**，开到位后要一次性把视口移过去。
    *
@@ -1380,32 +1398,12 @@ export function ChatView({
   // 依赖里**没有** `win.start`/`win.end`：中位数收敛、图片迟到、窗口 trim 都会
   // 改变几何，只在窗口区间变化时维护上一份几何，会把首次收敛的高度差一路攒到
   // 用户下次滚动（Spec §4.4 第 3 条）。
-  useLayoutEffect(() => {
-    // 先记账、再写 spacer、最后决策：本次布局测到的真实高度就是这一帧的位置依据。
-    // 顺序不能换——先 `planLayout` 会把「还没校正的 scrollHeight」当成结论。
-    const measured = measureMountedHeights();
-    const top = spacerTopRef.current;
-    const bottom = spacerBottomRef.current;
-    if (top) top.style.height = `${win.start * measured}px`;
-    if (bottom) bottom.style.height = `${bottomSpacerCount * measured}px`;
-    // 只在 spacer 可见（即上下真的还有未挂载区间）时才让 React 记住新中位数：
-    // 跟随状态下两个 spacer 都是 0，高度与中位数无关，此刻 setState 只会凭空多
-    // 一次渲染去和贴底写入抢帧。
-    if (spacerVisible && measured !== spacerMedian) setSpacerMedian(measured);
-    planLayout();
-  });
-
-  // 尺寸变化的唯一落点：仍由协调器决定写不写、写哪里。
-  layoutTickRef.current = () => {
-    planLayout();
-  };
-
   /**
    * 把挂载区的真实高度写回 `HeightBook`（Spec §4.4 第 2、3 条）。
    *
-   * **每次布局提交都要做**，不能只在 `win.start/end` 变化时更新：图片迟到、首屏
-   * 测量落定、工具卡展开都不改变窗口区间，只在窗口变化时记账会让首次收敛出来的
-   * 中位数一直攒到用户滚动——表现就是「刚进会话高度不对，动一下才正常」。
+   * **结构性变化时要全量测量**，不能只在 `win.start/end` 变化时更新：图片迟到、
+   * 首屏测量落定、工具卡展开都不改变窗口区间，只在窗口变化时记账会让首次收敛
+   * 出来的中位数一直攒到用户滚动——表现就是「刚进会话高度不对，动一下才正常」。
    *
    * 但**不能因此每帧 setState**：它与「跟随贴底」的写入交错会让视口停在中间
    * （实测流式时 gap 280px 不再贴底）。所以返回「中位数是否真的变了」，只在变了
@@ -1419,6 +1417,27 @@ export function ChatView({
       if (!id) continue;
       // 零高与非有限值由 `HeightBook.record` 拒绝入账（见其接口注释）。
       windowBook.record(id, node.getBoundingClientRect().height);
+    }
+    return windowBook.median();
+  }, [windowBook]);
+
+  /**
+   * 尾部单条测量（O(1)）：只给挂载区最后一条 `[data-item-id]`（`LiveTail`）记高度。
+   *
+   * 纯文本增长（`textVersion`）只改变尾部那条的高度；其余挂载行的几何与上一次
+   * 布局相同，不需要再逐条 `getBoundingClientRect()`（160 条 = 每帧 160 次强制
+   * 同步布局）。结构性变化（窗口 / 条目 / 折叠 / 换会话）仍然走全量的
+   * `measureMountedHeights()`。
+   */
+  const measureTailHeight = useCallback((): number => {
+    const el = elRef.current;
+    if (!el) return windowBook.median();
+    const rows = el.querySelectorAll<HTMLElement>("[data-item-id]");
+    const node = rows[rows.length - 1];
+    if (node) {
+      const id = node.dataset.itemId;
+      // 零高与非有限值由 `HeightBook.record` 拒绝入账（见其接口注释）。
+      if (id) windowBook.record(id, node.getBoundingClientRect().height);
     }
     return windowBook.median();
   }, [windowBook]);
@@ -1440,6 +1459,68 @@ export function ChatView({
   useLayoutEffect(() => {
     setSpacerMedian(windowBook.median());
   }, [layoutOwnerKey, windowBook]);
+
+  // 未挂载区间的高度估算。`win.end` 是**排他**终点且含尾部那条，而
+  // `HistoryWindow` 只渲染到 `stop = min(end, total - 1)`（尾部恒由 `LiveTail`
+  // 渲染）。所以尾部下方未挂载的只有 `[stop, total - 1)` 这一段：
+  //   - `end === total`（跟随中）-> `stop === total - 1` -> 下方为 0
+  //   - `end < total`          -> `stop === end`         -> 下方 `total - 1 - end` 条
+  // `heightRevision` 是本渲染的依赖：账本每次真实变化都会换一个值，spacer 据此
+  // 在**同一个布局周期**里跟上新的中位数，而不是等下一次窗口移动。
+  const medianH = spacerMedian;
+  const spacerTop = win.start * medianH;
+  const windowStop = Math.min(win.end, Math.max(items.length - 1, 0));
+  const bottomSpacerCount = Math.max(0, items.length - 1 - windowStop);
+  const spacerBottom = bottomSpacerCount * medianH;
+  // 「spacer 是否真的占位」决定中位数变化要不要触发渲染（见上面记账 effect）。
+  const spacerVisible = spacerTop > 0 || spacerBottom > 0;
+  // 布局期直写 spacer 高度用的句柄，与上面两个数量配合。
+  const spacerTopRef = useRef<HTMLDivElement | null>(null);
+  const spacerBottomRef = useRef<HTMLDivElement | null>(null);
+
+  /**
+   * 上一次布局提交的**结构签名**：`threadId` + 窗口区间 + `structuralVersion` +
+   * 条数 + spacer 是否占位 + 折叠模式。签名不变而只有 `textVersion` 变 ⇒ 纯文本
+   * 增长，走 O(1) 尾部测量；签名变了 ⇒ 结构/窗口变化，走全量测量。
+   */
+  const lastLayoutStructureSigRef = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    const structureSig = [
+      threadId ?? "",
+      win.start,
+      win.end,
+      structuralVersion,
+      items.length,
+      spacerVisible ? 1 : 0,
+      collapsibleTurnProcess ? 1 : 0,
+    ].join("\u0000");
+    const structureChanged = lastLayoutStructureSigRef.current !== structureSig;
+    lastLayoutStructureSigRef.current = structureSig;
+    // 先记账、再写 spacer、最后决策：本次布局测到的真实高度就是这一帧的位置依据。
+    // 顺序不能换——先 `planLayout` 会把「还没校正的 scrollHeight」当成结论。
+    const measured = structureChanged ? measureMountedHeights() : measureTailHeight();
+    const top = spacerTopRef.current;
+    const bottom = spacerBottomRef.current;
+    if (top) top.style.height = `${win.start * measured}px`;
+    if (bottom) bottom.style.height = `${bottomSpacerCount * measured}px`;
+    // 只在 spacer 可见（即上下真的还有未挂载区间）时才让 React 记住新中位数：
+    // 跟随状态下两个 spacer 都是 0，高度与中位数无关，此刻 setState 只会凭空多
+    // 一次渲染去和贴底写入抢帧。
+    if (spacerVisible && measured !== spacerMedian) setSpacerMedian(measured);
+    // 唯一位置决策者仍是 `planLayout`：它内部既要读几何也要维护锚点纠正/恢复，
+    // 不能为省一次遍历绕开（绕开会让「上方内容长高后重新对位」失效）。
+    planLayout();
+    // 刻意不写依赖数组：与旧实现一致，**每次提交**都要推进一次布局（锚点上方
+    // 图片迟到、工具卡展开都会改变几何却不改 props）。真正的 O(1) 优化在测量：
+    // 结构签名不变（只有 textVersion 变）时只量尾部一条，不再逐行
+    // `getBoundingClientRect()`。
+  });
+
+  // 尺寸变化的唯一落点：仍由协调器决定写不写、写哪里。
+  layoutTickRef.current = () => {
+    planLayout();
+  };
 
   // 采集用的元素句柄：与 `useStickToBottom` 的 ref 指向同一个 DOM 节点。
   const elRef = useRef<HTMLDivElement | null>(null);
@@ -1669,24 +1750,6 @@ export function ChatView({
     // 渲染周期，后者会把前者的贴底成果冲掉。
     spacerMedian,
   ]);
-
-  // 未挂载区间的高度估算。`win.end` 是**排他**终点且含尾部那条，而
-  // `HistoryWindow` 只渲染到 `stop = min(end, total - 1)`（尾部恒由 `LiveTail`
-  // 渲染）。所以尾部下方未挂载的只有 `[stop, total - 1)` 这一段：
-  //   - `end === total`（跟随中）-> `stop === total - 1` -> 下方为 0
-  //   - `end < total`          -> `stop === end`         -> 下方 `total - 1 - end` 条
-  // `heightRevision` 是本渲染的依赖：账本每次真实变化都会换一个值，spacer 据此
-  // 在**同一个布局周期**里跟上新的中位数，而不是等下一次窗口移动。
-  const medianH = spacerMedian;
-  const spacerTop = win.start * medianH;
-  const windowStop = Math.min(win.end, Math.max(items.length - 1, 0));
-  const bottomSpacerCount = Math.max(0, items.length - 1 - windowStop);
-  const spacerBottom = bottomSpacerCount * medianH;
-  // 「spacer 是否真的占位」决定中位数变化要不要触发渲染（见上面记账 effect）。
-  const spacerVisible = spacerTop > 0 || spacerBottom > 0;
-  // 布局期直写 spacer 高度用的句柄，与上面两个数量配合。
-  const spacerTopRef = useRef<HTMLDivElement | null>(null);
-  const spacerBottomRef = useRef<HTMLDivElement | null>(null);
 
   return (
     <div

@@ -657,15 +657,47 @@ export function MessageInput({
   };
 
   const lastWidthRef = useRef<number>(0);
+  /**
+   * 上次**完整测量**的缓存。单行短文本 + 宽度未变时跳过 `style.height = "auto"`
+   * 强制重排（每次击键都会让浏览器同步回排一次）。
+   *
+   * 只有上次完整测量确实落在原生 `rows` 高度（`heightPx === null` 且测到了真实
+   * `scrollHeight > 0`）才建立基线；`singleLineCapacity` 是按「最坏情况每个字符
+   * 占满一个字号宽」推导的保守上界，保证跳过的文本即便全是全角字符也不会超过
+   * 3 行（`rows={3}`）。
+   */
+  const heightCacheRef = useRef<{
+    width: number;
+    nativeBaseline: boolean;
+    singleLineCapacity: number;
+  } | null>(null);
   const syncTextareaHeight = () => {
     const el = inputRef.current;
     if (!el) return;
+    const width = el.clientWidth;
+    const cache = heightCacheRef.current;
+    // 单行短文本短路径：无换行、宽度未变、字符数不超过保守的单行容量上界，
+    // 且上次完整测量已确认落在原生高度。此时高度一定仍是原生 `rows` 高度，
+    // 无需 `style.height = "auto"` + 读 `scrollHeight`（会强制同步布局）。
+    if (
+      cache !== null &&
+      cache.nativeBaseline &&
+      width > 0 &&
+      Math.abs(width - cache.width) <= 0.5 &&
+      cache.singleLineCapacity > 0 &&
+      !/[\r\n]/.test(value) &&
+      value.length <= cache.singleLineCapacity
+    ) {
+      syncMirrorBox();
+      return;
+    }
     const prevScrollTop = el.scrollTop;
     el.style.height = "auto";
     const minHeight = measureTextareaMinHeight(el, 3);
     const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 0;
+    const measuredScrollHeight = el.scrollHeight;
     const metrics = computeComposerTextareaMetrics({
-      scrollHeight: el.scrollHeight,
+      scrollHeight: measuredScrollHeight,
       minHeight,
       variant,
       isMobile,
@@ -676,6 +708,36 @@ export function MessageInput({
     if (metrics.overflowY === "auto") {
       el.scrollTop = prevScrollTop;
     }
+    // 更新缓存。容量只在**宽度 > 0 且能读到字号**时有效（jsdom 无布局时为 0，
+    // 永远退回完整测量，不影响既有单测）。
+    let singleLineCapacity = 0;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.getComputedStyle === "function" &&
+      width > 0
+    ) {
+      const style = window.getComputedStyle(el);
+      const fontSize = Number.parseFloat(style.fontSize);
+      const num = (v: string) => {
+        const parsed = Number.parseFloat(v);
+        return Number.isFinite(parsed) ? parsed : 0;
+      };
+      const horizontalChrome =
+        num(style.paddingLeft) +
+        num(style.paddingRight) +
+        num(style.borderLeftWidth) +
+        num(style.borderRightWidth);
+      const contentWidth = width - horizontalChrome;
+      if (Number.isFinite(fontSize) && fontSize > 0 && contentWidth > 0) {
+        // rows = 3：每行最多容纳 floor(内容宽 / 字号) 个全角字符。
+        singleLineCapacity = Math.floor(contentWidth / fontSize) * 3;
+      }
+    }
+    heightCacheRef.current = {
+      width,
+      nativeBaseline: metrics.heightPx === null && measuredScrollHeight > 0,
+      singleLineCapacity,
+    };
     syncMirrorBox();
   };
 

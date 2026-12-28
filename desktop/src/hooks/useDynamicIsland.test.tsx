@@ -23,6 +23,7 @@ function makeDeps(overrides: Partial<UseDynamicIslandDeps> = {}): UseDynamicIsla
     groups: [],
     pinned: [],
     currentId: null,
+    summaryVersion: 0,
     activeSlotRef: { current: "local" },
     switchSlotRef: { current: vi.fn(async () => {}) },
     selectThread: vi.fn(async () => undefined),
@@ -77,5 +78,113 @@ describe("useDynamicIsland", () => {
     } finally {
       ua.mockRestore();
     }
+  });
+
+  it("依赖不收敛的普通重渲染不重算模型（不调 store.peek）", async () => {
+    // 旧实现无依赖数组：App 每重渲染一次就跑一遍 O(N) 的
+    // collectIslandInputs（每会话一次 store.peek）+ buildIslandModel。
+    // 现在显式依赖 [islandEnabled, groups, pinned, currentId, summaryVersion]：
+    // 这些输入不变时 effect 不得重跑。
+    stubTauriHost();
+    const store = new ThreadStore();
+    const summary = {
+      thread_id: "t1",
+      cwd: "/w",
+      model: "m",
+      created_at: 0,
+      updated_at: 0,
+      title: "one",
+    };
+    store.seed([summary]);
+    const peekSpy = vi.spyOn(store, "peek");
+    const deps = makeDeps({
+      store,
+      groups: [{ workspace: "/w", exists: true, threads: [summary] }],
+    });
+    const { rerender } = renderHook(
+      ({ tick }: { tick: number }) => {
+        void tick;
+        return useDynamicIsland(deps);
+      },
+      { initialProps: { tick: 0 } },
+    );
+    await flush();
+    const afterMount = peekSpy.mock.calls.length;
+    expect(afterMount).toBeGreaterThan(0);
+
+    // 普通重渲染：渲染输入（deps 对象、tick）换了身份，但依赖列表里的值全不变。
+    rerender({ tick: 1 });
+    rerender({ tick: 2 });
+    await flush();
+    expect(peekSpy.mock.calls.length).toBe(afterMount);
+  });
+
+  it("summaryVersion 递增且 store 元状态变化时重新上报（任务完成不被漏掉）", async () => {
+    // 判别性：`status` / `unread` 挂在可变的 ThreadStore 上，`groups`/`pinned`
+    // 引用不变；没有 `summaryVersion` 做失效信号时，把依赖写成 [groups, pinned]
+    // 会让「任务跑完」永远不进 effect。这里模拟真实接线：store.setStatus 改
+    // 元状态，宿主递增 summaryVersion 并重渲染。
+    stubTauriHost();
+    const store = new ThreadStore();
+    const summary = {
+      thread_id: "t1",
+      cwd: "/w",
+      model: "m",
+      created_at: 0,
+      updated_at: 0,
+      title: "one",
+    };
+    store.seed([summary]);
+    const deps = makeDeps({ store, groups: [{ workspace: "/w", exists: true, threads: [summary] }] });
+    const { rerender } = renderHook(
+      ({ summaryVersion }: { summaryVersion: number }) =>
+        useDynamicIsland({ ...deps, summaryVersion }),
+      { initialProps: { summaryVersion: 0 } },
+    );
+    await waitFor(() => expect(invokeSpy).toHaveBeenCalledTimes(1));
+    invokeSpy.mockClear();
+
+    // 流式 delta 场景：store 内部变但 summaryVersion 不变 → 不重算、不上报。
+    rerender({ summaryVersion: 0 });
+    await flush();
+    expect(invokeSpy).not.toHaveBeenCalled();
+
+    // turn 结束：setStatus 改 store 元状态，宿主递增 summaryVersion → 必须上报。
+    store.setStatus("t1", "running");
+    rerender({ summaryVersion: 1 });
+    await waitFor(() =>
+      expect(invokeSpy).toHaveBeenCalledWith("island_report", {
+        model: expect.objectContaining({
+          running: [expect.objectContaining({ threadId: "t1" })],
+        }),
+      }),
+    );
+  });
+
+  it("summaryVersion 递增但模型未变时不重复发 IPC（islandModelsEqual 去重仍在）", async () => {
+    stubTauriHost();
+    const store = new ThreadStore();
+    const summary = {
+      thread_id: "t1",
+      cwd: "/w",
+      model: "m",
+      created_at: 0,
+      updated_at: 0,
+      title: "one",
+    };
+    store.seed([summary]);
+    const deps = makeDeps({ store, groups: [{ workspace: "/w", exists: true, threads: [summary] }] });
+    const { rerender } = renderHook(
+      ({ summaryVersion }: { summaryVersion: number }) =>
+        useDynamicIsland({ ...deps, summaryVersion }),
+      { initialProps: { summaryVersion: 0 } },
+    );
+    await waitFor(() => expect(invokeSpy).toHaveBeenCalledTimes(1));
+    invokeSpy.mockClear();
+
+    // summaryVersion 变化触发 effect 重算，但模型逐字段相等 → 不发第二次 IPC。
+    rerender({ summaryVersion: 1 });
+    await flush();
+    expect(invokeSpy).not.toHaveBeenCalled();
   });
 });

@@ -374,3 +374,58 @@ describe("useThreadSelection", () => {
     expect(result.current.syncWatchdogsRef).toBe(deps.syncWatchdogs);
   });
 });
+
+describe("useThreadSelection cold resume subagent refresh", () => {
+  it("skips the doomed pre-resume refreshSubagents and fetches once after resume", async () => {
+    const store = new ThreadStore();
+    let releaseResume!: () => void;
+    const deps = makeDeps({ store });
+    requestSpy(deps).mockImplementation((method: string) => {
+      if (method === "thread/resume") {
+        return new Promise((resolve) => {
+          releaseResume = () => resolve({});
+        });
+      }
+      return Promise.resolve({});
+    });
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    let pending!: Promise<unknown>;
+    act(() => {
+      pending = result.current.selectThread("t1");
+    });
+    await act(async () => { await Promise.resolve(); });
+    // 冷会话：resume 还没完成，不该发出必被 -32011 拒的 children/list。
+    expect(deps.sess.refreshSubagents).not.toHaveBeenCalled();
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "thread/resume",
+      expect.objectContaining({ threadId: "t1" }),
+    );
+
+    await act(async () => {
+      releaseResume();
+      await pending;
+      // 让 resume 成功分支里的 refreshSubagents 落定。
+      await Promise.resolve();
+    });
+    expect(deps.sess.refreshSubagents).toHaveBeenCalledTimes(1);
+    expect(deps.sess.refreshSubagents).toHaveBeenCalledWith("t1");
+  });
+
+  it("fetches subagents immediately for an already-warm thread", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    deps.warm.current.add("t1");
+    requestSpy(deps).mockResolvedValue({});
+    const { result } = renderHook(() => useThreadSelection(deps));
+
+    await act(async () => {
+      await result.current.selectThread("t1");
+    });
+    expect(deps.sess.refreshSubagents).toHaveBeenCalledWith("t1");
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith(
+      "thread/resume",
+      expect.anything(),
+    );
+  });
+});
