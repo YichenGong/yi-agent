@@ -613,8 +613,23 @@ fn v10_database_without_workspace_root() -> PathBuf {
 
 #[test]
 fn old_databases_open_and_migrate_end_to_end() {
-    // 1. A brand-new store lands on the latest schema with every runtime
-    // table present.
+    // The eleven tables v22 drops: none may exist on a latest-version
+    // database, whichever version it was upgraded from.
+    let dropped_by_v22 = [
+        "foreground_frozen_executions",
+        "foreground_freeze",
+        "foreground_stop_evidence",
+        "foreground_recovery_operations",
+        "foreground_root_state",
+        "session_host_executions",
+        "session_binding_operations",
+        "root_owners",
+        "reviews",
+        "contract_amendments",
+        "contracts",
+    ];
+    // 1. A brand-new store lands on the latest schema with every live runtime
+    // table present and the v22-dropped tables absent.
     let fresh_dir = TempDir::new().unwrap();
     let fresh = RuntimeRepository::open(fresh_dir.path().join("runtime.sqlite")).unwrap();
     assert_eq!(
@@ -625,8 +640,6 @@ fn old_databases_open_and_migrate_end_to_end() {
         "sessions",
         "tasks",
         "attempts",
-        "contracts",
-        "contract_amendments",
         "mailbox_messages",
         "resource_leases",
         "deliveries",
@@ -637,8 +650,16 @@ fn old_databases_open_and_migrate_end_to_end() {
         "runtime_metadata",
         "resource_admission_cursors",
         "application_root_attachments",
+        "session_containers",
+        "session_migration_errors",
     ] {
         assert!(fresh.has_table(table).unwrap(), "missing {table}");
+    }
+    for table in dropped_by_v22 {
+        assert!(
+            !fresh.has_table(table).unwrap(),
+            "v22 must have dropped {table}"
+        );
     }
 
     // 2. A v6 store gains the attachment tables and never recreates the
