@@ -1,0 +1,154 @@
+/** @vitest-environment jsdom */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render } from "@testing-library/react";
+import { I18nProvider, setActiveLocale } from "../../lib/i18n";
+import { CodeFileView, type CodeFileViewProps } from "./CodeFileView";
+
+afterEach(() => {
+  cleanup();
+  setActiveLocale("zh-CN");
+});
+
+const baseProps: CodeFileViewProps = {
+  path: "src/main.ts",
+  content: "const x = 1;\nexport default x;",
+  draft: "const x = 1;\nexport default x;",
+  onDraftChange: () => {},
+  editing: false,
+  onEnterEdit: () => {},
+  wordWrap: false,
+  onSave: () => {},
+  saving: false,
+};
+
+function renderView(overrides: Partial<CodeFileViewProps> = {}) {
+  const props: CodeFileViewProps = { ...baseProps, ...overrides };
+  const view = render(
+    <I18nProvider language="en">
+      <CodeFileView {...props} />
+    </I18nProvider>,
+  );
+  return { ...view, props };
+}
+
+function textareaOf(container: HTMLElement): HTMLTextAreaElement {
+  const el = container.querySelector<HTMLTextAreaElement>("textarea");
+  if (!el) throw new Error("textarea not rendered");
+  return el;
+}
+
+describe("CodeFileView", () => {
+  it("renders syntax-highlighted lines with line numbers in read-only mode", () => {
+    const { container } = renderView();
+
+    const root = container.querySelector<HTMLElement>("[data-file-view='code']");
+    expect(root).not.toBeNull();
+    expect(root!.getAttribute("data-highlighted")).toBe("true");
+    expect(root!.getAttribute("data-language")).toBe("typescript");
+    expect(container.querySelector("textarea")).toBeNull();
+
+    const lines = container.querySelectorAll<HTMLElement>("[data-code-line]");
+    expect(lines).toHaveLength(2);
+    expect(lines[0].querySelector("[data-line-number]")?.textContent).toBe("1");
+    expect(lines[1].querySelector("[data-line-number]")?.textContent).toBe("2");
+
+    const keyword = lines[0].querySelector(".hljs-keyword");
+    expect(keyword?.textContent).toBe("const");
+    expect(lines[1].textContent).toContain("export default x;");
+  });
+
+  it("calls onEnterEdit when the read-only code area is double-clicked", () => {
+    const onEnterEdit = vi.fn();
+    const { container } = renderView({ onEnterEdit });
+    const root = container.querySelector<HTMLElement>("[data-file-view='code']")!;
+
+    fireEvent.doubleClick(root);
+    expect(onEnterEdit).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies whitespace-pre-wrap only when wordWrap is enabled", () => {
+    const { container, rerender } = renderView({ wordWrap: false });
+    const content = () => container.querySelector<HTMLElement>("[data-code-content]")!;
+    expect(content().className.split(/\s+/)).toContain("whitespace-pre");
+    expect(content().className).not.toContain("whitespace-pre-wrap");
+
+    rerender(
+      <I18nProvider language="en">
+        <CodeFileView {...baseProps} wordWrap />
+      </I18nProvider>,
+    );
+    expect(content().className).toContain("whitespace-pre-wrap");
+  });
+
+  it("falls back to escaped plain text when the mapped language is not registered", () => {
+    // Dockerfile 映射到 `dockerfile`，但该语言未注册进当前 hljs 实例。
+    const { container } = renderView({
+      path: "Dockerfile",
+      content: "<b>FROM alpine</b>\nRUN echo hi",
+      draft: "<b>FROM alpine</b>\nRUN echo hi",
+    });
+
+    const root = container.querySelector<HTMLElement>("[data-file-view='code']")!;
+    expect(root.getAttribute("data-language")).toBe("dockerfile");
+    expect(root.getAttribute("data-highlighted")).toBe("false");
+    expect(container.querySelector(".hljs-keyword")).toBeNull();
+    expect(container.querySelector("b")).toBeNull();
+
+    const first = container.querySelectorAll<HTMLElement>("[data-code-content]")[0];
+    expect(first.innerHTML).toBe("&lt;b&gt;FROM alpine&lt;/b&gt;");
+    expect(first.textContent).toBe("<b>FROM alpine</b>");
+  });
+
+  it("falls back to plain text above 200 KiB for snappy rendering", () => {
+    const huge = "const x = 1;".repeat(18000); // 216000 bytes > 200 KiB
+    const { container } = renderView({ path: "src/main.ts", content: huge, draft: huge });
+
+    const root = container.querySelector<HTMLElement>("[data-file-view='code']")!;
+    expect(root.getAttribute("data-highlighted")).toBe("false");
+    expect(container.querySelector(".hljs-keyword")).toBeNull();
+    expect(container.querySelector("[data-code-line]")?.textContent).toContain("const x = 1;");
+  });
+
+  it("renders a monospace textarea bound to draft while editing", () => {
+    const onDraftChange = vi.fn();
+    const { container } = renderView({ editing: true, draft: "let a = 1;", onDraftChange });
+
+    const textarea = textareaOf(container);
+    expect(textarea.value).toBe("let a = 1;");
+    expect(textarea.getAttribute("spellcheck")).toBe("false");
+    expect(textarea.className).toContain("font-mono");
+    expect(container.querySelector("[data-code-line]")).toBeNull();
+
+    fireEvent.change(textarea, { target: { value: "let a = 2;" } });
+    expect(onDraftChange).toHaveBeenCalledWith("let a = 2;");
+  });
+
+  it("inserts two spaces on Tab in edit mode and keeps the caret after the indent", () => {
+    const { container } = renderView({ editing: true, draft: "ab" });
+    const textarea = textareaOf(container);
+    textarea.setSelectionRange(1, 1);
+
+    const notCancelled = fireEvent.keyDown(textarea, { key: "Tab" });
+    expect(notCancelled).toBe(false);
+    expect(textarea.value).toBe("a  b");
+    expect(textarea.selectionStart).toBe(3);
+    expect(textarea.selectionEnd).toBe(3);
+  });
+
+  it("calls onSave on Cmd+S and Ctrl+S in edit mode", () => {
+    const onSave = vi.fn();
+    const { container } = renderView({ editing: true, onSave });
+    const textarea = textareaOf(container);
+
+    const metaNotCancelled = fireEvent.keyDown(textarea, { key: "s", metaKey: true });
+    expect(metaNotCancelled).toBe(false);
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    const ctrlNotCancelled = fireEvent.keyDown(textarea, { key: "s", ctrlKey: true });
+    expect(ctrlNotCancelled).toBe(false);
+    expect(onSave).toHaveBeenCalledTimes(2);
+
+    fireEvent.keyDown(textarea, { key: "s" });
+    expect(onSave).toHaveBeenCalledTimes(2);
+  });
+});
