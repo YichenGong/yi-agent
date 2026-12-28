@@ -126,7 +126,17 @@ pub(crate) async fn handle(
                 .unwrap_or(false);
             // 本进程自己的 `$HOME`：远端槽位里这就是那台服务器的家目录。
             let home = crate::server::home_dir();
-            let result = list_dir_entries(raw_path, include_hidden, Some(home.as_path()));
+            // 目录枚举是纯阻塞 I/O（canonicalize + read_dir + 逐条 stat），大目录
+            // 或慢盘会占住主循环。参数先拷成 owned 再搬进阻塞线程。
+            let raw_path = raw_path.map(str::to_string);
+            let listed = tokio::task::spawn_blocking(move || {
+                list_dir_entries(raw_path.as_deref(), include_hidden, Some(home.as_path()))
+            })
+            .await;
+            let result = match listed {
+                Ok(result) => result,
+                Err(join_err) => Err(join_err.to_string()),
+            };
             state
                 .respond(
                     id,

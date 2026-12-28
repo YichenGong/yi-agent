@@ -444,8 +444,8 @@ fn a_symlinked_project_keys_by_its_target() {
 /// It drives the real wiring (`attach_delegation`), not two hand-built
 /// `ThreadRoot`s: a test that builds its own roots would stay green even
 /// while the wiring still shared one.
-#[test]
-fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
+#[tokio::test(flavor = "multi_thread")]
+async fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
     let repo = tempfile::TempDir::new().unwrap();
     let runtime = tempfile::TempDir::new().unwrap();
     init_git_repo(repo.path());
@@ -455,7 +455,7 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
     let thread_roots: ThreadRoots = Arc::new(StdMutex::new(HashMap::new()));
     let cwd = cfg.workdir.to_string_lossy().to_string();
 
-    let first = attach_delegation(
+    let first = attach_delegation_async(
         &runtimes,
         &thread_roots,
         runtime.path(),
@@ -481,6 +481,8 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::peer_gate::constant(false),
         None,
+        // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
+        false,
         build_test_agent(
             None,
             &cfg.workdir,
@@ -488,8 +490,10 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
             &crate::server::SessionAssembleContext::default(),
         )
         .unwrap(),
-    );
-    let second = attach_delegation(
+    )
+    .await
+    .expect("attach must not fail when not deferred");
+    let second = attach_delegation_async(
         &runtimes,
         &thread_roots,
         runtime.path(),
@@ -515,6 +519,8 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::peer_gate::constant(false),
         None,
+        // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
+        false,
         build_test_agent(
             None,
             &cfg.workdir,
@@ -522,7 +528,9 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
             &crate::server::SessionAssembleContext::default(),
         )
         .unwrap(),
-    );
+    )
+    .await
+    .expect("attach must not fail when not deferred");
 
     assert_eq!(runtimes.lock().unwrap().len(), 1, "one daemon per project");
     let a = first
@@ -547,8 +555,8 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
 /// the config. This drives the real wiring: `cfg` here is left at
 /// `workspace-write` while the conversation's baseline says `read-only`, and the
 /// registry's `bash` must follow the baseline.
-#[test]
-fn a_read_only_baseline_wins_over_todays_default_sandbox() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_baseline_wins_over_todays_default_sandbox() {
     let repo = tempfile::TempDir::new().unwrap();
     let runtime = tempfile::TempDir::new().unwrap();
     init_git_repo(repo.path());
@@ -565,7 +573,7 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
     let baseline =
         crate::session_sandbox::SandboxBaseline::new("read-only", false).expect("valid mode");
 
-    let activation = attach_delegation(
+    let activation = attach_delegation_async(
         &runtimes,
         &thread_roots,
         runtime.path(),
@@ -585,6 +593,8 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::peer_gate::constant(false),
         None,
+        // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
+        false,
         build_test_agent(
             None,
             &cfg.workdir,
@@ -592,7 +602,9 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
             &crate::server::SessionAssembleContext::default(),
         )
         .unwrap(),
-    );
+    )
+    .await
+    .expect("attach must not fail when not deferred");
     let registry = activation.built.agent.tools();
     let bash = registry.get("bash").expect("bash is registered");
     assert_eq!(
@@ -1287,5 +1299,288 @@ fn rebuilding_the_thread_agent_keeps_the_approval_path() {
     assert!(
         rebuilt.agent.decision_rx().is_some(),
         "the rebuilt agent must keep the decision receiver"
+    );
+}
+
+/// A test binding over an isolated `settings.json` (same shape the production
+/// host builds from a real settings file).
+fn deferred_test_binding(
+    dir: &std::path::Path,
+) -> (
+    RuntimeConfig,
+    yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding,
+) {
+    let settings_path = dir.join("settings.json");
+    std::fs::write(&settings_path, r#"{"agent": {"max_turns": 5}}"#).unwrap();
+    let overrides = yi_agent_runtime::config::ConfigOverrides {
+        provider: Some("anthropic".to_string()),
+        api_key: Some("sk-test".to_string()),
+        model: Some("test-model".to_string()),
+        workdir: Some(dir.to_path_buf()),
+        ..Default::default()
+    };
+    yi_agent_runtime::config::RuntimeConfig::load_lenient_with_binding(&overrides, &settings_path)
+        .expect("test config loads")
+}
+
+/// 安全不变量:延迟工具装配建出的 agent 初始只有主题工具与占位权限检查器;
+/// `ensure_fallback_tools_attached` 必须补回完整内置工具(`bash` 等)并换成真实
+/// 权限检查器(不是占位那份),同时沿用原 agent 的审批通道。
+#[test]
+fn ensure_fallback_tools_attached_restores_builtin_tools_and_real_checker() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (cfg, binding) = deferred_test_binding(dir.path());
+
+    let deferred = yi_agent_runtime::bootstrap::bootstrap_agent_with_binding_deferred_tools(
+        &cfg,
+        yi_agent_runtime::bootstrap::PermissionMode::Interactive,
+        binding.clone(),
+    )
+    .expect("deferred bootstrap");
+    let built = rebuild_thread_agent_with_theme(
+        deferred,
+        None,
+        test_theme(),
+        &SessionAssembleContext::default(),
+    );
+    // Precondition: the deferred agent carries no builtin tools, only the theme
+    // tool, and the placeholder checker.
+    let names = built.agent.tools().names();
+    assert!(
+        !names.iter().any(|n| n == "bash"),
+        "deferred agent must not carry builtin tools yet, got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "set_theme"),
+        "the theme tool is still registered on the deferred agent, got {names:?}"
+    );
+    let placeholder = built
+        .agent
+        .permission_checker()
+        .expect("deferred bootstrap installs a placeholder checker");
+
+    let input = FallbackToolingInput {
+        cfg: cfg.clone(),
+        cwd: dir.path().to_string_lossy().to_string(),
+        thread_id: "thread-fallback".to_string(),
+        extra_roots: Vec::new(),
+        theme: test_theme(),
+        sandbox_baseline: None,
+        live_settings: Some(binding),
+    };
+    let rebuilt = ensure_fallback_tools_attached(built, &input)
+        .expect("the fallback must rebuild real tools in a plain directory");
+
+    let names = rebuilt.agent.tools().names();
+    assert!(
+        names.iter().any(|n| n == "bash"),
+        "the fallback must restore builtin tools, got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "set_theme"),
+        "the fallback registry must still carry the theme tool, got {names:?}"
+    );
+    let checker = rebuilt
+        .agent
+        .permission_checker()
+        .expect("the fallback must install a real checker");
+    assert!(
+        !Arc::ptr_eq(&placeholder, &checker),
+        "the placeholder permission checker must be replaced"
+    );
+    assert!(
+        rebuilt.agent.decision_rx().is_some(),
+        "the approval channel must survive the fallback rebuild"
+    );
+    assert!(
+        rebuilt.agent.live_settings_source().is_some(),
+        "the live-settings source must survive the fallback rebuild"
+    );
+}
+
+/// 生产路径:`defer_tool_setup = true` 下工厂跳过初始工具装配,紧接着的
+/// `attach_delegation_async` 成功时最终 agent 必须拿到完整内置工具、委派工具与
+/// 真实权限检查器。
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_attach_success_ends_with_full_tools_and_real_checker() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let (mut cfg, binding) = deferred_test_binding(repo.path());
+    cfg.model = crate::test_support::TEST_MODEL.to_string();
+    cfg.workdir = repo.path().to_path_buf();
+    let cwd = cfg.workdir.to_string_lossy().to_string();
+
+    let factory = production_factory_with_binding(
+        cfg.clone(),
+        test_theme(),
+        fixed_watcher(test_catalog()),
+        Some(binding.clone()),
+    );
+    let ctx = SessionAssembleContext::default().with_defer_tool_setup(true);
+    let built = factory(
+        None,
+        &cfg.workdir,
+        crate::thread_store::ThreadMode::Normal,
+        &ctx,
+    )
+    .expect("the deferred factory must build an agent without network");
+    let names = built.agent.tools().names();
+    assert!(
+        !names.iter().any(|n| n == "bash"),
+        "precondition: defer_tool_setup must skip builtin tools, got {names:?}"
+    );
+    let placeholder = built
+        .agent
+        .permission_checker()
+        .expect("deferred factory installs a placeholder checker");
+
+    let runtimes: ProjectRuntimes = Arc::new(StdMutex::new(HashMap::new()));
+    let thread_roots: ThreadRoots = Arc::new(StdMutex::new(HashMap::new()));
+    let activation = attach_delegation_async(
+        &runtimes,
+        &thread_roots,
+        runtime.path(),
+        &isolated_models_path(runtime.path()),
+        &cfg,
+        &cwd,
+        "thread-deferred-ok",
+        &test_theme(),
+        Vec::new(),
+        &crate::lead::LeadInbox::new(),
+        &crate::lead::LeadActionInbox::new(),
+        Some(&crate::lead_gate::constant(true)),
+        Vec::new(),
+        &crate::test_support::empty_workspace_index(),
+        Some(&binding),
+        None,
+        &crate::peer_messaging::PeerInbox::new(),
+        &crate::peer_gate::constant(false),
+        None,
+        true,
+        built,
+    )
+    .await
+    .expect("a deferred attach that degrades must still fall back, not fail");
+
+    assert!(
+        activation.tooling_error.is_none(),
+        "delegation must attach: {:?}",
+        activation.tooling_error
+    );
+    assert!(activation.runtime.is_some(), "the root must be attached");
+    let names = activation.built.agent.tools().names();
+    for expected in ["bash", "set_theme", "spawn_agent"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "the final agent after attach must expose {expected}, got {names:?}"
+        );
+    }
+    let checker = activation
+        .built
+        .agent
+        .permission_checker()
+        .expect("the checker must be installed");
+    assert!(
+        !Arc::ptr_eq(&placeholder, &checker),
+        "the placeholder checker must be replaced by the real one"
+    );
+}
+
+/// 失败路径:委派装配被强制拒绝且 agent 是按延迟工具装配建出时,
+/// `attach_delegation_async` 仍须返回完整工具集(兜底重建)+ 真实权限检查器,
+/// 同时保留 `tooling_error`,且不向 `thread_roots` 登记 root。
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_attach_failure_falls_back_to_full_tools() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    let (mut cfg, binding) = deferred_test_binding(repo.path());
+    cfg.model = crate::test_support::TEST_MODEL.to_string();
+    cfg.workdir = repo.path().to_path_buf();
+    let cwd = cfg.workdir.to_string_lossy().to_string();
+
+    let factory = production_factory_with_binding(
+        cfg.clone(),
+        test_theme(),
+        fixed_watcher(test_catalog()),
+        Some(binding.clone()),
+    );
+    let ctx = SessionAssembleContext::default().with_defer_tool_setup(true);
+    let built = factory(
+        None,
+        &cfg.workdir,
+        crate::thread_store::ThreadMode::Normal,
+        &ctx,
+    )
+    .expect("the deferred factory must build an agent without network");
+    let placeholder = built
+        .agent
+        .permission_checker()
+        .expect("deferred factory installs a placeholder checker");
+
+    let runtimes: ProjectRuntimes = Arc::new(StdMutex::new(HashMap::new()));
+    runtimes.lock().unwrap().insert(
+        project_key(&cfg.workdir),
+        Err(yi_agent_subagent::attach::AttachFailure::new(
+            "fixture",
+            "the test forces the degraded assembly",
+        )),
+    );
+    let thread_roots: ThreadRoots = Arc::new(StdMutex::new(HashMap::new()));
+    let tid = "thread-deferred-degraded";
+    let activation = attach_delegation_async(
+        &runtimes,
+        &thread_roots,
+        runtime.path(),
+        &isolated_models_path(runtime.path()),
+        &cfg,
+        &cwd,
+        tid,
+        &test_theme(),
+        Vec::new(),
+        &crate::lead::LeadInbox::new(),
+        &crate::lead::LeadActionInbox::new(),
+        None,
+        Vec::new(),
+        &crate::test_support::empty_workspace_index(),
+        Some(&binding),
+        None,
+        &crate::peer_messaging::PeerInbox::new(),
+        &crate::peer_gate::constant(false),
+        None,
+        true,
+        built,
+    )
+    .await
+    .expect("a degraded deferred attach must return a fallback-rebuilt agent");
+
+    assert!(
+        activation.tooling_error.is_some(),
+        "the degraded staging reason must still be reported"
+    );
+    assert!(activation.runtime.is_none(), "no root may be published");
+    assert!(
+        !thread_roots.lock().unwrap().contains_key(tid),
+        "a failed attach must not leave a root behind"
+    );
+    let names = activation.built.agent.tools().names();
+    for expected in ["bash", "set_theme"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "the fallback agent must expose {expected}, got {names:?}"
+        );
+    }
+    let checker = activation
+        .built
+        .agent
+        .permission_checker()
+        .expect("the fallback must install a real checker");
+    assert!(
+        !Arc::ptr_eq(&placeholder, &checker),
+        "the placeholder checker must not survive the fallback"
+    );
+    assert!(
+        activation.built.agent.decision_rx().is_some(),
+        "the approval channel must survive the fallback"
     );
 }

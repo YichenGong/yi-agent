@@ -193,21 +193,46 @@ pub(crate) async fn handle(
         "thread/list" | "threads" => {
             // 单目录列表:仍是 `cfg.workdir` 的 store。跨目录分组见下方
             // `thread/listAll`。
-            let store = crate::thread_store::ThreadStore::new(&state.cfg.workdir);
-            match store.list() {
-                Ok(metas) => {
-                    // 显式映射而非直接序列化 ThreadMeta:wire 契约与存储结构解耦,
-                    // 存储字段重命名不会悄悄改变 RPC 输出。
-                    let threads: Vec<ThreadSummary> = metas
-                        .into_iter()
-                        .map(|m| {
-                            let status = thread_status(state.threads, &m.thread_id);
-                            let has_interrupted_turn = matches!(status, ThreadStatus::Idle)
-                                && store.has_pending_turn(&m.thread_id);
-                            ThreadSummary::from_meta(&m, status)
-                                .with_interrupted_turn(has_interrupted_turn)
-                        })
-                        .collect();
+            //
+            // 列表要扫目录并逐个读/反序列化 `.meta.json`，属于阻塞 I/O，必须离开
+            // 主循环：否则目录多、盘慢时一次 `thread/list` 会把整个主循环占住，
+            // 期间的 `turn/interrupt` 只能干等。走 `global_meta_cache()` 与
+            // `thread/listAll` 共用同一份 mtime 缓存，排序口径与
+            // `ThreadStore::list()` 逐字一致（见 `meta_cache::list_dir`）。
+            //
+            // 内存状态（`state.threads`）不能跨 `spawn_blocking` 借走，故先把它
+            // 快照成 owned `HashMap<String, ThreadStatus>`；`has_pending_turn` 的
+            // 逐条 `metadata` 探测也一并放进阻塞线程，仅对 Idle 会话计算（与非 Idle
+            // 的旧行为一致）。
+            let workdir = state.cfg.workdir.to_path_buf();
+            let statuses: std::collections::HashMap<String, ThreadStatus> = state
+                .threads
+                .keys()
+                .map(|tid| (tid.clone(), thread_status(state.threads, tid)))
+                .collect();
+            let listed = tokio::task::spawn_blocking(move || {
+                let store = crate::thread_store::ThreadStore::new(&workdir);
+                let metas = meta_cache::global_meta_cache().list_dir(store.root())?;
+                // 显式映射而非直接序列化 ThreadMeta:wire 契约与存储结构解耦,
+                // 存储字段重命名不会悄悄改变 RPC 输出。
+                let threads: Vec<ThreadSummary> = metas
+                    .into_iter()
+                    .map(|m| {
+                        let status = statuses
+                            .get(&m.thread_id)
+                            .copied()
+                            .unwrap_or(ThreadStatus::Idle);
+                        let has_interrupted_turn = matches!(status, ThreadStatus::Idle)
+                            && store.has_pending_turn(&m.thread_id);
+                        ThreadSummary::from_meta(&m, status)
+                            .with_interrupted_turn(has_interrupted_turn)
+                    })
+                    .collect();
+                Ok::<Vec<ThreadSummary>, std::io::Error>(threads)
+            })
+            .await;
+            match listed {
+                Ok(Ok(threads)) => {
                     state
                         .ok(
                             id,
@@ -216,8 +241,13 @@ pub(crate) async fn handle(
                         )
                         .await?;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     state.err(id, RpcError::internal(e.to_string())).await?;
+                }
+                Err(join_err) => {
+                    state
+                        .err(id, RpcError::internal(join_err.to_string()))
+                        .await?;
                 }
             }
         }

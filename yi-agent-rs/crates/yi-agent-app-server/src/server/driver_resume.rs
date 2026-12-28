@@ -208,7 +208,11 @@ where
             .with_is_lead(
                 crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate))
                     && crate::thread_store::is_lead_meta(&loaded.meta),
-            );
+            )
+            // 与下方 `attach_delegation_async` 的 defer 判据一致：只有工厂会延迟
+            // （持有运行期设置绑定）且没有必须保住的注入 env 时才延迟；带 env 的
+            // 冷装配失败必须硬拒绝，不值得先延迟再回退。
+            .with_defer_tool_setup(self.live_settings.is_some() && env.is_empty());
         let built =
             (self.build_agent)(Some(session), Path::new(&cwd), mode, &ctx).map_err(|error| {
                 failed(
@@ -251,7 +255,7 @@ where
             tracing::warn!(thread_id, %error, "could not persist the resolved sandbox baseline");
         }
         let sandbox_baseline = Some(resolved_baseline.baseline);
-        let activation = attach_delegation(
+        let activation = attach_delegation_async(
             self.runtimes,
             self.thread_roots,
             &runtime_dir,
@@ -271,8 +275,11 @@ where
             self.peer_inbox,
             self.peer_gate,
             self.live_sessions,
+            self.live_settings.is_some() && env.is_empty(),
             built,
-        );
+        )
+        .await
+        .map_err(|error| failed(DriverErrorCode::RestoreFailed, error))?;
         // spec §5.1:冷装配必须在**实际构造 bash 工具**时应用 env;装配失败就
         // 不得降级成「遗漏 env 的 BuiltAgent」再宣称成功。调用方带了 env 时,
         // 降级等于让合并命令落在一个拿不到卡片句柄的 shell 里,必须报错。

@@ -336,17 +336,34 @@ pub(crate) async fn delete_thread_core(
     // 计数语义不变：`load` 在 meta 缺失
     // 时走 `rebuild_meta`，其对 `driver_ref` / `driver_project` 都填
     // `None`，与 `read_meta` 返回 `None` 落到同一分支。
-    let mut driver_project: Option<String> = None;
-    let reclaim = match thread_store.read_meta(thread_id) {
-        Ok(Some(meta)) => {
-            driver_project = meta.driver_project.clone();
-            crate::worktree_reclaim::decide(
-                meta.driver_ref.as_deref(),
-                meta.driver_project.as_deref(),
-                Path::new(&meta.cwd),
-            )
+    // `read_meta` 是同步文件 IO，`decide` 还会起多条 git 子进程（status /
+    // worktree list / merge-base ...）：一并放进阻塞线程池，主循环不被 IO 钉住。
+    let (driver_project, reclaim) = {
+        let store = Arc::clone(&thread_store);
+        let tid = thread_id.to_string();
+        match tokio::task::spawn_blocking(move || match store.read_meta(&tid) {
+            Ok(Some(meta)) => {
+                let driver_project = meta.driver_project.clone();
+                let reclaim = crate::worktree_reclaim::decide(
+                    meta.driver_ref.as_deref(),
+                    meta.driver_project.as_deref(),
+                    Path::new(&meta.cwd),
+                );
+                (driver_project, reclaim)
+            }
+            _ => (None, crate::worktree_reclaim::WorktreeReclaim::None),
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                // 判定阶段还什么都没动：如实报错，会话原样保留。
+                let mut rpc_error =
+                    RpcError::internal(format!("worktree reclaim decision task failed: {error}"));
+                rpc_error.data = Some(json!({"retryable":true,"sessionRetained":true}));
+                return Err(rpc_error);
+            }
         }
-        _ => crate::worktree_reclaim::WorktreeReclaim::None,
     };
     // 「需确认」= 有活跃子代理（既有）或 worktree 处置为破坏性/硬保留（新）。
     let children = if force {
@@ -485,7 +502,15 @@ pub(crate) async fn delete_thread_core(
         Some(project),
     ) = (&reclaim, driver_project.as_deref())
     {
-        match crate::worktree_reclaim::remove(path, Path::new(project), force) {
+        // `git worktree remove` 是子进程（带 10s 超时），同样放阻塞线程池。
+        let remove_path = path.clone();
+        let remove_project = project.to_string();
+        let removed = tokio::task::spawn_blocking(move || {
+            crate::worktree_reclaim::remove(&remove_path, Path::new(&remove_project), force)
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("worktree remove task failed: {error}")));
+        match removed {
             Ok(()) => {
                 // worktree 已从磁盘删掉：同步把它从全局目录索引摘除，
                 // 不再等下一次 `thread/listAll` 惰性清理。失败只记日志，

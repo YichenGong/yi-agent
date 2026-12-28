@@ -164,7 +164,8 @@ impl LeadActionCtx<'_> {
             .with_extra_roots(extra_roots.clone())
             .with_reasoning_effort(resolved.reasoning_effort.clone())
             .with_preserve_thinking(Some(resolved.preserve_thinking))
-            .with_is_lead(false);
+            .with_is_lead(false)
+            .with_defer_tool_setup(self.live_settings.is_some());
         let built = (self.build_agent)(None, Path::new(&cwd), mode, &ctx)
             .map_err(|error| format!("创建会话失败：{error}"))?;
         let model = built.agent.config().model.clone();

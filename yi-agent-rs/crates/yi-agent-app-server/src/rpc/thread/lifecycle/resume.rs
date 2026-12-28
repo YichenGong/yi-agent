@@ -9,7 +9,7 @@ use crate::protocol::{
 use crate::rpc::{AppState, Flow};
 use crate::server::{
     BuiltAgent, DriverChannels, DriverRuntime, DriverServices, ProcessWatch,
-    SessionAssembleContext, SessionDriverCtx, attach_delegation, chunk_items_for_replay,
+    SessionAssembleContext, SessionDriverCtx, attach_delegation_async, chunk_items_for_replay,
     interrupt_and_wait_for_persist, notify_delegation_unavailable, replace_children_watch,
     require_thread_id, run_thread_driver, store_lookup, watch_processes, write_notification,
     write_notification_await,
@@ -130,14 +130,25 @@ pub(crate) async fn handle(
             // must refuse to run tools, not silently rebuild into a conversation
             // whose sandbox record is gone. Listing still uses the tolerant
             // `load`; this path is the one that grants tool access.
-            let mut loaded = match thread_store.load_for_activation(&thread_id) {
-                Ok(Some(l)) => l,
-                Ok(None) => {
+            // 全量 history + 整份 messages_json 反序列化是同步 I/O，移出主循环。
+            let activation_store = Arc::clone(&thread_store);
+            let activation_tid = thread_id.clone();
+            let mut loaded = match tokio::task::spawn_blocking(move || {
+                activation_store.load_for_activation(&activation_tid)
+            })
+            .await
+            {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) => {
                     state.err(id, RpcError::unknown_thread(&thread_id)).await?;
                     return Ok(Flow::Continue);
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     state.err(id, RpcError::internal(e.to_string())).await?;
+                    return Ok(Flow::Continue);
+                }
+                Err(join) => {
+                    state.err(id, RpcError::internal(join.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
             };
@@ -248,7 +259,10 @@ pub(crate) async fn handle(
                 .with_is_lead(
                     crate::lead_gate::is_lead_agent_enabled(Some(state.lead_gate))
                         && crate::thread_store::is_lead_meta(&loaded.meta),
-                );
+                )
+                // 与 `production_factory_with_binding` 同一判据：仅在持有进程级
+                // 绑定时工厂才走延迟工具装配，下面紧接 `attach_delegation_async`。
+                .with_defer_tool_setup(state.live_settings.is_some());
             let built = match (state.build_agent)(Some(session), Path::new(&cwd), mode, &ctx) {
                 Ok(a) => a,
                 Err(e) => {
@@ -306,7 +320,7 @@ pub(crate) async fn handle(
             {
                 tracing::warn!(thread_id, %error, "could not persist the resolved sandbox baseline");
             }
-            let activation = attach_delegation(
+            let activation = match attach_delegation_async(
                 state.runtimes,
                 state.thread_roots,
                 &runtime_dir,
@@ -330,8 +344,17 @@ pub(crate) async fn handle(
                 state.peer_inbox,
                 state.peer_gate,
                 state.live_sessions,
+                state.live_settings.is_some(),
                 built,
-            );
+            )
+            .await
+            {
+                Ok(activation) => activation,
+                Err(error) => {
+                    state.err(id, RpcError::internal(error)).await?;
+                    return Ok(Flow::Continue);
+                }
+            };
             // Re-opening a conversation whose delegation did not attach is still a
             // re-open: history replays, the user can read and type. The missing
             // capability is announced after `thread/started`, not turned into a
