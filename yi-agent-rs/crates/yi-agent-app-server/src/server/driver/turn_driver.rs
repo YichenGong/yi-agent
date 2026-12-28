@@ -147,7 +147,7 @@ pub(crate) async fn run_thread_driver(
     // Execution completion alone is not evidence that the final snapshot was saved.
     let mut last_persist: Result<(), String> = Ok(());
     let mut pending_persistence = crate::server::turn::persist::PendingPersistence::default();
-    loop {
+    'turn_loop: loop {
         // 空闲路径:没有 turn 在跑时收到的会话命令,立即执行——此刻改 agent 是安全的。
         // 没有这条路径,空闲 thread 永远读不到 clear / compact(命令会一直躺在 channel 里)。
         //
@@ -554,7 +554,59 @@ pub(crate) async fn run_thread_driver(
         {
             // 只读盘重载:快照若已是最新(上面的第二种情形),`reload` 会逐条
             // 走缓存短路,不会重新探测,也不产生进程。
-            let report = mcp.reload(&mcp_workdir, yi_agent_mcp::now_unix()).await;
+            //
+            // 探测慢 server(首次 `npx` 拉包最坏可达 55s)期间用户点 Stop 不能干等:
+            // 同时监听 `interrupt_rx`,匹配当前 turn 就放弃 reload、按 Cancelled 收尾。
+            let reload = mcp.reload(&mcp_workdir, yi_agent_mcp::now_unix());
+            tokio::pin!(reload);
+            let report = loop {
+                tokio::select! {
+                    report = &mut reload => break report,
+                    Some(target) = interrupt_rx.recv() => {
+                        if target != turn_id {
+                            // 上一轮残留的信号:忽略,继续等 reload。
+                            continue;
+                        }
+                        // 本轮尚未开跑:丢掉 reload future(子进程随 rmcp 的 Drop 回收),
+                        // 直接广播 `turn/completed(interrupted)` 并正常落盘收尾,不等探测。
+                        for n in translator.on_event(yi_agent_core::AgentEvent::Cancelled) {
+                            if let crate::protocol::Notification::ItemCompleted { item, .. } = &n {
+                                completed_items.push(item.clone());
+                            }
+                            let _ = write_notification(&hub, &n).await;
+                        }
+                        let turn_completed_at = match translator.completed_at() {
+                            0 => crate::thread_store::now_millis(),
+                            at => at,
+                        };
+                        last_persist = persist_and_finish_turn(
+                            &thread_id,
+                            Some(&turn_id),
+                            turn_completed_at,
+                            turn_started_at,
+                            translator.duration_ms(),
+                            Some(&user_prompt),
+                            &user_attachments,
+                            &user_image_refs,
+                            &user_links,
+                            &agent,
+                            std::mem::take(&mut completed_items),
+                            last_usage.take(),
+                            turn_usage_total.take(),
+                            &store,
+                            &hub,
+                            &turn_tx,
+                            &status,
+                            &mut pending_persistence,
+                        )
+                        .await;
+                        if let Some(source) = &side_source {
+                            source.refresh(&agent);
+                        }
+                        continue 'turn_loop;
+                    }
+                }
+            };
             for s in &report.servers {
                 if let Some(err) = &s.error {
                     tracing::warn!(server = %s.name, error = %err, "MCP reload probe failed");
@@ -810,14 +862,15 @@ pub(crate) async fn run_thread_driver(
                                         pending.lock().await.remove(&perm_id);
                                         break Decision::Deny;
                                     }
-                                    Some(target) = interrupt_rx.recv(), if !cancel_sent => {
-                                        if target == turn_id {
+                                    Some(target) = interrupt_rx.recv() => {
+                                        // 只接受针对当前 turn 的中断;重复/陈旧的信号依旧排空,
+                                        // 避免连续点击 Stop 把容量 8 的通道填满。
+                                        if target == turn_id && !cancel_sent {
                                             cancel_sent = true;
                                             cancel_token.cancel();
                                             pending.lock().await.remove(&perm_id);
                                             break Decision::Deny;
                                         }
-                                        // 其它 turn 的残留信号:忽略,继续等待。
                                     }
                                 }
                             };
@@ -1086,9 +1139,10 @@ pub(crate) async fn run_thread_driver(
                         return;
                     }
                 }
-                Some(target) = interrupt_rx.recv(), if !cancel_sent => {
-                    // 只接受针对当前 turn 的中断;忽略上一轮残留的信号。
-                    if target == turn_id {
+                Some(target) = interrupt_rx.recv() => {
+                    // 只接受针对当前 turn 的中断;重复/陈旧的信号排空后忽略(不重复
+                    // cancel),避免连续点击 Stop 把容量 8 的通道填满。
+                    if target == turn_id && !cancel_sent {
                         cancel_sent = true;
                         cancel_token.cancel();
                     }
