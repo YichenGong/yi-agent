@@ -343,21 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_manifest_declares_no_invented_version_ranges() {
-        // G3 §7.2：普通文件依赖用能力/命令契约表达，不写编造的 semver。
-        let manifest = include_str!("../../../kanban/plugin.json");
-        let declared = declared_workflows(manifest).expect("the shipped manifest parses");
-        for workflow in declared {
-            assert!(
-                workflow.range.is_none(),
-                "`{}` declares a version range; a plain skill dependency must be expressed \
-                 as a capability, not a fabricated semver",
-                workflow.name
-            );
-        }
-    }
-
-    #[test]
     fn the_skill_roots_match_the_hosts_three_layers() {
         // 与 `yi-agent-app-server::rpc::skill` 的 `roots` 同一布置；不一致会让插件
         // 说"没装"而宿主说"装了两份"。

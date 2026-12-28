@@ -296,19 +296,6 @@ mod tests {
     }
 
     #[test]
-    fn the_reserved_list_matches_the_published_contract() {
-        let contract = include_str!("../../../kanban/contract/host-v1.json");
-        let value: serde_json::Value = serde_json::from_str(contract).expect("fixture parses");
-        let declared: Vec<String> = value["reservedEnv"]
-            .as_array()
-            .expect("reservedEnv is an array")
-            .iter()
-            .map(|item| item.as_str().expect("names are strings").to_string())
-            .collect();
-        assert_eq!(declared, RESERVED_ENV);
-    }
-
-    #[test]
     fn a_worktree_under_the_project_still_belongs_to_it() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("proj");

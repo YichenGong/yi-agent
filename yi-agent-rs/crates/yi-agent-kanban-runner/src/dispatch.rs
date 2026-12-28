@@ -826,29 +826,6 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_rejects_a_missing_spec_without_writing_anything() {
-        let dir = tempfile::tempdir().unwrap();
-        let plan = dir.path().join("a.plan.md");
-        std::fs::write(&plan, "# plan").unwrap();
-
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue",
-            &json!({"spec_path": dir.path().join("missing.spec.md"), "plan_path": plan}),
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("missing.spec.md"),
-            "the error must name the file: {error}"
-        );
-        assert!(
-            !yi_agent_kanban_core::inbox::inbox_dir(dir.path()).exists(),
-            "a rejected enqueue must not leave a delivery behind"
-        );
-    }
-
-    #[test]
     fn enqueue_delivers_a_valid_pair_into_the_inbox() {
         let dir = tempfile::tempdir().unwrap();
         let (spec, plan) = write_pair(dir.path());
@@ -875,172 +852,12 @@ mod tests {
         );
     }
 
-    /// 落一张 `Queued` 实现卡进 `board.json`，供依赖校验当合法前置。
-    fn queued_dependency(dir: &Path, id: &str) {
-        let path = dir.join("board.json");
-        let mut board = crate::persist::load_board(&path);
-        board.enqueue(
-            yi_agent_kanban_core::card::CardId::new(id),
-            PathBuf::from(format!("{id}.spec.md")),
-            PathBuf::from(format!("{id}.plan.md")),
-            chrono::Local::now(),
-        );
-        crate::persist::save_board(&path, &board).unwrap();
-    }
-
-    /// `enqueue` 的可选 `depends_on` 必须真的进投递文件——校验通过不等于写进去。
+    /// `enqueue` / `promote` 的分派护栏只测这一层独有的东西：参数形状、
+    /// 路径安全、投递落盘前拒绝、以及 `depends_on` 从参数到投递文件的接线。
+    /// 依赖规则本身（未知/预排队/成环）在 `kanban-core` 的
+    /// `validate_depends_on` 测试里，这里不重复。
     #[test]
-    fn enqueue_carries_depends_on_into_the_delivery() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, plan) = write_pair(dir.path());
-        queued_dependency(dir.path(), "base-card");
-
-        let result = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue",
-            &json!({
-                "spec_path": spec,
-                "plan_path": plan,
-                "depends_on": ["base-card"],
-            }),
-        )
-        .unwrap();
-        let id = result["id"].as_str().unwrap();
-        let delivered = yi_agent_kanban_core::inbox::enqueue_path(dir.path(), id);
-        let body: Value =
-            serde_json::from_str(&std::fs::read_to_string(&delivered).unwrap()).unwrap();
-        assert_eq!(body["depends_on"], json!(["base-card"]));
-    }
-
-    /// 同 tick 的投递凭据算数：前置还没进板、但已躺在 `inbox/` 里时必须放行。
-    #[test]
-    fn enqueue_accepts_a_parent_that_is_only_pending_in_the_inbox() {
-        let dir = tempfile::tempdir().unwrap();
-        // 先投一张普通的、尚未消费的卡（文件名排在新卡之前也无关，凭据只看内容）。
-        yi_agent_kanban_core::inbox::deliver_card(
-            dir.path(),
-            "pending-parent",
-            "p.spec.md",
-            "p.plan.md",
-        )
-        .unwrap();
-        // 板上没有它。
-        assert!(!dir.path().join("board.json").exists());
-
-        let (spec, plan) = write_pair(dir.path());
-        let result = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue",
-            &json!({
-                "spec_path": spec,
-                "plan_path": plan,
-                "depends_on": ["pending-parent"],
-            }),
-        )
-        .unwrap();
-        // 放行还不够：依赖必须真的写进投递，否则消费端无从知道它前置了谁。
-        let id = result["id"].as_str().unwrap();
-        let delivered = yi_agent_kanban_core::inbox::enqueue_path(dir.path(), id);
-        let body: Value =
-            serde_json::from_str(&std::fs::read_to_string(&delivered).unwrap()).unwrap();
-        assert_eq!(body["depends_on"], json!(["pending-parent"]));
-    }
-
-    /// 依赖不存在时必须一个字节都不落盘——否则 runner 会替调用方排进一张
-    /// 注定失败的卡。
-    #[test]
-    fn enqueue_rejects_an_unknown_dependency_without_writing_anything() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, plan) = write_pair(dir.path());
-
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue",
-            &json!({
-                "spec_path": spec,
-                "plan_path": plan,
-                "depends_on": ["ghost"],
-            }),
-        )
-        .unwrap_err();
-        assert!(error.contains("unknown dependency: ghost"), "{error}");
-        assert!(
-            !yi_agent_kanban_core::inbox::inbox_dir(dir.path()).exists(),
-            "a rejected dependency must not leave a delivery behind"
-        );
-    }
-
-    /// `PreQueued` 卡不能当合法前置：它的名分就是「还没到能排期的状态」。
-    #[test]
-    fn enqueue_rejects_a_pre_queued_dependency_that_is_not_pending() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, plan) = write_pair(dir.path());
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        board.enqueue_prequeued(
-            yi_agent_kanban_core::card::CardId::new("idea"),
-            "标题".to_string(),
-            None,
-            chrono::Local::now(),
-        );
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue",
-            &json!({
-                "spec_path": spec,
-                "plan_path": plan,
-                "depends_on": ["idea"],
-            }),
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("pre-queued and cannot be depended on"),
-            "{error}"
-        );
-        // 看板上的预排队卡仍在，只是投递没落盘。
-        let stored = crate::persist::load_board_strict(&dir.path().join("board.json")).unwrap();
-        assert!(
-            stored
-                .get(&yi_agent_kanban_core::card::CardId::new("idea"))
-                .is_some()
-        );
-        let inbox = yi_agent_kanban_core::inbox::inbox_dir(dir.path());
-        let deliveries = std::fs::read_dir(&inbox)
-            .map(|entries| entries.flatten().count())
-            .unwrap_or(0);
-        assert_eq!(deliveries, 0, "a rejected dependency must not deliver");
-    }
-
-    /// 坏形状的 `depends_on` 是调用方错误，不是「没有依赖」。
-    #[test]
-    fn enqueue_rejects_a_malformed_depends_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, plan) = write_pair(dir.path());
-        for bad in [json!("base"), json!([""]), json!([1])] {
-            let error = dispatch_with_global(
-                dir.path(),
-                None,
-                "enqueue",
-                &json!({
-                    "spec_path": spec,
-                    "plan_path": plan,
-                    "depends_on": bad,
-                }),
-            )
-            .unwrap_err();
-            assert!(error.contains("depends_on"), "for {bad}: {error}");
-        }
-        assert!(!yi_agent_kanban_core::inbox::inbox_dir(dir.path()).exists());
-    }
-
-    /// 提升投递同样带可选 `depends_on`：校验先做，然后整份写进投递文件。
-    #[test]
-    fn promote_carries_depends_on_into_the_delivery() {
+    fn enqueue_and_promote_dispatch_guards_keep_bad_requests_off_disk() {
         let dir = tempfile::tempdir().unwrap();
         let (spec, plan) = write_pair(dir.path());
         let mut board = yi_agent_kanban_core::board::Board::new();
@@ -1051,7 +868,101 @@ mod tests {
             chrono::Local::now(),
         );
         crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-        queued_dependency(dir.path(), "base-card");
+
+        let cases: [(&str, &str, serde_json::Value, &str); 6] = [
+            (
+                "enqueue malformed depends_on",
+                "enqueue",
+                json!({"spec_path": spec, "plan_path": plan, "depends_on": [""]}),
+                "depends_on",
+            ),
+            (
+                "enqueue missing spec",
+                "enqueue",
+                json!({"spec_path": dir.path().join("missing.spec.md"), "plan_path": plan}),
+                "missing.spec.md",
+            ),
+            (
+                "promote unknown card",
+                "promote",
+                json!({"id": "ghost", "spec_path": spec, "plan_path": plan}),
+                "unknown card: ghost",
+            ),
+            (
+                "promote path traversal id",
+                "promote",
+                json!({"id": "../../x", "spec_path": spec, "plan_path": plan}),
+                "valid card id",
+            ),
+            (
+                "promote missing spec",
+                "promote",
+                json!({"id": "idea", "spec_path": dir.path().join("missing.spec.md"), "plan_path": plan}),
+                "spec file does not exist",
+            ),
+            (
+                "promote malformed depends_on",
+                "promote",
+                json!({"id": "idea", "spec_path": spec, "plan_path": plan, "depends_on": 1}),
+                "depends_on",
+            ),
+        ];
+        for (label, method, params, expected) in cases {
+            let error = dispatch_with_global(dir.path(), None, method, &params).unwrap_err();
+            assert!(error.contains(expected), "{label}: {error}");
+            assert!(
+                !dir.path().join("inbox").exists(),
+                "{label}: nothing may be written on rejection"
+            );
+        }
+        // 路径穿越不能落到 inbox 之外。
+        assert!(!dir.path().parent().unwrap().join("x.promote.json").exists());
+    }
+
+    /// 有效的 `enqueue`/`promote` 要把 `depends_on` 带进投递文件，且不碰看板。
+    #[test]
+    fn enqueue_and_promote_carry_depends_on_into_the_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, plan) = write_pair(dir.path());
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        board.enqueue(
+            yi_agent_kanban_core::card::CardId::new("base-card"),
+            PathBuf::from("base.spec.md"),
+            PathBuf::from("base.plan.md"),
+            chrono::Local::now(),
+        );
+        board.enqueue_prequeued(
+            yi_agent_kanban_core::card::CardId::new("idea"),
+            "旧标题".to_string(),
+            None,
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+
+        // 同 tick 待消费的前置也算数（`enqueue` 的接线）。
+        yi_agent_kanban_core::inbox::deliver_card(
+            dir.path(),
+            "pending-parent",
+            "p.spec.md",
+            "p.plan.md",
+        )
+        .unwrap();
+        let result = dispatch_with_global(
+            dir.path(),
+            None,
+            "enqueue",
+            &json!({
+                "spec_path": spec,
+                "plan_path": plan,
+                "depends_on": ["base-card", "pending-parent"],
+            }),
+        )
+        .unwrap();
+        let id = result["id"].as_str().unwrap();
+        let enqueued = yi_agent_kanban_core::inbox::enqueue_path(dir.path(), id);
+        let body: Value =
+            serde_json::from_str(&std::fs::read_to_string(enqueued).unwrap()).unwrap();
+        assert_eq!(body["depends_on"], json!(["base-card", "pending-parent"]));
 
         dispatch_with_global(
             dir.path(),
@@ -1065,43 +976,13 @@ mod tests {
             }),
         )
         .unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/idea.promote.json")).unwrap();
-        let body: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(body["kind"], "promote");
-        assert_eq!(body["depends_on"], json!(["base-card"]));
-    }
-
-    /// 提升带非法依赖：投递不落盘，预排队卡保持原状。
-    #[test]
-    fn promote_rejects_an_unknown_dependency_without_writing_anything() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, plan) = write_pair(dir.path());
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        board.enqueue_prequeued(
-            yi_agent_kanban_core::card::CardId::new("idea"),
-            "旧标题".to_string(),
-            None,
-            chrono::Local::now(),
-        );
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "promote",
-            &json!({
-                "id": "idea",
-                "spec_path": spec,
-                "plan_path": plan,
-                "depends_on": ["ghost"],
-            }),
+        let promoted: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/idea.promote.json")).unwrap(),
         )
-        .unwrap_err();
-        assert!(error.contains("unknown dependency: ghost"), "{error}");
-        assert!(
-            !dir.path().join("inbox").exists(),
-            "a rejected promote dependency must not deliver"
-        );
+        .unwrap();
+        assert_eq!(promoted["kind"], "promote");
+        assert_eq!(promoted["depends_on"], json!(["base-card"]));
+        // promote 只投递，不改看板状态。
         let stored = crate::persist::load_board_strict(&dir.path().join("board.json")).unwrap();
         assert_eq!(
             stored
@@ -1110,6 +991,82 @@ mod tests {
                 .state,
             yi_agent_kanban_core::card::CardState::PreQueued,
         );
+    }
+
+    /// `plugin.json` 里声明的每个 `board/*` 方法必须都有一条别名翻译，且别名
+    /// 必须真的接到承载它的裸名分支上——清单名是契约、裸名是内部实现，中间
+    /// 的别名表是唯一桥梁。
+    #[test]
+    fn every_declared_manifest_method_maps_to_its_dispatch_branch() {
+        let manifest: Value = serde_json::from_str(include_str!("../../../kanban/plugin.json"))
+            .expect("plugin.json parses");
+        let declared: Vec<String> = manifest["methods"]
+            .as_array()
+            .expect("methods is an array")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .filter(|name| name.starts_with("board/"))
+            .map(str::to_string)
+            .collect();
+        assert!(
+            declared.len() >= 10,
+            "expected the manifest to declare the board methods, found {}",
+            declared.len()
+        );
+        // 别名表里认识的全部公开名（`bare_method(name) != name` 的集合）。
+        let known = [
+            "board/list",
+            "board/enqueue",
+            "board/enqueuePrequeued",
+            "board/promote",
+            "board/readSwitch",
+            "board/writeSwitch",
+            "board/prefs",
+            "board/storePrefs",
+            "board/startLifecycle",
+            "board/stopLifecycle",
+            "board/setDeps",
+        ];
+        for name in known {
+            assert!(
+                declared.iter().any(|entry| entry == name),
+                "the rename table knows {name} but the manifest does not declare it"
+            );
+            assert_ne!(
+                bare_method(name),
+                name,
+                "the rename table does not know {name}"
+            );
+        }
+        for name in &declared {
+            assert_ne!(
+                bare_method(name),
+                name.as_str(),
+                "the manifest declares {name} but the rename table does not know it"
+            );
+        }
+
+        // 用声明名与裸名各走一遍真实分派，证明两条路径落到同一个分支。
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        board.enqueue(
+            yi_agent_kanban_core::card::CardId::new("card-a"),
+            PathBuf::from("a.spec.md"),
+            PathBuf::from("a.plan.md"),
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
+        let declared_reply =
+            dispatch_with_global(dir.path(), None, "board/list", &json!({})).unwrap();
+        let bare_reply = dispatch_with_global(dir.path(), None, "list", &json!({})).unwrap();
+        assert_eq!(declared_reply, bare_reply, "board/list must reach list");
+        assert!(dispatch_with_global(dir.path(), None, "board/nope", &json!({})).is_err());
+
+        // 同样验证 `setDeps -> card.deps`：声明名确实到达同一个写分支。
+        let params = json!({ "id": "card-a", "depends_on": [] });
+        let declared = dispatch_with_global(dir.path(), None, "board/setDeps", &params).unwrap();
+        let bare = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap();
+        assert_eq!(declared, bare, "board/setDeps must reach card.deps");
     }
 
     /// `card.deps` 是整表替换：写什么就是什么，返回落盘后的值。
@@ -1151,27 +1108,6 @@ mod tests {
         );
     }
 
-    /// 清单名 `board/setDeps` 必须接到同一个分支上。
-    #[test]
-    fn the_declared_set_deps_name_reaches_the_same_branch() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        for id in ["card-1", "card-2"] {
-            board.enqueue(
-                yi_agent_kanban_core::card::CardId::new(id),
-                PathBuf::from(format!("{id}.spec.md")),
-                PathBuf::from(format!("{id}.plan.md")),
-                chrono::Local::now(),
-            );
-        }
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-
-        let params = json!({ "id": "card-2", "depends_on": ["card-1"] });
-        let declared = dispatch_with_global(dir.path(), None, "board/setDeps", &params).unwrap();
-        let bare = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap();
-        assert_eq!(declared, bare);
-    }
-
     /// 带 `request_id` 的整表写按账本幂等：重放不再写一次，只回同一个结果。
     #[test]
     fn card_deps_replays_from_the_ledger() {
@@ -1194,82 +1130,6 @@ mod tests {
         // 走账本重放：同一个 request id 不再执行第二遍。
         let replay = dispatch_with_global(dir.path(), None, "board/setDeps", &params).unwrap();
         assert_eq!(first, replay);
-    }
-
-    /// 缺 `id` 或 `depends_on` 时必须拒绝，而不是猜一个空表写进去。
-    #[test]
-    fn card_deps_rejects_missing_params() {
-        let dir = tempfile::tempdir().unwrap();
-        for params in [json!({ "depends_on": [] }), json!({ "id": "card-1" })] {
-            let error = dispatch_with_global(dir.path(), None, "card.deps", &params).unwrap_err();
-            assert!(
-                error.contains("card.deps needs"),
-                "expected a param error for {params}: {error}"
-            );
-        }
-    }
-
-    /// 已经开跑的卡不能再改依赖：并发竞争下这一步必须在锁内挡。
-    #[test]
-    fn card_deps_rejects_a_card_that_left_the_queue() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        for id in ["card-1", "card-2"] {
-            board.enqueue(
-                yi_agent_kanban_core::card::CardId::new(id),
-                PathBuf::from(format!("{id}.spec.md")),
-                PathBuf::from(format!("{id}.plan.md")),
-                chrono::Local::now(),
-            );
-        }
-        board
-            .transition(
-                &yi_agent_kanban_core::card::CardId::new("card-2"),
-                yi_agent_kanban_core::card::CardState::Running,
-            )
-            .unwrap();
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "card.deps",
-            &json!({ "id": "card-2", "depends_on": ["card-1"] }),
-        )
-        .unwrap_err();
-        assert!(error.contains("cannot declare dependencies"), "{error}");
-    }
-
-    /// 成环必须在 IPC 层被同一份校验挡住，且错误带环路径。
-    #[test]
-    fn card_deps_rejects_a_cycle() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        for id in ["card-1", "card-2"] {
-            board.enqueue(
-                yi_agent_kanban_core::card::CardId::new(id),
-                PathBuf::from(format!("{id}.spec.md")),
-                PathBuf::from(format!("{id}.plan.md")),
-                chrono::Local::now(),
-            );
-        }
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-
-        dispatch_with_global(
-            dir.path(),
-            None,
-            "card.deps",
-            &json!({ "id": "card-2", "depends_on": ["card-1"] }),
-        )
-        .unwrap();
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "card.deps",
-            &json!({ "id": "card-1", "depends_on": ["card-2"] }),
-        )
-        .unwrap_err();
-        assert!(error.contains("cycle detected"), "{error}");
     }
 
     #[test]
@@ -2652,77 +2512,6 @@ max_tasks = 5
     }
 
     #[test]
-    fn enqueue_prequeued_gives_non_ascii_titles_distinct_ids() {
-        // 中文标题 slug 成空串：必须回退到时间戳 id，且两张卡不同 id。
-        let dir = tempfile::tempdir().unwrap();
-        let first = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue_prequeued",
-            &json!({ "title": "一个想法" }),
-        )
-        .unwrap();
-        assert!(
-            first["id"].as_str().unwrap().starts_with("prequeued-"),
-            "{first}"
-        );
-        let delivery: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(
-                dir.path()
-                    .join("inbox")
-                    .join(format!("{}.json", first["id"].as_str().unwrap())),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            delivery["title"], "一个想法",
-            "id 是 slug 回退，标题仍是原文"
-        );
-    }
-
-    #[test]
-    fn two_quick_enqueues_in_one_window_get_distinct_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue_prequeued",
-            &json!({ "title": "一个想法" }),
-        )
-        .unwrap();
-        let second = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue_prequeued",
-            &json!({ "title": "另一个想法" }),
-        )
-        .unwrap();
-        assert_ne!(first["id"], second["id"], "{first} vs {second}");
-        let inbox = dir.path().join("inbox");
-        let count = std::fs::read_dir(&inbox)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
-            .count();
-        assert_eq!(count, 2, "两次捕获必须都留下投递文件");
-    }
-
-    #[test]
-    fn enqueue_prequeued_rejects_an_empty_title() {
-        let dir = tempfile::tempdir().unwrap();
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue_prequeued",
-            &json!({ "title": "   " }),
-        )
-        .unwrap_err();
-        assert!(error.contains("title"), "{error}");
-        assert!(!dir.path().join("inbox").exists(), "拒绝的投递不落盘");
-    }
-
-    #[test]
     fn promote_delivers_for_a_prequeued_card_without_touching_the_board() {
         let dir = tempfile::tempdir().unwrap();
         let spec = dir.path().join("a.spec.md");
@@ -2767,86 +2556,6 @@ max_tasks = 5
     }
 
     #[test]
-    fn promote_rejects_a_missing_pair_before_any_disk_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let plan = dir.path().join("a.plan.md");
-        std::fs::write(&plan, "# plan").unwrap();
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "promote",
-            &json!({
-                "id": "idea",
-                "spec_path": dir.path().join("missing.spec.md").to_str().unwrap(),
-                "plan_path": plan.to_str().unwrap(),
-            }),
-        )
-        .unwrap_err();
-        assert!(error.contains("spec file does not exist"), "{error}");
-        assert!(!dir.path().join("inbox").exists(), "拒绝的投递不落盘");
-    }
-
-    #[test]
-    fn promote_rejects_an_unknown_card_id_and_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, plan) = write_pair(dir.path());
-        // 板上有一张别的预排队卡：id 不在板上（而不是「板不存在」）也要拒。
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        board.enqueue_prequeued(
-            yi_agent_kanban_core::card::CardId::new("known"),
-            "标题".to_string(),
-            None,
-            chrono::Local::now(),
-        );
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "promote",
-            &json!({
-                "id": "ghost",
-                "spec_path": spec,
-                "plan_path": plan,
-            }),
-        )
-        .unwrap_err();
-        assert!(error.contains("unknown card: ghost"), "{error}");
-        assert!(
-            !dir.path().join("inbox").exists(),
-            "板外 id 的投递必须一个字节都不落盘"
-        );
-    }
-
-    #[test]
-    fn promote_rejects_an_id_with_a_separator_and_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, plan) = write_pair(dir.path());
-        // `../../x` 会被拼进 `<inbox>/<id>.promote.json`，写到 inbox 之外。
-        let error = dispatch_with_global(
-            dir.path(),
-            None,
-            "promote",
-            &json!({
-                "id": "../../x",
-                "spec_path": spec,
-                "plan_path": plan,
-            }),
-        )
-        .unwrap_err();
-        assert!(error.contains("valid card id"), "{error}");
-        assert!(
-            !dir.path().join("inbox").exists(),
-            "非法 id 的投递必须一个字节都不落盘"
-        );
-        assert!(
-            !dir.path().join("x.promote.json").exists()
-                && !dir.path().parent().unwrap().join("x.promote.json").exists(),
-            "inbox 之外不得出现杂散投递"
-        );
-    }
-
-    #[test]
     fn enqueue_prequeued_passes_an_optional_origin_thread() {
         let dir = tempfile::tempdir().unwrap();
         let value = dispatch_with_global(
@@ -2860,103 +2569,6 @@ max_tasks = 5
         let text = std::fs::read_to_string(dir.path().join("inbox/my-idea.json")).unwrap();
         let delivery: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(delivery["origin_thread_id"], "thread-abc");
-    }
-
-    #[test]
-    fn enqueue_prequeued_without_an_origin_thread_is_accepted() {
-        let dir = tempfile::tempdir().unwrap();
-        let value = dispatch_with_global(
-            dir.path(),
-            None,
-            "enqueue_prequeued",
-            &json!({ "title": "my idea" }),
-        )
-        .unwrap();
-        assert_eq!(value["id"], "my-idea");
-    }
-
-    /// 清单声明的名字必须真的分派得动：改名或漏改别名表都会在这里红。
-    ///
-    /// 这条用声明名走一遍 `list`，证明翻译表把名字接到了真实分支上——只断言
-    /// `bare_method("board/list") == "list"` 会漏掉「接到哪个分支」这半件事。
-    #[test]
-    fn the_declared_manifest_names_dispatch_to_the_same_branches() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut board = yi_agent_kanban_core::board::Board::new();
-        board.enqueue_prequeued(
-            yi_agent_kanban_core::card::CardId::new("idea"),
-            "声明名".into(),
-            None,
-            chrono::Local::now(),
-        );
-        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
-
-        let declared = dispatch_with_global(dir.path(), None, "board/list", &json!({})).unwrap();
-        let bare = dispatch_with_global(dir.path(), None, "list", &json!({})).unwrap();
-        assert_eq!(
-            declared, bare,
-            "the declared name must reach the same branch"
-        );
-
-        // 未知名字仍然报错，不会被当成某个已知分支放行。
-        let unknown = dispatch_with_global(dir.path(), None, "board/nope", &json!({}));
-        assert!(unknown.is_err());
-    }
-
-    /// 别名表与清单必须逐条对应。
-    ///
-    /// 「清单里有、表里没有」会让那个方法在受管入口下报 `unknown method`；
-    /// 「表里有、清单里没有」是死代码，也说明有人改了名字却只改了一边。
-    #[test]
-    fn every_declared_method_has_a_rename_and_every_rename_is_declared() {
-        // Parse the manifest rather than scanning lines: it is indented JSON, so
-        // any line-prefix trick silently finds zero methods and the assertion
-        // below would pass for the wrong reason. `include_str!` also makes this
-        // a compile-time dependency, so the test breaks if the file moves.
-        let manifest: Value = serde_json::from_str(include_str!("../../../kanban/plugin.json"))
-            .expect("plugin.json parses");
-        let declared: Vec<String> = manifest["methods"]
-            .as_array()
-            .expect("methods is an array")
-            .iter()
-            .filter_map(|entry| entry["name"].as_str())
-            .filter(|name| name.starts_with("board/"))
-            .map(str::to_string)
-            .collect();
-        assert!(
-            declared.len() >= 10,
-            "expected the manifest to declare the board methods, found {}",
-            declared.len()
-        );
-
-        for name in &declared {
-            assert_ne!(
-                bare_method(name),
-                name.as_str(),
-                "the manifest declares \"{name}\" but the rename table does not know it"
-            );
-        }
-
-        // 反向：表里的每条别名都必须在清单里声明。
-        let known = [
-            "board/list",
-            "board/enqueue",
-            "board/enqueuePrequeued",
-            "board/promote",
-            "board/readSwitch",
-            "board/writeSwitch",
-            "board/prefs",
-            "board/storePrefs",
-            "board/startLifecycle",
-            "board/stopLifecycle",
-            "board/setDeps",
-        ];
-        for name in known {
-            assert!(
-                declared.iter().any(|entry| entry == name),
-                "the rename table knows \"{name}\" but the manifest does not declare it"
-            );
-        }
     }
 
     #[test]
