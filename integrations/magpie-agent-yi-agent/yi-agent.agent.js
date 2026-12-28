@@ -54,6 +54,8 @@ const REASONING_TIERS = [
 const ICON_URL =
   "https://raw.githubusercontent.com/YichenGong/yi-agent/main/integrations/magpie-agent-yi-agent/icon.png";
 
+const WEBSITE_URL = "https://github.com/YichenGong/yi-agent";
+
 export const agent = {
   id: "yi-agent",
   name: "Yi Agent",
@@ -62,6 +64,12 @@ export const agent = {
   // and `models.json` has not been written yet.
   dir: "~/.yi-agent",
   icon: ICON_URL,
+  website: WEBSITE_URL,
+  description: "Connect Yi Agent to Magpie's gateway",
+  descriptions: {
+    en: "Connect Yi Agent to Magpie's gateway",
+    zh: "将 Yi Agent 接入 Magpie 网关",
+  },
   // Dedicated overlay file owned by Magpie so `~/.yi-agent/models.json` keeps
   // all user-defined models intact while connected.
   config: "~/.yi-agent/magpie.models.json",
@@ -74,6 +82,13 @@ export const agent = {
     model: "default_model",
   },
   prefix: PREFIX,
+  // Yi Agent discovers user-level SKILL.md folders under `~/.yi-agent/skills`
+  // (see `yi-agent-store/src/paths.rs::skills_dir`). `instructions` and `mcp`
+  // are intentionally omitted because Yi Agent only reads project-level
+  // `<workdir>/AGENTS.md` and `<workdir>/.yi-agent/mcp.json`.
+  library: {
+    skills: "~/.yi-agent/skills",
+  },
   notice:
     "Yi Agent Desktop picks up magpie.models.json and models.json changes automatically for new or resumed threads, subagents, and when opening the model picker (existing open threads keep their current model until switched). A running yi-agent TUI does not — restart it, or run /model default after connecting or switching.",
 };
