@@ -1556,7 +1556,6 @@ export default function App() {
     trace,
   });
 
-
   const {
     searchOpen,
     searchInput,
@@ -1567,11 +1566,7 @@ export default function App() {
     transcriptWindowRef,
     search,
     closeSearch,
-  } = useInThreadSearch({
-    currentId: sess.currentId,
-    settingsOpen: prefs.settingsOpen,
-    current,
-  });
+  } = useInThreadSearch({ currentId: sess.currentId, settingsOpen: prefs.settingsOpen, current });
 
   // 首屏：把缓存里的会话播种进 store（标题/cwd/model/状态徽标），并预填选中会话
   // 的内容。预填**不**置 warm：那会让连上后的 `thread/resume` 被跳过，服务端历史
