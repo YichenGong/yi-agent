@@ -41,8 +41,11 @@ pub enum WorktreeError {
     ExistingBranch { branch: String },
     #[error("child worktree is dirty: {path}")]
     DirtyChild { path: PathBuf },
-    #[error("child worktree is dirty: {path}")]
-    DirtyWorkdir { path: PathBuf },
+    #[error("child worktree is dirty: {path}{dirty_summary}")]
+    DirtyWorkdir {
+        path: PathBuf,
+        dirty_summary: String,
+    },
     #[error("child delivery has no commits beyond its recorded base {base}")]
     EmptyDelivery { base: String },
     #[error("child delivery has no commits beyond its recorded base {base}")]
@@ -91,9 +94,11 @@ impl WorktreeService {
         base: &str,
     ) -> Result<WorkdirDelivery, WorktreeError> {
         let head_commit = git(workdir, &["rev-parse", "HEAD"])?.trim().to_owned();
-        if !git(workdir, &["status", "--porcelain"])?.trim().is_empty() {
+        let porcelain = git(workdir, &["status", "--porcelain"])?;
+        if !porcelain.trim().is_empty() {
             return Err(WorktreeError::DirtyWorkdir {
                 path: workdir.to_path_buf(),
+                dirty_summary: format_dirty_summary(&porcelain),
             });
         }
         if head_commit == base {
@@ -360,6 +365,36 @@ fn resolve_git_exclude_path(repository_root: &Path, reported: &str) -> PathBuf {
         exclude_path
     } else {
         repository_root.join(exclude_path)
+    }
+}
+
+/// The most dirty entries listed in [`WorktreeError::DirtyWorkdir`]'s summary.
+const MAX_DIRTY_SUMMARY_ENTRIES: usize = 5;
+
+/// Summarizes `git status --porcelain` lines for a dirty-workdir diagnostic.
+///
+/// Lists up to [`MAX_DIRTY_SUMMARY_ENTRIES`] entries as `"; uncommitted: ..."`
+/// so the stable prefix `child worktree is dirty: {path}` stays verbatim, and
+/// appends `" (+N more)"` when the listing is truncated.
+fn format_dirty_summary(porcelain: &str) -> String {
+    let entries: Vec<&str> = porcelain
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if entries.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<&str> = entries
+        .iter()
+        .take(MAX_DIRTY_SUMMARY_ENTRIES)
+        .copied()
+        .collect();
+    let remaining = entries.len().saturating_sub(MAX_DIRTY_SUMMARY_ENTRIES);
+    if remaining > 0 {
+        format!("; uncommitted: {} (+{remaining} more)", shown.join(", "))
+    } else {
+        format!("; uncommitted: {}", shown.join(", "))
     }
 }
 

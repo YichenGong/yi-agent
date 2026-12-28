@@ -760,6 +760,8 @@ impl WorkerHandle {
 pub enum WorkerError {
     #[error("worker startup failed: {0}")]
     Startup(String),
+    #[error("worker delivery failed: {0}")]
+    Delivery(String),
 }
 
 /// Everything the daemon needs to place a task's work and read its result.
@@ -829,7 +831,7 @@ pub trait WorkerWorkspaceService: Send + Sync {
         &self,
         _workspace: &WorkerWorkspace,
     ) -> Result<DeliveryReport, WorkerError> {
-        Err(WorkerError::Startup(
+        Err(WorkerError::Delivery(
             "workspace service cannot inspect deliveries".into(),
         ))
     }

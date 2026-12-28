@@ -233,6 +233,11 @@ pub(crate) fn ipc_error_message(error: &IpcError) -> Option<String> {
         IpcError::Runtime(error @ RuntimeCoordinatorError::CodingRequiresGit { .. }) => {
             Some(error.to_string())
         }
+        // The model must see the conflicting task id, canonical path, and the
+        // concrete remedy, or it will simply retry the same shared worktree.
+        IpcError::Runtime(error @ RuntimeCoordinatorError::CodingWorkdirInUse { .. }) => {
+            Some(error.to_string())
+        }
         // A draining generation refuses *everything*, and the refusal is only
         // actionable if the client is told so. Observed in the field as a bare
         // `invalid_state` with no message, which the app-server could only wrap in
@@ -277,6 +282,7 @@ pub(crate) fn ipc_error_code(error: &IpcError) -> IpcErrorCode {
         // A bad fork token or an oversized payload is the caller's error, not a
         // daemon fault: surface it as validation so the client can react.
         IpcError::Runtime(RuntimeCoordinatorError::CodingRequiresGit { .. })
+        | IpcError::Runtime(RuntimeCoordinatorError::CodingWorkdirInUse { .. })
         | IpcError::Runtime(RuntimeCoordinatorError::ForkTooLarge { .. })
         | IpcError::Runtime(RuntimeCoordinatorError::ForkUpload(_)) => IpcErrorCode::Validation,
         IpcError::Io(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
@@ -428,6 +434,23 @@ mod tests {
             .is_transport_gone(),
             "a business rejection is an answer, not a dead transport"
         );
+    }
+
+    /// The stripping rule still holds for everything else: a schema refusal carries
+    /// a path and a version range that must not travel to the client.
+    #[test]
+    fn coding_workdir_in_use_maps_to_validation_with_actionable_message() {
+        let task = yi_agent_core::subagent::task::TaskId::new();
+        let error = IpcError::Runtime(RuntimeCoordinatorError::CodingWorkdirInUse {
+            workdir: PathBuf::from("/tmp/shared-wt"),
+            occupying_task: task.clone(),
+        });
+        assert_eq!(ipc_error_code(&error), IpcErrorCode::Validation);
+        let message = ipc_error_message(&error)
+            .expect("CodingWorkdirInUse must include a message on the wire");
+        assert!(message.contains(&task.to_string()), "{message}");
+        assert!(message.contains("/tmp/shared-wt"), "{message}");
+        assert!(message.contains("git worktree add"), "{message}");
     }
 
     /// The stripping rule still holds for everything else: a schema refusal carries

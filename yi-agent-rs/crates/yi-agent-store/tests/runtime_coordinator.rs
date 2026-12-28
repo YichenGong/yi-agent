@@ -5326,3 +5326,192 @@ async fn invalid_coding_workdir_leaves_no_orphan_task_in_supervisor_or_store() {
     );
     assert_eq!(snapshots[0].task_id, root.to_string());
 }
+
+/// Two concurrent coding children must not share one workdir. The second spawn
+/// is refused at admission, naming the occupying child, before it writes any
+/// row: a refusal that left a queued ghost task would litter the session with
+/// work that can never run.
+#[tokio::test]
+async fn concurrent_coding_spawns_in_same_workdir_reject_the_second_without_ghost_row() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let wt_a = directory.path().join("wt_a");
+    let wt_b = directory.path().join("wt_b");
+    std::fs::create_dir_all(&wt_a).unwrap();
+    std::fs::create_dir_all(&wt_b).unwrap();
+    initialize_git_repository(&wt_a);
+    initialize_git_repository(&wt_b);
+    let service = Arc::new(StaticWorkspaceService {
+        workspace: WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: wt_a.clone(),
+            path: wt_a.clone(),
+            branch: String::new(),
+            parent_branch: String::new(),
+            base_commit: String::new(),
+        },
+    });
+    let factory = Arc::new(MessageRecordingFactory {
+        workspace_service: Some(service as Arc<dyn WorkerWorkspaceService>),
+        ..Default::default()
+    });
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &root).await.unwrap();
+
+    let child1 = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "first coding child".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(wt_a.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    coordinator.start_worker(&session, &child1).await.unwrap();
+
+    let error = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "second coding child".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(wt_a.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    match error {
+        RuntimeCoordinatorError::CodingWorkdirInUse { occupying_task, .. } => {
+            assert_eq!(
+                occupying_task, child1,
+                "the first child is the active occupant of the workdir"
+            );
+        }
+        other => panic!("expected CodingWorkdirInUse, got {other:?}"),
+    }
+
+    let rows = RuntimeRepository::open(&database)
+        .unwrap()
+        .task_snapshots()
+        .unwrap();
+    let mut ids: Vec<String> = rows.into_iter().map(|row| row.task_id).collect();
+    ids.sort();
+    let mut expected = vec![root.to_string(), child1.to_string()];
+    expected.sort();
+    assert_eq!(
+        ids, expected,
+        "the refused spawn must not leave a ghost task row"
+    );
+
+    coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "coding child in another worktree".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(wt_b.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a distinct workdir admits a second concurrent coding child");
+
+    coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "read-only sibling".into(),
+            ChildWriteMode::ReadOnly,
+            None,
+            Some(wt_a.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a read-only child may inspect an occupied coding workdir");
+}
+
+/// Once the previous coding child settles, its workdir is free: reuse is a
+/// serial pattern, only concurrency is refused.
+#[tokio::test]
+async fn coding_workdir_can_be_reused_serially_after_first_child_settles() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let wt_a = directory.path().join("wt_a");
+    std::fs::create_dir_all(&wt_a).unwrap();
+    initialize_git_repository(&wt_a);
+    let service = Arc::new(StaticWorkspaceService {
+        workspace: WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: wt_a.clone(),
+            path: wt_a.clone(),
+            branch: String::new(),
+            parent_branch: String::new(),
+            base_commit: String::new(),
+        },
+    });
+    let factory = Arc::new(MessageRecordingFactory {
+        workspace_service: Some(service as Arc<dyn WorkerWorkspaceService>),
+        ..Default::default()
+    });
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &root).await.unwrap();
+
+    let child1 = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "first coding child".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(wt_a.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    coordinator.start_worker(&session, &child1).await.unwrap();
+    coordinator
+        .cancel_task(&session, &child1, false)
+        .await
+        .unwrap();
+    assert_eq!(coordinator.task_state(&child1).unwrap(), "cancelled");
+
+    let child2 = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "second coding child reusing the workdir".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(wt_a.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a settled coding child frees its workdir for serial reuse");
+    assert_ne!(child2, child1);
+}
