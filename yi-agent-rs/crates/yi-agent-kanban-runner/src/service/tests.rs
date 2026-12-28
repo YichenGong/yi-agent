@@ -229,6 +229,63 @@ fn list_hides_archived_cards_but_archive_due_sweeps_terminal_ones() {
     );
 }
 
+#[test]
+fn list_exposes_submission_activity_including_archived_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let now = chrono::Local::now();
+    let today_key = now.date_naive().format("%Y-%m-%d").to_string();
+
+    let mut board = Board::new();
+    board.enqueue(
+        CardId::new("active-card"),
+        PathBuf::from("a.spec.md"),
+        PathBuf::from("a.plan.md"),
+        now,
+    );
+    board.enqueue(
+        CardId::new("archived-card"),
+        PathBuf::from("b.spec.md"),
+        PathBuf::from("b.plan.md"),
+        now,
+    );
+    let archived = CardId::new("archived-card");
+    board.transition(&archived, CardState::Done).unwrap();
+    board.archive(&archived).unwrap();
+    board.enqueue_merge(
+        CardId::new("merge-card"),
+        "feat/b".into(),
+        "main".into(),
+        Some(archived),
+        now,
+    );
+    crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+
+    let service = BoardService::new(
+        state_dir.clone(),
+        dir.path().to_path_buf(),
+        Some(dir.path().join("home")),
+    );
+    let payload = service.list();
+    let cards = payload["cards"].as_array().expect("cards array");
+    assert!(
+        cards.iter().all(|c| c["id"] != "archived-card"),
+        "archived card must stay hidden from cards[]"
+    );
+    assert_eq!(
+        payload["activity"]["days"][&today_key].as_u64(),
+        Some(2),
+        "activity.days must include both active and archived implementation cards, excluding merge cards"
+    );
+    assert_eq!(
+        payload["activity"]["days"]["2099-01-01"].as_u64(),
+        None,
+        "no spurious keys"
+    );
+}
+
 /// `list` 必须把依赖**解析好**再给前端：已归档的前置卡不在 `cards[]` 里，
 /// 前端无从自己拼出它的标题与「已满足」状态（spec §3.3）。
 #[test]

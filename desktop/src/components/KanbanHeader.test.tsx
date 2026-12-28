@@ -252,3 +252,72 @@ describe("KanbanHeader concurrency settings shortcut", () => {
     expect(screen.queryByRole("button", { name: "并发设置" })).toBeNull();
   });
 });
+
+describe("KanbanHeader activity shortcut", () => {
+  it("renders an 活跃度 button that fires onOpenActivity when the board is ready", () => {
+    const onOpenActivity = vi.fn();
+    render(
+      <KanbanHeader
+        project="/Users/dev/my-project"
+        totalCount={1}
+        filteredCount={1}
+        attentionCount={0}
+        isReadyBoard
+        isMobile={false}
+        syncNotice={null}
+        searchQuery=""
+        onSearchQueryChange={vi.fn()}
+        onlyAttention={false}
+        onToggleOnlyAttention={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenActivity={onOpenActivity}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "活跃度" }));
+    expect(onOpenActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the 活跃度 button while the board is not ready", () => {
+    render(
+      <KanbanHeader
+        project="/Users/dev/my-project"
+        totalCount={0}
+        filteredCount={0}
+        attentionCount={0}
+        isReadyBoard={false}
+        isMobile={false}
+        syncNotice={null}
+        searchQuery=""
+        onSearchQueryChange={vi.fn()}
+        onlyAttention={false}
+        onToggleOnlyAttention={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenActivity={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "活跃度" })).toBeNull();
+  });
+
+  it("does not render the 活跃度 button without onOpenActivity", () => {
+    render(
+      <KanbanHeader
+        project="/Users/dev/my-project"
+        totalCount={1}
+        filteredCount={1}
+        attentionCount={0}
+        isReadyBoard
+        isMobile={false}
+        syncNotice={null}
+        searchQuery=""
+        onSearchQueryChange={vi.fn()}
+        onlyAttention={false}
+        onToggleOnlyAttention={vi.fn()}
+        onRefresh={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "活跃度" })).toBeNull();
+  });
+});

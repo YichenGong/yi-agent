@@ -485,6 +485,31 @@ impl Board {
     pub fn visible(&self) -> impl Iterator<Item = &Card> {
         self.cards.iter().filter(|card| !card.archived)
     }
+
+    /// 按本地自然日（`YYYY-MM-DD`）统计过去 `window_days` 天内（含 `today` 与起点）
+    /// 用户提交的实现卡数量，包含已归档及所有状态卡片，排除自动派生的合并卡。
+    ///
+    /// 返回稀疏映射（仅保留计数 > 0 的日期），键按日期升序排列。
+    pub fn submission_activity(
+        &self,
+        today: chrono::NaiveDate,
+        window_days: u32,
+    ) -> std::collections::BTreeMap<String, u32> {
+        let start = today - chrono::Duration::days(i64::from(window_days));
+        let mut counts = std::collections::BTreeMap::new();
+        for card in &self.cards {
+            if card.kind != CardKind::Implementation {
+                continue;
+            }
+            let day = card.enqueued_at.date_naive();
+            if day < start || day > today {
+                continue;
+            }
+            let key = day.format("%Y-%m-%d").to_string();
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        counts
+    }
 }
 
 /// 单条前置依赖的派生状态（spec §2.3）。
@@ -1731,5 +1756,83 @@ mod tests {
             board.get(&id("top")).unwrap().depends_on,
             vec![id("a"), id("b")]
         );
+    }
+
+    #[test]
+    fn submission_activity_counts_implementation_cards_including_archived_and_excludes_merge() {
+        use chrono::NaiveDate;
+
+        let mut board = Board::new();
+        let make_dt = |y, m, d, h| {
+            Local
+                .with_ymd_and_hms(y, m, d, h, 0, 0)
+                .single()
+                .expect("valid local datetime")
+        };
+
+        // Two implementation cards on the same day; one will be archived.
+        board.enqueue(
+            CardId::new("impl-1"),
+            PathBuf::from("a.spec.md"),
+            PathBuf::from("a.plan.md"),
+            make_dt(2026, 12, 20, 9),
+        );
+        board.enqueue(
+            CardId::new("impl-2"),
+            PathBuf::from("b.spec.md"),
+            PathBuf::from("b.plan.md"),
+            make_dt(2026, 12, 20, 18),
+        );
+        board
+            .transition(&CardId::new("impl-1"), CardState::Done)
+            .unwrap();
+        board.archive(&CardId::new("impl-1")).unwrap();
+
+        // PreQueued card is also a user-submitted implementation card.
+        board.enqueue_prequeued(
+            CardId::new("pre-1"),
+            "Future idea".into(),
+            None,
+            make_dt(2026, 12, 28, 10),
+        );
+
+        // Merge card must be excluded.
+        board.enqueue_merge(
+            CardId::new("merge-1"),
+            "feat/a".into(),
+            "main".into(),
+            Some(CardId::new("impl-1")),
+            make_dt(2026, 12, 20, 20),
+        );
+
+        // Out-of-window (too old) and future cards must be ignored.
+        board.enqueue(
+            CardId::new("too-old"),
+            PathBuf::from("old.spec.md"),
+            PathBuf::from("old.plan.md"),
+            make_dt(2025, 12, 20, 10),
+        );
+        board.enqueue(
+            CardId::new("future"),
+            PathBuf::from("fut.spec.md"),
+            PathBuf::from("fut.plan.md"),
+            make_dt(2026, 12, 29, 10),
+        );
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let activity = board.submission_activity(today, 371);
+
+        assert_eq!(activity.len(), 2);
+        assert_eq!(activity.get("2026-12-20"), Some(&2));
+        assert_eq!(activity.get("2026-12-28"), Some(&1));
+        assert!(!activity.contains_key("2025-12-20"));
+        assert!(!activity.contains_key("2026-12-29"));
+    }
+
+    #[test]
+    fn submission_activity_on_empty_board_is_empty() {
+        let board = Board::new();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        assert!(board.submission_activity(today, 371).is_empty());
     }
 }
