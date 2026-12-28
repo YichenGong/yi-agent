@@ -1758,11 +1758,11 @@ async fn lock_test_gate(gate: Option<TestGate>) -> Option<tokio::sync::MutexGuar
                 .await,
         ),
         Some(TestGate::LiveStage) => Some(
-            crate::preview_gate::LIVE_PREVIEW_GATE_TEST_LOCK
+            crate::feature_gates::LIVE_PREVIEW_GATE_TEST_LOCK
                 .lock()
                 .await,
         ),
-        Some(TestGate::CesDemo) => Some(crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await),
+        Some(TestGate::CesDemo) => Some(crate::feature_gates::CES_DEMO_GATE_TEST_LOCK.lock().await),
         None => None,
     }
 }
@@ -1772,8 +1772,8 @@ fn set_test_gate(gate: Option<TestGate>, enabled: bool) {
         Some(TestGate::InferenceTelemetry) => {
             crate::translate::set_inference_telemetry_enabled(enabled)
         }
-        Some(TestGate::LiveStage) => crate::preview_gate::set_live_preview_enabled(enabled),
-        Some(TestGate::CesDemo) => crate::ces_demo_gate::set_ces_demo_enabled(enabled),
+        Some(TestGate::LiveStage) => crate::feature_gates::set_live_preview_enabled(enabled),
+        Some(TestGate::CesDemo) => crate::feature_gates::set_ces_demo_enabled(enabled),
         None => {}
     }
 }
@@ -1781,8 +1781,8 @@ fn set_test_gate(gate: Option<TestGate>, enabled: bool) {
 fn test_gate_enabled(gate: TestGate) -> bool {
     match gate {
         TestGate::InferenceTelemetry => crate::translate::is_inference_telemetry_enabled(),
-        TestGate::LiveStage => crate::preview_gate::is_process_live_preview_enabled(),
-        TestGate::CesDemo => crate::ces_demo_gate::is_process_ces_demo_enabled(),
+        TestGate::LiveStage => crate::feature_gates::is_process_live_preview_enabled(),
+        TestGate::CesDemo => crate::feature_gates::is_process_ces_demo_enabled(),
     }
 }
 
@@ -1855,7 +1855,7 @@ async fn ui_settings_write_round_trips_feature_switches_and_toggles_their_gates(
     for case in BOOLEAN_SWITCHES {
         let _gate_lock = lock_test_gate(case.gate).await;
         let _ces_gate_guard = matches!(case.gate, Some(TestGate::CesDemo))
-            .then(|| crate::ces_demo_gate::CesDemoGateGuard::set(false));
+            .then(|| crate::feature_gates::CesDemoGateGuard::set(false));
         set_test_gate(case.gate, false);
         let dir = tempfile::TempDir::new().unwrap();
         let mut cfg = test_config();
@@ -1955,7 +1955,7 @@ async fn ui_settings_write_rejects_non_bool_feature_switches_without_side_effect
             .expect("reject samples only cover gated switches");
         let _gate_lock = lock_test_gate(case.gate).await;
         let _ces_gate_guard = matches!(case.gate, Some(TestGate::CesDemo))
-            .then(|| crate::ces_demo_gate::CesDemoGateGuard::set(false));
+            .then(|| crate::feature_gates::CesDemoGateGuard::set(false));
         set_test_gate(case.gate, false);
         let dir = tempfile::TempDir::new().unwrap();
         let mut cfg = test_config();
@@ -2006,7 +2006,7 @@ async fn ui_settings_write_rejects_non_bool_feature_switches_without_side_effect
 /// 这样回放步骤本身才被允许（开关关闭时倒带结构性不可用）。
 #[tokio::test(flavor = "multi_thread")]
 async fn disabling_live_stage_restores_cached_preview_to_live() {
-    let _guard = crate::preview_gate::LIVE_PREVIEW_GATE_TEST_LOCK
+    let _guard = crate::feature_gates::LIVE_PREVIEW_GATE_TEST_LOCK
         .lock()
         .await;
     let dir = tempfile::TempDir::new().unwrap();
@@ -2015,7 +2015,7 @@ async fn disabling_live_stage_restores_cached_preview_to_live() {
     cfg.workdir = dir.path().to_path_buf();
     let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
     initialize(&mut h).await;
-    crate::preview_gate::set_live_preview_enabled(true);
+    crate::feature_gates::set_live_preview_enabled(true);
 
     h.send(
         &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start",
@@ -2085,7 +2085,7 @@ async fn disabling_live_stage_restores_cached_preview_to_live() {
         "v2",
         "the workspace file must be restored to its LIVE content"
     );
-    crate::preview_gate::set_live_preview_enabled(false);
+    crate::feature_gates::set_live_preview_enabled(false);
     let _ = std::fs::remove_dir_all(storage_root.join("preview-snapshots").join(&thread_id));
     h.shutdown().await;
 }

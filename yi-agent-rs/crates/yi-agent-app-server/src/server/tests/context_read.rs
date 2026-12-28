@@ -1021,8 +1021,8 @@ async fn ces_demo_toggle_caps_context_request_max_images_to_one_and_restores() {
     use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
     use yi_agent_runtime::live_settings::sources::FrozenRuntimeSources;
 
-    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
-    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(false);
+    let _lock = crate::feature_gates::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::feature_gates::CesDemoGateGuard::set(false);
 
     let dir = tempfile::TempDir::new().unwrap();
     let settings_dir = tempfile::TempDir::new().unwrap();

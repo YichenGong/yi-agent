@@ -4362,7 +4362,8 @@ fn child_tries_thread_lock() {
 fn purge_preview_store_removes_cache_and_snapshot_dir() {
     let workdir = tempfile::TempDir::new().unwrap();
     let storage = tempfile::TempDir::new().unwrap();
-    let s = ThreadStore::new(workdir.path()).with_preview_gate(crate::preview_gate::constant(true));
+    let s =
+        ThreadStore::new(workdir.path()).with_preview_gate(crate::feature_gates::constant(true));
 
     // 先记一步，让 `<storage>/preview-snapshots/<id>` 真正落盘。
     std::fs::write(workdir.path().join("a.txt"), "v0").unwrap();

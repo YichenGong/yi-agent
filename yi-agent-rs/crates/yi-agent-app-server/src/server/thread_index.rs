@@ -300,7 +300,7 @@ pub(crate) async fn attach_delegation_async(
     // 组长开关的判定函数。逐调用传入；`build_runtime_tooling` 在**装配这一刻**
     // 调一次，于是新会话与 `thread/resume` 立即按当前值生效（spec §4.5）。
     // `None` = 装配方漏传，按关处理（fail closed）。
-    lead_gate: Option<&crate::lead_gate::LeadGate>,
+    lead_gate: Option<&crate::feature_gates::FeatureGate>,
     // 调用方额外注入给本会话 shell 的环境变量（见 `build_runtime_tooling`）。
     extra_session_env: Vec<(String, String)>,
     // 全局工作区索引，只给组长的只读视野工具用（见 `build_runtime_tooling`）。
@@ -318,7 +318,7 @@ pub(crate) async fn attach_delegation_async(
     // 普通会话跨项目互聊的信箱与开关：转交 `build_runtime_tooling`,使普通会话
     // 在开关开启时拿到 `list_sessions` / `send_to_session`。
     peer_inbox: &crate::peer_messaging::PeerInbox,
-    peer_gate: &crate::peer_gate::PeerMessagingGate,
+    peer_gate: &crate::feature_gates::FeatureGate,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
     // 本 agent 是否由 `defer_tool_setup` 建出（工厂跳过了工具/权限装配）。
     defer_tool_setup: bool,

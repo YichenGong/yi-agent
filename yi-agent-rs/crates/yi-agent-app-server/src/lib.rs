@@ -2,8 +2,9 @@
 
 pub mod attachments;
 pub mod broadcast;
-pub mod ces_demo_gate;
 pub mod device_store;
+/// 统一的功能开关判定：实验 flag、已转正功能与进程级运行期闸门。
+pub mod feature_gates;
 pub mod group_store;
 pub mod image_upload;
 pub mod inline_links;
@@ -18,8 +19,6 @@ pub mod kanban_ops {
     pub use crate::kanban_install::is_added;
     pub use crate::rpc::kanban::{RemovalPlan, install_project, plan_removal, uninstall_project};
 }
-// 看板功能开关门禁（生产读 flags.json，测试可注入闭合句柄）。
-pub mod kanban_gate;
 // 项目看板按需自愈的去重与指数退避登记表。
 /// 插件 worktree 的识别（`driver_worktree`）：看板卡片 worktree 不是项目。
 pub(crate) mod driver_worktree;
@@ -27,24 +26,16 @@ pub(crate) mod kanban_wake;
 /// 同局域网直连：局域网监听端口绑定 + 本机私网 IPv4 发现。
 pub(crate) mod lan_direct;
 pub mod lead;
-pub mod lead_gate;
 pub(crate) mod lead_index;
 pub mod lead_memory;
 pub(crate) mod legacy_compat;
 pub mod live_sessions;
 pub mod pair_uri;
 pub mod pairing;
-/// 普通会话跨项目互聊（`session_messaging`）的实时开关判定。与 `lead_gate` 同形：每请求现读的闭包。
-pub mod peer_gate;
 /// 普通会话跨项目互聊（`session_messaging`）的信箱、防循环熔断与模型工具。
 pub mod peer_messaging;
-/// 主会话持久模式（`persistent_mode`）的实时开关判定。与 `peer_gate` 同形：每请求现读的闭包。
-pub mod persistent_gate;
-/// 插件被自己的 flag 关掉的判定。与 `lead_gate` 同一手法：构造点算一次。
 pub(crate) mod power_busy;
 pub(crate) mod power_guard;
-/// 实时预览台（`live_preview`）的开关判定。与 `lead_gate` 同形：每请求现读的闭包。
-pub mod preview_gate;
 /// 会话级增量文件快照：实时预览台的倒带回放与 LIVE 恢复。
 pub(crate) mod preview_snapshot;
 /// 从托管后台进程输出中提取本机开发服务器 URL（实时预览台用）。
@@ -60,7 +51,6 @@ pub mod settings_store;
 pub(crate) mod streaming_tool;
 
 pub mod side_conversation;
-pub mod side_gate;
 /// 跨传输复用的测试夹具（`ws.rs` 的 E2E 与 `mod tests` 共用）。
 ///
 /// 放在 `mod tests` 之外，因为 `#[cfg(test)]` 的 `mod tests` 对其它文件不可见；

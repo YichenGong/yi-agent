@@ -122,10 +122,10 @@ where
     crate::translate::set_inference_telemetry_enabled(
         crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
     );
-    crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
+    crate::feature_gates::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
         &cfg.workdir,
     ));
-    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
+    crate::feature_gates::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
         &cfg.workdir,
     ));
     // 清单按指纹跟随 `models.json`:运行期改条目,新建 thread 立刻用上新值。
@@ -154,12 +154,16 @@ where
             // 本进程的绑定:内嵌项目 daemon 的 worker 工厂据此跟随保存。
             live_settings: binding.clone(),
             // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
-            lead_gate: crate::lead_gate::from_process_environment(),
+            lead_gate: crate::feature_gates::flag_gate(crate::feature_gates::LEAD_AGENT_FLAG),
             peer_inbox: crate::peer_messaging::PeerInbox::new(),
-            peer_gate: crate::peer_gate::from_process_environment(),
-            persistent_gate: crate::persistent_gate::from_process_environment(),
-            side_gate: Arc::new(crate::side_gate::from_process_environment),
-            kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
+            peer_gate: crate::feature_gates::flag_gate(
+                crate::feature_gates::SESSION_MESSAGING_FLAG,
+            ),
+            persistent_gate: crate::feature_gates::flag_gate(
+                crate::feature_gates::PERSISTENT_MODE_FLAG,
+            ),
+            side_gate: crate::feature_gates::always_on(),
+            kanban_gate: crate::feature_gates::always_on(),
             // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
             // 注入隔离 tempdir。HOME 缺失回退空路径,与 `resident_dir` 同一策略。
             onboarding_preferences_path: instance_home_dir().join("preferences.json"),
@@ -236,10 +240,10 @@ where
     crate::translate::set_inference_telemetry_enabled(
         crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
     );
-    crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
+    crate::feature_gates::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
         &cfg.workdir,
     ));
-    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
+    crate::feature_gates::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
         &cfg.workdir,
     ));
     // 与 `run` 一致:清单按指纹跟随 `models.json`,工厂逐会话取当前值。
@@ -273,12 +277,16 @@ where
             // 本进程的绑定:内嵌项目 daemon 的 worker 工厂据此跟随保存。
             live_settings: binding.clone(),
             // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
-            lead_gate: crate::lead_gate::from_process_environment(),
+            lead_gate: crate::feature_gates::flag_gate(crate::feature_gates::LEAD_AGENT_FLAG),
             peer_inbox: crate::peer_messaging::PeerInbox::new(),
-            peer_gate: crate::peer_gate::from_process_environment(),
-            persistent_gate: crate::persistent_gate::from_process_environment(),
-            side_gate: Arc::new(crate::side_gate::from_process_environment),
-            kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
+            peer_gate: crate::feature_gates::flag_gate(
+                crate::feature_gates::SESSION_MESSAGING_FLAG,
+            ),
+            persistent_gate: crate::feature_gates::flag_gate(
+                crate::feature_gates::PERSISTENT_MODE_FLAG,
+            ),
+            side_gate: crate::feature_gates::always_on(),
+            kanban_gate: crate::feature_gates::always_on(),
             // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
             // 注入隔离 tempdir。HOME 缺失回退空路径,与 `resident_dir` 同一策略。
             onboarding_preferences_path: instance_home_dir().join("preferences.json"),

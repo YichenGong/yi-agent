@@ -84,15 +84,15 @@ pub(crate) struct LeadActionCtx<'a> {
     /// `ask_lead`(若它是普通会话);共享主循环那一份,自造一份会让工具投进
     /// 没人听的通道。
     pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
-    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
+    pub(crate) lead_gate: &'a crate::feature_gates::FeatureGate,
     pub(crate) lead_exchange_guard: &'a mut LeadExchangeGuard,
     /// 互聊信箱/开关/熔断计数。这里只做**转交**:建会话与冷投递要经
     /// `start_thread_core` / `ServeLauncher` 把同一份主循环实例传下去,删除会话
     /// 成功后要清互聊熔断里含该会话的计数(与组长表同口径)。
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
-    pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
+    pub(crate) peer_gate: &'a crate::feature_gates::FeatureGate,
     /// 主会话持久模式总开关：每请求现读（与其余实验功能开关同形）。
-    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,
     pub(crate) peer_exchange_guard: &'a mut crate::peer_messaging::PeerExchangeGuard,
     pub(crate) live_settings:
         Option<&'a yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,

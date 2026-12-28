@@ -762,7 +762,7 @@ impl Harness {
             build_test_agent,
             PERMISSION_TIMEOUT,
             scope,
-            crate::lead_gate::constant(false),
+            crate::feature_gates::constant(false),
             side_bridge,
             Arc::new(|| true),
         )
@@ -779,7 +779,7 @@ impl Harness {
     #[allow(dead_code)]
     pub(crate) async fn with_scope_and_kanban(scope: Scope, enabled: bool) -> Self {
         let switch = Arc::new(std::sync::atomic::AtomicBool::new(enabled));
-        let gate: crate::kanban_gate::KanbanGate = {
+        let gate: crate::feature_gates::FeatureGate = {
             let switch = Arc::clone(&switch);
             Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
         };
@@ -788,7 +788,7 @@ impl Harness {
             build_test_agent,
             PERMISSION_TIMEOUT,
             scope,
-            crate::lead_gate::constant(false),
+            crate::feature_gates::constant(false),
             None,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
@@ -807,7 +807,7 @@ impl Harness {
             build_test_agent,
             PERMISSION_TIMEOUT,
             Scope::Admin,
-            crate::lead_gate::constant(enabled),
+            crate::feature_gates::constant(enabled),
         )
     }
 
@@ -858,7 +858,7 @@ impl Harness {
             build_test_agent,
             PERMISSION_TIMEOUT,
             Scope::Admin,
-            crate::lead_gate::constant(false),
+            crate::feature_gates::constant(false),
             None,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
@@ -881,7 +881,7 @@ impl Harness {
             build_test_agent,
             PERMISSION_TIMEOUT,
             scope,
-            crate::lead_gate::constant(false),
+            crate::feature_gates::constant(false),
             side_bridge,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
@@ -922,7 +922,7 @@ impl Harness {
             build,
             PERMISSION_TIMEOUT,
             scope,
-            crate::lead_gate::constant(false),
+            crate::feature_gates::constant(false),
             Some(live_bridge_factory()),
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
@@ -935,7 +935,7 @@ impl Harness {
     /// 立即生效」。
     pub(crate) async fn with_cfg_and_lead_gate(
         cfg: RuntimeConfig,
-        lead_gate: crate::lead_gate::LeadGate,
+        lead_gate: crate::feature_gates::FeatureGate,
     ) -> Self {
         Self::with_config_lead_and_scope(
             cfg,
@@ -968,7 +968,7 @@ impl Harness {
             build,
             permission_timeout,
             Scope::Admin,
-            crate::lead_gate::constant(enabled),
+            crate::feature_gates::constant(enabled),
         )
     }
 
@@ -979,7 +979,7 @@ impl Harness {
         scope: Scope,
         // 组长判定函数而不是 `bool`：用例要证明「同一条连接上翻转立即可见」，
         // 就必须能自己持有可写的载体（`Arc<AtomicBool>`）并注入同一份闭包。
-        lead_gate: crate::lead_gate::LeadGate,
+        lead_gate: crate::feature_gates::FeatureGate,
     ) -> Self
     where
         F: Fn(
@@ -1018,7 +1018,7 @@ impl Harness {
             PERMISSION_TIMEOUT,
             Scope::Admin,
             // 这条构造器只关心运行期设置：组长关（stable 行为）。
-            crate::lead_gate::constant(false),
+            crate::feature_gates::constant(false),
             None,
             Some(binding),
             // 旁支默认开：这条构造器只关心运行期设置，不该顺带改变旁支行为。
@@ -1052,7 +1052,7 @@ impl Harness {
             build,
             PERMISSION_TIMEOUT,
             Scope::Admin,
-            crate::lead_gate::constant(false),
+            crate::feature_gates::constant(false),
             None,
             Some(binding),
             Arc::new(|| true),
@@ -1083,7 +1083,7 @@ impl Harness {
             build,
             permission_timeout,
             scope,
-            crate::lead_gate::constant(false),
+            crate::feature_gates::constant(false),
             None,
             Arc::new(|| true),
         )
@@ -1102,11 +1102,11 @@ impl Harness {
         // build_kind == "dev" 且共享进程级 `YI_AGENT_HOME`，并行测试必然互相
         // 污染；本 crate 的 lib 测试从不注入 build info，`build_kind()` 恒为
         // "release"，写文件也无效。给闭包而不是 `bool`，用例才能中途翻转。
-        lead_gate: crate::lead_gate::LeadGate,
+        lead_gate: crate::feature_gates::FeatureGate,
         // 旁支桥接工厂:注入后 `side/*` 走替身 resolver,不读真实项目目录。
         // `None` 时 `serve()` 自建(生产路径)。
         side_bridge: Option<SideBridgeFactory>,
-        side_gate: crate::side_gate::SideGate,
+        side_gate: crate::feature_gates::FeatureGate,
     ) -> Self
     where
         F: Fn(
@@ -1145,10 +1145,10 @@ impl Harness {
         build: F,
         permission_timeout: Duration,
         scope: Scope,
-        lead_gate: crate::lead_gate::LeadGate,
+        lead_gate: crate::feature_gates::FeatureGate,
         side_bridge: Option<SideBridgeFactory>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-        side_gate: crate::side_gate::SideGate,
+        side_gate: crate::feature_gates::FeatureGate,
         // 活跃父来源表:注入优先。垂直集成必须让 side 的 resolver 查**宿主自己**
         // 发布的那一份;自造第二份,测到的只是替身。
         live_side_parents: Option<Arc<crate::side_conversation::LiveSideParents>>,
@@ -1186,14 +1186,14 @@ impl Harness {
         build: F,
         permission_timeout: Duration,
         scope: Scope,
-        lead_gate: crate::lead_gate::LeadGate,
+        lead_gate: crate::feature_gates::FeatureGate,
         side_bridge: Option<SideBridgeFactory>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-        side_gate: crate::side_gate::SideGate,
+        side_gate: crate::feature_gates::FeatureGate,
         // 看板开关。`None` = 用生产判定（`from_process_environment`，恒为**开**）。
         // 这不是巧合而是刻意的：看板是默认功能，写操作臂默认就该可达。只有需要
         // 走「用户显式关掉」那条防御分支的用例才注入 `Arc::new(|| false)`。
-        kanban_gate: Option<crate::kanban_gate::KanbanGate>,
+        kanban_gate: Option<crate::feature_gates::FeatureGate>,
         // 活跃父来源表:注入优先。垂直集成必须让 side 的 resolver 查**宿主自己**
         // 发布的那一份;自造第二份,测到的只是替身。
         live_side_parents: Option<Arc<crate::side_conversation::LiveSideParents>>,
@@ -1212,8 +1212,7 @@ impl Harness {
         // 不注入时用生产判定，也就是**开**：看板转正后写操作臂默认可达。
         // `with_scope_and_kanban` 只在需要强制「关」或在同一条连接上中途翻转时
         // 才用；默认开是有意的，别把它当成可随手改回的偶然值。
-        let kanban_gate =
-            kanban_gate.unwrap_or_else(|| Arc::new(crate::kanban_gate::from_process_environment));
+        let kanban_gate = kanban_gate.unwrap_or_else(|| crate::feature_gates::always_on());
         // 可翻转句柄，**与上面那个 `kanban_gate` 是两回事**，别把两者的默认值
         // 混为一谈：`kanban_gate` 是判定函数（默认生产判定，看板转正后恒为开），
         // 这个 `AtomicBool` 只是「测试想中途拨动」时用的可写载体。它默认 `false`
@@ -1223,14 +1222,14 @@ impl Harness {
         // 互聊开关与信箱：与主循环共享同一实例；闭包读可翻转的 `peer_switch`，
         // 默认关（stable 行为），用例可打开或中途拨动。
         let peer_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let peer_gate: crate::peer_gate::PeerMessagingGate = {
+        let peer_gate: crate::feature_gates::FeatureGate = {
             let switch = Arc::clone(&peer_switch);
             Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
         };
         let peer_inbox = crate::peer_messaging::PeerInbox::new();
         // 持久模式总开关：与主循环共享同一闭包，默认关（stable 行为）。
         let persistent_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let persistent_gate: crate::persistent_gate::PersistentGate = {
+        let persistent_gate: crate::feature_gates::FeatureGate = {
             let switch = Arc::clone(&persistent_switch);
             Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
         };
@@ -2185,7 +2184,7 @@ fn tooling_registry_for(
         Arc::clone(&attached),
     );
     let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
-    let lead_gate = lead_agent_enabled.map(crate::lead_gate::constant);
+    let lead_gate = lead_agent_enabled.map(crate::feature_gates::constant);
     build_runtime_tooling(
         &cfg,
         &root,
@@ -2222,7 +2221,7 @@ async fn isolated_lead_harness() -> (Harness, tempfile::TempDir) {
     let mut cfg = crate::test_support::test_config();
     cfg.workdir = dir.path().to_path_buf();
     (
-        Harness::with_cfg_and_lead_gate(cfg, crate::lead_gate::constant(true)).await,
+        Harness::with_cfg_and_lead_gate(cfg, crate::feature_gates::constant(true)).await,
         dir,
     )
 }
@@ -2927,10 +2926,10 @@ impl MergedHarness {
                 settings_path: PathBuf::new(),
                 // 这些用例不涉运行期设置：静态装配。
                 live_settings: None,
-                lead_gate: crate::lead_gate::constant(false),
+                lead_gate: crate::feature_gates::constant(false),
                 peer_inbox: crate::peer_messaging::PeerInbox::new(),
-                peer_gate: crate::peer_gate::constant(false),
-                persistent_gate: crate::persistent_gate::constant(false),
+                peer_gate: crate::feature_gates::constant(false),
+                persistent_gate: crate::feature_gates::constant(false),
                 onboarding_preferences_path: PathBuf::new(),
                 resident_dir: PathBuf::new(),
                 // 空路径 = 不读真实 home；这些用例不查 skill。

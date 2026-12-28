@@ -623,12 +623,12 @@ const DAEMON_WAKE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1
 
 /// 全局开关当前是否打开。只写进 `added.json` 供排查，不参与决策。
 ///
-/// 判定本身在 [`crate::kanban_gate`]：看板已是默认功能，生产入口恒为开；
+/// 判定本身在 [`crate::feature_gates`]：看板已是默认功能，生产入口恒为开；
 /// RPC 臂与 `kanban/board` 调注入的那一份闭包，测试可注入 `false` 验证显式
 /// 关闭的防御分支。这里保留一个进程级读取，只是因为 `install_project` 是在
 /// RPC 臂之外被直接调用的纯函数，没有 `AppState` 可借。
 fn kanban_switch_on() -> bool {
-    crate::kanban_gate::from_process_environment()
+    crate::feature_gates::is_enabled(Some(&crate::feature_gates::always_on()))
 }
 
 /// 板面里**真正在跑**的卡的展示名：优先 `title`，缺省退回 `id`。

@@ -236,10 +236,10 @@ pub(crate) async fn serve_ws_body_with_options(
     crate::translate::set_inference_telemetry_enabled(
         crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
     );
-    crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
+    crate::feature_gates::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
         &cfg.workdir,
     ));
-    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
+    crate::feature_gates::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
         &cfg.workdir,
     ));
     // 清单按指纹跟随 `models.json`;工厂闭包逐会话取当前值解析 provider。
@@ -382,12 +382,16 @@ where
                 // 跟随保存;`None` = 历史静态行为。
                 live_settings,
                 // 与 stdio 路径同一来源：每请求重读的闭包，不在 `serve()` 里解析。
-                lead_gate: crate::lead_gate::from_process_environment(),
+                lead_gate: crate::feature_gates::flag_gate(crate::feature_gates::LEAD_AGENT_FLAG),
                 peer_inbox: crate::peer_messaging::PeerInbox::new(),
-                peer_gate: crate::peer_gate::from_process_environment(),
-                persistent_gate: crate::persistent_gate::from_process_environment(),
-                side_gate: Arc::new(crate::side_gate::from_process_environment),
-                kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
+                peer_gate: crate::feature_gates::flag_gate(
+                    crate::feature_gates::SESSION_MESSAGING_FLAG,
+                ),
+                persistent_gate: crate::feature_gates::flag_gate(
+                    crate::feature_gates::PERSISTENT_MODE_FLAG,
+                ),
+                side_gate: crate::feature_gates::always_on(),
+                kanban_gate: crate::feature_gates::always_on(),
                 onboarding_preferences_path: crate::server::instance_home_dir()
                     .join("preferences.json"),
                 resident_dir: resident_dir.clone(),

@@ -653,8 +653,8 @@ fn meta_title(dir: &std::path::Path, tid: &str) -> Option<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ces_demo_defers_first_turn_title_until_after_main_turn_completes() {
-    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
-    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+    let _lock = crate::feature_gates::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::feature_gates::CesDemoGateGuard::set(true);
 
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();
@@ -716,8 +716,8 @@ async fn ces_demo_defers_first_turn_title_until_after_main_turn_completes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ces_demo_skips_first_turn_title_when_turn_fails() {
-    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
-    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+    let _lock = crate::feature_gates::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::feature_gates::CesDemoGateGuard::set(true);
 
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();
@@ -766,8 +766,8 @@ async fn ces_demo_skips_first_turn_title_when_turn_fails() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ces_demo_skips_first_turn_title_when_turn_is_interrupted() {
-    let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK.lock().await;
-    let _gate = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+    let _lock = crate::feature_gates::CES_DEMO_GATE_TEST_LOCK.lock().await;
+    let _gate = crate::feature_gates::CesDemoGateGuard::set(true);
 
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();

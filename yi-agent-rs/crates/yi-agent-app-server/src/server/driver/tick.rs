@@ -427,7 +427,7 @@ pub(crate) async fn driver_tick<F>(
     lead_action_inbox: &crate::lead::LeadActionInbox,
     // 组长开关的判定函数：被驱动的会话与手工会话必须是同一个判定，否则「关掉
     // 开关」只对用户手工开的会话生效，而看板/驱动会话仍会注册组长工具。
-    lead_gate: &crate::lead_gate::LeadGate,
+    lead_gate: &crate::feature_gates::FeatureGate,
     // 本进程正在驱动的父会话表（旁问来源）。驱动器起的会话同样是父会话，
     // 必须能被 `/side` 看到；`None` = 宿主无旁问能力。
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
@@ -435,9 +435,9 @@ pub(crate) async fn driver_tick<F>(
     // 普通会话互聊的信箱与开关：转交给被驱动会话的装配（与 `lead_gate` 同口径，
     // 每请求现读；单项目宿主传恒关判定）。
     peer_inbox: &crate::peer_messaging::PeerInbox,
-    peer_gate: &crate::peer_gate::PeerMessagingGate,
+    peer_gate: &crate::feature_gates::FeatureGate,
     // 主会话持久模式总开关：交给被驱动会话的装配（每请求现读）。
-    persistent_gate: &crate::persistent_gate::PersistentGate,
+    persistent_gate: &crate::feature_gates::FeatureGate,
 ) where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -517,15 +517,15 @@ pub(crate) async fn driver_tick_for_projects<F>(
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
     lead_inbox: &crate::lead::LeadInbox,
     lead_action_inbox: &crate::lead::LeadActionInbox,
-    lead_gate: &crate::lead_gate::LeadGate,
+    lead_gate: &crate::feature_gates::FeatureGate,
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
     // 普通会话互聊的信箱与开关：转交给被驱动会话的装配（与 `lead_gate` 同口径，
     // 每请求现读；单项目宿主传恒关判定）。
     peer_inbox: &crate::peer_messaging::PeerInbox,
-    peer_gate: &crate::peer_gate::PeerMessagingGate,
+    peer_gate: &crate::feature_gates::FeatureGate,
     // 主会话持久模式总开关：交给被驱动会话的装配（每请求现读）。
-    persistent_gate: &crate::persistent_gate::PersistentGate,
+    persistent_gate: &crate::feature_gates::FeatureGate,
 ) where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -612,12 +612,12 @@ pub(crate) async fn apply_driver_poll_results<F>(
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
     lead_inbox: &crate::lead::LeadInbox,
     lead_action_inbox: &crate::lead::LeadActionInbox,
-    lead_gate: &crate::lead_gate::LeadGate,
+    lead_gate: &crate::feature_gates::FeatureGate,
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
     peer_inbox: &crate::peer_messaging::PeerInbox,
-    peer_gate: &crate::peer_gate::PeerMessagingGate,
-    persistent_gate: &crate::persistent_gate::PersistentGate,
+    peer_gate: &crate::feature_gates::FeatureGate,
+    persistent_gate: &crate::feature_gates::FeatureGate,
 ) where
     F: Fn(
         Option<yi_agent_core::Session>,

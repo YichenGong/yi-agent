@@ -225,7 +225,7 @@ mod tests {
         enabled: bool,
     ) -> crate::thread_store::ThreadStore {
         crate::thread_store::ThreadStore::new(workdir)
-            .with_preview_gate(crate::preview_gate::constant(enabled))
+            .with_preview_gate(crate::feature_gates::constant(enabled))
     }
 
     #[test]
