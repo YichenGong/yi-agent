@@ -9978,6 +9978,64 @@ fn permission_key_e_toggles_expanded() {
 }
 
 #[test]
+fn permission_ctrl_o_toggles_expanded() {
+    let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+    let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, mut decision_rx) =
+        mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+    let is_running = Arc::new(AtomicBool::new(false));
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &is_running,
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+
+    app.main_history
+        .push_event(make_permission_request_normal(1), 80);
+
+    let frame = test_frame(0, 80, 20, 80);
+    let outcome = app.handle_key(make_key(KeyCode::Char('o'), KeyModifiers::CONTROL), &frame);
+    assert!(matches!(outcome, KeyOutcome::None));
+    assert!(
+        decision_rx.try_recv().is_err(),
+        "Ctrl+O must not resolve the permission"
+    );
+    match &app.main_history.cells[0] {
+        HistoryCell::PermissionRequest { expanded, .. } => {
+            assert!(*expanded, "Ctrl+O should expand the pending request")
+        }
+        _ => panic!("expected PermissionRequest"),
+    }
+
+    let outcome = app.handle_key(make_key(KeyCode::Char('o'), KeyModifiers::CONTROL), &frame);
+    assert!(matches!(outcome, KeyOutcome::None));
+    assert!(
+        decision_rx.try_recv().is_err(),
+        "second Ctrl+O must not resolve the permission"
+    );
+    match &app.main_history.cells[0] {
+        HistoryCell::PermissionRequest { expanded, .. } => {
+            assert!(
+                !*expanded,
+                "second Ctrl+O should collapse the pending request"
+            )
+        }
+        _ => panic!("expected PermissionRequest"),
+    }
+}
+
+#[test]
 fn scroll_keys_work_while_permission_pending() {
     let (input_tx, _input_rx) = mpsc::channel::<String>(16);
     let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);

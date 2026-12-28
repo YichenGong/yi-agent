@@ -471,6 +471,10 @@ impl TuiApp {
                     history.toggle_pending_permission_expanded();
                     return KeyOutcome::None;
                 }
+                if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
+                    history.toggle_pending_permission_expanded();
+                    return KeyOutcome::None;
+                }
                 let decision = match key.code {
                     KeyCode::Char('1') => Some(yi_agent_core::permission::Decision::AllowOnce),
                     KeyCode::Char('2') => {
