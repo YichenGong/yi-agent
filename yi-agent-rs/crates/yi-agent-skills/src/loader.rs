@@ -105,27 +105,32 @@ mod tests {
         assert_eq!(m.scope, SkillScope::User);
     }
 
+    /// frontmatter 缺失 / 字段缺失 / YAML 语法错：一律 ParseError。
     #[test]
-    fn missing_frontmatter_errors() {
-        let content = "# No frontmatter here";
-        assert!(matches!(
-            parse(content, SkillScope::User),
-            Err(SkillError::ParseError(_, _))
-        ));
-    }
-
-    #[test]
-    fn missing_name_field_errors() {
-        let content = "---\ndescription: A skill.\n---\nbody";
-        let err = parse(content, SkillScope::User).unwrap_err();
-        assert!(matches!(err, SkillError::ParseError(_, _)));
-    }
-
-    #[test]
-    fn missing_description_field_errors() {
-        let content = "---\nname: foo\n---\nbody";
-        let err = parse(content, SkillScope::User).unwrap_err();
-        assert!(matches!(err, SkillError::ParseError(_, _)));
+    fn malformed_frontmatter_is_a_parse_error() {
+        let cases = [
+            ("missing frontmatter", "# No frontmatter here"),
+            (
+                "missing name field",
+                "---\ndescription: A skill.\n---\nbody",
+            ),
+            ("missing description field", "---\nname: foo\n---\nbody"),
+            (
+                "yaml syntax error",
+                "---\nname: foo\ndescription: [unclosed\n---\nbody",
+            ),
+            (
+                "bom only content without frontmatter",
+                "\u{FEFF}# No frontmatter",
+            ),
+        ];
+        for (case, content) in cases {
+            let err = parse(content, SkillScope::User).unwrap_err();
+            assert!(
+                matches!(err, SkillError::ParseError(_, _)),
+                "{case}: expected ParseError, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -153,17 +158,9 @@ mod tests {
         assert_eq!(m.body, "");
     }
 
-    #[test]
-    fn yaml_syntax_error() {
-        let content = "---\nname: foo\ndescription: [unclosed\n---\nbody";
-        assert!(matches!(
-            parse(content, SkillScope::User),
-            Err(SkillError::ParseError(_, _))
-        ));
-    }
-
     /// Notepad / PowerShell 保存的 SKILL.md:UTF-8 BOM + CRLF。
-    /// 目前 `strip_prefix("---\n")` 直接失败,整个 skill 被判成「缺 frontmatter」。
+    /// 曾因 `strip_prefix("---\n")` 直接失败而被判成「缺 frontmatter」，这里
+    /// 同时覆盖 BOM+CRLF 与纯 CRLF 两种换行写法。
     #[test]
     fn parses_bom_and_crlf_frontmatter() {
         let content = "\u{FEFF}---\r\nname: demo\r\ndescription: Win skill.\r\n---\r\nbody";
@@ -172,22 +169,10 @@ mod tests {
         assert_eq!(m.name, "demo");
         assert_eq!(m.description, "Win skill.");
         assert_eq!(m.body, "body");
-    }
 
-    #[test]
-    fn parses_crlf_frontmatter_without_bom() {
-        let content = "---\r\nname: demo\r\ndescription: x\r\n---\r\nline1\r\nline2";
-        let m = parse(content, SkillScope::User).expect("CRLF-only frontmatter must parse");
+        let crlf = "---\r\nname: demo\r\ndescription: x\r\n---\r\nline1\r\nline2";
+        let m = parse(crlf, SkillScope::User).expect("CRLF-only frontmatter must parse");
         assert_eq!(m.name, "demo");
         assert_eq!(m.body, "line1\r\nline2");
-    }
-
-    #[test]
-    fn bom_only_content_without_frontmatter_still_errors() {
-        let content = "\u{FEFF}# No frontmatter";
-        assert!(matches!(
-            parse(content, SkillScope::User),
-            Err(SkillError::ParseError(_, _))
-        ));
     }
 }

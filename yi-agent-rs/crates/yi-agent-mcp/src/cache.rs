@@ -322,7 +322,9 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_mismatch_invalidates() {
+    fn fingerprint_mismatch_invalidates_and_enabled_toggle_does_not() {
+        // A saved cache only hits for the exact same config fingerprint; an
+        // `enabled` toggle is a runtime switch and must not invalidate it.
         let dir = tempfile::tempdir().unwrap();
         let mut cache = McpCache::default();
         cache.put("fs", &server("npx"), vec![], NOW);
@@ -331,50 +333,41 @@ mod tests {
         assert!(
             loaded
                 .cached_tools_ignoring_freshness("fs", &server("uvx"))
-                .is_none()
+                .is_none(),
+            "a changed command must miss the cache"
         );
-    }
 
-    #[test]
-    fn missing_file_yields_empty_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = McpCache::load(dir.path());
-        assert!(
-            c.cached_tools_ignoring_freshness("fs", &server("npx"))
-                .is_none()
-        );
-    }
-
-    /// 损坏的缓存文件(非法 JSON)不应导致 panic,而是退化为空缓存。
-    #[test]
-    fn corrupt_file_yields_empty_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache_dir = dir.path().join(".yi-agent");
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        std::fs::write(cache_dir.join("mcp-cache.json"), "{ not json").unwrap();
-
-        let c = McpCache::load(dir.path());
-        assert!(
-            c.cached_tools_ignoring_freshness("fs", &server("npx"))
-                .is_none()
-        );
-    }
-
-    /// `enabled` 是运行时开关,切换它不应让 schema 缓存失效。
-    #[test]
-    fn toggling_enabled_does_not_invalidate() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cache = McpCache::default();
-        cache.put("fs", &server("npx"), vec![], NOW);
-        cache.save(dir.path()).unwrap();
-
-        let loaded = McpCache::load(dir.path());
         let mut disabled = server("npx");
         disabled.enabled = false;
         assert!(
             loaded
                 .cached_tools_ignoring_freshness("fs", &disabled)
-                .is_some()
+                .is_some(),
+            "toggling enabled must keep the cached schema"
+        );
+    }
+
+    /// 缺失或损坏的缓存文件(非法 JSON)不应导致 panic,而是退化为空缓存。
+    #[test]
+    fn missing_or_corrupt_file_yields_empty_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = McpCache::load(dir.path());
+        assert!(
+            missing
+                .cached_tools_ignoring_freshness("fs", &server("npx"))
+                .is_none(),
+            "a missing cache file must yield no hit"
+        );
+
+        let cache_dir = dir.path().join(".yi-agent");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("mcp-cache.json"), "{ not json").unwrap();
+        let corrupt = McpCache::load(dir.path());
+        assert!(
+            corrupt
+                .cached_tools_ignoring_freshness("fs", &server("npx"))
+                .is_none(),
+            "a corrupt cache file must degrade to empty, not panic"
         );
     }
 
@@ -516,58 +509,78 @@ mod tests {
         c
     }
 
+    /// TTL 与退避的状态矩阵：过期 / 新鲜 / 缺 probed_at / 未来 probed_at /
+    /// 退避窗口内 / 退避窗口外 / 未来 failed_at。
     #[test]
-    fn an_entry_older_than_the_ttl_is_not_fresh() {
-        let c = cache_with_entry(Some(NOW - 25 * 3600), None);
-        assert!(matches!(
-            c.lookup("fs", &server("npx"), NOW, TTL_SECS, RETRY_AFTER_SECS),
-            CacheLookup::Stale
-        ));
-    }
-
-    #[test]
-    fn an_entry_within_the_ttl_is_fresh() {
-        let c = cache_with_entry(Some(NOW - 23 * 3600), None);
-        assert!(matches!(
-            c.lookup("fs", &server("npx"), NOW, TTL_SECS, RETRY_AFTER_SECS),
-            CacheLookup::Fresh(t) if t.len() == 1
-        ));
-    }
-
-    #[test]
-    fn a_legacy_entry_without_probed_at_is_stale() {
-        let c = cache_with_entry(None, None);
-        assert!(matches!(
-            c.lookup("fs", &server("npx"), NOW, TTL_SECS, RETRY_AFTER_SECS),
-            CacheLookup::Stale
-        ));
-    }
-
-    #[test]
-    fn a_future_probed_at_is_treated_as_stale() {
-        let c = cache_with_entry(Some(NOW + 3600), None);
-        assert!(matches!(
-            c.lookup("fs", &server("npx"), NOW, TTL_SECS, RETRY_AFTER_SECS),
-            CacheLookup::Stale
-        ));
-    }
-
-    #[test]
-    fn retry_is_skipped_within_the_backoff_window() {
-        let c = cache_with_entry(Some(NOW - 25 * 3600), Some(NOW - 60));
-        assert!(matches!(
-            c.lookup("fs", &server("npx"), NOW, TTL_SECS, RETRY_AFTER_SECS),
-            CacheLookup::BackedOff
-        ));
-    }
-
-    #[test]
-    fn retry_happens_after_the_backoff_window() {
-        let c = cache_with_entry(Some(NOW - 25 * 3600), Some(NOW - 6 * 60));
-        assert!(matches!(
-            c.lookup("fs", &server("npx"), NOW, TTL_SECS, RETRY_AFTER_SECS),
-            CacheLookup::Stale
-        ));
+    fn lookup_ttl_and_backoff_matrix() {
+        #[derive(Debug)]
+        enum Expected {
+            Fresh,
+            BackedOff,
+            Stale,
+        }
+        let cases = [
+            (
+                "entry older than the ttl is stale",
+                Some(NOW - 25 * 3600),
+                None,
+                Expected::Stale,
+            ),
+            (
+                "entry within the ttl is fresh",
+                Some(NOW - 23 * 3600),
+                None,
+                Expected::Fresh,
+            ),
+            (
+                "legacy entry without probed_at is stale",
+                None,
+                None,
+                Expected::Stale,
+            ),
+            (
+                "future probed_at is treated as stale",
+                Some(NOW + 3600),
+                None,
+                Expected::Stale,
+            ),
+            (
+                "retry is skipped within the backoff window",
+                Some(NOW - 25 * 3600),
+                Some(NOW - 60),
+                Expected::BackedOff,
+            ),
+            (
+                "retry happens after the backoff window",
+                Some(NOW - 25 * 3600),
+                Some(NOW - 6 * 60),
+                Expected::Stale,
+            ),
+            (
+                "future failed_at does not back off",
+                Some(NOW - 25 * 3600),
+                Some(NOW + 3600),
+                Expected::Stale,
+            ),
+        ];
+        for (case, probed_at, failed_at, expected) in cases {
+            let c = cache_with_entry(probed_at, failed_at);
+            let lookup = c.lookup("fs", &server("npx"), NOW, TTL_SECS, RETRY_AFTER_SECS);
+            let actual = match lookup {
+                CacheLookup::Fresh(tools) => {
+                    assert_eq!(tools.len(), 1, "{case}: cached tool list length");
+                    Expected::Fresh
+                }
+                CacheLookup::BackedOff => Expected::BackedOff,
+                CacheLookup::Stale => Expected::Stale,
+            };
+            // 用 Debug 比较 enum 标签：失败信息带 case 名。
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "{case}: lookup state"
+            );
+        }
     }
 
     /// 指纹不匹配必须优先于退避判定,否则用户改了 mcp.json 要等 5 分钟才生效。
@@ -580,15 +593,6 @@ mod tests {
         );
         assert!(matches!(
             c.lookup("fs", &server("uvx"), NOW, TTL_SECS, RETRY_AFTER_SECS),
-            CacheLookup::Stale
-        ));
-    }
-
-    #[test]
-    fn a_future_failed_at_does_not_back_off() {
-        let c = cache_with_entry(Some(NOW - 25 * 3600), Some(NOW + 3600));
-        assert!(matches!(
-            c.lookup("fs", &server("npx"), NOW, TTL_SECS, RETRY_AFTER_SECS),
             CacheLookup::Stale
         ));
     }
@@ -693,23 +697,24 @@ mod tests {
         assert!(leftovers.is_empty(), "残留临时文件: {leftovers:?}");
     }
 
-    /// 覆盖写:旧内容必须被完整替换,且文件仍可解析。
+    /// 覆盖写（旧内容必须被完整替换、文件仍可解析）与缺失父目录时自动创建，
+    /// 用同一张表驱动。
     #[test]
-    fn save_overwrites_atomically_and_stays_parseable() {
+    fn save_overwrite_and_parent_creation_matrix() {
+        // 覆盖写：旧条目整体替换，新条目可解析且 settled。
         let dir = tempfile::tempdir().unwrap();
         let mut c = McpCache::default();
         c.put("fs", &server("npx"), vec![], NOW);
         c.save(dir.path()).unwrap();
-
         let mut c2 = McpCache::default();
         c2.put("ws", &server("uvx"), vec![], NOW);
         c2.save(dir.path()).unwrap();
-
         let loaded = McpCache::load(dir.path());
         assert!(
             loaded
                 .lookup("ws", &server("uvx"), NOW, TTL_SECS, RETRY_AFTER_SECS)
-                .is_settled()
+                .is_settled(),
+            "overwrite must keep the new entry parseable"
         );
         assert!(
             matches!(
@@ -718,15 +723,12 @@ mod tests {
             ),
             "旧条目应被整体替换掉"
         );
-    }
 
-    #[test]
-    fn save_creates_the_parent_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        // 父目录缺失：save 自动建目录。
         let nested = dir.path().join("a").join("b");
-        let mut c = McpCache::default();
-        c.put("fs", &server("npx"), vec![], NOW);
-        c.save(&nested).unwrap();
+        let mut c3 = McpCache::default();
+        c3.put("fs", &server("npx"), vec![], NOW);
+        c3.save(&nested).unwrap();
         assert!(nested.join(".yi-agent").join("mcp-cache.json").exists());
     }
 }

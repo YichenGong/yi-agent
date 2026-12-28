@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -17,7 +19,7 @@ use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryContext, WorkerStart,
     WorkerWorkspace, WorkerWorkspaceService,
 };
-use yi_agent_core::{AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, TaskId};
+use yi_agent_core::{AttemptId, ChildWriteMode, RootSessionId, TaskId};
 use yi_agent_store::ipc::{
     Daemon, IpcErrorCode, IpcRequest, IpcResponse, PROTOCOL_VERSION, SubscriptionFilters,
     send_request, send_request_with_version, subscribe, subscribe_with_filters,
@@ -29,22 +31,13 @@ use yi_agent_store::runtime::RuntimeCoordinatorError;
 
 struct RecordingWorkerFactory;
 
-fn durable_context() -> WorkerRecoveryContext {
-    WorkerRecoveryContext {
-        workspace_lease_id: Some("workspace:test".into()),
-        worktree_lease: Some("worktree:test".into()),
-        checkpoint_json: r#"{"git_head":"test","git_status":""}"#.into(),
-        tool_state_json: r#"{"state":"available","registered_tools":[]}"#.into(),
-    }
-}
-
 impl AgentWorkerFactory for RecordingWorkerFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
-        Box::pin(async move { Ok(WorkerHandle::new(request.cancellation)) })
+        common::start(request)
     }
 }
 
@@ -110,7 +103,7 @@ struct StartCountingFactory {
 
 impl AgentWorkerFactory for StartCountingFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -126,11 +119,11 @@ struct ReportingWorkerFactory {
 
 impl AgentWorkerFactory for ReportingWorkerFactory {
     fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
-        Some(Arc::new(StaticWorkspaceService))
+        common::default_workspace_service(Arc::new(StaticWorkspaceService))
     }
 
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -173,17 +166,7 @@ impl WorkerWorkspaceService for ProjectWorkspaceService {
         parent: Option<&WorkerWorkspace>,
         _task_id: &TaskId,
     ) -> Result<WorkerWorkspace, WorkerError> {
-        let path = parent
-            .map(|workspace| workspace.path.clone())
-            .unwrap_or_else(|| self.repository_root.clone());
-        Ok(WorkerWorkspace {
-            lease_id: WorkspaceLeaseId::new(),
-            repository_root: self.repository_root.clone(),
-            path,
-            branch: String::new(),
-            parent_branch: String::new(),
-            base_commit: String::new(),
-        })
+        common::read_only_workspace(&self.repository_root, parent)
     }
 
     fn workspace_in(
@@ -210,7 +193,7 @@ struct ProjectWorkspaceFactory;
 
 impl AgentWorkerFactory for ProjectWorkspaceFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn workspace_service_for_project(
@@ -231,7 +214,7 @@ impl AgentWorkerFactory for ProjectWorkspaceFactory {
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
-        Box::pin(async move { Ok(WorkerHandle::new(request.cancellation)) })
+        common::start(request)
     }
 }
 
@@ -287,11 +270,11 @@ struct TextCompletionFactory {
 
 impl AgentWorkerFactory for TextCompletionFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
-        Some(Arc::new(StaticWorkspaceService))
+        common::default_workspace_service(Arc::new(StaticWorkspaceService))
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -304,11 +287,11 @@ impl AgentWorkerFactory for TextCompletionFactory {
 
 impl AgentWorkerFactory for ApplicationRootFactory {
     fn recovery_context(&self) -> WorkerRecoveryContext {
-        durable_context()
+        common::recovery_context()
     }
 
     fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {
-        Some(self.workspace_service.clone())
+        common::default_workspace_service(self.workspace_service.clone())
     }
 
     fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
@@ -595,36 +578,6 @@ fn task_snapshot_and_event_log_replay_from_cursor() {
     assert_eq!(repository.events_after(1).unwrap().len(), 1);
 }
 
-#[test]
-fn opening_runtime_store_migrates_the_complete_runtime_schema() {
-    let directory = TempDir::new().unwrap();
-    let repository = RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
-
-    assert_eq!(
-        repository.schema_version().unwrap(),
-        yi_agent_store::repository::LATEST_SCHEMA_VERSION
-    );
-    for table in [
-        "sessions",
-        "tasks",
-        "attempts",
-        "contracts",
-        "contract_amendments",
-        "mailbox_messages",
-        "resource_leases",
-        "deliveries",
-        "permission_requests",
-        "schedules",
-        "attempt_watchdogs",
-        "events",
-        "runtime_metadata",
-        "resource_admission_cursors",
-        "application_root_attachments",
-    ] {
-        assert!(repository.has_table(table).unwrap(), "missing {table}");
-    }
-}
-
 /// A database left exactly as the previous release wrote it: at schema
 /// version 10, without the `workspace_root` column the current code SELECTs.
 fn v10_database_without_workspace_root() -> PathBuf {
@@ -659,19 +612,61 @@ fn v10_database_without_workspace_root() -> PathBuf {
 }
 
 #[test]
-fn a_version_10_database_is_migrated_to_the_current_schema() {
+fn old_databases_open_and_migrate_end_to_end() {
+    // 1. A brand-new store lands on the latest schema with every runtime
+    // table present.
+    let fresh_dir = TempDir::new().unwrap();
+    let fresh = RuntimeRepository::open(fresh_dir.path().join("runtime.sqlite")).unwrap();
+    assert_eq!(
+        fresh.schema_version().unwrap(),
+        yi_agent_store::repository::LATEST_SCHEMA_VERSION
+    );
+    for table in [
+        "sessions",
+        "tasks",
+        "attempts",
+        "contracts",
+        "contract_amendments",
+        "mailbox_messages",
+        "resource_leases",
+        "deliveries",
+        "permission_requests",
+        "schedules",
+        "attempt_watchdogs",
+        "events",
+        "runtime_metadata",
+        "resource_admission_cursors",
+        "application_root_attachments",
+    ] {
+        assert!(fresh.has_table(table).unwrap(), "missing {table}");
+    }
+
+    // 2. A v6 store gains the attachment tables and never recreates the
+    // retired `task_workspaces` table. A version-10 store written before the
+    // v11 `workspace_root` column also gains that column on open.
+    let v6_database = legacy_v6_database();
+    let v6 = RuntimeRepository::open(&v6_database).unwrap();
+    assert_eq!(
+        v6.schema_version().unwrap(),
+        yi_agent_store::repository::LATEST_SCHEMA_VERSION
+    );
+    assert!(v6.has_table("application_root_attachments").unwrap());
+    assert!(
+        !v6.has_table("task_workspaces").unwrap(),
+        "the retired table is never recreated"
+    );
+
     // Regression: a database written by the previous release reports schema
     // version 10, which equals LATEST_SCHEMA_VERSION. The migration gate then
     // returns early and the v11 `workspace_root` column is never added, so the
     // first attach fails with `no such column: workspace_root`.
-    let database = v10_database_without_workspace_root();
-    let repository = RuntimeRepository::open(&database).unwrap();
-
+    let v10_database = v10_database_without_workspace_root();
+    let v10 = RuntimeRepository::open(&v10_database).unwrap();
     assert_eq!(
-        repository.schema_version().unwrap(),
+        v10.schema_version().unwrap(),
         yi_agent_store::repository::LATEST_SCHEMA_VERSION
     );
-    let has_column: bool = Connection::open(&database)
+    let has_column: bool = Connection::open(&v10_database)
         .unwrap()
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_root_attachments')
@@ -684,17 +679,14 @@ fn a_version_10_database_is_migrated_to_the_current_schema() {
         has_column,
         "the v11 migration must add workspace_root to a version-10 database"
     );
-}
 
-#[test]
-fn attaching_to_a_version_10_database_succeeds() {
     // The user-visible failure: attach is the first call the TUI makes, and it
     // reads workspace_root, so a skipped migration surfaces as a generic
     // `internal` rejection that disables delegation.
-    let database = v10_database_without_workspace_root();
+    let attach_database = v10_database_without_workspace_root();
     let daemon = Daemon::start_with_factory(
-        database.parent().unwrap(),
-        &database,
+        attach_database.parent().unwrap(),
+        &attach_database,
         Arc::new(ApplicationRootFactory {
             workspace_service: Arc::new(StaticWorkspaceService),
             starts: Arc::new(Mutex::new(Vec::new())),
@@ -721,25 +713,123 @@ fn attaching_to_a_version_10_database_succeeds() {
         matches!(response, IpcResponse::ApplicationRootAttached { .. }),
         "attach to a migrated version-10 database must succeed, got {response:?}"
     );
-}
 
-#[test]
-fn v6_database_migrates_to_attachment_tables() {
-    let database = legacy_v6_database();
-    let repository = RuntimeRepository::open(&database).unwrap();
+    // 3. A version-1 store gains replay metadata without rewriting its event
+    // history.
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, project_root TEXT NOT NULL, state TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, config_json TEXT NOT NULL
+            );
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL REFERENCES sessions(id),
+                parent_id TEXT REFERENCES tasks(id), depth INTEGER NOT NULL, state_json TEXT NOT NULL,
+                contract_version INTEGER NOT NULL, active_attempt_id TEXT NOT NULL,
+                delivery_json TEXT NOT NULL, workspace_lease_id TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES sessions(id), task_id TEXT REFERENCES tasks(id),
+                attempt_id TEXT, actor_json TEXT NOT NULL, kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE attempts (
+                id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), number INTEGER NOT NULL,
+                state TEXT NOT NULL, checkpoint_json TEXT, budget_json TEXT NOT NULL, usage_json TEXT NOT NULL,
+                started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ended_at TEXT, terminal_json TEXT,
+                UNIQUE(task_id, number)
+            );
+            CREATE TABLE mailbox_messages (
+                id TEXT PRIMARY KEY, recipient_task_id TEXT NOT NULL REFERENCES tasks(id), sender_task_id TEXT,
+                kind TEXT NOT NULL, priority INTEGER NOT NULL, correlation_id TEXT, causation_id TEXT,
+                payload_json TEXT NOT NULL, coalesced_count INTEGER NOT NULL DEFAULT 0, delivered_at TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO schema_migrations (version) VALUES (1);",
+        )
+        .unwrap();
+    let root = RootSessionId::new();
+    let task = TaskId::new();
+    connection
+        .execute(
+            "INSERT INTO sessions (id, project_root, state, config_json) VALUES (?1, '', 'active', '{}')",
+            rusqlite::params![root.to_string()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO tasks
+             (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json)
+             VALUES (?1, ?2, NULL, 0, 'running', 1, '', '{}')",
+            rusqlite::params![task.to_string(), root.to_string()],
+        )
+        .unwrap();
+    for (event_id, kind) in [(3, "task_queued"), (7, "task_started")] {
+        connection
+            .execute(
+                "INSERT INTO events
+                 (id, session_id, task_id, actor_json, kind, payload_json)
+                 VALUES (?1, ?2, ?3, '{\"kind\":\"runtime\"}', ?4, '{}')",
+                rusqlite::params![event_id, root.to_string(), task.to_string(), kind],
+            )
+            .unwrap();
+    }
+    drop(connection);
 
+    let mut repository = RuntimeRepository::open(&database).unwrap();
     assert_eq!(
         repository.schema_version().unwrap(),
         yi_agent_store::repository::LATEST_SCHEMA_VERSION
     );
-    assert!(
+    assert!(repository.has_table("attempt_watchdogs").unwrap());
+    assert!(repository.has_table("runtime_metadata").unwrap());
+    assert_eq!(
         repository
-            .has_table("application_root_attachments")
+            .event_records_after(0)
             .unwrap()
+            .iter()
+            .map(|event| event.id)
+            .collect::<Vec<_>>(),
+        vec![3, 7]
     );
-    assert!(
-        !repository.has_table("task_workspaces").unwrap(),
-        "the retired table is never recreated"
+
+    let replayable = repository.subscription_snapshot(1).unwrap();
+    assert_eq!(replayable.cursor_state, RuntimeCursorState::Replayable);
+    assert_eq!(
+        replayable
+            .events
+            .iter()
+            .map(|event| event.id)
+            .collect::<Vec<_>>(),
+        vec![3, 7]
+    );
+    repository.advance_event_replay_floor_through(3).unwrap();
+    assert_eq!(
+        repository.subscription_snapshot(2).unwrap().cursor_state,
+        RuntimeCursorState::Expired {
+            oldest_replayable_event_id: 4,
+        }
+    );
+    let boundary = repository.subscription_snapshot(3).unwrap();
+    assert_eq!(boundary.cursor_state, RuntimeCursorState::Replayable);
+    assert_eq!(
+        boundary
+            .events
+            .iter()
+            .map(|event| event.id)
+            .collect::<Vec<_>>(),
+        vec![7]
     );
 }
 
@@ -2133,125 +2223,6 @@ fn schedule_ipc_validates_creates_lists_and_deletes() {
         .unwrap(),
         IpcResponse::ScheduleDeleted
     ));
-}
-
-#[test]
-fn opening_a_version_one_store_adds_replay_metadata_without_rewriting_history() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let connection = rusqlite::Connection::open(&database).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE schema_migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE sessions (
-                id TEXT PRIMARY KEY, project_root TEXT NOT NULL, state TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, config_json TEXT NOT NULL
-            );
-            CREATE TABLE tasks (
-                id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL REFERENCES sessions(id),
-                parent_id TEXT REFERENCES tasks(id), depth INTEGER NOT NULL, state_json TEXT NOT NULL,
-                contract_version INTEGER NOT NULL, active_attempt_id TEXT NOT NULL,
-                delivery_json TEXT NOT NULL, workspace_lease_id TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL REFERENCES sessions(id), task_id TEXT REFERENCES tasks(id),
-                attempt_id TEXT, actor_json TEXT NOT NULL, kind TEXT NOT NULL,
-                payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE attempts (
-                id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), number INTEGER NOT NULL,
-                state TEXT NOT NULL, checkpoint_json TEXT, budget_json TEXT NOT NULL, usage_json TEXT NOT NULL,
-                started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ended_at TEXT, terminal_json TEXT,
-                UNIQUE(task_id, number)
-            );
-            CREATE TABLE mailbox_messages (
-                id TEXT PRIMARY KEY, recipient_task_id TEXT NOT NULL REFERENCES tasks(id), sender_task_id TEXT,
-                kind TEXT NOT NULL, priority INTEGER NOT NULL, correlation_id TEXT, causation_id TEXT,
-                payload_json TEXT NOT NULL, coalesced_count INTEGER NOT NULL DEFAULT 0, delivered_at TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            INSERT INTO schema_migrations (version) VALUES (1);",
-        )
-        .unwrap();
-    let root = RootSessionId::new();
-    let task = TaskId::new();
-    connection
-        .execute(
-            "INSERT INTO sessions (id, project_root, state, config_json) VALUES (?1, '', 'active', '{}')",
-            rusqlite::params![root.to_string()],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO tasks
-             (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json)
-             VALUES (?1, ?2, NULL, 0, 'running', 1, '', '{}')",
-            rusqlite::params![task.to_string(), root.to_string()],
-        )
-        .unwrap();
-    for (event_id, kind) in [(3, "task_queued"), (7, "task_started")] {
-        connection
-            .execute(
-                "INSERT INTO events
-                 (id, session_id, task_id, actor_json, kind, payload_json)
-                 VALUES (?1, ?2, ?3, '{\"kind\":\"runtime\"}', ?4, '{}')",
-                rusqlite::params![event_id, root.to_string(), task.to_string(), kind],
-            )
-            .unwrap();
-    }
-    drop(connection);
-
-    let mut repository = RuntimeRepository::open(&database).unwrap();
-    assert_eq!(
-        repository.schema_version().unwrap(),
-        yi_agent_store::repository::LATEST_SCHEMA_VERSION
-    );
-    assert!(repository.has_table("attempt_watchdogs").unwrap());
-    assert!(repository.has_table("runtime_metadata").unwrap());
-    assert_eq!(
-        repository
-            .event_records_after(0)
-            .unwrap()
-            .iter()
-            .map(|event| event.id)
-            .collect::<Vec<_>>(),
-        vec![3, 7]
-    );
-
-    let replayable = repository.subscription_snapshot(1).unwrap();
-    assert_eq!(replayable.cursor_state, RuntimeCursorState::Replayable);
-    assert_eq!(
-        replayable
-            .events
-            .iter()
-            .map(|event| event.id)
-            .collect::<Vec<_>>(),
-        vec![3, 7]
-    );
-    repository.advance_event_replay_floor_through(3).unwrap();
-    assert_eq!(
-        repository.subscription_snapshot(2).unwrap().cursor_state,
-        RuntimeCursorState::Expired {
-            oldest_replayable_event_id: 4,
-        }
-    );
-    let boundary = repository.subscription_snapshot(3).unwrap();
-    assert_eq!(boundary.cursor_state, RuntimeCursorState::Replayable);
-    assert_eq!(
-        boundary
-            .events
-            .iter()
-            .map(|event| event.id)
-            .collect::<Vec<_>>(),
-        vec![7]
-    );
 }
 
 #[test]
@@ -4317,7 +4288,7 @@ fn worker_lifecycle_is_reconciled_without_another_client_request() {
 }
 
 #[test]
-fn daemon_starts_a_worker_through_its_injected_factory() {
+fn daemon_starts_and_admits_workers_through_its_injected_factory() {
     let directory = TempDir::new().unwrap();
     let database = directory.path().join("runtime.sqlite");
     let daemon = Daemon::start_with_factory(
@@ -4338,12 +4309,49 @@ fn daemon_starts_a_worker_through_its_injected_factory() {
     let response = send_request(
         daemon.socket_path(),
         IpcRequest::StartWorker {
-            session_id,
-            task_id: root_task_id,
+            session_id: session_id.clone(),
+            task_id: root_task_id.clone(),
         },
     )
     .unwrap();
     assert!(matches!(response, IpcResponse::TaskStarted));
+
+    // Spawning a child with an available application factory admits it
+    // immediately, so the child is already running in the durable snapshot.
+    let IpcResponse::TaskSpawned { task_id } = send_request(
+        daemon.socket_path(),
+        IpcRequest::SpawnChild {
+            workdir: None,
+            session_id,
+            parent_task_id: root_task_id,
+            objective: "Inspect child behavior".into(),
+            mode: None,
+            model: None,
+            sandbox: None,
+            fork_token: None,
+            subagent_role: None,
+        },
+    )
+    .unwrap() else {
+        panic!("expected a spawned child task");
+    };
+
+    let IpcResponse::Subscription(snapshot) = send_request(
+        daemon.socket_path(),
+        IpcRequest::SubscribeEvents {
+            after_event_id: 0,
+            filters: SubscriptionFilters::default(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected subscription snapshot");
+    };
+    assert!(
+        snapshot
+            .tasks
+            .iter()
+            .any(|task| task.task_id == task_id && task.state == "running")
+    );
 }
 
 #[test]
@@ -4403,59 +4411,6 @@ fn local_daemon_stop_announces_draining_before_requesting_worker_checkpoints() {
             .requested()
             .now_or_never()
             .unwrap()
-    );
-}
-
-#[test]
-fn daemon_admits_a_spawned_child_when_an_application_factory_is_available() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let daemon = Daemon::start_with_factory(
-        directory.path().join("runtime"),
-        &database,
-        Arc::new(RecordingWorkerFactory),
-    )
-    .unwrap();
-    let IpcResponse::SessionCreated {
-        session_id,
-        root_task_id,
-    } = send_request(daemon.socket_path(), IpcRequest::CreateSession).unwrap()
-    else {
-        panic!("expected a created session");
-    };
-    let IpcResponse::TaskSpawned { task_id } = send_request(
-        daemon.socket_path(),
-        IpcRequest::SpawnChild {
-            workdir: None,
-            session_id,
-            parent_task_id: root_task_id,
-            objective: "Inspect child behavior".into(),
-            mode: None,
-            model: None,
-            sandbox: None,
-            fork_token: None,
-            subagent_role: None,
-        },
-    )
-    .unwrap() else {
-        panic!("expected a spawned child task");
-    };
-
-    let IpcResponse::Subscription(snapshot) = send_request(
-        daemon.socket_path(),
-        IpcRequest::SubscribeEvents {
-            after_event_id: 0,
-            filters: SubscriptionFilters::default(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected subscription snapshot");
-    };
-    assert!(
-        snapshot
-            .tasks
-            .iter()
-            .any(|task| task.task_id == task_id && task.state == "running")
     );
 }
 
@@ -4972,192 +4927,72 @@ fn daemon_retries_a_terminal_task_through_its_control_api() {
     ));
 }
 
-#[test]
-fn workspace_mode_is_persisted_and_recovered() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let mut repository = RuntimeRepository::open(&database).unwrap();
-    assert_eq!(
-        repository.schema_version().unwrap(),
-        yi_agent_store::repository::LATEST_SCHEMA_VERSION
-    );
-
-    let session = RootSessionId::new();
-    let root = TaskId::new();
-    let root_attempt = AttemptId::new();
-    repository
-        .create_task_with_attempt_and_objective(
-            &root,
-            &session,
-            &root_attempt,
-            1,
-            "queued",
-            "root",
-            ChildWriteMode::Coding,
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        repository.task_workspace_mode(&root).unwrap(),
-        ChildWriteMode::Coding
-    );
-
-    // A recoverable child carries a non-default mode so the `recovered_tasks`
-    // column read and parse path is exercised, not just the getter.
-    let child = TaskId::new();
-    let child_attempt = AttemptId::new();
-    repository
-        .create_child_task_with_attempt_and_objective(
-            &child,
-            &session,
-            &root,
-            1,
-            &child_attempt,
-            1,
-            "recovery_required",
-            "child",
-            ChildWriteMode::ReadOnly,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        repository.task_workspace_mode(&child).unwrap(),
-        ChildWriteMode::ReadOnly
-    );
-
-    let recovered = repository.recovered_tasks().unwrap();
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].task_id, child);
-    assert_eq!(recovered[0].workspace_mode, ChildWriteMode::ReadOnly);
-
-    // The legacy insert omits `workspace_mode`, so it must fall back to the
-    // DDL default of 'coding'.
-    let legacy = TaskId::new();
-    repository
-        .create_child_task(&legacy, &session, &root, 1, "queued")
-        .unwrap();
-    assert_eq!(
-        repository.task_workspace_mode(&legacy).unwrap(),
-        ChildWriteMode::Coding
-    );
-}
-
-#[test]
-fn daemon_spawn_agent_honors_the_coding_mode() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = application_root_daemon(&directory, &database);
-    let IpcResponse::ApplicationRootAttached {
-        session_id,
-        root_task_id,
-        message_capability,
-        ..
-    } = send_request(
-        daemon.socket_path(),
-        IpcRequest::AttachApplicationRoot {
-            idempotency_key: "spawn-mode-coding".into(),
-            workspace: std::path::PathBuf::from("/tmp/yi-agent-test-project"),
-            extra_roots: Vec::new(),
-            client_run_id: None,
-        },
-    )
-    .unwrap()
-    else {
-        panic!("expected an attached application root");
-    };
-    let IpcResponse::TaskSpawned {
-        task_id: child_task_id,
-    } = send_request(
-        daemon.socket_path(),
-        IpcRequest::SpawnApplicationChild {
-            workdir: None,
-            session_id,
-            parent_task_id: root_task_id,
-            capability: message_capability,
-            objective: "Change a file".into(),
-            mode: Some("coding".into()),
-            model: None,
-            thread_id: None,
-            sandbox: None,
-            fork_token: None,
-            subagent_role: None,
-        },
-    )
-    .unwrap()
-    else {
-        panic!("expected a spawned child task");
-    };
-
-    let child: TaskId = child_task_id.parse().unwrap();
-    let repository = RuntimeRepository::open(&database).unwrap();
-    assert_eq!(
-        repository.task_workspace_mode(&child).unwrap(),
-        ChildWriteMode::Coding
-    );
-}
-
-#[test]
-fn daemon_spawn_agent_defaults_to_read_only() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = application_root_daemon(&directory, &database);
-    let IpcResponse::ApplicationRootAttached {
-        session_id,
-        root_task_id,
-        message_capability,
-        ..
-    } = send_request(
-        daemon.socket_path(),
-        IpcRequest::AttachApplicationRoot {
-            idempotency_key: "spawn-mode-default".into(),
-            workspace: std::path::PathBuf::from("/tmp/yi-agent-test-project"),
-            extra_roots: Vec::new(),
-            client_run_id: None,
-        },
-    )
-    .unwrap()
-    else {
-        panic!("expected an attached application root");
-    };
-    let IpcResponse::TaskSpawned {
-        task_id: child_task_id,
-    } = send_request(
-        daemon.socket_path(),
-        IpcRequest::SpawnApplicationChild {
-            workdir: None,
-            session_id,
-            parent_task_id: root_task_id,
-            capability: message_capability,
-            objective: "Inspect without editing".into(),
-            mode: None,
-            model: None,
-            thread_id: None,
-            sandbox: None,
-            fork_token: None,
-            subagent_role: None,
-        },
-    )
-    .unwrap()
-    else {
-        panic!("expected a spawned child task");
-    };
-
-    let child: TaskId = child_task_id.parse().unwrap();
-    let repository = RuntimeRepository::open(&database).unwrap();
-    assert_eq!(
-        repository.task_workspace_mode(&child).unwrap(),
-        ChildWriteMode::ReadOnly
-    );
-}
-
 /// Regression: a deep project path made `<runtime_dir>/runtime.sock` exceed
 /// `sockaddr_un.sun_path`, so `bind` failed with `AF_UNIX path too long` and
 /// subagent delegation was silently disabled. The daemon must start and serve a
 /// client even when the runtime directory itself is too long for a socket.
+#[test]
+fn daemon_spawn_agent_mode_defaults_to_read_only_and_honors_coding() {
+    for (expected, label) in [(None, "read_only_default"), (Some("coding"), "coding")] {
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let (daemon, _starts) = application_root_daemon(&directory, &database);
+        let IpcResponse::ApplicationRootAttached {
+            session_id,
+            root_task_id,
+            message_capability,
+            ..
+        } = send_request(
+            daemon.socket_path(),
+            IpcRequest::AttachApplicationRoot {
+                idempotency_key: format!("spawn-mode-{label}"),
+                workspace: std::path::PathBuf::from("/tmp/yi-agent-test-project"),
+                extra_roots: Vec::new(),
+                client_run_id: None,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected an attached application root");
+        };
+        let IpcResponse::TaskSpawned {
+            task_id: child_task_id,
+        } = send_request(
+            daemon.socket_path(),
+            IpcRequest::SpawnApplicationChild {
+                workdir: None,
+                session_id,
+                parent_task_id: root_task_id,
+                capability: message_capability,
+                objective: "Change or inspect a file".into(),
+                mode: expected.map(str::to_string),
+                model: None,
+                thread_id: None,
+                sandbox: None,
+                fork_token: None,
+                subagent_role: None,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected a spawned child task");
+        };
+
+        let child: TaskId = child_task_id.parse().unwrap();
+        let repository = RuntimeRepository::open(&database).unwrap();
+        let want = if expected.is_some() {
+            ChildWriteMode::Coding
+        } else {
+            ChildWriteMode::ReadOnly
+        };
+        assert_eq!(
+            repository.task_workspace_mode(&child).unwrap(),
+            want,
+            "case {label}"
+        );
+    }
+}
+
 #[test]
 fn a_daemon_starts_and_serves_a_client_when_the_runtime_directory_is_too_long() {
     let directory = TempDir::new().unwrap();
@@ -5574,37 +5409,6 @@ fn daemon_keeps_a_budget_exhausted_child_report_after_restart() {
 }
 
 #[test]
-fn daemon_creates_an_autonomous_session_bound_to_a_worktree() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let worktree = directory.path().join("worktree");
-    std::fs::create_dir(&worktree).unwrap();
-    let factory = Arc::new(RecordingWorkerFactory);
-    let daemon =
-        Daemon::start_with_factory(directory.path().join("runtime"), &database, factory).unwrap();
-    let socket = daemon.socket_path().to_path_buf();
-
-    let response = send_request(
-        &socket,
-        IpcRequest::CreateAutonomousSession {
-            objective: "implement the plan".into(),
-            workdir: worktree.to_string_lossy().to_string(),
-        },
-    )
-    .unwrap();
-
-    let IpcResponse::AutonomousSessionCreated {
-        session_id,
-        root_task_id,
-    } = response
-    else {
-        panic!("expected an autonomous session, got {response:?}");
-    };
-    assert!(!session_id.is_empty());
-    assert!(!root_task_id.is_empty());
-}
-
-#[test]
 fn daemon_refuses_an_autonomous_session_in_a_missing_directory() {
     let directory = TempDir::new().unwrap();
     let database = directory.path().join("runtime.sqlite");
@@ -5648,9 +5452,15 @@ fn an_autonomous_session_is_listed_after_a_daemon_restart() {
             },
         )
         .unwrap();
-        let IpcResponse::AutonomousSessionCreated { session_id, .. } = response else {
+        let IpcResponse::AutonomousSessionCreated {
+            session_id,
+            root_task_id,
+        } = response
+        else {
             panic!("expected a session, got {response:?}");
         };
+        assert!(!session_id.is_empty());
+        assert!(!root_task_id.is_empty());
         session_id
     };
 
@@ -5680,77 +5490,6 @@ fn an_autonomous_session_is_listed_after_a_daemon_restart() {
         !session_id.is_empty(),
         "session id must round-trip out of the first daemon"
     );
-}
-
-#[test]
-fn inherited_sandbox_is_persisted_and_recovered() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let mut repository = RuntimeRepository::open(&database).unwrap();
-    assert_eq!(
-        repository.schema_version().unwrap(),
-        yi_agent_store::repository::LATEST_SCHEMA_VERSION
-    );
-
-    let session = RootSessionId::new();
-    let root = TaskId::new();
-    let root_attempt = AttemptId::new();
-    repository
-        .create_task_with_attempt_and_objective(
-            &root,
-            &session,
-            &root_attempt,
-            1,
-            "queued",
-            "root",
-            ChildWriteMode::Coding,
-            None,
-            None,
-        )
-        .unwrap();
-    // A root with no recorded inheritance reads back as `None`.
-    assert_eq!(repository.task_inherited_sandbox(&root).unwrap(), None);
-
-    // A recoverable child carries a value so both the getter and the
-    // `recovered_tasks` column read and parse path are exercised.
-    let child = TaskId::new();
-    let child_attempt = AttemptId::new();
-    repository
-        .create_child_task_with_attempt_and_objective(
-            &child,
-            &session,
-            &root,
-            1,
-            &child_attempt,
-            1,
-            "recovery_required",
-            "child",
-            ChildWriteMode::Coding,
-            None,
-            None,
-            Some(InheritedSandbox::DangerFullAccess),
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        repository.task_inherited_sandbox(&child).unwrap(),
-        Some(InheritedSandbox::DangerFullAccess)
-    );
-
-    let recovered = repository.recovered_tasks().unwrap();
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].task_id, child);
-    assert_eq!(
-        recovered[0].inherited_sandbox,
-        Some(InheritedSandbox::DangerFullAccess)
-    );
-
-    // The legacy insert omits `inherited_sandbox`, so the column stays NULL.
-    let legacy = TaskId::new();
-    repository
-        .create_child_task(&legacy, &session, &root, 1, "queued")
-        .unwrap();
-    assert_eq!(repository.task_inherited_sandbox(&legacy).unwrap(), None);
 }
 
 /// Two conversations on one daemon must never share a root, must not reach

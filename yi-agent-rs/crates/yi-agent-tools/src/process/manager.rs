@@ -1811,14 +1811,11 @@ mod tests {
         }
     }
 
-    /// A killed process must stop being polled.
-    ///
-    /// `kill` takes the child out of the record, so no child will ever exit. Before
-    /// the fix the waiter treated "no child" as "still running" and spun at 20Hz for
-    /// the rest of the session, silently: no event, no error. This test pins the
-    /// conclusion, which is the only observable difference between the two shapes.
+    /// A killed process stops polling (no child left), and a naturally exited
+    /// process is reported once and then stops polling. Together they pin both
+    /// shapes of `poll_waiter`'s "no child means done" branch.
     #[tokio::test]
-    async fn a_killed_process_stops_being_polled() {
+    async fn killed_and_exited_processes_stop_polling() {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
         let mut events = manager.subscribe();
@@ -1867,18 +1864,9 @@ mod tests {
             killed_events, 1,
             "the kill is reported exactly once, by `kill` itself"
         );
-    }
 
-    /// A naturally exited process is reported once and then stops polling.
-    ///
-    /// Guards the other half of the same branch: the tick that observes the exit
-    /// must report it and finish, not report and keep going.
-    #[tokio::test]
-    async fn an_exited_process_is_reported_once_and_then_stops_polling() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = ProcessManager::new(temp.path().to_path_buf());
+        // The naturally exited half: the observing tick reports once, then stops.
         let mut events = manager.subscribe();
-
         let started = manager
             .start(start_options(&exit_with(7), "short"))
             .await
@@ -1913,13 +1901,16 @@ mod tests {
             }
         }
         assert_eq!(exits, 1, "the exit is reported exactly once");
-
-        // The exit was already observed, so the child is gone and the tick is done.
-        assert_eq!(manager.poll_waiter(&process_id), WaiterTick::Done);
+        assert_eq!(
+            manager.poll_waiter(&process_id),
+            WaiterTick::Done,
+            "once the exit was observed the tick is done"
+        );
         assert!(matches!(
             manager.snapshot(&process_id).unwrap().status,
             ProcessStatus::Exited { code: Some(7) }
         ));
+        manager.shutdown().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -2037,7 +2028,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_ring_buffer_snapshot_returns_recent_output_and_next_cursor() {
+    fn stream_ring_buffer_snapshot_and_window_reads() {
         let mut buf = StreamRingBuffer::new(32);
         buf.push(b"hello ");
         buf.push(b"world");
@@ -2046,34 +2037,27 @@ mod tests {
 
         assert_eq!(page.text, "hello world");
         assert!(!page.data_lost);
-    }
 
-    #[test]
-    fn stream_ring_buffer_snapshot_returns_tail_and_reports_dropped_prefix() {
-        let mut buf = StreamRingBuffer::new(64);
-        buf.push(b"abcdefghij");
-
-        let page = buf.read_tail(4);
+        let mut dropped = StreamRingBuffer::new(64);
+        dropped.push(b"abcdefghij");
+        let page = dropped.read_tail(4);
 
         // Snapshot 取最近 4 字节,前面的 6 字节确实读不回来了,必须如实报告。
         assert_eq!(page.text, "ghij");
         assert!(page.data_lost);
+
+        let mut windowed = StreamRingBuffer::new(1024);
+        windowed.push_at(0, b"0123");
+        windowed.push_at(4, b"4567");
+        windowed.push_at(8, b"89");
+
+        assert_eq!(windowed.read_window(0, 4, false).text, "0123");
+        assert_eq!(windowed.read_window(4, 8, false).text, "4567");
+        assert_eq!(windowed.read_window(8, 10, false).text, "89");
     }
 
     #[test]
-    fn stream_ring_buffer_window_does_not_skip_or_repeat() {
-        let mut buf = StreamRingBuffer::new(1024);
-        buf.push_at(0, b"0123");
-        buf.push_at(4, b"4567");
-        buf.push_at(8, b"89");
-
-        assert_eq!(buf.read_window(0, 4, false).text, "0123");
-        assert_eq!(buf.read_window(4, 8, false).text, "4567");
-        assert_eq!(buf.read_window(8, 10, false).text, "89");
-    }
-
-    #[test]
-    fn stream_ring_buffer_reports_loss_only_when_cursor_left_trimmed_bytes() {
+    fn stream_ring_buffer_boundaries_and_loss_reporting() {
         let mut buf = StreamRingBuffer::new(6);
         buf.push_at(0, b"abcdef");
         buf.push_at(6, b"ghij");
@@ -2082,30 +2066,21 @@ mod tests {
         assert!(buf.lost_before(0));
         // 从现存最早位置读,没有丢失。
         assert!(!buf.lost_before(buf.loss_floor()));
-    }
 
-    #[test]
-    fn stream_ring_buffer_window_ends_on_a_char_boundary() {
-        let mut buf = StreamRingBuffer::new(1024);
-        buf.push_at(0, "中文字".as_bytes()); // 每个字 3 字节,共 9 字节
+        let mut chars = StreamRingBuffer::new(1024);
+        chars.push_at(0, "中文字".as_bytes()); // 每个字 3 字节,共 9 字节
 
         // 窗口末落在"中"的字中间:回退到 3,让下一个窗口从"文"整字开始。
-        assert_eq!(buf.boundary_end(0, 4), Some(3));
+        assert_eq!(chars.boundary_end(0, 4), Some(3));
         // 正好落在字符边界上:无需调整。
-        assert_eq!(buf.boundary_end(0, 3), None);
+        assert_eq!(chars.boundary_end(0, 3), None);
 
-        assert_eq!(buf.read_window(0, 3, false).text, "中");
-        assert_eq!(buf.read_window(3, 6, false).text, "文");
-        assert_eq!(buf.read_window(6, 9, false).text, "字");
-    }
-
-    #[test]
-    fn stream_ring_buffer_tail_does_not_split_a_multibyte_char() {
-        let mut buf = StreamRingBuffer::new(1024);
-        buf.push_at(0, "中文字".as_bytes());
+        assert_eq!(chars.read_window(0, 3, false).text, "中");
+        assert_eq!(chars.read_window(3, 6, false).text, "文");
+        assert_eq!(chars.read_window(6, 9, false).text, "字");
 
         // 只保留 4 字节会切在"文"中间,必须往前退到"字"。
-        let page = buf.read_tail(4);
+        let page = chars.read_tail(4);
         assert_eq!(page.text, "字");
     }
 

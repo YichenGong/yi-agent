@@ -1464,53 +1464,6 @@ mod tests {
     }
 
     #[test]
-    fn blockquote_fenced_code_preserves_backslash_math_delimiters() {
-        let rendered: Vec<String> =
-            render_markdown_with("> ```text\n> \\(x\\)", 80, TuiTheme::DARK)
-                .iter()
-                .map(spans_text)
-                .collect();
-
-        assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
-    }
-
-    #[test]
-    fn unclosed_blockquote_fence_stops_protection_at_outer_prose() {
-        let rendered: Vec<String> =
-            render_markdown_with("> ```text\n> code\noutside \\(x\\)", 80, TuiTheme::DARK)
-                .iter()
-                .map(spans_text)
-                .collect();
-
-        assert!(rendered.iter().any(|line| line.contains("outside x")));
-    }
-
-    #[test]
-    fn list_indented_fenced_code_preserves_backslash_math_delimiters() {
-        let rendered: Vec<String> =
-            render_markdown_with("- item\n\n    ```text\n    \\(x\\)", 80, TuiTheme::DARK)
-                .iter()
-                .map(spans_text)
-                .collect();
-
-        assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
-    }
-
-    #[test]
-    fn unclosed_list_fence_stops_protection_at_outer_prose() {
-        let rendered: Vec<String> = render_markdown_with(
-            "- item\n\n    ```text\n    code\noutside \\(x\\)",
-            80,
-            TuiTheme::DARK,
-        )
-        .iter()
-        .map(spans_text)
-        .collect();
-
-        assert!(rendered.iter().any(|line| line.contains("outside x")));
-    }
-
-    #[test]
     fn single_backtick_code_span_ignores_longer_backtick_runs() {
         let rendered =
             render_markdown_with(r"`triple ``` then \(\alpha\) end`", 80, TuiTheme::DARK);
@@ -1519,35 +1472,55 @@ mod tests {
     }
 
     #[test]
-    fn unclosed_fenced_code_preserves_backslash_math_delimiters_to_eof() {
-        let rendered: Vec<String> = render_markdown_with("```text\n\\(x\\)", 80, TuiTheme::DARK)
-            .iter()
-            .map(spans_text)
-            .collect();
-
-        assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
-    }
-
-    #[test]
-    fn invalid_fence_closer_does_not_end_code_protection() {
-        let rendered: Vec<String> =
-            render_markdown_with("```text\n```not-a-close\n\\(x\\)", 80, TuiTheme::DARK)
+    fn fenced_code_preserves_math_delimiters_in_containers_and_unclosed() {
+        for (name, src) in [
+            ("blockquote", "> ```text\n> \\(x\\)"),
+            ("list", "- item\n\n    ```text\n    \\(x\\)"),
+            ("unclosed to eof", "```text\n\\(x\\)"),
+        ] {
+            let rendered: Vec<String> = render_markdown_with(src, 80, TuiTheme::DARK)
                 .iter()
                 .map(spans_text)
                 .collect();
-
-        assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
+            assert!(
+                rendered.iter().any(|line| line.contains(r"\(x\)")),
+                "case `{name}`: fence body must keep math delimiters, got {rendered:?}"
+            );
+        }
     }
 
     #[test]
-    fn tab_after_fence_run_does_not_end_code_protection() {
-        let rendered: Vec<String> =
-            render_markdown_with("```text\n```\t\n\\(x\\)", 80, TuiTheme::DARK)
+    fn unclosed_fence_in_container_ends_before_outer_prose() {
+        for (name, src) in [
+            ("blockquote", "> ```text\n> code\noutside \\(x\\)"),
+            ("list", "- item\n\n    ```text\n    code\noutside \\(x\\)"),
+        ] {
+            let rendered: Vec<String> = render_markdown_with(src, 80, TuiTheme::DARK)
                 .iter()
                 .map(spans_text)
                 .collect();
+            assert!(
+                rendered.iter().any(|line| line.contains("outside x")),
+                "case `{name}`: prose after container fence must render math, got {rendered:?}"
+            );
+        }
+    }
 
-        assert!(rendered.iter().any(|line| line.contains(r"\(x\)")));
+    #[test]
+    fn fence_closer_variants_do_not_end_code_protection() {
+        for (name, src) in [
+            ("invalid closer", "```text\n```not-a-close\n\\(x\\)"),
+            ("tab after fence", "```text\n```\t\n\\(x\\)"),
+        ] {
+            let rendered: Vec<String> = render_markdown_with(src, 80, TuiTheme::DARK)
+                .iter()
+                .map(spans_text)
+                .collect();
+            assert!(
+                rendered.iter().any(|line| line.contains(r"\(x\)")),
+                "case `{name}`: non-closing fence must keep code protection, got {rendered:?}"
+            );
+        }
     }
 
     #[test]

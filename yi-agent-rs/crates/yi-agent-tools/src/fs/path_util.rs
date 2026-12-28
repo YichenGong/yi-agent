@@ -562,49 +562,120 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn resolves_relative_path_inside_root() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "hi").unwrap();
-        let resolved = resolve_and_check(tmp.path(), "file.txt").unwrap();
-        assert_eq!(
-            resolved,
-            tmp.path().join("file.txt").canonicalize().unwrap()
-        );
+    fn single_root_resolution_matrix() {
+        enum Op {
+            Read,
+            Write,
+        }
+        enum Expected {
+            OkCanonical(&'static str),
+            OkAnonymous,
+            ErrNotFound,
+        }
+        struct Case {
+            name: &'static str,
+            op: Op,
+            path: &'static str,
+            expected: Expected,
+        }
+        let cases = [
+            Case {
+                name: "resolves_relative_path_inside_root",
+                op: Op::Read,
+                path: "file.txt",
+                expected: Expected::OkCanonical("file.txt"),
+            },
+            Case {
+                name: "resolves_nested_relative_path",
+                op: Op::Read,
+                path: "sub/file.txt",
+                expected: Expected::OkCanonical("sub/file.txt"),
+            },
+            Case {
+                name: "returns_not_found_for_missing_parent",
+                op: Op::Read,
+                path: "nonexistent/file.txt",
+                expected: Expected::ErrNotFound,
+            },
+            Case {
+                name: "resolve_for_write_allows_nonexistent_parent",
+                op: Op::Write,
+                path: "nonexistent/dir/file.txt",
+                expected: Expected::OkAnonymous,
+            },
+        ];
+        for case in cases {
+            let tmp = TempDir::new().unwrap();
+            fs::create_dir(tmp.path().join("sub")).unwrap();
+            fs::write(tmp.path().join("file.txt"), "hi").unwrap();
+            fs::write(tmp.path().join("sub/file.txt"), "hi").unwrap();
+            let result = match case.op {
+                Op::Read => resolve_and_check(tmp.path(), case.path),
+                Op::Write => resolve_for_write(tmp.path(), case.path),
+            };
+            match case.expected {
+                Expected::OkCanonical(rel) => assert_eq!(
+                    result.unwrap(),
+                    tmp.path().join(rel).canonicalize().unwrap(),
+                    "{}",
+                    case.name
+                ),
+                Expected::OkAnonymous => assert!(result.is_ok(), "{}: {result:?}", case.name),
+                Expected::ErrNotFound => assert!(
+                    matches!(result, Err(ToolsError::NotFound(_))),
+                    "{}: {result:?}",
+                    case.name
+                ),
+            }
+        }
     }
 
     #[test]
-    fn resolves_nested_relative_path() {
-        let tmp = TempDir::new().unwrap();
-        fs::create_dir(tmp.path().join("sub")).unwrap();
-        fs::write(tmp.path().join("sub/file.txt"), "hi").unwrap();
-        let resolved = resolve_and_check(tmp.path(), "sub/file.txt").unwrap();
-        assert_eq!(
-            resolved,
-            tmp.path().join("sub/file.txt").canonicalize().unwrap()
-        );
-    }
-
-    #[test]
-    fn rejects_dotdot_escape() {
-        let tmp = TempDir::new().unwrap();
-        fs::create_dir(tmp.path().join("sub")).unwrap();
-        // Try ../../etc/passwd
-        let result = resolve_and_check(tmp.path(), "sub/../../etc/passwd");
-        assert!(matches!(result, Err(ToolsError::PathEscapesRoot(_))));
-    }
-
-    #[test]
-    fn returns_not_found_for_missing_parent() {
-        let tmp = TempDir::new().unwrap();
-        let result = resolve_and_check(tmp.path(), "nonexistent/file.txt");
-        assert!(matches!(result, Err(ToolsError::NotFound(_))));
-    }
-
-    #[test]
-    fn rejects_absolute_path_outside_root() {
-        let tmp = TempDir::new().unwrap();
-        let result = resolve_and_check(tmp.path(), "/etc/passwd");
-        assert!(matches!(result, Err(ToolsError::PathEscapesRoot(_))));
+    fn single_root_escape_matrix() {
+        enum Op {
+            Read,
+            Write,
+        }
+        struct Case {
+            name: &'static str,
+            op: Op,
+            path: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "read_rejects_dotdot_escape",
+                op: Op::Read,
+                path: "sub/../../etc/passwd",
+            },
+            Case {
+                name: "read_rejects_absolute_path_outside_root",
+                op: Op::Read,
+                path: "/etc/passwd",
+            },
+            Case {
+                name: "write_rejects_dotdot_escape",
+                op: Op::Write,
+                path: "sub/../../etc/passwd",
+            },
+            Case {
+                name: "write_rejects_absolute_outside_root",
+                op: Op::Write,
+                path: "/etc/passwd",
+            },
+        ];
+        for case in cases {
+            let tmp = TempDir::new().unwrap();
+            fs::create_dir(tmp.path().join("sub")).unwrap();
+            let result = match case.op {
+                Op::Read => resolve_and_check(tmp.path(), case.path),
+                Op::Write => resolve_for_write(tmp.path(), case.path),
+            };
+            assert!(
+                matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+                "{}: {result:?}",
+                case.name
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -622,27 +693,6 @@ mod tests {
 
         // The symlink is inside root lexically, but canonicalizes outside.
         let result = resolve_and_check(tmp.path(), "evil_link");
-        assert!(matches!(result, Err(ToolsError::PathEscapesRoot(_))));
-    }
-
-    #[test]
-    fn resolve_for_write_allows_nonexistent_parent() {
-        let tmp = TempDir::new().unwrap();
-        let result = resolve_for_write(tmp.path(), "nonexistent/dir/file.txt");
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn resolve_for_write_rejects_dotdot_escape() {
-        let tmp = TempDir::new().unwrap();
-        let result = resolve_for_write(tmp.path(), "sub/../../etc/passwd");
-        assert!(matches!(result, Err(ToolsError::PathEscapesRoot(_))));
-    }
-
-    #[test]
-    fn resolve_for_write_rejects_absolute_outside_root() {
-        let tmp = TempDir::new().unwrap();
-        let result = resolve_for_write(tmp.path(), "/etc/passwd");
         assert!(matches!(result, Err(ToolsError::PathEscapesRoot(_))));
     }
 
@@ -674,42 +724,71 @@ mod tests {
     }
 
     #[test]
-    fn roots_resolve_relative_against_primary() {
-        let a = TempDir::new().unwrap();
-        let b = TempDir::new().unwrap();
-        fs::write(a.path().join("file.txt"), "hi").unwrap();
-        let roots = canonicalize_roots(&[a.path().to_path_buf(), b.path().to_path_buf()]);
-        let resolved = resolve_and_check_roots(&roots, "file.txt").unwrap();
-        assert_eq!(resolved, a.path().join("file.txt").canonicalize().unwrap());
-    }
-
-    #[test]
-    fn roots_accept_absolute_path_inside_secondary() {
-        let a = TempDir::new().unwrap();
-        let b = TempDir::new().unwrap();
-        fs::write(b.path().join("sib.txt"), "hi").unwrap();
-        let roots = canonicalize_roots(&[a.path().to_path_buf(), b.path().to_path_buf()]);
-        let target = b.path().join("sib.txt").to_string_lossy().to_string();
-        let resolved = resolve_and_check_roots(&roots, &target).unwrap();
-        assert_eq!(resolved, b.path().join("sib.txt").canonicalize().unwrap());
-    }
-
-    #[test]
-    fn roots_reject_dotdot_escape_out_of_all_roots() {
-        let a = TempDir::new().unwrap();
-        let b = TempDir::new().unwrap();
-        let roots = canonicalize_roots(&[a.path().to_path_buf(), b.path().to_path_buf()]);
-        let result = resolve_and_check_roots(&roots, "../escape.txt");
-        assert!(matches!(result, Err(ToolsError::PathEscapesRoot(_))));
-    }
-
-    #[test]
-    fn roots_reject_absolute_outside_all_roots() {
-        let a = TempDir::new().unwrap();
-        let b = TempDir::new().unwrap();
-        let roots = canonicalize_roots(&[a.path().to_path_buf(), b.path().to_path_buf()]);
-        let result = resolve_and_check_roots(&roots, "/etc/passwd");
-        assert!(matches!(result, Err(ToolsError::PathEscapesRoot(_))));
+    fn roots_resolution_matrix() {
+        enum Case {
+            RelativeToPrimary,
+            AbsoluteInSecondary,
+            RejectDotdotEscape,
+            RejectAbsoluteOutside,
+        }
+        let cases = [
+            (
+                "roots_resolve_relative_against_primary",
+                Case::RelativeToPrimary,
+            ),
+            (
+                "roots_accept_absolute_path_inside_secondary",
+                Case::AbsoluteInSecondary,
+            ),
+            (
+                "roots_reject_dotdot_escape_out_of_all_roots",
+                Case::RejectDotdotEscape,
+            ),
+            (
+                "roots_reject_absolute_outside_all_roots",
+                Case::RejectAbsoluteOutside,
+            ),
+        ];
+        for (name, case) in cases {
+            let a = TempDir::new().unwrap();
+            let b = TempDir::new().unwrap();
+            fs::write(a.path().join("file.txt"), "hi").unwrap();
+            fs::write(b.path().join("sib.txt"), "hi").unwrap();
+            let roots = canonicalize_roots(&[a.path().to_path_buf(), b.path().to_path_buf()]);
+            match case {
+                Case::RelativeToPrimary => {
+                    let resolved = resolve_and_check_roots(&roots, "file.txt").unwrap();
+                    assert_eq!(
+                        resolved,
+                        a.path().join("file.txt").canonicalize().unwrap(),
+                        "{name}"
+                    );
+                }
+                Case::AbsoluteInSecondary => {
+                    let target = b.path().join("sib.txt").to_string_lossy().to_string();
+                    let resolved = resolve_and_check_roots(&roots, &target).unwrap();
+                    assert_eq!(
+                        resolved,
+                        b.path().join("sib.txt").canonicalize().unwrap(),
+                        "{name}"
+                    );
+                }
+                Case::RejectDotdotEscape => {
+                    let result = resolve_and_check_roots(&roots, "../escape.txt");
+                    assert!(
+                        matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+                        "{name}: {result:?}"
+                    );
+                }
+                Case::RejectAbsoluteOutside => {
+                    let result = resolve_and_check_roots(&roots, "/etc/passwd");
+                    assert!(
+                        matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+                        "{name}: {result:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -754,9 +833,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_roots_is_an_error() {
-        let result = resolve_and_check_roots(&[], "file.txt");
-        assert!(result.is_err());
+    fn empty_roots_are_an_error() {
+        for (name, result) in [
+            ("read", resolve_and_check_roots(&[], "file.txt").map(|_| ())),
+            (
+                "write",
+                resolve_for_write_roots(&[], "file.txt").map(|_| ()),
+            ),
+        ] {
+            assert!(result.is_err(), "{name}: {result:?}");
+        }
     }
 
     #[test]
@@ -775,11 +861,6 @@ mod tests {
         assert!(matches!(result, Err(ToolsError::PathEscapesRoot(_))));
     }
 
-    #[test]
-    fn empty_roots_is_an_error_for_write() {
-        let result = resolve_for_write_roots(&[], "file.txt");
-        assert!(result.is_err());
-    }
     // ---- 新增：根路径与非常规父路径的边界 ----
     #[test]
     fn resolve_rejects_the_filesystem_root() {
@@ -816,36 +897,47 @@ mod tests {
     }
 
     #[test]
-    fn strip_verbatim_prefix_drive_path() {
-        assert_eq!(
-            strip_verbatim_prefix_str(r"\\?\C:\repo\file.rs"),
-            r"C:\repo\file.rs"
-        );
-    }
-
-    #[test]
-    fn strip_verbatim_prefix_unc_path() {
-        assert_eq!(
-            strip_verbatim_prefix_str(r"\\?\UNC\srv\share\repo"),
-            r"\\srv\share\repo"
-        );
-    }
-
-    #[test]
-    fn strip_verbatim_prefix_leaves_regular_paths_unchanged() {
-        assert_eq!(strip_verbatim_prefix_str("/tmp/repo"), "/tmp/repo");
-        assert_eq!(strip_verbatim_prefix_str(r"C:\repo"), r"C:\repo");
-    }
-
-    // ---- display_path / normalize_key_for_compare ----
-
-    #[test]
-    fn display_path_strips_verbatim_prefixes() {
-        assert_eq!(display_path(Path::new(r"\\?\C:\foo")), r"C:\foo");
-        assert_eq!(
-            display_path(Path::new(r"\\?\UNC\srv\share\repo")),
-            r"\\srv\share\repo"
-        );
+    fn strip_verbatim_prefix_matrix() {
+        let cases = [
+            (
+                "strip_verbatim_prefix_drive_path",
+                r"\\?\C:\repo\file.rs",
+                r"C:\repo\file.rs",
+            ),
+            (
+                "strip_verbatim_prefix_unc_path",
+                r"\\?\UNC\srv\share\repo",
+                r"\\srv\share\repo",
+            ),
+            (
+                "strip_verbatim_prefix_leaves_regular_paths_unchanged_unix",
+                "/tmp/repo",
+                "/tmp/repo",
+            ),
+            (
+                "strip_verbatim_prefix_leaves_regular_paths_unchanged_drive",
+                r"C:\repo",
+                r"C:\repo",
+            ),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(strip_verbatim_prefix_str(input), expected, "{name}");
+        }
+        let display_cases: [(&str, &str, &str); 2] = [
+            (
+                "display_path_strips_drive_verbatim_prefix",
+                r"\\?\C:\foo",
+                r"C:\foo",
+            ),
+            (
+                "display_path_strips_unc_verbatim_prefix",
+                r"\\?\UNC\srv\share\repo",
+                r"\\srv\share\repo",
+            ),
+        ];
+        for (name, input, expected) in display_cases {
+            assert_eq!(display_path(Path::new(input)), expected, "{name}");
+        }
         assert_eq!(display_path(Path::new(r"C:\foo")), r"C:\foo");
         assert_eq!(display_path(Path::new("/tmp/repo")), "/tmp/repo");
     }
@@ -954,15 +1046,46 @@ mod tests {
     // ---- Windows 路径安全:verbatim / 盘符相对 / 根相对 / 混合斜杠 ----
 
     #[test]
-    fn lexical_normalize_with_windows_collapses_parent_dir_on_verbatim_and_mixed_slashes() {
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"\\?\C:\workspace\..\..\outside\file.txt"), true),
-            PathBuf::from(r"C:\outside\file.txt")
-        );
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"\\?\C:\workspace\sub/file.txt"), true),
-            PathBuf::from(r"C:\workspace\sub\file.txt")
-        );
+    fn lexical_normalize_with_windows_matrix() {
+        let cases = [
+            (
+                "collapses_parent_dir_on_verbatim",
+                r"\\?\C:\workspace\..\..\outside\file.txt",
+                r"C:\outside\file.txt",
+            ),
+            (
+                "collapses_mixed_slashes_with_verbatim_prefix",
+                r"\\?\C:\workspace\sub/file.txt",
+                r"C:\workspace\sub\file.txt",
+            ),
+            ("preserves_drive_prefix", r"C:\foo\..\..\bar", r"C:\bar"),
+            ("preserves_drive_root", r"C:\", r"C:\"),
+            (
+                "preserves_unc_prefix",
+                r"\\server\share\a\..\..\b",
+                r"\\server\share\b",
+            ),
+            (
+                "preserves_root_relative_path",
+                r"\Windows\System32",
+                r"\Windows\System32",
+            ),
+            ("collapses_cur_dir", r"src/./main.rs", r"src\main.rs"),
+            // 相对路径的前导 `..` 不得被静默吞掉。
+            (
+                "keeps_leading_dotdot",
+                r"..\..\outside\file.txt",
+                r"..\..\outside\file.txt",
+            ),
+            ("collapses_into_leading_dotdot", r"sub\..\..\x", r"..\x"),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(
+                lexical_normalize_with(Path::new(input), true),
+                PathBuf::from(expected),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1031,39 +1154,6 @@ mod tests {
     }
 
     #[test]
-    fn lexical_normalize_with_windows_preserves_drive_and_unc_prefixes() {
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"C:\foo\..\..\bar"), true),
-            PathBuf::from(r"C:\bar")
-        );
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"C:\"), true),
-            PathBuf::from(r"C:\")
-        );
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"\\server\share\a\..\..\b"), true),
-            PathBuf::from(r"\\server\share\b")
-        );
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"\Windows\System32"), true),
-            PathBuf::from(r"\Windows\System32")
-        );
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"src/./main.rs"), true),
-            PathBuf::from(r"src\main.rs")
-        );
-        // 相对路径的前导 `..` 不得被静默吞掉。
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"..\..\outside\file.txt"), true),
-            PathBuf::from(r"..\..\outside\file.txt")
-        );
-        assert_eq!(
-            lexical_normalize_with(Path::new(r"sub\..\..\x"), true),
-            PathBuf::from(r"..\x")
-        );
-    }
-
-    #[test]
     fn lexical_normalize_with_unix_keeps_unix_semantics() {
         assert_eq!(
             lexical_normalize_with(Path::new("/a/b/../c"), false),
@@ -1076,58 +1166,71 @@ mod tests {
     }
 
     #[test]
-    fn windows_candidate_rejects_drive_relative_paths() {
-        let primary = Path::new(r"C:\workspace");
-        for raw in ["D:foo", "D:"] {
-            let result = build_candidate(primary, raw, true);
-            assert!(
-                matches!(result, Err(ToolsError::PathEscapesRoot(_))),
-                "{raw}: {result:?}"
+    fn windows_candidate_matrix() {
+        enum Case {
+            Rejected,
+            Accepted(&'static str, &'static str),
+        }
+        let cases = [
+            (
+                "rejects_drive_relative_paths",
+                Case::Rejected,
+                &["D:foo", "D:"][..],
+            ),
+            (
+                "combines_root_relative_with_primary_drive",
+                Case::Accepted(r"\Windows\System32", r"C:\Windows\System32"),
+                &[][..],
+            ),
+            (
+                "combines_root_relative_inside_primary",
+                Case::Accepted(r"\workspace\src\main.rs", r"C:\workspace\src\main.rs"),
+                &[][..],
+            ),
+            (
+                "normalizes_forward_slashes_for_relative_paths",
+                Case::Accepted("src/main.rs", r"C:\workspace\src\main.rs"),
+                &[][..],
+            ),
+            (
+                "absolute_verbatim_path_strips_prefix",
+                Case::Accepted(r"\\?\C:\other\file.txt", r"C:\other\file.txt"),
+                &[][..],
+            ),
+            (
+                "absolute_drive_path_kept",
+                Case::Accepted(r"C:\other\file.txt", r"C:\other\file.txt"),
+                &[][..],
+            ),
+        ];
+        for (name, case, rejected_paths) in cases {
+            match case {
+                Case::Rejected => {
+                    for raw in rejected_paths {
+                        let result = build_candidate(Path::new(r"C:\workspace"), raw, true);
+                        assert!(
+                            matches!(result, Err(ToolsError::PathEscapesRoot(_))),
+                            "{name}: {raw}: {result:?}"
+                        );
+                    }
+                }
+                Case::Accepted(input, expected) => {
+                    let result = build_candidate(Path::new(r"C:\workspace"), input, true).unwrap();
+                    assert_eq!(result, PathBuf::from(expected), "{name}");
+                }
+            }
+        }
+        let unix_cases = [
+            ("/etc/passwd", "/etc/passwd"),
+            ("src/main.rs", "/workspace/src/main.rs"),
+        ];
+        for (input, expected) in unix_cases {
+            assert_eq!(
+                build_candidate(Path::new("/workspace"), input, false).unwrap(),
+                PathBuf::from(expected),
+                "unix: {input}"
             );
         }
-    }
-
-    #[test]
-    fn windows_candidate_combines_root_relative_with_primary_drive() {
-        assert_eq!(
-            build_candidate(Path::new(r"C:\workspace"), r"\Windows\System32", true).unwrap(),
-            PathBuf::from(r"C:\Windows\System32")
-        );
-        // 同一盘符下、确实落在根内时仍解析到根内。
-        assert_eq!(
-            build_candidate(Path::new(r"C:\workspace"), r"\workspace\src\main.rs", true).unwrap(),
-            PathBuf::from(r"C:\workspace\src\main.rs")
-        );
-    }
-
-    #[test]
-    fn windows_candidate_normalizes_forward_slashes_for_relative_paths() {
-        assert_eq!(
-            build_candidate(Path::new(r"C:\workspace"), "src/main.rs", true).unwrap(),
-            PathBuf::from(r"C:\workspace\src\main.rs")
-        );
-        // 绝对 verbatim 路径在拼候选前就剥掉 `\\?\`,避免下游收到 verbatim。
-        assert_eq!(
-            build_candidate(Path::new(r"C:\workspace"), r"\\?\C:\other\file.txt", true).unwrap(),
-            PathBuf::from(r"C:\other\file.txt")
-        );
-        assert_eq!(
-            build_candidate(Path::new(r"C:\workspace"), r"C:\other\file.txt", true).unwrap(),
-            PathBuf::from(r"C:\other\file.txt")
-        );
-    }
-
-    #[test]
-    fn unix_candidate_keeps_absolute_and_relative_semantics() {
-        // Windows 候选构造不得影响 Unix 分支。
-        assert_eq!(
-            build_candidate(Path::new("/workspace"), "/etc/passwd", false).unwrap(),
-            PathBuf::from("/etc/passwd")
-        );
-        assert_eq!(
-            build_candidate(Path::new("/workspace"), "src/main.rs", false).unwrap(),
-            PathBuf::from("/workspace/src/main.rs")
-        );
     }
 
     #[test]

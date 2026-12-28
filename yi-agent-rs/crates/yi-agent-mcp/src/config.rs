@@ -210,6 +210,8 @@ mod tests {
 
     #[test]
     fn parses_minimal_config_with_defaults() {
+        // 新建文件时总开关必须是开的;derive(Default) 会给 false,是错的。
+        assert!(McpConfig::default().enabled);
         let raw = r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","pkg"]}}}"#;
         let cfg: McpConfig = serde_json::from_str(raw).unwrap();
         assert!(cfg.enabled, "top-level enabled defaults to true");
@@ -257,12 +259,6 @@ mod tests {
             .filter(|n| n.contains("tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
-    }
-
-    #[test]
-    fn default_config_is_enabled() {
-        // 新建文件时总开关必须是开的;derive(Default) 会给 false,是错的。
-        assert!(McpConfig::default().enabled);
     }
 
     #[test]
@@ -390,12 +386,10 @@ mod tests {
             }
             other => panic!("expected Stdio, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn cwd_defaults_to_none_and_is_not_serialized() {
-        let raw = r#"{"mcpServers":{"fs":{"command":"npx"}}}"#;
-        let cfg: McpConfig = serde_json::from_str(raw).unwrap();
+        // cwd 缺省：None 且不序列化（None 字段不得落盘）。
+        let omitted = r#"{"mcpServers":{"fs":{"command":"npx"}}}"#;
+        let cfg: McpConfig = serde_json::from_str(omitted).unwrap();
         let fs = cfg.mcp_servers.get("fs").unwrap();
         assert_eq!(fs.cwd, None);
         let out = serde_json::to_string(&cfg).unwrap();

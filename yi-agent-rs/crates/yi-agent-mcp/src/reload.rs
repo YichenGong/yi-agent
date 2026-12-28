@@ -187,16 +187,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_stdio_without_command() {
-        let mut sc = stdio("");
-        sc.command = None;
-        let err = validate_spec(&sc).unwrap_err();
-        assert!(err.contains("command"), "got {err}");
-    }
-
-    #[test]
-    fn rejects_http_without_scheme() {
-        let sc = ServerConfig {
+    fn validate_spec_rejects_malformed_transports() {
+        // Each malformed spec must be rejected with the field/format named.
+        let mut no_command = stdio("");
+        no_command.command = None;
+        let http_no_scheme = ServerConfig {
             kind: ServerKind::Http,
             command: None,
             args: vec![],
@@ -206,30 +201,11 @@ mod tests {
             headers: BTreeMap::new(),
             enabled: true,
         };
-        let err = validate_spec(&sc).unwrap_err();
-        assert!(err.contains("http://"), "got {err}");
-    }
-
-    #[test]
-    fn rejects_undefined_env_reference() {
-        let mut sc = stdio("npx");
-        sc.env
+        let mut undefined_env = stdio("npx");
+        undefined_env
+            .env
             .insert("TOKEN".into(), "${MCP_TEST_UNSET_VAR_XYZ}".into());
-        let err = validate_spec(&sc).unwrap_err();
-        assert!(err.contains("MCP_TEST_UNSET_VAR_XYZ"), "got {err}");
-    }
-
-    #[test]
-    fn accepts_a_defined_env_reference() {
-        // PATH 一定存在;用它做"已定义"的正例。
-        let mut sc = stdio("npx");
-        sc.env.insert("TOKEN".into(), "${PATH}".into());
-        assert!(validate_spec(&sc).is_ok());
-    }
-
-    #[test]
-    fn rejects_invalid_header_name() {
-        let sc = ServerConfig {
+        let bad_header = ServerConfig {
             kind: ServerKind::Http,
             command: None,
             args: vec![],
@@ -239,8 +215,32 @@ mod tests {
             headers: BTreeMap::from([("Bad Header".into(), "x".into())]),
             enabled: true,
         };
-        let err = validate_spec(&sc).unwrap_err();
-        assert!(err.contains("header"), "got {err}");
+
+        let cases = [
+            ("stdio without command", no_command, "command"),
+            ("http without scheme", http_no_scheme, "http://"),
+            (
+                "undefined env reference",
+                undefined_env,
+                "MCP_TEST_UNSET_VAR_XYZ",
+            ),
+            ("invalid header name", bad_header, "header"),
+        ];
+        for (label, sc, needle) in cases {
+            let err = validate_spec(&sc).expect_err(&format!("{label}: spec must be rejected"));
+            assert!(
+                err.contains(needle),
+                "{label}: error must contain {needle:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_a_defined_env_reference() {
+        // PATH 一定存在;用它做"已定义"的正例。
+        let mut sc = stdio("npx");
+        sc.env.insert("TOKEN".into(), "${PATH}".into());
+        assert!(validate_spec(&sc).is_ok());
     }
 
     #[test]

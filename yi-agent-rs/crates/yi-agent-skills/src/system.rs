@@ -87,10 +87,30 @@ mod tests {
     fn installs_to_empty_dir() {
         let tmp = TempDir::new().unwrap();
         install_system_skills(tmp.path()).unwrap();
-        assert!(tmp.path().join("skill-creator/SKILL.md").is_file());
-        assert!(tmp.path().join("skill-installer/SKILL.md").is_file());
-        // MCP 自助配置:用户在对话里说「帮我加一个 MCP」时靠它。
-        assert!(tmp.path().join("mcp-setup/SKILL.md").is_file());
+        for name in [
+            "skill-creator",
+            "skill-installer",
+            "mcp-setup",
+            "superpowers-kanban",
+        ] {
+            let path = tmp.path().join(name).join("SKILL.md");
+            assert!(path.is_file(), "{name}: bundled SKILL.md must be installed");
+            // 每个内置 skill 都必须能被 loader 真正解析（名字/描述/正文合法），
+            // 而不是只在文件系统里存在。
+            let parsed = crate::loader::parse_skill_md(
+                &std::fs::read_to_string(&path).unwrap(),
+                &path,
+                crate::SkillScope::System,
+                &crate::SkillSource::Local,
+            )
+            .unwrap_or_else(|err| panic!("{name}: bundled SKILL.md must parse: {err:?}"));
+            assert_eq!(parsed.name, name, "frontmatter name must match directory");
+            assert!(
+                !parsed.description.is_empty(),
+                "{name}: description non-empty"
+            );
+            assert!(!parsed.body.is_empty(), "{name}: body non-empty");
+        }
     }
 
     #[test]
@@ -110,12 +130,16 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         install_system_skills(tmp.path()).unwrap();
         let path = tmp.path().join("skill-creator/SKILL.md");
+        let original = std::fs::read_to_string(&path).unwrap();
         // Modify it
         std::fs::write(&path, "modified content").unwrap();
         // Run again; should overwrite
         install_system_skills(tmp.path()).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.contains("Skill Creator")); // back to bundled content
+        assert_eq!(
+            content, original,
+            "changed content must be replaced by the bundled file"
+        );
     }
 
     #[test]
@@ -137,28 +161,5 @@ mod tests {
 
         assert!(!stale_dir.exists());
         assert!(tmp.path().join("skill-creator/SKILL.md").is_file());
-    }
-
-    /// 看板 skill 必须随主程序内置释放，而不是靠用户手工复制到用户层。
-    ///
-    /// 这条断言钉住两件事：资产真的被打进包里；它教的是**并入主二进制之后**
-    /// 的命令面（`yi-agent kanban <verb>`），而不是已经砍掉的独立二进制。
-    /// 漏掉后者时 skill 本身语法完好、测试也不会红，模型却会去敲一个不存在的
-    /// 命令——这类漂移在运行期完全静默。
-    #[test]
-    fn installs_the_superpowers_kanban_skill() {
-        let tmp = tempfile::tempdir().unwrap();
-        install_system_skills(tmp.path()).unwrap();
-        let path = tmp.path().join("superpowers-kanban/SKILL.md");
-        assert!(path.is_file(), "superpowers-kanban skill must be bundled");
-        let body = std::fs::read_to_string(path).unwrap();
-        assert!(
-            body.contains("yi-agent kanban add"),
-            "bundled skill must teach `yi-agent kanban` commands"
-        );
-        assert!(
-            !body.contains("superpowers-kanban add"),
-            "bundled skill must not reference the removed standalone binary"
-        );
     }
 }

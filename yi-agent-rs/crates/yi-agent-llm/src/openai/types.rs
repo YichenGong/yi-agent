@@ -390,41 +390,40 @@ mod tests {
         assert!(o.stream);
     }
 
+    /// 系统提示的两种来源（消息里的 `System` 与 `ProviderRequest.system`）都
+    /// 落到第一条 `role: "system"` 消息里，正文逐字保留。
     #[test]
-    fn system_message_becomes_role_system() {
-        let req = ProviderRequest {
-            model: "gpt-4o".to_string(),
-            system: None,
-            messages: vec![Message::system("be helpful"), Message::user("hi")],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: None,
-        };
-        let o: OpenaiRequest = req.into();
-        assert_eq!(o.messages.len(), 2);
-        assert_eq!(o.messages[0].role, "system");
-        match &o.messages[0].content {
-            Some(OpenaiContent::Text(t)) => assert_eq!(t, "be helpful"),
-            _ => panic!("expected Text content"),
-        }
-    }
-
-    #[test]
-    fn merges_provider_request_system_field() {
-        let req = ProviderRequest {
-            model: "gpt-4o".to_string(),
-            system: Some("base prompt".to_string()),
-            messages: vec![Message::user("hi")],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: None,
-        };
-        let o: OpenaiRequest = req.into();
-        assert_eq!(o.messages.len(), 2);
-        assert_eq!(o.messages[0].role, "system");
-        match &o.messages[0].content {
-            Some(OpenaiContent::Text(t)) => assert_eq!(t, "base prompt"),
-            _ => panic!("expected Text content"),
+    fn system_prompt_sources_become_a_leading_system_message() {
+        let cases = [
+            (
+                "system message",
+                None,
+                "be helpful",
+                vec![Message::system("be helpful"), Message::user("hi")],
+            ),
+            (
+                "provider request system field",
+                Some("base prompt".to_string()),
+                "base prompt",
+                vec![Message::user("hi")],
+            ),
+        ];
+        for (case, system, expected, messages) in cases {
+            let req = ProviderRequest {
+                model: "gpt-4o".to_string(),
+                system,
+                messages,
+                tools: vec![],
+                params: GenParams::default(),
+                request_id: None,
+            };
+            let o: OpenaiRequest = req.into();
+            assert_eq!(o.messages.len(), 2, "{case}");
+            assert_eq!(o.messages[0].role, "system", "{case}");
+            match &o.messages[0].content {
+                Some(OpenaiContent::Text(t)) => assert_eq!(t, expected, "{case}"),
+                other => panic!("{case}: expected Text content, got {other:?}"),
+            }
         }
     }
 
@@ -483,50 +482,35 @@ mod tests {
         assert_eq!(o.messages[0].tool_call_id.as_deref(), Some("call_01"));
     }
 
+    /// 工具结果序列化成 `role: "tool"` + **字符串** content（错误结果加
+    /// `error: ` 前缀），`tool_call_id` 在顶层字段。
     #[test]
-    fn tool_result_message_serializes_content_as_string() {
-        let result = ContentBlock::ToolResult {
-            tool_use_id: "call_01".into(),
-            content: vec![ContentBlock::Text("ok".into())],
-            is_error: false,
-        };
-        let req = ProviderRequest {
-            model: "gpt-4o".to_string(),
-            system: None,
-            messages: vec![Message::tool_results(vec![result])],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: None,
-        };
-        let o: OpenaiRequest = req.into();
-        let json = serde_json::to_value(&o).unwrap();
-        let msg = &json["messages"][0];
-        assert_eq!(msg["role"], "tool");
-        assert_eq!(msg["content"], "ok", "content must be a string");
-        assert_eq!(msg["tool_call_id"], "call_01");
-    }
-
-    #[test]
-    fn tool_result_error_message_serializes_with_error_prefix() {
-        let result = ContentBlock::ToolResult {
-            tool_use_id: "call_02".into(),
-            content: vec![ContentBlock::Text("boom".into())],
-            is_error: true,
-        };
-        let req = ProviderRequest {
-            model: "gpt-4o".to_string(),
-            system: None,
-            messages: vec![Message::tool_results(vec![result])],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: None,
-        };
-        let o: OpenaiRequest = req.into();
-        let json = serde_json::to_value(&o).unwrap();
-        let msg = &json["messages"][0];
-        assert_eq!(msg["role"], "tool");
-        assert_eq!(msg["content"], "error: boom");
-        assert_eq!(msg["tool_call_id"], "call_02");
+    fn tool_results_serialize_content_as_string_with_error_prefix() {
+        let cases = [
+            ("ok result", "call_01", "ok", false, "ok"),
+            ("error result", "call_02", "boom", true, "error: boom"),
+        ];
+        for (case, call_id, text, is_error, expected) in cases {
+            let result = ContentBlock::ToolResult {
+                tool_use_id: call_id.into(),
+                content: vec![ContentBlock::Text(text.into())],
+                is_error,
+            };
+            let req = ProviderRequest {
+                model: "gpt-4o".to_string(),
+                system: None,
+                messages: vec![Message::tool_results(vec![result])],
+                tools: vec![],
+                params: GenParams::default(),
+                request_id: None,
+            };
+            let o: OpenaiRequest = req.into();
+            let json = serde_json::to_value(&o).unwrap();
+            let msg = &json["messages"][0];
+            assert_eq!(msg["role"], "tool", "{case}");
+            assert_eq!(msg["content"], expected, "{case}: content must be a string");
+            assert_eq!(msg["tool_call_id"], call_id, "{case}");
+        }
     }
 
     #[test]
@@ -593,67 +577,71 @@ mod tests {
         assert_eq!(json["stream_options"]["include_usage"], true);
     }
 
-    /// `disable_thinking` 必须在 chat 通道翻译成 `reasoning_effort: "none"`。
-    ///
-    /// OpenAI 兼容网关里没有「不思考」的布尔字段，`"none"` 是既有的关闭档位
-    /// （实测 DeepSeek 系模型传它后 `reasoning_tokens` 归零）。
+    /// `disable_thinking` 在 chat 通道翻译成 `reasoning_effort: "none"`（OpenAI
+    /// 兼容网关没有「不思考」的布尔字段，`"none"` 是既有档位，实测 DeepSeek 系
+    /// 模型传它后 `reasoning_tokens` 归零）；缺省（`None`）不得凭空多出
+    /// `reasoning_effort`；`stop_sequences` 以 `stop` 字段序列化。
     #[test]
-    fn disable_thinking_serializes_effort_none() {
-        let req = ProviderRequest {
-            model: "HORIZON-DeepSeek".to_string(),
-            system: None,
-            messages: vec![Message::user("hi")],
-            tools: vec![],
-            params: GenParams {
-                max_tokens: Some(512),
-                disable_thinking: Some(true),
-                ..Default::default()
-            },
-            request_id: None,
-        };
-        let json = serde_json::to_value(OpenaiRequest::from(req)).unwrap();
-        assert_eq!(
-            json["reasoning_effort"], "none",
-            "chat 通道用 effort=none 表达「不思考」: {json}"
-        );
+    fn chat_param_serialization_shape() {
+        enum Expect {
+            EffortNone,
+            NoEffort,
+            Stop(&'static [&'static str]),
+        }
+
+        let cases = [
+            (
+                "disable_thinking serializes effort none",
+                "HORIZON-DeepSeek",
+                GenParams {
+                    max_tokens: Some(512),
+                    disable_thinking: Some(true),
+                    ..Default::default()
+                },
+                Expect::EffortNone,
+            ),
+            (
+                "absent disable_thinking sends no effort",
+                "gpt-4o",
+                GenParams::default(),
+                Expect::NoEffort,
+            ),
+            (
+                "stop_sequences serialize as stop",
+                "gpt-4o",
+                GenParams {
+                    stop_sequences: Some(vec!["END".into()]),
+                    ..Default::default()
+                },
+                Expect::Stop(&["END"]),
+            ),
+        ];
+        for (case, model, params, expect) in cases {
+            let req = ProviderRequest {
+                model: model.to_string(),
+                system: None,
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+                params,
+                request_id: None,
+            };
+            let json = serde_json::to_value(OpenaiRequest::from(req)).unwrap();
+            match expect {
+                Expect::EffortNone => assert_eq!(
+                    json["reasoning_effort"], "none",
+                    "{case}: chat 通道用 effort=none 表达「不思考」: {json}"
+                ),
+                Expect::NoEffort => {
+                    assert!(json.get("reasoning_effort").is_none(), "{case}: {json}")
+                }
+                Expect::Stop(stops) => assert_eq!(json["stop"], serde_json::json!(stops), "{case}"),
+            }
+        }
     }
 
-    /// 缺省（`None`）不得凭空多出 `reasoning_effort`。零回归。
     #[test]
-    fn absent_disable_thinking_sends_no_effort() {
-        let req = ProviderRequest {
-            model: "gpt-4o".to_string(),
-            system: None,
-            messages: vec![Message::user("hi")],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: None,
-        };
-        let json = serde_json::to_value(OpenaiRequest::from(req)).unwrap();
-        assert!(json.get("reasoning_effort").is_none(), "{json}");
-    }
-
-    #[test]
-    fn stop_sequences_serialize_as_stop() {
-        let req = ProviderRequest {
-            model: "gpt-4o".to_string(),
-            system: None,
-            messages: vec![Message::user("hi")],
-            tools: vec![],
-            params: GenParams {
-                stop_sequences: Some(vec!["END".into()]),
-                ..Default::default()
-            },
-            request_id: None,
-        };
-        let o: OpenaiRequest = req.into();
-        let json = serde_json::to_value(&o).unwrap();
-        assert_eq!(json["stop"], serde_json::json!(["END"]));
-    }
-
-    #[test]
-    fn user_message_with_image_serializes_content_parts() {
-        let req = ProviderRequest {
+    fn user_message_content_shape_depends_on_images() {
+        let with_image = ProviderRequest {
             model: "gpt-4o".into(),
             system: None,
             messages: vec![Message {
@@ -674,8 +662,7 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let o: OpenaiRequest = req.into();
-        let json = serde_json::to_value(&o).unwrap();
+        let json = serde_json::to_value(OpenaiRequest::from(with_image)).unwrap();
         let content = &json["messages"][0]["content"];
         assert!(
             content.is_array(),
@@ -686,12 +673,8 @@ mod tests {
         assert_eq!(content[1]["type"], "image_url");
         assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAA");
         assert_eq!(content[1]["image_url"]["detail"], "high");
-    }
 
-    #[test]
-    fn user_message_without_image_stays_string() {
-        // Regression: plain text user content must still serialize as a bare string.
-        let req = ProviderRequest {
+        let without_image = ProviderRequest {
             model: "gpt-4o".into(),
             system: None,
             messages: vec![Message::user("hi")],
@@ -699,8 +682,7 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let o: OpenaiRequest = req.into();
-        let json = serde_json::to_value(&o).unwrap();
+        let json = serde_json::to_value(OpenaiRequest::from(without_image)).unwrap();
         assert_eq!(json["messages"][0]["content"], "hi");
     }
 

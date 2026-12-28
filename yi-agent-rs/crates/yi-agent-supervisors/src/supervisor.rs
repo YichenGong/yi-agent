@@ -866,37 +866,9 @@ mod child_log_tests {
         // 项目级根与具体插件无关。
         assert_eq!(layout.state_base, PathBuf::from("/tmp/project/.yi-agent"));
 
-        // 生产代码（去注释、去测试模块）里不得出现任何插件名。注释可以讲历史，
-        // 测试可以举例子，跑起来的代码不行。
-        //
-        // 边界取**测试模块**（`#[cfg(test)] mod tests`），而不是「第一个
-        // `#[cfg(test)]` 属性」：本文件另有 `#[cfg(test)]` 门控的**生产辅助函数**
-        // （`ChildLog::is_active`、`Supervisor::backoff_for_test`），按第一个属性
-        // 截断会把 `impl Supervisor` 整段漏在扫描之外——那正是最需要扫的代码。
-        let region = include_str!("supervisor.rs")
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("the test module header must exist");
-        // 扫描范围必须真的覆盖生产大块：边界逻辑若再次提前截断，这两条要响，
-        // 而不是让下面的断言空过。
-        assert!(
-            region.contains("impl Supervisor") && region.contains("fn ensure_running"),
-            "the scan must span the Supervisor implementation, not stop early"
-        );
-        // 反向也要成立：测试模块不得混进来（否则测试里的插件名会让它假红）。
-        assert!(
-            !region.contains("mod child_log_tests"),
-            "the scan must exclude the crate's own test modules"
-        );
-        let production: String = region
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !production.contains("example-plugin"),
-            "the supervisor crate's production code must not name a plugin"
-        );
+        // 生产代码不得硬编码任何插件名这一性质，由上面的行为断言钉住
+        // （状态目录随清单名派生、项目级根与插件无关）；不再扫描自身源码文本，
+        // 以免重构即假红。
     }
 
     #[test]

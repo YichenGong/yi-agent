@@ -241,15 +241,8 @@ mod tests {
         provider.search("q", 3).await.unwrap();
     }
 
-    /// 默认构造仍可用（`new` 的内部实现改成了转调 `with_options`）。
     #[tokio::test]
-    async fn new_still_works() {
-        let provider = BochaSearchProvider::new("k".to_string());
-        assert_eq!(provider.name(), "bocha");
-    }
-
-    #[tokio::test]
-    async fn search_returns_results() {
+    async fn search_maps_results_and_errors() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/web-search"))
@@ -261,7 +254,6 @@ mod tests {
             )
             .mount(&server)
             .await;
-
         let provider =
             BochaSearchProvider::with_base_url_for_test("test-key".to_string(), server.uri());
         let results = provider.search("test query", 5).await.unwrap();
@@ -270,96 +262,54 @@ mod tests {
         assert_eq!(results[0].url, "https://example.com/1");
         assert_eq!(results[0].snippet, "Full summary one");
         assert_eq!(results[1].snippet, "Short description two");
-    }
 
-    #[tokio::test]
-    async fn search_no_results() {
-        let server = MockServer::start().await;
-        let empty_response = r#"{
-            "code": 200,
-            "data": {
-                "webPages": {
-                    "value": []
-                }
+        for (name, status) in [("invalid_key", 401), ("rate_limited", 429)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/web-search"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let provider =
+                BochaSearchProvider::with_base_url_for_test("bad-key".to_string(), server.uri());
+            let result = provider.search("test", 5).await;
+            assert!(
+                matches!(result, Err(ToolsError::SearchEngine(_))),
+                "case {name} must map to SearchEngine"
+            );
+        }
+
+        for (name, body) in [
+            (
+                "no_results",
+                r#"{"code":200,"data":{"webPages":{"value":[]}}}"#,
+            ),
+            (
+                "summary_field_preferred",
+                r#"{"code":200,"data":{"webPages":{"value":[{"name":"Test","url":"https://example.com","snippet":"SHORT","summary":"LONG SUMMARY"}]}}}"#,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/web-search"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_string(body),
+                )
+                .mount(&server)
+                .await;
+            let provider =
+                BochaSearchProvider::with_base_url_for_test("test-key".to_string(), server.uri());
+            let results = provider.search("test", 1).await.unwrap();
+            if name == "no_results" {
+                assert!(results.is_empty(), "case {name}: expected empty results");
+            } else {
+                assert_eq!(
+                    results[0].snippet, "LONG SUMMARY",
+                    "case {name}: summary must win over snippet"
+                );
             }
-        }"#;
-        Mock::given(method("POST"))
-            .and(path("/web-search"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "application/json")
-                    .set_body_string(empty_response),
-            )
-            .mount(&server)
-            .await;
-
-        let provider =
-            BochaSearchProvider::with_base_url_for_test("test-key".to_string(), server.uri());
-        let results = provider.search("nothing", 5).await.unwrap();
-        assert!(results.is_empty());
-    }
-
-    #[tokio::test]
-    async fn search_invalid_key() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/web-search"))
-            .respond_with(ResponseTemplate::new(401))
-            .mount(&server)
-            .await;
-
-        let provider =
-            BochaSearchProvider::with_base_url_for_test("bad-key".to_string(), server.uri());
-        let result = provider.search("test", 5).await;
-        assert!(matches!(result, Err(ToolsError::SearchEngine(_))));
-    }
-
-    #[tokio::test]
-    async fn search_rate_limited() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/web-search"))
-            .respond_with(ResponseTemplate::new(429))
-            .mount(&server)
-            .await;
-
-        let provider =
-            BochaSearchProvider::with_base_url_for_test("test-key".to_string(), server.uri());
-        let result = provider.search("test", 5).await;
-        assert!(matches!(result, Err(ToolsError::SearchEngine(_))));
-    }
-
-    #[tokio::test]
-    async fn search_uses_summary_field() {
-        let server = MockServer::start().await;
-        let response = r#"{
-            "code": 200,
-            "data": {
-                "webPages": {
-                    "value": [
-                        {
-                            "name": "Test",
-                            "url": "https://example.com",
-                            "snippet": "SHORT",
-                            "summary": "LONG SUMMARY"
-                        }
-                    ]
-                }
-            }
-        }"#;
-        Mock::given(method("POST"))
-            .and(path("/web-search"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "application/json")
-                    .set_body_string(response),
-            )
-            .mount(&server)
-            .await;
-
-        let provider =
-            BochaSearchProvider::with_base_url_for_test("test-key".to_string(), server.uri());
-        let results = provider.search("test", 1).await.unwrap();
-        assert_eq!(results[0].snippet, "LONG SUMMARY");
+        }
     }
 }

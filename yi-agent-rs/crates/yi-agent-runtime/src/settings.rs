@@ -1213,98 +1213,96 @@ mod tests {
         assert_eq!(settings.clone().normalized(), settings);
     }
 
+    /// Table-driven `parse_env_line` parser matrix: well-formed lines produce
+    /// key/value pairs.
     #[test]
-    fn plain_key_value() {
-        assert_eq!(
-            parse_env_line("YI_AGENT_MAX_TURNS=500"),
-            Some(("YI_AGENT_MAX_TURNS".to_string(), "500".to_string()))
-        );
+    fn parse_env_line_parses_valid_lines() {
+        let cases: Vec<(&str, &str, &str, String)> = vec![
+            (
+                "plain key value",
+                "YI_AGENT_MAX_TURNS=500",
+                "YI_AGENT_MAX_TURNS",
+                "500".to_string(),
+            ),
+            (
+                "surrounding whitespace is trimmed",
+                "  KEY = value  ",
+                "KEY",
+                "value".to_string(),
+            ),
+            (
+                "unquoted trailing comment is stripped",
+                "MODEL_API_KEY=sk-x #note",
+                "MODEL_API_KEY",
+                "sk-x".to_string(),
+            ),
+            (
+                "hash without preceding space stays in value",
+                "KEY=ab#cd",
+                "KEY",
+                "ab#cd".to_string(),
+            ),
+            (
+                "hash inside double quotes is kept",
+                r#"KEY="ab # cd""#,
+                "KEY",
+                "ab # cd".to_string(),
+            ),
+            (
+                "hash inside single quotes is kept",
+                "KEY='ab # cd'",
+                "KEY",
+                "ab # cd".to_string(),
+            ),
+            (
+                "export prefix is stripped",
+                "export MODEL_API_KEY=sk-x",
+                "MODEL_API_KEY",
+                "sk-x".to_string(),
+            ),
+            (
+                "paired double quotes are stripped",
+                r#"A="quoted""#,
+                "A",
+                "quoted".to_string(),
+            ),
+            (
+                "paired single quotes are stripped",
+                "B='single'",
+                "B",
+                "single".to_string(),
+            ),
+            ("empty value is allowed", "KEY=", "KEY", String::new()),
+            (
+                "non-ascii value with comment",
+                "A=中文值 # 注释",
+                "A",
+                "中文值".to_string(),
+            ),
+        ];
+        for (name, line, expected_key, expected_value) in cases {
+            assert_eq!(
+                parse_env_line(line),
+                Some((expected_key.to_string(), expected_value)),
+                "case `{name}`: {line:?}"
+            );
+        }
     }
 
+    /// Table-driven `parse_env_line` malformed-line matrix: rejected lines yield
+    /// `None`.
     #[test]
-    fn surrounding_whitespace_is_trimmed() {
-        assert_eq!(
-            parse_env_line("  KEY = value  "),
-            Some(("KEY".to_string(), "value".to_string()))
-        );
-    }
-
-    /// dotenvy 会把未加引号的 ` #` 之后当注释截掉。旧实现把它并进了值。
-    #[test]
-    fn unquoted_trailing_comment_is_stripped() {
-        assert_eq!(
-            parse_env_line("MODEL_API_KEY=sk-x #note"),
-            Some(("MODEL_API_KEY".to_string(), "sk-x".to_string()))
-        );
-    }
-
-    /// `#` 紧贴值、中间没有空格时不是注释——这是 dotenvy 的口径。
-    #[test]
-    fn hash_without_preceding_space_is_part_of_the_value() {
-        assert_eq!(
-            parse_env_line("KEY=ab#cd"),
-            Some(("KEY".to_string(), "ab#cd".to_string()))
-        );
-    }
-
-    /// 引号内的 `#` 是字面值，绝不能截断。
-    #[test]
-    fn hash_inside_quotes_is_kept() {
-        assert_eq!(
-            parse_env_line(r#"KEY="ab # cd""#),
-            Some(("KEY".to_string(), "ab # cd".to_string()))
-        );
-        assert_eq!(
-            parse_env_line("KEY='ab # cd'"),
-            Some(("KEY".to_string(), "ab # cd".to_string()))
-        );
-    }
-
-    /// dotenvy 接受 `export` 前缀；旧实现会把 `export KEY` 当成键名，等于整行丢失。
-    #[test]
-    fn export_prefix_is_stripped() {
-        assert_eq!(
-            parse_env_line("export MODEL_API_KEY=sk-x"),
-            Some(("MODEL_API_KEY".to_string(), "sk-x".to_string()))
-        );
-    }
-
-    #[test]
-    fn paired_quotes_are_stripped() {
-        assert_eq!(
-            parse_env_line(r#"A="quoted""#),
-            Some(("A".to_string(), "quoted".to_string()))
-        );
-        assert_eq!(
-            parse_env_line("B='single'"),
-            Some(("B".to_string(), "single".to_string()))
-        );
-    }
-
-    #[test]
-    fn comments_and_blank_lines_produce_nothing() {
-        assert_eq!(parse_env_line("# just a comment"), None);
-        assert_eq!(parse_env_line(""), None);
-        assert_eq!(parse_env_line("   "), None);
-    }
-
-    #[test]
-    fn a_line_without_equals_produces_nothing() {
-        assert_eq!(parse_env_line("NO_EQUALS_HERE"), None);
-    }
-
-    #[test]
-    fn a_line_with_an_empty_key_produces_nothing() {
-        assert_eq!(parse_env_line("=value"), None);
-        assert_eq!(parse_env_line(" =value"), None);
-    }
-
-    #[test]
-    fn empty_value_is_allowed() {
-        assert_eq!(
-            parse_env_line("KEY="),
-            Some(("KEY".to_string(), String::new()))
-        );
+    fn parse_env_line_rejects_malformed_lines() {
+        for (name, line) in [
+            ("comment", "# just a comment"),
+            ("empty", ""),
+            ("whitespace only", "   "),
+            ("no equals", "NO_EQUALS_HERE"),
+            ("empty key", "=value"),
+            ("whitespace key", " =value"),
+        ] {
+            assert_eq!(parse_env_line(line), None, "case `{name}`: {line:?}");
+        }
     }
 
     #[test]
@@ -1322,14 +1320,6 @@ malformed line
         assert_eq!(parsed.len(), 2);
     }
 
-    /// 迁移读的是真实 `.env`：非 ASCII 值与注释混排必须正确。
-    #[test]
-    fn non_ascii_values_are_handled() {
-        assert_eq!(
-            parse_env_line("A=中文值 # 注释"),
-            Some(("A".to_string(), "中文值".to_string()))
-        );
-    }
     #[test]
     fn field_keys_are_unique() {
         let mut keys: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();

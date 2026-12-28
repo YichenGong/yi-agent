@@ -117,130 +117,93 @@ mod tests {
     }
 
     #[test]
-    fn single_root_single_skill() {
+    fn discovers_skills_across_root_shapes() {
+        // One root shape per case: each expectation is the exact discovered
+        // count and, where one skill is expected, its name. Empty/noisy roots
+        // must be skipped silently.
         let tmp = TempDir::new().unwrap();
-        make_skill(tmp.path(), "foo", "A foo skill.");
-        let roots = vec![SkillRoot {
-            path: tmp.path().to_path_buf(),
-            scope: SkillScope::User,
-            source: SkillSource::Local,
-        }];
-        let skills = discover_skills(&roots);
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "foo");
-    }
+        fs::write(tmp.path().join("notadir"), "hello").unwrap();
+        let root = |path: PathBuf| {
+            vec![SkillRoot {
+                path,
+                scope: SkillScope::User,
+                source: SkillSource::Local,
+            }]
+        };
 
-    #[test]
-    fn multiple_skills_in_root() {
-        let tmp = TempDir::new().unwrap();
-        make_skill(tmp.path(), "foo", "Foo.");
-        make_skill(tmp.path(), "bar", "Bar.");
-        let roots = vec![SkillRoot {
-            path: tmp.path().to_path_buf(),
-            scope: SkillScope::User,
-            source: SkillSource::Local,
-        }];
-        let skills = discover_skills(&roots);
-        assert_eq!(skills.len(), 2);
-    }
+        let empty = TempDir::new().unwrap();
+        let file_root = tmp.path().join("notadir");
+        let absent = PathBuf::from("/nonexistent/definitely/not/here");
 
-    #[test]
-    fn nested_subdir_skill_found() {
-        let tmp = TempDir::new().unwrap();
-        let nested = tmp.path().join("a/b");
+        let cases: Vec<(&str, Vec<SkillRoot>, Vec<&str>)> = vec![
+            ("empty root", root(empty.path().to_path_buf()), vec![]),
+            ("root is a file", root(file_root), vec![]),
+            ("nonexistent root", root(absent), vec![]),
+        ];
+        for (label, roots, expected) in cases {
+            let skills = discover_skills(&roots);
+            let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, expected, "{label}");
+        }
+
+        // Single skill.
+        let single = TempDir::new().unwrap();
+        make_skill(single.path(), "foo", "A foo skill.");
+        let skills = discover_skills(&root(single.path().to_path_buf()));
+        assert_eq!(skills.len(), 1, "single root single skill");
+        assert_eq!(skills[0].name, "foo", "single root single skill");
+
+        // Multiple skills.
+        let multi = TempDir::new().unwrap();
+        make_skill(multi.path(), "foo", "Foo.");
+        make_skill(multi.path(), "bar", "Bar.");
+        let skills = discover_skills(&root(multi.path().to_path_buf()));
+        assert_eq!(skills.len(), 2, "multiple skills in root");
+
+        // Nested subdir skill.
+        let nested_root = TempDir::new().unwrap();
+        let nested = nested_root.path().join("a/b");
         fs::create_dir_all(&nested).unwrap();
         fs::write(
             nested.join("SKILL.md"),
             "---\nname: nested\ndescription: nested.\n---\nbody",
         )
         .unwrap();
-        let roots = vec![SkillRoot {
-            path: tmp.path().to_path_buf(),
+        let skills = discover_skills(&[SkillRoot {
+            path: nested_root.path().to_path_buf(),
             scope: SkillScope::Project,
             source: SkillSource::Local,
-        }];
-        let skills = discover_skills(&roots);
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "nested");
-    }
+        }]);
+        assert_eq!(skills.len(), 1, "nested subdir skill");
+        assert_eq!(skills[0].name, "nested", "nested subdir skill");
 
-    #[test]
-    fn hidden_dir_skipped() {
-        let tmp = TempDir::new().unwrap();
-        let hidden = tmp.path().join(".hidden");
+        // Hidden dir skipped.
+        let hidden_root = TempDir::new().unwrap();
+        let hidden = hidden_root.path().join(".hidden");
         fs::create_dir_all(&hidden).unwrap();
         fs::write(
             hidden.join("SKILL.md"),
             "---\nname: hidden\ndescription: hidden.\n---\nbody",
         )
         .unwrap();
-        let roots = vec![SkillRoot {
-            path: tmp.path().to_path_buf(),
-            scope: SkillScope::User,
-            source: SkillSource::Local,
-        }];
-        let skills = discover_skills(&roots);
-        assert_eq!(skills.len(), 0);
-    }
+        let skills = discover_skills(&root(hidden_root.path().to_path_buf()));
+        assert_eq!(skills.len(), 0, "hidden dir skipped");
 
-    #[test]
-    fn nonexistent_root_skipped() {
-        let roots = vec![SkillRoot {
-            path: PathBuf::from("/nonexistent/definitely/not/here"),
-            scope: SkillScope::User,
-            source: SkillSource::Local,
-        }];
-        let skills = discover_skills(&roots);
-        assert_eq!(skills.len(), 0);
-    }
-
-    #[test]
-    fn invalid_skill_skipped_valid_returned() {
-        let tmp = TempDir::new().unwrap();
-        // invalid: bad name
-        let bad_dir = tmp.path().join("bad");
+        // Invalid skill skipped, valid returned.
+        let mixed = TempDir::new().unwrap();
+        let bad_dir = mixed.path().join("bad");
         fs::create_dir_all(&bad_dir).unwrap();
         fs::write(
             bad_dir.join("SKILL.md"),
             "---\nname: Bad_Name\ndescription: x\n---\nbody",
         )
         .unwrap();
-        // valid
-        make_skill(tmp.path(), "good", "Good.");
-        let roots = vec![SkillRoot {
-            path: tmp.path().to_path_buf(),
-            scope: SkillScope::User,
-            source: SkillSource::Local,
-        }];
-        let skills = discover_skills(&roots);
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "good");
-    }
-
-    #[test]
-    fn empty_root_no_skills() {
-        let tmp = TempDir::new().unwrap();
-        let roots = vec![SkillRoot {
-            path: tmp.path().to_path_buf(),
-            scope: SkillScope::User,
-            source: SkillSource::Local,
-        }];
-        let skills = discover_skills(&roots);
-        assert_eq!(skills.len(), 0);
-    }
-
-    #[test]
-    fn file_root_skipped() {
-        // a root that is a file, not a dir, should be skipped silently
-        let tmp = TempDir::new().unwrap();
-        let file_path = tmp.path().join("notadir");
-        fs::write(&file_path, "hello").unwrap();
-        let roots = vec![SkillRoot {
-            path: file_path,
-            scope: SkillScope::User,
-            source: SkillSource::Local,
-        }];
-        let skills = discover_skills(&roots);
-        assert_eq!(skills.len(), 0);
+        make_skill(mixed.path(), "good", "Good.");
+        let skills = discover_skills(&root(mixed.path().to_path_buf()));
+        assert_eq!(skills.len(), 1, "invalid skill skipped valid returned");
+        assert_eq!(
+            skills[0].name, "good",
+            "invalid skill skipped valid returned"
+        );
     }
 }

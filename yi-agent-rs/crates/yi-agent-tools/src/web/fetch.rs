@@ -246,6 +246,7 @@ fn truncate_content(content: &str, max_length: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -443,58 +444,21 @@ mod tests {
         assert!(!result.is_empty());
     }
 
-    #[test]
-    fn strip_html_comments_removes_simple_comment() {
-        let html = "<p>before</p><!-- a comment --><p>after</p>";
+    #[rstest]
+    #[case::simple_comment(
+        "<p>before</p><!-- a comment --><p>after</p>",
+        "<p>before</p><p>after</p>"
+    )]
+    #[case::multiline_comment("<!-- line one\nline two\nline three --><p>x</p>", "<p>x</p>")]
+    #[case::multiple_comments("<!-- a --><p>1</p><!-- b --><p>2</p><!-- c -->", "<p>1</p><p>2</p>")]
+    // 文本中合法的 `--` 不应被误判为注释边界
+    #[case::preserves_text_with_dash_dash("<p>a -- b</p>", "<p>a -- b</p>")]
+    // 没有匹配 `-->` 的 `<!--`：剩余内容当作注释丢弃
+    #[case::handles_unclosed_comment("<p>ok</p><!-- never closed", "<p>ok</p>")]
+    #[case::handles_cjk_content("<!-- 注释 --><p>你好世界</p>", "<p>你好世界</p>")]
+    fn strip_html_comments_matches_expected_output(#[case] html: &str, #[case] expected: &str) {
         let stripped = strip_html_comments(html);
-        assert!(
-            !stripped.contains("<!--") && !stripped.contains("-->"),
-            "comments should be gone: {stripped}"
-        );
-        assert!(stripped.contains("before"));
-        assert!(stripped.contains("after"));
-    }
-
-    #[test]
-    fn strip_html_comments_removes_multiline_comment() {
-        let html = "<!-- line one\nline two\nline three --><p>x</p>";
-        let stripped = strip_html_comments(html);
-        assert!(!stripped.contains("<!--"));
-        assert!(stripped.contains("<p>x</p>"));
-    }
-
-    #[test]
-    fn strip_html_comments_removes_multiple_comments() {
-        let html = "<!-- a --><p>1</p><!-- b --><p>2</p><!-- c -->";
-        let stripped = strip_html_comments(html);
-        assert!(!stripped.contains("<!--"));
-        assert!(stripped.contains("<p>1</p>"));
-        assert!(stripped.contains("<p>2</p>"));
-    }
-
-    #[test]
-    fn strip_html_comments_preserves_text_with_dash_dash() {
-        // 文本中合法的 `--` 不应被误判为注释边界
-        let html = "<p>a -- b</p>";
-        let stripped = strip_html_comments(html);
-        assert_eq!(stripped, "<p>a -- b</p>");
-    }
-
-    #[test]
-    fn strip_html_comments_handles_unclosed_comment() {
-        // 没有匹配 `-->` 的 `<!--`：剩余内容当作注释丢弃
-        let html = "<p>ok</p><!-- never closed";
-        let stripped = strip_html_comments(html);
-        assert!(stripped.contains("<p>ok</p>"));
-        assert!(!stripped.contains("<!--"));
-    }
-
-    #[test]
-    fn strip_html_comments_handles_cjk_content() {
-        let html = "<!-- 注释 --><p>你好世界</p>";
-        let stripped = strip_html_comments(html);
-        assert!(!stripped.contains("<!--"));
-        assert!(stripped.contains("你好世界"));
+        assert_eq!(stripped, expected, "html: {html:?}");
     }
 
     #[tokio::test]

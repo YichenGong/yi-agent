@@ -2059,129 +2059,143 @@ mod tests {
         );
     }
 
-    /// A streamed assistant token mutates a cell in place; the next frame must
-    /// reflect the new text instead of a cached copy of the old one.
+    /// In-place cell mutations (streamed text, toggled fold, expanded permission)
+    /// invalidate the render cache.
     #[test]
-    fn cache_invalidates_when_a_cell_mutates_in_place() {
-        let mut state = HistoryState::new();
-        let width = 60u16;
-        state.push_event(AgentEvent::AssistantText("hello".into()), width);
+    fn cache_invalidates_on_in_place_mutations_case_matrix() {
+        // case: cache_invalidates_when_a_cell_mutates_in_place
+        // A streamed assistant token mutates a cell in place; the next frame must
+        // reflect the new text instead of a cached copy of the old one.
+        {
+            let case = "cache_invalidates_when_a_cell_mutates_in_place";
+            let mut state = HistoryState::new();
+            let width = 60u16;
+            state.push_event(AgentEvent::AssistantText("hello".into()), width);
 
-        let before = HistoryView {
-            state: &state,
-            width,
-            theme: TuiTheme::DARK,
+            let before = HistoryView {
+                state: &state,
+                width,
+                theme: TuiTheme::DARK,
+            }
+            .flattened_lines(width);
+
+            state.push_event(AgentEvent::AssistantText(" world".into()), width);
+
+            let after = HistoryView {
+                state: &state,
+                width,
+                theme: TuiTheme::DARK,
+            }
+            .flattened_lines(width);
+
+            let before_text: String = before
+                .iter()
+                .map(|(_, line)| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let after_text: String = after
+                .iter()
+                .map(|(_, line)| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                before_text.contains("hello"),
+                "case {case}: before={before_text:?}"
+            );
+            assert!(
+                after_text.contains("hello world"),
+                "case {case}: the appended token must be visible; got {after_text:?}"
+            );
         }
-        .flattened_lines(width);
 
-        state.push_event(AgentEvent::AssistantText(" world".into()), width);
+        // case: cache_invalidates_when_a_fold_toggles
+        // Toggling a fold mutates a cell; the next frame must show the expanded
+        // body rather than the cached folded preview.
+        {
+            let case = "cache_invalidates_when_a_fold_toggles";
+            let mut state = HistoryState::new();
+            let width = 60u16;
+            state.push_event(
+                AgentEvent::ToolResult {
+                    id: "1".into(),
+                    result: yi_agent_core::ToolResult::text("first line\nsecond line\nthird line"),
+                },
+                width,
+            );
 
-        let after = HistoryView {
-            state: &state,
-            width,
-            theme: TuiTheme::DARK,
+            let folded = HistoryView {
+                state: &state,
+                width,
+                theme: TuiTheme::DARK,
+            }
+            .flattened_lines(width);
+            state.selected = Some(0);
+            state.toggle_fold_selected();
+            let expanded = HistoryView {
+                state: &state,
+                width,
+                theme: TuiTheme::DARK,
+            }
+            .flattened_lines(width);
+
+            assert!(
+                expanded.len() > folded.len(),
+                "case {case}: expanding a cell must add lines: folded={} expanded={}",
+                folded.len(),
+                expanded.len()
+            );
         }
-        .flattened_lines(width);
 
-        let before_text: String = before
-            .iter()
-            .map(|(_, line)| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let after_text: String = after
-            .iter()
-            .map(|(_, line)| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(before_text.contains("hello"), "before={before_text:?}");
-        assert!(
-            after_text.contains("hello world"),
-            "the appended token must be visible; got {after_text:?}"
-        );
-    }
+        // case: cache_invalidates_when_a_permission_request_expands
+        // Expanding a pending permission request mutates the cell in place; the
+        // next render must show the full body, not the cached collapsed preview.
+        {
+            let case = "cache_invalidates_when_a_permission_request_expands";
+            let mut state = HistoryState::new();
+            let width = 60u16;
+            state.push_event(
+                AgentEvent::PermissionRequest {
+                    request_id: 1,
+                    tool_name: "bash".into(),
+                    tool_input: serde_json::json!({"command": "ls -la"}),
+                    prefix_suggestion: None,
+                    kind: yi_agent_core::permission::PermissionKind::Normal,
+                },
+                width,
+            );
 
-    /// Toggling a fold mutates a cell; the next frame must show the expanded
-    /// body rather than the cached folded preview.
-    #[test]
-    fn cache_invalidates_when_a_fold_toggles() {
-        let mut state = HistoryState::new();
-        let width = 60u16;
-        state.push_event(
-            AgentEvent::ToolResult {
-                id: "1".into(),
-                result: yi_agent_core::ToolResult::text("first line\nsecond line\nthird line"),
-            },
-            width,
-        );
+            let collapsed = HistoryView {
+                state: &state,
+                width,
+                theme: TuiTheme::DARK,
+            }
+            .flattened_lines(width);
+            assert!(
+                state.toggle_pending_permission_expanded(),
+                "case {case}: the permission request must expand"
+            );
+            let expanded = HistoryView {
+                state: &state,
+                width,
+                theme: TuiTheme::DARK,
+            }
+            .flattened_lines(width);
 
-        let folded = HistoryView {
-            state: &state,
-            width,
-            theme: TuiTheme::DARK,
+            let collapsed_text = collapsed
+                .iter()
+                .map(|(_, line)| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let expanded_text = expanded
+                .iter()
+                .map(|(_, line)| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                expanded.len() > collapsed.len(),
+                "case {case}: expanding must reveal more lines:\ncollapsed={collapsed_text}\nexpanded={expanded_text}"
+            );
         }
-        .flattened_lines(width);
-        state.selected = Some(0);
-        state.toggle_fold_selected();
-        let expanded = HistoryView {
-            state: &state,
-            width,
-            theme: TuiTheme::DARK,
-        }
-        .flattened_lines(width);
-
-        assert!(
-            expanded.len() > folded.len(),
-            "expanding a cell must add lines: folded={} expanded={}",
-            folded.len(),
-            expanded.len()
-        );
-    }
-
-    /// Expanding a pending permission request mutates the cell in place; the
-    /// next render must show the full body, not the cached collapsed preview.
-    #[test]
-    fn cache_invalidates_when_a_permission_request_expands() {
-        let mut state = HistoryState::new();
-        let width = 60u16;
-        state.push_event(
-            AgentEvent::PermissionRequest {
-                request_id: 1,
-                tool_name: "bash".into(),
-                tool_input: serde_json::json!({"command": "ls -la"}),
-                prefix_suggestion: None,
-                kind: yi_agent_core::permission::PermissionKind::Normal,
-            },
-            width,
-        );
-
-        let collapsed = HistoryView {
-            state: &state,
-            width,
-            theme: TuiTheme::DARK,
-        }
-        .flattened_lines(width);
-        assert!(state.toggle_pending_permission_expanded());
-        let expanded = HistoryView {
-            state: &state,
-            width,
-            theme: TuiTheme::DARK,
-        }
-        .flattened_lines(width);
-
-        let collapsed_text = collapsed
-            .iter()
-            .map(|(_, line)| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let expanded_text = expanded
-            .iter()
-            .map(|(_, line)| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            expanded.len() > collapsed.len(),
-            "expanding must reveal more lines:\ncollapsed={collapsed_text}\nexpanded={expanded_text}"
-        );
     }
 
     /// While a reply streams, a token arrives before each frame. That must
@@ -2516,126 +2530,146 @@ mod tests {
         }
     }
 
+    /// Capture/restore of the viewport anchor across the reflow cases: same cell
+    /// line round trip, none at bottom, user-spacer preservation, and clamping a
+    /// shortened cell to its last content line.
     #[test]
-    fn viewport_anchor_keeps_same_cell_line_through_reflow() {
-        let mut state = two_multiline_assistant_cells();
-        state.scroll_offset = 2;
+    fn viewport_anchor_capture_and_restore_case_matrix() {
+        // case: viewport_anchor_keeps_same_cell_line_through_reflow
+        {
+            let case = "viewport_anchor_keeps_same_cell_line_through_reflow";
+            let mut state = two_multiline_assistant_cells();
+            state.scroll_offset = 2;
 
-        let anchor = state
-            .capture_viewport_anchor(20, 3)
-            .expect("a non-bottom viewport should have an anchor");
-        assert_eq!(
-            anchor,
-            ViewportAnchor {
-                cell_index: 0,
-                position: AnchorPosition::ContentLine(1),
-            }
-        );
-
-        state.restore_viewport_anchor(anchor, 10, 4);
-
-        assert_eq!(
-            state.capture_viewport_anchor(10, 4),
-            Some(ViewportAnchor {
-                cell_index: 0,
-                position: AnchorPosition::ContentLine(1),
-            })
-        );
-    }
-
-    #[test]
-    fn viewport_anchor_is_none_at_bottom() {
-        let state = two_multiline_assistant_cells();
-
-        assert_eq!(state.capture_viewport_anchor(20, 3), None);
-    }
-
-    #[test]
-    fn viewport_anchor_restores_user_spacer_after_reflow() {
-        let old_width = 20;
-        let new_width = 10;
-        let viewport_height = 1;
-        let mut state = HistoryState {
-            cells: vec![
-                HistoryCell::UserMessage {
-                    text: "alpha bravo charlie delta echo foxtrot".into(),
+            let anchor = state.capture_viewport_anchor(20, 3).unwrap_or_else(|| {
+                panic!("case {case}: a non-bottom viewport should have an anchor")
+            });
+            assert_eq!(
+                anchor,
+                ViewportAnchor {
+                    cell_index: 0,
+                    position: AnchorPosition::ContentLine(1),
                 },
-                HistoryCell::AssistantMessage {
-                    markdown: "india juliet kilo lima mike november oscar papa".into(),
+                "case {case}: initial anchor"
+            );
+
+            state.restore_viewport_anchor(anchor, 10, 4);
+
+            assert_eq!(
+                state.capture_viewport_anchor(10, 4),
+                Some(ViewportAnchor {
+                    cell_index: 0,
+                    position: AnchorPosition::ContentLine(1),
+                }),
+                "case {case}: anchor after reflow"
+            );
+        }
+
+        // case: viewport_anchor_is_none_at_bottom
+        {
+            let case = "viewport_anchor_is_none_at_bottom";
+            let state = two_multiline_assistant_cells();
+
+            assert_eq!(
+                state.capture_viewport_anchor(20, 3),
+                None,
+                "case {case}: bottom viewport has no anchor"
+            );
+        }
+
+        // case: viewport_anchor_restores_user_spacer_after_reflow
+        {
+            let case = "viewport_anchor_restores_user_spacer_after_reflow";
+            let old_width = 20;
+            let new_width = 10;
+            let viewport_height = 1;
+            let mut state = HistoryState {
+                cells: vec![
+                    HistoryCell::UserMessage {
+                        text: "alpha bravo charlie delta echo foxtrot".into(),
+                    },
+                    HistoryCell::AssistantMessage {
+                        markdown: "india juliet kilo lima mike november oscar papa".into(),
+                    },
+                ],
+                selected: None,
+                scroll_offset: 0,
+                ..HistoryState::new()
+            };
+            let old_user_lines = state.cells[0].line_count(old_width);
+            state.scroll_offset = state
+                .flattened_line_count(old_width)
+                .saturating_sub(viewport_height as usize + old_user_lines);
+
+            let anchor = state
+                .capture_viewport_anchor(old_width, viewport_height)
+                .unwrap_or_else(|| panic!("case {case}: the spacer is above the bottom viewport"));
+            assert_eq!(
+                anchor,
+                ViewportAnchor {
+                    cell_index: 0,
+                    position: AnchorPosition::AfterCellSpacer,
                 },
-            ],
-            selected: None,
-            scroll_offset: 0,
-            ..HistoryState::new()
-        };
-        let old_user_lines = state.cells[0].line_count(old_width);
-        state.scroll_offset = state
-            .flattened_line_count(old_width)
-            .saturating_sub(viewport_height as usize + old_user_lines);
+                "case {case}: the anchor must land on the user spacer"
+            );
 
-        let anchor = state
-            .capture_viewport_anchor(old_width, viewport_height)
-            .expect("the spacer is above the bottom viewport");
-        assert_eq!(
-            anchor,
-            ViewportAnchor {
-                cell_index: 0,
-                position: AnchorPosition::AfterCellSpacer,
-            }
-        );
+            state.restore_viewport_anchor(anchor, new_width, viewport_height);
 
-        state.restore_viewport_anchor(anchor, new_width, viewport_height);
+            let new_user_lines = state.cells[0].line_count(new_width);
+            assert!(
+                new_user_lines > old_user_lines,
+                "case {case}: the user message must wrap differently at the new width"
+            );
+            assert_eq!(
+                state.scroll_offset,
+                state
+                    .flattened_line_count(new_width)
+                    .saturating_sub(viewport_height as usize + new_user_lines),
+                "case {case}: the spacer, rather than a reflowed user-content line, remains at the top"
+            );
+        }
 
-        let new_user_lines = state.cells[0].line_count(new_width);
-        assert!(
-            new_user_lines > old_user_lines,
-            "the user message must wrap differently at the new width"
-        );
-        assert_eq!(
-            state.scroll_offset,
-            state
-                .flattened_line_count(new_width)
-                .saturating_sub(viewport_height as usize + new_user_lines),
-            "the spacer, rather than a reflowed user-content line, remains at the top"
-        );
-    }
+        // case: viewport_anchor_clamps_shortened_content_to_last_line
+        {
+            let case = "viewport_anchor_clamps_shortened_content_to_last_line";
+            let old_width = 10;
+            let new_width = 20;
+            let viewport_height = 1;
+            let mut state = two_multiline_assistant_cells();
+            let old_line_count = state.cells[0].line_count(old_width);
+            state.scroll_offset = state
+                .flattened_line_count(old_width)
+                .saturating_sub(viewport_height as usize + old_line_count - 1);
 
-    #[test]
-    fn viewport_anchor_clamps_shortened_content_to_last_line() {
-        let old_width = 10;
-        let new_width = 20;
-        let viewport_height = 1;
-        let mut state = two_multiline_assistant_cells();
-        let old_line_count = state.cells[0].line_count(old_width);
-        state.scroll_offset = state
-            .flattened_line_count(old_width)
-            .saturating_sub(viewport_height as usize + old_line_count - 1);
+            let anchor = state
+                .capture_viewport_anchor(old_width, viewport_height)
+                .unwrap_or_else(|| {
+                    panic!("case {case}: the final old content line is above the bottom viewport")
+                });
+            assert_eq!(
+                anchor,
+                ViewportAnchor {
+                    cell_index: 0,
+                    position: AnchorPosition::ContentLine(old_line_count - 1),
+                },
+                "case {case}: the anchor must be the final old content line"
+            );
 
-        let anchor = state
-            .capture_viewport_anchor(old_width, viewport_height)
-            .expect("the final old content line is above the bottom viewport");
-        assert_eq!(
-            anchor,
-            ViewportAnchor {
-                cell_index: 0,
-                position: AnchorPosition::ContentLine(old_line_count - 1),
-            }
-        );
+            state.restore_viewport_anchor(anchor, new_width, viewport_height);
 
-        state.restore_viewport_anchor(anchor, new_width, viewport_height);
-
-        let new_line_count = state.cells[0].line_count(new_width);
-        assert!(
-            new_line_count < old_line_count,
-            "the first cell must use fewer lines at the new width"
-        );
-        assert_eq!(
-            state.scroll_offset,
-            state
-                .flattened_line_count(new_width)
-                .saturating_sub(viewport_height as usize + new_line_count - 1),
-            "a shortened cell should anchor to its final content line, not its spacer"
-        );
+            let new_line_count = state.cells[0].line_count(new_width);
+            assert!(
+                new_line_count < old_line_count,
+                "case {case}: the first cell must use fewer lines at the new width"
+            );
+            assert_eq!(
+                state.scroll_offset,
+                state
+                    .flattened_line_count(new_width)
+                    .saturating_sub(viewport_height as usize + new_line_count - 1),
+                "case {case}: a shortened cell should anchor to its final content line, not its spacer"
+            );
+        }
     }
 
     #[test]
@@ -2703,57 +2737,67 @@ mod tests {
         assert_eq!(s.scroll_offset, 2 + added_lines);
     }
 
+    /// Selection, fold toggling and the total line count across their cases.
     #[test]
-    fn select_up_from_none_selects_second_to_last() {
-        let mut s = HistoryState::new();
-        s.push(HistoryCell::UserMessage { text: "a".into() }, 80);
-        s.push(HistoryCell::UserMessage { text: "b".into() }, 80);
-        s.push(HistoryCell::UserMessage { text: "c".into() }, 80);
-        s.select_up();
-        assert_eq!(s.selected, Some(1));
-    }
-
-    #[test]
-    fn select_down_past_last_clears_selection() {
-        let mut s = HistoryState::new();
-        s.push(HistoryCell::UserMessage { text: "a".into() }, 80);
-        s.selected = Some(0);
-        s.select_down();
-        assert_eq!(s.selected, None);
-    }
-
-    #[test]
-    fn toggle_fold_selected_toggles() {
-        let mut s = HistoryState::new();
-        s.push(
-            HistoryCell::ToolCall {
-                id: "1".into(),
-                name: "t".into(),
-                input: serde_json::json!({}),
-                state: crate::tui::cell::CallState::Success,
-                expanded: false,
-            },
-            80,
-        );
-        s.selected = Some(0);
-        s.toggle_fold_selected();
-        match &s.cells[0] {
-            HistoryCell::ToolCall { expanded, .. } => assert!(*expanded),
-            _ => panic!("expected ToolCall"),
+    fn selection_fold_and_line_total_case_matrix() {
+        // case: select_up_from_none_selects_second_to_last
+        {
+            let case = "select_up_from_none_selects_second_to_last";
+            let mut s = HistoryState::new();
+            s.push(HistoryCell::UserMessage { text: "a".into() }, 80);
+            s.push(HistoryCell::UserMessage { text: "b".into() }, 80);
+            s.push(HistoryCell::UserMessage { text: "c".into() }, 80);
+            s.select_up();
+            assert_eq!(s.selected, Some(1), "case {case}: selected index");
         }
-    }
 
-    #[test]
-    fn total_lines_sums_all_cells() {
-        let mut s = HistoryState::new();
-        s.push(
-            HistoryCell::UserMessage {
-                text: "hello".into(),
-            },
-            80,
-        );
-        s.push(HistoryCell::Separator { label: None }, 80);
-        assert_eq!(s.total_lines(80), 2);
+        // case: select_down_past_last_clears_selection
+        {
+            let case = "select_down_past_last_clears_selection";
+            let mut s = HistoryState::new();
+            s.push(HistoryCell::UserMessage { text: "a".into() }, 80);
+            s.selected = Some(0);
+            s.select_down();
+            assert_eq!(s.selected, None, "case {case}: selection cleared");
+        }
+
+        // case: toggle_fold_selected_toggles
+        {
+            let case = "toggle_fold_selected_toggles";
+            let mut s = HistoryState::new();
+            s.push(
+                HistoryCell::ToolCall {
+                    id: "1".into(),
+                    name: "t".into(),
+                    input: serde_json::json!({}),
+                    state: crate::tui::cell::CallState::Success,
+                    expanded: false,
+                },
+                80,
+            );
+            s.selected = Some(0);
+            s.toggle_fold_selected();
+            match &s.cells[0] {
+                HistoryCell::ToolCall { expanded, .. } => {
+                    assert!(*expanded, "case {case}: toggle_fold_selected must expand")
+                }
+                _ => panic!("case {case}: expected ToolCall"),
+            }
+        }
+
+        // case: total_lines_sums_all_cells
+        {
+            let case = "total_lines_sums_all_cells";
+            let mut s = HistoryState::new();
+            s.push(
+                HistoryCell::UserMessage {
+                    text: "hello".into(),
+                },
+                80,
+            );
+            s.push(HistoryCell::Separator { label: None }, 80);
+            assert_eq!(s.total_lines(80), 2, "case {case}: total lines");
+        }
     }
 
     use yi_agent_core::{AgentEvent, DoneReason, ToolResult};
@@ -2824,31 +2868,6 @@ mod tests {
         assert_eq!(blocks, 2, "a non-reasoning cell must break the run");
     }
 
-    /// `Notice` 走状态行（Separator），且带级别标记与原文。
-    #[test]
-    fn notice_pushes_a_status_line_separator() {
-        let mut s = HistoryState::new();
-        s.push_event(
-            AgentEvent::Notice {
-                level: yi_agent_core::NoticeLevel::Warn,
-                text: "该模型不支持所配推理档，已忽略".into(),
-            },
-            80,
-        );
-        assert_eq!(s.cells.len(), 1);
-        match &s.cells[0] {
-            HistoryCell::Separator { label } => {
-                let label = label.as_deref().expect("a notice must carry its text");
-                assert!(
-                    label.contains("该模型不支持所配推理档，已忽略"),
-                    "got {label:?}"
-                );
-                assert!(label.contains('⚠'), "Warn must be marked: {label:?}");
-            }
-            other => panic!("expected Separator, got {other:?}"),
-        }
-    }
-
     /// 一条新的推理 delta 必须让**已折叠**的推理块重渲染，而不是吃缓存里的旧
     /// 预览。这条钉住流式追加与渲染缓存之间的配合（同 `AssistantText` 的意义）。
     #[test]
@@ -2874,39 +2893,6 @@ mod tests {
             s.flattened_line_count(width) > before,
             "the new text must be rendered, not served from cache"
         );
-    }
-
-    #[test]
-    fn push_event_assistant_text_appends_to_existing() {
-        let mut s = HistoryState::new();
-        s.push_event(AgentEvent::AssistantText("hello".into()), 80);
-        s.push_event(AgentEvent::AssistantText(" world".into()), 80);
-        assert_eq!(s.cells.len(), 1, "two text chunks should merge into 1 cell");
-        match &s.cells[0] {
-            HistoryCell::AssistantMessage { markdown, .. } => assert_eq!(*markdown, "hello world"),
-            _ => panic!("expected AssistantMessage"),
-        }
-    }
-
-    #[test]
-    fn push_event_assistant_text_preserves_embedded_newlines() {
-        let mut s = HistoryState::new();
-        s.push_event(
-            AgentEvent::AssistantText("first line\nsecond line".into()),
-            80,
-        );
-
-        let rendered: Vec<String> = s.cells[0]
-            .lines(80)
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.to_string())
-                    .collect()
-            })
-            .collect();
-        assert_eq!(rendered, ["first line", "second line"]);
     }
 
     #[test]
@@ -3020,390 +3006,507 @@ mod tests {
         assert_eq!(s.scroll_offset, 4usize.saturating_sub(removed_lines));
     }
 
+    /// The cell shapes `push_event` builds and the in-place updates it applies.
     #[test]
-    fn push_event_tool_call_creates_separate_cell() {
-        let mut s = HistoryState::new();
-        s.push_event(AgentEvent::AssistantText("text".into()), 80);
-        s.push_event(
-            AgentEvent::ToolCall {
-                id: "1".into(),
-                name: "read".into(),
-                input: serde_json::json!({}),
-            },
-            80,
-        );
-        assert_eq!(s.cells.len(), 2);
-    }
-
-    #[test]
-    fn push_event_done_endturn_adds_separator() {
-        let mut s = HistoryState::new();
-        s.push_event(
-            AgentEvent::Done {
-                reason: DoneReason::EndTurn,
-            },
-            80,
-        );
-        assert_eq!(s.cells.len(), 1);
-        assert!(matches!(s.cells[0], HistoryCell::Separator { .. }));
-    }
-
-    #[test]
-    fn push_event_tool_result_updates_tool_call_state() {
-        let mut s = HistoryState::new();
-        s.push_event(
-            AgentEvent::ToolCall {
-                id: "1".into(),
-                name: "read".into(),
-                input: serde_json::json!({}),
-            },
-            80,
-        );
-        s.push_event(
-            AgentEvent::ToolResult {
-                id: "1".into(),
-                result: ToolResult {
-                    content: vec![yi_agent_core::ContentBlock::Text("ok".into())],
-                    is_error: false,
-                },
-            },
-            80,
-        );
-        assert!(matches!(
-            &s.cells[0],
-            HistoryCell::ToolCall {
-                state: crate::tui::cell::CallState::Success,
-                ..
-            }
-        ));
-        assert!(matches!(
-            s.cells.get(1),
-            Some(HistoryCell::ToolResult { .. })
-        ));
-    }
-
-    #[test]
-    fn push_event_permission_request_creates_cell() {
-        let mut s = HistoryState::new();
-        s.push_event(
-            AgentEvent::PermissionRequest {
-                request_id: 1,
-                tool_name: "bash".into(),
-                tool_input: serde_json::json!({"command": "ls"}),
-                prefix_suggestion: Some("ls".into()),
-                kind: yi_agent_core::permission::PermissionKind::Normal,
-            },
-            80,
-        );
-        assert_eq!(s.cells.len(), 1);
-        assert!(matches!(s.cells[0], HistoryCell::PermissionRequest { .. }));
-    }
-
-    #[test]
-    fn push_event_permission_resolved_marks_request() {
-        let mut s = HistoryState::new();
-        s.push_event(
-            AgentEvent::PermissionRequest {
-                request_id: 1,
-                tool_name: "bash".into(),
-                tool_input: serde_json::json!({}),
-                prefix_suggestion: None,
-                kind: yi_agent_core::permission::PermissionKind::Normal,
-            },
-            80,
-        );
-        s.push_event(
-            AgentEvent::PermissionResolved {
-                request_id: 1,
-                decision: yi_agent_core::permission::Decision::AllowOnce,
-            },
-            80,
-        );
-        match &s.cells[0] {
-            HistoryCell::PermissionRequest { resolved, .. } => assert!(*resolved),
-            _ => panic!("expected PermissionRequest"),
-        }
-    }
-
-    #[test]
-    fn pending_permission_info_returns_unresolved() {
-        let mut s = HistoryState::new();
-        s.push_event(
-            AgentEvent::PermissionRequest {
-                request_id: 5,
-                tool_name: "bash".into(),
-                tool_input: serde_json::json!({}),
-                prefix_suggestion: Some("git".into()),
-                kind: yi_agent_core::permission::PermissionKind::Normal,
-            },
-            80,
-        );
-        let info = s.pending_permission_info();
-        assert!(info.is_some());
-        let (id, name, prefix, _) = info.unwrap();
-        assert_eq!(id, 5);
-        assert_eq!(name, "bash");
-        assert_eq!(prefix, Some("git"));
-    }
-
-    #[test]
-    fn pending_permission_info_none_when_resolved() {
-        let mut s = HistoryState::new();
-        s.push_event(
-            AgentEvent::PermissionRequest {
-                request_id: 1,
-                tool_name: "bash".into(),
-                tool_input: serde_json::json!({}),
-                prefix_suggestion: None,
-                kind: yi_agent_core::permission::PermissionKind::Normal,
-            },
-            80,
-        );
-        s.push_event(
-            AgentEvent::PermissionResolved {
-                request_id: 1,
-                decision: yi_agent_core::permission::Decision::AllowOnce,
-            },
-            80,
-        );
-        assert!(s.pending_permission_info().is_none());
-    }
-
-    #[test]
-    fn flattened_lines_inserts_spacer_after_user_message() {
-        let mut s = HistoryState::new();
-        s.push(
-            HistoryCell::UserMessage {
-                text: "hello".into(),
-            },
-            80,
-        );
-        s.push_event(AgentEvent::AssistantText("hi there".into()), 80);
-
-        let view = HistoryView {
-            state: &s,
-            width: 80,
-            theme: TuiTheme::DARK,
-        };
-        let lines = view.flattened_lines(80);
-
-        // UserMessage = 1 line, spacer = 1 line, AssistantMessage >= 1 line
-        assert!(
-            lines.len() >= 3,
-            "expected spacer between user and assistant, got {} lines",
-            lines.len()
-        );
-
-        // The spacer line should be the second line (index 1), belonging to
-        // cell index 0 (the UserMessage).
-        assert_eq!(lines[1].0, 0, "spacer should be attributed to user cell");
-        assert!(lines[1].1.spans.is_empty(), "spacer line should be empty");
-    }
-
-    #[test]
-    fn flattened_lines_inserts_spacer_before_assistant_after_tool_result() {
-        let mut state = HistoryState::new();
-        state.push_event(AgentEvent::AssistantText("checking".into()), 80);
-        state.push_event(
-            AgentEvent::ToolCall {
-                id: "1".into(),
-                name: "read".into(),
-                input: serde_json::json!({}),
-            },
-            80,
-        );
-        state.push_event(tool_result("1", false), 80);
-        state.push_event(AgentEvent::AssistantText("done".into()), 80);
-
-        let view = HistoryView {
-            state: &state,
-            width: 80,
-            theme: TuiTheme::DARK,
-        };
-        let lines = view.flattened_lines(80);
-        let result_index = state
-            .cells
-            .iter()
-            .position(|cell| matches!(cell, HistoryCell::ToolResult { .. }))
-            .expect("tool result cell");
-        let tool_call_index = state
-            .cells
-            .iter()
-            .position(|cell| matches!(cell, HistoryCell::ToolCall { .. }))
-            .expect("tool call cell");
-        let final_response_index = state.cells.len() - 1;
-        let tool_call_line = lines
-            .iter()
-            .position(|(cell_index, _)| *cell_index == tool_call_index)
-            .expect("tool call line");
-        let result_line = lines
-            .iter()
-            .position(|(cell_index, _)| *cell_index == result_index)
-            .expect("tool result line");
-
-        assert_eq!(lines[tool_call_line + 1].0, result_index);
-        assert_eq!(lines[result_line + 1].0, result_index);
-        assert!(
-            lines[result_line + 1].1.spans.is_empty(),
-            "tool result should own one blank spacer before the resumed assistant response"
-        );
-        assert_eq!(lines[result_line + 2].0, final_response_index);
-    }
-
-    #[test]
-    fn assistant_chunks_after_tool_result_share_one_spacer() {
-        let mut state = HistoryState::new();
-        state.push_event(
-            AgentEvent::ToolCall {
-                id: "1".into(),
-                name: "read".into(),
-                input: serde_json::json!({}),
-            },
-            80,
-        );
-        state.push_event(tool_result("1", false), 80);
-        state.push_event(AgentEvent::AssistantText("done".into()), 80);
-        state.push_event(AgentEvent::AssistantText(" again".into()), 80);
-
-        let view = HistoryView {
-            state: &state,
-            width: 80,
-            theme: TuiTheme::DARK,
-        };
-        let spacer_count = view
-            .flattened_lines(80)
-            .iter()
-            .filter(|(cell_index, line)| {
-                line.spans.is_empty()
-                    && matches!(state.cells[*cell_index], HistoryCell::ToolResult { .. })
-            })
-            .count();
-
-        assert_eq!(spacer_count, 1);
-        assert!(matches!(
-            state.cells.last(),
-            Some(HistoryCell::AssistantMessage { markdown }) if markdown == "done again"
-        ));
-    }
-
-    #[test]
-    fn consecutive_tool_results_create_one_spacer_before_response() {
-        let mut state = HistoryState::new();
-        for id in ["1", "2"] {
-            state.push_event(
+    fn push_event_builds_and_updates_cells_case_matrix() {
+        // case: push_event_tool_call_creates_separate_cell
+        {
+            let case = "push_event_tool_call_creates_separate_cell";
+            let mut s = HistoryState::new();
+            s.push_event(AgentEvent::AssistantText("text".into()), 80);
+            s.push_event(
                 AgentEvent::ToolCall {
-                    id: id.into(),
+                    id: "1".into(),
                     name: "read".into(),
                     input: serde_json::json!({}),
                 },
                 80,
             );
-            state.push_event(tool_result(id, false), 80);
+            assert_eq!(s.cells.len(), 2, "case {case}: cell count");
         }
-        state.push_event(AgentEvent::AssistantText("summary".into()), 80);
 
-        let view = HistoryView {
-            state: &state,
-            width: 80,
-            theme: TuiTheme::DARK,
-        };
-        let spacer_count = view
-            .flattened_lines(80)
-            .iter()
-            .filter(|(cell_index, line)| {
-                line.spans.is_empty()
-                    && matches!(state.cells[*cell_index], HistoryCell::ToolResult { .. })
-            })
-            .count();
+        // case: push_event_done_endturn_adds_separator
+        {
+            let case = "push_event_done_endturn_adds_separator";
+            let mut s = HistoryState::new();
+            s.push_event(
+                AgentEvent::Done {
+                    reason: DoneReason::EndTurn,
+                },
+                80,
+            );
+            assert_eq!(s.cells.len(), 1, "case {case}: cell count");
+            assert!(
+                matches!(s.cells[0], HistoryCell::Separator { .. }),
+                "case {case}: Done adds a separator"
+            );
+        }
 
-        assert_eq!(spacer_count, 1);
+        // case: push_event_tool_result_updates_tool_call_state
+        {
+            let case = "push_event_tool_result_updates_tool_call_state";
+            let mut s = HistoryState::new();
+            s.push_event(
+                AgentEvent::ToolCall {
+                    id: "1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                },
+                80,
+            );
+            s.push_event(
+                AgentEvent::ToolResult {
+                    id: "1".into(),
+                    result: ToolResult {
+                        content: vec![yi_agent_core::ContentBlock::Text("ok".into())],
+                        is_error: false,
+                    },
+                },
+                80,
+            );
+            assert!(
+                matches!(
+                    &s.cells[0],
+                    HistoryCell::ToolCall {
+                        state: crate::tui::cell::CallState::Success,
+                        ..
+                    }
+                ),
+                "case {case}: tool call must be marked successful"
+            );
+            assert!(
+                matches!(s.cells.get(1), Some(HistoryCell::ToolResult { .. })),
+                "case {case}: tool result cell must be appended"
+            );
+        }
+
+        // case: push_event_permission_request_creates_cell
+        {
+            let case = "push_event_permission_request_creates_cell";
+            let mut s = HistoryState::new();
+            s.push_event(
+                AgentEvent::PermissionRequest {
+                    request_id: 1,
+                    tool_name: "bash".into(),
+                    tool_input: serde_json::json!({"command": "ls"}),
+                    prefix_suggestion: Some("ls".into()),
+                    kind: yi_agent_core::permission::PermissionKind::Normal,
+                },
+                80,
+            );
+            assert_eq!(s.cells.len(), 1, "case {case}: cell count");
+            assert!(
+                matches!(s.cells[0], HistoryCell::PermissionRequest { .. }),
+                "case {case}: permission request cell"
+            );
+        }
+
+        // case: push_event_permission_resolved_marks_request
+        {
+            let case = "push_event_permission_resolved_marks_request";
+            let mut s = HistoryState::new();
+            s.push_event(
+                AgentEvent::PermissionRequest {
+                    request_id: 1,
+                    tool_name: "bash".into(),
+                    tool_input: serde_json::json!({}),
+                    prefix_suggestion: None,
+                    kind: yi_agent_core::permission::PermissionKind::Normal,
+                },
+                80,
+            );
+            s.push_event(
+                AgentEvent::PermissionResolved {
+                    request_id: 1,
+                    decision: yi_agent_core::permission::Decision::AllowOnce,
+                },
+                80,
+            );
+            match &s.cells[0] {
+                HistoryCell::PermissionRequest { resolved, .. } => {
+                    assert!(*resolved, "case {case}: request must be marked resolved")
+                }
+                _ => panic!("case {case}: expected PermissionRequest"),
+            }
+        }
+
+        // case: push_event_assistant_text_appends_to_existing
+        {
+            let case = "push_event_assistant_text_appends_to_existing";
+            let mut s = HistoryState::new();
+            s.push_event(AgentEvent::AssistantText("hello".into()), 80);
+            s.push_event(AgentEvent::AssistantText(" world".into()), 80);
+            assert_eq!(
+                s.cells.len(),
+                1,
+                "case {case}: two text chunks should merge into 1 cell"
+            );
+            match &s.cells[0] {
+                HistoryCell::AssistantMessage { markdown, .. } => {
+                    assert_eq!(*markdown, "hello world", "case {case}: merged markdown")
+                }
+                _ => panic!("case {case}: expected AssistantMessage"),
+            }
+        }
+
+        // case: push_event_assistant_text_preserves_embedded_newlines
+        {
+            let case = "push_event_assistant_text_preserves_embedded_newlines";
+            let mut s = HistoryState::new();
+            s.push_event(
+                AgentEvent::AssistantText("first line\nsecond line".into()),
+                80,
+            );
+
+            let rendered: Vec<String> = s.cells[0]
+                .lines(80)
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.to_string())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                rendered,
+                ["first line", "second line"],
+                "case {case}: embedded newlines preserved"
+            );
+        }
     }
 
+    /// `pending_permission_info` reports the unresolved request and goes silent
+    /// once it is resolved.
     #[test]
-    fn failed_tool_result_still_separates_follow_up_assistant_text() {
-        let mut state = HistoryState::new();
-        state.push_event(
-            AgentEvent::ToolCall {
-                id: "1".into(),
-                name: "read".into(),
-                input: serde_json::json!({}),
-            },
-            80,
-        );
-        state.push_event(tool_result("1", true), 80);
-        state.push_event(AgentEvent::AssistantText("fallback".into()), 80);
+    fn pending_permission_info_case_matrix() {
+        // case: pending_permission_info_returns_unresolved
+        {
+            let case = "pending_permission_info_returns_unresolved";
+            let mut s = HistoryState::new();
+            s.push_event(
+                AgentEvent::PermissionRequest {
+                    request_id: 5,
+                    tool_name: "bash".into(),
+                    tool_input: serde_json::json!({}),
+                    prefix_suggestion: Some("git".into()),
+                    kind: yi_agent_core::permission::PermissionKind::Normal,
+                },
+                80,
+            );
+            let info = s.pending_permission_info();
+            assert!(info.is_some(), "case {case}: unresolved request reported");
+            let (id, name, prefix, _) = info.unwrap();
+            assert_eq!(id, 5, "case {case}: request id");
+            assert_eq!(name, "bash", "case {case}: tool name");
+            assert_eq!(prefix, Some("git"), "case {case}: prefix suggestion");
+        }
 
-        let view = HistoryView {
-            state: &state,
-            width: 80,
-            theme: TuiTheme::DARK,
-        };
-        let lines = view.flattened_lines(80);
-        let result_index = state
-            .cells
-            .iter()
-            .position(|cell| matches!(cell, HistoryCell::ToolResult { is_error: true, .. }))
-            .expect("failed tool result cell");
-        let result_line = lines
-            .iter()
-            .position(|(cell_index, _)| *cell_index == result_index)
-            .expect("failed tool result line");
-
-        assert_eq!(lines[result_line + 1].0, result_index);
-        assert!(lines[result_line + 1].1.spans.is_empty());
+        // case: pending_permission_info_none_when_resolved
+        {
+            let case = "pending_permission_info_none_when_resolved";
+            let mut s = HistoryState::new();
+            s.push_event(
+                AgentEvent::PermissionRequest {
+                    request_id: 1,
+                    tool_name: "bash".into(),
+                    tool_input: serde_json::json!({}),
+                    prefix_suggestion: None,
+                    kind: yi_agent_core::permission::PermissionKind::Normal,
+                },
+                80,
+            );
+            s.push_event(
+                AgentEvent::PermissionResolved {
+                    request_id: 1,
+                    decision: yi_agent_core::permission::Decision::AllowOnce,
+                },
+                80,
+            );
+            assert!(
+                s.pending_permission_info().is_none(),
+                "case {case}: resolved request is silent"
+            );
+        }
     }
 
+    /// The spacer rules `flattened_lines` applies between cells of each kind.
     #[test]
-    fn flattened_lines_no_spacer_after_last_cell() {
-        let mut s = HistoryState::new();
-        s.push(
-            HistoryCell::UserMessage {
-                text: "orphan message".into(),
-            },
-            80,
-        );
+    fn flattened_lines_spacer_rules_case_matrix() {
+        // case: flattened_lines_inserts_spacer_after_user_message
+        {
+            let case = "flattened_lines_inserts_spacer_after_user_message";
+            let mut s = HistoryState::new();
+            s.push(
+                HistoryCell::UserMessage {
+                    text: "hello".into(),
+                },
+                80,
+            );
+            s.push_event(AgentEvent::AssistantText("hi there".into()), 80);
 
-        let view = HistoryView {
-            state: &s,
-            width: 80,
-            theme: TuiTheme::DARK,
-        };
-        let lines = view.flattened_lines(80);
+            let view = HistoryView {
+                state: &s,
+                width: 80,
+                theme: TuiTheme::DARK,
+            };
+            let lines = view.flattened_lines(80);
 
-        // Only the user message line, no trailing spacer.
-        assert_eq!(
-            lines.len(),
-            1,
-            "no spacer after last cell, got {} lines",
-            lines.len()
-        );
-    }
+            // UserMessage = 1 line, spacer = 1 line, AssistantMessage >= 1 line
+            assert!(
+                lines.len() >= 3,
+                "case {case}: expected spacer between user and assistant, got {} lines",
+                lines.len()
+            );
 
-    #[test]
-    fn flattened_lines_no_spacer_between_assistant_cells() {
-        let mut s = HistoryState::new();
-        s.push_event(AgentEvent::AssistantText("part1".into()), 80);
-        // Force a new AssistantMessage cell by inserting a Separator first.
-        s.push(HistoryCell::Separator { label: None }, 80);
-        s.push_event(AgentEvent::AssistantText("part2".into()), 80);
+            // The spacer line should be the second line (index 1), belonging to
+            // cell index 0 (the UserMessage).
+            assert_eq!(
+                lines[1].0, 0,
+                "case {case}: spacer should be attributed to user cell"
+            );
+            assert!(
+                lines[1].1.spans.is_empty(),
+                "case {case}: spacer line should be empty"
+            );
+        }
 
-        let view = HistoryView {
-            state: &s,
-            width: 80,
-            theme: TuiTheme::DARK,
-        };
-        let lines = view.flattened_lines(80);
+        // case: flattened_lines_inserts_spacer_before_assistant_after_tool_result
+        {
+            let case = "flattened_lines_inserts_spacer_before_assistant_after_tool_result";
+            let mut state = HistoryState::new();
+            state.push_event(AgentEvent::AssistantText("checking".into()), 80);
+            state.push_event(
+                AgentEvent::ToolCall {
+                    id: "1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                },
+                80,
+            );
+            state.push_event(tool_result("1", false), 80);
+            state.push_event(AgentEvent::AssistantText("done".into()), 80);
 
-        // No spacer should be inserted between non-UserMessage cells.
-        // Count empty lines attributed to non-user cells — should be zero.
-        let spacers = lines
-            .iter()
-            .filter(|(idx, l)| {
-                l.spans.is_empty()
-                    && !matches!(s.cells.get(*idx), Some(HistoryCell::UserMessage { .. }))
-            })
-            .count();
-        assert_eq!(spacers, 0, "no spacers between assistant/separator cells");
+            let view = HistoryView {
+                state: &state,
+                width: 80,
+                theme: TuiTheme::DARK,
+            };
+            let lines = view.flattened_lines(80);
+            let result_index = state
+                .cells
+                .iter()
+                .position(|cell| matches!(cell, HistoryCell::ToolResult { .. }))
+                .unwrap_or_else(|| panic!("case {case}: tool result cell"));
+            let tool_call_index = state
+                .cells
+                .iter()
+                .position(|cell| matches!(cell, HistoryCell::ToolCall { .. }))
+                .unwrap_or_else(|| panic!("case {case}: tool call cell"));
+            let final_response_index = state.cells.len() - 1;
+            let tool_call_line = lines
+                .iter()
+                .position(|(cell_index, _)| *cell_index == tool_call_index)
+                .unwrap_or_else(|| panic!("case {case}: tool call line"));
+            let result_line = lines
+                .iter()
+                .position(|(cell_index, _)| *cell_index == result_index)
+                .unwrap_or_else(|| panic!("case {case}: tool result line"));
+
+            assert_eq!(
+                lines[tool_call_line + 1].0,
+                result_index,
+                "case {case}: tool call line attribution"
+            );
+            assert_eq!(
+                lines[result_line + 1].0,
+                result_index,
+                "case {case}: result spacer attribution"
+            );
+            assert!(
+                lines[result_line + 1].1.spans.is_empty(),
+                "case {case}: tool result should own one blank spacer before the resumed assistant response"
+            );
+            assert_eq!(
+                lines[result_line + 2].0,
+                final_response_index,
+                "case {case}: resumed assistant response attribution"
+            );
+        }
+
+        // case: assistant_chunks_after_tool_result_share_one_spacer
+        {
+            let case = "assistant_chunks_after_tool_result_share_one_spacer";
+            let mut state = HistoryState::new();
+            state.push_event(
+                AgentEvent::ToolCall {
+                    id: "1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                },
+                80,
+            );
+            state.push_event(tool_result("1", false), 80);
+            state.push_event(AgentEvent::AssistantText("done".into()), 80);
+            state.push_event(AgentEvent::AssistantText(" again".into()), 80);
+
+            let view = HistoryView {
+                state: &state,
+                width: 80,
+                theme: TuiTheme::DARK,
+            };
+            let spacer_count = view
+                .flattened_lines(80)
+                .iter()
+                .filter(|(cell_index, line)| {
+                    line.spans.is_empty()
+                        && matches!(state.cells[*cell_index], HistoryCell::ToolResult { .. })
+                })
+                .count();
+
+            assert_eq!(spacer_count, 1, "case {case}: spacer count");
+            assert!(
+                matches!(
+                    state.cells.last(),
+                    Some(HistoryCell::AssistantMessage { markdown }) if markdown == "done again"
+                ),
+                "case {case}: last assistant message"
+            );
+        }
+
+        // case: consecutive_tool_results_create_one_spacer_before_response
+        {
+            let case = "consecutive_tool_results_create_one_spacer_before_response";
+            let mut state = HistoryState::new();
+            for id in ["1", "2"] {
+                state.push_event(
+                    AgentEvent::ToolCall {
+                        id: id.into(),
+                        name: "read".into(),
+                        input: serde_json::json!({}),
+                    },
+                    80,
+                );
+                state.push_event(tool_result(id, false), 80);
+            }
+            state.push_event(AgentEvent::AssistantText("summary".into()), 80);
+
+            let view = HistoryView {
+                state: &state,
+                width: 80,
+                theme: TuiTheme::DARK,
+            };
+            let spacer_count = view
+                .flattened_lines(80)
+                .iter()
+                .filter(|(cell_index, line)| {
+                    line.spans.is_empty()
+                        && matches!(state.cells[*cell_index], HistoryCell::ToolResult { .. })
+                })
+                .count();
+
+            assert_eq!(spacer_count, 1, "case {case}: spacer count");
+        }
+
+        // case: failed_tool_result_still_separates_follow_up_assistant_text
+        {
+            let case = "failed_tool_result_still_separates_follow_up_assistant_text";
+            let mut state = HistoryState::new();
+            state.push_event(
+                AgentEvent::ToolCall {
+                    id: "1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                },
+                80,
+            );
+            state.push_event(tool_result("1", true), 80);
+            state.push_event(AgentEvent::AssistantText("fallback".into()), 80);
+
+            let view = HistoryView {
+                state: &state,
+                width: 80,
+                theme: TuiTheme::DARK,
+            };
+            let lines = view.flattened_lines(80);
+            let result_index = state
+                .cells
+                .iter()
+                .position(|cell| matches!(cell, HistoryCell::ToolResult { is_error: true, .. }))
+                .unwrap_or_else(|| panic!("case {case}: failed tool result cell"));
+            let result_line = lines
+                .iter()
+                .position(|(cell_index, _)| *cell_index == result_index)
+                .unwrap_or_else(|| panic!("case {case}: failed tool result line"));
+
+            assert_eq!(
+                lines[result_line + 1].0,
+                result_index,
+                "case {case}: spacer attribution after failed result"
+            );
+            assert!(
+                lines[result_line + 1].1.spans.is_empty(),
+                "case {case}: spacer line should be empty after failed result"
+            );
+        }
+
+        // case: flattened_lines_no_spacer_after_last_cell
+        {
+            let case = "flattened_lines_no_spacer_after_last_cell";
+            let mut s = HistoryState::new();
+            s.push(
+                HistoryCell::UserMessage {
+                    text: "orphan message".into(),
+                },
+                80,
+            );
+
+            let view = HistoryView {
+                state: &s,
+                width: 80,
+                theme: TuiTheme::DARK,
+            };
+            let lines = view.flattened_lines(80);
+
+            // Only the user message line, no trailing spacer.
+            assert_eq!(
+                lines.len(),
+                1,
+                "case {case}: no spacer after last cell, got {} lines",
+                lines.len()
+            );
+        }
+
+        // case: flattened_lines_no_spacer_between_assistant_cells
+        {
+            let case = "flattened_lines_no_spacer_between_assistant_cells";
+            let mut s = HistoryState::new();
+            s.push_event(AgentEvent::AssistantText("part1".into()), 80);
+            // Force a new AssistantMessage cell by inserting a Separator first.
+            s.push(HistoryCell::Separator { label: None }, 80);
+            s.push_event(AgentEvent::AssistantText("part2".into()), 80);
+
+            let view = HistoryView {
+                state: &s,
+                width: 80,
+                theme: TuiTheme::DARK,
+            };
+            let lines = view.flattened_lines(80);
+
+            // No spacer should be inserted between non-UserMessage cells.
+            // Count empty lines attributed to non-user cells — should be zero.
+            let spacers = lines
+                .iter()
+                .filter(|(idx, l)| {
+                    l.spans.is_empty()
+                        && !matches!(s.cells.get(*idx), Some(HistoryCell::UserMessage { .. }))
+                })
+                .count();
+            assert_eq!(
+                spacers, 0,
+                "case {case}: no spacers between assistant/separator cells"
+            );
+        }
     }
 
     #[test]
@@ -3784,81 +3887,104 @@ mod tests {
         }
     }
 
+    /// Scroll clamping at the maximum offset, zero-max, paging and top/bottom jumps.
     #[test]
-    fn scroll_up_clamps_at_max_offset() {
-        // 5 content lines (no spacers since these are not UserMessages),
-        // viewport height 3 → max offset = 2.
-        let mut s = HistoryState::new();
-        for c in ['a', 'b', 'c', 'd', 'e'] {
-            s.push(
-                HistoryCell::Separator {
-                    label: Some(c.to_string()),
-                },
-                80,
+    fn scroll_clamping_and_paging_case_matrix() {
+        // case: scroll_up_clamps_at_max_offset
+        {
+            let case = "scroll_up_clamps_at_max_offset";
+            // 5 content lines (no spacers since these are not UserMessages),
+            // viewport height 3 → max offset = 2.
+            let mut s = HistoryState::new();
+            for c in ['a', 'b', 'c', 'd', 'e'] {
+                s.push(
+                    HistoryCell::Separator {
+                        label: Some(c.to_string()),
+                    },
+                    80,
+                );
+            }
+            // total = 5, visible_height = 3 → max = 2
+            let max = s.max_scroll_offset(80, 3);
+            assert_eq!(
+                max, 2,
+                "case {case}: max should be total - visible_height = 5 - 3"
+            );
+
+            // Scrolling up by 100 should clamp to 2, not 100.
+            s.scroll_up(100, max);
+            assert_eq!(
+                s.scroll_offset, 2,
+                "case {case}: scroll_up should clamp at max"
+            );
+
+            // Further scroll_up stays at max.
+            s.scroll_up(10, max);
+            assert_eq!(
+                s.scroll_offset, 2,
+                "case {case}: clamped offset should not grow"
             );
         }
-        // total = 5, visible_height = 3 → max = 2
-        let max = s.max_scroll_offset(80, 3);
-        assert_eq!(max, 2, "max should be total - visible_height = 5 - 3");
 
-        // Scrolling up by 100 should clamp to 2, not 100.
-        s.scroll_up(100, max);
-        assert_eq!(s.scroll_offset, 2, "scroll_up should clamp at max");
+        // case: scroll_up_zero_max_keeps_offset_zero
+        {
+            let case = "scroll_up_zero_max_keeps_offset_zero";
+            // Content shorter than viewport → max offset = 0, scrolling does nothing.
+            let mut s = HistoryState::new();
+            s.push(HistoryCell::UserMessage { text: "x".into() }, 80);
+            let max = s.max_scroll_offset(80, 10);
+            assert_eq!(
+                max, 0,
+                "case {case}: max should be 0 when content < viewport"
+            );
+            s.scroll_up(5, max);
+            assert_eq!(s.scroll_offset, 0, "case {case}: offset should stay 0");
+        }
 
-        // Further scroll_up stays at max.
-        s.scroll_up(10, max);
-        assert_eq!(s.scroll_offset, 2, "clamped offset should not grow");
-    }
+        // case: page_scrolling_moves_by_viewport_height
+        {
+            let case = "page_scrolling_moves_by_viewport_height";
+            let mut s = HistoryState::new();
 
-    #[test]
-    fn scroll_up_zero_max_keeps_offset_zero() {
-        // Content shorter than viewport → max offset = 0, scrolling does nothing.
-        let mut s = HistoryState::new();
-        s.push(HistoryCell::UserMessage { text: "x".into() }, 80);
-        let max = s.max_scroll_offset(80, 10);
-        assert_eq!(max, 0, "max should be 0 when content < viewport");
-        s.scroll_up(5, max);
-        assert_eq!(s.scroll_offset, 0, "offset should stay 0");
-    }
+            s.scroll_up(12, 100);
+            s.scroll_page_down(5);
+            assert_eq!(s.scroll_offset, 7, "case {case}: page down");
 
-    #[test]
-    fn page_scrolling_moves_by_viewport_height() {
-        let mut s = HistoryState::new();
+            s.scroll_page_up(5, 100);
+            assert_eq!(s.scroll_offset, 12, "case {case}: page up");
+        }
 
-        s.scroll_up(12, 100);
-        s.scroll_page_down(5);
-        assert_eq!(s.scroll_offset, 7);
+        // case: scroll_to_top_clamps_to_content_and_bottom_resets_offset
+        {
+            let case = "scroll_to_top_clamps_to_content_and_bottom_resets_offset";
+            let width = 80;
+            let height = 1;
+            let mut s = HistoryState::new();
+            s.push(
+                HistoryCell::UserMessage {
+                    text: "first".into(),
+                },
+                width,
+            );
+            s.push(
+                HistoryCell::UserMessage {
+                    text: "second".into(),
+                },
+                width,
+            );
 
-        s.scroll_page_up(5, 100);
-        assert_eq!(s.scroll_offset, 12);
-    }
+            let max = s.max_scroll_offset(width, height);
+            assert!(
+                max > 0,
+                "case {case}: two user messages include a spacer line"
+            );
 
-    #[test]
-    fn scroll_to_top_clamps_to_content_and_bottom_resets_offset() {
-        let width = 80;
-        let height = 1;
-        let mut s = HistoryState::new();
-        s.push(
-            HistoryCell::UserMessage {
-                text: "first".into(),
-            },
-            width,
-        );
-        s.push(
-            HistoryCell::UserMessage {
-                text: "second".into(),
-            },
-            width,
-        );
+            s.scroll_to_top(width, height);
+            assert_eq!(s.scroll_offset, max, "case {case}: scroll to top");
 
-        let max = s.max_scroll_offset(width, height);
-        assert!(max > 0, "two user messages include a spacer line");
-
-        s.scroll_to_top(width, height);
-        assert_eq!(s.scroll_offset, max);
-
-        s.scroll_to_bottom();
-        assert_eq!(s.scroll_offset, 0);
+            s.scroll_to_bottom();
+            assert_eq!(s.scroll_offset, 0, "case {case}: scroll to bottom");
+        }
     }
 
     #[test]
@@ -3874,135 +4000,271 @@ mod tests {
         assert_eq!(s.scroll_offset, 0);
     }
 
+    /// Status-line events (compaction outcomes, model switch, notices, retries)
+    /// render as labelled separators without disturbing earlier history.
     #[test]
-    fn manual_compaction_success_replaces_pending_status() {
-        let mut history = HistoryState::new();
-        history.push(
-            HistoryCell::Separator {
-                label: Some("正在压缩对话...".into()),
-            },
-            80,
-        );
+    fn transcript_notice_events_render_separators_case_matrix() {
+        // case: manual_compaction_success_replaces_pending_status
+        {
+            let case = "manual_compaction_success_replaces_pending_status";
+            let mut history = HistoryState::new();
+            history.push(
+                HistoryCell::Separator {
+                    label: Some("正在压缩对话...".into()),
+                },
+                80,
+            );
 
-        history.push_event(
-            AgentEvent::ManualCompacted {
-                old_msg_count: 12,
-                new_msg_count: 5,
-            },
-            80,
-        );
+            history.push_event(
+                AgentEvent::ManualCompacted {
+                    old_msg_count: 12,
+                    new_msg_count: 5,
+                },
+                80,
+            );
 
-        assert_eq!(history.cells.len(), 1);
-        assert!(matches!(
-            &history.cells[0],
-            HistoryCell::Separator { label: Some(label) }
-                if label == "压缩完成（12 → 5 条消息）"
-        ));
-    }
+            assert_eq!(
+                history.cells.len(),
+                1,
+                "case {case}: in-place replacement adds no cell"
+            );
+            assert!(
+                matches!(
+                    &history.cells[0],
+                    HistoryCell::Separator { label: Some(label) }
+                        if label == "压缩完成（12 → 5 条消息）"
+                ),
+                "case {case}: success label must replace the pending status"
+            );
+        }
 
-    #[test]
-    fn push_event_provider_retry_shows_visible_separator() {
-        let mut s = HistoryState::new();
-        s.push_event(AgentEvent::AssistantText("partial text".into()), 80);
+        // case: manual_compaction_failure_replaces_pending_status
+        {
+            let case = "manual_compaction_failure_replaces_pending_status";
+            let mut history = HistoryState::new();
+            history.push(
+                HistoryCell::Separator {
+                    label: Some("正在压缩对话...".into()),
+                },
+                80,
+            );
 
-        s.push_event(
-            AgentEvent::ProviderRetry {
-                attempt: 1,
-                max: 3,
-                idle_secs: 60,
-                cause: RetryCause::IdleStall,
-            },
-            80,
-        );
+            history.push_event(
+                AgentEvent::ManualCompactFailed {
+                    message: "provider unavailable".into(),
+                },
+                80,
+            );
 
-        // The retry must be visible, not silent.
-        assert_eq!(s.cells.len(), 2, "partial + retry separator");
-        assert!(matches!(
-            &s.cells[1],
-            HistoryCell::Separator { label: Some(label) }
-                if label.contains("retrying 1/3") && label.contains("60s")
-        ));
-        // The already-streamed partial is preserved for the user.
-        assert!(matches!(
-            &s.cells[0],
-            HistoryCell::AssistantMessage { markdown } if markdown == "partial text"
-        ));
-    }
+            assert!(
+                matches!(
+                    &history.cells[0],
+                    HistoryCell::Separator { label: Some(label) }
+                        if label == "压缩失败：provider unavailable"
+                ),
+                "case {case}: failure label must replace the pending status"
+            );
+        }
 
-    #[test]
-    fn push_event_provider_retry_labels_a_timeout_distinctly() {
-        let mut s = HistoryState::new();
+        // case: model_changed_event_renders_the_new_model
+        {
+            let case = "model_changed_event_renders_the_new_model";
+            let mut history = HistoryState::new();
 
-        s.push_event(
-            AgentEvent::ProviderRetry {
-                attempt: 1,
-                max: 3,
-                idle_secs: 0,
-                cause: RetryCause::RequestTimeout,
-            },
-            80,
-        );
+            history.push_event(
+                AgentEvent::ModelChanged {
+                    model: "claude-opus-4-1".into(),
+                },
+                80,
+            );
 
-        // A timeout must not be described as a stall: the wording tells the
-        // user which failure mode they hit.
-        assert!(matches!(
-            &s.cells[0],
-            HistoryCell::Separator { label: Some(label) }
-                if label.contains("timed out") && label.contains("retrying 1/3")
-        ));
-    }
+            assert!(
+                matches!(
+                    &history.cells[0],
+                    HistoryCell::Separator { label: Some(label) }
+                        if label == "已切换模型: claude-opus-4-1"
+                ),
+                "case {case}: model switch notice"
+            );
+        }
 
-    #[test]
-    fn push_event_provider_retry_keeps_history_before_it() {
-        let mut s = HistoryState::new();
-        s.push_event(AgentEvent::AssistantText("done earlier".into()), 80);
-        s.push_event(
-            AgentEvent::ToolCall {
-                id: "t1".into(),
-                name: "bash".into(),
-                input: serde_json::json!({"command": "ls"}),
-            },
-            80,
-        );
-        let before = s.cells.len();
+        // case: orphaned_reclaim_is_rendered_as_a_transcript_notice
+        // The reclaimed children belong in the transcript, with the count, and
+        // through the same `push_event` path as every other notice. The daemon used
+        // to announce this itself with a raw write, which smeared the input box
+        // while the TUI was painting; the event is now the only channel.
+        {
+            let case = "orphaned_reclaim_is_rendered_as_a_transcript_notice";
+            let mut history = HistoryState::new();
 
-        s.push_event(
-            AgentEvent::ProviderRetry {
-                attempt: 2,
-                max: 3,
-                idle_secs: 60,
-                cause: RetryCause::IdleStall,
-            },
-            80,
-        );
+            history.push_event(AgentEvent::OrphanedTasksReclaimed { count: 2 }, 80);
 
-        assert_eq!(s.cells.len(), before + 1, "only the separator is appended");
-        assert!(matches!(s.cells[0], HistoryCell::AssistantMessage { .. }));
-        assert!(matches!(s.cells[1], HistoryCell::ToolCall { .. }));
-    }
+            assert!(
+                matches!(
+                    &history.cells[0],
+                    HistoryCell::Separator { label: Some(label) }
+                        if label == "runtime 已回收 2 个孤儿任务（所属 root 已退出）"
+                ),
+                "case {case}: orphaned reclaim notice"
+            );
+        }
 
-    #[test]
-    fn manual_compaction_failure_replaces_pending_status() {
-        let mut history = HistoryState::new();
-        history.push(
-            HistoryCell::Separator {
-                label: Some("正在压缩对话...".into()),
-            },
-            80,
-        );
+        // case: auto_compaction_appends_completed_status
+        {
+            let case = "auto_compaction_appends_completed_status";
+            let mut history = HistoryState::new();
 
-        history.push_event(
-            AgentEvent::ManualCompactFailed {
-                message: "provider unavailable".into(),
-            },
-            80,
-        );
+            history.push_event(
+                AgentEvent::AutoCompacting {
+                    old_msg_count: 10,
+                    new_msg_count: 4,
+                },
+                80,
+            );
 
-        assert!(matches!(
-            &history.cells[0],
-            HistoryCell::Separator { label: Some(label) }
-                if label == "压缩失败：provider unavailable"
-        ));
+            assert!(
+                matches!(
+                    &history.cells[0],
+                    HistoryCell::Separator { label: Some(label) }
+                        if label == "已自动压缩（10 → 4 条消息）"
+                ),
+                "case {case}: auto compaction status"
+            );
+        }
+
+        // case: notice_pushes_a_status_line_separator
+        // `Notice` 走状态行（Separator），且带级别标记与原文。
+        {
+            let case = "notice_pushes_a_status_line_separator";
+            let mut s = HistoryState::new();
+            s.push_event(
+                AgentEvent::Notice {
+                    level: yi_agent_core::NoticeLevel::Warn,
+                    text: "该模型不支持所配推理档，已忽略".into(),
+                },
+                80,
+            );
+            assert_eq!(s.cells.len(), 1, "case {case}: cell count");
+            match &s.cells[0] {
+                HistoryCell::Separator { label } => {
+                    let label = label.as_deref().expect(
+                        "case notice_pushes_a_status_line_separator: a notice must carry its text",
+                    );
+                    assert!(
+                        label.contains("该模型不支持所配推理档，已忽略"),
+                        "case {case}: got {label:?}"
+                    );
+                    assert!(
+                        label.contains('⚠'),
+                        "case {case}: Warn must be marked: {label:?}"
+                    );
+                }
+                other => panic!("case {case}: expected Separator, got {other:?}"),
+            }
+        }
+
+        // case: push_event_provider_retry_shows_visible_separator
+        {
+            let case = "push_event_provider_retry_shows_visible_separator";
+            let mut s = HistoryState::new();
+            s.push_event(AgentEvent::AssistantText("partial text".into()), 80);
+
+            s.push_event(
+                AgentEvent::ProviderRetry {
+                    attempt: 1,
+                    max: 3,
+                    idle_secs: 60,
+                    cause: RetryCause::IdleStall,
+                },
+                80,
+            );
+
+            // The retry must be visible, not silent.
+            assert_eq!(s.cells.len(), 2, "case {case}: partial + retry separator");
+            assert!(
+                matches!(
+                    &s.cells[1],
+                    HistoryCell::Separator { label: Some(label) }
+                        if label.contains("retrying 1/3") && label.contains("60s")
+                ),
+                "case {case}: retry separator label"
+            );
+            // The already-streamed partial is preserved for the user.
+            assert!(
+                matches!(
+                    &s.cells[0],
+                    HistoryCell::AssistantMessage { markdown } if markdown == "partial text"
+                ),
+                "case {case}: already-streamed partial is preserved"
+            );
+        }
+
+        // case: push_event_provider_retry_labels_a_timeout_distinctly
+        {
+            let case = "push_event_provider_retry_labels_a_timeout_distinctly";
+            let mut s = HistoryState::new();
+
+            s.push_event(
+                AgentEvent::ProviderRetry {
+                    attempt: 1,
+                    max: 3,
+                    idle_secs: 0,
+                    cause: RetryCause::RequestTimeout,
+                },
+                80,
+            );
+
+            // A timeout must not be described as a stall: the wording tells the
+            // user which failure mode they hit.
+            assert!(
+                matches!(
+                    &s.cells[0],
+                    HistoryCell::Separator { label: Some(label) }
+                        if label.contains("timed out") && label.contains("retrying 1/3")
+                ),
+                "case {case}: timeout label"
+            );
+        }
+
+        // case: push_event_provider_retry_keeps_history_before_it
+        {
+            let case = "push_event_provider_retry_keeps_history_before_it";
+            let mut s = HistoryState::new();
+            s.push_event(AgentEvent::AssistantText("done earlier".into()), 80);
+            s.push_event(
+                AgentEvent::ToolCall {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "ls"}),
+                },
+                80,
+            );
+            let before = s.cells.len();
+
+            s.push_event(
+                AgentEvent::ProviderRetry {
+                    attempt: 2,
+                    max: 3,
+                    idle_secs: 60,
+                    cause: RetryCause::IdleStall,
+                },
+                80,
+            );
+
+            assert_eq!(
+                s.cells.len(),
+                before + 1,
+                "case {case}: only the separator is appended"
+            );
+            assert!(
+                matches!(s.cells[0], HistoryCell::AssistantMessage { .. }),
+                "case {case}: assistant cell stays first"
+            );
+            assert!(
+                matches!(s.cells[1], HistoryCell::ToolCall { .. }),
+                "case {case}: tool call cell stays second"
+            );
+        }
     }
 
     /// The pending-compaction label is a *separator mutated in place*: the
@@ -4012,9 +4274,9 @@ mod tests {
     /// `replace_pending_compaction`'s own dirty registration can. So a frame read
     /// after the event must show the new label, not the stale pending one.
     ///
-    /// The two tests above assert cell *state*; this one asserts rendered output
-    /// through the same frame path (`flattened_lines` -> `ensure_cache`), which is
-    /// what actually goes stale if the registration is dropped.
+    /// The compaction cases above assert cell *state*; this one asserts rendered
+    /// output through the same frame path (`flattened_lines` -> `ensure_cache`),
+    /// which is what actually goes stale if the registration is dropped.
     #[test]
     fn replaced_compaction_label_is_visible_in_the_next_frame() {
         fn rendered_text(state: &HistoryState, width: u16) -> String {
@@ -4097,59 +4359,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn model_changed_event_renders_the_new_model() {
-        let mut history = HistoryState::new();
-
-        history.push_event(
-            AgentEvent::ModelChanged {
-                model: "claude-opus-4-1".into(),
-            },
-            80,
-        );
-
-        assert!(matches!(
-            &history.cells[0],
-            HistoryCell::Separator { label: Some(label) }
-                if label == "已切换模型: claude-opus-4-1"
-        ));
-    }
-
-    /// The reclaimed children belong in the transcript, with the count, and
-    /// through the same `push_event` path as every other notice. The daemon used
-    /// to announce this itself with a raw write, which smeared the input box
-    /// while the TUI was painting; the event is now the only channel.
-    #[test]
-    fn orphaned_reclaim_is_rendered_as_a_transcript_notice() {
-        let mut history = HistoryState::new();
-
-        history.push_event(AgentEvent::OrphanedTasksReclaimed { count: 2 }, 80);
-
-        assert!(matches!(
-            &history.cells[0],
-            HistoryCell::Separator { label: Some(label) }
-                if label == "runtime 已回收 2 个孤儿任务（所属 root 已退出）"
-        ));
-    }
-
-    #[test]
-    fn auto_compaction_appends_completed_status() {
-        let mut history = HistoryState::new();
-
-        history.push_event(
-            AgentEvent::AutoCompacting {
-                old_msg_count: 10,
-                new_msg_count: 4,
-            },
-            80,
-        );
-
-        assert!(matches!(
-            &history.cells[0],
-            HistoryCell::Separator { label: Some(label) }
-                if label == "已自动压缩（10 → 4 条消息）"
-        ));
-    }
     #[test]
     fn permission_summary_for_bash_drops_json_noise() {
         let mut s = HistoryState::new();

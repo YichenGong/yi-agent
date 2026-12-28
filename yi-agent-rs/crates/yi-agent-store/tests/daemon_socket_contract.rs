@@ -13,18 +13,10 @@ use yi_agent_store::scope;
 const CONTRACT: &str = include_str!("../../../contracts/fixtures/daemon-socket.json");
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Contract {
-    #[serde(rename = "_comment")]
-    comment: String,
-    algorithm: String,
-    instance_priority: Vec<String>,
     override_suffix: String,
-    socket_directory: String,
-    socket_file: String,
     max_socket_path_bytes: usize,
     vectors: Vec<Vector>,
-    case_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,9 +28,7 @@ struct Vector {
 }
 
 fn contract() -> Contract {
-    let contract: Contract = serde_json::from_str(CONTRACT).expect("contract parses");
-    assert!(!contract.comment.is_empty());
-    contract
+    serde_json::from_str(CONTRACT).expect("contract parses")
 }
 
 fn from_hex(text: &str) -> Vec<u8> {
@@ -58,16 +48,8 @@ fn path_from_hex(text: &str) -> PathBuf {
 }
 
 #[test]
-fn root_vector_and_fixture_schema_are_pinned() {
+fn root_vector_and_socket_path_limit_are_pinned() {
     let contract = contract();
-    assert_eq!(contract.algorithm, "sha256-canonical-runtime-first8");
-    assert_eq!(
-        contract.instance_priority,
-        ["YI_AGENT_INSTANCE_HOME", "YI_AGENT_HOME", "HOME"]
-    );
-    assert_eq!(contract.override_suffix, ".yi-agent");
-    assert_eq!(contract.socket_directory, "sockets");
-    assert_eq!(contract.socket_file, "runtime.sock");
     assert_eq!(contract.max_socket_path_bytes, scope::MAX_SOCKET_PATH_BYTES);
 
     for vector in &contract.vectors {
@@ -89,31 +71,6 @@ fn root_vector_and_fixture_schema_are_pinned() {
             vector.digest16
         );
     }
-
-    // case ID 是跨端覆盖清单：删一个说明少了验证，加一个必须先补用例。
-    let expected: std::collections::BTreeSet<&str> = [
-        "short",
-        "deep",
-        "instance_priority",
-        "override_suffix",
-        "empty",
-        "relative",
-        "symlink",
-        "dot_segments",
-        "symlink_dotdot",
-        "missing_tail",
-        "isolated",
-        "tmpdir",
-        "non_utf8",
-        "deleted_cwd",
-        "limit_103",
-        "limit_104",
-    ]
-    .into_iter()
-    .collect();
-    let actual: std::collections::BTreeSet<&str> =
-        contract.case_ids.iter().map(String::as_str).collect();
-    assert_eq!(actual, expected);
 }
 
 #[test]

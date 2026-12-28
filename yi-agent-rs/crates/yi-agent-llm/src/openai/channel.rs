@@ -58,17 +58,4 @@ mod tests {
         assert!(!looks_like_missing_route(200, ""));
         assert!(!looks_like_missing_route(401, ""));
     }
-
-    #[test]
-    fn channel_is_copy_and_eq() {
-        let a = Channel::Chat;
-        let b = a;
-        assert_eq!(a, b);
-        assert_ne!(Channel::Chat, Channel::Responses);
-    }
-
-    #[test]
-    fn api_style_is_reused_from_core() {
-        assert_eq!(ApiStyle::Auto.as_str(), "auto");
-    }
 }

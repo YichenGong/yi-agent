@@ -128,18 +128,18 @@ mod meta_tests {
         );
     }
 
+    /// `readOnlyHint: false` 与注解缺省（`None`）都按「需确认」处理。
     #[test]
-    fn read_only_hint_false_requires_confirmation() {
-        let meta = metadata_from_annotations("fs", Some(false));
-        assert!(!meta.read_only);
-        assert!(meta.requires_confirmation);
-    }
-
-    #[test]
-    fn absent_annotations_default_to_confirming() {
-        let meta = metadata_from_annotations("fs", None);
-        assert!(!meta.read_only);
-        assert!(meta.requires_confirmation);
+    fn non_read_only_and_absent_annotations_require_confirmation() {
+        let cases = [
+            ("read_only_hint: false", Some(false)),
+            ("annotations absent", None),
+        ];
+        for (case, hint) in cases {
+            let meta = metadata_from_annotations("fs", hint);
+            assert!(!meta.read_only, "{case}");
+            assert!(meta.requires_confirmation, "{case}");
+        }
     }
 }
 

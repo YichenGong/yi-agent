@@ -152,7 +152,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edit_unique_match() {
+    async fn edit_handles_core_file_cases() {
+        // edit: unique match, then no match / multiple matches / empty / same all error.
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("file.txt"), "hello world").unwrap();
         let tool = make_tool(&tmp);
@@ -163,146 +164,103 @@ mod tests {
                 "new_string": "goodbye"
             }))
             .await;
-        assert!(!result.is_error);
-        let written = fs::read_to_string(tmp.path().join("file.txt")).unwrap();
-        assert_eq!(written, "goodbye world");
-    }
-
-    #[tokio::test]
-    async fn edit_no_match() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "hello world").unwrap();
-        let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({
-                "path": "file.txt",
-                "old_string": "missing",
-                "new_string": "x"
-            }))
-            .await;
-        assert!(result.is_error);
-    }
-
-    #[tokio::test]
-    async fn edit_multiple_matches() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "foo foo foo").unwrap();
-        let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({
-                "path": "file.txt",
-                "old_string": "foo",
-                "new_string": "bar"
-            }))
-            .await;
-        assert!(result.is_error);
-    }
-
-    #[tokio::test]
-    async fn edit_empty_old_string() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "hi").unwrap();
-        let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({
-                "path": "file.txt",
-                "old_string": "",
-                "new_string": "x"
-            }))
-            .await;
-        assert!(result.is_error);
-    }
-
-    #[tokio::test]
-    async fn edit_same_strings() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), "hi").unwrap();
-        let tool = make_tool(&tmp);
-        let result = tool
-            .call(serde_json::json!({
-                "path": "file.txt",
-                "old_string": "hi",
-                "new_string": "hi"
-            }))
-            .await;
-        assert!(result.is_error);
-    }
-
-    #[tokio::test]
-    async fn edit_crlf_file_with_lf_strings_succeeds_and_keeps_crlf() {
-        // Windows 编辑器保存的 CRLF 文件:模型给的 old/new_string 是 LF。
-        // 匹配前把两侧归一成 LF,写回前再还原原文件的主导行尾。
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("win.txt"), "alpha\r\nbeta\r\ngamma\r\n").unwrap();
-        let tool = make_tool(&tmp);
-
-        let result = tool
-            .call(serde_json::json!({
-                "path": "win.txt",
-                "old_string": "alpha\nbeta",
-                "new_string": "alpha\nBETA\nbeta"
-            }))
-            .await;
-
-        assert!(!result.is_error, "CRLF edit must succeed: {result:?}");
+        assert!(!result.is_error, "unique edit must succeed: {result:?}");
         assert_eq!(
-            fs::read_to_string(tmp.path().join("win.txt")).unwrap(),
-            "alpha\r\nBETA\r\nbeta\r\ngamma\r\n",
-            "CRLF line endings must be preserved"
+            fs::read_to_string(tmp.path().join("file.txt")).unwrap(),
+            "goodbye world"
         );
-        let leftovers: Vec<String> = fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n != "win.txt")
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "atomic write must not leave temp files: {leftovers:?}"
-        );
+
+        for (name, initial, old_string, new_string) in [
+            ("no_match", "hello world", "missing", "x"),
+            ("multiple_matches", "foo foo foo", "foo", "bar"),
+            ("empty_old_string", "hi", "", "x"),
+            ("same_strings", "hi", "hi", "hi"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            fs::write(tmp.path().join("file.txt"), initial).unwrap();
+            let result = make_tool(&tmp)
+                .call(serde_json::json!({
+                    "path": "file.txt",
+                    "old_string": old_string,
+                    "new_string": new_string
+                }))
+                .await;
+            assert!(result.is_error, "edit case {name} must be an error");
+        }
     }
 
     #[tokio::test]
-    async fn edit_crlf_old_string_matches_crlf_file() {
-        // 模型也会回传原文里的 CRLF:归一化后仍能唯一匹配。
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("win.txt"), "one\r\ntwo\r\n").unwrap();
-        let tool = make_tool(&tmp);
-
-        let result = tool
-            .call(serde_json::json!({
-                "path": "win.txt",
-                "old_string": "one\r\ntwo",
-                "new_string": "one\r\nTWO"
-            }))
-            .await;
-
-        assert!(!result.is_error, "{result:?}");
-        assert_eq!(
-            fs::read_to_string(tmp.path().join("win.txt")).unwrap(),
-            "one\r\nTWO\r\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn edit_lf_file_keeps_lf() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("unix.txt"), "a\nb\n").unwrap();
-        let tool = make_tool(&tmp);
-
-        let result = tool
-            .call(serde_json::json!({
-                "path": "unix.txt",
-                "old_string": "b",
-                "new_string": "B"
-            }))
-            .await;
-
-        assert!(!result.is_error, "{result:?}");
-        assert_eq!(
-            fs::read_to_string(tmp.path().join("unix.txt")).unwrap(),
-            "a\nB\n",
-            "an LF file must stay LF"
-        );
+    async fn edit_preserves_dominant_line_ending() {
+        struct Case {
+            name: &'static str,
+            file: &'static str,
+            initial: &'static str,
+            old_string: &'static str,
+            new_string: &'static str,
+            expected: &'static str,
+        }
+        let cases = [
+            // Windows 编辑器保存的 CRLF 文件:模型给的 old/new_string 是 LF。
+            // 匹配前把两侧归一成 LF,写回前再还原原文件的主导行尾。
+            Case {
+                name: "crlf_file_with_lf_strings",
+                file: "win.txt",
+                initial: "alpha\r\nbeta\r\ngamma\r\n",
+                old_string: "alpha\nbeta",
+                new_string: "alpha\nBETA\nbeta",
+                expected: "alpha\r\nBETA\r\nbeta\r\ngamma\r\n",
+            },
+            // 模型也会回传原文里的 CRLF:归一化后仍能唯一匹配。
+            Case {
+                name: "crlf_old_string_matches_crlf_file",
+                file: "win.txt",
+                initial: "one\r\ntwo\r\n",
+                old_string: "one\r\ntwo",
+                new_string: "one\r\nTWO",
+                expected: "one\r\nTWO\r\n",
+            },
+            Case {
+                name: "lf_file_keeps_lf",
+                file: "unix.txt",
+                initial: "a\nb\n",
+                old_string: "b",
+                new_string: "B",
+                expected: "a\nB\n",
+            },
+        ];
+        for case in cases {
+            let tmp = TempDir::new().unwrap();
+            fs::write(tmp.path().join(case.file), case.initial).unwrap();
+            let tool = make_tool(&tmp);
+            let result = tool
+                .call(serde_json::json!({
+                    "path": case.file,
+                    "old_string": case.old_string,
+                    "new_string": case.new_string
+                }))
+                .await;
+            assert!(
+                !result.is_error,
+                "{}: edit must succeed: {result:?}",
+                case.name
+            );
+            assert_eq!(
+                fs::read_to_string(tmp.path().join(case.file)).unwrap(),
+                case.expected,
+                "{}: original line endings must be preserved",
+                case.name
+            );
+            let leftovers: Vec<String> = fs::read_dir(tmp.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n != case.file)
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "{}: atomic write must not leave temp files: {leftovers:?}",
+                case.name
+            );
+        }
     }
 }

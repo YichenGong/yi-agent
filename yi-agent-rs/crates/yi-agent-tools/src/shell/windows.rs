@@ -240,65 +240,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_sentinel_is_stripped_from_the_last_line() {
-        let raw = "hello\nworld\n__YI_AGENT_CWD_SENTINEL__:C:\\Users\\me\\repo\n";
-        let (body, cwd) = extract_cwd_sentinel(raw);
-        assert_eq!(body, "hello\nworld\n");
-        assert_eq!(cwd, Some(PathBuf::from("C:\\Users\\me\\repo")));
-    }
-
-    #[test]
-    fn windows_sentinel_only_line_yields_empty_body() {
-        let raw = "__YI_AGENT_CWD_SENTINEL__:C:\\Users\\me\\repo\r\n";
-        let (body, cwd) = extract_cwd_sentinel(raw);
-        assert_eq!(body, "");
-        assert_eq!(cwd, Some(PathBuf::from("C:\\Users\\me\\repo")));
-    }
-
-    #[test]
-    fn windows_sentinel_after_output_without_trailing_newline_is_stripped() {
-        let raw = "hi__YI_AGENT_CWD_SENTINEL__:C:\\tmp\\repo\r\n";
-        let (body, cwd) = extract_cwd_sentinel(raw);
-        assert_eq!(body, "hi");
-        assert_eq!(cwd, Some(PathBuf::from("C:\\tmp\\repo")));
-    }
-
-    #[test]
-    fn windows_sentinel_preserves_output_without_sentinel() {
-        let raw = "just output\n";
-        let (body, cwd) = extract_cwd_sentinel(raw);
-        assert_eq!(body, "just output\n");
-        assert_eq!(cwd, None);
-    }
-
-    #[test]
-    fn wrap_command_checks_filesystem_provider() {
-        let wrapped = wrap_powershell_script("Write-Output 'hi'");
-        assert!(
-            wrapped.contains("(Get-Location).Provider.Name -eq 'FileSystem'"),
-            "wrapped script must gate the sentinel on the FileSystem provider: {wrapped}"
-        );
-        assert!(
-            wrapped.contains("(Get-Location).ProviderPath"),
-            "wrapped script must report the filesystem provider path: {wrapped}"
-        );
-    }
-
-    #[test]
-    fn cwd_sentinel_filter_strips_inline_sentinel_without_trailing_newline() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"hi__YI_AGENT_CWD_SENTINEL__:C:\\tmp\\repo\r\n");
-        out.extend(filter.finish());
-        assert_eq!(out, b"hi");
-    }
-
-    #[test]
-    fn cwd_sentinel_filter_handles_sentinel_split_across_chunks() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"hi__YI_AGENT_");
-        out.extend(filter.push(b"CWD_SENTINEL__:C:\\repo\r\n"));
-        out.extend(filter.finish());
-        assert_eq!(out, b"hi");
+    fn extract_cwd_sentinel_strips_and_reports_the_sentinel_path() {
+        struct Case {
+            name: &'static str,
+            raw: &'static str,
+            expected_body: &'static str,
+            expected_cwd: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "sentinel_is_stripped_from_the_last_line",
+                raw: "hello\nworld\n__YI_AGENT_CWD_SENTINEL__:C:\\Users\\me\\repo\n",
+                expected_body: "hello\nworld\n",
+                expected_cwd: Some("C:\\Users\\me\\repo"),
+            },
+            Case {
+                name: "sentinel_only_line_yields_empty_body",
+                raw: "__YI_AGENT_CWD_SENTINEL__:C:\\Users\\me\\repo\r\n",
+                expected_body: "",
+                expected_cwd: Some("C:\\Users\\me\\repo"),
+            },
+            Case {
+                name: "sentinel_after_output_without_trailing_newline_is_stripped",
+                raw: "hi__YI_AGENT_CWD_SENTINEL__:C:\\tmp\\repo\r\n",
+                expected_body: "hi",
+                expected_cwd: Some("C:\\tmp\\repo"),
+            },
+            Case {
+                name: "preserves_output_without_sentinel",
+                raw: "just output\n",
+                expected_body: "just output\n",
+                expected_cwd: None,
+            },
+        ];
+        for case in cases {
+            let (body, cwd) = extract_cwd_sentinel(case.raw);
+            assert_eq!(body, case.expected_body, "{}: body", case.name);
+            assert_eq!(
+                cwd,
+                case.expected_cwd.map(PathBuf::from),
+                "{}: cwd",
+                case.name
+            );
+        }
     }
 
     #[test]
@@ -314,21 +298,59 @@ mod tests {
     }
 
     #[test]
-    fn windows_wrap_script_sets_utf8_and_emits_sentinel() {
+    fn windows_wrap_script_pins_utf8_sentinel_and_exit_contract() {
         let wrapped = wrap_powershell_script("Write-Output 'hi'");
+        assert!(
+            wrapped.contains("(Get-Location).Provider.Name -eq 'FileSystem'"),
+            "wrapped script must gate the sentinel on the FileSystem provider: {wrapped}"
+        );
+        assert!(
+            wrapped.contains("(Get-Location).ProviderPath"),
+            "wrapped script must report the filesystem provider path: {wrapped}"
+        );
         assert!(wrapped.contains("UTF8Encoding"));
         assert!(wrapped.contains("Write-Output 'hi'"));
         assert!(wrapped.contains(CWD_SENTINEL_PREFIX));
         assert!(wrapped.contains("exit $yi_rc"));
-    }
 
-    #[test]
-    fn windows_wrap_script_without_sentinel_keeps_utf8_and_exit_code() {
-        let wrapped = wrap_powershell_script_with("Write-Output 'hi'", false);
-        assert!(wrapped.contains("UTF8Encoding"));
-        assert!(wrapped.contains("Write-Output 'hi'"));
-        assert!(!wrapped.contains(CWD_SENTINEL_PREFIX));
-        assert!(wrapped.contains("exit $yi_rc"));
+        let without_sentinel = wrap_powershell_script_with("Write-Output 'hi'", false);
+        assert!(without_sentinel.contains("UTF8Encoding"));
+        assert!(without_sentinel.contains("Write-Output 'hi'"));
+        assert!(!without_sentinel.contains(CWD_SENTINEL_PREFIX));
+        assert!(without_sentinel.contains("exit $yi_rc"));
+
+        let commented = wrap_powershell_script("Write-Output ok # trailing comment");
+        let lines: Vec<&str> = commented.lines().collect();
+        let command_index = lines
+            .iter()
+            .position(|line| *line == "Write-Output ok # trailing comment")
+            .expect("command must be on its own line");
+        assert!(
+            lines[command_index - 1].starts_with("try {"),
+            "try block must open on the previous line: {commented}"
+        );
+        assert!(
+            lines[command_index + 1].starts_with("} finally {"),
+            "finally must start after the command line: {commented}"
+        );
+
+        let exit_code = wrap_powershell_script_with("Write-Output ok", false);
+        assert!(exit_code.contains("$global:LASTEXITCODE = $null;"));
+        let ok_capture = exit_code
+            .find("$yi_ok = $?;")
+            .expect("must capture $? after the command");
+        let exit_branch = exit_code
+            .find("if (-not $yi_ok)")
+            .expect("must branch on $yi_ok first");
+        assert!(
+            ok_capture < exit_branch,
+            "pipeline success must be captured before computing the exit code"
+        );
+        // The `$?`-false branch consults $LASTEXITCODE, the `$?`-true branch
+        // uses $LASTEXITCODE only when it is set.
+        assert!(exit_code.contains(
+            "if (-not $yi_ok) { if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } } elseif ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }"
+        ));
     }
 
     #[test]
@@ -346,104 +368,99 @@ mod tests {
     }
 
     #[test]
-    fn windows_wrap_script_puts_command_on_its_own_line() {
-        let wrapped = wrap_powershell_script("Write-Output ok # trailing comment");
-        let lines: Vec<&str> = wrapped.lines().collect();
-        let command_index = lines
-            .iter()
-            .position(|line| *line == "Write-Output ok # trailing comment")
-            .expect("command must be on its own line");
-        assert!(
-            lines[command_index - 1].starts_with("try {"),
-            "try block must open on the previous line: {wrapped}"
-        );
-        assert!(
-            lines[command_index + 1].starts_with("} finally {"),
-            "finally must start after the command line: {wrapped}"
-        );
-    }
-
-    #[test]
-    fn windows_wrap_script_prioritises_dollar_question_over_last_exit_code() {
-        let wrapped = wrap_powershell_script_with("Write-Output ok", false);
-        assert!(wrapped.contains("$global:LASTEXITCODE = $null;"));
-        let ok_capture = wrapped
-            .find("$yi_ok = $?;")
-            .expect("must capture $? after the command");
-        let exit_branch = wrapped
-            .find("if (-not $yi_ok)")
-            .expect("must branch on $yi_ok first");
-        assert!(
-            ok_capture < exit_branch,
-            "pipeline success must be captured before computing the exit code"
-        );
-        // The `$?`-false branch consults $LASTEXITCODE, the `$?`-true branch
-        // uses $LASTEXITCODE only when it is set.
-        assert!(wrapped.contains(
-            "if (-not $yi_ok) { if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } } elseif ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }"
-        ));
-    }
-
-    #[test]
-    fn sentinel_filter_yields_sentinel_line_dropped() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"hello\n__YI_AGENT_CWD_SENTINEL__:C:\\repo\n");
-        out.extend(filter.finish());
-        assert_eq!(out, b"hello\n");
-    }
-
-    #[test]
-    fn sentinel_filter_drops_sentinel_split_across_chunks() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"hello\n__YI_AGENT_CWD_");
-        assert_eq!(out, b"hello\n");
-        out.extend(filter.push(b"SENTINEL__:C:\\repo\r\n"));
-        out.extend(filter.finish());
-        assert_eq!(out, b"hello\n");
-    }
-
-    #[test]
-    fn sentinel_filter_flushes_partial_prefix_that_grows_into_normal_output() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"__YI_AGENT_CWD_");
-        assert!(out.is_empty());
-        out.extend(filter.push(b"not-a-sentinel\n"));
-        out.extend(filter.finish());
-        assert_eq!(out, b"__YI_AGENT_CWD_not-a-sentinel\n");
-    }
-
-    #[test]
-    fn sentinel_filter_passes_sentinel_followed_by_more_output() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"__YI_AGENT_CWD_SENTINEL__:C:\\repo\nnext line\n");
-        out.extend(filter.finish());
-        assert_eq!(out, b"next line\n");
-    }
-
-    #[test]
-    fn sentinel_filter_truncates_prefix_appearing_mid_line() {
-        // Per the new contract, any line containing the sentinel prefix emits
-        // only `&line[..pos]` and drops the rest, even mid-line.
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"prefix __YI_AGENT_CWD_SENTINEL__:C:\\repo\n");
-        out.extend(filter.finish());
-        assert_eq!(out, b"prefix ");
-    }
-
-    #[test]
-    fn sentinel_filter_flushes_non_sentinel_remainder_at_eof() {
-        let mut filter = CwdSentinelFilter::new();
-        let mut out = filter.push(b"hello");
-        out.extend(filter.push(b" world"));
-        out.extend(filter.finish());
-        assert_eq!(out, b"hello world");
-    }
-
-    #[test]
-    fn sentinel_filter_drops_split_partial_sentinel_prefix_at_eof() {
-        let mut filter = CwdSentinelFilter::new();
-        assert_eq!(filter.push(b"ok\n__YI_AG"), b"ok\n");
-        assert!(filter.finish().is_empty());
+    fn sentinel_filter_matrix() {
+        struct Case {
+            name: &'static str,
+            chunks: &'static [&'static [u8]],
+            expected_per_push: &'static [&'static [u8]],
+            expected_finish: &'static [u8],
+        }
+        let cases = [
+            Case {
+                name: "yields_sentinel_line_dropped",
+                chunks: &[b"hello\n__YI_AGENT_CWD_SENTINEL__:C:\\repo\n"],
+                expected_per_push: &[b"hello\n"],
+                expected_finish: b"",
+            },
+            Case {
+                name: "drops_sentinel_split_across_chunks",
+                chunks: &[b"hello\n__YI_AGENT_CWD_", b"SENTINEL__:C:\\repo\r\n"],
+                expected_per_push: &[b"hello\n", b""],
+                expected_finish: b"",
+            },
+            Case {
+                name: "flushes_partial_prefix_that_grows_into_normal_output",
+                chunks: &[b"__YI_AGENT_CWD_", b"not-a-sentinel\n"],
+                expected_per_push: &[b"", b"__YI_AGENT_CWD_not-a-sentinel\n"],
+                expected_finish: b"",
+            },
+            Case {
+                name: "passes_sentinel_followed_by_more_output",
+                chunks: &[b"__YI_AGENT_CWD_SENTINEL__:C:\\repo\nnext line\n"],
+                expected_per_push: &[b"next line\n"],
+                expected_finish: b"",
+            },
+            // Per the new contract, any line containing the sentinel prefix
+            // emits only `&line[..pos]` and drops the rest, even mid-line.
+            Case {
+                name: "truncates_prefix_appearing_mid_line",
+                chunks: &[b"prefix __YI_AGENT_CWD_SENTINEL__:C:\\repo\n"],
+                expected_per_push: &[b"prefix "],
+                expected_finish: b"",
+            },
+            Case {
+                name: "flushes_non_sentinel_remainder_at_eof",
+                chunks: &[b"hello", b" world"],
+                expected_per_push: &[b"", b""],
+                expected_finish: b"hello world",
+            },
+            Case {
+                name: "drops_split_partial_sentinel_prefix_at_eof",
+                chunks: &[b"ok\n__YI_AG"],
+                expected_per_push: &[b"ok\n"],
+                expected_finish: b"",
+            },
+            Case {
+                name: "strips_inline_sentinel_without_trailing_newline",
+                chunks: &[b"hi__YI_AGENT_CWD_SENTINEL__:C:\\tmp\\repo\r\n"],
+                expected_per_push: &[b"hi"],
+                expected_finish: b"",
+            },
+            Case {
+                name: "handles_inline_sentinel_split_across_chunks",
+                chunks: &[b"hi__YI_AGENT_", b"CWD_SENTINEL__:C:\\repo\r\n"],
+                expected_per_push: &[b"", b"hi"],
+                expected_finish: b"",
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                case.chunks.len(),
+                case.expected_per_push.len(),
+                "{}: per-push expectation count",
+                case.name
+            );
+            let mut filter = CwdSentinelFilter::new();
+            for (index, (chunk, expected)) in case
+                .chunks
+                .iter()
+                .zip(case.expected_per_push.iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    filter.push(chunk),
+                    *expected,
+                    "{}: push #{index}",
+                    case.name
+                );
+            }
+            assert_eq!(
+                filter.finish(),
+                case.expected_finish,
+                "{}: finish",
+                case.name
+            );
+        }
     }
 
     #[test]

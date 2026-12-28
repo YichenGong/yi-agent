@@ -351,43 +351,35 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_yi_agent_home_gains_the_dot_yi_agent_suffix() {
+    fn instance_home_from_env_resolves_override_home_and_fallbacks() {
         // 必须与 `store::paths::instance_home()` 同义：`/foo` -> `/foo/.yi-agent`。
         assert_eq!(
             instance_home_from_env(
                 Some(std::ffi::OsStr::new("/tmp/dev-a")),
                 Some(Path::new("/home/me"))
             ),
-            Some(PathBuf::from("/tmp/dev-a/.yi-agent"))
+            Some(PathBuf::from("/tmp/dev-a/.yi-agent")),
+            "bare override gains the dot yi-agent suffix"
         );
-    }
-
-    #[test]
-    fn an_instance_home_already_ending_in_dot_yi_agent_is_kept_verbatim() {
         assert_eq!(
             instance_home_from_env(Some(std::ffi::OsStr::new("/tmp/dev-a/.yi-agent")), None),
-            Some(PathBuf::from("/tmp/dev-a/.yi-agent"))
+            Some(PathBuf::from("/tmp/dev-a/.yi-agent")),
+            "override already ending in .yi-agent is kept verbatim"
         );
-    }
-
-    #[test]
-    fn no_override_and_no_home_yields_none() {
-        assert_eq!(instance_home_from_env(None, None), None);
-    }
-
-    #[test]
-    fn an_empty_override_falls_through_to_home() {
+        assert_eq!(
+            instance_home_from_env(None, None),
+            None,
+            "no override and no home yields none"
+        );
         assert_eq!(
             instance_home_from_env(Some(std::ffi::OsStr::new("")), Some(Path::new("/home/me"))),
-            Some(PathBuf::from("/home/me/.yi-agent"))
+            Some(PathBuf::from("/home/me/.yi-agent")),
+            "empty override falls through to home"
         );
-    }
-
-    #[test]
-    fn whitespace_override_falls_back_to_home() {
         assert_eq!(
             instance_home_from_env(Some(std::ffi::OsStr::new("   ")), Some(Path::new("/tmp/h"))),
-            Some(PathBuf::from("/tmp/h/.yi-agent"))
+            Some(PathBuf::from("/tmp/h/.yi-agent")),
+            "whitespace override falls back to home"
         );
     }
 

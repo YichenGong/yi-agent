@@ -505,83 +505,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parses_usage_in_final_chunk() {
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
-             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n\
-             data: [DONE]\n\n";
-        let bytes = body.to_string().into_bytes();
-        let events = collect_events(vec![bytes.as_slice()]).await;
-        let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
-        assert_eq!(events.len(), 3);
-        match &events[1] {
-            ProviderEvent::Usage(u) => {
-                assert_eq!(u.input_tokens, 10);
-                assert_eq!(u.output_tokens, 5);
-                assert_eq!(u.cache_creation_input_tokens, None);
-                assert_eq!(u.cache_read_input_tokens, None);
-            }
-            _ => panic!("expected Usage event, got: {:?}", events[1]),
+    async fn parses_usage_token_shapes() {
+        // Each shape carries the exact `input/output/cache_create/cache_read`
+        // tuple so cache conventions cannot collapse into one another.
+        // `Option<u32>::None` marks an absent cache field; failure names the
+        // shape and shows the full behavior.
+        struct Expected {
+            input: u32,
+            output: u32,
+            cache_creation: Option<u32>,
+            cache_read: Option<u32>,
         }
-    }
+        let cases = [
+            (
+                "plain prompt/completion fields",
+                r#"{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}"#,
+                Expected {
+                    input: 10,
+                    output: 5,
+                    cache_creation: None,
+                    cache_read: None,
+                },
+            ),
+            (
+                "anthropic-style cache fields passed through",
+                r#"{"prompt_tokens":100,"completion_tokens":20,"cache_creation_input_tokens":50,"cache_read_input_tokens":200}"#,
+                Expected {
+                    input: 100,
+                    output: 20,
+                    cache_creation: Some(50),
+                    cache_read: Some(200),
+                },
+            ),
+            (
+                "openai-native cached_tokens is a read only",
+                r#"{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":150}}"#,
+                Expected {
+                    input: 100,
+                    output: 20,
+                    cache_creation: None,
+                    cache_read: Some(150),
+                },
+            ),
+            (
+                "anthropic-style cache fields take precedence over openai details",
+                r#"{"prompt_tokens":100,"completion_tokens":20,"cache_creation_input_tokens":50,"cache_read_input_tokens":200,"prompt_tokens_details":{"cached_tokens":999}}"#,
+                Expected {
+                    input: 100,
+                    output: 20,
+                    cache_creation: Some(50),
+                    cache_read: Some(200),
+                },
+            ),
+        ];
 
-    #[tokio::test]
-    async fn parses_anthropic_style_cache_tokens() {
-        // OpenAI-compatible gateway passing through Anthropic-style cache fields
-        // directly on the usage object.
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
-             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"cache_creation_input_tokens\":50,\"cache_read_input_tokens\":200}}\n\n\
-             data: [DONE]\n\n";
-        let bytes = body.to_string().into_bytes();
-        let events = collect_events(vec![bytes.as_slice()]).await;
-        let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
-        match &events[1] {
-            ProviderEvent::Usage(u) => {
-                assert_eq!(u.input_tokens, 100);
-                assert_eq!(u.output_tokens, 20);
-                assert_eq!(u.cache_creation_input_tokens, Some(50));
-                assert_eq!(u.cache_read_input_tokens, Some(200));
+        for (label, usage, expected) in cases {
+            let body = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n\
+                 data: {{\"choices\":[],\"usage\":{usage}}}\n\n\
+                 data: [DONE]\n\n"
+            );
+            let events = collect_events(vec![body.as_bytes()]).await;
+            let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
+            assert_eq!(events.len(), 3, "{label}: expected 3 events");
+            match &events[1] {
+                ProviderEvent::Usage(u) => {
+                    assert_eq!(u.input_tokens, expected.input, "{label}: input tokens");
+                    assert_eq!(u.output_tokens, expected.output, "{label}: output tokens");
+                    assert_eq!(
+                        u.cache_creation_input_tokens, expected.cache_creation,
+                        "{label}: cache creation tokens"
+                    );
+                    assert_eq!(
+                        u.cache_read_input_tokens, expected.cache_read,
+                        "{label}: cache read tokens"
+                    );
+                }
+                other => panic!("{label}: expected Usage event, got: {other:?}"),
             }
-            _ => panic!("expected Usage event, got: {:?}", events[1]),
-        }
-    }
-
-    #[tokio::test]
-    async fn parses_openai_style_cached_tokens() {
-        // OpenAI native convention: usage.prompt_tokens_details.cached_tokens
-        // (cache READ only; no cache creation concept).
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
-             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":150}}}\n\n\
-             data: [DONE]\n\n";
-        let bytes = body.to_string().into_bytes();
-        let events = collect_events(vec![bytes.as_slice()]).await;
-        let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
-        match &events[1] {
-            ProviderEvent::Usage(u) => {
-                assert_eq!(u.input_tokens, 100);
-                assert_eq!(u.output_tokens, 20);
-                assert_eq!(u.cache_creation_input_tokens, None);
-                assert_eq!(u.cache_read_input_tokens, Some(150));
-            }
-            _ => panic!("expected Usage event, got: {:?}", events[1]),
-        }
-    }
-
-    #[tokio::test]
-    async fn anthropic_style_cache_tokens_take_precedence() {
-        // When both conventions are present, Anthropic-style wins for
-        // cache_read (it's more specific), and cache_creation is populated.
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
-             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"cache_creation_input_tokens\":50,\"cache_read_input_tokens\":200,\"prompt_tokens_details\":{\"cached_tokens\":999}}}\n\n\
-             data: [DONE]\n\n";
-        let bytes = body.to_string().into_bytes();
-        let events = collect_events(vec![bytes.as_slice()]).await;
-        let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
-        match &events[1] {
-            ProviderEvent::Usage(u) => {
-                assert_eq!(u.cache_creation_input_tokens, Some(50));
-                assert_eq!(u.cache_read_input_tokens, Some(200));
-            }
-            _ => panic!("expected Usage event, got: {:?}", events[1]),
         }
     }
 

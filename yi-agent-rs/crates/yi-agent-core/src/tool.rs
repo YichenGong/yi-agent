@@ -214,13 +214,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_text_constructor() {
-        let r = ToolResult::text("hello");
-        assert!(!r.is_error);
-        assert_eq!(r.content.len(), 1);
-    }
-
-    #[test]
     fn tool_result_error_constructor() {
         let r = ToolResult::error("boom");
         assert!(r.is_error);
@@ -231,81 +224,31 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_with_content() {
+    fn tool_result_constructors() {
+        let text = ToolResult::text("hello");
+        assert!(!text.is_error);
+        assert_eq!(text.content.len(), 1);
+
         let blocks = vec![
             ContentBlock::Text("a".into()),
             ContentBlock::Text("b".into()),
         ];
-        let r = ToolResult::with_content(blocks);
-        assert!(!r.is_error);
-        assert_eq!(r.content.len(), 2);
+        let with_content = ToolResult::with_content(blocks);
+        assert!(!with_content.is_error);
+        assert_eq!(with_content.content.len(), 2);
+
+        let r = ToolResult::error("disk full");
+        match &r.content[0] {
+            ContentBlock::Text(s) => {
+                assert!(s.contains("error:"));
+                assert!(s.contains("disk full"));
+            }
+            _ => panic!("expected Text"),
+        }
     }
 
     #[test]
-    fn registry_register_and_get() {
-        let mut reg = ToolRegistry::new();
-        reg.register(Arc::new(EchoTool));
-        assert_eq!(reg.len(), 1);
-        assert!(reg.get("echo").is_some());
-        assert!(reg.get("nonexistent").is_none());
-    }
-
-    #[test]
-    fn registry_schemas() {
-        let mut reg = ToolRegistry::new();
-        reg.register(Arc::new(EchoTool));
-        let schemas = reg.schemas();
-        assert_eq!(schemas.len(), 1);
-        assert_eq!(schemas[0].name, "echo");
-        assert_eq!(schemas[0].description, "Echoes input");
-    }
-
-    #[tokio::test]
-    async fn tool_call_returns_result() {
-        let tool = EchoTool;
-        let result = tool.call(serde_json::json!({"msg": "hi"})).await;
-        assert!(!result.is_error);
-    }
-
-    #[test]
-    fn tool_metadata_default() {
-        let tool = EchoTool;
-        let meta = tool.metadata();
-        assert_eq!(meta.source, ToolSource::Builtin);
-        assert!(!meta.requires_confirmation);
-        assert!(!meta.read_only);
-        assert!(meta.version.is_none());
-    }
-
-    #[test]
-    fn registry_replaces_same_name_tool() {
-        let mut reg = ToolRegistry::new();
-        reg.register(Arc::new(EchoTool));
-        assert_eq!(reg.len(), 1);
-
-        // Register a different tool with the same name — should replace, not add.
-        reg.register(Arc::new(EchoTool));
-        assert_eq!(reg.len(), 1);
-    }
-
-    #[test]
-    fn registry_is_empty() {
-        let reg = ToolRegistry::new();
-        assert!(reg.is_empty());
-        assert_eq!(reg.len(), 0);
-    }
-
-    #[test]
-    fn registry_remove_by_name() {
-        let mut reg = ToolRegistry::new();
-        reg.register(Arc::new(EchoTool));
-        assert!(reg.remove("echo").is_some());
-        assert!(reg.get("echo").is_none());
-        assert!(reg.remove("echo").is_none());
-    }
-
-    #[test]
-    fn registry_multiple_tools_schemas() {
+    fn registry_register_get_replace_remove_and_schemas() {
         struct ToolA;
         #[async_trait]
         impl Tool for ToolA {
@@ -340,46 +283,64 @@ mod tests {
         }
 
         let mut reg = ToolRegistry::new();
+        assert!(reg.is_empty());
+        assert_eq!(reg.len(), 0);
+
+        reg.register(Arc::new(EchoTool));
+        assert_eq!(reg.len(), 1);
+        assert!(reg.get("echo").is_some());
+        assert!(reg.get("nonexistent").is_none());
+
+        // Same name replaces, not adds.
+        reg.register(Arc::new(EchoTool));
+        assert_eq!(reg.len(), 1);
+
+        let schemas = reg.schemas();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].name, "echo");
+        assert_eq!(schemas[0].description, "Echoes input");
+
+        // BTreeMap keeps keys sorted — "a" before "b".
         reg.register(Arc::new(ToolA));
         reg.register(Arc::new(ToolB));
         let schemas = reg.schemas();
-        assert_eq!(schemas.len(), 2);
-        // BTreeMap keeps keys sorted — "a" before "b"
+        assert_eq!(schemas.len(), 3);
         assert_eq!(schemas[0].name, "a");
         assert_eq!(schemas[1].name, "b");
+
+        assert!(reg.remove("echo").is_some());
+        assert!(reg.get("echo").is_none());
+        assert!(reg.remove("echo").is_none());
+    }
+
+    #[tokio::test]
+    async fn tool_call_returns_result() {
+        let tool = EchoTool;
+        let result = tool.call(serde_json::json!({"msg": "hi"})).await;
+        assert!(!result.is_error);
+    }
+
+    /// The default `call_stream` delegates to `call` and emits no events.
+    #[tokio::test]
+    async fn default_call_stream_returns_result_and_sends_no_events() {
+        let tool = EchoTool;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ToolEvent>(16);
+        let result = tool.call_stream(serde_json::json!({}), tx).await;
+        assert_eq!(result.content.len(), 1);
+        assert!(!result.is_error);
+        assert!(rx.try_recv().is_err(), "default impl sends no events");
     }
 
     #[test]
-    fn tool_source_mcp_variant() {
-        let source = ToolSource::Mcp {
-            server_name: "fs".into(),
-        };
-        assert_eq!(
-            source,
-            ToolSource::Mcp {
-                server_name: "fs".into()
-            }
-        );
-        assert_ne!(source, ToolSource::Builtin);
-    }
+    fn tool_metadata_default_and_custom() {
+        let tool = EchoTool;
+        let meta = tool.metadata();
+        assert_eq!(meta.source, ToolSource::Builtin);
+        assert!(!meta.requires_confirmation);
+        assert!(!meta.read_only);
+        assert!(meta.version.is_none());
 
-    #[test]
-    fn tool_source_extension_variant() {
-        let source = ToolSource::Extension {
-            name: "my-plugin".into(),
-        };
-        assert_eq!(
-            source,
-            ToolSource::Extension {
-                name: "my-plugin".into()
-            }
-        );
-        assert_ne!(source, ToolSource::Builtin);
-    }
-
-    #[test]
-    fn tool_metadata_with_custom_fields() {
-        let meta = ToolMetadata {
+        let custom = ToolMetadata {
             source: ToolSource::Mcp {
                 server_name: "remote".into(),
             },
@@ -388,25 +349,24 @@ mod tests {
             version: Some("1.0.0".into()),
         };
         assert_eq!(
-            meta.source,
+            custom.source,
             ToolSource::Mcp {
                 server_name: "remote".into()
             }
         );
-        assert!(meta.requires_confirmation);
-        assert!(!meta.read_only);
-        assert_eq!(meta.version, Some("1.0.0".into()));
-    }
+        assert!(custom.requires_confirmation);
+        assert!(!custom.read_only);
+        assert_eq!(custom.version, Some("1.0.0".into()));
 
-    #[tokio::test]
-    async fn tool_result_error_content_has_error_prefix() {
-        let r = ToolResult::error("disk full");
-        match &r.content[0] {
-            ContentBlock::Text(s) => {
-                assert!(s.contains("error:"));
-                assert!(s.contains("disk full"));
+        let ext = ToolSource::Extension {
+            name: "my-plugin".into(),
+        };
+        assert_eq!(
+            ext,
+            ToolSource::Extension {
+                name: "my-plugin".into()
             }
-            _ => panic!("expected Text"),
-        }
+        );
+        assert_ne!(ext, ToolSource::Builtin);
     }
 }

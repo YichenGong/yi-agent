@@ -1221,32 +1221,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn parse_standalone_cd_target_simple() {
+    fn parse_standalone_cd_target_matrix() {
         let cwd = std::path::Path::new("/root");
-        let target = parse_standalone_cd_target("cd foo", cwd).unwrap();
-        assert_eq!(target, std::path::PathBuf::from("/root/foo"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn parse_standalone_cd_target_absolute() {
-        let cwd = std::path::Path::new("/root");
-        let target = parse_standalone_cd_target("cd /abs/path", cwd).unwrap();
-        assert_eq!(target, std::path::PathBuf::from("/abs/path"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn parse_standalone_cd_target_rejects_compound_command() {
-        let cwd = std::path::Path::new("/root");
-        assert!(parse_standalone_cd_target("cd foo && cd bar", cwd).is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn parse_standalone_cd_target_none() {
-        let cwd = std::path::Path::new("/root");
-        assert!(parse_standalone_cd_target("ls -la", cwd).is_none());
+        assert_eq!(
+            parse_standalone_cd_target("cd foo", cwd),
+            Some(std::path::PathBuf::from("/root/foo")),
+            "relative cd resolves against cwd"
+        );
+        assert_eq!(
+            parse_standalone_cd_target("cd /abs/path", cwd),
+            Some(std::path::PathBuf::from("/abs/path")),
+            "absolute cd stays absolute"
+        );
+        assert!(
+            parse_standalone_cd_target("cd foo && cd bar", cwd).is_none(),
+            "compound command must not be treated as standalone cd"
+        );
+        assert!(
+            parse_standalone_cd_target("ls -la", cwd).is_none(),
+            "non-cd command yields none"
+        );
     }
 
     #[test]

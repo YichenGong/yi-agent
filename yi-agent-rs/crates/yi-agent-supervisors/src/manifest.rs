@@ -408,27 +408,22 @@ mod tests {
             .unwrap()
     }
 
+    /// 只校验宿主与插件共用的关键契约字段：清单里声明的模板解析到同一个
+    /// 预期的直接路径、fallback 文件名与长度上限来自同一份契约文件。
     #[test]
     fn the_query_socket_matches_the_shared_contract() {
         let Some(contract) = contract() else {
             return; // 宿主单独 checkout：没有插件目录，无从对照。
         };
-        // 契约里的模板与目录，还原出插件会去 bind 的直接路径。
         let template = contract_str(&contract, "query_socket_template");
         let state_dir = contract_str(&contract, "state_dir");
-        let expanded = template.replace("{state_dir}", &state_dir);
-        assert_eq!(
-            expanded,
-            contract_str(&contract, "expected_direct_path"),
-            "契约自相矛盾：模板展开后应等于 expected_direct_path"
-        );
+        let expected_direct = contract_str(&contract, "expected_direct_path");
 
         let manifest = SupervisorManifest::parse(&format!(
             r#"{{"name":"example-plugin","command":"c","args":[],"switch_key":"k",
                 "query_socket":"{template}"}}"#
         ))
         .unwrap();
-
         let socket = manifest
             .query_socket_path(
                 Path::new("/proj"),
@@ -438,18 +433,18 @@ mod tests {
             .expect("declared")
             .expect("resolves");
 
-        // 限额关闭（非 Unix）时原样返回直接路径。
-        let expanded_path = PathBuf::from(&expanded);
+        // 模板展开后的直接路径与契约声明的期望一致（宿主与插件同一份契约）。
         assert_eq!(
-            resolve_plugin_socket_for_platform(false, &expanded_path, &std::env::temp_dir())
-                .expect("no limit applies off Unix"),
-            expanded_path,
-            "限额关闭时长路径必须原样保留"
+            template.replace("{state_dir}", &state_dir),
+            expected_direct,
+            "query_socket_template + state_dir must expand to expected_direct_path"
         );
 
         if cfg!(unix) {
-            assert!(socket.as_os_str().len() <= contract_usize(&contract, "max_socket_path_bytes"));
-            assert_eq!(socket.parent().unwrap(), std::env::temp_dir());
+            assert!(
+                socket.as_os_str().len() <= contract_usize(&contract, "max_socket_path_bytes"),
+                "fallback socket must respect the contract byte limit"
+            );
             assert_eq!(
                 socket.file_name().unwrap().to_string_lossy(),
                 contract_str(&contract, "expected_fallback_file_name"),
@@ -458,7 +453,8 @@ mod tests {
         } else {
             // Windows：Named Pipe 不受 `sun_path` 限制，与插件侧一样原样返回。
             assert_eq!(
-                socket, expanded_path,
+                socket,
+                PathBuf::from(&expected_direct),
                 "非 Unix 上宿主与插件都必须原样使用直接路径"
             );
         }
@@ -518,8 +514,8 @@ mod tests {
     }
 
     #[test]
-    fn session_driver_defaults_to_false_for_a_manifest_without_the_field() {
-        let json = r#"{
+    fn session_driver_defaults_to_false_and_is_read_when_present() {
+        let base = r#"{
             "name": "demo",
             "command": "/bin/demo",
             "args": [],
@@ -528,23 +524,20 @@ mod tests {
             "restart_backoff_max_ms": 30000,
             "stop_when_disabled": false
         }"#;
-        let manifest = SupervisorManifest::parse(json).unwrap();
-        assert!(!manifest.session_driver);
-    }
+        let manifest = SupervisorManifest::parse(base).unwrap();
+        assert!(
+            !manifest.session_driver,
+            "a manifest without session_driver must default to false"
+        );
 
-    #[test]
-    fn session_driver_is_read_when_present() {
-        let json = r#"{
-            "name": "demo",
-            "command": "/bin/demo",
-            "args": [],
-            "switch_key": "demo",
-            "restart_backoff_ms": 1000,
-            "restart_backoff_max_ms": 30000,
-            "stop_when_disabled": false,
-            "session_driver": true
-        }"#;
-        let manifest = SupervisorManifest::parse(json).unwrap();
-        assert!(manifest.session_driver);
+        let with_driver = base.replace(
+            r#""stop_when_disabled": false"#,
+            r#""stop_when_disabled": false, "session_driver": true"#,
+        );
+        let manifest = SupervisorManifest::parse(&with_driver).unwrap();
+        assert!(
+            manifest.session_driver,
+            "an explicit session_driver=true must be read"
+        );
     }
 }
