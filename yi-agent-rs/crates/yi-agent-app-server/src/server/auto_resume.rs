@@ -202,10 +202,11 @@ where
                 .await
             {
                 Ok(()) => {
-                    if entry.persistent_mode && (persistent_gate)() {
-                        if let Some(session) = launcher.threads.get(&entry.thread_id) {
-                            session.persistent_mode.set_enabled(true);
-                        }
+                    if entry.persistent_mode
+                        && (persistent_gate)()
+                        && let Some(session) = launcher.threads.get(&entry.thread_id)
+                    {
+                        session.persistent_mode.set_enabled(true);
                     }
                     let prompt = build_recovery_prompt(&entry);
                     let recovery = RecoveryContext {
