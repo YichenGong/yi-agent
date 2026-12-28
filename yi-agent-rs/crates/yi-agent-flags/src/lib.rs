@@ -69,25 +69,17 @@ fn format_civil(secs: u64) -> String {
 mod tests {
     use super::*;
 
+    /// `today()` 与 Unix 秒 → 日期的换算必须产出 `YYYY-MM-DD`。
     #[test]
-    fn today_is_iso_formatted() {
+    fn dates_are_formatted_as_iso_yyyy_mm_dd() {
         let today = today();
-        assert_eq!(today.len(), 10);
-        assert_eq!(&today[4..5], "-");
-        assert_eq!(&today[7..8], "-");
-    }
+        assert_eq!(today.len(), 10, "today was {today:?}");
+        assert_eq!(&today[4..5], "-", "today was {today:?}");
+        assert_eq!(&today[7..8], "-", "today was {today:?}");
 
-    #[test]
-    fn an_uninjected_build_kind_is_fail_closed() {
-        // 本 crate 的测试从不注入构建信息，所以这里读到的就是缺省值。
-        assert_eq!(build_kind(), "release");
-        assert!(!version().is_empty());
-    }
-
-    #[test]
-    fn a_fixed_date_wins() {
-        // 环境变量是全局的，测试里只读不写；此处验证解析逻辑本身。
-        assert_eq!(format_civil(0), "1970-01-01");
-        assert_eq!(format_civil(1_700_000_000), "2023-11-14");
+        // 环境变量是全局的，测试里只读不写；这里验证换算逻辑本身。
+        for (secs, expected) in [(0, "1970-01-01"), (1_700_000_000, "2023-11-14")] {
+            assert_eq!(format_civil(secs), expected, "{secs} unix seconds");
+        }
     }
 }

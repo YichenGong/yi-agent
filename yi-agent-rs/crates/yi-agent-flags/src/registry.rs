@@ -93,83 +93,70 @@ pub(crate) fn is_test_known(_name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// 已毕业的开关不得重新登记：它们都已变成默认功能或迁入 `preferences.json`。
+    /// 任何一条重新出现在注册表里，都会在「实验功能」页造出一个无效的死开关。
     #[test]
-    fn the_lead_agent_flag_is_registered() {
-        let def = find("lead_agent").expect("lead_agent must be in the registry");
-        assert!(!def.default, "the lead agent must default to off");
-        assert!(
-            !def.summary.is_empty(),
-            "a summary is what the settings page shows"
-        );
-        assert!(
-            !def.owner.is_empty(),
-            "an expired flag needs someone to ask"
-        );
+    fn graduated_flags_are_not_re_registered() {
+        // (毕业的 flag 名, 为什么不能再登记)
+        let graduated: [(&str, &str); 6] = [
+            (
+                "live_preview",
+                "graduated to preferences.json as live_stage_enabled (settings -> 特色功能)",
+            ),
+            (
+                "inference_telemetry",
+                "graduated to preferences.json (settings -> 特色功能)",
+            ),
+            (
+                "side_conversation",
+                "graduated on 2026-12-02 to a default feature (always on in release and dev)",
+            ),
+            (
+                "dynamic_island",
+                "graduated to preferences.json (settings -> 特色功能)",
+            ),
+            (
+                "session_search",
+                "always on (the frontend registers Cmd+F unconditionally)",
+            ),
+            (
+                "superpowers_kanban",
+                "graduated on 2026-11-30 to a default feature enabled per project",
+            ),
+        ];
+        for (name, reason) in graduated {
+            assert!(
+                find(name).is_none(),
+                "flag `{name}` must not be re-registered: it {reason}; \
+                 re-registering it would show a dead toggle in 实验功能"
+            );
+        }
     }
 
+    /// 每个当前开关都必须带着完整元数据出现在注册表里：名字对得上常量、
+    /// 默认关、`summary` 与 `owner` 非空（设置页要展示它们）。
     #[test]
-    fn live_preview_is_not_a_flag() {
-        assert!(
-            find("live_preview").is_none(),
-            "live_preview has graduated to preferences.json as live_stage_enabled (settings -> 特色功能); \
-             re-registering it as a flag would show a dead toggle in 实验功能"
-        );
-    }
-
-    #[test]
-    fn the_remote_ssh_flag_is_registered() {
-        let def = find(crate::registry::REMOTE_SSH_FLAG).expect("remote_ssh must be registered");
-        assert!(
-            !def.default,
-            "remote ssh must default to off: it is dev-only"
-        );
-        assert!(!def.summary.is_empty());
-        assert!(!def.owner.is_empty());
-    }
-
-    #[test]
-    fn the_persistent_mode_flag_is_registered() {
-        let def = find("persistent_mode").expect("persistent_mode must be in the registry");
-        assert!(!def.default, "persistent_mode must default to off");
-        assert_eq!(def.name, PERSISTENT_MODE_FLAG);
-        assert!(!def.summary.trim().is_empty());
-    }
-
-    #[test]
-    fn the_session_messaging_flag_is_registered() {
-        let def = find("session_messaging").expect("session_messaging must be in the registry");
-        assert!(!def.default, "session_messaging must default to off");
-        assert!(!def.summary.is_empty());
-        assert!(!def.owner.is_empty());
-    }
-
-    #[test]
-    fn inference_telemetry_is_not_a_flag() {
-        assert!(
-            find("inference_telemetry").is_none(),
-            "inference_telemetry has graduated to preferences.json (settings -> 特色功能); \
-             re-registering it as a flag would show a dead toggle in 实验功能"
-        );
-    }
-
-    /// `side_conversation` 已于 2026-12-02 从实验功能毕业为默认功能：
-    /// 正式版与开发版同等默认常开，不再受 `flags.json` 与 `build_kind == "dev"`
-    /// 门控。若有人重新登记，会在「实验功能」页里造出一个无效的死开关。
-    #[test]
-    fn side_conversation_is_not_a_flag() {
-        assert!(
-            find("side_conversation").is_none(),
-            "side_conversation graduated to a default feature; do not re-register it"
-        );
-    }
-
-    #[test]
-    fn dynamic_island_is_not_a_flag() {
-        assert!(
-            find("dynamic_island").is_none(),
-            "dynamic_island has graduated to preferences.json (settings -> 特色功能); \
-             re-registering it as a flag would show a dead toggle in 实验功能"
-        );
+    fn registered_flags_carry_complete_metadata() {
+        let expected = [
+            ("lead_agent", LEAD_AGENT_FLAG),
+            ("remote_ssh", REMOTE_SSH_FLAG),
+            ("session_messaging", SESSION_MESSAGING_FLAG),
+            ("persistent_mode", PERSISTENT_MODE_FLAG),
+            ("collapsible_turn_process", COLLAPSIBLE_TURN_PROCESS_FLAG),
+        ];
+        for (name, constant) in expected {
+            let def = find(name).unwrap_or_else(|| panic!("`{name}` must be registered"));
+            assert_eq!(def.name, constant, "`{name}` must match its constant");
+            assert!(!def.default, "`{name}` must default to off");
+            assert!(
+                !def.summary.trim().is_empty(),
+                "`{name}` needs a summary for the settings page"
+            );
+            assert!(
+                !def.owner.trim().is_empty(),
+                "`{name}` needs an owner to ask when it expires"
+            );
+        }
     }
 
     #[test]
@@ -235,40 +222,5 @@ mod tests {
                 def.name
             );
         }
-    }
-
-    #[test]
-    fn session_search_is_not_a_flag() {
-        // 会话内搜索已转为常开功能，前端无条件注册 Cmd+F。这里守住"别再给它
-        // 加闸门"：若有人重新登记，前端不会读它，注册表反而会误导用户在实验
-        // 页拨一个无效开关。
-        assert!(
-            find("session_search").is_none(),
-            "session search is always on; do not register it as a flag"
-        );
-    }
-
-    /// `superpowers_kanban` 已于 2026-11-30 从实验功能毕业为默认功能：
-    /// 正式版与开发版同等可用，按项目显式「添加看板」启用，不再受
-    /// `flags.json` 与 `build_kind == "dev"` 门控。若有人重新登记，会在
-    /// 「实验功能」页里造出一个无效的死开关。
-    #[test]
-    fn superpowers_kanban_is_not_a_flag() {
-        assert!(
-            find("superpowers_kanban").is_none(),
-            "superpowers_kanban graduated to a default feature; do not re-register it"
-        );
-    }
-
-    #[test]
-    fn the_collapsible_turn_process_flag_is_registered() {
-        let def = find(COLLAPSIBLE_TURN_PROCESS_FLAG)
-            .expect("collapsible_turn_process must be in the registry");
-        assert!(
-            !def.default,
-            "collapsible_turn_process must default to off (experimental only)"
-        );
-        assert!(!def.summary.is_empty());
-        assert!(!def.owner.is_empty());
     }
 }
