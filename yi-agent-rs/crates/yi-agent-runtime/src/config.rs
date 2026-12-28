@@ -249,7 +249,6 @@ pub struct ConfigOverrides {
     pub append_system_prompt: Option<String>,
     pub model_context_length: Option<u32>,
     pub compact_ratio: Option<u32>,
-    pub compact_keep_turns: Option<u32>,
     pub compact_user_budget_tokens: Option<usize>,
     pub compact_tool_budget_tokens: Option<usize>,
     /// CLI `--max-history-images`（或 GUI 显式覆盖）。`Option<u32>` 与其它数字
@@ -491,16 +490,6 @@ impl RuntimeConfig {
         let effective_context_length =
             combine_context_length(max_context_length, model_context_length);
         let compact_threshold = compact_threshold_for(effective_context_length, compact_ratio);
-
-        let deprecated_keep_turns = overrides.compact_keep_turns.is_some()
-            || std::env::var("YI_AGENT_COMPACT_KEEP_TURNS")
-                .ok()
-                .is_some_and(|value| !value.is_empty());
-        if deprecated_keep_turns {
-            eprintln!(
-                "warning: YI_AGENT_COMPACT_KEEP_TURNS/--compact-keep-turns is deprecated and ignored; use compact token budgets instead"
-            );
-        }
 
         let compact_user_budget_tokens =
             resolved_u64(&resolved, "compact.user_budget_tokens") as usize;
@@ -846,7 +835,6 @@ mod tests {
             "YI_AGENT_MODEL_CONTEXT_LENGTH",
             "YI_AGENT_COMPACT_RATIO",
             "YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH",
-            "YI_AGENT_COMPACT_KEEP_TURNS",
             "YI_AGENT_COMPACT_USER_BUDGET_TOKENS",
             "YI_AGENT_COMPACT_TOOL_BUDGET_TOKENS",
             "YI_AGENT_SKILLS_CATALOG_BUDGET",
@@ -879,7 +867,6 @@ mod tests {
             "YI_AGENT_MODEL_CONTEXT_LENGTH",
             "YI_AGENT_COMPACT_RATIO",
             "YI_AGENT_COMPACT_MAX_CONTEXT_LENGTH",
-            "YI_AGENT_COMPACT_KEEP_TURNS",
             "YI_AGENT_COMPACT_USER_BUDGET_TOKENS",
             "YI_AGENT_COMPACT_TOOL_BUDGET_TOKENS",
             "YI_AGENT_SKILLS_CATALOG_BUDGET",
@@ -1520,7 +1507,6 @@ mod tests {
             append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
-            compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
             max_history_images: None,
@@ -1555,7 +1541,6 @@ mod tests {
             append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
-            compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
             max_history_images: None,
@@ -1601,7 +1586,6 @@ mod tests {
             append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
-            compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
             max_history_images: None,
@@ -1678,7 +1662,6 @@ mod tests {
             append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
-            compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
             max_history_images: None,
@@ -1718,7 +1701,6 @@ mod tests {
             append_system_prompt: None,
             model_context_length: None,
             compact_ratio: None,
-            compact_keep_turns: None,
             compact_user_budget_tokens: None,
             compact_tool_budget_tokens: None,
             max_history_images: None,

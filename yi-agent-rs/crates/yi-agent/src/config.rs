@@ -66,10 +66,6 @@ pub struct Cli {
     #[arg(long)]
     pub compact_tool_budget_tokens: Option<usize>,
 
-    /// Deprecated: ignored in favor of token budgets.
-    #[arg(long, hide = true)]
-    pub compact_keep_turns: Option<u32>,
-
     /// Skip permission prompts (except blacklisted commands)
     #[arg(long)]
     pub yolo: bool,
@@ -406,7 +402,6 @@ impl From<&Cli> for yi_agent_runtime::config::ConfigOverrides {
             append_system_prompt: cli.append_system_prompt.clone(),
             model_context_length: cli.model_context_length,
             compact_ratio: cli.compact_ratio,
-            compact_keep_turns: cli.compact_keep_turns,
             compact_user_budget_tokens: cli.compact_user_budget_tokens,
             compact_tool_budget_tokens: cli.compact_tool_budget_tokens,
             yolo: cli.yolo,
@@ -611,8 +606,6 @@ mod tests {
             "123456",
             "--compact-ratio",
             "42",
-            "--compact-keep-turns",
-            "9",
             "--compact-user-budget-tokens",
             "3333",
             "--compact-tool-budget-tokens",
@@ -651,7 +644,6 @@ mod tests {
         );
         assert_eq!(overrides.model_context_length, Some(123_456));
         assert_eq!(overrides.compact_ratio, Some(42));
-        assert_eq!(overrides.compact_keep_turns, Some(9));
         assert_eq!(overrides.compact_user_budget_tokens, Some(3_333));
         assert_eq!(overrides.compact_tool_budget_tokens, Some(4_444));
         assert!(overrides.yolo, "--yolo must set yolo");
@@ -806,7 +798,6 @@ mod tests {
             assert_eq!(overrides.append_system_prompt, None);
             assert_eq!(overrides.model_context_length, None);
             assert_eq!(overrides.compact_ratio, None);
-            assert_eq!(overrides.compact_keep_turns, None);
             assert_eq!(overrides.compact_user_budget_tokens, None);
             assert_eq!(overrides.compact_tool_budget_tokens, None);
             assert!(!overrides.yolo);
